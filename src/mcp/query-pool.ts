@@ -30,6 +30,7 @@ import { Worker } from 'worker_threads';
 import * as path from 'path';
 import * as os from 'os';
 import type { ToolResult } from './tools';
+import type { SharedReadTarget } from '../shared/overlay';
 
 /** Compiled sibling — `query-worker.js` lives next to this file in `dist/mcp/`. */
 const WORKER_FILE = path.join(__dirname, 'query-worker.js');
@@ -113,6 +114,7 @@ interface Job {
   id: number;
   toolName: string;
   args: Record<string, unknown>;
+  sharedTarget?: SharedReadTarget;
   resolve: (r: ToolResult) => void;
   retries: number;
   settled: boolean;
@@ -478,7 +480,7 @@ export class QueryPool {
       const w = this.idle.pop()!;
       this.inflight.set(w, job);
       job.startedAt = Date.now();
-      w.postMessage({ type: 'call', id: job.id, toolName: job.toolName, args: job.args });
+      w.postMessage({ type: 'call', id: job.id, toolName: job.toolName, args: job.args, sharedTarget: job.sharedTarget });
     }
   }
 
@@ -490,11 +492,11 @@ export class QueryPool {
   }
 
   /** Run a read tool on the pool. Always resolves (never rejects). */
-  run(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
+  run(toolName: string, args: Record<string, unknown>, sharedTarget?: SharedReadTarget): Promise<ToolResult> {
     this.clearIdleShrink();
     return new Promise<ToolResult>((resolve) => {
       const job: Job = {
-        id: this.nextId++, toolName, args, resolve,
+        id: this.nextId++, toolName, args, sharedTarget, resolve,
         retries: 0, settled: false, enqueuedAt: Date.now(),
       };
       // Don't let the caller wait past softTimeoutMs. The worker may still be
@@ -557,9 +559,9 @@ export class QueryPool {
    * idle worker means nothing unsettled is queued (each idle worker drains the
    * queue), so the job goes straight to it.
    */
-  tryRun(toolName: string, args: Record<string, unknown>): Promise<ToolResult> | null {
+  tryRun(toolName: string, args: Record<string, unknown>, sharedTarget?: SharedReadTarget): Promise<ToolResult> | null {
     if (!this.healthy || !this.ready || this.idle.length === 0) return null;
-    return this.run(toolName, args);
+    return this.run(toolName, args, sharedTarget);
   }
 
   private startSettled(w: PoolWorker): void {

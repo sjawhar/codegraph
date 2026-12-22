@@ -51,7 +51,7 @@ import '../compile-cache';
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
-import { getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
+import { getCodeGraphDir, makeGitignoreLocalOnly, isInitialized as hasIndex, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
@@ -79,6 +79,10 @@ import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_D
 import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
+import { resolveSharedCheckout } from '../shared/config';
+import { SharedIndexError } from '../shared/generation';
+import { initShared, sharedStatus, uninitShared } from '../shared/overlay';
+import { buildBase } from '../shared/build';
 
 // Decided once, before `--color`/`--no-color` are stripped from argv below
 // (#1281). Piped/redirected stdout, NO_COLOR, or --no-color -> plain output.
@@ -262,6 +266,12 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
 // Helper Functions
 // =============================================================================
 
+function isInitialized(projectPath: string): boolean {
+  // A configured checkout must reach the shared opener even if an overlay is
+  // absent, so it reports the actual readiness state instead of legacy advice.
+  return resolveSharedCheckout(projectPath) !== null || hasIndex(projectPath);
+}
+
 /**
  * Resolve project path from argument or current directory
  * Walks up parent directories to find nearest initialized CodeGraph project
@@ -269,9 +279,11 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
  */
 function resolveProjectPath(pathArg?: string): string {
   const absolutePath = path.resolve(pathArg || process.cwd());
+  const shared = resolveSharedCheckout(absolutePath);
+  if (shared) return shared.root;
 
   // If exact path is initialized (has codegraph.db), use it
-  if (isInitialized(absolutePath)) {
+  if (hasIndex(absolutePath)) {
     return absolutePath;
   }
 
@@ -285,7 +297,8 @@ function resolveProjectPath(pathArg?: string): string {
     if (parent === current) break;
     current = parent;
 
-    if (isInitialized(current)) {
+    // A shared index belongs only to its Git checkout, not to nested clones.
+    if (hasIndex(current) && !resolveSharedCheckout(current)) {
       return current;
     }
   }
@@ -808,6 +821,20 @@ async function runInit(
   projectPath: string,
   options: { index?: boolean; force?: boolean; verbose?: boolean; yes?: boolean; localOnly?: boolean },
 ): Promise<void> {
+  const shared = resolveSharedCheckout(projectPath);
+  if (shared) {
+    try {
+      const unsafe = unsafeIndexRootReason(shared.root);
+      if (unsafe && !options.force) throw new Error(`Refusing to initialize in ${shared.root} — it looks like ${unsafe}.`);
+      const status = await initShared(shared);
+      if (options.localOnly) makeGitignoreLocalOnly(shared.root);
+      success(`Shared CodeGraph ready in ${shared.root} (base ${status.generation})`);
+    } catch (err) {
+      error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    }
+    return;
+  }
   const clack = await importESM('@clack/prompts');
 
   clack.intro('Initializing CodeGraph');
@@ -939,6 +966,22 @@ program
     await runInit(path.resolve(pathArg || process.cwd()), options);
   });
 
+program.command('base')
+  .description('Manage shared repository indexes')
+  .command('build')
+  .description('Publish the first compatible base for a configured repository')
+  .requiredOption('--repo <repo>', 'Configured forge host/owner/name')
+  .action(async ({ repo }: { repo: string }) => {
+    try {
+      const { CodeGraph } = await loadCodeGraph();
+      const result = await buildBase(repo, CodeGraph.buildSharedBase);
+      success(`${result.reused ? 'Already published' : 'Published'} CodeGraph base ${result.generation} at ${result.commit}`);
+    } catch (err) {
+      error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    }
+  });
+
 /**
  * codegraph uninit [path]
  */
@@ -950,7 +993,7 @@ program
     const projectPath = resolveProjectPath(pathArg);
 
     try {
-      if (!isInitialized(projectPath)) {
+      if (!hasIndex(projectPath)) {
         warn(`CodeGraph is not initialized in ${projectPath}`);
         return;
       }
@@ -973,9 +1016,14 @@ program
         }
       }
 
+      const shared = resolveSharedCheckout(projectPath);
+      if (shared) {
+        uninitShared(shared);
+        success(`Removed the CodeGraph overlay from ${projectPath}`);
+        return;
+      }
       const { default: CodeGraph } = await loadCodeGraph();
-      const cg = CodeGraph.openSync(projectPath);
-      cg.uninitialize();
+      CodeGraph.openSync(projectPath).uninitialize();
 
       // Clean up any git sync hooks we installed (no-op if none / not a repo).
       try {
@@ -1025,6 +1073,13 @@ program
       if (unsafe && !options.force) {
         error(`Refusing to index ${projectPath} — it looks like ${unsafe}. Pass --force to override.`);
         process.exit(1);
+      }
+
+      const shared = resolveSharedCheckout(projectPath);
+      if (shared) {
+        const status = await initShared(shared);
+        if (!options.quiet) success(`Shared CodeGraph ready in ${shared.root} (base ${status.generation})`);
+        return;
       }
 
       if (!isInitialized(projectPath)) {
@@ -1149,6 +1204,12 @@ program
     const projectPath = resolveProjectPath(pathArg);
 
     try {
+      const shared = resolveSharedCheckout(projectPath);
+      if (shared) {
+        await initShared(shared);
+        if (!options.quiet) success('Shared CodeGraph is up to date');
+        return;
+      }
       if (!isInitialized(projectPath)) {
         if (!options.quiet) {
           error(`CodeGraph not initialized in ${projectPath}`);
@@ -1366,6 +1427,7 @@ program
         const lastIndexedMs = cg.getLastIndexedAt();
         console.log(JSON.stringify({
           initialized: true,
+          ...(cg.sharedStatus ?? {}),
           version: packageJson.version,
           projectPath,
           indexPath: getCodeGraphDir(projectPath),
@@ -1432,6 +1494,7 @@ program
 
       // Project info
       console.log(chalk.cyan('Project:'), projectPath);
+      if (cg.sharedStatus) console.log(chalk.cyan('Shared base:'), cg.sharedStatus.generation);
       if (worktreeMismatch) {
         warn(worktreeMismatchWarning(worktreeMismatch));
       }
@@ -1567,6 +1630,20 @@ program
 
       cg.destroy();
     } catch (err) {
+      const shared = resolveSharedCheckout(projectPath);
+      if (shared && err instanceof SharedIndexError) {
+        if (options.strict) process.exitCode = 1;
+        if (options.json) {
+          console.log(JSON.stringify({
+            initialized: false, version: packageJson.version, projectPath,
+            indexPath: getCodeGraphDir(projectPath), lastIndexed: null,
+            ...sharedStatus(shared, err.state, null, err.differences),
+          }));
+        } else {
+          warn(err.message);
+        }
+        return;
+      }
       error(`Failed to get status: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
     }
@@ -1617,7 +1694,8 @@ program
       const truncationMessage = `Results truncated at ${limit}; pass --limit to widen.`;
 
       if (options.json) {
-        console.log(JSON.stringify(results, null, 2));
+        // Indexing timestamps are local bookkeeping, not a property of a symbol.
+        console.log(JSON.stringify(results, (key, value) => key === 'updatedAt' ? undefined : value, 2));
         if (truncated) console.error(truncationMessage);
       } else {
         if (results.length === 0) {

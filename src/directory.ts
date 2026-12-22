@@ -12,6 +12,8 @@ import { isWslWindowsDrive } from './sync/watch-policy';
 import { loadNodeSqlite } from './db/node-sqlite';
 import { sensitiveDirectoryRefusal } from './utils';
 import { readRegularFileSync, writeRegularFileSync } from './file-limits';
+import { resolveSharedCheckout } from './shared/config';
+import { overlayBasename } from './shared/generation';
 
 /** The default per-project data directory name. */
 export const DEFAULT_CODEGRAPH_DIR = '.codegraph';
@@ -143,6 +145,11 @@ export function getCodeGraphDir(projectRoot: string): string {
  * schema, or a file SQLite refuses as not a database, says no.
  */
 export function isInitialized(projectRoot: string): boolean {
+  const shared = resolveSharedCheckout(projectRoot);
+  if (shared) {
+    return path.resolve(projectRoot) === shared.root &&
+      fs.existsSync(path.join(getCodeGraphDir(projectRoot), overlayBasename));
+  }
   const codegraphDir = getCodeGraphDir(projectRoot);
   if (!fs.existsSync(codegraphDir) || !fs.statSync(codegraphDir).isDirectory()) {
     return false;
@@ -364,11 +371,13 @@ export function isSameIndexRoot(a: string, b: string): boolean {
 }
 
 export function findNearestCodeGraphRoot(startPath: string): string | null {
+  const shared = resolveSharedCheckout(startPath);
+  if (shared) return isInitialized(shared.root) ? shared.root : null;
   let current = path.resolve(startPath);
   const root = path.parse(current).root;
 
   while (current !== root) {
-    if (isInitialized(current)) {
+    if (isInitialized(current) && !resolveSharedCheckout(current)) {
       return current;
     }
     const parent = path.dirname(current);
@@ -516,7 +525,7 @@ export function resolveServerRoot(
 /** {@link resolveServerRoot} before the sensitive-folder refusal. */
 function findServerRoot(searchFrom: string, opts: { subprojectScan?: boolean }): ServerRootResolution {
   const none: ServerRootResolution = { root: null, viaSubScan: false, candidates: [], refusal: null };
-  const up = findNearestCodeGraphRoot(searchFrom);
+  const up = resolveSharedCheckout(searchFrom)?.root ?? findNearestCodeGraphRoot(searchFrom);
   if (up) return { root: up, viaSubScan: false, candidates: [], refusal: null };
   if (opts.subprojectScan === false) return none;
   const base = path.resolve(searchFrom);

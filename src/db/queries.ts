@@ -28,6 +28,8 @@ import { OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { findListedMembers, findListedMembersHoldingTwo, listedMemberId, memberNameWords, parseListedMemberId, type ListedMember } from '../search/object-member-names';
 import { ParameterFlowQueries } from './parameter-flow-queries';
 import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
+import { baseNodeVisibleSql, nodeFtsExistsSql, nodeFtsFromSql, readSharedFtsPage, standaloneFtsSql, type FtsSearchMode, type SearchShard } from '../shared/search';
+import { ftsSearchMode } from '../shared/attach';
 
 /**
  * Files that should not be candidates for "dominant file" detection: tests,
@@ -201,9 +203,6 @@ interface UnresolvedRefRow {
 }
 
 /**
- * Convert database row to Node object
- */
-/**
  * How much listed-name text may still be read, in characters: what
  * findObjectMembers counts down, across the calls it is handed to. The lists
  * read under it are kept with it, in small letters as the scan wants them, so
@@ -217,7 +216,7 @@ export interface ObjectMemberScanBudget {
    * costs a read of each, whatever their length.
    */
   rows?: number;
-  lists?: Map<number, { lines: string; names: string; lower: string }>;
+  lists?: Map<string, { lines: string; names: string; lower: string }>;
 }
 
 /** The score findObjectMembers gives a member whose whole name the term is; two thirds of it for one that begins with the term, a third for one that holds it. */
@@ -490,8 +489,8 @@ export class QueryBuilder {
   private projectNameTokens: Set<string> = new Set();
   private isDeprioritizedPath: ((filePath: string) => boolean) | undefined;
 
-  // FTS5 availability flag — detected once at construction time (#1532)
-  private _fts5Available: boolean | undefined;
+  private searchMode: FtsSearchMode = 'standalone';
+  private _fts5Available = false;
 
   // Node cache for frequently accessed nodes (LRU-style, max 1000 entries)
   private nodeCache: Map<string, Node> = new Map();
@@ -520,7 +519,6 @@ export class QueryBuilder {
     deleteNode?: SqliteStatement;
     deleteNodesByFile?: SqliteStatement;
     findObjectMembers?: SqliteStatement;
-    getObjectMemberList?: SqliteStatement;
     getObjectMembersOfOwner?: SqliteStatement;
     getNodeById?: NodeStatement;
     getFieldAt?: NodeStatement;
@@ -631,12 +629,23 @@ export class QueryBuilder {
 
   constructor(db: SqliteDatabase) {
     this.db = db;
-    // Detect FTS5 availability once (#1532)
+    this.detectSearchMode();
+  }
+
+  private detectSearchMode(): void {
+    this.searchMode = ftsSearchMode(this.db);
+    this._fts5Available = this.hasPhysicalFts(this.searchMode === 'clean-base' ? 'base' : 'main');
+    if (this.searchMode === 'split' && this.hasPhysicalFts('base') !== this._fts5Available) {
+      throw new Error('Shared search requires matching full-text indexes in base and overlay');
+    }
+  }
+
+  private hasPhysicalFts(shard: SearchShard): boolean {
     try {
-      db.prepare("SELECT * FROM nodes_fts LIMIT 0").get();
-      this._fts5Available = true;
+      this.db.prepare(`SELECT * FROM ${shard}.nodes_fts LIMIT 0`).get();
+      return true;
     } catch {
-      this._fts5Available = false;
+      return false;
     }
   }
 
@@ -654,6 +663,7 @@ export class QueryBuilder {
    */
   rebind(db: SqliteDatabase): void {
     this.db = db;
+    this.detectSearchMode();
     this.stmts = {};
     this.batchStmts.clear();
     this.edgeKindStmts.clear();
@@ -2025,7 +2035,7 @@ export class QueryBuilder {
 
     // First try FTS5 with prefix matching (skip if FTS5 not available, #1532)
     let results = text
-      ? (this._fts5Available !== false ? this.searchNodesFTS(text, { kinds, languages, limit, offset }, filters) : [])
+      ? (this._fts5Available ? this.searchNodesFTS(text, { kinds, languages, limit, offset }, filters) : [])
       // Over-fetch by 5× when running filter-only (no text): the pool is
       // re-ranked below, and the extra rows give that ranking room to work.
       : this.searchAllByFilters({ kinds, languages, limit: limit * 5, offset }, filters);
@@ -2089,6 +2099,7 @@ export class QueryBuilder {
           params.push(...languages);
         }
         if (filters) sql += fieldFilterSql(filters, params);
+        sql += ' ORDER BY id';
         const rows = filters
           ? this.readFilteredPage<NodeRow>(sql, params, filters, 20, 0)
           : this.db.prepare(`${sql} LIMIT 20`).all(...params) as NodeRow[];
@@ -2196,7 +2207,7 @@ export class QueryBuilder {
       params.push(...languages);
     }
     if (filters) sql += fieldFilterSql(filters, params);
-    sql += ' ORDER BY name';
+    sql += ' ORDER BY name, id';
     const rows = filters
       ? this.readFilteredPage<NodeRow>(sql, params, filters, limit, offset)
       : this.db.prepare(`${sql} LIMIT ? OFFSET ?`).all(...params, limit, offset) as NodeRow[];
@@ -2235,7 +2246,7 @@ export class QueryBuilder {
       const dist = boundedEditDistance(loweredNames.slice(starts[i]!, end), lowered, maxDist);
       if (dist <= maxDist) candidates.push({ name: names[i]!, dist });
     }
-    candidates.sort((a, b) => a.dist - b.dist);
+    candidates.sort((a, b) => a.dist - b.dist || (a.name < b.name ? -1 : Number(a.name > b.name)));
 
     // Cap the per-name follow-up queries. Each survivor triggers a
     // separate `SELECT * FROM nodes WHERE name = ?`; without this cap
@@ -2265,6 +2276,7 @@ export class QueryBuilder {
         params.push(...languages);
       }
       if (filters) sql += fieldFilterSql(filters, params);
+      sql += ' ORDER BY id';
       const rows = filters
         ? this.readFilteredPage<NodeRow>(sql, params, filters, 5, 0)
         : this.db.prepare(`${sql} LIMIT 5`).all(...params) as NodeRow[];
@@ -2296,7 +2308,7 @@ export class QueryBuilder {
     const rows = this.db.prepare(`
       WITH words(word, pattern) AS (VALUES ${checked.map(() => '(?, ?)').join(', ')})
       SELECT word, (
-        EXISTS (SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH pattern)${vocab ? `
+        ${this._fts5Available ? nodeFtsExistsSql(this.searchMode, 'pattern') : '0'}${vocab ? `
         OR EXISTS (
           SELECT 1 FROM name_segment_vocab v WHERE v.segment = word
           AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))
@@ -2305,24 +2317,25 @@ export class QueryBuilder {
     `).all(...checked.flatMap(w => [w, `{name qualified_name signature docstring} : "${w}"*`])) as
       Array<{ word: string; matched: number }>;
 
-    const names = this.db.prepare(`${vocab ? `
-      SELECT name FROM (
-        SELECT v.name FROM name_segment_vocab v
-        WHERE v.segment IN (${checked.map(() => '?').join(', ')})
-        AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))
-        LIMIT 12
-      )
-      UNION ALL` : ''}
-      SELECT name FROM (
-        SELECT n.name FROM nodes_fts JOIN nodes n ON n.rowid = nodes_fts.rowid
-        WHERE nodes_fts MATCH ? AND n.kind NOT IN ('file', 'import')
-        LIMIT 12
-      )
-    `).all(...(vocab ? checked : []), `name : (${checked.map(w => `"${w}"*`).join(' OR ')})`) as Array<{ name: string }>;
+    const vocabNames = vocab ? this.db.prepare(`
+      SELECT DISTINCT v.name FROM name_segment_vocab v
+      WHERE v.segment IN (${checked.map(() => '?').join(', ')})
+      AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))
+      ORDER BY v.name LIMIT 12
+    `).all(...checked) as { name: string }[] : [];
+    const match = `name : (${checked.map(w => `"${w}"*`).join(' OR ')})`;
+    const ftsNames = this._fts5Available && vocabNames.length < 12 ? this.db.prepare(`
+      SELECT DISTINCT name FROM (
+        SELECT nodes.name ${nodeFtsFromSql(this.searchMode === 'clean-base' ? 'base' : 'main', '?', false)}
+        AND nodes.kind NOT IN ('file', 'import')
+        ${this.searchMode === 'split' ? `UNION ALL
+          SELECT nodes.name ${nodeFtsFromSql('base', '?')} AND nodes.kind NOT IN ('file', 'import')` : ''}
+      ) ORDER BY name LIMIT 12
+    `).all(...(this.searchMode === 'split' ? [match, match] : [match])) as { name: string }[] : [];
     return {
       matched: rows.filter(r => r.matched).map(r => r.word),
       unmatched: rows.filter(r => !r.matched).map(r => r.word),
-      candidates: [...new Set(names.map(r => r.name))].slice(0, 12),
+      candidates: [...new Set([...vocabNames, ...ftsNames].map(r => r.name))].slice(0, 12),
       limited,
     };
   }
@@ -2348,7 +2361,7 @@ export class QueryBuilder {
     if (!this.stmts.unseenName) {
       this.stmts.unseenName = this.db.prepare(`
         SELECT EXISTS (SELECT 1 FROM nodes WHERE lower(name) = lower(?))
-          OR EXISTS (SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH ?) AS seen
+          ${this._fts5Available ? `OR ${nodeFtsExistsSql(this.searchMode, '?')}` : ''} AS seen
       `);
     }
     const stmt = this.stmts.unseenName;
@@ -2358,7 +2371,13 @@ export class QueryBuilder {
       // snake_case name is matched as the words it is made of.
       const phrase = member.replace(/"/g, '');
       if (phrase.length === 0) return false;
-      const row = stmt.get(member, `{name qualified_name signature docstring} : "${phrase}"*`) as { seen: number };
+      const args = [member];
+      if (this._fts5Available) {
+        const match = `{name qualified_name signature docstring} : "${phrase}"*`;
+        args.push(match);
+        if (this.searchMode === 'split') args.push(match);
+      }
+      const row = stmt.get(...args) as { seen: number };
       return !row.seen;
     });
   }
@@ -2373,27 +2392,19 @@ export class QueryBuilder {
     // Escape special FTS5 characters and add prefix wildcard.
     //
     // `::` is a qualifier separator in Rust/C++/Ruby, not a token char,
-    // so treat it as whitespace before the strip step. Otherwise queries
-    // like `stage_apply::run` collapse to `stage_applyrun` (the colons
-    // are stripped without splitting) and find nothing. See #173.
+    // so replace colons with spaces; dropping them would turn `stage_apply::run`
+    // into `stage_applyrun` (#173).
     //
     // The other FTS5 syntax characters separate words too, as they do in
     // the index, which splits text at anything but letters and digits:
     // `leaf(entry)` is stored as `leaf` and `entry`. Dropping them glued a
     // pasted call into one word no symbol has (`leafentry`, #2971).
-    const ftsQuery = query
-      .replace(/::/g, ' ') // Rust/C++/Ruby qualifier separator
-      .replace(/['"*():^]/g, ' ') // FTS5 syntax characters separate words
+    const phrases = query
+      .replace(/['"*():^\0]/g, ' ')
       .split(/\s+/)
-      .filter(term => term.length > 0)
-      // Strip FTS5 boolean operators to prevent query manipulation
-      .filter(term => !/^(AND|OR|NOT|NEAR)$/i.test(term))
-      .map(term => `"${term}"*`) // Prefix match each term
-      .join(' OR ');
-
-    if (!ftsQuery) {
-      return [];
-    }
+      .filter(term => term.length > 0 && !/^(AND|OR|NOT|NEAR)$/i.test(term))
+      .map(term => `"${term}"*`);
+    if (phrases.length === 0) return [];
 
     // BM25 column weights: id=0, name=20, qualified_name=5, docstring=1, signature=2
     // Heavy name weight ensures exact/prefix name matches rank above incidental
@@ -2402,53 +2413,46 @@ export class QueryBuilder {
     // nameMatchBonus) can promote results that BM25 alone undervalues.
     const ftsLimit = Math.max(limit * 5, 100);
 
-    // Joined on rowid: nodes_fts is external-content over nodes with
-    // content_rowid='rowid', so its `id` column is read back from the very row
-    // the rowid names. The integer key gives the same rows without a lookup
-    // through the TEXT id index for each match, which roughly halves this
-    // query on a large index, where explore runs it once or twice for every
-    // query word (#2620). CROSS JOIN keeps nodes_fts the outer loop, as it was:
-    // on a small index the planner would otherwise scan nodes and probe FTS
-    // once per node.
-    let sql = `
-      SELECT nodes.*, bm25(nodes_fts, 0, 20, 5, 1, 2) as score
-      FROM nodes_fts
-      CROSS JOIN nodes ON nodes.rowid = nodes_fts.rowid
-      WHERE nodes_fts MATCH ?
-    `;
-
-    const params: (string | number)[] = [ftsQuery];
+    let where = '';
+    const params: (string | number)[] = [];
 
     if (kinds && kinds.length > 0) {
-      sql += ` AND nodes.kind IN (${kinds.map(() => '?').join(',')})`;
+      where += ` AND nodes.kind IN (${kinds.map(() => '?').join(',')})`;
       params.push(...kinds);
     }
 
     if (languages && languages.length > 0) {
-      sql += ` AND nodes.language IN (${languages.map(() => '?').join(',')})`;
+      where += ` AND nodes.language IN (${languages.map(() => '?').join(',')})`;
       params.push(...languages);
     }
 
-    if (filters) sql += fieldFilterSql(filters, params);
-    sql += ' ORDER BY score';
-
-    try {
-      let rows: (NodeRow & { score: number })[];
-      if (filters) {
-        rows = this.readFilteredPage(sql, params, filters, ftsLimit, offset);
-      } else {
-        sql += ' LIMIT ? OFFSET ?';
-        params.push(ftsLimit, offset);
-        rows = this.db.prepare(sql).all(...params) as (NodeRow & { score: number })[];
+    if (filters) where += fieldFilterSql(filters, params);
+    type ScoredRow = NodeRow & { score: number };
+    let rows: ScoredRow[];
+    if (this.searchMode !== 'standalone') {
+      const cleanBase = this.searchMode === 'clean-base';
+      const readPage = () => readSharedFtsPage<ScoredRow>(this.db, undefined, phrases, {
+        limit: ftsLimit,
+        offset,
+        cleanBase,
+        where,
+        bindings: params,
+        accept: filters && ((row) => passesFieldFilters(row.name, row.file_path, filters)),
+      });
+      // Only a mutable overlay needs a snapshot spanning counts and postings.
+      rows = cleanBase ? readPage() : this.db.transaction(readPage)();
+    } else {
+      const sql = standaloneFtsSql(where);
+      const bindings = [phrases.join(' OR '), ...params];
+      try {
+        rows = filters
+          ? this.readFilteredPage(sql, bindings, filters, ftsLimit, offset)
+          : this.db.prepare(`${sql} LIMIT ? OFFSET ?`).all(...bindings, ftsLimit, offset) as ScoredRow[];
+      } catch {
+        return [];
       }
-      return rows.map((row) => ({
-        node: rowToNode(row),
-        score: Math.abs(row.score), // bm25 returns negative scores
-      }));
-    } catch {
-      // FTS query failed, return empty
-      return [];
     }
+    return rows.map(row => ({ node: rowToNode(row), score: Math.abs(row.score) }));
   }
 
   /**
@@ -2516,7 +2520,7 @@ export class QueryBuilder {
     }
 
     if (filters) sql += fieldFilterSql(filters, params);
-    sql += ' ORDER BY score DESC, length(name) ASC';
+    sql += ' ORDER BY score DESC, length(name) ASC, id';
 
     let rows: (NodeRow & { score: number })[];
     if (filters) {
@@ -2646,7 +2650,7 @@ export class QueryBuilder {
   findObjectMembers(term: string, options: { limit?: number; budget?: ObjectMemberScanBudget } = {}): SearchResult[] {
     const limit = options.limit ?? 20;
     const budget = options.budget ?? { chars: QueryBuilder.OBJECT_MEMBER_SCAN_CHARS };
-    if (limit <= 0 || this._fts5Available === false || !this.hasSchema('object_members_fts')) return [];
+    if (limit <= 0 || !this._fts5Available || !this.hasSchema('object_members_fts')) return [];
     const words = memberNameWords(term);
     if (words.length === 0) return [];
     // Every word but the last whole, the last as the start of one: `"session" AND "idle"*`.
@@ -2655,9 +2659,9 @@ export class QueryBuilder {
     let whole = 0;
     if (budget.chars <= 0 || (budget.rows ?? 1) <= 0) return results;
     try {
-      const rows = this.objectMemberRows().iterate(match) as IterableIterator<NodeRow & { member_list: number }>;
+      const rows = this.matchObjectMemberOwners(match);
       for (const row of rows) {
-        const list = this.objectMemberList(row.member_list, budget);
+        const list = this.objectMemberList(row.id, budget);
         if (!list) continue;
         const owner = rowToNode(row);
         for (const member of findListedMembers(list.names, list.lines, words, limit, list.lower)) {
@@ -2666,8 +2670,8 @@ export class QueryBuilder {
         }
         if (whole >= limit || budget.chars <= 0 || (budget.rows ?? 1) <= 0) break;
       }
-    } catch {
-      // The text index could not be read: no members, as for a search of nodes.
+    } catch (error) {
+      if (this.searchMode !== 'standalone') throw error;
       return [];
     }
     // Stable, so equals stay in the order of their lists and of the source.
@@ -2683,7 +2687,7 @@ export class QueryBuilder {
   findObjectMembersHoldingTwo(terms: readonly string[], options: { limit?: number; budget?: ObjectMemberScanBudget } = {}): SearchResult[] {
     const limit = options.limit ?? 20;
     const budget = options.budget ?? { chars: QueryBuilder.OBJECT_MEMBER_SCAN_CHARS };
-    if (limit <= 0 || this._fts5Available === false || !this.hasSchema('object_members_fts')) return [];
+    if (limit <= 0 || !this._fts5Available || !this.hasSchema('object_members_fts')) return [];
     const words = terms.map(memberNameWords).filter((w) => w.length > 0);
     if (words.length < 2) return [];
     const each = words.map((w) => `(${w.map((word, i) => (i === w.length - 1 ? `"${word}"*` : `"${word}"`)).join(' AND ')})`);
@@ -2694,9 +2698,9 @@ export class QueryBuilder {
     const results: SearchResult[] = [];
     if (budget.chars <= 0 || (budget.rows ?? 1) <= 0) return results;
     try {
-      const rows = this.objectMemberRows().iterate(pairs.join(' OR ')) as IterableIterator<NodeRow & { member_list: number }>;
+      const rows = this.matchObjectMemberOwners(pairs.join(' OR '));
       for (const row of rows) {
-        const list = this.objectMemberList(row.member_list, budget);
+        const list = this.objectMemberList(row.id, budget);
         if (!list) continue;
         const owner = rowToNode(row);
         for (const member of findListedMembersHoldingTwo(list.names, list.lines, words, limit, list.lower)) {
@@ -2704,7 +2708,8 @@ export class QueryBuilder {
         }
         if (results.length >= limit || budget.chars <= 0 || (budget.rows ?? 1) <= 0) break;
       }
-    } catch {
+    } catch (error) {
+      if (this.searchMode !== 'standalone') throw error;
       return [];
     }
     return results.slice(0, limit);
@@ -2733,16 +2738,18 @@ export class QueryBuilder {
    * strings of a list are megabytes for a table of data, and are read apart
    * ({@link objectMemberList}), once for a question.
    */
-  private objectMemberRows(): SqliteStatement {
-    this.stmts.findObjectMembers ??= this.db.prepare(`
-      SELECT object_members.id AS member_list, nodes.*
-      FROM object_members_fts
-      CROSS JOIN object_members ON object_members.id = object_members_fts.rowid
-      CROSS JOIN nodes ON nodes.id = object_members.owner
-      WHERE object_members_fts MATCH ?
-      ORDER BY object_members_fts.rowid
-    `);
-    return this.stmts.findObjectMembers;
+  private matchObjectMemberOwners(match: string): IterableIterator<NodeRow> {
+    if (!this.stmts.findObjectMembers) {
+      const hits = (shard: SearchShard) => `
+        SELECT nodes.* FROM ${shard}.object_members_fts
+        CROSS JOIN ${shard}.object_members ON object_members.id = object_members_fts.rowid
+        CROSS JOIN ${shard}.nodes ON nodes.id = object_members.owner
+        WHERE object_members_fts MATCH ?${shard === 'base' && this.searchMode === 'split' ? baseNodeVisibleSql('nodes.id') : ''}`;
+      this.stmts.findObjectMembers = this.db.prepare(`${hits(this.searchMode === 'clean-base' ? 'base' : 'main')}
+        ${this.searchMode === 'split' ? `UNION ALL ${hits('base')}` : ''}
+        ORDER BY file_path, start_line, start_column, id`);
+    }
+    return this.stmts.findObjectMembers.iterate(...(this.searchMode === 'split' ? [match, match] : [match]));
   }
 
   /**
@@ -2750,19 +2757,19 @@ export class QueryBuilder {
    * database the first time under `budget`, which is charged its length;
    * a later read costs the scan alone and is charged a quarter of it.
    */
-  private objectMemberList(id: number, budget: ObjectMemberScanBudget): { lines: string; names: string; lower: string } | null {
-    const kept = budget.lists?.get(id);
+  private objectMemberList(owner: string, budget: ObjectMemberScanBudget): { lines: string; names: string; lower: string } | null {
+    const kept = budget.lists?.get(owner);
     if (kept) {
       budget.chars -= kept.names.length >> 2;
       return kept;
     }
-    this.stmts.getObjectMemberList ??= this.db.prepare('SELECT lines, names FROM object_members WHERE id = ?');
-    const row = this.stmts.getObjectMemberList.get(id) as { lines: string; names: string } | undefined;
+    this.stmts.getObjectMembersOfOwner ??= this.db.prepare('SELECT lines, names FROM object_members WHERE owner = ?');
+    const row = this.stmts.getObjectMembersOfOwner.get(owner) as { lines: string; names: string } | undefined;
     if (!row) return null;
     const list = { lines: row.lines, names: row.names, lower: row.names.toLowerCase() };
     budget.chars -= list.names.length;
     budget.rows = (budget.rows ?? QueryBuilder.OBJECT_MEMBER_SCAN_LISTS) - 1;
-    (budget.lists ??= new Map()).set(id, list);
+    (budget.lists ??= new Map()).set(owner, list);
     return list;
   }
 

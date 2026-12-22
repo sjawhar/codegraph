@@ -3335,7 +3335,8 @@ export class ToolHandler {
       if (pooled && projectPath) {
         const call = { ...dispatchArgs, projectPath };
         // `startNow`: an idle worker or none, never a place in the queue.
-        const started = opts.startNow ? this.queryPool!.tryRun(toolName, call) : this.queryPool!.run(toolName, call);
+        const sharedTarget = project.getSharedReadTarget?.();
+        const started = opts.startNow ? this.queryPool!.tryRun(toolName, call, sharedTarget) : this.queryPool!.run(toolName, call, sharedTarget);
         if (!started) return NOT_STARTED;
         raw = await started;
       } else {

@@ -37,6 +37,10 @@ jobs:
           key: npm-node24.22.1-${{ hashFiles('package-lock.json') }}
       - run: npm ci
       - run: npm test
+      - name: Verify shared graph on the public sparse fixture
+        run: |
+          bash scripts/build-fts-scorer.sh linux-x64 dist/db
+          npm run test:shared-graph -- --fixture sparse
 
   scorer:
     if: github.event_name != 'push' && !github.event.pull_request.draft

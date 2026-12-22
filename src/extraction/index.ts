@@ -242,7 +242,7 @@ function diskSignature(fullPath: string, isFolder = false): string {
 }
 
 /** Whether these bytes, read from `filePath`, are a `.ts` MPEG transport stream (#1910). */
-function isMpegTsBytes(filePath: string, bytes: Buffer): boolean {
+export function isMpegTsBytes(filePath: string, bytes: Buffer): boolean {
   if (!hasMpegTsExtension(filePath) || !isMpegTransportStream(bytes.subarray(0, MPEG_TS_SNIFF_BYTES))) return false;
   logDebug('Skipping MPEG transport stream named .ts — not TypeScript', { filePath });
   return true;

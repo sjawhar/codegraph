@@ -22,6 +22,7 @@ import { assertNoRebuild, releaseWriterLock, tryAcquireWriterLock, writerLockHel
 import { QueryPool, resolvePoolSize } from './query-pool';
 import { endFreshnessMeasurements } from './index-freshness';
 import { acquireProject, ProjectLease } from './project-lifecycle';
+import { resolveSharedCheckout } from '../shared/config';
 
 // Lazy-load the heavy CodeGraph chain (sqlite + query/graph/context layers) OFF
 // the MCP startup path. It's only needed once a tool actually opens a project —
@@ -125,7 +126,7 @@ export class MCPEngine {
         // Explicit projects and read-only fallbacks also hold SQLite handles.
         // Fence them before opening, just like the default daemon project.
         assertNoRebuild(root);
-        if (this.opts.readOnly) return loadCodeGraph().openSync(root, { readOnly: true });
+        if (this.opts.readOnly || resolveSharedCheckout(root)) return loadCodeGraph().openSync(root, { readOnly: true });
         if (!this.opts.watch) return open();
         const lease = acquireProject(root, open, this.watchOptions());
         this.explicitProjects.set(lease.cg, lease);
@@ -143,7 +144,7 @@ export class MCPEngine {
     this.toolHandler.setOnDatabaseReopened((cg) => {
       if (cg === this.cg && cg.isWatching()) this.catchUpSync(true);
     });
-    if (opts.writerLockRoot && !this.opts.readOnly) {
+    if (opts.writerLockRoot && !this.opts.readOnly && !resolveSharedCheckout(opts.writerLockRoot)) {
       assertNoRebuild(opts.writerLockRoot);
       const writer = tryAcquireWriterLock(opts.writerLockRoot, 'fallback');
       if (writer.kind === 'taken') {
@@ -171,7 +172,7 @@ export class MCPEngine {
       return;
     }
     try {
-      this.queryPool = new QueryPool({ root, size });
+      this.queryPool = new QueryPool({ root: this.cg?.sharedStatus ? null : root, size });
       this.toolHandler.setQueryPool(this.queryPool);
       process.stderr.write(`[CodeGraph MCP] Query pool: up to ${size} worker thread(s) for concurrent reads.\n`);
     } catch (err) {
@@ -480,7 +481,7 @@ export class MCPEngine {
    * keep working.
    */
   private startWatching(): void {
-    if (this.opts.readOnly || !this.cg || this.watcherStarted || !this.opts.watch) return;
+    if (this.opts.readOnly || !this.cg || this.cg.sharedStatus || this.watcherStarted || !this.opts.watch) return;
 
     const opened = this.cg;
     this.defaultLease = acquireProject(opened.getProjectRoot(), () => opened, this.watchOptions());
@@ -502,7 +503,7 @@ export class MCPEngine {
    */
   private catchUpSync(afterReopen = false): void {
     const cg = this.cg;
-    if (!cg || this.opts.readOnly) return;
+    if (!cg || cg.sharedStatus || this.opts.readOnly) return;
     // The lease's gate is the startup reconcile and stays settled once caught
     // up; a database reopened after a rebuild (#1902) needs a sync of its own.
     if (this.defaultLease && !afterReopen) {

@@ -22,8 +22,10 @@
  */
 
 import { parentPort, workerData } from 'worker_threads';
-import type { ToolResult } from './tools';
+import type CodeGraph from '../index';
+import type { ToolHandler, ToolResult } from './tools';
 import { collectBeforeExit } from '../worker-teardown';
+import type { SharedReadTarget } from '../shared/overlay';
 
 interface WorkerInit {
   root: string | null;
@@ -34,6 +36,7 @@ interface CallMessage {
   id: number;
   toolName: string;
   args: Record<string, unknown>;
+  sharedTarget?: SharedReadTarget;
 }
 
 /** The pool retiring this idle worker: close everything and exit. */
@@ -74,6 +77,7 @@ if (parentPort) {
     loadCodeGraph().openSync(projectRoot, { readOnly: true });
   let cg: import('../index').default | null = null;
   let handler: InstanceType<typeof import('./tools').ToolHandler> | null = null;
+  let shared: { target: SharedReadTarget; graph: CodeGraph; handler: ToolHandler } | undefined;
   let initError: string | null = null;
   try {
     cg = root ? openToRead(root) : null;
@@ -99,6 +103,7 @@ if (parentPort) {
       } catch { /* already closed */ }
       try {
         cg?.close();
+        shared?.graph.close();
       } catch { /* already closed */ }
       // No GC marking in flight when the thread ends (worker-teardown.ts).
       collectBeforeExit();
@@ -107,6 +112,7 @@ if (parentPort) {
     if (msg?.type === 'trim') {
       try {
         handler?.releaseIdleMemory();
+        shared?.handler?.releaseIdleMemory();
       } catch { /* a worker that can't let go still serves */ }
       // This thread's own heap and buffers: `rss` is the whole process's.
       const { heapUsed, external } = process.memoryUsage();
@@ -135,7 +141,20 @@ if (parentPort) {
     try {
       // executeReadTool already classifies NotIndexed/PathRefusal/internal errors
       // into a ToolResult and never throws — the catch is belt-and-suspenders.
-      const result: ToolResult = await handler.executeReadTool(msg.toolName, msg.args);
+      let active = handler;
+      let args = msg.args;
+      if (msg.sharedTarget) {
+        const target = msg.sharedTarget;
+        if (!shared || shared.target.overlayPath !== target.overlayPath ||
+            shared.target.generation !== target.generation || shared.target.checkout.config.store !== target.checkout.config.store) {
+          const graph = loadCodeGraph().openSharedTarget(target);
+          shared?.graph.close();
+          shared = { target, graph, handler: new (loadToolHandler())(graph) };
+        }
+        active = shared.handler;
+        args = { ...args, projectPath: undefined };
+      }
+      const result: ToolResult = await active.executeReadTool(msg.toolName, args);
       port.postMessage({ type: 'result', id: msg.id, result });
     } catch (err) {
       port.postMessage({

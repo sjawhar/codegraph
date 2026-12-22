@@ -1,9 +1,12 @@
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <sqlite3ext.h>
 
 /* codegraph_bm25(table, document_count, token_count, phrase_df..., column_weight...)
- * Counts describe the visible corpus, not the FTS5 table providing the postings. */
+ * Counts describe the visible corpus, not the FTS5 table providing the postings.
+ * An array of little-endian uint64 phrase counts can be passed as one BLOB, so
+ * the number of phrases is independent of SQLite's function argument limit. */
 typedef struct {
   sqlite3_int64 hits;
   double idf;
@@ -20,8 +23,15 @@ static void score(const Fts5ExtensionApi *fts, Fts5Context *row, sqlite3_context
   const sqlite3_api_routines *api = fts->xUserData(row);
   const int phrases = fts->xPhraseCount(row);
   const int columns = fts->xColumnCount(row);
-  if (argc != 2 + phrases + columns) {
+  const int packed = argc == 3 + columns && api->value_type(argv[2]) == SQLITE_BLOB;
+  if (packed ? phrases > INT_MAX / 8 || api->value_bytes(argv[2]) != phrases * 8
+             : argc != 2 + phrases + columns) {
     api->result_error(ctx, "codegraph_bm25 needs corpus counts, one count per phrase and one weight per column", -1);
+    return;
+  }
+  const unsigned char *counts = packed ? api->value_blob(argv[2]) : NULL;
+  if (packed && phrases > 0 && !counts) {
+    api->result_error_nomem(ctx);
     return;
   }
   const sqlite3_int64 documents = api->value_int64(argv[0]);
@@ -49,12 +59,18 @@ static void score(const Fts5ExtensionApi *fts, Fts5Context *row, sqlite3_context
   /* Two calls within a MATCH share this cache, even with different arguments. */
   for (int i = 0; i < phrases; ++i) {
     Phrase *phrase = &scores->phrases[i];
-    const sqlite3_int64 hits = api->value_int64(argv[2 + i]);
-    if (hits < 0 || hits > documents) {
+    sqlite3_uint64 count = 0;
+    if (packed) {
+      for (int j = 7; j >= 0; --j) count = (count << 8) | counts[i * 8 + j];
+    } else {
+      count = (sqlite3_uint64)api->value_int64(argv[2 + i]);
+    }
+    if (count > (sqlite3_uint64)documents) {
       scores->documents = 0;
       api->result_error(ctx, "invalid codegraph_bm25 phrase count", -1);
       return;
     }
+    const sqlite3_int64 hits = (sqlite3_int64)count;
     if (scores->documents != documents || phrase->hits != hits) {
       const double idf = log((documents - hits + 0.5) / (hits + 0.5));
       phrase->idf = idf <= 0.0 ? 1e-6 : idf;
@@ -64,7 +80,7 @@ static void score(const Fts5ExtensionApi *fts, Fts5Context *row, sqlite3_context
   }
   scores->documents = documents;
 
-  sqlite3_value **weights = argv + 2 + phrases;
+  sqlite3_value **weights = argv + 2 + (packed ? 1 : phrases);
   int instances, length;
   int rc = fts->xInstCount(row, &instances);
   for (int i = 0; rc == SQLITE_OK && i < instances; ++i) {

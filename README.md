@@ -547,6 +547,7 @@ codegraph uninit [path]           # Remove CodeGraph from a project (--force to 
 codegraph index [path]            # Rebuild the full index from scratch (--quiet for less output; --force to allow a home folder or drive root)
 codegraph sync [path]             # Incremental update
 codegraph status [path]           # Show statistics (--json, --strict)
+codegraph base build --repo <id>  # Publish the first shared base for a configured repository
 codegraph unlock [path]           # Remove a stale lock file that's blocking indexing
 codegraph query <search>          # Search symbols (--kind, --limit, --json)
 codegraph explore <query>         # Relevant symbols' source + call paths in one shot (same output as the codegraph_explore MCP tool)
@@ -662,8 +663,44 @@ that drive the graph directly: `DatabaseConnection`, `QueryBuilder`,
 
 Next to none — CodeGraph is **zero-config by default**, with nothing to write or
 keep in sync to get started. Language support is automatic from the file
-extension; there's nothing to wire up per language. The one optional file is for
-mapping [custom file extensions](#custom-file-extensions).
+extension; there's nothing to wire up per language. You can opt in to
+[custom file extensions](#custom-file-extensions) or [shared indexes](#shared-indexes).
+
+### Shared indexes
+
+On Linux with `flock`, clones and worktrees of the same Git repository can use
+one read-only base index. Add the repository to `~/.config/codegraph/shared.json`:
+
+```json
+{
+  "store": "~/.cache/codegraph/shared",
+  "repositories": [
+    {
+      "repo": "github.com/example/project",
+      "defaultBranch": "main",
+      "sourceClone": "~/src/project"
+    }
+  ]
+}
+```
+
+`repo` is the forge host, owner and repository from Git's `origin`, without
+credentials or `.git`. `CODEGRAPH_SHARED_DIR` overrides `store`. Use a directory
+owned by your user on a local filesystem. Run `codegraph base build --repo
+github.com/example/project` on the host. It indexes a private detached worktree
+at the configured branch's locally available tip and publishes the result under
+`<store>/github.com/example/project/bases/`. It does not index `sourceClone` itself
+or fetch from the network.
+
+Run `codegraph init` from a checkout with the same indexed files and extraction
+inputs as the base. It creates a checkout-local `overlay-*.db` with no graph
+rows. `codegraph status --json` reports `mode`, `repo`, `store`, `generation`,
+`differences`, and `state`; `ready` means reads use the published base. This
+version refuses to initialize, sync, or rebuild a checkout whose files differ.
+It does not fall back to a full local index for a configured checkout, even if
+one is already present. Unconfigured repositories still use local indexes.
+
+### Index scope
 
 What it skips out of the box:
 

@@ -4,7 +4,7 @@
  * Handles SQLite database initialization and connection management.
  */
 
-import { SqliteDatabase, SqliteBackend, createDatabase } from './sqlite-adapter';
+import { SqliteDatabase, SqliteBackend, createDatabase, type DatabaseOptions } from './sqlite-adapter';
 import * as fs from 'fs';
 import * as path from 'path';
 import { SchemaVersion } from '../types';
@@ -88,6 +88,11 @@ export function resolveWalHealBytes(envVal: string | undefined): number {
   return 64 * 1024 * 1024;
 }
 
+interface OpenDatabaseOptions extends DatabaseOptions {
+  deferIndexRecovery?: boolean;
+  beforeQueries?: (db: SqliteDatabase) => void;
+}
+
 /**
  * Database connection wrapper with lifecycle management
  */
@@ -104,6 +109,7 @@ export class DatabaseConnection {
    * dead inode forever (#925). See `isReplacedOnDisk`.
    */
   private openedInode: string | null;
+  private release: (() => void) | undefined;
 
   /**
    * Whether FTS5 is available in this Node.js build. When false, search
@@ -194,7 +200,7 @@ export class DatabaseConnection {
    * liveness watchdog kills the process before the index commits, every time
    * it starts (#1887). Reads stay correct meanwhile, only slower.
    */
-  static open(dbPath: string, options: { readOnly?: boolean; deferIndexRecovery?: boolean } = {}): DatabaseConnection {
+  static open(dbPath: string, options: OpenDatabaseOptions = {}): DatabaseConnection {
     if (!fs.existsSync(dbPath)) {
       throw new Error(`Database not found: ${dbPath}`);
     }
@@ -208,9 +214,10 @@ export class DatabaseConnection {
     db: SqliteDatabase,
     backend: SqliteBackend,
     dbPath: string,
-    options: { readOnly?: boolean; deferIndexRecovery?: boolean },
+    options: OpenDatabaseOptions,
   ): DatabaseConnection {
     configureConnection(db, options.readOnly);
+    options.beforeQueries?.(db);
 
     // Detect FTS5 availability for search fallback (#1532)
     let fts5Available = true;
@@ -976,7 +983,16 @@ export class DatabaseConnection {
    * Close the database connection
    */
   close(): void {
-    this.db.close();
+    try { this.db.close(); }
+    finally {
+      const release = this.release;
+      this.release = undefined;
+      release?.();
+    }
+  }
+
+  onClose(release: () => void): void {
+    this.release = release;
   }
 
   /**

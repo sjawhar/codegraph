@@ -13,6 +13,7 @@
 import { loadNodeSqlite } from './node-sqlite';
 import { toDatabaseOpenError } from './open-error';
 import { toWslSharedIndexError } from './wsl-shared-index';
+import { loadFtsScorer } from './fts-scorer';
 
 export interface SqliteStatement {
   run(...params: any[]): { changes: number; lastInsertRowid: number | bigint };
@@ -45,6 +46,11 @@ export interface TransactionOptions {
   immediate?: boolean;
 }
 
+export interface DatabaseOptions {
+  readOnly?: boolean;
+  allowExtension?: boolean;
+}
+
 export interface SqliteDatabase {
   prepare(sql: string): SqliteStatement;
   exec(sql: string): void;
@@ -54,6 +60,7 @@ export interface SqliteDatabase {
   readonly open: boolean;
   /** Undefined on a runtime without `isTransaction`; callers must then not memoize. */
   readonly inTransaction?: boolean;
+  loadFtsScorer?(): void;
 }
 
 /**
@@ -76,10 +83,15 @@ class NodeSqliteAdapter implements SqliteDatabase {
   private _txDepth = 0;
   private readonly _dbPath: string;
 
-  constructor(dbPath: string, opts?: { readOnly?: boolean }) {
+  constructor(dbPath: string, opts?: DatabaseOptions) {
     const { DatabaseSync } = loadNodeSqlite();
     this._dbPath = dbPath;
-    this._db = opts?.readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+    this._db = new DatabaseSync(dbPath, { readOnly: opts?.readOnly ?? false, allowExtension: opts?.allowExtension ?? false });
+    if (opts?.allowExtension) this._db.enableLoadExtension(false);
+  }
+
+  loadFtsScorer(): void {
+    loadFtsScorer(this._db);
   }
 
   /**
@@ -220,7 +232,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
  * report it per-instance — MCP can open multiple project DBs in one process, so
  * a process-global would race.
  */
-export function createDatabase(dbPath: string, opts?: { readOnly?: boolean }): { db: SqliteDatabase; backend: SqliteBackend } {
+export function createDatabase(dbPath: string, opts?: DatabaseOptions): { db: SqliteDatabase; backend: SqliteBackend } {
   try {
     return { db: new NodeSqliteAdapter(dbPath, opts), backend: 'node-sqlite' };
   } catch (error) {

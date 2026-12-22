@@ -53,7 +53,6 @@ import { Mutex, FileLock, escapesRoot } from './utils';
 import type { FileWatcher, WatchOptions, PendingFile } from './sync';
 import { LockUnavailableError } from './errors';
 import { EXTRACTION_VERSION } from './extraction/extraction-version';
-import { getCodeGraphDir } from './directory';
 import { deriveProjectNameTokens } from './search/query-utils';
 import ignore from 'ignore';
 import { loadDeprioritizePatterns } from './project-config';
@@ -61,6 +60,8 @@ import { CodeGraphPackageVersion } from './mcp/version';
 import { extractSegmentSearchWords, segmentLookupVariants, splitIdentifierSegments } from './search/identifier-segments';
 import { createYielder } from './resolution/cooperative-yield';
 import { withoutObjectDataMembers } from './resolution/object-members';
+import { resolveSharedCheckout, type SharedCheckout } from './shared/config';
+import { initShared, openShared, uninitShared, type SharedReadTarget, type SharedStatus } from './shared/overlay';
 
 // Re-export types for consumers
 export * from './types';
@@ -194,6 +195,9 @@ export class CodeGraph {
   private db: DatabaseConnection;
   private queries: QueryBuilder;
   private projectRoot: string;
+  private sharedCheckout: SharedCheckout | null = null;
+  private sharedTarget: SharedReadTarget | undefined;
+  sharedStatus: SharedStatus | null = null;
   // Assigned via wireLayers() from the constructor (and again on reopen) — the
   // `!` tells TS these are definitely set even though the assignment is one
   // method call away from the constructor body.
@@ -228,7 +232,7 @@ export class CodeGraph {
     this.queries = queries;
     this.projectRoot = projectRoot;
     this.fileLock = rebuildLock ?? new FileLock(
-      path.join(getCodeGraphDir(projectRoot), 'codegraph.lock')
+      path.join(path.dirname(db.getPath()), 'codegraph.lock')
     );
     this.hasRebuildLock = rebuildLock !== undefined;
     this.wireLayers();
@@ -390,7 +394,9 @@ export class CodeGraph {
     // Open the live file FIRST — if that throws (e.g. mid-recreate), the old
     // handle stays in place and the caller retries on the next query, rather
     // than leaving this instance with no connection at all.
-    const fresh = DatabaseConnection.open(dbPath, { readOnly: this.db.readOnly });
+    const shared = this.sharedCheckout && openShared(this.sharedCheckout, this.sharedTarget);
+    const fresh = shared ? shared.connection : DatabaseConnection.open(dbPath, { readOnly: this.db.readOnly });
+    if (shared) this.sharedStatus = shared.status;
     const stale = this.db;
     this.db = fresh;
     this.queries = new QueryBuilder(fresh.getDb());
@@ -408,6 +414,46 @@ export class CodeGraph {
   // Lifecycle Methods
   // ===========================================================================
 
+  private static fromShared(checkout: SharedCheckout, target?: SharedReadTarget): CodeGraph {
+    const { connection, status } = openShared(checkout, target);
+    try {
+      const graph = new CodeGraph(connection, new QueryBuilder(connection.getDb()), checkout.root);
+      graph.sharedCheckout = checkout;
+      graph.sharedTarget = target;
+      graph.sharedStatus = status;
+      return graph;
+    } catch (error) {
+      connection.close();
+      throw error;
+    }
+  }
+
+  /** A worker uses the generation selected by its caller, even if the registry changes. */
+  static openSharedTarget(target: SharedReadTarget): CodeGraph {
+    return CodeGraph.fromShared(target.checkout, target);
+  }
+
+  getSharedReadTarget(): SharedReadTarget | undefined {
+    const generation = this.sharedStatus?.generation;
+    if (this.sharedCheckout && generation) return { checkout: this.sharedCheckout, generation, overlayPath: this.db.getPath() };
+    return undefined;
+  }
+
+  /** The base builder supplies an unpublished path outside the source worktree. */
+  static async buildSharedBase(root: string, database: string): Promise<void> {
+    await initGrammars();
+    const db = DatabaseConnection.initialize(database);
+    try {
+      const graph = new CodeGraph(db, new QueryBuilder(db.getDb()), root);
+      try {
+        const result = await graph.indexAll();
+        if (!result.success || graph.getIndexState() !== 'complete') {
+          throw new Error(`Base indexing did not complete: ${result.errors.map(e => e.message).slice(0, 5).join('; ')}`);
+        }
+      } finally { graph.close(); }
+    } finally { db.close(); }
+  }
+
   /**
    * Initialize a new CodeGraph project
    *
@@ -418,6 +464,11 @@ export class CodeGraph {
    * @returns A new CodeGraph instance
    */
   static async init(projectRoot: string, options: InitOptions = {}): Promise<CodeGraph> {
+    const shared = resolveSharedCheckout(projectRoot);
+    if (shared) {
+      await initShared(shared);
+      return CodeGraph.fromShared(shared);
+    }
     await initGrammars();
     const resolvedRoot = path.resolve(projectRoot);
 
@@ -448,6 +499,7 @@ export class CodeGraph {
    * Initialize synchronously (without indexing)
    */
   static initSync(projectRoot: string): CodeGraph {
+    if (resolveSharedCheckout(projectRoot)) throw new Error('Shared CodeGraph initialization requires async init()');
     const resolvedRoot = path.resolve(projectRoot);
 
     // Check if already initialized
@@ -474,6 +526,11 @@ export class CodeGraph {
    * @returns A CodeGraph instance
    */
   static async open(projectRoot: string, options: OpenOptions = {}): Promise<CodeGraph> {
+    const shared = resolveSharedCheckout(projectRoot);
+    if (shared) {
+      if (options.sync && !options.readOnly) await initShared(shared);
+      return CodeGraph.fromShared(shared);
+    }
     await initGrammars();
     const resolvedRoot = path.resolve(projectRoot);
 
@@ -538,6 +595,7 @@ export class CodeGraph {
    * instance holds it until its first indexAll() finishes or it is closed.
    */
   static async recreate(projectRoot: string): Promise<CodeGraph> {
+    if (resolveSharedCheckout(projectRoot)) throw new Error('Use the shared CodeGraph index command for configured checkouts');
     await initGrammars();
     const resolvedRoot = path.resolve(projectRoot);
 
@@ -590,6 +648,8 @@ export class CodeGraph {
    * then awaits {@link recoverIndexes} before it relies on the project.
    */
   static openSync(projectRoot: string, options: Pick<OpenOptions, 'readOnly'> & { deferIndexRecovery?: boolean } = {}): CodeGraph {
+    const shared = resolveSharedCheckout(projectRoot);
+    if (shared) return CodeGraph.fromShared(shared);
     const resolvedRoot = path.resolve(projectRoot);
 
     // Check if initialized
@@ -675,6 +735,7 @@ export class CodeGraph {
    * Uses a mutex to prevent concurrent indexing operations.
    */
   async indexAll(options: IndexOptions = {}): Promise<IndexResult> {
+    if (this.sharedCheckout) throw new Error('Use the shared CodeGraph index command for configured checkouts');
     return this.indexMutex.withLock(async () => {
       const startedAt = Date.now();
       try {
@@ -1167,6 +1228,7 @@ export class CodeGraph {
   }
 
   async sync(options: IndexOptions = {}): Promise<SyncResult> {
+    if (this.sharedCheckout) throw new Error('Use the shared CodeGraph sync command for configured checkouts');
     const {
       ESM_IMPORT_LANGUAGES,
       aliasMayName,
@@ -2134,6 +2196,7 @@ export class CodeGraph {
    * @returns true if watching started successfully
    */
   watch(options: WatchOptions = {}): boolean {
+    if (this.sharedCheckout) return false;
     if (this.watcher?.isActive()) return true;
 
     this.watcher = new (engine().FileWatcher)(
@@ -2931,6 +2994,7 @@ export class CodeGraph {
       try { return this.queries.isNameSegmentVocabEmpty(); } catch { return false; }
     })();
     if (!empty) return true;
+    if (this.sharedCheckout) return false;
     if (this.queries.getNodeAndEdgeCount().nodes === 0) return false;
     return this.indexMutex.withLock(async () => {
       try {
@@ -3472,6 +3536,10 @@ export class CodeGraph {
    */
   uninitialize(): void {
     this.close();
+    if (this.sharedCheckout) {
+      uninitShared(this.sharedCheckout);
+      return;
+    }
     removeDirectory(this.projectRoot);
   }
 }
