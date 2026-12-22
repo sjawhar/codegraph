@@ -147,13 +147,15 @@ describe('bundled launchers (#1278)', () => {
 });
 
 describe('bundled Node runtime (#2617)', () => {
-  it('ships a Node 24 release with the fix for the Windows abort at exit', () => {
-    // The release workflow passes only the target, so the recipe's default
-    // version is the Node every release bundles.
-    const workflow = fs.readFileSync(path.resolve('.github/workflows/release.yml'), 'utf8');
-    const calls = workflow.match(/build-bundle\.sh[^\r\n]*/g) ?? [];
+  it('uses the pinned Node 24 runtime when the fork release bundles its targets', () => {
+    // The release delegates to the reusable workflow, which must still pass
+    // only the target so the bundle recipe uses its tested default version.
+    const releases = fs.readFileSync(path.resolve('.github/workflows/release.yml'), 'utf8');
+    expect(releases).toMatch(/^\s+uses: \.\/\.github\/workflows\/bundles\.yml\s*$/m);
+    const bundles = fs.readFileSync(path.resolve('.github/workflows/bundles.yml'), 'utf8');
+    const calls = bundles.match(/build-bundle\.sh[^\r\n]*/g) ?? [];
     expect(calls.length).toBeGreaterThan(0);
-    for (const call of calls) expect(call.trim()).toBe('build-bundle.sh "$t"');
+    for (const call of calls) expect(call.trim()).toBe('build-bundle.sh "$TARGET"');
 
     const pin = /^NODE_VERSION="\$\{2:-v(\d+)\.(\d+)\.(\d+)\}"\r?$/m.exec(recipe);
     expect(pin, 'default NODE_VERSION in scripts/build-bundle.sh').not.toBeNull();
