@@ -10,11 +10,12 @@ import * as path from 'path';
 import * as os from 'os';
 import { execFileSync } from 'child_process';
 import { CodeGraph } from '../src';
-import { extractFromSource, scanDirectory, scanDirectoryAsync, buildDefaultIgnore, discoverEmbeddedRepoRoots, buildScopeIgnore, type ScanSkipStats } from '../src/extraction';
+import { extractFromSource, hashContent, scanDirectory, scanDirectoryAsync, buildDefaultIgnore, discoverEmbeddedRepoRoots, buildScopeIgnore, type ScanSkipStats } from '../src/extraction';
 import { detectLanguage, isLanguageSupported, getSupportedLanguages, initGrammars, loadAllGrammars, isSourceFile, shopifyThemeRoot } from '../src/extraction/grammars';
 import { stripCppTemplateArgs, blankCppExportMacros, blankCppInlineMacros, blankMetalAttributes, blankCudaConstructs, blankCppAnnotationMacroCalls, blankCppApiPrefixMacros, blankCppInlineAnnotationMacros, blankCLeadingAttrMacros, recoverMangledCppName } from '../src/extraction/languages/c-cpp';
 import { normalizePath } from '../src/utils';
 import { generateNodeId } from '../src/extraction/tree-sitter-helpers';
+import { buildFileFacts, buildFileRecord } from '../src/extraction/file-facts';
 
 beforeAll(async () => {
   await initGrammars();
@@ -32,6 +33,71 @@ function cleanupTempDir(dir: string): void {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
+
+it('builds raw facts for one file without resolving against the rest of the project', () => {
+  const filePath = 'caller.ts';
+  const source = "import { target } from './target';\nexport function caller() { return target(); }\n";
+  const result = extractFromSource(filePath, source, 'typescript');
+  const foreign = generateNodeId('target.ts', 'function', 'target', 1);
+  const localEdge = result.edges.find((edge) => edge.kind === 'contains')!;
+  const callRef = result.unresolvedReferences.find((ref) => ref.referenceKind === 'calls')!;
+  result.edges.push(localEdge, { ...localEdge, target: foreign });
+  result.unresolvedReferences.push(callRef, { ...callRef, fromNodeId: foreign });
+  const record = buildFileRecord(filePath, source, 'typescript',
+    { size: Buffer.byteLength(source), mtimeMs: 1 }, result, hashContent(source), 2);
+  const facts = buildFileFacts(result, record);
+
+  expect(facts.file).toMatchObject({ path: filePath, language: 'typescript', modifiedAt: 1, indexedAt: 2 });
+  const caller = facts.nodes.find((node) => node.kind === 'function' && node.name === 'caller');
+  expect(caller).toBeDefined();
+  expect(facts.nodes).not.toContainEqual(expect.objectContaining({ filePath: 'target.ts' }));
+  expect(facts.edges).toContainEqual(expect.objectContaining({ target: caller!.id, kind: 'contains' }));
+  expect(facts.edges).not.toContainEqual(expect.objectContaining({ source: caller!.id, kind: 'calls' }));
+  expect(facts.edges.filter((edge) => edge === localEdge)).toHaveLength(2);
+  expect(facts.edges.some((edge) => edge.target === foreign)).toBe(false);
+  expect(facts.refs.some((ref) => ref.fromNodeId === foreign)).toBe(false);
+  expect(facts.refs.filter((ref) => ref.fromNodeId === callRef.fromNodeId && ref.referenceKind === 'calls')).toHaveLength(2);
+  expect(facts.refs).toContainEqual(expect.objectContaining({
+    fromNodeId: caller!.id,
+    referenceName: 'target',
+    referenceKind: 'calls',
+    filePath,
+    language: 'typescript',
+  }));
+});
+
+it('resolves a graph populated by the extraction phase without parsing again', async () => {
+  const dir = createTempDir();
+  const trace = path.join(dir, 'parse-trace');
+  const priorTrace = process.env.CODEGRAPH_TRACE_PARSE;
+  process.env.CODEGRAPH_TRACE_PARSE = trace;
+  let cg: CodeGraph | undefined;
+  try {
+    fs.writeFileSync(path.join(dir, 'caller.ts'),
+      "import { target } from './target';\nexport function caller() { return target(); }\n");
+    fs.writeFileSync(path.join(dir, 'target.ts'), 'export function target() { return 42; }\n');
+    cg = CodeGraph.initSync(dir, { config: { include: ['**/*.ts'], exclude: [] } });
+
+    expect((await cg['orchestrator'].extractAll()).filesIndexed).toBe(2);
+    const parsed = fs.readFileSync(trace, 'utf8');
+    expect(parsed.trim().split('\n').sort()).toEqual(['caller.ts', 'target.ts']);
+    const caller = cg.getNodesInFile('caller.ts').find((node) => node.name === 'caller')!;
+    expect(cg.getPendingReferenceCount()).toBeGreaterThan(0);
+    expect(cg.getCallees(caller.id).map(({ node }) => node.name)).not.toContain('target');
+    cg.destroy();
+    cg = CodeGraph.openSync(dir);
+
+    await cg['resolveIndexedGraph']({});
+    expect(cg.getCallees(caller.id).map(({ node }) => node.name)).toContain('target');
+    expect(cg.getPendingReferenceCount()).toBe(0);
+    expect(fs.readFileSync(trace, 'utf8')).toBe(parsed);
+  } finally {
+    cg?.destroy();
+    if (priorTrace === undefined) delete process.env.CODEGRAPH_TRACE_PARSE;
+    else process.env.CODEGRAPH_TRACE_PARSE = priorTrace;
+    cleanupTempDir(dir);
+  }
+});
 
 describe('same-line node identity (#1349)', () => {
   let dir: string;

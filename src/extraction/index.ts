@@ -21,9 +21,9 @@ import {
 import { QueryBuilder, NodeIdentity } from '../db/queries';
 import { extractFromSource } from './tree-sitter';
 import { ParseWorkerPool, parseWindowSize, resolveParsePoolSize, resolveParseTimeoutMs } from './parse-pool';
-import { StoreWriter, StoreBundle, finalizeStoreBundle } from './store-writer';
+import { StoreWriter } from './store-writer';
+import { buildFileFacts, buildFileRecord } from './file-facts';
 import { materializeKernelResult } from './kernel';
-import { detectGeneratedFile } from './generated-detection';
 import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, isMpegTransportStream, hasMpegTsExtension, MPEG_TS_SNIFF_BYTES, hasGrammarLoadFailure } from './grammars';
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { isCodeGraphDataDir } from '../directory';
@@ -2647,9 +2647,10 @@ export class ExtractionOrchestrator {
   }
 
   /**
-   * Index all files in the project
+   * Load independent file facts into the target graph. The caller resolves
+   * the graph once all extraction, including the retry pass, has completed.
    */
-  async indexAll(
+  async extractAll(
     onProgress?: (progress: IndexProgress) => void,
     signal?: AbortSignal,
     verbose?: boolean,
@@ -2895,19 +2896,18 @@ export class ExtractionOrchestrator {
         // Store nothing: a row from an earlier run keeps its data, and with no
         // row (or an older hash) the next sync or index retries the file.
       } else if (storeWriter) {
+        const file = buildFileRecord(filePath, content, language, stats, result, hashContent(content), Date.now());
         if (result.kernelBuffers) {
           // Buffers go to the writer as-is; the worker decodes + finalizes.
           // The main thread's only per-file work stays O(1) + the content hash.
           storeWriter.send({
             kernel: true,
-            filePath,
-            language,
             buffers: result.kernelBuffers,
-            file: this.buildFileRecord(filePath, content, language, stats, nodeCount, result.errors),
+            file,
             ...(result.unresolvedReferences.length > 0 ? { extraRefs: result.unresolvedReferences } : {}),
           });
         } else {
-          storeWriter.send(this.buildFreshStoreBundle(filePath, content, language, stats, result));
+          storeWriter.send(buildFileFacts(result, file));
         }
         await storeWriter.waitBelow(STORE_WRITER_WINDOW);
       } else {
@@ -3587,10 +3587,10 @@ export class ExtractionOrchestrator {
       }
     }
 
-    // Re-decided on every re-index of a changed file, so a banner added (or
-    // removed) by an edit is reflected on the next sync (#1500). Computed after
-    // the unchanged-file early return so untouched files pay nothing.
-    const generated = detectGeneratedFile(filePath, content);
+    // The file timestamp is set when its row is stored, after any chunked writes.
+    const file = buildFileRecord(filePath, content, language, stats, result, contentHash, 0);
+    const facts = buildFileFacts(result, file);
+    const { nodes: validNodes, edges: validEdges, refs: validRefs } = facts;
 
     // Snapshot incoming cross-file edges BEFORE deleting this file's nodes.
     // `deleteFile` cascades to delete every edge whose source OR target is a
@@ -3617,22 +3617,6 @@ export class ExtractionOrchestrator {
       ? this.queries.getNodeIdentitiesByFile(filePath)
       : [];
 
-    // Filter out nodes with missing required fields before insertion.
-    // This prevents FK violations when edges reference nodes that would
-    // be silently skipped by insertNode() (see issue #42).
-    const validNodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
-    const insertedIds = new Set(validNodes.map((n) => n.id));
-    const validEdges = result.edges.filter(
-      (e) => insertedIds.has(e.source) && insertedIds.has(e.target)
-    );
-    const validRefs = result.unresolvedReferences
-      .filter((ref) => insertedIds.has(ref.fromNodeId))
-      .map((ref) => ({
-        ...ref,
-        filePath: ref.filePath ?? filePath,
-        language: ref.language ?? language,
-      }));
-
     // Fast path for the common case (everything fits one chunk): the whole
     // re-store — deleting the old rows, the new nodes, edges, refs and file
     // record, and the re-attached incoming edges — lands in ONE transaction
@@ -3651,23 +3635,8 @@ export class ExtractionOrchestrator {
         if (existingFile) {
           this.queries.deleteFile(filePath);
         }
-        this.queries.storeFileBundle({
-          nodes: validNodes,
-          edges: validEdges,
-          refs: validRefs,
-          file: {
-            path: filePath,
-            contentHash,
-            language,
-            size: stats.size,
-            modifiedAt: stats.mtimeMs,
-            indexedAt: Date.now(),
-            nodeCount: result.nodes.length,
-            errors: result.errors.length > 0 ? result.errors : undefined,
-            generated,
-          },
-        });
-        // On a fresh bulk index crossFileIncomingEdges is [].
+        file.indexedAt = Date.now();
+        this.queries.storeFileBundle(facts);
         if (crossFileIncomingEdges.length > 0) {
           this.reattachCrossFileEdges(crossFileIncomingEdges, priorNodes, validNodes);
         }
@@ -3723,64 +3692,8 @@ export class ExtractionOrchestrator {
       await onYield?.();
     }
 
-    // Insert file record
-    const fileRecord: FileRecord = {
-      path: filePath,
-      contentHash,
-      language,
-      size: stats.size,
-      modifiedAt: stats.mtimeMs,
-      indexedAt: Date.now(),
-      nodeCount: result.nodes.length,
-      errors: result.errors.length > 0 ? result.errors : undefined,
-      generated,
-    };
-    this.queries.upsertFile(fileRecord);
-  }
-
-  /**
-   * Build one file's store bundle for the FRESH-DB path: no existing-file
-   * check, no cross-file edge snapshot (both are re-index concerns — a fresh
-   * database has neither). Filters mirror storeExtractionResult exactly.
-   */
-  /** The FileRecord for a fresh-index store (nodeCount is the PRE-filter count). */
-  private buildFileRecord(
-    filePath: string,
-    content: string,
-    language: Language,
-    stats: fs.Stats,
-    nodeCount: number,
-    resultErrors: ExtractionResult['errors']
-  ): FileRecord {
-    return {
-      path: filePath,
-      contentHash: hashContent(content),
-      language,
-      size: stats.size,
-      modifiedAt: stats.mtimeMs,
-      indexedAt: Date.now(),
-      nodeCount,
-      errors: resultErrors.length > 0 ? resultErrors : undefined,
-      // Decided here, once, while the content is already in memory — never at
-      // query time (#1500). The header scan short-circuits on a single
-      // substring test for ~every hand-written file.
-      generated: detectGeneratedFile(filePath, content),
-    };
-  }
-
-  private buildFreshStoreBundle(
-    filePath: string,
-    content: string,
-    language: Language,
-    stats: fs.Stats,
-    result: ExtractionResult
-  ): StoreBundle {
-    return finalizeStoreBundle(
-      result,
-      filePath,
-      language,
-      this.buildFileRecord(filePath, content, language, stats, result.nodes.length, result.errors)
-    );
+    file.indexedAt = Date.now();
+    this.queries.upsertFile(file);
   }
 
   /**

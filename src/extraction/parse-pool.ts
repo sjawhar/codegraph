@@ -2,14 +2,9 @@
  * Parse worker pool — runs tree-sitter parsing across N worker threads so a full
  * `codegraph index` uses every core instead of pinning one.
  *
- * Why this exists: `ExtractionOrchestrator.indexAll()` already reads files in
- * parallel, but it parsed them through a SINGLE worker thread, so on an
- * N-core machine indexing a large repo used one core and left the rest idle
- * (issue #1015, the parse-time half of #320). Spreading the parse calls across a
- * pool of workers — each its own tree-sitter WASM heap — restores multi-core
- * throughput. SQLite storage stays on the main thread (it isn't thread-safe), so
- * only the CPU-bound parse step is parallelised; results are stored as they
- * arrive, in whatever order they finish.
+ * Each worker has its own tree-sitter heap. The extraction orchestrator
+ * stores facts in scan order, regardless of the order in which parses finish,
+ * because resolution uses insertion order to break ties.
  *
  * Design mirrors {@link ../mcp/query-pool} (idle-list dispatch, lazy growth,
  * throttled cold-starts, crash recovery), with parse-specific behaviour:

@@ -528,16 +528,12 @@ Fresh init of the Linux kernel in the cg1212 container (2 CPUs / 6GB), current b
 
 ### 4d. Direct-to-store decode (2026-07-16) — and where the wall ACTUALLY is
 
-Kernel-routed files now ship their flat buffers from the parse worker all the way
-to the STORE WORKER, which decodes + finalizes them there (`tryKernelExtractRaw` →
-`ExtractionResult.kernelBuffers` → `KernelStoreBundle` → `decodeKernelBundle`;
-filter semantics shared via `finalizeStoreBundle`). The main thread's per-file work
-drops to O(1) + the content hash — it never materializes per-node objects, and both
-postMessage hops move flat bytes instead of object graphs. Files whose applicable
-frameworks carry an `extract()` hook keep the decoded path (hooks merge into decoded
-results); non-writer paths (main-thread store, tests) materialize via
-`materializeKernelResult`. Byte-identical dumps re-verified on dubbo, excalidraw,
-express, gson.
+The parse worker sends each routed file's flat buffers to the store worker.
+The store worker decodes the buffers and builds the file's facts using the
+same filters as the main-thread store. Framework extractors that need decoded
+nodes still decode in the parse worker. The full extraction phase drains the
+store worker and completes retries before framework finalization and
+resolution read the graph.
 
 **Measurement that closes the §4c question:** with the store worker instrumented,
 dubbo's parse-loop wall is **94% store-writer busy time** (4,202ms of 4,493ms on the

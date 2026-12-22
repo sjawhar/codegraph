@@ -751,7 +751,7 @@ export class CodeGraph {
         if (freshDb) this.db.beginBulkParseLoad();
         let result: IndexResult;
         try {
-          result = await this.orchestrator.indexAll(
+          result = await this.orchestrator.extractAll(
             options.onProgress,
             options.signal,
             options.verbose,
@@ -779,27 +779,7 @@ export class CodeGraph {
         // so the event loop keeps turning.
         if (walValve) await walValve.foldNow();
 
-        // Re-detect frameworks now that the index is populated. The resolver
-        // is constructed with createResolver() before any files exist, so
-        // framework resolvers whose detect() consults the indexed file list
-        // (e.g. UIKit/SwiftUI scanning for imports, swift-objc-bridge looking
-        // for both Swift and ObjC files) all return false on that initial pass
-        // and silently drop themselves. Re-initializing here gives them a
-        // chance to see the actual project before resolution runs.
         if (result.success && result.filesIndexed > 0) {
-          const tReinit = Date.now();
-          this.resolver.initialize();
-          // Cross-file finalization (e.g. NestJS RouterModule prefixes). Runs
-          // before resolution so updated names show up in subsequent reads.
-          this.resolver.runPostExtract();
-          if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
-        }
-
-        // Resolve references to create call/import/extends edges
-        if (result.success && result.filesIndexed > 0) {
-          // Get count without loading all refs into memory
-          const unresolvedCount = this.queries.getUnresolvedReferencesCount();
-
           // Fast-init leaves the DB in memory-journal (rollback) mode, where
           // the parallel resolver pool's read connections would contend with
           // the main writer's exclusive commits. The resolver calls this right
@@ -835,50 +815,12 @@ export class CodeGraph {
             } catch { /* keep current mode; the workers' reads just contend with the commits */ }
           } : undefined;
 
-          options.onProgress?.({
-            phase: 'resolving',
-            current: 0,
-            total: unresolvedCount,
-          });
-
-          const tResolve = Date.now();
-          await this.resolveReferencesBatched(
-            (current, total) => {
-              options.onProgress?.({
-                phase: 'resolving',
-                current,
-                total,
-              });
-            },
-            (done, totalPasses) => {
-              options.onProgress?.({
-                phase: 'linking',
-                current: done,
-                total: totalPasses,
-              });
-            },
+          await this.resolveIndexedGraph(
+            options,
             // Looked up on each call: on a fresh index the valve only comes up with the pool.
             walValve || beforePool ? () => walValve?.backpressure() ?? null : undefined,
-            true,
-            true,
             beforePool
           );
-          if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
-          this.lastSynthesisAt = Date.now();
-
-          // Second pass: chained calls whose method lives on a supertype the
-          // receiver conforms to (protocol-extension / inherited / default-
-          // interface). Needs the implements/extends edges the main pass just
-          // built, so it runs after resolution (#750).
-          const tChained = Date.now();
-          await this.resolver.resolveChainedCallsViaConformance();
-          if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
-          // Same lifecycle for `this.<member>` callback registrations whose
-          // member is inherited from a supertype (#808).
-          const tDeferred = Date.now();
-          await this.resolver.resolveDeferredThisMemberRefs();
-          if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
-          await this.resolver.resolveParameterFlows();
         }
 
         // Over an existing graph the vocabulary was kept (see the top of the
@@ -997,6 +939,48 @@ export class CodeGraph {
         this.fileLock.release();
       }
     });
+  }
+
+  /** Resolve a fully loaded extraction graph, regardless of where its rows came from. */
+  private async resolveIndexedGraph(
+    options: Pick<IndexOptions, 'onProgress'>,
+    walBackpressure?: () => Promise<void> | null,
+    beforePool?: () => void
+  ): Promise<void> {
+    // Framework detection can depend on indexed source files (e.g. the
+    // Swift/ObjC bridge). Detect again now that all files are visible.
+    const tReinit = Date.now();
+    this.resolver.initialize();
+    this.resolver.runPostExtract();
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
+
+    const unresolvedCount = this.queries.getUnresolvedReferencesCount();
+    options.onProgress?.({
+      phase: 'resolving',
+      current: 0,
+      total: unresolvedCount,
+    });
+
+    const tResolve = Date.now();
+    await this.resolveReferencesBatched(
+      (current, total) => options.onProgress?.({ phase: 'resolving', current, total }),
+      (current, total) => options.onProgress?.({ phase: 'linking', current, total }),
+      walBackpressure,
+      true,
+      true,
+      beforePool
+    );
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
+    this.lastSynthesisAt = Date.now();
+
+    // These passes need the call and type edges from the preceding sweep.
+    const tChained = Date.now();
+    await this.resolver.resolveChainedCallsViaConformance();
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
+    const tDeferred = Date.now();
+    await this.resolver.resolveDeferredThisMemberRefs();
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
+    await this.resolver.resolveParameterFlows();
   }
 
   /**
