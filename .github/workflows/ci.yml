@@ -20,7 +20,7 @@ concurrency:
 jobs:
   upstream-tests:
     if: github.event_name != 'push' && !github.event.pull_request.draft
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -47,7 +47,7 @@ jobs:
   codegraph-ci:
     if: always() && github.event_name != 'push'
     needs: [upstream-tests, scorer]
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - env:
           TESTS: ${{ needs.upstream-tests.result }}
@@ -59,7 +59,7 @@ jobs:
   warm-npm-cache:
     cache-mode: write
     if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

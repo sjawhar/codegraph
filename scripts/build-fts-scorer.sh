@@ -18,7 +18,7 @@ if [[ "$TARGET" != "$host" ]]; then
 fi
 case "$host" in
   linux-*) flags=(-shared -Wl,--no-undefined); extension=so ;;
-  darwin-*) flags=(-dynamiclib); extension=dylib ;;
+  darwin-*) flags=(-dynamiclib -mmacosx-version-min=13.5); extension=dylib ;;
 esac
 
 WORK=$(mktemp -d)

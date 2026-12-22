@@ -85,7 +85,13 @@ static void score(const Fts5ExtensionApi *fts, Fts5Context *row, sqlite3_context
   for (int i = 0; i < phrases; ++i) {
     const Phrase *phrase = &scores->phrases[i];
     const double frequency = phrase->frequency;
-    result += phrase->idf * ((frequency * (k1 + 1.0)) / (frequency + normalization));
+    const double fraction = (frequency * (k1 + 1.0)) / (frequency + normalization);
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* Bundled SQLite uses a fused multiply-add on Apple Silicon. */
+    result = fma(phrase->idf, fraction, result);
+#else
+    result += phrase->idf * fraction;
+#endif
   }
   api->result_double(ctx, -result);
 }
