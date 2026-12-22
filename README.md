@@ -2,7 +2,7 @@
 
 # CodeGraph
 
-Already installed? Run `codegraph upgrade`
+This fork is pinned by [sjawhar/dotfiles](https://github.com/sjawhar/dotfiles).
 
 Follow [@getcodegraph](https://x.com/getcodegraph) on X for updates.
 
@@ -103,7 +103,7 @@ npm i -g @colbymchenry/codegraph
 
 <sub>CodeGraph bundles its own runtime — nothing to compile, no native build, works the same everywhere. The installer puts `codegraph` on your PATH but **doesn't change your current shell** — open a new terminal before the next step so the command resolves.</sub>
 
-<sub>**Upgrade any time** with `codegraph upgrade` — it detects how you installed (bundle, npm, or npx) and updates in place. Add `--check` to see if an update is available, or `codegraph upgrade <version>` to pin one. After an upgrade, `codegraph status` and your agent tell you when a project's index was built by an older version: run `codegraph index` there to rebuild it.</sub>
+<sub>`codegraph upgrade` is disabled in this fork. Update the dotfiles pin to install a different release.</sub>
 
 </details>
 
@@ -561,7 +561,7 @@ codegraph affected [files...]     # Find test files affected by changes (see bel
 codegraph cycles [path]           # List circular imports between files (--json); exits 1 when there are any
 codegraph daemon                  # Manage background daemons — pick one to stop (alias: daemons)
 codegraph telemetry [on|off]      # Show or change anonymous usage telemetry
-codegraph upgrade [version]       # Update to the latest release (--check, --force)
+codegraph upgrade                 # Refuses self-updates; use the dotfiles pin
 codegraph version                 # Print the installed version (also -v, --version)
 codegraph help [command]          # Show help, optionally for one command
 ```

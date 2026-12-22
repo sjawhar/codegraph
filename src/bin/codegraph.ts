@@ -23,7 +23,7 @@
  *   codegraph affected [files]   Find test files affected by changes
  *   codegraph cycles [path]      List circular imports between files
  *   codegraph ui [path]          Open the browser viewer (alias: web; not released yet — needs CODEGRAPH_UI=1)
- *   codegraph upgrade [version]  Update CodeGraph to the latest release
+ *   codegraph upgrade            Refuse self-updates for this pinned fork
  */
 
 // FIRST import, before anything else loads: capture process.ppid while our
@@ -3263,7 +3263,7 @@ program
   .option('-i, --init', 'After wiring agents, also run `codegraph init` in the current directory — builds this project’s index, so install + index is one command (combine with --yes for an unattended bootstrap)')
   .option('--no-permissions', 'Skip writing the auto-allow permissions list (Claude Code and Qwen Code only)')
   .option('--print-config <id>', 'Print MCP config snippet for the named agent and exit (no file writes)')
-  .option('--refresh', 'Rewrite what previous installs configured, for already-configured agents only (never adds new ones). Run automatically by `codegraph upgrade`')
+  .option('--refresh', 'Rewrite what previous installs configured, for already-configured agents only (never adds new ones)')
   .action(async (opts: {
     target?: string;
     location?: string;
@@ -3458,47 +3458,16 @@ program
     console.log(chalk.dim(`\nExactly what is collected (and never collected): ${TELEMETRY_DOCS}\n`));
   });
 
-/**
- * codegraph upgrade [version]
- *
- * Self-update, however CodeGraph was installed (bundle via install.sh/.ps1,
- * npm-global, npx, or a source checkout). See ../upgrade for the detection and
- * per-method upgrade logic.
- */
+// Keep this command as a refusal so existing callers cannot install upstream
+// over a dotfiles-managed fork build.
 program
   .command('upgrade [version]')
-  .description('Update CodeGraph to the latest release (or a specific version)')
-  .option('--check', 'Check whether an update is available without installing')
-  .option('-f, --force', 'Reinstall even if already on the target version')
-  .action(async (versionArg: string | undefined, options: { check?: boolean; force?: boolean }) => {
-    const up = await import('../upgrade');
-    const method = up.detectInstallMethod({
-      filename: __filename,
-      platform: process.platform,
-      cwd: process.cwd(),
-    });
-    const pin = versionArg || process.env.CODEGRAPH_VERSION || undefined;
-    const code = await up.runUpgrade(
-      { version: pin, check: options.check, force: options.force },
-      {
-        currentVersion: packageJson.version,
-        method,
-        resolveLatest: () => up.resolveLatestVersion(),
-        run: up.defaultRun,
-        capture: up.defaultCapture,
-        hasCommand: up.hasCommand,
-        wirePromptHook: up.defaultWirePromptHook,
-        log: (m: string) => console.log(m),
-        warn: (m: string) => warn(m),
-        error: (m: string) => error(m),
-        platform: process.platform,
-        offerBetaSignup: async () => {
-          const { maybeOfferBetaSignup } = await import('../installer/beta-signup');
-          await maybeOfferBetaSignup({ source: 'cli-upgrade' });
-        },
-      }
-    );
-    process.exit(code);
+  .description('Refuse self-updates for this pinned fork')
+  .option('--check', 'Check for an update (disabled in this fork)')
+  .option('-f, --force', 'Force an update (disabled in this fork)')
+  .action(() => {
+    error('This CodeGraph fork is pinned by sjawhar/dotfiles. Update it through that pin.');
+    process.exitCode = 1;
   });
 
 /**
