@@ -96,3 +96,58 @@ test('shared file coverage seeks both node shards and excludes masked symbols', 
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('shared file dependencies seek both edge shards without resurrecting masked edges', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-dependents-'));
+  try {
+    const basePath = path.join(dir, 'base.db');
+    const base = DatabaseConnection.initialize(basePath);
+    const overlay = DatabaseConnection.initialize(path.join(dir, 'overlay.db'));
+    try {
+      const node = `INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line,
+        start_column, end_column, updated_at) VALUES (?, 'function', 'run', 'run', ?, 'typescript', 1, 1, 0, 1, 0)`;
+      const donor = base.getDb();
+      for (const id of ['target', 'base-caller', 'masked-caller', 'tier-caller', 'suppressed-caller']) {
+        donor.prepare(node).run(id, `${id}.ts`);
+      }
+      donor.exec(`INSERT INTO edges (source, target, kind, metadata) VALUES
+        ('base-caller','target','calls',NULL),
+        ('masked-caller','target','calls',NULL),
+        ('tier-caller','target','calls','{"tier":"network"}'),
+        ('suppressed-caller','target','calls',NULL)`);
+      donor.pragma('journal_mode = DELETE');
+      const db = overlay.getDb();
+      initializeMasks(db);
+      db.prepare(node).run('local-caller', 'local-caller.ts');
+      db.exec("INSERT INTO project_metadata VALUES ('shared_differences', '1', 0)");
+      attachBase(db, basePath);
+      db.exec(`PRAGMA foreign_keys = OFF;
+        INSERT INTO main.edges (source,target,kind) VALUES ('local-caller','target','calls');
+        INSERT INTO mask_node VALUES ('masked-caller');
+        INSERT INTO mask_edge SELECT id FROM base.edges WHERE source = 'suppressed-caller';`);
+      const plans: string[] = [];
+      const traced = new Proxy(db, {
+        get(target, key) {
+          if (key === 'prepare') return (sql: string) => {
+            const statement = target.prepare(sql);
+            return { ...statement, all: (...args: unknown[]) => {
+              for (const row of target.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args)) plans.push(row.detail);
+              return statement.all(...args);
+            } };
+          };
+          const value = Reflect.get(target, key);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      const queries = new QueryBuilder(traced, true);
+      expect(queries.getDependentFilePaths('target.ts').sort()).toEqual(['base-caller.ts', 'local-caller.ts', 'tier-caller.ts']);
+      expect(queries.getDependentFilePaths('target.ts', { skipTiers: true }).sort()).toEqual(['base-caller.ts', 'local-caller.ts']);
+      expect(queries.getDependencyFilePaths('local-caller.ts')).toEqual(['target.ts']);
+      expect(plans.filter(plan => /^SEARCH .*idx_edges_target_kind.*\(target=\?\)/.test(plan))).toHaveLength(4);
+      expect(plans.filter(plan => /^SEARCH .*idx_edges_(?:source_kind|identity).*\(source=\?\)/.test(plan))).toHaveLength(2);
+    } finally {
+      overlay.close();
+      base.close();
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

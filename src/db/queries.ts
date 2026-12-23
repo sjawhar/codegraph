@@ -4163,6 +4163,7 @@ export class QueryBuilder {
    * so a backend change doesn't affect them (#3320).
    */
   getDependentFilePaths(filePath: string, opts: { skipTiers?: boolean } = {}): string[] {
+    if (this.shared) return this.getSharedAdjacentFilePaths(filePath, 'target', opts.skipTiers);
     const sql = `SELECT DISTINCT src.file_path AS fp
       FROM edges e
       JOIN nodes tgt ON tgt.id = e.target
@@ -4182,6 +4183,7 @@ export class QueryBuilder {
    * (all kinds except `contains`); same reason imports-only is insufficient.
    */
   getDependencyFilePaths(filePath: string): string[] {
+    if (this.shared) return this.getSharedAdjacentFilePaths(filePath, 'source');
     const sql = `SELECT DISTINCT tgt.file_path AS fp
       FROM edges e
       JOIN nodes src ON src.id = e.source
@@ -4191,6 +4193,32 @@ export class QueryBuilder {
         AND tgt.file_path != ?`;
     const rows = this.db.prepare(sql).all(filePath, filePath) as Array<{ fp: string }>;
     return rows.map((r) => r.fp);
+  }
+
+  private getSharedAdjacentFilePaths(filePath: string, root: 'source' | 'target', skipTiers = false): string[] {
+    const neighbor = root === 'source' ? 'target' : 'source';
+    const filter = `e.kind <> 'contains'${skipTiers ? `
+      AND (e.metadata IS NULL OR json_extract(e.metadata, '$.tier') IS NULL)` : ''}`;
+    // Joining the compound views materializes the edges and the far node
+    // shard. Start at this file and seek each physical adjacency index.
+    const rows = this.db.prepare(`
+      WITH roots AS MATERIALIZED (SELECT id FROM nodes WHERE file_path = ?),
+      neighbors AS MATERIALIZED (
+        SELECT e.${neighbor} AS id FROM roots r CROSS JOIN main.edges e ON e.${root} = r.id
+          WHERE ${filter}
+        UNION
+        SELECT e.${neighbor} AS id FROM roots r CROSS JOIN base.edges e ON e.${root} = r.id
+          WHERE ${filter}
+            AND NOT EXISTS (SELECT 1 FROM main.mask_edge m WHERE m.base_id = e.id)
+            AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.source)
+            AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.target)
+      )
+      SELECT n.file_path AS fp FROM neighbors r CROSS JOIN main.nodes n ON n.id = r.id WHERE n.file_path <> ?
+      UNION
+      SELECT n.file_path AS fp FROM neighbors r CROSS JOIN base.nodes n ON n.id = r.id WHERE n.file_path <> ?
+        AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = n.id)
+    `).all(filePath, filePath, filePath) as Array<{ fp: string }>;
+    return rows.map((row) => row.fp);
   }
 
   /**

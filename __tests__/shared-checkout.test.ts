@@ -80,7 +80,8 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     git('add', 'main.ts');
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Fixture');
     const environment = (shared: boolean) => ({ ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
-      CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' });
+      CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0',
+      CODEGRAPH_AMBIGUOUS_NAME_CEILING: '2', NO_COLOR: '1' });
     const run = (shared: boolean, ...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
       cwd: root, encoding: 'utf8', timeout: 45_000, env: environment(shared),
     });
