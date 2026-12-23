@@ -80,18 +80,35 @@ static void score(const Fts5ExtensionApi *fts, Fts5Context *row, sqlite3_context
 
   const double k1 = 1.2, b = 0.75;
   const double avg_length = (double)tokens / (double)documents;
-  const double normalization = k1 * (1 - b + b * length / avg_length);
+  const double length_adjustment = 1 - b + b * length / avg_length;
+  /* Match the contraction and reduction in Node 24.22.1's bundled SQLite. */
+#if defined(__APPLE__) && defined(__aarch64__)
+  /* The denominator is fused; the reduction vectorizes eight phrases at a time. */
+  const int scalar_tail = phrases & ~7;
+#else
+  const double normalization = k1 * length_adjustment;
+#if defined(__linux__) && defined(__aarch64__)
+  /* Only an unpaired final phrase remains after the vectorized pairs. */
+  const int scalar_tail = phrases & ~1;
+#endif
+#endif
   double result = 0.0;
   for (int i = 0; i < phrases; ++i) {
     const Phrase *phrase = &scores->phrases[i];
     const double frequency = phrase->frequency;
-    const double fraction = (frequency * (k1 + 1.0)) / (frequency + normalization);
 #if defined(__APPLE__) && defined(__aarch64__)
-    /* Bundled SQLite uses a fused multiply-add on Apple Silicon. */
-    result = fma(phrase->idf, fraction, result);
+    const double denominator = fma(k1, length_adjustment, frequency);
 #else
-    result += phrase->idf * fraction;
+    const double denominator = frequency + normalization;
 #endif
+    const double fraction = (frequency * (k1 + 1.0)) / denominator;
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+    if (i >= scalar_tail) {
+      result = fma(phrase->idf, fraction, result);
+      continue;
+    }
+#endif
+    result += phrase->idf * fraction;
   }
   api->result_double(ctx, -result);
 }
