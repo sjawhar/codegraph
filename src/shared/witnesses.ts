@@ -7,15 +7,28 @@ export const RECORD_SHARED_INPUTS = 'CODEGRAPH_RECORD_SHARED_INPUTS';
 const SNAPSHOT_PATHS = 'sealed-input-paths.json';
 const OBSERVATIONS = 'resolution-inputs.jsonl';
 
-const KINDS = ['exists', 'text', 'contains', 'directories', 'package', 'aliases', 'cpp-includes', 'php-include', 'go-module', 'workspace'] as const;
-export type ProbeKind = typeof KINDS[number];
-export interface InputWitness {
-  kind: ProbeKind;
-  input: string;
-  detail: string;
-  answer: string;
-}
-export type InputRecorder = (kind: ProbeKind, input: string, detail: string, answer: string | (() => string)) => void;
+const SELECTORS = {
+  exists: [''],
+  text: ['utf8', 'latin1', 'disk'],
+  contains: null,
+  directories: [''],
+  package: null,
+  aliases: ['', 'nearest'],
+  'cpp-includes': [''],
+  'php-include': null,
+  'go-module': [''],
+  workspace: [''],
+} as const;
+type ProbeKind = keyof typeof SELECTORS;
+type Detail<K extends ProbeKind> = (typeof SELECTORS)[K] extends readonly (infer Mode)[] ? Mode : string;
+type Answer = string | (() => string);
+export type InputWitness = {
+  [K in ProbeKind]: { kind: K; input: string; detail: Detail<K>; answer: string };
+}[ProbeKind];
+export type InputRecorder = (...args: {
+  [K in ProbeKind]: [kind: K, input: string, detail: Detail<K>, answer: Answer];
+}[ProbeKind]) => void;
+export type AliasMode = Detail<'aliases'>;
 
 export function digestText(text: string | null): string {
   return text === null ? 'absent' : createHash('sha256').update(text).digest('hex');
@@ -49,11 +62,17 @@ export function openInputRecorder(root: string): InputRecorder | undefined {
 }
 
 export function isInputWitness(value: unknown): value is InputWitness {
-  return value !== null && typeof value === 'object' &&
-    'kind' in value && KINDS.some((kind) => kind === value.kind) &&
-    'input' in value && typeof value.input === 'string' &&
-    'detail' in value && typeof value.detail === 'string' &&
-    'answer' in value && typeof value.answer === 'string';
+  if (value === null || typeof value !== 'object' ||
+    !('kind' in value) || !isProbeKind(value.kind) ||
+    !('input' in value) || typeof value.input !== 'string' ||
+    !('detail' in value) || typeof value.detail !== 'string' ||
+    !('answer' in value) || typeof value.answer !== 'string') return false;
+  const allowed: readonly string[] | null = SELECTORS[value.kind];
+  return allowed === null || allowed.includes(value.detail);
+}
+
+function isProbeKind(value: unknown): value is ProbeKind {
+  return typeof value === 'string' && Object.hasOwn(SELECTORS, value);
 }
 
 export function readInputRecording(directory: string): InputWitness[] {

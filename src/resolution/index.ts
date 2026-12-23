@@ -66,7 +66,7 @@ import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
-import { digestText, openInputRecorder, type InputRecorder, type InputWitness } from '../shared/witnesses';
+import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness } from '../shared/witnesses';
 import { resolvePhpIncludePath } from './import-resolver';
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
@@ -1002,9 +1002,9 @@ export class ReferenceResolver {
     return content;
   }
 
-  private readAliases(directory: string, nearest: boolean, record = this.recordInput): AliasMap | null {
+  private readAliases(directory: string, mode: AliasMode, record = this.recordInput): AliasMap | null {
     const root = path.join(this.projectRoot, directory);
-    if (nearest && !['tsconfig.json', 'jsconfig.json'].some((name) => fs.existsSync(path.join(root, name)))) {
+    if (mode === 'nearest' && !['tsconfig.json', 'jsconfig.json'].some((name) => fs.existsSync(path.join(root, name)))) {
       record?.('aliases', directory, 'nearest', 'null');
       return null;
     }
@@ -1012,7 +1012,7 @@ export class ReferenceResolver {
     const configs = new Set<string>();
     const aliases = loadProjectAliases(root, configs);
     for (const file of configs) this.moduleConfigFiles.add(file);
-    record('aliases', directory, nearest ? 'nearest' : '', () => JSON.stringify({
+    record('aliases', directory, mode, () => JSON.stringify({
       aliases: aliases && {
         ...aliases,
         baseUrl: path.relative(this.projectRoot, aliases.baseUrl),
@@ -1034,13 +1034,15 @@ export class ReferenceResolver {
     const { kind, input, detail } = witness;
     switch (kind) {
       case 'package': return String(this.isInstalledPackage(detail, input));
-      case 'exists': {
-        const fullPath = lexicalPathWithinRoot(this.projectRoot, input);
-        return String(fullPath !== null && fs.existsSync(fullPath));
+      case 'exists': return String(this.probeFileExists(input));
+      case 'text': {
+        switch (detail) {
+          case 'disk': return digestText(this.readDiskFile(input));
+          case 'latin1': return digestText(this.scanFile(input));
+          case 'utf8': return digestText(this.readFileCached(input));
+        }
+        throw new Error(`Unsupported resolver text mode: ${detail satisfies never}`);
       }
-      case 'text':
-        return digestText(detail === 'disk' ? this.readDiskFile(input) :
-          detail === 'latin1' ? this.scanFile(input) : this.readFileCached(input));
       case 'contains': return String(this.fileContains(input, detail));
       case 'directories': return JSON.stringify(this.context.listDirectories?.(input) ?? []);
       case 'cpp-includes': return JSON.stringify(this.context.getCppIncludeDirs?.() ?? []);
@@ -1049,13 +1051,25 @@ export class ReferenceResolver {
       case 'php-include': return resolvePhpIncludePath(detail, input, this.context) ?? 'absent';
       case 'aliases': {
         let answer = 'null';
-        this.readAliases(input, detail === 'nearest', (_kind, _input, _detail, value) => {
+        this.readAliases(input, detail, (_kind, _input, _mode, value) => {
           answer = typeof value === 'function' ? value() : value;
         });
         return answer;
       }
-      default: throw new Error(`Unsupported resolver input observation: ${kind}`);
     }
+    throw new Error(`Unsupported resolver probe: ${kind satisfies never}`);
+  }
+
+  private probeFileExists(filePath: string): boolean {
+    const fullPath = lexicalPathWithinRoot(this.projectRoot, filePath);
+    if (fullPath !== null) {
+      try {
+        return fs.existsSync(fullPath);
+      } catch (error) {
+        logDebug('Error checking file existence', { filePath, error: String(error) });
+      }
+    }
+    return false;
   }
 
   /**
@@ -1258,15 +1272,7 @@ export class ReferenceResolver {
         // file-content cache; dropped by clearCaches).
         const probed = this.fileExistsMemo.get(filePath);
         if (probed !== undefined) return probed;
-        const fullPath = lexicalPathWithinRoot(this.projectRoot, filePath);
-        let exists = false;
-        if (fullPath !== null) {
-          try {
-            exists = fs.existsSync(fullPath);
-          } catch (error) {
-            logDebug('Error checking file existence', { filePath, error: String(error) });
-          }
-        }
+        const exists = this.probeFileExists(filePath);
         if (this.fileExistsMemo.size >= 200_000) this.fileExistsMemo.clear();
         this.fileExistsMemo.set(filePath, exists);
         this.recordInput?.('exists', filePath, '', String(exists));
@@ -1419,7 +1425,7 @@ export class ReferenceResolver {
 
       getProjectAliases: () => {
         if (this.projectAliases === undefined) {
-          this.projectAliases = this.readAliases('', false);
+          this.projectAliases = this.readAliases('', '');
         }
         return this.projectAliases;
       },
@@ -1435,7 +1441,7 @@ export class ReferenceResolver {
             break;
           }
           walked.push(dir);
-          const aliases = this.readAliases(dir, true);
+          const aliases = this.readAliases(dir, 'nearest');
           if (aliases) {
             found = aliases;
             break;
@@ -3781,7 +3787,7 @@ export class ReferenceResolver {
       ...this.context,
       fileExists: (filePath: string) => {
         if (!PYTHON_TOOL_CONFIGS.has(filePath)) return this.context.fileExists(filePath);
-        const exists = fs.existsSync(path.join(this.projectRoot, filePath));
+        const exists = this.probeFileExists(filePath);
         this.recordInput?.('exists', filePath, '', String(exists));
         return exists;
       },
