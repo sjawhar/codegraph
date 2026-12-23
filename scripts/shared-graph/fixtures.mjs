@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import { appendFileSync, chmodSync, mkdirSync, lstatSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, posix } from 'node:path';
+
+export const pinned = {
+  'github.com/theorem-labs/agent-infra': ['3af40b0261f54a0ce197bf202792a33acae53064', 'ce31aaa01644e2c15b2efdc1be2bcc84689c35e3'],
+  'github.com/cybermonklabs/legion': ['629b2dfbb7c3309774e30eceecefb4d4df1e81eb', '854c264ee3aa8477c7c4077acd9e76796c06094d'],
+};
+
+export function sourcePath(path) {
+  assert(typeof path === 'string' && path && !path.startsWith('/') && !path.startsWith('-') &&
+    posix.normalize(path) === path && path.split('/').every(part => part && part !== '..' && part !== '.git') &&
+    !path.startsWith('.codegraph'), 'invalid fixture source path');
+  return path;
+}
+
+function requireCommit(git, sha) {
+  assert.match(sha ?? '', /^[a-f0-9]{40}$/, 'UNKNOWN: fixture requires a pinned commit SHA');
+  assert.equal(git('rev-parse', '--verify', `${sha}^{commit}`), sha);
+  return sha;
+}
+
+export function fullScenario(scenario, git) {
+  assert(Array.isArray(scenario.pullRequests) && scenario.pullRequests.length === 5,
+    'UNKNOWN: c-r1 requires five real merged pull requests');
+  assert.equal(new Set(scenario.pullRequests.map(pr => pr.number)).size, 5, 'UNKNOWN: need five distinct pull requests');
+  for (const pr of scenario.pullRequests) {
+    assert(Number.isSafeInteger(pr.number) && pr.number > 0, 'invalid pull request number');
+    assert.equal(git('rev-parse', `${requireCommit(git, pr.merge)}^1`), requireCommit(git, pr.parent),
+      'pull request parent must be first parent of merge');
+  }
+  sourcePath(scenario.highFanIn);
+  assert(Array.isArray(scenario.samples) && scenario.samples.length &&
+    ['changed', 'caller', 'third-file', 'unchanged'].every(role => scenario.samples.some(sample => sample.role === role)),
+  'UNKNOWN: fixed samples must cover changed, caller, third-file and unchanged symbols');
+  return scenario;
+}
+
+export function performanceRevisions(git, from, measureFirst) {
+  const seconds = Number(git('show', '-s', '--format=%ct', requireCommit(git, from)));
+  assert(Number.isSafeInteger(seconds) && seconds > 0, 'UNKNOWN: no first-parent fixture timestamp');
+  function earlier(delta) {
+    const sha = git('rev-list', '--first-parent', '-1', `--before=@${seconds - delta}`, from);
+    assert(sha && sha !== from, `UNKNOWN: missing first-parent history at ${delta} seconds before ${from}`);
+    return requireCommit(git, sha);
+  }
+  return { delta: earlier(900), old: measureFirst ? undefined : earlier(86400) };
+}
+
+export function fileDifferences(baseFiles, checkoutDb, schema = 'main') {
+  assert(['main', 'temp'].includes(schema));
+  assert(baseFiles.length > 0, 'UNKNOWN: base manifest enumerated no indexed files');
+  const remaining = new Map(baseFiles.map(({ path, contentHash }) => [path, contentHash]));
+  assert.equal(remaining.size, baseFiles.length, 'duplicate base file path');
+  const result = new Map();
+  let count = 0;
+  for (const { path, content_hash } of checkoutDb.prepare(`SELECT path, content_hash FROM ${schema}.files ORDER BY path`).iterate()) {
+    count++;
+    assert(typeof content_hash === 'string' && content_hash, `UNKNOWN: missing content hash for ${path}`);
+    if (!remaining.has(path)) result.set(path, 'A');
+    else if (remaining.get(path) !== content_hash) result.set(path, 'M');
+    remaining.delete(path);
+  }
+  assert(count > 0, 'UNKNOWN: checkout enumerated no indexed files');
+  for (const path of remaining.keys()) result.set(path, 'D');
+  return result;
+}
+
+export function editableFiles(manifest, checkout, branchFiles = null) {
+  const paths = manifest.files.flatMap(({ path }) => {
+    if (!/\.(?:js|jsx|ts|tsx|go|rs|java|c|h|cpp|cs|swift|kt|py|rb)$/.test(path) ||
+      (branchFiles && !branchFiles.has(path))) return [];
+    const file = join(checkout, sourcePath(path));
+    return lstatSync(file, { throwIfNoEntry: false })?.isFile() && realpathSync(file) === file ? [path] : [];
+  });
+  assert(paths.length >= 100, 'UNKNOWN: fewer than 100 editable indexed source paths');
+  return paths;
+}
+
+export function applyEdits(checkout, paths, value = 'changed') {
+  assert(paths.length && new Set(paths).size === paths.length, 'UNKNOWN: edits lack a nonempty unique population');
+  for (const path of paths) {
+    const file = join(checkout, sourcePath(path));
+    assert(lstatSync(file).isFile() && realpathSync(file) === file, `refusing to mutate aliased fixture path ${path}`);
+    appendFileSync(file, `\n${/\.(?:py|rb)$/.test(path) ? '#' : '//'} shared graph fixture ${value}\n`);
+  }
+}
+
+export function transplantPullRequest(pr, checkout, git, blob) {
+  const names = git('diff', '--no-renames', '--name-only', '-z', pr.parent, pr.merge).split('\0').filter(Boolean);
+  assert(names.length, `UNKNOWN: pull request ${pr.number} has no changed paths`);
+  const entries = new Map(git('ls-tree', '-rz', pr.merge).split('\0').filter(Boolean).map(row => {
+    const tab = row.indexOf('\t');
+    return [row.slice(tab + 1), row.slice(0, tab).split(' ')];
+  }));
+  const localPath = (pathname) => {
+    const path = join(checkout, sourcePath(pathname));
+    for (let dir = dirname(path); dir !== checkout; dir = dirname(dir)) {
+      const entry = lstatSync(dir, { throwIfNoEntry: false });
+      assert(!entry?.isSymbolicLink(), `refusing to copy through a symlink: ${pathname}`);
+    }
+    return path;
+  };
+  for (const pathname of names) {
+    const path = localPath(pathname);
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (entry && !entry.isDirectory()) rmSync(path);
+  }
+  for (const pathname of names) {
+    const entry = entries.get(pathname);
+    if (!entry) continue;
+    const path = localPath(pathname);
+    const [mode, type, oid] = entry;
+    assert.equal(type, 'blob', `UNKNOWN: PR ${pr.number} changed a Git submodule: ${pathname}`);
+    mkdirSync(dirname(path), { recursive: true });
+    const data = blob(oid);
+    if (mode === '120000') symlinkSync(data, path);
+    else {
+      writeFileSync(path, data, { flag: 'wx' });
+      chmodSync(path, mode === '100755' ? 0o755 : 0o644);
+    }
+  }
+  const stage = names.filter(path => entries.has(path) || git('--literal-pathspecs', 'ls-files', '-z', '--', path));
+  if (stage.length) git('--literal-pathspecs', 'add', '-f', '-A', '--', ...stage);
+  return names;
+}

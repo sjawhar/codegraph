@@ -1,25 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { parseArgs } from 'node:util';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, posix, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { ioMeasurement } from './shared-graph/cgroup.mjs';
-import { checkRowControls, compareRows } from './shared-graph/rows.mjs';
+import { runHarness } from './shared-graph/run.mjs';
 
-const require = createRequire(import.meta.url);
 const branch = 'shared-graph-fixture';
 const publicOrigin = 'https://example.invalid/codegraph/shared-fixture.git';
 const stateName = (label) => `.codegraph-${label}`;
 const MiB = 1024 * 1024;
-const stableStatus = (status) => Object.fromEntries(Object.entries(status).filter(([field]) => ![
-  'projectPath', 'indexPath', 'lastIndexed', 'dbSizeBytes', 'walSizeBytes', 'journalMode',
-  'mode', 'repo', 'store', 'generation', 'differences', 'state',
-].includes(field)));
-const json = (file) => JSON.parse(readFileSync(file, 'utf8'));
 
 function run(program, args, { cwd, env }, { permitFailure = false } = {}) {
   const start = performance.now();
@@ -61,7 +50,8 @@ function configure(env, store, repo, sourceClone) {
 function fixture(scratch, options, env, normalizeOrigin) {
   const source = join(scratch, 'source');
   const checkout = join(scratch, 'checkout');
-  const git = (cwd, ...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env }).stdout.toString().trim();
+  const gitRun = (cwd, ...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env });
+  const git = (cwd, ...args) => gitRun(cwd, ...args).stdout.toString().replace(/\r?\n$/, '');
   let origin;
   let commit;
   if (options.fixture === 'full') {
@@ -103,8 +93,6 @@ function fixture(scratch, options, env, normalizeOrigin) {
   const repo = normalizeOrigin(origin);
   assert(repo, 'origin must identify a canonical forge host/owner/repository');
   if (options.fixture === 'sparse') assert.equal(repo, 'example.invalid/codegraph/shared-fixture');
-  // T1 fingerprints all tracked inputs, even files outside the parser's scope.
-  // The sparse test corpus is intentionally small, not missing files from its base.
   git(source, '-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', checkout, commit);
   if (options.fixture === 'full' && git(checkout, 'ls-files', '-t', '-z').split('\0').some((row) => row.startsWith('S '))) {
     throw new Error('UNKNOWN: full checkout has sparse paths');
@@ -114,9 +102,9 @@ function fixture(scratch, options, env, normalizeOrigin) {
   writeFileSync(join(gitDir, 'info', 'exclude'), '/.codegraph-*/\n');
   assert.equal(git(checkout, 'rev-parse', 'HEAD'), commit);
   assert.equal(git(checkout, 'status', '--porcelain', '--untracked-files=all'), '', 'checkout has differences before indexing');
-  return { source, checkout: realpathSync(checkout), repo, commit, checkClean() {
-    assert.equal(git(checkout, 'status', '--porcelain', '--untracked-files=all'), '', 'indexing changed the checkout inputs');
-  } };
+  return { source, checkout: realpathSync(checkout), repo, commit,
+    git: (...args) => git(checkout, ...args), blob: (oid) => gitRun(checkout, 'cat-file', 'blob', oid).stdout,
+  };
 }
 
 function allocated(path, options) {
@@ -137,10 +125,6 @@ function parsePaths(file, checkout) {
   });
 }
 
-function assertNoParses(paths, label) {
-  assert.equal(paths.length, 0, `${label} parsed ${paths.length} files`);
-}
-
 function readStatus(cli, opts, checkout, label) {
   const result = run(cli, ['status', '--json'], opts);
   const status = JSON.parse(result.stdout.toString());
@@ -156,19 +140,10 @@ function readStatus(cli, opts, checkout, label) {
   return { ...result, status };
 }
 
-function readSamples(options, db) {
-  const samples = options.samples ? json(options.samples) : options.fixture === 'sparse' ? [
+function selectedSamples(options, scenario, db) {
+  const samples = scenario?.samples ?? [
     { symbol: 'fixtureAnchor', file: 'src/core.ts', affected: 'src/caller.test.ts' },
-  ] : db.prepare(`
-    SELECT n.name AS symbol, n.file_path AS file
-    FROM nodes n JOIN files f ON f.path = n.file_path
-    WHERE n.kind IN ('function', 'method') AND n.name GLOB '[a-zA-Z]*'
-      AND n.name NOT GLOB '*[^a-zA-Z0-9_]*' AND length(n.name) >= 12 AND f.generated = 0
-      AND (SELECT count(*) FROM nodes same WHERE same.name = n.name) = 1
-      AND EXISTS (SELECT 1 FROM edges WHERE target = n.id AND kind = 'calls' AND source <> n.id)
-      AND EXISTS (SELECT 1 FROM edges WHERE source = n.id AND kind = 'calls' AND target <> n.id)
-    ORDER BY n.file_path, n.start_line, n.id LIMIT 3
-  `).all();
+  ];
   assert(Array.isArray(samples) && samples.length > 0, 'UNKNOWN: no CLI samples selected');
   for (const { symbol, file } of samples) {
     assert(typeof symbol === 'string' && symbol && !symbol.startsWith('-'), 'invalid sample symbol');
@@ -196,10 +171,11 @@ function readSamples(options, db) {
   const locations = definitions.map(({ file, line }) => `${file}:${line}`);
   if (options.fixture === 'sparse') assert.deepEqual(locations, ['src/caller.ts:3', 'src/core.ts:4']);
   return [
-    ...samples.map(({ symbol, file, affected }) => ({ symbol, file, affected })),
+    ...samples,
     { symbol: ambiguousSymbol, file: definitions[0].file, locations },
   ];
 }
+
 
 function checkAmbiguousImpact(stdout, symbol, locations) {
   const result = JSON.parse(stdout.toString());
@@ -209,12 +185,28 @@ function checkAmbiguousImpact(stdout, symbol, locations) {
     `UNKNOWN: impact did not show the distinct definitions of ${symbol} at ${locations.join(', ')}`);
 }
 
-function assertIndexedPointPlan(plan, table, keys, label) {
+function basePlanNames(db, table) {
+  const sql = db.prepare("SELECT sql FROM temp.sqlite_schema WHERE type='view' AND name=?").get(table)?.sql;
+  const ref = sql && new RegExp(`\\bFROM\\s+base\\.${table}\\b(?:\\s+(?:AS\\s+)?([a-z_]\\w*))?`, 'i').exec(sql);
+  assert(ref, `UNKNOWN: logical ${table} view does not name a base source`);
+  const name = ref[1] && !/^(?:WHERE|UNION|JOIN|LEFT|INNER|CROSS|ORDER|LIMIT)$/i.test(ref[1]) ? ref[1] : table;
+  return new Set([`base.${table}`, name]);
+}
+
+function scanBase(detail, aliases) {
+  const [, name] = /^SCAN (\S+)/.exec(detail) ?? [];
+  return aliases.has(name);
+}
+
+function assertIndexedPointPlan(plan, aliases, table, keys, label) {
   const steps = plan.map(({ detail }) => detail);
-  const search = (step) => (step.startsWith(`SEARCH ${table} USING `) || step.startsWith(`SEARCH base.${table} USING `))
-    && keys.some((key) => step.includes(`(${key}=?`) || step.includes(`AND ${key}=?`));
-  assert(steps.some(search) && !steps.some((step) => step.startsWith('SCAN ')),
-    `c-r6 ${label}: expected an indexed ${table} lookup by ${keys.join(' or ')} without scans; got ${steps.join('; ') || 'no plan steps'}`);
+  const search = (step) => {
+    const [, name] = /^SEARCH (\S+) USING /.exec(step) ?? [];
+    return aliases.has(name) && keys.some(key => step.includes(`(${key}=?`) || step.includes(`AND ${key}=?`));
+  };
+  assert(steps.length, `UNKNOWN: c-r6 ${label} has no plan steps`);
+  assert(steps.some(search) && !steps.some(step => scanBase(step, aliases)),
+    `c-r6 ${label}: expected an indexed base ${table} lookup by ${keys.join(' or ')} without a base scan; got ${steps.join('; ')}`);
 }
 
 function checkPointPlans(db, QueryBuilder, sample, baseDb) {
@@ -226,11 +218,23 @@ function checkPointPlans(db, QueryBuilder, sample, baseDb) {
   assert(node, 'UNKNOWN: point lookup sample is missing from the published base');
   const { id } = node;
   // Unary + prevents an index constraint without changing the attachment or result.
+  const nodes = basePlanNames(db, 'nodes');
   const forcedScan = explain('SELECT * FROM nodes WHERE +id = ?', id);
-  assert(forcedScan.some(({ detail }) => /^SCAN (?:base\.)?nodes\b/.test(detail)),
+  assert(forcedScan.some(({ detail }) => scanBase(detail, nodes)),
     `UNKNOWN: forced plan did not scan base nodes: ${JSON.stringify(forcedScan)}`);
-  assert.throws(() => assertIndexedPointPlan(forcedScan, 'nodes', ['id'], 'forced scan control'),
+  assert.throws(() => assertIndexedPointPlan(forcedScan, nodes, 'nodes', ['id'], 'forced scan control'),
     { message: /^c-r6 forced scan control:/ });
+
+  const files = basePlanNames(db, 'files');
+  const forcedAlias = explain(`SELECT path FROM files WHERE path = ?
+    UNION ALL SELECT f.path FROM base.files AS f WHERE +f.path = ?`, file, file);
+  assert(forcedAlias.some(({ detail }) => /^SCAN f\b/.test(detail)),
+    `UNKNOWN: forced plan did not scan the base alias f: ${JSON.stringify(forcedAlias)}`);
+  assert.throws(() => assertIndexedPointPlan(forcedAlias, new Set([...files, 'f']), 'files', ['path'], 'forced alias scan control'),
+    { message: /^c-r6 forced alias scan control:/ });
+  const materialized = explain(`WITH picked AS MATERIALIZED (SELECT path FROM files WHERE path = ?) SELECT * FROM picked`, file);
+  assert(materialized.some(({ detail }) => /^SCAN picked\b/.test(detail)), 'UNKNOWN: temporary table control did not scan its result');
+  assertIndexedPointPlan(materialized, files, 'files', ['path'], 'materialized result control');
 
   // Explain the SQL the bundled read methods prepare, not copies of those queries.
   const prepared = [];
@@ -260,10 +264,11 @@ function checkPointPlans(db, QueryBuilder, sample, baseDb) {
     queries[method](...args);
     assert.equal(prepared.length, 1, `UNKNOWN: ${method} did not prepare exactly one point lookup`);
     const plan = explain(prepared[0], ...args);
-    assertIndexedPointPlan(plan, table, keys, method);
+    assertIndexedPointPlan(plan, basePlanNames(db, table), table, keys, method);
     console.log(`c-r6 plan ${method}: ${plan.map(({ detail }) => detail).join('; ')}`);
   }
   console.log(`c-r6 forced scan control: ${forcedScan.map(({ detail }) => detail).join('; ')} rejected`);
+  console.log(`c-r6 forced alias f scan control: ${forcedAlias.map(({ detail }) => detail).join('; ')} rejected; temporary result scan accepted`);
 }
 
 function readP95(action, ratios) {
@@ -290,7 +295,7 @@ function timeReads(cli, arms, cases) {
       const secondTime = run(cli, args, arms[second]).seconds;
       pairs.push(first === 0 ? [firstTime, secondTime] : [secondTime, firstTime]);
     }
-    const action = args[0];
+    const action = args[0] === 'query' && args.includes('--json') ? 'query --json' : args[0];
     if (!byAction.has(action)) byAction.set(action, []);
     byAction.get(action).push(...pairs);
     console.log(`c-r6 read ${args.join(' ')}: ${JSON.stringify(pairs)} s [fresh, shared]`);
@@ -300,9 +305,7 @@ function timeReads(cli, arms, cases) {
     const ratios = pairs.map(([fresh, shared]) => shared / fresh);
     const equalTime = `${action} equal-time control`;
     assertReadBudget([[equalTime, readP95(equalTime, pairs.map(([fresh]) => fresh / fresh))]]);
-    // Delay just enough equal-time control samples to cross the nearest-rank p95.
-    const firstDelayed = Math.ceil(0.95 * pairs.length) - 1;
-    const delayed = pairs.map(([fresh], i) => (i >= firstDelayed ? fresh + fresh : fresh) / fresh);
+    const delayed = pairs.map(([fresh]) => (fresh + fresh) / fresh);
     const control = `${action} delay control`;
     assert.throws(() => assertReadBudget([[control, readP95(control, delayed)]]),
       { message: /delay control: p95 ratio 2\.000 exceeds 1\.5$/ });
@@ -372,190 +375,9 @@ function compareCli(cli, scratch, arms, samples, timed) {
   if (timed) timeReads(cli, arms, [['status', '--json'], ...cases.map(([args]) => args)]);
 }
 
-function main() {
-  const { values: options } = parseArgs({ options: {
-    cli: { type: 'string' }, dist: { type: 'string' }, scratch: { type: 'string' }, samples: { type: 'string' },
-    fixture: { type: 'string', default: 'sparse' }, repo: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' },
-    quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, 'cgroup-parent': { type: 'string' }, help: { type: 'boolean' },
-  } });
-  if (options.help) {
-    console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR] [--c-r6]\n'
-      + '  [--quick | --fixture full --repo LOCAL_CLONE --from SHA --to SHA [--samples JSON]]\n'
-      + 'Default: --quick (public sparse fixture). --c-r6 enables five paired timings per read case.\n'
-      + '--cgroup-parent DELEGATED_V2_DIR enables io.stat measurement.');
-    return;
-  }
-  assert(options.cli, '--cli must name the executable from the extracted release archive');
-  assert(['sparse', 'full'].includes(options.fixture), '--fixture must be sparse or full');
-  assert(!options.quick || options.fixture === 'sparse', '--quick cannot be combined with --fixture full');
-  if (options.fixture === 'full') {
-    assert(options.repo && /^[0-9a-f]{40}$/.test(options.from ?? '') && options.from === options.to,
-      'T1 full mode requires --repo LOCAL_CLONE --from FULL_SHA --to THE_SAME_SHA');
-  } else {
-    assert(!options.repo && !options.from && !options.to && !options.samples, '--repo, --from, --to and --samples require --fixture full');
-  }
-  const cli = realpathSync(options.cli);
-  accessSync(cli, constants.X_OK);
-  const dist = options.dist ? realpathSync(options.dist) : join(dirname(dirname(cli)), 'lib', 'dist');
-  const { DatabaseConnection } = require(join(dist, 'db', 'index.js'));
-  const { QueryBuilder } = require(join(dist, 'db', 'queries.js'));
-  const { normalizeOrigin } = require(join(dist, 'shared', 'config.js'));
-  assert.equal(typeof DatabaseConnection.openShared, 'function', 'bundle does not contain the shared database attachment');
-
-  const scratch = mkdtempSync(join(realpathSync(options.scratch ?? tmpdir()), 'codegraph-shared-'));
-  console.log(`Private scratch retained at ${scratch}`);
-  process.env.SQLITE_TMPDIR = scratch;
-  const buildEnv = isolatedEnv(scratch, 'builder');
-  const measure = options['cgroup-parent'] ? ioMeasurement(options['cgroup-parent'], scratch, run, { cwd: scratch, env: buildEnv }) : null;
-  const { checkout, repo, source, commit, checkClean } = fixture(scratch, options, buildEnv, normalizeOrigin);
-  console.log(`Fixture: ${options.fixture}; repo=${repo}; commit=${commit}; checkout=${checkout}`);
-  const store = join(scratch, 'store');
-  const decoy = join(scratch, 'config-store-decoy');
-  configure(buildEnv, decoy, repo, source);
-  buildEnv.CODEGRAPH_SHARED_DIR = store;
-  const build = run(cli, ['base', 'build', '--repo', repo], { cwd: checkout, env: buildEnv });
-  console.log(`Base build: exit 0; ${build.seconds.toFixed(3)} s`);
-  assert(!existsSync(decoy), 'base build used config store despite CODEGRAPH_SHARED_DIR');
-
-  const arms = ['fresh-a', 'fresh-b', 'shared'].map((label) => ({ cwd: checkout, env: isolatedEnv(scratch, label) }));
-  configure(arms[2].env, store, repo, source);
-  const init = (arm, label, io) => {
-    const args = ['init', '--yes', '--local-only'];
-    const trace = join(scratch, `${label}.parse`);
-    writeFileSync(trace, '', { flag: 'wx' });
-    const opts = { ...arm, env: { ...arm.env, CODEGRAPH_TRACE_PARSE: trace } };
-    const result = io ? measure(label, cli, args, opts) : run(cli, args, opts);
-    assert(!result.stderr.includes('CODEGRAPH_TRACE_PARSE is incomplete'), `UNKNOWN: ${label} parser trace is incomplete`);
-    const paths = parsePaths(trace, checkout);
-    console.log(`${label} init: exit 0; ${result.seconds.toFixed(3)} s; ${paths.length} parses`
-      + (io ? `; io.stat ${result.device} wbytes=${result.writes}` : ''));
-    return { paths, ...result };
-  };
-  // Publish the shared overlay before either fresh oracle exists.
-  const sharedInit = init(arms[2], 'shared', Boolean(measure));
-  const freshA = init(arms[0], 'fresh-a', Boolean(measure));
-  if (measure) {
-    assert(freshA.writes > 0n,
-      `UNKNOWN: c-r3 fresh init reported no writes for mount device ${freshA.device}; cannot validate writeback accounting`);
-  }
-  const freshB = init(arms[1], 'fresh-b', false);
-  assert(freshA.paths.length && freshB.paths.length, 'UNKNOWN: fresh parser trace did not witness parsing');
-  if (options.fixture === 'sparse') {
-    for (const arm of [freshA, freshB]) assert(arm.paths.includes(join(checkout, 'src', 'core.ts')), 'UNKNOWN: parser trace missed the fixture source file');
-  }
-  assert.throws(() => assertNoParses(freshA.paths, 'fresh control'), { message: /^fresh control parsed [1-9]\d* files/ });
-  assertNoParses(sharedInit.paths, 'shared init');
-  assert(sharedInit.seconds <= 60, `c-r3: init took ${sharedInit.seconds.toFixed(3)} s (limit 60 s)`);
-  if (measure) {
-    assert(sharedInit.writes <= BigInt(64 * MiB), `c-r3: ${sharedInit.writes} write bytes exceed 64 MiB`);
-  } else {
-    console.log('c-r3 write bytes not measured; use --cgroup-parent for full acceptance');
-  }
-
-  const [a, b, shared] = arms.map((arm, i) => readStatus(cli, arm, checkout, ['fresh-a', 'fresh-b', 'shared'][i]));
-  for (const { status } of [a, b]) assert.equal(status.mode, undefined, 'fresh oracle used shared mode');
-  for (const [field, expected] of Object.entries({ mode: 'shared', state: 'ready', repo, store, differences: 0 })) {
-    assert.equal(shared.status[field], expected, `shared status: ${field}`);
-  }
-  const generation = shared.status.generation;
-  assert(typeof generation === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(generation), 'shared status did not name a generation');
-  for (const [other, label] of [[b, 'fresh oracles'], [shared, 'shared vs fresh']]) {
-    assert.deepEqual(stableStatus(a.status), stableStatus(other.status), `${label}: status differs outside known exceptions`);
-    assert(a.stderr.equals(other.stderr), `${label}: status stderr differs`);
-  }
-  checkClean();
-
-  const repoStore = join(store, repo);
-  assert.equal(readFileSync(join(repoStore, 'newest'), 'utf8').trim(), generation, 'checkout did not select the published base');
-  const baseDir = join(repoStore, 'bases', generation);
-  const manifest = json(join(baseDir, 'manifest.json'));
-  assert.equal(manifest.commit, commit, 'base built from the wrong commit');
-  assert.equal(manifest.generation, generation, 'base manifest did not match the published generation');
-  assert.equal(manifest.repo, repo, 'base manifest belongs to the wrong repository');
-  const baseDb = join(baseDir, 'codegraph.db');
-  assert(!existsSync(`${baseDb}-wal`) && !existsSync(`${baseDb}-shm`), 'published base has WAL sidecars');
-  const overlayDir = shared.status.indexPath;
-  const overlayNames = readdirSync(overlayDir).filter((name) => /^overlay-.+\.db$/.test(name));
-  assert.equal(overlayNames.length, 1, 'shared checkout must have exactly one overlay database');
-  assert(!existsSync(join(overlayDir, 'codegraph.db')), 'shared checkout left a standalone database');
-  const overlayAllocated = allocated(overlayDir, arms[2]);
-  const baseAllocated = allocated(baseDb, arms[2]);
-  const oracleDb = join(a.status.indexPath, 'codegraph.db');
-  const withinAllocationBudget = (bytes) => assert(bytes <= 8 * MiB, `c-r1: ${bytes} local allocated bytes exceed 8 MiB`);
-  if (options.fixture === 'full') {
-    const freshAllocated = allocated(a.status.indexPath, arms[0]);
-    assert.throws(() => withinAllocationBudget(freshAllocated), { message: /^c-r1:/ });
-    console.log(`Standalone allocation control: ${freshAllocated} B exceeds the shared limit`);
-  }
-  withinAllocationBudget(overlayAllocated);
-  console.log(`c-r1: overlay allocated=${overlayAllocated} B; base database allocated=${baseAllocated} B`);
-
-  const expected = new DatabaseSync(oracleDb, { readOnly: true });
-  const second = new DatabaseSync(join(b.status.indexPath, 'codegraph.db'), { readOnly: options.fixture === 'full' });
-  const attached = DatabaseConnection.openShared(join(overlayDir, overlayNames[0]), baseDb);
-  try {
-    const schema = (db, name) => db.prepare(`SELECT version, description FROM ${name}.schema_versions ORDER BY version`).all();
-    const sharedDb = attached.getDb();
-    assert.equal(sharedDb.prepare('PRAGMA base.journal_mode').get().journal_mode, 'delete', 'published base must use rollback journaling');
-    assert.deepEqual(schema(expected, 'main'), schema(second, 'main'), 'fresh oracle schema version mismatch');
-    assert.deepEqual(schema(expected, 'main'), schema(sharedDb, 'base'), 'base schema version mismatch');
-    if (options.fixture === 'sparse') checkRowControls(expected, second);
-    compareRows(expected, second, 'main', 'fresh oracles');
-    const counts = compareRows(expected, sharedDb, 'temp', 'shared vs fresh');
-    for (const table of [...Object.keys(counts), 'mask_path', 'mask_node', 'mask_edge', 'mask_ref']) {
-      assert.equal(sharedDb.prepare(`SELECT count(*) AS n FROM main.${table}`).get().n, 0, `shared init wrote physical ${table} rows`);
-    }
-    for (const [field, table] of [['fileCount', 'files'], ['nodeCount', 'nodes'], ['edgeCount', 'edges']]) {
-      assert.equal(shared.status[field], counts[table], `status ${field} differs from compared rows`);
-    }
-    console.log(`Logical row parity: ${JSON.stringify(counts)}`);
-    const samples = readSamples(options, expected);
-    checkPointPlans(sharedDb, QueryBuilder, samples[0], baseDb);
-    compareCli(cli, scratch, arms, samples, options['c-r6']);
-  } finally {
-    attached.close();
-    second.close();
-    expected.close();
-  }
-  checkClean();
-  if (options.fixture === 'sparse') {
-    const checkout = arms[2].cwd;
-    const edited = join(checkout, 'src', 'core.ts');
-    const source = readFileSync(edited);
-    const args = ['query', 'fixtureAnchor', '--json'];
-    const before = run(cli, args, arms[2]);
-    assert(JSON.parse(before.stdout).some(hit => hit.node.name === 'fixtureAnchor'));
-    try {
-      const changed = source.toString('utf8').replaceAll('fixtureAnchor', 'changedAnchor');
-      assert(changed !== source.toString('utf8'), 'control must change the indexed symbol');
-      writeFileSync(edited, changed);
-      const beforeSync = run(cli, args, arms[2]);
-      assert.deepEqual(beforeSync.stdout, before.stdout, 'an edit not yet verified by sync still uses the last graph');
-      const refusal = run(cli, ['sync'], arms[2], { permitFailure: true });
-      assert.equal(refusal.status, 1);
-      const reason = 'needs-rebase: Checkout input differs from the base: src/core.ts';
-      assert(`${refusal.stdout}${refusal.stderr}`.includes(reason));
-      const after = run(cli, args, arms[2], { permitFailure: true });
-      assert.equal(after.status, 1);
-      assert(`${after.stdout}${after.stderr}`.includes(reason));
-      const refusedStatus = JSON.parse(run(cli, ['status', '--json'], arms[2]).stdout);
-      assert.equal(refusedStatus.state, 'needs-rebase');
-      assert.equal(refusedStatus.differences, null);
-      assert.equal(refusedStatus.refusal, 'Checkout input differs from the base: src/core.ts');
-    } finally {
-      writeFileSync(edited, source);
-    }
-    run(cli, ['sync'], arms[2]);
-    const recovered = run(cli, args, arms[2]);
-    assert.deepEqual(recovered.stdout, before.stdout);
-    assert.deepEqual(recovered.stderr, before.stderr);
-    assert.equal(JSON.parse(run(cli, ['status', '--json'], arms[2]).stdout).state, 'ready');
-    checkClean();
-  }
-}
 
 try {
-  main();
+  await runHarness({ run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples, checkPointPlans, compareCli, branch });
 } catch (error) {
   console.error(error.stack ?? error);
   process.exitCode = 1;

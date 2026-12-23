@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { applyEdits, editableFiles, fileDifferences, transplantPullRequest } from './fixtures.mjs';
+import { compareRows } from './rows.mjs';
+
+const MiB = 1024 * 1024;
+
+export function allocationBudget(bytes, base, differences) {
+  assert(Number.isSafeInteger(differences) && differences >= 0 && differences <= 100, 'UNKNOWN: c-r1 invalid difference population');
+  assert(Number.isSafeInteger(bytes) && bytes > 0 && Number.isSafeInteger(base) && base > 0, 'UNKNOWN: c-r1 missing allocation');
+  const limit = differences ? base / 20 : 8 * MiB;
+  assert(bytes <= limit, `c-r1: ${bytes} allocated bytes exceed ${limit} at ${differences} differences`);
+}
+
+export function expectParses(checkout, actual, expected, label) {
+  const paths = [...expected].sort();
+  assert.deepEqual(actual.map(path => path.slice(checkout.length + 1)).sort(), paths, `${label}: unexpected parser-entry paths`);
+  assert(actual.every(path => path.startsWith(`${checkout}/`)), `${label}: parser-entry path outside checkout`);
+}
+
+function editThirty(manifest, checkout) {
+  const paths = editableFiles(manifest, checkout).slice(0, 30);
+  applyEdits(checkout, paths.slice(0, 29));
+  rmSync(join(checkout, paths[29]));
+  return new Map(paths.map((file, i) => [file, i < 29 ? 'M' : 'D']));
+}
+
+export function checkInitWithSealedBase(ctx, base) {
+  const { arm, checkout, init, measure, readShared, setRevision, scratch } = ctx;
+  assert(measure, 'UNKNOWN: c-r3 requires a delegated I/O cgroup');
+  const unchanged = arm('sealed-unchanged', base.store);
+  const zero = init(unchanged, 'sealed-unchanged', true);
+  const status = readShared(unchanged);
+  assert.equal(status.generation, base.manifest.generation);
+  assert.equal(status.differences, 0);
+  const differences = editThirty(base.manifest, checkout);
+  const target = arm('sealed-thirty', base.store);
+  const changed = init(target, 'sealed-thirty', true);
+  assert(changed.writes > 0n && changed.device === zero.device, 'UNKNOWN: the exercised 30-difference arm did not validate I/O accounting');
+  assert.equal(readShared(target).differences, 30);
+  const paths = [...differences].filter(([, type]) => type !== 'D').map(([path]) => path);
+  assert.throws(() => expectParses(checkout, changed.paths, [], 'changed trace control'), { message: /^changed trace control:/ });
+  expectParses(checkout, changed.paths, paths, '30 differences');
+  expectParses(checkout, zero.paths, [], 'unchanged');
+  assert(zero.seconds <= 60, 'c-r3: unchanged init exceeded 60 seconds');
+  assert(zero.writes <= BigInt(64 * MiB), 'c-r3: unchanged init exceeded 64 MiB of writes');
+  writeFileSync(join(scratch, 'sealed-thirty.differences.json'), JSON.stringify([...differences]));
+  setRevision(base.manifest.commit);
+}
+
+export function checkAllocationAndParsing(ctx, base, zero) {
+  const { arm, checkout, scenario, init, setRevision, run, fixture, allocated, readShared, scratch, measure } = ctx;
+  const { manifest, database } = base;
+  const size = allocated(database, zero);
+  const verifyAllocation = (state, differenceCount, label) => {
+    const bytes = allocated(state.indexPath, zero);
+    allocationBudget(bytes, size, differenceCount);
+    console.log(`c-r1 ${label}: differences=${differenceCount} localAllocated=${bytes} baseAllocated=${size}`);
+  };
+  const zeroInit = init(zero, 'unchanged', Boolean(measure));
+  const zeroStatus = readShared(zero);
+  assert.equal(zeroStatus.differences, 0);
+  if (fixture === 'full') assert.equal(zeroStatus.generation, manifest.generation);
+  if (measure) assert(zeroInit.writes <= BigInt(64 * MiB), 'c-r3: unchanged init exceeded 64 MiB of writes');
+  const planted = arm('allocation-control');
+  const full = init(planted, 'allocation-control', Boolean(measure));
+  assert(full.paths.length > 0, 'UNKNOWN: standalone parser control parsed no files');
+  assert.throws(() => expectParses(checkout, full.paths, [], 'full-parse control'), { message: /^full-parse control:/ });
+  expectParses(checkout, zeroInit.paths, [], 'unchanged');
+  assert(zeroInit.seconds <= 60, 'c-r3: unchanged init exceeded 60 seconds');
+  if (fixture === 'full') {
+    const controlBytes = allocated(join(checkout, planted.env.CODEGRAPH_DIR), planted);
+    assert.throws(() => allocationBudget(controlBytes, size, 0), { message: /^c-r1: / });
+    assert.throws(() => allocationBudget(size, size, 100), { message: /^c-r1: / });
+    if (measure) assert(full.writes > 0n && full.device === zeroInit.device, 'UNKNOWN: fresh control did not validate writeback accounting');
+    else console.log('UNKNOWN: c-r3 write bytes not measured in graph mode; run the sealed init check');
+  }
+  verifyAllocation(zeroStatus, 0, 'unchanged');
+  if (fixture !== 'full') return;
+
+  const editable = editableFiles(manifest, checkout);
+  const declared = new Set(manifest.files.map(({ path }) => path));
+  assert(declared.has(scenario.highFanIn), `UNKNOWN: high-fan-in file ${scenario.highFanIn} is not indexed`);
+  const baseDb = new DatabaseSync(database, { readOnly: true });
+  try {
+    const { n } = baseDb.prepare(`SELECT COUNT(DISTINCT src.file_path) AS n FROM nodes dst
+      JOIN edges e ON e.target = dst.id AND e.kind = 'imports' JOIN nodes src ON src.id = e.source
+      WHERE dst.file_path = ? AND src.file_path <> dst.file_path`).get(scenario.highFanIn);
+    assert(n >= 10, `UNKNOWN: high-fan-in fixture ${scenario.highFanIn} has only ${n} indexed importer files`);
+  } finally { baseDb.close(); }
+  const fixtures = [
+    ['thirty', () => editThirty(manifest, checkout)],
+    ['hundred', () => {
+      const paths = editable.slice(0, 100);
+      applyEdits(checkout, paths);
+      return new Map(paths.map(file => [file, 'M']));
+    }],
+    ['high-fan-in', () => {
+      applyEdits(checkout, [scenario.highFanIn]);
+      return new Map([[scenario.highFanIn, 'M']]);
+    }],
+    ...scenario.pullRequests.map(pr => [`pr-${pr.number}`, () => {
+      transplantPullRequest(pr, checkout, ctx.git, ctx.blob);
+      return null;
+    }]),
+  ];
+  for (const [label, mutate] of fixtures) {
+    const candidate = arm(`accept-${label}`, base.store);
+    const oracle = arm(`oracle-${label}`);
+    const expected = mutate();
+    const changed = init(candidate, label, label === 'thirty' && Boolean(measure));
+    const status = readShared(candidate);
+    if (expected) assert.equal(status.differences, expected.size, `${label}: wrong indexed difference count`);
+    let independentlyMeasured = expected;
+    if (!expected || label === 'thirty') {
+      const control = init(oracle, `oracle-${label}`, false);
+      const db = new DatabaseSync(join(checkout, oracle.env.CODEGRAPH_DIR, 'codegraph.db'), { readOnly: true });
+      try { independentlyMeasured = fileDifferences(manifest.files, db); } finally { db.close(); }
+      assert(independentlyMeasured.size > 0, `UNKNOWN: ${label} enumerated no indexed differences`);
+      if (expected) assert.deepEqual(independentlyMeasured, expected);
+      if (label === 'thirty') {
+        const parseable = [...independentlyMeasured].filter(([, kind]) => kind !== 'D').map(([file]) => file);
+        assert.throws(() => expectParses(checkout, control.paths, parseable, 'parse-all-on-delta control'),
+          { message: /^parse-all-on-delta control:/ });
+        expectParses(checkout, changed.paths, parseable, '30 differences');
+      }
+      rmSync(join(checkout, oracle.env.CODEGRAPH_DIR), { recursive: true });
+    }
+    assert.equal(status.differences, independentlyMeasured.size, `${label}: difference count differs from oracle`);
+    writeFileSync(join(scratch, `${label}.differences.json`), JSON.stringify([...independentlyMeasured].sort()));
+    verifyAllocation(status, independentlyMeasured.size, label);
+    rmSync(status.indexPath, { recursive: true });
+    setRevision(manifest.commit, { clean: true });
+  }
+}
+
+export function historicalControl(ctx, expectedTo) {
+  const { run, arm, setRevision, legacyCli, scratch, checkout, source, env, from } = ctx;
+  const legacy = arm('legacy-164');
+  const oracle = arm('legacy-164-fresh');
+  assert.match(run(legacyCli, ['--version'], legacy).stdout.toString().trim(), /^(?:codegraph(?: version)?\s+)?v?1\.6\.4$/i);
+  const donor = join(scratch, 'legacy-donor');
+  run('git', ['worktree', 'add', '--detach', donor, from], { cwd: source, env });
+  run(legacyCli, ['init', '--yes', '--local-only'], { ...legacy, cwd: donor });
+  const oldState = join(donor, legacy.env.CODEGRAPH_DIR);
+  assert(existsSync(join(oldState, 'codegraph.db')) && !existsSync(join(oldState, 'codegraph.db-wal')),
+    'UNKNOWN: historical donor has no closed database');
+  run('cp', ['-a', '--reflink=auto', '--', oldState, join(checkout, legacy.env.CODEGRAPH_DIR)], legacy);
+  setRevision(expectedTo);
+  run(legacyCli, ['sync'], legacy);
+  run(legacyCli, ['init', '--yes', '--local-only'], oracle);
+  const db = new DatabaseSync(join(checkout, oracle.env.CODEGRAPH_DIR, 'codegraph.db'), { readOnly: true });
+  try {
+    db.prepare('ATTACH DATABASE ? AS copied').run(join(checkout, legacy.env.CODEGRAPH_DIR, 'codegraph.db'));
+    const fields = 'source,target,kind,line,col';
+    const diff = (a, b) => db.prepare(`SELECT * FROM (SELECT ${fields} FROM ${a}.edges EXCEPT SELECT ${fields} FROM ${b}.edges)`).all();
+    for (const [table, cols] of [['files', 'path,content_hash'], ['nodes', 'id']]) {
+      for (const [a, b] of [['main', 'copied'], ['copied', 'main']]) {
+        assert(!db.prepare(`SELECT ${cols} FROM ${a}.${table} EXCEPT SELECT ${cols} FROM ${b}.${table}`).get(),
+          `historical fixture diverged in ${table} before edge comparison`);
+      }
+    }
+    const missing = diff('main', 'copied');
+    assert.equal(missing.length, 24, 'historical fixture must reproduce 24 fresh-only edges');
+    assert.equal(diff('copied', 'main').length, 0);
+    assert.equal(db.prepare('SELECT (SELECT count(*) FROM copied.unresolved_refs)-(SELECT count(*) FROM main.unresolved_refs) AS n').get().n, 24);
+    assert.throws(() => compareRows(db, db, 'copied', 'historical control', { only: ['edges'] }), { message: /^historical control: edges payload mismatch/ });
+    writeFileSync(join(scratch, 'historical-24-edges.json'), JSON.stringify(missing));
+    console.log('c-r2 historical 1.6.4 control: 24 missing edges and 24 extra unresolved references rejected');
+  } finally { db.close(); }
+}

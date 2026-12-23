@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 const tables = {
   files: { exclude: ['modified_at', 'indexed_at'], json: ['errors'] },
@@ -43,33 +46,126 @@ function* stableRows(db, schema, table, names, json) {
   for (const payload of payloads.sort()) yield [key, payload];
 }
 
-export function compareRows(expected, actual, schema, label) {
+function rowOrder([aKey, aPayload], [bKey, bPayload]) {
+  if (aKey !== bKey) {
+    const a = JSON.parse(aKey), b = JSON.parse(bKey);
+    for (let i = 0; i < a.length; i++) {
+      const left = a[i], right = b[i];
+      if (left === right) continue;
+      if (left === null || right === null) return left === null ? -1 : 1;
+      if (typeof left === 'number' && typeof right === 'number') return left - right;
+      if (typeof left === 'number' || typeof right === 'number') return typeof left === 'number' ? -1 : 1;
+      assert(typeof left === 'string' && typeof right === 'string', 'UNKNOWN: non-scalar logical row key');
+      const order = Buffer.compare(Buffer.from(left), Buffer.from(right));
+      if (order) return order;
+    }
+  }
+  return aPayload === bPayload ? 0 : aPayload < bPayload ? -1 : 1;
+}
+
+export function compareRows(expected, actual, schema, label, { only = Object.keys(tables), zero = [] } = {}) {
   const counts = {};
-  for (const [table, { exclude, json }] of Object.entries(tables)) {
+  for (const table of only) {
+    const { exclude, json } = tables[table];
     const names = columns(expected, 'main', table).filter((name) => !exclude.includes(name));
     const other = columns(actual, schema, table).filter((name) => !exclude.includes(name));
     assert.deepEqual(other.sort(), [...names].sort(), `${label}: ${table} schema`);
     const a = stableRows(expected, 'main', table, names, json);
     const b = stableRows(actual, schema, table, names, json);
-    let count = 0;
+    let count = 0, expectedOnly = 0, actualOnly = 0;
     try {
-      for (;;) {
-        const left = a.next();
-        const right = b.next();
-        if (left.done && right.done) break;
-        if (left.done || right.done || left.value[0] !== right.value[0] || left.value[1] !== right.value[1]) {
-          throw new Error(`${label}: ${table} payload mismatch at sorted row ${count + 1}`);
-        }
-        count++;
+      let left = a.next(), right = b.next();
+      while (!left.done || !right.done) {
+        const order = left.done ? 1 : right.done ? -1 : rowOrder(left.value, right.value);
+        if (order < 0) expectedOnly++;
+        else if (order > 0) actualOnly++;
+        else count++;
+        if (order <= 0) left = a.next();
+        if (order >= 0) right = b.next();
       }
     } finally {
       a.return();
       b.return();
     }
-    assert(count > 0, `UNKNOWN: ${label} enumerated no ${table} rows`);
+    assert(!expectedOnly && !actualOnly, `${label}: ${table} payload mismatch: ${expectedOnly} expected-only, ${actualOnly} actual-only`);
+    assert(count > 0 || zero.includes(table), `UNKNOWN: ${label} enumerated no ${table} rows`);
     counts[table] = count;
   }
   return counts;
+}
+
+export function checkOrigins(db, schema, label) {
+  assert(['main', 'temp'].includes(schema));
+  for (const [child, key, parent, column] of [
+    ['nodes', 'file_path', 'files', 'path'],
+    ['edges', 'source', 'nodes', 'id'],
+    ['edges', 'target', 'nodes', 'id'],
+    ['unresolved_refs', 'from_node_id', 'nodes', 'id'],
+    ['unresolved_refs', 'file_path', 'files', 'path'],
+  ]) {
+    const orphan = db.prepare(`SELECT 1 FROM ${schema}.${child} c WHERE NOT EXISTS (
+      SELECT 1 FROM ${schema}.${parent} p WHERE p.${column} = c.${key}) LIMIT 1`).get();
+    assert(!orphan, `${label}: ${child}.${key} has an invisible ${parent} origin`);
+  }
+}
+
+export function comparePhaseSnapshots(expected, actual) {
+  const phases = ['0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db'];
+  for (const dir of [expected, actual]) {
+    assert.deepEqual(readdirSync(dir).filter(file => file.endsWith('.db')).sort(), phases,
+      `UNKNOWN: incomplete phase snapshots in ${dir}`);
+  }
+  for (const phase of phases) {
+    const a = new DatabaseSync(join(expected, phase), { readOnly: true });
+    const b = new DatabaseSync(join(actual, phase), { readOnly: phase !== phases[0] && phase !== phases.at(-1) });
+    try {
+      if (phase === phases[0]) checkMutation(a, b, 'unresolved_refs',
+        "UPDATE unresolved_refs SET reference_name = reference_name || 'control' WHERE id = (SELECT min(id) FROM unresolved_refs)");
+      if (phase === phases.at(-1)) checkParkedReference(a, b, join(actual, phases[0]));
+      console.log(`c-r2 phase ${phase}: ${JSON.stringify(compareRows(a, b, 'main', phase))}`);
+    } finally {
+      b.close();
+      a.close();
+    }
+  }
+}
+
+function checkParkedReference(expected, control, rawPath) {
+  control.prepare('ATTACH DATABASE ? AS raw').run(rawPath);
+  control.exec('BEGIN');
+  try {
+    const retained = control.prepare(`SELECT e.id AS edge, r.id AS ref FROM edges e
+      JOIN raw.unresolved_refs r ON r.from_node_id=e.source AND r.line=e.line AND r.col=e.col
+      WHERE e.kind='calls' AND r.reference_kind='calls'
+        AND NOT EXISTS (SELECT 1 FROM unresolved_refs p WHERE p.from_node_id=r.from_node_id
+          AND p.line=r.line AND p.col=r.col AND p.reference_name=r.reference_name AND p.reference_kind=r.reference_kind)
+      LIMIT 1`).get();
+    assert(retained, 'UNKNOWN: no retained edge matched its original resolved reference');
+    assert.equal(control.prepare('DELETE FROM main.edges WHERE id=?').run(retained.edge).changes, 1);
+    const columns = control.prepare('PRAGMA main.table_info(unresolved_refs)').all()
+      .map(({ name }) => name).filter(name => name !== 'id');
+    assert.equal(control.prepare(`INSERT INTO main.unresolved_refs (${columns.map(quote).join(',')})
+      SELECT ${columns.map(name => name === 'status' ? "'failed'" : quote(name)).join(',')}
+      FROM raw.unresolved_refs WHERE id=?`).run(retained.ref).changes, 1);
+    for (const table of ['edges', 'unresolved_refs']) {
+      assert.throws(() => compareRows(expected, control, 'main', 'parked reference control', { only: [table] }),
+        { message: new RegExp(`^parked reference control: ${table} payload mismatch`) });
+    }
+  } finally {
+    control.exec('ROLLBACK; DETACH DATABASE raw');
+  }
+}
+
+function checkMutation(expected, db, table, mutation) {
+  db.exec('BEGIN');
+  try {
+    assert.equal(db.prepare(mutation).run().changes, 1, `UNKNOWN: ${table} control changed no row`);
+    assert.throws(() => compareRows(expected, db, 'main', 'control', { only: [table] }), {
+      message: new RegExp(`^control: ${table} payload mismatch`),
+    });
+  } finally {
+    db.exec('ROLLBACK');
+  }
 }
 
 export function checkRowControls(expected, control) {
@@ -78,14 +174,6 @@ export function checkRowControls(expected, control) {
     ['edges', 'DELETE FROM edges WHERE id = (SELECT min(id) FROM edges)'],
     ['unresolved_refs', "UPDATE unresolved_refs SET candidates = '[\"control\"]' WHERE id = (SELECT min(id) FROM unresolved_refs)"],
   ]) {
-    control.exec('BEGIN');
-    try {
-      assert.equal(control.prepare(mutation).run().changes, 1, `UNKNOWN: ${table} control changed no row`);
-      assert.throws(() => compareRows(expected, control, 'main', 'control'), {
-        message: new RegExp(`^control: ${table} payload mismatch`),
-      });
-    } finally {
-      control.exec('ROLLBACK');
-    }
+    checkMutation(expected, control, table, mutation);
   }
 }

@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { applyEdits, editableFiles, fileDifferences } from './fixtures.mjs';
+
+const init = ['init', '--yes', '--local-only'];
+const preload = fileURLToPath(new URL('./stock-profile.cjs', import.meta.url));
+
+function median(samples) {
+  assert.equal(samples.length, 5, 'UNKNOWN: c-r9 requires five trials');
+  assert(samples.every(value => Number.isFinite(value) && value > 0), 'UNKNOWN: invalid sync timing');
+  return samples.toSorted((a, b) => a - b)[2];
+}
+
+export function syncBudget(stock, shared) {
+  const stockMedian = median(stock);
+  const sharedMedian = median(shared);
+  assert(sharedMedian <= stockMedian, `c-r9: shared median ${sharedMedian}s exceeds stock ${stockMedian}s`);
+  return { stockMedian, sharedMedian };
+}
+
+function collectProfile(run, scratch, label, cli, arm, shared) {
+  const trace = join(scratch, `${label}.phases.jsonl`);
+  const io = join(scratch, `${label}.io`);
+  writeFileSync(trace, '', { flag: 'wx' });
+  const env = { ...arm.env, CODEGRAPH_TRACE_SHARED_PHASES: trace };
+  if (!shared) Object.assign(env, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, CODEGRAPH_SYNTH_TIMINGS: 'all' });
+  // Linux folds waited children's I/O into the shell's counters. Read after the
+  // wait, while the PID still exists; nothing else in this shell writes files.
+  const result = run('sh', ['-c', 'output=$1; shift; "$@"; rc=$?; cat /proc/$$/io > "$output"; exit "$rc"',
+    'measure-codegraph', io, cli, 'sync'], { ...arm, env });
+  const writeBytes = Number(/^write_bytes: (\d+)$/m.exec(readFileSync(io, 'utf8'))?.[1]);
+  const text = readFileSync(trace, 'utf8');
+  assert(text && text.endsWith('\n'), `UNKNOWN: ${label} produced no complete phase trace`);
+  const phases = text.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert(phases.every(({ phase, wallMs, cpuMicros }) => typeof phase === 'string' &&
+    Number.isFinite(wallMs) && wallMs >= 0 && Number.isFinite(cpuMicros) && cpuMicros >= 0), `${label}: malformed phase timings`);
+  for (const name of shared ? ['hashing', 'parse', 'resolve-and-link', 'publication'] : ['hashing', 'stock-total']) {
+    assert(phases.some(({ phase }) => phase === name), `UNKNOWN: ${label} did not measure ${name}`);
+  }
+  const peak = (field) => {
+    const values = phases.flatMap(record => record[field] === undefined ? [] : [record[field]]);
+    assert(values.length && values.every(value => Number.isSafeInteger(value) && value >= 0), `UNKNOWN: ${label} did not measure ${field}`);
+    return Math.max(...values);
+  };
+  assert(Number.isSafeInteger(writeBytes) && writeBytes > 0, `UNKNOWN: ${label} has no process-tree write_bytes`);
+  const metrics = { label, wallSeconds: result.seconds, writeBytes, peakStagingBytes: peak('peakStagingBytes'),
+    peakWalBytes: peak('peakWalBytes'), phases };
+  console.log(`performance ${JSON.stringify(metrics)}`);
+  return metrics;
+}
+
+export function runPerformance(ctx) {
+  const { run, cli, stockCli, checkout, scratch, scenario, from, setRevision, arm, buildBase, readShared, measureFirst } = ctx;
+  const stockVersion = run(stockCli, ['--version'], arm('stock-version')).stdout.toString().trim();
+  assert.match(stockVersion, /^(?:codegraph(?: version)?\s+)?v?1\.6\.7$/i, 'stock timing requires unmodified upstream 1.6.7');
+  const latest = buildBase(from, 'newest');
+  const cases = [['newest', latest], ['main-15m', () => buildBase(scenario.delta, 'delta')]];
+  if (!measureFirst) cases.push(['old-pinned', () => buildBase(scenario.old, 'old')]);
+
+  const summaries = [];
+  const record = summary => {
+    const record = { repo: ctx.repo, base: from, ...summary };
+    summaries.push(record);
+    console.log(`performance decision ${JSON.stringify(record)}`);
+    if (measureFirst) writeFileSync(join(scratch, 'measure-first-summary.json'), JSON.stringify(summaries));
+  };
+  const thresholds = [];
+  for (const [kind, seed] of cases) {
+    const base = typeof seed === 'function' ? seed() : seed;
+    const start = base.manifest.commit;
+    setRevision(start);
+    const shared = arm(`performance-${kind}-shared`, base.store);
+    const stock = arm(`performance-${kind}-stock`);
+    run(cli, init, shared);
+    run(stockCli, init, stock);
+    const stockDb = join(checkout, stock.env.CODEGRAPH_DIR, 'codegraph.db');
+    const checkStock = (wanted) => {
+      const db = new DatabaseSync(stockDb, { readOnly: true });
+      try {
+        const actual = fileDifferences(base.manifest.files, db);
+        if (wanted) assert.deepEqual([...actual.keys()].sort(), [...wanted].sort(), `stock indexed the wrong edits for ${kind}`);
+        return actual;
+      } finally {
+        db.close();
+      }
+    };
+    const originalGeneration = base.manifest.generation;
+    if (kind === 'old-pinned') {
+      ctx.publishNewest(base, latest);
+      assert.equal(readFileSync(join(base.repoDir, 'newest'), 'utf8').trim(), latest.manifest.generation);
+    }
+    const latestFiles = new Map(latest.manifest.files.map(({ path, contentHash }) => [path, contentHash]));
+    const unchanged = new Set(base.manifest.files.filter(({ path, contentHash }) => latestFiles.get(path) === contentHash).map(({ path }) => path));
+    if (kind === 'old-pinned') {
+      const different = base.manifest.files.filter(({ path, contentHash }) => latestFiles.get(path) !== contentHash).length;
+      assert(different > 0 || latestFiles.size > unchanged.size, 'UNKNOWN: newest would not add differences to old-pinned checkout');
+    }
+    const paths = kind === 'main-15m' ? [] : editableFiles(base.manifest, checkout, unchanged);
+    const checkMode = (count) => {
+      const status = readShared(shared);
+      assert.equal(status.generation, originalGeneration, `${kind} sync rebased onto another generation`);
+      assert.equal(status.differences, count, `${kind} sync indexed the wrong number of differences`);
+    };
+    const reset = () => {
+      setRevision(start);
+      run(cli, ['sync'], shared);
+      run(stockCli, ['sync'], stock);
+      checkStock([]);
+      checkMode(0);
+    };
+    checkStock([]);
+    checkMode(0);
+    if (kind === 'main-15m') {
+      setRevision(from);
+      const overlay = collectProfile(run, scratch, `${kind}-shared`, cli, shared, true);
+      const baseline = collectProfile(run, scratch, `${kind}-stock`, stockCli, stock, false);
+      const changed = checkStock();
+      assert(changed.size > 0, 'UNKNOWN: 15-minute main delta has no indexed differences');
+      checkMode(changed.size);
+      writeFileSync(join(scratch, `${kind}-differences.json`), JSON.stringify([...changed].sort()));
+      record({ kind, from: start, to: from, changed: changed.size, sharedSeconds: overlay.wallSeconds,
+        stockSeconds: baseline.wallSeconds, overThirtyMinutes: overlay.wallSeconds > 1800 });
+      continue;
+    }
+    for (const n of measureFirst ? [1, 30] : [1, 10, 30]) {
+      const edited = paths.slice(0, n);
+      if (measureFirst) {
+        applyEdits(checkout, edited, 'profile');
+        const overlay = collectProfile(run, scratch, `${kind}-${n}-shared`, cli, shared, true);
+        const baseline = collectProfile(run, scratch, `${kind}-${n}-stock`, stockCli, stock, false);
+        checkMode(n);
+        checkStock(edited);
+        record({ kind: `${n}-file`, edited, sharedSeconds: overlay.wallSeconds, stockSeconds: baseline.wallSeconds,
+          slowerThanStock: overlay.wallSeconds > baseline.wallSeconds });
+        reset();
+        continue;
+      }
+      const times = { stock: [], shared: [] };
+      for (let trial = 0; trial < 5; trial++) {
+        applyEdits(checkout, edited, `trial-${trial}`);
+        for (const name of trial % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
+          const result = name === 'shared' ? run(cli, ['sync'], shared) : run(stockCli, ['sync'], stock);
+          times[name].push(result.seconds);
+        }
+        checkMode(n);
+        checkStock(edited);
+        reset();
+      }
+      syncBudget(times.stock, times.stock);
+      assert.throws(() => syncBudget(times.stock, times.stock.map(seconds => seconds + median(times.stock))),
+        { message: /^c-r9: shared median/ });
+      console.log(`c-r9 ${kind} ${n}: ${JSON.stringify(times)}; added-stock-median control rejected`);
+      thresholds.push([kind, n, times]);
+    }
+  }
+  console.log(`performance summary ${JSON.stringify(summaries)}`);
+  if (measureFirst) return;
+  const failures = [];
+  for (const [kind, n, times] of thresholds) {
+    try {
+      console.log(`c-r9 ${kind} ${n}: ${JSON.stringify(syncBudget(times.stock, times.shared))}`);
+    } catch (error) {
+      failures.push(`${kind} ${n}: ${error.message}`);
+    }
+  }
+  assert(!failures.length, failures.join('\n'));
+}
