@@ -16,6 +16,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
+import { createParseTraceOnce } from './parse-trace';
 import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
@@ -11029,9 +11030,12 @@ export function extractFromSource(
   filePath: string,
   source: string,
   language?: Language,
-  frameworkNames?: string[]
+  frameworkNames?: string[],
+  onParse = createParseTraceOnce(filePath)
 ): ExtractionResult {
   const detectedLanguage = language || detectLanguage(filePath, source);
+  const fileLevelOnly = isFileLevelOnlyLanguage(detectedLanguage);
+  if (detectedLanguage !== 'unknown' && !fileLevelOnly) onParse?.();
   const fileExtension = path.extname(filePath).toLowerCase();
 
   let result: ExtractionResult;
@@ -11071,7 +11075,7 @@ export function extractFromSource(
     // CFML never spells one in source) stays `<anonymous>`.
     const extractor = new CfmlExtractor(filePath, source, detectedLanguage);
     result = extractor.extract();
-  } else if (isFileLevelOnlyLanguage(detectedLanguage)) {
+  } else if (fileLevelOnly) {
     // No symbol extraction at this stage — files are tracked at the file-record
     // level only. Framework extractors (Drupal routing yml, Spring `@Value`
     // resolution against application.yml/application.properties) run later and
@@ -11112,7 +11116,7 @@ export function extractFromSource(
     for (const fw of applicable) {
       if (!fw.extract) continue;
       try {
-        const fwResult = fw.extract(filePath, source);
+        const fwResult = fw.extract(filePath, source, onParse ?? undefined);
         pushAll(result.nodes, fwResult.nodes);
         pushAll(result.unresolvedReferences, fwResult.references);
       } catch (err) {

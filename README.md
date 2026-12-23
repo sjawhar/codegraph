@@ -2,7 +2,7 @@
 
 # CodeGraph
 
-Already installed? Run `codegraph upgrade`
+This fork publishes archives for [sjawhar/dotfiles](https://github.com/sjawhar/dotfiles).
 
 Follow [@getcodegraph](https://x.com/getcodegraph) on X for updates.
 
@@ -84,28 +84,11 @@ Follow [@getcodegraph](https://x.com/getcodegraph) on X for updates.
 
 ### 1. Install the CLI
 
-**No Node.js required** — one command grabs the right build for your OS:
+Download the archive for your machine from the [fork's GitHub releases](https://github.com/sjawhar/codegraph/releases). Choose `darwin` for macOS or `linux` for Linux, and `arm64` for Apple Silicon or ARM Linux, or `x64` for Intel or AMD. Verify the archive against the release's `SHA256SUMS`, extract it, and add the extracted `bin/` directory to your `PATH`. The archive includes Node.js.
 
-```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh
+The fork does not publish Windows archives or npm packages. The upstream [install instructions](https://github.com/colbymchenry/codegraph#get-started) install upstream CodeGraph, not this fork.
 
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.ps1 | iex
-```
-
-<details>
-<summary><b>Already have Node? Use npm instead (works on any version)</b></summary>
-
-```bash
-npm i -g @colbymchenry/codegraph
-```
-
-<sub>CodeGraph bundles its own runtime — nothing to compile, no native build, works the same everywhere. The installer puts `codegraph` on your PATH but **doesn't change your current shell** — open a new terminal before the next step so the command resolves.</sub>
-
-<sub>**Upgrade any time** with `codegraph upgrade` — it detects how you installed (bundle, npm, or npx) and updates in place. Add `--check` to see if an update is available, or `codegraph upgrade <version>` to pin one. After an upgrade, `codegraph status` and your agent tell you when a project's index was built by an older version: run `codegraph index` there to rebuild it.</sub>
-
-</details>
+`codegraph upgrade` is disabled in the fork. If you use the dotfiles pin, update it to install a different fork release.
 
 ### 2. Wire up your agent(s)
 
@@ -115,7 +98,7 @@ In a **new terminal**, run the installer to connect CodeGraph to the agents you 
 codegraph install
 ```
 
-<sub>Detects and auto-configures Claude Code, Cursor, Codex CLI, opencode, Hermes Agent, Gemini CLI, Antigravity IDE, Kiro, GitHub Copilot (VS Code, Copilot CLI, JetBrains IDEs), IBM Bob, Factory Droid, Windsurf, Qwen Code, DeepSeek Harness, Grok Build, Kimi Code, Qoder CLI, and Pi — wiring the CodeGraph MCP server into each. **This is the step that connects CodeGraph to your agent;** installing the CLI in step 1 does not do it on its own. It only wires up your agent — it does **not** index any code; building each project's graph is the separate `codegraph init` in step 3. (Shortcut: `npx @colbymchenry/codegraph` downloads and runs this in one go.)</sub>
+<sub>`codegraph install` configures the CodeGraph MCP server for your selected agents. It does not index any code; run `codegraph init` in each project.</sub>
 
 ### 3. Initialize each project
 
@@ -399,12 +382,11 @@ Every bridge hop says how it got into the graph. A hop matched by a bridge resol
 ### 1. Run the Installer
 
 ```bash
-npx @colbymchenry/codegraph
+codegraph install
 ```
 
 The installer will:
 - Ask which agent(s) to configure — auto-detects installed ones from: **Claude Code**, **Cursor**, **Codex CLI**, **opencode**, **Hermes Agent**, **Gemini CLI**, **Antigravity IDE**, **Kiro**, **GitHub Copilot** (VS Code, Copilot CLI, JetBrains IDEs), **IBM Bob**, **Factory Droid**, **Windsurf**, **Qwen Code**, **DeepSeek Harness**, **Grok Build**, **Kimi Code**, **Qoder CLI**, and **Pi**
-- Prompt to install `codegraph` on your PATH (so agents can launch the MCP server)
 - Ask whether configs apply to all your projects or just this one
 - Write each chosen agent's MCP server config, plus a small marker-fenced CodeGraph section in the agent's instructions file (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md` / `QWEN.md`) — that's how subagents and non-MCP agents learn the `codegraph explore` command, since the MCP server's own guidance only reaches the main agent. Removed cleanly by `codegraph uninstall`.
 - Set up auto-allow permissions when Claude Code or Qwen Code is one of the targets
@@ -451,10 +433,7 @@ That's it — your agent will use CodeGraph tools automatically when a `.codegra
 <details>
 <summary><strong>Manual Setup (Alternative)</strong></summary>
 
-**Install globally:**
-```bash
-npm install -g @colbymchenry/codegraph
-```
+Install a fork archive as in [Get Started](#get-started), and put its `bin/` directory on your `PATH`.
 
 **Add to `~/.claude.json`:**
 ```json
@@ -561,7 +540,7 @@ codegraph affected [files...]     # Find test files affected by changes (see bel
 codegraph cycles [path]           # List circular imports between files (--json); exits 1 when there are any
 codegraph daemon                  # Manage background daemons — pick one to stop (alias: daemons)
 codegraph telemetry [on|off]      # Show or change anonymous usage telemetry
-codegraph upgrade [version]       # Update to the latest release (--check, --force)
+codegraph upgrade                 # Refuses self-updates; use the dotfiles pin
 codegraph version                 # Print the installed version (also -v, --version)
 codegraph help [command]          # Show help, optionally for one command
 ```
@@ -800,46 +779,17 @@ full data-handling story.
 
 ## Verified releases
 
-Every artifact is built and published by the public
-[Release workflow](.github/workflows/release.yml) — never from a laptop — and
-carries cryptographic proof of it:
+The [Release workflow](.github/workflows/release.yml) publishes the bundles and `SHA256SUMS`, with [signed build attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations). Verify a downloaded bundle with the GitHub command-line tool:
 
-- **npm packages** are published via [trusted publishing](https://docs.npmjs.com/trusted-publishers)
-  (OIDC — no long-lived npm tokens exist that could be stolen) with
-  [provenance attestations](https://docs.npmjs.com/generating-provenance-statements)
-  linking every version to the exact commit and workflow run that built it.
-  Verify what's installed:
+```bash
+gh attestation verify codegraph-darwin-arm64.tar.gz -R sjawhar/codegraph
+```
 
-  ```bash
-  npm audit signatures
-  ```
-
-- **GitHub Release bundles** (and `SHA256SUMS`) carry signed
-  [build attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations)
-  (SLSA v1.0 Build Level 2). Verify any downloaded bundle:
-
-  ```bash
-  gh attestation verify codegraph-darwin-arm64.tar.gz -R colbymchenry/codegraph
-  ```
-
-- **The bundled Node.js runtime** is checked against the SHA-256 checksums
-  nodejs.org publishes before it goes into a bundle.
-
-Releases published before July 2026 predate this pipeline and don't carry
-attestations.
+The workflow also checks the bundled Node.js runtime against the checksums nodejs.org publishes.
 
 ## Supported Platforms
 
-Every release ships a self-contained build (bundled Node runtime — nothing to
-compile) for all three desktop OSes, on both Intel/AMD (x64) and ARM (arm64):
-
-| Platform | Architectures | Install |
-|----------|---------------|---------|
-| Windows | x64, arm64 | PowerShell installer or npm |
-| macOS | x64, arm64 | shell installer or npm |
-| Linux | x64, arm64 | shell installer or npm |
-
-See [Get Started](#get-started) for the one-line install commands.
+Fork releases include self-contained builds for macOS and Linux, both on x64 and arm64. See [Get Started](#get-started) for archive installation.
 
 ## Supported Agents
 
@@ -974,7 +924,7 @@ Framework routing is validated the same way, on a canonical app per framework: E
 
 **MCP hits `database is locked`** — current builds shouldn't: CodeGraph bundles its own Node runtime and uses Node's built-in `node:sqlite` in WAL mode, where concurrent reads never block on a writer. If you still see it:
 
-- **You're on an old (pre-0.9) install.** Reinstall to get the bundled runtime — `curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh` (macOS/Linux), `irm https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.ps1 | iex` (Windows), or `npm i -g @colbymchenry/codegraph@latest`.
+- **Your build uses a system Node.js runtime.** Install a [fork archive](#get-started) to use its bundled runtime.
 - **`codegraph status` shows `Journal:` other than `wal`** — WAL couldn't be enabled on this filesystem (common on network shares and WSL2 `/mnt`), so reads can block on writes. Move the project (with its `.codegraph/` folder) onto a local disk.
 
 **MCP server not connecting** — Your agent starts the server itself, so you don't launch it by hand. Make sure the project is initialized and indexed (`codegraph status`) and that the path in your MCP config is correct. If it still won't connect, re-run `codegraph install` to rewrite the config.

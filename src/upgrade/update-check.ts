@@ -133,8 +133,8 @@ export function canonicalVersionTag(v: string): string | null {
 /** One user-facing sentence; every surface (stderr, instructions, status) shows this. */
 export function formatUpdateNotice(current: string, latest: string): string {
   return (
-    `CodeGraph ${latest} is available (this server is running ` +
-    `${current}). Update with \`codegraph upgrade\`.`
+    `Upstream CodeGraph ${latest} is available (this fork is based on ${current}). ` +
+    'This fork is pinned by sjawhar/dotfiles.'
   );
 }
 

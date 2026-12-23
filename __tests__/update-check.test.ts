@@ -50,12 +50,13 @@ describe('update check (#1243)', () => {
   });
 
   describe('notice', () => {
-    it('reports an available update and how to install it', async () => {
+    it('reports an upstream update without suggesting a self-update', async () => {
       const notice = await refreshUpdateCheck(deps());
       expect(notice).toBe(formatUpdateNotice('v1.4.0', 'v1.5.0'));
       expect(notice).toContain('v1.5.0');
       expect(notice).toContain('v1.4.0');
-      expect(notice).toContain('codegraph upgrade');
+      expect(notice).toContain('sjawhar/dotfiles');
+      expect(notice).not.toContain('codegraph upgrade');
     });
 
     it('is null when already on the latest version', async () => {
@@ -204,7 +205,8 @@ describe('update check (#1243)', () => {
       const out = initializeInstructions('BASE', formatUpdateNotice('1.4.0', 'v1.5.0'));
       expect(out.startsWith('BASE\n\n')).toBe(true);
       expect(out).toContain('v1.5.0');
-      expect(out).toContain('codegraph upgrade');
+      expect(out).toContain('sjawhar/dotfiles');
+      expect(out).not.toContain('codegraph upgrade');
       expect(out).toContain('do not run the upgrade yourself');
     });
   });

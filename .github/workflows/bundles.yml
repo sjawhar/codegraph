@@ -1,0 +1,84 @@
+name: Platform bundles
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
+      cache:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+cache-mode: read
+
+jobs:
+  bundle:
+    name: Bundle ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-24.04
+            rust-target: x86_64-unknown-linux-gnu
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust-target: aarch64-unknown-linux-gnu
+          - target: darwin-x64
+            runner: macos-15-intel
+            rust-target: x86_64-apple-darwin
+          - target: darwin-arm64
+            runner: macos-15
+            rust-target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: inputs.cache
+        with:
+          path: ~/.npm
+          key: npm-node24.22.1-${{ hashFiles('package-lock.json') }}
+      - run: npm ci
+      - name: Build extraction kernel
+        if: inputs.release
+        env:
+          RUSTUP_TOOLCHAIN: 1.98.0
+          TARGET: ${{ matrix.rust-target }}
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+          bash scripts/build-kernel.sh --target "$TARGET"
+      - name: Build and unpack archive
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          bash scripts/build-bundle.sh "$TARGET"
+          tar -xzf "release/codegraph-$TARGET.tar.gz" -C "$RUNNER_TEMP"
+          bundle="$RUNNER_TEMP/codegraph-$TARGET"
+          if [[ "$RELEASE" == 'true' ]]; then
+            test -s "$bundle/lib/kernel/codegraph-kernel.node"
+          fi
+          "$bundle/bin/codegraph" --version
+          "$bundle/node" scripts/smoke-fts-scorer.cjs "$bundle"
+      - name: Check extraction kernel parity
+        if: inputs.release && matrix.target == 'linux-x64'
+        env:
+          CODEGRAPH_KERNEL_EXPECT: '1'
+        run: npx vitest run __tests__/kernel-*.test.ts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: inputs.release
+        with:
+          name: archive-${{ matrix.target }}
+          path: release/codegraph-${{ matrix.target }}.tar.gz
+          if-no-files-found: error

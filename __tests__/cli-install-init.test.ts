@@ -11,7 +11,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { execFileSync } from 'child_process';
+import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -25,30 +25,26 @@ interface RunResult {
 }
 
 /** Run the CLI with stdin closed — a prompt that blocks would hang / fail here. */
-function runCodegraph(args: string[], cwd: string): RunResult {
-  try {
-    const stdout = execFileSync(process.execPath, [BIN, ...args], {
-      cwd,
-      encoding: 'utf-8',
-      env: {
-        ...process.env,
-        CODEGRAPH_NO_DAEMON: '1',
-        CODEGRAPH_TELEMETRY: '0',
-        DO_NOT_TRACK: '1',
-        NO_COLOR: '1',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 120_000,
-    });
-    return { status: 0, stdout, stderr: '' };
-  } catch (err) {
-    const e = err as { status?: number | null; stdout?: string | Buffer; stderr?: string | Buffer };
-    return {
-      status: e.status ?? -1,
-      stdout: String(e.stdout ?? ''),
-      stderr: String(e.stderr ?? ''),
-    };
-  }
+function runCodegraph(args: string[], cwd: string, env?: NodeJS.ProcessEnv): RunResult {
+  const result = spawnSync(process.execPath, [BIN, ...args], {
+    cwd,
+    encoding: 'utf-8',
+    env: {
+      ...process.env,
+      CODEGRAPH_NO_DAEMON: '1',
+      CODEGRAPH_TELEMETRY: '0',
+      ...env,
+      DO_NOT_TRACK: '1',
+      NO_COLOR: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 120_000,
+  });
+  return {
+    status: result.status ?? -1,
+    stdout: result.stdout ?? '',
+    stderr: result.stderr || result.error?.message || '',
+  };
 }
 
 describe('codegraph install --init / init --yes (#1578)', () => {
@@ -99,6 +95,79 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain('Initialized in');
     expect(fs.existsSync(path.join(tempDir, '.codegraph', 'codegraph.db'))).toBe(true);
+  });
+
+  it('traces each source file once during a fresh init', () => {
+    fs.mkdirSync(path.join(tempDir, 'nested'));
+    fs.writeFileSync(path.join(tempDir, 'nested', 'b.ts'), 'export const b = 2;\n');
+    fs.writeFileSync(path.join(tempDir, 'view.twig'), '<p>Hello</p>\n');
+    const trace = path.join(tempDir, 'parse.log');
+    const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
+      CODEGRAPH_TRACE_PARSE: trace,
+    });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(fs.existsSync(trace)).toBe(true);
+    expect(fs.readFileSync(trace, 'utf8').split('\n').sort())
+      .toEqual(['', 'a.ts', 'nested/b.ts']);
+    expect(runCodegraph(['files'], tempDir).stdout).toContain('view.twig');
+  });
+
+  it('traces framework-only inputs but not tracked files that no framework parses', () => {
+    fs.writeFileSync(path.join(tempDir, 'composer.json'), '{"name":"drupal/fixture"}');
+    fs.writeFileSync(path.join(tempDir, 'pom.xml'), '<project><artifactId>spring-boot</artifactId></project>');
+    fs.mkdirSync(path.join(tempDir, 'conf'));
+    fs.writeFileSync(path.join(tempDir, 'conf', 'routes'), 'GET /play controllers.App.index\n');
+    // Both Drupal and Spring parse this file; the trace should list it once.
+    fs.writeFileSync(path.join(tempDir, 'application-dev.routing.yml'), 'fixture.route:\n  path: /drupal\n');
+    fs.writeFileSync(path.join(tempDir, 'fixture.services.yml'), 'services:\n  fixture.example:\n    class: Example\n');
+    fs.writeFileSync(path.join(tempDir, 'application.yml'), 'server:\n  port: 8080\n');
+    fs.writeFileSync(path.join(tempDir, 'application.properties'), 'server.address=localhost\n');
+    fs.writeFileSync(path.join(tempDir, 'unused.yml'), 'unused: true\n');
+    fs.writeFileSync(path.join(tempDir, 'package.json'), '{"dependencies":{"astro":"*"}}');
+    fs.writeFileSync(path.join(tempDir, 'codegraph.json'), '{"extensions":{".mjs":"yaml",".java":"yaml",".php":"yaml"}}');
+    fs.mkdirSync(path.join(tempDir, 'src', 'pages'), { recursive: true });
+    fs.writeFileSync(path.join(tempDir, 'src', 'pages', 'ping.mjs'), 'export function GET() { return new Response("ok"); }\n');
+    fs.writeFileSync(path.join(tempDir, 'Ping.java'),
+      'class Ping {\n@GetMapping("/ping")\npublic String ping() { return "ok"; }\n}\n');
+    fs.mkdirSync(path.join(tempDir, 'src', 'Plugin', 'Block'), { recursive: true });
+    fs.writeFileSync(path.join(tempDir, 'src', 'Plugin', 'Block', 'A.php'),
+      "<?php\n#[Block(id: 'a')]\nclass A {}\n");
+
+    const trace = path.join(tempDir, 'parse.log');
+    const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
+      CODEGRAPH_TRACE_PARSE: trace,
+    });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    const files = runCodegraph(['files', '--json'], tempDir);
+    expect(files.status, files.stdout + files.stderr).toBe(0);
+    const indexed: { path: string; nodeCount: number }[] = JSON.parse(files.stdout);
+    const frameworkPaths = [
+      'Ping.java', 'application-dev.routing.yml', 'application.properties', 'application.yml', 'conf/routes',
+      'fixture.services.yml', 'src/Plugin/Block/A.php', 'src/pages/ping.mjs',
+    ];
+    for (const file of frameworkPaths) {
+      expect(indexed.find(entry => entry.path === file)?.nodeCount, file).toBeGreaterThan(0);
+    }
+    expect(indexed.find(entry => entry.path === 'unused.yml')?.nodeCount).toBe(0);
+    const tracedPaths = fs.readFileSync(trace, 'utf8').split('\n')
+      .filter(file => file === 'conf/routes' || /\.(yml|properties|mjs|java|php)$/.test(file)).sort();
+    expect(tracedPaths).toEqual(frameworkPaths);
+  });
+
+  it('preserves parsed symbols when the trace cannot be written', () => {
+    const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
+      CODEGRAPH_TRACE_PARSE: tempDir,
+    });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stderr).toContain('CODEGRAPH_TRACE_PARSE is incomplete');
+    const node = runCodegraph(['node', 'greet'], tempDir);
+    expect(node.stdout).toContain('return hello(name)');
+  });
+
+  it('refuses upgrade checks and points to the dotfiles pin', () => {
+    const r = runCodegraph(['upgrade', '1.6.7', '--check'], tempDir);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('sjawhar/dotfiles');
   });
 
   it('documents the new flags in --help', () => {

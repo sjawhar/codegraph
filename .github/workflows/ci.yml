@@ -1,0 +1,137 @@
+name: CodeGraph CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: '29 3 * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ci.yml'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'ui/package.json'
+      - 'codegraph-kernel/**'
+      - 'scripts/build-kernel.sh'
+
+permissions:
+  contents: read
+
+cache-mode: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  select-tests:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      run-tests: ${{ steps.select.outputs.run-tests }}
+    steps:
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # A queued synchronize event can still describe a draft after a
+          # ready_for_review run at the same head. Read the current PR state.
+          draft=false
+          if [[ -n "$PR_NUMBER" ]]; then
+            draft=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .draft)
+          fi
+          case "$draft" in
+            true) echo "run-tests=false" >> "$GITHUB_OUTPUT" ;;
+            false) echo "run-tests=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unknown pull request draft state: $draft" >&2; exit 1 ;;
+          esac
+
+  upstream-tests:
+    needs: select-tests
+    if: needs.select-tests.outputs.run-tests == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.0
+      CODEGRAPH_KERNEL_EXPECT: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: github.event_name != 'schedule'
+        with:
+          path: ~/.npm
+          key: npm-node24.22.1-${{ hashFiles('package-lock.json') }}
+      - run: npm ci
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name != 'schedule'
+        with:
+          workspaces: codegraph-kernel
+          shared-key: codegraph-linux-x64
+          save-if: 'false'
+      - run: bash scripts/build-kernel.sh
+      - run: npm test
+
+  scorer:
+    needs: select-tests
+    if: needs.select-tests.outputs.run-tests == 'true'
+    uses: ./.github/workflows/bundles.yml
+    with:
+      cache: ${{ github.event_name != 'schedule' }}
+
+  codegraph-ci:
+    if: always() && github.event_name != 'push'
+    needs: [select-tests, upstream-tests, scorer]
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          SELECT: ${{ needs.select-tests.result }}
+          TESTS: ${{ needs.upstream-tests.result }}
+          SCORER: ${{ needs.scorer.result }}
+        run: |
+          echo "Selection: $SELECT; upstream tests: $TESTS; scorer matrix: $SCORER"
+          test "$SELECT" = success && test "$TESTS" = success && test "$SCORER" = success
+
+  warm-dependency-cache:
+    cache-mode: write
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: npm-cache
+        with:
+          path: ~/.npm
+          key: npm-node24.22.1-${{ hashFiles('package-lock.json') }}
+      - run: npm ci
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.npm-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.npm
+          key: npm-node24.22.1-${{ hashFiles('package-lock.json') }}
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: codegraph-kernel
+          shared-key: codegraph-linux-x64
+      - run: bash scripts/build-kernel.sh
