@@ -226,6 +226,7 @@ export const springResolver: FrameworkResolver = {
     // annotations); the difference is method syntax — Kotlin `fun name(...)` vs
     // Java `public X name(...)` — handled in the method regex below.
     if (!filePath.endsWith('.java') && !filePath.endsWith('.kt')) return { nodes: [], references: [] };
+    onParse?.();
     const nodes: Node[] = [];
     const references: UnresolvedRef[] = [];
     const now = Date.now();

@@ -834,6 +834,7 @@ export const drupalResolver: FrameworkResolver = {
     }
 
     if (isDrupalHookFile(filePath) || filePath.endsWith('.php')) {
+      onParse?.();
       const hooks = extractDrupalHooks(filePath, content);
       const declarations = content.includes('#[') ? attributedDeclarations(content) : [];
       const plugins = extractDrupalPlugins(filePath, content, declarations);

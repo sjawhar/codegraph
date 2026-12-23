@@ -124,9 +124,14 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     fs.writeFileSync(path.join(tempDir, 'application.properties'), 'server.address=localhost\n');
     fs.writeFileSync(path.join(tempDir, 'unused.yml'), 'unused: true\n');
     fs.writeFileSync(path.join(tempDir, 'package.json'), '{"dependencies":{"astro":"*"}}');
-    fs.writeFileSync(path.join(tempDir, 'codegraph.json'), '{"extensions":{".mjs":"yaml"}}');
+    fs.writeFileSync(path.join(tempDir, 'codegraph.json'), '{"extensions":{".mjs":"yaml",".java":"yaml",".php":"yaml"}}');
     fs.mkdirSync(path.join(tempDir, 'src', 'pages'), { recursive: true });
     fs.writeFileSync(path.join(tempDir, 'src', 'pages', 'ping.mjs'), 'export function GET() { return new Response("ok"); }\n');
+    fs.writeFileSync(path.join(tempDir, 'Ping.java'),
+      'class Ping {\n@GetMapping("/ping")\npublic String ping() { return "ok"; }\n}\n');
+    fs.mkdirSync(path.join(tempDir, 'src', 'Plugin', 'Block'), { recursive: true });
+    fs.writeFileSync(path.join(tempDir, 'src', 'Plugin', 'Block', 'A.php'),
+      "<?php\n#[Block(id: 'a')]\nclass A {}\n");
 
     const trace = path.join(tempDir, 'parse.log');
     const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
@@ -137,15 +142,15 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     expect(files.status, files.stdout + files.stderr).toBe(0);
     const indexed: { path: string; nodeCount: number }[] = JSON.parse(files.stdout);
     const frameworkPaths = [
-      'application-dev.routing.yml', 'application.properties', 'application.yml', 'conf/routes',
-      'fixture.services.yml', 'src/pages/ping.mjs',
+      'Ping.java', 'application-dev.routing.yml', 'application.properties', 'application.yml', 'conf/routes',
+      'fixture.services.yml', 'src/Plugin/Block/A.php', 'src/pages/ping.mjs',
     ];
     for (const file of frameworkPaths) {
       expect(indexed.find(entry => entry.path === file)?.nodeCount, file).toBeGreaterThan(0);
     }
     expect(indexed.find(entry => entry.path === 'unused.yml')?.nodeCount).toBe(0);
     const tracedPaths = fs.readFileSync(trace, 'utf8').split('\n')
-      .filter(file => file === 'conf/routes' || /\.(yml|properties|mjs)$/.test(file)).sort();
+      .filter(file => file === 'conf/routes' || /\.(yml|properties|mjs|java|php)$/.test(file)).sort();
     expect(tracedPaths).toEqual(frameworkPaths);
   });
 
