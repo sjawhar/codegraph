@@ -3458,8 +3458,6 @@ program
     console.log(chalk.dim(`\nExactly what is collected (and never collected): ${TELEMETRY_DOCS}\n`));
   });
 
-// Keep this command as a refusal so existing callers cannot install upstream
-// over a dotfiles-managed fork build.
 program
   .command('upgrade [version]')
   .description('Refuse self-updates for this pinned fork')

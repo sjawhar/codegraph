@@ -16,7 +16,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
-import { traceParse } from './parse-trace';
+import { createParseTraceOnce, traceParse } from './parse-trace';
 import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
@@ -11113,18 +11113,11 @@ export function extractFromSource(
       allResolvers.filter((r) => frameworkNames.includes(r.name)),
       detectedLanguage
     );
-    // Trace the first framework that parses an otherwise unparsed file.
-    let traceFramework: (() => void) | undefined;
-    if (fileLevelOnly && process.env.CODEGRAPH_TRACE_PARSE) {
-      traceFramework = () => {
-        traceFramework = undefined;
-        traceParse(filePath);
-      };
-    }
+    const traceFirstFrameworkParse = fileLevelOnly ? createParseTraceOnce(filePath) : undefined;
     for (const fw of applicable) {
       if (!fw.extract) continue;
       try {
-        const fwResult = fw.extract(filePath, source, traceFramework);
+        const fwResult = fw.extract(filePath, source, traceFirstFrameworkParse);
         pushAll(result.nodes, fwResult.nodes);
         pushAll(result.unresolvedReferences, fwResult.references);
       } catch (err) {
