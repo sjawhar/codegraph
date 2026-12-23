@@ -72,6 +72,10 @@ export class ReferenceWitnesses {
     }
   }
 
+  get observing(): boolean {
+    return this.active?.complete === true;
+  }
+
   beginBatch(): void {
     this.memo.clear();
   }
@@ -185,7 +189,8 @@ export class ReferenceWitnesses {
         if (!Array.isArray(step) || step.length !== 2 || typeof step[0] !== 'string' || !Array.isArray(step[1])) return this.reject();
         const [method, args] = step;
         if (!Object.hasOwn(CONTEXT_PROBES, method) &&
-          method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs') return this.reject();
+          method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs' &&
+          method !== 'frameworkClaim' && method !== 'frameworkOrder' && method !== 'frameworkResult') return this.reject();
         digest = this.digestAnswer(method, read(method, args));
         if (this.memo.size >= MAX_MEMO) this.memo.clear();
         this.memo.set(key, digest);

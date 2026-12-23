@@ -72,6 +72,10 @@ import type { ReferenceOutcome, ReferenceWitnesses } from '../shared/reference-w
 import type { ReplayReferenceFeed, ReplayReferenceWrites } from '../shared/replay-references';
 import { resolvePhpIncludePath } from './import-resolver';
 
+function snapshotFrameworkResult(result: ResolvedRef | null): unknown {
+  return result && { ...result, original: { ...result.original, rowId: undefined } };
+}
+
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
 import { createHash } from 'crypto';
@@ -653,6 +657,18 @@ export class ReferenceResolver {
     return frameworks;
   }
 
+  private frameworkClaimsReference(ref: UnresolvedRef): boolean {
+    const claimed = this.frameworksFor(ref.language).some((framework) => {
+      if (!framework.claimsReference) return false;
+      if (framework.name !== 'react') this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
+      return framework.claimsReference(ref.referenceName);
+    });
+    if (this.referenceWitnesses?.observing) {
+      this.referenceWitnesses.observe('frameworkClaim', [ref.language, ref.referenceName], claimed);
+    }
+    return claimed;
+  }
+
   /**
    * Run each framework resolver's cross-file finalization pass and persist
    * the returned node updates. Idempotent — safe to call after every indexAll
@@ -661,7 +677,7 @@ export class ReferenceResolver {
    * Caches are cleared before/after so the post-extract pass sees fresh DB
    * state and downstream queries see the updated names.
    */
-  runPostExtract(): number {
+  runPostExtract(beforeReferenceMutation?: () => void): number {
     let updated = 0;
     this.clearCaches();
     for (const fw of this.frameworks) {
@@ -681,7 +697,7 @@ export class ReferenceResolver {
     for (const fw of this.frameworks) {
       if (!fw.crossFileNodes) continue;
       try {
-        updated += this.reconcileCrossFileNodes(fw.crossFileNodes(this.context));
+        updated += this.reconcileCrossFileNodes(fw.crossFileNodes(this.context), beforeReferenceMutation);
       } catch (err) {
         logDebug(`Framework '${fw.name}' crossFileNodes failed`, {
           error: err instanceof Error ? err.message : String(err),
@@ -701,7 +717,7 @@ export class ReferenceResolver {
    * so they rebind elsewhere or park as failed. Unchanged nodes are not
    * touched, so their edges survive. Returns the number of nodes changed.
    */
-  private reconcileCrossFileNodes(result: CrossFileNodes): number {
+  private reconcileCrossFileNodes(result: CrossFileNodes, beforeReferenceMutation?: () => void): number {
     const wanted = new Map<string, Node>();
     for (const node of result.nodes) if (result.owns(node)) wanted.set(node.id, node);
     const existing = new Map<string, Node>();
@@ -709,6 +725,7 @@ export class ReferenceResolver {
     let changed = 0;
     for (const [id, old] of existing) {
       if (wanted.has(id)) continue;
+      beforeReferenceMutation?.();
       const refs = this.queries.getCrossFileIncomingEdgesWithTarget(old.filePath)
         .filter((e) => e.target === id)
         .map((e) => resurrectRefFromDroppedEdge(e))
@@ -727,6 +744,7 @@ export class ReferenceResolver {
       }
     }
     if (added.length > 0) {
+      beforeReferenceMutation?.();
       this.queries.insertNodes(added);
       const ids = new Set(added.map((n) => n.id));
       this.queries.insertUnresolvedRefsBatch(result.references.filter((r) => ids.has(r.fromNodeId)));
@@ -2184,7 +2202,7 @@ export class ReferenceResolver {
       // calls `FormatPrice`, which the exact-name set never lists.
       (CASE_INSENSITIVE_LANGUAGES.has(ref.language) && this.hasAnyPossibleMatchIgnoringCase(existenceName)) ||
       this.matchesAnyImport(ref) ||
-      this.frameworksFor(ref.language).some((f) => f.claimsReference?.(ref.referenceName));
+      this.frameworkClaimsReference(ref);
     if (this.profileStages) this.stageAdd('preFilter', ref, preFilterPass, tPre);
     if (!preFilterPass) {
       return this.gateLanguage(matchJsStoreBindingCall(ref, this.context), ref);
@@ -2276,8 +2294,19 @@ export class ReferenceResolver {
     // family gate.
     const tFw = this.profileStages ? process.hrtime.bigint() : 0n;
     let fwEarly: ResolvedRef | null = null;
-    for (const framework of this.frameworksFor(ref.language)) {
-      const resolved = this.gateFrameworkLanguage(framework.resolve(ref, this.context), ref);
+    const frameworks = this.frameworksFor(ref.language);
+    if (this.referenceWitnesses?.observing) {
+      this.referenceWitnesses.observe('frameworkOrder', [ref.language], frameworks.map((framework) => framework.name));
+    }
+    for (const framework of frameworks) {
+      if (framework.name !== 'react') this.referenceWitnesses?.invalidate(`framework:${framework.name}`);
+      const candidate = framework.resolve(ref, this.context);
+      if (this.referenceWitnesses?.observing) {
+        this.referenceWitnesses.observe('frameworkResult',
+          [framework.name, ref.language, ref.filePath, ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column],
+          snapshotFrameworkResult(candidate));
+      }
+      const resolved = this.gateFrameworkLanguage(candidate, ref);
       // Name the resolver on the edge (`metadata.framework`): a Swift→ObjC or
       // React Native bridge hop says how it got into the graph, as a
       // synthesized edge's `synthesizedBy` does.
@@ -2295,7 +2324,11 @@ export class ReferenceResolver {
     // A reference a framework answers alone ends with the frameworks' answer
     // (see FrameworkResolver.ownsReference): Nuxt's `navigateTo(x)` with a
     // destination no route serves is no namesake's call.
-    if (this.frameworksFor(ref.language).some((f) => f.ownsReference?.(ref, this.context))) {
+    if (frameworks.some((f) => {
+      if (!f.ownsReference) return false;
+      this.referenceWitnesses?.invalidate(`framework-ownership:${f.name}`);
+      return f.ownsReference(ref, this.context);
+    })) {
       return candidates.length > 0
         ? candidates.reduce((best, curr) => (curr.confidence > best.confidence ? curr : best))
         : null;
@@ -2844,7 +2877,6 @@ export class ReferenceResolver {
     const base = this.context;
     const eligible = ref.referenceKind === 'calls' &&
       (ref.language === 'go' || ref.language === 'typescript' || ref.language === 'javascript' || ref.language === 'tsx' || ref.language === 'jsx') &&
-      this.frameworksFor(ref.language).length === 0 &&
       this.mocklessContextFor(ref, base) === null && this.classExpressionFreeContextFor(ref, base) === null;
     const resolve = (): ReferenceOutcome => {
       const result = this.resolveOneTimed(ref);
@@ -2857,6 +2889,12 @@ export class ReferenceResolver {
           case 'knownName': return this.knownNames?.has(args[0] as string) ?? false;
           case 'ambientTarget': return ambientModuleDeclarations(base).get(args[0] as string);
           case 'ambientInputs': return this.fingerprintAmbientInputs();
+          case 'frameworkClaim': return this.frameworkClaimsReference(ref);
+          case 'frameworkOrder': return this.frameworksFor(ref.language).map((framework) => framework.name);
+          case 'frameworkResult': {
+            const framework = this.frameworksFor(ref.language).find(({ name }) => name === args[0]);
+            return framework?.name === 'react' ? snapshotFrameworkResult(framework.resolve(ref, base)) : undefined;
+          }
           default: {
             const operation = base[method as keyof ResolutionContext] as ((...args: unknown[]) => unknown) | undefined;
             return operation?.(...args);
@@ -3089,10 +3127,19 @@ export class ReferenceResolver {
     // and Objective-C bridge). Detection at open can't see them on a fresh DB.
     const tReinit = Date.now();
     this.initialize();
-    const feed = prepareReferences?.(!this.frameworks.some((framework) => framework.postExtract || framework.crossFileNodes));
-    // Cross-file finalization (for example NestJS RouterModule prefixes) runs
-    // before resolution, so resolution reads the final names.
-    this.runPostExtract();
+    // React's hooks read nodes, import mappings and source. They do not read
+    // pending refs; its cross-file reconciliation can write them, so spill
+    // before the first such mutation. Unknown hooks start fully materialized.
+    let feed = prepareReferences?.(!this.frameworks.some((framework) =>
+      (framework.postExtract || framework.crossFileNodes) && framework.name !== 'react'));
+    const fallback: { failure?: { error: unknown } } = {};
+    this.runPostExtract(feed ? () => {
+      if (!feed) return;
+      feed = undefined;
+      try { prepareReferences?.(false); }
+      catch (error) { fallback.failure = { error }; throw error; }
+    } : undefined);
+    if (fallback.failure) throw fallback.failure.error;
     phases?.checkpoint('post-extract');
     phases?.enter('resolve-and-link');
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
