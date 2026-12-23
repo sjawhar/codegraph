@@ -35,6 +35,7 @@ class FakeWorker implements PoolWorker {
   private msgCb?: (m: unknown) => void;
   private errorCb?: (e: Error) => void;
   private exitCb?: (code: number) => void;
+  private readonly readyMessage = Promise.withResolvers<void>();
   alive = true;
   terminated = false;
   exitCode: number | undefined;
@@ -46,7 +47,11 @@ class FakeWorker implements PoolWorker {
   holdsTrimReport = false;
   trims = 0;
   constructor(private behavior: (m: CallMsg) => Action, readyOk: boolean | null = true) {
-    setTimeout(() => { if (this.alive && readyOk !== null) this.emitMessage({ type: 'ready', ok: readyOk }); }, 0);
+    setTimeout(() => {
+      if (!this.alive || readyOk === null) return;
+      this.emitMessage({ type: 'ready', ok: readyOk });
+      this.readyMessage.resolve();
+    }, 0);
   }
   on(event: string, cb: (...args: any[]) => void): void {
     if (event === 'message') this.msgCb = cb;
@@ -61,6 +66,9 @@ class FakeWorker implements PoolWorker {
       resolve();
     };
     return promise;
+  }
+  waitForReadyMessage(): Promise<void> {
+    return this.readyMessage.promise;
   }
   emitMessage(m: unknown): void { this.msgCb?.(m); }
   emitError(): void { this.errorCb?.(new Error('worker failed')); }
@@ -184,8 +192,9 @@ describe('QueryPool', () => {
     expect(workers.slice(0, 4).every((w) => !w.alive)).toBe(true);
     // Each used worker exited by itself on 'close'; none was terminated.
     expect(workers.slice(0, 4).every((w) => w.exitCode === 0 && !w.terminated)).toBe(true);
-    const again = await pool.run('codegraph_node', { symbol: 's' });
+    await workers[4]!.waitForReadyMessage();
     expect(pool.ready).toBe(true);
+    const again = await pool.run('codegraph_node', { symbol: 's' });
     expect(again.isError).toBeFalsy();
     await pool.destroy();
   });
