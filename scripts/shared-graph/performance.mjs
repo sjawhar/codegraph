@@ -22,6 +22,17 @@ export function syncBudget(stock, shared) {
   return { stockMedian, sharedMedian };
 }
 
+export function assertObservedReuse(phases, label) {
+  const counters = phases.filter(({ phase }) => phase === 'reference-replay');
+  const [record] = counters;
+  assert.equal(counters.length, 1, `UNKNOWN: ${label} reference replay counters missing or ambiguous`);
+  const { reused, invalidated, resolved } = record;
+  assert([reused, invalidated, resolved].every(value => Number.isSafeInteger(value) && value >= 0),
+    `UNKNOWN: ${label} reference replay counters are malformed`);
+  assert(reused > 0, `${label}: no reference outcomes were reused`);
+  return { reused, invalidated, resolved };
+}
+
 function collectProfile(run, scratch, label, cli, arm, shared) {
   const trace = join(scratch, `${label}.phases.jsonl`);
   const io = join(scratch, `${label}.io`);
@@ -55,7 +66,7 @@ function collectProfile(run, scratch, label, cli, arm, shared) {
 
 export function runPerformance(ctx) {
   const { run, cli, stockCli, checkout, scratch, scenario, from, setRevision, arm, buildBase, readShared,
-    measureFirst, syncGeneration } = ctx;
+    measureFirst, requireReuse, syncGeneration } = ctx;
   const stockVersion = run(stockCli, ['--version'], arm('stock-version')).stdout.toString().trim();
   assert.match(stockVersion, /^(?:codegraph(?: version)?\s+)?v?1\.6\.7$/i, 'stock timing requires unmodified upstream 1.6.7');
   const latest = buildBase(from, 'newest');
@@ -135,11 +146,14 @@ export function runPerformance(ctx) {
       if (measureFirst) {
         applyEdits(checkout, edited, 'profile');
         const overlay = collectProfile(run, scratch, `${kind}-${n}-shared`, cli, shared, true);
+        const referenceReuse = requireReuse && n === 1
+          ? assertObservedReuse(overlay.phases, `${kind}-${n}-shared`) : undefined;
+        if (referenceReuse) console.log(`reference reuse ${JSON.stringify(referenceReuse)}`);
         const baseline = collectProfile(run, scratch, `${kind}-${n}-stock`, stockCli, stock, false);
         checkMode(n);
         checkStock(edited);
         record({ kind: `${n}-file`, edited, sharedSeconds: overlay.wallSeconds, stockSeconds: baseline.wallSeconds,
-          slowerThanStock: overlay.wallSeconds > baseline.wallSeconds });
+          referenceReuse, slowerThanStock: overlay.wallSeconds > baseline.wallSeconds });
         reset();
         continue;
       }

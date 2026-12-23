@@ -27,7 +27,7 @@ export async function runHarness(deps) {
     quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, 'cgroup-parent': { type: 'string' }, help: { type: 'boolean' },
     scenario: { type: 'string' }, performance: { type: 'boolean' }, 'stock-cli': { type: 'string' }, 'legacy-cli': { type: 'string' },
     part: { type: 'string', default: 'all' }, 'sealed-store': { type: 'string' }, 'measure-first': { type: 'boolean' },
-    'sync-generation': { type: 'string' },
+    'sync-generation': { type: 'string' }, 'require-reuse': { type: 'boolean' },
   } });
   if (options.help) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
@@ -36,12 +36,13 @@ export async function runHarness(deps) {
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
-      + '    [--measure-first | --sync-generation newest|old-pinned]');
+      + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned]');
     return;
   }
   assert(options.cli, '--cli must name the executable from the extracted release archive');
   if (options.performance) assert(options['stock-cli'], 'UNKNOWN: performance requires --stock-cli');
   assert(!options['measure-first'] || options.performance, '--measure-first requires --performance');
+  assert(!options['require-reuse'] || options['measure-first'], '--require-reuse requires --measure-first');
   const syncGeneration = options['sync-generation'];
   if (syncGeneration !== undefined) {
     assert(options.performance && !options['measure-first'], '--sync-generation requires --performance without --measure-first');
@@ -172,7 +173,7 @@ export async function runHarness(deps) {
   };
   if (options.performance) {
     const measureFirst = Boolean(options['measure-first']);
-    return runPerformance({ ...ctx, measureFirst, syncGeneration,
+    return runPerformance({ ...ctx, measureFirst, requireReuse: Boolean(options['require-reuse']), syncGeneration,
       scenario: performanceRevisions(git, from, measureFirst, syncGeneration) });
   }
   if (initOnly) return checkInitWithSealedBase(ctx, loadBase(realpathSync(options['sealed-store']), from));

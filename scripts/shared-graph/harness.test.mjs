@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import * as performanceChecks from './performance.mjs';
 
 const harness = fileURLToPath(new URL('../test-shared-graph.mjs', import.meta.url));
 
@@ -20,6 +21,14 @@ test('performance mode refuses to substitute the candidate binary for stock', ()
   assert.ifError(run.error);
   assert.equal(run.status, 1);
   assert.match(run.stderr, /UNKNOWN: performance requires --stock-cli/);
+});
+
+test('a witnessed timing has to observe nonzero reuse on the measured sync', () => {
+  const phase = { phase: 'reference-replay', reused: 8, invalidated: 1, resolved: 3 };
+  assert.throws(() => performanceChecks.assertObservedReuse([], 'one-file'), /UNKNOWN: one-file reference replay counters/);
+  assert.throws(() => performanceChecks.assertObservedReuse([{ ...phase, reused: 0 }], 'one-file'),
+    /one-file: no reference outcomes were reused/);
+  assert.deepEqual(performanceChecks.assertObservedReuse([phase], 'one-file'), { reused: 8, invalidated: 1, resolved: 3 });
 });
 
 test('generation filtering is restricted to c-r9 acceptance and accepts only named generations', () => {
