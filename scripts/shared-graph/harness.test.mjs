@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -31,5 +34,31 @@ test('generation filtering is restricted to c-r9 acceptance and accepts only nam
     assert.ifError(run.error);
     assert.equal(run.status, 1);
     assert.match(run.stderr, expected);
+  }
+});
+
+test('stock storage sampling does not spin after the WAL shrinks', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'stock-wal-test-'));
+  const state = join(scratch, '.codegraph');
+  const wal = join(state, 'codegraph.db-wal');
+  const trace = join(scratch, 'profile.jsonl');
+  const profile = fileURLToPath(new URL('./stock-profile.cjs', import.meta.url));
+  try {
+    mkdirSync(state);
+    writeFileSync(join(state, 'codegraph.db'), '');
+    writeFileSync(wal, Buffer.alloc(4096));
+    const run = spawnSync(process.execPath, ['--require', profile, '-e', `
+      require('node:fs').truncateSync(process.argv[1], 0);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120);
+    `, wal], { cwd: scratch, env: { ...process.env, CODEGRAPH_DIR: '.codegraph', CODEGRAPH_TRACE_SHARED_PHASES: trace }, encoding: 'utf8' });
+    assert.ifError(run.error);
+    assert.equal(run.status, 0, run.stderr);
+    const total = readFileSync(trace, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+      .find(row => row.phase === 'stock-total');
+    assert.equal(total?.peakWalBytes, 4096, 'the sampler must see the WAL before truncation');
+    assert(total.storageSamples > 1, 'the sampler must run again after truncation');
+    assert(total.storageSamples <= Math.ceil(total.wallMs / 5) + 2, `sampled ${total.storageSamples} times in ${total.wallMs} ms`);
+  } finally {
+    rmSync(scratch, { recursive: true });
   }
 });

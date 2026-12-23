@@ -27,9 +27,9 @@ if (isMainThread) {
       }
       if (wal > Atomics.load(samples, 0)) Atomics.store(samples, 0, wal);
       if (staging > Atomics.load(samples, 1)) Atomics.store(samples, 1, staging);
-      Atomics.add(samples, 2, 1n);
+      const tick = Atomics.add(samples, 2, 1n) + 1n;
       Atomics.notify(samples, 2);
-      Atomics.wait(samples, 0, wal, 5);
+      Atomics.wait(samples, 2, tick, 5);
     }
   `, { eval: true, execArgv: [], env: { ...process.env, NODE_OPTIONS: '' }, workerData: { state, samples } });
   sampling.unref();
