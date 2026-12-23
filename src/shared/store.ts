@@ -106,11 +106,14 @@ function metadata(connection: DatabaseConnection, schema: 'main' | 'base'): Map<
     .all(META.repo, META.generation, META.engine, META.refusal).map((row) => [row.key, row.value]));
 }
 
-export function locateSharedIndex(checkout: SharedCheckout): { status: SharedIndex; base: string | null } {
+export function openSharedIndex(
+  checkout: SharedCheckout,
+  purpose: 'read' | 'verify' = 'read',
+): { status: SharedIndex; connection: DatabaseConnection | null } {
   const { repoDir, store, repository: { repo } } = checkout;
   const status: SharedIndex = { mode: 'shared', repo, store, generation: null, differences: null, state: 'base-missing' };
   status.generation = newest(repoDir);
-  if (!status.generation) return { status, base: null };
+  if (!status.generation) return { status, connection: null };
   const overlay = overlayPath(checkout);
   let saved: Map<string, string>;
   try {
@@ -121,14 +124,20 @@ export function locateSharedIndex(checkout: SharedCheckout): { status: SharedInd
   } catch (error) {
     if (!missing(error)) throw error;
     status.state = 'not-initialized';
-    return { status, base: null };
+    return { status, connection: null };
   }
   const generation = saved.get(META.generation);
   if (saved.get(META.repo) !== repo || saved.get(META.engine) !== engineId || !generationName(generation)) {
     status.state = 'incompatible';
-    return { status, base: null };
+    return { status, connection: null };
   }
   status.generation = generation;
+  const knownRefusal = saved.get(META.refusal);
+  if (purpose === 'read' && knownRefusal !== undefined) {
+    status.state = 'needs-rebase';
+    status.refusal = knownRefusal;
+    return { status, connection: null };
+  }
   const baseDir = generationDirectory(repoDir, generation);
   const base = path.join(baseDir, 'codegraph.db');
   try {
@@ -138,22 +147,9 @@ export function locateSharedIndex(checkout: SharedCheckout): { status: SharedInd
   } catch (error) {
     if (!missing(error)) throw error;
     status.state = 'needs-rebase';
-    return { status, base: null };
+    return { status, connection: null };
   }
-  if (saved.has(META.refusal)) {
-    status.state = 'needs-rebase';
-    status.refusal = saved.get(META.refusal)!;
-  } else {
-    status.state = 'ready';
-  }
-  return { status, base };
-}
-
-export function openSharedIndex(checkout: SharedCheckout): { status: SharedIndex; connection: DatabaseConnection | null } {
-  const { status, base } = locateSharedIndex(checkout);
-  if (!base || status.state !== 'ready') return { status, connection: null };
-  const { repo, generation } = status;
-  const connection = DatabaseConnection.openShared(overlayPath(checkout), base);
+  const connection = DatabaseConnection.openShared(overlay, base, purpose);
   try {
     const donor = metadata(connection, 'base');
     // Read overlay metadata again on the attached handle: a writer may have
@@ -165,10 +161,11 @@ export function openSharedIndex(checkout: SharedCheckout): { status: SharedIndex
       status.state = 'incompatible';
       return { status, connection: null };
     }
-    if (actual.has(META.refusal)) {
+    const refusal = actual.get(META.refusal);
+    if (purpose === 'read' && refusal !== undefined) {
       connection.close();
       status.state = 'needs-rebase';
-      status.refusal = actual.get(META.refusal)!;
+      status.refusal = refusal;
       return { status, connection: null };
     }
     const differences = connection.sharedDifferenceCount;
@@ -176,6 +173,7 @@ export function openSharedIndex(checkout: SharedCheckout): { status: SharedIndex
       throw new SharedIndexError('incompatible', 'Invalid overlay difference count');
     }
     status.differences = differences;
+    if (refusal !== undefined) status.refusal = refusal;
     status.state = 'ready';
     return { status, connection };
   } catch (error) {

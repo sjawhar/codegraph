@@ -9,7 +9,7 @@ import { attachImmutableBase, initializeMasks } from './attachment';
 import type { SharedCheckout } from './config';
 import { fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
-import { generationDirectory, locateSharedIndex, META, newest, overlayPath, readFailure, readManifest, SharedIndexError } from './store';
+import { generationDirectory, openSharedIndex, META, newest, overlayPath, readFailure, readManifest, SharedIndexError } from './store';
 
 export function initShared(checkout: SharedCheckout): string {
   const repo = checkout.repository.repo;
@@ -59,7 +59,7 @@ export function initShared(checkout: SharedCheckout): string {
   return generation;
 }
 
-function verifyInputs(checkout: SharedCheckout, generation: string): void {
+function verifyInputs(checkout: SharedCheckout, generation: string, leased?: DatabaseConnection): void {
   const manifest = readManifest(checkout.repoDir, generation);
   if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
   const changed = firstDifferentInput(manifest.extractionInputs, snapshot(checkout.root).inputs);
@@ -68,8 +68,8 @@ function verifyInputs(checkout: SharedCheckout, generation: string): void {
   }
   if (manifest.resolutionInputs.length) {
     const database = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
-    ownedEntry(database);
-    const connection = DatabaseConnection.open(database, { readOnly: true });
+    if (!leased) ownedEntry(database);
+    const connection = leased ?? DatabaseConnection.open(database, { readOnly: true });
     try {
       const resolver = new ReferenceResolver(checkout.root, new QueryBuilder(connection.getDb()));
       for (const witness of manifest.resolutionInputs) {
@@ -78,7 +78,7 @@ function verifyInputs(checkout: SharedCheckout, generation: string): void {
           throw new SharedIndexError('needs-rebase', `Resolver input differs from the base: ${witness.input || '.'}${detail}`);
         }
       }
-    } finally { connection.close(); }
+    } finally { if (!leased) connection.close(); }
   }
 }
 
@@ -88,26 +88,34 @@ export function syncShared(checkout: SharedCheckout): string {
     ownedEntry(path.dirname(overlay), true);
     ownedEntry(overlay);
   } catch (error) {
-    if (missing(error)) throw readFailure(locateSharedIndex(checkout).status);
-    throw error;
+    if (!missing(error)) throw error;
+    const { status, connection } = openSharedIndex(checkout, 'verify');
+    if (!connection) throw readFailure(status);
+    connection.close();
   }
   const unlock = holdLock(path.join(path.dirname(overlay), 'shared-init.lock'), true);
   try {
-    const { status, base } = locateSharedIndex(checkout);
-    if (!base || status.generation === null) throw readFailure(status);
-    const release = holdLock(path.join(path.dirname(base), 'lease'), false);
+    const { status, connection } = openSharedIndex(checkout, 'verify');
+    if (!connection) throw readFailure(status);
+    const { generation } = status;
+    if (generation === null) {
+      connection.close();
+      throw readFailure(status);
+    }
     try {
       try {
-        verifyInputs(checkout, status.generation);
-      } catch (error) {
-        if (error instanceof SharedIndexError && error.state === 'needs-rebase' && status.refusal !== error.detail) {
-          writeRefusal(overlay, error.detail);
-        }
-        throw error;
+        verifyInputs(checkout, generation, connection);
+      } finally {
+        connection.close();
       }
-      if (status.refusal !== undefined) writeRefusal(overlay, null);
-      return status.generation;
-    } finally { release(); }
+    } catch (error) {
+      if (error instanceof SharedIndexError && error.state === 'needs-rebase' && status.refusal !== error.detail) {
+        writeRefusal(overlay, error.detail);
+      }
+      throw error;
+    }
+    if (status.refusal !== undefined) writeRefusal(overlay, null);
+    return generation;
   } finally { unlock(); }
 }
 

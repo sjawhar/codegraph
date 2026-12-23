@@ -211,12 +211,12 @@ export class DatabaseConnection {
     return withOpenFailures(db, dbPath, () => DatabaseConnection.openOn(db, backend, dbPath, options));
   }
 
-  static openShared(overlayPath: string, basePath: string): DatabaseConnection {
+  static openShared(overlayPath: string, basePath: string, purpose: 'read' | 'verify' = 'read'): DatabaseConnection {
     const release = holdLock(path.join(path.dirname(basePath), 'lease'), false);
     try {
       ownedEntry(basePath);
       ownedEntry(overlayPath);
-      const options = { readOnly: true, trustedFtsScorer: true };
+      const options = { readOnly: true, trustedFtsScorer: purpose === 'read' };
       const { db, backend } = createDatabase(overlayPath, options);
       return withOpenFailures(db, overlayPath, () => {
         const connection = DatabaseConnection.openOn(db, backend, overlayPath, options);

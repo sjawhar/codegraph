@@ -3,9 +3,17 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { test, expect } from 'vitest';
+import { createDatabase } from '../src/db/sqlite-adapter';
 
 const cli = path.resolve('dist/bin/codegraph.js');
 const repo = 'github.com/example/shared-checkout';
+
+function setMetadata(database: string, key: string, value: string): void {
+  const { db } = createDatabase(database);
+  try {
+    expect(db.prepare('UPDATE project_metadata SET value = ? WHERE key = ?').run(value, key).changes).toBe(1);
+  } finally { db.close(); }
+}
 
 test.runIf(process.platform === 'linux')('a configured checkout cannot use or create a standalone index', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-checkout-'));
@@ -46,6 +54,19 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     const initialized = run(true, 'init', '--yes');
     expect(initialized.status, initialized.stderr).toBe(0);
     expect(fs.statSync(path.join(root, '.codegraph', 'codegraph.db')).mtimeMs).toBe(before.mtimeMs);
+    const repoDir = path.join(store, repo);
+    const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
+    const donor = path.join(repoDir, 'bases', generation, 'codegraph.db');
+    fs.chmodSync(donor, 0o600);
+    try {
+      setMetadata(donor, 'shared_repo', 'github.com/example/wrong-donor');
+      const sync = run(true, 'sync');
+      expect.soft(sync.status, sync.stdout + sync.stderr).toBe(1);
+      expect.soft(sync.stdout + sync.stderr).toContain('incompatible');
+    } finally {
+      setMetadata(donor, 'shared_repo', repo);
+      fs.chmodSync(donor, 0o400);
+    }
     const removed = run(true, 'uninit', '--force');
     expect(removed.status, removed.stderr).toBe(0);
     expect(fs.existsSync(path.join(root, '.codegraph', 'codegraph.db'))).toBe(true);
@@ -150,6 +171,17 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     expect(JSON.parse(state.stdout)).toMatchObject({ initialized: false, state: 'needs-rebase', differences: null });
     expect(JSON.parse(state.stdout).refusal).toBe(reason.slice('needs-rebase: '.length));
     fs.rmSync(installed, { recursive: true });
+    const indexDir = path.join(unrelated, '.codegraph');
+    const overlayName = fs.readdirSync(indexDir).find(name => /^overlay-.*\.db$/.test(name));
+    expect(overlayName).toBeDefined();
+    const overlay = path.join(indexDir, overlayName!);
+    setMetadata(overlay, 'shared_differences', 'invalid');
+    const invalid = run(unrelated, 'sync');
+    expect.soft(invalid.status, invalid.stdout + invalid.stderr).toBe(1);
+    expect.soft(invalid.stdout + invalid.stderr).toContain('incompatible: Invalid overlay difference count');
+    const stillRefused = run(unrelated, 'status', '--json');
+    expect.soft(JSON.parse(stillRefused.stdout)).toMatchObject({ state: 'needs-rebase' });
+    setMetadata(overlay, 'shared_differences', '0');
     const recovered = run(unrelated, 'sync');
     expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
     const linked = path.join(tmp, 'linked');
