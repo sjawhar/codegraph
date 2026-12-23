@@ -14,9 +14,6 @@ export function initShared(checkout: SharedCheckout): string {
   const overlay = overlayPath(checkout);
   try {
     ownedEntry(overlay);
-    const existing = openSharedIndex(checkout);
-    if (!existing.connection) throw readFailure(existing.status);
-    existing.connection.close();
     return syncShared(checkout);
   } catch (error) {
     if (!missing(error)) throw error;

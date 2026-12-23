@@ -79,7 +79,7 @@ import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_D
 import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
-import { sharedCheckout } from '../shared/config';
+import { sharedCheckout as findSharedCheckout, type SharedCheckout } from '../shared/config';
 import type { SharedIndex } from '../shared/store';
 import type { CodeGraph } from '../index';
 
@@ -265,6 +265,18 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
 // Helper Functions
 // =============================================================================
 
+const sharedCheckouts = new Map<string, SharedCheckout | null>();
+
+function sharedCheckout(location: string): SharedCheckout | null {
+  const key = path.resolve(location);
+  const cached = sharedCheckouts.get(key);
+  if (cached !== undefined) return cached;
+  const checkout = findSharedCheckout(key);
+  sharedCheckouts.set(key, checkout);
+  if (checkout) sharedCheckouts.set(checkout.root, checkout);
+  return checkout;
+}
+
 /**
  * Resolve project path from argument or current directory
  * Walks up parent directories to find nearest initialized CodeGraph project
@@ -408,11 +420,17 @@ function warn(message: string): void {
  * During a rebuild the answer comes from a graph still being built, so the
  * command says so, on stderr to keep a `--json` answer parseable.
  */
-async function openIndexToRead(projectPath: string): Promise<import('../index').CodeGraph> {
+async function openIndexToRead(projectPath: string): Promise<CodeGraph> {
   const { default: CodeGraph } = await loadCodeGraph();
+  const shared = sharedCheckout(projectPath);
+  if (shared) {
+    const { graph, status } = CodeGraph.openShared(shared);
+    if (graph) return graph;
+    const { readFailure } = await import('../shared/store');
+    throw readFailure(status);
+  }
   const cg = await CodeGraph.open(projectPath, { readOnly: true });
   const { isRebuildInProgress } = await import('../mcp/writer-lock');
-  if (sharedCheckout(projectPath)) return cg;
   if (isRebuildInProgress(projectPath)) {
     console.error(`${chalk.yellow(getGlyphs().warn)} An index rebuild ("codegraph index") is running in another process — this answer comes from the part of the index it has rebuilt so far.`);
   }
