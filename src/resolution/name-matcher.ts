@@ -32,32 +32,7 @@ import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWor
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
-/**
- * Ceiling on how many same-named definitions a FUZZY name-match strategy will
- * score. A name defined more times than this is "ubiquitous" — a method/symbol
- * re-declared across a vendored theme or SDK (e.g. `init`/`update`/`render` on
- * every widget of a committed Metronic theme — #999). No directory-proximity or
- * receiver-word-overlap score can reliably pick THE one true target among
- * thousands, so the fuzzy strategies (matchByExactName's findBestMatch, and
- * matchMethodCall Strategy 3) decline above the ceiling instead of emitting a
- * low-confidence, almost-certainly-wrong edge. This also caps their per-ref cost
- * at O(ceiling): without it, K same-named refs each scored K candidates — the
- * O(K²) blow-up that pinned a core for 15-28 min at "Resolving refs … 94%" on a
- * repo vendoring a large JS/TS theme (#999). The PRECISE strategies are
- * unaffected: qualified-name, import-based, and class-name (Strategy 1/2)
- * resolution all still run and resolve a ubiquitous name when the context names
- * its exact target. Real repos top out near ~40 same-named methods, so a normal
- * codebase never reaches this; only bulk-vendored code does. Tune via
- * `CODEGRAPH_AMBIGUOUS_NAME_CEILING`.
- */
-const DEFAULT_AMBIGUOUS_NAME_CEILING = 500;
-function resolveAmbiguousNameCeiling(): number {
-  const raw = process.env.CODEGRAPH_AMBIGUOUS_NAME_CEILING;
-  if (!raw) return DEFAULT_AMBIGUOUS_NAME_CEILING;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_AMBIGUOUS_NAME_CEILING;
-}
-const AMBIGUOUS_NAME_CEILING = resolveAmbiguousNameCeiling();
+import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
 
 /**
  * Try to resolve a path-like reference (e.g., "snippets/drawer-menu.liquid")

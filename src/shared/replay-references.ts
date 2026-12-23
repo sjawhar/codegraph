@@ -11,6 +11,7 @@ export interface ReplayReferenceWrites {
   inserted: number;
   deleted: number;
   omitted: number;
+  retainedFailed: number;
 }
 
 export interface ReplayReferenceFeed {
@@ -21,7 +22,7 @@ export interface ReplayReferenceFeed {
 }
 
 export class ReplayReferences {
-  readonly writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0 };
+  readonly writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
   private readonly fields: string;
   private materialized = false;
 
@@ -37,11 +38,15 @@ export class ReplayReferences {
         SELECT r.rowid, 1, r.reference_kind IN (${PREREQUISITE_REFERENCES}), p.position, r.id
           FROM main.raw_unresolved_refs r JOIN temp.replay_path p ON p.path = r.file_path
       ) ORDER BY position, raw_id;
-      CREATE TEMP VIEW replay_ref_input AS SELECT q.id, q.prerequisite,
+      CREATE TEMP TABLE replay_retained_ref (base_id INTEGER PRIMARY KEY, replay_id INTEGER NOT NULL UNIQUE);
+      CREATE TEMP VIEW replay_ref_input AS SELECT q.id, q.prerequisite, b.id AS base_hint,
         ${fields.map((name) => `CASE q.local WHEN 1 THEN c.${name} ELSE b.${name} END AS ${name}`).join(', ')}
       FROM temp.replay_ref_order q
       LEFT JOIN main.raw_unresolved_refs c ON q.local = 1 AND c.rowid = q.fact
       LEFT JOIN base.raw_unresolved_refs b ON q.local = 0 AND b.rowid = q.fact;
+      CREATE TEMP VIEW replay_visible_refs AS SELECT * FROM main.unresolved_refs
+      UNION ALL SELECT a.replay_id AS id, ${fields.map(name => `b.${name}`).join(', ')}
+        FROM temp.replay_retained_ref a JOIN base.unresolved_refs b ON b.id = a.base_id;
     `);
   }
 
@@ -57,6 +62,18 @@ export class ReplayReferences {
     const batch = db.prepare(`SELECT id, from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language
       FROM temp.replay_ref_input WHERE id > ? AND prerequisite = ? ORDER BY id LIMIT ?`);
     const total = db.prepare('SELECT count(*) AS count FROM temp.replay_ref_order').get().count as number;
+    // Later flow repairs may insert rows without explicit IDs; reserve every
+    // streamed ordinal, including those represented only by an activated row.
+    db.prepare(`INSERT INTO main.sqlite_sequence (name, seq) SELECT 'unresolved_refs', ?
+      WHERE NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = 'unresolved_refs')`).run(total);
+    db.prepare(`UPDATE main.sqlite_sequence SET seq = max(seq, ?) WHERE name = 'unresolved_refs'`).run(total);
+    const retain = db.prepare(`INSERT OR IGNORE INTO temp.replay_retained_ref (base_id, replay_id)
+      SELECT b.id, r.id FROM temp.replay_ref_input r JOIN base.unresolved_refs b ON b.id = r.base_hint
+      WHERE r.id = ? AND r.language IN ('go', 'typescript', 'tsx', 'javascript', 'jsx', 'cpp')
+        AND b.status = 'failed' AND b.name_tail IS ?
+        AND b.from_node_id IS r.from_node_id AND b.reference_name IS r.reference_name
+        AND b.reference_kind IS r.reference_kind AND b.line IS r.line AND b.col IS r.col
+        AND b.candidates IS r.candidates AND b.file_path IS r.file_path AND b.language IS r.language`);
     const put = db.prepare(`INSERT INTO main.unresolved_refs (id, from_node_id, reference_name, reference_kind,
       line, col, candidates, file_path, language, status, name_tail)
       SELECT id, from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language, ?, ?
@@ -68,6 +85,12 @@ export class ReplayReferences {
         const pending = deferred.has(ref.rowId);
         const status = pending ? 'pending' : 'failed';
         const tail = pending ? '' : ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind);
+        // Ruby and other unclassified languages can use the physical table.
+        // Synthesis's Go/C++ readers explicitly read both arms.
+        if (!pending && retain.run(ref.rowId, tail).changes === 1) {
+          this.writes.retainedFailed++;
+          continue;
+        }
         if (put.run(status, tail, ref.rowId).changes !== 1) throw new Error('A replay reference has no raw source row');
         inserted++;
       }

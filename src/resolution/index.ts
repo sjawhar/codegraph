@@ -1331,6 +1331,7 @@ export class ReferenceResolver {
         if (cached !== undefined) return cached;
         const source = this.readFileCached(filePath);
         const lines = source === null ? null : source.split(/\r?\n/);
+        if (lines && this.referenceWitnesses) Object.freeze(lines);
         this.fileLinesCache.set(filePath, lines);
         return lines;
       },

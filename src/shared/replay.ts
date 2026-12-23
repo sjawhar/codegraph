@@ -126,7 +126,8 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       db.exec('DETACH DATABASE extracted');
       fs.unlinkSync(extractedPath);
     }
-    const queries = new QueryBuilder(logicalDb);
+    const references = new ReplayReferences(logicalDb);
+    const queries = new QueryBuilder(logicalDb, false, true);
     const batch: string[] = [];
     for (const { name } of db.prepare(`SELECT name FROM main.replay_nodes WHERE kind NOT IN ('file', 'import')
       EXCEPT SELECT name FROM base.name_segment_vocab ORDER BY name`).iterate()) {
@@ -137,7 +138,6 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       }
     }
     if (batch.length) queries.insertNameSegmentsBatch(batch);
-    const references = new ReplayReferences(logicalDb);
     if (process.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS) references.prepare(false);
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);

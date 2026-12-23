@@ -55,24 +55,36 @@ export function snapshotReplay(db: SqliteDatabase, filename: string): void {
   }
 }
 
-function sealReplayReferences(db: SqliteDatabase): void {
+export function sealReplayReferences(db: SqliteDatabase): void {
   const fields = columns(db, 'unresolved_refs').filter((name) => name !== 'id');
-  const rank = `row_number() OVER (PARTITION BY ${fields.join(', ')} ORDER BY id) AS occurrence`;
+  const csv = fields.join(', ');
   const equal = fields.map((name) => `c.${name} IS b.${name}`).join(' AND ');
+  const rank = `row_number() OVER (PARTITION BY ${csv} ORDER BY id) AS occurrence`;
+  const baseRank = `row_number() OVER (PARTITION BY ${fields.map(name => `b.${name}`).join(', ')} ORDER BY b.id) AS occurrence`;
   db.exec(`
     CREATE TEMP TABLE replay_matched_ref (base_id INTEGER PRIMARY KEY, current_id INTEGER NOT NULL UNIQUE);
-    INSERT INTO temp.replay_matched_ref WITH current AS (
+    INSERT INTO temp.replay_matched_ref WITH current AS MATERIALIZED (
       SELECT *, ${rank} FROM main.unresolved_refs
       WHERE NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = from_node_id)
+    ), keys AS (
+      SELECT DISTINCT from_node_id, reference_name FROM current
     ), shared AS (
-      SELECT *, ${rank} FROM base.unresolved_refs
-      WHERE NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = from_node_id)
+      SELECT b.*, ${baseRank} FROM keys k CROSS JOIN base.unresolved_refs b INDEXED BY idx_unresolved_from_name
+        ON b.from_node_id = k.from_node_id AND b.reference_name = k.reference_name
+      WHERE NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id)
     ) SELECT b.id, c.id FROM shared b JOIN current c ON ${equal} AND c.occurrence = b.occurrence;
     INSERT INTO main.mask_ref SELECT b.id FROM base.unresolved_refs b
-      WHERE NOT EXISTS (SELECT 1 FROM temp.replay_matched_ref m WHERE m.base_id = b.id)
+      WHERE NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id)
+        AND NOT EXISTS (SELECT 1 FROM temp.replay_matched_ref m WHERE m.base_id = b.id)
         AND NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id);
     DELETE FROM main.unresolved_refs WHERE id IN (SELECT current_id FROM temp.replay_matched_ref);
+    INSERT INTO main.unresolved_refs (id, ${csv})
+      SELECT a.replay_id, ${fields.map(name => `b.${name}`).join(', ')}
+      FROM temp.replay_retained_ref a JOIN base.unresolved_refs b ON b.id = a.base_id
+      WHERE EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id);
+    DROP VIEW temp.replay_visible_refs;
     DROP TABLE temp.replay_matched_ref;
+    DROP TABLE temp.replay_retained_ref;
   `);
 }
 

@@ -5,7 +5,9 @@ import { DatabaseConnection } from '../db';
 import { CURRENT_SCHEMA_VERSION } from '../db/migrations';
 import { getCodeGraphDir } from '../directory';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
+import { resolveParseTimeoutMs } from '../extraction/parse-budget';
 import { CodeGraphPackageVersion } from '../mcp/version';
+import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import type { SharedCheckout } from './config';
 import { ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY } from './attachment';
@@ -19,6 +21,10 @@ export const engine = {
   search: 1,
   resolutionInputs: 2,
   overlay: 2,
+  // These knobs can change indexed records even when source bytes match.
+  ambiguousNameCeiling: AMBIGUOUS_NAME_CEILING,
+  parseTimeoutMs: resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),
+  valueReferences: process.env.CODEGRAPH_VALUE_REFS !== '0',
 };
 export const engineId = JSON.stringify(engine);
 const engineHash = createHash('sha256').update(engineId).digest('hex');

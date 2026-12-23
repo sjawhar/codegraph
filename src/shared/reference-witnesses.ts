@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../resolution/types';
+import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
+import { safeJsonParse } from '../utils';
 
-const VERSION = 1;
+const VERSION = 2;
 const MAX_REF_PROBES = 256;
 const MAX_MEMO = 65_536;
 
@@ -18,6 +20,7 @@ export interface ReferenceReuseStats {
   reused: number;
   invalidated: number;
   resolved: number;
+  lineInputsDigested: number;
 }
 
 export interface ReferenceOutcome {
@@ -46,22 +49,24 @@ function fingerprint(value: unknown): string {
 }
 
 export class ReferenceWitnesses {
-  readonly stats: ReferenceReuseStats = { reused: 0, invalidated: 0, resolved: 0 };
+  readonly stats: ReferenceReuseStats = { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 };
   private active: Capture | undefined;
   private readonly memo = new Map<string, string>();
   private readonly textDigests = new Map<string, { answer: string; digest: string }>();
+  private readonly lineDigests = new WeakMap<readonly string[], string>();
   private readonly rows: Array<[string, string, string]> = [];
   private readonly put?: SqliteStatement;
   private readonly get?: SqliteStatement;
 
-  constructor(private readonly db: SqliteDatabase, readonly mode: 'capture' | 'reuse') {
+  constructor(private readonly db: SqliteDatabase, readonly mode: 'capture' | 'reuse', effectiveCeiling = AMBIGUOUS_NAME_CEILING) {
     if (mode === 'capture') {
-      db.exec(`CREATE TABLE reference_witness_version (version INTEGER PRIMARY KEY);
-        INSERT INTO reference_witness_version VALUES (${VERSION});
+      db.exec(`CREATE TABLE reference_witness_version (version INTEGER PRIMARY KEY, ambiguity_ceiling TEXT NOT NULL);
         CREATE TABLE reference_witness (key TEXT PRIMARY KEY, outcome TEXT NOT NULL, probes TEXT NOT NULL) WITHOUT ROWID;`);
+      db.prepare('INSERT INTO reference_witness_version VALUES (?, ?)').run(VERSION, String(effectiveCeiling));
       this.put = db.prepare('INSERT OR IGNORE INTO main.reference_witness VALUES (?, ?, ?)');
     } else if (db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_witness_version'`).get() &&
       db.prepare('SELECT version FROM base.reference_witness_version').get()?.version === VERSION &&
+      db.prepare('SELECT ambiguity_ceiling FROM base.reference_witness_version').get()?.ambiguity_ceiling === String(effectiveCeiling) &&
       db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_witness'`).get()) {
       this.get = db.prepare('SELECT outcome, probes FROM base.reference_witness WHERE key = ?');
     }
@@ -76,6 +81,22 @@ export class ReferenceWitnesses {
       this.active.complete = false;
       this.active.unsupported ??= reason;
     }
+  }
+
+  private digestAnswer(method: string, answer: unknown): string {
+    if (method !== 'getFileLines' || !Array.isArray(answer)) return fingerprint(answer);
+    const immutable = Object.isFrozen(answer);
+    const saved = immutable ? this.lineDigests.get(answer) : undefined;
+    if (saved !== undefined) return saved;
+    const digest = fingerprint(answer);
+    this.stats.lineInputsDigested++;
+    if (immutable) this.lineDigests.set(answer, digest);
+    return digest;
+  }
+
+  private reject(): undefined {
+    this.stats.invalidated++;
+    return undefined;
   }
 
   observe(method: string, args: unknown[], answer: unknown): void {
@@ -93,7 +114,7 @@ export class ReferenceWitnesses {
         this.textDigests.set(key, { answer, digest });
       }
     } else {
-      digest = fingerprint(answer);
+      digest = this.digestAnswer(method, answer);
     }
     const previous = current.probes.get(key);
     if ((previous !== undefined && previous !== digest) || current.probes.size >= MAX_REF_PROBES) {
@@ -149,24 +170,32 @@ export class ReferenceWitnesses {
       if (process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1') console.error('[reference-witness reuse]', ref.referenceName, 'absent');
       return undefined;
     }
-    const probes = JSON.parse(row.probes) as [key: string, digest: string][];
-    for (const [key, expected] of probes) {
+    const probes = safeJsonParse<unknown>(row.probes, null);
+    const outcome = safeJsonParse<StoredOutcome | null>(row.outcome, null);
+    if (!Array.isArray(probes) || probes.length === 0 || probes.length > MAX_REF_PROBES ||
+      !outcome || (outcome.result !== null && (!outcome.result?.original || typeof outcome.result.targetNodeId !== 'string' ||
+      !Number.isFinite(outcome.result.confidence) || typeof outcome.result.resolvedBy !== 'string')) ||
+      (outcome.nameTail !== undefined && typeof outcome.nameTail !== 'string')) return this.reject();
+    for (const probe of probes) {
+      if (!Array.isArray(probe) || probe.length !== 2 || typeof probe[0] !== 'string' || typeof probe[1] !== 'string') return this.reject();
+      const [key, expected] = probe;
       let digest = this.memo.get(key);
       if (digest === undefined) {
-        const [method, args] = JSON.parse(key) as Probe;
+        const step = safeJsonParse<Probe | null>(key, null);
+        if (!Array.isArray(step) || step.length !== 2 || typeof step[0] !== 'string' || !Array.isArray(step[1])) return this.reject();
+        const [method, args] = step;
         if (!Object.hasOwn(CONTEXT_PROBES, method) &&
-          method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs') return undefined;
-        digest = fingerprint(read(method, args));
+          method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs') return this.reject();
+        digest = this.digestAnswer(method, read(method, args));
         if (this.memo.size >= MAX_MEMO) this.memo.clear();
         this.memo.set(key, digest);
       }
       if (digest !== expected) {
-        this.stats.invalidated++;
         if (process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1') console.error('[reference-witness reuse]', ref.referenceName, 'mismatch', key);
-        return undefined;
+        return this.reject();
       }
     }
-    const { result, nameTail } = JSON.parse(row.outcome) as StoredOutcome;
+    const { result, nameTail } = outcome;
     this.stats.reused++;
     return { result: result && { ...result, original: { ...result.original, rowId: ref.rowId } }, nameTail };
   }

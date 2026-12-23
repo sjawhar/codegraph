@@ -634,7 +634,7 @@ export class QueryBuilder {
     }
   }
 
-  constructor(db: SqliteDatabase, private readonly shared = false) {
+  constructor(db: SqliteDatabase, private readonly shared = false, private readonly replayReferences = false) {
     this.db = db;
     this.detectSearchCapability();
   }
@@ -4092,14 +4092,16 @@ export class QueryBuilder {
     const found: UnresolvedReference[] = [];
     if (unique.length === 0 || kinds.length === 0) return found;
     const kindPlaceholders = kinds.map(() => '?').join(',');
+    const table = this.replayReferences ? 'temp.replay_visible_refs' : 'unresolved_refs';
+    const order = this.replayReferences ? ' ORDER BY from_node_id, id' : '';
     for (let i = 0; i < unique.length; i += SQLITE_PARAM_CHUNK_SIZE) {
       const chunk = unique.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(
-          `SELECT * FROM unresolved_refs
+          `SELECT * FROM ${table}
             WHERE from_node_id IN (${placeholders})
-              AND reference_kind IN (${kindPlaceholders})`
+              AND reference_kind IN (${kindPlaceholders})${order}`
         )
         .all(...chunk, ...kinds) as UnresolvedRefRow[];
       for (const row of rows) {
@@ -4991,8 +4993,9 @@ export class QueryBuilder {
    * left unresolved is nearly all of it, and the index on status only adds pages.)
    */
   *iterateFailedCppTypeReferences(files: readonly string[]): IterableIterator<UnresolvedReference> {
+    const table = this.replayReferences ? 'temp.replay_visible_refs' : 'unresolved_refs';
     const rows = this.db.prepare(
-      `SELECT from_node_id, reference_name, reference_kind, line, col, file_path FROM unresolved_refs
+      `SELECT from_node_id, reference_name, reference_kind, line, col, file_path FROM ${table}
        WHERE +status = 'failed' AND language = 'cpp' AND file_path IN (SELECT value FROM json_each(?))
          AND (reference_kind = 'instantiates'
          OR (reference_kind IN ('calls', 'function_ref') AND reference_name GLOB '*::*' AND reference_name NOT GLOB 'std::*')

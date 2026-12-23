@@ -108,6 +108,12 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
       expect(initialized.status, initialized.stderr).toBe(0);
     }
     await runContending(root, path.join(tmp, 'sync-tools'), environment(true), ['sync']);
+    const otherPolicy = spawnSync(process.execPath, [cli, 'init', '--yes'], {
+      cwd: root, encoding: 'utf8', timeout: 45_000,
+      env: { ...environment(true), CODEGRAPH_AMBIGUOUS_NAME_CEILING: '1' },
+    });
+    expect(otherPolicy.status, otherPolicy.stdout + otherPolicy.stderr).toBe(1);
+    expect(otherPolicy.stdout + otherPolicy.stderr).toContain('incompatible');
     expect(fs.statSync(path.join(root, '.codegraph', 'codegraph.db')).mtimeMs).toBe(before.mtimeMs);
     const repoDir = path.join(store, repo);
     const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
