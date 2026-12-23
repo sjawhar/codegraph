@@ -25,8 +25,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  select-tests:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      run-tests: ${{ steps.select.outputs.run-tests }}
+    steps:
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # A queued synchronize event can still describe a draft after a
+          # ready_for_review run at the same head. Read the current PR state.
+          draft=false
+          if [[ -n "$PR_NUMBER" ]]; then
+            draft=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .draft)
+          fi
+          case "$draft" in
+            true) echo "run-tests=false" >> "$GITHUB_OUTPUT" ;;
+            false) echo "run-tests=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unknown pull request draft state: $draft" >&2; exit 1 ;;
+          esac
+
   upstream-tests:
-    if: github.event_name != 'push' && !github.event.pull_request.draft
+    needs: select-tests
+    if: needs.select-tests.outputs.run-tests == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -57,22 +84,24 @@ jobs:
       - run: npm test
 
   scorer:
-    if: github.event_name != 'push' && !github.event.pull_request.draft
+    needs: select-tests
+    if: needs.select-tests.outputs.run-tests == 'true'
     uses: ./.github/workflows/bundles.yml
     with:
       cache: ${{ github.event_name != 'schedule' }}
 
   codegraph-ci:
     if: always() && github.event_name != 'push'
-    needs: [upstream-tests, scorer]
+    needs: [select-tests, upstream-tests, scorer]
     runs-on: ubuntu-24.04
     steps:
       - env:
+          SELECT: ${{ needs.select-tests.result }}
           TESTS: ${{ needs.upstream-tests.result }}
           SCORER: ${{ needs.scorer.result }}
         run: |
-          echo "Upstream tests: $TESTS; scorer matrix: $SCORER"
-          test "$TESTS" = success && test "$SCORER" = success
+          echo "Selection: $SELECT; upstream tests: $TESTS; scorer matrix: $SCORER"
+          test "$SELECT" = success && test "$TESTS" = success && test "$SCORER" = success
 
   warm-dependency-cache:
     cache-mode: write
