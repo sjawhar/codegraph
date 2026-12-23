@@ -1,0 +1,104 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import * as path from 'node:path';
+
+export interface SharedRepository {
+  repo: string;
+  defaultBranch: string;
+  sourceClone: string;
+}
+
+export interface SharedConfig {
+  store: string;
+  repositories: SharedRepository[];
+}
+
+export interface SharedCheckout {
+  root: string;
+  store: string;
+  repository: SharedRepository;
+  repoDir: string;
+}
+
+export function git(root: string, args: string[]): string {
+  return execFileSync('git', ['--no-optional-locks', '-C', root, ...args], {
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+export function normalizeOrigin(origin: string): string | null {
+  let host: string;
+  let repoPath: string;
+  if (origin.includes('://')) {
+    let url: URL;
+    try { url = new URL(origin); } catch { return null; }
+    if (!['https:', 'http:', 'ssh:', 'git:'].includes(url.protocol)) return null;
+    host = url.hostname;
+    repoPath = url.pathname.replace(/^\//, '');
+  } else {
+    const scp = /^(?:[^@/:]+@)?([^/:]+):([^/].*)$/.exec(origin);
+    if (!scp?.[1] || !scp[2]) return null;
+    host = scp[1];
+    repoPath = scp[2];
+  }
+  const repo = `${host.toLowerCase()}/${repoPath.replace(/\/$/, '').replace(/\.git$/, '')}`;
+  return validRepo(repo) ? repo : null;
+}
+
+function validRepo(repo: string): boolean {
+  return /^[a-z0-9][a-z0-9.-]*\/[\w.-]+\/[\w.-]+$/.test(repo) &&
+    repo.split('/').every((segment) => segment !== '.' && segment !== '..');
+}
+
+function absoluteSetting(value: string): string {
+  const resolved = value.startsWith('~/') ? path.join(homedir(), value.slice(2)) : value;
+  if (!path.isAbsolute(resolved)) throw new Error('CodeGraph shared paths must be absolute');
+  return path.normalize(resolved);
+}
+
+export function readSharedConfig(): SharedConfig | null {
+  const configPath = path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'codegraph', 'shared.json');
+  let json: string;
+  try { json = readFileSync(configPath, 'utf8'); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  const input = JSON.parse(json);
+  if (!input || !Array.isArray(input.repositories)) throw new Error(`Expected repositories array in ${configPath}`);
+  const store = process.env.CODEGRAPH_SHARED_DIR || input.store;
+  if (typeof store !== 'string') throw new Error(`Expected store path in ${configPath}`);
+  const seen = new Set<string>();
+  const repositories = input.repositories.map((entry: SharedRepository) => {
+    if (!entry || typeof entry.repo !== 'string' || !validRepo(entry.repo) || seen.has(entry.repo) ||
+      typeof entry.defaultBranch !== 'string' || !entry.defaultBranch || entry.defaultBranch.startsWith('-') ||
+      typeof entry.sourceClone !== 'string') {
+      throw new Error(`Invalid or repeated repository in ${configPath}`);
+    }
+    seen.add(entry.repo);
+    return { repo: entry.repo, defaultBranch: entry.defaultBranch, sourceClone: absoluteSetting(entry.sourceClone) };
+  });
+  return { store: absoluteSetting(store), repositories };
+}
+
+export function checkoutOrigin(root: string): string | null {
+  const values = git(root, ['config', '--null', '--get-all', 'remote.origin.url']).split('\0');
+  const url = values[0];
+  return values.length === 2 && url ? normalizeOrigin(url) : null;
+}
+
+export function sharedCheckout(location: string): SharedCheckout | null {
+  const config = readSharedConfig();
+  if (!config?.repositories.length) return null;
+  let root: string;
+  let origin: string | null;
+  try {
+    root = realpathSync(git(location, ['rev-parse', '--show-toplevel']).trimEnd());
+    origin = checkoutOrigin(root);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128)) return null;
+    throw error;
+  }
+  const repository = config.repositories.find((entry) => entry.repo === origin);
+  return repository ? { root, store: config.store, repository, repoDir: path.join(config.store, repository.repo) } : null;
+}

@@ -1,0 +1,158 @@
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { DatabaseConnection } from '../db';
+import { CURRENT_SCHEMA_VERSION } from '../db/migrations';
+import { getCodeGraphDir } from '../directory';
+import { EXTRACTION_VERSION } from '../extraction/extraction-version';
+import { CodeGraphPackageVersion } from '../mcp/version';
+import type { SharedCheckout } from './config';
+import { ownedEntry, missing } from './files';
+
+export const engine = {
+  cli: CodeGraphPackageVersion,
+  extraction: EXTRACTION_VERSION,
+  schema: CURRENT_SCHEMA_VERSION,
+  search: 1,
+};
+export const engineId = JSON.stringify(engine);
+const engineHash = createHash('sha256').update(engineId).digest('hex');
+export const overlayName = `overlay-${engineHash}.db`;
+
+export interface BaseManifest {
+  repo: string;
+  generation: string;
+  parent: string | null;
+  commit: string;
+  tree: string;
+  engine: typeof engine;
+  extractionInputs: string;
+  files: Array<{ path: string; size: number; contentHash: string; blob: string | null; language: string }>;
+}
+
+export type SharedState = 'ready' | 'not-initialized' | 'base-missing' | 'needs-rebase' | 'incompatible';
+
+export interface SharedIndex {
+  mode: 'shared';
+  repo: string;
+  store: string;
+  generation: string | null;
+  differences: number | null;
+  state: SharedState;
+}
+
+export const META = {
+  repo: 'shared_repo',
+  generation: 'shared_generation',
+  engine: 'shared_engine',
+  differences: 'shared_differences',
+};
+
+export class SharedIndexError extends Error {
+  constructor(readonly state: SharedState, message: string) {
+    super(`${state}: ${message}`);
+  }
+}
+
+function generationName(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+}
+
+export function generationDirectory(repoDir: string, generation: string): string {
+  if (!generationName(generation)) throw new SharedIndexError('incompatible', 'Invalid base generation identifier');
+  return path.join(repoDir, 'bases', generation);
+}
+
+export function newest(repoDir: string): string | null {
+  const filename = path.join(repoDir, 'newest');
+  try { ownedEntry(filename); } catch (error) { if (missing(error)) return null; throw error; }
+  const generation = fs.readFileSync(filename, 'utf8').trimEnd();
+  if (!generationName(generation)) throw new SharedIndexError('incompatible', 'Invalid newest generation pointer');
+  return generation;
+}
+
+export function readManifest(repoDir: string, generation: string): BaseManifest {
+  const dir = generationDirectory(repoDir, generation);
+  ownedEntry(dir, true);
+  const filename = path.join(dir, 'manifest.json');
+  ownedEntry(filename);
+  const value: BaseManifest = JSON.parse(fs.readFileSync(filename, 'utf8'));
+  if (value.generation !== generation || JSON.stringify(value.engine) !== engineId ||
+    typeof value.extractionInputs !== 'string' || !Array.isArray(value.files) || !value.files.length) {
+    throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
+  }
+  return value;
+}
+
+export function overlayPath(checkout: SharedCheckout): string {
+  return path.join(getCodeGraphDir(checkout.root), overlayName);
+}
+
+function metadata(connection: DatabaseConnection, schema: 'main' | 'base'): Map<string, string> {
+  return new Map(connection.getDb().prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key IN (?, ?, ?, ?)`)
+    .all(...Object.values(META)).map((row) => [row.key, row.value]));
+}
+
+export function openSharedIndex(checkout: SharedCheckout): { status: SharedIndex; connection: DatabaseConnection | null } {
+  const { repoDir, store, repository: { repo } } = checkout;
+  const status: SharedIndex = { mode: 'shared', repo, store, generation: null, differences: null, state: 'base-missing' };
+  status.generation = newest(repoDir);
+  if (!status.generation) return { status, connection: null };
+  const overlay = overlayPath(checkout);
+  let saved: Map<string, string>;
+  try {
+    ownedEntry(path.dirname(overlay), true);
+    ownedEntry(overlay);
+    const db = DatabaseConnection.open(overlay, { readOnly: true });
+    try { saved = metadata(db, 'main'); } finally { db.close(); }
+  } catch (error) {
+    if (!missing(error)) throw error;
+    status.state = 'not-initialized';
+    return { status, connection: null };
+  }
+  const generation = saved.get(META.generation);
+  if (saved.get(META.repo) !== repo || saved.get(META.engine) !== engineId || !generationName(generation)) {
+    status.state = 'incompatible';
+    return { status, connection: null };
+  }
+  status.generation = generation;
+  const baseDir = generationDirectory(repoDir, generation);
+  const base = path.join(baseDir, 'codegraph.db');
+  try {
+    ownedEntry(baseDir, true);
+    ownedEntry(path.join(baseDir, 'manifest.json'));
+  } catch (error) {
+    if (!missing(error)) throw error;
+    status.state = 'needs-rebase';
+    return { status, connection: null };
+  }
+  const connection = DatabaseConnection.openShared(overlay, base);
+  try {
+    const donor = metadata(connection, 'base');
+    // Read overlay metadata again on the attached handle: a writer may have
+    // published a different overlay while we were acquiring the base lease.
+    const actual = metadata(connection, 'main');
+    if (donor.get(META.repo) !== repo || donor.get(META.engine) !== engineId || donor.get(META.generation) !== generation ||
+      actual.get(META.repo) !== repo || actual.get(META.engine) !== engineId || actual.get(META.generation) !== generation) {
+      connection.close();
+      status.state = 'incompatible';
+      return { status, connection: null };
+    }
+    const differences = actual.get(META.differences);
+    if (!differences || !/^\d+$/.test(differences) || !Number.isSafeInteger(Number(differences))) {
+      throw new SharedIndexError('incompatible', 'Invalid overlay difference count');
+    }
+    status.differences = Number(differences);
+    status.state = 'ready';
+    return { status, connection };
+  } catch (error) {
+    connection.close();
+    throw error;
+  }
+}
+
+export function readFailure(status: SharedIndex): SharedIndexError {
+  if (status.state === 'base-missing') return new SharedIndexError(status.state, `Run "codegraph base build --repo ${status.repo}" on the host`);
+  if (status.state === 'not-initialized') return new SharedIndexError(status.state, 'Run "codegraph init" in this checkout');
+  return new SharedIndexError(status.state, `The shared checkout cannot use base ${status.generation}`);
+}

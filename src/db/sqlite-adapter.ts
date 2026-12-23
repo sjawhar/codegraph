@@ -11,6 +11,7 @@
  */
 
 import { loadNodeSqlite } from './node-sqlite';
+import { loadFtsScorer } from './fts-scorer';
 import { toDatabaseOpenError } from './open-error';
 import { toWslSharedIndexError } from './wsl-shared-index';
 
@@ -76,10 +77,23 @@ class NodeSqliteAdapter implements SqliteDatabase {
   private _txDepth = 0;
   private readonly _dbPath: string;
 
-  constructor(dbPath: string, opts?: { readOnly?: boolean }) {
+  constructor(dbPath: string, opts?: { readOnly?: boolean; trustedFtsScorer?: boolean }) {
     const { DatabaseSync } = loadNodeSqlite();
     this._dbPath = dbPath;
-    this._db = opts?.readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+    this._db = new DatabaseSync(dbPath, {
+      readOnly: opts?.readOnly ?? false,
+      allowExtension: opts?.trustedFtsScorer ?? false,
+    });
+    if (opts?.trustedFtsScorer) {
+      try {
+        const available = this._db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS available").get().available;
+        if (available) loadFtsScorer(this._db);
+        else this._db.enableLoadExtension(false);
+      } catch (error) {
+        this._db.close();
+        throw error;
+      }
+    }
   }
 
   /**
@@ -220,7 +234,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
  * report it per-instance — MCP can open multiple project DBs in one process, so
  * a process-global would race.
  */
-export function createDatabase(dbPath: string, opts?: { readOnly?: boolean }): { db: SqliteDatabase; backend: SqliteBackend } {
+export function createDatabase(dbPath: string, opts?: { readOnly?: boolean; trustedFtsScorer?: boolean }): { db: SqliteDatabase; backend: SqliteBackend } {
   try {
     return { db: new NodeSqliteAdapter(dbPath, opts), backend: 'node-sqlite' };
   } catch (error) {

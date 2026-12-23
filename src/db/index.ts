@@ -11,6 +11,8 @@ import { SchemaVersion } from '../types';
 import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
 import { getCodeGraphDir, statInode } from '../directory';
 import { toDatabaseOpenError } from './open-error';
+import { attachBase } from '../shared/attachment';
+import { holdLock, ownedEntry } from '../shared/files';
 
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
 export { DatabaseOpenError } from './open-error';
@@ -110,6 +112,7 @@ export class DatabaseConnection {
    * falls back to LIKE + fuzzy matching (#1532).
    */
   readonly fts5Available: boolean;
+  private baseLease?: () => void;
 
   private constructor(db: SqliteDatabase, dbPath: string, backend: SqliteBackend, fts5Available: boolean, readonly readOnly = false) {
     this.db = db;
@@ -201,6 +204,25 @@ export class DatabaseConnection {
 
     const { db, backend } = createDatabase(dbPath, options);
     return withOpenFailures(db, dbPath, () => DatabaseConnection.openOn(db, backend, dbPath, options));
+  }
+
+  static openShared(overlayPath: string, basePath: string): DatabaseConnection {
+    const release = holdLock(path.join(path.dirname(basePath), 'lease'), false);
+    try {
+      ownedEntry(basePath);
+      ownedEntry(overlayPath);
+      const options = { readOnly: true, trustedFtsScorer: true };
+      const { db, backend } = createDatabase(overlayPath, options);
+      return withOpenFailures(db, overlayPath, () => {
+        const connection = DatabaseConnection.openOn(db, backend, overlayPath, options);
+        attachBase(db, basePath);
+        connection.baseLease = release;
+        return connection;
+      });
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
 
   /** The rest of {@link open}: configure the connection, then migrate and repair a writable one. */
@@ -976,7 +998,13 @@ export class DatabaseConnection {
    * Close the database connection
    */
   close(): void {
-    this.db.close();
+    try {
+      this.db.close();
+    } finally {
+      const release = this.baseLease;
+      this.baseLease = undefined;
+      release?.();
+    }
   }
 
   /**

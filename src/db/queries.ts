@@ -28,6 +28,10 @@ import { OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { findListedMembers, findListedMembersHoldingTwo, listedMemberId, memberNameWords, parseListedMemberId, type ListedMember } from '../search/object-member-names';
 import { ParameterFlowQueries } from './parameter-flow-queries';
 import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
+import { matchingNodes, NATIVE_NODE_BM25, NODE_SEARCH_ORDER, SHARED_SEARCH_SCHEMAS, SharedNodeSearch, visibleOwner } from '../shared/search';
+
+// A vocabulary row proposes a name; a mask can remove its last definition.
+const VISIBLE_VOCAB_NAME = "AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import'))";
 
 /**
  * Files that should not be candidates for "dominant file" detection: tests,
@@ -217,7 +221,7 @@ export interface ObjectMemberScanBudget {
    * costs a read of each, whatever their length.
    */
   rows?: number;
-  lists?: Map<number, { lines: string; names: string; lower: string }>;
+  lists?: Map<string, { lines: string; names: string; lower: string }>;
 }
 
 /** The score findObjectMembers gives a member whose whole name the term is; two thirds of it for one that begins with the term, a third for one that holds it. */
@@ -492,6 +496,7 @@ export class QueryBuilder {
 
   // FTS5 availability flag — detected once at construction time (#1532)
   private _fts5Available: boolean | undefined;
+  private sharedNodeSearch?: SharedNodeSearch;
 
   // Node cache for frequently accessed nodes (LRU-style, max 1000 entries)
   private nodeCache: Map<string, Node> = new Map();
@@ -520,7 +525,6 @@ export class QueryBuilder {
     deleteNode?: SqliteStatement;
     deleteNodesByFile?: SqliteStatement;
     findObjectMembers?: SqliteStatement;
-    getObjectMemberList?: SqliteStatement;
     getObjectMembersOfOwner?: SqliteStatement;
     getNodeById?: NodeStatement;
     getFieldAt?: NodeStatement;
@@ -571,6 +575,7 @@ export class QueryBuilder {
     getDominantFile?: SqliteStatement;
     getChangeStamp?: SqliteStatement;
     getTopRouteFile?: SqliteStatement;
+    hasNodeDifferences?: SqliteStatement;
     unseenName?: SqliteStatement;
     getRoutingManifest?: SqliteStatement;
     getRoutingManifestPerRoute?: SqliteStatement;
@@ -629,11 +634,31 @@ export class QueryBuilder {
     }
   }
 
-  constructor(db: SqliteDatabase) {
+  constructor(db: SqliteDatabase, private readonly shared = false) {
     this.db = db;
-    // Detect FTS5 availability once (#1532)
+    this.detectSearchCapability();
+  }
+
+  private detectSearchCapability(): void {
+    // A missing module/table on both shards uses the standalone fallback.
+    // Losing only one shard's postings must not silently change the answers.
+    if (this.shared) {
+      const available = SHARED_SEARCH_SCHEMAS.map((schema) => {
+        try {
+          this.db.prepare(`SELECT * FROM ${schema}.nodes_fts LIMIT 0`).get();
+          return true;
+        } catch (error) {
+          if (error instanceof Error && /no such (?:table: (?:base|main)\.nodes_fts|module: fts5)\b/.test(error.message)) return false;
+          throw error;
+        }
+      });
+      if (available[0] !== available[1]) throw new Error('Shared search shards disagree on FTS5 availability');
+      this._fts5Available = available[0];
+      this.sharedNodeSearch = available[0] ? new SharedNodeSearch(this.db) : undefined;
+      return;
+    }
     try {
-      db.prepare("SELECT * FROM nodes_fts LIMIT 0").get();
+      this.db.prepare('SELECT * FROM main.nodes_fts LIMIT 0').get();
       this._fts5Available = true;
     } catch {
       this._fts5Available = false;
@@ -664,6 +689,7 @@ export class QueryBuilder {
     this.dominantFileMemo = undefined;
     this.readMemos.clear();
     this.presentSchema.clear();
+    this.detectSearchCapability();
   }
 
   /**
@@ -687,7 +713,7 @@ export class QueryBuilder {
     if (this.presentSchema.has(key)) return true;
     const found = column
       ? this.db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column) !== undefined
-      : this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== undefined;
+      : this.db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(table) !== undefined;
     if (found) this.presentSchema.add(key);
     return found;
   }
@@ -1198,9 +1224,10 @@ export class QueryBuilder {
         `SELECT name, COUNT(DISTINCT CASE segment ${whens} END) AS matches
          FROM name_segment_vocab
          WHERE segment IN (${placeholders})
+         ${this.shared ? VISIBLE_VOCAB_NAME : ''}
          GROUP BY name
          HAVING matches >= ?
-         ORDER BY matches DESC, length(name) ASC
+         ORDER BY matches DESC, length(name) ASC, name
          LIMIT ?`,
       )
       .all(
@@ -1220,7 +1247,9 @@ export class QueryBuilder {
     const rows = this.db
       .prepare(
         `SELECT segment, COUNT(*) AS n FROM name_segment_vocab
-         WHERE segment IN (${placeholders}) GROUP BY segment`,
+         WHERE segment IN (${placeholders})
+         ${this.shared ? VISIBLE_VOCAB_NAME : ''}
+         GROUP BY segment`,
       )
       .all(...segments) as Array<{ segment: string; n: number }>;
     return new Map(rows.map((r) => [r.segment, r.n]));
@@ -1230,7 +1259,9 @@ export class QueryBuilder {
   getNamesForSegment(segment: string, limit: number): string[] {
     if (!this.hasSchema('name_segment_vocab')) return [];
     const rows = this.db
-      .prepare('SELECT name FROM name_segment_vocab WHERE segment = ? ORDER BY length(name) ASC LIMIT ?')
+      .prepare(`SELECT name FROM name_segment_vocab WHERE segment = ?
+        ${this.shared ? VISIBLE_VOCAB_NAME : ''}
+        ORDER BY length(name) ASC, name LIMIT ?`)
       .all(segment, limit) as Array<{ name: string }>;
     return rows.map((r) => r.name);
   }
@@ -1272,8 +1303,7 @@ export class QueryBuilder {
     if (!listed || !this.hasSchema('object_members')) return null;
     const owner = this.getNodeById(listed.owner);
     if (!owner) return null;
-    this.stmts.getObjectMembersOfOwner ??= this.db.prepare('SELECT lines, names FROM object_members WHERE owner = ?');
-    const row = this.stmts.getObjectMembersOfOwner.get(listed.owner) as { lines: string; names: string } | undefined;
+    const row = this.readObjectMembersOfOwner(listed.owner);
     if (!row) return null;
     const name = listed.path[listed.path.length - 1]!;
     const holders = listed.path.slice(0, -1).join('.');
@@ -2089,6 +2119,7 @@ export class QueryBuilder {
           params.push(...languages);
         }
         if (filters) sql += fieldFilterSql(filters, params);
+        sql += ` ORDER BY ${NODE_SEARCH_ORDER}`;
         const rows = filters
           ? this.readFilteredPage<NodeRow>(sql, params, filters, 20, 0)
           : this.db.prepare(`${sql} LIMIT 20`).all(...params) as NodeRow[];
@@ -2196,7 +2227,7 @@ export class QueryBuilder {
       params.push(...languages);
     }
     if (filters) sql += fieldFilterSql(filters, params);
-    sql += ' ORDER BY name';
+    sql += ` ORDER BY name, ${NODE_SEARCH_ORDER}`;
     const rows = filters
       ? this.readFilteredPage<NodeRow>(sql, params, filters, limit, offset)
       : this.db.prepare(`${sql} LIMIT ? OFFSET ?`).all(...params, limit, offset) as NodeRow[];
@@ -2265,6 +2296,7 @@ export class QueryBuilder {
         params.push(...languages);
       }
       if (filters) sql += fieldFilterSql(filters, params);
+      sql += ` ORDER BY ${NODE_SEARCH_ORDER}`;
       const rows = filters
         ? this.readFilteredPage<NodeRow>(sql, params, filters, 5, 0)
         : this.db.prepare(`${sql} LIMIT 5`).all(...params) as NodeRow[];
@@ -2296,7 +2328,7 @@ export class QueryBuilder {
     const rows = this.db.prepare(`
       WITH words(word, pattern) AS (VALUES ${checked.map(() => '(?, ?)').join(', ')})
       SELECT word, (
-        EXISTS (SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH pattern)${vocab ? `
+        ${this.nodeMatchesExist('pattern')}${vocab ? `
         OR EXISTS (
           SELECT 1 FROM name_segment_vocab v WHERE v.segment = word
           AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))
@@ -2305,26 +2337,40 @@ export class QueryBuilder {
     `).all(...checked.flatMap(w => [w, `{name qualified_name signature docstring} : "${w}"*`])) as
       Array<{ word: string; matched: number }>;
 
-    const names = this.db.prepare(`${vocab ? `
-      SELECT name FROM (
-        SELECT v.name FROM name_segment_vocab v
-        WHERE v.segment IN (${checked.map(() => '?').join(', ')})
-        AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))
-        LIMIT 12
+    const schemas = this._fts5Available ? this.searchSchemas() : [];
+    const names = this.db.prepare(`
+      WITH words(word) AS (VALUES ${checked.map(() => '(?)').join(', ')}),
+      candidates(name, source) AS (
+        SELECT NULL, 1 WHERE 0
+        ${vocab ? `
+          UNION ALL SELECT v.name, 0 FROM name_segment_vocab v
+          WHERE v.segment IN (SELECT word FROM words)
+          AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))
+        ` : ''}
+        ${schemas.map(schema =>
+          `UNION ALL SELECT nodes.name, 1 ${matchingNodes(schema, '?')} AND nodes.kind NOT IN ('file', 'import')`
+        ).join('\n')}
       )
-      UNION ALL` : ''}
-      SELECT name FROM (
-        SELECT n.name FROM nodes_fts JOIN nodes n ON n.rowid = nodes_fts.rowid
-        WHERE nodes_fts MATCH ? AND n.kind NOT IN ('file', 'import')
-        LIMIT 12
-      )
-    `).all(...(vocab ? checked : []), `name : (${checked.map(w => `"${w}"*`).join(' OR ')})`) as Array<{ name: string }>;
+      SELECT name FROM candidates GROUP BY name ORDER BY min(source), name LIMIT 12
+    `).all(...checked, ...schemas.map(() => `name : (${checked.map(w => `"${w}"*`).join(' OR ')})`)) as Array<{ name: string }>;
     return {
       matched: rows.filter(r => r.matched).map(r => r.word),
       unmatched: rows.filter(r => !r.matched).map(r => r.word),
-      candidates: [...new Set(names.map(r => r.name))].slice(0, 12),
+      candidates: names.map(r => r.name),
       limited,
     };
+  }
+
+  private searchSchemas() {
+    return this.shared ? SHARED_SEARCH_SCHEMAS : ['main'] as const;
+  }
+
+  private nodeMatchesExist(expression: string): string {
+    if (!this._fts5Available) return '0';
+    return this.searchSchemas().map((schema) => schema === 'main'
+      ? `EXISTS (SELECT 1 FROM main.nodes_fts WHERE nodes_fts MATCH ${expression})`
+      : `EXISTS (SELECT 1 ${matchingNodes(schema, expression)})`
+    ).join(' OR ');
   }
 
   /**
@@ -2348,7 +2394,7 @@ export class QueryBuilder {
     if (!this.stmts.unseenName) {
       this.stmts.unseenName = this.db.prepare(`
         SELECT EXISTS (SELECT 1 FROM nodes WHERE lower(name) = lower(?))
-          OR EXISTS (SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH ?) AS seen
+          OR ${this.nodeMatchesExist('?')} AS seen
       `);
     }
     const stmt = this.stmts.unseenName;
@@ -2358,7 +2404,8 @@ export class QueryBuilder {
       // snake_case name is matched as the words it is made of.
       const phrase = member.replace(/"/g, '');
       if (phrase.length === 0) return false;
-      const row = stmt.get(member, `{name qualified_name signature docstring} : "${phrase}"*`) as { seen: number };
+      const phraseExpression = `{name qualified_name signature docstring} : "${phrase}"*`;
+      const row = stmt.get(member, ...(this._fts5Available ? this.searchSchemas().map(() => phraseExpression) : [])) as { seen: number };
       return !row.seen;
     });
   }
@@ -2381,17 +2428,16 @@ export class QueryBuilder {
     // the index, which splits text at anything but letters and digits:
     // `leaf(entry)` is stored as `leaf` and `entry`. Dropping them glued a
     // pasted call into one word no symbol has (`leafentry`, #2971).
-    const ftsQuery = query
+    const phrases = query
       .replace(/::/g, ' ') // Rust/C++/Ruby qualifier separator
       .replace(/['"*():^]/g, ' ') // FTS5 syntax characters separate words
       .split(/\s+/)
       .filter(term => term.length > 0)
       // Strip FTS5 boolean operators to prevent query manipulation
       .filter(term => !/^(AND|OR|NOT|NEAR)$/i.test(term))
-      .map(term => `"${term}"*`) // Prefix match each term
-      .join(' OR ');
+      .map(term => `"${term}"*`);
 
-    if (!ftsQuery) {
+    if (phrases.length === 0 || query.includes('\0')) {
       return [];
     }
 
@@ -2402,53 +2448,52 @@ export class QueryBuilder {
     // nameMatchBonus) can promote results that BM25 alone undervalues.
     const ftsLimit = Math.max(limit * 5, 100);
 
-    // Joined on rowid: nodes_fts is external-content over nodes with
-    // content_rowid='rowid', so its `id` column is read back from the very row
-    // the rowid names. The integer key gives the same rows without a lookup
-    // through the TEXT id index for each match, which roughly halves this
-    // query on a large index, where explore runs it once or twice for every
-    // query word (#2620). CROSS JOIN keeps nodes_fts the outer loop, as it was:
-    // on a small index the planner would otherwise scan nodes and probe FTS
-    // once per node.
-    let sql = `
-      SELECT nodes.*, bm25(nodes_fts, 0, 20, 5, 1, 2) as score
-      FROM nodes_fts
-      CROSS JOIN nodes ON nodes.rowid = nodes_fts.rowid
-      WHERE nodes_fts MATCH ?
-    `;
+    const ftsQuery = phrases.join(' OR ');
 
-    const params: (string | number)[] = [ftsQuery];
+    let predicate = '';
+    const params: (string | number)[] = [];
 
     if (kinds && kinds.length > 0) {
-      sql += ` AND nodes.kind IN (${kinds.map(() => '?').join(',')})`;
+      predicate += ` AND nodes.kind IN (${kinds.map(() => '?').join(',')})`;
       params.push(...kinds);
     }
 
     if (languages && languages.length > 0) {
-      sql += ` AND nodes.language IN (${languages.map(() => '?').join(',')})`;
+      predicate += ` AND nodes.language IN (${languages.map(() => '?').join(',')})`;
       params.push(...languages);
     }
 
-    if (filters) sql += fieldFilterSql(filters, params);
-    sql += ' ORDER BY score';
+    if (filters) predicate += fieldFilterSql(filters, params);
+    const order = ` ORDER BY score, ${NODE_SEARCH_ORDER}`;
+    type ScoredRow = NodeRow & { score: number };
 
-    try {
-      let rows: (NodeRow & { score: number })[];
-      if (filters) {
-        rows = this.readFilteredPage(sql, params, filters, ftsLimit, offset);
-      } else {
-        sql += ' LIMIT ? OFFSET ?';
-        params.push(ftsLimit, offset);
-        rows = this.db.prepare(sql).all(...params) as (NodeRow & { score: number })[];
-      }
-      return rows.map((row) => ({
-        node: rowToNode(row),
-        score: Math.abs(row.score), // bm25 returns negative scores
-      }));
-    } catch {
-      // FTS query failed, return empty
-      return [];
+    // The join uses only the current shard's rowid. With SQL-only filters a
+    // row outside a shard's first offset+limit rows cannot reach the global
+    // page. With Unicode path/name filters SQLite instead merges the two
+    // ordered streams, and JS counts only those rows the filters accept.
+    const sharedRank = this.sharedNodeSearch?.rank(phrases);
+    if (sharedRank?.schemas.length === 0) return [];
+    const schemas = sharedRank?.schemas ?? ['main'] as const;
+    const score = sharedRank?.score ?? NATIVE_NODE_BM25;
+    const shardArgs = [...(sharedRank?.args ?? []), ftsQuery, ...params];
+    const select = schemas.map(schema => `SELECT nodes.*, ${score} AS score ${matchingNodes(schema, '?')}${predicate}`);
+    const preLimit = !filters && select.length > 1;
+    const sql = (preLimit ? select.map(part => `SELECT * FROM (${part}${order} LIMIT ?)`) : select)
+      .join(' UNION ALL ') + order;
+    const args = schemas.flatMap(() => preLimit ? [...shardArgs, Math.max(0, offset) + ftsLimit] : shardArgs);
+    const read = (): ScoredRow[] => filters
+      ? this.readFilteredPage<ScoredRow>(sql, args, filters, ftsLimit, offset)
+      : this.db.prepare(`${sql} LIMIT ? OFFSET ?`).all(...args, ftsLimit, offset) as ScoredRow[];
+    let rows: ScoredRow[];
+
+    if (sharedRank) {
+      // A broken scorer must not look like a search miss in just one mode.
+      rows = read();
+    } else {
+      try { rows = read(); }
+      catch { return []; }
     }
+    return rows.map(row => ({ node: rowToNode(row), score: Math.abs(row.score) }));
   }
 
   /**
@@ -2516,7 +2561,7 @@ export class QueryBuilder {
     }
 
     if (filters) sql += fieldFilterSql(filters, params);
-    sql += ' ORDER BY score DESC, length(name) ASC';
+    sql += ` ORDER BY score DESC, length(name) ASC, ${NODE_SEARCH_ORDER}`;
 
     let rows: (NodeRow & { score: number })[];
     if (filters) {
@@ -2568,6 +2613,7 @@ export class QueryBuilder {
         sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
         params.push(...kinds);
       }
+      sql += ' ORDER BY file_path';
       sql += ' LIMIT 100';
       const rows = this.db.prepare(sql).all(...params) as { file_path: string }[];
       nameToFiles.set(name.toLowerCase(), new Set(rows.map(r => r.file_path)));
@@ -2604,6 +2650,7 @@ export class QueryBuilder {
         params.push(...languages);
       }
 
+      sql += ` ORDER BY ${NODE_SEARCH_ORDER}`;
       // Fetch enough to find co-located results among common names
       sql += ' LIMIT ?';
       params.push(Math.max(perNameLimit * 3, 50));
@@ -2655,9 +2702,9 @@ export class QueryBuilder {
     let whole = 0;
     if (budget.chars <= 0 || (budget.rows ?? 1) <= 0) return results;
     try {
-      const rows = this.objectMemberRows().iterate(match) as IterableIterator<NodeRow & { member_list: number }>;
+      const rows = this.objectMemberRows().iterate(...this.searchSchemas().map(() => match)) as IterableIterator<NodeRow>;
       for (const row of rows) {
-        const list = this.objectMemberList(row.member_list, budget);
+        const list = this.objectMemberList(row.id, budget);
         if (!list) continue;
         const owner = rowToNode(row);
         for (const member of findListedMembers(list.names, list.lines, words, limit, list.lower)) {
@@ -2694,9 +2741,10 @@ export class QueryBuilder {
     const results: SearchResult[] = [];
     if (budget.chars <= 0 || (budget.rows ?? 1) <= 0) return results;
     try {
-      const rows = this.objectMemberRows().iterate(pairs.join(' OR ')) as IterableIterator<NodeRow & { member_list: number }>;
+      const match = pairs.join(' OR ');
+      const rows = this.objectMemberRows().iterate(...this.searchSchemas().map(() => match)) as IterableIterator<NodeRow>;
       for (const row of rows) {
-        const list = this.objectMemberList(row.member_list, budget);
+        const list = this.objectMemberList(row.id, budget);
         if (!list) continue;
         const owner = rowToNode(row);
         for (const member of findListedMembersHoldingTwo(list.names, list.lines, words, limit, list.lower)) {
@@ -2735,12 +2783,14 @@ export class QueryBuilder {
    */
   private objectMemberRows(): SqliteStatement {
     this.stmts.findObjectMembers ??= this.db.prepare(`
-      SELECT object_members.id AS member_list, nodes.*
-      FROM object_members_fts
-      CROSS JOIN object_members ON object_members.id = object_members_fts.rowid
-      CROSS JOIN nodes ON nodes.id = object_members.owner
-      WHERE object_members_fts MATCH ?
-      ORDER BY object_members_fts.rowid
+      ${this.searchSchemas().map(schema => `
+        SELECT nodes.*
+        FROM ${schema}.object_members_fts
+        CROSS JOIN ${schema}.object_members ON object_members.id = object_members_fts.rowid
+        CROSS JOIN ${schema}.nodes ON nodes.id = object_members.owner
+        WHERE object_members_fts MATCH ?${visibleOwner(schema, 'object_members.owner')}
+      `).join(' UNION ALL ')}
+      ORDER BY ${NODE_SEARCH_ORDER}
     `);
     return this.stmts.findObjectMembers;
   }
@@ -2750,20 +2800,26 @@ export class QueryBuilder {
    * database the first time under `budget`, which is charged its length;
    * a later read costs the scan alone and is charged a quarter of it.
    */
-  private objectMemberList(id: number, budget: ObjectMemberScanBudget): { lines: string; names: string; lower: string } | null {
-    const kept = budget.lists?.get(id);
+  private objectMemberList(owner: string, budget: ObjectMemberScanBudget): { lines: string; names: string; lower: string } | null {
+    const kept = budget.lists?.get(owner);
     if (kept) {
       budget.chars -= kept.names.length >> 2;
       return kept;
     }
-    this.stmts.getObjectMemberList ??= this.db.prepare('SELECT lines, names FROM object_members WHERE id = ?');
-    const row = this.stmts.getObjectMemberList.get(id) as { lines: string; names: string } | undefined;
+    const row = this.readObjectMembersOfOwner(owner);
     if (!row) return null;
     const list = { lines: row.lines, names: row.names, lower: row.names.toLowerCase() };
     budget.chars -= list.names.length;
     budget.rows = (budget.rows ?? QueryBuilder.OBJECT_MEMBER_SCAN_LISTS) - 1;
-    (budget.lists ??= new Map()).set(id, list);
+    (budget.lists ??= new Map()).set(owner, list);
     return list;
+  }
+
+  private readObjectMembersOfOwner(owner: string): { lines: string; names: string } | undefined {
+    this.stmts.getObjectMembersOfOwner ??= this.db.prepare(this.searchSchemas().map(schema => `
+      SELECT lines, names FROM ${schema}.object_members WHERE owner = ?${visibleOwner(schema, 'object_members.owner')}
+    `).join(' UNION ALL '));
+    return this.stmts.getObjectMembersOfOwner.get(...this.searchSchemas().map(() => owner));
   }
 
   /**
@@ -2794,10 +2850,11 @@ export class QueryBuilder {
     options: SearchOptions & { excludePrefix?: boolean } = {}
   ): SearchResult[] {
     const { kinds, languages, limit = 30, excludePrefix } = options;
+    const table = this.shared && !this.hasNodeDifferences() ? 'base.nodes' : 'nodes';
 
     let sql = `
       SELECT nodes.*, 1.0 as score
-      FROM nodes
+      FROM ${table}
       WHERE name LIKE ?
     `;
     const params: (string | number)[] = [`%${substring}%`];
@@ -2828,12 +2885,12 @@ export class QueryBuilder {
     // reads rows, the kind index's or the table's. Anything it can't answer
     // exactly (no kind filter, a language filter, a `%` in the word, another
     // plan, a transaction) is asked of SQLite.
-    if (kinds && kinds.length > 0 && !(languages && languages.length > 0)) {
-      const index = this.memoizedRead('nameSubstringIndex', () => this.readNameSubstringIndex());
+    if ((!this.shared || table === 'base.nodes') && kinds && kinds.length > 0 && !(languages && languages.length > 0)) {
+      const index = this.memoizedRead('nameSubstringIndex', () => this.readNameSubstringIndex(table));
       const order = index ? this.substringScanOrder(index, sql, params, excludePrefix ? 2 : 1) : null;
       const rowids = order ? searchNameSubstring(index!.index, substring, kinds, excludePrefix === true, limit, order) : null;
       if (rowids) {
-        return this.getNodeRowsByRowid(rowids).map((row) => ({ node: rowToNode(row), score: 1.0 }));
+        return this.getNodeRowsByRowid(rowids, table).map((row) => ({ node: rowToNode(row), score: 1.0 }));
       }
     }
 
@@ -2842,6 +2899,14 @@ export class QueryBuilder {
       node: rowToNode(row),
       score: row.score,
     }));
+  }
+
+  /** An unchanged checkout can reuse the physical base's legacy substring plan and rowids. */
+  private hasNodeDifferences(): boolean {
+    this.stmts.hasNodeDifferences ??= this.db.prepare(`
+      SELECT EXISTS (SELECT 1 FROM main.nodes) OR EXISTS (SELECT 1 FROM main.mask_node) AS changed
+    `);
+    return this.stmts.hasNodeDifferences.get().changed !== 0;
   }
 
   /**
@@ -2884,10 +2949,10 @@ export class QueryBuilder {
    * idx_nodes_kind order (kind, file_path, start_line, id): the order its
    * results break length ties by.
    */
-  private readNameSubstringIndex(): { index: NameSubstringIndex; plans: Map<string, ScanOrder | null> } | null {
+  private readNameSubstringIndex(table: 'base.nodes' | 'nodes'): { index: NameSubstringIndex; plans: Map<string, ScanOrder | null> } | null {
     const rows = this.db
       .prepare(
-        `SELECT rowid AS rowid, kind, name FROM nodes WHERE kind IN (${NAME_SUBSTRING_KINDS.map(() => '?').join(',')})`
+        `SELECT rowid AS rowid, kind, name FROM ${table} WHERE kind IN (${NAME_SUBSTRING_KINDS.map(() => '?').join(',')})`
         + ' ORDER BY kind, file_path, start_line, id'
       )
       .all(...NAME_SUBSTRING_KINDS) as Array<{ rowid: number; kind: string; name: string }>;
@@ -2896,13 +2961,13 @@ export class QueryBuilder {
   }
 
   /** Whole node rows for `rowids`, in that order; a rowid no longer present is skipped. */
-  private getNodeRowsByRowid(rowids: readonly number[]): NodeRow[] {
+  private getNodeRowsByRowid(rowids: readonly number[], table: 'base.nodes' | 'nodes'): NodeRow[] {
     if (rowids.length === 0) return [];
     const byRowid = new Map<number, NodeRow>();
     for (let i = 0; i < rowids.length; i += SQLITE_PARAM_CHUNK_SIZE) {
       const chunk = rowids.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const rows = this.db
-        .prepare(`SELECT rowid AS rowid_, nodes.* FROM nodes WHERE rowid IN (${chunk.map(() => '?').join(',')})`)
+        .prepare(`SELECT rowid AS rowid_, nodes.* FROM ${table} WHERE rowid IN (${chunk.map(() => '?').join(',')})`)
         .all(...chunk) as Array<NodeRow & { rowid_: number }>;
       for (const row of rows) byRowid.set(row.rowid_, row);
     }
@@ -5046,7 +5111,7 @@ export class QueryBuilder {
    */
   getAllNodeNames(): string[] {
     if (!this.stmts.getAllNodeNames) {
-      this.stmts.getAllNodeNames = this.db.prepare('SELECT DISTINCT name FROM nodes');
+      this.stmts.getAllNodeNames = this.db.prepare('SELECT DISTINCT name FROM nodes ORDER BY name');
     }
     const rows = this.stmts.getAllNodeNames.all() as Array<{ name: string }>;
     return rows.map((r) => r.name);

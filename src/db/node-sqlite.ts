@@ -8,7 +8,7 @@
 /** The parts of `node:sqlite` CodeGraph uses. */
 export interface NodeSqliteModule {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => any;
+  DatabaseSync: new (path: string, options?: { readOnly?: boolean; allowExtension?: boolean }) => any;
 }
 
 /** `node:sqlite` is missing or could not be loaded in this Node.js runtime. */
