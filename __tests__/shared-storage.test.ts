@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { expect, test } from 'vitest';
 import { DatabaseConnection } from '../src/db';
+import { QueryBuilder } from '../src/db/queries';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { attachBase, initializeMasks } from '../src/shared/attachment';
 import { holdLock } from '../src/shared/files';
@@ -48,5 +49,50 @@ test.runIf(process.platform === 'linux')('a shared lease excludes a writer for t
       expect(() => holdLock(file, 'try-exclusive')).toThrow(/another command holds the lock/);
     } finally { reader(); }
     holdLock(file, 'try-exclusive')();
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('shared file coverage seeks both node shards and excludes masked symbols', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-coverage-'));
+  try {
+    const basePath = path.join(dir, 'base.db');
+    const overlayPath = path.join(dir, 'overlay.db');
+    const base = DatabaseConnection.initialize(basePath);
+    const overlay = DatabaseConnection.initialize(overlayPath);
+    try {
+      const insertFile = `INSERT INTO files (path, content_hash, language, size, modified_at, indexed_at, node_count)
+        VALUES (?, 'hash', 'typescript', 20, 0, 0, 1)`;
+      const insertNode = `INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line,
+        start_column, end_column, updated_at) VALUES (?, 'function', 'run', 'run', ?, 'typescript', 1, 1, 0, 1, 0)`;
+      const donor = base.getDb();
+      for (const file of ['visible.ts', 'masked.ts', 'empty.ts']) donor.prepare(insertFile).run(file);
+      donor.prepare(insertNode).run('shared-visible', 'visible.ts');
+      donor.prepare(insertNode).run('shared-masked', 'masked.ts');
+      donor.pragma('journal_mode = DELETE');
+      const db = overlay.getDb();
+      initializeMasks(db);
+      db.prepare(insertFile).run('local.ts');
+      db.prepare(insertNode).run('local-visible', 'local.ts');
+      db.exec("INSERT INTO mask_node VALUES ('shared-masked'); INSERT INTO project_metadata VALUES ('shared_differences', '1', 0)");
+      attachBase(db, basePath);
+      const plans: string[] = [];
+      const traced = new Proxy(db, {
+        get(target, key) {
+          if (key === 'prepare') return (sql: string) => {
+            if (sql.includes('SUM(CASE')) {
+              for (const row of target.prepare(`EXPLAIN QUERY PLAN ${sql}`).all()) plans.push(row.detail);
+            }
+            return target.prepare(sql);
+          };
+          const value = Reflect.get(target, key);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      expect(new QueryBuilder(traced, true).getParsedFileCounts()).toEqual([{ language: 'typescript', files: 4, parsed: 2 }]);
+      expect(plans.filter(plan => /^SEARCH .*idx_nodes_file_.*\(file_path=\?\)/.test(plan))).toHaveLength(2);
+    } finally {
+      overlay.close();
+      base.close();
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

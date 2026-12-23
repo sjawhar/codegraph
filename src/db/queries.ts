@@ -6326,12 +6326,19 @@ export class QueryBuilder {
    * getStats() either way, because every explore runs that.
    */
   getParsedFileCounts(): Array<{ language: Language; files: number; parsed: number }> {
+    // SQLite does not push the correlated path predicate through the compound
+    // node view. Seek each physical shard instead of scanning it per small file.
+    const hasSymbol = this.shared
+      ? `EXISTS (SELECT 1 FROM main.nodes n WHERE n.file_path = f.path AND n.kind <> 'file')
+        OR EXISTS (SELECT 1 FROM base.nodes b WHERE b.file_path = f.path AND b.kind <> 'file'
+          AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = b.id))`
+      : `EXISTS (SELECT 1 FROM nodes n WHERE n.file_path = f.path AND n.kind <> 'file')`;
     return this.db
       .prepare(`
         SELECT f.language AS language, COUNT(*) AS files,
           SUM(CASE
             WHEN f.node_count > 1 THEN 1
-            WHEN EXISTS (SELECT 1 FROM nodes n WHERE n.file_path = f.path AND n.kind <> 'file') THEN 1
+            WHEN ${hasSymbol} THEN 1
             ELSE 0
           END) AS parsed
         FROM files f
