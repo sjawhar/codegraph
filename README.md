@@ -567,6 +567,8 @@ On Linux with `flock`, the release CLI can share one read-only index among exact
 
 Run `codegraph init` in an unchanged checkout to create its local overlay without parsing or copying the base. Use `codegraph status --json` to see `mode`, `repo`, `store`, `generation`, `differences` and `state`. The read commands use that checkout's source and the base's graph. `init`, `sync` and `index` refuse a missing base or a changed checkout instead of building a private full index. A read after editing still uses the graph from the last successful sync, not a graph of the edits.
 
+The checkout's resolver inputs must also match the base. Shared initialization and sync refuse with `needs-rebase` if an observed lookup changes, for example if an installed package that an indexed file imports changes where that import resolves. An unrelated installed package does not prevent sharing.
+
 `codegraph uninit --force` removes the checkout's overlay, not the base or any pre-existing standalone index. Use CLI commands for a shared checkout; the Model Context Protocol server and viewer do not use shared indexes. Repositories that are not listed keep standalone indexes.
 
 ### `codegraph affected`

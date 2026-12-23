@@ -80,11 +80,13 @@ function fixture(scratch, options, env, normalizeOrigin) {
       'export function fixtureLeaf(value: number) { return value + 1; }',
       'export function fixtureAnchor() { return fixtureLeaf(2); }',
       'export function fixtureUnresolved() { return unknownFixtureTarget(); }',
+      'export function fixtureAmbiguous() { return fixtureAnchor(); }',
       '',
     ].join('\n'));
     writeFileSync(join(source, 'src', 'caller.ts'), [
       'import { fixtureAnchor } from "./core";',
       'export function fixtureCaller() { return fixtureAnchor(); }',
+      'export function fixtureAmbiguous() { return fixtureCaller(); }',
       '',
     ].join('\n'));
     writeFileSync(join(source, 'src', 'caller.test.ts'), [
@@ -174,15 +176,149 @@ function readSamples(options, db) {
     assert(db.prepare('SELECT 1 FROM nodes WHERE name = ? AND file_path = ? LIMIT 1').get(symbol, file),
       `UNKNOWN: sample ${symbol} is not indexed in ${file}`);
   }
-  return samples;
+  // Separate files ensure two definition groups, not two overloads of one group.
+  const ambiguousSymbol = options.fixture === 'sparse' ? 'fixtureAmbiguous' : db.prepare(`
+    SELECT n.name
+    FROM nodes n JOIN files f ON f.path = n.file_path
+    WHERE length(n.name) >= 12 AND n.name GLOB '[a-zA-Z]*' AND n.name NOT GLOB '*[^a-zA-Z0-9_]*'
+    GROUP BY n.name
+    HAVING count(*) = 2 AND count(DISTINCT n.file_path) = 2
+      AND sum(n.kind IN ('function', 'method') AND f.generated = 0) = 2
+    ORDER BY n.name LIMIT 1
+  `).get()?.name;
+  assert(ambiguousSymbol, 'UNKNOWN: no name with two definitions in different files selected');
+  const definitions = db.prepare(`
+    SELECT file_path AS file, start_line AS line, kind FROM nodes WHERE name = ? ORDER BY file_path, start_line, id
+  `).all(ambiguousSymbol);
+  assert.equal(new Set(definitions.map(({ file }) => file)).size, 2, 'UNKNOWN: ambiguous sample does not span two files');
+  assert.equal(definitions.length, 2, 'UNKNOWN: ambiguous sample must have two definitions');
+  assert(definitions.every(({ kind }) => kind === 'function' || kind === 'method'), 'UNKNOWN: ambiguous sample is not callable');
+  const locations = definitions.map(({ file, line }) => `${file}:${line}`);
+  if (options.fixture === 'sparse') assert.deepEqual(locations, ['src/caller.ts:3', 'src/core.ts:4']);
+  return [
+    ...samples.map(({ symbol, file, affected }) => ({ symbol, file, affected })),
+    { symbol: ambiguousSymbol, file: definitions[0].file, locations },
+  ];
 }
 
-function compareCli(cli, scratch, arms, samples) {
+function checkAmbiguousImpact(stdout, symbol, locations) {
+  const result = JSON.parse(stdout.toString());
+  const shown = new Set(result.definitions.map(({ definition }) => `${definition.filePath}:${definition.startLine}`));
+  assert(result.symbol === symbol && result.ambiguous === true && shown.size === locations.length
+    && locations.every((location) => shown.has(location)),
+    `UNKNOWN: impact did not show the distinct definitions of ${symbol} at ${locations.join(', ')}`);
+}
+
+function assertIndexedPointPlan(plan, table, keys, label) {
+  const steps = plan.map(({ detail }) => detail);
+  const search = (step) => (step.startsWith(`SEARCH ${table} USING `) || step.startsWith(`SEARCH base.${table} USING `))
+    && keys.some((key) => step.includes(`(${key}=?`) || step.includes(`AND ${key}=?`));
+  assert(steps.some(search) && !steps.some((step) => step.startsWith('SCAN ')),
+    `c-r6 ${label}: expected an indexed ${table} lookup by ${keys.join(' or ')} without scans; got ${steps.join('; ') || 'no plan steps'}`);
+}
+
+function checkPointPlans(db, QueryBuilder, sample, baseDb) {
+  assert.equal(db.prepare('PRAGMA database_list').all().find(({ name }) => name === 'base')?.file, baseDb,
+    'UNKNOWN: query plans are not for the published base');
+  const explain = (sql, ...params) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
+  const { file, symbol } = sample;
+  const node = db.prepare('SELECT id FROM base.nodes WHERE file_path = ? AND name = ? ORDER BY start_line, id LIMIT 1').get(file, symbol);
+  assert(node, 'UNKNOWN: point lookup sample is missing from the published base');
+  const { id } = node;
+  // Unary + prevents an index constraint without changing the attachment or result.
+  const forcedScan = explain('SELECT * FROM nodes WHERE +id = ?', id);
+  assert(forcedScan.some(({ detail }) => /^SCAN (?:base\.)?nodes\b/.test(detail)),
+    `UNKNOWN: forced plan did not scan base nodes: ${JSON.stringify(forcedScan)}`);
+  assert.throws(() => assertIndexedPointPlan(forcedScan, 'nodes', ['id'], 'forced scan control'),
+    { message: /^c-r6 forced scan control:/ });
+
+  // Explain the SQL the bundled read methods prepare, not copies of those queries.
+  const prepared = [];
+  const traced = new Proxy(db, {
+    get(target, property) {
+      if (property === 'prepare') return (sql) => {
+        prepared.push(sql);
+        return target.prepare(sql);
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const queries = new QueryBuilder(traced, true);
+  const cases = [
+    ['getFileByPath', 'files', ['path'], [file]],
+    ['getNodeById', 'nodes', ['id'], [id]],
+    ['getNodesByName', 'nodes', ['name'], [symbol]],
+    ['getNodesByFile', 'nodes', ['file_path'], [file]],
+    ['getNodesByFileAndName', 'nodes', ['file_path', 'name'], [file, symbol]],
+    ['getIncomingEdges', 'edges', ['target'], [id]],
+    ['getOutgoingEdges', 'edges', ['source'], [id]],
+    ['getIncomingEdgesExceptContains', 'edges', ['target'], [id]],
+  ];
+  for (const [method, table, keys, args] of cases) {
+    prepared.length = 0;
+    queries[method](...args);
+    assert.equal(prepared.length, 1, `UNKNOWN: ${method} did not prepare exactly one point lookup`);
+    const plan = explain(prepared[0], ...args);
+    assertIndexedPointPlan(plan, table, keys, method);
+    console.log(`c-r6 plan ${method}: ${plan.map(({ detail }) => detail).join('; ')}`);
+  }
+  console.log(`c-r6 forced scan control: ${forcedScan.map(({ detail }) => detail).join('; ')} rejected`);
+}
+
+function readP95(action, ratios) {
+  assert(ratios.length >= 5 && ratios.every((ratio) => Number.isFinite(ratio) && ratio > 0),
+    `UNKNOWN: c-r6 ${action} has incomplete timings`);
+  const ordered = ratios.toSorted((a, b) => a - b);
+  return ordered[Math.ceil(0.95 * ordered.length) - 1];
+}
+
+function assertReadBudget(results) {
+  const failures = results.filter(([, p95]) => p95 > 1.5);
+  assert(failures.length === 0,
+    failures.map(([action, p95]) => `c-r6 ${action}: p95 ratio ${p95.toFixed(3)} exceeds 1.5`).join('\n'));
+}
+
+function timeReads(cli, arms, cases) {
+  const byAction = new Map();
+  for (const args of cases) {
+    const pairs = [];
+    for (let trial = 0; trial < 5; trial++) {
+      // Swap the lead arm on alternate pairs to reduce cache/order bias.
+      const [first, second] = trial % 2 ? [2, 0] : [0, 2];
+      const firstTime = run(cli, args, arms[first]).seconds;
+      const secondTime = run(cli, args, arms[second]).seconds;
+      pairs.push(first === 0 ? [firstTime, secondTime] : [secondTime, firstTime]);
+    }
+    const action = args[0];
+    if (!byAction.has(action)) byAction.set(action, []);
+    byAction.get(action).push(...pairs);
+    console.log(`c-r6 read ${args.join(' ')}: ${JSON.stringify(pairs)} s [fresh, shared]`);
+  }
+  const results = [];
+  for (const [action, pairs] of byAction) {
+    const ratios = pairs.map(([fresh, shared]) => shared / fresh);
+    const equalTime = `${action} equal-time control`;
+    assertReadBudget([[equalTime, readP95(equalTime, pairs.map(([fresh]) => fresh / fresh))]]);
+    // Delay just enough equal-time control samples to cross the nearest-rank p95.
+    const firstDelayed = Math.ceil(0.95 * pairs.length) - 1;
+    const delayed = pairs.map(([fresh], i) => (i >= firstDelayed ? fresh + fresh : fresh) / fresh);
+    const control = `${action} delay control`;
+    assert.throws(() => assertReadBudget([[control, readP95(control, delayed)]]),
+      { message: /delay control: p95 ratio 2\.000 exceeds 1\.5$/ });
+    const p95 = readP95(action, ratios);
+    results.push([action, p95]);
+    console.log(`c-r6 ${action}: ${ratios.length} paired runs; p95 ratio=${p95.toFixed(3)} (limit 1.5); delay control rejected`);
+  }
+  assertReadBudget(results);
+}
+
+function compareCli(cli, scratch, arms, samples, timed) {
   const cases = [
     [['files', '--format', 'flat'], (stdout) => {
       assert(stdout.includes(samples[0].file), `UNKNOWN: files did not list ${samples[0].file}`);
     }],
-    ...samples.flatMap(({ symbol, file, affected }) => [
+    ...samples.flatMap(({ symbol, file, affected, locations }) => [
       [['query', symbol]],
       [['query', symbol, '--json'], (stdout) => {
         const hits = JSON.parse(stdout.toString());
@@ -197,6 +333,8 @@ function compareCli(cli, scratch, arms, samples) {
       [['affected', file, '--json'], affected && ((stdout) => {
         assert(JSON.parse(stdout.toString()).affectedTests.includes(affected), `UNKNOWN: affected did not find ${affected}`);
       })],
+      ...(locations ? [[['impact', symbol, '--json'],
+        (stdout) => checkAmbiguousImpact(stdout, symbol, locations), true]] : []),
     ]),
   ];
   function equalBytes(a, b, label, index) {
@@ -209,7 +347,7 @@ function compareCli(cli, scratch, arms, samples) {
     }
     assert(same, `${label}; exits ${a.status}/${b.status}; byte streams saved under ${scratch}`);
   }
-  for (const [i, [args, checkHit]] of cases.entries()) {
+  for (const [i, [args, checkHit, ambiguityControl]] of cases.entries()) {
     const label = args.join(' ');
     const first = run(cli, args, arms[0]);
     assert(first.stdout.length > 0, `UNKNOWN: no stdout from ${label}`);
@@ -218,26 +356,38 @@ function compareCli(cli, scratch, arms, samples) {
       const changed = { ...first, stdout: Buffer.concat([first.stdout, Buffer.from('\n')]) };
       assert.throws(() => equalBytes(first, changed, 'CLI byte comparator control', 'control'), { message: /^CLI byte comparator control/ });
     }
+    if (ambiguityControl) {
+      const changed = JSON.parse(first.stdout.toString());
+      changed.definitions.pop();
+      const missing = { ...first, stdout: Buffer.from(`${JSON.stringify(changed, null, 2)}\n`) };
+      assert.throws(() => checkHit(missing.stdout), { message: /^UNKNOWN: impact did not show the distinct definitions/ });
+      assert.throws(() => equalBytes(first, missing, 'Ambiguous stdout control', 'ambiguous-control'),
+        { message: /^Ambiguous stdout control/ });
+      console.log('Ambiguous stdout control: missing definition rejected');
+    }
     equalBytes(first, run(cli, args, arms[1], { permitFailure: true }), `fresh oracles disagree: ${label}`, i);
     equalBytes(first, run(cli, args, arms[2], { permitFailure: true }), `shared differs from fresh: ${label}`, i);
   }
   console.log(`Read parity: ${cases.length} cases; stdout, stderr and exit matched both fresh oracles`);
+  if (timed) timeReads(cli, arms, [['status', '--json'], ...cases.map(([args]) => args)]);
 }
 
 function main() {
   const { values: options } = parseArgs({ options: {
     cli: { type: 'string' }, dist: { type: 'string' }, scratch: { type: 'string' }, samples: { type: 'string' },
     fixture: { type: 'string', default: 'sparse' }, repo: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' },
-    'cgroup-parent': { type: 'string' }, help: { type: 'boolean' },
+    quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, 'cgroup-parent': { type: 'string' }, help: { type: 'boolean' },
   } });
   if (options.help) {
-    console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
-      + '  [--fixture full --repo LOCAL_CLONE --from SHA --to SHA [--samples JSON] --cgroup-parent DELEGATED_V2_DIR]\n'
-      + 'Default fixture: public sparse worktree. --cgroup-parent explicitly enables io.stat measurement.');
+    console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR] [--c-r6]\n'
+      + '  [--quick | --fixture full --repo LOCAL_CLONE --from SHA --to SHA [--samples JSON]]\n'
+      + 'Default: --quick (public sparse fixture). --c-r6 enables five paired timings per read case.\n'
+      + '--cgroup-parent DELEGATED_V2_DIR enables io.stat measurement.');
     return;
   }
   assert(options.cli, '--cli must name the executable from the extracted release archive');
   assert(['sparse', 'full'].includes(options.fixture), '--fixture must be sparse or full');
+  assert(!options.quick || options.fixture === 'sparse', '--quick cannot be combined with --fixture full');
   if (options.fixture === 'full') {
     assert(options.repo && /^[0-9a-f]{40}$/.test(options.from ?? '') && options.from === options.to,
       'T1 full mode requires --repo LOCAL_CLONE --from FULL_SHA --to THE_SAME_SHA');
@@ -248,6 +398,7 @@ function main() {
   accessSync(cli, constants.X_OK);
   const dist = options.dist ? realpathSync(options.dist) : join(dirname(dirname(cli)), 'lib', 'dist');
   const { DatabaseConnection } = require(join(dist, 'db', 'index.js'));
+  const { QueryBuilder } = require(join(dist, 'db', 'queries.js'));
   const { normalizeOrigin } = require(join(dist, 'shared', 'config.js'));
   assert.equal(typeof DatabaseConnection.openShared, 'function', 'bundle does not contain the shared database attachment');
 
@@ -358,13 +509,37 @@ function main() {
       assert.equal(shared.status[field], counts[table], `status ${field} differs from compared rows`);
     }
     console.log(`Logical row parity: ${JSON.stringify(counts)}`);
-    compareCli(cli, scratch, arms, readSamples(options, expected));
+    const samples = readSamples(options, expected);
+    checkPointPlans(sharedDb, QueryBuilder, samples[0], baseDb);
+    compareCli(cli, scratch, arms, samples, options['c-r6']);
   } finally {
     attached.close();
     second.close();
     expected.close();
   }
   checkClean();
+  if (options.fixture === 'sparse') {
+    const checkout = arms[2].cwd;
+    const edited = join(checkout, 'src', 'core.ts');
+    const source = readFileSync(edited);
+    const args = ['query', 'fixtureAnchor', '--json'];
+    const before = run(cli, args, arms[2]);
+    assert(JSON.parse(before.stdout).some(hit => hit.node.name === 'fixtureAnchor'));
+    try {
+      const changed = source.toString('utf8').replaceAll('fixtureAnchor', 'changedAnchor');
+      assert(changed !== source.toString('utf8'), 'control must change the indexed symbol');
+      writeFileSync(edited, changed);
+      const refusal = run(cli, ['sync'], arms[2], { permitFailure: true });
+      assert.equal(refusal.status, 1);
+      assert.match(`${refusal.stdout}${refusal.stderr}`, /needs-rebase/);
+      const after = run(cli, args, arms[2]);
+      assert.deepEqual(after.stdout, before.stdout, 'read after refused sync must retain the last shared graph');
+      assert.deepEqual(after.stderr, before.stderr);
+    } finally {
+      writeFileSync(edited, source);
+    }
+    checkClean();
+  }
 }
 
 try {

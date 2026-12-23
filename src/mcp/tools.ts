@@ -7,6 +7,7 @@
 import type CodeGraph from '../index';
 import type { QueryPool } from './query-pool';
 import { findNearestCodeGraphRoot, isSameIndexRoot } from '../directory';
+import { isMcpSharedCheckout, McpSharedCheckoutError } from './project-root';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
 import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
@@ -2301,6 +2302,7 @@ export class ToolHandler {
   // searched for from, is a sensitive one (the guard a `projectPath` gets).
   // Engine-maintained; cleared by a successful open.
   private defaultRootRefusal: string | null = null;
+  private defaultSharedCheckout = false;
   // Per-start-path cache of the git worktree/index mismatch (issue #155). The
   // mismatch is a fixed property of (where the request came from → which
   // .codegraph/ it resolves to), so the up-to-two `git rev-parse` spawns run
@@ -2327,7 +2329,10 @@ export class ToolHandler {
   // healthy, heavy reads leave the main loop free for the MCP transport.
   private queryPool: QueryPool | null = null;
 
-  constructor(private cg: CodeGraph | null) {}
+  constructor(
+    private cg: CodeGraph | null,
+    private readonly options: { allowSharedIndex?: boolean } = {},
+  ) {}
 
   /**
    * Engine-only: attach (or detach with null) the worker-thread query pool. The
@@ -2354,6 +2359,7 @@ export class ToolHandler {
     this.cg = cg;
     this.defaultOpenFailure = null;
     this.defaultRootRefusal = null;
+    this.defaultSharedCheckout = false;
   }
 
   /**
@@ -2364,6 +2370,10 @@ export class ToolHandler {
   setDefaultRootRefusal(refusal: string | null): void {
     this.defaultRootRefusal = refusal;
     if (refusal) this.defaultOpenFailure = null;
+  }
+
+  setDefaultSharedCheckout(shared: boolean): void {
+    this.defaultSharedCheckout = shared;
   }
 
   /**
@@ -2600,6 +2610,7 @@ export class ToolHandler {
   private getCodeGraph(projectPath?: string): CodeGraph {
     if (!projectPath) {
       if (!this.cg) {
+        if (this.defaultSharedCheckout) throw new McpSharedCheckoutError();
         if (this.defaultOpenFailure) throw this.defaultOpenFailure;
         const searched = this.defaultProjectHint ?? process.cwd();
         // A refused default is the same "pass projectPath" state, success-shaped
@@ -2640,6 +2651,10 @@ export class ToolHandler {
       }
     }
 
+    if (this.options.allowSharedIndex === false && isMcpSharedCheckout(projectPath)) {
+      throw new McpSharedCheckoutError();
+    }
+
     // Always RE-RESOLVE the nearest .codegraph/ from the input path. The walk
     // is cheap (a few existsSync up the tree) and is the only thing that
     // notices a path whose index root CHANGED since it was first seen — most
@@ -2670,6 +2685,9 @@ export class ToolHandler {
     const rootError = validateProjectPath(resolvedRoot);
     if (rootError) {
       throw new PathRefusalError(rootError);
+    }
+    if (this.options.allowSharedIndex === false && projectPath !== resolvedRoot && isMcpSharedCheckout(resolvedRoot)) {
+      throw new McpSharedCheckoutError();
     }
 
     const cg = this.openProjectRoot(resolvedRoot, canonicalRoot);
@@ -3385,7 +3403,8 @@ export class ToolHandler {
       // A running `codegraph index` rebuild is the same kind of expected,
       // temporary condition (#1325). Matched by name: tools.ts stays free of
       // the writer-lock module on the MCP startup path.
-      if (err instanceof NotIndexedError || (err as Error | null)?.name === 'RebuildInProgressError') {
+      if (err instanceof NotIndexedError || err instanceof McpSharedCheckoutError ||
+          (err as Error | null)?.name === 'RebuildInProgressError') {
         return this.textResult((err as Error).message);
       }
       // Windows and WSL sharing one index (#995): the user's fix, not a malfunction.
@@ -3479,7 +3498,7 @@ export class ToolHandler {
     try {
       return await this.dispatchTool(toolName, args);
     } catch (err) {
-      if (err instanceof NotIndexedError) {
+      if (err instanceof NotIndexedError || err instanceof McpSharedCheckoutError) {
         return this.textResult(err.message);
       }
       if (err instanceof WslSharedIndexError) {

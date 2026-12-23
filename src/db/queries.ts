@@ -2330,29 +2330,39 @@ export class QueryBuilder {
       SELECT word, (
         ${this.nodeMatchesExist('pattern')}${vocab ? `
         OR EXISTS (
-          SELECT 1 FROM name_segment_vocab v WHERE v.segment = word
-          AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))
+          SELECT 1 FROM name_segment_vocab WHERE segment = word ${VISIBLE_VOCAB_NAME}
         )` : ''}
       ) AS matched FROM words
     `).all(...checked.flatMap(w => [w, `{name qualified_name signature docstring} : "${w}"*`])) as
       Array<{ word: string; matched: number }>;
 
-    const schemas = this._fts5Available ? this.searchSchemas() : [];
-    const names = this.db.prepare(`
-      WITH words(word) AS (VALUES ${checked.map(() => '(?)').join(', ')}),
-      candidates(name, source) AS (
-        SELECT NULL, 1 WHERE 0
-        ${vocab ? `
-          UNION ALL SELECT v.name, 0 FROM name_segment_vocab v
-          WHERE v.segment IN (SELECT word FROM words)
-          AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))
-        ` : ''}
-        ${schemas.map(schema =>
-          `UNION ALL SELECT nodes.name, 1 ${matchingNodes(schema, '?')} AND nodes.kind NOT IN ('file', 'import')`
-        ).join('\n')}
-      )
-      SELECT name FROM candidates GROUP BY name ORDER BY min(source), name LIMIT 12
-    `).all(...checked, ...schemas.map(() => `name : (${checked.map(w => `"${w}"*`).join(' OR ')})`)) as Array<{ name: string }>;
+    const candidateLimit = 12;
+    // The segment/name key already orders each word's visible vocabulary.
+    // A name outside one word's first page cannot make the merged first page.
+    const names = vocab ? this.db.prepare(`
+      SELECT DISTINCT name FROM (
+        ${checked.map(() => `
+          SELECT name FROM (
+            SELECT name FROM name_segment_vocab WHERE segment = ?
+            ${VISIBLE_VOCAB_NAME} ORDER BY name LIMIT ${candidateLimit}
+          )
+        `).join(' UNION ALL ')}
+      ) ORDER BY name LIMIT ${candidateLimit}
+    `).all(...checked) as Array<{ name: string }> : [];
+    if (this._fts5Available && names.length < candidateLimit) {
+      const schemas = this.searchSchemas();
+      const match = `name : (${checked.map(w => `"${w}"*`).join(' OR ')})`;
+      const selected = names.map(row => row.name);
+      const fallback = this.db.prepare(`
+        SELECT DISTINCT name FROM (
+          ${schemas.map(schema =>
+            `SELECT nodes.name AS name ${matchingNodes(schema, '?')} AND nodes.kind NOT IN ('file', 'import')`
+          ).join(' UNION ALL ')}
+        ) ${selected.length ? `WHERE name NOT IN (${selected.map(() => '?').join(', ')})` : ''}
+        ORDER BY name LIMIT ?
+      `).all(...schemas.map(() => match), ...selected, candidateLimit - names.length) as Array<{ name: string }>;
+      names.push(...fallback);
+    }
     return {
       matched: rows.filter(r => r.matched).map(r => r.word),
       unmatched: rows.filter(r => !r.matched).map(r => r.word),

@@ -5,10 +5,12 @@ import { scanDirectory } from '../extraction';
 import { isCodeGraphDataDir } from '../directory';
 import { git } from './config';
 import { missing } from './files';
+import { SharedIndexError } from './store';
 
 export interface Snapshot {
   fingerprint: string;
   blobs: Map<string, string>;
+  paths: string[];
 }
 
 // Unindexed Git inputs can change framework detection or resolution (e.g.
@@ -47,18 +49,31 @@ export function snapshot(root: string): Snapshot {
       digest.update(`${kind}\0`);
       continue;
     }
+    let sourcePath = filename;
     let stat: fs.Stats;
-    try { stat = fs.lstatSync(filename); } catch (error) {
+    try {
+      stat = fs.lstatSync(filename);
+      if (stat.isSymbolicLink()) {
+        digest.update('link\0').update(fs.readlinkSync(filename, { encoding: 'buffer' })).update('\0');
+        sourcePath = fs.realpathSync(filename);
+        stat = fs.lstatSync(sourcePath);
+        if (stat.isDirectory()) {
+          const relative = path.relative(root, sourcePath);
+          if (relative === '..' || relative.startsWith('../') ||
+              relative.split(path.sep).some((part) => part === '.git' || isCodeGraphDataDir(part))) {
+            throw new SharedIndexError('needs-rebase', `Directory link leaves the shared input tree: ${file}`);
+          }
+          digest.update(`directory:${relative}\0`);
+          continue;
+        }
+      }
+    } catch (error) {
       if (!missing(error)) throw error;
       digest.update('missing\0');
       continue;
     }
-    if (stat.isSymbolicLink()) {
-      digest.update('link\0').update(fs.readlinkSync(filename, { encoding: 'buffer' })).update('\0');
-      continue;
-    }
     if (!stat.isFile()) throw new Error(`Non-regular file in shared checkout: ${file}`);
-    const fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const fd = fs.openSync(sourcePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
       const before = fs.fstatSync(fd);
       if (!before.isFile() || before.ino !== stat.ino || before.dev !== stat.dev) {
@@ -79,5 +94,5 @@ export function snapshot(root: string): Snapshot {
     }
   }
   digest.update('\0scope\0').update(scope.join('\0'));
-  return { fingerprint: digest.digest('hex'), blobs };
+  return { fingerprint: digest.digest('hex'), blobs, paths: [...entries].filter(([, kind]) => kind === 'file').map(([file]) => file) };
 }

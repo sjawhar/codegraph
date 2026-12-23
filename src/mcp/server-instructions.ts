@@ -102,10 +102,9 @@ files (30+ languages): one \`codegraph_explore\` call returns the verbatim, line
 of the relevant symbols PLUS the call paths between them and a blast-radius
 summary — replacing a grep + Read loop with one round-trip.
 
-This server started somewhere with no \`.codegraph/\` of its own, so there is no
-default project — but the tools are available and work **per project**:
+This server has no default project. Its tools are available **per project**:
 
-- To query a project that HAS a \`.codegraph/\` index (e.g. a service inside a
+- To query a project that has a standalone \`.codegraph/\` index (e.g. a service inside a
   monorepo, or a second repo), pass its path as \`projectPath\` to
   \`codegraph_explore\` (and any other codegraph tool). Codegraph resolves the
   nearest \`.codegraph/\` at or above that path and answers from it — for as many

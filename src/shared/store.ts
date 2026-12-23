@@ -9,12 +9,14 @@ import { CodeGraphPackageVersion } from '../mcp/version';
 import type { SharedCheckout } from './config';
 import { ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY } from './attachment';
+import { isInputWitness, type InputWitness } from './witnesses';
 
 export const engine = {
   cli: CodeGraphPackageVersion,
   extraction: EXTRACTION_VERSION,
   schema: CURRENT_SCHEMA_VERSION,
   search: 1,
+  resolutionInputs: 1,
 };
 export const engineId = JSON.stringify(engine);
 const engineHash = createHash('sha256').update(engineId).digest('hex');
@@ -28,6 +30,7 @@ export interface BaseManifest {
   tree: string;
   engine: typeof engine;
   extractionInputs: string;
+  resolutionInputs: InputWitness[];
   files: Array<{ path: string; size: number; contentHash: string; blob: string | null; language: string }>;
 }
 
@@ -79,7 +82,8 @@ export function readManifest(repoDir: string, generation: string): BaseManifest 
   ownedEntry(filename);
   const value: BaseManifest = JSON.parse(fs.readFileSync(filename, 'utf8'));
   if (value.generation !== generation || JSON.stringify(value.engine) !== engineId ||
-    typeof value.extractionInputs !== 'string' || !Array.isArray(value.files) || !value.files.length) {
+    typeof value.extractionInputs !== 'string' || !Array.isArray(value.files) || !value.files.length ||
+    !Array.isArray(value.resolutionInputs) || !value.resolutionInputs.every(isInputWitness)) {
     throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
   }
   return value;

@@ -13,7 +13,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import type CodeGraph from '../index';
-import { resolveServerRoot } from '../directory';
+import { isMcpSharedCheckout, resolveMcpServerRoot } from './project-root';
 import { ToolHandler } from './tools';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
@@ -119,7 +119,7 @@ export class MCPEngine {
   constructor(opts: MCPEngineOptions = {}) {
     this.opts = { readOnly: opts.readOnly ?? false, watch: opts.watch ?? true, queryPool: opts.queryPool ?? false, queryPoolDefaultMax: opts.queryPoolDefaultMax };
     this.onWorkBegins = opts.onWorkBegins ?? null;
-    this.toolHandler = new ToolHandler(null);
+    this.toolHandler = new ToolHandler(null, { allowSharedIndex: false });
     this.toolHandler.setProjectLifecycle({
       open: (root, open) => {
         // Explicit projects and read-only fallbacks also hold SQLite handles.
@@ -143,7 +143,7 @@ export class MCPEngine {
     this.toolHandler.setOnDatabaseReopened((cg) => {
       if (cg === this.cg && cg.isWatching()) this.catchUpSync(true);
     });
-    if (opts.writerLockRoot && !this.opts.readOnly) {
+    if (opts.writerLockRoot && !this.opts.readOnly && !isMcpSharedCheckout(opts.writerLockRoot)) {
       assertNoRebuild(opts.writerLockRoot);
       const writer = tryAcquireWriterLock(opts.writerLockRoot, 'fallback');
       if (writer.kind === 'taken') {
@@ -271,13 +271,14 @@ export class MCPEngine {
     // down-scan is throttled so the persistent no-default state doesn't pay a
     // directory walk on every tool call; the up-walk always runs.
     const scanDue = Date.now() - this.lastRetrySubScanAt >= RETRY_SUBSCAN_TTL_MS;
-    const res = resolveServerRoot(searchFrom, { subprojectScan: scanDue });
+    const res = resolveMcpServerRoot(searchFrom, { subprojectScan: scanDue });
     if (scanDue) {
       this.lastRetrySubScanAt = Date.now();
       if (!res.root) this.toolHandler.setKnownSubprojects(res.candidates, searchFrom);
     }
     // An up-walk alone can't clear a refusal the throttled down-scan found.
     if (scanDue || res.refusal) this.noteRootRefusal(res.refusal);
+    this.toolHandler.setDefaultSharedCheckout(res.shared);
     const resolvedRoot = res.root;
     if (!resolvedRoot) return;
     if (res.viaSubScan) this.logSubprojectAdoption(searchFrom, resolvedRoot);
@@ -404,16 +405,17 @@ export class MCPEngine {
     // several candidates → no default project, but SAY so (#1607): the silent
     // variant of this state read as "CodeGraph is broken" and was diagnosable
     // only by knowing to look for a missing ~/.codegraph/daemons/ entry.
-    const res = resolveServerRoot(searchFrom);
+    const res = resolveMcpServerRoot(searchFrom);
     const resolvedRoot = res.root;
     this.noteRootRefusal(res.refusal);
+    this.toolHandler.setDefaultSharedCheckout(res.shared);
     if (!resolvedRoot) {
       // Sessions may still discover a project later via roots/list, and the
       // per-call retry re-resolves — this state is recoverable, hence stderr
       // (not a failure) + candidates surfaced through the tool-call error.
       this.projectPath = searchFrom;
       this.toolHandler.setKnownSubprojects(res.candidates, searchFrom);
-      if (!res.refusal) {
+      if (!res.refusal && !res.shared) {
         process.stderr.write(
           `[CodeGraph MCP] No .codegraph/ at or above ${searchFrom}: no default project, live sync disabled until an indexed project is accessed via projectPath.\n`
         );

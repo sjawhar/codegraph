@@ -60,3 +60,144 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }, 85_000);
+
+test.runIf(process.platform === 'linux')('shared init refuses installed packages and untracked config inputs outside the base', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-inputs-'));
+  try {
+    const source = path.join(tmp, 'source');
+    const home = path.join(tmp, 'home');
+    const config = path.join(home, '.config', 'codegraph');
+    const store = path.join(tmp, 'store');
+    fs.mkdirSync(source);
+    fs.mkdirSync(config, { recursive: true });
+    const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' });
+    git('init', '--initial-branch=main');
+    git('remote', 'add', 'origin', `https://${repo}.git`);
+    fs.writeFileSync(path.join(source, '.gitignore'), 'node_modules/\ncodegraph.json\ngenerated.ts\n');
+    fs.writeFileSync(path.join(source, 'tsconfig.json'), '{"extends":"../base-options.json"}\n');
+    fs.writeFileSync(path.join(source, 'package.json'), '{"name":"fixture","version":"1.0.0"}\n');
+    fs.writeFileSync(path.join(source, 'caller.ts'), [
+      "import { parseToken } from 'tokenlib';",
+      "import { generated } from './generated';",
+      "export function useIt() { return parseToken('x') + generated(); }",
+    ].join('\n'));
+    fs.writeFileSync(path.join(source, 'definition.ts'), 'export function parseToken(s: string) { return s; }\n');
+    const external = path.join(tmp, 'external.ts');
+    fs.writeFileSync(external, 'export function beforeLink() { return 1; }\n');
+    fs.symlinkSync(external, path.join(source, 'linked.ts'));
+    git('add', '.gitignore', 'tsconfig.json', 'package.json', 'caller.ts', 'definition.ts', 'linked.ts');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Fixture');
+    fs.writeFileSync(path.join(config, 'shared.json'), JSON.stringify({
+      store, repositories: [{ repo, defaultBranch: 'main', sourceClone: source }],
+    }));
+    const run = (cwd: string, ...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
+      cwd, encoding: 'utf8', timeout: 45_000,
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
+        CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: store, CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' },
+    });
+    const built = run(source, 'base', 'build', '--repo', repo);
+    expect(built.status, built.stderr).toBe(0);
+    const parent = path.join(tmp, 'parent');
+    const local = path.join(tmp, 'local');
+    const child = path.join(parent, 'child');
+    const configOnly = path.join(tmp, 'config');
+    const aliasParent = path.join(tmp, 'alias-parent');
+    const alias = path.join(aliasParent, 'alias');
+    const unrelated = path.join(tmp, 'unrelated');
+    const generated = path.join(tmp, 'generated');
+    fs.mkdirSync(parent);
+    fs.mkdirSync(aliasParent);
+    git('worktree', 'add', '--detach', local, 'HEAD');
+    git('worktree', 'add', '--detach', child, 'HEAD');
+    git('worktree', 'add', '--detach', configOnly, 'HEAD');
+    git('worktree', 'add', '--detach', alias, 'HEAD');
+    git('worktree', 'add', '--detach', unrelated, 'HEAD');
+    git('worktree', 'add', '--detach', generated, 'HEAD');
+    const unrelatedPackage = path.join(unrelated, 'node_modules', 'unused-package');
+    fs.mkdirSync(unrelatedPackage, { recursive: true });
+    fs.writeFileSync(path.join(unrelatedPackage, 'package.json'), '{"name":"unused-package"}\n');
+    fs.writeFileSync(path.join(generated, 'generated.ts'), 'export function generated() { return 1; }\n');
+    for (const directory of [local, parent]) {
+      const pkg = path.join(directory, 'node_modules', 'tokenlib');
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(pkg, 'package.json'), '{"name":"tokenlib","version":"1.0.0"}\n');
+    }
+    fs.writeFileSync(path.join(configOnly, 'codegraph.json'), '{"webRoot":"public"}\n');
+    fs.writeFileSync(path.join(aliasParent, 'base-options.json'), '{"compilerOptions":{"baseUrl":".","paths":{"tokenlib":["./definition"]}}}\n');
+    for (const checkout of [local, child, configOnly, alias, generated]) {
+      expect(git('-C', checkout, 'status', '--porcelain')).toBe('');
+      const refused = run(checkout, 'init', '--yes');
+      expect(refused.status, refused.stdout + refused.stderr).toBe(1);
+      expect(refused.stdout + refused.stderr, checkout).toContain('needs-rebase');
+      expect(fs.existsSync(path.join(checkout, '.codegraph')), checkout).toBe(false);
+    }
+    const accepted = run(unrelated, 'init', '--yes');
+    expect(accepted.status, accepted.stdout + accepted.stderr).toBe(0);
+    const linked = path.join(tmp, 'linked');
+    git('worktree', 'add', '--detach', linked, 'HEAD');
+    fs.writeFileSync(external, 'export function afterLink() { return 2; }\n');
+    expect(git('-C', linked, 'status', '--porcelain')).toBe('');
+    const changedTarget = run(linked, 'init', '--yes');
+    expect(changedTarget.status, changedTarget.stdout + changedTarget.stderr).toBe(1);
+    expect(changedTarget.stdout + changedTarget.stderr).toContain('needs-rebase');
+    expect(fs.existsSync(path.join(linked, '.codegraph'))).toBe(false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}, 85_000);
+
+test.runIf(process.platform === 'linux')('base build retries a stopped build after the default branch advances', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-base-retry-'));
+  try {
+    const source = path.join(tmp, 'source');
+    const home = path.join(tmp, 'home');
+    const config = path.join(home, '.config', 'codegraph');
+    const store = path.join(tmp, 'store');
+    const repoDir = path.join(store, repo);
+    const worktree = path.join(repoDir, 'source');
+    const staging = path.join(repoDir, 'bases', '.building-Ab123Z');
+    const stopped = path.join(worktree, '.codegraph-build-11111111-1111-4111-8111-111111111111');
+    fs.mkdirSync(source);
+    fs.mkdirSync(config, { recursive: true });
+    const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' });
+    const commit = (body: string) => {
+      fs.writeFileSync(path.join(source, 'main.ts'), body);
+      git('add', 'main.ts');
+      git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Fixture');
+      return git('rev-parse', 'HEAD').trim();
+    };
+    git('init', '--initial-branch=main');
+    git('remote', 'add', 'origin', `https://${repo}.git`);
+    const old = commit('export function retryBase() { return 1; }\n');
+    git('worktree', 'add', '--detach', worktree, old);
+    fs.mkdirSync(staging, { recursive: true });
+    fs.mkdirSync(stopped);
+    fs.writeFileSync(path.join(stopped, '.gitignore'), '*\n!.gitignore\n');
+    fs.writeFileSync(path.join(stopped, 'codegraph.db'), 'incomplete staging data');
+    const current = commit('export function retryBase() { return 2; }\n');
+    fs.writeFileSync(path.join(config, 'shared.json'), JSON.stringify({
+      store, repositories: [{ repo, defaultBranch: 'main', sourceClone: source }],
+    }));
+    const build = () => spawnSync(process.execPath, [cli, 'base', 'build', '--repo', repo], {
+      cwd: source, encoding: 'utf8', timeout: 45_000,
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
+        CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: store, CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' },
+    });
+    const unknown = path.join(worktree, 'not-owned-by-build.txt');
+    fs.writeFileSync(unknown, 'keep');
+    const dirty = build();
+    expect(dirty.status).toBe(1);
+    expect(fs.readFileSync(unknown, 'utf8')).toBe('keep');
+    expect(git('-C', worktree, 'rev-parse', 'HEAD').trim()).toBe(old);
+    fs.unlinkSync(unknown);
+    const retried = build();
+    expect(retried.status, retried.stdout + retried.stderr).toBe(0);
+    const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
+    const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, 'bases', generation, 'manifest.json'), 'utf8'));
+    expect(manifest.commit).toBe(current);
+    expect(fs.existsSync(stopped)).toBe(false);
+    expect(fs.existsSync(staging)).toBe(false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}, 85_000);

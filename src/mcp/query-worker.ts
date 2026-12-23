@@ -24,6 +24,7 @@
 import { parentPort, workerData } from 'worker_threads';
 import type { ToolResult } from './tools';
 import { collectBeforeExit } from '../worker-teardown';
+import { isMcpSharedCheckout } from './project-root';
 
 interface WorkerInit {
   root: string | null;
@@ -76,8 +77,10 @@ if (parentPort) {
   let handler: InstanceType<typeof import('./tools').ToolHandler> | null = null;
   let initError: string | null = null;
   try {
-    cg = root ? openToRead(root) : null;
-    handler = new (loadToolHandler())(cg);
+    const shared = root !== null && isMcpSharedCheckout(root);
+    cg = root && !shared ? openToRead(root) : null;
+    handler = new (loadToolHandler())(cg, { allowSharedIndex: false });
+    handler.setDefaultSharedCheckout(shared);
     handler.setProjectLifecycle({
       open: (projectRoot) => openToRead(projectRoot),
       // No watcher and no catch-up here: the main thread ran both before the call.

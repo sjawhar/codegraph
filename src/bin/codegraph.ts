@@ -2661,10 +2661,6 @@ program
     }
 
     try {
-      if (projectPath && sharedCheckout(projectPath)) {
-        error('MCP serve is not available for shared checkouts. Use CodeGraph CLI read commands.');
-        process.exit(1);
-      }
       if (options.mcp) {
         // `serve --mcp` is the stdio MCP server an AI agent launches for itself,
         // not a command to run by hand. A human in a terminal would otherwise

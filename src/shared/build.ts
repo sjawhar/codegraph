@@ -6,10 +6,25 @@ import CodeGraph from '../index';
 import { createDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
+import { PROJECT_CONFIG_FILENAME } from '../project-config';
+import { readRegularFileSync } from '../file-limits';
 import { checkoutOrigin, git, readSharedConfig } from './config';
 import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './files';
 import { snapshot } from './snapshot';
 import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
+import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
+
+function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
+  for (const name of fs.readdirSync(parent)) {
+    if (!names.test(name)) continue;
+    const directory = path.join(parent, name);
+    ownedEntry(directory, true);
+    fs.rmSync(directory, { recursive: true });
+  }
+}
+
+const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
+const BUILD_STATE_NAME = /^\.codegraph-build-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
 
 export async function buildBase(repo: string): Promise<BaseManifest> {
   const config = readSharedConfig();
@@ -35,6 +50,9 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
     }
 
     const source = path.join(repoDir, 'source');
+    const bases = path.join(repoDir, 'bases');
+    ownedDirectory(bases);
+    removeAbandonedBuildDirs(bases, BUILD_STAGE_NAME);
     const remoteRef = `refs/remotes/origin/${defaultBranch}`;
     const localRef = `refs/heads/${defaultBranch}`;
     const refs = git(sourceClone, ['for-each-ref', '--format=%(refname)', remoteRef, localRef]).trim().split('\n');
@@ -44,19 +62,30 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       git(sourceClone, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', source, commit]);
     }
     ownedEntry(source, true);
+    ownedEntry(path.join(source, '.git'));
     const gitDir = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
     const sourceGitDir = git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
-    if (gitDir !== sourceGitDir || checkoutOrigin(source) !== repo || git(source, ['rev-parse', 'HEAD']).trim() !== commit ||
+    if (gitDir !== sourceGitDir || checkoutOrigin(source) !== repo ||
+      fs.realpathSync(git(source, ['rev-parse', '--show-toplevel']).trimEnd()) !== fs.realpathSync(source)) {
+      throw new Error(`Base source is not a worktree of the configured source clone: ${source}`);
+    }
+    // The store lock rules out a live publisher; only private build directories
+    // with their generated names are eligible for cleanup.
+    removeAbandonedBuildDirs(source, BUILD_STATE_NAME);
+    const statusArgs = ['status', '--porcelain=v1', '--untracked-files=normal', '-z'];
+    if (git(source, ['rev-parse', 'HEAD']).trim() !== commit && !git(source, statusArgs)) {
+      git(source, ['-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', '--quiet', '--no-overwrite-ignore', commit]);
+    }
+    if (git(source, ['rev-parse', 'HEAD']).trim() !== commit ||
       git(source, ['ls-files', '-t', '-z']).split('\0').some((row) => row.startsWith('S ')) ||
-      git(source, ['status', '--porcelain=v1', '--untracked-files=normal', '-z'])) {
+      git(source, statusArgs)) {
       throw new Error(`Base source is not a clean, full worktree at ${commit}: ${source}`);
     }
 
     const generation = randomUUID();
-    const bases = path.join(repoDir, 'bases');
-    ownedDirectory(bases);
     const staged = fs.mkdtempSync(path.join(bases, '.building-'));
     const dirSetting = process.env.CODEGRAPH_DIR;
+    const recordingSetting = process.env[RECORD_SHARED_INPUTS];
     process.env.CODEGRAPH_DIR = `.codegraph-build-${generation}`;
     const buildState = getCodeGraphDir(source);
     const workingDb = getDatabasePath(source);
@@ -65,6 +94,12 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       fs.mkdirSync(buildState, { mode: 0o700 });
       ownsBuildState = true;
       const before = snapshot(source);
+      prepareInputRecording(buildState, before.paths);
+      process.env[RECORD_SHARED_INPUTS] = '1';
+      let configText: string | null = null;
+      try { configText = readRegularFileSync(path.join(source, PROJECT_CONFIG_FILENAME), 'utf8'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      openInputRecorder(source)?.('text', PROJECT_CONFIG_FILENAME, 'disk', () => digestText(configText));
       const supervision = installCommandSupervision('init', { progressPaths: [workingDb, `${workingDb}-wal`] });
       try {
         const graph = await CodeGraph.init(source);
@@ -75,6 +110,8 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
           }
         } finally { graph.close(); }
       } finally { supervision.stop(); }
+      delete process.env[RECORD_SHARED_INPUTS];
+      const resolutionInputs = readInputRecording(buildState);
       const after = snapshot(source);
       if (before.fingerprint !== after.fingerprint) throw new Error('Private base source changed during its build');
       const { db } = createDatabase(workingDb);
@@ -96,7 +133,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       } finally { db.close(); }
       const manifest: BaseManifest = {
         repo, generation, parent: null, commit, tree: git(source, ['rev-parse', 'HEAD^{tree}']).trim(), engine,
-        extractionInputs: after.fingerprint, files,
+        extractionInputs: after.fingerprint, resolutionInputs, files,
       };
       const database = path.join(staged, 'codegraph.db');
       fs.renameSync(workingDb, database);
@@ -112,6 +149,8 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
     } finally {
       if (dirSetting === undefined) delete process.env.CODEGRAPH_DIR;
       else process.env.CODEGRAPH_DIR = dirSetting;
+      if (recordingSetting === undefined) delete process.env[RECORD_SHARED_INPUTS];
+      else process.env[RECORD_SHARED_INPUTS] = recordingSetting;
       fs.rmSync(staged, { recursive: true, force: true });
       if (ownsBuildState) fs.rmSync(buildState, { recursive: true, force: true });
     }

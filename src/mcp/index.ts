@@ -37,7 +37,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, StdioOptions } from 'child_process';
-import { resolveServerRoot, getCodeGraphDir } from '../directory';
+import { getCodeGraphDir } from '../directory';
+import { resolveMcpServerRoot, SHARED_CHECKOUT_GUIDANCE } from './project-root';
 import { StdioTransport } from './transport';
 import { MCPEngine } from './engine';
 import { MCPSession } from './session';
@@ -307,7 +308,7 @@ export function watchdogProgressPaths(root: string | null): { progressPaths?: st
  */
 function resolveDaemonRoot(explicitPath: string | null): string | null {
   const candidate = explicitPath ?? process.cwd();
-  const root = resolveServerRoot(candidate).root;
+  const root = resolveMcpServerRoot(candidate).root;
   if (!root) return null;
   try { return fs.realpathSync(root); } catch { return root; }
 }
@@ -673,15 +674,17 @@ export class MCPServer {
     // In daemon mode stderr IS `.codegraph/daemon.log`; stamp every line so
     // kills/restarts can be placed in time (#1431 — the log was undatable).
     timestampStderrLines();
-    // A launcher never starts a daemon for a sensitive folder (see
-    // resolveDaemonRoot). One started by hand for such a folder leaves rather
-    // than take the folder's locks and serve it.
-    const refusal = resolveServerRoot(this.projectPath ?? process.cwd()).refusal;
+    // A direct launch must also respect project refusals before taking locks.
+    const resolved = resolveMcpServerRoot(this.projectPath ?? process.cwd());
+    const refusal = resolved.shared ? SHARED_CHECKOUT_GUIDANCE : resolved.refusal;
     if (refusal) {
       process.stderr.write(`[CodeGraph daemon] ${refusal}; exiting.\n`);
       process.exit(0);
     }
-    const root = resolveDaemonRoot(this.projectPath) ?? this.projectPath ?? process.cwd();
+    let root = resolved.root ?? this.projectPath ?? process.cwd();
+    if (resolved.root) {
+      try { root = fs.realpathSync(root); } catch { /* use the resolved path */ }
+    }
     // Read once and dropped, so nothing this daemon spawns inherits it.
     const handoverPid = Number(process.env[DAEMON_HANDOVER_ENV]);
     const handoverFrom = Number.isInteger(handoverPid) && handoverPid > 0 ? handoverPid : null;
