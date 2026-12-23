@@ -68,7 +68,8 @@ if (isMainThread) {
   checkCorpus('corpus', words, [['alpha'], ['beta', 'gamma'], ['delta', 'epsilon', 'zeta']]);
   // Exercise the macOS ARM64 reduction just below, at, and beyond its first vector batch.
   const longWords = [...words, 'eta', 'theta', 'iota'];
-  checkCorpus('long_corpus', longWords, [7, 8, 9].map((n) => longWords.slice(0, n)));
+  checkCorpus('long_corpus', longWords, [7, 8, 9, 17].map((n) =>
+    Array.from({ length: n }, (_, i) => longWords[i % longWords.length])));
   db.close();
   parentPort.postMessage('scored');
 }
