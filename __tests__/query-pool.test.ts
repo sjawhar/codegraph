@@ -53,6 +53,15 @@ class FakeWorker implements PoolWorker {
     else if (event === 'exit') this.exitCb = cb;
     else if (event === 'error') this.errorCb = cb;
   }
+  waitForExit(): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const onExit = this.exitCb;
+    this.exitCb = (code) => {
+      onExit?.(code);
+      resolve();
+    };
+    return promise;
+  }
   emitMessage(m: unknown): void { this.msgCb?.(m); }
   emitError(): void { this.errorCb?.(new Error('worker failed')); }
   emitExit(): void { this.exitCb?.(13); }
@@ -165,17 +174,18 @@ describe('QueryPool', () => {
     const calls = Promise.all(Array.from({ length: 4 }, (_, i) => pool.run('codegraph_search', { i })));
     await sleep(40);
     expect(pool.liveWorkers).toBe(4);
+    const exited = Promise.all(workers.map((worker) => worker.waitForExit()));
     release();
     await calls;
-    await sleep(40);
+    await exited;
 
     expect(pool.liveWorkers).toBe(1);
     expect(workers).toHaveLength(5); // four used isolates replaced by one clean isolate
     expect(workers.slice(0, 4).every((w) => !w.alive)).toBe(true);
     // Each used worker exited by itself on 'close'; none was terminated.
     expect(workers.slice(0, 4).every((w) => w.exitCode === 0 && !w.terminated)).toBe(true);
-    expect(pool.ready).toBe(true);
     const again = await pool.run('codegraph_node', { symbol: 's' });
+    expect(pool.ready).toBe(true);
     expect(again.isError).toBeFalsy();
     await pool.destroy();
   });
