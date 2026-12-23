@@ -1,12 +1,10 @@
 import { appendFileSync } from 'node:fs';
-import type { Language } from '../types';
-import { isFileLevelOnlyLanguage } from './grammars';
 
 let failedTrace: string | undefined;
 
-export function traceParse(filePath: string, language: Language): void {
+export function traceParse(filePath: string): void {
   const trace = process.env.CODEGRAPH_TRACE_PARSE;
-  if (!trace || trace === failedTrace || language === 'unknown' || isFileLevelOnlyLanguage(language)) return;
+  if (!trace || trace === failedTrace) return;
   try {
     appendFileSync(trace, `${filePath.replace(/[%\r\n]/g, encodeURIComponent)}\n`);
   } catch (error) {

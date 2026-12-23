@@ -213,12 +213,13 @@ export const springResolver: FrameworkResolver = {
     return null;
   },
 
-  extract(filePath, content) {
+  extract(filePath, content, onParse) {
     // Spring config files (application.yml / application.properties /
     // bootstrap.yml + per-profile variants) are extracted on the framework
     // path, not in the language extractor, so the keys become first-class
     // nodes a `@Value("${k}")` reference can resolve to.
     if (isSpringConfigFile(filePath)) {
+      onParse?.();
       return extractSpringConfig(filePath, content);
     }
     // Spring Boot is used from both Java and Kotlin (identical @GetMapping etc.

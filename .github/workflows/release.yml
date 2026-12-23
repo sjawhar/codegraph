@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ['v*', 't0-test-*']
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -10,7 +10,23 @@ permissions:
 cache-mode: read
 
 jobs:
+  main-commit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check that the tagged commit is on the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$DEFAULT_BRANCH...$GITHUB_SHA" --jq .status)
+          case "$status" in
+            identical|behind) ;;
+            *) echo "Release tag must point to a commit on $DEFAULT_BRANCH (compare: $status)" >&2; exit 1 ;;
+          esac
+
   bundles:
+    needs: main-commit
     uses: ./.github/workflows/bundles.yml
     with:
       release: true
@@ -44,8 +60,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          flags=()
-          if [[ "$TAG" == t0-test-* ]]; then flags+=(--prerelease --latest=false); fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$TAG" --generate-notes "${flags[@]}" \
+            --title "$TAG" --generate-notes \
             release/codegraph-{linux-x64,linux-arm64,darwin-x64,darwin-arm64}.tar.gz release/SHA256SUMS

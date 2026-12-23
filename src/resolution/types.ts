@@ -423,8 +423,10 @@ export interface FrameworkResolver {
    * that link those nodes to handlers (view classes, controller methods,
    * included modules). Unresolved references flow into the normal resolution
    * pipeline; the framework's own `resolve()` is one of the strategies tried.
+   * A framework that parses a file without a language parser calls `onParse`
+   * after its path checks, before reading the file's source.
    */
-  extract?(filePath: string, content: string): FrameworkExtractionResult;
+  extract?(filePath: string, content: string, onParse?: () => void): FrameworkExtractionResult;
   /**
    * Cross-file finalization pass, called once after all per-file extraction
    * completes (and again on every incremental sync). Used by frameworks where

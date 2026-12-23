@@ -822,12 +822,14 @@ export const drupalResolver: FrameworkResolver = {
     return null;
   },
 
-  extract(filePath: string, content: string): { nodes: Node[]; references: UnresolvedRef[] } {
+  extract(filePath: string, content: string, onParse?: () => void): { nodes: Node[]; references: UnresolvedRef[] } {
     if (filePath.endsWith('.routing.yml')) {
+      onParse?.();
       return extractDrupalRoutes(filePath, content);
     }
 
     if (filePath.endsWith('.services.yml')) {
+      onParse?.();
       return extractDrupalServices(filePath, content);
     }
 

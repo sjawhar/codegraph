@@ -1,12 +1,15 @@
 const assert = require('node:assert/strict');
-const { isMainThread, Worker } = require('node:worker_threads');
+const { isMainThread, parentPort, Worker } = require('node:worker_threads');
 const { DatabaseSync } = require('node:sqlite');
 const { resolve } = require('node:path');
 
 if (isMainThread) {
   const worker = new Worker(__filename, { argv: process.argv.slice(2) });
+  let scored = false;
+  worker.once('message', (message) => { scored = message === 'scored'; });
   worker.on('exit', (code) => {
     assert.equal(code, 0);
+    assert.equal(scored, true, 'worker exited before checking the MATCH scores');
     console.log(`FTS5 scorer MATCH passed on ${process.platform}-${process.arch} (Node ${process.version})`);
   });
 } else {
@@ -33,4 +36,5 @@ if (isMainThread) {
   assert.notEqual(actual.score, db.prepare(`SELECT bm25(shard, 20, 1) AS score
     FROM shard WHERE shard MATCH 'alpha AND beta'`).get().score);
   db.close();
+  parentPort.postMessage('scored');
 }

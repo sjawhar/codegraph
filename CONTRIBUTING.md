@@ -42,7 +42,7 @@ npm run test:watch                                            # rerun as you edi
 npm test                                                      # everything
 ```
 
-Run the focused tests while you work, then `npm test` and `npm run gate` before opening a pull request. Nothing runs either for you: there is no check on a pull request, so the description says what you ran. The gate is the [regression gate](scripts/regression/README.md): it indexes a fixed set of projects with your build and fails if one got slower, its graph changed, or `codegraph_explore` lost something it showed. Tests that run the compiled CLI use `dist/`, and the test setup rebuilds it first when it's stale.
+Run the focused tests while you work, then `npm test` and `npm run gate` before opening a pull request. The fork's `codegraph-ci` check runs the test suite and checks the full-text search scorer in a bundle for each release platform. Run the [regression gate](scripts/regression/README.md) separately and include its result in the pull request. It indexes a fixed set of projects and fails if one got slower, its graph changed, or `codegraph_explore` lost something it showed. Tests that run the compiled CLI use `dist/`, and the test setup rebuilds it first when it's stale.
 
 - **Tests live in `__tests__/`** and use real files and real SQLite databases, with no database mocking. Create temporary folders with `fs.mkdtempSync` and remove them in `afterEach`.
 - **A bug fix needs a test that fails without the fix.**

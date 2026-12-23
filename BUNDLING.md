@@ -31,7 +31,8 @@ unless it matches the SHA-256 listed in that release's `SHASUMS256.txt`.
 
 ## Release pipeline
 
-Push a release tag (`v*`) to start the [Release workflow](.github/workflows/release.yml).
+Push a release tag (`v*`) on a commit that has merged to the default branch to
+start the [Release workflow](.github/workflows/release.yml).
 It builds and unpacks all four archives, then loads the scorer in a worker
 thread with the bundled Node and runs a full-text search. The release publishes
 the archives and `SHA256SUMS` to GitHub. It does not publish to npm.
@@ -43,6 +44,8 @@ refuses self-updates; install a new release by changing that pin.
 
 Set `CODEGRAPH_TRACE_PARSE` to an absolute file path before indexing. Each
 parser entry appends one checkout-relative path, followed by a newline.
+This includes files parsed only by a framework, such as route and Spring
+configuration files, but not files that CodeGraph tracks without parsing.
 Percent signs and line breaks in a path are percent-encoded. Clear the file
 before a new measurement if you only want that run's entries.
 If a trace write fails, CodeGraph reports the incomplete trace on standard

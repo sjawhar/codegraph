@@ -11031,10 +11031,11 @@ export function extractFromSource(
   source: string,
   language?: Language,
   frameworkNames?: string[],
-  trace = true
+  traceLanguage = true
 ): ExtractionResult {
   const detectedLanguage = language || detectLanguage(filePath, source);
-  if (trace) traceParse(filePath, detectedLanguage);
+  const fileLevelOnly = isFileLevelOnlyLanguage(detectedLanguage);
+  if (traceLanguage && detectedLanguage !== 'unknown' && !fileLevelOnly) traceParse(filePath);
   const fileExtension = path.extname(filePath).toLowerCase();
 
   let result: ExtractionResult;
@@ -11074,7 +11075,7 @@ export function extractFromSource(
     // CFML never spells one in source) stays `<anonymous>`.
     const extractor = new CfmlExtractor(filePath, source, detectedLanguage);
     result = extractor.extract();
-  } else if (isFileLevelOnlyLanguage(detectedLanguage)) {
+  } else if (fileLevelOnly) {
     // No symbol extraction at this stage — files are tracked at the file-record
     // level only. Framework extractors (Drupal routing yml, Spring `@Value`
     // resolution against application.yml/application.properties) run later and
@@ -11112,10 +11113,18 @@ export function extractFromSource(
       allResolvers.filter((r) => frameworkNames.includes(r.name)),
       detectedLanguage
     );
+    // Trace the first framework that parses an otherwise unparsed file.
+    let traceFramework: (() => void) | undefined;
+    if (fileLevelOnly && process.env.CODEGRAPH_TRACE_PARSE) {
+      traceFramework = () => {
+        traceFramework = undefined;
+        traceParse(filePath);
+      };
+    }
     for (const fw of applicable) {
       if (!fw.extract) continue;
       try {
-        const fwResult = fw.extract(filePath, source);
+        const fwResult = fw.extract(filePath, source, traceFramework);
         pushAll(result.nodes, fwResult.nodes);
         pushAll(result.unresolvedReferences, fwResult.references);
       } catch (err) {
