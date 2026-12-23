@@ -175,6 +175,10 @@ async function publishOverlay(
       verifyBaseWitnesses(checkout.root, base, manifest);
     }
     fsyncPath(stagedDb);
+    if (!hasOverlay(overlay)) {
+      const orphan = overlayJournal(overlay);
+      if (orphan) fs.unlinkSync(orphan);
+    }
     fs.renameSync(stagedDb, overlay);
     fsyncPath(local);
     clearRefusalMarker(overlay);
@@ -223,7 +227,34 @@ function holdCheckoutLock(overlay: string): () => void {
   }
 }
 
+function overlayJournal(overlay: string): string | undefined {
+  const filename = `${overlay}-journal`;
+  try {
+    ownedEntry(filename);
+    return filename;
+  } catch (error) {
+    if (missing(error)) return undefined;
+    throw error;
+  }
+}
+
+function removeOverlay(overlay: string): void {
+  fs.unlinkSync(overlay);
+  const journal = overlayJournal(overlay);
+  if (journal) fs.unlinkSync(journal);
+  fsyncPath(path.dirname(overlay));
+}
+
 async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<string> {
+  if (overlayJournal(overlay) && hasOverlay(overlay)) {
+    // A killed refusal transaction can leave SQLite needing a rollback.
+    // Recover with the checkout writer lock before opening the pair read-only.
+    const { db } = createDatabase(overlay);
+    try {
+      db.pragma('busy_timeout = 5000');
+      db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(META.generation);
+    } finally { db.close(); }
+  }
   const { status, connection } = openSharedIndex(checkout, 'verify');
   if (!connection) throw readFailure(status);
   const { generation } = status;
@@ -270,8 +301,7 @@ function persistRefusal(checkout: SharedCheckout, overlay: string, generation: s
     atomicWrite(refusalMarkerPath(overlay), JSON.stringify({ generation, head, reason }));
   } catch (markerError) {
     try {
-      fs.unlinkSync(overlay);
-      fsyncPath(path.dirname(overlay));
+      removeOverlay(overlay);
     } catch (unlinkError) {
       const detail = sqliteError ? `${String(sqliteError)}; ` : '';
       throw new SharedIndexError('needs-rebase',
@@ -314,7 +344,7 @@ export function uninitShared(checkout: SharedCheckout): void {
     ownedEntry(overlay);
     const unlock = holdCheckoutLock(overlay);
     try {
-      fs.unlinkSync(overlay);
+      removeOverlay(overlay);
       clearRefusalMarker(overlay);
     } finally { unlock(); }
   } catch (error) {

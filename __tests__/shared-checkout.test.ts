@@ -153,6 +153,22 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
       } finally { connection?.close(); }
     };
     readOverlay(1, false);
+    const overlayFile = path.join(root, '.codegraph', overlays[0]!);
+    const journal = `${overlayFile}-journal`;
+    const journalWriter = spawnSync(process.execPath, ['-e', `
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[1]);
+db.exec('PRAGMA journal_mode=DELETE; PRAGMA cache_size=1; PRAGMA cache_spill=1; BEGIN IMMEDIATE');
+const write = db.prepare('INSERT INTO project_metadata VALUES (?, ?, 0)');
+for (let i = 0; i < 300; i++) write.run('interrupted-' + i, 'x'.repeat(4096));
+process.kill(process.pid, 'SIGKILL');
+`, overlayFile], { encoding: 'utf8', timeout: 45_000, env: environment(true) });
+    expect(journalWriter.signal, journalWriter.stderr).toBe('SIGKILL');
+    expect(fs.statSync(journal).size).toBeGreaterThan(512);
+    const healed = run(true, 'sync');
+    expect(healed.status, healed.stdout + healed.stderr).toBe(0);
+    expect(fs.existsSync(journal)).toBe(false);
+    readOverlay(1, false);
     const added = path.join(root, 'added.ts');
     fs.writeFileSync(added, 'export function localOnlySymbol() { return 0; }\n');
     const editBeforePublication = path.join(tmp, 'edit-before-publication.cjs');
