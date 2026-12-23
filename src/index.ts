@@ -816,10 +816,13 @@ export class CodeGraph {
           } : undefined;
 
           await this.resolver.resolveFullIndex(
-            options.onProgress,
-            this.batchedResolutionOptions(
+            (progress) => options.onProgress?.(progress),
+            (onProgress, onSynthesisProgress) => this.resolveReferencesBatched(
+              onProgress,
+              onSynthesisProgress,
               // Looked up on each call: the valve can come up with the pool.
               walValve || beforePool ? () => walValve?.backpressure() ?? null : undefined,
+              true,
               true,
               beforePool
             ),
@@ -2315,19 +2318,7 @@ export class CodeGraph {
     // Run right before the resolver pool starts (see resolveAndPersistBatched).
     beforePool?: () => void
   ): Promise<ResolutionResult> {
-    return this.resolver.resolveAndPersistBatched(
-      onProgress, undefined, onSynthesisProgress,
-      this.batchedResolutionOptions(backpressure, frameworksCurrent, beforePool),
-      synthesize
-    );
-  }
-
-  private batchedResolutionOptions(
-    backpressure: (() => Promise<void> | null) | undefined,
-    frameworksCurrent: boolean,
-    beforePool: (() => void) | undefined
-  ): NonNullable<Parameters<ReferenceResolver['resolveAndPersistBatched']>[3]> {
-    return {
+    return this.resolver.resolveAndPersistBatched(onProgress, undefined, onSynthesisProgress, {
       dbPath: this.db.getPath(),
       shareFrameworks: frameworksCurrent,
       beforePool,
@@ -2346,7 +2337,7 @@ export class CodeGraph {
         end: () => this.db.endBulkRefLoad(),
       },
       backpressure,
-    };
+    }, synthesize);
   }
 
   /**

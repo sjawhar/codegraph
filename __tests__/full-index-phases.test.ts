@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
+import { CodeGraph, type IndexOptions } from '../src';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { ExtractionOrchestrator } from '../src/extraction';
@@ -40,6 +41,39 @@ export function run() { return greet(); }
     expect(queries.getNodesByName('notExtracted')).toEqual([]);
   } finally {
     db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('looks up the progress handler again for each resolution event', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'codegraph-resolve-progress-'));
+  try {
+    writeFileSync(join(root, 'callee.ts'), 'export function greet() { return 42; }\n');
+    writeFileSync(join(root, 'caller.ts'), "import { greet } from './callee';\nexport function run() { return greet(); }\n");
+    const graph = await CodeGraph.init(root);
+    try {
+      const events: Array<{ handler: string; receiver: unknown }> = [];
+      const options: IndexOptions = {
+        onProgress(progress) {
+          if (progress.phase !== 'resolving') return;
+          events.push({ handler: 'initial', receiver: this });
+          options.onProgress = function (next) {
+            if (next.phase === 'resolving') {
+              events.push({ handler: 'replacement', receiver: this });
+            }
+          };
+        },
+      };
+      expect(await graph.indexAll(options)).toMatchObject({ success: true });
+      const [initial, ...later] = events;
+      expect(initial?.handler).toBe('initial');
+      expect(later).not.toHaveLength(0);
+      expect(later.every(({ handler }) => handler === 'replacement')).toBe(true);
+      expect(events.every(({ receiver }) => receiver === options)).toBe(true);
+    } finally {
+      graph.close();
+    }
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
