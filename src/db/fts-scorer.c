@@ -81,7 +81,11 @@ static void score(const Fts5ExtensionApi *fts, Fts5Context *row, sqlite3_context
   const double k1 = 1.2, b = 0.75;
   const double avg_length = (double)tokens / (double)documents;
   const double length_adjustment = 1 - b + b * length / avg_length;
-  /* Match the contraction and reduction in Node 24.22.1's bundled SQLite. */
+  /*
+   * Match fts5Bm25Function (Node's deps/sqlite/sqlite3.c). The vector widths
+   * below are observed in the Node 24.22.1 binaries, not guaranteed by SQLite.
+   * The four-platform smoke checks exact parity when the Node pin changes.
+   */
 #if defined(__APPLE__) && defined(__aarch64__)
   /* The denominator is fused; the reduction vectorizes eight phrases at a time. */
   const int scalar_tail = phrases & ~7;
