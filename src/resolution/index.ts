@@ -2880,7 +2880,7 @@ export class ReferenceResolver {
     for (const ref of deferredThisMember) this.deferReference(ref, this.deferredThisMemberRefs);
   }
 
-  /** Derive the full graph from stored file facts, without running extraction. */
+  /** Resolve stored extraction output; framework and import resolution still read project files. */
   async resolveFullIndex(
     onProgress?: (progress: IndexProgress) => void,
     parallel?: Parameters<ReferenceResolver['resolveAndPersistBatched']>[3],
