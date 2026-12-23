@@ -55,6 +55,7 @@ export interface SqliteDatabase {
   readonly open: boolean;
   /** Undefined on a runtime without `isTransaction`; callers must then not memoize. */
   readonly inTransaction?: boolean;
+  readonly replayStorage?: boolean;
 }
 
 /**
@@ -190,6 +191,10 @@ class NodeSqliteAdapter implements SqliteDatabase {
     return row;
   }
 
+  registerReplayFunction(name: string, fn: ((id: number) => number) | (() => number)): void {
+    this._db.function(name, fn);
+  }
+
   transaction<T>(fn: (...args: any[]) => T, options?: TransactionOptions): (...args: any[]) => T {
     return (...args: any[]) => {
       // Nested call (a transaction()-wrapped helper invoked from inside another
@@ -225,6 +230,11 @@ class NodeSqliteAdapter implements SqliteDatabase {
     // idempotent to match better-sqlite3 (callers may close more than once).
     if (this._db.isOpen) this._db.close();
   }
+}
+
+export function registerReplayFunction(db: SqliteDatabase, name: string, fn: ((id: number) => number) | (() => number)): void {
+  if (!(db instanceof NodeSqliteAdapter)) throw new Error('Replay functions require a physical SQLite connection');
+  db.registerReplayFunction(name, fn);
 }
 
 /**

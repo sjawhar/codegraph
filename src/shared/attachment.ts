@@ -2,6 +2,7 @@ import { pathToFileURL } from 'node:url';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 
 export const SHARED_DIFFERENCES_KEY = 'shared_differences';
+export const SHARED_HAS_DELTA_KEY = 'shared_has_delta';
 
 export function initializeMasks(db: SqliteDatabase): void {
   db.exec(`
@@ -9,6 +10,7 @@ export function initializeMasks(db: SqliteDatabase): void {
     CREATE TABLE mask_node (node_id TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TABLE mask_edge (base_id INTEGER PRIMARY KEY);
     CREATE TABLE mask_ref (base_id INTEGER PRIMARY KEY);
+    CREATE TABLE mask_synthesis (file_path TEXT PRIMARY KEY) WITHOUT ROWID;
   `);
 }
 
@@ -18,12 +20,31 @@ export function attachImmutableBase(db: SqliteDatabase, basePath: string): void 
   db.prepare('ATTACH DATABASE ? AS base').run(url.href);
 }
 
+export function verifyOverlayReferences(db: SqliteDatabase): void {
+  // SQLite's physical foreign keys cannot see a node in a different database.
+  const visible = (expr: string) => `(EXISTS (SELECT 1 FROM main.nodes WHERE id = ${expr}) OR
+    (EXISTS (SELECT 1 FROM base.nodes WHERE id = ${expr})
+     AND NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = ${expr})))`;
+  const broken = db.prepare(`
+    SELECT 1 FROM main.edges e WHERE NOT ${visible('e.source')} OR NOT ${visible('e.target')}
+    UNION ALL SELECT 1 FROM main.unresolved_refs r WHERE NOT ${visible('r.from_node_id')}
+    UNION ALL SELECT 1 FROM main.object_members o WHERE NOT ${visible('o.owner')}
+    UNION ALL SELECT 1 FROM main.synthesis_inputs s
+      WHERE NOT EXISTS (SELECT 1 FROM main.files WHERE path = s.file_path)
+        AND (NOT EXISTS (SELECT 1 FROM base.files WHERE path = s.file_path)
+          OR EXISTS (SELECT 1 FROM main.mask_path WHERE path = s.file_path))
+    LIMIT 1
+  `).get();
+  if (broken) throw new Error('An overlay row refers to a hidden or missing input');
+}
+
 export function attachBase(db: SqliteDatabase, basePath: string): number | null {
   attachImmutableBase(db, basePath);
   const value = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(SHARED_DIFFERENCES_KEY)?.value;
   const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
   const differences = Number.isSafeInteger(count) ? count : null;
-  if (differences === 0) {
+  const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(SHARED_HAS_DELTA_KEY);
+  if (differences === 0 && !hasDelta) {
     // Avoid compound views for the zero-delta case. A join on a compound
     // view can otherwise materialize a whole shard instead of seeking it.
     db.exec(`
@@ -46,21 +67,23 @@ export function attachBase(db: SqliteDatabase, basePath: string): number | null 
       SELECT -n.rowid AS rowid, n.* FROM base.nodes n WHERE NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = n.id);
     CREATE TEMP VIEW edges AS
       SELECT * FROM main.edges UNION ALL
-      SELECT e.* FROM base.edges e
+      SELECT -e.id, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance FROM base.edges e
       WHERE NOT EXISTS (SELECT 1 FROM main.mask_edge m WHERE m.base_id = e.id)
         AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.source)
         AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.target);
     CREATE TEMP VIEW unresolved_refs AS
       SELECT * FROM main.unresolved_refs UNION ALL
-      SELECT r.* FROM base.unresolved_refs r
+      SELECT -r.id, r.from_node_id, r.reference_name, r.reference_kind, r.line, r.col, r.candidates,
+             r.file_path, r.language, r.status, r.name_tail FROM base.unresolved_refs r
       WHERE NOT EXISTS (SELECT 1 FROM main.mask_ref m WHERE m.base_id = r.id)
         AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = r.from_node_id);
     CREATE TEMP VIEW object_members AS
       SELECT * FROM main.object_members UNION ALL
-      SELECT o.* FROM base.object_members o WHERE NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = o.owner);
+      SELECT -o.id, o.owner, o.lines, o.names FROM base.object_members o
+      WHERE NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = o.owner);
     CREATE TEMP VIEW synthesis_inputs AS
       SELECT * FROM main.synthesis_inputs UNION ALL
-      SELECT s.* FROM base.synthesis_inputs s WHERE NOT EXISTS (SELECT 1 FROM main.mask_path m WHERE m.path = s.file_path);
+      SELECT s.* FROM base.synthesis_inputs s WHERE NOT EXISTS (SELECT 1 FROM main.mask_synthesis m WHERE m.file_path = s.file_path);
     CREATE TEMP VIEW name_segment_vocab AS
       SELECT * FROM main.name_segment_vocab UNION
       SELECT * FROM base.name_segment_vocab;

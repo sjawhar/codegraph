@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getCodeGraphDir } from '../directory';
+import { readRegularFileSync, MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 
 export const RECORD_SHARED_INPUTS = 'CODEGRAPH_RECORD_SHARED_INPUTS';
 const SNAPSHOT_PATHS = 'sealed-input-paths.json';
@@ -14,6 +15,8 @@ const SELECTORS = {
   directories: [''],
   package: null,
   aliases: ['', 'nearest'],
+  'alias-path': ['entry', 'file'],
+  bytes: [''],
   'cpp-includes': [''],
   'php-include': null,
   'go-module': [''],
@@ -90,4 +93,100 @@ export function readInputRecording(directory: string): InputWitness[] {
     inputs.set(key, record);
   }
   return [...inputs.keys()].sort().map((key) => inputs.get(key)!);
+}
+
+type ReadKind = 'text' | 'directory' | 'exists';
+interface ReadBarrier {
+  kind: ReadKind;
+  path: string;
+  before: string;
+  resume: string;
+  after: string;
+  finish: string;
+}
+
+export class ReplayInputChecks {
+  private readonly observations = new Map<string, InputWitness>();
+  private readonly verifiedBytes = new Set<string>();
+  private changed: string | undefined;
+  private barrier: ReadBarrier | undefined;
+
+  constructor(
+    private readonly root: string,
+    private readonly verifyBytes: (file: string, bytes: Buffer) => boolean,
+  ) {
+    const config = process.env.CODEGRAPH_SHARED_READ_BARRIER;
+    if (config) {
+      const barrier = JSON.parse(config) as ReadBarrier;
+      if (!['text', 'directory', 'exists'].includes(barrier.kind) || typeof barrier.path !== 'string' ||
+          ![barrier.before, barrier.resume, barrier.after, barrier.finish].every((file) => typeof file === 'string' && path.isAbsolute(file))) {
+        throw new Error('Invalid CODEGRAPH_SHARED_READ_BARRIER');
+      }
+      this.barrier = barrier;
+    }
+  }
+
+  record: InputRecorder = (kind, input, detail, answer) => {
+    if ((kind === 'text' || kind === 'contains') && this.verifiedBytes.has(input)) return;
+    const key = JSON.stringify([kind, input, detail]);
+    const result = typeof answer === 'function' ? answer() : answer;
+    const previous = this.observations.get(key);
+    if (previous?.answer === result) return;
+    if (previous) this.changed ??= input;
+    this.observations.set(key, { kind, input, detail, answer: result } as InputWitness);
+  };
+
+  probe<T>(kind: ReadKind, input: string, read: () => T): T {
+    const barrier = this.barrier;
+    if (!barrier || barrier.kind !== kind || barrier.path !== input) return read();
+    this.barrier = undefined;
+    const wait = (gate: string) => {
+      const until = performance.now() + 30_000;
+      const sleep = new Int32Array(new SharedArrayBuffer(4));
+      while (!fs.existsSync(gate)) {
+        if (performance.now() >= until) throw new Error(`Shared input read barrier timed out: ${gate}`);
+        Atomics.wait(sleep, 0, 0, 10);
+      }
+    };
+    fs.writeFileSync(barrier.before, '', { flag: 'wx' });
+    wait(barrier.resume);
+    try {
+      return read();
+    } finally {
+      fs.writeFileSync(barrier.after, '', { flag: 'wx' });
+      wait(barrier.finish);
+    }
+  }
+
+  readText(file: string, mode: 'utf8' | 'latin1' | 'disk'): string | null {
+    const absolute = path.join(this.root, file);
+    const bytes = this.probe('text', file, () => {
+      if (mode === 'disk') return readRegularFileSync(absolute);
+      const fd = fs.openSync(absolute, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+      try {
+        const stats = fs.fstatSync(fd);
+        return stats.isFile() && stats.size <= MAX_SOURCE_FILE_SIZE_BYTES ? fs.readFileSync(fd) : null;
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+    if (bytes !== null) this.check(file, bytes);
+    return bytes?.toString(mode === 'latin1' ? 'latin1' : 'utf8') ?? null;
+  }
+
+  check(file: string, bytes: Buffer): void {
+    try {
+      if (this.verifyBytes(file, bytes)) this.verifiedBytes.add(file);
+      else this.record('bytes', file, '', () => createHash('sha256').update(bytes).digest('hex'));
+    } catch {
+      // Framework and synthesis passes may catch read failures and move on.
+      // Remember the violation even if the pass considers the input optional.
+      this.changed ??= file;
+    }
+  }
+
+  observed(): InputWitness[] {
+    if (this.changed !== undefined) throw new Error(`Resolver input changed during replay: ${this.changed}`);
+    return [...this.observations.values()];
+  }
 }

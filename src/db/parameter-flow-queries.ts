@@ -65,7 +65,7 @@ const REACHED_METHODS = `SELECT ${NODE_OUTLINE} FROM (SELECT DISTINCT target FRO
   WHERE ${METHOD_KINDS} AND language = ?`;
 const SCOPES_IN_FILE = `SELECT ${NODE_OUTLINE} FROM nodes WHERE file_path = ? AND kind IN ('class', 'module')`;
 const OUTLINE = `SELECT ${NODE_OUTLINE}, language FROM nodes WHERE id = ?`;
-const METHOD_NAMED = `SELECT 1 FROM nodes INDEXED BY idx_nodes_name WHERE name = ? AND ${METHOD_KINDS} AND language = ? LIMIT 1`;
+const METHOD_NAMED = (nodeIndex: string) => `SELECT 1 FROM nodes${nodeIndex} WHERE name = ? AND ${METHOD_KINDS} AND language = ? LIMIT 1`;
 const CALL_INTO = `SELECT 1 FROM edges WHERE target = ? AND kind = 'calls' LIMIT 1`;
 
 const EDGE_COLUMNS = 'id, source, target, line, col, metadata';
@@ -82,9 +82,9 @@ const FAILED_CALLS_BY = `${FAILED_CALL_COLUMNS} INDEXED BY idx_unresolved_from_n
 
 const FACT_NODES = `SELECT kind, name, qualified_name AS owner, start_line AS line, start_column AS col FROM nodes
   WHERE file_path = ? AND kind IN ('class', 'module', 'variable', 'constant', 'method', 'function')`;
-const FACT_EDGES = `SELECT e.kind, json_extract(e.metadata, '$.refName') AS ref, e.line, e.col, n.qualified_name AS owner
+const FACT_EDGES = (edgeOrder: string) => `SELECT e.kind, json_extract(e.metadata, '$.refName') AS ref, e.line, e.col, n.qualified_name AS owner
   FROM nodes n CROSS JOIN edges e ON e.source = n.id
-  WHERE n.file_path = ? AND e.kind IN ('calls', 'extends', 'implements') ORDER BY e.id`;
+  WHERE n.file_path = ? AND e.kind IN ('calls', 'extends', 'implements') ORDER BY e.${edgeOrder}`;
 const FACT_REFS = `SELECT r.reference_kind AS kind, r.reference_name AS ref, r.line, r.col, n.qualified_name AS owner
   FROM unresolved_refs r LEFT JOIN nodes n ON n.id = r.from_node_id
   WHERE r.file_path = ? AND r.reference_kind IN ('calls', 'extends', 'implements') ORDER BY r.id`;
@@ -101,7 +101,13 @@ function toFailedCallSite(row: FailedCallRow): CallSiteRow {
 export class ParameterFlowQueries {
   private readonly statements = new Map<string, SqliteStatement>();
 
-  constructor(private readonly db: SqliteDatabase, private readonly queries: QueryBuilder) {}
+  private readonly nodeIndex: string;
+  private readonly factEdges: string;
+
+  constructor(private readonly db: SqliteDatabase, private readonly queries: QueryBuilder) {
+    this.nodeIndex = db.replayStorage ? '' : ' INDEXED BY idx_nodes_name';
+    this.factEdges = FACT_EDGES(db.replayStorage ? 'replay_order' : 'id');
+  }
 
   private statement(sql: string): SqliteStatement {
     let statement = this.statements.get(sql);
@@ -126,7 +132,7 @@ export class ParameterFlowQueries {
     for (let i = 0; i < names.length; i += NAMES_PER_READ) {
       const chunk = names.slice(i, i + NAMES_PER_READ);
       outlines.push(...this.db.prepare(
-        `SELECT ${NODE_OUTLINE} FROM nodes INDEXED BY idx_nodes_name WHERE name IN (${chunk.map(() => '?').join(', ')}) AND ${METHOD_KINDS} AND language = ?`
+        `SELECT ${NODE_OUTLINE} FROM nodes${this.nodeIndex} WHERE name IN (${chunk.map(() => '?').join(', ')}) AND ${METHOD_KINDS} AND language = ?`
       ).all(...chunk, language) as NodeOutline[]);
     }
     return outlines;
@@ -144,7 +150,7 @@ export class ParameterFlowQueries {
 
   /** Whether a language has a method of this name. */
   hasMethodNamed(name: string, language: Language): boolean {
-    return this.statement(METHOD_NAMED).get(name, language) !== undefined;
+    return this.statement(METHOD_NAMED(this.nodeIndex)).get(name, language) !== undefined;
   }
 
   /** Whether any call reaches a node. */
@@ -159,7 +165,7 @@ export class ParameterFlowQueries {
    */
   getFlowFacts(filePath: string): FlowFacts {
     type Fact = { kind: string; line: number | null; col: number | null; owner: string | null; ref?: string | null; name?: string };
-    const facts = [FACT_NODES, FACT_EDGES, FACT_REFS].flatMap((sql) => this.statement(sql).all(filePath)) as Fact[];
+    const facts = [FACT_NODES, this.factEdges, FACT_REFS].flatMap((sql) => this.statement(sql).all(filePath)) as Fact[];
     facts.sort((a, b) => (a.line ?? 0) - (b.line ?? 0) || (a.col ?? 0) - (b.col ?? 0));
     const found: FlowFacts = { classes: [], methods: [], calls: [] };
     for (const fact of facts) {

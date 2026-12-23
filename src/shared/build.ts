@@ -13,6 +13,7 @@ import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './
 import { firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
 import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
+import { admitSourceReads } from './replay';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
   for (const name of fs.readdirSync(parent)) {
@@ -104,7 +105,11 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       try {
         const graph = await CodeGraph.init(source);
         try {
-          const result = await graph.indexAll();
+          const verifySource = admitSourceReads(source, before.inputs);
+          const result = await graph.indexAll({
+            captureRawFacts: true,
+            verifySource: (file, bytes, stats) => verifySource(file, bytes, true, stats.size),
+          });
           if (!result.success || result.filesErrored || graph.getIndexState() !== 'complete' || !result.filesIndexed) {
             throw new Error(`Base build is incomplete: indexed ${result.filesIndexed}, errors ${result.filesErrored}, state ${graph.getIndexState()}`);
           }

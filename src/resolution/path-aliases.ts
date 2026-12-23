@@ -141,6 +141,19 @@ interface EffectiveOptions {
 /** Guards against a pathological chain; real ones are 1-3 deep. */
 const MAX_EXTENDS_DEPTH = 32;
 
+export interface AliasConfigReader {
+  read(file: string): string | null;
+  exists(file: string, type: 'entry' | 'file'): boolean;
+}
+
+export function aliasConfigExists(file: string, type: 'entry' | 'file'): boolean {
+  try {
+    return type === 'entry' ? fs.existsSync(file) : fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Locate an `extends` target the way tsc does: `./x`-style values are
  * relative to the referencing config, anything else is a node_modules
@@ -148,19 +161,13 @@ const MAX_EXTENDS_DEPTH = 32;
  * `.json` extension is implied, and a bare package name means its
  * `tsconfig.json`.
  */
-function resolveExtendsTarget(spec: string, fromDir: string): string | null {
-  const isFile = (p: string): boolean => {
-    try {
-      return fs.statSync(p).isFile();
-    } catch {
-      return false;
-    }
-  };
+function resolveExtendsTarget(spec: string, fromDir: string, reader?: AliasConfigReader): string | null {
+  const exists = reader?.exists ?? aliasConfigExists;
 
   if (spec.startsWith('./') || spec.startsWith('../') || path.isAbsolute(spec)) {
     const base = path.resolve(fromDir, spec);
     for (const cand of [base, `${base}.json`, path.join(base, 'tsconfig.json')]) {
-      if (isFile(cand)) return cand;
+      if (exists(cand, 'file')) return cand;
     }
     return null;
   }
@@ -169,7 +176,7 @@ function resolveExtendsTarget(spec: string, fromDir: string): string | null {
   for (;;) {
     const base = path.join(dir, 'node_modules', spec);
     for (const cand of [base, `${base}.json`, path.join(base, 'tsconfig.json')]) {
-      if (isFile(cand)) return cand;
+      if (exists(cand, 'file')) return cand;
     }
     const parent = path.dirname(dir);
     if (parent === dir) return null;
@@ -189,7 +196,8 @@ function loadEffectiveOptions(
   filePath: string,
   stack: Set<string>,
   depth: number,
-  read?: Set<string>
+  read?: Set<string>,
+  reader?: AliasConfigReader,
 ): EffectiveOptions | null {
   const abs = path.resolve(filePath);
   if (stack.has(abs) || depth > MAX_EXTENDS_DEPTH) {
@@ -197,7 +205,7 @@ function loadEffectiveOptions(
     return null;
   }
   read?.add(abs);
-  const raw = readTsconfigLike(abs);
+  const raw = readTsconfigLike(abs, reader);
   if (!raw) return null;
 
   stack.add(abs);
@@ -207,12 +215,12 @@ function loadEffectiveOptions(
   const parents = typeof raw.extends === 'string' ? [raw.extends] : (raw.extends ?? []);
   for (const spec of parents) {
     if (typeof spec !== 'string') continue;
-    const target = resolveExtendsTarget(spec, dir);
+    const target = resolveExtendsTarget(spec, dir, reader);
     if (!target) {
       logDebug('path-aliases: unresolved extends', { from: abs, spec });
       continue;
     }
-    const inherited = loadEffectiveOptions(target, stack, depth + 1, read);
+    const inherited = loadEffectiveOptions(target, stack, depth + 1, read, reader);
     if (!inherited) continue;
     if (inherited.baseUrl !== undefined) effective.baseUrl = inherited.baseUrl;
     if (inherited.paths !== undefined) {
@@ -233,9 +241,10 @@ function loadEffectiveOptions(
   return effective;
 }
 
-function readTsconfigLike(filePath: string): RawTsconfig | null {
+function readTsconfigLike(filePath: string, reader?: AliasConfigReader): RawTsconfig | null {
   try {
-    const raw = readRegularFileSync(filePath, 'utf-8');
+    const raw = reader ? reader.read(filePath) : readRegularFileSync(filePath, 'utf-8');
+    if (raw === null) return null;
     const parsed = JSON.parse(stripJsonc(raw)) as RawTsconfig;
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch (err) {
@@ -281,7 +290,7 @@ function splitWildcard(pattern: string): {
  * path of every config file the load read, the `extends` chain included, so
  * the caller can tell when one of them changes (#2977).
  */
-export function loadProjectAliases(projectRoot: string, read?: Set<string>): AliasMap | null {
+export function loadProjectAliases(projectRoot: string, read?: Set<string>, reader?: AliasConfigReader): AliasMap | null {
   // `tsconfig.base.json` comes last on purpose: when a root `tsconfig.json`
   // exists it stays authoritative and reaches the base through `extends`.
   // The fallback is for the Nx layouts where that never happens — a
@@ -291,8 +300,8 @@ export function loadProjectAliases(projectRoot: string, read?: Set<string>): Ali
   let usedFile: string | null = null;
   for (const name of ['tsconfig.json', 'jsconfig.json', 'tsconfig.base.json']) {
     const p = path.join(projectRoot, name);
-    if (!fs.existsSync(p)) continue;
-    const opts = loadEffectiveOptions(p, new Set(), 0, read);
+    if (!(reader?.exists ?? aliasConfigExists)(p, 'entry')) continue;
+    const opts = loadEffectiveOptions(p, new Set(), 0, read, reader);
     if (!opts) continue;
     // Remember the first readable config so a `paths`-less project still
     // logs the file it was judged on, but keep looking: a config that

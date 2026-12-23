@@ -4,92 +4,181 @@ import { DatabaseConnection } from '../db';
 import { createDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
 import { ReferenceResolver } from '../resolution';
-import { getCodeGraphDir, makeGitignoreLocalOnly } from '../directory';
-import { attachImmutableBase, initializeMasks } from './attachment';
+import { getCodeGraphDir, isCodeGraphDataDir, makeGitignoreLocalOnly } from '../directory';
+import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
-import { firstDifferentInput, snapshot } from './snapshot';
-import { generationDirectory, openSharedIndex, META, newest, overlayPath, readFailure, readManifest,
-  readRefusalMarker, refusalMarkerPath, SharedIndexError } from './store';
+import { startSharedPhase } from './phases';
+import { replayOverlay, verifyReplayWitnesses } from './replay';
+import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
+import { engineId, generationDirectory, openSharedIndex, META, newest, overlayPath, readFailure, readManifest,
+  readRefusalMarker, refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
+import type { InputWitness } from './witnesses';
 
-export function initShared(checkout: SharedCheckout): string {
-  const repo = checkout.repository.repo;
-  const overlay = overlayPath(checkout);
+function hasOverlay(overlay: string): boolean {
   try {
+    ownedEntry(path.dirname(overlay), true);
     ownedEntry(overlay);
-    return syncShared(checkout);
+    return true;
   } catch (error) {
-    if (!missing(error)) throw error;
+    if (missing(error)) return false;
+    throw error;
   }
+}
+
+export async function initShared(checkout: SharedCheckout): Promise<string> {
+  const overlay = overlayPath(checkout);
+  if (hasOverlay(overlay)) return syncShared(checkout);
   const generation = newest(checkout.repoDir);
-  if (!generation) throw new SharedIndexError('base-missing', `Run "codegraph base build --repo ${repo}" on the host`);
+  if (!generation) {
+    throw new SharedIndexError('base-missing', `Run "codegraph base build --repo ${checkout.repository.repo}" on the host`);
+  }
   const baseDir = generationDirectory(checkout.repoDir, generation);
+  const base = path.join(baseDir, 'codegraph.db');
   const lease = path.join(baseDir, 'lease');
-  // Refuse a differing checkout before creating its local index directory.
-  // Release the lease before waiting for the checkout lock; writers acquire
-  // the checkout lock before the lease when they hold both.
+  // A refused first init must not create a checkout index directory.
   const release = holdLock(lease, 'shared');
-  try { verifyInputs(checkout, generation); } finally { release(); }
+  let prepared: PreparedOverlay;
+  try { prepared = prepareOverlay(checkout, generation, base); } finally { release(); }
+
   const local = getCodeGraphDir(checkout.root);
   ownedDirectory(local);
   const unlock = holdCheckoutLock(overlay);
   try {
-    if (fs.existsSync(overlay)) return syncLocked(checkout, overlay);
-    clearRefusalMarker(overlay);
-    makeGitignoreLocalOnly(checkout.root);
+    if (hasOverlay(overlay)) return await syncLocked(checkout, overlay);
     const finish = holdLock(lease, 'shared');
     try {
-      const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
-      const stagedDb = path.join(staged, 'overlay.db');
-      try {
-        const conn = DatabaseConnection.initialize(stagedDb);
-        try {
-          const db = conn.getDb();
-          initializeMasks(db);
-          const base = path.join(baseDir, 'codegraph.db');
-          ownedEntry(base);
-          attachImmutableBase(db, base);
-          db.transaction(() => {
-            db.exec(`INSERT INTO main.project_metadata SELECT * FROM base.project_metadata`);
-            db.prepare('INSERT INTO main.project_metadata VALUES (?,?,?)').run(META.differences, '0', Date.now());
-          })();
-          db.exec('DETACH DATABASE base');
-          db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-          db.exec('PRAGMA journal_mode = DELETE');
-        } finally { conn.close(); }
-        fsyncPath(stagedDb);
-        fs.renameSync(stagedDb, overlay);
-        fsyncPath(local);
-      } finally { fs.rmSync(staged, { recursive: true, force: true }); }
+      makeGitignoreLocalOnly(checkout.root);
+      await publishOverlay(checkout, overlay, base, prepared);
     } finally { finish(); }
   } finally { unlock(); }
   return generation;
 }
 
-function verifyInputs(checkout: SharedCheckout, generation: string, leased?: DatabaseConnection): void {
-  const manifest = readManifest(checkout.repoDir, generation);
-  if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
-  const changed = firstDifferentInput(manifest.extractionInputs, snapshot(checkout.root).inputs);
-  if (changed !== undefined) {
-    throw new SharedIndexError('needs-rebase', `Checkout input differs from the base: ${changed}`);
-  }
-  if (manifest.resolutionInputs.length) {
-    const database = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
-    if (!leased) ownedEntry(database);
-    const connection = leased ?? DatabaseConnection.open(database, { readOnly: true });
-    try {
-      const resolver = new ReferenceResolver(checkout.root, new QueryBuilder(connection.getDb()));
-      for (const witness of manifest.resolutionInputs) {
-        if (resolver.replayInput(witness) !== witness.answer) {
-          const detail = witness.detail && witness.kind === 'package' ? ` (${witness.detail})` : '';
-          throw new SharedIndexError('needs-rebase', `Resolver input differs from the base: ${witness.input || '.'}${detail}`);
-        }
-      }
-    } finally { if (!leased) connection.close(); }
-  }
+interface PreparedOverlay {
+  manifest: BaseManifest;
+  delta: CheckoutDelta;
+  differences: number;
+  replay: boolean;
 }
 
-export function syncShared(checkout: SharedCheckout): string {
+function verifyBaseWitnesses(root: string, base: string, manifest: BaseManifest, leased?: DatabaseConnection): void {
+  if (!manifest.resolutionInputs.length) return;
+  const connection = leased ?? DatabaseConnection.open(base, { readOnly: true });
+  try {
+    const resolver = new ReferenceResolver(root, new QueryBuilder(connection.getDb()));
+    for (const witness of manifest.resolutionInputs) {
+      if (resolver.replayInput(witness) !== witness.answer) {
+        const detail = witness.detail && witness.kind === 'package' ? ` (${witness.detail})` : '';
+        throw new SharedIndexError('needs-rebase', `Resolver input differs from the base: ${witness.input || '.'}${detail}`);
+      }
+    }
+  } finally { if (!leased) connection.close(); }
+}
+
+function prepareOverlay(checkout: SharedCheckout, generation: string, base: string, leased?: DatabaseConnection): PreparedOverlay {
+  const manifest = readManifest(checkout.repoDir, generation);
+  if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
+  ownedEntry(base);
+  const stop = startSharedPhase('hashing');
+  const delta = compareSnapshot(checkout.root, {
+    commit: manifest.commit, inputs: manifest.extractionInputs, blobs: {}, files: manifest.files,
+  });
+  stop();
+  const differences = delta.added.length + delta.changed.length + delta.deleted.length;
+  const replay = differences > 0 || delta.nonIndexed.length > 0;
+  if (!replay) {
+    verifyBaseWitnesses(checkout.root, base, manifest, leased);
+  } else {
+    // A changed file link can import bytes from Git internals or a host path
+    // that an independent checkout cannot validate as part of its source tree.
+    for (const file of [...delta.added, ...delta.changed, ...delta.nonIndexed]) {
+      let destination: string;
+      try { destination = fs.realpathSync(path.join(checkout.root, file)); }
+      catch (error) { if (missing(error)) continue; throw error; }
+      const relative = path.relative(checkout.root, destination);
+      if (relative === '..' || relative.startsWith(`..${path.sep}`) ||
+          relative.split(path.sep).some((part) => part === '.git' || isCodeGraphDataDir(part))) {
+        throw new SharedIndexError('needs-rebase', `Checkout input differs from the base: ${file}`);
+      }
+    }
+  }
+  return { manifest, delta, differences, replay };
+}
+
+async function publishOverlay(
+  checkout: SharedCheckout, overlay: string, base: string, prepared: PreparedOverlay,
+): Promise<void> {
+  const { manifest, delta, differences, replay } = prepared;
+  const local = path.dirname(overlay);
+  const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
+  try {
+    let stagedDb = path.join(staged, 'overlay.db');
+    let witnesses: InputWitness[] | undefined;
+    if (replay) {
+      const result = await replayOverlay({
+        checkoutRoot: checkout.root, baseDbPath: base, added: delta.added, changed: delta.changed,
+        deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
+      });
+      stagedDb = result.stageDbPath;
+      witnesses = result.witnesses;
+    }
+    const stop = startSharedPhase('publication');
+    const connection = replay ? null : DatabaseConnection.initialize(stagedDb);
+    const db = connection?.getDb() ?? createDatabase(stagedDb).db;
+    try {
+      if (!replay) initializeMasks(db);
+      attachImmutableBase(db, base);
+      const identity = db.prepare('SELECT key, value FROM base.project_metadata WHERE key IN (?, ?, ?)')
+        .all(META.repo, META.generation, META.engine);
+      const meta = new Map(identity.map(({ key, value }) => [key, value]));
+      if (meta.get(META.repo) !== manifest.repo || meta.get(META.generation) !== manifest.generation ||
+          meta.get(META.engine) !== engineId) {
+        throw new SharedIndexError('incompatible', 'Base database does not match its manifest');
+      }
+      db.transaction(() => {
+        if (!replay) db.exec('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata');
+        const put = db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?,?,?)');
+        for (const { key, value } of identity) put.run(key, value, Date.now());
+        put.run(META.differences, String(differences), Date.now());
+        if (replay) {
+          verifyOverlayReferences(db);
+          put.run(SHARED_HAS_DELTA_KEY, '1', Date.now());
+        }
+      })();
+      db.exec('DETACH DATABASE base');
+      const walBytes = fs.statSync(`${stagedDb}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+      const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+      if (checkpoint?.busy !== 0) throw new Error('Could not checkpoint the private overlay');
+      const journal = db.prepare('PRAGMA journal_mode = DELETE').get();
+      if (journal?.journal_mode !== 'delete') throw new Error('Could not seal the private overlay');
+      stop({ peakStagingBytes: fs.statSync(stagedDb).size, peakWalBytes: walBytes });
+    } finally {
+      if (connection) connection.close();
+      else db.close();
+    }
+
+    const stopHash = startSharedPhase('hashing');
+    const changed = firstDifferentInput(delta.snapshot.inputs, snapshot(checkout.root).inputs);
+    stopHash();
+    if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout changed during overlay build: ${changed}`);
+    if (witnesses) {
+      const { db: candidate } = createDatabase(stagedDb, { readOnly: true });
+      try {
+        attachBase(candidate, base);
+        verifyReplayWitnesses(checkout.root, candidate, witnesses);
+      } finally { candidate.close(); }
+    } else {
+      verifyBaseWitnesses(checkout.root, base, manifest);
+    }
+    fsyncPath(stagedDb);
+    fs.renameSync(stagedDb, overlay);
+    fsyncPath(local);
+    clearRefusalMarker(overlay);
+  } finally { fs.rmSync(staged, { recursive: true, force: true }); }
+}
+
+export async function syncShared(checkout: SharedCheckout): Promise<string> {
   const overlay = overlayPath(checkout);
   try {
     ownedEntry(path.dirname(overlay), true);
@@ -101,14 +190,14 @@ export function syncShared(checkout: SharedCheckout): string {
     connection.close();
   }
   const unlock = holdCheckoutLock(overlay);
-  try { return syncLocked(checkout, overlay); } finally { unlock(); }
+  try { return await syncLocked(checkout, overlay); } finally { unlock(); }
 }
 
 function holdCheckoutLock(overlay: string): () => void {
   return holdLock(path.join(path.dirname(overlay), 'shared-init.lock'), 'exclusive');
 }
 
-function syncLocked(checkout: SharedCheckout, overlay: string): string {
+async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<string> {
   const { status, connection } = openSharedIndex(checkout, 'verify');
   if (!connection) throw readFailure(status);
   const { generation } = status;
@@ -116,15 +205,20 @@ function syncLocked(checkout: SharedCheckout, overlay: string): string {
     connection.close();
     throw readFailure(status);
   }
+  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
   try {
     try {
-      verifyInputs(checkout, generation, connection);
-    } finally {
-      connection.close();
-    }
+      const prepared = prepareOverlay(checkout, generation, base, connection);
+      const hasDelta = connection.getDb().prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
+        .get(SHARED_HAS_DELTA_KEY) !== undefined;
+      if (prepared.replay || hasDelta) {
+        await publishOverlay(checkout, overlay, base, prepared);
+        return generation;
+      }
+    } finally { connection.close(); }
   } catch (error) {
-    if (error instanceof SharedIndexError && error.state === 'needs-rebase' && status.refusal !== error.detail) {
-      persistRefusal(checkout, overlay, generation, error.detail);
+    if (error instanceof SharedIndexError && error.state === 'needs-rebase') {
+      if (status.refusal !== error.detail) persistRefusal(checkout, overlay, generation, error.detail);
     }
     throw error;
   }

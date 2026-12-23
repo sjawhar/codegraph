@@ -548,9 +548,9 @@ codegraph help [command]          # Show help, optionally for one command
 
 `codegraph query --json` returns each symbol and its relevance score, without the time the index wrote the symbol.
 
-### Shared indexes for unchanged checkouts
+### Shared indexes for Git checkouts
 
-On Linux with `flock`, the release CLI can share one read-only index among exact copies of a repository. Opt in by writing `~/.config/codegraph/shared.json` (or `$XDG_CONFIG_HOME/codegraph/shared.json`):
+On Linux with `flock`, the release CLI can share one read-only index among clones and worktrees of a repository. Opt in by writing `~/.config/codegraph/shared.json` (or `$XDG_CONFIG_HOME/codegraph/shared.json`):
 
 ```json
 {
@@ -565,9 +565,9 @@ On Linux with `flock`, the release CLI can share one read-only index among exact
 
 `repo` matches the Git checkout's `origin` without the protocol, credentials, or `.git` suffix. `CODEGRAPH_SHARED_DIR`, if set, overrides `store`. Run `codegraph base build --repo github.com/example/project` on the host. It builds from a private worktree at the configured default branch in the source clone, preferring its `origin` tracking ref. It does not update an existing base or fetch from the remote.
 
-Run `codegraph init` in an unchanged checkout to create its local overlay without parsing or copying the base. Use `codegraph status --json` to see `mode`, `repo`, `store`, `generation`, `differences` and `state`. The read commands use that checkout's source and the base's graph. Before a sync, reads still use the last successful graph. If `init`, `sync`, or `index` discovers a change in an initialized checkout, reads and status report `needs-rebase` instead of serving that graph. Restore the matching inputs and run `codegraph sync` to resume shared reads.
+Run `codegraph init` to create a checkout's overlay. It parses only files whose inputs differ from the base, and stores the resulting graph differences. Run `codegraph sync` after edits; queries use the last successful graph until then. `codegraph status --json` shows `mode`, `repo`, `store`, `generation`, `differences` and `state`.
 
-The checkout's resolver inputs must also match the base. Shared initialization and sync refuse with `needs-rebase` if an observed lookup changes, for example if an installed package that an indexed file imports changes where that import resolves. An unrelated installed package does not prevent sharing.
+If a checkout cannot safely reuse the base, for example because an installed dependency changes a recorded lookup when there are no source differences, CodeGraph reports `needs-rebase` instead of giving an answer from the wrong graph. An unrelated installed package does not prevent sharing. Restore the affected inputs and run `codegraph sync` to resume shared reads.
 
 Commands that create, sync, or remove the same shared overlay wait for the current writer. They do not block writes in other checkouts.
 

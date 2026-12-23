@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { test, expect } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { holdLock } from '../src/shared/files';
+import { openSharedIndex } from '../src/shared/store';
 
 const cli = path.resolve('dist/bin/codegraph.js');
 const repo = 'github.com/example/shared-checkout';
@@ -128,9 +129,31 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     const st = fs.statSync(src);
     fs.writeFileSync(src, 'export function sharedFixture() { return 2; }\n');
     fs.utimesSync(src, st.atime, st.mtime);
-    const refused = run(true, 'init', '--yes');
-    expect(refused.status).toBe(1);
-    expect(refused.stdout + refused.stderr).toContain('needs-rebase');
+    const changed = run(true, 'init', '--yes');
+    expect(changed.status, changed.stdout + changed.stderr).toBe(0);
+    // Source builds do not bundle the native scorer. Open the same pair the CLI
+    // verified and test the logical graph; the release harness also runs search.
+    const descriptor = { root, repoDir, store, repository: { repo, defaultBranch: 'main', sourceClone: root } };
+    const readOverlay = (differences: number, present: boolean) => {
+      const { connection, status } = openSharedIndex(descriptor, 'verify');
+      try {
+        expect(status).toMatchObject({ state: 'ready', differences });
+        expect(connection).not.toBeNull();
+        const found = connection!.getDb().prepare('SELECT file_path FROM nodes WHERE name = ?').all('localOnlySymbol');
+        expect(found).toEqual(present ? [{ file_path: 'added.ts' }] : []);
+      } finally { connection?.close(); }
+    };
+    readOverlay(1, false);
+    const added = path.join(root, 'added.ts');
+    fs.writeFileSync(added, 'export function localOnlySymbol() { return 0; }\n');
+    const synced = run(true, 'sync');
+    expect(synced.status, synced.stdout + synced.stderr).toBe(0);
+    readOverlay(2, true);
+    fs.unlinkSync(added);
+    fs.writeFileSync(src, 'export function sharedFixture() { return 1; }\n');
+    const reverted = run(true, 'sync');
+    expect(reverted.status, reverted.stdout + reverted.stderr).toBe(0);
+    readOverlay(0, false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

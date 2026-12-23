@@ -39,6 +39,7 @@ import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
 import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
+import { digestText, type ReplayInputChecks } from '../shared/witnesses';
 export { oversizeStamp };
 
 /**
@@ -86,6 +87,12 @@ export interface IndexProgress {
   current: number;
   total: number;
   currentFile?: string;
+}
+
+export interface ExtractionSelection {
+  selectFiles?: (files: string[]) => string[];
+  verifyRead?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
+  onParse?: (filePath: string) => void;
 }
 
 /**
@@ -2373,7 +2380,7 @@ export class ExtractionOrchestrator {
    */
   private scopedMatcher: { key: string; matcher: ScopeIgnore } | null = null;
 
-  constructor(rootDir: string, queries: QueryBuilder) {
+  constructor(rootDir: string, queries: QueryBuilder, private readonly inputChecks?: ReplayInputChecks) {
     this.rootDir = rootDir;
     this.queries = queries;
   }
@@ -2462,7 +2469,9 @@ export class ExtractionOrchestrator {
       getProjectRoot: () => rootDir,
       fileExists: (relativePath: string) => {
         const known = probe(relativePath);
-        return known !== null && known.signature !== '-';
+        const exists = known !== null && known.signature !== '-';
+        this.inputChecks?.record('exists', relativePath, '', String(exists));
+        return exists;
       },
       readFile: (relativePath: string) => {
         const known = probe(relativePath);
@@ -2471,10 +2480,13 @@ export class ExtractionOrchestrator {
           try {
             // Framework detectors scan source by name; a file over the size
             // limit was never indexed and must not be decoded here either (#1910).
-            known.content = readBoundedSourceSync(known.full).bytes?.toString('utf8') ?? null;
+            const { bytes } = readBoundedSourceSync(known.full);
+            if (bytes !== null) this.inputChecks?.check(normalizePath(relativePath), bytes);
+            known.content = bytes?.toString('utf8') ?? null;
           } catch {
             known.content = null;
           }
+          if (known.content === null) this.inputChecks?.record('text', relativePath, 'utf8', 'absent');
         }
         return known.content;
       },
@@ -2493,11 +2505,13 @@ export class ExtractionOrchestrator {
           if (!inputs.diskPaths.has(key)) inputs.diskPaths.set(key, diskSignature(target, true));
         }
         try {
-          return fs
-            .readdirSync(target, { withFileTypes: true })
+          const directories = fs.readdirSync(target, { withFileTypes: true })
             .filter((entry) => entry.isDirectory())
             .map((entry) => entry.name);
+          this.inputChecks?.record('directories', relativePath, '', () => JSON.stringify(directories));
+          return directories;
         } catch {
+          this.inputChecks?.record('directories', relativePath, '', '[]');
           return [];
         }
       },
@@ -2557,6 +2571,16 @@ export class ExtractionOrchestrator {
     return kept.length === names.length ? names : kept;
   }
 
+  extractionSignature(filePath: string, language: Language): string {
+    const applicable = this.frameworksForFile(filePath, this.ensureDetectedFrameworks()).filter((name) => {
+      const fw = getFrameworkResolver(name);
+      return !!fw?.extract && (!fw.languages || fw.languages.includes(language));
+    });
+    const overrides = loadExtensionOverrides(this.rootDir);
+    const ext = filePath.slice(filePath.lastIndexOf('.')).toLowerCase();
+    return JSON.stringify([overrides[ext] ?? null, detectLanguage(filePath, undefined, overrides, this.rootDir), applicable.sort()]);
+  }
+
   private frameworkAppliesIn(dir: string, name: string): boolean {
     const deps = this.gatedFrameworks.get(name);
     if (!deps) return true;
@@ -2589,7 +2613,9 @@ export class ExtractionOrchestrator {
     const rel = dir ? `${dir}/package.json` : 'package.json';
     if (this.detectionInputs && !this.detectionInputs.diskPaths.has(rel)) this.detectionInputs.diskPaths.set(rel, diskSignature(manifest));
     try {
-      const pkg = JSON.parse(readRegularFileSync(manifest, 'utf8')) as Record<string, unknown>;
+      const source = this.inputChecks ? this.inputChecks.readText(rel, 'disk') : readRegularFileSync(manifest, 'utf8');
+      this.inputChecks?.record('text', rel, 'disk', () => digestText(source));
+      const pkg = JSON.parse(source!) as Record<string, unknown>;
       declared = new Set();
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies']) {
         const group = pkg[field];
@@ -2664,7 +2690,8 @@ export class ExtractionOrchestrator {
     // passed for a COMPLETELY fresh database, where the main thread performs
     // no reads/writes during the parse loop, so one writer applying bundles
     // in file order preserves the #1015 determinism exactly.
-    storeWriterOpts?: { dbPath: string; fastInit: boolean } | null
+    storeWriterOpts?: { dbPath: string; fastInit: boolean } | null,
+    selection?: ExtractionSelection,
   ): Promise<IndexResult> {
     const tGrammar = Date.now();
     await initGrammars();
@@ -2699,7 +2726,7 @@ export class ExtractionOrchestrator {
     const tScan = Date.now();
     const skipStats: ScanSkipStats = { unsupportedByExtension: new Map() };
     this.manifestEvidence = null;
-    const files = await scanDirectoryAsync(this.rootDir, (current, file) => {
+    const scanned = await scanDirectoryAsync(this.rootDir, (current, file) => {
       onProgress?.({
         phase: 'scanning',
         current,
@@ -2707,7 +2734,7 @@ export class ExtractionOrchestrator {
         currentFile: file,
       });
     }, skipStats, (evidence) => { this.manifestEvidence = evidence; });
-    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] scan: ${Date.now() - tScan}ms (${files.length} files)`);
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] scan: ${Date.now() - tScan}ms (${scanned.length} files)`);
     /** Only meaningful when nothing was indexable — see IndexResult (#1502). */
     const skipSummary = (): Pick<IndexResult, 'filesSkippedUnsupported' | 'topUnsupportedExtensions'> => {
       let total = 0;
@@ -2735,7 +2762,8 @@ export class ExtractionOrchestrator {
     this.detectedFrameworkNames = null;
     this.detectionReads.clear();
     const tFw = Date.now();
-    const frameworkNames = this.ensureDetectedFrameworks(files);
+    const frameworkNames = this.ensureDetectedFrameworks(scanned);
+    const files = selection?.selectFiles?.(scanned) ?? scanned;
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] framework-detect: ${Date.now() - tFw}ms`);
 
     if (signal?.aborted) {
@@ -2840,6 +2868,7 @@ export class ExtractionOrchestrator {
      * here on the main thread, where the codegraph.json overrides are loaded.
      */
     const parseFile = (filePath: string, content: string): Promise<ExtractionResult> => {
+      selection?.onParse?.(filePath);
       const language = detectLanguage(filePath, content, overrides, this.rootDir);
       const names = this.frameworksForFile(filePath, frameworkNames);
       if (!pool) return Promise.resolve(extractFromSource(filePath, content, language, names));
@@ -3044,6 +3073,7 @@ export class ExtractionOrchestrator {
             // without ever being read or decoded (#1910), so ten oversize
             // fixtures in one I/O batch no longer cost their size in RSS.
             const { stats, bytes } = await readBoundedSource(fullPath);
+            selection?.verifyRead?.(fp, bytes, stats);
             if (bytes === null) {
               return { filePath: fp, content: oversizeStamp(stats.size), stats, error: null as Error | null };
             }
@@ -3061,7 +3091,7 @@ export class ExtractionOrchestrator {
             // until the deletion is staged, a symlink can point at nothing (the
             // directory walk skips one quietly), and a file can go between the
             // scan and this read. Skip it. EACCES, EIO and the like still report.
-            if (isMissingPathError(err)) {
+            if (!selection?.verifyRead && isMissingPathError(err)) {
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: null as Error | null, gone: true };
             }
             return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: err as Error };
@@ -3221,10 +3251,15 @@ export class ExtractionOrchestrator {
           const fullPath = validatePathWithinRoot(this.rootDir, filePath);
           if (!fullPath) continue;
           // Bounded like the first read: the file may have grown since (#1910).
-          const bytes = (await readBoundedSource(fullPath)).bytes;
+          const { bytes, stats } = await readBoundedSource(fullPath);
+          selection?.verifyRead?.(filePath, bytes, stats);
           if (bytes === null) continue;
           content = bytes.toString('utf8');
-        } catch {
+        } catch (error) {
+          if (selection?.verifyRead) {
+            await pool.destroy();
+            throw error;
+          }
           continue;
         }
 
@@ -3275,10 +3310,15 @@ export class ExtractionOrchestrator {
           try {
             const fullPath = validatePathWithinRoot(this.rootDir, filePath);
             if (!fullPath) continue;
-            const bytes = (await readBoundedSource(fullPath)).bytes;
+            const { bytes, stats } = await readBoundedSource(fullPath);
+            selection?.verifyRead?.(filePath, bytes, stats);
             if (bytes === null) continue;
             fullContent = bytes.toString('utf8');
-          } catch {
+          } catch (error) {
+            if (selection?.verifyRead) {
+              await pool.destroy();
+              throw error;
+            }
             continue;
           }
 

@@ -66,13 +66,14 @@ import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
-import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness } from '../shared/witnesses';
+import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness, type ReplayInputChecks } from '../shared/witnesses';
+import type { SharedPhaseObserver } from '../shared/phases';
 import { resolvePhpIncludePath } from './import-resolver';
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
 import { createHash } from 'crypto';
-import { aliasConfigFields, loadProjectAliases, type AliasMap } from './path-aliases';
+import { aliasConfigExists, aliasConfigFields, loadProjectAliases, type AliasConfigReader, type AliasMap } from './path-aliases';
 import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule } from './go-module';
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 import { logDebug } from '../errors';
@@ -589,10 +590,10 @@ export class ReferenceResolver {
   private moduleConfigFiles = new Set<string>();
   private readonly recordInput: InputRecorder | undefined;
 
-  constructor(projectRoot: string, queries: QueryBuilder) {
+  constructor(projectRoot: string, queries: QueryBuilder, private readonly replayChecks?: ReplayInputChecks) {
     this.projectRoot = projectRoot;
     this.queries = queries;
-    this.recordInput = openInputRecorder(projectRoot);
+    this.recordInput = replayChecks?.record ?? openInputRecorder(projectRoot);
 
     const limit = resolveCacheLimit();
     // The content cache is heavier (full file text), so we give it a
@@ -950,7 +951,7 @@ export class ReferenceResolver {
     let content: string | null = null;
     try {
       // Reject binary or oversized files before decoding them for names.
-      const source = readSourceText(fullPath);
+      const source = this.replayChecks ? this.replayChecks.readText(filePath, 'utf8') : readSourceText(fullPath);
       content = source === null ? null : withoutLongRuns(source);
     } catch (error) {
       logDebug('Failed to read file for resolution', { filePath, error: String(error) });
@@ -980,6 +981,9 @@ export class ReferenceResolver {
 
   private fileContainsNow(filePath: string, needle: string): boolean {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath)?.includes(needle) ?? false;
+    if (this.replayChecks) {
+      try { return this.replayChecks.readText(filePath, 'latin1')?.includes(needle) ?? false; } catch { return false; }
+    }
     const fullPath = path.join(this.projectRoot, filePath);
     try {
       const stats = fs.statSync(fullPath);
@@ -995,7 +999,7 @@ export class ReferenceResolver {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath) ?? null;
     let content: string | null = null;
     try {
-      const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
+      const source = this.replayChecks ? this.replayChecks.readText(filePath, 'latin1') : readSourceText(path.join(this.projectRoot, filePath), 'latin1');
       content = source === null ? null : withoutLongRuns(source);
     } catch { /* unreadable source */ }
     this.recordInput?.('text', filePath, 'latin1', () => digestText(content));
@@ -1004,13 +1008,30 @@ export class ReferenceResolver {
 
   private readAliases(directory: string, mode: AliasMode, record = this.recordInput): AliasMap | null {
     const root = path.join(this.projectRoot, directory);
-    if (mode === 'nearest' && !['tsconfig.json', 'jsconfig.json'].some((name) => fs.existsSync(path.join(root, name)))) {
+    const checks = this.replayChecks;
+    const captured = checks ? new Map<string, string | null>() : undefined;
+    const relative = (absolute: string) => path.relative(this.projectRoot, absolute).split(path.sep).join('/');
+    const reader: AliasConfigReader | undefined = checks && {
+      read: (absolute) => {
+        const value = this.readDiskFile(relative(absolute));
+        captured?.set(absolute, value);
+        return value;
+      },
+      exists: (absolute, type) => {
+        const file = relative(absolute);
+        const exists = checks.probe('exists', file, () => aliasConfigExists(absolute, type));
+        checks.record('alias-path', file, type, String(exists));
+        return exists;
+      },
+    };
+    if (mode === 'nearest' && !['tsconfig.json', 'jsconfig.json'].some((name) =>
+      (reader?.exists ?? aliasConfigExists)(path.join(root, name), 'entry'))) {
       record?.('aliases', directory, 'nearest', 'null');
       return null;
     }
     if (!record) return loadProjectAliases(root, this.moduleConfigFiles);
     const configs = new Set<string>();
-    const aliases = loadProjectAliases(root, configs);
+    const aliases = loadProjectAliases(root, configs, reader);
     for (const file of configs) this.moduleConfigFiles.add(file);
     record('aliases', directory, mode, () => JSON.stringify({
       aliases: aliases && {
@@ -1023,7 +1044,7 @@ export class ReferenceResolver {
       },
       configs: [...configs].sort().map((file) => {
         let digest: string;
-        try { digest = digestText(readRegularFileSync(file, 'utf8')); } catch { digest = 'absent'; }
+        try { digest = digestText(captured ? captured.get(file) ?? null : readRegularFileSync(file, 'utf8')); } catch { digest = 'absent'; }
         return [path.relative(this.projectRoot, file), digest];
       }),
     }));
@@ -1035,6 +1056,11 @@ export class ReferenceResolver {
     switch (kind) {
       case 'package': return String(this.isInstalledPackage(detail, input));
       case 'exists': return String(this.probeFileExists(input));
+      case 'alias-path': return String(aliasConfigExists(path.resolve(this.projectRoot, input), detail));
+      case 'bytes': {
+        try { return createHash('sha256').update(readRegularFileSync(path.join(this.projectRoot, input))).digest('hex'); }
+        catch { return 'absent'; }
+      }
       case 'text': {
         switch (detail) {
           case 'disk': return digestText(this.readDiskFile(input));
@@ -1064,7 +1090,9 @@ export class ReferenceResolver {
     const fullPath = lexicalPathWithinRoot(this.projectRoot, filePath);
     if (fullPath !== null) {
       try {
-        return fs.existsSync(fullPath);
+        return this.replayChecks
+          ? this.replayChecks.probe('exists', filePath, () => fs.existsSync(fullPath))
+          : fs.existsSync(fullPath);
       } catch (error) {
         logDebug('Error checking file existence', { filePath, error: String(error) });
       }
@@ -1309,8 +1337,9 @@ export class ReferenceResolver {
           ? this.projectRoot
           : path.join(this.projectRoot, relativePath);
         try {
-          const directories = fs.readdirSync(target, { withFileTypes: true })
+          const read = () => fs.readdirSync(target, { withFileTypes: true })
             .filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+          const directories = this.replayChecks ? this.replayChecks.probe('directory', relativePath, read) : read();
           if (this.recordInput) this.recordInput('directories', relativePath, '', JSON.stringify(directories));
           return directories;
         } catch (error) {
@@ -2960,8 +2989,10 @@ export class ReferenceResolver {
       onResolution: (current: number, total: number) => void,
       onLinking: (current: number, total: number) => void
     ) => Promise<ResolutionResult>,
-    afterBatchedResolution?: () => void
+    afterBatchedResolution?: () => void,
+    phases?: SharedPhaseObserver,
   ): Promise<void> {
+    phases?.enter('post-extract');
     // Some framework detectors need the indexed files (for example the Swift
     // and Objective-C bridge). Detection at open can't see them on a fresh DB.
     const tReinit = Date.now();
@@ -2969,17 +3000,24 @@ export class ReferenceResolver {
     // Cross-file finalization (for example NestJS RouterModule prefixes) runs
     // before resolution, so resolution reads the final names.
     this.runPostExtract();
+    phases?.checkpoint('post-extract');
+    phases?.enter('resolve-and-link');
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
 
     const unresolvedCount = this.queries.getUnresolvedReferencesCount();
     onProgress?.({ phase: 'resolving', current: 0, total: unresolvedCount });
     const tResolve = Date.now();
     await runBatches(
-      (current, total) => onProgress?.({ phase: 'resolving', current, total }),
+      (current, total) => {
+        phases?.sample();
+        onProgress?.({ phase: 'resolving', current, total });
+      },
       (current, total) => onProgress?.({ phase: 'linking', current, total })
     );
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
     afterBatchedResolution?.();
+    phases?.checkpoint('resolve-and-link');
+    phases?.enter('deferred-and-parameter-flow');
 
     // Deferred lookups need the conformance and inheritance edges written by
     // the batched pass (#750, #808). Parameter flow also needs its persisted call edges.
@@ -2990,6 +3028,7 @@ export class ReferenceResolver {
     await this.resolveDeferredThisMemberRefs();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
     await this.resolveParameterFlows();
+    phases?.checkpoint('final');
   }
 
   /**
@@ -3797,7 +3836,11 @@ export class ReferenceResolver {
 
   private readDiskFile(filePath: string): string | null {
     let content: string | null = null;
-    try { content = readRegularFileSync(path.join(this.projectRoot, filePath), 'utf8'); } catch { /* unreadable source */ }
+    try {
+      content = this.replayChecks
+        ? this.replayChecks.readText(filePath, 'disk')
+        : readRegularFileSync(path.join(this.projectRoot, filePath), 'utf8');
+    } catch { /* unreadable source */ }
     this.recordInput?.('text', filePath, 'disk', () => digestText(content));
     return content;
   }

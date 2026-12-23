@@ -1,0 +1,163 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import CodeGraph from '../index';
+import { DatabaseConnection } from '../db';
+import { QueryBuilder } from '../db/queries';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { ExtractionOrchestrator } from '../extraction';
+import { ReferenceResolver } from '../resolution';
+import type { Language } from '../types';
+import { attachImmutableBase } from './attachment';
+import { observeSharedPhases } from './phases';
+import { captureExtractionContext, EXTRACTION_CONTEXT } from './replay-facts';
+import { sealReplay, seedReplay, snapshotReplay } from './replay-sparse';
+import { digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapshot';
+import { SharedIndexError } from './store';
+import { ReplayInputChecks, type InputWitness } from './witnesses';
+
+export interface ReplayOverlayOptions {
+  checkoutRoot: string;
+  baseDbPath: string;
+  added: readonly string[];
+  changed: readonly string[];
+  deleted: readonly string[];
+  workArea: string;
+  verificationInputs: readonly InputFile[];
+  onParse?: (file: string) => void;
+}
+
+export interface OverlayReplay {
+  stageDbPath: string;
+  changedPaths: string[];
+  witnesses: InputWitness[];
+}
+
+export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
+  const admitted = new Map(inputs);
+  return (file: string, bytes: Buffer | null, indexed?: boolean, expectedSize?: number): boolean => {
+    const expected = admitted.get(file);
+    if (expected === undefined && indexed === undefined) return false;
+    const absolute = path.join(root, file);
+    const stat = fs.lstatSync(absolute);
+    const target = stat.isSymbolicLink() ? fs.readlinkSync(absolute, { encoding: 'buffer' }) : undefined;
+    const flags = indexed === undefined ? [true, false] : [indexed];
+    if (!flags.some((inScope) => expected === (bytes === null
+      ? snapshotFileDigest(root, file, inScope, expectedSize)
+      : digestSnapshotFile(bytes, inScope, target)))) {
+      throw new Error(`Source input changed before parsing or resolution: ${file}`);
+    }
+    return true;
+  };
+}
+
+export function verifyReplayWitnesses(checkoutRoot: string, db: SqliteDatabase, witnesses: readonly InputWitness[]): void {
+  const resolver = new ReferenceResolver(checkoutRoot, new QueryBuilder(db));
+  resolver.initialize();
+  for (const witness of witnesses) {
+    if (resolver.replayInput(witness) !== witness.answer) {
+      throw new SharedIndexError('needs-rebase', `Resolver input changed during replay: ${witness.input}`);
+    }
+  }
+}
+
+export async function replayOverlay(options: ReplayOverlayOptions): Promise<OverlayReplay> {
+  const { checkoutRoot, baseDbPath, workArea } = options;
+  const directory = fs.mkdtempSync(path.join(workArea, '.replay-'));
+  const stageDbPath = path.join(directory, 'stage.db');
+  const extractedPath = path.join(directory, 'extracted.db');
+  const connection = DatabaseConnection.initialize(stageDbPath);
+  const db = connection.getDb();
+  try {
+    // Only a sealed base can be attached without opening its journal.
+    attachImmutableBase(db, baseDbPath);
+    const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (file) => snapshotReplay(db, file));
+    const extracted = DatabaseConnection.initialize(extractedPath);
+    const extractedDb = extracted.getDb();
+    const extractedQueries = new QueryBuilder(extractedDb);
+    const changed = new Set([...options.added, ...options.changed]);
+    const deleted = new Set(options.deleted);
+    const verify = admitSourceReads(checkoutRoot, options.verificationInputs);
+    const checks = new ReplayInputChecks(checkoutRoot, verify);
+    const orchestrator = new ExtractionOrchestrator(checkoutRoot, extractedQueries, checks);
+    let scanned: string[] = [];
+    try {
+      const baseFiles = new Map<string, { language: Language; signature: string }>();
+      for (const { path, language, signature } of db.prepare(`SELECT f.path, f.language, x.signature
+        FROM base.files f JOIN base.${EXTRACTION_CONTEXT} x ON x.path = f.path`).iterate()) {
+        baseFiles.set(path, { language, signature });
+      }
+      const result = await orchestrator.indexAll(undefined, undefined, undefined, undefined, undefined, {
+        selectFiles: (paths) => {
+          scanned = paths;
+          return paths.filter((file) => {
+            if (deleted.has(file)) return false;
+            const old = baseFiles.get(file);
+            if (old && old.signature !== orchestrator.extractionSignature(file, old.language)) changed.add(file);
+            return changed.has(file);
+          });
+        },
+        verifyRead: (file, bytes, stats) => verify(file, bytes, true, stats.size),
+        onParse: options.onParse,
+      });
+      if (!result.success || result.filesErrored > 0 || result.filesIndexed + result.filesSkipped !== result.filesDiscovered) {
+        throw new SharedIndexError('needs-rebase', `Changed files could not be extracted: ${result.errors[0]?.message ?? 'incomplete parse'}`);
+      }
+      captureExtractionContext(extractedDb, (file, language) => orchestrator.extractionSignature(file, language));
+      if (extractedDb.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
+        throw new Error('Could not close changed extraction facts in rollback-journal mode');
+      }
+    } finally {
+      extracted.close();
+    }
+    phases?.enter('seed-replay');
+    db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
+    let logicalDb: SqliteDatabase;
+    try {
+      db.pragma('journal_mode = MEMORY');
+      db.pragma('synchronous = OFF');
+      connection.beginBulkNodeLoad();
+      logicalDb = seedReplay(db, scanned, changed, deleted);
+      phases?.sample();
+    } finally {
+      db.exec('DETACH DATABASE extracted');
+      fs.unlinkSync(extractedPath);
+    }
+    const queries = new QueryBuilder(logicalDb);
+    const batch: string[] = [];
+    for (const { name } of db.prepare(`SELECT name FROM main.replay_nodes WHERE kind NOT IN ('file', 'import')
+      EXCEPT SELECT name FROM base.name_segment_vocab ORDER BY name`).iterate()) {
+      batch.push(name);
+      if (batch.length >= 2000) {
+        queries.insertNameSegmentsBatch(batch);
+        batch.length = 0;
+      }
+    }
+    if (batch.length) queries.insertNameSegmentsBatch(batch);
+    phases?.checkpoint('raw');
+    const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
+    await resolver.resolveFullIndex(undefined, (resolve, link) => resolver.resolveAndPersistBatched(resolve, undefined, link), undefined, phases);
+    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length);
+    phases?.enter('verify-replay-inputs');
+    let witnesses: InputWitness[];
+    try {
+      witnesses = checks.observed();
+    } catch (error) {
+      throw new SharedIndexError('needs-rebase', (error as Error).message);
+    }
+    verifyReplayWitnesses(checkoutRoot, logicalDb, witnesses);
+    phases?.enter('seal-replay');
+    sealReplay(logicalDb);
+    connection.endBulkNodeLoad();
+    if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
+      throw new Error('Could not seal replay database in rollback-journal mode');
+    }
+    phases?.finish();
+    return { stageDbPath, changedPaths: [...changed].sort(), witnesses };
+  } catch (error) {
+    connection.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+    throw error;
+  } finally {
+    if (db.open) connection.close();
+  }
+}

@@ -21,9 +21,10 @@ export interface SharedCheckout {
   repoDir: string;
 }
 
-export function git(root: string, args: string[]): string {
+export function git(root: string, args: string[], input?: string): string {
   return execFileSync('git', ['--no-optional-locks', '-C', root, ...args], {
-    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true,
+    input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   });
 }
 
