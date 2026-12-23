@@ -31,7 +31,7 @@ export function holdLock(filename: string, exclusive: boolean): () => void {
     }
     // The child locks the inherited open file description. Closing this process's
     // last descriptor releases it, including on a crash; no PID file can go stale.
-    const lock = spawnSync('flock', [exclusive ? '-xn' : '-s', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
+    const lock = spawnSync('flock', [exclusive ? '-xn' : '-s', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd], windowsHide: true });
     if (lock.error) throw new Error('Shared indexes require the flock command', { cause: lock.error });
     if (lock.status !== 0) throw new Error(`Could not lock ${filename}: ${lock.stderr?.toString().trim() || 'another command holds the lock'}`);
   } catch (error) {

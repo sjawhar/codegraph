@@ -23,7 +23,7 @@ export interface SharedCheckout {
 
 export function git(root: string, args: string[]): string {
   return execFileSync('git', ['--no-optional-locks', '-C', root, ...args], {
-    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
 }
 
