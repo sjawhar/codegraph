@@ -146,9 +146,32 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     readOverlay(1, false);
     const added = path.join(root, 'added.ts');
     fs.writeFileSync(added, 'export function localOnlySymbol() { return 0; }\n');
+    const killBeforePublish = path.join(tmp, 'kill-before-publish.cjs');
+    fs.writeFileSync(killBeforePublish, `
+const fs = require('node:fs');
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (/[/\\\\]overlay-[a-f0-9]+\\.db$/.test(to)) process.kill(process.pid, 'SIGKILL');
+  return rename(from, to);
+};
+`);
+    const interrupted = spawnSync(process.execPath, [cli, 'sync'], {
+      cwd: root, encoding: 'utf8', timeout: 45_000,
+      env: { ...environment(true), NODE_OPTIONS: `--require=${killBeforePublish}` },
+    });
+    expect(interrupted.status).not.toBe(0);
+    readOverlay(1, false);
+    const local = path.join(root, '.codegraph');
+    const abandoned = fs.readdirSync(local).filter(name => name.startsWith('.overlay-'));
+    expect(abandoned).toHaveLength(1);
+    const unrelated = path.join(local, '.overlay-keepMe');
+    fs.mkdirSync(unrelated);
+    fs.writeFileSync(path.join(unrelated, 'note'), 'keep');
     const synced = run(true, 'sync');
     expect(synced.status, synced.stdout + synced.stderr).toBe(0);
     readOverlay(2, true);
+    expect(fs.existsSync(path.join(local, abandoned[0]!))).toBe(false);
+    expect(fs.readFileSync(path.join(unrelated, 'note'), 'utf8')).toBe('keep');
     fs.unlinkSync(added);
     fs.writeFileSync(src, 'export function sharedFixture() { return 1; }\n');
     const reverted = run(true, 'sync');

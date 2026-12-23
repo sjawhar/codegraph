@@ -15,6 +15,8 @@ import { engineId, generationDirectory, openSharedIndex, META, newest, overlayPa
   readRefusalMarker, refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
 import type { InputWitness } from './witnesses';
 
+const STAGING_OWNER = '.shared-overlay-staging';
+
 function hasOverlay(overlay: string): boolean {
   try {
     ownedEntry(path.dirname(overlay), true);
@@ -113,6 +115,7 @@ async function publishOverlay(
   const local = path.dirname(overlay);
   const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
   try {
+    fs.writeFileSync(path.join(staged, STAGING_OWNER), path.basename(overlay), { flag: 'wx', mode: 0o600 });
     let stagedDb = path.join(staged, 'overlay.db');
     let witnesses: InputWitness[] | undefined;
     if (replay) {
@@ -194,7 +197,30 @@ export async function syncShared(checkout: SharedCheckout): Promise<string> {
 }
 
 function holdCheckoutLock(overlay: string): () => void {
-  return holdLock(path.join(path.dirname(overlay), 'shared-init.lock'), 'exclusive');
+  const local = path.dirname(overlay);
+  const release = holdLock(path.join(local, 'shared-init.lock'), 'exclusive');
+  try {
+    // The same checkout lock covers creating and publishing every staging
+    // directory. Reclaim only identified staging from a stopped writer.
+    const owner = path.basename(overlay);
+    for (const entry of fs.readdirSync(local, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^\.overlay-[A-Za-z0-9]{6}$/.test(entry.name)) continue;
+      const directory = path.join(local, entry.name);
+      const marker = path.join(directory, STAGING_OWNER);
+      try {
+        ownedEntry(directory, true);
+        if (ownedEntry(marker).size === Buffer.byteLength(owner) && fs.readFileSync(marker, 'utf8') === owner) {
+          fs.rmSync(directory, { recursive: true, force: true });
+        }
+      } catch (error) {
+        if (!missing(error)) throw error;
+      }
+    }
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<string> {
