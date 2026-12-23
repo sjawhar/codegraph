@@ -42,11 +42,11 @@ test.runIf(process.platform === 'linux')('a shared lease excludes a writer for t
   try {
     const file = path.join(dir, 'lease');
     fs.writeFileSync(file, '');
-    holdLock(file, true)();
-    const reader = holdLock(file, false);
+    holdLock(file, 'try-exclusive')();
+    const reader = holdLock(file, 'shared');
     try {
-      expect(() => holdLock(file, true)).toThrow(/another command holds the lock/);
+      expect(() => holdLock(file, 'try-exclusive')).toThrow(/another command holds the lock/);
     } finally { reader(); }
-    holdLock(file, true)();
+    holdLock(file, 'try-exclusive')();
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

@@ -212,7 +212,7 @@ export class DatabaseConnection {
   }
 
   static openShared(overlayPath: string, basePath: string, purpose: 'read' | 'verify' = 'read'): DatabaseConnection {
-    const release = holdLock(path.join(path.dirname(basePath), 'lease'), false);
+    const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
     try {
       ownedEntry(basePath);
       ownedEntry(overlayPath);

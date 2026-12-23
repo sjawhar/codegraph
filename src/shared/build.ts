@@ -34,7 +34,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
   if (checkoutOrigin(sourceClone) !== repo) throw new Error(`Configured source does not have origin ${repo}`);
   git(sourceClone, ['check-ref-format', `refs/heads/${defaultBranch}`]);
   ownedDirectory(config.store);
-  const release = holdLock(path.join(config.store, 'build.lock'), true);
+  const release = holdLock(path.join(config.store, 'build.lock'), 'try-exclusive');
   try {
     const [host, owner, name] = repo.split('/');
     if (!host || !owner || !name) throw new Error(`Invalid configured repository: ${repo}`);

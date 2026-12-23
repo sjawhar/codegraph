@@ -1,9 +1,10 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { test, expect } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
+import { holdLock } from '../src/shared/files';
 
 const cli = path.resolve('dist/bin/codegraph.js');
 const repo = 'github.com/example/shared-checkout';
@@ -15,7 +16,54 @@ function setMetadata(database: string, key: string, value: string): void {
   } finally { db.close(); }
 }
 
-test.runIf(process.platform === 'linux')('a configured checkout cannot use or create a standalone index', () => {
+async function runContending(root: string, tools: string, env: NodeJS.ProcessEnv, args: string[]): Promise<void> {
+  fs.mkdirSync(tools, { recursive: true });
+  const events = [path.join(tools, 'first'), path.join(tools, 'second')];
+  for (const file of events) fs.writeFileSync(file, '');
+  const realFlock = execFileSync('sh', ['-c', 'command -v flock'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(tools, 'flock'), `#!/bin/sh
+case "$(readlink /proc/self/fd/3)" in
+  */shared-init.lock)
+    case "$1" in
+      -xn)
+        "$FIXTURE_FLOCK" "$@"
+        result=$?
+        printf 'attempt' > "$FIXTURE_EVENTS"
+        exit "$result";;
+      *) printf 'attempt' > "$FIXTURE_EVENTS";;
+    esac;;
+esac
+exec "$FIXTURE_FLOCK" "$@"
+`, { mode: 0o700 });
+  const release = holdLock(path.join(root, '.codegraph', 'shared-init.lock'), 'exclusive');
+  const gate = Promise.withResolvers<void>();
+  const attempted = (file: string) => fs.readFileSync(file, 'utf8') === 'attempt';
+  const check = () => { if (events.every(attempted)) gate.resolve(); };
+  const watches = events.map(file => fs.watch(file, check));
+  const workers = events.map(file => {
+    const done = Promise.withResolvers<{ error: Error | null; stdout: string; stderr: string }>();
+    execFile(process.execPath, [cli, ...args], {
+      cwd: root, timeout: 45_000, encoding: 'utf8',
+      env: { ...env, PATH: `${tools}:${env.PATH}`, FIXTURE_FLOCK: realFlock, FIXTURE_EVENTS: file },
+    }, (error, stdout, stderr) => {
+      if (!attempted(file)) gate.reject(new Error(`Command never attempted the checkout lock: ${stdout}${stderr}`));
+      else check();
+      done.resolve({ error, stdout, stderr });
+    });
+    return done.promise;
+  });
+  try {
+    await gate.promise;
+  } finally {
+    for (const watch of watches) watch.close();
+    release();
+    for (const { error, stdout, stderr } of await Promise.all(workers)) {
+      expect.soft(error, stdout + stderr).toBeNull();
+    }
+  }
+}
+
+test.runIf(process.platform === 'linux')('a configured checkout cannot use or create a standalone index', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-checkout-'));
   try {
     const home = path.join(tmp, 'home');
@@ -30,10 +78,10 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     fs.writeFileSync(path.join(root, 'main.ts'), 'export function sharedFixture() { return 1; }\n');
     git('add', 'main.ts');
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Fixture');
+    const environment = (shared: boolean) => ({ ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
+      CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' });
     const run = (shared: boolean, ...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
-      cwd: root, encoding: 'utf8', timeout: 45_000,
-      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
-        CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' },
+      cwd: root, encoding: 'utf8', timeout: 45_000, env: environment(shared),
     });
     const legacy = run(false, 'init', '--yes', '--local-only');
     expect(legacy.status, legacy.stderr).toBe(0);
@@ -51,8 +99,14 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     const base = run(true, 'base', 'build', '--repo', repo);
     expect(base.status, base.stderr).toBe(0);
     const before = fs.statSync(path.join(root, '.codegraph', 'codegraph.db'));
-    const initialized = run(true, 'init', '--yes');
-    expect(initialized.status, initialized.stderr).toBe(0);
+    await runContending(root, path.join(tmp, 'init-tools'), environment(true), ['init', '--yes']);
+    const overlays = fs.readdirSync(path.join(root, '.codegraph')).filter(name => /^overlay-.*\.db$/.test(name));
+    expect.soft(overlays).toHaveLength(1);
+    if (!overlays.length) {
+      const initialized = run(true, 'init', '--yes');
+      expect(initialized.status, initialized.stderr).toBe(0);
+    }
+    await runContending(root, path.join(tmp, 'sync-tools'), environment(true), ['sync']);
     expect(fs.statSync(path.join(root, '.codegraph', 'codegraph.db')).mtimeMs).toBe(before.mtimeMs);
     const repoDir = path.join(store, repo);
     const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
@@ -157,8 +211,22 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     const installed = path.join(unrelated, 'node_modules', 'tokenlib');
     fs.mkdirSync(installed);
     fs.writeFileSync(path.join(installed, 'package.json'), '{"name":"tokenlib"}\n');
-    const invalidated = run(unrelated, 'sync');
+    const indexDir = path.join(unrelated, '.codegraph');
+    const overlayName = fs.readdirSync(indexDir).find(name => /^overlay-.*\.db$/.test(name));
+    expect(overlayName).toBeDefined();
+    const overlay = path.join(indexDir, overlayName!);
     const reason = 'needs-rebase: Resolver input differs from the base: caller.ts (tokenlib)';
+    const { db: reader } = createDatabase(overlay, { readOnly: true });
+    try {
+      reader.exec('BEGIN');
+      expect(reader.prepare('SELECT value FROM project_metadata WHERE key = ?').get('shared_differences')).toMatchObject({ value: '0' });
+      // Keep the real SQLite read transaction open until sync hits its write deadline.
+      const locked = run(unrelated, 'sync');
+      expect.soft(locked.status).toBe(1);
+      expect.soft(locked.stdout + locked.stderr).toContain(reason);
+      expect.soft(locked.stdout + locked.stderr).toContain('could not persist refusal');
+    } finally { reader.close(); }
+    const invalidated = run(unrelated, 'sync');
     expect(invalidated.status, invalidated.stdout + invalidated.stderr).toBe(1);
     expect(invalidated.stdout + invalidated.stderr).toContain(reason);
     const read = run(unrelated, 'query', 'parseToken', '--json');
@@ -171,10 +239,6 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     expect(JSON.parse(state.stdout)).toMatchObject({ initialized: false, state: 'needs-rebase', differences: null });
     expect(JSON.parse(state.stdout).refusal).toBe(reason.slice('needs-rebase: '.length));
     fs.rmSync(installed, { recursive: true });
-    const indexDir = path.join(unrelated, '.codegraph');
-    const overlayName = fs.readdirSync(indexDir).find(name => /^overlay-.*\.db$/.test(name));
-    expect(overlayName).toBeDefined();
-    const overlay = path.join(indexDir, overlayName!);
     setMetadata(overlay, 'shared_differences', 'invalid');
     const invalid = run(unrelated, 'sync');
     expect.soft(invalid.status, invalid.stdout + invalid.stderr).toBe(1);

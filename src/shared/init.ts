@@ -23,15 +23,20 @@ export function initShared(checkout: SharedCheckout): string {
   const generation = newest(checkout.repoDir);
   if (!generation) throw new SharedIndexError('base-missing', `Run "codegraph base build --repo ${repo}" on the host`);
   const baseDir = generationDirectory(checkout.repoDir, generation);
-  const release = holdLock(path.join(baseDir, 'lease'), false);
+  const lease = path.join(baseDir, 'lease');
+  // Refuse a differing checkout before creating its local index directory.
+  // Release the lease before waiting for the checkout lock; writers acquire
+  // the checkout lock before the lease when they hold both.
+  const release = holdLock(lease, 'shared');
+  try { verifyInputs(checkout, generation); } finally { release(); }
+  const local = getCodeGraphDir(checkout.root);
+  ownedDirectory(local);
+  const unlock = holdCheckoutLock(overlay);
   try {
-    verifyInputs(checkout, generation);
-    const local = getCodeGraphDir(checkout.root);
-    ownedDirectory(local);
+    if (fs.existsSync(overlay)) return syncLocked(checkout, overlay);
     makeGitignoreLocalOnly(checkout.root);
-    const unlock = holdLock(path.join(local, 'shared-init.lock'), true);
+    const finish = holdLock(lease, 'shared');
     try {
-      if (fs.existsSync(overlay)) throw new Error(`Another command initialized ${overlay}; retry`);
       const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
       const stagedDb = path.join(staged, 'overlay.db');
       try {
@@ -54,8 +59,8 @@ export function initShared(checkout: SharedCheckout): string {
         fs.renameSync(stagedDb, overlay);
         fsyncPath(local);
       } finally { fs.rmSync(staged, { recursive: true, force: true }); }
-    } finally { unlock(); }
-  } finally { release(); }
+    } finally { finish(); }
+  } finally { unlock(); }
   return generation;
 }
 
@@ -93,36 +98,47 @@ export function syncShared(checkout: SharedCheckout): string {
     if (!connection) throw readFailure(status);
     connection.close();
   }
-  const unlock = holdLock(path.join(path.dirname(overlay), 'shared-init.lock'), true);
+  const unlock = holdCheckoutLock(overlay);
+  try { return syncLocked(checkout, overlay); } finally { unlock(); }
+}
+
+function holdCheckoutLock(overlay: string): () => void {
+  return holdLock(path.join(path.dirname(overlay), 'shared-init.lock'), 'exclusive');
+}
+
+function syncLocked(checkout: SharedCheckout, overlay: string): string {
+  const { status, connection } = openSharedIndex(checkout, 'verify');
+  if (!connection) throw readFailure(status);
+  const { generation } = status;
+  if (generation === null) {
+    connection.close();
+    throw readFailure(status);
+  }
   try {
-    const { status, connection } = openSharedIndex(checkout, 'verify');
-    if (!connection) throw readFailure(status);
-    const { generation } = status;
-    if (generation === null) {
-      connection.close();
-      throw readFailure(status);
-    }
     try {
-      try {
-        verifyInputs(checkout, generation, connection);
-      } finally {
-        connection.close();
-      }
-    } catch (error) {
-      if (error instanceof SharedIndexError && error.state === 'needs-rebase' && status.refusal !== error.detail) {
-        writeRefusal(overlay, error.detail);
-      }
-      throw error;
+      verifyInputs(checkout, generation, connection);
+    } finally {
+      connection.close();
     }
-    if (status.refusal !== undefined) writeRefusal(overlay, null);
-    return generation;
-  } finally { unlock(); }
+  } catch (error) {
+    if (error instanceof SharedIndexError && error.state === 'needs-rebase' && status.refusal !== error.detail) {
+      try {
+        writeRefusal(overlay, error.detail);
+      } catch (writeError) {
+        throw new SharedIndexError('needs-rebase', `${error.detail}; could not persist refusal: ${String(writeError)}`);
+      }
+    }
+    throw error;
+  }
+  if (status.refusal !== undefined) writeRefusal(overlay, null);
+  return generation;
 }
 
 function writeRefusal(overlay: string, detail: string | null): void {
   ownedEntry(overlay);
   const { db } = createDatabase(overlay);
   try {
+    db.pragma('busy_timeout = 5000');
     if (detail === null) {
       db.prepare('DELETE FROM project_metadata WHERE key = ?').run(META.refusal);
     } else {
@@ -138,7 +154,7 @@ export function uninitShared(checkout: SharedCheckout): void {
   try {
     ownedEntry(path.dirname(overlay), true);
     ownedEntry(overlay);
-    const unlock = holdLock(path.join(path.dirname(overlay), 'shared-init.lock'), true);
+    const unlock = holdCheckoutLock(overlay);
     try { fs.unlinkSync(overlay); } finally { unlock(); }
   } catch (error) {
     if (!missing(error)) throw error;

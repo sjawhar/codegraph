@@ -21,9 +21,9 @@ export function ownedDirectory(directory: string): void {
   ownedEntry(directory, true);
 }
 
-export function holdLock(filename: string, exclusive: boolean): () => void {
+export function holdLock(filename: string, mode: 'shared' | 'exclusive' | 'try-exclusive'): () => void {
   const noFollow = fs.constants.O_NOFOLLOW;
-  const fd = fs.openSync(filename, noFollow | (exclusive ? fs.constants.O_CREAT | fs.constants.O_RDWR : fs.constants.O_RDONLY), 0o600);
+  const fd = fs.openSync(filename, noFollow | (mode === 'shared' ? fs.constants.O_RDONLY : fs.constants.O_CREAT | fs.constants.O_RDWR), 0o600);
   try {
     const info = fs.fstatSync(fd);
     if (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid())) {
@@ -31,7 +31,8 @@ export function holdLock(filename: string, exclusive: boolean): () => void {
     }
     // The child locks the inherited open file description. Closing this process's
     // last descriptor releases it, including on a crash; no PID file can go stale.
-    const lock = spawnSync('flock', [exclusive ? '-xn' : '-s', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd], windowsHide: true });
+    const args = mode === 'shared' ? ['-s', '3'] : mode === 'try-exclusive' ? ['-xn', '3'] : ['-x', '-w', '120', '3'];
+    const lock = spawnSync('flock', args, { stdio: ['ignore', 'ignore', 'pipe', fd], windowsHide: true });
     if (lock.error) throw new Error('Shared indexes require the flock command', { cause: lock.error });
     if (lock.status !== 0) throw new Error(`Could not lock ${filename}: ${lock.stderr?.toString().trim() || 'another command holds the lock'}`);
   } catch (error) {

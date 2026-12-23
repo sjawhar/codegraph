@@ -569,6 +569,8 @@ Run `codegraph init` in an unchanged checkout to create its local overlay withou
 
 The checkout's resolver inputs must also match the base. Shared initialization and sync refuse with `needs-rebase` if an observed lookup changes, for example if an installed package that an indexed file imports changes where that import resolves. An unrelated installed package does not prevent sharing.
 
+Commands that create, sync, or remove the same shared overlay wait for the current writer. They do not block writes in other checkouts.
+
 `codegraph uninit --force` removes the checkout's overlay, not the base or any pre-existing standalone index. Use CLI commands for a shared checkout; the Model Context Protocol server and viewer do not use shared indexes. Repositories that are not listed keep standalone indexes.
 
 ### `codegraph affected`
