@@ -39,7 +39,7 @@ if (isMainThread) {
   // One row cannot distinguish fused and separate denominator arithmetic.
   db.exec('CREATE VIRTUAL TABLE corpus USING fts5(name, body)');
   let seed = 1;
-  const next = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const next = (n) => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) % n;
   const words = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta'];
   const insert = db.prepare('INSERT INTO corpus VALUES (?, ?)');
   let tokens = 0;
