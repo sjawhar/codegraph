@@ -33,8 +33,9 @@ export function run() { return greet(); }
     // Leave an input that would be obvious in the graph if resolution re-parsed it.
     writeFileSync(join(root, 'callee.ts'), 'export function greet() { return 42; }\nexport function notExtracted() {}\n');
     const resolver = new ReferenceResolver(root, queries);
-    expect(resolver.resolveFullIndex).toBeTypeOf('function');
-    await resolver.resolveFullIndex();
+    await resolver.resolveFullIndex(undefined, (onResolution, onLinking) =>
+      resolver.resolveAndPersistBatched(onResolution, undefined, onLinking)
+    );
 
     expect(crossFileCalls.all()).toEqual([{ caller: 'run', callee: 'greet' }]);
     expect(queries.getUnresolvedReferencesCount()).toBe(0);

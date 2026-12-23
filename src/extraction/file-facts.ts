@@ -12,7 +12,7 @@ export function finalizeFileFacts(
   result: Pick<ExtractionResult, 'nodes' | 'edges' | 'unresolvedReferences'>,
   file: FileRecord
 ): FileExtractionFacts {
-  // Invalid nodes are skipped by persistence. Do not retain edges or
+  // Invalid nodes are skipped by persistence (#42). Do not retain edges or
   // references that would point at them.
   const nodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
   const ids = new Set(nodes.map((n) => n.id));

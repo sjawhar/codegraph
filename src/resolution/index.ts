@@ -2882,18 +2882,19 @@ export class ReferenceResolver {
 
   /** Resolve stored extraction output; framework and import resolution still read project files. */
   async resolveFullIndex(
-    onProgress?: (progress: IndexProgress) => void,
+    onProgress: ((progress: IndexProgress) => void) | undefined,
     runBatches: (
       onResolution: (current: number, total: number) => void,
       onLinking: (current: number, total: number) => void
-    ) => Promise<ResolutionResult> = (onResolution, onLinking) =>
-      this.resolveAndPersistBatched(onResolution, undefined, onLinking),
+    ) => Promise<ResolutionResult>,
     afterBatchedResolution?: () => void
   ): Promise<void> {
     // Some framework detectors need the indexed files (for example the Swift
     // and Objective-C bridge). Detection at open can't see them on a fresh DB.
     const tReinit = Date.now();
     this.initialize();
+    // Cross-file finalization (for example NestJS RouterModule prefixes) runs
+    // before resolution, so resolution reads the final names.
     this.runPostExtract();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
 
@@ -2908,7 +2909,7 @@ export class ReferenceResolver {
     afterBatchedResolution?.();
 
     // Deferred lookups need the conformance and inheritance edges written by
-    // the batched pass. Parameter flow also needs its persisted call edges.
+    // the batched pass (#750, #808). Parameter flow also needs its persisted call edges.
     const tChained = Date.now();
     await this.resolveChainedCallsViaConformance();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
