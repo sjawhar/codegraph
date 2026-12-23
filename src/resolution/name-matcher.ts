@@ -33,6 +33,7 @@ import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInne
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
+import { createHash } from 'node:crypto';
 
 /**
  * Try to resolve a path-like reference (e.g., "snippets/drawer-menu.liquid")
@@ -25220,6 +25221,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   GO_PACKAGE_FILES.delete(context);
   GO_UNREAD_FILES.delete(context);
   GO_UNREAD_METHODS.delete(context);
+  GO_UNREAD_WITNESSES.delete(context);
   JAVA_FILE_SCOPES.delete(context);
   JAVA_ANCESTORS.delete(context);
   JAVA_PARAMETERS.delete(context);
@@ -32351,7 +32353,8 @@ function goValuedHasNoProjectMethods(t: GoTypeText, context: ResolutionContext):
  * from the files' text, so a method that really is promoted, like the
  * `GetName` `ObjectMeta` gives `Pod`, still links.
  */
-function goUnreadFileDeclares(typeName: string, methodName: string, dir: string, context: ResolutionContext): boolean {
+export function goUnreadFileDeclares(typeName: string, methodName: string, dir: string, context: ResolutionContext): boolean {
+  if (context.goUnreadMethod) return context.goUnreadMethod(typeName, methodName, dir);
   for (const f of goUnreadPackageFiles(dir, context)) {
     const methods = goUnreadFileMethods(f, context);
     if (methods === null || methods.has(`${typeName}::${methodName}`)) return true;
@@ -32362,6 +32365,7 @@ function goUnreadFileDeclares(typeName: string, methodName: string, dir: string,
 const GO_PACKAGE_FILES = new WeakMap<ResolutionContext, Map<string, string[]>>();
 const GO_UNREAD_FILES = new WeakMap<ResolutionContext, Map<string, string[]>>();
 const GO_UNREAD_METHODS = new WeakMap<ResolutionContext, Map<string, Set<string> | null>>();
+const GO_UNREAD_WITNESSES = new WeakMap<ResolutionContext, Map<string, { digest: string; methods: Set<string> } | null>>();
 
 /**
  * The files of a Go package the index read nothing from — one over the size
@@ -32410,15 +32414,49 @@ function goUnreadFileMethods(filePath: string, context: ResolutionContext): Set<
   try {
     const abs = path.join(context.getProjectRoot(), filePath);
     if (fs.statSync(abs).size <= GO_UNREAD_SCAN_BYTES) {
-      methods = new Set();
-      const decl = /^func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*\)\s*([A-Za-z_]\w*)\s*[[(]/gm;
-      for (const m of fs.readFileSync(abs, 'utf8').matchAll(decl)) methods.add(`${m[1]}::${m[2]}`);
+      methods = goUnreadDeclarations(fs.readFileSync(abs, 'utf8'));
     }
   } catch {
     methods = null;
   }
   memo.set(filePath, methods);
   return methods;
+}
+
+function goUnreadDeclarations(text: string): Set<string> {
+  const methods = new Set<string>();
+  const decl = /^func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*\)\s*([A-Za-z_]\w*)\s*[[(]/gm;
+  for (const m of text.matchAll(decl)) methods.add(`${m[1]}::${m[2]}`);
+  return methods;
+}
+
+export interface GoUnreadMethodWitness {
+  unread: readonly string[];
+  checked: Array<[file: string, digest: string]>;
+  blocked: boolean;
+}
+
+export function witnessGoUnreadMethod(
+  typeName: string, methodName: string, dir: string, context: ResolutionContext,
+  read: (file: string, limit: number) => Buffer | null,
+): GoUnreadMethodWitness | undefined {
+  const unread = goUnreadPackageFiles(dir, context);
+  const checked: GoUnreadMethodWitness['checked'] = [];
+  let memo = GO_UNREAD_WITNESSES.get(context);
+  if (!memo) GO_UNREAD_WITNESSES.set(context, (memo = new Map()));
+  const sought = `${typeName}::${methodName}`;
+  for (const file of unread) {
+    let fact = memo.get(file);
+    if (fact === undefined) {
+      const bytes = read(file, GO_UNREAD_SCAN_BYTES);
+      fact = bytes ? { digest: createHash('sha256').update(bytes).digest('hex'), methods: goUnreadDeclarations(bytes.toString('utf8')) } : null;
+      memo.set(file, fact);
+    }
+    if (!fact) return undefined;
+    checked.push([file, fact.digest]);
+    if (fact.methods.has(sought)) return { unread, checked, blocked: true };
+  }
+  return { unread, checked, blocked: false };
 }
 
 /**

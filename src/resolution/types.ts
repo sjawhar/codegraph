@@ -277,6 +277,8 @@ export interface ResolutionContext {
    * imports from outside ones, and to find the package's files.
    */
   getGoPackageDir?(importPath: string, fromFile?: string): string | null;
+  /** Whether unread source in this Go package blocks a method-name guess. */
+  goUnreadMethod?(typeName: string, methodName: string, packageDir: string): boolean;
   /**
    * Monorepo workspace member packages, keyed by declared package name.
    * Returns `null` for single-package repos (no `workspaces` field).

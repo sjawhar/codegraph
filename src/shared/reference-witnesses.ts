@@ -4,7 +4,7 @@ import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../resolutio
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
 
-const VERSION = 2;
+const VERSION = 3;
 const MAX_REF_PROBES = 256;
 const MAX_MEMO = 65_536;
 
@@ -12,6 +12,7 @@ const CONTEXT_PROBES: Readonly<Record<string, true>> = {
   getNodesInFile: true, getNodesInFileNamed: true, getNodesByName: true, getNodesByLowerName: true,
   getNodesByQualifiedName: true, getNodeById: true, getNodesByKind: true, getNodeNamesOfKinds: true,
   getMethodMatches: true, isAbsentName: true, getExportedNodesInFile: true, fileHasExportedNode: true,
+  getGoPackageDir: true,
   isIndexedFile: true, fileExists: true, readFile: true, getFileLines: true, scanFile: true, fileContains: true,
   getImportMappings: true, getReExports: true, getWorkspacePackages: true,
 };
@@ -57,6 +58,7 @@ export class ReferenceWitnesses {
   private readonly rows: Array<[string, string, string]> = [];
   private readonly put?: SqliteStatement;
   private readonly get?: SqliteStatement;
+  private readonly diagnostics = process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1' ? new Map<string, number>() : undefined;
 
   constructor(private readonly db: SqliteDatabase, readonly mode: 'capture' | 'reuse', effectiveCeiling = AMBIGUOUS_NAME_CEILING) {
     if (mode === 'capture') {
@@ -70,6 +72,17 @@ export class ReferenceWitnesses {
       db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_witness'`).get()) {
       this.get = db.prepare('SELECT outcome, probes FROM base.reference_witness WHERE key = ?');
     }
+  }
+
+  note(reason: string): void {
+    const counts = this.diagnostics;
+    if (counts) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  }
+
+  reportDiagnostics(): void {
+    if (this.diagnostics) console.error('[reference-witness]', JSON.stringify({
+      mode: this.mode, ...this.stats, reasons: Object.fromEntries(this.diagnostics),
+    }));
   }
 
   get observing(): boolean {
@@ -129,12 +142,14 @@ export class ReferenceWitnesses {
   }
 
   capture(ref: UnresolvedRef, candidates: readonly string[] | undefined, context: ResolutionContext,
-    ambientDeclaration: (id: string) => string | undefined, run: (context: ResolutionContext) => ReferenceOutcome): ReferenceOutcome {
+    ambientDeclaration: (id: string) => string | undefined, run: (context: ResolutionContext) => ReferenceOutcome,
+    goUnreadMethod?: ResolutionContext['goUnreadMethod']): ReferenceOutcome {
     const capture: Capture = { probes: new Map(), complete: true };
     this.active = capture;
     const lookup = new Proxy(context, {
       get: (target, property) => {
         if (property === 'getAmbientDeclaration') return ambientDeclaration;
+        if (property === 'goUnreadMethod' && goUnreadMethod) return goUnreadMethod;
         const key = property as keyof ResolutionContext;
         const fn = target[key];
         if (typeof fn !== 'function') return fn;
@@ -159,9 +174,7 @@ export class ReferenceWitnesses {
         const stored = result && { ...result, original: { ...result.original, rowId: undefined } };
         this.rows.push([refKey(ref, candidates), JSON.stringify({ result: stored, nameTail }), JSON.stringify([...capture.probes])]);
       }
-      if (process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1') {
-        console.error('[reference-witness capture]', ref.referenceName, capture.complete ? 'stored' : capture.unsupported ?? 'unstable probes');
-      }
+      this.note(capture.complete ? 'stored' : capture.unsupported ?? 'unstable probes');
       return outcome;
     } finally {
       this.active = undefined;
@@ -171,7 +184,7 @@ export class ReferenceWitnesses {
   reuse(ref: UnresolvedRef, candidates: readonly string[] | undefined, read: (method: string, args: unknown[]) => unknown): ReferenceOutcome | undefined {
     const row = this.get?.get(refKey(ref, candidates));
     if (!row) {
-      if (process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1') console.error('[reference-witness reuse]', ref.referenceName, 'absent');
+      this.note('missing witness');
       return undefined;
     }
     const probes = safeJsonParse<unknown>(row.probes, null);
@@ -190,13 +203,14 @@ export class ReferenceWitnesses {
         const [method, args] = step;
         if (!Object.hasOwn(CONTEXT_PROBES, method) &&
           method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs' &&
-          method !== 'frameworkClaim' && method !== 'frameworkOrder' && method !== 'frameworkResult') return this.reject();
+          method !== 'frameworkClaim' && method !== 'frameworkOrder' && method !== 'frameworkResult' &&
+          method !== 'goUnreadMethod') return this.reject();
         digest = this.digestAnswer(method, read(method, args));
         if (this.memo.size >= MAX_MEMO) this.memo.clear();
         this.memo.set(key, digest);
       }
       if (digest !== expected) {
-        if (process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1') console.error('[reference-witness reuse]', ref.referenceName, 'mismatch', key);
+        if (this.diagnostics) this.note(`changed:${(JSON.parse(key) as Probe)[0]}`);
         return this.reject();
       }
     }

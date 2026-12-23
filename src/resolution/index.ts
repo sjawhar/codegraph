@@ -46,6 +46,8 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
+import { goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
+import { readGoWitnessBytes } from './go-witness-input';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -74,6 +76,11 @@ import { resolvePhpIncludePath } from './import-resolver';
 
 function snapshotFrameworkResult(result: ResolvedRef | null): unknown {
   return result && { ...result, original: { ...result.original, rowId: undefined } };
+}
+
+function hasWitnessedFrameworkReads(name: string): boolean {
+  // Both resolvers use the graph and source through ResolutionContext.
+  return name === 'react' || name === 'go';
 }
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
@@ -660,7 +667,7 @@ export class ReferenceResolver {
   private frameworkClaimsReference(ref: UnresolvedRef): boolean {
     const claimed = this.frameworksFor(ref.language).some((framework) => {
       if (!framework.claimsReference) return false;
-      if (framework.name !== 'react') this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
+      if (!hasWitnessedFrameworkReads(framework.name)) this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
       return framework.claimsReference(ref.referenceName);
     });
     if (this.referenceWitnesses?.observing) {
@@ -936,7 +943,9 @@ export class ReferenceResolver {
       found = this.goModuleByDir.get(dir);
       if (found !== undefined) break;
       walked.push(dir);
-      found = loadGoModule(path.join(this.projectRoot, dir));
+      found = loadGoModule(path.join(this.projectRoot, dir), this.replayChecks
+        ? (absolute) => this.readDiskFile(path.relative(this.projectRoot, absolute).split(path.sep).join('/'))
+        : undefined);
       this.recordInput?.('go-module', dir, '', found?.modulePath ?? 'absent');
       if (found) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'go.mod'));
       if (found || dir === '') break;
@@ -2299,7 +2308,7 @@ export class ReferenceResolver {
       this.referenceWitnesses.observe('frameworkOrder', [ref.language], frameworks.map((framework) => framework.name));
     }
     for (const framework of frameworks) {
-      if (framework.name !== 'react') this.referenceWitnesses?.invalidate(`framework:${framework.name}`);
+      if (!hasWitnessedFrameworkReads(framework.name)) this.referenceWitnesses?.invalidate(`framework:${framework.name}`);
       const candidate = framework.resolve(ref, this.context);
       if (this.referenceWitnesses?.observing) {
         this.referenceWitnesses.observe('frameworkResult',
@@ -2840,19 +2849,16 @@ export class ReferenceResolver {
     return this.persistDeferredReferences(deferred, resolved);
   }
 
-  /**
-   * Resolve one batch with a yield checkpoint between EVERY ref so the #850
-   * liveness heartbeat can fire on a slow/dense batch (#1091). The checkpoint
-   * granularity is per-ref — not per-N-refs — because per-ref cost is unbounded
-   * in the worst case (a collision-heavy method name whose candidate set misses
-   * the LRU re-fetches tens of thousands of rows): any fixed N multiplies that
-   * worst case into the watchdog window, which is how v1.2.0 still got killed
-   * at "Resolving refs" on large Java monorepos (#1122). `maybeYield()` is a
-   * ~ns time check when under budget, so per-ref checkpoints cost nothing.
-   * Behaviourally identical to `resolveAll(batch)`: `warmCaches()` is
-   * idempotent (guarded) and `resolveOne` is independent per ref, so yielding
-   * between refs changes only timing, never which edges get created.
-   */
+  private readGoMethodWitness(typeName: string, methodName: string, dir: string, context: ResolutionContext) {
+    return witnessGoUnreadMethod(typeName, methodName, dir, context, (file, limit) => {
+      const read = () => readGoWitnessBytes(path.join(this.projectRoot, file), limit);
+      if (!this.replayChecks) return read();
+      const bytes = this.replayChecks.probe('text', file, read);
+      if (bytes) this.replayChecks.check(file, bytes);
+      return bytes;
+    });
+  }
+
   private fingerprintAmbientInputs(): string {
     if (this.ambientWitnessInputs !== undefined) return this.ambientWitnessInputs;
     const hash = createHash('sha256');
@@ -2875,9 +2881,12 @@ export class ReferenceResolver {
 
   private resolveWitnessed(ref: UnresolvedRef, candidates: readonly string[] | undefined, witnesses: ReferenceWitnesses): ReferenceOutcome {
     const base = this.context;
-    const eligible = ref.referenceKind === 'calls' &&
-      (ref.language === 'go' || ref.language === 'typescript' || ref.language === 'javascript' || ref.language === 'tsx' || ref.language === 'jsx') &&
-      this.mocklessContextFor(ref, base) === null && this.classExpressionFreeContextFor(ref, base) === null;
+    const scopedLanguage = ref.language === 'go' || ref.language === 'typescript' || ref.language === 'javascript' ||
+      ref.language === 'tsx' || ref.language === 'jsx';
+    const exactReason = ref.referenceKind !== 'calls' ? 'reference kind' : !scopedLanguage ? 'language'
+      : this.mocklessContextFor(ref, base) !== null ? 'manual mock view'
+      : this.classExpressionFreeContextFor(ref, base) !== null ? 'class expression view' : undefined;
+    const eligible = exactReason === undefined;
     const resolve = (): ReferenceOutcome => {
       const result = this.resolveOneTimed(ref);
       return { result, nameTail: result ? undefined : this.parkable(ref).nameTail };
@@ -2891,9 +2900,12 @@ export class ReferenceResolver {
           case 'ambientInputs': return this.fingerprintAmbientInputs();
           case 'frameworkClaim': return this.frameworkClaimsReference(ref);
           case 'frameworkOrder': return this.frameworksFor(ref.language).map((framework) => framework.name);
+          case 'goUnreadMethod':
+            return this.readGoMethodWitness(args[0] as string, args[1] as string, args[2] as string, base);
           case 'frameworkResult': {
             const framework = this.frameworksFor(ref.language).find(({ name }) => name === args[0]);
-            return framework?.name === 'react' ? snapshotFrameworkResult(framework.resolve(ref, base)) : undefined;
+            return framework && hasWitnessedFrameworkReads(framework.name)
+              ? snapshotFrameworkResult(framework.resolve(ref, base)) : undefined;
           }
           default: {
             const operation = base[method as keyof ResolutionContext] as ((...args: unknown[]) => unknown) | undefined;
@@ -2904,6 +2916,7 @@ export class ReferenceResolver {
       if (hit) return hit;
     }
     witnesses.stats.resolved++;
+    if (exactReason) witnesses.note(exactReason);
     if (!eligible || witnesses.mode !== 'capture') return resolve();
     const ambientDeclaration = (id: string) => {
       const answer = ambientModuleDeclarations(base).get(id);
@@ -2911,6 +2924,17 @@ export class ReferenceResolver {
       witnesses.observe('ambientTarget', [id], answer);
       return answer;
     };
+    const goUnreadMethod: ResolutionContext['goUnreadMethod'] = ref.language === 'go'
+      ? (typeName, methodName, dir) => {
+        const evidence = this.readGoMethodWitness(typeName, methodName, dir, base);
+        if (!evidence) {
+          witnesses.invalidate('go-unread-input');
+          return goUnreadFileDeclares(typeName, methodName, dir, base);
+        }
+        witnesses.observe('goUnreadMethod', [typeName, methodName, dir], evidence);
+        return evidence.blocked;
+      }
+      : undefined;
     return witnesses.capture(ref, candidates, base, ambientDeclaration, (observed) => {
       this.context = observed;
       try {
@@ -2920,9 +2944,22 @@ export class ReferenceResolver {
         this.context = base;
         this.lastResolved = null;
       }
-    });
+    }, goUnreadMethod);
   }
 
+  /**
+   * Resolve one batch with a yield checkpoint between EVERY ref so the #850
+   * liveness heartbeat can fire on a slow/dense batch (#1091). The checkpoint
+   * granularity is per-ref — not per-N-refs — because per-ref cost is unbounded
+   * in the worst case (a collision-heavy method name whose candidate set misses
+   * the LRU re-fetches tens of thousands of rows): any fixed N multiplies that
+   * worst case into the watchdog window, which is how v1.2.0 still got killed
+   * at "Resolving refs" on large Java monorepos (#1122). `maybeYield()` is a
+   * ~ns time check when under budget, so per-ref checkpoints cost nothing.
+   * Behaviourally identical to `resolveAll(batch)`: `warmCaches()` is
+   * idempotent (guarded) and `resolveOne` is independent per ref, so yielding
+   * between refs changes only timing, never which edges get created.
+   */
   private async resolveBatchYielding(
     batch: UnresolvedReference[],
     maybeYield: MaybeYield
@@ -3740,6 +3777,7 @@ export class ReferenceResolver {
       console.error(`[resolve-profile] loop-stages ${parts}`);
     }
     this.dumpResolveProfile('main');
+    this.referenceWitnesses?.reportDiagnostics();
 
     return {
       resolved: [],
