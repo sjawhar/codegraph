@@ -1,0 +1,182 @@
+import { createHash } from 'node:crypto';
+import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
+import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../resolution/types';
+
+const VERSION = 1;
+const MAX_REF_PROBES = 256;
+const MAX_MEMO = 65_536;
+
+const CONTEXT_PROBES: Readonly<Record<string, true>> = {
+  getNodesInFile: true, getNodesInFileNamed: true, getNodesByName: true, getNodesByLowerName: true,
+  getNodesByQualifiedName: true, getNodeById: true, getNodesByKind: true, getNodeNamesOfKinds: true,
+  getMethodMatches: true, isAbsentName: true, getExportedNodesInFile: true, fileHasExportedNode: true,
+  isIndexedFile: true, fileExists: true, readFile: true, getFileLines: true, scanFile: true, fileContains: true,
+  getImportMappings: true, getReExports: true, getWorkspacePackages: true,
+};
+
+export interface ReferenceReuseStats {
+  reused: number;
+  invalidated: number;
+  resolved: number;
+}
+
+export interface ReferenceOutcome {
+  result: ResolvedRef | null;
+  nameTail?: string;
+}
+
+type Probe = readonly [method: string, args: unknown[]];
+interface Capture {
+  probes: Map<string, string>;
+  complete: boolean;
+  unsupported?: string;
+}
+interface StoredOutcome {
+  result: ResolvedRef | null;
+  nameTail?: string;
+}
+
+function refKey(ref: UnresolvedRef, candidates: readonly string[] | undefined): string {
+  return JSON.stringify([ref.filePath, ref.language, ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column, candidates ?? null]);
+}
+
+function fingerprint(value: unknown): string {
+  const text = JSON.stringify(value, (key, entry) => key === 'updatedAt' ? undefined : entry);
+  return createHash('sha256').update(text ?? 'undefined').digest('hex');
+}
+
+export class ReferenceWitnesses {
+  readonly stats: ReferenceReuseStats = { reused: 0, invalidated: 0, resolved: 0 };
+  private active: Capture | undefined;
+  private readonly memo = new Map<string, string>();
+  private readonly textDigests = new Map<string, { answer: string; digest: string }>();
+  private readonly rows: Array<[string, string, string]> = [];
+  private readonly put?: SqliteStatement;
+  private readonly get?: SqliteStatement;
+
+  constructor(private readonly db: SqliteDatabase, readonly mode: 'capture' | 'reuse') {
+    if (mode === 'capture') {
+      db.exec(`CREATE TABLE reference_witness_version (version INTEGER PRIMARY KEY);
+        INSERT INTO reference_witness_version VALUES (${VERSION});
+        CREATE TABLE reference_witness (key TEXT PRIMARY KEY, outcome TEXT NOT NULL, probes TEXT NOT NULL) WITHOUT ROWID;`);
+      this.put = db.prepare('INSERT OR IGNORE INTO main.reference_witness VALUES (?, ?, ?)');
+    } else if (db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_witness_version'`).get() &&
+      db.prepare('SELECT version FROM base.reference_witness_version').get()?.version === VERSION &&
+      db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_witness'`).get()) {
+      this.get = db.prepare('SELECT outcome, probes FROM base.reference_witness WHERE key = ?');
+    }
+  }
+
+  beginBatch(): void {
+    this.memo.clear();
+  }
+
+  invalidate(reason = 'deferred reference'): void {
+    if (this.active) {
+      this.active.complete = false;
+      this.active.unsupported ??= reason;
+    }
+  }
+
+  observe(method: string, args: unknown[], answer: unknown): void {
+    const current = this.active;
+    if (!current?.complete) return;
+    const key = JSON.stringify([method, args]);
+    let digest: string;
+    if (typeof answer === 'string') {
+      const prior = this.textDigests.get(key);
+      if (prior?.answer === answer) {
+        digest = prior.digest;
+      } else {
+        digest = fingerprint(answer);
+        if (this.textDigests.size >= 256) this.textDigests.clear();
+        this.textDigests.set(key, { answer, digest });
+      }
+    } else {
+      digest = fingerprint(answer);
+    }
+    const previous = current.probes.get(key);
+    if ((previous !== undefined && previous !== digest) || current.probes.size >= MAX_REF_PROBES) {
+      current.complete = false;
+      return;
+    }
+    current.probes.set(key, digest);
+  }
+
+  capture(ref: UnresolvedRef, candidates: readonly string[] | undefined, context: ResolutionContext,
+    ambientDeclaration: (id: string) => string | undefined, run: (context: ResolutionContext) => ReferenceOutcome): ReferenceOutcome {
+    const capture: Capture = { probes: new Map(), complete: true };
+    this.active = capture;
+    const lookup = new Proxy(context, {
+      get: (target, property) => {
+        if (property === 'getAmbientDeclaration') return ambientDeclaration;
+        const key = property as keyof ResolutionContext;
+        const fn = target[key];
+        if (typeof fn !== 'function') return fn;
+        return (...args: never[]) => {
+          // These forward through the current context; the leaf reads are
+          // recorded there. Every other unknown capability fails closed.
+          if (key === 'rememberNode' || key === 'resolveImport' || key === 'resolveModuleFile') {
+            return (fn as (...args: never[]) => unknown)(...args);
+          }
+          if (!Object.hasOwn(CONTEXT_PROBES, key)) this.invalidate(key);
+          const answer = (fn as (...args: never[]) => unknown)(...args);
+          if (key === 'getWorkspacePackages' && answer !== null) this.invalidate();
+          this.observe(key, args, answer);
+          return answer;
+        };
+      },
+    });
+    try {
+      const outcome = run(lookup);
+      if (capture.complete) {
+        const { result, nameTail } = outcome;
+        const stored = result && { ...result, original: { ...result.original, rowId: undefined } };
+        this.rows.push([refKey(ref, candidates), JSON.stringify({ result: stored, nameTail }), JSON.stringify([...capture.probes])]);
+      }
+      if (process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1') {
+        console.error('[reference-witness capture]', ref.referenceName, capture.complete ? 'stored' : capture.unsupported ?? 'unstable probes');
+      }
+      return outcome;
+    } finally {
+      this.active = undefined;
+    }
+  }
+
+  reuse(ref: UnresolvedRef, candidates: readonly string[] | undefined, read: (method: string, args: unknown[]) => unknown): ReferenceOutcome | undefined {
+    const row = this.get?.get(refKey(ref, candidates));
+    if (!row) {
+      if (process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1') console.error('[reference-witness reuse]', ref.referenceName, 'absent');
+      return undefined;
+    }
+    const probes = JSON.parse(row.probes) as [key: string, digest: string][];
+    for (const [key, expected] of probes) {
+      let digest = this.memo.get(key);
+      if (digest === undefined) {
+        const [method, args] = JSON.parse(key) as Probe;
+        if (!Object.hasOwn(CONTEXT_PROBES, method) &&
+          method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs') return undefined;
+        digest = fingerprint(read(method, args));
+        if (this.memo.size >= MAX_MEMO) this.memo.clear();
+        this.memo.set(key, digest);
+      }
+      if (digest !== expected) {
+        this.stats.invalidated++;
+        if (process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1') console.error('[reference-witness reuse]', ref.referenceName, 'mismatch', key);
+        return undefined;
+      }
+    }
+    const { result, nameTail } = JSON.parse(row.outcome) as StoredOutcome;
+    this.stats.reused++;
+    return { result: result && { ...result, original: { ...result.original, rowId: ref.rowId } }, nameTail };
+  }
+
+  flush(): void {
+    if (!this.put || this.rows.length === 0) return;
+    const put = this.put;
+    this.db.transaction(() => {
+      for (const row of this.rows) put.run(...row);
+    })();
+    this.rows.length = 0;
+  }
+}

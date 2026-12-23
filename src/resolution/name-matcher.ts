@@ -16866,7 +16866,7 @@ export function matchByExactName(
   const tsBareTypeName = (): boolean => (bareTypeName ??= isTsBareTypeName(ref, context));
   let bareGlobalName: boolean | undefined;
   const jsBareGlobalName = (): boolean => (bareGlobalName ??= isJsBareGlobalName(ref, context));
-  const ambientDeclarations = ambientModuleDeclarations(context);
+  const ambientDeclarations = context.getAmbientDeclaration ? undefined : ambientModuleDeclarations(context);
   // Import statements are dropped from the name's nodes once, not for each
   // reference to it: every `use crate::…` of a Rust project is an import
   // named `crate`, and each of them went through all the others.
@@ -16993,7 +16993,8 @@ export function matchByExactName(
     // Nor is a `declare module` block a file can't see any candidate, ahead of
     // the ranking, where the gate on the winner would drop the reference: a
     // sibling's test stub's `createRef` is no rival to `packages/react`'s own.
-    !(ambientDeclarations.has(n.id) && !declaringFileAnswers(n.filePath, ref.filePath, context)) &&
+    !((ambientDeclarations ? ambientDeclarations.has(n.id) : context.getAmbientDeclaration!(n.id) !== undefined) &&
+      !declaringFileAnswers(n.filePath, ref.filePath, context)) &&
     // Likewise for `imports`: a member that only exists inside a type is not
     // importable, so it is not a candidate. Without this a `path`/`id`/`url`
     // import resolved to some interface's same-named property.

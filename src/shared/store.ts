@@ -18,7 +18,7 @@ export const engine = {
   schema: CURRENT_SCHEMA_VERSION,
   search: 1,
   resolutionInputs: 2,
-  overlay: 1,
+  overlay: 2,
 };
 export const engineId = JSON.stringify(engine);
 const engineHash = createHash('sha256').update(engineId).digest('hex');

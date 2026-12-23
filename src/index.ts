@@ -65,6 +65,7 @@ import { sharedCheckout, type SharedCheckout } from './shared/config';
 import { openSharedIndex, readFailure, SharedIndexError, type SharedIndex } from './shared/store';
 import { observeSharedPhases } from './shared/phases';
 import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './shared/replay-facts';
+import { ReferenceWitnesses } from './shared/reference-witnesses';
 
 // Re-export types for consumers
 export * from './types';
@@ -139,6 +140,7 @@ export interface IndexOptions {
   /** Watcher fast path: reconcile ONLY these project-relative paths (see ExtractionOrchestrator.sync). */
   paths?: string[];
   captureRawFacts?: boolean;
+  captureReferenceWitnesses?: boolean;
   verifySource?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
 }
 
@@ -757,6 +759,9 @@ export class CodeGraph {
       try {
         const phases = observeSharedPhases(this.db.getDb(), [this.db.getPath()]);
         if (options.captureRawFacts && !freshDb) throw new Error('Raw extraction facts require a fresh database');
+        if (options.captureReferenceWitnesses && !options.captureRawFacts) {
+          throw new Error('Reference witnesses require preserved raw facts');
+        }
         const gitState = this.orchestrator.beginGitIndexState(true);
         const before = this.queries.getNodeAndEdgeCount();
         // Mark the index as in-flight BEFORE any writes: a run killed
@@ -856,6 +861,9 @@ export class CodeGraph {
             } catch { /* keep current mode; the workers' reads just contend with the commits */ }
           } : undefined;
 
+          if (options.captureReferenceWitnesses) {
+            this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture');
+          }
           await this.resolver.resolveFullIndex(
             (progress) => options.onProgress?.(progress),
             (onProgress, onSynthesisProgress) => this.resolveReferencesBatched(
@@ -955,6 +963,7 @@ export class CodeGraph {
         result.durationMs = Date.now() - startedAt;
         return result;
       } finally {
+        if (options.captureReferenceWitnesses && this.builtResolver) this.builtResolver.referenceWitnesses = undefined;
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
         // next ordinary write doesn't inherit a giant inline checkpoint. On
         // the error path the WAL may still be large; correctness is unchanged

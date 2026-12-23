@@ -7,15 +7,15 @@ interface PhaseSizes {
   peakWalBytes: number;
 }
 
-export function startSharedPhase(phase: string): (sizes?: PhaseSizes) => void {
+export function startSharedPhase(phase: string): (sizes?: PhaseSizes, counters?: Readonly<Record<string, number>>) => void {
   const trace = process.env.CODEGRAPH_TRACE_SHARED_PHASES;
   if (!trace) return () => {};
   const start = performance.now();
   const cpu = process.cpuUsage();
-  return (sizes = { peakStagingBytes: 0, peakWalBytes: 0 }) => {
+  return (sizes = { peakStagingBytes: 0, peakWalBytes: 0 }, counters) => {
     const elapsed = process.cpuUsage(cpu);
     appendFileSync(trace, JSON.stringify({
-      phase, wallMs: performance.now() - start, cpuMicros: elapsed.user + elapsed.system, ...sizes,
+      phase, wallMs: performance.now() - start, cpuMicros: elapsed.user + elapsed.system, ...sizes, ...counters,
     }) + '\n');
   };
 }

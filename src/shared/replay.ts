@@ -8,12 +8,14 @@ import { ExtractionOrchestrator } from '../extraction';
 import { ReferenceResolver } from '../resolution';
 import type { Language } from '../types';
 import { attachImmutableBase } from './attachment';
-import { observeSharedPhases } from './phases';
+import { observeSharedPhases, startSharedPhase } from './phases';
 import { captureExtractionContext, EXTRACTION_CONTEXT } from './replay-facts';
 import { sealReplay, seedReplay, snapshotReplay } from './replay-sparse';
 import { digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapshot';
 import { SharedIndexError } from './store';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
+import { ReferenceWitnesses, type ReferenceReuseStats } from './reference-witnesses';
+import { ReplayReferences, type ReplayReferenceWrites } from './replay-references';
 
 export interface ReplayOverlayOptions {
   checkoutRoot: string;
@@ -30,6 +32,8 @@ export interface OverlayReplay {
   stageDbPath: string;
   changedPaths: string[];
   witnesses: InputWitness[];
+  referenceReuse: ReferenceReuseStats;
+  referenceWrites: ReplayReferenceWrites;
 }
 
 export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
@@ -133,9 +137,21 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       }
     }
     if (batch.length) queries.insertNameSegmentsBatch(batch);
+    const references = new ReplayReferences(logicalDb);
+    if (process.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS) references.prepare(false);
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
-    await resolver.resolveFullIndex(undefined, (resolve, link) => resolver.resolveAndPersistBatched(resolve, undefined, link), undefined, phases);
+    const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse');
+    resolver.referenceWitnesses = referenceWitnesses;
+    const finishReferences = startSharedPhase('reference-replay');
+    await resolver.resolveFullIndex(
+      undefined,
+      (resolve, link, feed) => resolver.resolveAndPersistBatched(resolve, undefined, link, undefined, true, feed, references.writes),
+      undefined,
+      phases,
+      (canStream) => references.prepare(canStream),
+    );
+    finishReferences(undefined, { ...referenceWitnesses.stats, ...references.writes });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length);
     phases?.enter('verify-replay-inputs');
     let witnesses: InputWitness[];
@@ -152,7 +168,8 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       throw new Error('Could not seal replay database in rollback-journal mode');
     }
     phases?.finish();
-    return { stageDbPath, changedPaths: [...changed].sort(), witnesses };
+    return { stageDbPath, changedPaths: [...changed].sort(), witnesses,
+      referenceReuse: referenceWitnesses.stats, referenceWrites: references.writes };
   } catch (error) {
     connection.close();
     fs.rmSync(directory, { recursive: true, force: true });

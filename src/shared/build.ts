@@ -108,6 +108,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
           const verifySource = admitSourceReads(source, before.inputs);
           const result = await graph.indexAll({
             captureRawFacts: true,
+            captureReferenceWitnesses: true,
             verifySource: (file, bytes, stats) => verifySource(file, bytes, true, stats.size),
           });
           if (!result.success || result.filesErrored || graph.getIndexState() !== 'complete' || !result.filesIndexed) {

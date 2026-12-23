@@ -114,6 +114,8 @@ export interface ResolutionContext {
   isAbsentName?(name: string): boolean;
   /** Get all nodes by qualified name */
   getNodesByQualifiedName(qualifiedName: string): Node[];
+  /** Candidate membership in the project's checked ambient declaration index. */
+  getAmbientDeclaration?(nodeId: string): string | undefined;
   /** Get all nodes of a kind */
   getNodesByKind(kind: Node['kind']): Node[];
   /**

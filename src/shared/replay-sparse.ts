@@ -26,15 +26,10 @@ export function seedReplay(
       db.exec(`CREATE TABLE raw_${table} AS SELECT * FROM extracted.${table} ORDER BY rowid`);
     }
     db.exec(`CREATE TABLE ${EXTRACTION_CONTEXT} AS SELECT * FROM extracted.${EXTRACTION_CONTEXT}`);
-    const refFields = columns(db, 'unresolved_refs').filter((name) => name !== 'id').join(', ');
     const edgeFields = columns(db, 'replay_edges').filter((name) => name !== 'id');
     const edgeCsv = edgeFields.join(', ');
     const edgeSelect = edgeFields.map((name) => `r.${name}`).join(', ');
     db.exec(`
-      INSERT INTO main.unresolved_refs (${refFields}) SELECT ${refFields} FROM (
-        SELECT r.*, p.position AS path_order FROM base.raw_unresolved_refs r JOIN temp.replay_path p ON p.path = r.file_path WHERE p.changed = 0
-        UNION ALL SELECT r.*, p.position FROM extracted.unresolved_refs r JOIN temp.replay_path p ON p.path = r.file_path
-      ) ORDER BY path_order, id;
       INSERT INTO edges (${edgeCsv}) SELECT ${edgeCsv} FROM (
         SELECT ${edgeSelect}, r.raw_order, p.position FROM (${rawEdges}) r JOIN nodes n ON n.id = r.source
           JOIN temp.replay_path p ON p.path = n.file_path WHERE p.changed = 0

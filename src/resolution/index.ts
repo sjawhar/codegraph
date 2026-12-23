@@ -47,7 +47,7 @@ import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
-import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
+import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
@@ -65,9 +65,11 @@ import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, readBoundedSourceSync, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
 import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness, type ReplayInputChecks } from '../shared/witnesses';
 import type { SharedPhaseObserver } from '../shared/phases';
+import type { ReferenceOutcome, ReferenceWitnesses } from '../shared/reference-witnesses';
+import type { ReplayReferenceFeed, ReplayReferenceWrites } from '../shared/replay-references';
 import { resolvePhpIncludePath } from './import-resolver';
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
@@ -589,6 +591,8 @@ export class ReferenceResolver {
   // what they say now with what the index was resolved by (#2977).
   private moduleConfigFiles = new Set<string>();
   private readonly recordInput: InputRecorder | undefined;
+  referenceWitnesses?: ReferenceWitnesses;
+  private ambientWitnessInputs?: string;
 
   constructor(projectRoot: string, queries: QueryBuilder, private readonly replayChecks?: ReplayInputChecks) {
     this.projectRoot = projectRoot;
@@ -822,9 +826,13 @@ export class ReferenceResolver {
   /** `queries.getNodeById` through the resolver's own id → node cache. */
   private nodeById(id: string): Node | null {
     const cached = this.nodeByIdCache.get(id);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      this.referenceWitnesses?.observe('nodeById', [id], cached);
+      return cached;
+    }
     const node = this.queries.getNodeById(id);
     if (node) this.nodeByIdCache.set(id, node);
+    this.referenceWitnesses?.observe('nodeById', [id], node);
     return node;
   }
 
@@ -832,6 +840,7 @@ export class ReferenceResolver {
    * Clear internal caches
    */
   clearCaches(): void {
+    this.ambientWitnessInputs = undefined;
     this.mocklessContext = null;
     this.mocklessBase = null;
     this.manualMocks = undefined;
@@ -1632,7 +1641,11 @@ export class ReferenceResolver {
     // In the view outside the class expressions, names only their classes
     // and members carry name nothing (classExpressionFreeContextFor).
     const only = this.classExpressionFreeBases.has(this.context) ? this.classExpressionOnlyNames() : null;
-    const known = (n: string): boolean => this.knownNames!.has(n) && !(only?.has(n) ?? false);
+    const known = (n: string): boolean => {
+      const result = this.knownNames!.has(n) && !(only?.has(n) ?? false);
+      this.referenceWitnesses?.observe('knownName', [n], result);
+      return result;
+    };
 
     // Direct name match
     if (known(name)) return true;
@@ -1908,7 +1921,9 @@ export class ReferenceResolver {
     // through an import of `x`, never by its bare name from a file that
     // reaches no `x` (see reachesAmbientModule).
     if (resolved && resolved.resolvedBy !== 'import') {
-      const specifier = ambientModuleDeclarations(this.context).get(resolved.targetNodeId);
+      const specifier = this.context.getAmbientDeclaration
+        ? this.context.getAmbientDeclaration(resolved.targetNodeId)
+        : ambientModuleDeclarations(this.context).get(resolved.targetNodeId);
       const declaringFile = specifier === undefined ? undefined : this.nodeById(resolved.targetNodeId)?.filePath;
       if (declaringFile !== undefined && declaringFile !== ref.filePath &&
           !reachesAmbientModule(ref, specifier!, declaringFile, this.context)) return null;
@@ -2600,6 +2615,7 @@ export class ReferenceResolver {
   }
 
   private deferReference(ref: UnresolvedRef, queue: UnresolvedRef[]): void {
+    this.referenceWitnesses?.invalidate();
     queue.push(ref);
     if (ref.rowId != null) this.deferredRowIds.add(ref.rowId);
   }
@@ -2803,12 +2819,78 @@ export class ReferenceResolver {
    * idempotent (guarded) and `resolveOne` is independent per ref, so yielding
    * between refs changes only timing, never which edges get created.
    */
+  private fingerprintAmbientInputs(): string {
+    if (this.ambientWitnessInputs !== undefined) return this.ambientWitnessInputs;
+    const hash = createHash('sha256');
+    for (const file of this.queries.getAllFilePaths()) {
+      if (!isDeclarationFile(file)) continue;
+      let digest = 'absent';
+      try {
+        const { bytes, stats } = readBoundedSourceSync(path.join(this.projectRoot, file));
+        if (bytes) {
+          this.replayChecks?.check(file, bytes);
+          digest = createHash('sha256').update(bytes).digest('hex');
+        } else {
+          digest = `oversize:${stats.size}`;
+        }
+      } catch { /* no declaration content was readable */ }
+      hash.update(JSON.stringify([file, digest]));
+    }
+    return (this.ambientWitnessInputs = hash.digest('hex'));
+  }
+
+  private resolveWitnessed(ref: UnresolvedRef, candidates: readonly string[] | undefined, witnesses: ReferenceWitnesses): ReferenceOutcome {
+    const base = this.context;
+    const eligible = ref.referenceKind === 'calls' &&
+      (ref.language === 'go' || ref.language === 'typescript' || ref.language === 'javascript' || ref.language === 'tsx' || ref.language === 'jsx') &&
+      this.frameworksFor(ref.language).length === 0 &&
+      this.mocklessContextFor(ref, base) === null && this.classExpressionFreeContextFor(ref, base) === null;
+    const resolve = (): ReferenceOutcome => {
+      const result = this.resolveOneTimed(ref);
+      return { result, nameTail: result ? undefined : this.parkable(ref).nameTail };
+    };
+    if (eligible && witnesses.mode === 'reuse') {
+      const hit = witnesses.reuse(ref, candidates, (method, args) => {
+        switch (method) {
+          case 'nodeById': return this.nodeById(args[0] as string);
+          case 'knownName': return this.knownNames?.has(args[0] as string) ?? false;
+          case 'ambientTarget': return ambientModuleDeclarations(base).get(args[0] as string);
+          case 'ambientInputs': return this.fingerprintAmbientInputs();
+          default: {
+            const operation = base[method as keyof ResolutionContext] as ((...args: unknown[]) => unknown) | undefined;
+            return operation?.(...args);
+          }
+        }
+      });
+      if (hit) return hit;
+    }
+    witnesses.stats.resolved++;
+    if (!eligible || witnesses.mode !== 'capture') return resolve();
+    const ambientDeclaration = (id: string) => {
+      const answer = ambientModuleDeclarations(base).get(id);
+      witnesses.observe('ambientInputs', [], this.fingerprintAmbientInputs());
+      witnesses.observe('ambientTarget', [id], answer);
+      return answer;
+    };
+    return witnesses.capture(ref, candidates, base, ambientDeclaration, (observed) => {
+      this.context = observed;
+      try {
+        observed.readFile(ref.filePath);
+        return resolve();
+      } finally {
+        this.context = base;
+        this.lastResolved = null;
+      }
+    });
+  }
+
   private async resolveBatchYielding(
     batch: UnresolvedReference[],
     maybeYield: MaybeYield
   ): Promise<ResolutionResult> {
     this.warmCaches();
     this.advanceSupertypeGeneration();
+    this.referenceWitnesses?.beginBatch();
 
     const resolved: ResolvedRef[] = [];
     const unresolved: UnresolvedRef[] = [];
@@ -2825,18 +2907,25 @@ export class ReferenceResolver {
         language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
         rowId: raw.rowId,
       };
-      const result = this.resolveOneTimed(ref);
+      const outcome = this.referenceWitnesses && this.resolveWitnessed(ref, raw.candidates, this.referenceWitnesses);
+      const result = outcome ? outcome.result : this.resolveOneTimed(ref);
       if (result) {
         resolved.push(result);
         byMethod[result.resolvedBy] = (byMethod[result.resolvedBy] || 0) + 1;
       } else {
-        unresolved.push(this.parkable(ref));
+        if (outcome) {
+          if (outcome.nameTail !== undefined) ref.nameTail = outcome.nameTail;
+          unresolved.push(ref);
+        } else {
+          unresolved.push(this.parkable(ref));
+        }
       }
       // Fast-path the per-ref yield check: awaiting the async no-op costs a
       // microtask hop per ref, which dominates at ~10⁵ refs (see MaybeYield).
       const y = maybeYield();
       if (y) await y;
     }
+    this.referenceWitnesses?.flush();
 
     return {
       resolved,
@@ -2987,16 +3076,19 @@ export class ReferenceResolver {
     onProgress: ((progress: IndexProgress) => void) | undefined,
     runBatches: (
       onResolution: (current: number, total: number) => void,
-      onLinking: (current: number, total: number) => void
+      onLinking: (current: number, total: number) => void,
+      feed?: ReplayReferenceFeed,
     ) => Promise<ResolutionResult>,
     afterBatchedResolution?: () => void,
     phases?: SharedPhaseObserver,
+    prepareReferences?: (canStream: boolean) => ReplayReferenceFeed | undefined,
   ): Promise<void> {
     phases?.enter('post-extract');
     // Some framework detectors need the indexed files (for example the Swift
     // and Objective-C bridge). Detection at open can't see them on a fresh DB.
     const tReinit = Date.now();
     this.initialize();
+    const feed = prepareReferences?.(!this.frameworks.some((framework) => framework.postExtract || framework.crossFileNodes));
     // Cross-file finalization (for example NestJS RouterModule prefixes) runs
     // before resolution, so resolution reads the final names.
     this.runPostExtract();
@@ -3004,7 +3096,7 @@ export class ReferenceResolver {
     phases?.enter('resolve-and-link');
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
 
-    const unresolvedCount = this.queries.getUnresolvedReferencesCount();
+    const unresolvedCount = feed?.total ?? this.queries.getUnresolvedReferencesCount();
     onProgress?.({ phase: 'resolving', current: 0, total: unresolvedCount });
     const tResolve = Date.now();
     await runBatches(
@@ -3012,7 +3104,8 @@ export class ReferenceResolver {
         phases?.sample();
         onProgress?.({ phase: 'resolving', current, total });
       },
-      (current, total) => onProgress?.({ phase: 'linking', current, total })
+      (current, total) => onProgress?.({ phase: 'linking', current, total }),
+      feed,
     );
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
     afterBatchedResolution?.();
@@ -3077,7 +3170,9 @@ export class ReferenceResolver {
        */
       beforePool?: () => void;
     },
-    synthesize: boolean = true
+    synthesize: boolean = true,
+    referenceFeed?: ReplayReferenceFeed,
+    referenceWrites?: ReplayReferenceWrites,
   ): Promise<ResolutionResult> {
     // Resolution runs on the indexer's MAIN thread, and the #850 liveness
     // watchdog SIGKILLs a process whose event loop stalls past its window (60s
@@ -3103,7 +3198,7 @@ export class ReferenceResolver {
 
     await this.warmCachesYielding(maybeYield);
 
-    const total = this.queries.getUnresolvedReferencesCount();
+    const total = referenceFeed?.total ?? this.queries.getUnresolvedReferencesCount();
     let processed = 0;
     const aggregateStats = {
       total: 0,
@@ -3137,7 +3232,7 @@ export class ReferenceResolver {
     let poolEngageTried = false;
     const createPool = (t0: number, why: string, worth?: number): ResolverPool | null => {
       poolEngageTried = true;
-      if (!parallel) return null;
+      if (!parallel || this.referenceWitnesses || referenceFeed) return null;
       const p = ResolverPool.tryCreate(
         parallel.dbPath,
         this.projectRoot,
@@ -3286,12 +3381,15 @@ export class ReferenceResolver {
     let afterRowId = 0;
     // Was the batch read last past the prerequisites?
     let readDependents = false;
+    const readReferences = (after: number, prereqs: boolean) => referenceFeed
+      ? referenceFeed.read(after, batchSize, prereqs)
+      : this.queries.getUnresolvedReferencesBatchAfter(after, batchSize, prereqs);
     const readNextBatch = (): UnresolvedReference[] => {
-      let next = this.queries.getUnresolvedReferencesBatchAfter(afterRowId, batchSize, prerequisites);
+      let next = readReferences(afterRowId, prerequisites);
       if (next.length === 0 && prerequisites) {
         prerequisites = false;
         afterRowId = 0;
-        next = this.queries.getUnresolvedReferencesBatchAfter(afterRowId, batchSize, prerequisites);
+        next = readReferences(afterRowId, prerequisites);
       }
       if (next.length > 0) afterRowId = next[next.length - 1]!.rowId!;
       readDependents = !prerequisites;
@@ -3433,40 +3531,47 @@ export class ReferenceResolver {
       // the double-buffer.
       if (!nextInFlight && nextBatch.length > 0) nextInFlight = beginBatch(nextBatch);
 
-      // Clean up resolved refs so they don't appear in the next batch —
-      // by row id, so a same-key sibling ref in a LATER batch (same caller
-      // calling the same callee at another line) is left pending for its own
-      // attempt instead of being swept out with this batch's rows (#1269).
-      tLp = Date.now();
       let removedThisBatch = 0;
-      const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
-      for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
-        removedThisBatch += this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
-        await maybeYield();
-      }
-      for (let i = 0; i < resolvedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
-        removedThisBatch += this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
-        await maybeYield();
-      }
-      lp('deletes', tLp);
-
-      // Park unresolvable refs from this batch as status='failed' so they
-      // leave the pending set (the batch reader and non-progress guard below
-      // only see pending rows) but stay retryable when a later sync adds a
-      // symbol that could satisfy them (#1240).
-      tLp = Date.now();
       const failures = this.nonDeferredFailures(result.unresolved);
       const deferredCount = result.unresolved.length - failures.length;
-      const failedCleanup = ReferenceResolver.partitionFailedCleanup(failures);
-      for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
-        removedThisBatch += this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
-        await maybeYield();
+      if (referenceFeed) {
+        // The feed presents every original row in fresh batch order. Only a
+        // failure that stays visible (including deferred rows) needs a write.
+        tLp = Date.now();
+        for (let i = 0; i < result.unresolved.length; i += PERSIST_CHUNK) {
+          referenceFeed.persist(result.unresolved.slice(i, i + PERSIST_CHUNK), this.deferredRowIds);
+          await maybeYield();
+        }
+        referenceFeed.writes.omitted += result.resolved.length;
+        removedThisBatch = failures.length + result.resolved.length;
+        lp('marks', tLp);
+      } else {
+        // Cleanup is keyed by row ID so an equal key in a later batch is not
+        // deleted or parked before its own resolution attempt (#1269).
+        tLp = Date.now();
+        const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+        for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
+          removedThisBatch += this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
+          await maybeYield();
+        }
+        for (let i = 0; i < resolvedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
+          removedThisBatch += this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
+          await maybeYield();
+        }
+        if (referenceWrites) referenceWrites.deleted += removedThisBatch;
+        lp('deletes', tLp);
+        tLp = Date.now();
+        const failedCleanup = ReferenceResolver.partitionFailedCleanup(failures);
+        for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
+          removedThisBatch += this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
+          await maybeYield();
+        }
+        for (let i = 0; i < failedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
+          removedThisBatch += this.queries.markReferencesFailed(failedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
+          await maybeYield();
+        }
+        lp('marks', tLp);
       }
-      for (let i = 0; i < failedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
-        removedThisBatch += this.queries.markReferencesFailed(failedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
-        await maybeYield();
-      }
-      lp('marks', tLp);
 
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] batch persist: ${Date.now() - tPersist}ms`);
 
