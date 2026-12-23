@@ -27,7 +27,8 @@ import '../compile-cache';
 import { parentPort } from 'worker_threads';
 import { QueryBuilder } from '../db/queries';
 import { createDatabase, SqliteDatabase } from '../db/sqlite-adapter';
-import { finalizeStoreBundle, type KernelStoreBundle, type StoreBundle } from './store-writer';
+import { finalizeFileFacts, type FileExtractionFacts } from './file-facts';
+import type { KernelStoreBundle } from './store-writer';
 import { decodeExtractBuffers } from './kernel/decode';
 import { collectBeforeExit } from '../worker-teardown';
 import { pushAll } from '../utils';
@@ -51,12 +52,11 @@ let kernelBundleCount = 0;
 
 type InMessage =
   | { type: 'open'; dbPath: string; fastInit: boolean }
-  | { type: 'bundle'; bundle: StoreBundle | KernelStoreBundle }
+  | { type: 'bundle'; bundle: FileExtractionFacts | KernelStoreBundle }
   | { type: 'drain'; id: number }
   | { type: 'close' };
 
-/** Decode a kernel bundle's buffers into the standard pre-filtered StoreBundle. */
-function decodeKernelBundle(bundle: KernelStoreBundle): StoreBundle {
+function decodeKernelBundle(bundle: KernelStoreBundle): FileExtractionFacts {
   const asBuf = (u: Uint8Array) => Buffer.from(u.buffer, u.byteOffset, u.byteLength);
   const decoded = decodeExtractBuffers(
     {
@@ -66,11 +66,11 @@ function decodeKernelBundle(bundle: KernelStoreBundle): StoreBundle {
       refs: asBuf(bundle.buffers.refs),
       arena: asBuf(bundle.buffers.arena),
     },
-    bundle.filePath,
-    bundle.language
+    bundle.file.path,
+    bundle.file.language
   );
   if (bundle.extraRefs?.length) pushAll(decoded.unresolvedReferences, bundle.extraRefs);
-  return finalizeStoreBundle(decoded, bundle.filePath, bundle.language, bundle.file);
+  return finalizeFileFacts(decoded, bundle.file);
 }
 
 port.on('message', (msg: InMessage) => {
@@ -100,7 +100,7 @@ port.on('message', (msg: InMessage) => {
         if (STORE_TIMINGS) {
           bundleCount++;
           const t0 = process.hrtime.bigint();
-          let bundle: StoreBundle;
+          let bundle: FileExtractionFacts;
           if ('kernel' in msg.bundle) {
             kernelBundleCount++;
             bundle = decodeKernelBundle(msg.bundle);

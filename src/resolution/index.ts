@@ -9,6 +9,7 @@ import * as path from 'path';
 import { Language, Node, UnresolvedReference, Edge } from '../types';
 import { QueryBuilder } from '../db/queries';
 import { SynthesisStage } from '../db/synthesis-stage';
+import type { IndexProgress } from '../extraction';
 import {
   UnresolvedRef,
   ResolvedRef,
@@ -2877,6 +2878,42 @@ export class ReferenceResolver {
   appendDeferredFromWorkers(deferredChain: UnresolvedRef[], deferredThisMember: UnresolvedRef[]): void {
     for (const ref of deferredChain) this.deferReference(ref, this.deferredChainRefs);
     for (const ref of deferredThisMember) this.deferReference(ref, this.deferredThisMemberRefs);
+  }
+
+  /** Derive the full graph from stored file facts, without running extraction. */
+  async resolveFullIndex(
+    onProgress?: (progress: IndexProgress) => void,
+    parallel?: Parameters<ReferenceResolver['resolveAndPersistBatched']>[3],
+    onSynthesisComplete?: () => void
+  ): Promise<void> {
+    // Some framework detectors need the indexed files (for example the Swift
+    // and Objective-C bridge). Detection at open can't see them on a fresh DB.
+    const tReinit = Date.now();
+    this.initialize();
+    this.runPostExtract();
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
+
+    const unresolvedCount = this.queries.getUnresolvedReferencesCount();
+    onProgress?.({ phase: 'resolving', current: 0, total: unresolvedCount });
+    const tResolve = Date.now();
+    await this.resolveAndPersistBatched(
+      (current, total) => onProgress?.({ phase: 'resolving', current, total }),
+      undefined,
+      (current, total) => onProgress?.({ phase: 'linking', current, total }),
+      parallel
+    );
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
+    onSynthesisComplete?.();
+
+    // Deferred lookups need the conformance and inheritance edges written by
+    // the batched pass. Parameter flow also needs its persisted call edges.
+    const tChained = Date.now();
+    await this.resolveChainedCallsViaConformance();
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
+    const tDeferred = Date.now();
+    await this.resolveDeferredThisMemberRefs();
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
+    await this.resolveParameterFlows();
   }
 
   /**

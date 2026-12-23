@@ -8,16 +8,9 @@
  */
 
 import { Worker } from 'worker_threads';
-import { ExtractionResult, Language, Node, Edge, UnresolvedReference, FileRecord } from '../types';
+import type { ExtractionResult, FileRecord } from '../types';
 import { terminateOnceStarted, workerStarted } from '../worker-teardown';
-
-/** One file's complete store payload (pre-filtered — see storeFileBundle). */
-export interface StoreBundle {
-  nodes: Node[];
-  edges: Edge[];
-  refs: UnresolvedReference[];
-  file: FileRecord;
-}
+import type { FileExtractionFacts } from './file-facts';
 
 /**
  * A kernel deferred-decode payload: the file's raw table buffers plus the
@@ -27,42 +20,10 @@ export interface StoreBundle {
  */
 export interface KernelStoreBundle {
   kernel: true;
-  filePath: string;
-  language: Language;
   buffers: NonNullable<ExtractionResult['kernelBuffers']>;
   file: FileRecord;
   /** References read beside the kernel's tables (a CommonJS `require`). */
   extraRefs?: ExtractionResult['unresolvedReferences'];
-}
-
-/**
- * The validation/denormalization every bundle gets before storeFileBundle —
- * shared by the orchestrator's object path and the store worker's kernel
- * decode path so the two can never drift:
- *   - nodes missing identity fields are dropped (#42-class safety),
- *   - edges must connect inserted nodes (FK integrity),
- *   - refs must originate from inserted nodes and carry the denormalized
- *     filePath/language the resolver reads.
- */
-export function finalizeStoreBundle(
-  result: Pick<ExtractionResult, 'nodes' | 'edges' | 'unresolvedReferences'>,
-  filePath: string,
-  language: Language,
-  file: FileRecord
-): StoreBundle {
-  const validNodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
-  const insertedIds = new Set(validNodes.map((n) => n.id));
-  const validEdges = result.edges.filter(
-    (e) => insertedIds.has(e.source) && insertedIds.has(e.target)
-  );
-  const validRefs = result.unresolvedReferences
-    .filter((ref) => insertedIds.has(ref.fromNodeId))
-    .map((ref) => ({
-      ...ref,
-      filePath: ref.filePath ?? filePath,
-      language: ref.language ?? language,
-    }));
-  return { nodes: validNodes, edges: validEdges, refs: validRefs, file };
 }
 
 export class StoreWriter {
@@ -152,7 +113,7 @@ export class StoreWriter {
   }
 
   /** Post one file's bundle. Throws immediately if the writer already failed. */
-  send(bundle: StoreBundle | KernelStoreBundle): void {
+  send(bundle: FileExtractionFacts | KernelStoreBundle): void {
     if (this.firstError) throw this.firstError;
     if (this.exited) throw new Error('store worker already exited');
     this.outstanding++;
