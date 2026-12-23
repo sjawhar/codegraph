@@ -7,7 +7,7 @@ import { createDatabase } from '../src/db/sqlite-adapter';
 import { attachBase, initializeMasks } from '../src/shared/attachment';
 import { holdLock } from '../src/shared/files';
 
-test('attaches the base read-only even when the overlay connection can write', () => {
+test.each(['0', '00'])('attaches a zero-difference base (%s) read-only without a compound point lookup', (differences) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-storage-'));
   try {
     const base = path.join(dir, 'base with ? and #.db');
@@ -21,7 +21,7 @@ test('attaches the base read-only even when the overlay connection can write', (
     try {
       const db = overlay.getDb();
       initializeMasks(db);
-      db.exec("INSERT INTO main.project_metadata VALUES ('shared_differences', '0', 0)");
+      db.prepare("INSERT INTO main.project_metadata VALUES ('shared_differences', ?, 0)").run(differences);
       attachBase(db, base);
       db.exec("INSERT INTO main.project_metadata VALUES ('checkout', 'local', 0)");
       expect(db.prepare("SELECT value FROM main.project_metadata WHERE key = 'checkout'").get()).toMatchObject({ value: 'local' });
@@ -30,6 +30,7 @@ test('attaches the base read-only even when the overlay connection can write', (
       const plan = (statement: string) => db.prepare(`EXPLAIN QUERY PLAN ${statement}`).all('sample').map(row => row.detail).join('\n');
       expect(plan('SELECT id FROM base.nodes NOT INDEXED WHERE id = ?')).toMatch(/SCAN (?:base\.)?nodes\b/);
       expect(plan('SELECT id FROM nodes WHERE id = ?')).toMatch(/SEARCH (?:base\.)?nodes USING/);
+      expect(plan('SELECT id FROM nodes WHERE id = ?')).not.toMatch(/COMPOUND QUERY/);
       expect(fs.existsSync(`${base}-wal`)).toBe(false);
       expect(fs.existsSync(`${base}-shm`)).toBe(false);
     } finally { overlay.close(); }

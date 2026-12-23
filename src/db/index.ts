@@ -113,6 +113,11 @@ export class DatabaseConnection {
    */
   readonly fts5Available: boolean;
   private baseLease?: () => void;
+  private differenceCount: number | null = null;
+
+  get sharedDifferenceCount(): number | null {
+    return this.differenceCount;
+  }
 
   private constructor(db: SqliteDatabase, dbPath: string, backend: SqliteBackend, fts5Available: boolean, readonly readOnly = false) {
     this.db = db;
@@ -215,7 +220,7 @@ export class DatabaseConnection {
       const { db, backend } = createDatabase(overlayPath, options);
       return withOpenFailures(db, overlayPath, () => {
         const connection = DatabaseConnection.openOn(db, backend, overlayPath, options);
-        attachBase(db, basePath);
+        connection.differenceCount = attachBase(db, basePath);
         connection.baseLease = release;
         return connection;
       });

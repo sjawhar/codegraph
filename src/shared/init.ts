@@ -1,9 +1,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { DatabaseConnection } from '../db';
 import { getCodeGraphDir, makeGitignoreLocalOnly } from '../directory';
-import { initializeMasks } from './attachment';
+import { attachImmutableBase, initializeMasks } from './attachment';
 import type { SharedCheckout } from './config';
 import { fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { snapshot } from './snapshot';
@@ -39,9 +38,7 @@ export function initShared(checkout: SharedCheckout): string {
           initializeMasks(db);
           const base = path.join(baseDir, 'codegraph.db');
           ownedEntry(base);
-          const url = pathToFileURL(base);
-          url.search = '?mode=ro&immutable=1';
-          db.prepare('ATTACH DATABASE ? AS base').run(url.href);
+          attachImmutableBase(db, base);
           db.transaction(() => {
             db.exec(`INSERT INTO main.project_metadata SELECT * FROM base.project_metadata`);
             db.prepare('INSERT INTO main.project_metadata VALUES (?,?,?)').run(META.differences, '0', Date.now());

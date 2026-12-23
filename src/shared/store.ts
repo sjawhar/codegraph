@@ -8,6 +8,7 @@ import { EXTRACTION_VERSION } from '../extraction/extraction-version';
 import { CodeGraphPackageVersion } from '../mcp/version';
 import type { SharedCheckout } from './config';
 import { ownedEntry, missing } from './files';
+import { SHARED_DIFFERENCES_KEY } from './attachment';
 
 export const engine = {
   cli: CodeGraphPackageVersion,
@@ -45,7 +46,7 @@ export const META = {
   repo: 'shared_repo',
   generation: 'shared_generation',
   engine: 'shared_engine',
-  differences: 'shared_differences',
+  differences: SHARED_DIFFERENCES_KEY,
 };
 
 export class SharedIndexError extends Error {
@@ -89,8 +90,8 @@ export function overlayPath(checkout: SharedCheckout): string {
 }
 
 function metadata(connection: DatabaseConnection, schema: 'main' | 'base'): Map<string, string> {
-  return new Map(connection.getDb().prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key IN (?, ?, ?, ?)`)
-    .all(...Object.values(META)).map((row) => [row.key, row.value]));
+  return new Map(connection.getDb().prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key IN (?, ?, ?)`)
+    .all(META.repo, META.generation, META.engine).map((row) => [row.key, row.value]));
 }
 
 export function openSharedIndex(checkout: SharedCheckout): { status: SharedIndex; connection: DatabaseConnection | null } {
@@ -138,11 +139,11 @@ export function openSharedIndex(checkout: SharedCheckout): { status: SharedIndex
       status.state = 'incompatible';
       return { status, connection: null };
     }
-    const differences = actual.get(META.differences);
-    if (!differences || !/^\d+$/.test(differences) || !Number.isSafeInteger(Number(differences))) {
+    const differences = connection.sharedDifferenceCount;
+    if (differences === null) {
       throw new SharedIndexError('incompatible', 'Invalid overlay difference count');
     }
-    status.differences = Number(differences);
+    status.differences = differences;
     status.state = 'ready';
     return { status, connection };
   } catch (error) {

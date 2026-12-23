@@ -1,6 +1,8 @@
 import { pathToFileURL } from 'node:url';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 
+export const SHARED_DIFFERENCES_KEY = 'shared_differences';
+
 export function initializeMasks(db: SqliteDatabase): void {
   db.exec(`
     CREATE TABLE mask_path (path TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -10,13 +12,18 @@ export function initializeMasks(db: SqliteDatabase): void {
   `);
 }
 
-export function attachBase(db: SqliteDatabase, basePath: string): void {
+export function attachImmutableBase(db: SqliteDatabase, basePath: string): void {
   const url = pathToFileURL(basePath);
   url.search = '?mode=ro&immutable=1';
   db.prepare('ATTACH DATABASE ? AS base').run(url.href);
+}
 
-  const exact = db.prepare("SELECT value FROM main.project_metadata WHERE key = 'shared_differences'").get()?.value === '0';
-  if (exact) {
+export function attachBase(db: SqliteDatabase, basePath: string): number | null {
+  attachImmutableBase(db, basePath);
+  const value = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(SHARED_DIFFERENCES_KEY)?.value;
+  const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+  const differences = Number.isSafeInteger(count) ? count : null;
+  if (differences === 0) {
     // Avoid compound views for the zero-delta case. A join on a compound
     // view can otherwise materialize a whole shard instead of seeking it.
     db.exec(`
@@ -28,7 +35,7 @@ export function attachBase(db: SqliteDatabase, basePath: string): void {
       CREATE TEMP VIEW synthesis_inputs AS SELECT * FROM base.synthesis_inputs;
       CREATE TEMP VIEW name_segment_vocab AS SELECT * FROM base.name_segment_vocab;
     `);
-    return;
+    return differences;
   }
   db.exec(`
     CREATE TEMP VIEW files AS
@@ -58,4 +65,5 @@ export function attachBase(db: SqliteDatabase, basePath: string): void {
       SELECT * FROM main.name_segment_vocab UNION
       SELECT * FROM base.name_segment_vocab;
   `);
+  return differences;
 }
