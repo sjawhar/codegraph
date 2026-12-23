@@ -71,6 +71,28 @@ jobs:
           fi
           "$bundle/bin/codegraph" --version
           "$bundle/node" scripts/smoke-fts-scorer.cjs "$bundle"
+      - name: Check the macOS ARM64 scalar tail control
+        if: '!inputs.release && matrix.target == ''darwin-arm64'''
+        run: |
+          bundle="$RUNNER_TEMP/codegraph-darwin-arm64"
+          control="$RUNNER_TEMP/wrong-tail"
+          mkdir -p "$control/scripts" "$control/src/db" "$control/lib/dist/db"
+          cp scripts/build-fts-scorer.sh "$control/scripts/"
+          cp "$bundle/lib/dist/db/fts-scorer.js" "$control/lib/dist/db/"
+          node -e '
+            const fs = require("node:fs");
+            const source = fs.readFileSync("src/db/fts-scorer.c", "utf8");
+            const original = "const int scalar_tail = phrases & ~7;";
+            if (source.split(original).length !== 2) process.exit(1);
+            fs.writeFileSync(process.argv[1], source.replace(original, "const int scalar_tail = 0;"));
+          ' "$control/src/db/fts-scorer.c"
+          bash "$control/scripts/build-fts-scorer.sh" darwin-arm64 "$control/lib/dist/db"
+          if "$bundle/node" scripts/smoke-fts-scorer.cjs "$control" > "$control/smoke.log" 2>&1; then
+            echo 'The smoke accepted a scorer that fused the entire reduction' >&2
+            exit 1
+          fi
+          cat "$control/smoke.log"
+          grep -F 'AssertionError [ERR_ASSERTION]: alpha OR beta OR gamma OR delta OR epsilon OR zeta OR eta OR theta' "$control/smoke.log"
       - name: Check extraction kernel parity
         if: inputs.release && matrix.target == 'linux-x64'
         env:
