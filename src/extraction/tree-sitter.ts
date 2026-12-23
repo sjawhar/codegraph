@@ -16,7 +16,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
-import { createParseTraceOnce, traceParse } from './parse-trace';
+import { createParseTraceOnce } from './parse-trace';
 import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
@@ -11031,11 +11031,11 @@ export function extractFromSource(
   source: string,
   language?: Language,
   frameworkNames?: string[],
-  traceLanguage = true
+  onParse = createParseTraceOnce(filePath)
 ): ExtractionResult {
   const detectedLanguage = language || detectLanguage(filePath, source);
   const fileLevelOnly = isFileLevelOnlyLanguage(detectedLanguage);
-  if (traceLanguage && detectedLanguage !== 'unknown' && !fileLevelOnly) traceParse(filePath);
+  if (detectedLanguage !== 'unknown' && !fileLevelOnly) onParse?.();
   const fileExtension = path.extname(filePath).toLowerCase();
 
   let result: ExtractionResult;
@@ -11113,11 +11113,10 @@ export function extractFromSource(
       allResolvers.filter((r) => frameworkNames.includes(r.name)),
       detectedLanguage
     );
-    const traceFirstFrameworkParse = fileLevelOnly ? createParseTraceOnce(filePath) : undefined;
     for (const fw of applicable) {
       if (!fw.extract) continue;
       try {
-        const fwResult = fw.extract(filePath, source, traceFirstFrameworkParse);
+        const fwResult = fw.extract(filePath, source, onParse ?? undefined);
         pushAll(result.nodes, fwResult.nodes);
         pushAll(result.unresolvedReferences, fwResult.references);
       } catch (err) {

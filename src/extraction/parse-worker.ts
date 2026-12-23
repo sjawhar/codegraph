@@ -12,8 +12,8 @@ import '../compile-cache';
 
 import { parentPort } from 'worker_threads';
 import { extractFromSource } from './tree-sitter';
-import { traceParse } from './parse-trace';
-import { detectLanguage, isFileLevelOnlyLanguage, loadGrammarsForLanguages, resetParser } from './grammars';
+import { createParseTraceOnce } from './parse-trace';
+import { detectLanguage, loadGrammarsForLanguages, resetParser } from './grammars';
 import { tryKernelExtractRaw } from './kernel';
 import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
@@ -82,9 +82,7 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
       // codegraph.json extension overrides) and sends it; fall back to detection
       // for older callers / safety.
       const language = msg.language ?? detectLanguage(filePath!, content);
-      // Count the worker's file parse once, whether it uses raw native output
-      // or falls through to the decoded extractor.
-      if (language !== 'unknown' && !isFileLevelOnlyLanguage(language)) traceParse(filePath!);
+      const onParse = createParseTraceOnce(filePath!);
 
       // Kernel deferred-decode fast path: ship the file's tables as flat
       // buffers and decode at the STORE boundary, so the main thread never
@@ -103,7 +101,7 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
             ).some((fw) => !!fw.extract)
           : false;
       if (!frameworksNeedDecode && !(language === 'cpp' && mayDefineCppMacroMethods(content!))) {
-        const raw = tryKernelExtractRaw(filePath!, content!, language);
+        const raw = tryKernelExtractRaw(filePath!, content!, language, onParse);
         if (raw) {
           result = {
             nodes: [],
@@ -117,7 +115,7 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
           };
         }
       }
-      result ??= extractFromSource(filePath!, content!, language, frameworkNames, false);
+      result ??= extractFromSource(filePath!, content!, language, frameworkNames, onParse);
 
       // Periodic parser reset to reclaim WASM heap memory
       const count = (parseCounts.get(language) ?? 0) + 1;

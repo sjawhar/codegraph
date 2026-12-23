@@ -2,7 +2,7 @@ import { appendFileSync } from 'node:fs';
 
 let failedTrace: string | undefined;
 
-export function traceParse(filePath: string): void {
+function traceParse(filePath: string): void {
   const trace = process.env.CODEGRAPH_TRACE_PARSE;
   if (!trace || trace === failedTrace) return;
   try {
@@ -13,8 +13,8 @@ export function traceParse(filePath: string): void {
   }
 }
 
-export function createParseTraceOnce(filePath: string): (() => void) | undefined {
-  if (!process.env.CODEGRAPH_TRACE_PARSE) return undefined;
+export function createParseTraceOnce(filePath: string): (() => void) | null {
+  if (!process.env.CODEGRAPH_TRACE_PARSE) return null;
   let traced = false;
   return () => {
     if (traced) return;

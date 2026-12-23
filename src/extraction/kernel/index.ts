@@ -287,7 +287,8 @@ export interface KernelRawResult {
 export function tryKernelExtractRaw(
   filePath: string,
   source: string,
-  language: Language
+  language: Language,
+  onParse?: (() => void) | null
 ): KernelRawResult | null {
   if (!kernelRoutes(language) || POST_PASSES[language]) return null;
   const kernel = getKernel();
@@ -299,6 +300,7 @@ export function tryKernelExtractRaw(
   if (keepsReExportsAsWritten(source, pre, language)) return null;
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
+    onParse?.();
     const buffers = kernel.extractFile(filePath, pre, language, budgetMs);
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
