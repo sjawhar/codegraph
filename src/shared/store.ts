@@ -101,6 +101,33 @@ export function overlayPath(checkout: SharedCheckout): string {
   return path.join(getCodeGraphDir(checkout.root), overlayName);
 }
 
+export function refusalMarkerPath(overlay: string): string {
+  return `${overlay}.refusal`;
+}
+
+interface RefusalMarker {
+  generation: string;
+  head: string;
+  reason: string;
+}
+
+export function readRefusalMarker(overlay: string): RefusalMarker | null {
+  const filename = refusalMarkerPath(overlay);
+  try {
+    ownedEntry(filename);
+    const marker = JSON.parse(fs.readFileSync(filename, 'utf8')) as Partial<RefusalMarker> | null;
+    if (!marker || !generationName(marker.generation) ||
+        typeof marker.head !== 'string' || !/^(?:[\da-f]{40}|[\da-f]{64})$/.test(marker.head) ||
+        typeof marker.reason !== 'string' || !marker.reason) {
+      throw new SharedIndexError('incompatible', 'Invalid shared refusal marker');
+    }
+    return { generation: marker.generation, head: marker.head, reason: marker.reason };
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
+}
+
 function metadata(connection: DatabaseConnection, schema: 'main' | 'base'): Map<string, string> {
   return new Map(connection.getDb().prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key IN (?, ?, ?, ?)`)
     .all(META.repo, META.generation, META.engine, META.refusal).map((row) => [row.key, row.value]));
@@ -112,22 +139,32 @@ export function openSharedIndex(
 ): { status: SharedIndex; connection: DatabaseConnection | null } {
   const { repoDir, store, repository: { repo } } = checkout;
   const status: SharedIndex = { mode: 'shared', repo, store, generation: null, differences: null, state: 'base-missing' };
-  status.generation = newest(repoDir);
-  if (!status.generation) return { status, connection: null };
   const overlay = overlayPath(checkout);
   let saved: Map<string, string>;
+  let marker: RefusalMarker | null;
   try {
     ownedEntry(path.dirname(overlay), true);
     ownedEntry(overlay);
+    marker = readRefusalMarker(overlay);
+    if (purpose === 'read' && marker) {
+      status.generation = marker.generation;
+      status.state = 'needs-rebase';
+      status.refusal = marker.reason;
+      return { status, connection: null };
+    }
+    status.generation = newest(repoDir);
+    if (!status.generation) return { status, connection: null };
     const db = DatabaseConnection.open(overlay, { readOnly: true });
     try { saved = metadata(db, 'main'); } finally { db.close(); }
   } catch (error) {
     if (!missing(error)) throw error;
-    status.state = 'not-initialized';
+    status.generation ??= newest(repoDir);
+    if (status.generation) status.state = 'not-initialized';
     return { status, connection: null };
   }
   const generation = saved.get(META.generation);
-  if (saved.get(META.repo) !== repo || saved.get(META.engine) !== engineId || !generationName(generation)) {
+  if (saved.get(META.repo) !== repo || saved.get(META.engine) !== engineId || !generationName(generation) ||
+      (marker && marker.generation !== generation)) {
     status.state = 'incompatible';
     return { status, connection: null };
   }
@@ -161,7 +198,7 @@ export function openSharedIndex(
       status.state = 'incompatible';
       return { status, connection: null };
     }
-    const refusal = actual.get(META.refusal);
+    const refusal = (purpose === 'read' ? readRefusalMarker(overlay) : marker)?.reason ?? actual.get(META.refusal);
     if (purpose === 'read' && refusal !== undefined) {
       connection.close();
       status.state = 'needs-rebase';

@@ -165,11 +165,12 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     fs.writeFileSync(path.join(config, 'shared.json'), JSON.stringify({
       store, repositories: [{ repo, defaultBranch: 'main', sourceClone: source }],
     }));
-    const run = (cwd: string, ...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
+    const runWithEnv = (cwd: string, args: string[], extra: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, [cli, ...args], {
       cwd, encoding: 'utf8', timeout: 45_000,
       env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
-        CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: store, CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' },
+        CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: store, CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1', ...extra },
     });
+    const run = (cwd: string, ...args: string[]) => runWithEnv(cwd, args);
     const built = run(source, 'base', 'build', '--repo', repo);
     expect(built.status, built.stderr).toBe(0);
     const parent = path.join(tmp, 'parent');
@@ -224,8 +225,17 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
       const locked = run(unrelated, 'sync');
       expect.soft(locked.status).toBe(1);
       expect.soft(locked.stdout + locked.stderr).toContain(reason);
-      expect.soft(locked.stdout + locked.stderr).toContain('could not persist refusal');
+      const readWhileLocked = run(unrelated, 'query', 'parseToken', '--json');
+      expect(readWhileLocked.status, readWhileLocked.stdout + readWhileLocked.stderr).toBe(1);
+      expect(readWhileLocked.stdout + readWhileLocked.stderr).toContain(reason);
+      expect.soft(readWhileLocked.stdout).not.toContain('"name": "parseToken"');
     } finally { reader.close(); }
+    const marker = `${overlay}.refusal`;
+    expect(JSON.parse(fs.readFileSync(marker, 'utf8'))).toEqual({
+      generation: fs.readFileSync(path.join(store, repo, 'newest'), 'utf8').trim(),
+      head: git('-C', unrelated, 'rev-parse', 'HEAD').trim(),
+      reason: reason.slice('needs-rebase: '.length),
+    });
     const invalidated = run(unrelated, 'sync');
     expect(invalidated.status, invalidated.stdout + invalidated.stderr).toBe(1);
     expect(invalidated.stdout + invalidated.stderr).toContain(reason);
@@ -248,6 +258,34 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     setMetadata(overlay, 'shared_differences', '0');
     const recovered = run(unrelated, 'sync');
     expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
+    expect(fs.existsSync(marker)).toBe(false);
+    fs.mkdirSync(installed);
+    fs.writeFileSync(path.join(installed, 'package.json'), '{"name":"tokenlib"}\n');
+    const failRename = path.join(tmp, 'fail-marker.cjs');
+    fs.writeFileSync(failRename, `const fs = require('node:fs');
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (to.endsWith('.db.refusal')) throw Object.assign(new Error('injected marker rename failure'), { code: 'EIO' });
+  return rename(from, to);
+};
+`);
+    const { db: held } = createDatabase(overlay, { readOnly: true });
+    try {
+      held.exec('BEGIN');
+      expect(held.prepare('SELECT value FROM project_metadata WHERE key = ?').get('shared_differences')).toMatchObject({ value: '0' });
+      const removed = runWithEnv(unrelated, ['sync'], { NODE_OPTIONS: `--require=${failRename}` });
+      expect(removed.status, removed.stdout + removed.stderr).toBe(1);
+      expect(removed.stdout + removed.stderr).toContain(`${reason}; removed the overlay`);
+      expect(fs.existsSync(overlay)).toBe(false);
+      const unavailable = run(unrelated, 'status', '--json');
+      expect(JSON.parse(unavailable.stdout)).toMatchObject({ initialized: false, state: 'not-initialized', differences: null });
+      const staleRead = run(unrelated, 'query', 'parseToken', '--json');
+      expect(staleRead.status).toBe(1);
+      expect(staleRead.stdout + staleRead.stderr).toContain('not-initialized');
+    } finally { held.close(); }
+    const refusedInit = run(unrelated, 'init', '--yes');
+    expect(refusedInit.status).toBe(1);
+    expect(refusedInit.stdout + refusedInit.stderr).toContain(reason);
     const linked = path.join(tmp, 'linked');
     git('worktree', 'add', '--detach', linked, 'HEAD');
     fs.writeFileSync(external, 'export function afterLink() { return 2; }\n');

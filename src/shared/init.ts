@@ -6,10 +6,11 @@ import { QueryBuilder } from '../db/queries';
 import { ReferenceResolver } from '../resolution';
 import { getCodeGraphDir, makeGitignoreLocalOnly } from '../directory';
 import { attachImmutableBase, initializeMasks } from './attachment';
-import type { SharedCheckout } from './config';
-import { fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
+import { git, type SharedCheckout } from './config';
+import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
-import { generationDirectory, openSharedIndex, META, newest, overlayPath, readFailure, readManifest, SharedIndexError } from './store';
+import { generationDirectory, openSharedIndex, META, newest, overlayPath, readFailure, readManifest,
+  readRefusalMarker, refusalMarkerPath, SharedIndexError } from './store';
 
 export function initShared(checkout: SharedCheckout): string {
   const repo = checkout.repository.repo;
@@ -34,6 +35,7 @@ export function initShared(checkout: SharedCheckout): string {
   const unlock = holdCheckoutLock(overlay);
   try {
     if (fs.existsSync(overlay)) return syncLocked(checkout, overlay);
+    clearRefusalMarker(overlay);
     makeGitignoreLocalOnly(checkout.root);
     const finish = holdLock(lease, 'shared');
     try {
@@ -122,16 +124,52 @@ function syncLocked(checkout: SharedCheckout, overlay: string): string {
     }
   } catch (error) {
     if (error instanceof SharedIndexError && error.state === 'needs-rebase' && status.refusal !== error.detail) {
-      try {
-        writeRefusal(overlay, error.detail);
-      } catch (writeError) {
-        throw new SharedIndexError('needs-rebase', `${error.detail}; could not persist refusal: ${String(writeError)}`);
-      }
+      persistRefusal(checkout, overlay, generation, error.detail);
     }
     throw error;
   }
-  if (status.refusal !== undefined) writeRefusal(overlay, null);
+  if (status.refusal !== undefined) {
+    writeRefusal(overlay, null);
+    clearRefusalMarker(overlay);
+  }
   return generation;
+}
+
+function persistRefusal(checkout: SharedCheckout, overlay: string, generation: string, reason: string): void {
+  let sqliteError: unknown;
+  if (!readRefusalMarker(overlay)) {
+    try {
+      writeRefusal(overlay, reason);
+      return;
+    } catch (error) {
+      sqliteError = error;
+    }
+  }
+  try {
+    const head = git(checkout.root, ['rev-parse', 'HEAD']).trim();
+    atomicWrite(refusalMarkerPath(overlay), JSON.stringify({ generation, head, reason }));
+  } catch (markerError) {
+    try {
+      fs.unlinkSync(overlay);
+      fsyncPath(path.dirname(overlay));
+    } catch (unlinkError) {
+      const detail = sqliteError ? `${String(sqliteError)}; ` : '';
+      throw new SharedIndexError('needs-rebase',
+        `${reason}; could not persist refusal: ${detail}${String(markerError)}; could not safely remove overlay: ${String(unlinkError)}`);
+    }
+    throw new SharedIndexError('needs-rebase', `${reason}; removed the overlay because the refusal could not be stored`);
+  }
+}
+
+function clearRefusalMarker(overlay: string): void {
+  const filename = refusalMarkerPath(overlay);
+  try {
+    ownedEntry(filename);
+    fs.unlinkSync(filename);
+    fsyncPath(path.dirname(filename));
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
 }
 
 function writeRefusal(overlay: string, detail: string | null): void {
@@ -155,7 +193,10 @@ export function uninitShared(checkout: SharedCheckout): void {
     ownedEntry(path.dirname(overlay), true);
     ownedEntry(overlay);
     const unlock = holdCheckoutLock(overlay);
-    try { fs.unlinkSync(overlay); } finally { unlock(); }
+    try {
+      fs.unlinkSync(overlay);
+      clearRefusalMarker(overlay);
+    } finally { unlock(); }
   } catch (error) {
     if (!missing(error)) throw error;
   }

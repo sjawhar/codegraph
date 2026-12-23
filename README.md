@@ -571,6 +571,8 @@ The checkout's resolver inputs must also match the base. Shared initialization a
 
 Commands that create, sync, or remove the same shared overlay wait for the current writer. They do not block writes in other checkouts.
 
+If the checkout cannot save a refusal, CodeGraph attempts to remove the overlay so it cannot serve stale results. If the overlay was removed, restore the matching inputs and run `codegraph init`.
+
 `codegraph uninit --force` removes the checkout's overlay, not the base or any pre-existing standalone index. Use CLI commands for a shared checkout; the Model Context Protocol server and viewer do not use shared indexes. Repositories that are not listed keep standalone indexes.
 
 ### `codegraph affected`
