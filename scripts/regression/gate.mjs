@@ -198,7 +198,7 @@ function indexed(build, project, keep) {
   cpSync(project.dir, dir, { recursive: true, filter: (source) => !SKIPPED.test(source.slice(project.dir.length)) });
   const limit = Math.max(STOPPED_FLOOR_SECONDS, (expected.projects[project.id]?.budget ?? 100) * STOPPED_AT_BUDGETS);
   const started = Date.now();
-  const made = run(node, ['-e', INDEX, build, dir], { timeout: limit * 1000, killSignal: 'SIGKILL' });
+  const made = run(node, [...indexRuntimeFlags, '-e', INDEX, build, dir], { timeout: limit * 1000, killSignal: 'SIGKILL' });
   const seconds = (Date.now() - started) / 1000;
   if (made.error?.code === 'ETIMEDOUT' || made.signal === 'SIGKILL') {
     rmSync(dir, { recursive: true, force: true });
@@ -229,6 +229,9 @@ function budgetFor(seconds, kept) {
 // ---------------------------------------------------------------------------------------------
 
 const require = createRequire(import.meta.url);
+// These children call the library, so they do not go through the CLI launcher.
+const { WASM_RUNTIME_FLAGS, NODE_RUNTIME_FLAGS } = require(join(dist, 'extraction', 'wasm-runtime-flags.js'));
+const indexRuntimeFlags = [...WASM_RUNTIME_FLAGS, ...NODE_RUNTIME_FLAGS];
 const { CodeGraph } = require(join(dist, 'index.js'));
 const { ToolHandler } = require(join(dist, 'mcp', 'tools.js'));
 /** The engine's own test of a word written like code (src/mcp/explore-one-symbol.ts). */
@@ -305,7 +308,7 @@ async function answersTo(dir, questions) {
 /** Run a harness on `cases`. What each finished case took, and the case it hung on, if it hung. */
 function watched(script, size, extra, cases, read) {
   return new Promise((done, failed) => {
-    const child = spawn(node, [script, dist, size, ...extra], { env: { ...env, BENCH_CASES: cases.join(',') }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(node, [...indexRuntimeFlags, script, dist, size, ...extra], { env: { ...env, BENCH_CASES: cases.join(',') }, stdio: ['ignore', 'pipe', 'pipe'] });
     const finished = new Map();
     let out = '';
     let err = '';
@@ -345,7 +348,7 @@ async function growth() {
   ];
   for (const [name, extra, read] of harnesses) {
     const script = join(large, name);
-    const listed = run(node, [script, dist, GROWTH_SIZES[0], ...extra], { env: { BENCH_LIST: '1' } });
+    const listed = run(node, [...indexRuntimeFlags, script, dist, GROWTH_SIZES[0], ...extra], { env: { BENCH_LIST: '1' } });
     if (listed.status !== 0) throw new Error(`${name} could not list its cases:\n${listed.stderr}`);
     const cases = listed.stdout.split('\n').filter(Boolean);
     for (const size of GROWTH_SIZES) {

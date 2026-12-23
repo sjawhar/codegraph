@@ -35,6 +35,7 @@ class FakeWorker implements PoolWorker {
   private msgCb?: (m: unknown) => void;
   private errorCb?: (e: Error) => void;
   private exitCb?: (code: number) => void;
+  private readonly readyMessage = Promise.withResolvers<void>();
   alive = true;
   terminated = false;
   exitCode: number | undefined;
@@ -46,12 +47,28 @@ class FakeWorker implements PoolWorker {
   holdsTrimReport = false;
   trims = 0;
   constructor(private behavior: (m: CallMsg) => Action, readyOk: boolean | null = true) {
-    setTimeout(() => { if (this.alive && readyOk !== null) this.emitMessage({ type: 'ready', ok: readyOk }); }, 0);
+    setTimeout(() => {
+      if (!this.alive || readyOk === null) return;
+      this.emitMessage({ type: 'ready', ok: readyOk });
+      this.readyMessage.resolve();
+    }, 0);
   }
   on(event: string, cb: (...args: any[]) => void): void {
     if (event === 'message') this.msgCb = cb;
     else if (event === 'exit') this.exitCb = cb;
     else if (event === 'error') this.errorCb = cb;
+  }
+  waitForExit(): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const onExit = this.exitCb;
+    this.exitCb = (code) => {
+      onExit?.(code);
+      resolve();
+    };
+    return promise;
+  }
+  waitForReadyMessage(): Promise<void> {
+    return this.readyMessage.promise;
   }
   emitMessage(m: unknown): void { this.msgCb?.(m); }
   emitError(): void { this.errorCb?.(new Error('worker failed')); }
@@ -165,15 +182,17 @@ describe('QueryPool', () => {
     const calls = Promise.all(Array.from({ length: 4 }, (_, i) => pool.run('codegraph_search', { i })));
     await sleep(40);
     expect(pool.liveWorkers).toBe(4);
+    const exited = Promise.all(workers.map((worker) => worker.waitForExit()));
     release();
     await calls;
-    await sleep(40);
+    await exited;
 
     expect(pool.liveWorkers).toBe(1);
     expect(workers).toHaveLength(5); // four used isolates replaced by one clean isolate
     expect(workers.slice(0, 4).every((w) => !w.alive)).toBe(true);
     // Each used worker exited by itself on 'close'; none was terminated.
     expect(workers.slice(0, 4).every((w) => w.exitCode === 0 && !w.terminated)).toBe(true);
+    await workers[4]!.waitForReadyMessage();
     expect(pool.ready).toBe(true);
     const again = await pool.run('codegraph_node', { symbol: 's' });
     expect(again.isError).toBeFalsy();
