@@ -36,6 +36,25 @@ export function verifyOverlayReferences(db: SqliteDatabase): void {
     LIMIT 1
   `).get();
   if (broken) throw new Error('An overlay row refers to a hidden or missing input');
+
+  // Start at an overlay key so validation costs only indexed base probes.
+  const duplicate = db.prepare(`
+    SELECT 1 FROM main.files f WHERE EXISTS (SELECT 1 FROM base.files b WHERE b.path = f.path)
+      AND NOT EXISTS (SELECT 1 FROM main.mask_path WHERE path = f.path)
+    UNION ALL SELECT 1 FROM main.nodes n WHERE EXISTS (SELECT 1 FROM base.nodes b WHERE b.id = n.id)
+      AND NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = n.id)
+    UNION ALL SELECT 1 FROM main.edges e WHERE EXISTS (
+      SELECT 1 FROM base.edges b WHERE b.source = e.source AND b.target = e.target AND b.kind = e.kind
+        AND ifnull(b.line, -1) = ifnull(e.line, -1) AND ifnull(b.col, -1) = ifnull(e.col, -1)
+        AND NOT EXISTS (SELECT 1 FROM main.mask_edge WHERE base_id = b.id)
+    ) AND NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id IN (e.source, e.target))
+    UNION ALL SELECT 1 FROM main.object_members o WHERE EXISTS (SELECT 1 FROM base.object_members b WHERE b.owner = o.owner)
+      AND NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = o.owner)
+    UNION ALL SELECT 1 FROM main.synthesis_inputs s WHERE EXISTS (SELECT 1 FROM base.synthesis_inputs b WHERE b.file_path = s.file_path)
+      AND NOT EXISTS (SELECT 1 FROM main.mask_synthesis WHERE file_path = s.file_path)
+    LIMIT 1
+  `).get();
+  if (duplicate) throw new Error('An overlay row duplicates a visible base row');
 }
 
 export function attachBase(db: SqliteDatabase, basePath: string): number | null {

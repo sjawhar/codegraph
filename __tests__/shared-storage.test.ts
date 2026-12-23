@@ -5,7 +5,7 @@ import { expect, test } from 'vitest';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase } from '../src/db/sqlite-adapter';
-import { attachBase, initializeMasks } from '../src/shared/attachment';
+import { attachBase, initializeMasks, verifyOverlayReferences } from '../src/shared/attachment';
 import { holdLock } from '../src/shared/files';
 
 test.each(['0', '00'])('attaches a zero-difference base (%s) read-only without a compound point lookup', (differences) => {
@@ -115,6 +115,8 @@ test('shared file dependencies seek both edge shards without resurrecting masked
         ('masked-caller','target','calls',NULL),
         ('tier-caller','target','calls','{"tier":"network"}'),
         ('suppressed-caller','target','calls',NULL)`);
+      donor.exec(`INSERT INTO files (path, content_hash, language, size, modified_at, indexed_at)
+        VALUES ('target.ts', 'hash', 'typescript', 20, 0, 0)`);
       donor.pragma('journal_mode = DELETE');
       const db = overlay.getDb();
       initializeMasks(db);
@@ -145,6 +147,17 @@ test('shared file dependencies seek both edge shards without resurrecting masked
       expect(queries.getDependencyFilePaths('local-caller.ts')).toEqual(['target.ts']);
       expect(plans.filter(plan => /^SEARCH .*idx_edges_target_kind.*\(target=\?\)/.test(plan))).toHaveLength(4);
       expect(plans.filter(plan => /^SEARCH .*idx_edges_(?:source_kind|identity).*\(source=\?\)/.test(plan))).toHaveLength(2);
+      expect(() => verifyOverlayReferences(db)).not.toThrow();
+      for (const insertion of [
+        "INSERT INTO main.files SELECT * FROM base.files WHERE path = 'target.ts'",
+        "INSERT INTO main.nodes SELECT * FROM base.nodes WHERE id = 'target'",
+        "INSERT INTO main.edges (source,target,kind) VALUES ('base-caller','target','calls')",
+      ]) {
+        expect(() => db.transaction(() => {
+          db.exec(insertion);
+          verifyOverlayReferences(db);
+        })()).toThrow(/duplicates a visible base row/);
+      }
     } finally {
       overlay.close();
       base.close();

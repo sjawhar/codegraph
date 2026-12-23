@@ -59,7 +59,7 @@ export function verifyReplayWitnesses(checkoutRoot: string, db: SqliteDatabase, 
   resolver.initialize();
   for (const witness of witnesses) {
     if (resolver.replayInput(witness) !== witness.answer) {
-      throw new SharedIndexError('needs-rebase', `Resolver input changed during replay: ${witness.input}`);
+      throw new Error(`Resolver input changed during replay: ${witness.input}`);
     }
   }
 }
@@ -71,6 +71,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   const extractedPath = path.join(directory, 'extracted.db');
   const connection = DatabaseConnection.initialize(stageDbPath);
   const db = connection.getDb();
+  let verificationError: unknown;
   try {
     // Only a sealed base can be attached without opening its journal.
     attachImmutableBase(db, baseDbPath);
@@ -100,9 +101,13 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
             return changed.has(file);
           });
         },
-        verifyRead: (file, bytes, stats) => verify(file, bytes, true, stats.size),
+        verifyRead: (file, bytes, stats) => {
+          try { verify(file, bytes, true, stats.size); }
+          catch (error) { verificationError ??= error; throw error; }
+        },
         onParse: options.onParse,
       });
+      if (verificationError !== undefined) throw verificationError;
       if (!result.success || result.filesErrored > 0 || result.filesIndexed + result.filesSkipped !== result.filesDiscovered) {
         throw new SharedIndexError('needs-rebase', `Changed files could not be extracted: ${result.errors[0]?.message ?? 'incomplete parse'}`);
       }
@@ -154,12 +159,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     finishReferences(undefined, { ...referenceWitnesses.stats, ...references.writes });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length);
     phases?.enter('verify-replay-inputs');
-    let witnesses: InputWitness[];
-    try {
-      witnesses = checks.observed();
-    } catch (error) {
-      throw new SharedIndexError('needs-rebase', (error as Error).message);
-    }
+    const witnesses = checks.observed();
     verifyReplayWitnesses(checkoutRoot, logicalDb, witnesses);
     phases?.enter('seal-replay');
     sealReplay(logicalDb);

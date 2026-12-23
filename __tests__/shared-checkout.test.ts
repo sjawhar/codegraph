@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { test, expect } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
+import { AMBIGUOUS_NAME_CEILING } from '../src/resolution/semantic-settings';
 import { holdLock } from '../src/shared/files';
 import { openSharedIndex } from '../src/shared/store';
 
@@ -81,7 +82,7 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Fixture');
     const environment = (shared: boolean) => ({ ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
       CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0',
-      CODEGRAPH_AMBIGUOUS_NAME_CEILING: '2', NO_COLOR: '1' });
+      CODEGRAPH_AMBIGUOUS_NAME_CEILING: String(AMBIGUOUS_NAME_CEILING), NO_COLOR: '1' });
     const run = (shared: boolean, ...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
       cwd: root, encoding: 'utf8', timeout: 45_000, env: environment(shared),
     });
@@ -111,7 +112,7 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     await runContending(root, path.join(tmp, 'sync-tools'), environment(true), ['sync']);
     const otherPolicy = spawnSync(process.execPath, [cli, 'init', '--yes'], {
       cwd: root, encoding: 'utf8', timeout: 45_000,
-      env: { ...environment(true), CODEGRAPH_AMBIGUOUS_NAME_CEILING: '1' },
+      env: { ...environment(true), CODEGRAPH_AMBIGUOUS_NAME_CEILING: AMBIGUOUS_NAME_CEILING === 1 ? '2' : '1' },
     });
     expect(otherPolicy.status, otherPolicy.stdout + otherPolicy.stderr).toBe(1);
     expect(otherPolicy.stdout + otherPolicy.stderr).toContain('incompatible');
@@ -145,6 +146,7 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
       const { connection, status } = openSharedIndex(descriptor, 'verify');
       try {
         expect(status).toMatchObject({ state: 'ready', differences });
+        expect(status.refusal).toBeUndefined();
         expect(connection).not.toBeNull();
         const found = connection!.getDb().prepare('SELECT file_path FROM nodes WHERE name = ?').all('localOnlySymbol');
         expect(found).toEqual(present ? [{ file_path: 'added.ts' }] : []);
@@ -153,6 +155,27 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     readOverlay(1, false);
     const added = path.join(root, 'added.ts');
     fs.writeFileSync(added, 'export function localOnlySymbol() { return 0; }\n');
+    const editBeforePublication = path.join(tmp, 'edit-before-publication.cjs');
+    fs.writeFileSync(editBeforePublication, `
+const fs = require('node:fs');
+const append = fs.appendFileSync;
+fs.appendFileSync = (name, content, ...args) => {
+  if (name === process.env.CODEGRAPH_TRACE_SHARED_PHASES && String(content).includes('"phase":"publication"')) {
+    fs.writeFileSync('racing.ts', 'export function racing() { return 3; }');
+  }
+  return append(name, content, ...args);
+};
+`);
+    const raced = spawnSync(process.execPath, [cli, 'sync'], {
+      cwd: root, encoding: 'utf8', timeout: 45_000, env: {
+        ...environment(true), NODE_OPTIONS: `--require=${editBeforePublication}`,
+        CODEGRAPH_TRACE_SHARED_PHASES: path.join(tmp, 'raced-phases.jsonl'),
+      },
+    });
+    expect(raced.status).toBe(1);
+    expect(raced.stdout + raced.stderr).toContain('Checkout changed during overlay build: racing.ts');
+    readOverlay(1, false);
+    fs.unlinkSync(path.join(root, 'racing.ts'));
     const killBeforePublish = path.join(tmp, 'kill-before-publish.cjs');
     fs.writeFileSync(killBeforePublish, `
 const fs = require('node:fs');

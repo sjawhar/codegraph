@@ -164,7 +164,7 @@ async function publishOverlay(
     const stopHash = startSharedPhase('hashing');
     const changed = firstDifferentInput(delta.snapshot.inputs, snapshot(checkout.root).inputs);
     stopHash();
-    if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout changed during overlay build: ${changed}`);
+    if (changed !== undefined) throw new Error(`Checkout changed during overlay build: ${changed}`);
     if (witnesses) {
       const { db: candidate } = createDatabase(stagedDb, { readOnly: true });
       try {
