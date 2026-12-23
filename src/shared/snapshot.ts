@@ -7,8 +7,22 @@ import { git } from './config';
 import { missing } from './files';
 import { SharedIndexError } from './store';
 
+export type InputFile = [path: string, digest: string];
+
+export function firstDifferentInput(base: readonly InputFile[], checkout: readonly InputFile[]): string | undefined {
+  for (let i = 0; i < Math.max(base.length, checkout.length); i++) {
+    const before = base[i];
+    const after = checkout[i];
+    if (!before) return after?.[0];
+    if (!after) return before[0];
+    if (before[0] !== after[0]) return before[0] < after[0] ? before[0] : after[0];
+    if (before[1] !== after[1]) return before[0];
+  }
+  return undefined;
+}
+
 export interface Snapshot {
-  fingerprint: string;
+  inputs: InputFile[];
   blobs: Map<string, string>;
   paths: string[];
 }
@@ -24,9 +38,11 @@ export function snapshot(root: string): Snapshot {
     const [mode, oid, stage] = row.slice(0, tab).split(' ');
     const file = row.slice(tab + 1);
     if (tab < 0 || !file || !oid) throw new Error('Malformed Git index record in shared checkout');
-    if (stage !== '0') throw new Error(`Unmerged path in shared checkout: ${file}`);
+    if (stage !== '0') throw new SharedIndexError('needs-rebase', `Unmerged path in shared checkout: ${file}`);
     if (mode === '160000') {
-      if (fs.existsSync(path.join(root, file, '.git'))) throw new Error(`Initialized submodule in shared checkout: ${file}`);
+      if (fs.existsSync(path.join(root, file, '.git'))) {
+        throw new SharedIndexError('needs-rebase', `Initialized submodule in shared checkout: ${file}`);
+      }
       entries.set(file, `gitlink:${oid}`);
     } else {
       entries.set(file, 'file');
@@ -36,63 +52,64 @@ export function snapshot(root: string): Snapshot {
   for (const file of git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0')) {
     if (file && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
   }
-  const scope = scanDirectory(root).sort();
+  const scope = new Set(scanDirectory(root));
   for (const file of scope) if (!entries.has(file)) entries.set(file, 'file');
 
-  const digest = createHash('sha256');
   const buffer = Buffer.allocUnsafe(128 * 1024);
+  const inputs: InputFile[] = [];
+  const paths: string[] = [];
   for (const file of [...entries.keys()].sort()) {
-    const filename = path.join(root, file);
-    const kind = entries.get(file);
-    digest.update(file).update('\0');
-    if (kind !== 'file') {
-      digest.update(`${kind}\0`);
-      continue;
-    }
-    let sourcePath = filename;
-    let stat: fs.Stats;
-    try {
-      stat = fs.lstatSync(filename);
-      if (stat.isSymbolicLink()) {
-        digest.update('link\0').update(fs.readlinkSync(filename, { encoding: 'buffer' })).update('\0');
-        sourcePath = fs.realpathSync(filename);
-        stat = fs.lstatSync(sourcePath);
-        if (stat.isDirectory()) {
-          const relative = path.relative(root, sourcePath);
-          if (relative === '..' || relative.startsWith('../') ||
-              relative.split(path.sep).some((part) => part === '.git' || isCodeGraphDataDir(part))) {
-            throw new SharedIndexError('needs-rebase', `Directory link leaves the shared input tree: ${file}`);
-          }
-          digest.update(`directory:${relative}\0`);
-          continue;
-        }
-      }
-    } catch (error) {
-      if (!missing(error)) throw error;
-      digest.update('missing\0');
-      continue;
-    }
-    if (!stat.isFile()) throw new Error(`Non-regular file in shared checkout: ${file}`);
-    const fd = fs.openSync(sourcePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    try {
-      const before = fs.fstatSync(fd);
-      if (!before.isFile() || before.ino !== stat.ino || before.dev !== stat.dev) {
-        throw new Error(`File changed during shared snapshot: ${file}`);
-      }
-      digest.update(`file:${before.size}\0`);
-      let cursor = 0;
-      while (cursor < before.size) {
-        const length = fs.readSync(fd, buffer, 0, Math.min(buffer.length, before.size - cursor), null);
-        if (!length) throw new Error(`File changed during shared snapshot: ${file}`);
-        digest.update(buffer.subarray(0, length));
-        cursor += length;
-      }
-      const after = fs.fstatSync(fd);
-      if (after.ctimeMs !== before.ctimeMs || after.size !== before.size) throw new Error(`File changed during shared snapshot: ${file}`);
-    } finally {
-      fs.closeSync(fd);
-    }
+    const kind = entries.get(file)!;
+    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer)]);
+    if (kind === 'file') paths.push(file);
   }
-  digest.update('\0scope\0').update(scope.join('\0'));
-  return { fingerprint: digest.digest('hex'), blobs, paths: [...entries].filter(([, kind]) => kind === 'file').map(([file]) => file) };
+  return { inputs, blobs, paths };
+}
+
+function hashEntry(root: string, file: string, kind: string, indexed: boolean, buffer: Buffer): string {
+  const digest = createHash('sha256').update(indexed ? 'indexed\0' : 'not-indexed\0');
+  if (kind !== 'file') return digest.update(`${kind}\0`).digest('hex');
+  const filename = path.join(root, file);
+  let sourcePath = filename;
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(filename);
+    if (stat.isSymbolicLink()) {
+      digest.update('link\0').update(fs.readlinkSync(filename, { encoding: 'buffer' })).update('\0');
+      sourcePath = fs.realpathSync(filename);
+      stat = fs.lstatSync(sourcePath);
+      if (stat.isDirectory()) {
+        const relative = path.relative(root, sourcePath);
+        if (relative === '..' || relative.startsWith('../') ||
+            relative.split(path.sep).some((part) => part === '.git' || isCodeGraphDataDir(part))) {
+          throw new SharedIndexError('needs-rebase', `Directory link leaves the shared input tree: ${file}`);
+        }
+        return digest.update(`directory:${relative}\0`).digest('hex');
+      }
+    }
+  } catch (error) {
+    if (!missing(error)) throw error;
+    return digest.update('missing\0').digest('hex');
+  }
+  if (!stat.isFile()) throw new Error(`Non-regular file in shared checkout: ${file}`);
+  const fd = fs.openSync(sourcePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile() || before.ino !== stat.ino || before.dev !== stat.dev) {
+      throw new Error(`File changed during shared snapshot: ${file}`);
+    }
+    digest.update(`file:${before.size}\0`);
+    let cursor = 0;
+    while (cursor < before.size) {
+      const length = fs.readSync(fd, buffer, 0, Math.min(buffer.length, before.size - cursor), null);
+      if (!length) throw new Error(`File changed during shared snapshot: ${file}`);
+      digest.update(buffer.subarray(0, length));
+      cursor += length;
+    }
+    const after = fs.fstatSync(fd);
+    if (after.ctimeMs !== before.ctimeMs || after.size !== before.size) throw new Error(`File changed during shared snapshot: ${file}`);
+    return digest.digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
 }

@@ -133,6 +133,25 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     }
     const accepted = run(unrelated, 'init', '--yes');
     expect(accepted.status, accepted.stdout + accepted.stderr).toBe(0);
+    const installed = path.join(unrelated, 'node_modules', 'tokenlib');
+    fs.mkdirSync(installed);
+    fs.writeFileSync(path.join(installed, 'package.json'), '{"name":"tokenlib"}\n');
+    const invalidated = run(unrelated, 'sync');
+    const reason = 'needs-rebase: Resolver input differs from the base: caller.ts (tokenlib)';
+    expect(invalidated.status, invalidated.stdout + invalidated.stderr).toBe(1);
+    expect(invalidated.stdout + invalidated.stderr).toContain(reason);
+    const read = run(unrelated, 'query', 'parseToken', '--json');
+    expect(read.status, read.stdout + read.stderr).toBe(1);
+    expect(read.stdout + read.stderr).toContain(reason);
+    const repeated = run(unrelated, 'init', '--yes');
+    expect(repeated.status, repeated.stdout + repeated.stderr).toBe(1);
+    expect(repeated.stdout + repeated.stderr).toContain(reason);
+    const state = run(unrelated, 'status', '--json');
+    expect(JSON.parse(state.stdout)).toMatchObject({ initialized: false, state: 'needs-rebase', differences: null });
+    expect(JSON.parse(state.stdout).refusal).toBe(reason.slice('needs-rebase: '.length));
+    fs.rmSync(installed, { recursive: true });
+    const recovered = run(unrelated, 'sync');
+    expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
     const linked = path.join(tmp, 'linked');
     git('worktree', 'add', '--detach', linked, 'HEAD');
     fs.writeFileSync(external, 'export function afterLink() { return 2; }\n');

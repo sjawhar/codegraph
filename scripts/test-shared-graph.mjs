@@ -529,15 +529,27 @@ function main() {
       const changed = source.toString('utf8').replaceAll('fixtureAnchor', 'changedAnchor');
       assert(changed !== source.toString('utf8'), 'control must change the indexed symbol');
       writeFileSync(edited, changed);
+      const beforeSync = run(cli, args, arms[2]);
+      assert.deepEqual(beforeSync.stdout, before.stdout, 'an edit not yet verified by sync still uses the last graph');
       const refusal = run(cli, ['sync'], arms[2], { permitFailure: true });
       assert.equal(refusal.status, 1);
-      assert.match(`${refusal.stdout}${refusal.stderr}`, /needs-rebase/);
-      const after = run(cli, args, arms[2]);
-      assert.deepEqual(after.stdout, before.stdout, 'read after refused sync must retain the last shared graph');
-      assert.deepEqual(after.stderr, before.stderr);
+      const reason = 'needs-rebase: Checkout input differs from the base: src/core.ts';
+      assert(`${refusal.stdout}${refusal.stderr}`.includes(reason));
+      const after = run(cli, args, arms[2], { permitFailure: true });
+      assert.equal(after.status, 1);
+      assert(`${after.stdout}${after.stderr}`.includes(reason));
+      const refusedStatus = JSON.parse(run(cli, ['status', '--json'], arms[2]).stdout);
+      assert.equal(refusedStatus.state, 'needs-rebase');
+      assert.equal(refusedStatus.differences, null);
+      assert.equal(refusedStatus.refusal, 'Checkout input differs from the base: src/core.ts');
     } finally {
       writeFileSync(edited, source);
     }
+    run(cli, ['sync'], arms[2]);
+    const recovered = run(cli, args, arms[2]);
+    assert.deepEqual(recovered.stdout, before.stdout);
+    assert.deepEqual(recovered.stderr, before.stderr);
+    assert.equal(JSON.parse(run(cli, ['status', '--json'], arms[2]).stdout).state, 'ready');
     checkClean();
   }
 }

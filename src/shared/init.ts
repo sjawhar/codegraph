@@ -1,14 +1,15 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseConnection } from '../db';
+import { createDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
 import { ReferenceResolver } from '../resolution';
 import { getCodeGraphDir, makeGitignoreLocalOnly } from '../directory';
 import { attachImmutableBase, initializeMasks } from './attachment';
 import type { SharedCheckout } from './config';
 import { fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
-import { snapshot } from './snapshot';
-import { generationDirectory, META, newest, openSharedIndex, overlayPath, readFailure, readManifest, SharedIndexError } from './store';
+import { firstDifferentInput, snapshot } from './snapshot';
+import { generationDirectory, locateSharedIndex, META, newest, overlayPath, readFailure, readManifest, SharedIndexError } from './store';
 
 export function initShared(checkout: SharedCheckout): string {
   const repo = checkout.repository.repo;
@@ -61,8 +62,9 @@ export function initShared(checkout: SharedCheckout): string {
 function verifyInputs(checkout: SharedCheckout, generation: string): void {
   const manifest = readManifest(checkout.repoDir, generation);
   if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
-  if (snapshot(checkout.root).fingerprint !== manifest.extractionInputs) {
-    throw new SharedIndexError('needs-rebase', 'Checkout inputs differ from its base; this shared index supports only unchanged checkouts');
+  const changed = firstDifferentInput(manifest.extractionInputs, snapshot(checkout.root).inputs);
+  if (changed !== undefined) {
+    throw new SharedIndexError('needs-rebase', `Checkout input differs from the base: ${changed}`);
   }
   if (manifest.resolutionInputs.length) {
     const database = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
@@ -81,12 +83,46 @@ function verifyInputs(checkout: SharedCheckout, generation: string): void {
 }
 
 export function syncShared(checkout: SharedCheckout): string {
-  const { status, connection } = openSharedIndex(checkout);
-  if (!connection || status.generation === null) throw readFailure(status);
+  const overlay = overlayPath(checkout);
   try {
-    verifyInputs(checkout, status.generation);
-    return status.generation;
-  } finally { connection.close(); }
+    ownedEntry(path.dirname(overlay), true);
+    ownedEntry(overlay);
+  } catch (error) {
+    if (missing(error)) throw readFailure(locateSharedIndex(checkout).status);
+    throw error;
+  }
+  const unlock = holdLock(path.join(path.dirname(overlay), 'shared-init.lock'), true);
+  try {
+    const { status, base } = locateSharedIndex(checkout);
+    if (!base || status.generation === null) throw readFailure(status);
+    const release = holdLock(path.join(path.dirname(base), 'lease'), false);
+    try {
+      try {
+        verifyInputs(checkout, status.generation);
+      } catch (error) {
+        if (error instanceof SharedIndexError && error.state === 'needs-rebase' && status.refusal !== error.detail) {
+          writeRefusal(overlay, error.detail);
+        }
+        throw error;
+      }
+      if (status.refusal !== undefined) writeRefusal(overlay, null);
+      return status.generation;
+    } finally { release(); }
+  } finally { unlock(); }
+}
+
+function writeRefusal(overlay: string, detail: string | null): void {
+  ownedEntry(overlay);
+  const { db } = createDatabase(overlay);
+  try {
+    if (detail === null) {
+      db.prepare('DELETE FROM project_metadata WHERE key = ?').run(META.refusal);
+    } else {
+      db.prepare(`INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+        .run(META.refusal, detail, Date.now());
+    }
+  } finally { db.close(); }
 }
 
 export function uninitShared(checkout: SharedCheckout): void {
@@ -94,7 +130,8 @@ export function uninitShared(checkout: SharedCheckout): void {
   try {
     ownedEntry(path.dirname(overlay), true);
     ownedEntry(overlay);
-    fs.unlinkSync(overlay);
+    const unlock = holdLock(path.join(path.dirname(overlay), 'shared-init.lock'), true);
+    try { fs.unlinkSync(overlay); } finally { unlock(); }
   } catch (error) {
     if (!missing(error)) throw error;
   }

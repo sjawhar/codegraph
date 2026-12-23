@@ -10,7 +10,7 @@ import { PROJECT_CONFIG_FILENAME } from '../project-config';
 import { readRegularFileSync } from '../file-limits';
 import { checkoutOrigin, git, readSharedConfig } from './config';
 import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './files';
-import { snapshot } from './snapshot';
+import { firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
 import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
@@ -113,7 +113,8 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       delete process.env[RECORD_SHARED_INPUTS];
       const resolutionInputs = readInputRecording(buildState);
       const after = snapshot(source);
-      if (before.fingerprint !== after.fingerprint) throw new Error('Private base source changed during its build');
+      const changed = firstDifferentInput(before.inputs, after.inputs);
+      if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
       const { db } = createDatabase(workingDb);
       let files: BaseManifest['files'];
       try {
@@ -133,7 +134,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       } finally { db.close(); }
       const manifest: BaseManifest = {
         repo, generation, parent: null, commit, tree: git(source, ['rev-parse', 'HEAD^{tree}']).trim(), engine,
-        extractionInputs: after.fingerprint, resolutionInputs, files,
+        extractionInputs: after.inputs, resolutionInputs, files,
       };
       const database = path.join(staged, 'codegraph.db');
       fs.renameSync(workingDb, database);
