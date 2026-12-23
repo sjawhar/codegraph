@@ -33,16 +33,22 @@ export function assertObservedReuse(phases, label) {
   return { reused, invalidated, resolved };
 }
 
-function collectProfile(run, scratch, label, cli, arm, shared) {
+function collectProfile(run, scratch, label, cli, arm, shared, traceWitnesses = false) {
   const trace = join(scratch, `${label}.phases.jsonl`);
   const io = join(scratch, `${label}.io`);
   writeFileSync(trace, '', { flag: 'wx' });
   const env = { ...arm.env, CODEGRAPH_TRACE_SHARED_PHASES: trace };
+  if (traceWitnesses) env.CODEGRAPH_TRACE_REFERENCE_WITNESS = '1';
   if (!shared) Object.assign(env, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, CODEGRAPH_SYNTH_TIMINGS: 'all' });
   // Linux folds waited children's I/O into the shell's counters. Read after the
   // wait, while the PID still exists; nothing else in this shell writes files.
   const result = run('sh', ['-c', 'output=$1; shift; "$@"; rc=$?; cat /proc/$$/io > "$output"; exit "$rc"',
     'measure-codegraph', io, cli, 'sync'], { ...arm, env });
+  if (traceWitnesses) {
+    for (const line of result.stderr.toString().split('\n')) {
+      if (line.startsWith('[reference-witness] ')) console.log(`${label} ${line}`);
+    }
+  }
   const writeBytes = Number(/^write_bytes: (\d+)$/m.exec(readFileSync(io, 'utf8'))?.[1]);
   const text = readFileSync(trace, 'utf8');
   assert(text && text.endsWith('\n'), `UNKNOWN: ${label} produced no complete phase trace`);
@@ -145,7 +151,7 @@ export function runPerformance(ctx) {
       const edited = paths.slice(0, n);
       if (measureFirst) {
         applyEdits(checkout, edited, 'profile');
-        const overlay = collectProfile(run, scratch, `${kind}-${n}-shared`, cli, shared, true);
+        const overlay = collectProfile(run, scratch, `${kind}-${n}-shared`, cli, shared, true, requireReuse && n === 1);
         const referenceReuse = requireReuse && n === 1
           ? assertObservedReuse(overlay.phases, `${kind}-${n}-shared`) : undefined;
         if (referenceReuse) console.log(`reference reuse ${JSON.stringify(referenceReuse)}`);
