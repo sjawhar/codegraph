@@ -434,10 +434,7 @@ That's it — your agent will use CodeGraph tools automatically when a `.codegra
 <details>
 <summary><strong>Manual Setup (Alternative)</strong></summary>
 
-**Install globally:**
-```bash
-npm install -g @colbymchenry/codegraph
-```
+Install a fork archive as in [Get Started](#get-started), and put its `bin/` directory on your `PATH`.
 
 **Add to `~/.claude.json`:**
 ```json
