@@ -12,11 +12,10 @@ const bash = windows
 const recipe = fs.readFileSync(path.resolve('scripts/build-bundle.sh'), 'utf8');
 // Execute the release recipe itself, without downloading Node or rebuilding the UI.
 const launcherRecipe = recipe.slice(recipe.indexOf('# 4. Vendored'), recipe.indexOf('# 5. Archive'));
-const archiveRecipe = recipe.slice(recipe.indexOf('# 5. Archive'));
 const roots: string[] = [];
 const env = { ...process.env, CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', CODEGRAPH_NO_PROMPT_HOOK: '1' };
 
-function shell(script: string, args: string[] = [], extraEnv: NodeJS.ProcessEnv = {}, input?: string) {
+function shell(script: string, args: string[] = [], extraEnv: NodeJS.ProcessEnv = {}) {
   // A file avoids Windows command-line quoting altering the recipe's printf
   // escapes or our argument fixtures before Bash even reads them.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shell-'));
@@ -25,28 +24,19 @@ function shell(script: string, args: string[] = [], extraEnv: NodeJS.ProcessEnv 
   const quote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
   fs.writeFileSync(file, `set -- ${args.map(quote).join(' ')}\n${script}`);
   return spawnSync(bash, ['--noprofile', '--norc', file], {
-    encoding: 'utf8', timeout: 30_000, env: { ...env, ...extraEnv }, input,
+    encoding: 'utf8', timeout: 30_000, env: { ...env, ...extraEnv },
   });
 }
 
-function stage(osfam = windows ? 'win32' : process.platform) {
+function stage() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph bundle space '));
   roots.push(root);
-  const bundle = path.join(root, `codegraph-${osfam}-x64`);
+  const bundle = path.join(root, `codegraph-${process.platform}-x64`);
   fs.mkdirSync(path.join(bundle, 'bin'), { recursive: true });
   fs.mkdirSync(path.join(bundle, 'lib/dist/bin'), { recursive: true });
-  const convert = windows ? '$(cygpath -u "$1")' : '$1';
-  const node = windows ? '$(cygpath -u "$2")' : '$2';
-  const result = shell(`set -eu\nSTAGE="${convert}"\nNODE_BIN="${node}"\nOSFAM="$3"\n${launcherRecipe}`, [bundle, process.execPath, osfam]);
+  const result = shell(`set -eu\nSTAGE="$1"\nNODE_BIN="$2"\n${launcherRecipe}`, [bundle, process.execPath]);
   expect(result.status, result.stderr || String(result.error)).toBe(0);
-  return { root, bundle };
-}
-
-function invoke(bundle: string, command: string, args: string[] = [], extraEnv: NodeJS.ProcessEnv = {}, input?: string) {
-  const convert = windows ? '$(cygpath -u "$1")' : '$1';
-  // Exclude system Node: execution must use the runtime in the bundle.
-  return shell(`STAGE="${convert}"\nshift\nPATH="$STAGE/bin:/usr/bin:/bin"\nexport PATH\n${command}`,
-    [bundle, ...args], extraEnv, input);
+  return bundle;
 }
 
 function probe(bundle: string) {
@@ -60,13 +50,15 @@ process.exit(23);
 function checkForwarding(bundle: string) {
   probe(bundle);
   const args = ['two words', '', 'quote"value', "single'value", '$literal', '*.ts', 'a&b'];
-  const result = invoke(bundle, 'codegraph "$@"', args, { CODEGRAPH_HOST_PPID: '12345' });
+  // Exclude system Node: execution must use the runtime in the bundle.
+  const result = shell('export PATH="$1/bin:/usr/bin:/bin"\nshift\ncodegraph "$@"',
+    [bundle, ...args], { CODEGRAPH_HOST_PPID: '12345' });
   expect(result.status, result.stderr).toBe(23);
   const output = JSON.parse(result.stdout);
   expect(output.args).toEqual(args);
   expect(output.flags).toEqual(['--liftoff-only', '--disable-warning=ExperimentalWarning', '--max-semi-space-size=16']);
   expect(output.host).toBe('12345');
-  expect(fs.realpathSync(output.exe)).toBe(fs.realpathSync(path.join(bundle, windows ? 'node.exe' : 'node')));
+  expect(fs.realpathSync(output.exe)).toBe(fs.realpathSync(path.join(bundle, 'node')));
 }
 
 afterEach(() => {
@@ -75,74 +67,13 @@ afterEach(() => {
 
 describe('bundled launchers (#1278)', () => {
   it.runIf(!windows)('preserves POSIX arguments, exit status, runtime flags and host PID', () => {
-    checkForwarding(stage().bundle);
+    checkForwarding(stage());
   });
 
-  it.runIf(windows)('runs from Git Bash in a spaced path and forwards arguments, exit status, flags and host PID', () => {
-    checkForwarding(stage().bundle);
-  });
-
-  // Some agent harnesses turn Git Bash's path conversion off for the terminal
-  // they give the agent. node.exe then received the launcher's /c/... path to
-  // codegraph.js as is, read it as C:\c\..., and failed with MODULE_NOT_FOUND.
-  it.runIf(windows)('runs from Git Bash with path conversion turned off (#3464)', () => {
-    const { bundle } = stage();
-    probe(bundle);
-    const result = invoke(bundle, 'codegraph "$@"', ['--version', 'two words'], {
-      MSYS_NO_PATHCONV: '1',
-      MSYS2_ARG_CONV_EXCL: '*',
-    });
-    expect(result.stderr).not.toContain('Cannot find module');
-    expect(result.status, result.stderr).toBe(23);
-    expect(JSON.parse(result.stdout).args).toEqual(['--version', 'two words']);
-  });
-
-  it.runIf(windows)('runs the real CLI and prompt hook in Git Bash, and keeps cmd and PowerShell working', () => {
-    const { bundle } = stage();
-    fs.rmSync(path.join(bundle, 'lib/dist'), { recursive: true });
-    fs.symlinkSync(path.resolve('dist'), path.join(bundle, 'lib/dist'), 'junction');
-    const version = require('../package.json').version;
-    const result = invoke(bundle, 'codegraph --version');
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.trim()).toBe(version);
-    const hook = invoke(bundle, 'codegraph prompt-hook', [], {}, '{"prompt":"test"}\n');
-    expect(hook.status, hook.stderr).toBe(0);
-    // The same with Git Bash's path conversion turned off (#3464).
-    const noConversion = { MSYS_NO_PATHCONV: '1', MSYS2_ARG_CONV_EXCL: '*' };
-    const unconverted = invoke(bundle, 'codegraph --version', [], noConversion);
-    expect(unconverted.status, unconverted.stderr).toBe(0);
-    expect(unconverted.stdout.trim()).toBe(version);
-    const unconvertedHook = invoke(bundle, 'codegraph prompt-hook', [], noConversion, '{"prompt":"test"}\n');
-    expect(unconvertedHook.status, unconvertedHook.stderr).toBe(0);
-    const bin = path.join(bundle, 'bin');
-    for (const [exe, args] of [
-      ['cmd.exe', ['/d', '/s', '/c', 'codegraph --version']],
-      ['powershell.exe', ['-NoProfile', '-Command', 'codegraph --version']],
-    ] as const) {
-      const control = spawnSync(exe, [...args], {
-        cwd: bin, encoding: 'utf8', timeout: 30_000,
-        env: {
-          ...Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== 'path')),
-          Path: `${bin};${process.env.Path || process.env.PATH}`,
-        },
-      });
-      expect(control.status, control.stderr).toBe(0);
-      expect(control.stdout.trim(), exe).toBe(version);
-    }
-  });
-
-  it.runIf(!windows).each(['x64', 'arm64'])('ships both launchers in the Windows %s archive', (arch) => {
-    const { root, bundle } = stage('win32');
-    const target = `win32-${arch}`;
-    if (arch !== 'x64') fs.renameSync(bundle, path.join(root, `codegraph-${target}`));
-    const result = shell(`set -eu\nWORK="$1"\nOUT="$1/release"\nOSFAM=win32\nTARGET="$2"\n${archiveRecipe}`, [root, target]);
-    expect(result.status, result.stderr).toBe(0);
-    const list = spawnSync('unzip', ['-Z1', path.join(root, 'release', `codegraph-${target}.zip`)], { encoding: 'utf8' });
-    expect(list.status, list.stderr).toBe(0);
-    const entries = list.stdout.split('\n');
-    for (const file of ['bin/codegraph', 'bin/codegraph.cmd', 'node.exe']) {
-      expect(entries).toContain(`codegraph-${target}/${file}`);
-    }
+  it('refuses a Windows bundle before using external tools', () => {
+    const result = shell('PATH=/nonexistent "$BASH" scripts/build-bundle.sh win32-x64');
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr.trim()).toBe('[bundle] unsupported fork release target: win32-x64');
   });
 });
 
@@ -191,7 +122,7 @@ describe('bundled Node security release (#2780)', () => {
     const result = shell(`set -euo pipefail
 WORK="${arg(1)}"
 SITE="${arg(2)}"
-TARGET=linux-x64 OSFAM=linux ARCH=x64 NODE_VERSION=v24.22.1
+TARGET=linux-x64 NODE_VERSION=v24.22.1
 curl() {
   local url='' out=''
   while [ $# -gt 0 ]; do

@@ -6,7 +6,7 @@
 #     node-version:  e.g. v24.22.1 (default below; pin for reproducible builds)
 #
 # Output:
-#   unix:    release/codegraph-<target>.tar.gz   (launcher: bin/codegraph)
+#   release/codegraph-<target>.tar.gz (launcher: bin/codegraph)
 set -euo pipefail
 
 TARGET="${1:?usage: build-bundle.sh <target> [node-version]}"
@@ -16,11 +16,7 @@ case "$TARGET" in
 esac
 # The release workflow passes no version, so this default is the Node every
 # release bundles. Keep it on 24.x (the CLI refuses Node 25+) and at 24.22.1 or
-# later. 24.22.1 is Node's October 2026 security release (issue #2780). Before
-# 24.20.0, Node 24 can abort on Windows just as the process exits, after its
-# work is done, with 0xC0000409 and "Assertion failed: !(handle->flags &
-# UV_HANDLE_CLOSING), file src\win\async.c" (nodejs/node#56645, fixed by
-# nodejs/node#61999; issue #2617).
+# later for the security fixes in that Node release.
 NODE_VERSION="${2:-v24.22.1}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,22 +24,14 @@ OUT="$ROOT/release"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-ARCH="${TARGET##*-}"   # x64 | arm64
-OSFAM="${TARGET%-*}"   # darwin | linux | win32
-
 echo "[bundle] target=${TARGET} node=${NODE_VERSION}"
 
 # 1. Download + extract the official Node runtime for the target platform. The
 #    archive must match the SHA-256 that nodejs.org publishes for the release
 #    before anything is unpacked, so a bundle ships exactly that release's
 #    official build, never a truncated or substituted download (issue #2780).
-if [ "$OSFAM" = "win32" ]; then
-  NODE_DIST="node-${NODE_VERSION}-win-${ARCH}"
-  NODE_ARCHIVE="${NODE_DIST}.zip"
-else
-  NODE_DIST="node-${NODE_VERSION}-${TARGET}"
-  NODE_ARCHIVE="${NODE_DIST}.tar.gz"
-fi
+NODE_DIST="node-${NODE_VERSION}-${TARGET}"
+NODE_ARCHIVE="${NODE_DIST}.tar.gz"
 NODE_URL="https://nodejs.org/dist/${NODE_VERSION}/${NODE_ARCHIVE}"
 echo "[bundle] downloading ${NODE_URL}"
 curl -fsSL "$NODE_URL" -o "$WORK/$NODE_ARCHIVE"
@@ -59,17 +47,8 @@ if [ -z "$EXPECTED_SHA" ] || [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
   exit 1
 fi
 echo "[bundle] verified ${NODE_ARCHIVE} against nodejs.org's SHASUMS256.txt (sha256 ${ACTUAL_SHA})"
-if [ "$OSFAM" = "win32" ]; then
-  if command -v unzip >/dev/null 2>&1; then
-    unzip -q "$WORK/$NODE_ARCHIVE" -d "$WORK"
-  else
-    tar -xf "$WORK/$NODE_ARCHIVE" -C "$WORK"   # bsdtar can read zip
-  fi
-  NODE_BIN="$WORK/${NODE_DIST}/node.exe"
-else
-  tar -xzf "$WORK/$NODE_ARCHIVE" -C "$WORK"
-  NODE_BIN="$WORK/${NODE_DIST}/bin/node"
-fi
+tar -xzf "$WORK/$NODE_ARCHIVE" -C "$WORK"
+NODE_BIN="$WORK/${NODE_DIST}/bin/node"
 [ -f "$NODE_BIN" ] || { echo "[bundle] error: node binary not found ($NODE_BIN)" >&2; exit 1; }
 
 # 2. Build the app (compiled JS + copied wasm/schema assets).
@@ -119,27 +98,8 @@ bash "$ROOT/scripts/build-fts-scorer.sh" "$TARGET" "$STAGE/lib/dist/db"
 #
 # `--max-semi-space-size=16`: V8's space for new objects at Node 22's size, in
 # every thread; see NODE_RUNTIME_FLAGS in the same file.
-if [ "$OSFAM" = "win32" ]; then
-  cp "$NODE_BIN" "$STAGE/node.exe"
-  printf '@"%%~dp0..\\node.exe" --liftoff-only --disable-warning=ExperimentalWarning --max-semi-space-size=16 "%%~dp0..\\lib\\dist\\bin\\codegraph.js" %%*\r\n' \
-    > "$STAGE/bin/codegraph.cmd"
-  # Git Bash (including Claude Code hooks) does not resolve .cmd via PATHEXT.
-  cat > "$STAGE/bin/codegraph" <<'LAUNCH'
-#!/bin/sh
-DIR="$(cd "$(dirname "$0")/.." && pwd)"
-# node.exe is a native program, so hand it a Windows path. Git Bash rewrites a
-# /c/... argument only while path conversion is on, and a terminal with
-# MSYS_NO_PATHCONV=1 or MSYS2_ARG_CONV_EXCL=* turns it off (#3464).
-JS="$DIR/lib/dist/bin/codegraph.js"
-if command -v cygpath >/dev/null 2>&1; then JS="$(cygpath -w "$JS")"; fi
-# Preserve an inherited CODEGRAPH_HOST_PPID; do not replace it with MSYS's
-# $PPID, which is not a native Windows PID usable by the orphan watchdog.
-exec "$DIR/node.exe" --liftoff-only --disable-warning=ExperimentalWarning --max-semi-space-size=16 "$JS" "$@"
-LAUNCH
-  chmod +x "$STAGE/bin/codegraph"
-else
-  cp "$NODE_BIN" "$STAGE/node"
-  cat > "$STAGE/bin/codegraph" <<'LAUNCH'
+cp "$NODE_BIN" "$STAGE/node"
+cat > "$STAGE/bin/codegraph" <<'LAUNCH'
 #!/bin/sh
 # Resolve symlinks (e.g. the ~/.local/bin/codegraph link install.sh creates) so
 # we find the real bundle dir, not the symlink's location.
@@ -163,18 +123,11 @@ export CODEGRAPH_HOST_PPID
 # --max-semi-space-size=16: V8's space for new objects at Node 22's size.
 exec "$DIR/node" --liftoff-only --disable-warning=ExperimentalWarning --max-semi-space-size=16 "$DIR/lib/dist/bin/codegraph.js" "$@"
 LAUNCH
-  chmod +x "$STAGE/bin/codegraph"
-fi
+chmod +x "$STAGE/bin/codegraph"
 
-# 5. Archive (.zip for Windows, .tar.gz otherwise).
+# 5. Archive.
 mkdir -p "$OUT"
-if [ "$OSFAM" = "win32" ]; then
-  ARCHIVE="$OUT/codegraph-${TARGET}.zip"
-  rm -f "$ARCHIVE"
-  ( cd "$WORK" && zip -rqX "$ARCHIVE" "codegraph-${TARGET}" )
-else
-  ARCHIVE="$OUT/codegraph-${TARGET}.tar.gz"
-  # --no-xattrs: don't embed macOS xattrs that make GNU tar warn on Linux.
-  tar --no-xattrs -czf "$ARCHIVE" -C "$WORK" "codegraph-${TARGET}"
-fi
+ARCHIVE="$OUT/codegraph-${TARGET}.tar.gz"
+# --no-xattrs: don't embed macOS xattrs that make GNU tar warn on Linux.
+tar --no-xattrs -czf "$ARCHIVE" -C "$WORK" "codegraph-${TARGET}"
 echo "[bundle] wrote ${ARCHIVE} ($(du -h "$ARCHIVE" | cut -f1))"
