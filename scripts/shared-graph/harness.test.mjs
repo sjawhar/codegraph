@@ -18,3 +18,18 @@ test('performance mode refuses to substitute the candidate binary for stock', ()
   assert.equal(run.status, 1);
   assert.match(run.stderr, /UNKNOWN: performance requires --stock-cli/);
 });
+
+test('generation filtering is restricted to c-r9 acceptance and accepts only named generations', () => {
+  for (const [args, expected] of [
+    [['--sync-generation', 'newest'], /--sync-generation requires --performance without --measure-first/],
+    [['--performance', '--stock-cli', '/not-opened', '--measure-first', '--sync-generation', 'old-pinned'],
+      /--sync-generation requires --performance without --measure-first/],
+    [['--performance', '--stock-cli', '/not-opened', '--sync-generation', 'unknown'],
+      /--sync-generation must be newest or old-pinned/],
+  ]) {
+    const run = spawnSync(process.execPath, [harness, '--cli', '/not-opened', ...args], { encoding: 'utf8' });
+    assert.ifError(run.error);
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, expected);
+  }
+});

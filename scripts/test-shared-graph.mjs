@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { runHarness } from './shared-graph/run.mjs';
+import { runWithDelay } from './shared-graph/timed-control.mjs';
 
 const branch = 'shared-graph-fixture';
 const publicOrigin = 'https://example.invalid/codegraph/shared-fixture.git';
@@ -296,19 +297,29 @@ function timeReads(cli, arms, cases) {
       pairs.push(first === 0 ? [firstTime, secondTime] : [secondTime, firstTime]);
     }
     const action = args[0] === 'query' && args.includes('--json') ? 'query --json' : args[0];
-    if (!byAction.has(action)) byAction.set(action, []);
-    byAction.get(action).push(...pairs);
+    if (!byAction.has(action)) byAction.set(action, { pairs: [], controlArgs: args });
+    byAction.get(action).pairs.push(...pairs);
     console.log(`c-r6 read ${args.join(' ')}: ${JSON.stringify(pairs)} s [fresh, shared]`);
   }
   const results = [];
-  for (const [action, pairs] of byAction) {
+  for (const [action, { pairs, controlArgs }] of byAction) {
     const ratios = pairs.map(([fresh, shared]) => shared / fresh);
     const equalTime = `${action} equal-time control`;
     assertReadBudget([[equalTime, readP95(equalTime, pairs.map(([fresh]) => fresh / fresh))]]);
-    const delayed = pairs.map(([fresh]) => (fresh + fresh) / fresh);
+    const clean = run(cli, controlArgs, arms[2]);
+    const observedControl = [];
+    for (let trial = 0; trial < 5; trial++) {
+      const fresh = run(cli, controlArgs, arms[0]);
+      const delayed = runWithDelay(run, cli, controlArgs, arms[2], fresh.seconds);
+      assert(delayed.seconds >= fresh.seconds, `UNKNOWN: ${action} timer did not see the injected delay`);
+      assert(delayed.stdout.equals(clean.stdout) && delayed.stderr.equals(clean.stderr),
+        `UNKNOWN: ${action} delay control changed command output`);
+      observedControl.push([fresh.seconds, delayed.seconds]);
+    }
     const control = `${action} delay control`;
-    assert.throws(() => assertReadBudget([[control, readP95(control, delayed)]]),
-      { message: /delay control: p95 ratio 2\.000 exceeds 1\.5$/ });
+    const controlP95 = readP95(control, observedControl.map(([fresh, delayed]) => delayed / fresh));
+    assert.throws(() => assertReadBudget([[control, controlP95]]), { message: /delay control: p95 ratio .* exceeds 1\.5$/ });
+    console.log(`c-r6 ${control}: ${JSON.stringify(observedControl)} s [fresh, delayed shared]; p95=${controlP95.toFixed(3)}`);
     const p95 = readP95(action, ratios);
     results.push([action, p95]);
     console.log(`c-r6 ${action}: ${ratios.length} paired runs; p95 ratio=${p95.toFixed(3)} (limit 1.5); delay control rejected`);

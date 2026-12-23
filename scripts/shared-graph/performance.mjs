@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { applyEdits, editableFiles, fileDifferences } from './fixtures.mjs';
+import { runWithDelay } from './timed-control.mjs';
 
 const init = ['init', '--yes', '--local-only'];
 const preload = fileURLToPath(new URL('./stock-profile.cjs', import.meta.url));
@@ -53,12 +54,15 @@ function collectProfile(run, scratch, label, cli, arm, shared) {
 }
 
 export function runPerformance(ctx) {
-  const { run, cli, stockCli, checkout, scratch, scenario, from, setRevision, arm, buildBase, readShared, measureFirst } = ctx;
+  const { run, cli, stockCli, checkout, scratch, scenario, from, setRevision, arm, buildBase, readShared,
+    measureFirst, syncGeneration } = ctx;
   const stockVersion = run(stockCli, ['--version'], arm('stock-version')).stdout.toString().trim();
   assert.match(stockVersion, /^(?:codegraph(?: version)?\s+)?v?1\.6\.7$/i, 'stock timing requires unmodified upstream 1.6.7');
   const latest = buildBase(from, 'newest');
-  const cases = [['newest', latest], ['main-15m', () => buildBase(scenario.delta, 'delta')]];
-  if (!measureFirst) cases.push(['old-pinned', () => buildBase(scenario.old, 'old')]);
+  const cases = [];
+  if (syncGeneration !== 'old-pinned') cases.push(['newest', latest]);
+  if (!syncGeneration) cases.push(['main-15m', () => buildBase(scenario.delta, 'delta')]);
+  if (!measureFirst && syncGeneration !== 'newest') cases.push(['old-pinned', () => buildBase(scenario.old, 'old')]);
 
   const summaries = [];
   const record = summary => {
@@ -103,6 +107,7 @@ export function runPerformance(ctx) {
       const status = readShared(shared);
       assert.equal(status.generation, originalGeneration, `${kind} sync rebased onto another generation`);
       assert.equal(status.differences, count, `${kind} sync indexed the wrong number of differences`);
+      return status;
     };
     const reset = () => {
       setRevision(start);
@@ -149,10 +154,41 @@ export function runPerformance(ctx) {
         checkStock(edited);
         reset();
       }
-      syncBudget(times.stock, times.stock);
-      assert.throws(() => syncBudget(times.stock, times.stock.map(seconds => seconds + median(times.stock))),
-        { message: /^c-r9: shared median/ });
-      console.log(`c-r9 ${kind} ${n}: ${JSON.stringify(times)}; added-stock-median control rejected`);
+      console.log(`c-r9 ${kind} ${n}: ${JSON.stringify(times)}`);
+      const delaySeconds = median(times.stock);
+      const control = { stock: [], shared: [] };
+      for (let trial = 0; trial < 5; trial++) {
+        applyEdits(checkout, edited, `trial-${trial}`);
+        for (const name of trial % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
+          const result = name === 'shared'
+            ? runWithDelay(run, cli, ['sync'], shared, delaySeconds)
+            : run(stockCli, ['sync'], stock);
+          control[name].push(result.seconds);
+        }
+        const status = checkMode(n);
+        checkStock(edited);
+        const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
+        assert.equal(overlays.length, 1, 'UNKNOWN: delayed sync did not leave exactly one overlay');
+        const connection = ctx.DatabaseConnection.openShared(join(status.indexPath, overlays[0]), base.database);
+        const expected = new DatabaseSync(stockDb, { readOnly: true });
+        try {
+          const actual = connection.getDb();
+          assert.deepEqual(fileDifferences(base.manifest.files, actual, 'temp'), new Map(edited.map(path => [path, 'M'])),
+            `delayed sync indexed the wrong paths for ${kind}`);
+          const stockHash = expected.prepare('SELECT content_hash FROM files WHERE path=?');
+          const sharedHash = actual.prepare('SELECT content_hash FROM temp.files WHERE path=?');
+          for (const path of edited) {
+            assert.equal(sharedHash.get(path)?.content_hash, stockHash.get(path).content_hash, `delayed sync indexed different bytes for ${path}`);
+          }
+        } finally {
+          expected.close();
+          connection.close();
+        }
+        reset();
+      }
+      console.log(`c-r9 ${kind} ${n} measured delay control: ${JSON.stringify({ delaySeconds, ...control })}`);
+      assert.throws(() => syncBudget(control.stock, control.shared), { message: /^c-r9: shared median/ });
+      console.log(`c-r9 ${kind} ${n}: measured added-stock-median control rejected`);
       thresholds.push([kind, n, times]);
     }
   }

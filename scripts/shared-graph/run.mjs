@@ -27,6 +27,7 @@ export async function runHarness(deps) {
     quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, 'cgroup-parent': { type: 'string' }, help: { type: 'boolean' },
     scenario: { type: 'string' }, performance: { type: 'boolean' }, 'stock-cli': { type: 'string' }, 'legacy-cli': { type: 'string' },
     part: { type: 'string', default: 'all' }, 'sealed-store': { type: 'string' }, 'measure-first': { type: 'boolean' },
+    'sync-generation': { type: 'string' },
   } });
   if (options.help) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
@@ -34,12 +35,18 @@ export async function runHarness(deps) {
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH\n'
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
-      + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance [--measure-first] --stock-cli PATH');
+      + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
+      + '    [--measure-first | --sync-generation newest|old-pinned]');
     return;
   }
   assert(options.cli, '--cli must name the executable from the extracted release archive');
   if (options.performance) assert(options['stock-cli'], 'UNKNOWN: performance requires --stock-cli');
   assert(!options['measure-first'] || options.performance, '--measure-first requires --performance');
+  const syncGeneration = options['sync-generation'];
+  if (syncGeneration !== undefined) {
+    assert(options.performance && !options['measure-first'], '--sync-generation requires --performance without --measure-first');
+    assert(['newest', 'old-pinned'].includes(syncGeneration), '--sync-generation must be newest or old-pinned');
+  }
   assert(['sparse', 'full'].includes(options.fixture), '--fixture must be sparse or full');
   const full = options.fixture === 'full';
   assert(!full || !options.quick, '--quick cannot be combined with --fixture full');
@@ -165,7 +172,8 @@ export async function runHarness(deps) {
   };
   if (options.performance) {
     const measureFirst = Boolean(options['measure-first']);
-    return runPerformance({ ...ctx, measureFirst, scenario: performanceRevisions(git, from, measureFirst) });
+    return runPerformance({ ...ctx, measureFirst, syncGeneration,
+      scenario: performanceRevisions(git, from, measureFirst, syncGeneration) });
   }
   if (initOnly) return checkInitWithSealedBase(ctx, loadBase(realpathSync(options['sealed-store']), from));
 
@@ -189,7 +197,12 @@ export async function runHarness(deps) {
   const inputs = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
   const arms = [arm('fresh-a'), arm('fresh-b'), arm('shared', base.store)];
   const snapshots = ['fresh', 'overlay'].map(label => join(scratch, `${label}-phases`));
-  const sharedInit = init(arms[2], 'shared', false, full ? snapshots[1] : undefined);
+  const sharedInit = init(arms[2], 'shared');
+  if (full) {
+    // Checkpoints materialize pending references for comparison. Keep that
+    // diagnostic arm separate so the parity and latency arms use the live feed.
+    init(arm('shared-phase-diagnostic', base.store), 'shared-phase-diagnostic', false, snapshots[1]);
+  }
   if (stockArm) {
     const diagnostic = run(stockCli, ['sync'], stockArm);
     console.log(`Stock A→B sync: ${diagnostic.seconds.toFixed(3)} s`);

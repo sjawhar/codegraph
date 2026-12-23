@@ -36,7 +36,8 @@ export function fullScenario(scenario, git) {
   return scenario;
 }
 
-export function performanceRevisions(git, from, measureFirst) {
+export function performanceRevisions(git, from, measureFirst, syncGeneration) {
+  if (syncGeneration === 'newest') return {};
   const seconds = Number(git('show', '-s', '--format=%ct', requireCommit(git, from)));
   assert(Number.isSafeInteger(seconds) && seconds > 0, 'UNKNOWN: no first-parent fixture timestamp');
   function earlier(delta) {
@@ -44,7 +45,10 @@ export function performanceRevisions(git, from, measureFirst) {
     assert(sha && sha !== from, `UNKNOWN: missing first-parent history at ${delta} seconds before ${from}`);
     return requireCommit(git, sha);
   }
-  return { delta: earlier(900), old: measureFirst ? undefined : earlier(86400) };
+  return {
+    ...(syncGeneration ? {} : { delta: earlier(900) }),
+    ...(measureFirst ? {} : { old: earlier(86400) }),
+  };
 }
 
 export function fileDifferences(baseFiles, checkoutDb, schema = 'main') {
