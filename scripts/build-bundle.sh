@@ -3,15 +3,17 @@
 # Usage:
 #   scripts/build-bundle.sh <target> [node-version]
 #     target:        darwin-arm64 | darwin-x64 | linux-x64 | linux-arm64
-#                  | win32-x64 | win32-arm64
 #     node-version:  e.g. v24.22.1 (default below; pin for reproducible builds)
 #
 # Output:
 #   unix:    release/codegraph-<target>.tar.gz   (launcher: bin/codegraph)
-#   windows: release/codegraph-<target>.zip      (launchers: bin/codegraph + .cmd)
 set -euo pipefail
 
 TARGET="${1:?usage: build-bundle.sh <target> [node-version]}"
+case "$TARGET" in
+  darwin-arm64|darwin-x64|linux-arm64|linux-x64) ;;
+  *) echo "[bundle] unsupported fork release target: $TARGET" >&2; exit 1 ;;
+esac
 # The release workflow passes no version, so this default is the Node every
 # release bundles. Keep it on 24.x (the CLI refuses Node 25+) and at 24.22.1 or
 # later. 24.22.1 is Node's October 2026 security release (issue #2780). Before
@@ -101,9 +103,7 @@ else
   echo "[bundle] no native kernel for ${TARGET} — bundle uses the wasm extraction path"
 fi
 
-if [ "$OSFAM" != "win32" ]; then
-  bash "$ROOT/scripts/build-fts-scorer.sh" "$TARGET" "$STAGE/lib/dist/db"
-fi
+bash "$ROOT/scripts/build-fts-scorer.sh" "$TARGET" "$STAGE/lib/dist/db"
 
 # 4. Vendored Node + launcher (the launcher uses the bundled Node by relative
 #    path, so no system Node is ever needed).
