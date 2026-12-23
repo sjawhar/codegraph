@@ -527,6 +527,7 @@ codegraph index [path]            # Rebuild the full index from scratch (--quiet
 codegraph sync [path]             # Incremental update
 codegraph status [path]           # Show statistics (--json, --strict)
 codegraph unlock [path]           # Remove a stale lock file that's blocking indexing
+codegraph base build --repo <repo> # Build a shared base from a configured repository's default branch
 codegraph query <search>          # Search symbols (--kind, --limit, --json)
 codegraph explore <query>         # Relevant symbols' source + call paths in one shot (same output as the codegraph_explore MCP tool)
 codegraph context <task>          # Relevant symbols, relationships and code for a task description (--format markdown|json)
@@ -544,6 +545,35 @@ codegraph upgrade                 # Refuses self-updates; use the dotfiles pin
 codegraph version                 # Print the installed version (also -v, --version)
 codegraph help [command]          # Show help, optionally for one command
 ```
+
+`codegraph query --json` returns each symbol and its relevance score, without the time the index wrote the symbol.
+
+### Shared indexes for unchanged checkouts
+
+On Linux with `flock`, the release CLI can share one read-only index among exact copies of a repository. Opt in by writing `~/.config/codegraph/shared.json` (or `$XDG_CONFIG_HOME/codegraph/shared.json`):
+
+```json
+{
+  "store": "~/.cache/codegraph/shared",
+  "repositories": [{
+    "repo": "github.com/example/project",
+    "defaultBranch": "main",
+    "sourceClone": "~/src/project"
+  }]
+}
+```
+
+`repo` matches the Git checkout's `origin` without the protocol, credentials, or `.git` suffix. `CODEGRAPH_SHARED_DIR`, if set, overrides `store`. Run `codegraph base build --repo github.com/example/project` on the host. It builds from a private worktree at the configured default branch in the source clone, preferring its `origin` tracking ref. It does not update an existing base or fetch from the remote.
+
+Run `codegraph init` in an unchanged checkout to create its local overlay without parsing or copying the base. Use `codegraph status --json` to see `mode`, `repo`, `store`, `generation`, `differences` and `state`. The read commands use that checkout's source and the base's graph. Before a sync, reads still use the last successful graph. If `init`, `sync`, or `index` discovers a change in an initialized checkout, reads and status report `needs-rebase` instead of serving that graph. Restore the matching inputs and run `codegraph sync` to resume shared reads.
+
+The checkout's resolver inputs must also match the base. Shared initialization and sync refuse with `needs-rebase` if an observed lookup changes, for example if an installed package that an indexed file imports changes where that import resolves. An unrelated installed package does not prevent sharing.
+
+Commands that create, sync, or remove the same shared overlay wait for the current writer. They do not block writes in other checkouts.
+
+If the checkout cannot save a refusal, CodeGraph attempts to remove the overlay so it cannot serve stale results. If the overlay was removed, restore the matching inputs and run `codegraph init`.
+
+`codegraph uninit --force` removes the checkout's overlay, not the base or any pre-existing standalone index. Use CLI commands for a shared checkout; the Model Context Protocol server and viewer do not use shared indexes. Repositories that are not listed keep standalone indexes.
 
 ### `codegraph affected`
 
@@ -925,7 +955,7 @@ Framework routing is validated the same way, on a canonical app per framework: E
 **MCP hits `database is locked`** — current builds shouldn't: CodeGraph bundles its own Node runtime and uses Node's built-in `node:sqlite` in WAL mode, where concurrent reads never block on a writer. If you still see it:
 
 - **Your build uses a system Node.js runtime.** Install a [fork archive](#get-started) to use its bundled runtime.
-- **`codegraph status` shows `Journal:` other than `wal`** — WAL couldn't be enabled on this filesystem (common on network shares and WSL2 `/mnt`), so reads can block on writes. Move the project (with its `.codegraph/` folder) onto a local disk.
+- **`codegraph status` shows `Journal:` other than `wal` for a standalone index** — WAL couldn't be enabled on this filesystem (common on network shares and WSL2 `/mnt`), so reads can block on writes. Move the project (with its `.codegraph/` folder) onto a local disk. Shared bases use rollback-journal mode and are read-only.
 
 **MCP server not connecting** — Your agent starts the server itself, so you don't launch it by hand. Make sure the project is initialized and indexed (`codegraph status`) and that the path in your MCP config is correct. If it still won't connect, re-run `codegraph install` to rewrite the config.
 

@@ -161,6 +161,7 @@ export interface ResolutionContext {
   getMethodMatches?(typeName: string, methodName: string, language: Language): Node[];
   /** Get project root */
   getProjectRoot(): string;
+  observeAbsolutePhpInclude?(fromFile: string, target: string, resolved: string | null): void;
   /** Get all files */
   getAllFiles(): string[];
   /** Get nodes by lowercase name (O(1) lookup for fuzzy matching) */

@@ -2266,7 +2266,7 @@ export function isLuaRequireRef(ref: UnresolvedRef): boolean {
  * `./x.php` or `../x.php` relative to the including file (#3298), or one
  * appended to `$_SERVER['DOCUMENT_ROOT']`, written behind PHP_DOCUMENT_ROOT.
  */
-function resolvePhpIncludePath(
+export function resolvePhpIncludePath(
   includePath: string,
   fromFile: string,
   context: ResolutionContext
@@ -3659,6 +3659,9 @@ export function resolveViaImport(
   // includes; symbol references fall through to the namespace resolution.
   if (isPhpIncludePathRef(ref)) {
     const resolvedPath = resolvePhpIncludePath(ref.referenceName, ref.filePath, context);
+    if (path.isAbsolute(ref.referenceName)) {
+      context.observeAbsolutePhpInclude?.(ref.filePath, ref.referenceName, resolvedPath);
+    }
     if (resolvedPath) {
       const basename = resolvedPath.split('/').pop()!;
       const fileNode = context

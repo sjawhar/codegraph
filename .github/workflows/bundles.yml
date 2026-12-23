@@ -71,6 +71,15 @@ jobs:
           fi
           "$bundle/bin/codegraph" --version
           "$bundle/node" scripts/smoke-fts-scorer.cjs "$bundle"
+      - name: Check shared graph against fresh indexes
+        if: matrix.target == 'linux-x64'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/codegraph-$TARGET"
+          npm run test:shared-graph -- --cli "$bundle/bin/codegraph" --scratch "$RUNNER_TEMP"
+          CODEGRAPH_SHARED_SEARCH_DIST="$bundle/lib/dist" "$bundle/node" node_modules/vitest/vitest.mjs run --config scripts/shared-graph/vitest.config.mts
       - name: Check extraction kernel parity
         if: inputs.release && matrix.target == 'linux-x64'
         env:

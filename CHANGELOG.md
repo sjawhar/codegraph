@@ -14,6 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- Configured repositories can share a read-only CodeGraph index across unchanged clones and worktrees without making a full copy in each checkout.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
@@ -21,6 +22,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - This fork refuses `codegraph upgrade` so a self-update cannot replace the version pinned by sjawhar/dotfiles.
 - The interactive installer configures agents without offering to install upstream CodeGraph over the fork.
 
+### Fixes
+
+- `codegraph query --json` omits each symbol's index write time so rebuilding the same tree does not change its search results.
 
 ## [1.6.7] - 2026-11-30
 
