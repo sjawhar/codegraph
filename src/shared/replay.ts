@@ -15,6 +15,8 @@ import { digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapsh
 import { SharedIndexError } from './store';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
 import { ReferenceWitnesses, type ReferenceReuseStats } from './reference-witnesses';
+import { admitReplayReferenceGroup } from './replay-edges';
+import { ReplayGroupAdmission } from './replay-reference-groups';
 import { ReplayReferences, type ReplayReferenceWrites } from './replay-references';
 
 export interface ReplayOverlayOptions {
@@ -89,6 +91,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     const verify = admitSourceReads(checkoutRoot, options.verificationInputs);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const work = createReplayWork(!options.forceExactReplay, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
+    const groups = work.grouped ? new ReplayGroupAdmission(work) : undefined;
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, extractedQueries, checks);
     let scanned: string[] = [];
     try {
@@ -131,13 +134,13 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       db.pragma('journal_mode = MEMORY');
       db.pragma('synchronous = OFF');
       connection.beginBulkNodeLoad();
-      logicalDb = seedReplay(db, scanned, changed, deleted, work);
+      logicalDb = seedReplay(db, scanned, changed, deleted, work, groups);
       phases?.sample();
     } finally {
       db.exec('DETACH DATABASE extracted');
       fs.unlinkSync(extractedPath);
     }
-    const references = new ReplayReferences(logicalDb, work);
+    const references = new ReplayReferences(logicalDb, work, groups !== undefined);
     const queries = new QueryBuilder(logicalDb, false, true);
     const batch: string[] = [];
     for (const { name } of db.prepare(`SELECT name FROM main.replay_nodes WHERE kind NOT IN ('file', 'import')
@@ -166,7 +169,11 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       undefined,
       phases,
       (canStream) => {
-        const feed = references.prepare(canStream);
+        const feed = references.prepare(canStream, groups && resolver.canAdmitReferenceGroups() ? {
+          batchSize: 5000,
+          verify: (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected),
+          admit: (group) => admitReplayReferenceGroup(logicalDb, group),
+        } : undefined);
         postExtractReferencesStreamed = feed !== undefined;
         return feed;
       },
@@ -181,7 +188,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     const witnesses = checks.observed();
     verifyReplayWitnesses(checkoutRoot, logicalDb, witnesses);
     phases?.enter('seal-replay');
-    sealReplay(logicalDb, work);
+    sealReplay(logicalDb, work, groups);
     connection.endBulkNodeLoad();
     if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
       throw new Error('Could not seal replay database in rollback-journal mode');

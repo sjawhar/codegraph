@@ -70,8 +70,9 @@ import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readBoundedSourceSync, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
 import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness, type ReplayInputChecks } from '../shared/witnesses';
 import type { SharedPhaseObserver } from '../shared/phases';
-import type { ReferenceOutcome, ReferenceWitnesses } from '../shared/reference-witnesses';
-import type { ReplayReferenceFeed, ReplayReferenceWrites } from '../shared/replay-references';
+import { fingerprintReferenceProbe, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
+import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
+import { safeJsonParse } from '../utils';
 import type { ResolutionProducers } from '../shared/resolution-producers';
 import { resolvePhpIncludePath } from './import-resolver';
 
@@ -2884,6 +2885,48 @@ export class ReferenceResolver {
     return (this.ambientWitnessInputs = hash.digest('hex'));
   }
 
+  canAdmitReferenceGroups(): boolean {
+    return this.referenceWitnesses?.canReuse === true &&
+      this.frameworksFor('go').every(({ name }) => name === 'go') &&
+      this.frameworks.every(framework => !framework.postExtract && !framework.crossFileNodes);
+  }
+
+  verifyReferenceGroupProbe(probe: string, expected: string): boolean {
+    const parsed = safeJsonParse<[string, unknown[]] | null>(probe, null);
+    if (!Array.isArray(parsed) || parsed.length !== 2 || !Array.isArray(parsed[1])) return false;
+    const [method, args] = parsed;
+    let result: unknown;
+    switch (method) {
+      case 'frameworkClaim': {
+        const name = args[1];
+        if (args[0] !== 'go' || typeof name !== 'string') return false;
+        result = this.frameworksFor('go').some(framework => framework.claimsReference?.(name));
+        break;
+      }
+      case 'frameworkOrder':
+        if (args[0] !== 'go') return false;
+        result = this.frameworksFor('go').map(({ name }) => name);
+        break;
+      case 'ambientInputs':
+        result = this.fingerprintAmbientInputs();
+        break;
+      case 'readFile':
+      case 'getFileLines':
+      case 'getImportMappings':
+      case 'getReExports':
+      case 'scanFile':
+      case 'fileContains': {
+        const read = this.context[method] as ((...params: unknown[]) => unknown) | undefined;
+        if (!read || typeof args[0] !== 'string') return false;
+        result = read(...args);
+        break;
+      }
+      default:
+        return false;
+    }
+    return fingerprintReferenceProbe(result) === expected;
+  }
+
   private resolveWitnessed(ref: UnresolvedRef, candidates: readonly string[] | undefined, witnesses: ReferenceWitnesses): ReferenceOutcome {
     const base = this.context;
     const scopedLanguage = ref.language === 'go' || ref.language === 'typescript' || ref.language === 'javascript' ||
@@ -3474,34 +3517,39 @@ export class ReferenceResolver {
     let afterRowId = 0;
     // Was the batch read last past the prerequisites?
     let readDependents = false;
-    const readReferences = (after: number, prereqs: boolean) => referenceFeed
-      ? referenceFeed.read(after, batchSize, prereqs)
-      : this.queries.getUnresolvedReferencesBatchAfter(after, batchSize, prereqs);
-    const readNextBatch = (): UnresolvedReference[] => {
+    const readReferences = (after: number, prereqs: boolean): ReplayReferenceWindow => {
+      if (referenceFeed?.readWindow) return referenceFeed.readWindow(after, batchSize, prereqs);
+      const rows = referenceFeed ? referenceFeed.read(after, batchSize, prereqs)
+        : this.queries.getUnresolvedReferencesBatchAfter(after, batchSize, prereqs);
+      return { rows, groups: [], population: rows.length, cursor: rows.at(-1)?.rowId ?? after };
+    };
+    const readNextBatch = (): ReplayReferenceWindow => {
       let next = readReferences(afterRowId, prerequisites);
-      if (next.length === 0 && prerequisites) {
+      if (next.population === 0 && prerequisites) {
         prerequisites = false;
         afterRowId = 0;
         next = readReferences(afterRowId, prerequisites);
       }
-      if (next.length > 0) afterRowId = next[next.length - 1]!.rowId!;
+      afterRowId = next.cursor;
       readDependents = !prerequisites;
       return next;
     };
     tLp = Date.now();
-    let batch = readNextBatch();
+    let window = readNextBatch();
+    let batch = window.rows;
     lp('read', tLp);
     let batchIsDependents = readDependents;
     let batchOrdinal = 0;
-    let inFlight: InFlight | null = batch.length > 0 ? beginBatch(batch) : null;
-    while (batch.length > 0 && inFlight) {
+    let inFlight: InFlight | null = window.population > 0 ? beginBatch(batch) : null;
+    while (window.population > 0 && inFlight) {
       // Prefetch the NEXT batch before this one persists: this batch's rows
       // are still pending (nothing has mutated the table since they were
       // read), so seeking past this batch's last row id in the same rowid
       // enumeration yields the following batch (keyset — OFFSET re-walked the
       // accumulated failed prefix every read, 54.6s at kernel scale, §7a.2).
       tLp = Date.now();
-      const nextBatch = readNextBatch();
+      const nextWindow = readNextBatch();
+      const nextBatch = nextWindow.rows;
       lp('read', tLp);
       const nextIsDependents = readDependents;
 
@@ -3607,22 +3655,42 @@ export class ReferenceResolver {
       // next batch out now and inserts while it resolves: the same writes in
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
-      const producerOrdinals = this.resolutionProducers ? [] as (number | undefined)[] : undefined;
+      const producerOrdinals: (number | undefined)[] | undefined =
+        this.resolutionProducers || window.groups.length ? [] : undefined;
       const edges = this.createEdges(result.resolved, producerOrdinals);
       lp('createEdges', tLp);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
-      else if (!nextInFlight && nextBatch.length > 0) nextInFlight = beginBatch(nextBatch);
+      else if (!nextInFlight && nextWindow.population > 0) nextInFlight = beginBatch(nextBatch);
       tLp = Date.now();
-      for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
-        const chunk = edges.slice(i, i + PERSIST_CHUNK);
-        if (this.resolutionProducers && producerOrdinals) {
-          this.resolutionProducers.recordEdges(phase, batchOrdinal, producerOrdinals.slice(i, i + PERSIST_CHUNK), chunk, this.queries, i);
-        } else {
-          this.queries.insertEdges(chunk);
+      let edgeStart = 0;
+      const insertThrough = async (end: number) => {
+        for (let i = edgeStart; i < end; i += PERSIST_CHUNK) {
+          const stop = Math.min(i + PERSIST_CHUNK, end);
+          const chunk = edges.slice(i, stop);
+          if (this.resolutionProducers && producerOrdinals) {
+            this.resolutionProducers.recordEdges(phase, batchOrdinal, producerOrdinals.slice(i, stop), chunk, this.queries, i);
+          } else {
+            this.queries.insertEdges(chunk);
+          }
+          await maybeYield();
         }
-        await maybeYield();
+        edgeStart = end;
+      };
+      let grouped = 0;
+      let groupedFailed = 0;
+      for (const group of window.groups) {
+        if (group.batch !== batchOrdinal || !producerOrdinals || !referenceFeed?.admit) {
+          throw new Error('A proven reference group reached the wrong linking batch');
+        }
+        let split = edgeStart;
+        while (split < edges.length && (producerOrdinals[split] ?? Number.MAX_SAFE_INTEGER) < group.first) split++;
+        await insertThrough(split);
+        referenceFeed.admit(group);
+        grouped += group.last - group.first + 1;
+        groupedFailed += group.failed;
       }
+      await insertThrough(edges.length);
       lp('insertEdges', tLp);
 
       // NOW fan the next batch out (if not already) — workers see exactly the
@@ -3630,7 +3698,7 @@ export class ReferenceResolver {
       // committed), while the main thread spends the REST of the persist (ref
       // deletes + failed parking below) overlapped with their resolution —
       // the double-buffer.
-      if (!nextInFlight && nextBatch.length > 0) nextInFlight = beginBatch(nextBatch);
+      if (!nextInFlight && nextWindow.population > 0) nextInFlight = beginBatch(nextBatch);
 
       let removedThisBatch = 0;
       const failures = this.nonDeferredFailures(result.unresolved);
@@ -3646,7 +3714,7 @@ export class ReferenceResolver {
           await maybeYield();
         }
         referenceFeed.writes.omitted += result.resolved.length;
-        removedThisBatch = failures.length + result.resolved.length;
+        removedThisBatch = failures.length + result.resolved.length + grouped;
         lp('marks', tLp);
       } else {
         // Cleanup is keyed by row ID so an equal key in a later batch is not
@@ -3679,14 +3747,14 @@ export class ReferenceResolver {
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] batch persist: ${Date.now() - tPersist}ms`);
 
       // Aggregate stats
-      aggregateStats.total += result.stats.total;
-      aggregateStats.resolved += result.stats.resolved;
-      aggregateStats.unresolved += result.stats.unresolved;
+      aggregateStats.total += result.stats.total + grouped;
+      aggregateStats.resolved += result.stats.resolved + grouped - groupedFailed;
+      aggregateStats.unresolved += result.stats.unresolved + groupedFailed;
       for (const [method, count] of Object.entries(result.stats.byMethod)) {
         aggregateStats.byMethod[method] = (aggregateStats.byMethod[method] || 0) + count;
       }
 
-      processed += batch.length;
+      processed += window.population;
       batchOrdinal++;
       onProgress?.(processed, total);
 
@@ -3728,6 +3796,7 @@ export class ReferenceResolver {
       // Advance the pipeline: the prefetched batch (already fanned out when
       // the pool is on) becomes the current one.
       batch = nextBatch;
+      window = nextWindow;
       batchIsDependents = nextIsDependents;
       inFlight = nextInFlight;
     }

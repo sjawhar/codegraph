@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { ReplayWork } from './replay-facts';
 import type { RawEdgeGroups } from './replay-edge-groups';
+import { replayGapTable, type ReplayGroupAdmission, type ReplayReferenceGroup } from './replay-reference-groups';
 
 const PAGE_BITS = 4096;
 const EDGE_PAYLOAD = ['source', 'target', 'kind', 'metadata', 'line', 'col', 'provenance'] as const;
@@ -9,6 +10,13 @@ const COLUMNS = EDGE_PAYLOAD.join(', ');
 type Register = (name: string, fn: ((id: number) => number) | (() => number)) => void;
 
 const rawGroupReaders = new WeakMap<SqliteDatabase, RawEdgeGroups>();
+const groupAdmissions = new WeakMap<SqliteDatabase, { state: ReplayGroupAdmission; reserve: (count: number) => number }>();
+
+export function admitReplayReferenceGroup(db: SqliteDatabase, group: ReplayReferenceGroup): void {
+  const entry = groupAdmissions.get(db);
+  if (!entry) throw new Error('Missing stage group admission state');
+  entry.state.admit(group, entry.reserve);
+}
 
 /** Row IDs are sparse after ignored inserts. Allocate activation pages only where there are live matches. */
 class EdgeActivation {
@@ -22,9 +30,11 @@ class EdgeActivation {
     return this.pages.get(Math.floor(id / PAGE_BITS))?.[id % PAGE_BITS] ?? 0;
   }
 
-  next(): number {
-    if (this.nextOrdinal === 0xffff_ffff) throw new Error('Replay exceeded its edge ordinal space');
-    return ++this.nextOrdinal;
+  next(count = 1): number {
+    if (this.nextOrdinal + count > 0xffff_ffff) throw new Error('Replay exceeded its edge ordinal space');
+    const first = this.nextOrdinal + 1;
+    this.nextOrdinal += count;
+    return first;
   }
 
   set(id: number, ordinal: number): number {
@@ -64,14 +74,19 @@ function identity(row: string, candidate: string): string {
     AND IFNULL(${row}.line, -1) = IFNULL(${candidate}.line, -1) AND IFNULL(${row}.col, -1) = IFNULL(${candidate}.col, -1)`;
 }
 
-export function installReplayEdges(db: SqliteDatabase, register: Register, work?: ReplayWork, raw?: RawEdgeGroups): SqliteDatabase {
+export function installReplayEdges(db: SqliteDatabase, register: Register, work?: ReplayWork, raw?: RawEdgeGroups,
+  groups?: ReplayGroupAdmission): SqliteDatabase {
   const activation = new EdgeActivation(raw?.lastRawOrder ?? 0);
-  register('replay_edge_ordinal', (id) => activation.ordinal(id));
+  register('replay_edge_ordinal', (id) => activation.ordinal(id) || groups?.edgeOrdinal(id) || 0);
+  if (groups) register('replay_group_reference_ordinal', (id) => groups.referenceOrdinal(id));
   register('replay_edge_activate', (id) => {
     if (work?.measured) work.baseEdgesActivated++;
     return activation.set(id, activation.next());
   });
-  register('replay_edge_deactivate', (id) => activation.set(id, 0));
+  register('replay_edge_deactivate', (id) => {
+    groups?.withdrawEdge(id);
+    return activation.set(id, 0);
+  });
   register('replay_edge_next', () => activation.next());
   if (work?.measured) {
     register('replay_edge_attempt', () => ++work.edgeInsertAttempts);
@@ -121,7 +136,8 @@ export function installReplayEdges(db: SqliteDatabase, register: Register, work?
 
   // A statement failure rolls back its trigger writes; a failed outer transaction
   // also rolls back every successful inner statement's bitmap mutations.
-  const atomic = <T>(write: () => T): T => activation.atomic(() => raw ? raw.atomic(write) : write());
+  const groupAtomic = <T>(write: () => T): T => groups ? groups.atomic(write) : write();
+  const atomic = <T>(write: () => T): T => activation.atomic(() => raw ? raw.atomic(() => groupAtomic(write)) : groupAtomic(write));
   const logical: SqliteDatabase = {
     replayStorage: true,
     get open() { return db.open; },
@@ -139,13 +155,20 @@ export function installReplayEdges(db: SqliteDatabase, register: Register, work?
     close() { db.close(); },
   };
   if (raw) rawGroupReaders.set(logical, raw);
+  if (groups) groupAdmissions.set(logical, { state: groups, reserve: count => activation.next(count) });
   return logical;
 }
 
 export function sealReplayEdges(db: SqliteDatabase, work?: ReplayWork): void {
   const raw = rawGroupReaders.get(db);
+  const groups = groupAdmissions.get(db)?.state;
   const visit = work?.measured ? 'replay_edge_seal_visit() AND ' : '';
   db.transaction(() => {
+    const gaps = replayGapTable(db, 'edge', groups?.edgeRanges() ?? []);
+    const fromBase = raw
+      ? `${gaps ? `${gaps} gap CROSS JOIN base.raw_edge_other_final x ON x.id BETWEEN gap.first AND gap.last` : 'base.raw_edge_other_final x'}
+        CROSS JOIN base.edges b ON b.id = x.id`
+      : `${gaps ? `${gaps} gap CROSS JOIN base.edges b ON b.id BETWEEN gap.first AND gap.last` : 'base.edges b'}`;
     // Publication hides edges incident on a masked base node even when its
     // replacement keeps the ID. Seek those incident rows by either endpoint.
     db.exec(`INSERT INTO main.replay_edges (${COLUMNS}) WITH incident AS (
@@ -154,12 +177,15 @@ export function sealReplayEdges(db: SqliteDatabase, work?: ReplayWork): void {
     ) SELECT ${EDGE_PAYLOAD.map(name => `b.${name}`).join(', ')}
       FROM incident i CROSS JOIN base.edges b ON b.id = i.id
       WHERE ${visit}(replay_edge_ordinal(b.id) != 0 ${raw ? 'OR EXISTS (SELECT 1 FROM temp.replay_raw_edges r WHERE r.id = b.id)' : ''});`);
-    db.exec(`INSERT INTO main.mask_edge SELECT b.id FROM ${raw
-      ? 'base.raw_edge_other_final x CROSS JOIN base.edges b ON b.id = x.id'
-      : 'base.edges b'}
+    db.exec(`INSERT INTO main.mask_edge SELECT b.id FROM ${fromBase}
       WHERE ${visit}replay_edge_ordinal(b.id) = 0 AND NOT EXISTS (
         SELECT 1 FROM main.mask_node n WHERE n.node_id = b.source OR n.node_id = b.target
       );`);
+    if (groups) {
+      const withdraw = db.prepare(`INSERT OR IGNORE INTO main.mask_edge(base_id)
+        SELECT id FROM base.edges WHERE id = ? AND ${visit}replay_edge_ordinal(id) = 0`);
+      for (const id of groups.maskedEdgeCandidates()) withdraw.run(id);
+    }
     if (raw) {
       raw.sealWithdrawn(db, work);
       db.exec(`INSERT INTO main.replay_edges (${COLUMNS}) SELECT ${COLUMNS}

@@ -49,6 +49,8 @@ function fingerprint(value: unknown): string {
   return createHash('sha256').update(text ?? 'undefined').digest('hex');
 }
 
+export { fingerprint as fingerprintReferenceProbe };
+
 export class ReferenceWitnesses {
   readonly stats: ReferenceReuseStats = { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 };
   private active: Capture | undefined;
@@ -82,6 +84,9 @@ export class ReferenceWitnesses {
     }
   }
 
+  get canReuse(): boolean {
+    return this.get !== undefined;
+  }
   note(reason: string): void {
     const counts = this.diagnostics;
     if (counts) counts.set(reason, (counts.get(reason) ?? 0) + 1);

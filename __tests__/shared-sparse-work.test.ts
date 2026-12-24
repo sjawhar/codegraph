@@ -1,0 +1,144 @@
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, expect, it } from 'vitest';
+import CodeGraph, { getDatabasePath } from '../src';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { attachBase } from '../src/shared/attachment';
+import { replayOverlay } from '../src/shared/replay';
+import { snapshot } from '../src/shared/snapshot';
+
+const temporary: string[] = [];
+afterEach(() => {
+  for (const directory of temporary.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+const ignored: Record<string, string[]> = {
+  files: ['modified_at', 'indexed_at'], nodes: ['updated_at'], edges: ['id'], unresolved_refs: ['id'],
+};
+
+function graphRows(database: SqliteDatabase) {
+  return Object.fromEntries(Object.entries(ignored).map(([table, timing]) => {
+    const columns = database.prepare(`PRAGMA main.table_info(${table})`).all()
+      .map(row => row.name as string).filter(column => !timing.includes(column)).join(', ');
+    const rows = database.prepare(`SELECT ${columns} FROM ${table} ORDER BY ${columns}`).all();
+    return [table, rows];
+  }));
+}
+
+async function index(root: string, capture: boolean) {
+  const graph = await CodeGraph.init(root);
+  try {
+    const result = await graph.indexAll({ captureRawFacts: capture, captureReferenceWitnesses: capture });
+    expect(result.success).toBe(true);
+    expect(result.filesErrored).toBe(0);
+    if (capture) expect(graph.getDetectedFrameworks()).toContain('go');
+  } finally { graph.close(); }
+}
+
+async function exercise(count: number) {
+  const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-sparse-work-'));
+  temporary.push(workArea);
+  const checkoutRoot = path.join(workArea, 'checkout');
+  fs.mkdirSync(checkoutRoot);
+  execFileSync('git', ['init', '-q', checkoutRoot]);
+  const write = (file: string, content: string) => fs.writeFileSync(path.join(checkoutRoot, file), content);
+  write('caller.ts', "import { run } from './barrel';\nexport function caller() { return run(); }\n");
+  write('barrel.ts', "export { run } from './first';\n");
+  write('first.ts', 'export function run() { return 1; }\n');
+  write('second.ts', 'export function run() { return 2; }\n');
+  write('negative.ts', 'export function missingCaller() { return laterTarget(); }\n');
+  write('go.mod', 'module example.com/isolated\n\ngo 1.22\n');
+  write('padding.go', 'package isolated\n' + Array.from({ length: count }, (_, i) =>
+    `type Item${i} struct{}\nfunc (*Item${i}) Work${i}() {}\nfunc invoke${i}(v *Item${i}) { v.Work${i}(); println(${i}); }\n`).join(''));
+  await index(checkoutRoot, true);
+  const baseDbPath = path.join(workArea, 'base.db');
+  fs.renameSync(getDatabasePath(checkoutRoot), baseDbPath);
+  const base = createDatabase(baseDbPath).db;
+  let original: { caller: string; target: string };
+  try {
+    original = base.prepare(`SELECT s.id AS caller, t.id AS target FROM edges e
+      JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE e.kind = 'calls' AND s.name = 'caller' AND t.file_path = 'first.ts'`).get();
+    expect(original).toBeDefined();
+    expect(base.prepare(`SELECT count(*) AS n FROM raw_unresolved_refs WHERE file_path = 'padding.go'`).get().n).toBeGreaterThanOrEqual(count);
+    expect(base.prepare(`SELECT count(*) AS n FROM edges e JOIN nodes n ON n.id = e.source WHERE n.file_path = 'padding.go'`).get().n)
+      .toBeGreaterThanOrEqual(count);
+    const proof = base.prepare(`SELECT batch, population, failed, first_edge, last_edge
+      FROM reference_group WHERE path = 'padding.go'`).get();
+    expect(proof).toMatchObject({ population: count * 3, failed: count });
+    expect(Number.isSafeInteger(proof?.batch)).toBe(true);
+    expect(proof?.last_edge).toBeGreaterThanOrEqual(proof?.first_edge);
+    expect(base.prepare(`SELECT count(*) AS n FROM reference_group_witness WHERE path = 'padding.go'`).get().n).toBe(count * 3);
+    base.pragma('journal_mode = DELETE');
+  } finally { base.close(); }
+
+  write('barrel.ts', "export { run } from './second';\n");
+  write('later.ts', 'export function laterTarget() { return 3; }\n');
+  const options = { workArea, checkoutRoot, baseDbPath, changed: ['barrel.ts'], added: ['later.ts'], deleted: [],
+    verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true };
+  const optimized = await replayOverlay(options);
+  // Corrupt one dependency record in a separate, otherwise identical base.
+  // Unlike an environment switch, this exercises the missing-proof path that
+  // real replay must take for older or unclassifiable dependency evidence.
+  const incompletePath = path.join(workArea, 'incomplete.db');
+  fs.copyFileSync(baseDbPath, incompletePath);
+  const incomplete = createDatabase(incompletePath).db;
+  try {
+    expect(incomplete.prepare(`DELETE FROM reference_witness WHERE key IN (
+      SELECT w.key FROM reference_witness w JOIN nodes n ON n.id = json_extract(w.key, '$[2]')
+      WHERE n.file_path = 'padding.go' AND n.name = 'invoke0' AND json_extract(w.key, '$[3]') = 'println'
+    )`).run().changes).toBe(1);
+    expect(incomplete.prepare(`SELECT 1 FROM reference_group WHERE path = 'padding.go'`).get()).toBeUndefined();
+  }
+  finally { incomplete.close(); }
+  const missingProof = await replayOverlay({ ...options, baseDbPath: incompletePath });
+  const exact = await replayOverlay({ ...options, forceExactReplay: true });
+  await index(checkoutRoot, false);
+  const fresh = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true }).db;
+  const overlay = createDatabase(optimized.stageDbPath, { readOnly: true }).db;
+  const fallback = createDatabase(exact.stageDbPath, { readOnly: true }).db;
+  const unproven = createDatabase(missingProof.stageDbPath, { readOnly: true }).db;
+  try {
+    attachBase(overlay, baseDbPath);
+    attachBase(unproven, incompletePath);
+    attachBase(fallback, baseDbPath);
+    const expected = graphRows(fresh);
+    expect(graphRows(overlay)).toEqual(expected);
+    expect(graphRows(fallback)).toEqual(expected);
+    expect(graphRows(unproven)).toEqual(expected);
+    expect(overlay.prepare('SELECT id FROM nodes WHERE id = ?').get(original.target)).toBeDefined();
+    expect(overlay.prepare(`SELECT t.file_path AS file FROM edges e JOIN nodes t ON t.id = e.target
+      WHERE e.source = ? AND e.kind = 'calls'`).all(original.caller)).toEqual([{ file: 'second.ts' }]);
+    expect(overlay.prepare(`SELECT t.name AS name FROM edges e JOIN nodes s ON s.id = e.source
+      JOIN nodes t ON t.id = e.target WHERE s.name = 'missingCaller' AND e.kind = 'calls'`).all()).toEqual([{ name: 'laterTarget' }]);
+  } finally {
+    overlay.close();
+    unproven.close();
+    fallback.close();
+    fresh.close();
+  }
+  return { proven: optimized.replayWork, missing: missingProof.replayWork, exact: exact.replayWork };
+}
+
+it('keeps unrelated graph work bounded when an unchanged Go population grows', async () => {
+  const small = await exercise(12);
+  const large = await exercise(120);
+  expect(small.proven.groupsAdmitted).toBeGreaterThan(0);
+  expect(large.proven.groupsAdmitted).toBeGreaterThan(0);
+  expect(small.proven.groupReferencesAdmitted).toBeGreaterThan(0);
+  expect(large.proven.groupReferencesAdmitted).toBeGreaterThan(small.proven.groupReferencesAdmitted);
+  expect(large.missing.groupReferencesAdmitted).toBeLessThan(large.proven.groupReferencesAdmitted);
+  expect(large.missing.rawReferencesVisited).toBeGreaterThan(large.proven.rawReferencesVisited);
+  const fields = ['rawReferencesVisited', 'tempReferencesWritten', 'mainReferencesWritten',
+    'edgeInsertAttempts', 'baseEdgesActivated', 'sealReferencesVisited', 'sealEdgesVisited'] as const;
+  for (const field of fields) {
+    expect(Number.isSafeInteger(small.proven[field]), field).toBe(true);
+    expect(Number.isSafeInteger(large.proven[field]), field).toBe(true);
+    expect(large.proven[field], field).toBeLessThanOrEqual(small.proven[field] + 16);
+  }
+  expect(large.exact.rawReferencesVisited).toBeGreaterThan(small.exact.rawReferencesVisited + 100);
+  expect(large.exact.edgeInsertAttempts).toBeGreaterThan(small.exact.edgeInsertAttempts + 100);
+  expect(large.exact.sealEdgesVisited).toBeGreaterThan(small.exact.sealEdgesVisited + 100);
+}, 60_000);
