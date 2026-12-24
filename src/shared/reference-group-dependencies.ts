@@ -15,13 +15,14 @@ const NONE = fingerprintReferenceProbe(null);
 const BUILTIN_NOOP_ORDER = ['express', 'react', 'react-router'] as const;
 
 /** Map a recorded lookup to every input key whose change could alter that result. */
-export function witnessedGroupContacts(serialized: string, language: 'go' | 'typescript' = 'go',
+export function witnessedGroupContacts(serialized: string, language: 'go' | 'typescript' | 'python' = 'go',
   permitFiltered = true): GroupContact[] | undefined {
   const probes = safeJsonParse<unknown>(serialized, null);
   if (!Array.isArray(probes) || !probes.length || probes.length > 256) return undefined;
   const contacts: GroupContact[] = [];
   let tsScope: 'plain' | 'filtered' | undefined;
   let tsSelector: boolean | undefined;
+  let pythonScope = false;
   let readsImports = false;
   let frameworkNoopOrder: string[] | undefined;
   let resolvedFrameworkOrder: string | undefined;
@@ -73,6 +74,10 @@ export function witnessedGroupContacts(serialized: string, language: 'go' | 'typ
         if (typeof first !== 'string' || !validRelative(first)) return undefined;
         contacts.push(['source', first]);
         break;
+      case 'plainPythonScope':
+        if (language !== 'python' || pythonScope || args.length !== 0 || probe[1] !== TRUE) return undefined;
+        pythonScope = true;
+        break;
       case 'plainTypeScriptScope':
         if (language !== 'typescript' || tsScope || args.length !== 0 || probe[1] !== TRUE) return undefined;
         tsScope = 'plain';
@@ -123,7 +128,7 @@ export function witnessedGroupContacts(serialized: string, language: 'go' | 'typ
         resolvedFrameworkOrder = probe[1];
         break;
       case 'frameworkClaim':
-        if (first !== language || language === 'typescript' && probe[1] !== FALSE) return undefined;
+        if (first !== language || language !== 'go' && probe[1] !== FALSE) return undefined;
         break;
       case 'frameworkResult':
         // The Go fallback has no direct filesystem or edge reads. Its
@@ -134,6 +139,8 @@ export function witnessedGroupContacts(serialized: string, language: 'go' | 'typ
         return undefined;
     }
   }
+  if (language === 'python' && (!pythonScope || readsImports ||
+    (resolvedFrameworkOrder !== undefined && resolvedFrameworkOrder !== EMPTY))) return undefined;
   if (language === 'typescript' && !(tsScope === 'plain' && tsSelector === false ||
     permitFiltered && tsScope === 'filtered' && tsSelector === true && !readsImports)) return undefined;
   if (language === 'typescript' && (!frameworkNoopOrder ||

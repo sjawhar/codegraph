@@ -2935,6 +2935,10 @@ export class ReferenceResolver {
     const [method, args] = parsed;
     let result: unknown;
     switch (method) {
+      case 'plainPythonScope':
+        if (args.length !== 0) return false;
+        result = this.frameworksFor('python').length === 0;
+        break;
       case 'plainTypeScriptScope':
         if (args.length !== 0) return false;
         result = this.plainTypeScriptScope();
@@ -2950,12 +2954,12 @@ export class ReferenceResolver {
       case 'frameworkClaim': {
         const name = args[1];
         const language = args[0];
-        if ((language !== 'go' && language !== 'typescript') || typeof name !== 'string') return false;
+        if ((language !== 'go' && language !== 'typescript' && language !== 'python') || typeof name !== 'string') return false;
         result = this.frameworksFor(language).some(framework => framework.claimsReference?.(name));
         break;
       }
       case 'frameworkOrder':
-        if (args[0] !== 'go' && args[0] !== 'typescript') return false;
+        if (args[0] !== 'go' && args[0] !== 'typescript' && args[0] !== 'python') return false;
         result = this.frameworksFor(args[0]).map(({ name }) => name);
         break;
       case 'frameworkNoopOrder':
@@ -2993,8 +2997,12 @@ export class ReferenceResolver {
 
   private resolveWitnessed(ref: UnresolvedRef, candidates: readonly string[] | undefined, witnesses: ReferenceWitnesses): ReferenceOutcome {
     const base = this.context;
+    // Bare builtin-method names can read the global name cache before the
+    // witnessed lookups. Leave that path exact.
+    const plainPython = ref.language === 'python' && this.frameworksFor('python').length === 0 &&
+      /^[A-Za-z_]\w*$/.test(ref.referenceName) && !PYTHON_BUILT_IN_METHODS.has(ref.referenceName);
     const scopedLanguage = ref.language === 'go' || ref.language === 'typescript' || ref.language === 'javascript' ||
-      ref.language === 'tsx' || ref.language === 'jsx';
+      ref.language === 'tsx' || ref.language === 'jsx' || plainPython;
     const scopedKind = ref.referenceKind === 'calls' ||
       ref.language === 'go' && (ref.referenceKind === 'references' || ref.referenceKind === 'function_ref');
     const exactReason = !scopedKind ? 'reference kind' : !scopedLanguage ? 'language'
@@ -3013,6 +3021,7 @@ export class ReferenceResolver {
         switch (method) {
           case 'nodeById': return this.nodeById(args[0] as string);
           case 'classExpressionView': return classView !== null;
+          case 'plainPythonScope': return this.frameworksFor('python').length === 0;
           case 'plainTypeScriptScope': return this.plainTypeScriptScope();
           case 'filteredTypeScriptScope': return this.filteredTypeScriptScope(ref.filePath);
           case 'knownName': return (this.knownNames?.has(args[0] as string) ?? false) && !(hiddenOnly?.has(args[0] as string) ?? false);
@@ -3066,6 +3075,7 @@ export class ReferenceResolver {
       this.context = unfiltered;
       if (classView) this.classExpressionFreeBases.set(observed, unfiltered);
       if (expressionLanguage) witnesses.observe('classExpressionView', [], classView !== null);
+      if (plainPython) witnesses.observe('plainPythonScope', [], true);
       if (ref.language === 'typescript') {
         if (this.frameworksFor('typescript').every(supportsFrameworkNoop)) {
           witnesses.observe('frameworkNoopOrder', [FRAMEWORK_NOOP_VERSION, ...this.frameworksFor('typescript').map(({ name }) => name)], true);
@@ -3075,6 +3085,7 @@ export class ReferenceResolver {
       }
       try {
         observed.readFile(ref.filePath);
+        if (plainPython) observed.getImportMappings(ref.filePath, ref.language);
         return resolve(observed);
       } finally {
         if (classView) this.classExpressionFreeBases.delete(observed);
