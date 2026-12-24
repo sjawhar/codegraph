@@ -875,6 +875,7 @@ export class ReferenceResolver {
     this.classExpressionFreeViews = new WeakMap();
     this.classExpressionFreeBases = new WeakMap();
     this.classExpressionIndex = undefined;
+    this.classExpressionSourceFiles = undefined;
     this.classExpressionOnlyNameSet = null;
     this.nodeCache.clear();
     this.namedLookups.clear();
@@ -2900,6 +2901,11 @@ export class ReferenceResolver {
     return this.frameworksFor('typescript').length === 0 && this.manualMockNames() === null && this.classExpressions() === null;
   }
 
+  private filteredTypeScriptScope(filePath: string): boolean {
+    return this.frameworksFor('typescript').length === 0 && this.manualMockNames() === null &&
+      this.classExpressions() !== null && this.classExpressionSourceFiles?.has(filePath) === false;
+  }
+
   verifyReferenceGroupProbe(probe: string, expected: string): boolean {
     const parsed = safeJsonParse<[string, unknown[]] | null>(probe, null);
     if (!Array.isArray(parsed) || parsed.length !== 2 || !Array.isArray(parsed[1])) return false;
@@ -2909,6 +2915,10 @@ export class ReferenceResolver {
       case 'plainTypeScriptScope':
         if (args.length !== 0) return false;
         result = this.plainTypeScriptScope();
+        break;
+      case 'filteredTypeScriptScope':
+        if (args.length !== 1 || typeof args[0] !== 'string') return false;
+        result = this.filteredTypeScriptScope(args[0]);
         break;
       case 'getWorkspacePackages':
         if (args.length !== 0) return false;
@@ -2972,6 +2982,7 @@ export class ReferenceResolver {
           case 'nodeById': return this.nodeById(args[0] as string);
           case 'classExpressionView': return classView !== null;
           case 'plainTypeScriptScope': return this.plainTypeScriptScope();
+          case 'filteredTypeScriptScope': return this.filteredTypeScriptScope(ref.filePath);
           case 'knownName': return (this.knownNames?.has(args[0] as string) ?? false) && !(hiddenOnly?.has(args[0] as string) ?? false);
           case 'ambientTarget': return ambientModuleDeclarations(effective).get(args[0] as string);
           case 'ambientInputs': return this.fingerprintAmbientInputs();
@@ -2997,7 +3008,6 @@ export class ReferenceResolver {
     witnesses.stats.resolved++;
     if (exactReason) witnesses.note(exactReason);
     if (!eligible || witnesses.mode !== 'capture') return resolve();
-    const plainTypeScript = ref.language === 'typescript' && this.plainTypeScriptScope();
     const ambientDeclaration = (id: string) => {
       const answer = ambientModuleDeclarations(effective).get(id);
       witnesses.observe('ambientInputs', [], this.fingerprintAmbientInputs());
@@ -3019,7 +3029,10 @@ export class ReferenceResolver {
       this.context = unfiltered;
       if (classView) this.classExpressionFreeBases.set(observed, unfiltered);
       if (expressionLanguage) witnesses.observe('classExpressionView', [], classView !== null);
-      if (ref.language === 'typescript') witnesses.observe('plainTypeScriptScope', [], plainTypeScript);
+      if (ref.language === 'typescript') {
+        if (classView) witnesses.observe('filteredTypeScriptScope', [ref.filePath], this.filteredTypeScriptScope(ref.filePath));
+        else witnesses.observe('plainTypeScriptScope', [], this.plainTypeScriptScope());
+      }
       try {
         observed.readFile(ref.filePath);
         return resolve(observed);
@@ -5443,18 +5456,22 @@ export class ReferenceResolver {
    * as a declaration is.
    */
   private classExpressionIndex: ClassExpressionIndex | null | undefined;
+  private classExpressionSourceFiles?: ReadonlySet<string>;
 
   private classExpressions(): ClassExpressionIndex | null {
     if (this.classExpressionIndex !== undefined) return this.classExpressionIndex;
     const byName = new Map<string, Node[]>();
     const byFile = new Map<string, Node[]>();
     const byKey = new Map<string, Node>();
+    const expressionFiles = new Set<string>();
     const files = new Set<string>();
     const hiddenIds = new Set<string>();
     const linesOf = (file: string): readonly string[] =>
       this.context.getFileLines?.(file) ?? this.context.readFile(file)?.split(/\r?\n/) ?? [];
     for (const n of this.queries.getNodesByKind('class')) {
-      if (!isJsClassExpression(n) || isCommonJsExportedClass(n, linesOf(n.filePath))) continue;
+      if (!isJsClassExpression(n)) continue;
+      expressionFiles.add(n.filePath);
+      if (isCommonJsExportedClass(n, linesOf(n.filePath))) continue;
       const named = byName.get(n.name);
       if (named) named.push(n); else byName.set(n.name, [n]);
       const inFile = byFile.get(n.filePath);
@@ -5474,6 +5491,7 @@ export class ReferenceResolver {
         if ((n.kind === 'method' || n.kind === 'property' || n.kind === 'field') && ownerOf(n)) hiddenIds.add(n.id);
       }
     }
+    this.classExpressionSourceFiles = expressionFiles;
     this.classExpressionIndex = byName.size > 0 ? { byName, byFile, files, hiddenIds, ownerOf } : null;
     return this.classExpressionIndex;
   }

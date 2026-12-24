@@ -222,7 +222,8 @@ export class ReferenceWitnesses {
         if (!Object.hasOwn(CONTEXT_PROBES, contextMethod) &&
           method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs' &&
           method !== 'frameworkClaim' && method !== 'frameworkOrder' && method !== 'frameworkResult' &&
-          method !== 'goUnreadMethod' && method !== 'classExpressionView' && method !== 'plainTypeScriptScope') return this.reject();
+          method !== 'goUnreadMethod' && method !== 'classExpressionView' &&
+          method !== 'plainTypeScriptScope' && method !== 'filteredTypeScriptScope') return this.reject();
         digest = this.digestAnswer(method, read(method, args));
         if (this.memo.size >= MAX_MEMO) this.memo.clear();
         this.memo.set(memoKey, digest);

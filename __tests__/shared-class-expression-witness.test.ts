@@ -56,7 +56,17 @@ it.each([true, false])('reuses the actual class-expression view and invalidates 
     const oracle = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true }).db;
     try { expect(oracle.prepare(callTargets).all()).toEqual(expected(!visible)); }
     finally { oracle.close(); }
-    expect(stable.referenceReuse.reused).toBeGreaterThan(0);
+    const grouped = stable.replayWork.groupReferencesAdmitted;
+    expect(stable.referenceReuse.reused + grouped).toBeGreaterThan(0);
+    // The visible result can use a cohort; the filtered parked miss cannot.
+    if (visible) {
+      expect(grouped).toBeGreaterThan(0);
+      expect(changed.replayWork.groupRejections.contactChanged).toBeGreaterThan(0);
+    } else {
+      expect(grouped).toBe(0);
+      expect(stable.referenceReuse.reused).toBeGreaterThan(0);
+    }
+    expect(changed.replayWork.groupReferencesAdmitted).toBe(0);
     expect(changed.referenceReuse.invalidated).toBeGreaterThan(0);
   } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
 });

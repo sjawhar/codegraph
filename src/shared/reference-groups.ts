@@ -83,7 +83,7 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
     AND NOT EXISTS (SELECT 1 FROM raw_unresolved_refs r WHERE r.from_node_id = n.id AND r.file_path != n.file_path)`);
   const countRefs = db.prepare(`SELECT COUNT(*) AS count FROM main.unresolved_refs WHERE id BETWEEN ? AND ?`);
   const checkMethods = ['readFile', 'getFileLines', 'scanFile', 'fileContains', 'getImportMappings', 'getReExports', 'frameworkOrder',
-    'frameworkClaim', 'ambientInputs', 'getGoPackageDir', 'plainTypeScriptScope', 'getWorkspacePackages'];
+    'frameworkClaim', 'ambientInputs', 'getGoPackageDir', 'plainTypeScriptScope', 'filteredTypeScriptScope', 'getWorkspacePackages'];
   db.transaction(() => {
     file: for (const { path, language } of paths.iterate()) {
       const facts = rows.all(path);
@@ -105,7 +105,7 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
           ownerCache.set(fact.source, owned);
         }
         if (!owned) return exact;
-        const contacts = witnessedGroupContacts(fact.probes, language);
+        const contacts = witnessedGroupContacts(fact.probes, language, fact.outcome === 'resolved');
         if (!contacts) return exact;
         const probes = (JSON.parse(fact.probes) as [string, string][])
           .filter(([probe]) => checkMethods.includes((JSON.parse(probe) as [string])[0]));
