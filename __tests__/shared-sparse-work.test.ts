@@ -2,11 +2,14 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { createYielder } from '../src/resolution/cooperative-yield';
 import { attachBase } from '../src/shared/attachment';
-import { replayOverlay } from '../src/shared/replay';
+import * as referenceGroups from '../src/shared/reference-groups';
+import { replayOverlay, type ReplayOverlayOptions } from '../src/shared/replay';
+import { ReplayReferences } from '../src/shared/replay-references';
 import { snapshot } from '../src/shared/snapshot';
 
 const temporary: string[] = [];
@@ -95,6 +98,37 @@ async function exercise(count: number) {
   finally { incomplete.close(); }
   const missingProof = await replayOverlay({ ...options, baseDbPath: incompletePath });
   const exact = await replayOverlay({ ...options, forceExactReplay: true });
+  const variants: Array<{ basePath: string; stagePath: string }> = [];
+  const replayVariant = async (name: string, mutate: (db: SqliteDatabase) => void) => {
+    const basePath = path.join(workArea, name);
+    fs.copyFileSync(incompletePath, basePath);
+    const db = createDatabase(basePath).db;
+    try {
+      mutate(db);
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+    const replayed = await replayOverlay({ ...options, baseDbPath: basePath });
+    variants.push({ basePath, stagePath: replayed.stageDbPath });
+    expect(replayed.replayWork.rawReferencePopulation).toBe(exact.replayWork.rawReferencePopulation);
+    expect(replayed.replayWork.tempReferencesWritten).toBeGreaterThan(replayed.referenceWrites.retainedFailed);
+  };
+  if (count === 12) {
+    await replayVariant('sparse.db', db => {
+      // Keep the same path, fact population and within-file order, but make
+      // the last ID nonconsecutive so the direct range cannot represent it.
+      expect(db.prepare(`UPDATE raw_unresolved_refs SET id = (SELECT MAX(id) + 7 FROM raw_unresolved_refs)
+        WHERE id = (SELECT MAX(id) FROM raw_unresolved_refs WHERE file_path = 'padding.go')`).run().changes).toBe(1);
+      expect(db.prepare(`SELECT MAX(id) - MIN(id) + 1 > COUNT(*) AS has_gap FROM raw_unresolved_refs
+        WHERE file_path = 'padding.go'`).get()?.has_gap).toBe(1);
+    });
+    await replayVariant('no-count.db', db => {
+      expect(db.prepare(`DELETE FROM raw_reference_file_counts WHERE path = 'padding.go'`).run().changes).toBe(1);
+    });
+    await replayVariant('bad-prerequisites.db', db => {
+      expect(db.prepare(`UPDATE raw_reference_file_counts SET prerequisites = population
+        WHERE path = 'padding.go' AND prerequisites = 0`).run().changes).toBe(1);
+    });
+  }
   await index(checkoutRoot, false);
   const fresh = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true }).db;
   const overlay = createDatabase(optimized.stageDbPath, { readOnly: true }).db;
@@ -108,6 +142,13 @@ async function exercise(count: number) {
     expect(graphRows(overlay)).toEqual(expected);
     expect(graphRows(fallback)).toEqual(expected);
     expect(graphRows(unproven)).toEqual(expected);
+    for (const { basePath, stagePath } of variants) {
+      const db = createDatabase(stagePath, { readOnly: true }).db;
+      try {
+        attachBase(db, basePath);
+        expect(graphRows(db)).toEqual(expected);
+      } finally { db.close(); }
+    }
     expect(overlay.prepare('SELECT id FROM nodes WHERE id = ?').get(original.target)).toBeDefined();
     expect(overlay.prepare(`SELECT t.file_path AS file FROM edges e JOIN nodes t ON t.id = e.target
       WHERE e.source = ? AND e.kind = 'calls'`).all(original.caller)).toEqual([{ file: 'second.ts' }]);
@@ -119,7 +160,8 @@ async function exercise(count: number) {
     fallback.close();
     fresh.close();
   }
-  return { proven: optimized.replayWork, missing: missingProof.replayWork, exact: exact.replayWork };
+  return { proven: optimized.replayWork, missing: missingProof.replayWork, exact: exact.replayWork,
+    missingRetained: missingProof.referenceWrites.retainedFailed };
 }
 
 it('keeps unrelated graph work bounded when an unchanged Go population grows', async () => {
@@ -131,6 +173,11 @@ it('keeps unrelated graph work bounded when an unchanged Go population grows', a
   expect(large.proven.groupReferencesAdmitted).toBeGreaterThan(small.proven.groupReferencesAdmitted);
   expect(large.missing.groupReferencesAdmitted).toBeLessThan(large.proven.groupReferencesAdmitted);
   expect(large.missing.rawReferencesVisited).toBeGreaterThan(large.proven.rawReferencesVisited);
+  // Re-evaluating unproven references does not require writing a staging order
+  // row for each one. The only per-reference TEMP writes should retain misses.
+  expect(large.missing.tempReferencesWritten).toBe(large.missingRetained);
+  expect(large.missingRetained).toBe(120);
+  expect(large.missing.mainReferencesWritten).toBeLessThanOrEqual(small.missing.mainReferencesWritten + 16);
   const fields = ['rawReferencesVisited', 'tempReferencesWritten', 'mainReferencesWritten',
     'edgeInsertAttempts', 'baseEdgesActivated', 'sealReferencesVisited', 'sealEdgesVisited'] as const;
   for (const field of fields) {
@@ -163,6 +210,8 @@ type T struct{}
 func (*T) Work() {}
 func keep(t *T) { t.Work() }
 func report() { fmt.Println("hello") }
+func many(t *T) {
+${'t.Work()\n'.repeat(360)}}
 `);
   const affected = (packageName: string) => `package runs
 import api "example.com/runs/${packageName}"
@@ -202,11 +251,29 @@ func affected() int { return api.Service() }
     overlay.close();
     fresh.close();
   }
-  expect(result.replayWork.groupReferencesAdmitted).toBeGreaterThan(0);
+  expect(result.replayWork.groupReferencesAdmitted).toBeGreaterThanOrEqual(360);
+  expect(result.replayWork.rawReferencesVisited).toBeLessThanOrEqual(20);
   expect(result.referenceReuse.resolved).toBeGreaterThan(0);
   expect(result.referenceReuse.resolved + result.referenceReuse.reused + result.replayWork.groupReferencesAdmitted)
     .toBe(result.replayWork.rawReferencePopulation);
 }, 60_000);
+
+async function unresolvedWindows(options: ReplayOverlayOptions) {
+  const windows: Array<{ prerequisites: boolean; refs: Array<[number | undefined, string, number, number]> }> = [];
+  const prepare = ReplayReferences.prototype.prepare;
+  const observer = vi.spyOn(ReplayReferences.prototype, 'prepare').mockImplementation(function (this: ReplayReferences, ...args) {
+    const feed = prepare.apply(this, args);
+    if (!feed) return feed;
+    expect(feed.readWindow).toBeUndefined();
+    return { ...feed, read(after, limit, prerequisites) {
+      const rows = feed.read(after, limit, prerequisites);
+      windows.push({ prerequisites, refs: rows.map(ref => [ref.rowId, ref.filePath, ref.line, ref.column]) });
+      return rows;
+    } };
+  });
+  try { return { result: await replayOverlay(options), windows }; }
+  finally { observer.mockRestore(); }
+}
 
 it('keeps a real Go source cohort whole across the production resolver batch boundary', async () => {
   const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-sparse-batch-'));
@@ -217,6 +284,7 @@ it('keeps a real Go source cohort whole across the production resolver batch bou
   const write = (file: string, text: string) => fs.writeFileSync(path.join(checkoutRoot, file), text);
   const calls = 5_003;
   write('go.mod', 'module example.com/cohort\n\ngo 1.22\n');
+  write('a.go', 'package cohort\nfunc ahead() { target() }\n');
   write('caller.go', `package cohort\nfunc target() {}\nfunc caller() {\n${'target()\n'.repeat(calls)}}\n`);
   write('side.go', 'package cohort\nconst side = 1\n');
   await index(checkoutRoot, true);
@@ -227,7 +295,10 @@ it('keeps a real Go source cohort whole across the production resolver batch bou
     expect(base.prepare(`SELECT count(*) AS n FROM raw_unresolved_refs
       WHERE file_path = 'caller.go' AND reference_name = 'target' AND reference_kind = 'calls'`).get()?.n).toBe(calls);
     expect(base.prepare(`SELECT batch, population FROM reference_group WHERE path = 'caller.go' ORDER BY first_raw`).all())
-      .toEqual([{ batch: 0, population: 5_000 }, { batch: 1, population: 3 }]);
+      .toEqual([{ batch: 0, population: 4_999 }, { batch: 1, population: 4 }]);
+    // Leave the earlier file exact, so the tested group starts inside a
+    // production window and must resume in the next window.
+    expect(base.prepare(`DELETE FROM reference_group WHERE path = 'a.go'`).run().changes).toBe(1);
     base.pragma('journal_mode = DELETE');
   } finally { base.close(); }
   const wrongBatch = path.join(workArea, 'wrong-batch.db');
@@ -237,11 +308,18 @@ it('keeps a real Go source cohort whole across the production resolver batch bou
     expect(mutated.prepare(`UPDATE reference_group SET batch = 2 WHERE path = 'caller.go' AND batch = 1`).run().changes).toBe(1);
     mutated.pragma('journal_mode = DELETE');
   } finally { mutated.close(); }
-  write('side.go', 'package cohort\nconst side = 2\n');
+  write('side.go', 'package cohort\nfunc changed() { target() }\n');
   const options = { workArea, checkoutRoot, baseDbPath, added: [], changed: ['side.go'], deleted: [],
     verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true };
   const grouped = await replayOverlay(options);
-  const fallback = await replayOverlay({ ...options, baseDbPath: wrongBatch });
+  const { result: fallback, windows } = await unresolvedWindows({ ...options, baseDbPath: wrongBatch });
+  const exact = await unresolvedWindows({ ...options, baseDbPath: wrongBatch, forceExactReplay: true });
+  expect(windows).toEqual(exact.windows);
+  const dependents = windows.filter(window => !window.prerequisites).map(window => window.refs);
+  expect(dependents.map(refs => refs.length)).toEqual([5_000, 5, 0]);
+  expect(dependents[0]![0]?.[1]).toBe('a.go');
+  expect(dependents[0]!.at(-1)?.[1]).toBe('caller.go');
+  expect(dependents[1]!.at(-1)?.[1]).toBe('side.go');
   expect(grouped.replayWork.groupReferencesAdmitted).toBe(calls);
   expect(fallback.replayWork.groupReferencesAdmitted).toBe(0);
   expect(fallback.replayWork.groupRejections.batchChanged).toBe(calls);
@@ -258,3 +336,29 @@ it('keeps a real Go source cohort whole across the production resolver batch bou
     }
   } finally { fresh.close(); }
 });
+
+it('turns the event loop during a real unpublished base group seal', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-seal-yield-'));
+  temporary.push(root);
+  execFileSync('git', ['init', '-q', root]);
+  fs.writeFileSync(path.join(root, 'go.mod'), 'module example.com/seal\n\ngo 1.22\n');
+  fs.writeFileSync(path.join(root, 'main.go'), 'package seal\nfunc target() {}\nfunc caller() { target(); target() }\n');
+  const original = referenceGroups.sealReferenceGroups;
+  const heartbeats: boolean[] = [];
+  const observer = vi.spyOn(referenceGroups, 'sealReferenceGroups').mockImplementation(db => {
+    let heartbeat = false;
+    const pending = setImmediate(() => { heartbeat = true; });
+    return Promise.resolve(original(db, createYielder(0))).finally(() => {
+      heartbeats.push(heartbeat);
+      clearImmediate(pending);
+    });
+  });
+  try {
+    await index(root, true);
+    expect(heartbeats).toEqual([true]);
+    const db = createDatabase(getDatabasePath(root), { readOnly: true }).db;
+    try {
+      expect(db.prepare(`SELECT sum(population) AS n FROM reference_group WHERE path = 'main.go'`).get()?.n).toBe(2);
+    } finally { db.close(); }
+  } finally { observer.mockRestore(); }
+}, 60_000);

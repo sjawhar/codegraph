@@ -139,7 +139,9 @@ export function sealReplay(db: SqliteDatabase, work?: ReplayWork, groups?: Repla
     sealReplayNodes(db);
     sealReplayEdges(db, work);
     sealReplayReferences(db, work, groups);
-    db.exec(`INSERT INTO main.mask_synthesis SELECT file_path FROM base.synthesis_inputs
+    db.exec(`DROP INDEX IF EXISTS main.raw_unresolved_refs_prerequisite;
+      DROP INDEX IF EXISTS main.raw_unresolved_refs_file;
+      INSERT INTO main.mask_synthesis SELECT file_path FROM base.synthesis_inputs
       EXCEPT SELECT file_path FROM main.synthesis_inputs;
       DELETE FROM main.synthesis_inputs WHERE file_path IN (SELECT file_path FROM base.synthesis_inputs);
       ALTER TABLE main.replay_files RENAME TO files;

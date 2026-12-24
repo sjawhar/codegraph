@@ -29,13 +29,96 @@ export interface ReplayReferenceFeed {
   writes: ReplayReferenceWrites;
 }
 
+interface ReferenceFileRun {
+  path: string;
+  local: 0 | 1;
+  first: number;
+  population: number;
+  prerequisites: number;
+  rawFirst: number;
+}
+
+const REFERENCE_FIELDS = 'from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language';
+
+/** Dense raw IDs already encode the within-file order; keep only a file offset. */
+function denseOrder(db: SqliteDatabase, work?: ReplayWork) {
+  const stores = ['base', 'main'] as const;
+  const prereq = `reference_kind IN (${PREREQUISITE_REFERENCES})`;
+  db.exec(`CREATE UNIQUE INDEX main.raw_unresolved_refs_file ON raw_unresolved_refs(file_path, id);
+    CREATE INDEX main.raw_unresolved_refs_prerequisite ON raw_unresolved_refs(file_path, id) WHERE ${prereq}`);
+  const bounds = stores.map(schema => db.prepare(`SELECT
+    (SELECT id FROM ${schema}.raw_unresolved_refs WHERE file_path = ? ORDER BY id LIMIT 1) AS first,
+    (SELECT id FROM ${schema}.raw_unresolved_refs WHERE file_path = ? ORDER BY id DESC LIMIT 1) AS last,
+    (SELECT count(*) FROM ${schema}.raw_unresolved_refs INDEXED BY raw_unresolved_refs_prerequisite
+      WHERE file_path = ? AND ${prereq}) AS prerequisites`));
+  const runs: ReferenceFileRun[] = [];
+  for (const file of db.prepare(`SELECT path, local, first, population, prerequisites
+    FROM temp.replay_reference_files ORDER BY first`).iterate()) {
+    const range = bounds[file.local as 0 | 1]!.get(file.path, file.path, file.path);
+    if (!Number.isSafeInteger(range.first) || range.last - range.first + 1 !== file.population ||
+      range.prerequisites !== file.prerequisites) return undefined;
+    runs.push({ ...file, rawFirst: range.first });
+  }
+  const locate = (id: number) => {
+    let lo = 0;
+    let hi = runs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const file = runs[mid]!;
+      if (file.first + file.population <= id) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  const visit = work?.measured ? 'AND replay_raw_reference_visit(r.id) IS NOT NULL' : '';
+  const inputs = stores.map(schema => [true, false].map(prerequisites => db.prepare(`SELECT r.id + ? AS id, ${REFERENCE_FIELDS}
+    FROM ${schema}.raw_unresolved_refs r INDEXED BY ${prerequisites ? 'raw_unresolved_refs_prerequisite' : 'raw_unresolved_refs_file'}
+    WHERE file_path = ? AND r.id BETWEEN ? AND ? ${visit} AND ${prerequisites ? prereq : `NOT (${prereq})`}
+    ORDER BY r.id LIMIT ?`)));
+  const retain = db.prepare(`INSERT OR IGNORE INTO temp.replay_retained_ref (base_id, replay_id)
+    SELECT b.id, ? FROM base.raw_unresolved_refs r JOIN base.unresolved_refs b ON b.id = r.id
+    WHERE r.file_path = ? AND r.id = ? AND ${sameFailedReference}`);
+  const put = stores.map(schema => db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
+    SELECT ?, ${REFERENCE_FIELDS}, ?, ? FROM ${schema}.raw_unresolved_refs WHERE file_path = ? AND id = ?`));
+  return {
+    write(id: number, status: 'pending' | 'failed', tail: string): number | 'retained' {
+      const file = runs[locate(id)];
+      if (!file || file.first > id) return 0;
+      const rawId = file.rawFirst + id - file.first;
+      if (status === 'failed' && !file.local && retain.run(id, file.path, rawId, tail).changes === 1) return 'retained';
+      return put[file.local]!.run(id, status, tail, file.path, rawId).changes;
+    },
+    read(after: number, limit: number, prerequisites: boolean, last: number) {
+      const rows = [];
+      for (let i = locate(after + 1); i < runs.length && rows.length < limit; i++) {
+        const file = runs[i]!;
+        if (file.first > last) break;
+        if (prerequisites ? file.prerequisites === 0 : file.prerequisites === file.population) continue;
+        const offset = file.first - file.rawFirst;
+        const start = Math.max(file.first, after + 1) - offset;
+        const end = Math.min(file.first + file.population - 1, last) - offset;
+        if (start > end) continue;
+        const batch = inputs[file.local]![prerequisites ? 0 : 1]!.all(offset, file.path, start, end, limit - rows.length);
+        for (const row of batch) rows.push(row);
+      }
+      return rows;
+    },
+  };
+}
+
+const sameFailedReference = `r.language IN ('go', 'typescript', 'tsx', 'javascript', 'jsx', 'cpp')
+  AND b.status = 'failed' AND b.name_tail IS ?
+  AND b.from_node_id IS r.from_node_id AND b.reference_name IS r.reference_name
+  AND b.reference_kind IS r.reference_kind AND b.line IS r.line AND b.col IS r.col
+  AND b.candidates IS r.candidates AND b.file_path IS r.file_path AND b.language IS r.language`;
+
 export class ReplayReferences {
   readonly writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
   private readonly fields: string;
   private total = 0;
   private populated = false;
   private materialized = false;
-  private grouped = false;
+  private denseScheduled = false;
 
   constructor(private readonly db: SqliteDatabase, private readonly work?: ReplayWork, groupViews = false) {
     const fields = columns(db, 'unresolved_refs').filter((name) => name !== 'id');
@@ -44,8 +127,7 @@ export class ReplayReferences {
       CREATE TEMP TABLE replay_reference_files (
         position INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, local INTEGER NOT NULL,
         population INTEGER NOT NULL, prerequisites INTEGER NOT NULL, first INTEGER NOT NULL, prior_dependents INTEGER NOT NULL
-      );
-      CREATE TEMP TABLE replay_scheduled_groups (position INTEGER PRIMARY KEY);`);
+      );`);
     db.exec(`
       CREATE TEMP TABLE replay_retained_ref (base_id INTEGER PRIMARY KEY, replay_id INTEGER NOT NULL UNIQUE);
       CREATE TEMP VIEW replay_ref_input AS SELECT q.id, q.prerequisite, b.id AS base_hint,
@@ -68,42 +150,12 @@ export class ReplayReferences {
     }
   }
 
-  private populate(groups: readonly ReplayReferenceGroup[] | undefined): void {
+  private populate(groups: readonly ReplayReferenceGroup[] | undefined, dense = false): void {
     if (this.populated) return;
     const db = this.db;
     const fact = this.work?.measured ? 'replay_raw_reference_visit(r.rowid)' : 'r.rowid';
-    this.grouped = !!groups?.length;
-    let inserted = 0;
-    if (groups?.length) {
-      const select = db.prepare('INSERT INTO temp.replay_scheduled_groups VALUES (?)');
-      db.transaction(() => {
-        const seedGap = db.prepare(`INSERT INTO temp.replay_ref_order
-          SELECT r.id + ?, ${fact}, 0, r.reference_kind IN (${PREREQUISITE_REFERENCES})
-          FROM base.raw_unresolved_refs r INDEXED BY raw_unresolved_refs_file
-          WHERE r.file_path = ? AND r.id BETWEEN ? AND ?`);
-        let next = 0;
-        for (const group of groups) {
-          const previous = groups[next - 1];
-          const from = previous?.position === group.position ? previous.rawEnd + 1 : group.fileRawStart;
-          if (previous?.position !== group.position) select.run(group.position);
-          const offset = group.first - group.rawStart;
-          if (from < group.rawStart) inserted += seedGap.run(offset, group.path, from, group.rawStart - 1).changes;
-          next++;
-          const last = group.fileRawStart + group.filePopulation - 1;
-          if (groups[next]?.position !== group.position && group.rawEnd < last) {
-            inserted += seedGap.run(offset, group.path, group.rawEnd + 1, last).changes;
-          }
-        }
-        const seed = (schema: 'base' | 'main', local: 0 | 1) => db.prepare(`INSERT INTO temp.replay_ref_order
-          SELECT p.first - 1 + row_number() OVER (PARTITION BY p.position ORDER BY r.id),
-            ${fact}, ${local}, r.reference_kind IN (${PREREQUISITE_REFERENCES})
-          FROM temp.replay_reference_files p CROSS JOIN ${schema}.raw_unresolved_refs r
-            ${schema === 'base' ? 'INDEXED BY raw_unresolved_refs_file' : ''} ON r.file_path = p.path
-          WHERE p.local = ${local} AND NOT EXISTS (SELECT 1 FROM temp.replay_scheduled_groups g WHERE g.position = p.position)`).run().changes;
-        inserted += seed('base', 0) + seed('main', 1);
-        if (this.work?.measured) this.work.tempReferencesWritten += inserted;
-      })();
-    } else {
+    this.denseScheduled = dense;
+    if (!dense) {
       this.total = db.prepare(`INSERT INTO temp.replay_ref_order (fact, local, prerequisite) SELECT fact, local, prerequisite FROM (
         SELECT ${fact} AS fact, 0 AS local, r.reference_kind IN (${PREREQUISITE_REFERENCES}) AS prerequisite, p.position, r.id AS raw_id
         FROM base.raw_unresolved_refs r JOIN temp.replay_path p ON p.path = r.file_path WHERE p.changed = 0
@@ -122,8 +174,17 @@ export class ReplayReferences {
     this.populated = true;
   }
 
-  private groupPlan(batchSize: number, verify: (probe: string, digest: string) => boolean): ReplayReferenceGroup[] {
-    if (!hasReplayReferenceGroups(this.db)) return [];
+  private seedFileSchedule(): boolean {
+    if (!hasReplayReferenceGroups(this.db)) return false;
+    const indexes = this.db.prepare('PRAGMA base.index_list(raw_unresolved_refs)').all();
+    if (!indexes.some(row => row.name === 'raw_unresolved_refs_file' && row.unique === 1) ||
+        !indexes.some(row => row.name === 'raw_unresolved_refs_prerequisite' && row.partial === 1)) return false;
+    // A missing count normally means the file produced no references. Check
+    // that at the raw-file index before dropping the path from the schedule.
+    if (this.db.prepare(`SELECT 1 FROM temp.replay_path p WHERE p.changed = 0
+      AND NOT EXISTS (SELECT 1 FROM base.raw_reference_file_counts f WHERE f.path = p.path)
+      AND EXISTS (SELECT 1 FROM base.raw_unresolved_refs r INDEXED BY raw_unresolved_refs_file WHERE r.file_path = p.path)
+      LIMIT 1`).get()) return false;
     this.db.exec(`INSERT INTO temp.replay_reference_files WITH source AS (
       SELECT p.position, p.path, 0 AS local, f.population, f.prerequisites
       FROM temp.replay_path p JOIN base.raw_reference_file_counts f ON f.path = p.path WHERE p.changed = 0
@@ -134,7 +195,7 @@ export class ReplayReferences {
       COALESCE(SUM(population - prerequisites) OVER prior, 0)
       FROM source WINDOW prior AS (ORDER BY position ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)`);
     this.total = this.db.prepare('SELECT COALESCE(SUM(population), 0) AS n FROM temp.replay_reference_files').get().n;
-    return planReplayReferenceGroups(this.db, batchSize, verify, this.work?.groupRejections);
+    return true;
   }
 
   prepare(canStream: boolean, groupProof?: {
@@ -144,11 +205,11 @@ export class ReplayReferences {
   }): ReplayReferenceFeed | undefined {
     if (this.materialized) return undefined;
     const db = this.db;
-    const groups = canStream && groupProof && !this.populated ? this.groupPlan(groupProof.batchSize, groupProof.verify) : undefined;
-    this.populate(groups);
+    const dense = canStream && groupProof && !this.populated && this.seedFileSchedule() ? denseOrder(db, this.work) : undefined;
+    const groups = dense && groupProof && planReplayReferenceGroups(db, groupProof.batchSize, groupProof.verify, this.work?.groupRejections);
+    this.populate(groups, dense !== undefined);
     if (!canStream) {
-      if (this.grouped) {
-        db.exec('DELETE FROM temp.replay_ref_order; DELETE FROM temp.replay_scheduled_groups');
+      if (this.denseScheduled) {
         this.populated = false;
         if (this.work) {
           const rejected = this.work.groupRejections;
@@ -161,7 +222,7 @@ export class ReplayReferences {
       this.materialized = true;
       return undefined;
     }
-    const batch = db.prepare(`SELECT visit_id AS id, from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language
+    const batch = dense ? undefined : db.prepare(`SELECT visit_id AS id, ${REFERENCE_FIELDS}
       FROM temp.replay_ref_input r WHERE r.id > ? AND prerequisite = ? AND r.id <= ? ORDER BY r.id LIMIT ?`);
     const total = this.total;
     // Later flow repairs may insert rows without explicit IDs; reserve every
@@ -169,17 +230,11 @@ export class ReplayReferences {
     db.prepare(`INSERT INTO main.sqlite_sequence (name, seq) SELECT 'unresolved_refs', ?
       WHERE NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = 'unresolved_refs')`).run(total);
     db.prepare(`UPDATE main.sqlite_sequence SET seq = max(seq, ?) WHERE name = 'unresolved_refs'`).run(total);
-    const retain = db.prepare(`INSERT OR IGNORE INTO temp.replay_retained_ref (base_id, replay_id)
+    const retain = dense ? undefined : db.prepare(`INSERT OR IGNORE INTO temp.replay_retained_ref (base_id, replay_id)
       SELECT b.id, r.id FROM temp.replay_ref_input r JOIN base.unresolved_refs b ON b.id = r.base_hint
-      WHERE r.id = ? AND r.language IN ('go', 'typescript', 'tsx', 'javascript', 'jsx', 'cpp')
-        AND b.status = 'failed' AND b.name_tail IS ?
-        AND b.from_node_id IS r.from_node_id AND b.reference_name IS r.reference_name
-        AND b.reference_kind IS r.reference_kind AND b.line IS r.line AND b.col IS r.col
-        AND b.candidates IS r.candidates AND b.file_path IS r.file_path AND b.language IS r.language`);
-    const put = db.prepare(`INSERT INTO main.unresolved_refs (id, from_node_id, reference_name, reference_kind,
-      line, col, candidates, file_path, language, status, name_tail)
-      SELECT id, from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language, ?, ?
-      FROM temp.replay_ref_input WHERE id = ?`);
+      WHERE r.id = ? AND ${sameFailedReference}`);
+    const put = dense ? undefined : db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
+      SELECT id, ${REFERENCE_FIELDS}, ?, ? FROM temp.replay_ref_input WHERE id = ?`);
     const persist = db.transaction((unresolved: readonly UnresolvedRef[], deferred: ReadonlySet<number>) => {
       let inserted = 0;
       for (const ref of unresolved) {
@@ -187,24 +242,27 @@ export class ReplayReferences {
         const pending = deferred.has(ref.rowId);
         const status = pending ? 'pending' : 'failed';
         const tail = pending ? '' : ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind);
-        // Ruby and other unclassified languages can use the physical table.
-        // Synthesis's Go/C++ readers explicitly read both arms.
-        if (!pending && retain.run(ref.rowId, tail).changes === 1) {
+        // A retained failure is visible to later passes without a new row in
+        // main. A deferred pass still needs a physical pending input.
+        const written = dense ? dense.write(ref.rowId, status, tail)
+          : !pending && retain!.run(ref.rowId, tail).changes === 1 ? 'retained' : put!.run(status, tail, ref.rowId).changes;
+        if (written === 'retained') {
           this.writes.retainedFailed++;
           continue;
         }
-        if (put.run(status, tail, ref.rowId).changes !== 1) throw new Error('A replay reference has no raw source row');
+        if (written !== 1) throw new Error('A replay reference has no raw source row');
         inserted++;
       }
       return inserted;
     });
     const read = (after: number, limit: number, prerequisites: boolean, last = Number.MAX_SAFE_INTEGER) =>
-      batch.all(after, Number(prerequisites), last, limit).map((row): UnresolvedReference => ({
-        rowId: row.id as number, fromNodeId: row.from_node_id as string, referenceName: row.reference_name as string,
-        referenceKind: row.reference_kind as EdgeKind, line: row.line as number, column: row.col as number,
-        filePath: row.file_path as string, language: row.language as Language,
-        candidates: row.candidates ? safeJsonParse<string[] | undefined>(row.candidates as string, undefined) : undefined,
-      }));
+      (dense ? dense.read(after, limit, prerequisites, last) : batch!.all(after, Number(prerequisites), last, limit))
+        .map((row): UnresolvedReference => ({
+          rowId: row.id as number, fromNodeId: row.from_node_id as string, referenceName: row.reference_name as string,
+          referenceKind: row.reference_kind as EdgeKind, line: row.line as number, column: row.col as number,
+          filePath: row.file_path as string, language: row.language as Language,
+          candidates: row.candidates ? safeJsonParse<string[] | undefined>(row.candidates as string, undefined) : undefined,
+        }));
     let nextGroup = 0;
     return {
       total,

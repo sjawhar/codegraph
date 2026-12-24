@@ -893,7 +893,7 @@ export class CodeGraph {
           }
           if (options.captureReferenceWitnesses) {
             const finish = baseProgress?.('group-seal');
-            sealReferenceGroups(this.db.getDb());
+            await sealReferenceGroups(this.db.getDb());
             finish?.();
           }
         }

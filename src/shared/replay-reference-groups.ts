@@ -2,15 +2,11 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { GroupRejections, ReplayWork } from './replay-facts';
 
 export interface ReplayReferenceGroup {
-  path: string;
-  position: number;
   batch: number;
   first: number;
   last: number;
   rawStart: number;
   rawEnd: number;
-  fileRawStart: number;
-  filePopulation: number;
   edgeStart: number | null;
   edgeEnd: number | null;
   failed: number;
@@ -170,8 +166,8 @@ export function planReplayReferenceGroups(
       if (batch !== run.batch || prior % batchSize + run.population > batchSize ||
         run.prior_raw + run.population > p.population) break;
       const first = p.first + run.prior_raw;
-      cohort.push({ path: p.path, position: p.position, batch, first, last: first + run.population - 1,
-        rawStart: run.first_raw, rawEnd: run.last_raw, fileRawStart: run.first_raw - run.prior_raw, filePopulation: p.population,
+      cohort.push({ batch, first, last: first + run.population - 1,
+        rawStart: run.first_raw, rawEnd: run.last_raw,
         edgeStart: run.first_edge, edgeEnd: run.last_edge, failed: run.failed });
     }
     if (cohort.length !== proposed.length) {

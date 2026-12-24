@@ -1,5 +1,6 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { referenceNameTail } from '../db/reference-tail';
+import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { witnessedGroupContacts, type GroupContact } from './reference-group-dependencies';
 import { PREREQUISITE_REFERENCES } from './replay-facts';
 
@@ -37,7 +38,7 @@ export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: n
 }
 
 /** Seal source-closed dependent runs, indexed by their common file proof. */
-export function sealReferenceGroups(db: SqliteDatabase): void {
+export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeYield = createYielder()): Promise<void> {
   db.exec(`
     CREATE TABLE reference_group (
       path TEXT NOT NULL, batch INTEGER NOT NULL, population INTEGER NOT NULL,
@@ -86,15 +87,23 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
   const checkMethods = ['readFile', 'getFileLines', 'scanFile', 'fileContains', 'getImportMappings', 'getReExports', 'frameworkOrder',
     'frameworkClaim', 'frameworkNoopOrder', 'ambientInputs', 'getGoPackageDir',
     'plainTypeScriptScope', 'filteredTypeScriptScope', 'plainPythonScope', 'getWorkspacePackages'];
-  db.transaction(() => {
+  // The synchronous transaction helper cannot span a yield; the private
+  // builder keeps these proof rows in one transaction while yielding to the watchdog.
+  db.exec('BEGIN');
+  try {
     file: for (const { path, language } of paths.iterate()) {
+      const filePause = maybeYield();
+      if (filePause) await filePause;
       const facts = rows.all(path);
       if (!facts.length || facts.at(-1)!.id - facts[0].id + 1 !== facts.length) continue;
       const ownerCache = new Map<string, boolean>();
       const prefixDependent = [0];
-      const candidates = facts.map((fact): Occurrence & {
+      type Candidate = Occurrence & {
         contacts?: GroupContact[]; edges?: number[]; failed?: boolean; probes?: [string, string][];
-      } => {
+      };
+      const classify = (fact: { source: string; batch: number; prerequisite: number; phase: string | null; key: string | null;
+        probes: string | null; language: string; reference_kind: string; reference_name: string; name_tail: string | null;
+        outcome: string | null; id: number }): Candidate => {
         prefixDependent.push(prefixDependent.at(-1)! + Number(!fact.prerequisite));
         const exact: Occurrence = { source: fact.source, batch: fact.batch, eligible: false };
         if (fact.phase !== 'dependent' || fact.prerequisite || !fact.key || !fact.probes) return exact;
@@ -128,7 +137,13 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
           admitted.push(edge.edge_id);
         }
         return admitted.length ? { ...exact, eligible: true, contacts, probes, edges: admitted } : exact;
-      });
+      };
+      const candidates: Candidate[] = [];
+      for (const fact of facts) {
+        const pause = maybeYield();
+        if (pause) await pause;
+        candidates.push(classify(fact));
+      }
       const runs = sourceClosedRuns(candidates);
       if (!runs.length) continue;
       const contacts = new Map<string, GroupContact>();
@@ -143,6 +158,8 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
         let firstEdge: number | null = null;
         let lastEdge: number | null = null;
         for (let i = first; i <= last; i++) {
+          const pause = maybeYield();
+          if (pause) await pause;
           const candidate = candidates[i]!;
           keys.push(facts[i].key);
           for (const contact of candidate.contacts!) contacts.set(JSON.stringify(contact), contact);
@@ -167,9 +184,17 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
       for (const record of records) putGroup.run(...record);
       for (const [kind, key] of contacts.values()) putContact.run(kind, key, path);
       for (const [probe, digest] of checks) putCheck.run(path, probe, digest);
-      for (const key of keys) putWitness.run(key, path);
+      for (const key of keys) {
+        const pause = maybeYield();
+        if (pause) await pause;
+        putWitness.run(key, path);
+      }
     }
-  })();
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* keep the seal error */ }
+    throw error;
+  }
   // A base is sealed read-only. Mutation tests and offline maintenance must
   // not leave a trusted group after REPLACE, which can suppress DELETE triggers.
   db.exec(`CREATE TRIGGER reference_group_witness_deleted AFTER DELETE ON reference_witness BEGIN
