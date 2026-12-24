@@ -1853,7 +1853,11 @@ export class ReferenceResolver {
     return new Set(kept.map(keyOf)).size <= ceiling ? resolvable(load(kept)) : null;
   }
 
-  resolveOne(ref: UnresolvedRef): ResolvedRef | null {
+  resolveOne(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
+    if (selectedView) {
+      this.lastResolved = { ref, context: selectedView };
+      return this.resolveOneWith(selectedView, ref);
+    }
     // Production code is resolved as if the project's manual mocks were not
     // indexed (see mocklessContextFor), and code outside the named class
     // expressions as if their classes were not (classExpressionFreeContextFor);
@@ -2939,19 +2943,23 @@ export class ReferenceResolver {
     const scopedKind = ref.referenceKind === 'calls' ||
       ref.language === 'go' && (ref.referenceKind === 'references' || ref.referenceKind === 'function_ref');
     const exactReason = !scopedKind ? 'reference kind' : !scopedLanguage ? 'language'
-      : this.mocklessContextFor(ref, base) !== null ? 'manual mock view'
-      : this.classExpressionFreeContextFor(ref, base) !== null ? 'class expression view' : undefined;
+      : this.mocklessContextFor(ref, base) !== null ? 'manual mock view' : undefined;
     const eligible = exactReason === undefined;
-    const resolve = (): ReferenceOutcome => {
-      const result = this.resolveOneTimed(ref);
+    const expressionLanguage = eligible && CLASS_EXPRESSION_REF_LANGUAGES.has(ref.language);
+    const classView = expressionLanguage ? this.classExpressionFreeContextFor(ref, base) : null;
+    const effective = classView ?? base;
+    const hiddenOnly = classView ? this.classExpressionOnlyNames() : null;
+    const resolve = (selectedView?: ResolutionContext): ReferenceOutcome => {
+      const result = this.resolveOneTimed(ref, selectedView);
       return { result, nameTail: result ? undefined : this.parkable(ref).nameTail };
     };
     if (eligible && witnesses.mode === 'reuse') {
       const hit = witnesses.reuse(ref, candidates, (method, args) => {
         switch (method) {
           case 'nodeById': return this.nodeById(args[0] as string);
-          case 'knownName': return this.knownNames?.has(args[0] as string) ?? false;
-          case 'ambientTarget': return ambientModuleDeclarations(base).get(args[0] as string);
+          case 'classExpressionView': return classView !== null;
+          case 'knownName': return (this.knownNames?.has(args[0] as string) ?? false) && !(hiddenOnly?.has(args[0] as string) ?? false);
+          case 'ambientTarget': return ambientModuleDeclarations(effective).get(args[0] as string);
           case 'ambientInputs': return this.fingerprintAmbientInputs();
           case 'frameworkClaim': return this.frameworkClaimsReference(ref);
           case 'frameworkOrder': return this.frameworksFor(ref.language).map((framework) => framework.name);
@@ -2960,21 +2968,23 @@ export class ReferenceResolver {
           case 'frameworkResult': {
             const framework = this.frameworksFor(ref.language).find(({ name }) => name === args[0]);
             return framework && hasWitnessedFrameworkReads(framework.name)
-              ? snapshotFrameworkResult(framework.resolve(ref, base)) : undefined;
+              ? snapshotFrameworkResult(framework.resolve(ref, effective)) : undefined;
           }
           default: {
-            const operation = base[method as keyof ResolutionContext] as ((...args: unknown[]) => unknown) | undefined;
+            const inBase = method.startsWith('base:');
+            const key = (inBase ? method.slice(5) : method) as keyof ResolutionContext;
+            const operation = (inBase ? base : effective)[key] as ((...args: unknown[]) => unknown) | undefined;
             return operation?.(...args);
           }
         }
-      });
+      }, classView !== null);
       if (hit) return hit;
     }
     witnesses.stats.resolved++;
     if (exactReason) witnesses.note(exactReason);
     if (!eligible || witnesses.mode !== 'capture') return resolve();
     const ambientDeclaration = (id: string) => {
-      const answer = ambientModuleDeclarations(base).get(id);
+      const answer = ambientModuleDeclarations(effective).get(id);
       witnesses.observe('ambientInputs', [], this.fingerprintAmbientInputs());
       witnesses.observe('ambientTarget', [id], answer);
       return answer;
@@ -2990,16 +3000,19 @@ export class ReferenceResolver {
         return evidence.blocked;
       }
       : undefined;
-    return witnesses.capture(ref, candidates, base, ambientDeclaration, (observed) => {
-      this.context = observed;
+    return witnesses.capture(ref, candidates, effective, ambientDeclaration, (observed, unfiltered) => {
+      this.context = unfiltered;
+      if (classView) this.classExpressionFreeBases.set(observed, unfiltered);
+      if (expressionLanguage) witnesses.observe('classExpressionView', [], classView !== null);
       try {
         observed.readFile(ref.filePath);
-        return resolve();
+        return resolve(observed);
       } finally {
+        if (classView) this.classExpressionFreeBases.delete(observed);
         this.context = base;
         this.lastResolved = null;
       }
-    }, goUnreadMethod);
+    }, goUnreadMethod, classView ? base : undefined);
   }
 
   /**
@@ -3111,10 +3124,10 @@ export class ReferenceResolver {
     }
   }
 
-  private resolveOneTimed(ref: UnresolvedRef): ResolvedRef | null {
-    if (!this.resolveProfile) return this.resolveOne(ref);
+  private resolveOneTimed(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
+    if (!this.resolveProfile) return this.resolveOne(ref, selectedView);
     const t0 = process.hrtime.bigint();
-    const result = this.resolveOne(ref);
+    const result = this.resolveOne(ref, selectedView);
     const dt = process.hrtime.bigint() - t0;
     const key = result ? result.resolvedBy : `fail:${ref.referenceKind}`;
     const slot = this.resolveProfile.get(key);

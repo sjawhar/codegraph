@@ -4,7 +4,7 @@ import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../resolutio
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
 
-const VERSION = 3;
+const VERSION = 4;
 const MAX_REF_PROBES = 256;
 const MAX_MEMO = 65_536;
 
@@ -155,14 +155,14 @@ export class ReferenceWitnesses {
   }
 
   capture(ref: UnresolvedRef, candidates: readonly string[] | undefined, context: ResolutionContext,
-    ambientDeclaration: (id: string) => string | undefined, run: (context: ResolutionContext) => ReferenceOutcome,
-    goUnreadMethod?: ResolutionContext['goUnreadMethod']): ReferenceOutcome {
+    ambientDeclaration: (id: string) => string | undefined, run: (context: ResolutionContext, unfiltered: ResolutionContext) => ReferenceOutcome,
+    goUnreadMethod?: ResolutionContext['goUnreadMethod'], base?: ResolutionContext): ReferenceOutcome {
     const capture: Capture = { probes: new Map(), complete: true };
     this.active = capture;
-    const lookup = new Proxy(context, {
+    const wrap = (view: ResolutionContext, parkingBase: boolean) => new Proxy(view, {
       get: (target, property) => {
-        if (property === 'getAmbientDeclaration') return ambientDeclaration;
-        if (property === 'goUnreadMethod' && goUnreadMethod) return goUnreadMethod;
+        if (!parkingBase && property === 'getAmbientDeclaration') return ambientDeclaration;
+        if (!parkingBase && property === 'goUnreadMethod' && goUnreadMethod) return goUnreadMethod;
         const key = property as keyof ResolutionContext;
         const fn = target[key];
         if (typeof fn !== 'function') return fn;
@@ -175,13 +175,14 @@ export class ReferenceWitnesses {
           if (!Object.hasOwn(CONTEXT_PROBES, key)) this.invalidate(key);
           const answer = (fn as (...args: never[]) => unknown)(...args);
           if (key === 'getWorkspacePackages' && answer !== null) this.invalidate();
-          this.observe(key, args, answer);
+          this.observe(parkingBase ? `base:${key}` : key, args, answer);
           return answer;
         };
       },
     });
     try {
-      const outcome = run(lookup);
+      const lookup = wrap(context, false);
+      const outcome = run(lookup, base ? wrap(base, true) : lookup);
       if (capture.complete) {
         const { result, nameTail } = outcome;
         const stored = result && { ...result, original: { ...result.original, rowId: undefined } };
@@ -195,7 +196,8 @@ export class ReferenceWitnesses {
     }
   }
 
-  reuse(ref: UnresolvedRef, candidates: readonly string[] | undefined, read: (method: string, args: unknown[]) => unknown): ReferenceOutcome | undefined {
+  reuse(ref: UnresolvedRef, candidates: readonly string[] | undefined, read: (method: string, args: unknown[]) => unknown,
+    classExpressionView = false): ReferenceOutcome | undefined {
     const row = this.get?.get(refKey(ref, candidates));
     if (!row) {
       this.note('missing witness');
@@ -210,18 +212,20 @@ export class ReferenceWitnesses {
     for (const probe of probes) {
       if (!Array.isArray(probe) || probe.length !== 2 || typeof probe[0] !== 'string' || typeof probe[1] !== 'string') return this.reject();
       const [key, expected] = probe;
-      let digest = this.memo.get(key);
+      const memoKey = classExpressionView ? `c:${key}` : key;
+      let digest = this.memo.get(memoKey);
       if (digest === undefined) {
         const step = safeJsonParse<Probe | null>(key, null);
         if (!Array.isArray(step) || step.length !== 2 || typeof step[0] !== 'string' || !Array.isArray(step[1])) return this.reject();
         const [method, args] = step;
-        if (!Object.hasOwn(CONTEXT_PROBES, method) &&
+        const contextMethod = method.startsWith('base:') ? method.slice(5) : method;
+        if (!Object.hasOwn(CONTEXT_PROBES, contextMethod) &&
           method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs' &&
           method !== 'frameworkClaim' && method !== 'frameworkOrder' && method !== 'frameworkResult' &&
-          method !== 'goUnreadMethod') return this.reject();
+          method !== 'goUnreadMethod' && method !== 'classExpressionView') return this.reject();
         digest = this.digestAnswer(method, read(method, args));
         if (this.memo.size >= MAX_MEMO) this.memo.clear();
-        this.memo.set(key, digest);
+        this.memo.set(memoKey, digest);
       }
       if (digest !== expected) {
         if (this.diagnostics) this.note(`changed:${(JSON.parse(key) as Probe)[0]}`);
