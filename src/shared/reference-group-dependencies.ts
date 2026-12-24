@@ -56,6 +56,12 @@ export function witnessedGroupContacts(serialized: string): GroupContact[] | und
         if (typeof first !== 'string' || !validRelative(first)) return undefined;
         contacts.push(['source', first]);
         break;
+      case 'getGoPackageDir':
+        // This query can change on a new or previously missing module file.
+        // Recheck its actual result instead of inferring from indexed paths.
+        if (typeof first !== 'string' || (second != null && (typeof second !== 'string' || !validRelative(second))) ||
+          args.length > 2) return undefined;
+        break;
       case 'ambientInputs':
         if (args.length) return undefined;
         contacts.push(['ambient', 'declaration-files']);

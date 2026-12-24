@@ -2911,6 +2911,10 @@ export class ReferenceResolver {
       case 'ambientInputs':
         result = this.fingerprintAmbientInputs();
         break;
+      case 'getGoPackageDir':
+        if (typeof args[0] !== 'string' || (args[1] != null && typeof args[1] !== 'string')) return false;
+        result = this.context.getGoPackageDir?.(args[0], args[1] ?? undefined);
+        break;
       case 'readFile':
       case 'getFileLines':
       case 'getImportMappings':
@@ -2932,7 +2936,8 @@ export class ReferenceResolver {
     const base = this.context;
     const scopedLanguage = ref.language === 'go' || ref.language === 'typescript' || ref.language === 'javascript' ||
       ref.language === 'tsx' || ref.language === 'jsx';
-    const scopedKind = ref.referenceKind === 'calls' || ref.language === 'go' && ref.referenceKind === 'references';
+    const scopedKind = ref.referenceKind === 'calls' ||
+      ref.language === 'go' && (ref.referenceKind === 'references' || ref.referenceKind === 'function_ref');
     const exactReason = !scopedKind ? 'reference kind' : !scopedLanguage ? 'language'
       : this.mocklessContextFor(ref, base) !== null ? 'manual mock view'
       : this.classExpressionFreeContextFor(ref, base) !== null ? 'class expression view' : undefined;

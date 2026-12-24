@@ -83,7 +83,7 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
     AND NOT EXISTS (SELECT 1 FROM raw_unresolved_refs r WHERE r.from_node_id = n.id AND r.file_path != n.file_path)`);
   const countRefs = db.prepare(`SELECT COUNT(*) AS count FROM main.unresolved_refs WHERE id BETWEEN ? AND ?`);
   const checkMethods = ['readFile', 'getFileLines', 'scanFile', 'fileContains', 'getImportMappings', 'getReExports', 'frameworkOrder',
-    'frameworkClaim', 'ambientInputs'];
+    'frameworkClaim', 'ambientInputs', 'getGoPackageDir'];
   db.transaction(() => {
     file: for (const { path } of paths.iterate()) {
       const facts = rows.all(path);
@@ -162,12 +162,15 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
     }
   })();
   // A base is sealed read-only. Mutation tests and offline maintenance must
-  // not leave a trusted group after one of its member witnesses is removed.
+  // not leave a trusted group after REPLACE, which can suppress DELETE triggers.
   db.exec(`CREATE TRIGGER reference_group_witness_deleted AFTER DELETE ON reference_witness BEGIN
       DELETE FROM reference_group WHERE path = (SELECT path FROM reference_group_witness WHERE key = OLD.key);
     END;
     CREATE TRIGGER reference_group_witness_changed AFTER UPDATE ON reference_witness BEGIN
-      DELETE FROM reference_group WHERE path = (SELECT path FROM reference_group_witness WHERE key = OLD.key);
+      DELETE FROM reference_group WHERE path IN (SELECT path FROM reference_group_witness WHERE key IN (OLD.key, NEW.key));
+    END;
+    CREATE TRIGGER reference_group_witness_inserted AFTER INSERT ON reference_witness BEGIN
+      DELETE FROM reference_group WHERE path = (SELECT path FROM reference_group_witness WHERE key = NEW.key);
     END;
     DROP TABLE temp.reference_group_occurrence;`);
 }
