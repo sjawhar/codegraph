@@ -1,0 +1,67 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { expect, it } from 'vitest';
+import { DatabaseConnection } from '../src/db';
+import { attachImmutableBase } from '../src/shared/attachment';
+import { captureBaseFacts, captureExtractionContext, createReplayWork, sealBaseFacts } from '../src/shared/replay-facts';
+import { seedReplay } from '../src/shared/replay-sparse';
+
+it('masks node rows by indexed origin without scanning untouched base nodes', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-node-seed-'));
+  const basePath = path.join(root, 'base.db');
+  const extractedPath = path.join(root, 'extracted.db');
+  const base = DatabaseConnection.initialize(basePath);
+  const extracted = DatabaseConnection.initialize(extractedPath);
+  const stage = DatabaseConnection.initialize(path.join(root, 'stage.db'));
+  try {
+    const original = base.getDb();
+    const file = original.prepare(`INSERT INTO files (path,content_hash,language,size,modified_at,indexed_at)
+      VALUES (?, 'hash', 'typescript', 1, 0, 0)`);
+    const node = original.prepare(`INSERT INTO nodes
+      (id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+      VALUES (?, 'function', ?, ?, ?, 'typescript', 1, 1, 0, 1, 0)`);
+    for (const id of ['untouched', 'changed', 'restored', 'standalone', 'removed']) {
+      file.run(`${id}.ts`);
+      node.run(id, id, id, `${id}.ts`);
+    }
+    captureBaseFacts(original);
+    original.prepare('UPDATE nodes SET name = ? WHERE id = ?').run('final-name', 'restored');
+    original.prepare('DELETE FROM nodes WHERE id = ?').run('standalone');
+    node.run('derived', 'derived', 'derived', 'untouched.ts');
+    sealBaseFacts(original);
+    original.pragma('journal_mode = DELETE');
+    base.close();
+    captureExtractionContext(extracted.getDb(), () => 'unused');
+    extracted.close();
+
+    const sql = stage.getDb();
+    attachImmutableBase(sql, basePath);
+    sql.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
+    const plans: string[] = [];
+    const observed = new Proxy(sql, {
+      get(target, key) {
+        if (key === 'exec') return (batch: string) => {
+          for (const mask of batch.matchAll(/INSERT (?:OR IGNORE )?INTO main\.mask_node\b[^;]+/g)) {
+            plans.push(...target.prepare(`EXPLAIN QUERY PLAN ${mask[0]}`).all().map(({ detail }) => detail));
+          }
+          return target.exec(batch);
+        };
+        const member = Reflect.get(target, key);
+        return typeof member === 'function' ? member.bind(target) : member;
+      },
+    });
+    const replay = seedReplay(observed, ['changed.ts', 'restored.ts', 'standalone.ts', 'untouched.ts'],
+      new Set(['changed.ts']), new Set(['removed.ts']), createReplayWork(true));
+    const visible = replay.prepare('SELECT id, name FROM nodes ORDER BY id').all();
+    expect(visible).toEqual(['restored', 'standalone', 'untouched'].map(id => ({ id, name: id })));
+    expect(plans).not.toHaveLength(0);
+    expect(plans.some(plan => /SEARCH n USING INDEX idx_nodes_file_path \(file_path=\?\)/.test(plan))).toBe(true);
+    expect(plans).not.toContainEqual(expect.stringMatching(/^SCAN n(?: |$)/));
+  } finally {
+    base.close();
+    extracted.close();
+    stage.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

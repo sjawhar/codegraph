@@ -25,11 +25,14 @@ export function installReplayNodes(db: SqliteDatabase): void {
     CREATE TEMP VIEW files AS SELECT * FROM main.replay_files UNION ALL SELECT f.* FROM base.files f
       WHERE NOT EXISTS (SELECT 1 FROM main.mask_path m WHERE m.path = f.path);
 
-    INSERT INTO main.mask_node SELECT n.id FROM base.nodes n WHERE
-      n.rowid > (SELECT max_order FROM base.raw_nodes_scope)
-      OR EXISTS (SELECT 1 FROM base.raw_nodes_mask m WHERE m.id = n.id)
-      OR EXISTS (SELECT 1 FROM base.raw_nodes r WHERE r.id = n.id)
-      OR EXISTS (SELECT 1 FROM main.mask_path m WHERE m.path = n.file_path);
+    INSERT OR IGNORE INTO main.mask_node SELECT n.id FROM base.nodes n
+      WHERE n.rowid > (SELECT max_order FROM base.raw_nodes_scope);
+    INSERT OR IGNORE INTO main.mask_node SELECT n.id FROM base.raw_nodes_mask m
+      CROSS JOIN base.nodes n ON n.id = m.id;
+    INSERT OR IGNORE INTO main.mask_node SELECT n.id FROM base.raw_nodes r
+      CROSS JOIN base.nodes n ON n.id = r.id;
+    INSERT OR IGNORE INTO main.mask_node SELECT n.id FROM main.mask_path p
+      CROSS JOIN base.nodes n INDEXED BY idx_nodes_file_path ON n.file_path = p.path;
     INSERT INTO main.replay_nodes (${csv}) SELECT ${csv} FROM base.raw_nodes r
       WHERE EXISTS (SELECT 1 FROM temp.replay_path p WHERE p.path = r.file_path AND p.changed = 0)
       ORDER BY raw_order;
