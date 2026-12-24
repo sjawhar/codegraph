@@ -9050,6 +9050,18 @@ function csharpStaticUsings(file: string, context: ResolutionContext): Set<strin
   return owners;
 }
 
+export function csharpProjectFileNames(directory: string): string[] {
+  try { return fs.readdirSync(directory).filter(entry => /\.(?:csproj|props)$/i.test(entry)); }
+  catch { return []; }
+}
+
+function csharpProjectFileText(context: ResolutionContext, directory: string, entry: string): string | null {
+  const relative = path.join(directory, entry);
+  if (context.readDiskFile) return context.readDiskFile(relative);
+  try { return readRegularFileSync(path.join(context.getProjectRoot(), relative), 'utf8'); }
+  catch { return null; }
+}
+
 /** Static usings that apply to every file under `dir`: project files on the way up, and every `global using static`. */
 function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo: Map<string, Set<string>>): Set<string> {
   const key = `dir:${dir}`;
@@ -9067,20 +9079,10 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
   } else {
     owners = new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
   }
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir));
-  } catch {
-    entries = [];
-  }
+  const entries = context.listCsharpProjectFiles?.(dir) ?? csharpProjectFileNames(path.join(context.getProjectRoot(), dir));
   for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
+    const text = csharpProjectFileText(context, dir, entry);
+    if (text === null) continue;
     for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi)) owners.add(m[1]!.split('.').pop()!);
   }
   memo.set(key, owners);
@@ -9133,20 +9135,10 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
   const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
   const usings = new Set<string>(parent?.usings ?? []);
   let project = parent?.project ?? false;
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), root ? '' : dir));
-  } catch {
-    entries = [];
-  }
+  const entries = context.listCsharpProjectFiles?.(dir) ?? csharpProjectFileNames(path.join(context.getProjectRoot(), dir));
   for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
+    const text = csharpProjectFileText(context, dir, entry);
+    if (text === null) continue;
     if (/\.csproj$/i.test(entry) && !project) {
       project = true;
       for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);

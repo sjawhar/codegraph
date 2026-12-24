@@ -13,6 +13,7 @@ const SELECTORS = {
   text: ['utf8', 'latin1', 'disk'],
   contains: null,
   directories: [''],
+  'csharp-project-files': [''],
   package: null,
   aliases: ['', 'nearest'],
   'alias-path': ['entry', 'file'],

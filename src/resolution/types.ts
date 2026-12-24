@@ -302,6 +302,8 @@ export interface ResolutionContext {
    * without modification.
    */
   listDirectories?(relativePath: string): string[];
+  listCsharpProjectFiles?(relativePath: string): string[];
+  readDiskFile?(relativePath: string): string | null;
   /**
    * C/C++ include search directories (relative to project root),
    * extracted from compile_commands.json or discovered by heuristic.

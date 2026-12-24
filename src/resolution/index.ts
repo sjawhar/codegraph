@@ -46,7 +46,7 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
-import { goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
+import { csharpProjectFileNames, goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
 import { readGoWitnessBytes } from './go-witness-input';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
@@ -1129,6 +1129,7 @@ export class ReferenceResolver {
       }
       case 'contains': return String(this.fileContains(input, detail));
       case 'directories': return JSON.stringify(this.context.listDirectories?.(input) ?? []);
+      case 'csharp-project-files': return JSON.stringify(this.context.listCsharpProjectFiles?.(input) ?? []);
       case 'cpp-includes': return JSON.stringify(this.context.getCppIncludeDirs?.() ?? []);
       case 'go-module': return loadGoModule(path.join(this.projectRoot, input))?.modulePath ?? 'absent';
       case 'workspace': return workspaceFingerprint(this.context.getWorkspacePackages?.() ?? null);
@@ -1366,6 +1367,7 @@ export class ReferenceResolver {
       },
 
       readFile: (filePath: string) => this.readFileCached(filePath),
+      readDiskFile: (filePath: string) => this.readDiskFile(filePath),
       noteModuleConfigFile: (filePath: string) => {
         this.moduleConfigFiles.add(path.join(this.projectRoot, filePath));
       },
@@ -1389,6 +1391,13 @@ export class ReferenceResolver {
 
       getAllFiles: () => {
         return this.queries.getAllFilePaths();
+      },
+
+      listCsharpProjectFiles: (relativePath: string) => {
+        const list = () => csharpProjectFileNames(path.join(this.projectRoot, relativePath));
+        const entries = this.replayChecks ? this.replayChecks.probe('directory', relativePath, list) : list();
+        this.recordInput?.('csharp-project-files', relativePath, '', () => JSON.stringify(entries));
+        return entries;
       },
 
       listDirectories: (relativePath: string) => {
