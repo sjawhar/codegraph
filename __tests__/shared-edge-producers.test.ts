@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { expect, it } from 'vitest';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
-import { ResolutionProducers } from '../src/shared/resolution-producers';
+import { ResolutionProducers, prepareResolutionContenders } from '../src/shared/resolution-producers';
 import type { Edge } from '../src/types';
 
 it('records the first inserted occurrence, not later conflicting or final graph payloads', () => {
@@ -52,6 +52,31 @@ it('records the first inserted occurrence, not later conflicting or final graph 
       })));
     expect(db.prepare('SELECT raw_id FROM resolution_edge_admission WHERE outcome = ? ORDER BY raw_id').all('duplicate'))
       .toEqual([{ raw_id: 101 }, { raw_id: 103 }, { raw_id: 106 }]);
+    const plans: string[] = [];
+    const explained = new Proxy(db, {
+      get(target, key) {
+        if (key === 'prepare') return (sql: string) => ({
+          all(...values: unknown[]) {
+            plans.push(...target.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...values).map(row => row.detail));
+            return target.prepare(sql).all(...values);
+          },
+        });
+        const value = Reflect.get(target, key);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const contender = prepareResolutionContenders(explained);
+    expect(contender(candidates[1]!).map(({ raw_id, outcome, metadata }) => ({ raw_id, outcome, metadata }))).toEqual([
+      { raw_id: 102, outcome: 'inserted', metadata: JSON.stringify(candidates[1]!.metadata) },
+      { raw_id: 103, outcome: 'duplicate', metadata: JSON.stringify(candidates[2]!.metadata) },
+      { raw_id: 106, outcome: 'duplicate', metadata: JSON.stringify(candidates[1]!.metadata) },
+    ]);
+    expect(contender(candidates[3]!).map(({ raw_id, outcome }) => ({ raw_id, outcome })))
+      .toEqual([{ raw_id: 104, outcome: 'missing-endpoint' }]);
+    expect(contender({ ...existing, line: 500 })).toEqual([]);
+    expect(plans).toContainEqual(expect.stringMatching(/SEARCH x USING INDEX resolution_exception_identity/));
+    expect(plans).toContainEqual(expect.stringMatching(/SEARCH b USING INDEX idx_edges_identity/));
+    expect(plans).not.toContainEqual(expect.stringMatching(/^SCAN (?:x|a|b)(?: |$)/));
   } finally {
     connection.close();
     fs.rmSync(area, { recursive: true, force: true });
