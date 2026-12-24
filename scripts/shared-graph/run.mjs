@@ -9,7 +9,7 @@ import { ioMeasurement } from './cgroup.mjs';
 import { checkOrigins, checkRowControls, comparePhaseSnapshots, compareRows } from './rows.mjs';
 import { fileDifferences, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
-import { runPerformance } from './performance.mjs';
+import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs';
 import { checkCliControls, runPublicControls } from './controls.mjs';
 
 const require = createRequire(import.meta.url);
@@ -132,7 +132,14 @@ export async function runHarness(deps) {
       { cwd: checkout, env: { ...buildEnv, CODEGRAPH_SHARED_DIR: store } }, { liveStderr: trace });
     console.log(`Base ${label}: ${commit}; ${build.seconds.toFixed(3)} s`);
     assert(!existsSync(decoy), 'base build used config store despite CODEGRAPH_SHARED_DIR');
-    return loadBase(store, commit);
+    const loaded = loadBase(store, commit);
+    if (trace) {
+      const db = new DatabaseSync(loaded.database, { readOnly: true });
+      try {
+        console.log(`Base ${label} reference capacity: ${JSON.stringify(observeBaseReferenceCapacity(db))}`);
+      } finally { db.close(); }
+    }
+    return loaded;
   };
   const setRevision = (commit, { clean = false } = {}) => {
     if (clean) for (const path of git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean)) {

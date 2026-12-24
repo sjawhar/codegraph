@@ -5,8 +5,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import * as performanceChecks from './performance.mjs';
 
+test('sealed base group census distinguishes missing, empty, and reusable proof', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    assert.throws(() => performanceChecks.observeBaseReferenceCapacity(db), /UNKNOWN: sealed raw reference population/);
+    db.exec(`CREATE TABLE raw_reference_file_counts (population INTEGER);
+      INSERT INTO raw_reference_file_counts VALUES (3), (7);`);
+    assert.deepEqual(performanceChecks.observeBaseReferenceCapacity(db), { raw: 10, groups: null, groupReferences: null });
+    db.exec('CREATE TABLE reference_group (population INTEGER)');
+    assert.deepEqual(performanceChecks.observeBaseReferenceCapacity(db), { raw: 10, groups: 0, groupReferences: 0 });
+    db.exec('INSERT INTO reference_group VALUES (2), (3)');
+    assert.deepEqual(performanceChecks.observeBaseReferenceCapacity(db), { raw: 10, groups: 2, groupReferences: 5 });
+    db.exec('INSERT INTO reference_group VALUES (6)');
+    assert.throws(() => performanceChecks.observeBaseReferenceCapacity(db), /sealed group population exceeds raw/);
+  } finally { db.close(); }
+});
 const commandModule = new URL('./command.mjs', import.meta.url).href;
 
 test('diagnostic base progress reaches the job log and ordinary reads retain stderr', () => {

@@ -22,6 +22,19 @@ export function syncBudget(stock, shared) {
   return { stockMedian, sharedMedian };
 }
 
+export function observeBaseReferenceCapacity(db) {
+  const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+  assert(hasTable.get('raw_reference_file_counts'), 'UNKNOWN: sealed raw reference population is not available');
+  const raw = db.prepare('SELECT sum(population) AS n FROM raw_reference_file_counts').get().n;
+  assert(Number.isSafeInteger(raw) && raw > 0, 'UNKNOWN: sealed raw reference population is empty or invalid');
+  if (!hasTable.get('reference_group')) return { raw, groups: null, groupReferences: null };
+  const { groups, groupReferences } = db.prepare(
+    'SELECT count(*) AS groups, coalesce(sum(population), 0) AS groupReferences FROM reference_group').get();
+  assert(Number.isSafeInteger(groupReferences) && groupReferences >= 0, 'UNKNOWN: invalid sealed group population');
+  assert(groupReferences <= raw, 'sealed group population exceeds raw reference population');
+  return { raw, groups, groupReferences };
+}
+
 export function assertObservedReuse(phases, label) {
   const counters = phases.filter(({ phase }) => phase === 'reference-replay');
   const [record] = counters;
