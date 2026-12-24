@@ -7,7 +7,7 @@ import { attachImmutableBase } from '../src/shared/attachment';
 import { captureBaseFacts, captureExtractionContext, createReplayWork, sealBaseFacts } from '../src/shared/replay-facts';
 import { seedReplay } from '../src/shared/replay-sparse';
 
-it('masks node rows by indexed origin without scanning untouched base nodes', () => {
+it('masks node and member rows without scanning untouched base rows', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-node-seed-'));
   const basePath = path.join(root, 'base.db');
   const extractedPath = path.join(root, 'extracted.db');
@@ -25,10 +25,14 @@ it('masks node rows by indexed origin without scanning untouched base nodes', ()
       file.run(`${id}.ts`);
       node.run(id, id, id, `${id}.ts`);
     }
+    const members = original.prepare('INSERT INTO object_members (owner, lines, names) VALUES (?, ?, ?)');
+    for (const owner of ['untouched', 'changed', 'restored', 'removed']) members.run(owner, '[1]', '["raw"]');
     captureBaseFacts(original);
     original.prepare('UPDATE nodes SET name = ? WHERE id = ?').run('final-name', 'restored');
+    original.prepare("UPDATE object_members SET names = '[\"final\"]' WHERE owner = 'restored'").run();
     original.prepare('DELETE FROM nodes WHERE id = ?').run('standalone');
     node.run('derived', 'derived', 'derived', 'untouched.ts');
+    members.run('derived', '[1]', '["final"]');
     sealBaseFacts(original);
     original.pragma('journal_mode = DELETE');
     base.close();
@@ -39,11 +43,15 @@ it('masks node rows by indexed origin without scanning untouched base nodes', ()
     attachImmutableBase(sql, basePath);
     sql.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const plans: string[] = [];
+    const memberPlans: string[] = [];
     const observed = new Proxy(sql, {
       get(target, key) {
         if (key === 'exec') return (batch: string) => {
           for (const mask of batch.matchAll(/INSERT (?:OR IGNORE )?INTO main\.mask_node\b[^;]+/g)) {
             plans.push(...target.prepare(`EXPLAIN QUERY PLAN ${mask[0]}`).all().map(({ detail }) => detail));
+          }
+          for (const [, query] of batch.matchAll(/INSERT (?:OR IGNORE )?INTO temp\.replay_member_mask (SELECT[^;]+)/g)) {
+            memberPlans.push(...target.prepare(`EXPLAIN QUERY PLAN ${query}`).all().map(({ detail }) => detail));
           }
           return target.exec(batch);
         };
@@ -58,6 +66,10 @@ it('masks node rows by indexed origin without scanning untouched base nodes', ()
     expect(plans).not.toHaveLength(0);
     expect(plans.some(plan => /SEARCH n USING INDEX idx_nodes_file_path \(file_path=\?\)/.test(plan))).toBe(true);
     expect(plans).not.toContainEqual(expect.stringMatching(/^SCAN n(?: |$)/));
+    expect(replay.prepare('SELECT owner, names FROM object_members ORDER BY owner').all())
+      .toEqual([{ owner: 'restored', names: '["raw"]' }, { owner: 'untouched', names: '["raw"]' }]);
+    expect(memberPlans.some(plan => /^SEARCH b .* \(owner=\?\)/.test(plan))).toBe(true);
+    expect(memberPlans).not.toContainEqual(expect.stringMatching(/^SCAN b(?: |$)/));
   } finally {
     base.close();
     extracted.close();

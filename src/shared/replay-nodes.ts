@@ -42,11 +42,15 @@ export function installReplayNodes(db: SqliteDatabase): void {
       UNION ALL SELECT -n.rowid, n.* FROM base.nodes n WHERE NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = n.id);
 
     CREATE TEMP TABLE replay_member_mask (owner TEXT PRIMARY KEY) WITHOUT ROWID;
-    INSERT INTO temp.replay_member_mask SELECT b.owner FROM base.object_members b WHERE
-      b.id > (SELECT max_order FROM base.raw_object_members_scope)
-      OR EXISTS (SELECT 1 FROM base.raw_object_members_mask m WHERE m.id = b.id)
-      OR EXISTS (SELECT 1 FROM base.raw_object_members r WHERE r.id = b.id)
-      OR EXISTS (SELECT 1 FROM base.nodes n JOIN main.mask_path m ON m.path = n.file_path WHERE n.id = b.owner);
+    INSERT OR IGNORE INTO temp.replay_member_mask SELECT b.owner FROM base.object_members b
+      WHERE b.id > (SELECT max_order FROM base.raw_object_members_scope);
+    INSERT OR IGNORE INTO temp.replay_member_mask SELECT b.owner FROM base.raw_object_members_mask m
+      CROSS JOIN base.object_members b ON b.id = m.id;
+    INSERT OR IGNORE INTO temp.replay_member_mask SELECT b.owner FROM base.raw_object_members r
+      CROSS JOIN base.object_members b ON b.id = r.id;
+    INSERT OR IGNORE INTO temp.replay_member_mask SELECT b.owner FROM main.mask_path p
+      CROSS JOIN base.nodes n INDEXED BY idx_nodes_file_path ON n.file_path = p.path
+      CROSS JOIN base.object_members b ON b.owner = n.id;
     INSERT INTO main.replay_members (owner, lines, names)
       SELECT r.owner, r.lines, r.names FROM base.raw_object_members r JOIN nodes n ON n.id = r.owner
       WHERE EXISTS (SELECT 1 FROM temp.replay_path p WHERE p.path = n.file_path AND p.changed = 0)
