@@ -7,6 +7,21 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as performanceChecks from './performance.mjs';
 
+const commandModule = new URL('./command.mjs', import.meta.url).href;
+
+test('diagnostic base progress reaches the job log and ordinary reads retain stderr', () => {
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { run } from ${JSON.stringify(commandModule)};
+    const args = ['-e', 'process.stderr.write("live progress\\\\n"); process.stdout.write("finished")'];
+    const captured = run(process.execPath, args, {});
+    const live = run(process.execPath, args, {}, { liveStderr: true });
+    console.log(JSON.stringify([captured.stderr.toString(), live.stderr.toString(), live.stdout.toString()]));
+  `], { encoding: 'utf8' });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stderr, 'live progress\n');
+  assert.deepEqual(JSON.parse(run.stdout), ['live progress\n', '', 'finished']);
+});
 const harness = fileURLToPath(new URL('../test-shared-graph.mjs', import.meta.url));
 
 test('full acceptance refuses to report success without a private scenario', () => {

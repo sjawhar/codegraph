@@ -126,13 +126,10 @@ export async function runHarness(deps) {
   const buildBase = (commit, label) => {
     const store = join(scratch, `store-${label}`);
     run('git', ['update-ref', `refs/remotes/origin/${branch}`, commit], { cwd: source, env });
-    const trace = options['require-reuse'] ? { CODEGRAPH_TRACE_REFERENCE_WITNESS: '1' } : {};
-    const build = run(cli, ['base', 'build', '--repo', repo], { cwd: checkout, env: { ...env, ...trace, CODEGRAPH_SHARED_DIR: store } });
-    if (options['require-reuse']) {
-      for (const line of build.stderr.toString().split('\n')) {
-        if (line.startsWith('[reference-witness] ')) console.log(`Base ${label} ${line}`);
-      }
-    }
+    const trace = options['require-reuse'];
+    const buildEnv = trace ? { ...env, CODEGRAPH_TRACE_REFERENCE_WITNESS: '1' } : env;
+    const build = run(cli, ['base', 'build', '--repo', repo],
+      { cwd: checkout, env: { ...buildEnv, CODEGRAPH_SHARED_DIR: store } }, { liveStderr: trace });
     console.log(`Base ${label}: ${commit}; ${build.seconds.toFixed(3)} s`);
     assert(!existsSync(decoy), 'base build used config store despite CODEGRAPH_SHARED_DIR');
     return loadBase(store, commit);

@@ -1,26 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, posix, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
+import { run } from './shared-graph/command.mjs';
 import { runHarness } from './shared-graph/run.mjs';
 import { runWithDelay } from './shared-graph/timed-control.mjs';
 
 const branch = 'shared-graph-fixture';
 const publicOrigin = 'https://example.invalid/codegraph/shared-fixture.git';
 const stateName = (label) => `.codegraph-${label}`;
-const MiB = 1024 * 1024;
-
-function run(program, args, { cwd, env }, { permitFailure = false } = {}) {
-  const start = performance.now();
-  const result = spawnSync(program, args, { cwd, env, maxBuffer: 128 * MiB, stdio: ['ignore', 'pipe', 'pipe'] });
-  const seconds = (performance.now() - start) / 1000;
-  if (result.error) throw result.error;
-  if (!permitFailure && result.status !== 0) {
-    throw new Error(`${program} ${args.join(' ')} exited ${result.status ?? result.signal}\n${result.stdout}${result.stderr}`);
-  }
-  return { ...result, seconds };
-}
 
 function isolatedEnv(scratch, label) {
   const home = join(scratch, `home-${label}`);
