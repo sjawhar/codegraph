@@ -55,19 +55,25 @@ export class ReferenceWitnesses {
   private readonly memo = new Map<string, string>();
   private readonly textDigests = new Map<string, { answer: string; digest: string }>();
   private readonly lineDigests = new WeakMap<readonly string[], string>();
-  private readonly rows: Array<[string, string, string]> = [];
+  private readonly rows: Array<[key: string, outcome: string, probes: string, groupOrdinal?: number]> = [];
   private readonly put?: SqliteStatement;
+  private readonly putGroupOccurrence?: SqliteStatement;
   private readonly get?: SqliteStatement;
   private readonly diagnostics = process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1' ? new Map<string, number>() : undefined;
   private completedWrites = 0;
   private reportAfter = 50_000;
 
-  constructor(private readonly db: SqliteDatabase, readonly mode: 'capture' | 'reuse', effectiveCeiling = AMBIGUOUS_NAME_CEILING) {
+  constructor(private readonly db: SqliteDatabase, readonly mode: 'capture' | 'reuse', effectiveCeiling = AMBIGUOUS_NAME_CEILING,
+    captureGroupOccurrences = false) {
     if (mode === 'capture') {
       db.exec(`CREATE TABLE reference_witness_version (version INTEGER PRIMARY KEY, ambiguity_ceiling TEXT NOT NULL);
         CREATE TABLE reference_witness (key TEXT PRIMARY KEY, outcome TEXT NOT NULL, probes TEXT NOT NULL) WITHOUT ROWID;`);
       db.prepare('INSERT INTO reference_witness_version VALUES (?, ?)').run(VERSION, String(effectiveCeiling));
       this.put = db.prepare('INSERT OR IGNORE INTO main.reference_witness VALUES (?, ?, ?)');
+      if (captureGroupOccurrences) {
+        db.exec(`CREATE TEMP TABLE reference_group_occurrence (raw_id INTEGER PRIMARY KEY, key TEXT NOT NULL);`);
+        this.putGroupOccurrence = db.prepare('INSERT INTO temp.reference_group_occurrence VALUES (?, ?)');
+      }
     } else if (db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_witness_version'`).get() &&
       db.prepare('SELECT version FROM base.reference_witness_version').get()?.version === VERSION &&
       db.prepare('SELECT ambiguity_ceiling FROM base.reference_witness_version').get()?.ambiguity_ceiling === String(effectiveCeiling) &&
@@ -174,7 +180,8 @@ export class ReferenceWitnesses {
       if (capture.complete) {
         const { result, nameTail } = outcome;
         const stored = result && { ...result, original: { ...result.original, rowId: undefined } };
-        this.rows.push([refKey(ref, candidates), JSON.stringify({ result: stored, nameTail }), JSON.stringify([...capture.probes])]);
+        this.rows.push([refKey(ref, candidates), JSON.stringify({ result: stored, nameTail }), JSON.stringify([...capture.probes]),
+          this.putGroupOccurrence && ref.language === 'go' ? ref.rowId : undefined]);
       }
       this.note(capture.complete ? 'stored' : capture.unsupported ?? 'unstable probes');
       return outcome;
@@ -225,10 +232,10 @@ export class ReferenceWitnesses {
     if (this.put && this.rows.length > 0) {
       const put = this.put;
       this.db.transaction(() => {
-        if (this.diagnostics) {
-          for (const row of this.rows) this.completedWrites += put.run(...row).changes;
-        } else {
-          for (const row of this.rows) put.run(...row);
+        for (const [key, outcome, probes, groupOrdinal] of this.rows) {
+          const stored = put.run(key, outcome, probes).changes;
+          if (groupOrdinal !== undefined && stored === 1) this.putGroupOccurrence!.run(groupOrdinal, key);
+          if (this.diagnostics) this.completedWrites += stored;
         }
       })();
       this.rows.length = 0;

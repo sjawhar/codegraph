@@ -67,6 +67,7 @@ import { observeSharedPhases } from './shared/phases';
 import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './shared/replay-facts';
 import { ReferenceWitnesses } from './shared/reference-witnesses';
 import { ResolutionProducers } from './shared/resolution-producers';
+import { sealReferenceGroups } from './shared/reference-groups';
 
 // Re-export types for consumers
 export * from './types';
@@ -863,7 +864,7 @@ export class CodeGraph {
           } : undefined;
 
           if (options.captureReferenceWitnesses) {
-            this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture');
+            this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
             this.resolver.resolutionProducers = new ResolutionProducers(this.db.getDb());
           }
           await this.resolver.resolveFullIndex(
@@ -881,6 +882,7 @@ export class CodeGraph {
             phases,
           );
           this.resolver.resolutionProducers?.seal();
+          if (options.captureReferenceWitnesses) sealReferenceGroups(this.db.getDb());
         }
         if (options.captureRawFacts && result.success) sealBaseFacts(this.db.getDb());
         phases?.enter('maintenance');

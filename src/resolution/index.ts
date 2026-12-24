@@ -2888,7 +2888,8 @@ export class ReferenceResolver {
     const base = this.context;
     const scopedLanguage = ref.language === 'go' || ref.language === 'typescript' || ref.language === 'javascript' ||
       ref.language === 'tsx' || ref.language === 'jsx';
-    const exactReason = ref.referenceKind !== 'calls' ? 'reference kind' : !scopedLanguage ? 'language'
+    const scopedKind = ref.referenceKind === 'calls' || ref.language === 'go' && ref.referenceKind === 'references';
+    const exactReason = !scopedKind ? 'reference kind' : !scopedLanguage ? 'language'
       : this.mocklessContextFor(ref, base) !== null ? 'manual mock view'
       : this.classExpressionFreeContextFor(ref, base) !== null ? 'class expression view' : undefined;
     const eligible = exactReason === undefined;
@@ -3170,11 +3171,11 @@ export class ReferenceResolver {
     // and Objective-C bridge). Detection at open can't see them on a fresh DB.
     const tReinit = Date.now();
     this.initialize();
-    // React's hooks read nodes, import mappings and source. They do not read
-    // pending refs; its cross-file reconciliation can write them, so spill
-    // before the first such mutation. Unknown hooks start fully materialized.
-    let feed = prepareReferences?.(!this.frameworks.some((framework) =>
-      (framework.postExtract || framework.crossFileNodes) && framework.name !== 'react'));
+    // Express only renames route nodes. React's cross-file reconciliation can
+    // write pending refs, so spill before that mutation. Both hooks read source
+    // and graph nodes, not the pending table; unknown hooks start physical.
+    let feed = prepareReferences?.(!this.frameworks.some((framework) => framework.name !== 'react' &&
+      (framework.crossFileNodes || (framework.postExtract && framework.name !== 'express'))));
     const fallback: { failure?: { error: unknown } } = {};
     this.runPostExtract(feed ? () => {
       if (!feed) return;
