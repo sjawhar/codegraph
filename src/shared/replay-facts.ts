@@ -47,6 +47,7 @@ export function captureBaseFacts(db: SqliteDatabase): void {
   db.transaction(() => {
     db.exec('CREATE TABLE raw_unresolved_refs AS SELECT * FROM main.unresolved_refs ORDER BY id');
     db.exec('CREATE INDEX raw_unresolved_refs_file ON raw_unresolved_refs(file_path, id)');
+    db.exec('CREATE INDEX raw_unresolved_refs_owner ON raw_unresolved_refs(from_node_id, file_path)');
     db.exec(`CREATE TABLE raw_reference_file_counts (path TEXT PRIMARY KEY, population INTEGER NOT NULL, prerequisites INTEGER NOT NULL)
       WITHOUT ROWID;
       INSERT INTO raw_reference_file_counts SELECT file_path, COUNT(*), SUM(reference_kind IN (${PREREQUISITE_REFERENCES}))

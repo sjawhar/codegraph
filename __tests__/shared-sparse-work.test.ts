@@ -142,3 +142,68 @@ it('keeps unrelated graph work bounded when an unchanged Go population grows', a
   expect(large.exact.edgeInsertAttempts).toBeGreaterThan(small.exact.edgeInsertAttempts + 100);
   expect(large.exact.sealEdgesVisited).toBeGreaterThan(small.exact.sealEdgesVisited + 100);
 }, 60_000);
+
+it('admits local Go runs in a file with imports and re-resolves an edited import in a different group', async () => {
+  const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-sparse-import-runs-'));
+  temporary.push(workArea);
+  const checkoutRoot = path.join(workArea, 'checkout');
+  fs.mkdirSync(checkoutRoot);
+  execFileSync('git', ['init', '-q', checkoutRoot]);
+  const write = (file: string, contents: string) => {
+    const absolute = path.join(checkoutRoot, file);
+    fs.mkdirSync(path.dirname(absolute), { recursive: true });
+    fs.writeFileSync(absolute, contents);
+  };
+  write('go.mod', 'module example.com/runs\n\ngo 1.22\n');
+  write('first/service.go', 'package first\nfunc Service() int { return 1 }\n');
+  write('second/service.go', 'package second\nfunc Service() int { return 2 }\n');
+  write('padding.go', `package runs
+import "fmt"
+type T struct{}
+func (*T) Work() {}
+func keep(t *T) { t.Work() }
+func report() { fmt.Println("hello") }
+`);
+  const affected = (packageName: string) => `package runs
+import api "example.com/runs/${packageName}"
+func affected() int { return api.Service() }
+`;
+  write('affected.go', affected('first'));
+  await index(checkoutRoot, true);
+  const baseDbPath = path.join(workArea, 'base.db');
+  fs.renameSync(getDatabasePath(checkoutRoot), baseDbPath);
+  const base = createDatabase(baseDbPath).db;
+  const calls = `SELECT s.id AS caller, t.id AS target, t.file_path AS path FROM edges e
+    JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+    WHERE e.kind = 'calls' AND s.name IN ('keep', 'affected') ORDER BY s.name`;
+  let before: unknown[];
+  try {
+    expect(base.prepare("SELECT prerequisites FROM raw_reference_file_counts WHERE path = 'padding.go'").get()?.prerequisites)
+      .toBeGreaterThan(0);
+    before = base.prepare(calls).all();
+    expect(before).toMatchObject([{ path: 'first/service.go' }, { path: 'padding.go' }]);
+    base.pragma('journal_mode = DELETE');
+  } finally { base.close(); }
+
+  write('affected.go', affected('second'));
+  const result = await replayOverlay({ workArea, checkoutRoot, baseDbPath, added: [], changed: ['affected.go'], deleted: [],
+    verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true });
+  await index(checkoutRoot, false);
+  const overlay = createDatabase(result.stageDbPath, { readOnly: true }).db;
+  const fresh = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true }).db;
+  try {
+    attachBase(overlay, baseDbPath);
+    const after = overlay.prepare(calls).all();
+    expect(after).toMatchObject([{ path: 'second/service.go' }, { path: 'padding.go' }]);
+    expect(after[1]).toEqual(before[1]);
+    expect(overlay.prepare("SELECT COUNT(*) AS n FROM nodes WHERE name = 'Service'").get()?.n).toBe(2);
+    expect(graphRows(overlay)).toEqual(graphRows(fresh));
+  } finally {
+    overlay.close();
+    fresh.close();
+  }
+  expect(result.replayWork.groupReferencesAdmitted).toBeGreaterThan(0);
+  expect(result.referenceReuse.resolved).toBeGreaterThan(0);
+  expect(result.referenceReuse.resolved + result.referenceReuse.reused + result.replayWork.groupReferencesAdmitted)
+    .toBe(result.replayWork.rawReferencePopulation);
+}, 60_000);

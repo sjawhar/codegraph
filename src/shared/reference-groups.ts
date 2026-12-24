@@ -1,14 +1,49 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { referenceNameTail } from '../db/reference-tail';
-import { witnessedGroupContacts } from './reference-group-dependencies';
+import { witnessedGroupContacts, type GroupContact } from './reference-group-dependencies';
+import { PREREQUISITE_REFERENCES } from './replay-facts';
 
-/** Seal only whole-file groups whose dependent pass is confined to one batch. */
+interface Occurrence {
+  source: string;
+  batch: number;
+  eligible: boolean;
+}
+
+export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: number; last: number }> {
+  const lastOccurrence = new Map<string, number>();
+  for (let i = 0; i < facts.length; i++) lastOccurrence.set(facts[i]!.source, i);
+  const runs: Array<{ first: number; last: number }> = [];
+  let first = 0;
+  while (first < facts.length) {
+    let last = first;
+    let eligible = true;
+    for (let i = first; i <= last; i++) {
+      const fact = facts[i]!;
+      last = Math.max(last, lastOccurrence.get(fact.source)!);
+      eligible &&= fact.eligible;
+    }
+    // No source in a rejected interval appears in an accepted one. The
+    // accepted pieces of a source split across batches share a file cohort.
+    if (eligible) {
+      for (let i = first; i <= last; i++) {
+        const previous = runs.at(-1);
+        if (previous?.last === i - 1 && facts[previous.first]!.batch === facts[i]!.batch) previous.last = i;
+        else runs.push({ first: i, last: i });
+      }
+    }
+    first = last + 1;
+  }
+  return runs;
+}
+
+/** Seal source-closed dependent runs, indexed by their common file proof. */
 export function sealReferenceGroups(db: SqliteDatabase): void {
   db.exec(`
     CREATE TABLE reference_group (
-      path TEXT PRIMARY KEY, batch INTEGER NOT NULL, population INTEGER NOT NULL,
+      path TEXT NOT NULL, batch INTEGER NOT NULL, population INTEGER NOT NULL,
       first_raw INTEGER NOT NULL, last_raw INTEGER NOT NULL,
-      first_edge INTEGER, last_edge INTEGER, failed INTEGER NOT NULL
+      first_edge INTEGER, last_edge INTEGER, failed INTEGER NOT NULL,
+      prior_raw INTEGER NOT NULL, prior_dependent INTEGER NOT NULL, PRIMARY KEY (path, first_raw)
     ) WITHOUT ROWID;
     CREATE TABLE reference_group_contact (
       kind TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (kind, key, path)
@@ -21,13 +56,14 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
     ) WITHOUT ROWID;
     CREATE INDEX resolution_admission_winner ON resolution_edge_admission(edge_id, outcome);
   `);
-  const putGroup = db.prepare('INSERT INTO reference_group VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  const putGroup = db.prepare('INSERT INTO reference_group VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const putContact = db.prepare('INSERT OR IGNORE INTO reference_group_contact VALUES (?, ?, ?)');
   const putCheck = db.prepare('INSERT OR IGNORE INTO reference_group_check VALUES (?, ?, ?)');
   const putWitness = db.prepare('INSERT INTO reference_group_witness VALUES (?, ?)');
   const paths = db.prepare(`SELECT path FROM main.files WHERE language = 'go' ORDER BY path`);
-  const rows = db.prepare(`SELECT r.id, r.reference_name, r.reference_kind, p.batch, p.phase, p.outcome,
-      w.key, w.probes, json_extract(w.outcome, '$.nameTail') AS name_tail
+  const rows = db.prepare(`SELECT r.id, r.from_node_id AS source, r.reference_name, r.reference_kind,
+      r.reference_kind IN (${PREREQUISITE_REFERENCES}) AS prerequisite,
+      p.batch, p.phase, p.outcome, w.key, w.probes, json_extract(w.outcome, '$.nameTail') AS name_tail
     FROM raw_unresolved_refs r
     LEFT JOIN resolution_reference_producers p ON p.raw_id = r.id
     LEFT JOIN temp.reference_group_occurrence o ON o.raw_id = r.id
@@ -43,59 +79,83 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
         AND b.reference_kind IS r.reference_kind AND b.line IS r.line AND b.col IS r.col
         AND b.candidates IS r.candidates AND b.file_path IS r.file_path AND b.language IS r.language`);
   const countEdges = db.prepare('SELECT COUNT(*) AS count FROM main.edges WHERE id BETWEEN ? AND ?');
+  const sourceOwned = db.prepare(`SELECT 1 FROM main.nodes n WHERE n.id = ? AND n.file_path = ?
+    AND NOT EXISTS (SELECT 1 FROM raw_unresolved_refs r WHERE r.from_node_id = n.id AND r.file_path != n.file_path)`);
   const countRefs = db.prepare(`SELECT COUNT(*) AS count FROM main.unresolved_refs WHERE id BETWEEN ? AND ?`);
   const checkMethods = ['readFile', 'getFileLines', 'scanFile', 'fileContains', 'getImportMappings', 'getReExports', 'frameworkOrder',
     'frameworkClaim', 'ambientInputs'];
   db.transaction(() => {
-    for (const { path } of paths.iterate()) {
+    file: for (const { path } of paths.iterate()) {
       const facts = rows.all(path);
-      if (!facts.length) continue;
-      const batch = facts[0].batch;
-      const keys: string[] = [];
-      if (facts[facts.length - 1].id - facts[0].id + 1 !== facts.length) continue;
-      const contacts = new Map<string, readonly [string, string]>();
-      const checks = new Map<string, string>();
-      let supported = true;
-      let failed = 0;
-      const produced: number[] = [];
-      for (const fact of facts) {
-        if (fact.phase !== 'dependent' || fact.batch !== batch || !fact.key || !fact.probes) { supported = false; break; }
-        const dependencies = witnessedGroupContacts(fact.probes);
-        if (!dependencies) { supported = false; break; }
-        keys.push(fact.key);
-        for (const contact of dependencies) contacts.set(JSON.stringify(contact), contact);
-        for (const [probe, digest] of JSON.parse(fact.probes) as [string, string][]) {
-          const [method] = JSON.parse(probe) as [string, unknown[]];
-          if (!checkMethods.includes(method)) continue;
-          const previous = checks.get(probe);
-          if (previous !== undefined && previous !== digest) { supported = false; break; }
-          checks.set(probe, digest);
+      if (!facts.length || facts.at(-1)!.id - facts[0].id + 1 !== facts.length) continue;
+      const ownerCache = new Map<string, boolean>();
+      const prefixDependent = [0];
+      const candidates = facts.map((fact): Occurrence & {
+        contacts?: GroupContact[]; edges?: number[]; failed?: boolean; probes?: [string, string][];
+      } => {
+        prefixDependent.push(prefixDependent.at(-1)! + Number(!fact.prerequisite));
+        const exact: Occurrence = { source: fact.source, batch: fact.batch, eligible: false };
+        if (fact.phase !== 'dependent' || fact.prerequisite || !fact.key || !fact.probes) return exact;
+        let owned = ownerCache.get(fact.source);
+        if (owned === undefined) {
+          owned = !!sourceOwned.get(fact.source, path);
+          ownerCache.set(fact.source, owned);
         }
-        if (!supported) break;
+        if (!owned) return exact;
+        const contacts = witnessedGroupContacts(fact.probes);
+        if (!contacts) return exact;
+        const probes = (JSON.parse(fact.probes) as [string, string][])
+          .filter(([probe]) => checkMethods.includes((JSON.parse(probe) as [string])[0]));
         if (fact.outcome === 'failed') {
           const tail = fact.name_tail ?? referenceNameTail(fact.reference_name, fact.reference_kind);
-          if (!failures.get(path, fact.id, tail)) { supported = false; break; }
-          failed++;
-        } else if (fact.outcome === 'resolved') {
-          const candidates = edges.all(fact.id);
-          if (!candidates.length) { supported = false; break; }
-          for (const edge of candidates) {
-            if (edge.outcome !== 'inserted' || edge.exception || edge.duplicate ||
-              (edge.kind !== 'calls' && edge.kind !== 'references')) { supported = false; break; }
-            contacts.set(JSON.stringify(['node', edge.source]), ['node', edge.source]);
-            contacts.set(JSON.stringify(['node', edge.target]), ['node', edge.target]);
-            produced.push(edge.edge_id);
+          return failures.get(path, fact.id, tail) ? { ...exact, eligible: true, contacts, probes, failed: true } : exact;
+        }
+        if (fact.outcome !== 'resolved') return exact;
+        const admitted: number[] = [];
+        for (const edge of edges.iterate(fact.id)) {
+          if (edge.outcome !== 'inserted' || edge.exception || edge.duplicate || edge.source !== fact.source ||
+            (edge.kind !== 'calls' && edge.kind !== 'references')) return exact;
+          contacts.push(['node', edge.source], ['node', edge.target]);
+          admitted.push(edge.edge_id);
+        }
+        return admitted.length ? { ...exact, eligible: true, contacts, probes, edges: admitted } : exact;
+      });
+      const runs = sourceClosedRuns(candidates);
+      if (!runs.length) continue;
+      const contacts = new Map<string, GroupContact>();
+      const checks = new Map<string, string>();
+      const keys: string[] = [];
+      const records: unknown[][] = [];
+      for (const { first, last } of runs) {
+        const firstRaw = facts[first].id;
+        const lastRaw = facts[last].id;
+        let failed = 0;
+        let edgeCount = 0;
+        let firstEdge: number | null = null;
+        let lastEdge: number | null = null;
+        for (let i = first; i <= last; i++) {
+          const candidate = candidates[i]!;
+          keys.push(facts[i].key);
+          for (const contact of candidate.contacts!) contacts.set(JSON.stringify(contact), contact);
+          for (const [probe, digest] of candidate.probes!) {
+            const previous = checks.get(probe);
+            if (previous !== undefined && previous !== digest) continue file;
+            checks.set(probe, digest);
           }
-        } else { supported = false; break; }
-        if (!supported) break;
+          if (candidate.failed) failed++;
+          for (const edgeId of candidate.edges ?? []) {
+            firstEdge ??= edgeId;
+            if (lastEdge !== null && lastEdge >= edgeId) continue file;
+            lastEdge = edgeId;
+            edgeCount++;
+          }
+        }
+        if (countRefs.get(firstRaw, lastRaw).count !== failed) continue file;
+        if (firstEdge !== null && countEdges.get(firstEdge, lastEdge).count !== edgeCount) continue file;
+        records.push([path, candidates[first]!.batch, last - first + 1, firstRaw, lastRaw, firstEdge, lastEdge, failed,
+          first, prefixDependent[first]]);
       }
-      if (!supported) continue;
-      produced.sort((a, b) => a - b);
-      const firstEdge = produced[0] ?? null;
-      const lastEdge = produced[produced.length - 1] ?? null;
-      if (countRefs.get(facts[0].id, facts[facts.length - 1].id).count !== failed) continue;
-      if (firstEdge !== null && countEdges.get(firstEdge, lastEdge).count !== produced.length) continue;
-      putGroup.run(path, batch, facts.length, facts[0].id, facts[facts.length - 1].id, firstEdge, lastEdge, failed);
+      for (const record of records) putGroup.run(...record);
       for (const [kind, key] of contacts.values()) putContact.run(kind, key, path);
       for (const [probe, digest] of checks) putCheck.run(path, probe, digest);
       for (const key of keys) putWitness.run(key, path);

@@ -73,17 +73,34 @@ export class ReplayReferences {
     const db = this.db;
     const fact = this.work?.measured ? 'replay_raw_reference_visit(r.rowid)' : 'r.rowid';
     this.grouped = !!groups?.length;
+    let inserted = 0;
     if (groups?.length) {
       const select = db.prepare('INSERT INTO temp.replay_scheduled_groups VALUES (?)');
       db.transaction(() => {
-        for (const group of groups) select.run(group.position);
+        const seedGap = db.prepare(`INSERT INTO temp.replay_ref_order
+          SELECT r.id + ?, ${fact}, 0, r.reference_kind IN (${PREREQUISITE_REFERENCES})
+          FROM base.raw_unresolved_refs r INDEXED BY raw_unresolved_refs_file
+          WHERE r.file_path = ? AND r.id BETWEEN ? AND ?`);
+        let next = 0;
+        for (const group of groups) {
+          const previous = groups[next - 1];
+          const from = previous?.position === group.position ? previous.rawEnd + 1 : group.fileRawStart;
+          if (previous?.position !== group.position) select.run(group.position);
+          const offset = group.first - group.rawStart;
+          if (from < group.rawStart) inserted += seedGap.run(offset, group.path, from, group.rawStart - 1).changes;
+          next++;
+          const last = group.fileRawStart + group.filePopulation - 1;
+          if (groups[next]?.position !== group.position && group.rawEnd < last) {
+            inserted += seedGap.run(offset, group.path, group.rawEnd + 1, last).changes;
+          }
+        }
         const seed = (schema: 'base' | 'main', local: 0 | 1) => db.prepare(`INSERT INTO temp.replay_ref_order
           SELECT p.first - 1 + row_number() OVER (PARTITION BY p.position ORDER BY r.id),
             ${fact}, ${local}, r.reference_kind IN (${PREREQUISITE_REFERENCES})
           FROM temp.replay_reference_files p CROSS JOIN ${schema}.raw_unresolved_refs r
             ${schema === 'base' ? 'INDEXED BY raw_unresolved_refs_file' : ''} ON r.file_path = p.path
           WHERE p.local = ${local} AND NOT EXISTS (SELECT 1 FROM temp.replay_scheduled_groups g WHERE g.position = p.position)`).run().changes;
-        const inserted = seed('base', 0) + seed('main', 1);
+        inserted += seed('base', 0) + seed('main', 1);
         if (this.work?.measured) this.work.tempReferencesWritten += inserted;
       })();
     } else {

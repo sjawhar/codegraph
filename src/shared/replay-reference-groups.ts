@@ -9,6 +9,8 @@ export interface ReplayReferenceGroup {
   last: number;
   rawStart: number;
   rawEnd: number;
+  fileRawStart: number;
+  filePopulation: number;
   edgeStart: number | null;
   edgeEnd: number | null;
   failed: number;
@@ -102,7 +104,8 @@ export class ReplayGroupAdmission {
 
 export function hasReplayReferenceGroups(db: SqliteDatabase): boolean {
   return db.prepare(`SELECT count(*) AS n FROM base.sqlite_schema WHERE type = 'table'
-    AND name IN ('reference_group', 'reference_group_contact', 'reference_group_check', 'raw_reference_file_counts')`).get().n === 4;
+    AND name IN ('reference_group', 'reference_group_contact', 'reference_group_check', 'raw_reference_file_counts')`).get().n === 4 &&
+    db.prepare('PRAGMA base.table_info(reference_group)').all().some(({ name }) => name === 'prior_dependent');
 }
 
 /** Physical IDs are positive; scan only the gaps between admitted ranges. */
@@ -147,16 +150,27 @@ export function planReplayReferenceGroups(
   `);
   const prerequisites = db.prepare('SELECT COALESCE(SUM(prerequisites), 0) AS total FROM temp.replay_reference_files').get().total as number;
   const check = db.prepare('SELECT probe, digest FROM base.reference_group_check WHERE path = ?');
-  for (const row of db.prepare(`SELECT g.*, p.position, p.first, p.prior_dependents, p.prerequisites
-      FROM temp.replay_reference_files p JOIN base.reference_group g ON g.path = p.path
-      WHERE p.local = 0 AND p.population = g.population AND p.prerequisites = 0
-        AND NOT EXISTS (SELECT 1 FROM temp.replay_group_excluded x WHERE x.path = p.path)
-      ORDER BY p.position`).iterate()) {
-    const batch = Math.ceil(prerequisites / batchSize) + Math.floor(row.prior_dependents / batchSize);
-    if (batch !== row.batch || row.prior_dependents % batchSize + row.population > batchSize) continue;
-    if (!check.all(row.path).every(({ probe, digest }) => verify(probe, digest))) continue;
-    groups.push({ path: row.path, position: row.position, batch, first: row.first, last: row.first + row.population - 1,
-      rawStart: row.first_raw, rawEnd: row.last_raw, edgeStart: row.first_edge, edgeEnd: row.last_edge, failed: row.failed });
+  const choices = db.prepare(`SELECT p.* FROM temp.replay_reference_files p
+    WHERE p.local = 0 AND EXISTS (SELECT 1 FROM base.reference_group g WHERE g.path = p.path)
+      AND NOT EXISTS (SELECT 1 FROM temp.replay_group_excluded x WHERE x.path = p.path)
+    ORDER BY p.position`);
+  const runs = db.prepare('SELECT * FROM base.reference_group WHERE path = ? ORDER BY first_raw');
+  const prerequisiteBatches = Math.ceil(prerequisites / batchSize);
+  file: for (const p of choices.iterate()) {
+    const cohort: ReplayReferenceGroup[] = [];
+    for (const run of runs.iterate(p.path)) {
+      const prior = p.prior_dependents + run.prior_dependent;
+      const batch = prerequisiteBatches + Math.floor(prior / batchSize);
+      if (batch !== run.batch || prior % batchSize + run.population > batchSize ||
+        run.prior_raw + run.population > p.population) continue file;
+      const first = p.first + run.prior_raw;
+      cohort.push({ path: p.path, position: p.position, batch, first, last: first + run.population - 1,
+        rawStart: run.first_raw, rawEnd: run.last_raw, fileRawStart: run.first_raw - run.prior_raw, filePopulation: p.population,
+        edgeStart: run.first_edge, edgeEnd: run.last_edge, failed: run.failed });
+    }
+    const proof = check.all(p.path);
+    if (proof.length === 0 || !proof.every(({ probe, digest }) => verify(probe, digest))) continue;
+    for (const run of cohort) groups.push(run);
   }
   return groups;
 }
