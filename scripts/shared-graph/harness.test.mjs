@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { fullScenario } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
 import { checkOrigins } from './rows.mjs';
 
@@ -146,4 +147,42 @@ test('stock storage sampling does not spin after the WAL shrinks', () => {
   } finally {
     rmSync(scratch, { recursive: true });
   }
+});
+
+test('rejects a PR whose transplanted files already match the pinned base', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'codegraph-pr-preflight-'));
+  const git = (...args) => execFileSync('git', ['-C', scratch,
+    '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trimEnd();
+  try {
+    git('init', '-q');
+    const commit = (path, contents) => {
+      writeFileSync(join(scratch, path), contents);
+      git('add', '--', path);
+      git('commit', '-qm', path);
+      return git('rev-parse', 'HEAD');
+    };
+    const from = commit('seed.ts', 'export const seed = 0;\n');
+    const pullRequests = [];
+    let parent = from;
+    for (let number = 1; number <= 5; number++) {
+      const merge = commit(`file${number}.ts`, `export const value = ${number};\n`);
+      pullRequests.push({ number, parent, merge });
+      parent = merge;
+    }
+    const scenario = { pullRequests, highFanIn: 'seed.ts',
+      samples: ['changed', 'caller', 'third-file', 'unchanged'].map(role => ({ role, symbol: 'seed', file: 'seed.ts' })) };
+    assert.equal(fullScenario(scenario, git, from), scenario);
+    assert.throws(() => fullScenario(scenario, git, pullRequests[0].merge),
+      /UNKNOWN: pull request 1 has no file content changes at the pinned base/);
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+});
+
+test('sealed full sync requires the exact release archive identity before opening it', () => {
+  const args = [harness, '--fixture', 'full', '--performance', '--cli', '/not-opened',
+    '--stock-cli', '/not-opened-stock', '--repo', '/not-opened-repo',
+    '--from', '1'.repeat(40), '--to', '2'.repeat(40), '--sealed-store', '/not-opened-store'];
+  const missing = spawnSync(process.execPath, args, { encoding: 'utf8' });
+  assert.ifError(missing.error);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /UNKNOWN: full sealed store requires --sealed-release-sha/);
 });

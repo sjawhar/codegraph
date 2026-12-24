@@ -20,7 +20,14 @@ function requireCommit(git, sha) {
   return sha;
 }
 
-export function fullScenario(scenario, git) {
+function pullRequestPaths(pr, git) {
+  const paths = git('diff', '--no-renames', '--name-only', '-z', pr.parent, pr.merge).split('\0').filter(Boolean);
+  assert(paths.length, `UNKNOWN: pull request ${pr.number} has no changed paths`);
+  return paths;
+}
+
+export function fullScenario(scenario, git, from) {
+  requireCommit(git, from);
   assert(Array.isArray(scenario.pullRequests) && scenario.pullRequests.length === 5,
     'UNKNOWN: c-r1 requires five real merged pull requests');
   assert.equal(new Set(scenario.pullRequests.map(pr => pr.number)).size, 5, 'UNKNOWN: need five distinct pull requests');
@@ -28,6 +35,16 @@ export function fullScenario(scenario, git) {
     assert(Number.isSafeInteger(pr.number) && pr.number > 0, 'invalid pull request number');
     assert.equal(git('rev-parse', `${requireCommit(git, pr.merge)}^1`), requireCommit(git, pr.parent),
       'pull request parent must be first parent of merge');
+    const paths = pullRequestPaths(pr, git);
+    const raw = git('--literal-pathspecs', 'diff', '--no-renames', '--no-abbrev', '--raw', '-z', from, pr.merge, '--', ...paths)
+      .split('\0').filter(Boolean);
+    // A real PR can still be a no-op transplant when the pinned base already
+    // has its changes. Catch that before building either full index.
+    assert(raw.some((record, index) => {
+      if (index % 2) return false;
+      const [, , before, after] = record.split(' ');
+      return before !== after;
+    }), `UNKNOWN: pull request ${pr.number} has no file content changes at the pinned base`);
   }
   sourcePath(scenario.highFanIn);
   assert(Array.isArray(scenario.samples) && scenario.samples.length &&
@@ -91,8 +108,7 @@ export function applyEdits(checkout, paths, value = 'changed') {
 }
 
 export function transplantPullRequest(pr, checkout, git, blob) {
-  const names = git('diff', '--no-renames', '--name-only', '-z', pr.parent, pr.merge).split('\0').filter(Boolean);
-  assert(names.length, `UNKNOWN: pull request ${pr.number} has no changed paths`);
+  const names = pullRequestPaths(pr, git);
   const entries = new Map(git('ls-tree', '-rz', pr.merge).split('\0').filter(Boolean).map(row => {
     const tab = row.indexOf('\t');
     return [row.slice(tab + 1), row.slice(0, tab).split(' ')];

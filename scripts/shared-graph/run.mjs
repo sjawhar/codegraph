@@ -27,6 +27,7 @@ export async function runHarness(deps) {
     quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, 'cgroup-parent': { type: 'string' }, help: { type: 'boolean' },
     scenario: { type: 'string' }, performance: { type: 'boolean' }, 'stock-cli': { type: 'string' }, 'legacy-cli': { type: 'string' },
     part: { type: 'string', default: 'all' }, 'sealed-store': { type: 'string' }, 'measure-first': { type: 'boolean' },
+    'sealed-release-sha': { type: 'string' },
     'sync-generation': { type: 'string' }, 'require-reuse': { type: 'boolean' },
   } });
   if (options.help) {
@@ -36,7 +37,8 @@ export async function runHarness(deps) {
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
-      + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned]');
+      + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned]\n'
+      + '  Full graph and timing checks can reuse the --from base with --sealed-store DIR --sealed-release-sha SHA256.');
     return;
   }
   assert(options.cli, '--cli must name the executable from the extracted release archive');
@@ -66,8 +68,12 @@ export async function runHarness(deps) {
     'UNKNOWN: full acceptance requires --repo LOCAL_CLONE --from FULL_SHA and (unless --part init) --to DISTINCT_FULL_SHA');
     if (initOnly || (graph && options.part === 'all')) assert(options['cgroup-parent'], 'UNKNOWN: full c-r3 requires --cgroup-parent');
     if (initOnly) assert(options['sealed-store'], 'UNKNOWN: init-only requires --sealed-store from the exact candidate build');
+    if (options['sealed-release-sha'] || options['sealed-store'] && !initOnly) {
+      assert(options['sealed-store'] && /^[0-9a-f]{64}$/.test(options['sealed-release-sha'] ?? ''),
+        'UNKNOWN: full sealed store requires --sealed-release-sha and --sealed-store');
+    }
   } else {
-    assert(!options.repo && !options.from && !options.to && !options.scenario && !options['sealed-store'],
+    assert(!options.repo && !options.from && !options.to && !options.scenario && !options['sealed-store'] && !options['sealed-release-sha'],
       'private fixture arguments require --fixture full');
   }
   const executable = (file) => {
@@ -94,7 +100,7 @@ export async function runHarness(deps) {
       'UNKNOWN: checkout is not one of the full pinned repository pairs');
     if (!initOnly) assert.equal(git('rev-parse', '--verify', `${to}^{commit}`), to);
   }
-  const scenario = graph ? fullScenario(json(options.scenario), git) : null;
+  const scenario = graph ? fullScenario(json(options.scenario), git, from) : null;
   const historical = graph && repo === 'github.com/theorem-labs/agent-infra';
   if (historical) assert(options['legacy-cli'], 'UNKNOWN: c-r2 requires --legacy-cli for the historical Agent Infrastructure control');
   const legacyCli = options['legacy-cli'] && executable(options['legacy-cli']);
@@ -123,16 +129,30 @@ export async function runHarness(deps) {
     assert(manifest.files.length, 'UNKNOWN: base enumerated no files');
     return { store, repoDir, dir, database, manifest };
   };
+  const restored = options['sealed-store'] ? loadBase(realpathSync(options['sealed-store']), from) : null;
+  if (restored && options['sealed-release-sha']) {
+    const receipt = json(join(restored.repoDir, 'sealed-receipt.json'));
+    assert.equal(receipt.releaseSha, options['sealed-release-sha'], 'sealed store belongs to a different release archive');
+    assert.equal(receipt.repo, repo, 'sealed receipt belongs to a different repository');
+    assert.equal(receipt.commit, from, 'sealed receipt belongs to a different commit');
+    assert.equal(receipt.generation, restored.manifest.generation, 'sealed receipt belongs to a different generation');
+  }
   const buildBase = (commit, label) => {
     const store = join(scratch, `store-${label}`);
     run('git', ['update-ref', `refs/remotes/origin/${branch}`, commit], { cwd: source, env });
     const trace = options['require-reuse'];
-    const buildEnv = trace ? { ...env, CODEGRAPH_TRACE_REFERENCE_WITNESS: '1' } : env;
-    const build = run(cli, ['base', 'build', '--repo', repo],
-      { cwd: checkout, env: { ...buildEnv, CODEGRAPH_SHARED_DIR: store } }, { liveStderr: trace });
-    console.log(`Base ${label}: ${commit}; ${build.seconds.toFixed(3)} s`);
-    assert(!existsSync(decoy), 'base build used config store despite CODEGRAPH_SHARED_DIR');
-    const loaded = loadBase(store, commit);
+    let loaded;
+    if (restored && commit === from) {
+      loaded = restored;
+      console.log(`Restored base ${label}: ${commit}; generation=${loaded.manifest.generation}`);
+    } else {
+      const buildEnv = trace ? { ...env, CODEGRAPH_TRACE_REFERENCE_WITNESS: '1' } : env;
+      const build = run(cli, ['base', 'build', '--repo', repo],
+        { cwd: checkout, env: { ...buildEnv, CODEGRAPH_SHARED_DIR: store } }, { liveStderr: trace });
+      console.log(`Base ${label}: ${commit}; ${build.seconds.toFixed(3)} s`);
+      assert(!existsSync(decoy), 'base build used config store despite CODEGRAPH_SHARED_DIR');
+      loaded = loadBase(store, commit);
+    }
     if (trace) {
       const db = new DatabaseSync(loaded.database, { readOnly: true });
       try {
@@ -186,7 +206,7 @@ export async function runHarness(deps) {
     return runPerformance({ ...ctx, measureFirst, requireReuse: Boolean(options['require-reuse']), syncGeneration,
       scenario: performanceRevisions(git, from, measureFirst, syncGeneration) });
   }
-  if (initOnly) return checkInitWithSealedBase(ctx, loadBase(realpathSync(options['sealed-store']), from));
+  if (initOnly) return checkInitWithSealedBase(ctx, restored);
 
   const base = buildBase(from, 'parity');
   const zero = arm('unchanged', base.store);
