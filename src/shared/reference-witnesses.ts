@@ -59,6 +59,8 @@ export class ReferenceWitnesses {
   private readonly put?: SqliteStatement;
   private readonly get?: SqliteStatement;
   private readonly diagnostics = process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS === '1' ? new Map<string, number>() : undefined;
+  private completedWrites = 0;
+  private reportAfter = 50_000;
 
   constructor(private readonly db: SqliteDatabase, readonly mode: 'capture' | 'reuse', effectiveCeiling = AMBIGUOUS_NAME_CEILING) {
     if (mode === 'capture') {
@@ -220,11 +222,22 @@ export class ReferenceWitnesses {
   }
 
   flush(): void {
-    if (!this.put || this.rows.length === 0) return;
-    const put = this.put;
-    this.db.transaction(() => {
-      for (const row of this.rows) put.run(...row);
-    })();
-    this.rows.length = 0;
+    if (this.put && this.rows.length > 0) {
+      const put = this.put;
+      this.db.transaction(() => {
+        if (this.diagnostics) {
+          for (const row of this.rows) this.completedWrites += put.run(...row).changes;
+        } else {
+          for (const row of this.rows) put.run(...row);
+        }
+      })();
+      this.rows.length = 0;
+    }
+    if (this.diagnostics && this.mode === 'capture' && this.stats.resolved >= this.reportAfter) {
+      this.reportAfter = this.stats.resolved + 50_000;
+      console.error('[reference-witness-progress]', JSON.stringify({
+        resolved: this.stats.resolved, witnessesWritten: this.completedWrites,
+      }));
+    }
   }
 }

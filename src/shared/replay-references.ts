@@ -3,7 +3,7 @@ import { referenceNameTail } from '../db/reference-tail';
 import type { Language, UnresolvedReference, EdgeKind } from '../types';
 import type { UnresolvedRef } from '../resolution/types';
 import { safeJsonParse } from '../utils';
-import { columns } from './replay-facts';
+import { columns, type ReplayWork } from './replay-facts';
 
 export const PREREQUISITE_REFERENCES = "'imports', 'extends', 'implements'";
 
@@ -24,23 +24,28 @@ export interface ReplayReferenceFeed {
 export class ReplayReferences {
   readonly writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
   private readonly fields: string;
+  private readonly total: number;
   private materialized = false;
 
-  constructor(private readonly db: SqliteDatabase) {
+  constructor(private readonly db: SqliteDatabase, work?: ReplayWork) {
     const fields = columns(db, 'unresolved_refs').filter((name) => name !== 'id');
     this.fields = fields.join(', ');
-    db.exec(`
-      CREATE TEMP TABLE replay_ref_order (id INTEGER PRIMARY KEY, fact INTEGER NOT NULL, local INTEGER NOT NULL, prerequisite INTEGER NOT NULL);
-      INSERT INTO temp.replay_ref_order (fact, local, prerequisite) SELECT fact, local, prerequisite FROM (
-        SELECT r.rowid AS fact, 0 AS local, r.reference_kind IN (${PREREQUISITE_REFERENCES}) AS prerequisite, p.position, r.id AS raw_id
+    const fact = work?.measured ? 'replay_raw_reference_visit(r.rowid)' : 'r.rowid';
+    db.exec(`CREATE TEMP TABLE replay_ref_order (id INTEGER PRIMARY KEY, fact INTEGER NOT NULL, local INTEGER NOT NULL, prerequisite INTEGER NOT NULL)`);
+    this.total = db.prepare(`INSERT INTO temp.replay_ref_order (fact, local, prerequisite) SELECT fact, local, prerequisite FROM (
+        SELECT ${fact} AS fact, 0 AS local, r.reference_kind IN (${PREREQUISITE_REFERENCES}) AS prerequisite, p.position, r.id AS raw_id
           FROM base.raw_unresolved_refs r JOIN temp.replay_path p ON p.path = r.file_path WHERE p.changed = 0
         UNION ALL
-        SELECT r.rowid, 1, r.reference_kind IN (${PREREQUISITE_REFERENCES}), p.position, r.id
+        SELECT ${fact}, 1, r.reference_kind IN (${PREREQUISITE_REFERENCES}), p.position, r.id
           FROM main.raw_unresolved_refs r JOIN temp.replay_path p ON p.path = r.file_path
-      ) ORDER BY position, raw_id;
+      ) ORDER BY position, raw_id;`).run().changes;
+    if (work) work.rawReferencePopulation = this.total;
+    if (work?.measured) work.tempReferencesWritten += this.total;
+    db.exec(`
       CREATE TEMP TABLE replay_retained_ref (base_id INTEGER PRIMARY KEY, replay_id INTEGER NOT NULL UNIQUE);
       CREATE TEMP VIEW replay_ref_input AS SELECT q.id, q.prerequisite, b.id AS base_hint,
-        ${fields.map((name) => `CASE q.local WHEN 1 THEN c.${name} ELSE b.${name} END AS ${name}`).join(', ')}
+        ${fields.map((name) => `CASE q.local WHEN 1 THEN c.${name} ELSE b.${name} END AS ${name}`).join(', ')},
+        ${work?.measured ? 'replay_raw_reference_visit(q.id)' : 'q.id'} AS visit_id
       FROM temp.replay_ref_order q
       LEFT JOIN main.raw_unresolved_refs c ON q.local = 1 AND c.rowid = q.fact
       LEFT JOIN base.raw_unresolved_refs b ON q.local = 0 AND b.rowid = q.fact;
@@ -48,6 +53,12 @@ export class ReplayReferences {
       UNION ALL SELECT a.replay_id AS id, ${fields.map(name => `b.${name}`).join(', ')}
         FROM temp.replay_retained_ref a JOIN base.unresolved_refs b ON b.id = a.base_id;
     `);
+    if (work?.measured) {
+      db.exec(`CREATE TEMP TRIGGER replay_retained_reference_write AFTER INSERT ON temp.replay_retained_ref
+        BEGIN SELECT replay_temp_reference_write(); END;
+        ${['INSERT', 'UPDATE', 'DELETE'].map(op => `CREATE TEMP TRIGGER replay_reference_${op.toLowerCase()}_count
+          AFTER ${op} ON main.unresolved_refs BEGIN SELECT replay_main_reference_write(); END;`).join('\n')}`);
+    }
   }
 
   prepare(canStream: boolean): ReplayReferenceFeed | undefined {
@@ -55,13 +66,13 @@ export class ReplayReferences {
     const db = this.db;
     if (!canStream) {
       this.writes.inserted = db.prepare(`INSERT INTO main.unresolved_refs (id, ${this.fields})
-        SELECT id, ${this.fields} FROM temp.replay_ref_input ORDER BY id`).run().changes;
+        SELECT visit_id, ${this.fields} FROM temp.replay_ref_input ORDER BY id`).run().changes;
       this.materialized = true;
       return undefined;
     }
-    const batch = db.prepare(`SELECT id, from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language
-      FROM temp.replay_ref_input WHERE id > ? AND prerequisite = ? ORDER BY id LIMIT ?`);
-    const total = db.prepare('SELECT count(*) AS count FROM temp.replay_ref_order').get().count as number;
+    const batch = db.prepare(`SELECT visit_id AS id, from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language
+      FROM temp.replay_ref_input r WHERE r.id > ? AND prerequisite = ? ORDER BY r.id LIMIT ?`);
+    const total = this.total;
     // Later flow repairs may insert rows without explicit IDs; reserve every
     // streamed ordinal, including those represented only by an activated row.
     db.prepare(`INSERT INTO main.sqlite_sequence (name, seq) SELECT 'unresolved_refs', ?

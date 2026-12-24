@@ -3,6 +3,29 @@ import type { Language } from '../types';
 
 export const EXTRACTION_CONTEXT = 'raw_extraction_context';
 
+export interface ReplayWork {
+  readonly grouped: boolean;
+  readonly measured: boolean;
+  groupsAdmitted: number;
+  groupReferencesAdmitted: number;
+  rawEdgeGroupsAdmitted: number;
+  rawReferencePopulation: number;
+  rawReferencesVisited: number;
+  tempReferencesWritten: number;
+  mainReferencesWritten: number;
+  edgeInsertAttempts: number;
+  baseEdgesActivated: number;
+  mainEdgesWritten: number;
+  sealReferencesVisited: number;
+  sealEdgesVisited: number;
+}
+
+export function createReplayWork(grouped: boolean, measured = true): ReplayWork {
+  return { grouped, measured, groupsAdmitted: 0, groupReferencesAdmitted: 0, rawEdgeGroupsAdmitted: 0,
+    rawReferencePopulation: 0, rawReferencesVisited: 0, tempReferencesWritten: 0, mainReferencesWritten: 0,
+    edgeInsertAttempts: 0, baseEdgesActivated: 0, mainEdgesWritten: 0, sealReferencesVisited: 0, sealEdgesVisited: 0 };
+}
+
 export function captureExtractionContext(db: SqliteDatabase, signature: (file: string, language: Language) => string): void {
   db.transaction(() => {
     db.exec(`CREATE TABLE ${EXTRACTION_CONTEXT} (path TEXT PRIMARY KEY, signature TEXT NOT NULL) WITHOUT ROWID`);
@@ -23,6 +46,7 @@ export function captureBaseFacts(db: SqliteDatabase): void {
   db.transaction(() => {
     db.exec('CREATE TABLE raw_unresolved_refs AS SELECT * FROM main.unresolved_refs ORDER BY id');
     db.exec('CREATE INDEX raw_unresolved_refs_file ON raw_unresolved_refs(file_path, id)');
+    db.exec(`CREATE TABLE raw_edge_group_meta (version INTEGER PRIMARY KEY, last_final_id INTEGER NOT NULL, last_raw_id INTEGER NOT NULL)`);
     for (const table of INVERSE_TABLES) {
       db.exec(`CREATE TEMP TABLE before_${table} AS SELECT rowid AS raw_order, * FROM main.${table}`);
       db.exec(`CREATE UNIQUE INDEX temp.before_${table}_id ON before_${table}(id)`);
@@ -32,6 +56,19 @@ export function captureBaseFacts(db: SqliteDatabase): void {
 
 export function sealBaseFacts(db: SqliteDatabase): void {
   db.transaction(() => {
+    // Fresh extraction writes a file's local relations together. Record each
+    // consecutive run instead of assigning a stored membership row to every edge.
+    db.exec(`CREATE TABLE raw_edge_groups AS WITH ranked AS (
+      SELECT e.id, n.file_path,
+        row_number() OVER (ORDER BY e.id) - row_number() OVER (PARTITION BY n.file_path ORDER BY e.id) AS run
+      FROM temp.before_edges e JOIN temp.before_nodes n ON n.id = e.source
+    ) SELECT file_path, MIN(id) AS first_id, MAX(id) AS last_id, COUNT(*) AS population
+      FROM ranked GROUP BY file_path, run ORDER BY first_id;
+    CREATE UNIQUE INDEX raw_edge_group_start ON raw_edge_groups(first_id);
+    CREATE INDEX raw_edge_group_file ON raw_edge_groups(file_path);
+    INSERT INTO raw_edge_group_meta
+      SELECT 1, (SELECT COALESCE(MAX(id), 0) FROM main.edges), (SELECT COALESCE(MAX(id), 0) FROM temp.before_edges)
+      WHERE (SELECT COUNT(*) FROM temp.before_edges) = (SELECT COALESCE(SUM(population), 0) FROM raw_edge_groups);`);
     for (const table of INVERSE_TABLES) {
       const fields = columns(db, table).filter((name) => name !== 'updated_at');
       const equal = fields.map((name) => `old.${name} IS n.${name}`).join(' AND ');
@@ -46,7 +83,14 @@ export function sealBaseFacts(db: SqliteDatabase): void {
         CREATE UNIQUE INDEX raw_${table}_mask_id ON raw_${table}_mask(id);
         DROP TABLE temp.before_${table};
       `);
+      if (table === 'edges') db.exec(`CREATE INDEX raw_edges_source_kind ON raw_edges(source, kind);
+        CREATE INDEX raw_edges_target_kind ON raw_edges(target, kind);`);
     }
+    db.exec(`CREATE TABLE raw_edge_other_final (id INTEGER PRIMARY KEY);
+      INSERT INTO raw_edge_other_final SELECT e.id FROM main.edges e
+      WHERE e.id > (SELECT max_order FROM raw_edges_scope)
+        OR EXISTS (SELECT 1 FROM raw_edges_mask m WHERE m.id = e.id)
+        OR EXISTS (SELECT 1 FROM raw_edges r WHERE r.id = e.id);`);
   })();
 }
 

@@ -9,7 +9,7 @@ import { ReferenceResolver } from '../resolution';
 import type { Language } from '../types';
 import { attachImmutableBase } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
-import { captureExtractionContext, EXTRACTION_CONTEXT } from './replay-facts';
+import { captureExtractionContext, createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
 import { sealReplay, seedReplay, snapshotReplay } from './replay-sparse';
 import { digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapshot';
 import { SharedIndexError } from './store';
@@ -26,6 +26,8 @@ export interface ReplayOverlayOptions {
   workArea: string;
   verificationInputs: readonly InputFile[];
   onParse?: (file: string) => void;
+  forceExactReplay?: boolean;
+  measureReplayWork?: boolean;
 }
 
 export interface OverlayReplay {
@@ -34,6 +36,7 @@ export interface OverlayReplay {
   witnesses: InputWitness[];
   referenceReuse: ReferenceReuseStats;
   referenceWrites: ReplayReferenceWrites;
+  replayWork: ReplayWork;
 }
 
 export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
@@ -83,6 +86,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     const deleted = new Set(options.deleted);
     const verify = admitSourceReads(checkoutRoot, options.verificationInputs);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
+    const work = createReplayWork(!options.forceExactReplay, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, extractedQueries, checks);
     let scanned: string[] = [];
     try {
@@ -125,13 +129,13 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       db.pragma('journal_mode = MEMORY');
       db.pragma('synchronous = OFF');
       connection.beginBulkNodeLoad();
-      logicalDb = seedReplay(db, scanned, changed, deleted);
+      logicalDb = seedReplay(db, scanned, changed, deleted, work);
       phases?.sample();
     } finally {
       db.exec('DETACH DATABASE extracted');
       fs.unlinkSync(extractedPath);
     }
-    const references = new ReplayReferences(logicalDb);
+    const references = new ReplayReferences(logicalDb, work);
     const queries = new QueryBuilder(logicalDb, false, true);
     const batch: string[] = [];
     for (const { name } of db.prepare(`SELECT name FROM main.replay_nodes WHERE kind NOT IN ('file', 'import')
@@ -147,29 +151,39 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse');
-    resolver.referenceWitnesses = referenceWitnesses;
+    if (!options.forceExactReplay) resolver.referenceWitnesses = referenceWitnesses;
     const finishReferences = startSharedPhase('reference-replay');
+    let referenceBatchPopulation: number | undefined;
     await resolver.resolveFullIndex(
       undefined,
-      (resolve, link, feed) => resolver.resolveAndPersistBatched(resolve, undefined, link, undefined, true, feed, references.writes),
+      async (resolve, link, feed, pendingPopulation) => {
+        referenceBatchPopulation = pendingPopulation;
+        const result = await resolver.resolveAndPersistBatched(resolve, undefined, link, undefined, true, feed, references.writes);
+        if (options.forceExactReplay) referenceWitnesses.stats.resolved = result.stats.total;
+        return result;
+      },
       undefined,
       phases,
       (canStream) => references.prepare(canStream),
     );
-    finishReferences(undefined, { ...referenceWitnesses.stats, ...references.writes });
+    finishReferences(undefined, { ...referenceWitnesses.stats, ...references.writes,
+      ...(referenceBatchPopulation === undefined ? {} : { referenceBatchPopulation }),
+      rawReferencePopulation: work.rawReferencePopulation,
+      groupReferencesAdmitted: work.groupReferencesAdmitted,
+    });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length);
     phases?.enter('verify-replay-inputs');
     const witnesses = checks.observed();
     verifyReplayWitnesses(checkoutRoot, logicalDb, witnesses);
     phases?.enter('seal-replay');
-    sealReplay(logicalDb);
+    sealReplay(logicalDb, work);
     connection.endBulkNodeLoad();
     if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
       throw new Error('Could not seal replay database in rollback-journal mode');
     }
     phases?.finish();
     return { stageDbPath, changedPaths: [...changed].sort(), witnesses,
-      referenceReuse: referenceWitnesses.stats, referenceWrites: references.writes };
+      referenceReuse: referenceWitnesses.stats, referenceWrites: references.writes, replayWork: work };
   } catch (error) {
     connection.close();
     fs.rmSync(directory, { recursive: true, force: true });

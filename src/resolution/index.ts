@@ -3153,7 +3153,8 @@ export class ReferenceResolver {
     runBatches: (
       onResolution: (current: number, total: number) => void,
       onLinking: (current: number, total: number) => void,
-      feed?: ReplayReferenceFeed,
+      feed: ReplayReferenceFeed | undefined,
+      pendingPopulation: number,
     ) => Promise<ResolutionResult>,
     afterBatchedResolution?: () => void,
     phases?: SharedPhaseObserver,
@@ -3191,6 +3192,7 @@ export class ReferenceResolver {
       },
       (current, total) => onProgress?.({ phase: 'linking', current, total }),
       feed,
+      unresolvedCount,
     );
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
     afterBatchedResolution?.();

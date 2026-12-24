@@ -1,4 +1,6 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { ReplayWork } from './replay-facts';
+import type { RawEdgeGroups } from './replay-edge-groups';
 
 const PAGE_BITS = 4096;
 const EDGE_PAYLOAD = ['source', 'target', 'kind', 'metadata', 'line', 'col', 'provenance'] as const;
@@ -6,12 +8,15 @@ const COLUMNS = EDGE_PAYLOAD.join(', ');
 
 type Register = (name: string, fn: ((id: number) => number) | (() => number)) => void;
 
+const rawGroupReaders = new WeakMap<SqliteDatabase, RawEdgeGroups>();
+
 /** Row IDs are sparse after ignored inserts. Allocate activation pages only where there are live matches. */
 class EdgeActivation {
   private readonly pages = new Map<number, Uint32Array>();
   private readonly undo: Array<[id: number, ordinal: number]> = [];
-  private nextOrdinal = 0;
   private depth = 0;
+
+  constructor(private nextOrdinal: number) {}
 
   ordinal(id: number): number {
     return this.pages.get(Math.floor(id / PAGE_BITS))?.[id % PAGE_BITS] ?? 0;
@@ -59,32 +64,56 @@ function identity(row: string, candidate: string): string {
     AND IFNULL(${row}.line, -1) = IFNULL(${candidate}.line, -1) AND IFNULL(${row}.col, -1) = IFNULL(${candidate}.col, -1)`;
 }
 
-export function installReplayEdges(db: SqliteDatabase, register: Register): SqliteDatabase {
-  const activation = new EdgeActivation();
+export function installReplayEdges(db: SqliteDatabase, register: Register, work?: ReplayWork, raw?: RawEdgeGroups): SqliteDatabase {
+  const activation = new EdgeActivation(raw?.lastRawOrder ?? 0);
   register('replay_edge_ordinal', (id) => activation.ordinal(id));
-  register('replay_edge_activate', (id) => activation.set(id, activation.next()));
+  register('replay_edge_activate', (id) => {
+    if (work?.measured) work.baseEdgesActivated++;
+    return activation.set(id, activation.next());
+  });
   register('replay_edge_deactivate', (id) => activation.set(id, 0));
   register('replay_edge_next', () => activation.next());
+  if (work?.measured) {
+    register('replay_edge_attempt', () => ++work.edgeInsertAttempts);
+    register('replay_edge_written', () => ++work.mainEdgesWritten);
+    register('replay_edge_seal_visit', () => ++work.sealEdgesVisited);
+  }
+  if (raw) {
+    register('replay_raw_edge_ordinal', (id) => raw.ordinal(id));
+    register('replay_raw_edge_withdraw', (id) => { raw.withdraw(id); return 0; });
+  }
+  const noRawConflict = raw ? `AND NOT EXISTS (SELECT 1 FROM temp.replay_raw_edges r WHERE ${identity('r', 'NEW')})` : '';
   const payload = `b.metadata IS NEW.metadata AND b.provenance IS NEW.provenance AND b.line IS NEW.line AND b.col IS NEW.col`;
   const fromNew = EDGE_PAYLOAD.map((name) => `NEW.${name}`).join(', ');
   // Base IDs identify the active base arm; negative IDs identify newly written rows.
   // Preserve fresh edge admission order separately for parameter-flow evidence.
   db.exec(`
     ALTER TABLE main.edges RENAME TO replay_edges;
+    ${work?.measured ? `CREATE TEMP TRIGGER replay_edge_write_count AFTER INSERT ON main.replay_edges
+      BEGIN SELECT replay_edge_written(); END;` : ''}
+    ${raw ? `CREATE TEMP VIEW replay_raw_edges AS
+      SELECT b.id, ${COLUMNS}, replay_raw_edge_ordinal(b.id) AS replay_order FROM base.edges b
+      WHERE b.id <= ${raw.lastRawId} AND replay_raw_edge_ordinal(b.id) != 0
+        AND NOT EXISTS (SELECT 1 FROM base.raw_edge_other_final x WHERE x.id = b.id)
+      UNION ALL SELECT ${raw.lastFinalId} + r.id AS id, ${COLUMNS}, replay_raw_edge_ordinal(${raw.lastFinalId} + r.id)
+        FROM base.raw_edges r WHERE replay_raw_edge_ordinal(${raw.lastFinalId} + r.id) != 0;` : ''}
     CREATE TEMP VIEW edges AS
       SELECT -id AS id, ${COLUMNS}, id AS replay_order FROM main.replay_edges
-      UNION ALL SELECT id, ${COLUMNS}, replay_edge_ordinal(id) AS replay_order FROM base.edges WHERE replay_edge_ordinal(id) != 0;
+      UNION ALL SELECT id, ${COLUMNS}, replay_edge_ordinal(id) AS replay_order FROM base.edges WHERE replay_edge_ordinal(id) != 0
+      ${raw ? 'UNION ALL SELECT * FROM temp.replay_raw_edges' : ''};
     CREATE TEMP TRIGGER replay_insert_edge INSTEAD OF INSERT ON edges BEGIN
+      ${work?.measured ? 'SELECT replay_edge_attempt();' : ''}
       INSERT OR IGNORE INTO replay_edges (id, ${COLUMNS})
         SELECT replay_edge_next(), ${fromNew}
         WHERE NOT EXISTS (SELECT 1 FROM base.edges b WHERE ${identity('b', 'NEW')}
           AND (replay_edge_ordinal(b.id) != 0 OR (${payload})))
-          AND NOT EXISTS (SELECT 1 FROM main.replay_edges s WHERE ${identity('s', 'NEW')});
+          AND NOT EXISTS (SELECT 1 FROM main.replay_edges s WHERE ${identity('s', 'NEW')}) ${noRawConflict};
       SELECT replay_edge_activate(b.id) FROM base.edges b WHERE ${identity('b', 'NEW')}
         AND (${payload}) AND replay_edge_ordinal(b.id) = 0
-        AND NOT EXISTS (SELECT 1 FROM main.replay_edges s WHERE ${identity('s', 'NEW')});
+        AND NOT EXISTS (SELECT 1 FROM main.replay_edges s WHERE ${identity('s', 'NEW')}) ${noRawConflict};
     END;
     CREATE TEMP TRIGGER replay_delete_edge INSTEAD OF DELETE ON edges BEGIN
+      ${raw ? 'SELECT replay_raw_edge_withdraw(OLD.id) WHERE EXISTS (SELECT 1 FROM temp.replay_raw_edges WHERE id = OLD.id);' : ''}
       DELETE FROM replay_edges WHERE id = -OLD.id;
       SELECT replay_edge_deactivate(OLD.id) WHERE OLD.id > 0;
     END;
@@ -92,37 +121,52 @@ export function installReplayEdges(db: SqliteDatabase, register: Register): Sqli
 
   // A statement failure rolls back its trigger writes; a failed outer transaction
   // also rolls back every successful inner statement's bitmap mutations.
-  return {
+  const atomic = <T>(write: () => T): T => activation.atomic(() => raw ? raw.atomic(write) : write());
+  const logical: SqliteDatabase = {
     replayStorage: true,
     get open() { return db.open; },
     get inTransaction() { return db.inTransaction; },
     prepare(sql) {
       const stmt = db.prepare(sql);
-      return { ...stmt, run: (...args) => activation.atomic(() => stmt.run(...args)) };
+      return { ...stmt, run: (...args) => atomic(() => stmt.run(...args)) };
     },
-    exec(sql) { activation.atomic(() => db.exec(sql)); },
+    exec(sql) { atomic(() => db.exec(sql)); },
     pragma(sql, options) { return db.pragma(sql, options); },
     transaction(fn, options) {
       const transaction = db.transaction(fn, options);
-      return (...args) => activation.atomic(() => transaction(...args));
+      return (...args) => atomic(() => transaction(...args));
     },
     close() { db.close(); },
   };
+  if (raw) rawGroupReaders.set(logical, raw);
+  return logical;
 }
 
-export function sealReplayEdges(db: SqliteDatabase): void {
+export function sealReplayEdges(db: SqliteDatabase, work?: ReplayWork): void {
+  const raw = rawGroupReaders.get(db);
+  const visit = work?.measured ? 'replay_edge_seal_visit() AND ' : '';
   db.transaction(() => {
-    // A published overlay masks every edge incident on a replaced node, even
-    // when the replacement kept its ID. Reinstate only edges replay activated.
-    db.exec(`INSERT INTO main.replay_edges (${COLUMNS}) SELECT ${COLUMNS} FROM base.edges b
-      WHERE replay_edge_ordinal(b.id) != 0 AND EXISTS (
+    // Publication hides edges incident on a masked base node even when its
+    // replacement keeps the ID. Seek those incident rows by either endpoint.
+    db.exec(`INSERT INTO main.replay_edges (${COLUMNS}) WITH incident AS (
+      SELECT b.id FROM main.mask_node m CROSS JOIN base.edges b INDEXED BY idx_edges_source_kind ON b.source = m.node_id
+      UNION SELECT b.id FROM main.mask_node m CROSS JOIN base.edges b INDEXED BY idx_edges_target_kind ON b.target = m.node_id
+    ) SELECT ${EDGE_PAYLOAD.map(name => `b.${name}`).join(', ')}
+      FROM incident i CROSS JOIN base.edges b ON b.id = i.id
+      WHERE ${visit}(replay_edge_ordinal(b.id) != 0 ${raw ? 'OR EXISTS (SELECT 1 FROM temp.replay_raw_edges r WHERE r.id = b.id)' : ''});`);
+    db.exec(`INSERT INTO main.mask_edge SELECT b.id FROM ${raw
+      ? 'base.raw_edge_other_final x CROSS JOIN base.edges b ON b.id = x.id'
+      : 'base.edges b'}
+      WHERE ${visit}replay_edge_ordinal(b.id) = 0 AND NOT EXISTS (
         SELECT 1 FROM main.mask_node n WHERE n.node_id = b.source OR n.node_id = b.target
-      );
-      INSERT INTO main.mask_edge SELECT b.id FROM base.edges b
-      WHERE replay_edge_ordinal(b.id) = 0 AND NOT EXISTS (
-        SELECT 1 FROM main.mask_node n WHERE n.node_id = b.source OR n.node_id = b.target
-      );
-      DROP VIEW temp.edges;
-    `);
+      );`);
+    if (raw) {
+      raw.sealWithdrawn(db, work);
+      db.exec(`INSERT INTO main.replay_edges (${COLUMNS}) SELECT ${COLUMNS}
+        FROM temp.replay_raw_edges WHERE id > ${raw.lastFinalId}`);
+    }
+    db.exec('DROP VIEW temp.edges');
+    if (raw) db.exec('DROP VIEW temp.replay_raw_edges');
+    if (work?.measured) db.exec('DROP TRIGGER temp.replay_edge_write_count');
   })();
 }

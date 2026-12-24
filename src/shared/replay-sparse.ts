@@ -1,25 +1,35 @@
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
 import { initializeMasks } from './attachment';
 import { installReplayEdges, sealReplayEdges } from './replay-edges';
-import { baseRawRows, columns, EXTRACTION_CONTEXT } from './replay-facts';
+import { baseRawRows, columns, createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
+import { hasRawEdgeGroups, RawEdgeGroups } from './replay-edge-groups';
 import { installReplayNodes, sealReplayNodes, seedReplayPaths } from './replay-nodes';
 
 const RAW_TABLES = ['files', 'nodes', 'edges', 'unresolved_refs', 'object_members'] as const;
 
 export function seedReplay(
   sql: SqliteDatabase, scanned: readonly string[], changed: ReadonlySet<string>, deleted: ReadonlySet<string>,
+  work: ReplayWork = createReplayWork(true, false),
 ): SqliteDatabase {
   sql.pragma('foreign_keys = OFF');
   sql.pragma('temp_store = FILE');
-  const rawEdges = baseRawRows(sql, 'edges');
   initializeMasks(sql);
   seedReplayPaths(sql, scanned, changed, deleted);
+  const raw = work.grouped && hasRawEdgeGroups(sql) ? new RawEdgeGroups(sql, work) : undefined;
+  if (raw) registerReplayFunction(sql, 'replay_changed_edge_start', (position) => raw.changedStart(position));
+  if (work.measured) {
+    registerReplayFunction(sql, 'replay_raw_reference_visit', (id) => { work.rawReferencesVisited++; return id; });
+    registerReplayFunction(sql, 'replay_seal_reference_visit', () => ++work.sealReferencesVisited);
+    registerReplayFunction(sql, 'replay_main_reference_write', () => ++work.mainReferencesWritten);
+    registerReplayFunction(sql, 'replay_temp_reference_write', () => ++work.tempReferencesWritten);
+  }
+  const rawEdges = raw ? undefined : baseRawRows(sql, 'edges');
   // SQLite reparses indexes during a rename; graph views must not shadow the
   // physical names while it does so.
   sql.exec(`ALTER TABLE main.files RENAME TO replay_files;
     ALTER TABLE main.nodes RENAME TO replay_nodes;
     ALTER TABLE main.object_members RENAME TO replay_members;`);
-  const db = installReplayEdges(sql, (name, fn) => registerReplayFunction(sql, name, fn));
+  const db = installReplayEdges(sql, (name, fn) => registerReplayFunction(sql, name, fn), work, raw);
   db.transaction(() => {
     installReplayNodes(db);
     for (const table of RAW_TABLES) {
@@ -29,14 +39,22 @@ export function seedReplay(
     const edgeFields = columns(db, 'replay_edges').filter((name) => name !== 'id');
     const edgeCsv = edgeFields.join(', ');
     const edgeSelect = edgeFields.map((name) => `r.${name}`).join(', ');
-    db.exec(`
-      INSERT INTO edges (${edgeCsv}) SELECT ${edgeCsv} FROM (
+    if (rawEdges) {
+      db.exec(`INSERT INTO edges (${edgeCsv}) SELECT ${edgeCsv} FROM (
         SELECT ${edgeSelect}, r.raw_order, p.position FROM (${rawEdges}) r JOIN nodes n ON n.id = r.source
           JOIN temp.replay_path p ON p.path = n.file_path WHERE p.changed = 0
-        UNION ALL SELECT ${edgeSelect}, r.id, p.position FROM extracted.edges r JOIN extracted.nodes n ON n.id = r.source
+        UNION ALL
+        SELECT ${edgeSelect}, r.id AS raw_order, p.position FROM extracted.edges r JOIN extracted.nodes n ON n.id = r.source
           JOIN temp.replay_path p ON p.path = n.file_path
-      ) ORDER BY position, raw_order;
-    `);
+      ) ORDER BY position, raw_order`);
+    } else {
+      // Changed raw edges have no unchanged source owner and each extracted
+      // file already has unique edge keys, so they need no activation probe.
+      db.exec(`INSERT INTO main.replay_edges (id, ${edgeCsv})
+        SELECT replay_changed_edge_start(p.position) + row_number() OVER (PARTITION BY p.position ORDER BY r.id), ${edgeSelect}
+        FROM extracted.edges r JOIN extracted.nodes n ON n.id = r.source
+          JOIN temp.replay_path p ON p.path = n.file_path`);
+    }
   })();
   return db;
 }
@@ -55,12 +73,13 @@ export function snapshotReplay(db: SqliteDatabase, filename: string): void {
   }
 }
 
-export function sealReplayReferences(db: SqliteDatabase): void {
+export function sealReplayReferences(db: SqliteDatabase, work?: ReplayWork): void {
   const fields = columns(db, 'unresolved_refs').filter((name) => name !== 'id');
   const csv = fields.join(', ');
   const equal = fields.map((name) => `c.${name} IS b.${name}`).join(' AND ');
   const rank = `row_number() OVER (PARTITION BY ${csv} ORDER BY id) AS occurrence`;
   const baseRank = `row_number() OVER (PARTITION BY ${fields.map(name => `b.${name}`).join(', ')} ORDER BY b.id) AS occurrence`;
+  const visit = work?.measured ? 'replay_seal_reference_visit() AND ' : '';
   db.exec(`
     CREATE TEMP TABLE replay_matched_ref (base_id INTEGER PRIMARY KEY, current_id INTEGER NOT NULL UNIQUE);
     INSERT INTO temp.replay_matched_ref WITH current AS MATERIALIZED (
@@ -74,7 +93,7 @@ export function sealReplayReferences(db: SqliteDatabase): void {
       WHERE NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id)
     ) SELECT b.id, c.id FROM shared b JOIN current c ON ${equal} AND c.occurrence = b.occurrence;
     INSERT INTO main.mask_ref SELECT b.id FROM base.unresolved_refs b
-      WHERE NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id)
+      WHERE ${visit}NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id)
         AND NOT EXISTS (SELECT 1 FROM temp.replay_matched_ref m WHERE m.base_id = b.id)
         AND NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id);
     DELETE FROM main.unresolved_refs WHERE id IN (SELECT current_id FROM temp.replay_matched_ref);
@@ -88,11 +107,11 @@ export function sealReplayReferences(db: SqliteDatabase): void {
   `);
 }
 
-export function sealReplay(db: SqliteDatabase): void {
+export function sealReplay(db: SqliteDatabase, work?: ReplayWork): void {
   db.transaction(() => {
     sealReplayNodes(db);
-    sealReplayEdges(db);
-    sealReplayReferences(db);
+    sealReplayEdges(db, work);
+    sealReplayReferences(db, work);
     db.exec(`INSERT INTO main.mask_synthesis SELECT file_path FROM base.synthesis_inputs
       EXCEPT SELECT file_path FROM main.synthesis_inputs;
       DELETE FROM main.synthesis_inputs WHERE file_path IN (SELECT file_path FROM base.synthesis_inputs);
