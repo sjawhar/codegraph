@@ -96,9 +96,10 @@ export function sealReplayNodes(db: SqliteDatabase): void {
         AND NOT EXISTS (SELECT 1 FROM temp.replay_member_mask m WHERE m.owner = n.id);
     DELETE FROM main.replay_nodes WHERE id IN (SELECT id FROM temp.restored_node);
     DELETE FROM main.mask_node WHERE node_id IN (SELECT id FROM temp.restored_node);
-    INSERT INTO main.replay_members (owner, lines, names) SELECT b.owner, b.lines, b.names FROM base.object_members b
-      WHERE EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.owner)
-        AND NOT EXISTS (SELECT 1 FROM temp.replay_member_mask m WHERE m.owner = b.owner);
+    INSERT INTO main.replay_members (owner, lines, names)
+      SELECT b.owner, b.lines, b.names FROM main.mask_node n
+      CROSS JOIN base.object_members b ON b.owner = n.node_id
+      WHERE NOT EXISTS (SELECT 1 FROM temp.replay_member_mask m WHERE m.owner = b.owner);
     INSERT INTO main.replay_nodes SELECT b.* FROM base.nodes b JOIN temp.replay_member_mask m ON m.owner = b.id
       WHERE NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.id);
     INSERT OR IGNORE INTO main.mask_node SELECT b.owner FROM base.object_members b

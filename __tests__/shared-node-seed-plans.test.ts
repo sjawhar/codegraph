@@ -5,6 +5,7 @@ import { expect, it } from 'vitest';
 import { DatabaseConnection } from '../src/db';
 import { attachImmutableBase } from '../src/shared/attachment';
 import { captureBaseFacts, captureExtractionContext, createReplayWork, sealBaseFacts } from '../src/shared/replay-facts';
+import { sealReplayNodes } from '../src/shared/replay-nodes';
 import { seedReplay } from '../src/shared/replay-sparse';
 
 it('masks node and member rows without scanning untouched base rows', () => {
@@ -44,6 +45,7 @@ it('masks node and member rows without scanning untouched base rows', () => {
     sql.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const plans: string[] = [];
     const memberPlans: string[] = [];
+    const sealMemberPlans: string[] = [];
     const observed = new Proxy(sql, {
       get(target, key) {
         if (key === 'exec') return (batch: string) => {
@@ -52,6 +54,9 @@ it('masks node and member rows without scanning untouched base rows', () => {
           }
           for (const [, query] of batch.matchAll(/INSERT (?:OR IGNORE )?INTO temp\.replay_member_mask (SELECT[^;]+)/g)) {
             memberPlans.push(...target.prepare(`EXPLAIN QUERY PLAN ${query}`).all().map(({ detail }) => detail));
+          }
+          for (const [, query] of batch.matchAll(/INSERT INTO main\.replay_members \(owner, lines, names\)\s+(SELECT b\.owner[^;]+)/g)) {
+            sealMemberPlans.push(...target.prepare(`EXPLAIN QUERY PLAN ${query}`).all().map(({ detail }) => detail));
           }
           return target.exec(batch);
         };
@@ -70,6 +75,11 @@ it('masks node and member rows without scanning untouched base rows', () => {
       .toEqual([{ owner: 'restored', names: '["raw"]' }, { owner: 'untouched', names: '["raw"]' }]);
     expect(memberPlans.some(plan => /^SEARCH b .* \(owner=\?\)/.test(plan))).toBe(true);
     expect(memberPlans).not.toContainEqual(expect.stringMatching(/^SCAN b(?: |$)/));
+    sealReplayNodes(replay);
+    expect(replay.prepare('SELECT owner,names FROM main.replay_members ORDER BY owner').all())
+      .toEqual([{ owner: 'restored', names: '["raw"]' }]);
+    expect(sealMemberPlans.some(plan => /^SEARCH b .* \(owner=\?\)/.test(plan))).toBe(true);
+    expect(sealMemberPlans).not.toContainEqual(expect.stringMatching(/^SCAN b(?: |$)/));
   } finally {
     base.close();
     extracted.close();
