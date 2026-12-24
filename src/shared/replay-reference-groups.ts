@@ -134,7 +134,10 @@ export function planReplayReferenceGroups(
     CREATE TEMP VIEW replay_group_changed_nodes AS
       SELECT n.id, n.name, n.qualified_name FROM main.mask_path p CROSS JOIN base.nodes n INDEXED BY idx_nodes_file_path ON n.file_path = p.path
       UNION ALL SELECT id, name, qualified_name FROM main.raw_nodes
-      UNION ALL SELECT id, name, qualified_name FROM base.raw_nodes r JOIN main.mask_path p ON p.path = r.file_path;
+      UNION ALL SELECT id, name, qualified_name FROM base.raw_nodes r JOIN main.mask_path p ON p.path = r.file_path
+      UNION ALL SELECT id, name, qualified_name FROM main.replay_nodes
+      UNION ALL SELECT b.id, b.name, b.qualified_name FROM main.replay_nodes r CROSS JOIN base.nodes b ON b.id = r.id;
+    INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'graph-file', file_path FROM main.replay_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'name', name FROM temp.replay_group_changed_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'qualified', qualified_name FROM temp.replay_group_changed_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'node', id FROM temp.replay_group_changed_nodes;

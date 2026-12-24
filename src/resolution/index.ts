@@ -2888,7 +2888,8 @@ export class ReferenceResolver {
   canAdmitReferenceGroups(): boolean {
     return this.referenceWitnesses?.canReuse === true &&
       this.frameworksFor('go').every(({ name }) => name === 'go') &&
-      this.frameworks.every(framework => !framework.postExtract && !framework.crossFileNodes);
+      this.frameworks.every(framework => (!framework.postExtract || framework.name === 'express' || framework.name === 'react') &&
+        (!framework.crossFileNodes || framework.name === 'react'));
   }
 
   verifyReferenceGroupProbe(probe: string, expected: string): boolean {
@@ -3217,16 +3218,18 @@ export class ReferenceResolver {
     // Express only renames route nodes. React's cross-file reconciliation can
     // write pending refs, so spill before that mutation. Both hooks read source
     // and graph nodes, not the pending table; unknown hooks start physical.
-    let feed = prepareReferences?.(!this.frameworks.some((framework) => framework.name !== 'react' &&
-      (framework.crossFileNodes || (framework.postExtract && framework.name !== 'express'))));
+    let canStream = prepareReferences !== undefined && !this.frameworks.some((framework) =>
+      framework.name !== 'react' && (framework.crossFileNodes || framework.postExtract && framework.name !== 'express'));
+    if (!canStream) prepareReferences?.(false);
     const fallback: { failure?: { error: unknown } } = {};
-    this.runPostExtract(feed ? () => {
-      if (!feed) return;
-      feed = undefined;
+    this.runPostExtract(canStream ? () => {
+      if (!canStream) return;
+      canStream = false;
       try { prepareReferences?.(false); }
       catch (error) { fallback.failure = { error }; throw error; }
     } : undefined);
     if (fallback.failure) throw fallback.failure.error;
+    const feed = canStream ? prepareReferences?.(true) : undefined;
     phases?.checkpoint('post-extract');
     phases?.enter('resolve-and-link');
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);

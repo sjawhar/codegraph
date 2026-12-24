@@ -9,7 +9,7 @@ import { attachBase } from '../src/shared/attachment';
 import { replayOverlay } from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 
-it('keeps Go references streamed while Express renames routes across files', async () => {
+it.each(['none', 'old', 'new'])('streams Express mount changes and rejects a touched Go group contact (%s)', async (contact) => {
   const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-express-'));
   const checkoutRoot = path.join(workArea, 'checkout');
   try {
@@ -39,6 +39,14 @@ export default routes;`);
     const base = createDatabase(baseDbPath).db;
     try {
       expect(base.prepare("SELECT name FROM nodes WHERE name = 'GET /old/item'").get()).toEqual({ name: 'GET /old/item' });
+      expect(base.prepare("SELECT population FROM reference_group WHERE path = 'call.go'").get()).toEqual({ population: 1 });
+      if (contact !== 'none') {
+        // Force the dependency classifier to consult a route in a third file.
+        // Go cannot spell the route label as a source identifier; this arm
+        // mutates only the reverse dependency, not the resolver or graph.
+        expect(base.prepare(`INSERT INTO reference_group_contact VALUES ('name', ?, 'call.go')`)
+          .run(`GET /${contact}/item`).changes).toBe(1);
+      }
       base.pragma('journal_mode = DELETE');
     } finally { base.close(); }
     write('server.ts', mount('new'));
@@ -47,13 +55,28 @@ export default routes;`);
     const db = createDatabase(result.stageDbPath, { readOnly: true }).db;
     try {
       attachBase(db, baseDbPath);
-      expect(db.prepare("SELECT name FROM nodes WHERE name IN ('GET /old/item', 'GET /new/item')").all())
-        .toEqual([{ name: 'GET /new/item' }]);
-      expect(db.prepare(`SELECT t.name AS name FROM edges e JOIN nodes n ON n.id = e.source JOIN nodes t ON t.id = e.target
-        WHERE n.file_path = 'call.go' AND n.name = 'caller' AND e.kind = 'calls'`).all()).toEqual([{ name: 'target' }]);
+      const routes = "SELECT name FROM nodes WHERE name IN ('GET /old/item', 'GET /new/item')";
+      const calls = `SELECT t.name AS name FROM edges e JOIN nodes n ON n.id = e.source JOIN nodes t ON t.id = e.target
+        WHERE n.file_path = 'call.go' AND n.name = 'caller' AND e.kind = 'calls'`;
+      expect(db.prepare(routes).all()).toEqual([{ name: 'GET /new/item' }]);
+      expect(db.prepare(calls).all()).toEqual([{ name: 'target' }]);
+      const fresh = await CodeGraph.init(checkoutRoot);
+      try {
+        expect((await fresh.indexAll()).success).toBe(true);
+      } finally { fresh.close(); }
+      const oracle = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true }).db;
+      try {
+        expect(db.prepare(routes).all()).toEqual(oracle.prepare(routes).all());
+        expect(db.prepare(calls).all()).toEqual(oracle.prepare(calls).all());
+      } finally { oracle.close(); }
     } finally { db.close(); }
-    expect(result.referenceReuse.reused).toBeGreaterThan(0);
-    expect(result.referenceWrites.omitted).toBeGreaterThan(0);
+    if (contact === 'none') {
+      expect(result.replayWork.groupReferencesAdmitted).toBe(1);
+    } else {
+      expect(result.replayWork.groupReferencesAdmitted).toBe(0);
+      expect(result.referenceReuse.reused).toBeGreaterThan(0);
+      expect(result.referenceWrites.omitted).toBeGreaterThan(0);
+    }
     expect(result.referenceWrites.deleted).toBe(0);
   } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
 });
