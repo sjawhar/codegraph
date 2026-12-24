@@ -21,6 +21,7 @@ const HOLDS_NO_PROJECT_STATE: ReadonlyMap<string, string> = new Map([
   ['CPP_ARGUMENT_CHOICES_IN_FLIGHT', 'a recursion guard, empty between lookups'],
   ['NOT_IMPORT_NODES', 'keyed by the array of nodes the context handed out, and dropped with it'],
   ['CALLABLE_NODES', 'keyed by the array of nodes the context handed out, and dropped with it'],
+  ['GO_SCOPE_BY_LINES', 'keyed by an exact immutable source array, and dropped with it'],
 ]);
 
 /** A module-level collection that starts empty; one built from a literal (`new Map([`) is a constant. */

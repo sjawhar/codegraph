@@ -3943,6 +3943,7 @@ interface GoDecl {
 }
 
 const GO_SCOPE_INDEXES = new WeakMap<ResolutionContext, Map<string, GoScopeIndex | null>>();
+const GO_SCOPE_BY_LINES = new WeakMap<readonly string[], GoScopeIndex>();
 const GO_TYPE_KEYWORDS: ReadonlySet<string> = new Set(['chan', 'func', 'interface', 'map', 'struct']);
 /** What a `:=` can call that is no function of the file's package: a builtin, a conversion to a predeclared type, a literal. */
 const GO_PREDECLARED_CALLS: ReadonlySet<string> = new Set([
@@ -4035,11 +4036,18 @@ function goScopeIndex(filePath: string, context: ResolutionContext): GoScopeInde
   const hit = memo.get(filePath);
   if (hit !== undefined) return hit;
   const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/);
-  const index = lines ? readGoScopes(blankGoCode(lines.join('\n'))) : null;
+  // A capture uses a different context per reference to witness the line
+  // read. The pure scope scan can share the frozen result of that read.
+  const frozen = lines && Object.isFrozen(lines) ? lines : undefined;
+  let index = frozen ? GO_SCOPE_BY_LINES.get(frozen) : undefined;
+  if (index === undefined && lines) {
+    index = readGoScopes(blankGoCode(lines.join('\n')));
+    if (frozen) GO_SCOPE_BY_LINES.set(frozen, index);
+  }
   // Refs arrive file by file; a few files' worth is all a pass revisits.
   if (memo.size >= 64) memo.delete(memo.keys().next().value!);
-  memo.set(filePath, index);
-  return index;
+  memo.set(filePath, index ?? null);
+  return index ?? null;
 }
 
 function isGoIdentChar(c: number): boolean {
