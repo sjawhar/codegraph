@@ -68,6 +68,7 @@ import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './sha
 import { ReferenceWitnesses } from './shared/reference-witnesses';
 import { ResolutionProducers } from './shared/resolution-producers';
 import { sealReferenceGroups } from './shared/reference-groups';
+import { openBaseBuildProgress } from './shared/base-build-progress';
 
 // Re-export types for consumers
 export * from './types';
@@ -760,6 +761,7 @@ export class CodeGraph {
       }
       try {
         const phases = observeSharedPhases(this.db.getDb(), [this.db.getPath()]);
+        const baseProgress = options.captureRawFacts ? openBaseBuildProgress() : undefined;
         if (options.captureRawFacts && !freshDb) throw new Error('Raw extraction facts require a fresh database');
         if (options.captureReferenceWitnesses && !options.captureRawFacts) {
           throw new Error('Reference witnesses require preserved raw facts');
@@ -823,8 +825,10 @@ export class CodeGraph {
         phases?.enter('raw-facts');
         if (options.captureRawFacts && result.success) {
           const db = this.db.getDb();
+          const finish = baseProgress?.('capture-raw-facts');
           captureBaseFacts(db);
           captureExtractionContext(db, (file, language) => this.orchestrator.extractionSignature(file, language));
+          finish?.();
         }
 
         if (result.success && result.filesIndexed > 0) {
@@ -867,6 +871,7 @@ export class CodeGraph {
             this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
             this.resolver.resolutionProducers = new ResolutionProducers(this.db.getDb());
           }
+          if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
           await this.resolver.resolveFullIndex(
             (progress) => options.onProgress?.(progress),
             (onProgress, onSynthesisProgress) => this.resolveReferencesBatched(
@@ -881,10 +886,22 @@ export class CodeGraph {
             () => { this.lastSynthesisAt = Date.now(); },
             phases,
           );
-          this.resolver.resolutionProducers?.seal();
-          if (options.captureReferenceWitnesses) sealReferenceGroups(this.db.getDb());
+          if (this.resolver.resolutionProducers) {
+            const finish = baseProgress?.('producer-seal');
+            this.resolver.resolutionProducers.seal();
+            finish?.();
+          }
+          if (options.captureReferenceWitnesses) {
+            const finish = baseProgress?.('group-seal');
+            sealReferenceGroups(this.db.getDb());
+            finish?.();
+          }
         }
-        if (options.captureRawFacts && result.success) sealBaseFacts(this.db.getDb());
+        if (options.captureRawFacts && result.success) {
+          const finish = baseProgress?.('raw-facts-seal');
+          sealBaseFacts(this.db.getDb());
+          finish?.();
+        }
         phases?.enter('maintenance');
 
         // Over an existing graph the vocabulary was kept (see the top of the
@@ -902,12 +919,14 @@ export class CodeGraph {
         // of IO, and inline it starved the #850 watchdog AFTER a fully
         // successful index. Never load-bearing for correctness.
         if (result.success && result.filesIndexed > 0) {
+          const finish = baseProgress?.('maintenance');
           const tMaint = Date.now();
           // Quiesce the valve first so its in-flight checkpoint and the
           // maintenance checkpoint don't contend for the checkpointer lock
           // (the loser would silently no-op and leave the WAL unfolded).
           if (walValve) { walValve.stop(); await walValve.drain(); }
           await this.db.runMaintenance();
+          finish?.();
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] maintenance: ${Date.now() - tMaint}ms`);
         }
         phases?.finish();
@@ -968,6 +987,7 @@ export class CodeGraph {
         result.durationMs = Date.now() - startedAt;
         return result;
       } finally {
+        if (options.captureRawFacts && this.builtResolver) this.builtResolver.baseBuildProgress = undefined;
         if (options.captureReferenceWitnesses && this.builtResolver) {
           this.builtResolver.referenceWitnesses = undefined;
           this.builtResolver.resolutionProducers = undefined;

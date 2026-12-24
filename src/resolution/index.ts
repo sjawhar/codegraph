@@ -74,6 +74,7 @@ import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readBoundedSourceSync, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
 import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness, type ReplayInputChecks } from '../shared/witnesses';
 import type { SharedPhaseObserver } from '../shared/phases';
+import type { BaseBuildProgress } from '../shared/base-build-progress';
 import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
 import { safeJsonParse } from '../utils';
@@ -620,6 +621,7 @@ export class ReferenceResolver {
   private readonly recordInput: InputRecorder | undefined;
   referenceWitnesses?: ReferenceWitnesses;
   resolutionProducers?: ResolutionProducers;
+  baseBuildProgress?: BaseBuildProgress;
   private ambientWitnessInputs?: string;
 
   constructor(projectRoot: string, queries: QueryBuilder, private readonly replayChecks?: ReplayInputChecks) {
@@ -3352,12 +3354,18 @@ export class ReferenceResolver {
     // Deferred lookups need the conformance and inheritance edges written by
     // the batched pass (#750, #808). Parameter flow also needs its persisted call edges.
     const tChained = Date.now();
+    const conformance = this.baseBuildProgress?.('deferred-conformance');
     await this.resolveChainedCallsViaConformance();
+    conformance?.();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
     const tDeferred = Date.now();
+    const deferredMembers = this.baseBuildProgress?.('deferred-this-members');
     await this.resolveDeferredThisMemberRefs();
+    deferredMembers?.();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
+    const parameterFlow = this.baseBuildProgress?.('parameter-flow');
     await this.resolveParameterFlows();
+    parameterFlow?.();
     phases?.checkpoint('final');
   }
 
@@ -3929,9 +3937,11 @@ export class ReferenceResolver {
       if (deferredBuilt) return;
       deferredBuilt = true;
       const tDeferred = Date.now();
+      const finish = this.baseBuildProgress?.('deferred-edge-indexes');
       try {
         parallel!.bulkEdgeLoad!.deferred!();
       } catch { /* healed by schema.sql on the next open, like a crash in the window */ }
+      finish?.();
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] deferred-edge-index: ${Date.now() - tDeferred}ms`);
     };
 
@@ -3943,6 +3953,7 @@ export class ReferenceResolver {
     // lives in the finally below, after synthesis, not at the end of the batch
     // loop. See docs/design/callback-edge-synthesis.md.
     const tSynth = Date.now();
+    const synthesis = synthesize ? this.baseBuildProgress?.('callback-synthesis') : undefined;
     try {
       if (synthesize) aggregateStats.byMethod['callback-synthesis'] = await synthesizeCallbackEdges(
         this.queries,
@@ -3955,6 +3966,7 @@ export class ReferenceResolver {
     } catch {
       // synthesis is additive and optional; ignore failures
     }
+    synthesis?.();
     buildDeferredIndexes();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] callback-synthesis: ${Date.now() - tSynth}ms`);
     } finally {
