@@ -42,6 +42,16 @@ it('records the first inserted occurrence, not later conflicting or final graph 
       { raw_id: 105, edge_id: edgeIds.get(4), phase: 'dependent', batch: 7, outcome: 'inserted', attempt: 4, witness: 'other' },
       { raw_id: 106, edge_id: edgeIds.get(2), phase: 'dependent', batch: 8, outcome: 'duplicate', attempt: 0, witness: 'first' },
     ]);
+    producers.seal();
+    expect(db.prepare(`SELECT a.raw_id, CASE WHEN x.attempt IS NOT NULL THEN x.metadata ELSE e.metadata END AS metadata
+      FROM resolution_edge_admission a
+      LEFT JOIN resolution_edge_exceptions x USING (phase, batch, attempt)
+      LEFT JOIN main.edges e ON e.id = a.edge_id ORDER BY a.raw_id`).all()).toEqual(
+      [...candidates, candidates[1]!].map((edge, index) => ({
+        raw_id: 101 + index, metadata: JSON.stringify(edge.metadata),
+      })));
+    expect(db.prepare('SELECT raw_id FROM resolution_edge_admission WHERE outcome = ? ORDER BY raw_id').all('duplicate'))
+      .toEqual([{ raw_id: 101 }, { raw_id: 103 }, { raw_id: 106 }]);
   } finally {
     connection.close();
     fs.rmSync(area, { recursive: true, force: true });

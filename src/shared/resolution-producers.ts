@@ -44,7 +44,7 @@ export class ResolutionProducers {
   seal(): void {
     this.db.exec(`
       CREATE TABLE resolution_producer_version (version INTEGER PRIMARY KEY);
-      INSERT INTO resolution_producer_version VALUES (1);
+      INSERT INTO resolution_producer_version VALUES (2);
       CREATE TABLE resolution_edge_admission AS SELECT phase, batch, attempt, raw_id, outcome, edge_id
         FROM temp.resolution_edge_producers;
       CREATE UNIQUE INDEX resolution_admission_rank ON resolution_edge_admission(phase, batch, attempt);
@@ -52,9 +52,9 @@ export class ResolutionProducers {
       CREATE TABLE resolution_edge_exceptions AS SELECT p.phase, p.batch, p.attempt,
           p.source, p.target, p.kind, p.metadata, p.line, p.col, p.provenance
         FROM temp.resolution_edge_producers p LEFT JOIN main.edges b ON b.id = p.edge_id
-        WHERE p.outcome = 'inserted' AND (b.id IS NULL OR b.source IS NOT p.source OR b.target IS NOT p.target
+        WHERE b.id IS NULL OR b.source IS NOT p.source OR b.target IS NOT p.target
           OR b.kind IS NOT p.kind OR b.metadata IS NOT p.metadata OR b.line IS NOT p.line OR b.col IS NOT p.col
-          OR b.provenance IS NOT p.provenance);
+          OR b.provenance IS NOT p.provenance;
       CREATE UNIQUE INDEX resolution_exception_rank ON resolution_edge_exceptions(phase, batch, attempt);
       DROP TABLE temp.resolution_edge_producers;
     `);
