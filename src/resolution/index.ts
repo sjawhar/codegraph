@@ -3774,7 +3774,7 @@ export class ReferenceResolver {
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
       const producerOrdinals: (number | undefined)[] | undefined =
-        this.resolutionProducers || window.groups.length ? [] : undefined;
+        this.resolutionProducers || window.groups.some(group => group.edgeStart !== null) ? [] : undefined;
       const edges = this.createEdges(result.resolved, producerOrdinals);
       lp('createEdges', tLp);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
@@ -3798,12 +3798,17 @@ export class ReferenceResolver {
       let grouped = 0;
       let groupedFailed = 0;
       for (const group of window.groups) {
-        if (group.batch !== batchOrdinal || !producerOrdinals || !referenceFeed?.admit) {
+        if (group.batch !== batchOrdinal || !referenceFeed?.admit) {
           throw new Error('A proven reference group reached the wrong linking batch');
         }
-        let split = edgeStart;
-        while (split < edges.length && (producerOrdinals[split] ?? Number.MAX_SAFE_INTEGER) < group.first) split++;
-        await insertThrough(split);
+        // Parked-only groups do not occupy edge order. Flushing here would
+        // fragment a batch whenever exact producers alternate with misses.
+        if (group.edgeStart !== null) {
+          if (!producerOrdinals) throw new Error('A proven edge group has no producer order');
+          let split = edgeStart;
+          while (split < edges.length && (producerOrdinals[split] ?? Number.MAX_SAFE_INTEGER) < group.first) split++;
+          await insertThrough(split);
+        }
         referenceFeed.admit(group);
         grouped += group.last - group.first + 1;
         groupedFailed += group.failed;

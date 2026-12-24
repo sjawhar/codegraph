@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
+import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { createYielder } from '../src/resolution/cooperative-yield';
 import { attachBase } from '../src/shared/attachment';
@@ -173,9 +174,7 @@ it('keeps unrelated graph work bounded when an unchanged Go population grows', a
   expect(large.proven.groupReferencesAdmitted).toBeGreaterThan(small.proven.groupReferencesAdmitted);
   expect(large.missing.groupReferencesAdmitted).toBeLessThan(large.proven.groupReferencesAdmitted);
   expect(large.missing.rawReferencesVisited).toBeGreaterThan(large.proven.rawReferencesVisited);
-  // Re-evaluating unproven references does not require writing a staging order
-  // row for each one. The only per-reference TEMP writes should retain misses.
-  expect(large.missing.tempReferencesWritten).toBe(large.missingRetained);
+  expect(large.missing.tempReferencesWritten).toBe(0);
   expect(large.missingRetained).toBe(120);
   expect(large.missing.mainReferencesWritten).toBeLessThanOrEqual(small.missing.mainReferencesWritten + 16);
   const fields = ['rawReferencesVisited', 'tempReferencesWritten', 'mainReferencesWritten',
@@ -361,4 +360,90 @@ it('turns the event loop during a real unpublished base group seal', async () =>
       expect(db.prepare(`SELECT sum(population) AS n FROM reference_group WHERE path = 'main.go'`).get()?.n).toBe(2);
     } finally { db.close(); }
   } finally { observer.mockRestore(); }
+}, 60_000);
+
+it.each([{ count: 1, resolvedCtor: false }, { count: 200, resolvedCtor: true }])
+  ('retains $count proved parked references beside an unproved edge producer', async ({ count, resolvedCtor }) => {
+  const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-parked-run-'));
+  temporary.push(workArea);
+  const root = path.join(workArea, 'checkout');
+  fs.mkdirSync(root);
+  execFileSync('git', ['init', '-q', root]);
+  const write = (file: string, text: string) => fs.writeFileSync(path.join(root, file), text);
+  write('go.mod', 'module example.com/parked\n\ngo 1.22\n');
+  write('helper.go', 'package parked\nconst version = 1\n');
+  if (resolvedCtor) write('ctor.ts', 'export class ExternalCtor {}\n');
+  write('caller.ts', `export function mixed() {\n${'  neverFound();\n  new ExternalCtor();\n'.repeat(count)}}\n`);
+  await index(root, true);
+  const baseDbPath = path.join(workArea, 'base.db');
+  fs.renameSync(getDatabasePath(root), baseDbPath);
+  const base = createDatabase(baseDbPath).db;
+  try {
+    const source = base.prepare(`SELECT from_node_id FROM raw_unresolved_refs WHERE reference_name = 'neverFound'`).get()?.from_node_id;
+    expect(source).toBeDefined();
+    expect(base.prepare(`SELECT reference_kind FROM raw_unresolved_refs WHERE from_node_id = ?
+      AND reference_name = 'ExternalCtor'`).get(source)?.reference_kind).toBe('instantiates');
+    expect(base.prepare(`SELECT status FROM unresolved_refs WHERE from_node_id = ? AND reference_name = 'neverFound'`)
+      .get(source)?.status).toBe('failed');
+    expect(base.prepare(`SELECT sum(population) AS population, sum(failed) AS failed, count(first_edge) AS edgeRuns
+      FROM reference_group WHERE path = 'caller.ts'`).get())
+      .toMatchObject({ population: count, failed: count, edgeRuns: 0 });
+    expect(base.prepare(`SELECT count(*) AS n FROM edges WHERE source = ? AND kind = 'instantiates'`).get(source)?.n)
+      .toBe(resolvedCtor ? count : 0);
+    base.pragma('journal_mode = DELETE');
+  } finally { base.close(); }
+  write('helper.go', 'package parked\nconst version = 2\n');
+  const options = { workArea, checkoutRoot: root, baseDbPath, changed: ['helper.go'], added: [], deleted: [],
+    verificationInputs: snapshot(root).inputs, measureReplayWork: true };
+  const replayWithConstructorWrites = async (opts: ReplayOverlayOptions) => {
+    const observer = vi.spyOn(QueryBuilder.prototype, 'insertEdges');
+    try {
+      const replay = await replayOverlay(opts);
+      const writes = observer.mock.calls.map(([edges]) => edges.filter(edge => edge.kind === 'instantiates'))
+        .filter(edges => edges.length > 0);
+      return { replay, writes };
+    } finally { observer.mockRestore(); }
+  };
+  const { replay: result, writes } = await replayWithConstructorWrites(options);
+  expect(writes.map(batch => batch.length)).toEqual(resolvedCtor ? [count] : []);
+  expect(result.replayWork.groupReferencesAdmitted).toBe(count);
+  expect(result.replayWork.rawReferencesVisited).toBeLessThanOrEqual(count + 8);
+  expect(result.referenceReuse.resolved).toBeGreaterThan(0);
+  const noProofPath = path.join(workArea, 'no-proof.db');
+  fs.copyFileSync(baseDbPath, noProofPath);
+  const noProof = createDatabase(noProofPath).db;
+  try {
+    expect(noProof.prepare(`DELETE FROM reference_witness WHERE json_extract(key, '$[3]') = 'neverFound'`).run().changes).toBe(count);
+    noProof.pragma('journal_mode = DELETE');
+  } finally { noProof.close(); }
+  const { replay: fallback, writes: exactWrites } = await replayWithConstructorWrites({ ...options, baseDbPath: noProofPath });
+  expect(writes.flat()).toEqual(exactWrites.flat());
+  expect(fallback.replayWork.groupReferencesAdmitted).toBe(0);
+  expect(fallback.replayWork.rawReferencesVisited).toBeGreaterThan(result.replayWork.rawReferencesVisited);
+  await index(root, false);
+  const fresh = createDatabase(getDatabasePath(root), { readOnly: true }).db;
+  try {
+    const expected = graphRows(fresh);
+    for (const [replay, donor] of [[result, baseDbPath], [fallback, noProofPath]] as const) {
+      const overlay = createDatabase(replay.stageDbPath, { readOnly: true }).db;
+      try {
+        attachBase(overlay, donor);
+        expect(graphRows(overlay)).toEqual(expected);
+      } finally { overlay.close(); }
+    }
+  } finally { fresh.close(); }
+  write('later.ts', 'export function neverFound() {}\n');
+  const retargeted = await replayOverlay({ ...options, added: ['later.ts'], verificationInputs: snapshot(root).inputs });
+  expect(retargeted.replayWork.groupReferencesAdmitted).toBe(0);
+  expect(retargeted.replayWork.groupRejections.contactChanged).toBe(count);
+  fs.unlinkSync(getDatabasePath(root));
+  await index(root, false);
+  const oracle = createDatabase(getDatabasePath(root), { readOnly: true }).db;
+  const overlay = createDatabase(retargeted.stageDbPath, { readOnly: true }).db;
+  try {
+    attachBase(overlay, baseDbPath);
+    expect(overlay.prepare(`SELECT count(*) AS n FROM edges e JOIN nodes n ON n.id = e.target
+      WHERE n.name = 'neverFound' AND e.kind = 'calls'`).get()?.n).toBe(count);
+    expect(graphRows(overlay)).toEqual(graphRows(oracle));
+  } finally { oracle.close(); overlay.close(); }
 }, 60_000);

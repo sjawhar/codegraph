@@ -12,10 +12,12 @@ export interface ReplayReferenceGroup {
   failed: number;
 }
 
+const REFERENCE_PAGE_SIZE = 4096;
+
 interface ActiveRange {
   first: number;
   last: number;
-  offset: number;
+  offset?: number;
 }
 
 function rangeAt(ranges: readonly ActiveRange[], id: number): ActiveRange | undefined {
@@ -31,35 +33,91 @@ function rangeAt(ranges: readonly ActiveRange[], id: number): ActiveRange | unde
   return undefined;
 }
 
+function prepareRanges(ranges: ActiveRange[]): boolean {
+  ranges.sort((a, b) => a.first - b.first);
+  return ranges.every((range, index) => range.first <= range.last && (index === 0 || ranges[index - 1]!.last < range.first));
+}
+
+function committedRanges(ranges: readonly ActiveRange[]): readonly ActiveRange[] {
+  return ranges.every(range => range.offset !== undefined) ? ranges : ranges.filter(range => range.offset !== undefined);
+}
+
 export class ReplayGroupAdmission {
   private readonly activeEdges: ActiveRange[] = [];
   private readonly activeReferences: ActiveRange[] = [];
+  private readonly retainedReferences = new Map<number, Uint32Array>();
+  private retainedReferenceCount = 0;
+  private readonly referenceUndo: number[] = [];
   private readonly changedEdges = new Set<number>();
   private readonly undo: number[] = [];
   private depth = 0;
 
   constructor(private readonly work: ReplayWork) {}
 
+  prepare(groups: readonly ReplayReferenceGroup[]): boolean {
+    for (const group of groups) {
+      if (group.edgeStart !== null && group.edgeEnd !== null) {
+        this.activeEdges.push({ first: group.edgeStart, last: group.edgeEnd });
+      }
+      if (group.failed !== 0) this.activeReferences.push({ first: group.rawStart, last: group.rawEnd });
+    }
+    if (prepareRanges(this.activeEdges) && prepareRanges(this.activeReferences)) return true;
+    this.activeEdges.length = this.activeReferences.length = 0;
+    return false;
+  }
+
   edgeOrdinal(id: number): number {
     if (this.changedEdges.has(id)) return 0;
-    const range = rangeAt(this.activeEdges, id);
-    return range ? id + range.offset : 0;
+    const offset = rangeAt(this.activeEdges, id)?.offset;
+    return offset === undefined ? 0 : id + offset;
+  }
+
+  retainedReferenceOrdinal(id: number): number {
+    return this.retainedReferences.get(Math.floor(id / REFERENCE_PAGE_SIZE))?.[id % REFERENCE_PAGE_SIZE] ?? 0;
   }
 
   referenceOrdinal(id: number): number {
-    const range = rangeAt(this.activeReferences, id);
-    return range ? id + range.offset : 0;
+    const ordinal = this.retainedReferenceOrdinal(id);
+    if (ordinal) return ordinal;
+    const offset = rangeAt(this.activeReferences, id)?.offset;
+    return offset === undefined ? 0 : id + offset;
+  }
+
+  retainReference(id: number, ordinal: number): boolean {
+    if (ordinal > 0xffff_ffff) return false;
+    const pageNumber = Math.floor(id / REFERENCE_PAGE_SIZE);
+    const offset = id % REFERENCE_PAGE_SIZE;
+    let page = this.retainedReferences.get(pageNumber);
+    if (page?.[offset] || rangeAt(this.activeReferences, id)?.offset !== undefined) return false;
+    if (!page) this.retainedReferences.set(pageNumber, (page = new Uint32Array(REFERENCE_PAGE_SIZE)));
+    page[offset] = ordinal;
+    this.retainedReferenceCount++;
+    if (this.depth > 0) this.referenceUndo.push(id);
+    return true;
+  }
+
+  hasIndividuallyRetainedReferences(): boolean {
+    return this.retainedReferenceCount > 0;
+  }
+
+  hasReferenceActivations(): boolean {
+    return this.hasIndividuallyRetainedReferences() || this.activeReferences.some(range => range.offset !== undefined);
   }
 
   admit(group: ReplayReferenceGroup, reserveEdges: (count: number) => number): void {
     if (group.edgeStart !== null && group.edgeEnd !== null) {
-      const offset = reserveEdges(group.edgeEnd - group.edgeStart + 1) - group.edgeStart;
-      this.activeEdges.push({ first: group.edgeStart, last: group.edgeEnd, offset });
-      this.activeEdges.sort((a, b) => a.first - b.first);
+      const range = rangeAt(this.activeEdges, group.edgeStart);
+      if (!range || range.first !== group.edgeStart || range.last !== group.edgeEnd || range.offset !== undefined) {
+        throw new Error('Unplanned reference group edge range');
+      }
+      range.offset = reserveEdges(group.edgeEnd - group.edgeStart + 1) - group.edgeStart;
     }
     if (group.failed !== 0) {
-      this.activeReferences.push({ first: group.rawStart, last: group.rawEnd, offset: group.first - group.rawStart });
-      this.activeReferences.sort((a, b) => a.first - b.first);
+      const range = rangeAt(this.activeReferences, group.rawStart);
+      if (!range || range.first !== group.rawStart || range.last !== group.rawEnd || range.offset !== undefined) {
+        throw new Error('Unplanned failed reference range');
+      }
+      range.offset = group.first - group.rawStart;
     }
     this.work.groupsAdmitted++;
     this.work.groupReferencesAdmitted += group.last - group.first + 1;
@@ -76,24 +134,34 @@ export class ReplayGroupAdmission {
   }
 
   edgeRanges(): readonly ActiveRange[] {
-    return this.activeEdges;
+    return committedRanges(this.activeEdges);
   }
 
   referenceRanges(): readonly ActiveRange[] {
-    return this.activeReferences;
+    return committedRanges(this.activeReferences);
   }
 
   atomic<T>(write: () => T): T {
     const checkpoint = this.undo.length;
+    const referencesBefore = this.referenceUndo.length;
     this.depth++;
     try {
       return write();
     } catch (error) {
       for (let i = checkpoint; i < this.undo.length; i++) this.changedEdges.delete(this.undo[i]!);
       this.undo.length = checkpoint;
+      for (let i = referencesBefore; i < this.referenceUndo.length; i++) {
+        const id = this.referenceUndo[i]!;
+        this.retainedReferences.get(Math.floor(id / REFERENCE_PAGE_SIZE))![id % REFERENCE_PAGE_SIZE] = 0;
+      }
+      this.retainedReferenceCount -= this.referenceUndo.length - referencesBefore;
+      this.referenceUndo.length = referencesBefore;
       throw error;
     } finally {
-      if (--this.depth === 0) this.undo.length = 0;
+      if (--this.depth === 0) {
+        this.undo.length = 0;
+        this.referenceUndo.length = 0;
+      }
     }
   }
 }

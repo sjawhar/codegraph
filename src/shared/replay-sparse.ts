@@ -102,7 +102,9 @@ export function sealReplayReferences(db: SqliteDatabase, work?: ReplayWork, grou
   const visit = work?.measured ? 'replay_seal_reference_visit() AND ' : '';
   const gaps = replayGapTable(db, 'reference', groups?.referenceRanges() ?? []);
   const fromBase = gaps ? `${gaps} g CROSS JOIN base.unresolved_refs b ON b.id BETWEEN g.first AND g.last` : 'base.unresolved_refs b';
-  const grouped = gaps ? 'AND replay_group_reference_ordinal(b.id) = 0' : '';
+  const hasActivations = groups?.hasReferenceActivations();
+  const retained = hasActivations ? 'AND replay_base_reference_ordinal(b.id) = 0' : '';
+  const retainedInGap = groups?.hasIndividuallyRetainedReferences() ? 'AND replay_retained_reference_ordinal(b.id) = 0' : '';
   db.exec(`
     CREATE TEMP TABLE replay_matched_ref (base_id INTEGER PRIMARY KEY, current_id INTEGER NOT NULL UNIQUE);
     INSERT INTO temp.replay_matched_ref WITH current AS MATERIALIZED (
@@ -113,10 +115,11 @@ export function sealReplayReferences(db: SqliteDatabase, work?: ReplayWork, grou
     ), shared AS (
       SELECT b.*, ${baseRank} FROM keys k CROSS JOIN base.unresolved_refs b INDEXED BY idx_unresolved_from_name
         ON b.from_node_id = k.from_node_id AND b.reference_name = k.reference_name
-      WHERE NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id) ${grouped}
+      WHERE NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id) ${retained}
     ) SELECT b.id, c.id FROM shared b JOIN current c ON ${equal} AND c.occurrence = b.occurrence;
     INSERT INTO main.mask_ref SELECT b.id FROM ${fromBase}
       WHERE ${visit}NOT EXISTS (SELECT 1 FROM temp.replay_retained_ref a WHERE a.base_id = b.id)
+        ${retainedInGap}
         AND NOT EXISTS (SELECT 1 FROM temp.replay_matched_ref m WHERE m.base_id = b.id)
         AND NOT EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id);
     DELETE FROM main.unresolved_refs WHERE id IN (SELECT current_id FROM temp.replay_matched_ref);
@@ -124,10 +127,10 @@ export function sealReplayReferences(db: SqliteDatabase, work?: ReplayWork, grou
       SELECT a.replay_id, ${fields.map(name => `b.${name}`).join(', ')}
       FROM temp.replay_retained_ref a JOIN base.unresolved_refs b ON b.id = a.base_id
       WHERE EXISTS (SELECT 1 FROM main.mask_node n WHERE n.node_id = b.from_node_id);
-    ${gaps ? `INSERT INTO main.unresolved_refs (id, ${csv})
-      SELECT replay_group_reference_ordinal(b.id), ${fields.map(name => `b.${name}`).join(', ')}
+    ${hasActivations ? `INSERT INTO main.unresolved_refs (id, ${csv})
+      SELECT replay_base_reference_ordinal(b.id), ${fields.map(name => `b.${name}`).join(', ')}
       FROM main.mask_node m CROSS JOIN base.unresolved_refs b INDEXED BY idx_unresolved_from_name ON b.from_node_id = m.node_id
-      WHERE replay_group_reference_ordinal(b.id) != 0 AND EXISTS (SELECT 1 FROM main.replay_nodes n WHERE n.id = m.node_id);` : ''}
+      WHERE replay_base_reference_ordinal(b.id) != 0 AND EXISTS (SELECT 1 FROM main.replay_nodes n WHERE n.id = m.node_id);` : ''}
     DROP VIEW temp.replay_visible_refs;
     DROP TABLE temp.replay_matched_ref;
     DROP TABLE temp.replay_retained_ref;

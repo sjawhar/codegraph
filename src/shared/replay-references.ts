@@ -4,7 +4,7 @@ import type { Language, UnresolvedReference, EdgeKind } from '../types';
 import type { UnresolvedRef } from '../resolution/types';
 import { safeJsonParse } from '../utils';
 import { columns, PREREQUISITE_REFERENCES, type ReplayWork } from './replay-facts';
-import { hasReplayReferenceGroups, planReplayReferenceGroups, type ReplayReferenceGroup } from './replay-reference-groups';
+import { hasReplayReferenceGroups, planReplayReferenceGroups, type ReplayGroupAdmission, type ReplayReferenceGroup } from './replay-reference-groups';
 
 export interface ReplayReferenceWindow {
   rows: UnresolvedReference[];
@@ -41,7 +41,7 @@ interface ReferenceFileRun {
 const REFERENCE_FIELDS = 'from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language';
 
 /** Dense raw IDs already encode the within-file order; keep only a file offset. */
-function denseOrder(db: SqliteDatabase, work?: ReplayWork) {
+function denseOrder(db: SqliteDatabase, admission: ReplayGroupAdmission, work?: ReplayWork) {
   const stores = ['base', 'main'] as const;
   const prereq = `reference_kind IN (${PREREQUISITE_REFERENCES})`;
   db.exec(`CREATE UNIQUE INDEX main.raw_unresolved_refs_file ON raw_unresolved_refs(file_path, id);
@@ -55,6 +55,8 @@ function denseOrder(db: SqliteDatabase, work?: ReplayWork) {
   for (const file of db.prepare(`SELECT path, local, first, population, prerequisites
     FROM temp.replay_reference_files ORDER BY first`).iterate()) {
     const range = bounds[file.local as 0 | 1]!.get(file.path, file.path, file.path);
+    // The sealed population and IDs come from one extraction transaction.
+    // A unique key and the bounds prove density without reading each payload.
     if (!Number.isSafeInteger(range.first) || range.last - range.first + 1 !== file.population ||
       range.prerequisites !== file.prerequisites) return undefined;
     runs.push({ ...file, rawFirst: range.first });
@@ -75,8 +77,7 @@ function denseOrder(db: SqliteDatabase, work?: ReplayWork) {
     FROM ${schema}.raw_unresolved_refs r INDEXED BY ${prerequisites ? 'raw_unresolved_refs_prerequisite' : 'raw_unresolved_refs_file'}
     WHERE file_path = ? AND r.id BETWEEN ? AND ? ${visit} AND ${prerequisites ? prereq : `NOT (${prereq})`}
     ORDER BY r.id LIMIT ?`)));
-  const retain = db.prepare(`INSERT OR IGNORE INTO temp.replay_retained_ref (base_id, replay_id)
-    SELECT b.id, ? FROM base.raw_unresolved_refs r JOIN base.unresolved_refs b ON b.id = r.id
+  const retain = db.prepare(`SELECT 1 FROM base.raw_unresolved_refs r JOIN base.unresolved_refs b ON b.id = r.id
     WHERE r.file_path = ? AND r.id = ? AND ${sameFailedReference}`);
   const put = stores.map(schema => db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
     SELECT ?, ${REFERENCE_FIELDS}, ?, ? FROM ${schema}.raw_unresolved_refs WHERE file_path = ? AND id = ?`));
@@ -85,7 +86,8 @@ function denseOrder(db: SqliteDatabase, work?: ReplayWork) {
       const file = runs[locate(id)];
       if (!file || file.first > id) return 0;
       const rawId = file.rawFirst + id - file.first;
-      if (status === 'failed' && !file.local && retain.run(id, file.path, rawId, tail).changes === 1) return 'retained';
+      if (status === 'failed' && !file.local && retain.get(file.path, rawId, tail) &&
+          admission.retainReference(rawId, id)) return 'retained';
       return put[file.local]!.run(id, status, tail, file.path, rawId).changes;
     },
     read(after: number, limit: number, prerequisites: boolean, last: number) {
@@ -120,7 +122,8 @@ export class ReplayReferences {
   private materialized = false;
   private denseScheduled = false;
 
-  constructor(private readonly db: SqliteDatabase, private readonly work?: ReplayWork, groupViews = false) {
+  constructor(private readonly db: SqliteDatabase, private readonly work?: ReplayWork,
+    private readonly admission?: ReplayGroupAdmission) {
     const fields = columns(db, 'unresolved_refs').filter((name) => name !== 'id');
     this.fields = fields.join(', ');
     db.exec(`CREATE TEMP TABLE replay_ref_order (id INTEGER PRIMARY KEY, fact INTEGER NOT NULL, local INTEGER NOT NULL, prerequisite INTEGER NOT NULL);
@@ -139,8 +142,8 @@ export class ReplayReferences {
       CREATE TEMP VIEW replay_visible_refs AS SELECT * FROM main.unresolved_refs
       UNION ALL SELECT a.replay_id AS id, ${fields.map(name => `b.${name}`).join(', ')}
         FROM temp.replay_retained_ref a JOIN base.unresolved_refs b ON b.id = a.base_id
-      ${groupViews ? `UNION ALL SELECT replay_group_reference_ordinal(b.id) AS id, ${fields.map(name => `b.${name}`).join(', ')}
-        FROM base.unresolved_refs b WHERE replay_group_reference_ordinal(b.id) != 0` : ''};
+      ${admission ? `UNION ALL SELECT replay_base_reference_ordinal(b.id) AS id, ${fields.map(name => `b.${name}`).join(', ')}
+        FROM base.unresolved_refs b WHERE replay_base_reference_ordinal(b.id) != 0` : ''};
     `);
     if (work?.measured) {
       db.exec(`CREATE TEMP TRIGGER replay_retained_reference_write AFTER INSERT ON temp.replay_retained_ref
@@ -205,8 +208,10 @@ export class ReplayReferences {
   }): ReplayReferenceFeed | undefined {
     if (this.materialized) return undefined;
     const db = this.db;
-    const dense = canStream && groupProof && !this.populated && this.seedFileSchedule() ? denseOrder(db, this.work) : undefined;
-    const groups = dense && groupProof && planReplayReferenceGroups(db, groupProof.batchSize, groupProof.verify, this.work?.groupRejections);
+    const dense = canStream && groupProof && this.admission && !this.populated && this.seedFileSchedule()
+      ? denseOrder(db, this.admission, this.work) : undefined;
+    let groups = dense && groupProof && planReplayReferenceGroups(db, groupProof.batchSize, groupProof.verify, this.work?.groupRejections);
+    if (groups?.length && !this.admission!.prepare(groups)) groups = undefined;
     this.populate(groups, dense !== undefined);
     if (!canStream) {
       if (this.denseScheduled) {

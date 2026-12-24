@@ -78,7 +78,10 @@ export function installReplayEdges(db: SqliteDatabase, register: Register, work?
   groups?: ReplayGroupAdmission): SqliteDatabase {
   const activation = new EdgeActivation(raw?.lastRawOrder ?? 0);
   register('replay_edge_ordinal', (id) => activation.ordinal(id) || groups?.edgeOrdinal(id) || 0);
-  if (groups) register('replay_group_reference_ordinal', (id) => groups.referenceOrdinal(id));
+  if (groups) {
+    register('replay_base_reference_ordinal', (id) => groups.referenceOrdinal(id));
+    register('replay_retained_reference_ordinal', (id) => groups.retainedReferenceOrdinal(id));
+  }
   register('replay_edge_activate', (id) => {
     if (work?.measured) work.baseEdgesActivated++;
     return activation.set(id, activation.next());
@@ -138,6 +141,7 @@ export function installReplayEdges(db: SqliteDatabase, register: Register, work?
   // also rolls back every successful inner statement's bitmap mutations.
   const groupAtomic = <T>(write: () => T): T => groups ? groups.atomic(write) : write();
   const atomic = <T>(write: () => T): T => activation.atomic(() => raw ? raw.atomic(() => groupAtomic(write)) : groupAtomic(write));
+  let inReplayTransaction = false;
   const logical: SqliteDatabase = {
     replayStorage: true,
     get open() { return db.open; },
@@ -150,7 +154,16 @@ export function installReplayEdges(db: SqliteDatabase, register: Register, work?
     pragma(sql, options) { return db.pragma(sql, options); },
     transaction(fn, options) {
       const transaction = db.transaction(fn, options);
-      return (...args) => atomic(() => transaction(...args));
+      return (...args) => {
+        // A nested adapter transaction has no savepoint. If its caller
+        // catches an error, preserve both the SQL writes and their ordinals.
+        if (inReplayTransaction) return transaction(...args);
+        return atomic(() => {
+          inReplayTransaction = true;
+          try { return transaction(...args); }
+          finally { inReplayTransaction = false; }
+        });
+      };
     },
     close() { db.close(); },
   };

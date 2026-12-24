@@ -140,7 +140,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       db.exec('DETACH DATABASE extracted');
       fs.unlinkSync(extractedPath);
     }
-    const references = new ReplayReferences(logicalDb, work, groups !== undefined);
+    const references = new ReplayReferences(logicalDb, work, groups);
     const queries = new QueryBuilder(logicalDb, false, true);
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);

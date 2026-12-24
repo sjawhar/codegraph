@@ -8,6 +8,7 @@ interface Occurrence {
   source: string;
   batch: number;
   eligible: boolean;
+  failed?: boolean;
 }
 
 export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: number; last: number }> {
@@ -23,14 +24,14 @@ export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: n
       last = Math.max(last, lastOccurrence.get(fact.source)!);
       eligible &&= fact.eligible;
     }
-    // No source in a rejected interval appears in an accepted one. The
-    // accepted pieces of a source split across batches share a file cohort.
-    if (eligible) {
-      for (let i = first; i <= last; i++) {
-        const previous = runs.at(-1);
-        if (previous?.last === i - 1 && facts[previous.first]!.batch === facts[i]!.batch) previous.last = i;
-        else runs.push({ first: i, last: i });
-      }
+    // Edge-producing references remain source-closed. A witnessed parked
+    // occurrence keeps only its own row and cannot win an edge collision.
+    for (let i = first; i <= last; i++) {
+      const fact = facts[i]!;
+      if (!eligible && !(fact.eligible && fact.failed)) continue;
+      const previous = runs.at(-1);
+      if (previous?.last === i - 1 && facts[previous.first]!.batch === fact.batch) previous.last = i;
+      else runs.push({ first: i, last: i });
     }
     first = last + 1;
   }
@@ -99,7 +100,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
       const ownerCache = new Map<string, boolean>();
       const prefixDependent = [0];
       type Candidate = Occurrence & {
-        contacts?: GroupContact[]; edges?: number[]; failed?: boolean; probes?: [string, string][];
+        contacts?: GroupContact[]; edges?: number[]; probes?: [string, string][];
       };
       const classify = (fact: { source: string; batch: number; prerequisite: number; phase: string | null; key: string | null;
         probes: string | null; language: string; reference_kind: string; reference_name: string; name_tail: string | null;
@@ -124,6 +125,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
           .filter(([probe]) => checkMethods.includes((JSON.parse(probe) as [string])[0]));
         if (fact.outcome === 'failed') {
           const tail = fact.name_tail ?? referenceNameTail(fact.reference_name, fact.reference_kind);
+          contacts.push(['node', fact.source]);
           return failures.get(path, fact.id, tail) ? { ...exact, eligible: true, contacts, probes, failed: true } : exact;
         }
         if (fact.outcome !== 'resolved') return exact;
