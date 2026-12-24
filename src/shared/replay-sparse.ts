@@ -1,4 +1,5 @@
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
+import { splitIdentifierSegments } from '../search/identifier-segments';
 import { initializeMasks } from './attachment';
 import { installReplayEdges, sealReplayEdges } from './replay-edges';
 import { baseRawRows, columns, createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
@@ -56,6 +57,14 @@ export function seedReplay(
         SELECT replay_changed_edge_start(p.position) + row_number() OVER (PARTITION BY p.position ORDER BY r.id), ${edgeSelect}
         FROM extracted.edges r JOIN extracted.nodes n ON n.id = r.source
           JOIN temp.replay_path p ON p.path = n.file_path`);
+    }
+    const insertSegment = db.prepare(`INSERT OR IGNORE INTO main.name_segment_vocab (segment, name)
+      SELECT ?, ? WHERE NOT EXISTS (
+        SELECT 1 FROM base.name_segment_vocab WHERE segment = ? AND name = ?
+      )`);
+    const names = db.prepare("SELECT DISTINCT name FROM main.replay_nodes WHERE kind NOT IN ('file', 'import')");
+    for (const { name } of names.iterate()) {
+      for (const segment of splitIdentifierSegments(name)) insertSegment.run(segment, name, segment, name);
     }
   })();
   return db;

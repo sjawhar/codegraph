@@ -16,6 +16,7 @@ it('masks node and member rows without scanning untouched base rows', () => {
   const extracted = DatabaseConnection.initialize(extractedPath);
   const stage = DatabaseConnection.initialize(path.join(root, 'stage.db'));
   try {
+    base.getDb().prepare('INSERT INTO name_segment_vocab VALUES (?, ?)').run('restored', 'restored');
     const original = base.getDb();
     const file = original.prepare(`INSERT INTO files (path,content_hash,language,size,modified_at,indexed_at)
       VALUES (?, 'hash', 'typescript', 1, 0, 0)`);
@@ -46,6 +47,7 @@ it('masks node and member rows without scanning untouched base rows', () => {
     const plans: string[] = [];
     const memberPlans: string[] = [];
     const sealMemberPlans: string[] = [];
+    const vocabPlans: string[] = [];
     const observed = new Proxy(sql, {
       get(target, key) {
         if (key === 'exec') return (batch: string) => {
@@ -60,6 +62,13 @@ it('masks node and member rows without scanning untouched base rows', () => {
           }
           return target.exec(batch);
         };
+        if (key === 'prepare') return (statement: string) => {
+          if (statement.includes('FROM base.name_segment_vocab')) {
+            vocabPlans.push(...target.prepare(`EXPLAIN QUERY PLAN ${statement}`)
+              .all('restored', 'restored', 'restored', 'restored').map(({ detail }) => detail));
+          }
+          return target.prepare(statement);
+        };
         const member = Reflect.get(target, key);
         return typeof member === 'function' ? member.bind(target) : member;
       },
@@ -73,6 +82,9 @@ it('masks node and member rows without scanning untouched base rows', () => {
     expect(plans).not.toContainEqual(expect.stringMatching(/^SCAN n(?: |$)/));
     expect(replay.prepare('SELECT owner, names FROM object_members ORDER BY owner').all())
       .toEqual([{ owner: 'restored', names: '["raw"]' }, { owner: 'untouched', names: '["raw"]' }]);
+    expect(replay.prepare('SELECT name,segment FROM main.name_segment_vocab ORDER BY name,segment').all())
+      .toEqual([{ name: 'standalone', segment: 'standalone' }]);
+    expect(vocabPlans).toContainEqual(expect.stringMatching(/^SEARCH (?:base\.)?name_segment_vocab USING PRIMARY KEY \(segment=\? AND name=\?\)/));
     expect(memberPlans.some(plan => /^SEARCH b .* \(owner=\?\)/.test(plan))).toBe(true);
     expect(memberPlans).not.toContainEqual(expect.stringMatching(/^SCAN b(?: |$)/));
     sealReplayNodes(replay);

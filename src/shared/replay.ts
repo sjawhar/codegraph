@@ -142,16 +142,6 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     }
     const references = new ReplayReferences(logicalDb, work, groups !== undefined);
     const queries = new QueryBuilder(logicalDb, false, true);
-    const batch: string[] = [];
-    for (const { name } of db.prepare(`SELECT name FROM main.replay_nodes WHERE kind NOT IN ('file', 'import')
-      EXCEPT SELECT name FROM base.name_segment_vocab ORDER BY name`).iterate()) {
-      batch.push(name);
-      if (batch.length >= 2000) {
-        queries.insertNameSegmentsBatch(batch);
-        batch.length = 0;
-      }
-    }
-    if (batch.length) queries.insertNameSegmentsBatch(batch);
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse');
