@@ -57,9 +57,7 @@ export class ReplayGroupAdmission {
 
   admit(group: ReplayReferenceGroup, reserveEdges: (count: number) => number): void {
     if (group.edgeStart !== null && group.edgeEnd !== null) {
-      const offset = reserveEdges(group.edgeEnd - group.edgeStart + 1) - group.edgeStart;
-      this.activeEdges.push({ first: group.edgeStart, last: group.edgeEnd, offset });
-      this.activeEdges.sort((a, b) => a.first - b.first);
+      this.admitEdgeRange(group.edgeStart, group.edgeEnd, reserveEdges);
     }
     if (group.failed !== 0) {
       this.activeReferences.push({ first: group.rawStart, last: group.rawEnd, offset: group.first - group.rawStart });
@@ -67,6 +65,12 @@ export class ReplayGroupAdmission {
     }
     this.work.groupsAdmitted++;
     this.work.groupReferencesAdmitted += group.last - group.first + 1;
+  }
+
+  admitEdgeRange(first: number, last: number, reserve: (count: number) => number): void {
+    const offset = reserve(last - first + 1) - first;
+    this.activeEdges.push({ first, last, offset });
+    this.activeEdges.sort((a, b) => a.first - b.first);
   }
 
   withdrawEdge(id: number): void {

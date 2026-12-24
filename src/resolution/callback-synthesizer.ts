@@ -1,3 +1,4 @@
+import { goCrossFileMethodContainsEdges, type GoOwnershipPass } from './go-method-ownership';
 /**
  * Callback / observer edge synthesis — Phase 1 + 2.
  *
@@ -1421,76 +1422,6 @@ async function goImplementsEdges(queries: QueryBuilder, ctx: ResolutionContext, 
   return edges;
 }
 
-/**
- * Cross-file Go method → receiver-type `contains` edges. In Go a type's methods
- * are commonly declared in a different file from the `type` declaration itself
- * (`type User struct{…}` in `user.go`, `func (u *User) Save()` in
- * `user_store.go`). Extraction attaches the struct→method `contains` edge only
- * when the receiver type is in the SAME file — the owner lookup in
- * `tree-sitter.ts` is scoped to the file being parsed — so a cross-file method
- * is left orphaned from its type (it's still `contains`ed by its file, just not
- * its struct). That breaks `codegraph_node` member outlines, any
- * callers/callees/impact traversal that goes through the type's `contains`
- * edges, and the {@link goImplementsEdges} method-set computation (which derives
- * a struct's method set from those same edges, so it under-counts interfaces a
- * cross-file struct satisfies).
- *
- * Go guarantees a method's receiver type is declared in the SAME PACKAGE as the
- * method, and a Go package is a single directory — so this is a deterministic
- * structural link, not a heuristic: find the same-named type in the method's
- * own directory and add the missing `contains` edge with no provenance, matching
- * same-file extraction. Tag synthesis ownership so an incremental
- * refresh can replace it alongside implicit `implements`. Skips methods that
- * already have a type parent (the same-file case). (#583, cross-file half)
- */
-async function goCrossFileMethodContainsEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  const TYPE_KINDS = new Set<NodeKind>(['struct', 'class', 'interface', 'enum', 'type_alias']);
-  const dirOf = (p: string): string => {
-    const i = p.replace(/\\/g, '/').lastIndexOf('/');
-    return i >= 0 ? p.slice(0, i) : '';
-  };
-
-  for (const method of queries.iterateNodesByKindIn('method', ['go'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    // The receiver type is encoded in the method's qualifiedName as `Recv::name`
-    // (extraction sets `${receiverType}::${name}` for receiver methods).
-    const qn = method.qualifiedName;
-    if (!qn) continue;
-    const sep = qn.lastIndexOf('::');
-    if (sep <= 0) continue;
-    const receiver = qn.slice(0, sep);
-    if (!receiver) continue;
-
-    // Already attached to its type (same-file case handled at extraction)?
-    const hasTypeParent = queries
-      .getIncomingEdges(method.id, ['contains'])
-      .some((e) => {
-        const src = queries.getNodeById(e.source);
-        return src != null && TYPE_KINDS.has(src.kind);
-      });
-    if (hasTypeParent) continue;
-
-    // Find the receiver type in the SAME directory (= same Go package). Go forbids
-    // duplicate type names within a package, so a same-name same-dir match is
-    // unambiguous; scoping to the directory avoids linking to a same-named type
-    // in another package.
-    const dir = dirOf(method.filePath);
-    const owner = queries
-      .getNodesByName(receiver)
-      .find((n) => n.language === 'go' && TYPE_KINDS.has(n.kind) && dirOf(n.filePath) === dir);
-    if (!owner) continue;
-
-    const key = `${owner.id}>${method.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    edges.push({ source: owner.id, target: method.id, kind: 'contains', line: method.startLine,
-      metadata: { synthesizedBy: 'go-method-contains' } });
-  }
-  return edges;
-}
 
 /**
  * Kotlin Multiplatform `expect`/`actual` linking. A `common` source set declares
@@ -5489,7 +5420,8 @@ export async function synthesizeCallbackEdges(
   backpressure?: () => Promise<void> | null,
   // Main-thread work to run while the pool computes the passes (the main
   // thread otherwise only waits there) — e.g. building a deferred index.
-  whilePoolBusy?: () => void
+  whilePoolBusy?: () => void,
+  goOwnership?: GoOwnershipPass | (() => GoOwnershipPass),
 ): Promise<number> {
   // Each sub-pass below is a whole-graph scan, and there are ~30 of them, all
   // running synchronously on the indexer's main thread. Their AGGREGATE can run
@@ -5561,12 +5493,17 @@ export async function synthesizeCallbackEdges(
     if (bp) await bp;
   };
 
-  const goMethodContains = has('go') ? await goCrossFileMethodContainsEdges(queries, yieldToLoop) : NONE;
+  const ownershipPass = has('go') ? (typeof goOwnership === 'function' ? goOwnership() : goOwnership) : undefined;
+  ownershipPass?.before?.();
+  const goMethodContains = has('go') ? await goCrossFileMethodContainsEdges(queries, yieldToLoop, ownershipPass) : NONE;
   for (let i = 0; i < goMethodContains.length; i += 2000) {
-    queries.insertEdges(goMethodContains.slice(i, i + 2000));
+    const chunk = goMethodContains.slice(i, i + 2000);
+    if (ownershipPass?.insert) ownershipPass.insert(chunk, queries);
+    else queries.insertEdges(chunk);
     await yieldToLoop();
     await foldIfOver();
   }
+  ownershipPass?.after?.();
   await yieldToLoop(); __mark('goMethodContains');
 
   // Go implicit `implements` edges must be synthesized AND persisted next: the

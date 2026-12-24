@@ -18,6 +18,13 @@ export function admitReplayReferenceGroup(db: SqliteDatabase, group: ReplayRefer
   entry.state.admit(group, entry.reserve);
 }
 
+export function admitReplayOwnership(db: SqliteDatabase, first: number, last: number, dirty: readonly number[]): void {
+  const entry = groupAdmissions.get(db);
+  if (!entry) throw new Error('Missing stage ownership admission state');
+  entry.state.admitEdgeRange(first, last, entry.reserve);
+  for (const id of dirty) entry.state.withdrawEdge(id);
+}
+
 /** Row IDs are sparse after ignored inserts. Allocate activation pages only where there are live matches. */
 class EdgeActivation {
   private readonly pages = new Map<number, Uint32Array>();
@@ -75,7 +82,7 @@ function identity(row: string, candidate: string): string {
 }
 
 export function installReplayEdges(db: SqliteDatabase, register: Register, work?: ReplayWork, raw?: RawEdgeGroups,
-  groups?: ReplayGroupAdmission): SqliteDatabase {
+  groups?: ReplayGroupAdmission, trackOwnership = false): SqliteDatabase {
   const activation = new EdgeActivation(raw?.lastRawOrder ?? 0);
   register('replay_edge_ordinal', (id) => activation.ordinal(id) || groups?.edgeOrdinal(id) || 0);
   if (groups) register('replay_group_reference_ordinal', (id) => groups.referenceOrdinal(id));
@@ -104,6 +111,8 @@ export function installReplayEdges(db: SqliteDatabase, register: Register, work?
   // Preserve fresh edge admission order separately for parameter-flow evidence.
   db.exec(`
     ALTER TABLE main.edges RENAME TO replay_edges;
+    ${trackOwnership ? `CREATE TEMP TABLE go_ownership_early_contains (target TEXT PRIMARY KEY) WITHOUT ROWID;
+      CREATE TEMP TABLE go_ownership_tracking (active INTEGER PRIMARY KEY);` : ''}
     ${work?.measured ? `CREATE TEMP TRIGGER replay_edge_write_count AFTER INSERT ON main.replay_edges
       BEGIN SELECT replay_edge_written(); END;` : ''}
     ${raw ? `CREATE TEMP VIEW replay_raw_edges AS
@@ -118,6 +127,8 @@ export function installReplayEdges(db: SqliteDatabase, register: Register, work?
       ${raw ? 'UNION ALL SELECT * FROM temp.replay_raw_edges' : ''};
     CREATE TEMP TRIGGER replay_insert_edge INSTEAD OF INSERT ON edges BEGIN
       ${work?.measured ? 'SELECT replay_edge_attempt();' : ''}
+      ${trackOwnership ? `INSERT OR IGNORE INTO go_ownership_early_contains SELECT NEW.target
+        WHERE NEW.kind = 'contains' AND EXISTS (SELECT 1 FROM temp.go_ownership_tracking);` : ''}
       INSERT OR IGNORE INTO replay_edges (id, ${COLUMNS})
         SELECT replay_edge_next(), ${fromNew}
         WHERE NOT EXISTS (SELECT 1 FROM base.edges b WHERE ${identity('b', 'NEW')}
@@ -128,6 +139,8 @@ export function installReplayEdges(db: SqliteDatabase, register: Register, work?
         AND NOT EXISTS (SELECT 1 FROM main.replay_edges s WHERE ${identity('s', 'NEW')}) ${noRawConflict};
     END;
     CREATE TEMP TRIGGER replay_delete_edge INSTEAD OF DELETE ON edges BEGIN
+      ${trackOwnership ? `INSERT OR IGNORE INTO go_ownership_early_contains SELECT OLD.target
+        WHERE OLD.kind = 'contains' AND EXISTS (SELECT 1 FROM temp.go_ownership_tracking);` : ''}
       ${raw ? 'SELECT replay_raw_edge_withdraw(OLD.id) WHERE EXISTS (SELECT 1 FROM temp.replay_raw_edges WHERE id = OLD.id);' : ''}
       DELETE FROM replay_edges WHERE id = -OLD.id;
       SELECT replay_edge_deactivate(OLD.id) WHERE OLD.id > 0;

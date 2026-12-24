@@ -15,7 +15,8 @@ import { digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapsh
 import { SharedIndexError } from './store';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
 import { ReferenceWitnesses, type ReferenceReuseStats } from './reference-witnesses';
-import { admitReplayReferenceGroup } from './replay-edges';
+import { admitReplayOwnership, admitReplayReferenceGroup } from './replay-edges';
+import { GoOwnershipReplay, type GoOwnershipWork } from './go-ownership-producers';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import { ReplayReferences, type ReplayReferenceWrites } from './replay-references';
 
@@ -30,6 +31,7 @@ export interface ReplayOverlayOptions {
   onParse?: (file: string) => void;
   forceExactReplay?: boolean;
   measureReplayWork?: boolean;
+  measureGoOwnership?: boolean;
 }
 
 export interface OverlayReplay {
@@ -39,6 +41,7 @@ export interface OverlayReplay {
   referenceReuse: ReferenceReuseStats;
   referenceWrites: ReplayReferenceWrites;
   replayWork: ReplayWork;
+  goOwnershipWork?: GoOwnershipWork;
 }
 
 export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
@@ -134,7 +137,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       db.pragma('journal_mode = MEMORY');
       db.pragma('synchronous = OFF');
       connection.beginBulkNodeLoad();
-      logicalDb = seedReplay(db, scanned, changed, deleted, work, groups);
+      logicalDb = seedReplay(db, scanned, changed, deleted, work, groups, !!options.measureGoOwnership && !!groups);
       phases?.sample();
     } finally {
       db.exec('DETACH DATABASE extracted');
@@ -144,6 +147,19 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     const queries = new QueryBuilder(logicalDb, false, true);
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
+    let ownership: GoOwnershipReplay | undefined;
+    if (options.measureGoOwnership) {
+      const directory = process.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS;
+      resolver.goOwnershipPass = () => {
+        ownership = new GoOwnershipReplay(logicalDb, {
+          forceExact: !!options.forceExactReplay,
+          allowBounded: !!groups && resolver.canCaptureGoOwnership(),
+          activate: (first, last, dirty) => admitReplayOwnership(logicalDb, first, last, dirty),
+          checkpoint: directory ? (point) => snapshotReplay(db, path.join(directory, `go-ownership-${point}.db`), false) : undefined,
+        });
+        return ownership.start(queries);
+      };
+    }
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse');
     if (!options.forceExactReplay) resolver.referenceWitnesses = referenceWitnesses;
     const finishReferences = startSharedPhase('reference-replay');
@@ -189,7 +205,8 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     }
     phases?.finish();
     return { stageDbPath, changedPaths: [...changed].sort(), witnesses,
-      referenceReuse: referenceWitnesses.stats, referenceWrites: references.writes, replayWork: work };
+      referenceReuse: referenceWitnesses.stats, referenceWrites: references.writes, replayWork: work,
+      goOwnershipWork: ownership?.work };
   } catch (error) {
     connection.close();
     fs.rmSync(directory, { recursive: true, force: true });

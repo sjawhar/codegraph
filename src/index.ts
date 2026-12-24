@@ -69,6 +69,7 @@ import { ReferenceWitnesses } from './shared/reference-witnesses';
 import { ResolutionProducers } from './shared/resolution-producers';
 import { sealReferenceGroups } from './shared/reference-groups';
 import { openBaseBuildProgress } from './shared/base-build-progress';
+import { GoOwnershipCapture } from './shared/go-ownership-producers';
 
 // Re-export types for consumers
 export * from './types';
@@ -144,6 +145,7 @@ export interface IndexOptions {
   paths?: string[];
   captureRawFacts?: boolean;
   captureReferenceWitnesses?: boolean;
+  captureGoOwnership?: boolean;
   verifySource?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
 }
 
@@ -871,6 +873,8 @@ export class CodeGraph {
             this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
             this.resolver.resolutionProducers = new ResolutionProducers(this.db.getDb());
           }
+          const ownership = options.captureGoOwnership && options.captureRawFacts ? new GoOwnershipCapture(this.db.getDb()) : undefined;
+          if (ownership) this.resolver.goOwnershipPass = () => this.resolver.canCaptureGoOwnership() ? ownership.start() : {};
           if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
           await this.resolver.resolveFullIndex(
             (progress) => options.onProgress?.(progress),
@@ -886,6 +890,7 @@ export class CodeGraph {
             () => { this.lastSynthesisAt = Date.now(); },
             phases,
           );
+          ownership?.seal();
           if (this.resolver.resolutionProducers) {
             const finish = baseProgress?.('producer-seal');
             this.resolver.resolutionProducers.seal();
@@ -988,6 +993,7 @@ export class CodeGraph {
         return result;
       } finally {
         if (options.captureRawFacts && this.builtResolver) this.builtResolver.baseBuildProgress = undefined;
+        if (options.captureGoOwnership && this.builtResolver) this.builtResolver.goOwnershipPass = undefined;
         if (options.captureReferenceWitnesses && this.builtResolver) {
           this.builtResolver.referenceWitnesses = undefined;
           this.builtResolver.resolutionProducers = undefined;

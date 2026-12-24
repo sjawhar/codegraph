@@ -75,6 +75,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES, readBoundedSourceSync, readRegularFileSync,
 import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness, type ReplayInputChecks } from '../shared/witnesses';
 import type { SharedPhaseObserver } from '../shared/phases';
 import type { BaseBuildProgress } from '../shared/base-build-progress';
+import type { GoOwnershipPass } from './go-method-ownership';
 import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
 import { safeJsonParse } from '../utils';
@@ -622,6 +623,12 @@ export class ReferenceResolver {
   referenceWitnesses?: ReferenceWitnesses;
   resolutionProducers?: ResolutionProducers;
   baseBuildProgress?: BaseBuildProgress;
+  goOwnershipPass?: () => GoOwnershipPass;
+  private ownershipPredecessorKnown = true;
+
+  canCaptureGoOwnership(): boolean {
+    return this.ownershipPredecessorKnown && this.frameworks.every(framework => !framework.postExtract && !framework.crossFileNodes);
+  }
   private ambientWitnessInputs?: string;
 
   constructor(projectRoot: string, queries: QueryBuilder, private readonly replayChecks?: ReplayInputChecks) {
@@ -3767,6 +3774,7 @@ export class ReferenceResolver {
       const producerOrdinals: (number | undefined)[] | undefined =
         this.resolutionProducers || window.groups.length ? [] : undefined;
       const edges = this.createEdges(result.resolved, producerOrdinals);
+      if (this.goOwnershipPass && edges.some(edge => edge.kind === 'contains')) this.ownershipPredecessorKnown = false;
       lp('createEdges', tLp);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
@@ -3961,9 +3969,11 @@ export class ReferenceResolver {
         onSynthesisProgress,
         pool,
         parallel?.backpressure,
-        buildDeferredIndexes
+        buildDeferredIndexes,
+        this.goOwnershipPass
       );
-    } catch {
+    } catch (error) {
+      if (this.goOwnershipPass) throw error;
       // synthesis is additive and optional; ignore failures
     }
     synthesis?.();

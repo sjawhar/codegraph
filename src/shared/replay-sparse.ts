@@ -13,6 +13,7 @@ export function seedReplay(
   sql: SqliteDatabase, scanned: readonly string[], changed: ReadonlySet<string>, deleted: ReadonlySet<string>,
   work: ReplayWork = createReplayWork(true, false),
   groups?: ReplayGroupAdmission,
+  trackOwnership = false,
 ): SqliteDatabase {
   sql.pragma('foreign_keys = OFF');
   sql.pragma('temp_store = FILE');
@@ -32,7 +33,7 @@ export function seedReplay(
   sql.exec(`ALTER TABLE main.files RENAME TO replay_files;
     ALTER TABLE main.nodes RENAME TO replay_nodes;
     ALTER TABLE main.object_members RENAME TO replay_members;`);
-  const db = installReplayEdges(sql, (name, fn) => registerReplayFunction(sql, name, fn), work, raw, groups);
+  const db = installReplayEdges(sql, (name, fn) => registerReplayFunction(sql, name, fn), work, raw, groups, trackOwnership);
   db.transaction(() => {
     installReplayNodes(db);
     for (const table of RAW_TABLES) {
@@ -67,6 +68,7 @@ export function seedReplay(
       for (const segment of splitIdentifierSegments(name)) insertSegment.run(segment, name, segment, name);
     }
   })();
+  if (trackOwnership) db.exec('INSERT INTO temp.go_ownership_tracking VALUES (1)');
   return db;
 }
 
