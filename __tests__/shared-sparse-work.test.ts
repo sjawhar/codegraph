@@ -207,3 +207,54 @@ func affected() int { return api.Service() }
   expect(result.referenceReuse.resolved + result.referenceReuse.reused + result.replayWork.groupReferencesAdmitted)
     .toBe(result.replayWork.rawReferencePopulation);
 }, 60_000);
+
+it('keeps a real Go source cohort whole across the production resolver batch boundary', async () => {
+  const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-sparse-batch-'));
+  temporary.push(workArea);
+  const checkoutRoot = path.join(workArea, 'checkout');
+  fs.mkdirSync(checkoutRoot);
+  execFileSync('git', ['init', '-q', checkoutRoot]);
+  const write = (file: string, text: string) => fs.writeFileSync(path.join(checkoutRoot, file), text);
+  const calls = 5_003;
+  write('go.mod', 'module example.com/cohort\n\ngo 1.22\n');
+  write('caller.go', `package cohort\nfunc target() {}\nfunc caller() {\n${'target()\n'.repeat(calls)}}\n`);
+  write('side.go', 'package cohort\nconst side = 1\n');
+  await index(checkoutRoot, true);
+  const baseDbPath = path.join(workArea, 'base.db');
+  fs.renameSync(getDatabasePath(checkoutRoot), baseDbPath);
+  const base = createDatabase(baseDbPath).db;
+  try {
+    expect(base.prepare(`SELECT count(*) AS n FROM raw_unresolved_refs
+      WHERE file_path = 'caller.go' AND reference_name = 'target' AND reference_kind = 'calls'`).get()?.n).toBe(calls);
+    expect(base.prepare(`SELECT batch, population FROM reference_group WHERE path = 'caller.go' ORDER BY first_raw`).all())
+      .toEqual([{ batch: 0, population: 5_000 }, { batch: 1, population: 3 }]);
+    base.pragma('journal_mode = DELETE');
+  } finally { base.close(); }
+  const wrongBatch = path.join(workArea, 'wrong-batch.db');
+  fs.copyFileSync(baseDbPath, wrongBatch);
+  const mutated = createDatabase(wrongBatch).db;
+  try {
+    expect(mutated.prepare(`UPDATE reference_group SET batch = 2 WHERE path = 'caller.go' AND batch = 1`).run().changes).toBe(1);
+    mutated.pragma('journal_mode = DELETE');
+  } finally { mutated.close(); }
+  write('side.go', 'package cohort\nconst side = 2\n');
+  const options = { workArea, checkoutRoot, baseDbPath, added: [], changed: ['side.go'], deleted: [],
+    verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true };
+  const grouped = await replayOverlay(options);
+  const fallback = await replayOverlay({ ...options, baseDbPath: wrongBatch });
+  expect(grouped.replayWork.groupReferencesAdmitted).toBe(calls);
+  expect(fallback.replayWork.groupReferencesAdmitted).toBe(0);
+  expect(fallback.replayWork.groupRejections.batchChanged).toBe(calls);
+  await index(checkoutRoot, false);
+  const fresh = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true }).db;
+  try {
+    const expected = graphRows(fresh);
+    for (const [result, donor] of [[grouped, baseDbPath], [fallback, wrongBatch]] as const) {
+      const connection = createDatabase(result.stageDbPath, { readOnly: true });
+      try {
+        attachBase(connection.db, donor);
+        expect(graphRows(connection.db)).toEqual(expected);
+      } finally { connection.db.close(); }
+    }
+  } finally { fresh.close(); }
+});
