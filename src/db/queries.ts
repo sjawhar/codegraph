@@ -484,6 +484,9 @@ const DOMINANT_FILE_BATCH = 20;
 /**
  * Query builder for the knowledge graph database
  */
+export type EdgeInsertionOutcome = 'inserted' | 'duplicate' | 'missing-endpoint';
+export type EdgeInsertionObserver = (attempt: number, outcome: EdgeInsertionOutcome, edgeId: number | null) => void;
+
 export class QueryBuilder {
   private db: SqliteDatabase;
 
@@ -608,7 +611,8 @@ export class QueryBuilder {
    * Run `rows` through a multi-row `INSERT` built as `head + (tuple,)*n`,
    * decomposed greedily into the cached batch sizes. Preserves row order.
    */
-  private runBatched(kind: string, head: string, tuple: string, rows: unknown[][]): void {
+  private runBatched(kind: string, head: string, tuple: string, rows: unknown[][],
+    returning?: { sql: string; consume: (rows: Record<string, unknown>[]) => void }): void {
     if (rows.length === 0) return;
     let i = 0;
     for (const size of QueryBuilder.BATCH_SIZES) {
@@ -616,18 +620,20 @@ export class QueryBuilder {
         const key = `${kind}:${size}`;
         let stmt = this.batchStmts.get(key);
         if (!stmt) {
-          stmt = this.db.prepare(head + new Array(size).fill(tuple).join(','));
+          stmt = this.db.prepare(head + new Array(size).fill(tuple).join(',') + (returning?.sql ?? ''));
           this.batchStmts.set(key, stmt);
         }
         if (size === 1) {
-          stmt.run(...rows[i]!);
+          if (returning) returning.consume(stmt.all(...rows[i]!));
+          else stmt.run(...rows[i]!);
         } else {
           const params: unknown[] = [];
           for (let r = 0; r < size; r++) {
             const row = rows[i + r]!;
             for (let c = 0; c < row.length; c++) params.push(row[c]);
           }
-          stmt.run(...params);
+          if (returning) returning.consume(stmt.all(...params));
+          else stmt.run(...params);
         }
         i += size;
       }
@@ -3045,7 +3051,7 @@ export class QueryBuilder {
   /**
    * Insert multiple edges in a transaction
    */
-  insertEdges(edges: Edge[]): void {
+  insertEdges(edges: Edge[], observe?: EdgeInsertionObserver): void {
     if (edges.length === 0) return;
 
     this.db.transaction(() => {
@@ -3071,12 +3077,47 @@ export class QueryBuilder {
           edge.provenance ?? null,
         ]);
       }
-      this.runBatched(
-        'insertEdges',
-        'INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance) VALUES ',
-        '(?,?,?,?,?,?,?)',
-        rows
-      );
+      const head = 'INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance) VALUES ';
+      if (!observe) {
+        this.runBatched('insertEdges', head, '(?,?,?,?,?,?,?)', rows);
+        return;
+      }
+
+      const key = (source: unknown, target: unknown, kind: unknown, line: unknown, column: unknown) =>
+        JSON.stringify([source, target, kind, line ?? -1, column ?? -1]);
+      const inserted = new Map<string, number>();
+      this.runBatched('insertEdgesReturning', head, '(?,?,?,?,?,?,?)', rows, {
+        sql: ' RETURNING id, source, target, kind, line, col',
+        consume: (admitted) => {
+          for (const edge of admitted) inserted.set(key(edge.source, edge.target, edge.kind, edge.line, edge.col), Number(edge.id));
+        },
+      });
+      const winners = new Map<string, number>();
+      let existing: SqliteStatement | undefined;
+      for (let attempt = 0; attempt < edges.length; attempt++) {
+        const edge = edges[attempt]!;
+        if (!existingNodeIds.has(edge.source) || !existingNodeIds.has(edge.target)) {
+          observe(attempt, 'missing-endpoint', null);
+          continue;
+        }
+        const identity = key(edge.source, edge.target, edge.kind, edge.line, edge.column);
+        let id = winners.get(identity);
+        if (id === undefined) {
+          id = inserted.get(identity);
+          if (id !== undefined) {
+            winners.set(identity, id);
+            observe(attempt, 'inserted', id);
+            continue;
+          }
+          existing ??= this.db.prepare(`SELECT id FROM main.edges WHERE source = ? AND target = ? AND kind = ?
+            AND IFNULL(line, -1) = ? AND IFNULL(col, -1) = ?`);
+          const winner = existing.get(edge.source, edge.target, edge.kind, edge.line ?? -1, edge.column ?? -1);
+          if (!winner) throw new Error('An ignored resolution edge has no visible winner');
+          id = Number(winner.id);
+          winners.set(identity, id);
+        }
+        observe(attempt, 'duplicate', id);
+      }
     })();
   }
 

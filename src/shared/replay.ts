@@ -78,7 +78,9 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   try {
     // Only a sealed base can be attached without opening its journal.
     attachImmutableBase(db, baseDbPath);
-    const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (file) => snapshotReplay(db, file));
+    let postExtractReferencesStreamed = false;
+    const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (file, phase) =>
+      snapshotReplay(db, file, phase === 'raw' || phase === 'post-extract' && postExtractReferencesStreamed));
     const extracted = DatabaseConnection.initialize(extractedPath);
     const extractedDb = extracted.getDb();
     const extractedQueries = new QueryBuilder(extractedDb);
@@ -147,7 +149,6 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       }
     }
     if (batch.length) queries.insertNameSegmentsBatch(batch);
-    if (process.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS) references.prepare(false);
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse');
@@ -164,7 +165,11 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       },
       undefined,
       phases,
-      (canStream) => references.prepare(canStream),
+      (canStream) => {
+        const feed = references.prepare(canStream);
+        postExtractReferencesStreamed = feed !== undefined;
+        return feed;
+      },
     );
     finishReferences(undefined, { ...referenceWitnesses.stats, ...references.writes,
       ...(referenceBatchPopulation === undefined ? {} : { referenceBatchPopulation }),

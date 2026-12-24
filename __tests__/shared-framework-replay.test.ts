@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { attachBase } from '../src/shared/attachment';
@@ -12,6 +12,7 @@ import { snapshot } from '../src/shared/snapshot';
 const temporary: string[] = [];
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -38,13 +39,32 @@ export function caller() { return target(); }
   return { workArea, checkoutRoot, baseDbPath };
 }
 
+function capturePhases(workArea: string): string {
+  const folder = path.join(workArea, 'phases');
+  fs.mkdirSync(folder);
+  vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', folder);
+  return folder;
+}
+
+function expectPhasePending(folder: string): void {
+  for (const checkpoint of ['0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db']) {
+    const db = createDatabase(path.join(folder, checkpoint), { readOnly: true }).db;
+    try {
+      const target = db.prepare(`SELECT status FROM unresolved_refs WHERE reference_name = 'target'`).all();
+      expect(target, checkpoint).toEqual(/^[01]/.test(checkpoint) ? [{ status: 'pending' }] : []);
+    } finally { db.close(); }
+  }
+}
+
 it('streams refs and reuses a plain call when React cross-file hooks make no reference changes', async () => {
   const options = await reactFixture();
   fs.writeFileSync(path.join(options.checkoutRoot, 'extra.ts'), 'export const extra = 2;\n');
+  const folder = capturePhases(options.workArea);
   const result = await replayOverlay({ ...options, added: ['extra.ts'], changed: [], deleted: [], verificationInputs: snapshot(options.checkoutRoot).inputs });
   expect(result.referenceReuse.reused).toBeGreaterThan(0);
   expect(result.referenceWrites.omitted).toBeGreaterThan(0);
   expect(result.referenceWrites.deleted).toBe(0);
+  expectPhasePending(folder);
   const db = createDatabase(result.stageDbPath, { readOnly: true }).db;
   try {
     attachBase(db, options.baseDbPath);
@@ -62,9 +82,22 @@ export const routes = [{ path: '/new', Component: Screen }];
 import { routes } from './routes';
 export const router = createBrowserRouter(routes);
 `);
+  const folder = capturePhases(options.workArea);
   const result = await replayOverlay({ ...options, added: ['routes.tsx', 'router.tsx'], changed: [], deleted: [], verificationInputs: snapshot(options.checkoutRoot).inputs });
   expect(result.referenceWrites.omitted).toBe(0);
   expect(result.referenceWrites.deleted).toBeGreaterThan(0);
+  expectPhasePending(folder);
+  const raw = createDatabase(path.join(folder, '0-raw.db'), { readOnly: true }).db;
+  const post = createDatabase(path.join(folder, '1-post-extract.db'), { readOnly: true }).db;
+  try {
+    const crossFileRefs = `SELECT r.status FROM unresolved_refs r JOIN nodes n ON n.id = r.from_node_id
+      WHERE n.kind = 'route' AND n.name = '/new'`;
+    expect(raw.prepare(crossFileRefs).all()).toEqual([]);
+    expect(post.prepare(crossFileRefs).all()).toContainEqual({ status: 'pending' });
+  } finally {
+    raw.close();
+    post.close();
+  }
   const db = createDatabase(result.stageDbPath, { readOnly: true }).db;
   try {
     attachBase(db, options.baseDbPath);

@@ -33,7 +33,7 @@ export interface SharedPhaseObserver {
 export function observeSharedPhases(
   db: SqliteDatabase,
   dbPaths: readonly string[],
-  writeSnapshot?: (filename: string) => void,
+  writeSnapshot?: (filename: string, phase: SharedCheckpoint) => void,
 ): SharedPhaseObserver | undefined {
   const snapshots = process.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS;
   const trace = process.env.CODEGRAPH_TRACE_SHARED_PHASES;
@@ -62,7 +62,7 @@ export function observeSharedPhases(
       sample();
       if (!snapshots) return;
       const filename = join(snapshots, `${CHECKPOINTS.indexOf(phase)}-${phase}.db`);
-      if (writeSnapshot) writeSnapshot(filename);
+      if (writeSnapshot) writeSnapshot(filename, phase);
       else db.prepare('VACUUM main INTO ?').run(filename);
     },
     finish() {

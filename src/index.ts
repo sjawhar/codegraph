@@ -66,6 +66,7 @@ import { openSharedIndex, readFailure, SharedIndexError, type SharedIndex } from
 import { observeSharedPhases } from './shared/phases';
 import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './shared/replay-facts';
 import { ReferenceWitnesses } from './shared/reference-witnesses';
+import { ResolutionProducers } from './shared/resolution-producers';
 
 // Re-export types for consumers
 export * from './types';
@@ -863,6 +864,7 @@ export class CodeGraph {
 
           if (options.captureReferenceWitnesses) {
             this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture');
+            this.resolver.resolutionProducers = new ResolutionProducers(this.db.getDb());
           }
           await this.resolver.resolveFullIndex(
             (progress) => options.onProgress?.(progress),
@@ -878,6 +880,7 @@ export class CodeGraph {
             () => { this.lastSynthesisAt = Date.now(); },
             phases,
           );
+          this.resolver.resolutionProducers?.seal();
         }
         if (options.captureRawFacts && result.success) sealBaseFacts(this.db.getDb());
         phases?.enter('maintenance');
@@ -963,7 +966,10 @@ export class CodeGraph {
         result.durationMs = Date.now() - startedAt;
         return result;
       } finally {
-        if (options.captureReferenceWitnesses && this.builtResolver) this.builtResolver.referenceWitnesses = undefined;
+        if (options.captureReferenceWitnesses && this.builtResolver) {
+          this.builtResolver.referenceWitnesses = undefined;
+          this.builtResolver.resolutionProducers = undefined;
+        }
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
         // next ordinary write doesn't inherit a giant inline checkpoint. On
         // the error path the WAL may still be large; correctness is unchanged

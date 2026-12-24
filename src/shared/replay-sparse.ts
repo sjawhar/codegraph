@@ -59,13 +59,16 @@ export function seedReplay(
   return db;
 }
 
-export function snapshotReplay(db: SqliteDatabase, filename: string): void {
+export function snapshotReplay(db: SqliteDatabase, filename: string, rawReferences: boolean): void {
   db.prepare('ATTACH DATABASE ? AS checkpoint').run(filename);
   try {
     db.transaction(() => {
       for (const table of ['files', 'nodes', 'edges', 'unresolved_refs'] as const) {
         const source = table === 'unresolved_refs' ? table : `replay_${table}`;
-        db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${columns(db, source).join(', ')} FROM ${table}`);
+        const rows = table === 'unresolved_refs'
+          ? rawReferences ? 'temp.replay_ref_input' : 'temp.replay_visible_refs'
+          : table;
+        db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${columns(db, source).join(', ')} FROM ${rows}`);
       }
     })();
   } finally {

@@ -72,6 +72,7 @@ import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type
 import type { SharedPhaseObserver } from '../shared/phases';
 import type { ReferenceOutcome, ReferenceWitnesses } from '../shared/reference-witnesses';
 import type { ReplayReferenceFeed, ReplayReferenceWrites } from '../shared/replay-references';
+import type { ResolutionProducers } from '../shared/resolution-producers';
 import { resolvePhpIncludePath } from './import-resolver';
 
 function snapshotFrameworkResult(result: ResolvedRef | null): unknown {
@@ -603,6 +604,7 @@ export class ReferenceResolver {
   private moduleConfigFiles = new Set<string>();
   private readonly recordInput: InputRecorder | undefined;
   referenceWitnesses?: ReferenceWitnesses;
+  resolutionProducers?: ResolutionProducers;
   private ambientWitnessInputs?: string;
 
   constructor(projectRoot: string, queries: QueryBuilder, private readonly replayChecks?: ReplayInputChecks) {
@@ -2488,7 +2490,7 @@ export class ReferenceResolver {
   /**
    * Create edges from resolved references
    */
-  createEdges(resolved: ResolvedRef[]): Edge[] {
+  createEdges(resolved: ResolvedRef[], rawOrdinals?: (number | undefined)[]): Edge[] {
     return resolved.flatMap((ref) => {
       // `function_ref` (#756) is internal-only: it persists as a `references`
       // edge (the registration site depends on the callback), distinguishable
@@ -2553,6 +2555,9 @@ export class ReferenceResolver {
         { targetNodeId: ref.targetNodeId, metadata: ref.metadata },
         ...(ref.alsoTargets ?? []),
       ];
+      if (rawOrdinals) {
+        for (let i = 0; i < targets.length; i++) rawOrdinals.push(ref.original.rowId);
+      }
       return targets.map((t) => ({
         source: ref.original.fromNodeId,
         target: t.targetNodeId,
@@ -3486,6 +3491,7 @@ export class ReferenceResolver {
     let batch = readNextBatch();
     lp('read', tLp);
     let batchIsDependents = readDependents;
+    let batchOrdinal = 0;
     let inFlight: InFlight | null = batch.length > 0 ? beginBatch(batch) : null;
     while (batch.length > 0 && inFlight) {
       // Prefetch the NEXT batch before this one persists: this batch's rows
@@ -3514,6 +3520,7 @@ export class ReferenceResolver {
       const tBatch = Date.now();
       const result = await settleBatch(inFlight, batch);
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] batch ${inFlight.mode}: ${batch.length} refs in ${Date.now() - tBatch}ms`);
+      const phase = batchIsDependents ? 'dependent' : 'prerequisite';
       lp('settle', tBatch);
 
       // Adaptive pool engagement: the fixed ref-count gate can't see PER-REF
@@ -3599,14 +3606,20 @@ export class ReferenceResolver {
       // next batch out now and inserts while it resolves: the same writes in
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
-      const edges = this.createEdges(result.resolved);
+      const producerOrdinals = this.resolutionProducers ? [] as (number | undefined)[] : undefined;
+      const edges = this.createEdges(result.resolved, producerOrdinals);
       lp('createEdges', tLp);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
       else if (!nextInFlight && nextBatch.length > 0) nextInFlight = beginBatch(nextBatch);
       tLp = Date.now();
       for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
-        this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
+        const chunk = edges.slice(i, i + PERSIST_CHUNK);
+        if (this.resolutionProducers && producerOrdinals) {
+          this.resolutionProducers.recordEdges(phase, batchOrdinal, producerOrdinals.slice(i, i + PERSIST_CHUNK), chunk, this.queries, i);
+        } else {
+          this.queries.insertEdges(chunk);
+        }
         await maybeYield();
       }
       lp('insertEdges', tLp);
@@ -3621,6 +3634,8 @@ export class ReferenceResolver {
       let removedThisBatch = 0;
       const failures = this.nonDeferredFailures(result.unresolved);
       const deferredCount = result.unresolved.length - failures.length;
+      this.resolutionProducers?.recordReferences(phase, batchOrdinal,
+        result.resolved.map((entry) => entry.original.rowId), result.unresolved.map((entry) => entry.rowId), this.deferredRowIds);
       if (referenceFeed) {
         // The feed presents every original row in fresh batch order. Only a
         // failure that stays visible (including deferred rows) needs a write.
@@ -3671,6 +3686,7 @@ export class ReferenceResolver {
       }
 
       processed += batch.length;
+      batchOrdinal++;
       onProgress?.(processed, total);
 
       // Yield so progress UI can render between batches
