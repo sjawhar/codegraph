@@ -1,5 +1,5 @@
 import { safeJsonParse } from '../utils';
-import { fingerprintReferenceProbe } from './reference-witnesses';
+import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION } from './reference-witnesses';
 
 export type GroupContact = readonly [kind: 'name' | 'qualified' | 'node' | 'graph-file' | 'source' | 'ambient' | 'framework', key: string];
 
@@ -12,6 +12,7 @@ const TRUE = fingerprintReferenceProbe(true);
 const FALSE = fingerprintReferenceProbe(false);
 const EMPTY = fingerprintReferenceProbe([]);
 const NONE = fingerprintReferenceProbe(null);
+const BUILTIN_NOOP_ORDER = ['express', 'react', 'react-router'] as const;
 
 /** Map a recorded lookup to every input key whose change could alter that result. */
 export function witnessedGroupContacts(serialized: string, language: 'go' | 'typescript' = 'go',
@@ -22,6 +23,9 @@ export function witnessedGroupContacts(serialized: string, language: 'go' | 'typ
   let tsScope: 'plain' | 'filtered' | undefined;
   let tsSelector: boolean | undefined;
   let readsImports = false;
+  let frameworkNoopOrder: string[] | undefined;
+  let resolvedFrameworkOrder: string | undefined;
+  const frameworkNoops: string[] = [];
   for (const probe of probes) {
     if (!Array.isArray(probe) || probe.length !== 2 || typeof probe[0] !== 'string' ||
       typeof probe[1] !== 'string' || !/^[0-9a-f]{64}$/.test(probe[1])) return undefined;
@@ -101,10 +105,25 @@ export function witnessedGroupContacts(serialized: string, language: 'go' | 'typ
         if (typeof first !== 'string' || args.length !== 1) return undefined;
         contacts.push(['ambient', 'declaration-files'], ['node', first]);
         break;
+      case 'frameworkNoopOrder': {
+        if (language !== 'typescript' || frameworkNoopOrder || first !== FRAMEWORK_NOOP_VERSION || probe[1] !== TRUE) return undefined;
+        const names = args.slice(1);
+        const expected = BUILTIN_NOOP_ORDER.filter(name => names.includes(name));
+        if (expected.length !== names.length || !expected.every((name, i) => name === names[i])) return undefined;
+        frameworkNoopOrder = expected;
+        break;
+      }
+      case 'frameworkNoop':
+        if (language !== 'typescript' || typeof first !== 'string' || typeof second !== 'string' || !validRelative(second) ||
+          typeof args[2] !== 'string' || args.length !== 3 || probe[1] !== TRUE) return undefined;
+        frameworkNoops.push(first);
+        break;
       case 'frameworkOrder':
+        if (first !== language) return undefined;
+        resolvedFrameworkOrder = probe[1];
+        break;
       case 'frameworkClaim':
-        if (first !== language || language === 'typescript' && probe[1] !== (method === 'frameworkOrder' ? EMPTY : FALSE)) return undefined;
-        contacts.push(['framework', probe[1]]);
+        if (first !== language || language === 'typescript' && probe[1] !== FALSE) return undefined;
         break;
       case 'frameworkResult':
         // The Go fallback has no direct filesystem or edge reads. Its
@@ -117,5 +136,9 @@ export function witnessedGroupContacts(serialized: string, language: 'go' | 'typ
   }
   if (language === 'typescript' && !(tsScope === 'plain' && tsSelector === false ||
     permitFiltered && tsScope === 'filtered' && tsSelector === true && !readsImports)) return undefined;
+  if (language === 'typescript' && (!frameworkNoopOrder ||
+    frameworkNoopOrder.length !== frameworkNoops.length ||
+    !frameworkNoopOrder.every((name, i) => name === frameworkNoops[i]) ||
+    (resolvedFrameworkOrder !== undefined && resolvedFrameworkOrder !== fingerprintReferenceProbe(frameworkNoopOrder)))) return undefined;
   return contacts;
 }

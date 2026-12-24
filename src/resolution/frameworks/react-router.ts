@@ -173,6 +173,11 @@ export function reactRouterNavVerb(name: string): string | null {
 // The resolver
 // =============================================================================
 
+export function reactRouterReferenceVerb(ref: UnresolvedRef): string | null {
+  return ref.referenceKind === 'calls' && ROUTE_LANGUAGES.includes(ref.language)
+    ? reactRouterNavVerb(ref.referenceName) : null;
+}
+
 export const reactRouterResolver: FrameworkResolver = {
   name: 'react-router',
   languages: [...ROUTE_LANGUAGES],
@@ -182,7 +187,7 @@ export const reactRouterResolver: FrameworkResolver = {
   },
 
   claimsReference(name: string): boolean {
-    return NAV_CALL.test(name);
+    return reactRouterNavVerb(name) !== null;
   },
 
   navigation: {
@@ -192,10 +197,8 @@ export const reactRouterResolver: FrameworkResolver = {
   },
 
   resolve(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
-    if (ref.referenceKind !== 'calls') return null;
-    const verb = reactRouterNavVerb(ref.referenceName);
+    const verb = reactRouterReferenceVerb(ref);
     if (!verb) return null;
-    if (!ROUTE_LANGUAGES.includes(ref.language)) return null;
     const routes = routesForFile(reactRouterTable(context), ref.filePath);
     if (!routes || routes.exact.size === 0) return null;
     const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/) ?? null;

@@ -83,7 +83,8 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
     AND NOT EXISTS (SELECT 1 FROM raw_unresolved_refs r WHERE r.from_node_id = n.id AND r.file_path != n.file_path)`);
   const countRefs = db.prepare(`SELECT COUNT(*) AS count FROM main.unresolved_refs WHERE id BETWEEN ? AND ?`);
   const checkMethods = ['readFile', 'getFileLines', 'scanFile', 'fileContains', 'getImportMappings', 'getReExports', 'frameworkOrder',
-    'frameworkClaim', 'ambientInputs', 'getGoPackageDir', 'plainTypeScriptScope', 'filteredTypeScriptScope', 'getWorkspacePackages'];
+    'frameworkClaim', 'frameworkNoopOrder', 'ambientInputs', 'getGoPackageDir',
+    'plainTypeScriptScope', 'filteredTypeScriptScope', 'getWorkspacePackages'];
   db.transaction(() => {
     file: for (const { path, language } of paths.iterate()) {
       const facts = rows.all(path);

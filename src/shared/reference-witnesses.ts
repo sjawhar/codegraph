@@ -4,7 +4,8 @@ import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../resolutio
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
 
-const VERSION = 4;
+const VERSION = 5;
+export const FRAMEWORK_NOOP_VERSION = 1;
 const MAX_REF_PROBES = 256;
 const MAX_MEMO = 65_536;
 
@@ -222,6 +223,7 @@ export class ReferenceWitnesses {
         if (!Object.hasOwn(CONTEXT_PROBES, contextMethod) &&
           method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs' &&
           method !== 'frameworkClaim' && method !== 'frameworkOrder' && method !== 'frameworkResult' &&
+          method !== 'frameworkNoop' && method !== 'frameworkNoopOrder' &&
           method !== 'goUnreadMethod' && method !== 'classExpressionView' &&
           method !== 'plainTypeScriptScope' && method !== 'filteredTypeScriptScope') return this.reject();
         digest = this.digestAnswer(method, read(method, args));

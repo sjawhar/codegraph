@@ -60,6 +60,10 @@ import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorke
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
+import { expressResolveIsNoop, expressResolver } from './frameworks/express';
+import { goResolver } from './frameworks/go';
+import { reactResolveIsNoop, reactResolver } from './frameworks/react';
+import { reactRouterReferenceVerb, reactRouterResolver } from './frameworks/react-router';
 import { clearDeclaredDependencies } from './frameworks/package-deps';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
@@ -70,7 +74,7 @@ import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readBoundedSourceSync, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
 import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness, type ReplayInputChecks } from '../shared/witnesses';
 import type { SharedPhaseObserver } from '../shared/phases';
-import { fingerprintReferenceProbe, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
+import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
 import { safeJsonParse } from '../utils';
 import type { ResolutionProducers } from '../shared/resolution-producers';
@@ -80,9 +84,19 @@ function snapshotFrameworkResult(result: ResolvedRef | null): unknown {
   return result && { ...result, original: { ...result.original, rowId: undefined } };
 }
 
-function hasWitnessedFrameworkReads(name: string): boolean {
-  // Both resolvers use the graph and source through ResolutionContext.
-  return name === 'react' || name === 'go';
+function hasWitnessedFrameworkReads(framework: FrameworkResolver): boolean {
+  return framework === reactResolver || framework === goResolver;
+}
+
+function supportsFrameworkNoop(framework: FrameworkResolver): boolean {
+  return framework === expressResolver || framework === reactResolver || framework === reactRouterResolver;
+}
+
+function frameworkNoop(framework: FrameworkResolver, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'typescript' || ref.referenceKind !== 'calls') return false;
+  if (framework === expressResolver) return expressResolveIsNoop(ref.referenceName);
+  if (framework === reactRouterResolver) return reactRouterReferenceVerb(ref) === null;
+  return framework === reactResolver && reactResolveIsNoop(ref, context);
 }
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
@@ -670,8 +684,10 @@ export class ReferenceResolver {
   private frameworkClaimsReference(ref: UnresolvedRef): boolean {
     const claimed = this.frameworksFor(ref.language).some((framework) => {
       if (!framework.claimsReference) return false;
-      if (!hasWitnessedFrameworkReads(framework.name)) this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
-      return framework.claimsReference(ref.referenceName);
+      const claim = framework.claimsReference(ref.referenceName);
+      const routerDeclines = ref.language === 'typescript' && framework === reactRouterResolver && !claim;
+      if (!hasWitnessedFrameworkReads(framework) && !routerDeclines) this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
+      return claim;
     });
     if (this.referenceWitnesses?.observing) {
       this.referenceWitnesses.observe('frameworkClaim', [ref.language, ref.referenceName], claimed);
@@ -2316,12 +2332,19 @@ export class ReferenceResolver {
       this.referenceWitnesses.observe('frameworkOrder', [ref.language], frameworks.map((framework) => framework.name));
     }
     for (const framework of frameworks) {
-      if (!hasWitnessedFrameworkReads(framework.name)) this.referenceWitnesses?.invalidate(`framework:${framework.name}`);
+      const witness = this.referenceWitnesses;
+      const noop = witness?.observing && frameworkNoop(framework, ref, this.context);
+      if (!noop && !hasWitnessedFrameworkReads(framework)) witness?.invalidate(`framework:${framework.name}`);
       const candidate = framework.resolve(ref, this.context);
-      if (this.referenceWitnesses?.observing) {
-        this.referenceWitnesses.observe('frameworkResult',
-          [framework.name, ref.language, ref.filePath, ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column],
-          snapshotFrameworkResult(candidate));
+      if (witness?.observing) {
+        if (noop) {
+          if (candidate === null) witness.observe('frameworkNoop', [framework.name, ref.filePath, ref.referenceName], true);
+          else witness.invalidate(`framework-noop-disagrees:${framework.name}`);
+        } else {
+          witness.observe('frameworkResult',
+            [framework.name, ref.language, ref.filePath, ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column],
+            snapshotFrameworkResult(candidate));
+        }
       }
       const resolved = this.gateFrameworkLanguage(candidate, ref);
       // Name the resolver on the edge (`metadata.framework`): a Swift→ObjC or
@@ -2898,11 +2921,11 @@ export class ReferenceResolver {
   }
 
   private plainTypeScriptScope(): boolean {
-    return this.frameworksFor('typescript').length === 0 && this.manualMockNames() === null && this.classExpressions() === null;
+    return this.frameworksFor('typescript').every(supportsFrameworkNoop) && this.manualMockNames() === null && this.classExpressions() === null;
   }
 
   private filteredTypeScriptScope(filePath: string): boolean {
-    return this.frameworksFor('typescript').length === 0 && this.manualMockNames() === null &&
+    return this.frameworksFor('typescript').every(supportsFrameworkNoop) && this.manualMockNames() === null &&
       this.classExpressions() !== null && this.classExpressionSourceFiles?.has(filePath) === false;
   }
 
@@ -2935,6 +2958,9 @@ export class ReferenceResolver {
         if (args[0] !== 'go' && args[0] !== 'typescript') return false;
         result = this.frameworksFor(args[0]).map(({ name }) => name);
         break;
+      case 'frameworkNoopOrder':
+        result = this.matchesFrameworkNoopOrder(args);
+        break;
       case 'ambientInputs':
         result = this.fingerprintAmbientInputs();
         break;
@@ -2957,6 +2983,12 @@ export class ReferenceResolver {
         return false;
     }
     return fingerprintReferenceProbe(result) === expected;
+  }
+
+  private matchesFrameworkNoopOrder(args: unknown[]): boolean {
+    const frameworks = this.frameworksFor('typescript');
+    return args[0] === FRAMEWORK_NOOP_VERSION && args.length === frameworks.length + 1 &&
+      frameworks.every((framework, index) => supportsFrameworkNoop(framework) && framework.name === args[index + 1]);
   }
 
   private resolveWitnessed(ref: UnresolvedRef, candidates: readonly string[] | undefined, witnesses: ReferenceWitnesses): ReferenceOutcome {
@@ -2988,11 +3020,16 @@ export class ReferenceResolver {
           case 'ambientInputs': return this.fingerprintAmbientInputs();
           case 'frameworkClaim': return this.frameworkClaimsReference(ref);
           case 'frameworkOrder': return this.frameworksFor(ref.language).map((framework) => framework.name);
+          case 'frameworkNoopOrder': return this.matchesFrameworkNoopOrder(args);
+          case 'frameworkNoop': {
+            const framework = this.frameworksFor(ref.language).find(({ name }) => name === args[0]);
+            return !!framework && args[1] === ref.filePath && args[2] === ref.referenceName && frameworkNoop(framework, ref, effective);
+          }
           case 'goUnreadMethod':
             return this.readGoMethodWitness(args[0] as string, args[1] as string, args[2] as string, base);
           case 'frameworkResult': {
             const framework = this.frameworksFor(ref.language).find(({ name }) => name === args[0]);
-            return framework && hasWitnessedFrameworkReads(framework.name)
+            return framework && hasWitnessedFrameworkReads(framework)
               ? snapshotFrameworkResult(framework.resolve(ref, effective)) : undefined;
           }
           default: {
@@ -3030,6 +3067,9 @@ export class ReferenceResolver {
       if (classView) this.classExpressionFreeBases.set(observed, unfiltered);
       if (expressionLanguage) witnesses.observe('classExpressionView', [], classView !== null);
       if (ref.language === 'typescript') {
+        if (this.frameworksFor('typescript').every(supportsFrameworkNoop)) {
+          witnesses.observe('frameworkNoopOrder', [FRAMEWORK_NOOP_VERSION, ...this.frameworksFor('typescript').map(({ name }) => name)], true);
+        }
         if (classView) witnesses.observe('filteredTypeScriptScope', [ref.filePath], this.filteredTypeScriptScope(ref.filePath));
         else witnesses.observe('plainTypeScriptScope', [], this.plainTypeScriptScope());
       }

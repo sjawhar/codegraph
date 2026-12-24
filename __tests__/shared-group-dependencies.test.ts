@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { witnessedGroupContacts } from '../src/shared/reference-group-dependencies';
-import { fingerprintReferenceProbe } from '../src/shared/reference-witnesses';
+import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION } from '../src/shared/reference-witnesses';
 
 function probes(...keys: Array<[string, unknown[]]>): string {
   return JSON.stringify(keys.map((key) => [JSON.stringify(key), '0111111111111111111111111111111111111111111111111111111111111111']));
@@ -29,6 +29,7 @@ it('classifies filtered TS only with a matching outside selector and no import o
   const scope = [
     [JSON.stringify(['classExpressionView', []]), fingerprintReferenceProbe(true)],
     [JSON.stringify(['filteredTypeScriptScope', ['caller.ts']]), fingerprintReferenceProbe(true)],
+    [JSON.stringify(['frameworkNoopOrder', [FRAMEWORK_NOOP_VERSION]]), fingerprintReferenceProbe(true)],
     [JSON.stringify(['getNodesByName', ['target']]), fingerprintReferenceProbe([])],
   ];
   const classify = (method: string, args: unknown[], answer: unknown) =>

@@ -56,13 +56,13 @@ function expectPhasePending(folder: string): void {
   }
 }
 
-it('streams refs and reuses a plain call when React cross-file hooks make no reference changes', async () => {
+it('admits a plain call cohort without inserting pending refs when React hooks leave them unchanged', async () => {
   const options = await reactFixture();
   fs.writeFileSync(path.join(options.checkoutRoot, 'extra.ts'), 'export const extra = 2;\n');
   const folder = capturePhases(options.workArea);
   const result = await replayOverlay({ ...options, added: ['extra.ts'], changed: [], deleted: [], verificationInputs: snapshot(options.checkoutRoot).inputs });
-  expect(result.referenceReuse.reused).toBeGreaterThan(0);
-  expect(result.referenceWrites.omitted).toBeGreaterThan(0);
+  expect(result.replayWork.groupReferencesAdmitted).toBe(1);
+  expect(result.referenceWrites.inserted).toBe(0);
   expect(result.referenceWrites.deleted).toBe(0);
   expectPhasePending(folder);
   const db = createDatabase(result.stageDbPath, { readOnly: true }).db;
@@ -84,6 +84,8 @@ export const router = createBrowserRouter(routes);
 `);
   const folder = capturePhases(options.workArea);
   const result = await replayOverlay({ ...options, added: ['routes.tsx', 'router.tsx'], changed: [], deleted: [], verificationInputs: snapshot(options.checkoutRoot).inputs });
+  expect(result.replayWork.groupReferencesAdmitted).toBe(0);
+  expect(result.referenceWrites.inserted).toBeGreaterThan(0);
   expect(result.referenceWrites.omitted).toBe(0);
   expect(result.referenceWrites.deleted).toBeGreaterThan(0);
   expectPhasePending(folder);
