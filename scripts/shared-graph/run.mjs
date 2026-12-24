@@ -208,19 +208,14 @@ export async function runHarness(deps) {
   const inputs = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
   const arms = [arm('fresh-a'), arm('fresh-b'), arm('shared', base.store)];
   const snapshots = ['fresh', 'overlay'].map(label => join(scratch, `${label}-phases`));
-  const sharedInit = init(arms[2], 'shared');
-  if (full) {
-    // Checkpoints materialize pending references for comparison. Keep that
-    // diagnostic arm separate so the parity and latency arms use the live feed.
-    init(arm('shared-phase-diagnostic', base.store), 'shared-phase-diagnostic', false, snapshots[1]);
-  }
+  const sharedInit = init(arms[2], 'shared', false, snapshots[1]);
   if (stockArm) {
     const diagnostic = run(stockCli, ['sync'], stockArm);
     console.log(`Stock A→B sync: ${diagnostic.seconds.toFixed(3)} s`);
     writeFileSync(join(scratch, 'stock-diagnostic.stdout'), diagnostic.stdout);
     writeFileSync(join(scratch, 'stock-diagnostic.stderr'), diagnostic.stderr);
   }
-  const freshA = init(arms[0], 'fresh-a', false, full ? snapshots[0] : undefined);
+  const freshA = init(arms[0], 'fresh-a', false, snapshots[0]);
   const freshB = init(arms[1], 'fresh-b');
   assert(freshA.paths.length && freshB.paths.length, 'UNKNOWN: fresh parser trace did not witness parsing');
   const [a, b, shared] = arms.map((target, i) => readStatus(cli, target, checkout, ['fresh-a', 'fresh-b', 'shared'][i]));
@@ -266,7 +261,7 @@ export async function runHarness(deps) {
     }
     const counts = compareRows(expected, sharedDb, 'temp', 'shared vs fresh');
     checkOrigins(sharedDb, 'temp', 'shared graph');
-    if (full) comparePhaseSnapshots(...snapshots);
+    comparePhaseSnapshots(...snapshots);
     for (const [field, table] of [['fileCount', 'files'], ['nodeCount', 'nodes'], ['edgeCount', 'edges']]) {
       assert.equal(shared.status[field], counts[table], `status ${field} differs from compared rows`);
     }

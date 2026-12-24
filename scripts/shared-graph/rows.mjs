@@ -122,7 +122,7 @@ export function comparePhaseSnapshots(expected, actual) {
     const b = new DatabaseSync(join(actual, phase), { readOnly: phase !== phases[0] && phase !== phases.at(-1) });
     try {
       if (phase === phases[0]) checkMutation(a, b, 'unresolved_refs',
-        "UPDATE unresolved_refs SET reference_name = reference_name || 'control' WHERE id = (SELECT min(id) FROM unresolved_refs)");
+        "UPDATE unresolved_refs SET reference_name = reference_name || 'control' WHERE rowid = (SELECT min(rowid) FROM unresolved_refs)");
       if (phase === phases.at(-1)) checkParkedReference(a, b, join(actual, phases[0]));
       console.log(`c-r2 phase ${phase}: ${JSON.stringify(compareRows(a, b, 'main', phase))}`);
     } finally {
@@ -136,19 +136,19 @@ function checkParkedReference(expected, control, rawPath) {
   control.prepare('ATTACH DATABASE ? AS raw').run(rawPath);
   control.exec('BEGIN');
   try {
-    const retained = control.prepare(`SELECT e.id AS edge, r.id AS ref FROM edges e
+    const retained = control.prepare(`SELECT e.rowid AS edge, r.rowid AS ref FROM edges e
       JOIN raw.unresolved_refs r ON r.from_node_id=e.source AND r.line=e.line AND r.col=e.col
       WHERE e.kind='calls' AND r.reference_kind='calls'
         AND NOT EXISTS (SELECT 1 FROM unresolved_refs p WHERE p.from_node_id=r.from_node_id
           AND p.line=r.line AND p.col=r.col AND p.reference_name=r.reference_name AND p.reference_kind=r.reference_kind)
       LIMIT 1`).get();
     assert(retained, 'UNKNOWN: no retained edge matched its original resolved reference');
-    assert.equal(control.prepare('DELETE FROM main.edges WHERE id=?').run(retained.edge).changes, 1);
+    assert.equal(control.prepare('DELETE FROM main.edges WHERE rowid=?').run(retained.edge).changes, 1);
     const columns = control.prepare('PRAGMA main.table_info(unresolved_refs)').all()
       .map(({ name }) => name).filter(name => name !== 'id');
     assert.equal(control.prepare(`INSERT INTO main.unresolved_refs (${columns.map(quote).join(',')})
       SELECT ${columns.map(name => name === 'status' ? "'failed'" : quote(name)).join(',')}
-      FROM raw.unresolved_refs WHERE id=?`).run(retained.ref).changes, 1);
+      FROM raw.unresolved_refs WHERE rowid=?`).run(retained.ref).changes, 1);
     for (const table of ['edges', 'unresolved_refs']) {
       assert.throws(() => compareRows(expected, control, 'main', 'parked reference control', { only: [table] }),
         { message: new RegExp(`^parked reference control: ${table} payload mismatch`) });
@@ -161,7 +161,7 @@ function checkParkedReference(expected, control, rawPath) {
 function checkMutation(expected, db, table, mutation) {
   db.exec('BEGIN');
   try {
-    assert.equal(db.prepare(mutation).run().changes, 1, `UNKNOWN: ${table} control changed no row`);
+    assert.equal(db.prepare(mutation).run().changes, 1, `UNKNOWN: ${table} control did not affect exactly one row`);
     assert.throws(() => compareRows(expected, db, 'main', 'control', { only: [table] }), {
       message: new RegExp(`^control: ${table} payload mismatch`),
     });
