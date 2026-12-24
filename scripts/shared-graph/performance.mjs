@@ -29,8 +29,21 @@ export function assertObservedReuse(phases, label) {
   const { reused, invalidated, resolved } = record;
   assert([reused, invalidated, resolved].every(value => Number.isSafeInteger(value) && value >= 0),
     `UNKNOWN: ${label} reference replay counters are malformed`);
-  assert(reused > 0, `${label}: no reference outcomes were reused`);
-  return { reused, invalidated, resolved };
+  const hasGroups = ['rawReferencePopulation', 'referenceBatchPopulation', 'groupReferencesAdmitted']
+    .some(field => Object.hasOwn(record, field));
+  if (!hasGroups) {
+    assert(reused > 0, `${label}: no reference outcomes were reused`);
+    return { reused, invalidated, resolved };
+  }
+  const { rawReferencePopulation, referenceBatchPopulation, groupReferencesAdmitted } = record;
+  assert([rawReferencePopulation, referenceBatchPopulation, groupReferencesAdmitted]
+    .every(value => Number.isSafeInteger(value) && value >= 0) && referenceBatchPopulation > 0,
+  `UNKNOWN: ${label} group reference counters are empty or malformed`);
+  const totalReuse = reused + groupReferencesAdmitted;
+  assert.equal(totalReuse + resolved, referenceBatchPopulation, `UNKNOWN: ${label} reference replay population does not balance`);
+  assert(totalReuse > 0, `${label}: no reference outcomes were reused`);
+  return { reused, invalidated, resolved, rawReferencePopulation, referenceBatchPopulation, groupReferencesAdmitted,
+    reuseFraction: totalReuse / referenceBatchPopulation };
 }
 
 function collectProfile(run, scratch, label, cli, arm, shared, traceWitnesses = false) {

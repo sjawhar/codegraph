@@ -31,6 +31,19 @@ test('a witnessed timing has to observe nonzero reuse on the measured sync', () 
   assert.deepEqual(performanceChecks.assertObservedReuse([phase], 'one-file'), { reused: 8, invalidated: 1, resolved: 3 });
 });
 
+test('group reference outcomes count once against the later first-pass population', () => {
+  const phase = { phase: 'reference-replay', reused: 2, invalidated: 1, resolved: 3,
+    rawReferencePopulation: 99, referenceBatchPopulation: 100, groupReferencesAdmitted: 95 };
+  assert.deepEqual(performanceChecks.assertObservedReuse([phase], 'one-file'), {
+    reused: 2, invalidated: 1, resolved: 3, rawReferencePopulation: 99, referenceBatchPopulation: 100,
+    groupReferencesAdmitted: 95, reuseFraction: 0.97,
+  });
+  assert.throws(() => performanceChecks.assertObservedReuse([{ ...phase, referenceBatchPopulation: 99 }], 'one-file'),
+    /UNKNOWN: one-file reference replay population does not balance/);
+  assert.throws(() => performanceChecks.assertObservedReuse([{ ...phase, groupReferencesAdmitted: undefined }], 'one-file'),
+    /UNKNOWN: one-file group reference counters/);
+});
+
 test('generation filtering is restricted to c-r9 acceptance and accepts only named generations', () => {
   for (const [args, expected] of [
     [['--sync-generation', 'newest'], /--sync-generation requires --performance without --measure-first/],
