@@ -60,8 +60,8 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
   const putContact = db.prepare('INSERT OR IGNORE INTO reference_group_contact VALUES (?, ?, ?)');
   const putCheck = db.prepare('INSERT OR IGNORE INTO reference_group_check VALUES (?, ?, ?)');
   const putWitness = db.prepare('INSERT INTO reference_group_witness VALUES (?, ?)');
-  const paths = db.prepare(`SELECT path FROM main.files WHERE language = 'go' ORDER BY path`);
-  const rows = db.prepare(`SELECT r.id, r.from_node_id AS source, r.reference_name, r.reference_kind,
+  const paths = db.prepare(`SELECT path, language FROM main.files WHERE language IN ('go', 'typescript') ORDER BY path`);
+  const rows = db.prepare(`SELECT r.id, r.language, r.from_node_id AS source, r.reference_name, r.reference_kind,
       r.reference_kind IN (${PREREQUISITE_REFERENCES}) AS prerequisite,
       p.batch, p.phase, p.outcome, w.key, w.probes, json_extract(w.outcome, '$.nameTail') AS name_tail
     FROM raw_unresolved_refs r
@@ -83,9 +83,9 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
     AND NOT EXISTS (SELECT 1 FROM raw_unresolved_refs r WHERE r.from_node_id = n.id AND r.file_path != n.file_path)`);
   const countRefs = db.prepare(`SELECT COUNT(*) AS count FROM main.unresolved_refs WHERE id BETWEEN ? AND ?`);
   const checkMethods = ['readFile', 'getFileLines', 'scanFile', 'fileContains', 'getImportMappings', 'getReExports', 'frameworkOrder',
-    'frameworkClaim', 'ambientInputs', 'getGoPackageDir'];
+    'frameworkClaim', 'ambientInputs', 'getGoPackageDir', 'plainTypeScriptScope', 'getWorkspacePackages'];
   db.transaction(() => {
-    file: for (const { path } of paths.iterate()) {
+    file: for (const { path, language } of paths.iterate()) {
       const facts = rows.all(path);
       if (!facts.length || facts.at(-1)!.id - facts[0].id + 1 !== facts.length) continue;
       const ownerCache = new Map<string, boolean>();
@@ -96,13 +96,16 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
         prefixDependent.push(prefixDependent.at(-1)! + Number(!fact.prerequisite));
         const exact: Occurrence = { source: fact.source, batch: fact.batch, eligible: false };
         if (fact.phase !== 'dependent' || fact.prerequisite || !fact.key || !fact.probes) return exact;
+        const typeScript = language === 'typescript';
+        if (fact.language !== language || typeScript && (fact.reference_kind !== 'calls' ||
+          !/^[$A-Z_a-z][$\w]*$/.test(fact.reference_name) || fact.name_tail != null)) return exact;
         let owned = ownerCache.get(fact.source);
         if (owned === undefined) {
           owned = !!sourceOwned.get(fact.source, path);
           ownerCache.set(fact.source, owned);
         }
         if (!owned) return exact;
-        const contacts = witnessedGroupContacts(fact.probes);
+        const contacts = witnessedGroupContacts(fact.probes, language);
         if (!contacts) return exact;
         const probes = (JSON.parse(fact.probes) as [string, string][])
           .filter(([probe]) => checkMethods.includes((JSON.parse(probe) as [string])[0]));
@@ -115,6 +118,7 @@ export function sealReferenceGroups(db: SqliteDatabase): void {
         for (const edge of edges.iterate(fact.id)) {
           if (edge.outcome !== 'inserted' || edge.exception || edge.duplicate || edge.source !== fact.source ||
             (edge.kind !== 'calls' && edge.kind !== 'references')) return exact;
+          if (typeScript && edge.kind !== 'calls') return exact;
           contacts.push(['node', edge.source], ['node', edge.target]);
           admitted.push(edge.edge_id);
         }

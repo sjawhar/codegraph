@@ -1,4 +1,5 @@
 import { safeJsonParse } from '../utils';
+import { fingerprintReferenceProbe } from './reference-witnesses';
 
 export type GroupContact = readonly [kind: 'name' | 'qualified' | 'node' | 'graph-file' | 'source' | 'ambient' | 'framework', key: string];
 
@@ -7,11 +8,17 @@ function validRelative(file: string): boolean {
     file.split('/').every((segment) => segment !== '.' && segment !== '..' && segment.length > 0);
 }
 
+const TRUE = fingerprintReferenceProbe(true);
+const FALSE = fingerprintReferenceProbe(false);
+const EMPTY = fingerprintReferenceProbe([]);
+const NONE = fingerprintReferenceProbe(null);
+
 /** Map a recorded lookup to every input key whose change could alter that result. */
-export function witnessedGroupContacts(serialized: string): GroupContact[] | undefined {
+export function witnessedGroupContacts(serialized: string, language: 'go' | 'typescript' = 'go'): GroupContact[] | undefined {
   const probes = safeJsonParse<unknown>(serialized, null);
   if (!Array.isArray(probes) || !probes.length || probes.length > 256) return undefined;
   const contacts: GroupContact[] = [];
+  let plainTypeScript = false;
   for (const probe of probes) {
     if (!Array.isArray(probe) || probe.length !== 2 || typeof probe[0] !== 'string' ||
       typeof probe[1] !== 'string' || !/^[0-9a-f]{64}$/.test(probe[1])) return undefined;
@@ -56,10 +63,20 @@ export function witnessedGroupContacts(serialized: string): GroupContact[] | und
         if (typeof first !== 'string' || !validRelative(first)) return undefined;
         contacts.push(['source', first]);
         break;
+      case 'plainTypeScriptScope':
+        if (language !== 'typescript' || args.length !== 0 || probe[1] !== TRUE) return undefined;
+        plainTypeScript = true;
+        break;
+      case 'classExpressionView':
+        if (language !== 'typescript' || args.length !== 0 || probe[1] !== FALSE) return undefined;
+        break;
+      case 'getWorkspacePackages':
+        if (language !== 'typescript' || args.length !== 0 || probe[1] !== NONE) return undefined;
+        break;
       case 'getGoPackageDir':
         // This query can change on a new or previously missing module file.
         // Recheck its actual result instead of inferring from indexed paths.
-        if (typeof first !== 'string' || (second != null && (typeof second !== 'string' || !validRelative(second))) ||
+        if (language !== 'go' || typeof first !== 'string' || (second != null && (typeof second !== 'string' || !validRelative(second))) ||
           args.length > 2) return undefined;
         break;
       case 'ambientInputs':
@@ -72,7 +89,7 @@ export function witnessedGroupContacts(serialized: string): GroupContact[] | und
         break;
       case 'frameworkOrder':
       case 'frameworkClaim':
-        if (first !== 'go') return undefined;
+        if (first !== language || language === 'typescript' && probe[1] !== (method === 'frameworkOrder' ? EMPTY : FALSE)) return undefined;
         contacts.push(['framework', probe[1]]);
         break;
       case 'frameworkResult':
@@ -84,5 +101,5 @@ export function witnessedGroupContacts(serialized: string): GroupContact[] | und
         return undefined;
     }
   }
-  return contacts;
+  return language !== 'typescript' || plainTypeScript ? contacts : undefined;
 }

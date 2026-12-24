@@ -187,7 +187,7 @@ export class ReferenceWitnesses {
         const { result, nameTail } = outcome;
         const stored = result && { ...result, original: { ...result.original, rowId: undefined } };
         this.rows.push([refKey(ref, candidates), JSON.stringify({ result: stored, nameTail }), JSON.stringify([...capture.probes]),
-          this.putGroupOccurrence && ref.language === 'go' ? ref.rowId : undefined]);
+          this.putGroupOccurrence && (ref.language === 'go' || ref.language === 'typescript') ? ref.rowId : undefined]);
       }
       this.note(capture.complete ? 'stored' : capture.unsupported ?? 'unstable probes');
       return outcome;
@@ -222,7 +222,7 @@ export class ReferenceWitnesses {
         if (!Object.hasOwn(CONTEXT_PROBES, contextMethod) &&
           method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs' &&
           method !== 'frameworkClaim' && method !== 'frameworkOrder' && method !== 'frameworkResult' &&
-          method !== 'goUnreadMethod' && method !== 'classExpressionView') return this.reject();
+          method !== 'goUnreadMethod' && method !== 'classExpressionView' && method !== 'plainTypeScriptScope') return this.reject();
         digest = this.digestAnswer(method, read(method, args));
         if (this.memo.size >= MAX_MEMO) this.memo.clear();
         this.memo.set(memoKey, digest);

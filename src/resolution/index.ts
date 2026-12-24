@@ -2896,21 +2896,34 @@ export class ReferenceResolver {
         (!framework.crossFileNodes || framework.name === 'react'));
   }
 
+  private plainTypeScriptScope(): boolean {
+    return this.frameworksFor('typescript').length === 0 && this.manualMockNames() === null && this.classExpressions() === null;
+  }
+
   verifyReferenceGroupProbe(probe: string, expected: string): boolean {
     const parsed = safeJsonParse<[string, unknown[]] | null>(probe, null);
     if (!Array.isArray(parsed) || parsed.length !== 2 || !Array.isArray(parsed[1])) return false;
     const [method, args] = parsed;
     let result: unknown;
     switch (method) {
+      case 'plainTypeScriptScope':
+        if (args.length !== 0) return false;
+        result = this.plainTypeScriptScope();
+        break;
+      case 'getWorkspacePackages':
+        if (args.length !== 0) return false;
+        result = this.context.getWorkspacePackages?.();
+        break;
       case 'frameworkClaim': {
         const name = args[1];
-        if (args[0] !== 'go' || typeof name !== 'string') return false;
-        result = this.frameworksFor('go').some(framework => framework.claimsReference?.(name));
+        const language = args[0];
+        if ((language !== 'go' && language !== 'typescript') || typeof name !== 'string') return false;
+        result = this.frameworksFor(language).some(framework => framework.claimsReference?.(name));
         break;
       }
       case 'frameworkOrder':
-        if (args[0] !== 'go') return false;
-        result = this.frameworksFor('go').map(({ name }) => name);
+        if (args[0] !== 'go' && args[0] !== 'typescript') return false;
+        result = this.frameworksFor(args[0]).map(({ name }) => name);
         break;
       case 'ambientInputs':
         result = this.fingerprintAmbientInputs();
@@ -2958,6 +2971,7 @@ export class ReferenceResolver {
         switch (method) {
           case 'nodeById': return this.nodeById(args[0] as string);
           case 'classExpressionView': return classView !== null;
+          case 'plainTypeScriptScope': return this.plainTypeScriptScope();
           case 'knownName': return (this.knownNames?.has(args[0] as string) ?? false) && !(hiddenOnly?.has(args[0] as string) ?? false);
           case 'ambientTarget': return ambientModuleDeclarations(effective).get(args[0] as string);
           case 'ambientInputs': return this.fingerprintAmbientInputs();
@@ -2983,6 +2997,7 @@ export class ReferenceResolver {
     witnesses.stats.resolved++;
     if (exactReason) witnesses.note(exactReason);
     if (!eligible || witnesses.mode !== 'capture') return resolve();
+    const plainTypeScript = ref.language === 'typescript' && this.plainTypeScriptScope();
     const ambientDeclaration = (id: string) => {
       const answer = ambientModuleDeclarations(effective).get(id);
       witnesses.observe('ambientInputs', [], this.fingerprintAmbientInputs());
@@ -3004,6 +3019,7 @@ export class ReferenceResolver {
       this.context = unfiltered;
       if (classView) this.classExpressionFreeBases.set(observed, unfiltered);
       if (expressionLanguage) witnesses.observe('classExpressionView', [], classView !== null);
+      if (ref.language === 'typescript') witnesses.observe('plainTypeScriptScope', [], plainTypeScript);
       try {
         observed.readFile(ref.filePath);
         return resolve(observed);
