@@ -627,7 +627,7 @@ export class ReferenceResolver {
   private ownershipPredecessorKnown = true;
 
   canCaptureGoOwnership(): boolean {
-    return this.ownershipPredecessorKnown && this.frameworks.every(framework => !framework.postExtract && !framework.crossFileNodes);
+    return this.ownershipPredecessorKnown;
   }
   private ambientWitnessInputs?: string;
 
@@ -714,26 +714,44 @@ export class ReferenceResolver {
    */
   runPostExtract(beforeReferenceMutation?: () => void): number {
     let updated = 0;
+    const capturesOwnership = this.goOwnershipPass !== undefined;
+    if (capturesOwnership) this.ownershipPredecessorKnown = true;
     this.clearCaches();
     for (const fw of this.frameworks) {
       if (!fw.postExtract) continue;
+      const audited = fw === expressResolver || fw === reactResolver;
+      if (capturesOwnership && !audited) this.ownershipPredecessorKnown = false;
       try {
         const nodes = fw.postExtract(this.context);
         for (const node of nodes) {
+          if (capturesOwnership && this.ownershipPredecessorKnown) {
+            // Audited hooks only rename existing non-Go route nodes. Recheck
+            // the actual write so a new hook effect cannot broaden the proof.
+            const previous = this.queries.getNodeById(node.id);
+            if (node.kind !== 'route' || node.language === 'go' || previous?.kind !== 'route' ||
+              previous.language !== node.language || previous.filePath !== node.filePath) this.ownershipPredecessorKnown = false;
+          }
           this.queries.updateNode(node);
           updated++;
         }
       } catch (err) {
+        if (capturesOwnership) this.ownershipPredecessorKnown = false;
         logDebug(`Framework '${fw.name}' postExtract failed`, {
           error: err instanceof Error ? err.message : String(err),
         });
       }
     }
+    const onCrossFileMutation = capturesOwnership ? () => {
+      this.ownershipPredecessorKnown = false;
+      beforeReferenceMutation?.();
+    } : beforeReferenceMutation;
     for (const fw of this.frameworks) {
       if (!fw.crossFileNodes) continue;
+      if (capturesOwnership && fw !== reactResolver) this.ownershipPredecessorKnown = false;
       try {
-        updated += this.reconcileCrossFileNodes(fw.crossFileNodes(this.context), beforeReferenceMutation);
+        updated += this.reconcileCrossFileNodes(fw.crossFileNodes(this.context), onCrossFileMutation, capturesOwnership);
       } catch (err) {
+        if (capturesOwnership) this.ownershipPredecessorKnown = false;
         logDebug(`Framework '${fw.name}' crossFileNodes failed`, {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -752,7 +770,7 @@ export class ReferenceResolver {
    * so they rebind elsewhere or park as failed. Unchanged nodes are not
    * touched, so their edges survive. Returns the number of nodes changed.
    */
-  private reconcileCrossFileNodes(result: CrossFileNodes, beforeReferenceMutation?: () => void): number {
+  private reconcileCrossFileNodes(result: CrossFileNodes, beforeReferenceMutation?: () => void, capturesOwnership = false): number {
     const wanted = new Map<string, Node>();
     for (const node of result.nodes) if (result.owns(node)) wanted.set(node.id, node);
     const existing = new Map<string, Node>();
@@ -774,6 +792,8 @@ export class ReferenceResolver {
       const old = existing.get(id);
       if (!old) added.push(node);
       else if (old.name !== node.name || old.qualifiedName !== node.qualifiedName) {
+        if (capturesOwnership && (old.kind !== 'route' || node.kind !== 'route' || old.language === 'go' ||
+          node.language !== old.language || node.filePath !== old.filePath)) this.ownershipPredecessorKnown = false;
         this.queries.updateNode(node);
         changed++;
       }

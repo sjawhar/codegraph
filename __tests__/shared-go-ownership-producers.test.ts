@@ -21,7 +21,7 @@ function graphRows(db: SqliteDatabase) {
   }));
 }
 
-async function exercise(workArea: string, unrelated: number) {
+async function exercise(workArea: string, unrelated: number, frameworks = false) {
   const checkoutRoot = path.join(workArea, 'checkout');
   fs.mkdirSync(checkoutRoot, { recursive: true });
   execFileSync('git', ['init', '-q', checkoutRoot]);
@@ -39,6 +39,25 @@ async function exercise(workArea: string, unrelated: number) {
     write(`clean/p${i}/type.go`, `package p${i}\ntype Worker struct{}\n`);
     write(`clean/p${i}/method.go`, `package p${i}\nfunc (*Worker) Run() {}\n`);
   }
+  const mount = (prefix: string) => `import express from 'express';
+import routes from './routes';
+const app = express();
+app.use('/${prefix}', routes);
+`;
+  if (frameworks) {
+    write('package.json', JSON.stringify({ dependencies: { express: '^5.0.0', react: '^19.0.0', 'react-router-dom': '^7.0.0' } }));
+    write('server/routes.ts', `import { Router } from 'express';
+const routes = Router();
+function item(req, res) { res.send('item'); }
+routes.get('/item', item);
+export default routes;
+`);
+    write('server/mount.ts', mount('old'));
+    write('web/router.tsx', `import { createBrowserRouter } from 'react-router-dom';
+function Screen() { return null; }
+export const page = createBrowserRouter([{ path: '/inline', Component: Screen }]);
+`);
+  }
   const base = await CodeGraph.init(checkoutRoot);
   try {
     expect((await base.indexAll({ captureRawFacts: true, captureReferenceWitnesses: true, captureGoOwnership: true })).success).toBe(true);
@@ -55,17 +74,25 @@ async function exercise(workArea: string, unrelated: number) {
     expect(baseDb.prepare(ownership).all()).toHaveLength(unrelated);
     expect(baseDb.prepare('SELECT 1 FROM edges WHERE target = ? AND json_extract(metadata, \'$.synthesizedBy\') = \'go-method-contains\'')
       .get(method)).toBeUndefined();
+    if (frameworks) {
+      const active = baseDb.prepare("SELECT value FROM project_metadata WHERE key = 'resolver_frameworks_at_index'").get()?.value;
+      expect(JSON.parse(String(active))).toEqual(expect.arrayContaining(['express', 'react', 'react-router']));
+      expect(baseDb.prepare("SELECT name FROM nodes WHERE name = 'GET /old/item'").get()).toEqual({ name: 'GET /old/item' });
+    }
     baseDb.pragma('journal_mode = DELETE');
   } finally { baseDb.close(); }
   write('dirty/types.go', 'package dirty\ntype Other struct{}\ntype Worker struct{}\n');
-  const options = { workArea, checkoutRoot, baseDbPath, changed: ['dirty/types.go'], added: [], deleted: [],
-    verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true };
-  const run = async (name: string, useExact: boolean, proofDb = baseDbPath) => {
+  if (frameworks) write('server/mount.ts', mount('new'));
+  const changed = ['dirty/types.go', ...(frameworks ? ['server/mount.ts'] : [])];
+  const verificationInputs = () => snapshot(checkoutRoot).inputs;
+  const options = { workArea, checkoutRoot, baseDbPath, changed, added: [], deleted: [], measureReplayWork: true };
+  const run = async (name: string, useExact: boolean, proofDb = baseDbPath, updated = changed, added: string[] = []) => {
     const snapshots = path.join(workArea, name);
     fs.mkdirSync(snapshots);
     vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', snapshots);
     try {
-      const result = await replayOverlay({ ...options, baseDbPath: proofDb, forceExactReplay: useExact, measureGoOwnership: true });
+      const result = await replayOverlay({ ...options, changed: updated, added, verificationInputs: verificationInputs(),
+        baseDbPath: proofDb, forceExactReplay: useExact, measureGoOwnership: true });
       return { result, snapshots };
     } finally { vi.unstubAllEnvs(); }
   };
@@ -81,6 +108,10 @@ async function exercise(workArea: string, unrelated: number) {
       try {
         attachBase(stage, baseDbPath);
         expect(graphRows(stage)).toEqual(graphRows(oracle));
+        if (frameworks) {
+          expect(stage.prepare("SELECT file_path, name FROM nodes WHERE kind = 'route' AND name IN ('GET /old/item', 'GET /new/item')").all())
+            .toEqual([{ file_path: 'server/routes.ts', name: 'GET /new/item' }]);
+        }
         expect(stage.prepare("SELECT id FROM nodes WHERE file_path = 'dirty/method.go' AND name = 'Run' AND kind = 'method'").get()?.id).toBe(method);
         expect(stage.prepare(`SELECT n.name AS receiver FROM edges e JOIN nodes n ON n.id = e.source WHERE e.target = ?
           AND json_extract(e.metadata, '$.synthesizedBy') = 'go-method-contains'`).all(method)).toEqual([{ receiver: 'Worker' }]);
@@ -121,11 +152,49 @@ async function exercise(workArea: string, unrelated: number) {
     const stage = createDatabase(fallback.result.stageDbPath, { readOnly: true }).db;
     try { attachBase(stage, incomplete); expect(graphRows(stage)).toEqual(graphRows(oracle)); }
     finally { stage.close(); }
+    if (frameworks) {
+      fs.renameSync(getDatabasePath(checkoutRoot), path.join(workArea, 'regular-fresh.db'));
+      write('web/table.tsx', `function Screen() { return null; }
+export const routes = [{ path: '/imported', Component: Screen }];
+`);
+      write('web/router.tsx', `import { createBrowserRouter } from 'react-router-dom';
+import { routes } from './table';
+export const page = createBrowserRouter(routes);
+`);
+      const updated = [...changed, 'web/router.tsx'];
+      const imported = await run('imported', false, baseDbPath, updated, ['web/table.tsx']);
+      const importedExact = await run('imported-exact', true, baseDbPath, updated, ['web/table.tsx']);
+      const graph = await CodeGraph.init(checkoutRoot);
+      try { expect((await graph.indexAll()).success).toBe(true); }
+      finally { graph.close(); }
+      const expected = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true }).db;
+      const overlay = createDatabase(imported.result.stageDbPath, { readOnly: true }).db;
+      try {
+        attachBase(overlay, baseDbPath);
+        expect(graphRows(overlay)).toEqual(graphRows(expected));
+        expect(overlay.prepare("SELECT id FROM nodes WHERE kind = 'route' AND name = '/imported'").get()?.id).toContain(':table:');
+      } finally { overlay.close(); expected.close(); }
+      for (const name of ['0-raw.db', '1-post-extract.db', 'go-ownership-input.db', 'go-ownership-output.db', '3-final.db']) {
+        const a = createDatabase(path.join(importedExact.snapshots, name), { readOnly: true }).db;
+        const b = createDatabase(path.join(imported.snapshots, name), { readOnly: true }).db;
+        try { expect(graphRows(b), name).toEqual(graphRows(a)); }
+        finally { a.close(); b.close(); }
+      }
+      expect(imported.result.goOwnershipWork?.mode).toBe('exact');
+      expect(imported.result.goOwnershipWork?.producerVisits).toBe(exactProducerPopulation);
+      expect(imported.result.referenceWrites.inserted).toBeGreaterThan(0);
+    }
   } finally { oracle.close(); }
 }
 
 it.each([12, 120])('runs only the dirty Go ownership producer with %i unrelated packages', async (size) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-go-ownership-'));
   try { await exercise(root, size); }
+  finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+it('bounds ownership across an audited Express rename but not a React cross-file route mutation', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-go-ownership-frameworks-'));
+  try { await exercise(root, 12, true); }
   finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 60_000);

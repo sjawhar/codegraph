@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { expect, it } from 'vitest';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
+import { attachImmutableBase } from '../src/shared/attachment';
 import { ResolutionProducers, prepareResolutionContenders } from '../src/shared/resolution-producers';
 import type { Edge } from '../src/types';
 
@@ -76,6 +77,29 @@ it('records the first inserted occurrence, not later conflicting or final graph 
     expect(contender({ ...existing, line: 500 })).toEqual([]);
     expect(plans).toContainEqual(expect.stringMatching(/SEARCH x USING INDEX resolution_exception_identity/));
     expect(plans).toContainEqual(expect.stringMatching(/SEARCH b USING INDEX idx_edges_identity/));
+
+    // Keep the donor intact: remove the dirty producer, not its old physical
+    // winning row. Admitting the remaining candidates must preserve fresh rank.
+    const donorPath = path.join(area, 'sealed.db');
+    db.prepare('VACUUM main INTO ?').run(donorPath);
+    const stage = DatabaseConnection.initialize(path.join(area, 'stage.db'));
+    try {
+      const staged = stage.getDb();
+      attachImmutableBase(staged, donorPath);
+      staged.exec('INSERT INTO main.nodes SELECT * FROM base.nodes');
+      const read = prepareResolutionContenders(staged, 'base');
+      const key = candidates[1]!;
+      const stageQuery = new QueryBuilder(staged);
+      stageQuery.insertEdges(read(key).filter(row => row.raw_id !== 102).map(row => ({
+        source: key.source, target: key.target, kind: key.kind,
+        line: row.line ?? undefined, column: row.col ?? undefined,
+        metadata: row.metadata === null ? undefined : JSON.parse(row.metadata),
+      })));
+      expect(staged.prepare('SELECT metadata FROM main.edges').all())
+        .toEqual([{ metadata: JSON.stringify(candidates[2]!.metadata) }]);
+      expect(staged.prepare("SELECT metadata FROM base.edges WHERE line = 2").get()?.metadata)
+        .toBe('{"witness":"synthesis"}');
+    } finally { stage.close(); }
     expect(plans).not.toContainEqual(expect.stringMatching(/^SCAN (?:x|a|b)(?: |$)/));
   } finally {
     connection.close();
