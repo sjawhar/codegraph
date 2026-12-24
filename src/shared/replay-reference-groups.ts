@@ -1,5 +1,5 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import type { ReplayWork } from './replay-facts';
+import type { GroupRejections, ReplayWork } from './replay-facts';
 
 export interface ReplayReferenceGroup {
   path: string;
@@ -124,7 +124,7 @@ export function replayGapTable(db: SqliteDatabase, kind: 'edge' | 'reference', r
 }
 
 export function planReplayReferenceGroups(
-  db: SqliteDatabase, batchSize: number, verify: (probe: string, digest: string) => boolean,
+  db: SqliteDatabase, batchSize: number, verify: (probe: string, digest: string) => boolean, rejected?: GroupRejections,
 ): ReplayReferenceGroup[] {
   const groups: ReplayReferenceGroup[] = [];
   const excluded = db.prepare(`SELECT 1 FROM temp.replay_path p JOIN main.raw_nodes n ON n.file_path = p.path
@@ -150,26 +150,39 @@ export function planReplayReferenceGroups(
   `);
   const prerequisites = db.prepare('SELECT COALESCE(SUM(prerequisites), 0) AS total FROM temp.replay_reference_files').get().total as number;
   const check = db.prepare('SELECT probe, digest FROM base.reference_group_check WHERE path = ?');
-  const choices = db.prepare(`SELECT p.* FROM temp.replay_reference_files p
+  const choices = db.prepare(`SELECT p.*, x.path IS NOT NULL AS excluded FROM temp.replay_reference_files p
+    LEFT JOIN temp.replay_group_excluded x ON x.path = p.path
     WHERE p.local = 0 AND EXISTS (SELECT 1 FROM base.reference_group g WHERE g.path = p.path)
-      AND NOT EXISTS (SELECT 1 FROM temp.replay_group_excluded x WHERE x.path = p.path)
     ORDER BY p.position`);
   const runs = db.prepare('SELECT * FROM base.reference_group WHERE path = ? ORDER BY first_raw');
   const prerequisiteBatches = Math.ceil(prerequisites / batchSize);
-  file: for (const p of choices.iterate()) {
+  for (const p of choices.iterate()) {
+    const proposed = runs.all(p.path);
+    const population = proposed.reduce((sum, run) => sum + Number(run.population), 0);
+    if (p.excluded) {
+      if (rejected) rejected.contactChanged += population;
+      continue;
+    }
     const cohort: ReplayReferenceGroup[] = [];
-    for (const run of runs.iterate(p.path)) {
+    for (const run of proposed) {
       const prior = p.prior_dependents + run.prior_dependent;
       const batch = prerequisiteBatches + Math.floor(prior / batchSize);
       if (batch !== run.batch || prior % batchSize + run.population > batchSize ||
-        run.prior_raw + run.population > p.population) continue file;
+        run.prior_raw + run.population > p.population) break;
       const first = p.first + run.prior_raw;
       cohort.push({ path: p.path, position: p.position, batch, first, last: first + run.population - 1,
         rawStart: run.first_raw, rawEnd: run.last_raw, fileRawStart: run.first_raw - run.prior_raw, filePopulation: p.population,
         edgeStart: run.first_edge, edgeEnd: run.last_edge, failed: run.failed });
     }
+    if (cohort.length !== proposed.length) {
+      if (rejected) rejected.batchChanged += population;
+      continue;
+    }
     const proof = check.all(p.path);
-    if (proof.length === 0 || !proof.every(({ probe, digest }) => verify(probe, digest))) continue;
+    if (proof.length === 0 || !proof.every(({ probe, digest }) => verify(probe, digest))) {
+      if (rejected) rejected.probeChanged += population;
+      continue;
+    }
     for (const run of cohort) groups.push(run);
   }
   return groups;

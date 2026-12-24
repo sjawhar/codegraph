@@ -182,6 +182,10 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       ...(referenceBatchPopulation === undefined ? {} : { referenceBatchPopulation }),
       rawReferencePopulation: work.rawReferencePopulation,
       groupReferencesAdmitted: work.groupReferencesAdmitted,
+      groupRejectedNoProof: work.groupRejections.noProof,
+      groupRejectedContactChanged: work.groupRejections.contactChanged,
+      groupRejectedBatchChanged: work.groupRejections.batchChanged,
+      groupRejectedProbeChanged: work.groupRejections.probeChanged,
     });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length);
     phases?.enter('verify-replay-inputs');

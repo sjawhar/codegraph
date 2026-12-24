@@ -113,7 +113,12 @@ export class ReplayReferences {
       ) ORDER BY position, raw_id`).run().changes;
       if (this.work?.measured) this.work.tempReferencesWritten += this.total;
     }
-    if (this.work) this.work.rawReferencePopulation = this.total;
+    if (this.work) {
+      this.work.rawReferencePopulation = this.total;
+      const rejected = this.work.groupRejections;
+      const planned = groups?.reduce((sum, group) => sum + group.last - group.first + 1, 0) ?? 0;
+      rejected.noProof = this.total - planned - rejected.contactChanged - rejected.batchChanged - rejected.probeChanged;
+    }
     this.populated = true;
   }
 
@@ -129,7 +134,7 @@ export class ReplayReferences {
       COALESCE(SUM(population - prerequisites) OVER prior, 0)
       FROM source WINDOW prior AS (ORDER BY position ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)`);
     this.total = this.db.prepare('SELECT COALESCE(SUM(population), 0) AS n FROM temp.replay_reference_files').get().n;
-    return planReplayReferenceGroups(this.db, batchSize, verify);
+    return planReplayReferenceGroups(this.db, batchSize, verify, this.work?.groupRejections);
   }
 
   prepare(canStream: boolean, groupProof?: {
@@ -145,6 +150,10 @@ export class ReplayReferences {
       if (this.grouped) {
         db.exec('DELETE FROM temp.replay_ref_order; DELETE FROM temp.replay_scheduled_groups');
         this.populated = false;
+        if (this.work) {
+          const rejected = this.work.groupRejections;
+          rejected.contactChanged = rejected.batchChanged = rejected.probeChanged = 0;
+        }
         this.populate(undefined);
       }
       this.writes.inserted = db.prepare(`INSERT INTO main.unresolved_refs (id, ${this.fields})
