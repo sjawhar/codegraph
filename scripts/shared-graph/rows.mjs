@@ -103,8 +103,10 @@ export function checkOrigins(db, schema, label) {
     ['unresolved_refs', 'from_node_id', 'nodes', 'id'],
     ['unresolved_refs', 'file_path', 'files', 'path'],
   ]) {
-    const orphan = db.prepare(`SELECT 1 FROM ${schema}.${child} c WHERE NOT EXISTS (
-      SELECT 1 FROM ${schema}.${parent} p WHERE p.${column} = c.${key}) LIMIT 1`).get();
+    const orphan = db.prepare(`SELECT 1 FROM (
+      SELECT ${key} AS origin FROM ${schema}.${child}
+      EXCEPT SELECT ${column} AS origin FROM ${schema}.${parent}
+    ) LIMIT 1`).get();
     assert(!orphan, `${label}: ${child}.${key} has an invisible ${parent} origin`);
   }
 }

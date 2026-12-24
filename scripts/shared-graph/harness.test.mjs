@@ -7,6 +7,38 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import * as performanceChecks from './performance.mjs';
+import { checkOrigins } from './rows.mjs';
+
+test('its origin oracle detects an absent base parent without correlated scans', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`
+      CREATE TABLE baseNodes(id TEXT PRIMARY KEY, file_path TEXT);
+      CREATE TABLE overlayNodes(id TEXT PRIMARY KEY, file_path TEXT);
+      CREATE TABLE main.files(path TEXT PRIMARY KEY);
+      CREATE TABLE main.edges(source TEXT,target TEXT);
+      CREATE TABLE main.unresolved_refs(from_node_id TEXT,file_path TEXT);
+      CREATE TEMP VIEW files AS SELECT * FROM main.files;
+      CREATE TEMP VIEW edges AS SELECT * FROM main.edges;
+      CREATE TEMP VIEW unresolved_refs AS SELECT * FROM main.unresolved_refs;
+      CREATE TEMP VIEW nodes AS SELECT * FROM baseNodes UNION ALL SELECT * FROM overlayNodes;
+      INSERT INTO main.files VALUES ('base.ts'), ('overlay.ts');
+      INSERT INTO baseNodes VALUES ('a','base.ts');
+      INSERT INTO overlayNodes VALUES ('b','overlay.ts');
+      INSERT INTO main.edges VALUES ('b','a');
+      INSERT INTO main.unresolved_refs VALUES ('b','overlay.ts');
+    `);
+    const plans = [];
+    checkOrigins({ prepare(sql) {
+      plans.push(...db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => row.detail));
+      return db.prepare(sql);
+    } }, 'temp', 'origin control');
+    db.exec("UPDATE main.edges SET target = 'absent'");
+    assert.throws(() => checkOrigins(db, 'temp', 'origin control'), /edges.target has an invisible nodes origin/);
+    assert(plans.length > 0);
+    assert.deepEqual(plans.filter(line => line.includes('CORRELATED')), []);
+  } finally { db.close(); }
+});
 
 test('sealed base group census distinguishes missing, empty, and reusable proof', () => {
   const db = new DatabaseSync(':memory:');
