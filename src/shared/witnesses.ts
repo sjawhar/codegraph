@@ -161,16 +161,21 @@ export class ReplayInputChecks {
 
   readText(file: string, mode: 'utf8' | 'latin1' | 'disk'): string | null {
     const absolute = path.join(this.root, file);
-    const bytes = this.probe('text', file, () => {
-      if (mode === 'disk') return readRegularFileSync(absolute);
-      const fd = fs.openSync(absolute, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-      try {
-        const stats = fs.fstatSync(fd);
-        return stats.isFile() && stats.size <= MAX_SOURCE_FILE_SIZE_BYTES ? fs.readFileSync(fd) : null;
-      } finally {
-        fs.closeSync(fd);
-      }
-    });
+    let bytes: Buffer | null = null;
+    try {
+      bytes = this.probe('text', file, () => {
+        if (mode === 'disk') return readRegularFileSync(absolute);
+        const fd = fs.openSync(absolute, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        try {
+          const stats = fs.fstatSync(fd);
+          return stats.isFile() && stats.size <= MAX_SOURCE_FILE_SIZE_BYTES ? fs.readFileSync(fd) : null;
+        } finally {
+          fs.closeSync(fd);
+        }
+      });
+    } finally {
+      if (bytes === null && this.verifiedBytes.has(file)) this.changed ??= file;
+    }
     if (bytes !== null) this.check(file, bytes);
     return bytes?.toString(mode === 'latin1' ? 'latin1' : 'utf8') ?? null;
   }

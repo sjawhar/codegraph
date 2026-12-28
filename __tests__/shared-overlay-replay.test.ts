@@ -9,6 +9,7 @@ import { snapshot } from '../src/shared/snapshot';
 import { replayOverlay } from '../src/shared/replay';
 import { attachBase, attachImmutableBase } from '../src/shared/attachment';
 import { installReplayEdges } from '../src/shared/replay-edges';
+import { ReplayInputChecks } from '../src/shared/witnesses';
 
 const fixtures: string[] = [];
 
@@ -127,6 +128,26 @@ it('refuses when the bytes read by the changed-file parser do not match the admi
   await expect(replayOverlay({
     checkoutRoot, baseDbPath, workArea, added: [], changed: ['barrel.ts'], deleted: [], verificationInputs,
   })).rejects.toThrow(/input changed.*barrel\.ts/i);
+});
+
+it.each(['utf8', 'latin1', 'disk'] as const)('refuses a verified source lost during a %s replay read', mode => {
+  const { checkoutRoot, put } = fixture();
+  const admitted = snapshot(checkoutRoot);
+  const source = "export { run } from './first';\n";
+  const checks = new ReplayInputChecks(checkoutRoot, (file, bytes) =>
+    file === 'barrel.ts' && bytes.equals(Buffer.from(source)));
+  expect(checks.readText('barrel.ts', mode)).toBe(source);
+  expect(checks.hasVerifiedBytes('barrel.ts')).toBe(true);
+
+  fs.unlinkSync(path.join(checkoutRoot, 'barrel.ts'));
+  let reread: string | null = null;
+  try { reread = checks.readText('barrel.ts', mode); } catch (error) {
+    expect(error).toMatchObject({ code: 'ENOENT' });
+  }
+  expect(reread).toBeNull();
+  put('barrel.ts', source);
+  expect(snapshot(checkoutRoot).inputs).toEqual(admitted.inputs);
+  expect(() => checks.observed()).toThrow(/input changed.*barrel\.ts/i);
 });
 
 it('rolls back base-edge activation with the SQL transaction and never reveals an inactive old payload', () => {
