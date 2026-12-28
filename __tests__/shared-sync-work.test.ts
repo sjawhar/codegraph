@@ -235,3 +235,48 @@ test.runIf(process.platform === 'linux').each(['missing', 'competing'] as const)
     expect(observed[0]).toBeGreaterThan(0);
   }, 60_000,
 );
+
+test.runIf(process.platform === 'linux')('shared sync replaces a retained file after a same-stat edit and preserves raw order', async () => {
+  const { checkout, generation, directory } = await fixture(4, 'independent files', {
+    'a.js': 'export function pick() { return probeA(); }\n',
+    'b.js': 'export function pick() { return probeB(); }\n',
+    'choose.js': 'export function choose() { return pick(); }\n',
+  });
+  const before = 'export function pick() { return probeA(); }\n// prior edit\n';
+  write(checkout.root, 'a.js', before);
+  write(checkout.root, 'b.js', 'export function pick() { return probeB(); }\n// prior edit\n');
+  const file = path.join(checkout.root, 'a.js');
+  const stamp = new Date(1_700_000_000_000);
+  fs.utimesSync(file, stamp, stamp);
+  expect(await syncShared(checkout)).toBe(generation);
+  inspectOverlay(checkout, generation, 2, db => {
+    expect(db.prepare("SELECT file_path FROM nodes WHERE name = 'pick' ORDER BY file_path").all())
+      .toEqual([{ file_path: 'a.js' }, { file_path: 'b.js' }]);
+  });
+
+  git(checkout.root, ['update-index', '--assume-unchanged', 'a.js']);
+  const original = fs.statSync(file);
+  write(checkout.root, 'a.js', before.replace('pick()', 'skip()'));
+  fs.utimesSync(file, stamp, stamp);
+  expect(fs.statSync(file)).toMatchObject({ size: original.size, mtimeMs: original.mtimeMs });
+  expect(git(checkout.root, ['diff', '--name-only', 'HEAD', '--', 'a.js'])).toBe('');
+
+  const trace = path.join(directory, 'same-stat.parse');
+  vi.stubEnv('CODEGRAPH_TRACE_PARSE', trace);
+  try { expect(await syncShared(checkout)).toBe(generation); } finally { vi.stubEnv('CODEGRAPH_TRACE_PARSE', undefined); }
+  const call = `SELECT t.file_path AS path FROM edges e
+    JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+    WHERE s.name = 'choose' AND e.kind = 'calls'`;
+  const rawOrder = `SELECT file_path, reference_name FROM main.raw_unresolved_refs
+    WHERE file_path IN ('a.js', 'b.js') ORDER BY id`;
+  const actual = inspectOverlay(checkout, generation, 2, db => {
+    expect(db.prepare(call).all()).toEqual([{ path: 'b.js' }]);
+    expect(db.prepare(rawOrder).all()).toEqual([
+      { file_path: 'a.js', reference_name: 'probeA' },
+      { file_path: 'b.js', reference_name: 'probeB' },
+    ]);
+    return graphRows(db);
+  });
+  await expectFreshRows(checkout, actual);
+  expect(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual(['a.js']);
+}, 60_000);
