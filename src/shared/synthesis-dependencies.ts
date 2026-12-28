@@ -3,7 +3,7 @@ import { isGoFuncFieldProof, type GoFuncFieldInputKind, type GoFuncFieldProof } 
 import { startSharedPhase } from './phases';
 
 // Bump when the Go pass changes the meaning or coverage of these addresses.
-const VERSION = 1;
+const VERSION = 2;
 const BATCH_SIZE = 2000;
 const INPUT_ADDRESSES = {
   files: 'inventory', generated: 'inventory', struct: 'inventory', type_alias: 'inventory',
@@ -46,7 +46,10 @@ export async function stageGoFuncFieldDependencies(
     }
     // Publish this marker in the same transaction as the proposal seal.
     return () => {
-      db.exec('CREATE TABLE main.synthesis_go_dependency_receipt (version INTEGER NOT NULL, icu TEXT NOT NULL) STRICT');
+      db.exec(`CREATE TABLE main.synthesis_go_dependency_receipt (version INTEGER NOT NULL, icu TEXT NOT NULL) STRICT;
+        ${['INSERT', 'UPDATE', 'DELETE'].map(op =>
+          `CREATE TRIGGER synthesis_go_dependencies_invalidate_${op.toLowerCase()} AFTER ${op} ON synthesis_go_dependencies
+            BEGIN DELETE FROM synthesis_go_dependency_receipt; END;`).join('\n')}`);
       db.prepare('INSERT INTO main.synthesis_go_dependency_receipt VALUES (?, ?)').run(VERSION, process.versions.icu ?? '');
     };
   } catch {

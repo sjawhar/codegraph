@@ -25,6 +25,7 @@ import { replayGoFuncFieldSynthesis } from './go-func-field-replay';
 import { OverlayReferenceCapture } from './overlay-reference-dependencies';
 import { planAffectedExecution, sealAffectedExecution, type AffectedExecution, type PriorInputDiscovery } from './replay-affected-references';
 import { planTransitiveExecution, UnprovedPhaseReplay, type TransitiveReplayPlan } from './replay-transitive-references';
+import { sealGoOverlayPatchProof, tryPatchOverlay, type PatchPublication } from './replay-patch';
 
 export interface ReplayOverlayOptions {
   checkoutRoot: string;
@@ -41,6 +42,7 @@ export interface ReplayOverlayOptions {
   onlyAddedInputs?: boolean;
   onParse?: (file: string) => void;
   forceExactReplay?: boolean;
+  sparsePublicationFallback?: string;
   measureReplayWork?: boolean;
 }
 
@@ -52,6 +54,7 @@ export interface OverlayReplay {
   referenceReuse: ReferenceReuseStats;
   referenceWrites: ReplayReferenceWrites;
   replayWork: ReplayWork;
+  publication?: PatchPublication;
 }
 
 export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
@@ -75,8 +78,10 @@ function verifySourceReads(root: string, admitted: ReadonlyMap<string, string>) 
   };
 }
 
-export function verifyReplayWitnesses(checkoutRoot: string, db: SqliteDatabase, witnesses: readonly InputWitness[]): void {
-  const resolver = new ReferenceResolver(checkoutRoot, new QueryBuilder(db));
+export function verifyReplayWitnesses(
+  checkoutRoot: string, db: SqliteDatabase, witnesses: readonly InputWitness[], queries = new QueryBuilder(db),
+): void {
+  const resolver = new ReferenceResolver(checkoutRoot, queries);
   resolver.initialize();
   for (const witness of witnesses) {
     if (resolver.replayInput(witness) !== witness.answer) {
@@ -86,17 +91,25 @@ export function verifyReplayWitnesses(checkoutRoot: string, db: SqliteDatabase, 
 }
 
 export async function replayOverlay(options: ReplayOverlayOptions): Promise<OverlayReplay> {
+  const patch = await tryPatchOverlay(options);
+  if (patch && 'replay' in patch) return patch.replay;
+  const sparsePublicationFallback = patch?.fallback ?? options.sparsePublicationFallback;
   try {
-    return await buildReplayOverlay(options);
+    return await buildReplayOverlay(options, { sparsePublicationFallback });
   } catch (error) {
     if (!(error instanceof UnprovedPhaseReplay)) throw error;
     // The provisional feed may have admitted a prerequisite before losing
     // its proof. Start over with fresh stage tables and resolver state.
-    return buildReplayOverlay({ ...options, forceExactReplay: true }, error.message);
+    return buildReplayOverlay({ ...options, forceExactReplay: true }, {
+      sparsePublicationFallback, transitiveFallback: error.message,
+    });
   }
 }
 
-async function buildReplayOverlay(options: ReplayOverlayOptions, transitiveFallback?: string): Promise<OverlayReplay> {
+async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
+  sparsePublicationFallback?: string;
+  transitiveFallback?: string;
+}): Promise<OverlayReplay> {
   const { checkoutRoot, baseDbPath, workArea } = options;
   const directory = fs.mkdtempSync(path.join(workArea, '.replay-'));
   const stageDbPath = path.join(directory, 'stage.db');
@@ -124,7 +137,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, transitiveFallb
     const verify = verifySourceReads(checkoutRoot, digests);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const work = createReplayWork(!options.forceExactReplay, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
-    if (transitiveFallback !== undefined) work.transitiveExecution = { result: 'fallback', reason: transitiveFallback };
+    if (fallbacks.sparsePublicationFallback !== undefined) work.sparsePublicationFallback = fallbacks.sparsePublicationFallback;
+    if (fallbacks.transitiveFallback !== undefined) work.transitiveExecution = { result: 'fallback', reason: fallbacks.transitiveFallback };
     const groups = work.grouped ? new ReplayGroupAdmission(work) : undefined;
     if (groups) registerSourceReceiptCheck(db, digests);
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, extractedQueries, checks);
@@ -326,6 +340,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, transitiveFallb
     phases?.enter('seal-replay');
     sealReplay(logicalDb, work, groups);
     connection.endBulkNodeLoad();
+    sealGoOverlayPatchProof(db, options, scanned, witnesses);
     if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
       throw new Error('Could not seal replay database in rollback-journal mode');
     }

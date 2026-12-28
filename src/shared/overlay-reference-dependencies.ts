@@ -50,8 +50,9 @@ export class OverlayReferenceCapture implements ReplayWitnessCapture {
   private readonly putPosting: SqliteStatement;
   private readonly pending: ProducerWrite[] = [];
 
-  constructor(private readonly db: SqliteDatabase, private readonly input: (ref: UnresolvedRef) => OverlayReferenceInput | undefined) {
-    db.exec(`
+  constructor(private readonly db: SqliteDatabase, private readonly input: (ref: UnresolvedRef) => OverlayReferenceInput | undefined,
+    private readonly append?: (table: 'overlay_reference_producers' | 'overlay_reference_posting', changes: number) => void) {
+    if (!append) db.exec(`
       CREATE TABLE overlay_reference_proof (version INTEGER PRIMARY KEY);
       INSERT INTO overlay_reference_proof VALUES (1);
       CREATE TABLE overlay_reference_producers (
@@ -118,8 +119,12 @@ export class OverlayReferenceCapture implements ReplayWitnessCapture {
     if (!this.pending.length) return;
     this.db.transaction(() => {
       for (const { input, ordinal, target, carryChecks, contacts } of this.pending) {
-        const { lastInsertRowid } = this.putProducer.run(input.path, input.local ? null : input.rawId, ordinal, target, carryChecks);
-        for (const [kind, key] of contacts) this.putPosting.run(kind, key, lastInsertRowid);
+        const { lastInsertRowid, changes } = this.putProducer.run(input.path, input.local ? null : input.rawId, ordinal, target, carryChecks);
+        this.append?.('overlay_reference_producers', changes);
+        for (const [kind, key] of contacts) {
+          const write = this.putPosting.run(kind, key, lastInsertRowid);
+          this.append?.('overlay_reference_posting', write.changes);
+        }
       }
     })();
     this.pending.length = 0;

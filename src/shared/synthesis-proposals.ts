@@ -5,7 +5,7 @@ import { startSharedPhase } from './phases';
 import { stageGoFuncFieldDependencies } from './synthesis-dependencies';
 
 // Bump when the receipt format or the proposal selection rules change.
-const VERSION = 1;
+const VERSION = 2;
 const GO_STRUCTURAL_PASSES = ['goMethodContains', 'goImplements'] as const;
 const EDGE_KIND_SET: ReadonlySet<unknown> = new Set(EDGE_KINDS);
 const BATCH_SIZE = 2000;
@@ -75,7 +75,10 @@ export async function sealSynthesisProposals(
     // The base database is fresh and private. A reader may trust a miss only
     // after this final transaction seals both completely written tables.
     db.transaction(() => {
-      db.exec('CREATE TABLE main.synthesis_proposal_receipt (version INTEGER NOT NULL, registry TEXT NOT NULL, icu TEXT NOT NULL) STRICT');
+      db.exec(`CREATE TABLE main.synthesis_proposal_receipt (version INTEGER NOT NULL, registry TEXT NOT NULL, icu TEXT NOT NULL) STRICT;
+        ${['synthesis_proposals', 'synthesis_go_structural'].flatMap(table => ['INSERT', 'UPDATE', 'DELETE'].map(op =>
+          `CREATE TRIGGER ${table}_invalidate_${op.toLowerCase()} AFTER ${op} ON ${table}
+            BEGIN DELETE FROM synthesis_proposal_receipt; END;`)).join('\n')}`);
       db.prepare('INSERT INTO main.synthesis_proposal_receipt VALUES (?, ?, ?)')
         .run(VERSION, JSON.stringify(run.passes.map(pass => pass.name)), process.versions.icu ?? '');
       sealGoDependencies?.();

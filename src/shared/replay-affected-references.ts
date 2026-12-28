@@ -14,6 +14,9 @@ const BASE_RECEIPT = 'reference_keyed_failure_batch';
 export interface PriorInputDiscovery {
   paths: readonly string[];
   comparisons: number;
+  branchesCompared?: number;
+  nodesVisited?: number;
+  priorRowsRead?: number;
 }
 
 export interface AffectedExecution {
@@ -29,6 +32,7 @@ export type AffectedExecutionWork =
 export function planAffectedExecution(
   db: SqliteDatabase, work: ReplayWork, discovery: PriorInputDiscovery | undefined, hasPrior: boolean,
   onlyAddedInputs: boolean, batchSize: number, sourcePaths: readonly string[],
+  readRetainedPayloads = true,
 ): AffectedExecution | undefined {
   const report = (reason: string) => { work.affectedExecution = { result: 'fallback', reason }; };
   report('missing-changed-paths');
@@ -101,7 +105,7 @@ export function planAffectedExecution(
     const replaced = db.prepare(`SELECT 1 FROM prior_overlay.overlay_reference_producers WHERE base_raw_id = ?`);
     for (const { rawId } of orderedProducers) if (replaced.get(rawId)) replacements--;
   }
-  if (replacements === 0) return { population, selected: orderedProducers };
+  if (replacements === 0 || !readRetainedPayloads) return { population, selected: orderedProducers };
   report('unproved-retained-outcome');
   // Mask base-selected replacements as well as matches in prior postings.
   const carried = snapshotCarriedGoCalls(db, orderedProducers.map(({ rawId }) => rawId), replacements, population);

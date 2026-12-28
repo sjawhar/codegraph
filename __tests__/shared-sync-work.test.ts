@@ -738,7 +738,7 @@ test.runIf(process.platform === 'linux')('shared sync distinguishes an unrelated
   expect(unrelatedLookups).toEqual([]);
 }, 60_000);
 
-test.runIf(process.platform === 'linux')('shared sync parses only the new edit with 100 prior overlay differences', async () => {
+test.runIf(process.platform === 'linux')('shared sync discovers and parses one new edit over 100 indexed differences', async () => {
   const { checkout: clean, generation, directory } = await fixture(100, 'independent files');
   const root = path.join(directory, 'with-prior-edits');
   git(clean.root, ['worktree', 'add', '-q', '--detach', root, 'HEAD']);
@@ -759,16 +759,41 @@ test.runIf(process.platform === 'linux')('shared sync parses only the new edit w
   }
 
   const parsed: string[][] = [];
+  const discovered: Array<{ paths: readonly string[]; compared: number; branches?: number;
+    visited?: number; priorRows?: number; verifiedInputs: number }> = [];
+  const replayOverlay = replay.replayOverlay;
   for (const { checkout, differences } of arms) {
     write(checkout.root, 'barrel.ts', edit);
     const trace = path.join(directory, `parse-${differences}.txt`);
     vi.stubEnv('CODEGRAPH_TRACE_PARSE', trace);
-    try { expect(await syncShared(checkout)).toBe(generation); } finally { vi.stubEnv('CODEGRAPH_TRACE_PARSE', undefined); }
+    const observe = vi.spyOn(replay, 'replayOverlay').mockImplementation(options => {
+      expect(options.discovery).toBeDefined();
+      const discovery = options.discovery!;
+      discovered.push({ paths: discovery.paths, compared: discovery.comparisons,
+        branches: discovery.branchesCompared, visited: discovery.nodesVisited, priorRows: discovery.priorRowsRead,
+        verifiedInputs: options.verificationInputs.length });
+      return replayOverlay(options);
+    });
+    try { expect(await syncShared(checkout)).toBe(generation); }
+    finally {
+      observe.mockRestore();
+      vi.stubEnv('CODEGRAPH_TRACE_PARSE', undefined);
+    }
     parsed.push(fs.readFileSync(trace, 'utf8').trim().split('\n').sort());
     await expectFreshGraph(checkout, generation, differences);
   }
   expect(parsed[0]).toEqual(['barrel.ts']);
   expect(parsed[1]).toEqual(['barrel.ts']);
+  expect(discovered.map(sample => sample.paths)).toEqual([['barrel.ts'], ['barrel.ts']]);
+  expect(discovered[0]!.verifiedInputs).toBeGreaterThanOrEqual(100);
+  expect(discovered[1]!.verifiedInputs).toBe(discovered[0]!.verifiedInputs);
+  expect(discovered[1]!.compared, 'path comparisons beyond the source verification scan').toBe(discovered[0]!.compared);
+  expect(discovered[0]!.branches).toBeGreaterThan(1);
+  expect(discovered[1]!.branches, 'branch digest comparisons').toBe(discovered[0]!.branches);
+  expect(discovered[0]!.visited).toBeGreaterThan(1);
+  expect(discovered[1]!.visited, 'nonmatching branches visited').toBe(discovered[0]!.visited);
+  expect(discovered[1]!.priorRows).toBeGreaterThan(0);
+  expect(discovered[1]!.priorRows).toBeLessThanOrEqual(discovered[1]!.visited!);
 }, 60_000);
 
 test.runIf(process.platform === 'linux').each(['missing', 'competing'] as const)(

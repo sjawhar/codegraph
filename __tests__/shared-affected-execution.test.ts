@@ -10,8 +10,9 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { seekOverlayReferenceProducers } from '../src/shared/overlay-reference-dependencies';
+import { prepareOverlayInputReceipt } from '../src/shared/overlay-input-receipt';
 import { snapshot } from '../src/shared/snapshot';
-import { openSharedIndex, overlayPath } from '../src/shared/store';
+import { openSharedIndex, overlayPath, readManifest } from '../src/shared/store';
 
 const repo = 'github.com/example/affected-execution';
 const directories: string[] = [];
@@ -68,11 +69,11 @@ function callTargets(db: SqliteDatabase) {
     JOIN nodes t ON t.id = e.target WHERE e.kind = 'calls' AND s.file_path = 'reader.go' ORDER BY e.id`).all();
 }
 
-function graphRows(db: SqliteDatabase) {
+function graphRows(db: SqliteDatabase, tables?: readonly string[]) {
   return Object.fromEntries(Object.entries({
     files: ['modified_at', 'indexed_at'], nodes: ['rowid', 'updated_at'], edges: ['id'],
     unresolved_refs: ['id'], object_members: ['id'], synthesis_inputs: [],
-  }).map(([table, omit]) => {
+  }).filter(([table]) => !tables || tables.includes(table)).map(([table, omit]) => {
     const columns = db.prepare(`PRAGMA main.table_info(${table})`).all()
       .map(({ name }) => name as string).filter(name => !omit.includes(name)).join(', ');
     return [table, db.prepare(`SELECT ${columns} FROM ${table} ORDER BY ${columns}`).all()];
@@ -93,11 +94,12 @@ async function expectFresh(checkout: SharedCheckout, db: SqliteDatabase): Promis
   } finally { oracle.close(); fs.unlinkSync(filename); }
 }
 
-async function measureSync(checkout: SharedCheckout, generation: string, db: SqliteDatabase) {
+async function measureSync(checkout: SharedCheckout, generation: string, db: SqliteDatabase,
+  changeOptions: (options: replay.ReplayOverlayOptions) => replay.ReplayOverlayOptions = options => options) {
   const results: replay.OverlayReplay[] = [];
   const run = replay.replayOverlay;
   const observer = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
-    const result = await run({ ...options, measureReplayWork: true });
+    const result = await run({ ...changeOptions(options), measureReplayWork: true });
     results.push(result);
     return result;
   });
@@ -193,9 +195,9 @@ test.runIf(process.platform === 'linux')('executes only affected producers when 
         }
         const beforeWork = added.result.replayWork;
         const afterWork = replaced.result.replayWork;
-        expect(beforeWork.overlayAffectedReferences).toMatchObject({ pathsCompared: count + 2, pathsVisited: 1,
+        expect(beforeWork.overlayAffectedReferences).toMatchObject({ pathsCompared: 1, pathsVisited: 1,
           producers: 0, postingsVisited: 0 });
-        expect(afterWork.overlayAffectedReferences).toMatchObject({ pathsCompared: count + 3, pathsVisited: 2, producers: 1 });
+        expect(afterWork.overlayAffectedReferences).toMatchObject({ pathsCompared: 2, pathsVisited: 2, producers: 1 });
         expect(beforeWork.affectedReferences).toMatchObject({ postingsVisited: 1, producers: 1, fallback: null });
         expect(afterWork.affectedReferences).toMatchObject({ postingsVisited: 1, producers: 1, fallback: null });
         expect(afterWork.overlayAffectedReferences!.postingsVisited).toBeGreaterThan(0);
@@ -206,7 +208,7 @@ test.runIf(process.platform === 'linux')('executes only affected producers when 
   expect(measured[1]).toEqual(measured[0]);
 }, 90_000);
 
-test.runIf(process.platform === 'linux')('retains unrelated published call targets without settling their producers again', async () => {
+test.runIf(process.platform === 'linux')('patches the published overlay for a middle call without copying unrelated rows', async () => {
   const samples = [];
   for (const count of [4, 128]) {
     const { checkout, generation } = await createCheckout(count);
@@ -218,14 +220,14 @@ test.runIf(process.platform === 'linux')('retains unrelated published call targe
     const backgroundTargets = (db: SqliteDatabase) => db.prepare(`SELECT t.file_path AS path FROM edges e
       JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
       WHERE e.kind = 'calls' AND s.file_path = 'background.go' ORDER BY abs(e.id)`).all();
-    const expectedCopiedPostings = (graph: SqliteDatabase, excludedTarget: string) => graph.prepare(`SELECT count(*) AS n
-      FROM overlay_reference_posting k JOIN overlay_reference_producers p ON p.id = k.producer_id
-      JOIN nodes t ON t.id = p.target_node_id WHERE t.file_path <> ?`).get(excludedTarget).n;
-    const measured = (result: replay.OverlayReplay, scheduledAllFiles: boolean) => ({
+    const measured = (result: replay.OverlayReplay, scheduledAllFiles: boolean, donorBytes: number) => ({
       execution: result.replayWork.affectedExecution,
       rawVisits: result.replayWork.rawReferencesVisited,
       exactAttempts: result.referenceReuse.resolved,
       scheduledAllFiles,
+      publication: result.publication,
+      fallback: result.replayWork.sparsePublicationFallback,
+      donorBytes,
     });
     expect(await syncShared(checkout)).toBe(generation);
     const prior = openPublished(checkout);
@@ -237,8 +239,8 @@ test.runIf(process.platform === 'linux')('retains unrelated published call targe
 
       fs.unlinkSync(path.join(checkout.root, 'provider.go'));
       write(checkout.root, 'replacement.go', 'package affected\nfunc editedTarget() {}\n');
+      const firstDonorBytes = fs.statSync(overlayPath(checkout)).size;
       const first = await measureSync(checkout, generation, db);
-      const firstPostingCount = expectedCopiedPostings(db, 'provider.go');
       const current = openPublished(checkout);
       try {
         expect(callTargets(current.getDb())).toEqual([{ path: 'replacement.go' }]);
@@ -253,9 +255,9 @@ test.runIf(process.platform === 'linux')('retains unrelated published call targe
         expect(carriedReceipt.producers).toEqual([expect.objectContaining({
           identity: expect.objectContaining({ origin: 'base', path: 'background.go' }), targetNodeId: target, outcome: 'resolved',
         })]);
-        const secondPostingCount = expectedCopiedPostings(carriedDb, carriedPath);
         fs.unlinkSync(path.join(checkout.root, carriedPath));
         write(checkout.root, 'later.go', `package affected\nfunc absentBackground${middle}() {}\n`);
+        const repeatDonorBytes = fs.statSync(overlayPath(checkout)).size;
         const repeat = await measureSync(checkout, generation, carriedDb);
         const latest = openPublished(checkout);
         try {
@@ -266,9 +268,9 @@ test.runIf(process.platform === 'linux')('retains unrelated published call targe
         expect(backgroundTargets(carriedDb)).toEqual(established);
         expect(callTargets(carriedDb)).toEqual([{ path: 'replacement.go' }]);
         samples.push({
-          actual: measured(first.result, first.scheduledAllFiles), count, expectedPostings: firstPostingCount,
+          actual: measured(first.result, first.scheduledAllFiles, firstDonorBytes), count,
         }, {
-          actual: measured(repeat.result, repeat.scheduledAllFiles), count, expectedPostings: secondPostingCount,
+          actual: measured(repeat.result, repeat.scheduledAllFiles, repeatDonorBytes), count,
         });
       } finally { current.close(); }
       expect(callTargets(db)).toEqual([{ path: 'provider.go' }]);
@@ -276,15 +278,179 @@ test.runIf(process.platform === 'linux')('retains unrelated published call targe
     } finally { prior.close(); }
   }
   expect(samples).toHaveLength(4);
-  for (const { actual, count, expectedPostings } of samples) {
-    expect(expectedPostings).toBeGreaterThan(count);
+  const trace = process.env.CODEGRAPH_TRACE_SHARED_PHASES;
+  if (trace) fs.appendFileSync(trace, JSON.stringify({ phase: 'affected-growth-test',
+    samples: samples.map(({ actual, count }) => ({ count, work: actual.publication?.work })) }) + '\n');
+  for (const { actual } of samples) {
     expect(actual, JSON.stringify(samples)).toMatchObject({
-      execution: { result: 'used', producers: 1, retainedProducersCopied: count,
-        retainedEdgePayloadsCopied: count, retainedPostingsCopied: expectedPostings },
+      execution: { result: 'used', producers: 1, retainedProducersCopied: 0,
+        retainedEdgePayloadsCopied: 0, retainedPostingsCopied: 0 },
       exactAttempts: 1, rawVisits: 1, scheduledAllFiles: false,
+      publication: { kind: 'patched', work: { donorBytes: actual.donorBytes } },
     });
   }
+  for (const edit of [0, 1]) {
+    const small = samples[edit]!.actual;
+    const large = samples[edit + 2]!.actual;
+    expect(large.donorBytes).toBeGreaterThan(small.donorBytes);
+    const smallTables = small.publication!.work.tables;
+    const largeTables = large.publication!.work.tables;
+    const { overlay_input_receipt: smallInputs, ...smallGraph } = smallTables;
+    const { overlay_input_receipt: largeInputs, ...largeGraph } = largeTables;
+    expect(largeGraph).toEqual(smallGraph);
+    expect(largeGraph.edges!.written).toBeGreaterThan(0);
+    expect(largeGraph.overlay_reference_posting!.written).toBeGreaterThan(0);
+    for (const receipt of [smallInputs, largeInputs]) {
+      expect(receipt).toBeDefined();
+      expect(receipt!.read).toBeGreaterThan(0);
+      expect(receipt!.written).toBeGreaterThan(0);
+      const pathDepthBound = 2 * ('established64.go'.length + 'replacement.go'.length + 2);
+      expect(receipt!.read).toBeLessThanOrEqual(pathDepthBound);
+      expect(receipt!.written).toBeLessThanOrEqual(pathDepthBound);
+    }
+  }
 }, 90_000);
+
+test.runIf(process.platform === 'linux')('compares all live sparse patch phases with a fresh index', async () => {
+  const { checkout, generation } = await createCheckout(4);
+  const provider = 'package affected\nfunc editedTarget() {}\n';
+  write(checkout.root, 'provider.go', provider);
+  write(checkout.root, 'established.go', 'package affected\nfunc absentBackground0() {}\n');
+  expect(await syncShared(checkout)).toBe(generation);
+  const prior = openPublished(checkout);
+  try {
+    fs.unlinkSync(path.join(checkout.root, 'provider.go'));
+    write(checkout.root, 'replacement.go', provider);
+    const patched = fs.mkdtempSync(path.join(path.dirname(checkout.root), 'patched-phases-'));
+    const exact = fs.mkdtempSync(path.join(path.dirname(checkout.root), 'fresh-phases-'));
+    vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', patched);
+    const { result } = await measureSync(checkout, generation, prior.getDb())
+      .finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    expect(result, result.replayWork.sparsePublicationFallback).toHaveProperty('publication.kind', 'patched');
+    const current = openPublished(checkout);
+    try {
+      vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', exact);
+      await expectFresh(checkout, current.getDb());
+    } finally {
+      vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined);
+      current.close();
+    }
+    const phases = ['0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db'];
+    const tables = ['files', 'nodes', 'edges', 'unresolved_refs'];
+    expect(fs.readdirSync(patched).sort()).toEqual(phases);
+    expect(fs.readdirSync(exact).sort()).toEqual(phases);
+    for (const phase of phases) {
+      const actual = createDatabase(path.join(patched, phase), { readOnly: true }).db;
+      const oracle = createDatabase(path.join(exact, phase), { readOnly: true }).db;
+      try {
+        expect(graphRows(actual, tables), phase).toEqual(graphRows(oracle, tables));
+        const calls = (db: SqliteDatabase) => db.prepare(`SELECT source, target, line, col FROM edges
+          WHERE kind = 'calls' ORDER BY abs(id)`).all();
+        expect(calls(actual), phase).toEqual(calls(oracle));
+      }
+      finally {
+        actual.close();
+        oracle.close();
+      }
+    }
+  } finally { prior.close(); }
+});
+
+test.runIf(process.platform === 'linux')('uses exact publication when a replacement can synthesize a Go implementation edge', async () => {
+  const { checkout, generation } = await createCheckout(4);
+  write(checkout.root, 'provider.go', 'package affected\nfunc editedTarget() {}\n');
+  expect(await syncShared(checkout)).toBe(generation);
+  const prior = openPublished(checkout);
+  try {
+    fs.unlinkSync(path.join(checkout.root, 'provider.go'));
+    write(checkout.root, 'replacement.go', `package affected
+type Ready interface { IsReady() bool }
+type worker struct {}
+func (worker) IsReady() bool { return true }
+func editedTarget() {}
+`);
+    const { result } = await measureSync(checkout, generation, prior.getDb());
+    const current = openPublished(checkout);
+    try {
+      expect(current.getDb().prepare(`SELECT source.name AS source, target.name AS target FROM edges e
+        JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+        WHERE e.kind = 'implements'`).all()).toContainEqual({ source: 'worker', target: 'Ready' });
+      await expectFresh(checkout, current.getDb());
+    } finally { current.close(); }
+    expect(result.replayWork).toMatchObject({ sparsePublicationFallback: 'unproved-derived-output' });
+    expect(result).not.toHaveProperty('publication');
+  } finally { prior.close(); }
+});
+
+test.runIf(process.platform === 'linux')('checks the complete predecessor when discovery omits a newly added file', async () => {
+  const { checkout, generation } = await createCheckout(4);
+  const provider = 'package affected\nfunc editedTarget() {}\n';
+  write(checkout.root, 'provider.go', provider);
+  expect(await syncShared(checkout)).toBe(generation);
+  const prior = openPublished(checkout);
+  try {
+    fs.unlinkSync(path.join(checkout.root, 'provider.go'));
+    write(checkout.root, 'replacement.go', provider);
+    write(checkout.root, 'hidden.go', 'package affected\nfunc absentBackground0() {}\n');
+    const { result } = await measureSync(checkout, generation, prior.getDb(), options => ({
+      ...options, discovery: options.discovery && {
+        ...options.discovery, paths: options.discovery.paths.filter(file => file !== 'hidden.go'),
+      },
+    }));
+    const current = openPublished(checkout);
+    try { await expectFresh(checkout, current.getDb()); } finally { current.close(); }
+    expect(result.replayWork.sparsePublicationFallback).toBe('incomplete-prior-inputs');
+    expect(result.publication).toBeUndefined();
+  } finally { prior.close(); }
+});
+
+test.runIf(process.platform === 'linux').each(['source', 'edge'] as const)(
+  'checks the %s again just before publishing a sparse candidate', async damage => {
+    const { checkout, generation } = await createCheckout(4);
+    const provider = 'package affected\nfunc editedTarget() {}\n';
+    write(checkout.root, 'provider.go', provider);
+    expect(await syncShared(checkout)).toBe(generation);
+    const location = overlayPath(checkout);
+    const before = fs.statSync(location).ino;
+    const prior = openPublished(checkout);
+    const attempts: replay.OverlayReplay[] = [];
+    const build = replay.replayOverlay;
+    const observer = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+      const result = await build(options);
+      attempts.push(result);
+      if (result.publication && damage === 'source') {
+        write(checkout.root, 'replacement.go', `${provider}\nfunc late() {}\n`);
+      } else if (result.publication) {
+        const { db } = createDatabase(result.stageDbPath);
+        try {
+          expect(db.prepare(`DELETE FROM main.edges WHERE id IN (SELECT edge_id FROM main.overlay_reference_edge)`)
+            .run().changes).toBe(1);
+        } finally { db.close(); }
+      }
+      return result;
+    });
+    try {
+      fs.unlinkSync(path.join(checkout.root, 'provider.go'));
+      write(checkout.root, 'replacement.go', provider);
+      if (damage === 'source') {
+        await expect(syncShared(checkout)).rejects.toThrow('Checkout changed during overlay build: replacement.go');
+        expect(attempts).toHaveLength(1);
+        expect(fs.statSync(location).ino).toBe(before);
+      } else {
+        expect(await syncShared(checkout)).toBe(generation);
+        expect(attempts).toHaveLength(2);
+        expect(attempts[1]?.replayWork.sparsePublicationFallback).toBe('provider-edge-closure');
+        expect(fs.statSync(location).ino).not.toBe(before);
+        const current = openPublished(checkout);
+        try { await expectFresh(checkout, current.getDb()); } finally { current.close(); }
+      }
+      expect(attempts[0]?.publication?.kind).toBe('patched');
+      expect(callTargets(prior.getDb())).toEqual([{ path: 'provider.go' }]);
+    } finally {
+      observer.mockRestore();
+      prior.close();
+    }
+  });
 
 test.runIf(process.platform === 'linux')('uses exact replay when a carried edge payload is missing', async () => {
   const { checkout, generation } = await createCheckout(4);
@@ -370,14 +536,14 @@ test.runIf(process.platform === 'linux')('falls back if a prior discovery receip
   write(checkout.root, 'placeholder.go', 'package affected\nfunc placeholder() {}\n');
   expect(await syncShared(checkout)).toBe(generation);
   write(checkout.root, 'provider.go', 'package affected\nfunc editedTarget() {}\n');
-  const claimedPrior = snapshot(checkout.root).inputs.filter(([file]) => file === 'placeholder.go' || file === 'provider.go');
-  expect(claimedPrior.map(([file]) => file)).toEqual(['placeholder.go', 'provider.go']);
+  const { extractionInputs } = readManifest(checkout.repoDir, generation);
+  const claimedPrior = snapshot(checkout.root).inputs;
   const { db } = createDatabase(overlayPath(checkout));
   try {
     expect(db.prepare('SELECT replacements FROM overlay_keyed_failure_batch').get()).toEqual({ replacements: 0 });
-    const changed = db.prepare('UPDATE project_metadata SET value = ? WHERE key = ?')
-      .run(JSON.stringify(claimedPrior), 'shared_overlay_input_differences_v1');
-    expect(changed.changes).toBe(1);
+    const claimed = prepareOverlayInputReceipt(extractionInputs, claimedPrior, db);
+    expect(claimed.discovery?.paths).toEqual(['provider.go']);
+    expect(claimed.publish(db, true).receiptWritten).toBeGreaterThan(0);
   } finally { db.close(); }
   const prior = openPublished(checkout);
   try {

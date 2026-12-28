@@ -25,6 +25,7 @@ export interface ReplayWork {
   affectedReferences?: { postingsVisited: number; producers: number; fallback: AffectedReferenceFallback | null };
   overlayAffectedReferences?: OverlayReferenceSeekWork;
   affectedExecution?: AffectedExecutionWork;
+  sparsePublicationFallback?: string;
   transitiveExecution?: TransitiveExecutionWork | { result: 'fallback'; reason: string };
   rawEdgeGroupsAdmitted: number;
   rawReferencePopulation: number;

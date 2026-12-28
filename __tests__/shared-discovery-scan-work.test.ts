@@ -11,7 +11,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
-import { openSharedIndex } from '../src/shared/store';
+import { openSharedIndex, overlayPath } from '../src/shared/store';
 
 const repo = 'github.com/example/discovery-scan';
 const temporary: string[] = [];
@@ -194,4 +194,49 @@ test.runIf(process.platform === 'linux')('shared sync rejects a source order cha
     return graphRows(db);
   });
   await expectFreshRows(checkout, rows);
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('shared discovery sees a hidden edit and rebuilds a damaged input receipt', async () => {
+  const { generation, worktree } = await fixture();
+  const checkout = worktree('hidden-edit');
+  expect(await initShared(checkout)).toBe(generation);
+  editSources(checkout.root);
+  expect(await syncShared(checkout)).toBe(generation);
+
+  const filename = path.join(checkout.root, 'first.ts');
+  const timestamp = new Date(1_700_000_000_000);
+  fs.utimesSync(filename, timestamp, timestamp);
+  git(checkout.root, ['update-index', '--assume-unchanged', 'first.ts']);
+  const before = fs.statSync(filename);
+  write(checkout.root, 'first.ts', 'export function run() { return 9; }\n');
+  fs.utimesSync(filename, timestamp, timestamp);
+  const after = fs.statSync(filename);
+  expect({ size: after.size, mtimeMs: after.mtimeMs }).toEqual({ size: before.size, mtimeMs: before.mtimeMs });
+  expect(git(checkout.root, ['diff', 'HEAD', '--', 'first.ts'])).toBe('');
+
+  const replayOverlay = replay.replayOverlay;
+  const discoveries: Array<readonly string[] | undefined> = [];
+  const observe = vi.spyOn(replay, 'replayOverlay').mockImplementation(options => {
+    discoveries.push(options.discovery?.paths);
+    return replayOverlay(options);
+  });
+  try {
+    expect(await syncShared(checkout)).toBe(generation);
+    expect(discoveries).toEqual([['first.ts']]);
+
+    const { db } = createDatabase(overlayPath(checkout));
+    try {
+      const removed = db.prepare(`DELETE FROM overlay_input_receipt WHERE digest = (
+        SELECT json_extract(value, '$[1]') FROM project_metadata WHERE key = 'shared_overlay_input_root_v1')`).run();
+      expect(removed.changes).toBe(1);
+      expect(db.prepare("SELECT value FROM project_metadata WHERE key = 'shared_overlay_input_root_v1'").get())
+        .toBeUndefined();
+    } finally { db.close(); }
+
+    write(checkout.root, 'second.ts', 'export function run() { return 3; }\n');
+    expect(await syncShared(checkout)).toBe(generation);
+    expect(discoveries).toEqual([['first.ts'], undefined]);
+    const rows = inspectOverlay(checkout, generation, 4, graphRows);
+    await expectFreshRows(checkout, rows);
+  } finally { observe.mockRestore(); }
 }, 60_000);

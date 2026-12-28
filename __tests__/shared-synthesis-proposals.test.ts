@@ -58,7 +58,7 @@ it.each([0, 12])('seals the later winner with %i unrelated socket pairs', async 
   }
   await index(baseRoot, true);
   await index(editedRoot, false);
-  const base = createDatabase(getDatabasePath(baseRoot), { readOnly: true }).db;
+  const base = createDatabase(getDatabasePath(baseRoot)).db;
   const fresh = createDatabase(getDatabasePath(editedRoot), { readOnly: true }).db;
   try {
     const winner = winningSocketCall(base);
@@ -91,6 +91,11 @@ it.each([0, 12])('seals the later winner with %i unrelated socket pairs', async 
     expect(steps).toEqual([expect.stringMatching(/SEARCH (?:main\.)?synthesis_proposals USING PRIMARY KEY \(pair_key=\?\)/)]);
     const population = base.prepare('SELECT count(DISTINCT pair_key) AS total FROM main.synthesis_proposals').get()?.total;
     expect(population).toBeGreaterThanOrEqual(unrelated + 1);
+
+    const deleted = base.prepare(`DELETE FROM synthesis_proposals WHERE pair_key = ? AND pass_index = ?`)
+      .run(`${winner.source}>${winner.target}`, registry.indexOf('emitterEdges'));
+    expect(deleted.changes).toBe(1);
+    expect(openSynthesisProposalReceipt(base, registry, 'main')).toBeUndefined();
   } finally {
     fresh.close();
     base.close();
@@ -136,7 +141,7 @@ it.each([0, 32])('seeks Go function-field inputs after an edge retarget with %i 
   writeGoJob(editedRoot, 'b', unrelated);
   await index(baseRoot, true);
   await index(editedRoot, false);
-  const base = createDatabase(getDatabasePath(baseRoot), { readOnly: true }).db;
+  const base = createDatabase(getDatabasePath(baseRoot)).db;
   const fresh = createDatabase(getDatabasePath(editedRoot), { readOnly: true }).db;
   try {
     expect(fs.readFileSync(path.join(baseRoot, 'job.go'), 'utf8'))
@@ -222,6 +227,12 @@ it.each([0, 32])('seeks Go function-field inputs after an edge retarget with %i 
     const unknown = ['unknown', 'job.go', ''] as unknown as GoFuncFieldChangedInput;
     expect(planGoFuncFieldSynthesis(base, { complete: true, keys: [unknown] }, 'main')).toEqual({ result: 'unavailable' });
     expect(planGoFuncFieldSynthesis(fresh, { complete: true, keys: [] }, 'main')).toEqual({ result: 'unavailable' });
+
+    const deleted = base.prepare('DELETE FROM synthesis_go_dependencies WHERE kind = ? AND key = ? AND detail = ?')
+      .run('instances', dormant, '');
+    expect(deleted.changes).toBe(1);
+    expect(planGoFuncFieldSynthesis(base, { complete: true, keys: [['instances', dormant, '']] }, 'main'))
+      .toEqual({ result: 'unavailable' });
   } finally {
     fresh.close();
     base.close();
