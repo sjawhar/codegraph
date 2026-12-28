@@ -3942,8 +3942,13 @@ interface GoDecl {
   value?: { at: number; k: number; n: number };
 }
 
+interface GoSourceFacts {
+  index?: GoScopeIndex;
+  assertionBindings?: ReadonlySet<string>;
+}
+
 const GO_SCOPE_INDEXES = new WeakMap<ResolutionContext, Map<string, GoScopeIndex | null>>();
-const GO_SCOPE_BY_LINES = new WeakMap<readonly string[], GoScopeIndex>();
+const GO_SCOPE_BY_LINES = new WeakMap<readonly string[], GoSourceFacts>();
 const GO_TYPE_KEYWORDS: ReadonlySet<string> = new Set(['chan', 'func', 'interface', 'map', 'struct']);
 /** What a `:=` can call that is no function of the file's package: a builtin, a conversion to a predeclared type, a literal. */
 const GO_PREDECLARED_CALLS: ReadonlySet<string> = new Set([
@@ -4030,19 +4035,25 @@ export function isGoLocallyBound(ref: UnresolvedRef, context: ResolutionContext)
   return goLocalDecl(ref.referenceName, ref, context) !== undefined;
 }
 
+/** Read through each witness context before sharing facts from its frozen lines. */
+function goSourceFacts(lines: readonly string[] | undefined): GoSourceFacts | undefined {
+  if (!lines || !Object.isFrozen(lines)) return undefined;
+  let facts = GO_SCOPE_BY_LINES.get(lines);
+  if (!facts) GO_SCOPE_BY_LINES.set(lines, (facts = {}));
+  return facts;
+}
+
 function goScopeIndex(filePath: string, context: ResolutionContext): GoScopeIndex | null {
   let memo = GO_SCOPE_INDEXES.get(context);
   if (!memo) GO_SCOPE_INDEXES.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
   if (hit !== undefined) return hit;
   const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/);
-  // A capture uses a different context per reference to witness the line
-  // read. The pure scope scan can share the frozen result of that read.
-  const frozen = lines && Object.isFrozen(lines) ? lines : undefined;
-  let index = frozen ? GO_SCOPE_BY_LINES.get(frozen) : undefined;
+  const facts = goSourceFacts(lines);
+  let index = facts?.index;
   if (index === undefined && lines) {
     index = readGoScopes(blankGoCode(lines.join('\n')));
-    if (frozen) GO_SCOPE_BY_LINES.set(frozen, index);
+    if (facts) facts.index = index;
   }
   // Refs arrive file by file; a few files' worth is all a pass revisits.
   if (memo.size >= 64) memo.delete(memo.keys().next().value!);
@@ -31422,7 +31433,7 @@ interface GoReceiverDecl {
   line?: number;
 }
 
-const GO_ASSERTION_BINDINGS = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
+const GO_ASSERTION_BINDINGS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
 
 /**
  * The type a Go local was asserted to, as written (`http.Flusher`,
@@ -31888,15 +31899,22 @@ export function preferGoBuildTwin(result: ResolvedRef | null, ref: UnresolvedRef
  * each `:=` or `=` on a line that asserts a type — so that only calls through
  * those names read the file's scopes.
  */
-function goAssertionBindings(filePath: string, context: ResolutionContext): Set<string> {
+function goAssertionBindings(filePath: string, context: ResolutionContext): ReadonlySet<string> {
   let memo = GO_ASSERTION_BINDINGS.get(context);
   if (!memo) GO_ASSERTION_BINDINGS.set(context, (memo = new Map()));
-  let names = memo.get(filePath);
-  if (names) return names;
-  names = new Set();
-  for (const line of context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []) {
-    if (!line.includes('.(') || line.length > 10_000) continue;
-    for (const m of line.matchAll(/(?:^|[^\w.])([A-Za-z_]\w*)\s*(?:,\s*[A-Za-z_]\w*\s*)?:?=(?!=)/g)) names.add(m[1]!);
+  const hit = memo.get(filePath);
+  if (hit) return hit;
+  const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/);
+  const facts = goSourceFacts(lines);
+  let names = facts?.assertionBindings;
+  if (!names) {
+    const bindings = new Set<string>();
+    for (const line of lines ?? []) {
+      if (!line.includes('.(') || line.length > 10_000) continue;
+      for (const m of line.matchAll(/(?:^|[^\w.])([A-Za-z_]\w*)\s*(?:,\s*[A-Za-z_]\w*\s*)?:?=(?!=)/g)) bindings.add(m[1]!);
+    }
+    names = bindings;
+    if (facts) facts.assertionBindings = names;
   }
   memo.set(filePath, names);
   return names;
