@@ -6,6 +6,7 @@ import { LRUCache } from '../resolution/lru-cache';
 import { safeJsonParse } from '../utils';
 import { columns, PREREQUISITE_REFERENCES, type ReplayWork } from './replay-facts';
 import { hasReplayReferenceGroups, planReplayReferenceGroups, type ReplayGroupAdmission, type ReplayReferenceGroup } from './replay-reference-groups';
+import type { OverlayReferenceInput } from './overlay-reference-dependencies';
 
 export interface ReplayReferenceWindow {
   rows: UnresolvedReference[];
@@ -93,6 +94,11 @@ function denseOrder(db: SqliteDatabase, admission: ReplayGroupAdmission, sealed:
   const put = stores.map(schema => db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
     SELECT ?, ${REFERENCE_FIELDS}, ?, ? FROM ${schema}.raw_unresolved_refs WHERE file_path = ? AND id = ?`));
   return {
+    input(id: number): OverlayReferenceInput | undefined {
+      const file = runs[locate(runs, id)];
+      if (!file || file.first > id) return undefined;
+      return { local: file.local === 1, path: file.path, rawId: file.rawFirst + id - file.first };
+    },
     write(id: number, status: 'pending' | 'failed', tail: string): number | 'retained' {
       const file = runs[locate(runs, id)];
       if (!file || file.first > id) return 0;
@@ -132,6 +138,12 @@ export class ReplayReferences {
   private populated = false;
   private materialized = false;
   private denseScheduled = false;
+  private observedInput?: (id: number) => OverlayReferenceInput | undefined;
+
+  overlayInput(ref: UnresolvedRef): OverlayReferenceInput | undefined {
+    const input = ref.rowId === undefined ? undefined : this.observedInput?.(ref.rowId);
+    return input?.path === ref.filePath ? input : undefined;
+  }
 
   constructor(private readonly db: SqliteDatabase, private readonly work?: ReplayWork,
     private readonly admission?: ReplayGroupAdmission) {
@@ -250,8 +262,14 @@ export class ReplayReferences {
     if (postExtractStart !== undefined) this.stagePostExtractReferences(appended);
     const appendedPrerequisites = dense && postExtractStart !== undefined ? db.prepare(`SELECT count(*) AS n
       FROM temp.replay_post_extract_refs WHERE reference_kind IN (${PREREQUISITE_REFERENCES})`).get().n : 0;
-    let groups = dense && groupProof && planReplayReferenceGroups(
+    const groupPlan = dense && groupProof && planReplayReferenceGroups(
       db, groupProof.batchSize, groupProof.verify, this.work, appendedPrerequisites, groupProof.hasPriorOverlay);
+    this.observedInput = canStream && dense ? id => {
+      const input = dense.input(id);
+      const affected = groupPlan && groupPlan.affected;
+      return input && (input.local || affected?.(input.path, input.rawId)) ? input : undefined;
+    } : undefined;
+    let groups = groupPlan ? groupPlan.groups : undefined;
     if (groups?.length && !this.admission!.prepare(groups)) groups = undefined;
     const planned = groups?.reduce((sum, group) => sum + group.last - group.first + 1, 0) ?? 0;
     if (this.work) {

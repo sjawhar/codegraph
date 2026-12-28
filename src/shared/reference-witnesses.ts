@@ -32,6 +32,12 @@ export interface ReferenceOutcome {
   nameTail?: string;
 }
 
+export interface ReplayWitnessCapture {
+  accepts(ref: UnresolvedRef): boolean;
+  record(ref: UnresolvedRef, outcome: ReferenceOutcome, probes: string, matchesBase: boolean): void;
+  flush(): void;
+}
+
 type Probe = readonly [method: string, args: unknown[]];
 interface Capture {
   probes: Map<string, string>;
@@ -70,7 +76,7 @@ export class ReferenceWitnesses {
   private reportAfter = 50_000;
 
   constructor(private readonly db: SqliteDatabase, readonly mode: 'capture' | 'reuse', effectiveCeiling = AMBIGUOUS_NAME_CEILING,
-    captureGroupOccurrences = false) {
+    captureGroupOccurrences = false, private readonly replayCapture?: ReplayWitnessCapture) {
     if (mode === 'capture') {
       db.exec(`CREATE TABLE reference_witness_version (version INTEGER PRIMARY KEY, ambiguity_ceiling TEXT NOT NULL);
         CREATE TABLE reference_witness (key TEXT PRIMARY KEY, outcome TEXT NOT NULL, probes TEXT NOT NULL) WITHOUT ROWID;`);
@@ -93,6 +99,10 @@ export class ReferenceWitnesses {
 
   get canReuse(): boolean {
     return this.get !== undefined;
+  }
+
+  canCapture(ref: UnresolvedRef): boolean {
+    return this.mode === 'capture' || this.replayCapture?.accepts(ref) === true;
   }
   note(reason: string): void {
     const counts = this.diagnostics;
@@ -200,9 +210,17 @@ export class ReferenceWitnesses {
       if (capture.complete) {
         const { result, nameTail } = outcome;
         const stored = result && { ...result, original: { ...result.original, rowId: undefined } };
-        this.rows.push([refKey(ref, candidates), JSON.stringify({ result: stored, nameTail }), JSON.stringify([...capture.probes]),
-          this.putGroupOccurrence && (ref.language === 'go' || ref.language === 'typescript' ||
-            ref.language === 'javascript' || ref.language === 'python') ? ref.rowId : undefined]);
+        const key = refKey(ref, candidates);
+        const serialized = JSON.stringify({ result: stored, nameTail });
+        const probes = JSON.stringify([...capture.probes]);
+        if (this.mode === 'capture') {
+          this.rows.push([key, serialized, probes,
+            this.putGroupOccurrence && (ref.language === 'go' || ref.language === 'typescript' ||
+              ref.language === 'javascript' || ref.language === 'python') ? ref.rowId : undefined]);
+        } else if (this.replayCapture) {
+          const base = this.get?.get(key);
+          this.replayCapture.record(ref, outcome, probes, base?.outcome === serialized && base?.probes === probes);
+        }
       }
       this.note(capture.complete ? 'stored' : capture.unsupported ?? 'unstable probes');
       return outcome;
@@ -257,6 +275,7 @@ export class ReferenceWitnesses {
   }
 
   flush(): void {
+    this.replayCapture?.flush();
     if (this.put && this.rows.length > 0) {
       const put = this.put;
       this.db.transaction(() => {

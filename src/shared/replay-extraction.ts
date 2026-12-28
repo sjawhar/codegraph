@@ -4,16 +4,22 @@ import type { ExtractionSelection } from '../extraction';
 import type { Language } from '../types';
 import { columns } from './replay-facts';
 
-const PROOF = 'raw_extraction_reuse_v1';
+export const EXTRACTION_RECEIPT = 'raw_extraction_reuse_v1';
 const FACTS = ['nodes', 'edges', 'unresolved_refs', 'object_members'] as const;
 const BOUNDS = FACTS.flatMap(table => [`${table}_after`, `${table}_through`]);
-const createProof = `CREATE TABLE main.${PROOF} (
+const createProof = `CREATE TABLE main.${EXTRACTION_RECEIPT} (
   path TEXT PRIMARY KEY, digest TEXT NOT NULL, signature TEXT NOT NULL,
   ${BOUNDS.map(name => `${name} INTEGER NOT NULL`).join(', ')}
 ) WITHOUT ROWID`;
 
 function hasProof(db: SqliteDatabase, schema: 'prior_overlay' | 'extracted'): boolean {
-  return db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`).get(PROOF) !== undefined;
+  return db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`).get(EXTRACTION_RECEIPT) !== undefined;
+}
+
+export function attachImmutablePriorOverlay(db: SqliteDatabase, overlayPath: string): void {
+  const url = pathToFileURL(overlayPath);
+  url.search = '?mode=ro&immutable=1';
+  db.prepare('ATTACH DATABASE ? AS prior_overlay').run(url.href);
 }
 
 export function replayExtractionSelection(
@@ -27,7 +33,7 @@ export function replayExtractionSelection(
   // file writes its facts. Capture the bounds with rowid seeks at that boundary.
   const end = db.prepare(`SELECT ${FACTS.map(table =>
     `COALESCE((SELECT rowid FROM main.${table} ORDER BY rowid DESC LIMIT 1), 0) AS ${table}`).join(', ')}`);
-  const put = db.prepare(`INSERT INTO main.${PROOF} VALUES (?, ?, ?, ${BOUNDS.map(() => '?').join(', ')})`);
+  const put = db.prepare(`INSERT INTO main.${EXTRACTION_RECEIPT} VALUES (?, ?, ?, ${BOUNDS.map(() => '?').join(', ')})`);
   let before = end.get();
   const onFileStored = (file: string, language: Language, clean: boolean) => {
     const after = end.get();
@@ -39,12 +45,10 @@ export function replayExtractionSelection(
   };
   if (!previousOverlayPath) return { onFileStored };
 
-  const url = pathToFileURL(previousOverlayPath);
-  url.search = '?mode=ro&immutable=1';
-  db.prepare('ATTACH DATABASE ? AS prior_overlay').run(url.href);
+  attachImmutablePriorOverlay(db, previousOverlayPath);
   if (!hasProof(db, 'prior_overlay')) return { onFileStored };
 
-  const lookup = db.prepare(`SELECT p.*, f.node_count FROM prior_overlay.${PROOF} p
+  const lookup = db.prepare(`SELECT p.*, f.node_count FROM prior_overlay.${EXTRACTION_RECEIPT} p
     JOIN prior_overlay.raw_files f ON f.path = p.path
     WHERE p.path = ? AND p.digest = ? AND p.signature = ?`);
   const copyFile = db.prepare(`INSERT INTO main.files
@@ -94,5 +98,7 @@ export function seedReplayExtraction(db: SqliteDatabase): void {
     db.exec(`CREATE TABLE main.raw_${table} (${declarations.join(', ')});
       INSERT INTO main.raw_${table} SELECT ${table === 'nodes' ? 'rowid, ' : ''}${names} FROM extracted.${table} ORDER BY rowid`);
   }
-  if (hasProof(db, 'extracted')) db.exec(`${createProof}; INSERT INTO main.${PROOF} SELECT * FROM extracted.${PROOF}`);
+  if (hasProof(db, 'extracted')) {
+    db.exec(`${createProof}; INSERT INTO main.${EXTRACTION_RECEIPT} SELECT * FROM extracted.${EXTRACTION_RECEIPT}`);
+  }
 }

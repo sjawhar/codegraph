@@ -447,6 +447,127 @@ test.runIf(process.platform === 'linux').each([
   }));
 });
 
+async function syncWithOverlayWork(checkout: SharedCheckout, generation: string) {
+  const work: replay.OverlayReplay['replayWork'][] = [];
+  const run = replay.replayOverlay;
+  const observe = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await run({ ...options, measureReplayWork: true });
+    work.push(result.replayWork);
+    return result;
+  });
+  try { expect(await syncShared(checkout)).toBe(generation); } finally { observe.mockRestore(); }
+  expect(work).toHaveLength(1);
+  return work[0]!;
+}
+
+function goCallTargets(db: SqliteDatabase, file: string) {
+  return db.prepare(`SELECT t.id, t.name FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+    WHERE s.file_path = ? AND e.kind = 'calls' ORDER BY e.line`).all(file);
+}
+
+test.runIf(process.platform === 'linux')('seeks a published local negative call without visiting unrelated overlay producers', async () => {
+  const visits = [];
+  const contact = [['name', 'laterProvider']] as const;
+  for (const count of [4, 64]) {
+    const { checkout, generation } = await fixture(0, 'independent files', {
+      'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+    });
+    write(checkout.root, 'reader.go', 'package contacts\nfunc reader() { laterProvider() }\n');
+    expect(await syncShared(checkout)).toBe(generation);
+    const first = openSharedIndex(checkout, 'verify').connection;
+    if (!first) throw new Error('The first overlay did not open');
+    try {
+      const oldDb = first.getDb();
+      const rawId = (db: SqliteDatabase) => db.prepare(`SELECT id FROM main.raw_unresolved_refs
+        WHERE file_path = 'reader.go' AND reference_name = 'laterProvider'`).get().id;
+      const initialRawId = rawId(oldDb);
+      const background = Array.from({ length: count }, (_, i) => `  unrelatedMissing${i}()`);
+      write(checkout.root, 'a-background.go', ['package contacts', 'func background() {', ...background, '}', ''].join('\n'));
+      expect(await syncShared(checkout)).toBe(generation);
+      const prior = openSharedIndex(checkout, 'verify').connection;
+      if (!prior) throw new Error('The grown overlay did not open');
+      try {
+        const priorDb = prior.getDb();
+        expect(rawId(priorDb)).not.toBe(initialRawId);
+        expect(priorDb.prepare(`SELECT count(*) AS n FROM main.raw_unresolved_refs
+          WHERE file_path = 'a-background.go' AND reference_kind = 'calls'`).get().n).toBe(count);
+        expect(priorDb.prepare(`SELECT status FROM unresolved_refs
+          WHERE file_path = 'reader.go' AND reference_name = 'laterProvider'`).all()).toEqual([{ status: 'failed' }]);
+        await expectFreshRows(checkout, graphRows(priorDb));
+
+        write(checkout.root, 'provider.go', 'package contacts\nfunc laterProvider() {}\n');
+        const work = await syncWithOverlayWork(checkout, generation);
+        expect(goCallTargets(priorDb, 'reader.go')).toEqual([]);
+        expect(goCallTargets(oldDb, 'reader.go')).toEqual([]);
+        await expectFreshRows(checkout, inspectOverlay(checkout, generation, 3, db => {
+          expect(goCallTargets(db, 'reader.go')).toEqual([expect.objectContaining({ name: 'laterProvider' })]);
+          return graphRows(db);
+        }));
+
+        expect(work.overlayAffectedReferences).toMatchObject({ postingsVisited: 1, producers: 1 });
+        const selected = referenceGroups.seekOverlayReferenceProducers(priorDb, contact);
+        const extraction = priorDb.prepare(`SELECT digest, signature FROM main.raw_extraction_reuse_v1 WHERE path = 'reader.go'`).get();
+        expect(selected.producers).toEqual([expect.objectContaining({
+          identity: { origin: 'local', path: 'reader.go', ordinal: 1, ...extraction }, outcome: 'failed',
+        })]);
+        expect(selected.postingsVisited).toBe(1);
+        expect(referenceGroups.seekOverlayReferenceProducers(oldDb, contact).producers).toEqual(selected.producers);
+        expect(referenceGroups.seekOverlayReferenceProducers(priorDb, [['name', 'neverLookedUp']]))
+          .toMatchObject({ producers: [], postingsVisited: 0, fallback: 'incomplete-overlay-proof' });
+        visits.push(selected.postingsVisited);
+      } finally { prior.close(); }
+    } finally { first.close(); }
+  }
+  expect(visits).toEqual([1, 1]);
+}, 90_000);
+
+test.runIf(process.platform === 'linux')('seeks the new target dependency of a published inherited producer', async () => {
+  const { checkout, generation } = await fixture(0, 'independent files', {
+    'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+    'client.go': 'package contacts\nfunc reader() { editedTarget() }\n',
+  });
+  const rawId = inspectOverlay(checkout, generation, 0, db => {
+    expect(goCallTargets(db, 'client.go')).toEqual([]);
+    expect(db.prepare(`SELECT status FROM unresolved_refs
+      WHERE file_path = 'client.go' AND reference_name = 'editedTarget'`).all()).toEqual([{ status: 'failed' }]);
+    return db.prepare(`SELECT id FROM base.raw_unresolved_refs
+      WHERE file_path = 'client.go' AND reference_name = 'editedTarget'`).get().id;
+  });
+  write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
+  expect(await syncShared(checkout)).toBe(generation);
+  const prior = openSharedIndex(checkout, 'verify').connection;
+  if (!prior) throw new Error('The resolved overlay did not open');
+  try {
+    const priorDb = prior.getDb();
+    const targets = goCallTargets(priorDb, 'client.go');
+    expect(targets).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
+    const key = [['node', targets[0]!.id]] as const;
+    expect(referenceGroups.seekAffectedReferenceProducers(priorDb, key).producers).toEqual([]);
+    await expectFreshRows(checkout, graphRows(priorDb));
+
+    write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
+    const work = await syncWithOverlayWork(checkout, generation);
+    expect(goCallTargets(priorDb, 'client.go')).toEqual(targets);
+    await expectFreshRows(checkout, inspectOverlay(checkout, generation, 1, db => {
+      expect(goCallTargets(db, 'client.go')).toEqual([]);
+      expect(db.prepare(`SELECT status FROM unresolved_refs
+        WHERE file_path = 'client.go' AND reference_name = 'editedTarget'`).all()).toEqual([{ status: 'failed' }]);
+      return graphRows(db);
+    }));
+
+    expect(work.overlayAffectedReferences).toMatchObject({ producers: 1 });
+    const selected = referenceGroups.seekOverlayReferenceProducers(priorDb, key);
+    expect(selected.postingsVisited).toBe(1);
+    expect(selected.producers).toEqual([expect.objectContaining({
+      identity: { origin: 'base', path: 'client.go', rawId }, outcome: 'resolved', targetNodeId: targets[0]!.id,
+    })]);
+    inspectOverlay(checkout, generation, 1, db => {
+      expect(referenceGroups.seekOverlayReferenceProducers(db, key))
+        .toMatchObject({ producers: [], postingsVisited: 0, fallback: 'incomplete-overlay-proof' });
+    });
+  } finally { prior.close(); }
+});
+
 function pythonTargets(db: SqliteDatabase, filePattern: string, kind = 'calls') {
   return db.prepare(`SELECT s.file_path AS file, t.file_path AS target, t.name AS name
     FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target

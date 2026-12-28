@@ -11,7 +11,7 @@ import type { Language } from '../types';
 import { attachImmutableBase } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
-import { replayExtractionSelection } from './replay-extraction';
+import { attachImmutablePriorOverlay, replayExtractionSelection } from './replay-extraction';
 import { sealReplay, seedReplay, snapshotReplay } from './replay-sparse';
 import { authorizedSourceScan, digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapshot';
 import { SharedIndexError } from './store';
@@ -22,6 +22,7 @@ import { ReplayGroupAdmission } from './replay-reference-groups';
 import { registerSourceReceiptCheck } from './reference-source-receipts';
 import { ReplayReferences, type ReplayReferenceWrites } from './replay-references';
 import { replayGoFuncFieldSynthesis } from './go-func-field-replay';
+import { OverlayReferenceCapture, seekPreviousOverlayReferences } from './overlay-reference-dependencies';
 
 export interface ReplayOverlayOptions {
   checkoutRoot: string;
@@ -161,10 +162,17 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       fs.unlinkSync(extractedPath);
     }
     const references = new ReplayReferences(logicalDb, work, groups);
+    const overlayCapture = options.forceExactReplay ? undefined
+      : new OverlayReferenceCapture(logicalDb, ref => references.overlayInput(ref));
+    if (work.grouped && work.measured && options.previousOverlayPath) {
+      attachImmutablePriorOverlay(db, options.previousOverlayPath);
+      try { work.overlayAffectedReferences = seekPreviousOverlayReferences(logicalDb); }
+      finally { db.exec('DETACH DATABASE prior_overlay'); }
+    }
     const queries = new QueryBuilder(logicalDb, false, true);
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
-    const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse');
+    const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false, overlayCapture);
     if (!options.forceExactReplay) {
       resolver.referenceWitnesses = referenceWitnesses;
       resolver.goFuncFieldSynthesis = replayGoFuncFieldSynthesis(logicalDb, work.goFuncField);
@@ -206,6 +214,10 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
         affectedReferencePostingsVisited: work.affectedReferences.postingsVisited,
         affectedReferenceProducers: work.affectedReferences.producers,
         affectedReferenceFallback: Number(work.affectedReferences.fallback !== null),
+      } : {}),
+      ...(work.overlayAffectedReferences ? {
+        overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
+        overlayReferenceProducers: work.overlayAffectedReferences.producers,
       } : {}),
       goFuncFieldReused: Number(work.goFuncField.result === 'reused'),
       goFuncFieldChecks: work.goFuncField.checks,

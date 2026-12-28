@@ -3113,7 +3113,7 @@ export class ReferenceResolver {
     }
     witnesses.stats.resolved++;
     if (exactReason) witnesses.note(exactReason);
-    if (!eligible || witnesses.mode !== 'capture') return resolve();
+    if (!eligible || !witnesses.canCapture(ref)) return resolve();
     const ambientDeclaration = (id: string) => {
       const answer = ambientModuleDeclarations(effective).get(id);
       witnesses.observe('ambientInputs', [], this.fingerprintAmbientInputs());

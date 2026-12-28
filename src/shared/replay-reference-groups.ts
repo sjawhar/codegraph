@@ -5,6 +5,8 @@ import type { ReferencePhase } from './resolution-producers';
 import { selectReferenceGroupChecks } from './reference-source-receipts';
 import type { GroupContact } from './reference-group-dependencies';
 
+export { seekOverlayReferenceProducers } from './overlay-reference-dependencies';
+
 export interface ReplayReferenceGroup {
   phase: ReferencePhase;
   batch: number;
@@ -443,15 +445,20 @@ function referenceGroupSlicer(db: SqliteDatabase, batchSize: number, ranked: boo
   };
 }
 
+interface ReplayReferenceGroupPlan {
+  groups: ReplayReferenceGroup[];
+  affected?: (path: string, rawId: number) => boolean;
+}
+
 export function planReplayReferenceGroups(
   db: SqliteDatabase, batchSize: number, verify: (probe: string, digest: string) => boolean, work?: ReplayWork,
   appendedPrerequisites = 0, hasPriorOverlay = false,
-): ReplayReferenceGroup[] {
+): ReplayReferenceGroupPlan {
   const rejected = work?.groupRejections;
   const groups: ReplayReferenceGroup[] = [];
   const excluded = db.prepare(`SELECT 1 FROM main.raw_nodes n CROSS JOIN temp.replay_path p
       ON p.path = n.file_path WHERE p.changed = 0 LIMIT 1`).get();
-  if (excluded) return groups;
+  if (excluded) return { groups };
   db.exec(`
     CREATE TEMP TABLE replay_group_contact_changes (kind TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (kind, key)) WITHOUT ROWID;
     WITH paths AS (
@@ -653,5 +660,11 @@ export function planReplayReferenceGroups(
       }
     }
   }
-  return groups;
+  return {
+    groups,
+    affected: contactRanges && ((path, rawId) => {
+      const ranges = contactRanges.get(path);
+      return ranges !== undefined && rangeAt(ranges, rawId) !== undefined;
+    }),
+  };
 }
