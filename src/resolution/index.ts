@@ -2952,6 +2952,10 @@ export class ReferenceResolver {
       this.frameworks.every(framework => !framework.postExtract && !framework.crossFileNodes);
   }
 
+  canExecuteTransitiveReferences(): boolean {
+    return this.canExecuteAffectedReferences() && this.plainTypeScriptScope() && this.frameworksFor('typescript').length === 0;
+  }
+
   private plainPythonScope(): boolean {
     return this.frameworksFor('python').length === 0 && this.manualMockNames() === null;
   }
@@ -3020,6 +3024,10 @@ export class ReferenceResolver {
         if (typeof args[0] !== 'string' || (args[1] != null && typeof args[1] !== 'string')) return false;
         result = this.context.getGoPackageDir?.(args[0], args[1] ?? undefined);
         break;
+      case 'fileExists':
+        if (args.length !== 1 || typeof args[0] !== 'string') return false;
+        result = this.isIndexedFile(args[0]) || this.context.fileExists(args[0]);
+        break;
       case 'readFile':
       case 'getFileLines':
       case 'getImportMappings':
@@ -3066,7 +3074,9 @@ export class ReferenceResolver {
       ref.language === 'tsx' || ref.language === 'jsx' || plainPython;
     const scopedKind = ref.referenceKind === 'calls' ||
       plainPython && ref.referenceKind === 'imports' ||
-      ref.language === 'go' && (ref.referenceKind === 'references' || ref.referenceKind === 'function_ref');
+      ref.language === 'go' && (ref.referenceKind === 'references' || ref.referenceKind === 'function_ref') ||
+      ref.language === 'typescript' && witnesses.canCapturePhaseReferences && (ref.referenceKind === 'imports' || ref.referenceKind === 'extends' ||
+        ref.referenceKind === 'references');
     const exactReason = !scopedKind ? 'reference kind' : !scopedLanguage ? 'language'
       : this.mocklessContextFor(ref, base) !== null ? 'manual mock view' : undefined;
     const eligible = exactReason === undefined;
@@ -3695,6 +3705,7 @@ export class ReferenceResolver {
     // the remaining kinds. The disjoint filters let us prefetch across the
     // phase boundary before cleanup without re-reading the current batch.
     let prerequisites = true;
+    const phaseBarrier = referenceFeed?.phaseBarrier;
     let afterRowId = 0;
     // Was the batch read last past the prerequisites?
     let readDependents = false;
@@ -3729,10 +3740,8 @@ export class ReferenceResolver {
       // enumeration yields the following batch (keyset — OFFSET re-walked the
       // accumulated failed prefix every read, 54.6s at kernel scale, §7a.2).
       tLp = Date.now();
-      const nextWindow = readNextBatch();
-      const nextBatch = nextWindow.rows;
+      let nextWindow = phaseBarrier ? undefined : readNextBatch();
       lp('read', tLp);
-      const nextIsDependents = readDependents;
 
       // Past the prerequisites a batch makes no edge resolving reads (see
       // RESOLUTION_READ_EDGE_KINDS below), so the next one can queue behind it
@@ -3742,8 +3751,8 @@ export class ReferenceResolver {
       // are in. Not when the workers' connections are due for a recycle, which
       // needs them idle.
       let nextInFlight: InFlight | null = null;
-      if (batchIsDependents && inFlight.mode === 'pool' && nextBatch.length > 0 && batchesSinceRecycle + 1 < RECYCLE_EVERY_BATCHES) {
-        const ahead = beginBatch(nextBatch);
+      if (batchIsDependents && inFlight.mode === 'pool' && nextWindow?.rows.length && batchesSinceRecycle + 1 < RECYCLE_EVERY_BATCHES) {
+        const ahead = beginBatch(nextWindow.rows);
         if (ahead.mode === 'pool') nextInFlight = ahead;
       }
 
@@ -3840,9 +3849,10 @@ export class ReferenceResolver {
         this.resolutionProducers || window.groups.some(group => group.edgeStart !== null) ? [] : undefined;
       const edges = this.createEdges(result.resolved, producerOrdinals);
       lp('createEdges', tLp);
+      phaseBarrier?.beforeLink(phase, edges);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
-      else if (!nextInFlight && nextWindow.population > 0) nextInFlight = beginBatch(nextBatch);
+      else if (!nextInFlight && nextWindow?.population) nextInFlight = beginBatch(nextWindow.rows);
       tLp = Date.now();
       let edgeStart = 0;
       const insertThrough = async (end: number) => {
@@ -3858,8 +3868,8 @@ export class ReferenceResolver {
         }
         edgeStart = end;
       };
-      let grouped = 0;
-      let groupedFailed = 0;
+      let groupedFailed = window.retained?.failed ?? 0;
+      let grouped = (window.retained?.resolved ?? 0) + groupedFailed;
       for (const group of window.groups) {
         if (group.batch !== batchOrdinal || !referenceFeed?.admit) {
           throw new Error('A proven reference group reached the wrong linking batch');
@@ -3873,11 +3883,16 @@ export class ReferenceResolver {
           await insertThrough(split);
         }
         referenceFeed.admit(group);
-        grouped += group.last - group.first + 1;
+        grouped += group.population ?? group.last - group.first + 1;
         groupedFailed += group.failed;
       }
       await insertThrough(edges.length);
       lp('insertEdges', tLp);
+      // An affected window's producer set depends on the edges just admitted.
+      phaseBarrier?.afterLink(phase);
+      nextWindow ??= readNextBatch();
+      const nextBatch = nextWindow.rows;
+      const nextIsDependents = readDependents;
 
       // NOW fan the next batch out (if not already) — workers see exactly the
       // edge state the sequential baseline would (every batch ≤ this one

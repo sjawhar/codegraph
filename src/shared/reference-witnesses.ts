@@ -16,6 +16,9 @@ const CONTEXT_PROBES: Readonly<Record<string, true>> = {
   getNodesByQualifiedName: true, getNodeById: true, getNodesByKind: true, getNodeNamesOfKinds: true,
   getMethodMatches: true, isAbsentName: true, getExportedNodesInFile: true, fileHasExportedNode: true,
   getGoPackageDir: true,
+  getSuperclassNodes: true,
+  getProjectRoot: true,
+  isOutOfRepoImport: true,
   isIndexedFile: true, fileExists: true, readFile: true, getFileLines: true, scanFile: true, fileContains: true,
   getImportMappings: true, getReExports: true, getWorkspacePackages: true,
 };
@@ -99,6 +102,10 @@ export class ReferenceWitnesses {
 
   get canReuse(): boolean {
     return this.get !== undefined;
+  }
+
+  get canCapturePhaseReferences(): boolean {
+    return this.putGroupOccurrence !== undefined;
   }
 
   canCapture(ref: UnresolvedRef): boolean {
@@ -196,7 +203,9 @@ export class ReferenceWitnesses {
           if (key === 'rememberNode' || key === 'resolveImport' || key === 'resolveModuleFile') {
             return (fn as (...args: never[]) => unknown)(...args);
           }
-          if (!Object.hasOwn(CONTEXT_PROBES, key)) this.invalidate(key);
+          if (!Object.hasOwn(CONTEXT_PROBES, key) ||
+              (key === 'getProjectRoot' || key === 'getSuperclassNodes' || key === 'isOutOfRepoImport') &&
+                ref.language !== 'typescript') this.invalidate(key);
           const answer = (fn as (...args: never[]) => unknown)(...args);
           if (key === 'getWorkspacePackages' && answer !== null) this.invalidate();
           this.observe(parkingBase ? `base:${key}` : key, args, answer);
@@ -207,6 +216,10 @@ export class ReferenceWitnesses {
     try {
       const lookup = wrap(context, false);
       const outcome = run(lookup, base ? wrap(base, true) : lookup);
+      if (process.env.CODEGRAPH_INSPECT_TRANSITIVE === '1' && this.mode === 'capture' && ref.filePath !== 'background.ts') {
+        console.error('[transitive-probes]', ref.filePath, ref.referenceName, ref.referenceKind,
+          capture.complete, capture.unsupported, [...capture.probes.keys()]);
+      }
       if (capture.complete) {
         const { result, nameTail } = outcome;
         const stored = result && { ...result, original: { ...result.original, rowId: undefined } };
@@ -252,6 +265,8 @@ export class ReferenceWitnesses {
         if (!Array.isArray(step) || step.length !== 2 || typeof step[0] !== 'string' || !Array.isArray(step[1])) return this.reject();
         const [method, args] = step;
         const contextMethod = method.startsWith('base:') ? method.slice(5) : method;
+        if (contextMethod === 'getProjectRoot' || contextMethod === 'getSuperclassNodes' ||
+            contextMethod === 'isOutOfRepoImport') return this.reject();
         if (!Object.hasOwn(CONTEXT_PROBES, contextMethod) &&
           method !== 'nodeById' && method !== 'knownName' && method !== 'ambientTarget' && method !== 'ambientInputs' &&
           method !== 'frameworkClaim' && method !== 'frameworkOrder' && method !== 'frameworkResult' &&

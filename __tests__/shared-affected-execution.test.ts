@@ -140,7 +140,18 @@ test.runIf(process.platform === 'linux')('executes only affected producers when 
     for (let i = 0; i < count; i++) {
       write(checkout.root, `established${i}.go`, `package affected\nfunc established${i}() {}\n`);
     }
-    expect(await syncShared(checkout)).toBe(generation);
+    const clean = openPublished(checkout);
+    try {
+      const { result, scheduledAllFiles } = await measureSync(checkout, generation, clean.getDb());
+      expect(result.replayWork).toMatchObject({
+        affectedExecution: { result: 'used', producers: 0 },
+        rawReferencePopulation: count + 1,
+        rawReferencesVisited: 0,
+        groupReferencesAdmitted: count + 1,
+      });
+      expect(result.referenceReuse.resolved).toBe(0);
+      expect(scheduledAllFiles).toBe(false);
+    } finally { clean.close(); }
     const before = openPublished(checkout);
     try {
       const db = before.getDb();
@@ -192,6 +203,51 @@ test.runIf(process.platform === 'linux')('executes only affected producers when 
     } finally { before.close(); }
   }
   expect(measured[1]).toEqual(measured[0]);
+}, 90_000);
+
+test.runIf(process.platform === 'linux')('retains unrelated published call targets without settling their producers again', async () => {
+  const samples = [];
+  for (const count of [4, 128]) {
+    const { checkout, generation } = await createCheckout(count);
+    write(checkout.root, 'provider.go', 'package affected\nfunc editedTarget() {}\n');
+    const established = Array.from({ length: count }, (_, i) => ({ path: `established${i}.go` }));
+    for (const [i, file] of established.entries()) {
+      write(checkout.root, file.path, `package affected\nfunc absentBackground${i}() {}\n`);
+    }
+    const backgroundTargets = (db: SqliteDatabase) => db.prepare(`SELECT t.file_path AS path FROM edges e
+      JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE e.kind = 'calls' AND s.file_path = 'background.go' ORDER BY abs(e.id)`).all();
+    expect(await syncShared(checkout)).toBe(generation);
+    const prior = openPublished(checkout);
+    try {
+      const db = prior.getDb();
+      expect(callTargets(db)).toEqual([{ path: 'provider.go' }]);
+      expect(backgroundTargets(db)).toEqual(established);
+      expect(db.prepare('SELECT replacements FROM overlay_keyed_failure_batch').get()).toEqual({ replacements: count + 1 });
+
+      fs.unlinkSync(path.join(checkout.root, 'provider.go'));
+      write(checkout.root, 'replacement.go', 'package affected\nfunc editedTarget() {}\n');
+      const { result, scheduledAllFiles } = await measureSync(checkout, generation, db);
+      const current = openPublished(checkout);
+      try {
+        expect(callTargets(current.getDb())).toEqual([{ path: 'replacement.go' }]);
+        expect(backgroundTargets(current.getDb())).toEqual(established);
+        await expectFresh(checkout, current.getDb());
+      } finally { current.close(); }
+      expect(callTargets(db)).toEqual([{ path: 'provider.go' }]);
+      expect(backgroundTargets(db)).toEqual(established);
+      samples.push({
+        execution: result.replayWork.affectedExecution,
+        exactAttempts: result.referenceReuse.resolved,
+        rawVisits: result.replayWork.rawReferencesVisited,
+        scheduledAllFiles,
+      });
+    } finally { prior.close(); }
+  }
+  const expected = {
+    execution: { result: 'used', producers: 1 }, exactAttempts: 1, rawVisits: 1, scheduledAllFiles: false,
+  };
+  expect(samples, JSON.stringify(samples)).toMatchObject([expected, expected]);
 }, 90_000);
 
 test.runIf(process.platform === 'linux')('keeps exact replay when the base contains prerequisite producers', async () => {

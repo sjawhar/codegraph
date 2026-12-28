@@ -1,6 +1,6 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { referenceNameTail } from '../db/reference-tail';
-import type { Language, UnresolvedReference, EdgeKind } from '../types';
+import type { Language, UnresolvedReference, EdgeKind, Edge } from '../types';
 import type { UnresolvedRef } from '../resolution/types';
 import { LRUCache } from '../resolution/lru-cache';
 import { safeJsonParse } from '../utils';
@@ -8,12 +8,14 @@ import { columns, PREREQUISITE_REFERENCES, type ReplayWork } from './replay-fact
 import { hasReplayReferenceGroups, planReplayReferenceGroups, type ReplayGroupAdmission, type ReplayReferenceGroup } from './replay-reference-groups';
 import type { OverlayReferenceInput } from './overlay-reference-dependencies';
 import type { AffectedExecution } from './replay-affected-references';
+import type { ReferencePhase } from './resolution-producers';
 
 export interface ReplayReferenceWindow {
   rows: UnresolvedReference[];
   groups: ReplayReferenceGroup[];
   population: number;
   cursor: number;
+  retained?: { resolved: number; failed: number };
 }
 
 export interface ReplayReferenceWrites {
@@ -30,6 +32,10 @@ export interface ReplayReferenceFeed {
   hasNodeName?(name: string): boolean;
   readWindow?(after: number, limit: number, prerequisites: boolean): ReplayReferenceWindow;
   admit?(group: ReplayReferenceGroup): void;
+  phaseBarrier?: {
+    beforeLink(phase: ReferencePhase, edges: readonly Edge[]): void;
+    afterLink(phase: ReferencePhase): void;
+  };
   persist(unresolved: readonly UnresolvedRef[], deferredIds: ReadonlySet<number>): number;
   writes: ReplayReferenceWrites;
 }
@@ -43,9 +49,9 @@ interface ReferenceFileRun {
   rawFirst: number;
 }
 
-const REFERENCE_FIELDS = 'from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language';
+export const REFERENCE_FIELDS = 'from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language';
 
-function referenceFromRow(row: Record<string, unknown>): UnresolvedReference {
+export function referenceFromRow(row: Record<string, unknown>): UnresolvedReference {
   return {
     rowId: row.id as number, fromNodeId: row.from_node_id as string, referenceName: row.reference_name as string,
     referenceKind: row.reference_kind as EdgeKind, line: row.line as number, column: row.col as number,

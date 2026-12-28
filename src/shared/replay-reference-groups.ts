@@ -18,6 +18,7 @@ export interface ReplayReferenceGroup {
   edgeStart: number | null;
   edgeEnd: number | null;
   failed: number;
+  population?: number;
 }
 
 const REFERENCE_PAGE_SIZE = 4096;
@@ -128,7 +129,12 @@ export class ReplayGroupAdmission {
       range.offset = group.first - group.rawStart;
     }
     this.work.groupsAdmitted++;
-    this.work.groupReferencesAdmitted += group.last - group.first + 1;
+    this.work.groupReferencesAdmitted += group.population ?? group.last - group.first + 1;
+  }
+
+  retainFailureRanges(ranges: readonly { first: number; last: number }[]): void {
+    this.activeReferences.push(...ranges.map(range => ({ ...range, offset: 0 })));
+    if (!prepareRanges(this.activeReferences)) throw new Error('Overlapping inherited failure ranges');
   }
 
   withdrawEdge(id: number): void {

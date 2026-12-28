@@ -4,6 +4,7 @@ import { createYielder, type MaybeYield } from '../resolution/cooperative-yield'
 import { witnessedGroupContacts, type GroupContact } from './reference-group-dependencies';
 import { PREREQUISITE_REFERENCES } from './replay-facts';
 import type { ReferencePhase } from './resolution-producers';
+import { sealPhaseReferenceProof } from './phase-reference-proof';
 
 interface Occurrence {
   source: string;
@@ -396,6 +397,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
       EXISTS (SELECT 1 FROM reference_producer_coverage WHERE population = @population AND covered = @population) AND
       NOT EXISTS (SELECT 1 FROM resolution_post_extract_refs) AND
       NOT EXISTS (SELECT 1 FROM resolution_post_extract_removed)`).run({ population: keyedFailures });
+  sealPhaseReferenceProof(db);
   // A base is sealed read-only. Mutation tests and offline maintenance must
   // not leave a trusted group after REPLACE, which can suppress DELETE triggers.
   db.exec(`CREATE TRIGGER reference_group_witness_deleted AFTER DELETE ON reference_witness BEGIN
