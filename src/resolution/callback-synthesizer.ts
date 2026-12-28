@@ -33,7 +33,7 @@ import { cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
 import { cppTemplateArgumentEdges } from './cpp-template-instantiations';
 import { goframeRouteEdges } from './goframe-synthesizer';
 import { goFuncFieldEdges } from './go-func-field-synthesizer';
-import { GoFuncFieldCapture } from './go-func-field-inputs';
+import { GoFuncFieldCapture, type GoFuncFieldProof } from './go-func-field-inputs';
 import { expoRouterReturnEdges } from './expo-router-synthesizer';
 import { nextLinkEdges, nextProxyEdges } from './next-router-synthesizer';
 import { constAliasEdges, hasConstAliasShape } from './const-alias-synthesizer';
@@ -5620,6 +5620,7 @@ export async function synthesizeCallbackEdges(
     emit(passesDone);
   };
   let publishGo: (() => void) | undefined;
+  let goFuncFieldProof: GoFuncFieldProof | undefined;
   let allPassesCompleted = true;
   const runPassOnMain = async (i: number): Promise<void> => {
     const pass = SYNTH_PASSES[i]!;
@@ -5637,7 +5638,10 @@ export async function synthesizeCallbackEdges(
     const edges = await pass.run(queries, ctx, yieldToLoop, subProgress, capture);
     passEdges[i] = edges;
     const proof = capture?.proof();
-    if (proof) publishGo = goSynthesis?.seal?.(edges, proof);
+    if (proof) {
+      goFuncFieldProof = proof;
+      publishGo = goSynthesis?.seal?.(edges, proof);
+    }
     await yieldToLoop();
     markPass(pass.name, Date.now() - t0);
   };
@@ -5767,6 +5771,7 @@ export async function synthesizeCallbackEdges(
       passes: SYNTH_PASSES.map(({ name }, i) => ({ name, edges: passEdges[i]! })),
       goMethodContains,
       goImplements: goImpl,
+      goFuncFieldProof,
     }, async () => {
       await yieldToLoop();
       await foldIfOver();

@@ -1,6 +1,8 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { GoFuncFieldProof } from '../resolution/go-func-field-inputs';
 import { EDGE_KINDS, type Edge } from '../types';
 import { startSharedPhase } from './phases';
+import { stageGoFuncFieldDependencies } from './synthesis-dependencies';
 
 // Bump when the receipt format or the proposal selection rules change.
 const VERSION = 1;
@@ -14,6 +16,7 @@ export interface SynthesisRun {
   passes: readonly PassOutput[];
   goMethodContains: readonly Edge[];
   goImplements: readonly Edge[];
+  goFuncFieldProof?: GoFuncFieldProof;
 }
 
 export interface SynthesisProposal {
@@ -67,12 +70,15 @@ export async function sealSynthesisProposals(
         }
       }
     }
+    const sealGoDependencies = run.goFuncFieldProof &&
+      await stageGoFuncFieldDependencies(db, run.goFuncFieldProof, betweenBatches);
     // The base database is fresh and private. A reader may trust a miss only
     // after this final transaction seals both completely written tables.
     db.transaction(() => {
       db.exec('CREATE TABLE main.synthesis_proposal_receipt (version INTEGER NOT NULL, registry TEXT NOT NULL, icu TEXT NOT NULL) STRICT');
       db.prepare('INSERT INTO main.synthesis_proposal_receipt VALUES (?, ?, ?)')
         .run(VERSION, JSON.stringify(run.passes.map(pass => pass.name)), process.versions.icu ?? '');
+      sealGoDependencies?.();
     })();
     sealed = true;
   } catch {
@@ -104,7 +110,7 @@ export function openSynthesisProposalReceipt(
         header[0].icu !== (process.versions.icu ?? '')) return undefined;
     const prepareSeek = (table: string, passes: readonly string[]) => {
       const statement = db.prepare(`SELECT pass_index, ordinal, edge FROM ${schema}.${table}
-        WHERE pair_key = ? ORDER BY pass_index, ordinal`);
+        INDEXED BY sqlite_autoindex_${table}_1 WHERE pair_key = ? ORDER BY pass_index, ordinal`);
       return (source: string, target: string): SynthesisProposal[] | undefined => {
         try {
           const key = synthesisProposalKey(source, target);
