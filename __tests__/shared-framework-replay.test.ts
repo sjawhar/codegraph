@@ -16,7 +16,17 @@ afterEach(() => {
   for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-async function reactFixture() {
+const routeFiles = {
+  'routes.tsx': `function Screen() { return null; }
+export const routes = [{ path: '/new', Component: Screen }];
+`,
+  'router.tsx': `import { createBrowserRouter } from 'react-router-dom';
+import { routes } from './routes';
+export const router = createBrowserRouter(routes);
+`,
+};
+
+async function reactFixture(files: Record<string, string> = {}) {
   const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-framework-replay-'));
   temporary.push(workArea);
   const checkoutRoot = path.join(workArea, 'checkout');
@@ -26,6 +36,7 @@ async function reactFixture() {
   fs.writeFileSync(path.join(checkoutRoot, 'caller.ts'), `function target() { return 1; }
 export function caller() { return target(); }
 `);
+  for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(checkoutRoot, file), source);
   const graph = await CodeGraph.init(checkoutRoot);
   try {
     const built = await graph.indexAll({ captureRawFacts: true, captureReferenceWitnesses: true });
@@ -75,13 +86,7 @@ it('admits a plain call cohort without inserting pending refs when React hooks l
 
 it('switches to physical pending refs before React creates cross-file route refs', async () => {
   const options = await reactFixture();
-  fs.writeFileSync(path.join(options.checkoutRoot, 'routes.tsx'), `function Screen() { return null; }
-export const routes = [{ path: '/new', Component: Screen }];
-`);
-  fs.writeFileSync(path.join(options.checkoutRoot, 'router.tsx'), `import { createBrowserRouter } from 'react-router-dom';
-import { routes } from './routes';
-export const router = createBrowserRouter(routes);
-`);
+  for (const [file, source] of Object.entries(routeFiles)) fs.writeFileSync(path.join(options.checkoutRoot, file), source);
   const folder = capturePhases(options.workArea);
   const result = await replayOverlay({ ...options, added: ['routes.tsx', 'router.tsx'], changed: [], deleted: [], verificationInputs: snapshot(options.checkoutRoot).inputs });
   expect(result.replayWork.groupReferencesAdmitted).toBe(0);
@@ -105,5 +110,20 @@ export const router = createBrowserRouter(routes);
     attachBase(db, options.baseDbPath);
     expect(db.prepare(`SELECT DISTINCT target.name AS name FROM nodes source JOIN edges e ON e.source = source.id
       JOIN nodes target ON target.id = e.target WHERE source.kind = 'route' AND source.name = '/new'`).all()).toContainEqual({ name: 'Screen' });
+  } finally { db.close(); }
+});
+
+it('seals framework-generated reference inputs that are absent from raw extraction', async () => {
+  const { baseDbPath } = await reactFixture(routeFiles);
+  const db = createDatabase(baseDbPath, { readOnly: true }).db;
+  try {
+    const owner = db.prepare("SELECT id FROM nodes WHERE kind = 'route' AND name = '/new'").get()?.id;
+    expect(owner).toBeTypeOf('string');
+    expect(db.prepare('SELECT id FROM raw_unresolved_refs WHERE from_node_id = ?').all(owner)).toEqual([]);
+    expect(db.prepare(`SELECT r.reference_name AS name, r.reference_kind AS kind, r.status, p.outcome
+      FROM resolution_post_extract_refs r JOIN resolution_reference_producers p ON p.raw_id = r.id
+      WHERE r.from_node_id = ? ORDER BY r.id`).all(owner))
+      .toEqual([{ name: 'Screen', kind: 'references', status: 'pending', outcome: 'resolved' }]);
+    expect(db.prepare("SELECT id FROM resolution_post_extract_refs WHERE reference_name = 'target'").all()).toEqual([]);
   } finally { db.close(); }
 });

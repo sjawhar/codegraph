@@ -7,7 +7,7 @@ import { QueryBuilder } from '../src/db/queries';
 import { ResolutionProducers } from '../src/shared/resolution-producers';
 import type { Edge } from '../src/types';
 
-it('records the first inserted occurrence, not later conflicting or final graph payloads', () => {
+it('seals enough payload to recover each edge attempt after its winner changes', () => {
   const area = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-edge-producers-'));
   const connection = DatabaseConnection.initialize(path.join(area, 'base.db'));
   try {
@@ -41,6 +41,24 @@ it('records the first inserted occurrence, not later conflicting or final graph 
       { raw_id: 104, edge_id: null, phase: 'dependent', batch: 7, outcome: 'missing-endpoint', attempt: 3, witness: 'raw' },
       { raw_id: 105, edge_id: edgeIds.get(4), phase: 'dependent', batch: 7, outcome: 'inserted', attempt: 4, witness: 'other' },
       { raw_id: 106, edge_id: edgeIds.get(2), phase: 'dependent', batch: 8, outcome: 'duplicate', attempt: 0, witness: 'first' },
+    ]);
+
+    producers.seal();
+    // Reconstruct from the same immutable data available to a checkout. The
+    // duplicate in batch 8 needs its own prior payload after synthesis changes
+    // the shared winner. The attempt at line 3 has no winning row at all.
+    expect(db.prepare(`SELECT a.raw_id, COALESCE(x.target, b.target) AS target,
+      COALESCE(x.line, b.line) AS line,
+      json_extract(CASE WHEN x.phase IS NULL THEN b.metadata ELSE x.metadata END, '$.witness') AS witness
+      FROM resolution_edge_admission a
+      LEFT JOIN resolution_edge_exceptions x ON x.phase = a.phase AND x.batch = a.batch AND x.attempt = a.attempt
+      LEFT JOIN edges b ON b.id = a.edge_id ORDER BY a.raw_id`).all()).toEqual([
+      { raw_id: 101, target: 'target', line: 1, witness: 'blocked by raw' },
+      { raw_id: 102, target: 'target', line: 2, witness: 'first' },
+      { raw_id: 103, target: 'target', line: 2, witness: 'second' },
+      { raw_id: 104, target: 'missing', line: 3, witness: 'raw' },
+      { raw_id: 105, target: 'target', line: 4, witness: 'other' },
+      { raw_id: 106, target: 'target', line: 2, witness: 'first' },
     ]);
   } finally {
     connection.close();

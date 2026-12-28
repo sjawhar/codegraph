@@ -874,15 +874,18 @@ export class CodeGraph {
           if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
           await this.resolver.resolveFullIndex(
             (progress) => options.onProgress?.(progress),
-            (onProgress, onSynthesisProgress) => this.resolveReferencesBatched(
-              onProgress,
-              onSynthesisProgress,
-              // Looked up on each call: the valve can come up with the pool.
-              walValve || beforePool ? () => walValve?.backpressure() ?? null : undefined,
-              true,
-              true,
-              beforePool
-            ),
+            (onProgress, onSynthesisProgress) => {
+              this.resolver.resolutionProducers?.capturePostExtractReferences();
+              return this.resolveReferencesBatched(
+                onProgress,
+                onSynthesisProgress,
+                // Looked up on each call: the valve can come up with the pool.
+                walValve || beforePool ? () => walValve?.backpressure() ?? null : undefined,
+                true,
+                true,
+                beforePool
+              );
+            },
             () => { this.lastSynthesisAt = Date.now(); },
             phases,
           );
