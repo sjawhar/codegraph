@@ -235,10 +235,20 @@ export function planReplayReferenceGroups(
     const proposed = runs.all(p.path);
     const population = () => proposed.reduce((sum, run) => sum + Number(run.population), 0);
     const cohort: ReplayReferenceGroup[] = [];
+    const basePrerequisiteBatches = proposed[0]?.prerequisite_batches;
+    let sameDependentRanks = Number.isSafeInteger(basePrerequisiteBatches) && basePrerequisiteBatches >= 0;
+    let sameBatches = true;
     for (const run of proposed) {
       const prior = p.prior_dependents + run.prior_dependent;
-      const batch = prerequisiteBatches + Math.floor(prior / batchSize);
-      if (batch !== run.batch || prior % batchSize + run.population > batchSize ||
+      const dependentBatch = Math.floor(prior / batchSize);
+      const batch = prerequisiteBatches + dependentBatch;
+      sameBatches &&= batch === run.batch;
+      // Only the phase base may move. The sealed start must stay at the
+      // same rank, and its original phase base must explain its stored batch.
+      sameDependentRanks &&= Number.isSafeInteger(prior) && prior >= 0 &&
+        run.dependent_start === prior && run.prerequisite_batches === basePrerequisiteBatches &&
+        basePrerequisiteBatches + dependentBatch === run.batch;
+      if ((!sameBatches && !sameDependentRanks) || prior % batchSize + run.population > batchSize ||
         run.prior_raw + run.population > p.population) break;
       const first = p.first + run.prior_raw;
       cohort.push({ batch, first, last: first + run.population - 1,

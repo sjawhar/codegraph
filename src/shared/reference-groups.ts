@@ -45,7 +45,8 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
       path TEXT NOT NULL, batch INTEGER NOT NULL, population INTEGER NOT NULL,
       first_raw INTEGER NOT NULL, last_raw INTEGER NOT NULL,
       first_edge INTEGER, last_edge INTEGER, failed INTEGER NOT NULL,
-      prior_raw INTEGER NOT NULL, prior_dependent INTEGER NOT NULL, PRIMARY KEY (path, first_raw)
+      prior_raw INTEGER NOT NULL, prior_dependent INTEGER NOT NULL,
+      prerequisite_batches INTEGER, dependent_start INTEGER, PRIMARY KEY (path, first_raw)
     ) WITHOUT ROWID;
     CREATE TABLE reference_group_contact (
       kind TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (kind, key, path)
@@ -58,11 +59,14 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
     ) WITHOUT ROWID;
     CREATE INDEX resolution_admission_winner ON resolution_edge_admission(edge_id, outcome);
   `);
-  const putGroup = db.prepare('INSERT INTO reference_group VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const putGroup = db.prepare('INSERT INTO reference_group VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const putContact = db.prepare('INSERT OR IGNORE INTO reference_group_contact VALUES (?, ?, ?)');
   const putCheck = db.prepare('INSERT OR IGNORE INTO reference_group_check VALUES (?, ?, ?)');
   const putWitness = db.prepare('INSERT INTO reference_group_witness VALUES (?, ?)');
-  const paths = db.prepare(`SELECT path, language FROM main.files WHERE language IN ('go', 'typescript', 'javascript', 'python') ORDER BY path`);
+  // Visit dense files in extraction order so the producer cursor only advances.
+  const paths = db.prepare(`SELECT f.path, f.language FROM main.files f
+    WHERE f.language IN ('go', 'typescript', 'javascript', 'python')
+    ORDER BY (SELECT r.id FROM raw_unresolved_refs r WHERE r.file_path = f.path ORDER BY r.id LIMIT 1), f.path`);
   const rows = db.prepare(`SELECT r.id, r.language, r.from_node_id AS source, r.reference_name, r.reference_kind,
       r.reference_kind IN (${PREREQUISITE_REFERENCES}) AS prerequisite,
       p.batch, p.phase, p.outcome, w.key, w.probes, json_extract(w.outcome, '$.nameTail') AS name_tail
@@ -88,10 +92,18 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
   const checkMethods = ['readFile', 'getFileLines', 'scanFile', 'fileContains', 'getImportMappings', 'getReExports', 'frameworkOrder',
     'frameworkClaim', 'frameworkNoopOrder', 'ambientInputs', 'getGoPackageDir',
     'plainTypeScriptScope', 'filteredTypeScriptScope', 'plainJavaScriptScope', 'plainPythonScope', 'getWorkspacePackages'];
+  // Fresh resolution drains prerequisites first and reads each phase by
+  // raw ID. Use the actual producers so post-extract edits to pending refs
+  // cannot turn a raw extraction count into an incorrect phase rank.
+  const dependents = db.prepare(`SELECT raw_id, batch FROM resolution_reference_producers
+    WHERE phase = 'dependent' ORDER BY raw_id`).iterate();
   // The synchronous transaction helper cannot span a yield; the private
   // builder keeps these proof rows in one transaction while yielding to the watchdog.
   db.exec('BEGIN');
   try {
+    let producer = dependents.next();
+    const prerequisiteBatches = producer.done ? null : producer.value.batch;
+    let dependentStart = 0;
     file: for (const { path, language } of paths.iterate()) {
       const filePause = maybeYield();
       if (filePause) await filePause;
@@ -184,8 +196,17 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         }
         if (countRefs.get(firstRaw, lastRaw).count !== failed) continue file;
         if (firstEdge !== null && countEdges.get(firstEdge, lastEdge).count !== edgeCount) continue file;
+        // The classifier above excludes edge-sensitive reads. Rows within
+        // this run are consecutive, and each has a dependent producer.
+        while (!producer.done && producer.value.raw_id < firstRaw) {
+          const pause = maybeYield();
+          if (pause) await pause;
+          producer = dependents.next();
+          dependentStart++;
+        }
+        const rank = !producer.done && producer.value.raw_id === firstRaw ? dependentStart : null;
         records.push([path, candidates[first]!.batch, last - first + 1, firstRaw, lastRaw, firstEdge, lastEdge, failed,
-          first, prefixDependent[first]]);
+          first, prefixDependent[first], rank === null ? null : prerequisiteBatches, rank]);
       }
       for (const record of records) putGroup.run(...record);
       for (const [kind, key] of contacts.values()) putContact.run(kind, key, path);
@@ -200,6 +221,8 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
   } catch (error) {
     try { db.exec('ROLLBACK'); } catch { /* keep the seal error */ }
     throw error;
+  } finally {
+    dependents.return?.();
   }
   // A base is sealed read-only. Mutation tests and offline maintenance must
   // not leave a trusted group after REPLACE, which can suppress DELETE triggers.
