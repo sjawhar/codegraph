@@ -1,8 +1,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { admitSynthesisProposal, SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
+import { openSynthesisProposalReceipt } from '../src/shared/synthesis-proposals';
 
 function fixtureRoot(): string {
   return fs.mkdtempSync(path.join(__dirname, '../node_modules/.shared-synthesis-proposals-'));
@@ -42,12 +44,16 @@ function winningSocketCall(db: SqliteDatabase) {
   return calls[0] as { source: string; target: string; line: number; col: number | null; producer: string };
 }
 
-it('seals the losing proposal that a fresh index selects after the first is removed', async () => {
+it.each([0, 12])('seals the later winner with %i unrelated socket pairs', async unrelated => {
   const root = fixtureRoot();
   const baseRoot = path.join(root, 'base');
   const editedRoot = path.join(root, 'edited');
   writeSocketPair(baseRoot, true);
   writeSocketPair(editedRoot, false);
+  for (let i = 0; i < unrelated; i++) {
+    writeSocketPair(path.join(baseRoot, `channel-${i}`), true, `-other-${i}`);
+    writeSocketPair(path.join(editedRoot, `channel-${i}`), false, `-other-${i}`);
+  }
   await index(baseRoot, true);
   await index(editedRoot, false);
   const base = createDatabase(getDatabasePath(baseRoot), { readOnly: true }).db;
@@ -55,10 +61,34 @@ it('seals the losing proposal that a fresh index selects after the first is remo
   try {
     const winner = winningSocketCall(base);
     expect(winner).toMatchObject({ producer: 'event-bus', line: 2, col: 25 });
-    expect(winningSocketCall(fresh)).toEqual({ source: winner.source, target: winner.target,
+    const editedWinner = winningSocketCall(fresh);
+    expect(editedWinner).toEqual({ source: winner.source, target: winner.target,
       producer: 'event-emitter', line: 2, col: null });
-    const receipt = base.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'synthesis_proposals'").get();
-    expect(receipt, 'shared base sealed the pre-deduplication proposals').toBeDefined();
+    const registry = SYNTH_PASSES.map(pass => pass.name);
+    expect(openSynthesisProposalReceipt(fresh, registry, 'main')).toBeUndefined();
+    expect(openSynthesisProposalReceipt(base, registry.toReversed(), 'main')).toBeUndefined();
+    const prepare = vi.spyOn(base, 'prepare');
+    const receipt = openSynthesisProposalReceipt(base, registry, 'main');
+    const statements = prepare.mock.calls.map(([sql]) => sql);
+    prepare.mockRestore();
+    expect(receipt).toBeDefined();
+    const contenders = receipt!.seek(winner.source, winner.target);
+    expect(contenders?.map(row => row.pass)).toEqual(['tierEdges', 'emitterEdges']);
+    expect(contenders?.[0]?.edge).toMatchObject({ source: winner.source, target: winner.target,
+      line: winner.line, column: winner.col, metadata: { synthesizedBy: winner.producer } });
+    const replacement = admitSynthesisProposal(contenders![1]!.edge, () => false, {});
+    expect(replacement).toBeDefined();
+    expect({ source: replacement!.source, target: replacement!.target,
+      producer: replacement!.metadata?.synthesizedBy, line: replacement!.line,
+      col: replacement!.column ?? null }).toEqual(editedWinner);
+    expect(receipt!.seek(winner.source, 'absent-target')).toEqual([]);
+
+    const sql = statements.find(statement => statement.includes('FROM main.synthesis_proposals'));
+    expect(sql).toBeDefined();
+    const steps = base.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(`${winner.source}>${winner.target}`).map(row => row.detail);
+    expect(steps).toEqual([expect.stringMatching(/SEARCH (?:main\.)?synthesis_proposals USING PRIMARY KEY \(pair_key=\?\)/)]);
+    const population = base.prepare('SELECT count(DISTINCT pair_key) AS total FROM main.synthesis_proposals').get()?.total;
+    expect(population).toBeGreaterThanOrEqual(unrelated + 1);
   } finally {
     fresh.close();
     base.close();
