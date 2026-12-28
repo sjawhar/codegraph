@@ -43,26 +43,26 @@ interface ReferenceFileRun {
 const REFERENCE_FIELDS = 'from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language';
 
 /** Dense raw IDs already encode the within-file order; keep only a file offset. */
-function denseOrder(db: SqliteDatabase, admission: ReplayGroupAdmission, work?: ReplayWork) {
+function denseOrder(db: SqliteDatabase, admission: ReplayGroupAdmission, sealed: boolean, work?: ReplayWork) {
   const stores = ['base', 'main'] as const;
   const prereq = `reference_kind IN (${PREREQUISITE_REFERENCES})`;
   db.exec(`CREATE UNIQUE INDEX main.raw_unresolved_refs_file ON raw_unresolved_refs(file_path, id);
     CREATE INDEX main.raw_unresolved_refs_prerequisite ON raw_unresolved_refs(file_path, id) WHERE ${prereq}`);
   const bounds = stores.map(schema => db.prepare(`SELECT
-    (SELECT id FROM ${schema}.raw_unresolved_refs WHERE file_path = ? ORDER BY id LIMIT 1) AS first,
-    (SELECT id FROM ${schema}.raw_unresolved_refs WHERE file_path = ? ORDER BY id DESC LIMIT 1) AS last,
-    (SELECT count(*) FROM ${schema}.raw_unresolved_refs INDEXED BY raw_unresolved_refs_prerequisite
-      WHERE file_path = ? AND ${prereq}) AS prerequisites`));
+    (SELECT id FROM ${schema}.raw_unresolved_refs WHERE file_path = @path ORDER BY id LIMIT 1) AS first,
+    (SELECT id FROM ${schema}.raw_unresolved_refs WHERE file_path = @path ORDER BY id DESC LIMIT 1) AS last,
+    ${schema === 'base' && !sealed ? `(SELECT count(*) FROM base.raw_unresolved_refs INDEXED BY raw_unresolved_refs_prerequisite
+      WHERE file_path = @path AND ${prereq})` : 'NULL'} AS prerequisites`));
   const runs: ReferenceFileRun[] = [];
   const prerequisiteRuns: ReferenceFileRun[] = [];
   const dependentRuns: ReferenceFileRun[] = [];
   for (const file of db.prepare(`SELECT path, local, first, population, prerequisites
     FROM temp.replay_reference_files ORDER BY position`).iterate()) {
-    const range = bounds[file.local as 0 | 1]!.get(file.path, file.path, file.path);
+    const range = bounds[file.local as 0 | 1]!.get({ path: file.path });
     // The sealed population and IDs come from one extraction transaction.
     // A unique key and the bounds prove density without reading each payload.
     if (!Number.isSafeInteger(range.first) || range.last - range.first + 1 !== file.population ||
-      range.prerequisites !== file.prerequisites) return undefined;
+      (range.prerequisites !== null && range.prerequisites !== file.prerequisites)) return undefined;
     const run = { ...file, rawFirst: range.first };
     runs.push(run);
     if (run.prerequisites !== 0) prerequisiteRuns.push(run);
@@ -79,11 +79,14 @@ function denseOrder(db: SqliteDatabase, admission: ReplayGroupAdmission, work?: 
     }
     return lo;
   };
-  const visit = work?.measured ? 'AND replay_raw_reference_visit(r.id) IS NOT NULL' : '';
-  const inputs = stores.map(schema => [true, false].map(prerequisites => db.prepare(`SELECT r.id + ? AS id, ${REFERENCE_FIELDS}
-    FROM ${schema}.raw_unresolved_refs r INDEXED BY ${prerequisites ? 'raw_unresolved_refs_prerequisite' : 'raw_unresolved_refs_file'}
-    WHERE file_path = ? AND r.id BETWEEN ? AND ? ${visit} AND ${prerequisites ? prereq : `NOT (${prereq})`}
-    ORDER BY r.id LIMIT ?`)));
+  const ordinal = work?.measured ? 'replay_raw_reference_visit(r.id + ?)' : 'r.id + ?';
+  const inputs = stores.map(schema => [true, false].map(prerequisites => {
+    const index = prerequisites ? 'prerequisite' : schema === 'base' && sealed ? 'dependent' : 'file';
+    return db.prepare(`SELECT ${ordinal} AS id, ${REFERENCE_FIELDS}
+      FROM ${schema}.raw_unresolved_refs r INDEXED BY raw_unresolved_refs_${index}
+      WHERE file_path = ? AND r.id BETWEEN ? AND ? AND ${prerequisites ? prereq : `NOT (${prereq})`}
+      ORDER BY r.id LIMIT ?`);
+  }));
   const retain = db.prepare(`SELECT 1 FROM base.raw_unresolved_refs r JOIN base.unresolved_refs b ON b.id = r.id
     WHERE r.file_path = ? AND r.id = ? AND ${sameFailedReference}`);
   const put = stores.map(schema => db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
@@ -136,7 +139,8 @@ export class ReplayReferences {
     db.exec(`CREATE TEMP TABLE replay_ref_order (id INTEGER PRIMARY KEY, fact INTEGER NOT NULL, local INTEGER NOT NULL, prerequisite INTEGER NOT NULL);
       CREATE TEMP TABLE replay_reference_files (
         position INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, local INTEGER NOT NULL,
-        population INTEGER NOT NULL, prerequisites INTEGER NOT NULL, first INTEGER NOT NULL, prior_dependents INTEGER NOT NULL
+        population INTEGER NOT NULL, prerequisites INTEGER NOT NULL, first INTEGER NOT NULL,
+        prior_dependents INTEGER NOT NULL, prior_prerequisites INTEGER NOT NULL
       );`);
     db.exec(`
       CREATE TEMP TABLE replay_retained_ref (base_id INTEGER PRIMARY KEY, replay_id INTEGER NOT NULL UNIQUE);
@@ -183,17 +187,20 @@ export class ReplayReferences {
     this.populated = true;
   }
 
-  private seedFileSchedule(): boolean {
-    if (!hasReplayReferenceGroups(this.db)) return false;
+  private seedFileSchedule(): 'sealed' | 'legacy' | undefined {
+    if (!hasReplayReferenceGroups(this.db)) return undefined;
+    const sealed = this.db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_group_schedule'`).get();
+    if (sealed && !this.db.prepare('SELECT 1 FROM base.reference_group_schedule WHERE version = 1').get()) return undefined;
     const indexes = this.db.prepare('PRAGMA base.index_list(raw_unresolved_refs)').all();
     if (!indexes.some(row => row.name === 'raw_unresolved_refs_file' && row.unique === 1) ||
-        !indexes.some(row => row.name === 'raw_unresolved_refs_prerequisite' && row.partial === 1)) return false;
+        !indexes.some(row => row.name === 'raw_unresolved_refs_prerequisite' && row.partial === 1) ||
+        (sealed && !indexes.some(row => row.name === 'raw_unresolved_refs_dependent' && row.partial === 1))) return undefined;
     // A missing count normally means the file produced no references. Check
     // that at the raw-file index before dropping the path from the schedule.
     if (this.db.prepare(`SELECT 1 FROM temp.replay_path p WHERE p.changed = 0
       AND NOT EXISTS (SELECT 1 FROM base.raw_reference_file_counts f WHERE f.path = p.path)
       AND EXISTS (SELECT 1 FROM base.raw_unresolved_refs r INDEXED BY raw_unresolved_refs_file WHERE r.file_path = p.path)
-      LIMIT 1`).get()) return false;
+      LIMIT 1`).get()) return undefined;
     this.db.exec(`INSERT INTO temp.replay_reference_files WITH source AS (
       SELECT p.position, p.path, 0 AS local, f.population, f.prerequisites
       FROM temp.replay_path p JOIN base.raw_reference_file_counts f ON f.path = p.path WHERE p.changed = 0
@@ -201,11 +208,11 @@ export class ReplayReferences {
       SELECT p.position, p.path, 1, COUNT(*), SUM(r.reference_kind IN (${PREREQUISITE_REFERENCES}))
       FROM main.raw_unresolved_refs r JOIN temp.replay_path p ON p.path = r.file_path GROUP BY p.position, p.path
     ) SELECT *, COALESCE(SUM(population) OVER prior, 0) + 1,
-      COALESCE(SUM(population - prerequisites) OVER prior, 0)
+      COALESCE(SUM(population - prerequisites) OVER prior, 0), COALESCE(SUM(prerequisites) OVER prior, 0)
       FROM source WINDOW prior AS (ORDER BY position ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)`);
     this.total = this.db.prepare(`SELECT first + population - 1 AS n
       FROM temp.replay_reference_files ORDER BY position DESC LIMIT 1`).get()?.n ?? 0;
-    return true;
+    return sealed ? 'sealed' : 'legacy';
   }
 
   prepare(canStream: boolean, groupProof?: {
@@ -215,8 +222,8 @@ export class ReplayReferences {
   }): ReplayReferenceFeed | undefined {
     if (this.materialized) return undefined;
     const db = this.db;
-    const dense = canStream && groupProof && this.admission && !this.populated && this.seedFileSchedule()
-      ? denseOrder(db, this.admission, this.work) : undefined;
+    const schedule = canStream && groupProof && this.admission && !this.populated ? this.seedFileSchedule() : undefined;
+    const dense = schedule ? denseOrder(db, this.admission!, schedule === 'sealed', this.work) : undefined;
     let groups = dense && groupProof && planReplayReferenceGroups(db, groupProof.batchSize, groupProof.verify, this.work?.groupRejections);
     if (groups?.length && !this.admission!.prepare(groups)) groups = undefined;
     const planned = groups?.reduce((sum, group) => sum + group.last - group.first + 1, 0) ?? 0;
@@ -280,7 +287,12 @@ export class ReplayReferences {
     const indexedName = groupProof && planned !== 0 && total - planned <= groupProof.batchSize
       ? db.prepare('SELECT 1 FROM nodes WHERE name = ? LIMIT 1') : undefined;
     const names = new LRUCache<string, boolean>(4096);
-    let nextGroup = 0;
+    const groupsByPhase = {
+      prerequisite: groups?.filter(group => group.phase === 'prerequisite') ?? [],
+      dependent: groups?.filter(group => group.phase === 'dependent') ?? [],
+    };
+    const nextGroup = { prerequisite: 0, dependent: 0 };
+    const nextRank = { prerequisite: 0, dependent: 0 };
     return {
       total,
       read,
@@ -292,29 +304,33 @@ export class ReplayReferences {
         return found;
       }),
       readWindow: groups?.length ? (after, limit, prerequisites) => {
-        if (prerequisites) {
-          const rows = read(after, limit, true);
-          return { rows, groups: [], population: rows.length, cursor: rows.at(-1)?.rowId ?? after };
-        }
+        const phase = prerequisites ? 'prerequisite' : 'dependent';
         const rows: UnresolvedReference[] = [];
         const admitted: ReplayReferenceGroup[] = [];
         let population = 0;
         let cursor = after;
         while (population < limit) {
-          const group = groups[nextGroup];
-          const exact = group && cursor + 1 === group.first
-            ? [] : read(cursor, limit - population, false, group ? group.first - 1 : undefined);
+          const group = groupsByPhase[phase][nextGroup[phase]];
+          const space = limit - population;
+          const gap = group ? group.phaseStart - nextRank[phase] - population : space;
+          // Raw IDs can have gaps occupied only by the other phase.
+          const exact = gap > 0
+            ? read(cursor, Math.min(space, gap), prerequisites, group ? group.first - 1 : undefined)
+            : [];
           for (const ref of exact) rows.push(ref);
           population += exact.length;
           cursor = exact.at(-1)?.rowId ?? cursor;
           if (!group || population === limit) break;
           const size = group.last - group.first + 1;
-          if (cursor >= group.first || size > limit - population) throw new Error('A proven reference run crossed its fresh batch');
+          if (nextRank[phase] + population !== group.phaseStart || cursor >= group.first || size > limit - population) {
+            throw new Error('A proven reference run crossed its fresh batch');
+          }
           admitted.push(group);
           population += size;
           cursor = group.last;
-          nextGroup++;
+          nextGroup[phase]++;
         }
+        nextRank[phase] += population;
         return { rows, groups: admitted, population, cursor };
       } : undefined,
       admit: groupProof?.admit,

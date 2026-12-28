@@ -55,7 +55,7 @@ import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
 import { importsBoundTo, importsReadBy } from './import-lookup';
-import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
+import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, getPythonModuleLayout, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
@@ -1514,12 +1514,11 @@ export class ReferenceResolver {
         if (cached) return cached;
 
         const content = this.context.readFile(filePath);
-        if (!content) {
-          this.importMappingCache.set(cacheKey, []);
-          return [];
+        const mappings = content ? extractImportMappings(filePath, content, language) : [];
+        if (language === 'python' && this.referenceWitnesses) {
+          for (const mapping of mappings) Object.freeze(mapping);
+          Object.freeze(mappings);
         }
-
-        const mappings = extractImportMappings(filePath, content, language);
         this.importMappingCache.set(cacheKey, mappings);
         return mappings;
       },
@@ -1580,10 +1579,6 @@ export class ReferenceResolver {
         const cached = this.reExportCache.get(filePath);
         if (cached) return cached;
         const content = this.context.readFile(filePath);
-        if (!content) {
-          this.reExportCache.set(filePath, []);
-          return [];
-        }
         // What matters is the BARREL file's own language — not the consuming
         // reference's. A `.svelte`/`.vue` consumer threads its own language
         // down the re-export chase, which would make extractReExports() bail
@@ -1593,7 +1588,11 @@ export class ReferenceResolver {
         // imports (a package `__init__.py`), so a `.py` barrel parses as Python.
         const isJsFamily = /\.(?:d\.ts|[cm]?tsx?|[cm]?jsx?|ets)$/i.test(filePath);
         const barrelLanguage = isJsFamily ? 'typescript' : /\.py$/i.test(filePath) ? 'python' : language;
-        const reExports = extractReExports(content, barrelLanguage);
+        const reExports = content ? extractReExports(content, barrelLanguage) : [];
+        if (barrelLanguage === 'python' && this.referenceWitnesses) {
+          for (const reExport of reExports) Object.freeze(reExport);
+          Object.freeze(reExports);
+        }
         this.reExportCache.set(filePath, reExports);
         return reExports;
       },
@@ -2942,6 +2941,10 @@ export class ReferenceResolver {
         (!framework.crossFileNodes || framework.name === 'react'));
   }
 
+  private plainPythonScope(): boolean {
+    return this.frameworksFor('python').length === 0 && this.manualMockNames() === null;
+  }
+
   private plainJavaScriptScope(): boolean {
     return this.frameworksFor('javascript').length === 0 && this.manualMockNames() === null && this.classExpressions() === null;
   }
@@ -2963,7 +2966,11 @@ export class ReferenceResolver {
     switch (method) {
       case 'plainPythonScope':
         if (args.length !== 0) return false;
-        result = this.frameworksFor('python').length === 0;
+        result = this.referenceWitnesses?.canReusePython === true && this.plainPythonScope();
+        break;
+      case 'getPythonModuleLayout':
+        if (args.length !== 0) return false;
+        result = getPythonModuleLayout(this.context).fingerprint;
         break;
       case 'plainJavaScriptScope':
         if (args.length !== 0) return false;
@@ -3027,13 +3034,16 @@ export class ReferenceResolver {
 
   private resolveWitnessed(ref: UnresolvedRef, candidates: readonly string[] | undefined, witnesses: ReferenceWitnesses): ReferenceOutcome {
     const base = this.context;
-    // Bare builtin-method names can read the global name cache before the
-    // witnessed lookups. Leave that path exact.
-    const plainPython = ref.language === 'python' && this.frameworksFor('python').length === 0 &&
-      /^[A-Za-z_]\w*$/.test(ref.referenceName) && !PYTHON_BUILT_IN_METHODS.has(ref.referenceName);
+    const name = ref.referenceName;
+    // The builtin checks can use a file binding cache or read the global
+    // name table directly. Keep those references on the exact path.
+    const plainPython = ref.language === 'python' && /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(name) &&
+      !PYTHON_BUILT_INS.has(name) && !PYTHON_BUILTIN_NAMES.has(name) && !PYTHON_BUILT_IN_METHODS.has(name) &&
+      !this.isPythonBuiltinNamedMethodCall(ref) && this.plainPythonScope();
     const scopedLanguage = ref.language === 'go' || ref.language === 'typescript' || ref.language === 'javascript' ||
       ref.language === 'tsx' || ref.language === 'jsx' || plainPython;
     const scopedKind = ref.referenceKind === 'calls' ||
+      plainPython && ref.referenceKind === 'imports' ||
       ref.language === 'go' && (ref.referenceKind === 'references' || ref.referenceKind === 'function_ref');
     const exactReason = !scopedKind ? 'reference kind' : !scopedLanguage ? 'language'
       : this.mocklessContextFor(ref, base) !== null ? 'manual mock view' : undefined;
@@ -3046,12 +3056,17 @@ export class ReferenceResolver {
       const result = this.resolveOneTimed(ref, selectedView);
       return { result, nameTail: result ? undefined : this.parkable(ref).nameTail };
     };
-    if (eligible && witnesses.mode === 'reuse') {
+    // Version 5 can supply individual bare-call witnesses under the same
+    // scope. Builtins and excluded graph views still take the exact path.
+    const reuseScope = ref.language !== 'python' || witnesses.canReusePython ||
+      (ref.referenceKind === 'calls' && !name.includes('.'));
+    if (eligible && witnesses.mode === 'reuse' && reuseScope) {
       const hit = witnesses.reuse(ref, candidates, (method, args) => {
         switch (method) {
           case 'nodeById': return this.nodeById(args[0] as string);
           case 'classExpressionView': return classView !== null;
-          case 'plainPythonScope': return this.frameworksFor('python').length === 0;
+          case 'plainPythonScope': return this.plainPythonScope();
+          case 'getPythonModuleLayout': return args.length === 0 && plainPython ? getPythonModuleLayout(base).fingerprint : undefined;
           case 'plainJavaScriptScope': return this.plainJavaScriptScope();
           case 'plainTypeScriptScope': return this.plainTypeScriptScope();
           case 'filteredTypeScriptScope': return this.filteredTypeScriptScope(ref.filePath);
@@ -3124,7 +3139,7 @@ export class ReferenceResolver {
         this.context = base;
         this.lastResolved = null;
       }
-    }, goUnreadMethod, classView ? base : undefined);
+    }, goUnreadMethod, classView ? base : undefined, plainPython ? () => getPythonModuleLayout(base) : undefined);
   }
 
   /**

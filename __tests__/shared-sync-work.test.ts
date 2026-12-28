@@ -8,6 +8,7 @@ import { attachBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
+import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import * as replay from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
@@ -75,7 +76,7 @@ async function fixture(count: number, layout: 'one file' | 'independent files', 
       .toEqual({ refs: count, paths: layout === 'one file' ? 1 : count });
   } finally { db.close(); }
   expect(await initShared(checkout)).toBe(generation);
-  return { checkout, generation, directory };
+  return { checkout, generation, directory, basePath };
 }
 
 function inspectOverlay<T>(checkout: SharedCheckout, generation: string, differences: number, inspect: (db: SqliteDatabase) => T): T {
@@ -151,6 +152,136 @@ test.runIf(process.platform === 'linux').each(['one file', 'independent files'] 
     expect(large, 'raw references visited by shared sync').toBeLessThanOrEqual(small);
   }, 60_000,
 );
+
+function pythonTargets(db: SqliteDatabase, filePattern: string, kind = 'calls') {
+  return db.prepare(`SELECT s.file_path AS file, t.file_path AS target, t.name AS name
+    FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+    WHERE s.file_path GLOB ? AND e.kind = ? ORDER BY file, target, name`).all(filePattern, kind);
+}
+
+function failedPythonCalls(db: SqliteDatabase, filePattern: string) {
+  return db.prepare(`SELECT file_path AS file, reference_name AS name, status
+    FROM unresolved_refs WHERE file_path GLOB ? AND language = 'python' AND reference_kind = 'calls'
+    ORDER BY file, name`).all(filePattern);
+}
+
+async function pythonReferenceWork(count: number) {
+  const clients = Array.from({ length: count }, (_, index) => {
+    const suffix = String(index).padStart(3, '0');
+    return { file: `stable_client_${suffix}.py`, missing: `absent_action_${suffix}` };
+  });
+  const background = Object.fromEntries(clients.map(({ file, missing }) => [file,
+    `import steady_provider\n\ndef call_steady():\n    steady_provider.steady_action()\n    return ${missing}()\n`,
+  ]));
+  const provider = 'def local_value():\n    return 1\n';
+  const { checkout, generation, basePath } = await fixture(0, 'independent files', {
+    ...background,
+    'steady_provider.py': 'def steady_action():\n    return 42\n',
+    'changing_provider.py': provider,
+    'affected.py': 'import changing_provider\n\ndef call_new_action():\n    return changing_provider.new_action()\n',
+  });
+  const clientFiles = 'stable_client_*.py';
+  const { db: base } = createDatabase(basePath, { readOnly: true });
+  let backgroundRefs: number;
+  let affected: unknown[];
+  try {
+    const raw = base.prepare(`SELECT file_path AS file, reference_kind AS kind, reference_name AS name
+      FROM raw_unresolved_refs WHERE file_path GLOB ? AND language = 'python'
+      ORDER BY file, kind, name`);
+    const stable = raw.all(clientFiles);
+    expect(stable).toEqual(clients.flatMap(({ file, missing }) => [
+      { file, kind: 'calls', name: missing },
+      { file, kind: 'calls', name: 'steady_provider.steady_action' },
+      { file, kind: 'imports', name: 'steady_provider' },
+    ]));
+    backgroundRefs = stable.length;
+    affected = raw.all('affected.py').filter(({ kind }) => kind === 'calls');
+    expect(affected).toEqual([{ file: 'affected.py', kind: 'calls', name: 'changing_provider.new_action' }]);
+  } finally { base.close(); }
+
+  const expectStable = (db: SqliteDatabase) => {
+    expect(pythonTargets(db, clientFiles, 'imports')).toEqual(clients.map(({ file }) =>
+      ({ file, target: 'steady_provider.py', name: 'steady_provider.py' })));
+    expect(pythonTargets(db, clientFiles)).toEqual(clients.map(({ file }) =>
+      ({ file, target: 'steady_provider.py', name: 'steady_action' })));
+    expect(failedPythonCalls(db, clientFiles)).toEqual(clients.map(({ file, missing }) =>
+      ({ file, name: missing, status: 'failed' })));
+  };
+  const before = inspectOverlay(checkout, generation, 0, (db) => {
+    expectStable(db);
+    expect(pythonTargets(db, 'affected.py')).toEqual([]);
+    expect(failedPythonCalls(db, 'affected.py')).toEqual([
+      { file: 'affected.py', name: 'changing_provider.new_action', status: 'failed' },
+    ]);
+    return graphRows(db);
+  });
+
+  write(checkout.root, 'changing_provider.py', `${provider}\ndef new_action():\n    return local_value()\n`);
+  const results: replay.OverlayReplay[] = [];
+  const original = replay.replayOverlay;
+  const observer = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, measureReplayWork: true });
+    results.push(result);
+    return result;
+  });
+  // Reuse statistics omit missed witnesses. Observe the real lookup entry point.
+  const lookups = vi.spyOn(ReferenceWitnesses.prototype, 'reuse');
+  let witnessLookups: number;
+  let backgroundWitnessLookups: number;
+  try {
+    expect(await syncShared(checkout)).toBe(generation);
+    witnessLookups = lookups.mock.calls.length;
+    backgroundWitnessLookups = lookups.mock.calls.filter(([ref]) => ref.filePath.startsWith('stable_client_')).length;
+  } finally {
+    lookups.mockRestore();
+    observer.mockRestore();
+  }
+
+  const after = inspectOverlay(checkout, generation, 1, db => {
+    expectStable(db);
+    expect(pythonTargets(db, 'affected.py')).toEqual([
+      { file: 'affected.py', target: 'changing_provider.py', name: 'new_action' },
+    ]);
+    expect(failedPythonCalls(db, 'affected.py')).toEqual([]);
+    expect(pythonTargets(db, 'changing_provider.py')).toEqual([
+      { file: 'changing_provider.py', target: 'changing_provider.py', name: 'local_value' },
+    ]);
+    const edited = db.prepare(`SELECT file_path AS file, reference_kind AS kind, reference_name AS name
+      FROM main.raw_unresolved_refs WHERE file_path = 'changing_provider.py' AND language = 'python'`).all();
+    expect(edited).toEqual([{ file: 'changing_provider.py', kind: 'calls', name: 'local_value' }]);
+    return { edited, rows: graphRows(db) };
+  });
+  await expectFreshRows(checkout, after.rows);
+
+  write(checkout.root, 'changing_provider.py', provider);
+  expect(await syncShared(checkout)).toBe(generation);
+  expect(inspectOverlay(checkout, generation, 0, graphRows)).toEqual(before);
+
+  expect(results).toHaveLength(1);
+  const { replayWork, referenceReuse } = results[0]!;
+  expect(replayWork.measured).toBe(true);
+  // One unchanged caller gains its target, and the edited provider adds its own call.
+  const affectedKeys = [...affected, ...after.edited];
+  expect(replayWork.rawReferencesVisited).toBeGreaterThanOrEqual(affectedKeys.length);
+  expect(referenceReuse.resolved).toBeGreaterThanOrEqual(affectedKeys.length);
+  return {
+    affectedKeys, backgroundRefs, rawVisits: replayWork.rawReferencesVisited,
+    exactAttempts: referenceReuse.resolved, witnessLookups, backgroundWitnessLookups,
+  };
+}
+
+test.runIf(process.platform === 'linux')('shared sync work stays flat when unrelated Python imports and calls grow', async () => {
+  const small = await pythonReferenceWork(4);
+  const large = await pythonReferenceWork(64);
+  expect(large.affectedKeys).toEqual(small.affectedKeys);
+  expect(small.backgroundRefs).toBeGreaterThan(0);
+  expect(large.backgroundRefs).toBeGreaterThan(small.backgroundRefs);
+  expect.soft(large.rawVisits, 'raw references visited by shared sync').toBe(small.rawVisits);
+  expect.soft(large.exactAttempts, 'exact resolution attempts by shared sync').toBe(small.exactAttempts);
+  expect.soft(large.witnessLookups, 'witness lookups by shared sync').toBe(small.witnessLookups);
+  expect.soft(small.backgroundWitnessLookups, 'witness lookups for unrelated Python calls in the small checkout').toBe(0);
+  expect.soft(large.backgroundWitnessLookups, 'witness lookups for unrelated Python calls in the large checkout').toBe(0);
+}, 60_000);
 
 test.runIf(process.platform === 'linux')('shared sync parses only the new edit with 100 prior overlay differences', async () => {
   const { checkout: clean, generation, directory } = await fixture(100, 'independent files');

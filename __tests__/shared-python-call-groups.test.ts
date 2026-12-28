@@ -9,7 +9,7 @@ import { attachBase } from '../src/shared/attachment';
 import { replayOverlay } from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 
-it('groups unchanged local Python calls while an edited aliased import takes exact replay', async () => {
+it('preserves local and qualified Python calls while retargeting an edited alias', async () => {
   const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-python-groups-'));
   const checkoutRoot = path.join(workArea, 'checkout');
   try {
@@ -34,14 +34,19 @@ it('groups unchanged local Python calls while an edited aliased import takes exa
     const base = createDatabase(baseDbPath).db;
     const calls = (db: SqliteDatabase) => db.prepare(`SELECT s.id AS callerId, s.name AS caller, t.id AS targetId, t.file_path AS target
       FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
-      WHERE e.kind = 'calls' AND s.name IN ('kept','edited') ORDER BY s.name`).all();
-    let kept: unknown;
+      WHERE e.kind = 'calls' AND s.name IN ('kept','edited','imported_call') ORDER BY s.name`).all();
+    let untouchedCalls: unknown[];
     try {
       expect(base.prepare(`SELECT DISTINCT path FROM reference_group
-        WHERE path IN ('aliased.py', 'builtin_name.py', 'kept.py') ORDER BY path`).all()).toEqual([{ path: 'kept.py' }]);
+        WHERE path IN ('aliased.py', 'builtin_name.py', 'kept.py') ORDER BY path`).all())
+        .toEqual([{ path: 'aliased.py' }, { path: 'kept.py' }]);
       const before = calls(base);
-      expect(before).toMatchObject([{ caller: 'edited', target: 'first.py' }, { caller: 'kept', target: 'kept.py' }]);
-      kept = before[1];
+      expect(before).toMatchObject([
+        { caller: 'edited', target: 'first.py' },
+        { caller: 'imported_call', target: 'first.py' },
+        { caller: 'kept', target: 'kept.py' },
+      ]);
+      untouchedCalls = before.slice(1);
       base.pragma('journal_mode = DELETE');
     } finally { base.close(); }
 
@@ -58,8 +63,12 @@ it('groups unchanged local Python calls while an edited aliased import takes exa
       attachBase(candidate, baseDbPath);
       attachBase(exact, baseDbPath);
       const after = calls(candidate);
-      expect(after).toMatchObject([{ caller: 'edited', target: 'second.py' }, { caller: 'kept', target: 'kept.py' }]);
-      expect(after[1]).toEqual(kept);
+      expect(after).toMatchObject([
+        { caller: 'edited', target: 'second.py' },
+        { caller: 'imported_call', target: 'first.py' },
+        { caller: 'kept', target: 'kept.py' },
+      ]);
+      expect(after.slice(1)).toEqual(untouchedCalls);
       expect(after).toEqual(calls(oracle));
       expect(after).toEqual(calls(exact));
     } finally { exact.close(); candidate.close(); oracle.close(); }

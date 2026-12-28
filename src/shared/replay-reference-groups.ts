@@ -1,9 +1,12 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { GroupRejections, ReplayWork } from './replay-facts';
 import { LRUCache } from '../resolution/lru-cache';
+import type { ReferencePhase } from './resolution-producers';
 
 export interface ReplayReferenceGroup {
+  phase: ReferencePhase;
   batch: number;
+  phaseStart: number;
   first: number;
   last: number;
   rawStart: number;
@@ -209,17 +212,22 @@ export function planReplayReferenceGroups(
       UNION ALL SELECT id, name, qualified_name, file_path FROM main.replay_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'graph-file', file_path FROM temp.replay_group_changed_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'name', name FROM temp.replay_group_changed_nodes;
+    INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'lower-name', lower(name) FROM temp.replay_group_changed_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'qualified', qualified_name FROM temp.replay_group_changed_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'node', id FROM temp.replay_group_changed_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'node', from_node_id FROM main.raw_unresolved_refs;
+    INSERT OR IGNORE INTO temp.replay_group_contact_changes
+      SELECT 'node', source FROM main.replay_edges WHERE kind IN ('imports', 'calls', 'references');
     CREATE TEMP TABLE replay_group_excluded (path TEXT PRIMARY KEY) WITHOUT ROWID;
     INSERT OR IGNORE INTO temp.replay_group_excluded SELECT c.path FROM temp.replay_group_contact_changes x
       CROSS JOIN base.reference_group_contact c ON c.kind = x.kind AND c.key = x.key;
   `);
-  const lastFile = db.prepare(`SELECT first - 1 - prior_dependents + prerequisites AS total
+  const lastFile = db.prepare(`SELECT prior_prerequisites + prerequisites AS total
     FROM temp.replay_reference_files ORDER BY position DESC LIMIT 1`).get();
   const check = db.prepare('SELECT probe, digest FROM base.reference_group_check WHERE path = ?');
-  const choices = db.prepare(`SELECT p.* FROM temp.replay_reference_files p
+  const choices = db.prepare(`SELECT p.*, f.language,
+      (SELECT r.id FROM base.raw_unresolved_refs r WHERE r.file_path = p.path ORDER BY r.id LIMIT 1) AS raw_first
+    FROM temp.replay_reference_files p JOIN base.files f ON f.path = p.path
     WHERE p.local = 0 AND EXISTS (SELECT 1 FROM base.reference_group g WHERE g.path = p.path)
       AND NOT EXISTS (SELECT 1 FROM temp.replay_group_excluded x WHERE x.path = p.path)
     ORDER BY p.position`);
@@ -239,19 +247,39 @@ export function planReplayReferenceGroups(
     let sameDependentRanks = Number.isSafeInteger(basePrerequisiteBatches) && basePrerequisiteBatches >= 0;
     let sameBatches = true;
     for (const run of proposed) {
-      const prior = p.prior_dependents + run.prior_dependent;
-      const dependentBatch = Math.floor(prior / batchSize);
-      const batch = prerequisiteBatches + dependentBatch;
-      sameBatches &&= batch === run.batch;
-      // Only the phase base may move. The sealed start must stay at the
-      // same rank, and its original phase base must explain its stored batch.
-      sameDependentRanks &&= Number.isSafeInteger(prior) && prior >= 0 &&
-        run.dependent_start === prior && run.prerequisite_batches === basePrerequisiteBatches &&
-        basePrerequisiteBatches + dependentBatch === run.batch;
-      if ((!sameBatches && !sameDependentRanks) || prior % batchSize + run.population > batchSize ||
-        run.prior_raw + run.population > p.population) break;
+      const phase = run.phase ?? 'dependent';
+      if (phase !== 'prerequisite' && phase !== 'dependent') break;
+      const prerequisite = phase === 'prerequisite';
+      const origin = prerequisite ? 0 : prerequisiteBatches;
+      const prior = prerequisite ? p.prior_prerequisites + run.prior_raw - run.prior_dependent
+        : p.prior_dependents + run.prior_dependent;
+      const phaseBatch = Math.floor(prior / batchSize);
+      const batch = origin + phaseBatch;
+      const baseRank = prerequisite ? run.prerequisite_start : run.dependent_start;
+      const baseOrigin = prerequisite ? 0 : run.prerequisite_batches;
+      const validBaseRank = Number.isSafeInteger(baseRank) && baseRank >= 0 &&
+        Number.isSafeInteger(baseOrigin) && baseOrigin >= 0 &&
+        baseOrigin + Math.floor(baseRank / batchSize) === run.batch &&
+        baseRank % batchSize + run.population <= batchSize;
+      if (p.language === 'python' && run.phase !== undefined) {
+        // The Python proof excludes edge reads. Keep the same phase-local
+        // window even if edits move the run inside it.
+        if (!validBaseRank || Math.floor(baseRank / batchSize) !== phaseBatch) break;
+      } else {
+        if (prerequisite) break;
+        sameBatches &&= batch === run.batch;
+        sameDependentRanks &&= validBaseRank && baseRank === prior && baseOrigin === basePrerequisiteBatches;
+        if (!sameBatches && !sameDependentRanks) break;
+      }
+      const phasePopulation = prerequisite ? p.prerequisites - run.prior_raw + run.prior_dependent
+        : p.population - p.prerequisites - run.prior_dependent;
+      if (!Number.isSafeInteger(prior) || prior < 0 || prior % batchSize + run.population > batchSize ||
+        run.population < 1 || run.population > phasePopulation || run.prior_raw + run.population > p.population ||
+        run.first_raw !== p.raw_first + run.prior_raw || run.last_raw - run.first_raw + 1 !== run.population ||
+        run.failed < 0 || run.failed > run.population || (prerequisite && run.failed !== 0) ||
+        (run.first_edge === null) !== (run.last_edge === null)) break;
       const first = p.first + run.prior_raw;
-      cohort.push({ batch, first, last: first + run.population - 1,
+      cohort.push({ phase, batch, phaseStart: prior, first, last: first + run.population - 1,
         rawStart: run.first_raw, rawEnd: run.last_raw,
         edgeStart: run.first_edge, edgeEnd: run.last_edge, failed: run.failed });
     }
@@ -274,8 +302,9 @@ export function planReplayReferenceGroups(
     for (const run of cohort) {
       const previous = groups.at(-1);
       // The same raw-to-replay offset and adjacent edge IDs let one range preserve both orders.
-      if (previous && previous.batch === run.batch && previous.last + 1 === run.first &&
+      if (previous && previous.phase === run.phase && previous.batch === run.batch && previous.last + 1 === run.first &&
         previous.rawEnd + 1 === run.rawStart &&
+        previous.phaseStart + previous.last - previous.first + 1 === run.phaseStart &&
         (previous.edgeEnd === null ? run.edgeStart === null : previous.edgeEnd + 1 === run.edgeStart)) {
         previous.last = run.last;
         previous.rawEnd = run.rawEnd;

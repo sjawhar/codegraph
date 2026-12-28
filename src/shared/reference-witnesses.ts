@@ -4,7 +4,8 @@ import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../resolutio
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
 
-const VERSION = 5;
+const LEGACY_VERSION = 5;
+const VERSION = 6;
 export const FRAMEWORK_NOOP_VERSION = 1;
 const MAX_REF_PROBES = 256;
 const MAX_MEMO = 65_536;
@@ -54,10 +55,11 @@ export { fingerprint as fingerprintReferenceProbe };
 
 export class ReferenceWitnesses {
   readonly stats: ReferenceReuseStats = { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 };
+  readonly canReusePython: boolean = false;
   private active: Capture | undefined;
   private readonly memo = new Map<string, string>();
   private readonly textDigests = new Map<string, { answer: string; digest: string }>();
-  private readonly lineDigests = new WeakMap<readonly string[], string>();
+  private readonly immutableDigests = new WeakMap<readonly unknown[], string>();
   private readonly rows: Array<[key: string, outcome: string, probes: string, groupOrdinal?: number]> = [];
   private readonly put?: SqliteStatement;
   private readonly putGroupOccurrence?: SqliteStatement;
@@ -78,10 +80,13 @@ export class ReferenceWitnesses {
         this.putGroupOccurrence = db.prepare('INSERT INTO temp.reference_group_occurrence VALUES (?, ?)');
       }
     } else if (db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_witness_version'`).get() &&
-      db.prepare('SELECT version FROM base.reference_witness_version').get()?.version === VERSION &&
-      db.prepare('SELECT ambiguity_ceiling FROM base.reference_witness_version').get()?.ambiguity_ceiling === String(effectiveCeiling) &&
       db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_witness'`).get()) {
-      this.get = db.prepare('SELECT outcome, probes FROM base.reference_witness WHERE key = ?');
+      const metadata = db.prepare('SELECT version, ambiguity_ceiling FROM base.reference_witness_version').get();
+      if ((metadata?.version === LEGACY_VERSION || metadata?.version === VERSION) &&
+          metadata.ambiguity_ceiling === String(effectiveCeiling)) {
+        this.get = db.prepare('SELECT outcome, probes FROM base.reference_witness WHERE key = ?');
+        this.canReusePython = metadata.version === VERSION;
+      }
     }
   }
 
@@ -115,13 +120,14 @@ export class ReferenceWitnesses {
   }
 
   private digestAnswer(method: string, answer: unknown): string {
-    if (method !== 'getFileLines' || !Array.isArray(answer)) return fingerprint(answer);
+    if ((method !== 'getFileLines' && method !== 'getImportMappings' && method !== 'getReExports') ||
+      !Array.isArray(answer)) return fingerprint(answer);
     const immutable = Object.isFrozen(answer);
-    const saved = immutable ? this.lineDigests.get(answer) : undefined;
+    const saved = immutable ? this.immutableDigests.get(answer) : undefined;
     if (saved !== undefined) return saved;
     const digest = fingerprint(answer);
-    this.stats.lineInputsDigested++;
-    if (immutable) this.lineDigests.set(answer, digest);
+    if (method === 'getFileLines') this.stats.lineInputsDigested++;
+    if (immutable) this.immutableDigests.set(answer, digest);
     return digest;
   }
 
@@ -157,13 +163,19 @@ export class ReferenceWitnesses {
 
   capture(ref: UnresolvedRef, candidates: readonly string[] | undefined, context: ResolutionContext,
     ambientDeclaration: (id: string) => string | undefined, run: (context: ResolutionContext, unfiltered: ResolutionContext) => ReferenceOutcome,
-    goUnreadMethod?: ResolutionContext['goUnreadMethod'], base?: ResolutionContext): ReferenceOutcome {
+    goUnreadMethod?: ResolutionContext['goUnreadMethod'], base?: ResolutionContext,
+    pythonLayout?: ResolutionContext['getPythonModuleLayout']): ReferenceOutcome {
     const capture: Capture = { probes: new Map(), complete: true };
     this.active = capture;
     const wrap = (view: ResolutionContext, parkingBase: boolean) => new Proxy(view, {
       get: (target, property) => {
         if (!parkingBase && property === 'getAmbientDeclaration') return ambientDeclaration;
         if (!parkingBase && property === 'goUnreadMethod' && goUnreadMethod) return goUnreadMethod;
+        if (property === 'getPythonModuleLayout' && pythonLayout) return () => {
+          const layout = pythonLayout();
+          if (this.observing) this.observe('getPythonModuleLayout', [], layout.fingerprint);
+          return layout;
+        };
         const key = property as keyof ResolutionContext;
         const fn = target[key];
         if (typeof fn !== 'function') return fn;
@@ -227,7 +239,7 @@ export class ReferenceWitnesses {
           method !== 'frameworkNoop' && method !== 'frameworkNoopOrder' &&
           method !== 'goUnreadMethod' && method !== 'classExpressionView' &&
           method !== 'plainTypeScriptScope' && method !== 'filteredTypeScriptScope' &&
-          method !== 'plainJavaScriptScope' && method !== 'plainPythonScope') return this.reject();
+          method !== 'plainJavaScriptScope' && method !== 'plainPythonScope' && method !== 'getPythonModuleLayout') return this.reject();
         digest = this.digestAnswer(method, read(method, args));
         if (this.memo.size >= MAX_MEMO) this.memo.clear();
         this.memo.set(memoKey, digest);

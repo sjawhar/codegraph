@@ -5,6 +5,7 @@
  */
 
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
+import type { PythonModuleLayout } from './import-resolver';
 
 /**
  * An unresolved reference from extraction
@@ -166,6 +167,8 @@ export interface ResolutionContext {
   observeAbsolutePhpInclude?(fromFile: string, target: string, resolved: string | null): void;
   /** Get all files */
   getAllFiles(): string[];
+  /** The shared Python module-layout reads for a witnessed resolution pass. */
+  getPythonModuleLayout?(): PythonModuleLayout;
   /** Get nodes by lowercase name (O(1) lookup for fuzzy matching) */
   getNodesByLowerName(lowerName: string): Node[];
   /**

@@ -427,8 +427,7 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   fileExportIndexes.delete(context);
   luaFileBasenameIndexes.delete(context);
   cobolCopybookIndexes.delete(context);
-  PROJECT_FOLDER_SUFFIXES.delete(context);
-  pythonModuleIndexes.delete(context);
+  pythonModuleLayouts.delete(context);
   pythonStarExportMemos.delete(context);
 }
 
@@ -627,7 +626,13 @@ interface PythonModuleIndex {
   headsByName: Map<string, { concrete: string[]; namespace: string[] }>;
 }
 
-const pythonModuleIndexes = new WeakMap<ResolutionContext, PythonModuleIndex>();
+export interface PythonModuleLayout {
+  readonly index: PythonModuleIndex;
+  readonly folderSuffixes: ReadonlySet<string>;
+  readonly fingerprint: string;
+}
+
+const pythonModuleLayouts = new WeakMap<ResolutionContext, PythonModuleLayout>();
 const PYTHON_MODULE_FILE = /\.py$/;
 const PYTHON_MODULE_LEVEL_KINDS = new Set<string>(['function', 'class', 'variable', 'constant']);
 /**
@@ -699,13 +704,40 @@ function isWithin(dir: string, scope: string): boolean {
   return scope === '' || dir === scope || dir.startsWith(`${scope}/`);
 }
 
+/**
+ * The path-only state of the exact Python resolver. Witnessed contexts can
+ * share this state across references while still recording each graph and
+ * source lookup made by the module search, including the script fallback.
+ */
+export function getPythonModuleLayout(context: ResolutionContext): PythonModuleLayout {
+  let layout = pythonModuleLayouts.get(context);
+  if (layout) return layout;
+  let index: PythonModuleIndex | undefined;
+  let folderSuffixes: ReadonlySet<string> | undefined;
+  let fingerprint: string | undefined;
+  layout = {
+    get index() { return index ??= buildPythonModuleIndex(context); },
+    get folderSuffixes() { return folderSuffixes ??= buildProjectFolderSuffixes(context); },
+    get fingerprint() {
+      if (fingerprint !== undefined) return fingerprint;
+      const { files, packageDirs, dirs, projectRoots, localRoots } = this.index;
+      const hash = crypto.createHash('sha256');
+      for (const entries of [
+        [...files].sort(), [...packageDirs].sort(), [...dirs].sort(), [...projectRoots].sort(),
+        [...localRoots.keys()].sort().map(root => [root, localRoots.get(root)]),
+        [...this.folderSuffixes].sort(),
+      ]) {
+        hash.update(JSON.stringify(entries));
+      }
+      return (fingerprint = hash.digest('hex'));
+    },
+  };
+  pythonModuleLayouts.set(context, layout);
+  return layout;
+}
+
 function pythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
-  let index = pythonModuleIndexes.get(context);
-  if (!index) {
-    index = buildPythonModuleIndex(context);
-    pythonModuleIndexes.set(context, index);
-  }
-  return index;
+  return (context.getPythonModuleLayout?.() ?? getPythonModuleLayout(context)).index;
 }
 
 function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
@@ -5207,22 +5239,17 @@ function pythonImportBindingTail(ref: UnresolvedRef, context: ResolutionContext)
  */
 function isProjectPythonModule(source: string, context: ResolutionContext): boolean {
   if (source.startsWith('.')) return true;
-  const folders = projectFolderSuffixes(context);
+  const folders = (context.getPythonModuleLayout?.() ?? getPythonModuleLayout(context)).folderSuffixes;
   const modulePath = source.replace(/\./g, '/');
   const slash = modulePath.lastIndexOf('/');
   return folders.has(modulePath) || (slash > 0 && folders.has(modulePath.slice(0, slash)));
 }
 
 /**
- * Per-context memo: every trailing run of folder names the project's files sit
- * in (`a/b/c.py` gives 'a/b', 'b' and 'a'). The file set is that of the
- * resolution pass; dropped by clearImportResolverMemos.
+ * Every trailing run of indexed folder names (`a/b/c.py` gives 'a/b', 'b'
+ * and 'a'). Parking can depend on a folder that now holds only non-Python files.
  */
-const PROJECT_FOLDER_SUFFIXES = new WeakMap<ResolutionContext, Set<string>>();
-
-function projectFolderSuffixes(context: ResolutionContext): Set<string> {
-  let suffixes = PROJECT_FOLDER_SUFFIXES.get(context);
-  if (suffixes) return suffixes;
+function buildProjectFolderSuffixes(context: ResolutionContext): Set<string> {
   const folders = new Set<string>();
   for (const file of context.getAllFiles()) {
     for (let i = file.lastIndexOf('/'); i > 0; i = file.lastIndexOf('/', i - 1)) {
@@ -5231,14 +5258,13 @@ function projectFolderSuffixes(context: ResolutionContext): Set<string> {
       folders.add(folder);
     }
   }
-  suffixes = new Set<string>();
+  const suffixes = new Set<string>();
   for (const folder of folders) {
     for (let i = -1; ; i = folder.indexOf('/', i + 1)) {
       suffixes.add(folder.slice(i + 1));
       if (folder.indexOf('/', i + 1) === -1) break;
     }
   }
-  PROJECT_FOLDER_SUFFIXES.set(context, suffixes);
   return suffixes;
 }
 

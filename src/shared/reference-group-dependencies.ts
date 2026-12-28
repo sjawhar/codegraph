@@ -1,7 +1,7 @@
 import { safeJsonParse } from '../utils';
 import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION } from './reference-witnesses';
 
-export type GroupContact = readonly [kind: 'name' | 'qualified' | 'node' | 'graph-file' | 'source' | 'ambient' | 'framework', key: string];
+export type GroupContact = readonly [kind: 'name' | 'lower-name' | 'qualified' | 'node' | 'graph-file' | 'source' | 'ambient' | 'framework', key: string];
 
 function validRelative(file: string): boolean {
   return !!file && !file.startsWith('/') && !file.includes('\\') && !file.includes('\0') &&
@@ -24,6 +24,7 @@ export function witnessedGroupContacts(serialized: string,
   let tsScope: 'plain' | 'filtered' | undefined;
   let tsSelector: boolean | undefined;
   let pythonScope = false;
+  let pythonLayout = false;
   let readsImports = false;
   let frameworkNoopOrder: string[] | undefined;
   let resolvedFrameworkOrder: string | undefined;
@@ -41,6 +42,11 @@ export function witnessedGroupContacts(serialized: string,
       case 'getNodesByName':
         if (typeof first !== 'string' || args.length !== 1) return undefined;
         contacts.push(['name', first]);
+        break;
+      case 'getNodesByLowerName':
+        if (language !== 'python' || typeof first !== 'string' || args.length !== 1) return undefined;
+        // The name index uses SQLite lower(), which folds only ASCII.
+        contacts.push(['lower-name', first.replace(/[A-Z]/g, letter => letter.toLowerCase())]);
         break;
       case 'getMethodMatches':
         if (typeof first !== 'string' || typeof second !== 'string' || typeof args[2] !== 'string' || args.length !== 3) return undefined;
@@ -69,15 +75,22 @@ export function witnessedGroupContacts(serialized: string,
       case 'fileContains':
       case 'getImportMappings':
       case 'getReExports':
-        if (method === 'getImportMappings' && probe[1] !== EMPTY) readsImports = true;
-        // Even a current empty re-export result uses a module-resolution path.
-        if (method === 'getReExports') readsImports = true;
+        if (method === 'getImportMappings' || method === 'getReExports') {
+          if (language === 'python' && (args.length !== 2 || second !== 'python')) return undefined;
+          if (method === 'getReExports' || probe[1] !== EMPTY) readsImports = true;
+        }
+        // The parser reads the requested file even where it finds no
+        // mappings or re-exports. Keep its source key, including a miss.
         if (typeof first !== 'string' || !validRelative(first)) return undefined;
         contacts.push(['source', first]);
         break;
       case 'plainPythonScope':
         if (language !== 'python' || pythonScope || args.length !== 0 || probe[1] !== TRUE) return undefined;
         pythonScope = true;
+        break;
+      case 'getPythonModuleLayout':
+        if (language !== 'python' || pythonLayout || args.length !== 0) return undefined;
+        pythonLayout = true;
         break;
       case 'plainJavaScriptScope':
         if (language !== 'javascript' || plainJavaScript || args.length !== 0 || probe[1] !== TRUE) return undefined;
@@ -99,7 +112,7 @@ export function witnessedGroupContacts(serialized: string,
         tsSelector = probe[1] === TRUE;
         break;
       case 'getWorkspacePackages':
-        if ((language !== 'typescript' && language !== 'javascript') || args.length !== 0 || probe[1] !== NONE) return undefined;
+        if (language === 'go' || args.length !== 0 || probe[1] !== NONE) return undefined;
         break;
       case 'getGoPackageDir':
         // This query can change on a new or previously missing module file.
@@ -144,7 +157,7 @@ export function witnessedGroupContacts(serialized: string,
         return undefined;
     }
   }
-  if (language === 'python' && (!pythonScope || readsImports ||
+  if (language === 'python' && (!pythonScope ||
     (resolvedFrameworkOrder !== undefined && resolvedFrameworkOrder !== EMPTY))) return undefined;
   if (language === 'javascript' && (!plainJavaScript || tsSelector !== false || readsImports ||
     (resolvedFrameworkOrder !== undefined && resolvedFrameworkOrder !== EMPTY))) return undefined;

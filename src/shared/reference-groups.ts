@@ -3,12 +3,14 @@ import { referenceNameTail } from '../db/reference-tail';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { witnessedGroupContacts, type GroupContact } from './reference-group-dependencies';
 import { PREREQUISITE_REFERENCES } from './replay-facts';
+import type { ReferencePhase } from './resolution-producers';
 
 interface Occurrence {
   source: string;
   line: number | null;
   col: number | null;
   batch: number;
+  phase?: ReferencePhase;
   eligible: boolean;
   failed?: boolean;
 }
@@ -35,7 +37,8 @@ export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: n
       const fact = facts[i]!;
       if (!eligible && !(fact.eligible && fact.failed)) continue;
       const previous = runs.at(-1);
-      if (previous?.last === i - 1 && facts[previous.first]!.batch === fact.batch) previous.last = i;
+      const head = previous && facts[previous.first]!;
+      if (previous?.last === i - 1 && head && head.batch === fact.batch && head.phase === fact.phase) previous.last = i;
       else runs.push({ first: i, last: i });
     }
     first = last + 1;
@@ -43,7 +46,7 @@ export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: n
   return runs;
 }
 
-/** Seal dependent runs closed over edge positions, indexed by their common file proof. */
+/** Seal phase runs closed over edge positions, indexed by their common file proof. */
 export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeYield = createYielder()): Promise<void> {
   db.exec(`
     CREATE TABLE reference_group (
@@ -51,7 +54,8 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
       first_raw INTEGER NOT NULL, last_raw INTEGER NOT NULL,
       first_edge INTEGER, last_edge INTEGER, failed INTEGER NOT NULL,
       prior_raw INTEGER NOT NULL, prior_dependent INTEGER NOT NULL,
-      prerequisite_batches INTEGER, dependent_start INTEGER, PRIMARY KEY (path, first_raw)
+      prerequisite_batches INTEGER, dependent_start INTEGER, phase TEXT NOT NULL, prerequisite_start INTEGER,
+      PRIMARY KEY (path, first_raw)
     ) WITHOUT ROWID;
     CREATE TABLE reference_group_contact (
       kind TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (kind, key, path)
@@ -64,7 +68,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
     ) WITHOUT ROWID;
     CREATE INDEX resolution_admission_winner ON resolution_edge_admission(edge_id, outcome);
   `);
-  const putGroup = db.prepare('INSERT INTO reference_group VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const putGroup = db.prepare('INSERT INTO reference_group VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const putContact = db.prepare('INSERT OR IGNORE INTO reference_group_contact VALUES (?, ?, ?)');
   const putCheck = db.prepare('INSERT OR IGNORE INTO reference_group_check VALUES (?, ?, ?)');
   const putWitness = db.prepare('INSERT INTO reference_group_witness VALUES (?, ?)');
@@ -80,9 +84,9 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
     LEFT JOIN temp.reference_group_occurrence o ON o.raw_id = r.id
     LEFT JOIN reference_witness w ON w.key = o.key
     WHERE r.file_path = ? ORDER BY r.id`);
-  const edges = db.prepare(`SELECT a.edge_id, a.outcome, e.kind, e.source, e.target,
+  const edges = db.prepare(`SELECT a.edge_id, a.outcome, a.phase, a.batch, e.kind, e.source, e.target,
       (SELECT 1 FROM resolution_edge_exceptions x WHERE x.phase = a.phase AND x.batch = a.batch AND x.attempt = a.attempt) AS exception,
-      (SELECT 1 FROM resolution_edge_admission x WHERE x.edge_id = a.edge_id AND x.outcome = 'duplicate') AS duplicate
+      (SELECT 1 FROM resolution_edge_admission x WHERE x.edge_id = a.edge_id AND x.outcome != 'inserted') AS competing
     FROM resolution_edge_admission a LEFT JOIN main.edges e ON e.id = a.edge_id WHERE a.raw_id = ? ORDER BY a.attempt`);
   const failures = db.prepare(`SELECT 1 FROM main.unresolved_refs b JOIN raw_unresolved_refs r ON r.file_path = ? AND r.id = b.id
       WHERE b.id = ? AND b.status = 'failed' AND b.name_tail IS ?
@@ -92,23 +96,40 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
   const countEdges = db.prepare('SELECT COUNT(*) AS count FROM main.edges WHERE id BETWEEN ? AND ?');
   const sourceOwned = db.prepare(`SELECT 1 FROM main.nodes n WHERE n.id = ? AND n.file_path = ?
     AND NOT EXISTS (SELECT 1 FROM raw_unresolved_refs r WHERE r.from_node_id = n.id AND r.file_path != n.file_path)`);
-  const targetLocal = db.prepare('SELECT 1 FROM main.nodes WHERE id = ? AND file_path = ?');
+  const targetExists = db.prepare('SELECT 1 FROM main.nodes WHERE id = ?');
   const countRefs = db.prepare(`SELECT COUNT(*) AS count FROM main.unresolved_refs WHERE id BETWEEN ? AND ?`);
   const checkMethods = ['readFile', 'getFileLines', 'scanFile', 'fileContains', 'getImportMappings', 'getReExports', 'frameworkOrder',
     'frameworkClaim', 'frameworkNoopOrder', 'ambientInputs', 'getGoPackageDir',
-    'plainTypeScriptScope', 'filteredTypeScriptScope', 'plainJavaScriptScope', 'plainPythonScope', 'getWorkspacePackages'];
+    'plainTypeScriptScope', 'filteredTypeScriptScope', 'plainJavaScriptScope', 'plainPythonScope', 'getWorkspacePackages',
+    'getPythonModuleLayout'];
   // Fresh resolution drains prerequisites first and reads each phase by
   // raw ID. Use the actual producers so post-extract edits to pending refs
   // cannot turn a raw extraction count into an incorrect phase rank.
-  const dependents = db.prepare(`SELECT raw_id, batch FROM resolution_reference_producers
-    WHERE phase = 'dependent' ORDER BY raw_id`).iterate();
+  const producerOrder = `SELECT raw_id, batch FROM resolution_reference_producers WHERE phase = ? ORDER BY raw_id`;
+  const phaseCursor = (phase: ReferencePhase) => {
+    const rows = db.prepare(producerOrder).iterate(phase);
+    let row = rows.next();
+    let rank = 0;
+    return {
+      firstBatch: row.done ? null : row.value.batch,
+      async seek(id: number) {
+        while (!row.done && row.value.raw_id < id) {
+          const pause = maybeYield();
+          if (pause) await pause;
+          row = rows.next();
+          rank++;
+        }
+        return !row.done && row.value.raw_id === id ? rank : null;
+      },
+      close: () => rows.return?.(),
+    };
+  };
+  const phases = { prerequisite: phaseCursor('prerequisite'), dependent: phaseCursor('dependent') };
   // The synchronous transaction helper cannot span a yield; the private
   // builder keeps these proof rows in one transaction while yielding to the watchdog.
   db.exec('BEGIN');
   try {
-    let producer = dependents.next();
-    const prerequisiteBatches = producer.done ? null : producer.value.batch;
-    let dependentStart = 0;
+    const prerequisiteBatches = phases.dependent.firstBatch;
     file: for (const { path, language } of paths.iterate()) {
       const filePause = maybeYield();
       if (filePause) await filePause;
@@ -124,15 +145,18 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         probes: string | null; language: string; reference_kind: string; reference_name: string; name_tail: string | null;
         outcome: string | null; id: number }): Candidate => {
         prefixDependent.push(prefixDependent.at(-1)! + Number(!fact.prerequisite));
-        const exact: Occurrence = { source: fact.source, line: fact.line, col: fact.col, batch: fact.batch, eligible: false };
-        if (fact.phase !== 'dependent' || fact.prerequisite || !fact.key || !fact.probes) return exact;
+        const phase = fact.prerequisite ? 'prerequisite' : 'dependent';
+        const exact: Occurrence = { source: fact.source, line: fact.line, col: fact.col, batch: fact.batch, phase, eligible: false };
+        if (fact.phase !== phase || !fact.key || !fact.probes) return exact;
         const jsCall = language === 'typescript' || language === 'javascript';
         if (fact.language !== language || (jsCall && fact.reference_kind !== 'calls')) return exact;
         // Only edge-producing JS/TS calls need the bare-name restriction.
         if (jsCall && fact.outcome !== 'failed' &&
           (!/^[$A-Z_a-z][$\w]*$/.test(fact.reference_name) || fact.name_tail != null)) return exact;
-        if (language === 'python' && (fact.reference_kind !== 'calls' || fact.outcome !== 'resolved' ||
-          !/^[A-Za-z_]\w*$/.test(fact.reference_name))) return exact;
+        const python = language === 'python';
+        if (fact.prerequisite
+          ? !python || fact.reference_kind !== 'imports' || fact.outcome !== 'resolved'
+          : python && fact.reference_kind !== 'calls') return exact;
         let owned = ownerCache.get(fact.source);
         if (owned === undefined) {
           owned = !!sourceOwned.get(fact.source, path);
@@ -143,8 +167,8 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         if (!contacts) return exact;
         const probes = (JSON.parse(fact.probes) as [string, string][]).filter(([probe]) => {
           const [method] = JSON.parse(probe) as [string];
-          // The plain JavaScript scope check requires the framework registry to be empty.
-          if (language === 'javascript' && (method === 'frameworkOrder' || method === 'frameworkClaim')) return false;
+          // Plain JavaScript and Python prove the registry empty for every name.
+          if ((language === 'javascript' || python) && (method === 'frameworkOrder' || method === 'frameworkClaim')) return false;
           return checkMethods.includes(method);
         });
         if (fact.outcome === 'failed') {
@@ -155,10 +179,11 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         if (fact.outcome !== 'resolved') return exact;
         const admitted: number[] = [];
         for (const edge of edges.iterate(fact.id)) {
-          if (edge.outcome !== 'inserted' || edge.exception || edge.duplicate || edge.source !== fact.source ||
-            (edge.kind !== 'calls' && edge.kind !== 'references')) return exact;
-          if (jsCall && edge.kind !== 'calls') return exact;
-          if (language === 'python' && (edge.kind !== 'calls' || !targetLocal.get(edge.target, path))) return exact;
+          if (edge.outcome !== 'inserted' || edge.exception || edge.competing || edge.source !== fact.source ||
+            edge.phase !== phase || edge.batch !== fact.batch) return exact;
+          if (fact.prerequisite ? edge.kind !== 'imports' : edge.kind !== 'calls' &&
+            (jsCall || python || edge.kind !== 'references')) return exact;
+          if (python && !targetExists.get(edge.target)) return exact;
           contacts.push(['node', edge.source], ['node', edge.target]);
           admitted.push(edge.edge_id);
         }
@@ -204,17 +229,14 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         }
         if (countRefs.get(firstRaw, lastRaw).count !== failed) continue file;
         if (firstEdge !== null && countEdges.get(firstEdge, lastEdge).count !== edgeCount) continue file;
-        // The classifier above excludes edge-sensitive reads. Rows within
-        // this run are consecutive, and each has a dependent producer.
-        while (!producer.done && producer.value.raw_id < firstRaw) {
-          const pause = maybeYield();
-          if (pause) await pause;
-          producer = dependents.next();
-          dependentStart++;
-        }
-        const rank = !producer.done && producer.value.raw_id === firstRaw ? dependentStart : null;
+        // Retained imports and calls use no resolver edge reads. Keep the
+        // original batch evidence in each phase, even when its base shifts.
+        const phase = candidates[first]!.phase!;
+        const rank = await phases[phase].seek(firstRaw);
+        if (rank === null) continue file;
         records.push([path, candidates[first]!.batch, last - first + 1, firstRaw, lastRaw, firstEdge, lastEdge, failed,
-          first, prefixDependent[first], rank === null ? null : prerequisiteBatches, rank]);
+          first, prefixDependent[first], phase === 'dependent' ? prerequisiteBatches : null,
+          phase === 'dependent' ? rank : null, phase, phase === 'prerequisite' ? rank : null]);
       }
       for (const record of records) putGroup.run(...record);
       for (const [kind, key] of contacts.values()) putContact.run(kind, key, path);
@@ -230,8 +252,18 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
     try { db.exec('ROLLBACK'); } catch { /* keep the seal error */ }
     throw error;
   } finally {
-    dependents.return?.();
+    phases.prerequisite.close();
+    phases.dependent.close();
   }
+  // The extraction counts belong to the sealed raw input. An offline edit
+  // invalidates the dense schedule before replay can use those counts.
+  db.exec(`CREATE TABLE reference_group_schedule (version INTEGER PRIMARY KEY);
+    INSERT INTO reference_group_schedule VALUES (1);
+    ${['raw_unresolved_refs', 'raw_reference_file_counts'].flatMap(table =>
+      ['INSERT', 'DELETE', 'UPDATE'].map(op => `CREATE TRIGGER reference_schedule_${table}_${op.toLowerCase()}
+        AFTER ${op} ON ${table} BEGIN DELETE FROM reference_group_schedule; END;`)).join('\n')}
+    CREATE INDEX raw_unresolved_refs_dependent ON raw_unresolved_refs(file_path, id)
+      WHERE NOT (reference_kind IN (${PREREQUISITE_REFERENCES}));`);
   // A base is sealed read-only. Mutation tests and offline maintenance must
   // not leave a trusted group after REPLACE, which can suppress DELETE triggers.
   db.exec(`CREATE TRIGGER reference_group_witness_deleted AFTER DELETE ON reference_witness BEGIN
