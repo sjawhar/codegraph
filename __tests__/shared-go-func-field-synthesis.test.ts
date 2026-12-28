@@ -8,6 +8,7 @@ import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
 import { attachBase } from '../src/shared/attachment';
 import * as phases from '../src/shared/phases';
+import * as goReplay from '../src/shared/go-func-field-replay';
 import { replayOverlay } from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 
@@ -177,3 +178,149 @@ func (j *Job) Run() int { return j.fn() }
     fs.rmSync(workArea, { recursive: true, force: true });
   }
 }
+
+it.each([0, 32])('runs the Go callback slot against keyed receipts with %i unrelated files', async unrelated => {
+  const workArea = fs.mkdtempSync(path.join(__dirname, '../node_modules/.keyed-go-synthesis-'));
+  const checkoutRoot = path.join(workArea, 'checkout');
+  const baseDbPath = path.join(workArea, 'base.db');
+  const write = (file: string, content: string) => {
+    const absolute = path.join(checkoutRoot, file);
+    fs.mkdirSync(path.dirname(absolute), { recursive: true });
+    fs.writeFileSync(absolute, content);
+  };
+  const moduleAt = (module: string) => `module example.com/${module}\n\ngo 1.22\n`;
+  write('go.mod', moduleAt('runs'));
+  write('a/go.mod', moduleAt('lib'));
+  write('b/go.mod', moduleAt('other'));
+  write('a/lib.go', 'package api\nfunc Handler() int { return 1 }\n');
+  write('b/lib.go', 'package api\nfunc Handler() int { return 2 }\n');
+  write('job.go', `package runs
+import api "example.com/lib"
+type Job struct { fn func() int }
+func newJob() *Job { return &Job{fn: api.Handler} }
+type Runner interface { Run() int }
+type Dormant struct { unused func() }
+`);
+  write('run.go', 'package runs\nfunc (j *Job) Run() int { return j.fn() }\n');
+  write('gate.ts', 'export const gate = true;\n');
+  for (let i = 0; i < unrelated; i++) {
+    write(`extra_${i}.go`, `package runs\nfunc Irrelevant${i}() {}\n`);
+    write(`extra_${i}.ts`, `import { EventEmitter } from 'events';
+const socket = new EventEmitter();
+function receive${i}() {}
+socket.on('event_${i}', receive${i});
+function send${i}() { socket.emit('event_${i}'); }
+`);
+  }
+  execFileSync('git', ['init', '-q', checkoutRoot]);
+
+  const index = async (capture: boolean) => {
+    const graph = await CodeGraph.init(checkoutRoot);
+    try {
+      expect(await graph.indexAll({ captureRawFacts: capture, captureReferenceWitnesses: capture }))
+        .toMatchObject({ success: true, filesErrored: 0 });
+    } finally { graph.close(); }
+  };
+  const competingPass = (name: string, line: number, column: number, active: () => boolean) => {
+    const pass = SYNTH_PASSES.find(row => row.name === name)!;
+    const run = pass.run;
+    // The fixture controls contention. Resolution, Go proposals and registry
+    // order, including the inserts that resolve a physical identity, are real.
+    return vi.spyOn(pass, 'run').mockImplementation(async (...args) => {
+      const proposals = await run(...args);
+      if (!active()) return proposals;
+      const [queries] = args;
+      const source = queries.getNodesByName('Run').find(node => node.qualifiedName === 'Job::Run')!;
+      const target = queries.getNodesByName('Handler').find(node => node.filePath === 'a/lib.go')!;
+      return [...proposals, { source: source.id, target: target.id, kind: 'calls', line, column,
+        provenance: 'heuristic', metadata: { synthesizedBy: name } }];
+    });
+  };
+  let earlierWins = true;
+  const early = competingPass('goGrpcEdges', 13, 2, () => earlierWins);
+  const late = competingPass('expoRouterReturnEdges', 17, 3, () => true);
+  const pass = vi.spyOn(SYNTH_PASSES.find(row => row.name === 'goFuncFieldEdges')!, 'run');
+  const dispatchRows = `SELECT t.file_path AS file, e.line, e.col, e.provenance, e.metadata
+    FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+    WHERE s.qualified_name = 'Job::Run' AND t.name = 'Handler' AND e.kind = 'calls' ORDER BY file`;
+  const readDispatches = (filename: string, base?: string) => {
+    const { db } = createDatabase(filename, { readOnly: true });
+    try {
+      if (base) attachBase(db, base);
+      return db.prepare(dispatchRows).all();
+    } finally { db.close(); }
+  };
+  const edge = (file: string, line: number, col: number | null, metadata: object) =>
+    ({ file, line, col, provenance: 'heuristic', metadata: JSON.stringify(metadata) });
+  const goEdge = (file: string) =>
+    edge(file, 2, null, { synthesizedBy: 'go-func-field', field: 'Job.fn', registeredAt: 'job.go:4' });
+  const candidates = goReplay.replayGoFuncFieldSynthesis;
+  try {
+    await index(true);
+    fs.renameSync(getDatabasePath(checkoutRoot), baseDbPath);
+    const { db: base } = createDatabase(baseDbPath);
+    let constructorId: string;
+    let dormantId: string;
+    try {
+      constructorId = base.prepare("SELECT id FROM nodes WHERE file_path = 'job.go' AND name = 'newJob'").get().id;
+      dormantId = base.prepare("SELECT id FROM nodes WHERE file_path = 'job.go' AND name = 'Dormant'").get().id;
+      expect(base.prepare("SELECT 1 FROM edges WHERE kind = 'instantiates' AND target = ?").get(dormantId)).toBeUndefined();
+      expect(base.prepare("SELECT count(*) AS n FROM synthesis_go_dependencies WHERE kind = 'source'").get())
+        .toEqual({ n: 4 + unrelated });
+      expect(base.prepare('SELECT count(*) AS n FROM synthesis_proposals').get().n).toBeGreaterThanOrEqual(3 + unrelated);
+      expect(base.prepare('DELETE FROM project_metadata WHERE key = ?').run(goReplay.GO_FUNC_FIELD_PROPOSALS_KEY).changes).toBe(1);
+      base.pragma('journal_mode = DELETE');
+    } finally { base.close(); }
+    expect(readDispatches(baseDbPath)).toEqual([edge('a/lib.go', 13, 2, { synthesizedBy: 'goGrpcEdges' })]);
+
+    for (const retarget of [false, true]) {
+      earlierWins = false;
+      if (retarget) {
+        write('a/go.mod', moduleAt('other'));
+        write('b/go.mod', moduleAt('lib'));
+      }
+      const barrier: string[] = [];
+      const hook = vi.spyOn(goReplay, 'replayGoFuncFieldSynthesis').mockImplementation((db, work) =>
+        candidates(db, work, () => {
+          const structural = db.prepare(`SELECT e.kind FROM edges e
+            JOIN nodes src ON src.id = e.source JOIN nodes dst ON dst.id = e.target
+            WHERE src.file_path = 'job.go' AND src.name = 'Job' AND
+              (dst.file_path = 'run.go' AND dst.qualified_name = 'Job::Run' AND e.kind = 'contains'
+                OR dst.file_path = 'job.go' AND dst.name = 'Runner' AND e.kind = 'implements')
+            ORDER BY e.kind`).all();
+          barrier.push(...structural.map(row => row.kind));
+          const linked = db.prepare(`SELECT t.file_path AS file FROM edges e JOIN nodes t ON t.id = e.target
+            WHERE e.source = ? AND e.kind = 'references' AND json_extract(e.metadata, '$.fnRef') = 1`).all(constructorId);
+          expect(linked).toEqual([{ file: retarget ? 'b/lib.go' : 'a/lib.go' }]);
+          // Only this fixture's modules change. A hit can invalidate reuse
+          // even when the resolver cannot certify every other input address.
+          return retarget ? { complete: false, keys: [['functionValues', constructorId, '']] } : {
+            complete: true, keys: [['calls', dormantId, '']],
+          };
+        }));
+      pass.mockClear();
+      const options = { workArea, checkoutRoot, baseDbPath, added: [], changed: [], deleted: [],
+        verificationInputs: snapshot(checkoutRoot).inputs };
+      const replay = await replayOverlay(options).finally(() => hook.mockRestore());
+      const exactCalls = pass.mock.calls.length;
+      await index(false);
+      const freshPath = getDatabasePath(checkoutRoot);
+      const expected = retarget ? [edge('a/lib.go', 17, 3, { synthesizedBy: 'expoRouterReturnEdges' }), goEdge('b/lib.go')]
+        : [goEdge('a/lib.go')];
+      expect(readDispatches(freshPath)).toEqual(expected);
+      expect.soft(readDispatches(replay.stageDbPath, baseDbPath)).toEqual(expected);
+      expect.soft(readGraph(replay.stageDbPath, baseDbPath)).toEqual(readGraph(freshPath));
+      expect.soft(barrier).toEqual(['contains', 'implements']);
+      expect.soft(exactCalls).toBe(Number(retarget));
+      expect.soft(replay.replayWork.goFuncField).toMatchObject({
+        checks: 0, keyed: { result: retarget ? 'affected' : 'unaffected', dependencySeeks: 1,
+          proposalRowsTransferred: Number(!retarget), exactPasses: Number(retarget) },
+      });
+      fs.unlinkSync(freshPath);
+    }
+  } finally {
+    early.mockRestore();
+    late.mockRestore();
+    pass.mockRestore();
+  }
+});
