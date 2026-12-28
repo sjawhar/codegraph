@@ -6,14 +6,19 @@ import { PREREQUISITE_REFERENCES } from './replay-facts';
 
 interface Occurrence {
   source: string;
+  line: number | null;
+  col: number | null;
   batch: number;
   eligible: boolean;
   failed?: boolean;
 }
 
 export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: number; last: number }> {
+  // createEdges keeps the raw coordinates. idx_edges_identity requires both
+  // coordinates to match and treats a missing coordinate as -1.
+  const positions = facts.map(({ source, line, col }) => `${source}\0${line ?? -1}\0${col ?? -1}`);
   const lastOccurrence = new Map<string, number>();
-  for (let i = 0; i < facts.length; i++) lastOccurrence.set(facts[i]!.source, i);
+  for (let i = 0; i < positions.length; i++) lastOccurrence.set(positions[i]!, i);
   const runs: Array<{ first: number; last: number }> = [];
   let first = 0;
   while (first < facts.length) {
@@ -21,11 +26,11 @@ export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: n
     let eligible = true;
     for (let i = first; i <= last; i++) {
       const fact = facts[i]!;
-      last = Math.max(last, lastOccurrence.get(fact.source)!);
+      last = Math.max(last, lastOccurrence.get(positions[i]!)!);
       eligible &&= fact.eligible;
     }
-    // Edge-producing references remain source-closed. A witnessed parked
-    // occurrence keeps only its own row and cannot win an edge collision.
+    // A witnessed parked occurrence keeps only its own row and cannot win an
+    // edge collision, even if the rest of its interval needs exact replay.
     for (let i = first; i <= last; i++) {
       const fact = facts[i]!;
       if (!eligible && !(fact.eligible && fact.failed)) continue;
@@ -38,7 +43,7 @@ export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: n
   return runs;
 }
 
-/** Seal source-closed dependent runs, indexed by their common file proof. */
+/** Seal dependent runs closed over edge positions, indexed by their common file proof. */
 export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeYield = createYielder()): Promise<void> {
   db.exec(`
     CREATE TABLE reference_group (
@@ -67,7 +72,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
   const paths = db.prepare(`SELECT f.path, f.language FROM main.files f
     WHERE f.language IN ('go', 'typescript', 'javascript', 'python')
     ORDER BY (SELECT r.id FROM raw_unresolved_refs r WHERE r.file_path = f.path ORDER BY r.id LIMIT 1), f.path`);
-  const rows = db.prepare(`SELECT r.id, r.language, r.from_node_id AS source, r.reference_name, r.reference_kind,
+  const rows = db.prepare(`SELECT r.id, r.language, r.from_node_id AS source, r.line, r.col, r.reference_name, r.reference_kind,
       r.reference_kind IN (${PREREQUISITE_REFERENCES}) AS prerequisite,
       p.batch, p.phase, p.outcome, w.key, w.probes, json_extract(w.outcome, '$.nameTail') AS name_tail
     FROM raw_unresolved_refs r
@@ -114,15 +119,18 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
       type Candidate = Occurrence & {
         contacts?: GroupContact[]; edges?: number[]; probes?: [string, string][];
       };
-      const classify = (fact: { source: string; batch: number; prerequisite: number; phase: string | null; key: string | null;
+      const classify = (fact: { source: string; line: number | null; col: number | null;
+        batch: number; prerequisite: number; phase: string | null; key: string | null;
         probes: string | null; language: string; reference_kind: string; reference_name: string; name_tail: string | null;
         outcome: string | null; id: number }): Candidate => {
         prefixDependent.push(prefixDependent.at(-1)! + Number(!fact.prerequisite));
-        const exact: Occurrence = { source: fact.source, batch: fact.batch, eligible: false };
+        const exact: Occurrence = { source: fact.source, line: fact.line, col: fact.col, batch: fact.batch, eligible: false };
         if (fact.phase !== 'dependent' || fact.prerequisite || !fact.key || !fact.probes) return exact;
         const jsCall = language === 'typescript' || language === 'javascript';
-        if (fact.language !== language || jsCall && (fact.reference_kind !== 'calls' ||
-          !/^[$A-Z_a-z][$\w]*$/.test(fact.reference_name) || fact.name_tail != null)) return exact;
+        if (fact.language !== language || (jsCall && fact.reference_kind !== 'calls')) return exact;
+        // Only edge-producing JS/TS calls need the bare-name restriction.
+        if (jsCall && fact.outcome !== 'failed' &&
+          (!/^[$A-Z_a-z][$\w]*$/.test(fact.reference_name) || fact.name_tail != null)) return exact;
         if (language === 'python' && (fact.reference_kind !== 'calls' || fact.outcome !== 'resolved' ||
           !/^[A-Za-z_]\w*$/.test(fact.reference_name))) return exact;
         let owned = ownerCache.get(fact.source);
