@@ -1,15 +1,16 @@
 import { createHash, type Hash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { scanDirectory } from '../extraction';
+import { scanDirectory, type OrderedSourceScan, type ScanSkipStats } from '../extraction';
 import { isCodeGraphDataDir } from '../directory';
 import { hasMpegTsExtension, isMpegTransportStream, MPEG_TS_SNIFF_BYTES } from '../extraction/grammars';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
+import type { ManifestEvidence } from '../resolution/workspace-packages';
 import { escapesRoot, isMissingPathError } from '../utils';
 import { git } from './config';
 import { SharedIndexError, type BaseManifest } from './store';
 
-export type InputFile = [path: string, digest: string];
+export type InputFile = readonly [path: string, digest: string];
 
 export function firstDifferentInput(base: readonly InputFile[], checkout: readonly InputFile[]): string | undefined {
   for (let i = 0; i < Math.max(base.length, checkout.length); i++) {
@@ -27,6 +28,15 @@ export interface Snapshot {
   inputs: InputFile[];
   blobs: Map<string, string>;
   paths: string[];
+  sourcePaths: readonly string[];
+}
+
+// Bind each reusable scan to the exact, immutable hash inputs that it scoped.
+const sourceScans = new WeakMap<readonly InputFile[], OrderedSourceScan>();
+
+export function authorizedSourceScan(root: string, inputs: readonly InputFile[]): OrderedSourceScan | undefined {
+  const scan = sourceScans.get(inputs);
+  return scan?.root === root ? scan : undefined;
 }
 
 export type BaseIndexedFile = BaseManifest['files'][number];
@@ -180,7 +190,12 @@ function readSnapshot(root: string, indexed?: Map<string, number>): Snapshot {
   for (const file of git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0')) {
     if (file && !file.endsWith('/') && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
   }
-  const scope = new Set(scanDirectory(root));
+  const skipStats: ScanSkipStats | undefined = indexed && { unsupportedByExtension: new Map() };
+  let manifestEvidence: ManifestEvidence | undefined;
+  const sourcePaths = scanDirectory(root, undefined, skipStats, skipStats
+    ? evidence => { manifestEvidence = evidence; }
+    : undefined);
+  const scope = new Set(sourcePaths);
   for (const file of scope) if (!entries.has(file)) entries.set(file, 'file');
 
   const buffer = Buffer.allocUnsafe(SNAPSHOT_READ_SIZE);
@@ -191,7 +206,13 @@ function readSnapshot(root: string, indexed?: Map<string, number>): Snapshot {
     inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed)]);
     if (kind === 'file') paths.push(file);
   }
-  return { inputs, blobs, paths };
+  // A filesystem fallback has no Git evidence. Replay can still scan normally.
+  if (skipStats && manifestEvidence) {
+    for (const input of inputs) Object.freeze(input);
+    Object.freeze(inputs);
+    sourceScans.set(inputs, Object.freeze({ root, paths: Object.freeze(sourcePaths), skipStats, manifestEvidence }));
+  }
+  return { inputs, blobs, paths, sourcePaths };
 }
 
 function hashEntry(

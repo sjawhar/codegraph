@@ -1,0 +1,197 @@
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, expect, test, vi } from 'vitest';
+import CodeGraph, { getDatabasePath } from '../src';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { scanDirectory } from '../src/extraction';
+import { buildBase } from '../src/shared/build';
+import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
+import { initShared, syncShared } from '../src/shared/init';
+import * as replay from '../src/shared/replay';
+import { snapshot } from '../src/shared/snapshot';
+import { openSharedIndex } from '../src/shared/store';
+
+const repo = 'github.com/example/discovery-scan';
+const temporary: string[] = [];
+const trackedSources = ['barrel.ts', 'caller.ts', 'first.ts', 'second.ts'];
+const addedSource = 'export function addedProbe() { return missingAdded(); }\n';
+
+const write = (root: string, file: string, content: string) => fs.writeFileSync(path.join(root, file), content);
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  for (const directory of temporary.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+async function fixture() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-discovery-scan-'));
+  temporary.push(directory);
+  const source = path.join(directory, 'source');
+  const store = path.join(directory, 'store');
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(source);
+  fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+  vi.stubEnv('XDG_CONFIG_HOME', config);
+  vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+  vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+  write(path.join(config, 'codegraph'), 'shared.json', JSON.stringify({
+    store, repositories: [{ repo, sourceClone: source, defaultBranch: 'main' }],
+  }));
+  git(source, ['init', '-q', '--initial-branch=main']);
+  git(source, ['remote', 'add', 'origin', `https://${repo}.git`]);
+  write(source, 'barrel.ts', "export { run } from './first';\n");
+  write(source, 'caller.ts', "import { run } from './barrel';\nexport function caller() { return run(); }\n");
+  write(source, 'first.ts', 'export function run() { return 1; }\n');
+  write(source, 'second.ts', 'export function run() { return 2; }\n');
+  git(source, ['add', '.']);
+  git(source, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+  const { generation } = await buildBase(repo);
+
+  function worktree(name: string): SharedCheckout {
+    const root = path.join(directory, name);
+    git(source, ['worktree', 'add', '-q', '--detach', root, 'HEAD']);
+    expect(fs.statSync(path.join(root, '.git')).isFile()).toBe(true);
+    const checkout = sharedCheckout(root);
+    if (!checkout) throw new Error(`Fixture is not configured for shared CodeGraph: ${root}`);
+    return checkout;
+  }
+  return { directory, generation, worktree };
+}
+
+function editSources(root: string): void {
+  write(root, 'barrel.ts', "export { run } from './second';\nexport function trackedProbe() { return missingTracked(); }\n");
+  write(root, 'added.ts', addedSource);
+}
+
+function inspectOverlay<T>(checkout: SharedCheckout, generation: string, differences: number, read: (db: SqliteDatabase) => T): T {
+  const { status, connection } = openSharedIndex(checkout, 'verify');
+  try {
+    expect(status).toMatchObject({ state: 'ready', generation, differences });
+    expect(status.refusal).toBeUndefined();
+    if (!connection) throw new Error('Ready overlay did not open');
+    return read(connection.getDb());
+  } finally { connection?.close(); }
+}
+
+function callerTargets(db: SqliteDatabase) {
+  return db.prepare(`SELECT t.file_path AS path FROM edges e JOIN nodes s ON s.id = e.source
+    JOIN nodes t ON t.id = e.target WHERE s.name = 'caller' AND s.file_path = 'caller.ts' AND e.kind = 'calls'`).all();
+}
+
+function graphRows(db: SqliteDatabase) {
+  return Object.fromEntries(Object.entries({
+    files: ['modified_at', 'indexed_at'], nodes: ['updated_at'], edges: ['id'],
+    unresolved_refs: ['id'], object_members: ['id'], synthesis_inputs: [],
+  }).map(([table, omit]) => {
+    const columns = db.prepare(`PRAGMA main.table_info(${table})`).all()
+      .map(({ name }) => name as string).filter(name => !omit.includes(name)).join(', ');
+    return [table, db.prepare(`SELECT ${columns} FROM ${table} ORDER BY ${columns}`).all()];
+  }));
+}
+
+async function expectFreshRows(checkout: SharedCheckout, expected: Record<string, unknown[]>) {
+  const fresh = await CodeGraph.init(checkout.root);
+  try {
+    expect(await fresh.indexAll()).toMatchObject({ success: true, filesIndexed: 5, filesErrored: 0 });
+  } finally { fresh.close(); }
+  const { db } = createDatabase(getDatabasePath(checkout.root), { readOnly: true });
+  try { expect(graphRows(db)).toEqual(expected); } finally { db.close(); }
+}
+
+function rawProbeOrder(db: SqliteDatabase) {
+  return db.prepare(`SELECT file_path FROM main.raw_unresolved_refs
+    WHERE reference_kind = 'calls' AND reference_name IN ('missingAdded', 'missingTracked') ORDER BY id`)
+    .all().map(({ file_path }) => file_path);
+}
+
+async function countScans(bin: string, checkout: SharedCheckout, operation: () => Promise<string>, generation: string) {
+  const previousPath = process.env.PATH;
+  const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trimEnd();
+  const trace = path.join(bin, 'scans');
+  write(bin, 'scans', '');
+  vi.stubEnv('CODEGRAPH_TEST_SCAN_ROOT', checkout.root);
+  vi.stubEnv('CODEGRAPH_TEST_SCAN_TRACE', trace);
+  vi.stubEnv('CODEGRAPH_TEST_REAL_GIT', realGit);
+  vi.stubEnv('PATH', [bin, previousPath].join(path.delimiter));
+  try {
+    // The snapshot's own Git listing has a different argument vector.
+    expect(git(checkout.root, ['ls-files', '--others', '--exclude-standard', '-z'])).toBe('added.ts\0');
+    expect(fs.readFileSync(trace, 'utf8')).toBe('');
+    expect(scanDirectory(checkout.root)).toEqual([...trackedSources, 'added.ts']);
+    expect(fs.readFileSync(trace, 'utf8')).toBe('scan\n');
+    write(bin, 'scans', '');
+    expect(await operation()).toBe(generation);
+    return fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean).length;
+  } finally { vi.stubEnv('PATH', previousPath); }
+}
+
+test.runIf(process.platform === 'linux')('dirty shared init and sync enumerate source scope twice', async () => {
+  const { directory, generation, worktree } = await fixture();
+  const init = worktree('dirty-init');
+  const sync = worktree('dirty-sync');
+  expect(await initShared(sync)).toBe(generation);
+  expect(inspectOverlay(sync, generation, 0, callerTargets)).toEqual([{ path: 'first.ts' }]);
+  editSources(init.root);
+  editSources(sync.root);
+
+  const bin = path.join(directory, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+if [ "$PWD" = "$CODEGRAPH_TEST_SCAN_ROOT" ] && [ "$#" -eq 4 ] &&
+   [ "$1" = ls-files ] && [ "$2" = -z ] && [ "$3" = -o ] && [ "$4" = --exclude-standard ]; then
+  printf 'scan\\n' >> "$CODEGRAPH_TEST_SCAN_TRACE" || exit 1
+fi
+exec "$CODEGRAPH_TEST_REAL_GIT" "$@"
+`, { mode: 0o755 });
+  const scans = {
+    init: await countScans(bin, init, () => initShared(init), generation),
+    sync: await countScans(bin, sync, () => syncShared(sync), generation),
+  };
+  expect.soft(scans).toEqual({ init: 2, sync: 2 });
+
+  for (const checkout of [init, sync]) {
+    const rows = inspectOverlay(checkout, generation, 2, db => {
+      expect(callerTargets(db)).toEqual([{ path: 'second.ts' }]);
+      expect(rawProbeOrder(db)).toEqual(['barrel.ts', 'added.ts']);
+      return graphRows(db);
+    });
+    await expectFreshRows(checkout, rows);
+  }
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('shared sync rejects a source order change after replay', async () => {
+  const { generation, worktree } = await fixture();
+  const checkout = worktree('staged-during-replay');
+  expect(await initShared(checkout)).toBe(generation);
+  editSources(checkout.root);
+  expect(scanDirectory(checkout.root)).toEqual([...trackedSources, 'added.ts']);
+  const before = snapshot(checkout.root).inputs;
+  expect(before.map(([file]) => file)).toEqual(['added.ts', ...trackedSources]);
+
+  const original = replay.replayOverlay;
+  const stageAfterReplay = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original(options);
+    git(checkout.root, ['add', '--', 'added.ts']);
+    return result;
+  });
+  const settled = await Promise.allSettled([syncShared(checkout)]).finally(() => stageAfterReplay.mockRestore());
+
+  expect(git(checkout.root, ['diff', '--cached', '--name-only'])).toBe('added.ts\n');
+  expect(fs.readFileSync(path.join(checkout.root, 'added.ts'), 'utf8')).toBe(addedSource);
+  expect(scanDirectory(checkout.root)).toEqual(['added.ts', ...trackedSources]);
+  expect(snapshot(checkout.root).inputs).toEqual(before);
+  expect(settled).toEqual([{ status: 'rejected', reason: expect.objectContaining({
+    message: expect.stringMatching(/Checkout changed during overlay build/),
+  }) }]);
+  expect(inspectOverlay(checkout, generation, 0, callerTargets)).toEqual([{ path: 'first.ts' }]);
+
+  expect(await syncShared(checkout)).toBe(generation);
+  const rows = inspectOverlay(checkout, generation, 2, db => {
+    expect(callerTargets(db)).toEqual([{ path: 'second.ts' }]);
+    expect(rawProbeOrder(db)).toEqual(['added.ts', 'barrel.ts']);
+    return graphRows(db);
+  });
+  await expectFreshRows(checkout, rows);
+}, 60_000);

@@ -13,7 +13,7 @@ import { observeSharedPhases, startSharedPhase } from './phases';
 import { createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
 import { replayExtractionSelection } from './replay-extraction';
 import { sealReplay, seedReplay, snapshotReplay } from './replay-sparse';
-import { digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapshot';
+import { authorizedSourceScan, digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapshot';
 import { SharedIndexError } from './store';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
 import { ReferenceWitnesses, type ReferenceReuseStats } from './reference-witnesses';
@@ -29,6 +29,7 @@ export interface ReplayOverlayOptions {
   deleted: readonly string[];
   workArea: string;
   verificationInputs: readonly InputFile[];
+  reuseSourceScan?: boolean;
   /** The published overlay on this base, under the checkout lock and base lease. */
   previousOverlayPath?: string;
   onParse?: (file: string) => void;
@@ -39,6 +40,7 @@ export interface ReplayOverlayOptions {
 export interface OverlayReplay {
   stageDbPath: string;
   changedPaths: string[];
+  sourcePaths: readonly string[];
   witnesses: InputWitness[];
   referenceReuse: ReferenceReuseStats;
   referenceWrites: ReplayReferenceWrites;
@@ -115,6 +117,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       options.forceExactReplay ? undefined : options.previousOverlayPath);
       const result = await orchestrator.indexAll(undefined, undefined, undefined, undefined, undefined, {
         ...extraction,
+        sourceScan: options.reuseSourceScan ? authorizedSourceScan(checkoutRoot, options.verificationInputs) : undefined,
         selectFiles: (paths) => {
           scanned = paths;
           return paths.filter((file) => {
@@ -201,7 +204,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       throw new Error('Could not seal replay database in rollback-journal mode');
     }
     phases?.finish();
-    return { stageDbPath, changedPaths: [...changed].sort(), witnesses,
+    return { stageDbPath, changedPaths: [...changed].sort(), sourcePaths: scanned, witnesses,
       referenceReuse: referenceWitnesses.stats, referenceWrites: references.writes, replayWork: work };
   } catch (error) {
     connection.close();

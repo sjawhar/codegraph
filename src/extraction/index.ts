@@ -10,6 +10,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { execFileSync } from 'child_process';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import {
   Language,
   FileRecord,
@@ -90,6 +91,8 @@ export interface IndexProgress {
 }
 
 export interface ExtractionSelection {
+  /** Shared replay can supply the source order already read for its verified inputs. */
+  sourceScan?: OrderedSourceScan;
   selectFiles?: (files: string[]) => string[];
   verifyRead?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
   // Reuse only after the same bounded source read and verification as parsing.
@@ -1711,6 +1714,13 @@ function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: Man
     // not from the index. (#514)
     const ignoredEntries: string[] | undefined = onManifestEvidence ? [] : undefined;
     const ig = buildScopeIgnore(rootDir, embeddedRoots, ignoredEntries);
+    const visible = new Set([...files].filter((f) => !ig.ignores(f)));
+    // Force-include first-party source the project whitelisted in
+    // `codegraph.json` `include`. These are gitignored, so `git ls-files` never
+    // listed them above — discover them directly off disk and add them. (The
+    // common SVN+Git dual-VCS case: source committed to SVN, gitignored out of
+    // Git, but still wanted in the graph.)
+    for (const f of collectIncludedFilesForRoot(rootDir)) visible.add(f);
     // What git's listings say about the package manifests the workspace walk
     // reads, taken from the lists this scan made anyway: every file git
     // lists, before any scope rule, and what it ignores. A full sync compares
@@ -1719,13 +1729,6 @@ function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: Man
       onManifestEvidence(manifestEvidence(rootDir, files, ignoredEntries!,
         embeddedRoots.size === 0 && gitlinks.length === 0 && !fs.existsSync(path.join(gitRoot, '.gitmodules'))));
     }
-    const visible = new Set([...files].filter((f) => !ig.ignores(f)));
-    // Force-include first-party source the project whitelisted in
-    // `codegraph.json` `include`. These are gitignored, so `git ls-files` never
-    // listed them above — discover them directly off disk and add them. (The
-    // common SVN+Git dual-VCS case: source committed to SVN, gitignored out of
-    // Git, but still wanted in the graph.)
-    for (const f of collectIncludedFilesForRoot(rootDir)) visible.add(f);
     return visible;
   } catch (error) {
     // Any failure here (git missing, a `git rev-parse`/`ls-files` timeout or
@@ -2018,34 +2021,21 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
  */
 export function scanDirectory(
   rootDir: string,
-  onProgress?: (current: number, file: string) => void
+  onProgress?: (current: number, file: string) => void,
+  stats?: ScanSkipStats,
+  onManifestEvidence?: (evidence: ManifestEvidence) => void,
 ): string[] {
-  // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
+  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence);
+  if (!gitFiles) return scanDirectoryWalk(rootDir, onProgress, stats);
 
-  // Fast path: use git to get all visible files (respects .gitignore everywhere)
-  const gitFiles = getGitVisibleFiles(rootDir);
-  if (gitFiles) {
-    const files: string[] = [];
-    let count = 0;
-    for (const filePath of gitFiles) {
-      if (isSourceFile(filePath, overrides, rootDir)) {
-        files.push(filePath);
-        count++;
-        onProgress?.(count, filePath);
-      }
-    }
-    return files;
+  const files: string[] = [];
+  for (const file of gitSourceFiles(rootDir, gitFiles, overrides, stats)) {
+    files.push(file);
+    onProgress?.(files.length, file);
   }
-
-  // Fallback: walk filesystem for non-git projects
-  return scanDirectoryWalk(rootDir, onProgress);
+  return files;
 }
-
-/**
- * Async variant of scanDirectory that yields to the event loop periodically,
- * allowing worker threads to receive and render progress messages.
- */
 
 /**
  * What a scan saw but could not index, tallied by extension.
@@ -2059,6 +2049,22 @@ export interface ScanSkipStats {
   unsupportedByExtension: Map<string, number>;
 }
 
+export interface OrderedSourceScan {
+  readonly root: string;
+  readonly paths: readonly string[];
+  readonly skipStats: ScanSkipStats;
+  readonly manifestEvidence: ManifestEvidence;
+}
+
+function* gitSourceFiles(
+  root: string, paths: Iterable<string>, overrides: Record<string, Language>, stats?: ScanSkipStats,
+): IterableIterator<string> {
+  for (const file of paths) {
+    if (isSourceFile(file, overrides, root)) yield file;
+    else tallySkip(stats, file);
+  }
+}
+
 /** Record one file the scan declined to index. */
 function tallySkip(stats: ScanSkipStats | undefined, rel: string): void {
   if (!stats) return;
@@ -2067,6 +2073,7 @@ function tallySkip(stats: ScanSkipStats | undefined, rel: string): void {
   stats.unsupportedByExtension.set(ext, (stats.unsupportedByExtension.get(ext) ?? 0) + 1);
 }
 
+/** Async variant that yields periodically to let worker threads render progress. */
 export async function scanDirectoryAsync(
   rootDir: string,
   onProgress?: (current: number, file: string) => void,
@@ -2074,24 +2081,15 @@ export async function scanDirectoryAsync(
   /** Given what git's listings say about the package manifests (git repositories only; see ManifestEvidence). */
   onManifestEvidence?: (evidence: ManifestEvidence) => void
 ): Promise<string[]> {
-  // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
-
   const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence);
   if (gitFiles) {
     const files: string[] = [];
-    let count = 0;
-    for (const filePath of gitFiles) {
-      if (isSourceFile(filePath, overrides, rootDir)) {
-        files.push(filePath);
-        count++;
-        onProgress?.(count, filePath);
-        // Yield every 100 files so worker threads can render progress
-        if (count % 100 === 0) {
-          await new Promise<void>(r => setImmediate(r));
-        }
-      } else {
-        tallySkip(stats, filePath);
+    for (const file of gitSourceFiles(rootDir, gitFiles, overrides, stats)) {
+      files.push(file);
+      onProgress?.(files.length, file);
+      if (files.length % 100 === 0) {
+        await yieldToEventLoop();
       }
     }
     return files;
@@ -2727,9 +2725,11 @@ export class ExtractionOrchestrator {
     // early-run 5-10s single stalls were observed on 95k-file repos but never
     // attributed — these labels settle scan vs framework-detect vs grammars.
     const tScan = Date.now();
-    const skipStats: ScanSkipStats = { unsupportedByExtension: new Map() };
-    this.manifestEvidence = null;
-    const scanned = await scanDirectoryAsync(this.rootDir, (current, file) => {
+    const priorScan = selection?.verifyRead && selection.sourceScan?.root === this.rootDir
+      ? selection.sourceScan : undefined;
+    const skipStats: ScanSkipStats = priorScan?.skipStats ?? { unsupportedByExtension: new Map() };
+    this.manifestEvidence = priorScan?.manifestEvidence ?? null;
+    const scanned = priorScan ? [...priorScan.paths] : await scanDirectoryAsync(this.rootDir, (current, file) => {
       onProgress?.({
         phase: 'scanning',
         current,

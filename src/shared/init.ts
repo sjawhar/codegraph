@@ -119,14 +119,17 @@ async function publishOverlay(
     fs.writeFileSync(path.join(staged, STAGING_OWNER), path.basename(overlay), { flag: 'wx', mode: 0o600 });
     let stagedDb = path.join(staged, 'overlay.db');
     let witnesses: InputWitness[] | undefined;
+    let replayPaths: readonly string[] | undefined;
     if (replay) {
       const result = await replayOverlay({
         checkoutRoot: checkout.root, baseDbPath: base, added: delta.added, changed: delta.changed,
         deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
+        reuseSourceScan: true,
         previousOverlayPath,
       });
       stagedDb = result.stageDbPath;
       witnesses = result.witnesses;
+      replayPaths = result.sourcePaths;
     }
     const stop = startSharedPhase('publication');
     const connection = replay ? null : DatabaseConnection.initialize(stagedDb);
@@ -164,9 +167,14 @@ async function publishOverlay(
     }
 
     const stopHash = startSharedPhase('hashing');
-    const changed = firstDifferentInput(delta.snapshot.inputs, snapshot(checkout.root).inputs);
+    const current = snapshot(checkout.root);
+    const changed = firstDifferentInput(delta.snapshot.inputs, current.inputs);
     stopHash();
     if (changed !== undefined) throw new Error(`Checkout changed during overlay build: ${changed}`);
+    if (replayPaths && (replayPaths.length !== current.sourcePaths.length ||
+        replayPaths.some((file, index) => file !== current.sourcePaths[index]))) {
+      throw new Error('Checkout changed during overlay build: source discovery order');
+    }
     if (witnesses) {
       const { db: candidate } = createDatabase(stagedDb, { readOnly: true });
       try {
