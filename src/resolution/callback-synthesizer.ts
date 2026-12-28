@@ -24,6 +24,7 @@
 import type { Edge, Language, Node, NodeKind } from '../types';
 import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext } from './types';
+import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { stripCommentsForRegex } from './strip-comments';
 import { escapeRegExp, maxOf } from '../utils';
@@ -31,6 +32,7 @@ import { cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
 import { cppTemplateArgumentEdges } from './cpp-template-instantiations';
 import { goframeRouteEdges } from './goframe-synthesizer';
 import { goFuncFieldEdges } from './go-func-field-synthesizer';
+import { GoFuncFieldCapture } from './go-func-field-inputs';
 import { expoRouterReturnEdges } from './expo-router-synthesizer';
 import { nextLinkEdges, nextProxyEdges } from './next-router-synthesizer';
 import { constAliasEdges, hasConstAliasShape } from './const-alias-synthesizer';
@@ -5305,11 +5307,13 @@ export interface SynthPassDef {
     queries: QueryBuilder,
     ctx: ResolutionContext,
     yieldToLoop: MaybeYield,
-    subProgress?: (fraction: number) => void
+    subProgress?: (fraction: number) => void,
+    goCapture?: GoFuncFieldCapture
   ) => Promise<Edge[]>;
 }
 
 const ALWAYS = (): boolean => true;
+const GO_FUNC_FIELD_PASS = 'goFuncFieldEdges';
 
 /** Conservative input gates for SYNTH_PASSES; keep these in sync when adding a pass. */
 export function hasSynthesisPattern(filePath: string, source: string): boolean {
@@ -5434,7 +5438,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'goframeEdges', gate: (has) => has('go'), run: (_q, c, y) => goframeRouteEdges(c, y) },
   // `d.refreshf(ctx)` onto the functions put in that func field (`RefreshF: d.refresh`).
   // After the Go framework passes: a pair one of them bridges keeps its more specific edge.
-  { name: 'goFuncFieldEdges', gate: (has) => has('go'), run: (q, c, y) => goFuncFieldEdges(q, c, y, MAX_CALLBACKS_PER_CHANNEL) },
+  { name: GO_FUNC_FIELD_PASS, gate: (has) => has('go'), run: (q, c, y, _sub, capture) => goFuncFieldEdges(q, c, y, MAX_CALLBACKS_PER_CHANNEL, capture) },
   // `router.push(await helper())` — the helper's return literals are the screens.
   { name: 'expoRouterReturnEdges', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => expoRouterReturnEdges(c, y) },
   // `<Link href="/x">` / an internal `<a href>` — markup, not a call; the component navigates.
@@ -5493,7 +5497,8 @@ export async function synthesizeCallbackEdges(
   backpressure?: () => Promise<void> | null,
   // Main-thread work to run while the pool computes the passes (the main
   // thread otherwise only waits there) — e.g. building a deferred index.
-  whilePoolBusy?: () => void
+  whilePoolBusy?: () => void,
+  goSynthesis?: GoFuncFieldSynthesis
 ): Promise<number> {
   // Each sub-pass below is a whole-graph scan, and there are ~30 of them, all
   // running synchronously on the indexer's main thread. Their AGGREGATE can run
@@ -5601,10 +5606,24 @@ export async function synthesizeCallbackEdges(
     passesDone++;
     emit(passesDone);
   };
+  let publishGo: (() => void) | undefined;
   const runPassOnMain = async (i: number): Promise<void> => {
     const pass = SYNTH_PASSES[i]!;
     const t0 = Date.now();
-    passEdges[i] = await pass.run(queries, ctx, yieldToLoop, subProgress);
+    if (pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.reuse) {
+      const reused = await goSynthesis.reuse(queries, ctx, yieldToLoop);
+      if (reused !== undefined) {
+        passEdges[i] = reused;
+        await yieldToLoop();
+        markPass(pass.name, Date.now() - t0);
+        return;
+      }
+    }
+    const capture = pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.seal ? new GoFuncFieldCapture() : undefined;
+    const edges = await pass.run(queries, ctx, yieldToLoop, subProgress, capture);
+    passEdges[i] = edges;
+    const proof = capture?.proof();
+    if (proof) publishGo = goSynthesis?.seal?.(edges, proof);
     await yieldToLoop();
     markPass(pass.name, Date.now() - t0);
   };
@@ -5726,6 +5745,9 @@ export async function synthesizeCallbackEdges(
     await foldIfOver();
   }
   queries.replaceSynthesisInputs(inputs ?? await collectInputs());
+  // The sealed sequence comes from the Go slot before duplicate or mock
+  // filtering. Store it only after this synthesis run completes.
+  publishGo?.();
   __mark('insertMergedEdges');
   return merged.length + goImpl.length + goMethodContains.length;
 }

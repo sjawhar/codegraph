@@ -90,6 +90,27 @@ function inspectOverlay<T>(checkout: SharedCheckout, generation: string, differe
   } finally { connection?.close(); }
 }
 
+test('keeps the Go synthesis receipt in the base when initializing a clean overlay', async () => {
+  const { checkout, generation } = await fixture(0, 'independent files', {
+    'go.mod': 'module example.com/sync-work\n\ngo 1.22\n',
+    'job.go': `package work
+type Job struct { fn func() int }
+func Handler() int { return 1 }
+func newJob() *Job { return &Job{fn: Handler} }
+func (j *Job) Run() int { return j.fn() }
+`,
+  });
+  inspectOverlay(checkout, generation, 0, db => {
+    const base = db.prepare(`SELECT value FROM base.project_metadata
+      WHERE key = 'shared_go_func_field_proposals'`).get();
+    expect(JSON.parse(String(base?.value)).edges).toEqual([
+      expect.objectContaining({ metadata: expect.objectContaining({ synthesizedBy: 'go-func-field' }) }),
+    ]);
+    expect(db.prepare(`SELECT key FROM main.project_metadata
+      WHERE key = 'shared_go_func_field_proposals'`).get()).toBeUndefined();
+  });
+});
+
 function callerTargets(db: SqliteDatabase) {
   return db.prepare(`SELECT t.file_path AS path FROM edges e JOIN nodes s ON s.id = e.source
     JOIN nodes t ON t.id = e.target WHERE s.name = 'caller' AND s.file_path = 'caller.ts' AND e.kind = 'calls'`).all();

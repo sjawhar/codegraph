@@ -8,6 +8,7 @@ import { getCodeGraphDir, isCodeGraphDataDir, makeGitignoreLocalOnly } from '../
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
+import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
 import { startSharedPhase } from './phases';
 import { replayOverlay, verifyReplayWitnesses } from './replay';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
@@ -145,7 +146,10 @@ async function publishOverlay(
         throw new SharedIndexError('incompatible', 'Base database does not match its manifest');
       }
       db.transaction(() => {
-        if (!replay) db.exec('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata');
+        if (!replay) {
+          db.prepare('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata WHERE key <> ?')
+            .run(GO_FUNC_FIELD_PROPOSALS_KEY);
+        }
         const put = db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?,?,?)');
         for (const { key, value } of identity) put.run(key, value, Date.now());
         put.run(META.differences, String(differences), Date.now());

@@ -76,6 +76,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES, readBoundedSourceSync, readRegularFileSync,
 import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness, type ReplayInputChecks } from '../shared/witnesses';
 import type { SharedPhaseObserver } from '../shared/phases';
 import type { BaseBuildProgress } from '../shared/base-build-progress';
+import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
 import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
 import { safeJsonParse } from '../utils';
@@ -624,6 +625,7 @@ export class ReferenceResolver {
   referenceWitnesses?: ReferenceWitnesses;
   resolutionProducers?: ResolutionProducers;
   baseBuildProgress?: BaseBuildProgress;
+  goFuncFieldSynthesis?: GoFuncFieldSynthesis;
   private ambientWitnessInputs?: string;
 
   constructor(projectRoot: string, queries: QueryBuilder, private readonly replayChecks?: ReplayInputChecks) {
@@ -4031,7 +4033,8 @@ export class ReferenceResolver {
         onSynthesisProgress,
         pool,
         parallel?.backpressure,
-        buildDeferredIndexes
+        buildDeferredIndexes,
+        this.goFuncFieldSynthesis
       );
     } catch {
       // synthesis is additive and optional; ignore failures

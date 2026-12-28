@@ -69,6 +69,7 @@ import { ReferenceWitnesses } from './shared/reference-witnesses';
 import { ResolutionProducers } from './shared/resolution-producers';
 import { sealReferenceGroups } from './shared/reference-groups';
 import { openBaseBuildProgress } from './shared/base-build-progress';
+import { captureGoFuncFieldSynthesis } from './shared/go-func-field-replay';
 
 // Re-export types for consumers
 export * from './types';
@@ -870,6 +871,7 @@ export class CodeGraph {
           if (options.captureReferenceWitnesses) {
             this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
             this.resolver.resolutionProducers = new ResolutionProducers(this.db.getDb());
+            this.resolver.goFuncFieldSynthesis = captureGoFuncFieldSynthesis(this.queries);
           }
           if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
           await this.resolver.resolveFullIndex(
@@ -994,6 +996,7 @@ export class CodeGraph {
         if (options.captureReferenceWitnesses && this.builtResolver) {
           this.builtResolver.referenceWitnesses = undefined;
           this.builtResolver.resolutionProducers = undefined;
+          this.builtResolver.goFuncFieldSynthesis = undefined;
         }
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
         // next ordinary write doesn't inherit a giant inline checkpoint. On
