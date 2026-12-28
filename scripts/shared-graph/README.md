@@ -131,13 +131,22 @@ pairs for 1, 10 and 30 edits, first against the current generation and then
 against a generation at the first-parent tip of 24 hours earlier. The chosen
 edits do not overlap changes between the two generations. Each old-generation
 trial checks that the checkout stays on its original generation despite having
-a newer base available. The shared median must be no higher than stock. The
-delay control runs five separate pairs, adding the measured stock median to
-each shared `sync` and checking that both arms indexed the same changed bytes.
+a newer base available. A separate current-generation case times one new edit
+after both indexes already hold the same 100 differences. The shared median
+must be no higher than stock. In five separate pairs, the harness adds the
+measured stock median to each shared `sync` and checks that both arms indexed
+the same changed bytes.
 The same median gate must reject those control runs. Add `--sync-generation newest`
 or `--sync-generation old-pinned` to split the two generations between jobs
 without changing the trials. Use the same worker and volume for both arms of
 each pair.
+
+To keep base builds out of the timing container, restore the verified archives
+into separate private stores. Pass the pinned `--from` store as `--sealed-store`
+and the store built at the 24-hour-old first-parent commit as `--sealed-old-store`.
+Use `--sealed-release-sha` with the SHA-256 of the Linux archive that built both
+generations. The harness publishes the newer generation in the private old
+store after the trial overlay has opened on the old generation.
 
 ## Build-cluster recipe
 

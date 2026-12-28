@@ -2,6 +2,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { referenceNameTail } from '../db/reference-tail';
 import type { Language, UnresolvedReference, EdgeKind } from '../types';
 import type { UnresolvedRef } from '../resolution/types';
+import { LRUCache } from '../resolution/lru-cache';
 import { safeJsonParse } from '../utils';
 import { columns, PREREQUISITE_REFERENCES, type ReplayWork } from './replay-facts';
 import { hasReplayReferenceGroups, planReplayReferenceGroups, type ReplayGroupAdmission, type ReplayReferenceGroup } from './replay-reference-groups';
@@ -23,6 +24,7 @@ export interface ReplayReferenceWrites {
 export interface ReplayReferenceFeed {
   total: number;
   read(after: number, limit: number, prerequisites: boolean): UnresolvedReference[];
+  hasNodeName?(name: string): boolean;
   readWindow?(after: number, limit: number, prerequisites: boolean): ReplayReferenceWindow;
   admit?(group: ReplayReferenceGroup): void;
   persist(unresolved: readonly UnresolvedRef[], deferredIds: ReadonlySet<number>): number;
@@ -52,21 +54,26 @@ function denseOrder(db: SqliteDatabase, admission: ReplayGroupAdmission, work?: 
     (SELECT count(*) FROM ${schema}.raw_unresolved_refs INDEXED BY raw_unresolved_refs_prerequisite
       WHERE file_path = ? AND ${prereq}) AS prerequisites`));
   const runs: ReferenceFileRun[] = [];
+  const prerequisiteRuns: ReferenceFileRun[] = [];
+  const dependentRuns: ReferenceFileRun[] = [];
   for (const file of db.prepare(`SELECT path, local, first, population, prerequisites
-    FROM temp.replay_reference_files ORDER BY first`).iterate()) {
+    FROM temp.replay_reference_files ORDER BY position`).iterate()) {
     const range = bounds[file.local as 0 | 1]!.get(file.path, file.path, file.path);
     // The sealed population and IDs come from one extraction transaction.
     // A unique key and the bounds prove density without reading each payload.
     if (!Number.isSafeInteger(range.first) || range.last - range.first + 1 !== file.population ||
       range.prerequisites !== file.prerequisites) return undefined;
-    runs.push({ ...file, rawFirst: range.first });
+    const run = { ...file, rawFirst: range.first };
+    runs.push(run);
+    if (run.prerequisites !== 0) prerequisiteRuns.push(run);
+    if (run.prerequisites !== run.population) dependentRuns.push(run);
   }
-  const locate = (id: number) => {
+  const locate = (source: readonly ReferenceFileRun[], id: number) => {
     let lo = 0;
-    let hi = runs.length;
+    let hi = source.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      const file = runs[mid]!;
+      const file = source[mid]!;
       if (file.first + file.population <= id) lo = mid + 1;
       else hi = mid;
     }
@@ -83,7 +90,7 @@ function denseOrder(db: SqliteDatabase, admission: ReplayGroupAdmission, work?: 
     SELECT ?, ${REFERENCE_FIELDS}, ?, ? FROM ${schema}.raw_unresolved_refs WHERE file_path = ? AND id = ?`));
   return {
     write(id: number, status: 'pending' | 'failed', tail: string): number | 'retained' {
-      const file = runs[locate(id)];
+      const file = runs[locate(runs, id)];
       if (!file || file.first > id) return 0;
       const rawId = file.rawFirst + id - file.first;
       if (status === 'failed' && !file.local && retain.get(file.path, rawId, tail) &&
@@ -92,10 +99,10 @@ function denseOrder(db: SqliteDatabase, admission: ReplayGroupAdmission, work?: 
     },
     read(after: number, limit: number, prerequisites: boolean, last: number) {
       const rows = [];
-      for (let i = locate(after + 1); i < runs.length && rows.length < limit; i++) {
-        const file = runs[i]!;
+      const source = prerequisites ? prerequisiteRuns : dependentRuns;
+      for (let i = locate(source, after + 1); i < source.length && rows.length < limit; i++) {
+        const file = source[i]!;
         if (file.first > last) break;
-        if (prerequisites ? file.prerequisites === 0 : file.prerequisites === file.population) continue;
         const offset = file.first - file.rawFirst;
         const start = Math.max(file.first, after + 1) - offset;
         const end = Math.min(file.first + file.population - 1, last) - offset;
@@ -153,7 +160,7 @@ export class ReplayReferences {
     }
   }
 
-  private populate(groups: readonly ReplayReferenceGroup[] | undefined, dense = false): void {
+  private populate(planned = 0, dense = false): void {
     if (this.populated) return;
     const db = this.db;
     const fact = this.work?.measured ? 'replay_raw_reference_visit(r.rowid)' : 'r.rowid';
@@ -171,7 +178,6 @@ export class ReplayReferences {
     if (this.work) {
       this.work.rawReferencePopulation = this.total;
       const rejected = this.work.groupRejections;
-      const planned = groups?.reduce((sum, group) => sum + group.last - group.first + 1, 0) ?? 0;
       rejected.noProof = this.total - planned - rejected.contactChanged - rejected.batchChanged - rejected.probeChanged;
     }
     this.populated = true;
@@ -197,7 +203,8 @@ export class ReplayReferences {
     ) SELECT *, COALESCE(SUM(population) OVER prior, 0) + 1,
       COALESCE(SUM(population - prerequisites) OVER prior, 0)
       FROM source WINDOW prior AS (ORDER BY position ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)`);
-    this.total = this.db.prepare('SELECT COALESCE(SUM(population), 0) AS n FROM temp.replay_reference_files').get().n;
+    this.total = this.db.prepare(`SELECT first + population - 1 AS n
+      FROM temp.replay_reference_files ORDER BY position DESC LIMIT 1`).get()?.n ?? 0;
     return true;
   }
 
@@ -212,7 +219,8 @@ export class ReplayReferences {
       ? denseOrder(db, this.admission, this.work) : undefined;
     let groups = dense && groupProof && planReplayReferenceGroups(db, groupProof.batchSize, groupProof.verify, this.work?.groupRejections);
     if (groups?.length && !this.admission!.prepare(groups)) groups = undefined;
-    this.populate(groups, dense !== undefined);
+    const planned = groups?.reduce((sum, group) => sum + group.last - group.first + 1, 0) ?? 0;
+    this.populate(planned, dense !== undefined);
     if (!canStream) {
       if (this.denseScheduled) {
         this.populated = false;
@@ -220,7 +228,7 @@ export class ReplayReferences {
           const rejected = this.work.groupRejections;
           rejected.contactChanged = rejected.batchChanged = rejected.probeChanged = 0;
         }
-        this.populate(undefined);
+        this.populate();
       }
       this.writes.inserted = db.prepare(`INSERT INTO main.unresolved_refs (id, ${this.fields})
         SELECT visit_id, ${this.fields} FROM temp.replay_ref_input ORDER BY id`).run().changes;
@@ -268,10 +276,21 @@ export class ReplayReferences {
           filePath: row.file_path as string, language: row.language as Language,
           candidates: row.candidates ? safeJsonParse<string[] | undefined>(row.candidates as string, undefined) : undefined,
         }));
+    // When at most one batch's worth remains exact, seek the names it asks for.
+    const indexedName = groupProof && planned !== 0 && total - planned <= groupProof.batchSize
+      ? db.prepare('SELECT 1 FROM nodes WHERE name = ? LIMIT 1') : undefined;
+    const names = new LRUCache<string, boolean>(4096);
     let nextGroup = 0;
     return {
       total,
       read,
+      hasNodeName: indexedName && ((name) => {
+        const cached = names.get(name);
+        if (cached !== undefined) return cached;
+        const found = indexedName.get(name) !== undefined;
+        names.set(name, found);
+        return found;
+      }),
       readWindow: groups?.length ? (after, limit, prerequisites) => {
         if (prerequisites) {
           const rows = read(after, limit, true);
@@ -283,7 +302,8 @@ export class ReplayReferences {
         let cursor = after;
         while (population < limit) {
           const group = groups[nextGroup];
-          const exact = read(cursor, limit - population, false, group ? group.first - 1 : undefined);
+          const exact = group && cursor + 1 === group.first
+            ? [] : read(cursor, limit - population, false, group ? group.first - 1 : undefined);
           for (const ref of exact) rows.push(ref);
           population += exact.length;
           cursor = exact.at(-1)?.rowId ?? cursor;

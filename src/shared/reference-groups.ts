@@ -62,7 +62,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
   const putContact = db.prepare('INSERT OR IGNORE INTO reference_group_contact VALUES (?, ?, ?)');
   const putCheck = db.prepare('INSERT OR IGNORE INTO reference_group_check VALUES (?, ?, ?)');
   const putWitness = db.prepare('INSERT INTO reference_group_witness VALUES (?, ?)');
-  const paths = db.prepare(`SELECT path, language FROM main.files WHERE language IN ('go', 'typescript', 'python') ORDER BY path`);
+  const paths = db.prepare(`SELECT path, language FROM main.files WHERE language IN ('go', 'typescript', 'javascript', 'python') ORDER BY path`);
   const rows = db.prepare(`SELECT r.id, r.language, r.from_node_id AS source, r.reference_name, r.reference_kind,
       r.reference_kind IN (${PREREQUISITE_REFERENCES}) AS prerequisite,
       p.batch, p.phase, p.outcome, w.key, w.probes, json_extract(w.outcome, '$.nameTail') AS name_tail
@@ -87,7 +87,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
   const countRefs = db.prepare(`SELECT COUNT(*) AS count FROM main.unresolved_refs WHERE id BETWEEN ? AND ?`);
   const checkMethods = ['readFile', 'getFileLines', 'scanFile', 'fileContains', 'getImportMappings', 'getReExports', 'frameworkOrder',
     'frameworkClaim', 'frameworkNoopOrder', 'ambientInputs', 'getGoPackageDir',
-    'plainTypeScriptScope', 'filteredTypeScriptScope', 'plainPythonScope', 'getWorkspacePackages'];
+    'plainTypeScriptScope', 'filteredTypeScriptScope', 'plainJavaScriptScope', 'plainPythonScope', 'getWorkspacePackages'];
   // The synchronous transaction helper cannot span a yield; the private
   // builder keeps these proof rows in one transaction while yielding to the watchdog.
   db.exec('BEGIN');
@@ -108,8 +108,8 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         prefixDependent.push(prefixDependent.at(-1)! + Number(!fact.prerequisite));
         const exact: Occurrence = { source: fact.source, batch: fact.batch, eligible: false };
         if (fact.phase !== 'dependent' || fact.prerequisite || !fact.key || !fact.probes) return exact;
-        const typeScript = language === 'typescript';
-        if (fact.language !== language || typeScript && (fact.reference_kind !== 'calls' ||
+        const jsCall = language === 'typescript' || language === 'javascript';
+        if (fact.language !== language || jsCall && (fact.reference_kind !== 'calls' ||
           !/^[$A-Z_a-z][$\w]*$/.test(fact.reference_name) || fact.name_tail != null)) return exact;
         if (language === 'python' && (fact.reference_kind !== 'calls' || fact.outcome !== 'resolved' ||
           !/^[A-Za-z_]\w*$/.test(fact.reference_name))) return exact;
@@ -121,8 +121,12 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         if (!owned) return exact;
         const contacts = witnessedGroupContacts(fact.probes, language, fact.outcome === 'resolved');
         if (!contacts) return exact;
-        const probes = (JSON.parse(fact.probes) as [string, string][])
-          .filter(([probe]) => checkMethods.includes((JSON.parse(probe) as [string])[0]));
+        const probes = (JSON.parse(fact.probes) as [string, string][]).filter(([probe]) => {
+          const [method] = JSON.parse(probe) as [string];
+          // The plain JavaScript scope check requires the framework registry to be empty.
+          if (language === 'javascript' && (method === 'frameworkOrder' || method === 'frameworkClaim')) return false;
+          return checkMethods.includes(method);
+        });
         if (fact.outcome === 'failed') {
           const tail = fact.name_tail ?? referenceNameTail(fact.reference_name, fact.reference_kind);
           contacts.push(['node', fact.source]);
@@ -133,7 +137,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         for (const edge of edges.iterate(fact.id)) {
           if (edge.outcome !== 'inserted' || edge.exception || edge.duplicate || edge.source !== fact.source ||
             (edge.kind !== 'calls' && edge.kind !== 'references')) return exact;
-          if (typeScript && edge.kind !== 'calls') return exact;
+          if (jsCall && edge.kind !== 'calls') return exact;
           if (language === 'python' && (edge.kind !== 'calls' || !targetLocal.get(edge.target, path))) return exact;
           contacts.push(['node', edge.source], ['node', edge.target]);
           admitted.push(edge.edge_id);

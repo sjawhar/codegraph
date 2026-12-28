@@ -2,12 +2,11 @@ import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapte
 import { splitIdentifierSegments } from '../search/identifier-segments';
 import { initializeMasks } from './attachment';
 import { installReplayEdges, sealReplayEdges } from './replay-edges';
-import { baseRawRows, columns, createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
+import { baseRawRows, columns, createReplayWork, type ReplayWork } from './replay-facts';
+import { seedReplayExtraction } from './replay-extraction';
 import { hasRawEdgeGroups, RawEdgeGroups } from './replay-edge-groups';
 import { replayGapTable, type ReplayGroupAdmission } from './replay-reference-groups';
 import { installReplayNodes, sealReplayNodes, seedReplayPaths } from './replay-nodes';
-
-const RAW_TABLES = ['files', 'nodes', 'edges', 'unresolved_refs', 'object_members'] as const;
 
 export function seedReplay(
   sql: SqliteDatabase, scanned: readonly string[], changed: ReadonlySet<string>, deleted: ReadonlySet<string>,
@@ -35,10 +34,7 @@ export function seedReplay(
   const db = installReplayEdges(sql, (name, fn) => registerReplayFunction(sql, name, fn), work, raw, groups);
   db.transaction(() => {
     installReplayNodes(db);
-    for (const table of RAW_TABLES) {
-      db.exec(`CREATE TABLE raw_${table} AS SELECT * FROM extracted.${table} ORDER BY rowid`);
-    }
-    db.exec(`CREATE TABLE ${EXTRACTION_CONTEXT} AS SELECT * FROM extracted.${EXTRACTION_CONTEXT}`);
+    seedReplayExtraction(db);
     const edgeFields = columns(db, 'replay_edges').filter((name) => name !== 'id');
     const edgeCsv = edgeFields.join(', ');
     const edgeSelect = edgeFields.map((name) => `r.${name}`).join(', ');

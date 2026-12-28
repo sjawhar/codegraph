@@ -1,5 +1,6 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { GroupRejections, ReplayWork } from './replay-facts';
+import { LRUCache } from '../resolution/lru-cache';
 
 export interface ReplayReferenceGroup {
   batch: number;
@@ -191,42 +192,48 @@ export function planReplayReferenceGroups(
   db: SqliteDatabase, batchSize: number, verify: (probe: string, digest: string) => boolean, rejected?: GroupRejections,
 ): ReplayReferenceGroup[] {
   const groups: ReplayReferenceGroup[] = [];
-  const excluded = db.prepare(`SELECT 1 FROM temp.replay_path p JOIN main.raw_nodes n ON n.file_path = p.path
-      WHERE p.changed = 0 LIMIT 1`).get();
+  const excluded = db.prepare(`SELECT 1 FROM main.raw_nodes n CROSS JOIN temp.replay_path p
+      ON p.path = n.file_path WHERE p.changed = 0 LIMIT 1`).get();
   if (excluded) return groups;
   db.exec(`
     CREATE TEMP TABLE replay_group_contact_changes (kind TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (kind, key)) WITHOUT ROWID;
-    INSERT INTO temp.replay_group_contact_changes SELECT 'graph-file', path FROM main.mask_path
-      UNION SELECT 'graph-file', path FROM temp.replay_path WHERE changed = 1;
+    WITH paths AS (
+      SELECT path FROM main.mask_path UNION SELECT path FROM main.replay_files
+    )
+    INSERT INTO temp.replay_group_contact_changes
+      SELECT 'graph-file', path FROM paths UNION ALL SELECT 'source', path FROM paths;
     CREATE TEMP VIEW replay_group_changed_nodes AS
-      SELECT n.id, n.name, n.qualified_name FROM main.mask_path p CROSS JOIN base.nodes n INDEXED BY idx_nodes_file_path ON n.file_path = p.path
-      UNION ALL SELECT id, name, qualified_name FROM main.raw_nodes
-      UNION ALL SELECT id, name, qualified_name FROM base.raw_nodes r JOIN main.mask_path p ON p.path = r.file_path
-      UNION ALL SELECT id, name, qualified_name FROM main.replay_nodes
-      UNION ALL SELECT b.id, b.name, b.qualified_name FROM main.replay_nodes r CROSS JOIN base.nodes b ON b.id = r.id;
-    INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'graph-file', file_path FROM main.replay_nodes;
+      SELECT n.id, n.name, n.qualified_name, n.file_path FROM main.mask_node m CROSS JOIN base.nodes n ON n.id = m.node_id
+      UNION ALL SELECT id, name, qualified_name, file_path FROM main.raw_nodes
+      UNION ALL SELECT id, name, qualified_name, file_path FROM base.raw_nodes r JOIN main.mask_path p ON p.path = r.file_path
+      UNION ALL SELECT id, name, qualified_name, file_path FROM main.replay_nodes;
+    INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'graph-file', file_path FROM temp.replay_group_changed_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'name', name FROM temp.replay_group_changed_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'qualified', qualified_name FROM temp.replay_group_changed_nodes;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'node', id FROM temp.replay_group_changed_nodes;
+    INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'node', from_node_id FROM main.raw_unresolved_refs;
     CREATE TEMP TABLE replay_group_excluded (path TEXT PRIMARY KEY) WITHOUT ROWID;
     INSERT OR IGNORE INTO temp.replay_group_excluded SELECT c.path FROM temp.replay_group_contact_changes x
       CROSS JOIN base.reference_group_contact c ON c.kind = x.kind AND c.key = x.key;
   `);
-  const prerequisites = db.prepare('SELECT COALESCE(SUM(prerequisites), 0) AS total FROM temp.replay_reference_files').get().total as number;
+  const lastFile = db.prepare(`SELECT first - 1 - prior_dependents + prerequisites AS total
+    FROM temp.replay_reference_files ORDER BY position DESC LIMIT 1`).get();
   const check = db.prepare('SELECT probe, digest FROM base.reference_group_check WHERE path = ?');
-  const choices = db.prepare(`SELECT p.*, x.path IS NOT NULL AS excluded FROM temp.replay_reference_files p
-    LEFT JOIN temp.replay_group_excluded x ON x.path = p.path
+  const choices = db.prepare(`SELECT p.* FROM temp.replay_reference_files p
     WHERE p.local = 0 AND EXISTS (SELECT 1 FROM base.reference_group g WHERE g.path = p.path)
+      AND NOT EXISTS (SELECT 1 FROM temp.replay_group_excluded x WHERE x.path = p.path)
     ORDER BY p.position`);
   const runs = db.prepare('SELECT * FROM base.reference_group WHERE path = ? ORDER BY first_raw');
-  const prerequisiteBatches = Math.ceil(prerequisites / batchSize);
+  if (rejected) {
+    rejected.contactChanged += db.prepare(`SELECT COALESCE(SUM(g.population), 0) AS population
+      FROM temp.replay_group_excluded x CROSS JOIN temp.replay_reference_files p ON p.path = x.path
+      CROSS JOIN base.reference_group g ON g.path = x.path WHERE p.local = 0`).get().population as number;
+  }
+  const verified = new LRUCache<string, boolean>(4096);
+  const prerequisiteBatches = Math.ceil((lastFile?.total ?? 0) / batchSize);
   for (const p of choices.iterate()) {
     const proposed = runs.all(p.path);
-    const population = proposed.reduce((sum, run) => sum + Number(run.population), 0);
-    if (p.excluded) {
-      if (rejected) rejected.contactChanged += population;
-      continue;
-    }
+    const population = () => proposed.reduce((sum, run) => sum + Number(run.population), 0);
     const cohort: ReplayReferenceGroup[] = [];
     for (const run of proposed) {
       const prior = p.prior_dependents + run.prior_dependent;
@@ -239,15 +246,35 @@ export function planReplayReferenceGroups(
         edgeStart: run.first_edge, edgeEnd: run.last_edge, failed: run.failed });
     }
     if (cohort.length !== proposed.length) {
-      if (rejected) rejected.batchChanged += population;
+      if (rejected) rejected.batchChanged += population();
       continue;
     }
     const proof = check.all(p.path);
-    if (proof.length === 0 || !proof.every(({ probe, digest }) => verify(probe, digest))) {
-      if (rejected) rejected.probeChanged += population;
+    if (proof.length === 0 || !proof.every(({ probe, digest }) => {
+      const key = JSON.stringify([probe, digest]);
+      const previous = verified.get(key);
+      if (previous !== undefined) return previous;
+      const admitted = verify(probe, digest);
+      verified.set(key, admitted);
+      return admitted;
+    })) {
+      if (rejected) rejected.probeChanged += population();
       continue;
     }
-    for (const run of cohort) groups.push(run);
+    for (const run of cohort) {
+      const previous = groups.at(-1);
+      // The same raw-to-replay offset and adjacent edge IDs let one range preserve both orders.
+      if (previous && previous.batch === run.batch && previous.last + 1 === run.first &&
+        previous.rawEnd + 1 === run.rawStart &&
+        (previous.edgeEnd === null ? run.edgeStart === null : previous.edgeEnd + 1 === run.edgeStart)) {
+        previous.last = run.last;
+        previous.rawEnd = run.rawEnd;
+        previous.edgeEnd = run.edgeEnd;
+        previous.failed += run.failed;
+      } else {
+        groups.push(run);
+      }
+    }
   }
   return groups;
 }

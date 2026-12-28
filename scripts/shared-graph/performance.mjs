@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -152,10 +153,39 @@ export function runPerformance(ctx) {
       assert.equal(status.differences, count, `${kind} sync indexed the wrong number of differences`);
       return status;
     };
-    const reset = () => {
-      setRevision(start);
+    const checkIndexedEdits = (edited, sourceHashes) => {
+      const status = checkMode(edited.length);
+      const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
+      assert.equal(overlays.length, 1, 'UNKNOWN: sync did not leave exactly one overlay');
+      const expected = new DatabaseSync(stockDb, { readOnly: true });
+      try {
+        const connection = ctx.DatabaseConnection.openShared(join(status.indexPath, overlays[0]), base.database);
+        try {
+          const actual = connection.getDb();
+          const differences = new Map(edited.map(path => [path, 'M']));
+          assert.deepEqual(fileDifferences(base.manifest.files, expected), differences, `stock indexed the wrong edits for ${kind}`);
+          assert.deepEqual(fileDifferences(base.manifest.files, actual, 'temp'), differences, `shared indexed the wrong edits for ${kind}`);
+          const stockHash = expected.prepare('SELECT content_hash FROM files WHERE path=?');
+          const sharedHash = actual.prepare('SELECT content_hash FROM temp.files WHERE path=?');
+          for (const path of edited) {
+            const hash = stockHash.get(path).content_hash;
+            if (sourceHashes) assert.equal(hash, sourceHashes.get(path), `stock indexed different bytes for ${path}`);
+            assert.equal(sharedHash.get(path)?.content_hash, hash, `shared indexed different bytes for ${path}`);
+          }
+        } finally {
+          connection.close();
+        }
+      } finally {
+        expected.close();
+      }
+    };
+    const syncBoth = () => {
       run(cli, ['sync'], shared);
       run(stockCli, ['sync'], stock);
+    };
+    const reset = () => {
+      setRevision(start);
+      syncBoth();
       checkStock([]);
       checkMode(0);
     };
@@ -173,8 +203,13 @@ export function runPerformance(ctx) {
         stockSeconds: baseline.wallSeconds, overThirtyMinutes: overlay.wallSeconds > 1800 });
       continue;
     }
-    for (const n of measureFirst ? [1, 30] : [1, 10, 30]) {
-      const edited = paths.slice(0, n);
+    const editCounts = (measureFirst ? [1, 30] : [1, 10, 30]).map(n => [n, 0]);
+    if (!measureFirst && kind === 'newest') {
+      assert(paths.length >= 101, 'UNKNOWN: 1-file edit over 100 differences requires 101 editable indexed paths');
+      editCounts.push([1, 100]);
+    }
+    for (const [n, priorCount] of editCounts) {
+      const edited = paths.slice(priorCount, priorCount + n);
       if (measureFirst) {
         applyEdits(checkout, edited, 'profile');
         const overlay = collectProfile(run, scratch, `${kind}-${n}-shared`, cli, shared, true, requireReuse && n === 1);
@@ -189,63 +224,64 @@ export function runPerformance(ctx) {
         reset();
         continue;
       }
-      const times = { stock: [], shared: [] };
-      for (let trial = 0; trial < 5; trial++) {
-        applyEdits(checkout, edited, `trial-${trial}`);
-        for (const name of trial % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
-          const result = name === 'shared' ? run(cli, ['sync'], shared) : run(stockCli, ['sync'], stock);
-          times[name].push(result.seconds);
-        }
-        checkMode(n);
-        checkStock(edited);
-        reset();
+      const label = priorCount ? `${kind} ${n} file over ${priorCount} differences` : `${kind} ${n}`;
+      const prior = paths.slice(0, priorCount);
+      const hashSource = path => createHash('sha256').update(readFileSync(join(checkout, path), 'utf8')).digest('hex');
+      const priorHashes = new Map();
+      const trialFile = join(checkout, edited[0]);
+      const originalBytes = priorCount ? readFileSync(trialFile) : null;
+      if (priorCount) {
+        applyEdits(checkout, prior, 'already indexed');
+        for (const path of prior) priorHashes.set(path, hashSource(path));
+        syncBoth();
+        checkIndexedEdits(prior, priorHashes);
       }
-      console.log(`c-r9 ${kind} ${n}: ${JSON.stringify(times)}`);
-      const delaySeconds = median(times.stock);
-      const control = { stock: [], shared: [] };
-      for (let trial = 0; trial < 5; trial++) {
-        applyEdits(checkout, edited, `trial-${trial}`);
-        for (const name of trial % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
-          const result = name === 'shared'
-            ? runWithDelay(run, cli, ['sync'], shared, delaySeconds)
-            : run(stockCli, ['sync'], stock);
-          control[name].push(result.seconds);
-        }
-        const status = checkMode(n);
-        checkStock(edited);
-        const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
-        assert.equal(overlays.length, 1, 'UNKNOWN: delayed sync did not leave exactly one overlay');
-        const connection = ctx.DatabaseConnection.openShared(join(status.indexPath, overlays[0]), base.database);
-        const expected = new DatabaseSync(stockDb, { readOnly: true });
-        try {
-          const actual = connection.getDb();
-          assert.deepEqual(fileDifferences(base.manifest.files, actual, 'temp'), new Map(edited.map(path => [path, 'M'])),
-            `delayed sync indexed the wrong paths for ${kind}`);
-          const stockHash = expected.prepare('SELECT content_hash FROM files WHERE path=?');
-          const sharedHash = actual.prepare('SELECT content_hash FROM temp.files WHERE path=?');
-          for (const path of edited) {
-            assert.equal(sharedHash.get(path)?.content_hash, stockHash.get(path).content_hash, `delayed sync indexed different bytes for ${path}`);
+      const timeTrials = (delaySeconds) => {
+        const samples = { stock: [], shared: [] };
+        const syncShared = delaySeconds === undefined
+          ? () => run(cli, ['sync'], shared)
+          : () => runWithDelay(run, cli, ['sync'], shared, delaySeconds);
+        for (let trial = 0; trial < 5; trial++) {
+          if (priorCount && (trial > 0 || delaySeconds !== undefined)) {
+            writeFileSync(trialFile, originalBytes);
+            syncBoth();
+            checkIndexedEdits(prior, priorHashes);
           }
-        } finally {
-          expected.close();
-          connection.close();
+          applyEdits(checkout, edited, `trial-${trial}`);
+          const sourceHashes = priorCount ? new Map(priorHashes).set(edited[0], hashSource(edited[0])) : undefined;
+          for (const name of trial % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
+            const result = name === 'shared' ? syncShared() : run(stockCli, ['sync'], stock);
+            samples[name].push(result.seconds);
+          }
+          if (priorCount || delaySeconds !== undefined) {
+            checkIndexedEdits([...prior, ...edited], sourceHashes);
+          } else {
+            checkMode(n);
+            checkStock(edited);
+          }
+          if (!priorCount) reset();
         }
-        reset();
-      }
-      console.log(`c-r9 ${kind} ${n} measured delay control: ${JSON.stringify({ delaySeconds, ...control })}`);
+        return samples;
+      };
+      const times = timeTrials();
+      console.log(`c-r9 ${label}: ${JSON.stringify(times)}`);
+      const delaySeconds = median(times.stock);
+      const control = timeTrials(delaySeconds);
+      console.log(`c-r9 ${label} measured delay control: ${JSON.stringify({ delaySeconds, ...control })}`);
       assert.throws(() => syncBudget(control.stock, control.shared), { message: /^c-r9: shared median/ });
-      console.log(`c-r9 ${kind} ${n}: measured added-stock-median control rejected`);
-      thresholds.push([kind, n, times]);
+      console.log(`c-r9 ${label}: measured added-stock-median control rejected`);
+      if (priorCount) reset();
+      thresholds.push([label, times]);
     }
   }
   console.log(`performance summary ${JSON.stringify(summaries)}`);
   if (measureFirst) return;
   const failures = [];
-  for (const [kind, n, times] of thresholds) {
+  for (const [label, times] of thresholds) {
     try {
-      console.log(`c-r9 ${kind} ${n}: ${JSON.stringify(syncBudget(times.stock, times.shared))}`);
+      console.log(`c-r9 ${label}: ${JSON.stringify(syncBudget(times.stock, times.shared))}`);
     } catch (error) {
-      failures.push(`${kind} ${n}: ${error.message}`);
+      failures.push(`${label}: ${error.message}`);
     }
   }
   assert(!failures.length, failures.join('\n'));

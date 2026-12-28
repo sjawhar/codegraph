@@ -92,6 +92,9 @@ export interface IndexProgress {
 export interface ExtractionSelection {
   selectFiles?: (files: string[]) => string[];
   verifyRead?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
+  // Reuse only after the same bounded source read and verification as parsing.
+  reuseFile?: (filePath: string, language: Language, stats: fs.Stats) => (() => { nodes: number; edges: number }) | undefined;
+  onFileStored?: (filePath: string, language: Language, clean: boolean) => void;
   onParse?: (filePath: string) => void;
 }
 
@@ -2888,6 +2891,7 @@ export class ExtractionOrchestrator {
     const windowSize = pool ? parseWindowSize(pool.size) : 1;
     const inFlight = new Set<Promise<void>>();
     const completed = new Map<number,
+      | { reuse: () => { nodes: number; edges: number }; filePath: string; language: Language }
       | { ok: true; filePath: string; content: string; stats: fs.Stats; result: ExtractionResult }
       | { ok: false; filePath: string; content: string; stats: fs.Stats; err: unknown }>();
     let nextSeq = 0;       // file-order sequence assigned at dispatch
@@ -2942,6 +2946,11 @@ export class ExtractionOrchestrator {
       } else {
         const materialized = materializeKernelResult(result, filePath, language);
         await this.storeExtractionResult(filePath, content, language, stats, materialized, commitYield);
+        // Oversize markers can be stored while the ordered parse writer is
+        // yielding. They have no graph rows and do not end a file's run.
+        if (stats.size <= MAX_SOURCE_FILE_SIZE_BYTES) {
+          selection?.onFileStored?.(filePath, language, result.errors.length === 0);
+        }
       }
 
       if (result.errors.length > 0) {
@@ -3008,7 +3017,16 @@ export class ExtractionOrchestrator {
             const item = completed.get(nextToStore)!;
             completed.delete(nextToStore);
             nextToStore++;
-            if (item.ok) await storeResult(item.filePath, item.content, item.stats, item.result);
+            if ('reuse' in item) {
+              const { nodes, edges } = item.reuse();
+              processed++;
+              if (nodes > 0 || isFileLevelOnlyLanguage(item.language)) {
+                filesIndexed++;
+                totalNodes += nodes;
+                totalEdges += edges;
+              } else filesSkipped++;
+              onProgress?.({ phase: 'parsing', current: processed, total, currentFile: item.filePath });
+            } else if (item.ok) await storeResult(item.filePath, item.content, item.stats, item.result);
             else await recordParseFailure(item.filePath, item.content, item.stats, item.err);
           }
         } catch (err) {
@@ -3025,8 +3043,14 @@ export class ExtractionOrchestrator {
       const seq = nextSeq++;
       const p = (async () => {
         try {
-          const result = await parseFile(filePath, content);
-          completed.set(seq, { ok: true, filePath, content, stats, result });
+          const language = selection?.reuseFile ? detectLanguage(filePath, content, overrides, this.rootDir) : undefined;
+          const reuse = language === undefined ? undefined : selection?.reuseFile?.(filePath, language, stats);
+          if (reuse && language !== undefined) {
+            completed.set(seq, { filePath, language, reuse });
+          } else {
+            const result = await parseFile(filePath, content);
+            completed.set(seq, { ok: true, filePath, content, stats, result });
+          }
         } catch (parseErr) {
           completed.set(seq, { ok: false, filePath, content, stats, err: parseErr });
         }

@@ -186,3 +186,13 @@ test('sealed full sync requires the exact release archive identity before openin
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /UNKNOWN: full sealed store requires --sealed-release-sha/);
 });
+
+test('refuses an old sealed generation without a verified newest generation to compare', () => {
+  const run = spawnSync(process.execPath, [harness, '--fixture', 'full', '--performance',
+    '--sync-generation', 'old-pinned', '--cli', '/not-opened', '--stock-cli', '/not-opened-stock',
+    '--repo', '/not-opened-repo', '--from', '1'.repeat(40), '--to', '2'.repeat(40),
+    '--sealed-old-store', '/not-opened-old', '--sealed-release-sha', '3'.repeat(64)], { encoding: 'utf8' });
+  assert.ifError(run.error);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /UNKNOWN: old sealed generation requires a verified newest generation/);
+});

@@ -578,6 +578,7 @@ export class ReferenceResolver {
   private fileContainsMemo = new Map<string, boolean>();
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
+  private replayNodeName?: (name: string) => boolean;
   private cachesWarmed = false;
   // tsconfig/jsconfig path-alias map. `undefined` = not yet computed,
   // `null` = computed and absent. Treated as immutable for the
@@ -824,7 +825,7 @@ export class ReferenceResolver {
    * We cache the set of known symbol names for fast pre-filtering.
    */
   warmCaches(): void {
-    if (this.cachesWarmed) return;
+    if (this.cachesWarmed || this.replayNodeName) return;
 
     // Only cache the set of known file paths (lightweight string set)
     this.knownFiles = new Set(this.queries.getAllFilePaths());
@@ -844,7 +845,7 @@ export class ReferenceResolver {
    * result, same memory — only the event loop keeps turning.
    */
   async warmCachesYielding(onYield: MaybeYield): Promise<void> {
-    if (this.cachesWarmed) return;
+    if (this.cachesWarmed || this.replayNodeName) return;
 
     this.knownFiles = new Set(this.queries.getAllFilePaths());
 
@@ -925,6 +926,7 @@ export class ReferenceResolver {
     this.knownNames = null;
     this.knownLowerNames = null;
     this.knownFiles = null;
+    this.replayNodeName = undefined;
     this.goModules = null;
     this.goPackageDirs.clear();
     this.cachesWarmed = false;
@@ -1249,9 +1251,9 @@ export class ReferenceResolver {
         return result;
       },
 
-      // The set warmCaches loads (`SELECT DISTINCT name FROM nodes`, the exact
-      // match getNodesByName makes); unloaded, no name is absent.
-      isAbsentName: (name: string) => this.knownNames !== null && !this.knownNames.has(name),
+      // Exact membership uses either the warmed set or the indexed replay view.
+      // With neither available, a name cannot be declared absent.
+      isAbsentName: (name: string) => (this.knownNames !== null || this.replayNodeName !== undefined) && !this.hasKnownName(name),
 
       getMethodMatches: (typeName: string, methodName: string, language: Language) => {
         const key = `${language} ${typeName}::${methodName}`;
@@ -1343,6 +1345,8 @@ export class ReferenceResolver {
           if (this.knownFiles.has(filePath)) return true;
           if (filePath.includes('\\') && this.knownFiles.has(filePath.replace(/\\/g, '/'))) return true;
         }
+        if (this.replayNodeName && (this.queries.getFileByPath(filePath) !== null ||
+          filePath.includes('\\') && this.isIndexedFile(filePath))) return true;
         // Fall back to filesystem for files not yet indexed. `path.join` does
         // not clamp, and relative-import resolution hands us paths carrying
         // `../` segments, so the probe has to be contained (#1631): a path
@@ -1678,9 +1682,16 @@ export class ReferenceResolver {
   /** Lowercased `knownNames`, built the first time a case-insensitive language asks. */
   private knownLowerNames: Set<string> | null = null;
 
+  private hasKnownName(name: string): boolean {
+    return this.knownNames?.has(name) ?? this.replayNodeName?.(name) ?? false;
+  }
+
   /** `hasAnyPossibleMatch` for a language whose names ignore case: the name, or any `.`/`::`/`->` part of it. */
   private hasAnyPossibleMatchIgnoringCase(name: string): boolean {
-    if (!this.knownNames) return true;
+    if (!this.knownNames) {
+      if (!this.replayNodeName) return true;
+      this.knownNames = new Set(this.queries.getAllNodeNames());
+    }
     if (!this.knownLowerNames || this.knownLowerNames.size === 0) {
       this.knownLowerNames = new Set();
       for (const known of this.knownNames) this.knownLowerNames.add(known.toLowerCase());
@@ -1696,12 +1707,12 @@ export class ReferenceResolver {
    * for names that definitely don't exist as symbols.
    */
   private hasAnyPossibleMatch(name: string): boolean {
-    if (!this.knownNames) return true; // no pre-filter available
+    if (!this.knownNames && !this.replayNodeName) return true;
     // In the view outside the class expressions, names only their classes
     // and members carry name nothing (classExpressionFreeContextFor).
     const only = this.classExpressionFreeBases.has(this.context) ? this.classExpressionOnlyNames() : null;
     const known = (n: string): boolean => {
-      const result = this.knownNames!.has(n) && !(only?.has(n) ?? false);
+      const result = this.hasKnownName(n) && !(only?.has(n) ?? false);
       this.referenceWitnesses?.observe('knownName', [n], result);
       return result;
     };
@@ -2931,6 +2942,10 @@ export class ReferenceResolver {
         (!framework.crossFileNodes || framework.name === 'react'));
   }
 
+  private plainJavaScriptScope(): boolean {
+    return this.frameworksFor('javascript').length === 0 && this.manualMockNames() === null && this.classExpressions() === null;
+  }
+
   private plainTypeScriptScope(): boolean {
     return this.frameworksFor('typescript').every(supportsFrameworkNoop) && this.manualMockNames() === null && this.classExpressions() === null;
   }
@@ -2949,6 +2964,10 @@ export class ReferenceResolver {
       case 'plainPythonScope':
         if (args.length !== 0) return false;
         result = this.frameworksFor('python').length === 0;
+        break;
+      case 'plainJavaScriptScope':
+        if (args.length !== 0) return false;
+        result = this.plainJavaScriptScope();
         break;
       case 'plainTypeScriptScope':
         if (args.length !== 0) return false;
@@ -3033,9 +3052,10 @@ export class ReferenceResolver {
           case 'nodeById': return this.nodeById(args[0] as string);
           case 'classExpressionView': return classView !== null;
           case 'plainPythonScope': return this.frameworksFor('python').length === 0;
+          case 'plainJavaScriptScope': return this.plainJavaScriptScope();
           case 'plainTypeScriptScope': return this.plainTypeScriptScope();
           case 'filteredTypeScriptScope': return this.filteredTypeScriptScope(ref.filePath);
-          case 'knownName': return (this.knownNames?.has(args[0] as string) ?? false) && !(hiddenOnly?.has(args[0] as string) ?? false);
+          case 'knownName': return this.hasKnownName(args[0] as string) && !(hiddenOnly?.has(args[0] as string) ?? false);
           case 'ambientTarget': return ambientModuleDeclarations(effective).get(args[0] as string);
           case 'ambientInputs': return this.fingerprintAmbientInputs();
           case 'frameworkClaim': return this.frameworkClaimsReference(ref);
@@ -3087,6 +3107,7 @@ export class ReferenceResolver {
       if (classView) this.classExpressionFreeBases.set(observed, unfiltered);
       if (expressionLanguage) witnesses.observe('classExpressionView', [], classView !== null);
       if (plainPython) witnesses.observe('plainPythonScope', [], true);
+      if (ref.language === 'javascript' && this.plainJavaScriptScope()) witnesses.observe('plainJavaScriptScope', [], true);
       if (ref.language === 'typescript') {
         if (this.frameworksFor('typescript').every(supportsFrameworkNoop)) {
           witnesses.observe('frameworkNoopOrder', [FRAMEWORK_NOOP_VERSION, ...this.frameworksFor('typescript').map(({ name }) => name)], true);
@@ -3450,6 +3471,7 @@ export class ReferenceResolver {
     const lp = (k: string, t0: number): void => { if (loopProf) loopProf[k] = (loopProf[k] ?? 0) + (Date.now() - t0); };
     let tLp = 0;
 
+    this.replayNodeName = referenceFeed?.hasNodeName;
     await this.warmCachesYielding(maybeYield);
 
     const total = referenceFeed?.total ?? this.queries.getUnresolvedReferencesCount();
@@ -4659,7 +4681,7 @@ export class ReferenceResolver {
       // symbol with that exact name — e.g. a Flask/FastAPI view `def index()` or
       // `def get()` — is a real reference target. Without this guard, every
       // handler named after a builtin method silently loses its route→handler edge.
-      if (PYTHON_BUILT_IN_METHODS.has(name) && !this.knownNames?.has(name)) {
+      if (PYTHON_BUILT_IN_METHODS.has(name) && !this.hasKnownName(name)) {
         return true;
       }
     }

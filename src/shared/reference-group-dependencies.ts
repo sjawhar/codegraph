@@ -15,11 +15,12 @@ const NONE = fingerprintReferenceProbe(null);
 const BUILTIN_NOOP_ORDER = ['express', 'react', 'react-router'] as const;
 
 /** Map a recorded lookup to every input key whose change could alter that result. */
-export function witnessedGroupContacts(serialized: string, language: 'go' | 'typescript' | 'python' = 'go',
-  permitFiltered = true): GroupContact[] | undefined {
+export function witnessedGroupContacts(serialized: string,
+  language: 'go' | 'typescript' | 'javascript' | 'python' = 'go', permitFiltered = true): GroupContact[] | undefined {
   const probes = safeJsonParse<unknown>(serialized, null);
   if (!Array.isArray(probes) || !probes.length || probes.length > 256) return undefined;
   const contacts: GroupContact[] = [];
+  let plainJavaScript = false;
   let tsScope: 'plain' | 'filtered' | undefined;
   let tsSelector: boolean | undefined;
   let pythonScope = false;
@@ -78,6 +79,10 @@ export function witnessedGroupContacts(serialized: string, language: 'go' | 'typ
         if (language !== 'python' || pythonScope || args.length !== 0 || probe[1] !== TRUE) return undefined;
         pythonScope = true;
         break;
+      case 'plainJavaScriptScope':
+        if (language !== 'javascript' || plainJavaScript || args.length !== 0 || probe[1] !== TRUE) return undefined;
+        plainJavaScript = true;
+        break;
       case 'plainTypeScriptScope':
         if (language !== 'typescript' || tsScope || args.length !== 0 || probe[1] !== TRUE) return undefined;
         tsScope = 'plain';
@@ -89,12 +94,12 @@ export function witnessedGroupContacts(serialized: string, language: 'go' | 'typ
         contacts.push(['graph-file', first]);
         break;
       case 'classExpressionView':
-        if (language !== 'typescript' || tsSelector !== undefined || args.length !== 0 ||
+        if ((language !== 'typescript' && language !== 'javascript') || tsSelector !== undefined || args.length !== 0 ||
           (probe[1] !== FALSE && probe[1] !== TRUE)) return undefined;
         tsSelector = probe[1] === TRUE;
         break;
       case 'getWorkspacePackages':
-        if (language !== 'typescript' || args.length !== 0 || probe[1] !== NONE) return undefined;
+        if ((language !== 'typescript' && language !== 'javascript') || args.length !== 0 || probe[1] !== NONE) return undefined;
         break;
       case 'getGoPackageDir':
         // This query can change on a new or previously missing module file.
@@ -140,6 +145,8 @@ export function witnessedGroupContacts(serialized: string, language: 'go' | 'typ
     }
   }
   if (language === 'python' && (!pythonScope || readsImports ||
+    (resolvedFrameworkOrder !== undefined && resolvedFrameworkOrder !== EMPTY))) return undefined;
+  if (language === 'javascript' && (!plainJavaScript || tsSelector !== false || readsImports ||
     (resolvedFrameworkOrder !== undefined && resolvedFrameworkOrder !== EMPTY))) return undefined;
   if (language === 'typescript' && !(tsScope === 'plain' && tsSelector === false ||
     permitFiltered && tsScope === 'filtered' && tsSelector === true && !readsImports)) return undefined;

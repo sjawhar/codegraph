@@ -5,11 +5,13 @@ import { DatabaseConnection } from '../db';
 import { QueryBuilder } from '../db/queries';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { ExtractionOrchestrator } from '../extraction';
+import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
 import type { Language } from '../types';
 import { attachImmutableBase } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
-import { captureExtractionContext, createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
+import { createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
+import { replayExtractionSelection } from './replay-extraction';
 import { sealReplay, seedReplay, snapshotReplay } from './replay-sparse';
 import { digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapshot';
 import { SharedIndexError } from './store';
@@ -27,6 +29,8 @@ export interface ReplayOverlayOptions {
   deleted: readonly string[];
   workArea: string;
   verificationInputs: readonly InputFile[];
+  /** The published overlay on this base, under the checkout lock and base lease. */
+  previousOverlayPath?: string;
   onParse?: (file: string) => void;
   forceExactReplay?: boolean;
   measureReplayWork?: boolean;
@@ -42,7 +46,10 @@ export interface OverlayReplay {
 }
 
 export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
-  const admitted = new Map(inputs);
+  return verifySourceReads(root, new Map(inputs));
+}
+
+function verifySourceReads(root: string, admitted: ReadonlyMap<string, string>) {
   return (file: string, bytes: Buffer | null, indexed?: boolean, expectedSize?: number): boolean => {
     const expected = admitted.get(file);
     if (expected === undefined && indexed === undefined) return false;
@@ -86,9 +93,11 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     const extracted = DatabaseConnection.initialize(extractedPath);
     const extractedDb = extracted.getDb();
     const extractedQueries = new QueryBuilder(extractedDb);
-    const changed = new Set([...options.added, ...options.changed]);
+    const differing = new Set([...options.added, ...options.changed]);
+    const changed = new Set(differing);
     const deleted = new Set(options.deleted);
-    const verify = admitSourceReads(checkoutRoot, options.verificationInputs);
+    const digests = new Map(options.verificationInputs);
+    const verify = verifySourceReads(checkoutRoot, digests);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const work = createReplayWork(!options.forceExactReplay, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const groups = work.grouped ? new ReplayGroupAdmission(work) : undefined;
@@ -100,7 +109,12 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
         FROM base.files f JOIN base.${EXTRACTION_CONTEXT} x ON x.path = f.path`).iterate()) {
         baseFiles.set(path, { language, signature });
       }
+      const extraction = replayExtractionSelection(extractedDb, differing, digests, (file, language) =>
+        JSON.stringify([language, orchestrator.extractionSignature(file, language), kernelRoutes(language),
+          process.env.CODEGRAPH_KERNEL_PATH ?? null]),
+      options.forceExactReplay ? undefined : options.previousOverlayPath);
       const result = await orchestrator.indexAll(undefined, undefined, undefined, undefined, undefined, {
+        ...extraction,
         selectFiles: (paths) => {
           scanned = paths;
           return paths.filter((file) => {
@@ -120,8 +134,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       if (!result.success || result.filesErrored > 0 || result.filesIndexed + result.filesSkipped !== result.filesDiscovered) {
         throw new SharedIndexError('needs-rebase', `Changed files could not be extracted: ${result.errors[0]?.message ?? 'incomplete parse'}`);
       }
-      captureExtractionContext(extractedDb, (file, language) => orchestrator.extractionSignature(file, language));
-      if (extractedDb.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
+      if (extractedDb.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
         throw new Error('Could not close changed extraction facts in rollback-journal mode');
       }
     } finally {

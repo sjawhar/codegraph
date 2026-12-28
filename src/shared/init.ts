@@ -110,6 +110,7 @@ function prepareOverlay(checkout: SharedCheckout, generation: string, base: stri
 
 async function publishOverlay(
   checkout: SharedCheckout, overlay: string, base: string, prepared: PreparedOverlay,
+  previousOverlayPath?: string,
 ): Promise<void> {
   const { manifest, delta, differences, replay } = prepared;
   const local = path.dirname(overlay);
@@ -122,6 +123,7 @@ async function publishOverlay(
       const result = await replayOverlay({
         checkoutRoot: checkout.root, baseDbPath: base, added: delta.added, changed: delta.changed,
         deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
+        previousOverlayPath,
       });
       stagedDb = result.stageDbPath;
       witnesses = result.witnesses;
@@ -269,7 +271,7 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       const hasDelta = connection.getDb().prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
         .get(SHARED_HAS_DELTA_KEY) !== undefined;
       if (prepared.replay || hasDelta) {
-        await publishOverlay(checkout, overlay, base, prepared);
+        await publishOverlay(checkout, overlay, base, prepared, hasDelta ? overlay : undefined);
         return generation;
       }
     } finally { connection.close(); }

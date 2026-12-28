@@ -27,7 +27,7 @@ export async function runHarness(deps) {
     quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, 'cgroup-parent': { type: 'string' }, help: { type: 'boolean' },
     scenario: { type: 'string' }, performance: { type: 'boolean' }, 'stock-cli': { type: 'string' }, 'legacy-cli': { type: 'string' },
     part: { type: 'string', default: 'all' }, 'sealed-store': { type: 'string' }, 'measure-first': { type: 'boolean' },
-    'sealed-release-sha': { type: 'string' },
+    'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' },
     'sync-generation': { type: 'string' }, 'require-reuse': { type: 'boolean' },
   } });
   if (options.help) {
@@ -38,7 +38,8 @@ export async function runHarness(deps) {
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
       + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned]\n'
-      + '  Full graph and timing checks can reuse the --from base with --sealed-store DIR --sealed-release-sha SHA256.');
+      + '  Full graph and timing checks can reuse the --from base with --sealed-store DIR --sealed-release-sha SHA256.\n'
+      + '  Performance acceptance can reuse the 24-hour-old base with --sealed-old-store DIR.');
     return;
   }
   assert(options.cli, '--cli must name the executable from the extracted release archive');
@@ -49,6 +50,12 @@ export async function runHarness(deps) {
   if (syncGeneration !== undefined) {
     assert(options.performance && !options['measure-first'], '--sync-generation requires --performance without --measure-first');
     assert(['newest', 'old-pinned'].includes(syncGeneration), '--sync-generation must be newest or old-pinned');
+  }
+  if (options['sealed-old-store']) {
+    assert(options.performance && !options['measure-first'] && syncGeneration !== 'newest',
+      '--sealed-old-store requires performance acceptance with the old generation');
+    assert(options['sealed-store'] && /^[0-9a-f]{64}$/.test(options['sealed-release-sha'] ?? ''),
+      'UNKNOWN: old sealed generation requires a verified newest generation');
   }
   assert(['sparse', 'full'].includes(options.fixture), '--fixture must be sparse or full');
   const full = options.fixture === 'full';
@@ -129,21 +136,29 @@ export async function runHarness(deps) {
     assert(manifest.files.length, 'UNKNOWN: base enumerated no files');
     return { store, repoDir, dir, database, manifest };
   };
-  const restored = options['sealed-store'] ? loadBase(realpathSync(options['sealed-store']), from) : null;
-  if (restored && options['sealed-release-sha']) {
-    const receipt = json(join(restored.repoDir, 'sealed-receipt.json'));
-    assert.equal(receipt.releaseSha, options['sealed-release-sha'], 'sealed store belongs to a different release archive');
-    assert.equal(receipt.repo, repo, 'sealed receipt belongs to a different repository');
-    assert.equal(receipt.commit, from, 'sealed receipt belongs to a different commit');
-    assert.equal(receipt.generation, restored.manifest.generation, 'sealed receipt belongs to a different generation');
-  }
+  const loadSealedBase = (root, commit) => {
+    const base = loadBase(realpathSync(root), commit);
+    if (options['sealed-release-sha']) {
+      const receipt = json(join(base.repoDir, 'sealed-receipt.json'));
+      assert.equal(receipt.releaseSha, options['sealed-release-sha'], 'sealed store belongs to a different release archive');
+      assert.equal(receipt.repo, repo, 'sealed receipt belongs to a different repository');
+      assert.equal(receipt.commit, commit, 'sealed receipt belongs to a different commit');
+      assert.equal(receipt.generation, base.manifest.generation, 'sealed receipt belongs to a different generation');
+    }
+    return base;
+  };
+  const measureFirst = Boolean(options['measure-first']);
+  const performanceCommits = options.performance ? performanceRevisions(git, from, measureFirst, syncGeneration) : null;
+  const restored = options['sealed-store'] ? loadSealedBase(options['sealed-store'], from) : null;
+  const restoredOld = options['sealed-old-store'] ? loadSealedBase(options['sealed-old-store'], performanceCommits.old) : null;
   const buildBase = (commit, label) => {
     const store = join(scratch, `store-${label}`);
     run('git', ['update-ref', `refs/remotes/origin/${branch}`, commit], { cwd: source, env });
     const trace = options['require-reuse'];
+    const sealed = commit === from ? restored : commit === performanceCommits?.old ? restoredOld : null;
     let loaded;
-    if (restored && commit === from) {
-      loaded = restored;
+    if (sealed) {
+      loaded = sealed;
       console.log(`Restored base ${label}: ${commit}; generation=${loaded.manifest.generation}`);
     } else {
       const buildEnv = trace ? { ...env, CODEGRAPH_TRACE_REFERENCE_WITNESS: '1' } : env;
@@ -202,9 +217,8 @@ export async function runHarness(deps) {
     buildBase, readShared, publishNewest, run, cli, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
   };
   if (options.performance) {
-    const measureFirst = Boolean(options['measure-first']);
     return runPerformance({ ...ctx, measureFirst, requireReuse: Boolean(options['require-reuse']), syncGeneration,
-      scenario: performanceRevisions(git, from, measureFirst, syncGeneration) });
+      scenario: performanceCommits });
   }
   if (initOnly) return checkInitWithSealedBase(ctx, restored);
 

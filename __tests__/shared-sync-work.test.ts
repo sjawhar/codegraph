@@ -1,0 +1,237 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, expect, test, vi } from 'vitest';
+import CodeGraph, { getDatabasePath } from '../src';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { attachBase } from '../src/shared/attachment';
+import { buildBase } from '../src/shared/build';
+import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
+import { initShared, syncShared } from '../src/shared/init';
+import * as replay from '../src/shared/replay';
+import { snapshot } from '../src/shared/snapshot';
+import { generationDirectory, openSharedIndex } from '../src/shared/store';
+
+const repo = 'github.com/example/sync-work';
+const temporary: string[] = [];
+const callerSource = "import { run } from './barrel';\nexport function caller() { return run(); }\n";
+const edit = "export { run } from './second';\n";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  for (const directory of temporary.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+function write(root: string, file: string, source: string): void {
+  fs.writeFileSync(path.join(root, file), source);
+}
+
+function backgroundSource(index: number, caller = 'backgroundCaller'): string {
+  return `function backgroundTarget${index}() { return ${index}; }\n` +
+    `export function ${caller}${index}() { return backgroundTarget${index}(); }\n`;
+}
+
+function requireSharedCheckout(root: string): SharedCheckout {
+  const checkout = sharedCheckout(root);
+  if (!checkout) throw new Error(`Fixture is not configured for shared CodeGraph: ${root}`);
+  return checkout;
+}
+
+async function fixture(count: number, layout: 'one file' | 'independent files', sourcesToAdd: Record<string, string> = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-sync-work-'));
+  temporary.push(directory);
+  const root = path.join(directory, 'checkout');
+  const store = path.join(directory, 'store');
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(root);
+  fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+  vi.stubEnv('XDG_CONFIG_HOME', config);
+  vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+  vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+  write(path.join(config, 'codegraph'), 'shared.json', JSON.stringify({
+    store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+  }));
+  git(root, ['init', '-q', '--initial-branch=main']);
+  git(root, ['config', 'core.autocrlf', 'false']);
+  git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
+  write(root, 'caller.ts', callerSource);
+  write(root, 'barrel.ts', "export { run } from './first';\n");
+  write(root, 'first.ts', 'export function run() { return 1; }\n');
+  write(root, 'second.ts', 'export function run() { return 2; }\n');
+  const sources = Array.from({ length: count }, (_, index) => backgroundSource(index));
+  if (layout === 'one file') write(root, 'background.js', sources.join('\n'));
+  else sources.forEach((source, index) => write(root, `background${index}.js`, source));
+  for (const [file, source] of Object.entries(sourcesToAdd)) write(root, file, source);
+  git(root, ['add', '.']);
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+
+  const checkout = requireSharedCheckout(root);
+  const { generation } = await buildBase(repo);
+  const basePath = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  const { db } = createDatabase(basePath, { readOnly: true });
+  try {
+    expect(db.prepare(`SELECT count(*) AS refs, count(DISTINCT file_path) AS paths
+      FROM raw_unresolved_refs WHERE file_path GLOB 'background*.js' AND reference_kind = 'calls'`).get())
+      .toEqual({ refs: count, paths: layout === 'one file' ? 1 : count });
+  } finally { db.close(); }
+  expect(await initShared(checkout)).toBe(generation);
+  return { checkout, generation, directory };
+}
+
+function inspectOverlay<T>(checkout: SharedCheckout, generation: string, differences: number, inspect: (db: SqliteDatabase) => T): T {
+  const { status, connection } = openSharedIndex(checkout, 'verify');
+  try {
+    expect(status).toMatchObject({ state: 'ready', generation, differences });
+    expect(status.refusal).toBeUndefined();
+    if (!connection) throw new Error('Ready overlay did not open');
+    return inspect(connection.getDb());
+  } finally { connection?.close(); }
+}
+
+function callerTargets(db: SqliteDatabase) {
+  return db.prepare(`SELECT t.file_path AS path FROM edges e JOIN nodes s ON s.id = e.source
+    JOIN nodes t ON t.id = e.target WHERE s.name = 'caller' AND s.file_path = 'caller.ts' AND e.kind = 'calls'`).all();
+}
+
+function graphRows(db: SqliteDatabase) {
+  return Object.fromEntries(Object.entries({
+    files: ['modified_at', 'indexed_at'], nodes: ['rowid', 'updated_at'], edges: ['id'],
+    unresolved_refs: ['id'], object_members: ['id'], synthesis_inputs: [],
+  }).map(([table, omit]) => {
+    const columns = db.prepare(`PRAGMA main.table_info(${table})`).all()
+      .map(({ name }) => name as string).filter((name) => !omit.includes(name)).join(', ');
+    return [table, db.prepare(`SELECT ${columns} FROM ${table} ORDER BY ${columns}`).all()];
+  }));
+}
+
+async function expectFreshRows(checkout: SharedCheckout, expected: Record<string, unknown[]>) {
+  const fresh = await CodeGraph.init(checkout.root);
+  try {
+    const result = await fresh.indexAll();
+    expect(result).toMatchObject({ success: true, filesErrored: 0 });
+    expect(result.filesIndexed).toBeGreaterThan(0);
+  } finally { fresh.close(); }
+  const { db } = createDatabase(getDatabasePath(checkout.root), { readOnly: true });
+  try { expect(expected).toEqual(graphRows(db)); } finally { db.close(); }
+}
+
+async function expectFreshGraph(checkout: SharedCheckout, generation: string, priorDifferences: number) {
+  const shared = inspectOverlay(checkout, generation, priorDifferences + 1, (db) => {
+    expect(callerTargets(db)).toEqual([{ path: 'second.ts' }]);
+    return graphRows(db);
+  });
+  await expectFreshRows(checkout, shared);
+}
+
+async function referenceVisits(count: number, layout: 'one file' | 'independent files') {
+  const { checkout, generation } = await fixture(count, layout);
+  expect(inspectOverlay(checkout, generation, 0, callerTargets)).toEqual([{ path: 'first.ts' }]);
+  write(checkout.root, 'barrel.ts', edit);
+
+  const visits: number[] = [];
+  const original = replay.replayOverlay;
+  const observer = vi.spyOn(replay, 'replayOverlay').mockImplementation(async (options) => {
+    const result = await original({ ...options, measureReplayWork: true });
+    expect(result.replayWork.measured).toBe(true);
+    visits.push(result.replayWork.rawReferencesVisited);
+    return result;
+  });
+  try { expect(await syncShared(checkout)).toBe(generation); } finally { observer.mockRestore(); }
+
+  await expectFreshGraph(checkout, generation, 0);
+  expect(visits).toHaveLength(1);
+  expect(visits[0]).toBeGreaterThan(0);
+  return visits[0]!;
+}
+
+test.runIf(process.platform === 'linux').each(['one file', 'independent files'] as const)(
+  'shared sync visits no more references when unrelated calls grow in %s', async (layout) => {
+    const small = await referenceVisits(4, layout);
+    const large = await referenceVisits(128, layout);
+    expect(large, 'raw references visited by shared sync').toBeLessThanOrEqual(small);
+  }, 60_000,
+);
+
+test.runIf(process.platform === 'linux')('shared sync parses only the new edit with 100 prior overlay differences', async () => {
+  const { checkout: clean, generation, directory } = await fixture(100, 'independent files');
+  const root = path.join(directory, 'with-prior-edits');
+  git(clean.root, ['worktree', 'add', '-q', '--detach', root, 'HEAD']);
+  const withPrior = requireSharedCheckout(root);
+  expect(await initShared(withPrior)).toBe(generation);
+  const priorPaths = Array.from({ length: 100 }, (_, index) => `background${index}.js`);
+  priorPaths.forEach((file, index) => write(root, file, backgroundSource(index, 'priorCaller')));
+  expect(await syncShared(withPrior)).toBe(generation);
+
+  const arms = [{ checkout: clean, differences: 0 }, { checkout: withPrior, differences: 100 }];
+  for (const { checkout, differences } of arms) {
+    inspectOverlay(checkout, generation, differences, (db) => {
+      expect(callerTargets(db)).toEqual([{ path: 'first.ts' }]);
+      const paths = db.prepare("SELECT file_path FROM nodes WHERE name GLOB 'priorCaller[0-9]*' ORDER BY file_path")
+        .all().map(({ file_path }) => file_path);
+      expect(paths).toEqual(differences === 100 ? [...priorPaths].sort() : []);
+    });
+  }
+
+  const parsed: string[][] = [];
+  for (const { checkout, differences } of arms) {
+    write(checkout.root, 'barrel.ts', edit);
+    const trace = path.join(directory, `parse-${differences}.txt`);
+    vi.stubEnv('CODEGRAPH_TRACE_PARSE', trace);
+    try { expect(await syncShared(checkout)).toBe(generation); } finally { vi.stubEnv('CODEGRAPH_TRACE_PARSE', undefined); }
+    parsed.push(fs.readFileSync(trace, 'utf8').trim().split('\n').sort());
+    await expectFreshGraph(checkout, generation, differences);
+  }
+  expect(parsed[0]).toEqual(['barrel.ts']);
+  expect(parsed[1]).toEqual(['barrel.ts']);
+}, 60_000);
+
+test.runIf(process.platform === 'linux').each(['missing', 'competing'] as const)(
+  'shared sync reevaluates a grouped JavaScript call when it gets a %s candidate', async kind => {
+    const hasTarget = kind === 'competing';
+    const { checkout, generation, directory } = await fixture(4, 'independent files', {
+      'call.js': 'export function wake() { return lateTarget(); }\n',
+      ...(hasTarget ? { 'old.js': 'export function lateTarget() { return 1; }\n' } : {}),
+    });
+    const call = `SELECT t.file_path AS path FROM edges e
+      JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE s.name = 'wake' AND s.file_path = 'call.js' AND e.kind = 'calls'`;
+    const pending = `SELECT status FROM unresolved_refs WHERE file_path = 'call.js' AND reference_name = 'lateTarget'`;
+    inspectOverlay(checkout, generation, 0, db => {
+      expect(db.prepare(call).all()).toEqual(hasTarget ? [{ path: 'old.js' }] : []);
+      expect(db.prepare(pending).all()).toEqual(hasTarget ? [] : [{ status: 'failed' }]);
+    });
+
+    write(checkout.root, 'added.js', 'export function lateTarget() { return 42; }\n');
+    const observed: number[] = [];
+    const original = replay.replayOverlay;
+    const observer = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+      const result = await original({ ...options, measureReplayWork: true });
+      observed.push(result.replayWork.groupRejections.contactChanged);
+      return result;
+    });
+    try { expect(await syncShared(checkout)).toBe(generation); } finally { observer.mockRestore(); }
+    const actual = inspectOverlay(checkout, generation, 1, db => {
+      if (hasTarget) {
+        expect(db.prepare("SELECT file_path FROM nodes WHERE name = 'lateTarget' ORDER BY file_path").all())
+          .toEqual([{ file_path: 'added.js' }, { file_path: 'old.js' }]);
+      } else {
+        expect(db.prepare(call).all()).toEqual([{ path: 'added.js' }]);
+        expect(db.prepare(pending).all()).toEqual([]);
+      }
+      return graphRows(db);
+    });
+    const baseDbPath = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+    const exact = await replay.replayOverlay({
+      checkoutRoot: checkout.root, baseDbPath, workArea: directory, added: ['added.js'], changed: [], deleted: [],
+      verificationInputs: snapshot(checkout.root).inputs, forceExactReplay: true,
+    });
+    const exactDb = createDatabase(exact.stageDbPath, { readOnly: true }).db;
+    try {
+      attachBase(exactDb, baseDbPath);
+      expect(actual).toEqual(graphRows(exactDb));
+    } finally { exactDb.close(); }
+    await expectFreshRows(checkout, actual);
+    expect(observed).toHaveLength(1);
+    expect(observed[0]).toBeGreaterThan(0);
+  }, 60_000,
+);
