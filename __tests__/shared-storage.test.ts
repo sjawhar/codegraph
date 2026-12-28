@@ -5,6 +5,8 @@ import { expect, test } from 'vitest';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase } from '../src/db/sqlite-adapter';
+import CodeGraph from '../src/index';
+import { ToolHandler } from '../src/mcp/tools';
 import { attachBase, initializeMasks, verifyOverlayReferences } from '../src/shared/attachment';
 import { holdLock } from '../src/shared/files';
 
@@ -158,6 +160,58 @@ test('shared file dependencies seek both edge shards without resurrecting masked
           verifyOverlayReferences(db);
         })()).toThrow(/duplicates a visible base row/);
       }
+    } finally {
+      overlay.close();
+      base.close();
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('renders the same eight path-ordered dependents for direct and attached indexes', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-file-view-'));
+  try {
+    const basePath = path.join(dir, 'base.db');
+    const base = DatabaseConnection.initialize(basePath);
+    const overlay = DatabaseConnection.initialize(path.join(dir, 'overlay.db'));
+    try {
+      const directQueries = new QueryBuilder(base.getDb());
+      const callers = Array.from('ihgfedcba', suffix => `caller-${suffix}`);
+      for (const id of ['target', ...callers]) {
+        const filePath = `${id}.ts`;
+        const name = id === 'target' ? 'target' : 'run';
+        const source = id === 'target'
+          ? 'export function target() {}\n'
+          : "import { target } from './target';\nexport function run() { target(); }\n";
+        fs.writeFileSync(path.join(dir, filePath), source);
+        directQueries.upsertFile({
+          path: filePath, contentHash: id, language: 'typescript',
+          size: source.length, modifiedAt: 0, indexedAt: 0, nodeCount: 1,
+        });
+        directQueries.insertNode({
+          id, name, qualifiedName: `${filePath}::${name}`, filePath,
+          kind: 'function', language: 'typescript',
+          startLine: id === 'target' ? 1 : 2, endLine: id === 'target' ? 1 : 2,
+          startColumn: 0, endColumn: 1, updatedAt: 0,
+        });
+      }
+      directQueries.insertEdges(callers.map(source => ({ source, target: 'target', kind: 'calls' })));
+      base.getDb().pragma('journal_mode = DELETE');
+      initializeMasks(overlay.getDb());
+      new QueryBuilder(overlay.getDb()).setMetadata('shared_differences', '0');
+      attachBase(overlay.getDb(), basePath);
+
+      const render = async (connection: DatabaseConnection, queries: QueryBuilder): Promise<string> => {
+        const graph: CodeGraph = Reflect.construct(CodeGraph, [connection, queries, dir]);
+        const result = await new ToolHandler(graph).execute('codegraph_node', { file: 'target.ts', limit: 20 });
+        expect(result.isError).not.toBe(true);
+        return result.content.map(c => c.text).join('\n');
+      };
+      const attached = await render(overlay, new QueryBuilder(overlay.getDb(), true));
+      expect(attached.split('\n', 1)[0]).toBe(
+        '**target.ts** — 2 lines, 1 symbol · used by 9 files: ' +
+        'caller-a.ts, caller-b.ts, caller-c.ts, caller-d.ts, caller-e.ts, caller-f.ts, caller-g.ts, caller-h.ts, +1 more',
+      );
+      expect(await render(base, directQueries)).toBe(attached);
     } finally {
       overlay.close();
       base.close();
