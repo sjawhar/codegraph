@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { join } = require('node:path');
 const { isMainThread } = require('node:worker_threads');
 
-function summarizeReplayRoute(options, result) {
+function summarizeReplayRoute(options, result, contacts = []) {
   const work = result.replayWork;
   assert.equal(work.measured, true, 'UNKNOWN: replay work counters are disabled');
   assert(options.discovery, 'UNKNOWN: replay did not determine changed paths');
@@ -26,6 +26,7 @@ function summarizeReplayRoute(options, result) {
   const fallbacks = Object.fromEntries(Object.entries(reasons).map(([stage, reason]) => [`${stage}:${reason}`, keys.length]));
   return {
     route, keys, fallbacks,
+    lookupKeys: contacts.map(([kind, key]) => ({ kind, key, route })),
     groups: { admitted: work.groupsAdmitted, references: work.groupReferencesAdmitted, rejections: work.groupRejections },
     referenceReuse: result.referenceReuse,
     rawReferencePopulation: work.rawReferencePopulation,
@@ -37,18 +38,26 @@ function summarizeReplayRoute(options, result) {
 function install(dist) {
   const replay = require(join(dist, 'shared/replay.js'));
   const { QueryBuilder } = require(join(dist, 'db/queries.js'));
+  const dependencies = require(join(dist, 'shared/overlay-reference-dependencies.js'));
+  const contacts = dependencies.overlayReferenceContacts;
   const run = replay.replayOverlay;
   const list = QueryBuilder.prototype.getAllFilePaths;
   assert.equal(typeof run, 'function', 'UNKNOWN: ordinary replay export missing');
   assert.equal(typeof list, 'function', 'UNKNOWN: QueryBuilder file-path reader missing');
+  assert.equal(typeof contacts, 'function', 'UNKNOWN: affected replay lookup-key reader missing');
   const lists = new Map();
   const routes = [];
-  let replayDepth = 0;
+  let currentKeys;
+  dependencies.overlayReferenceContacts = function (...args) {
+    const keys = contacts.apply(this, args);
+    if (currentKeys) for (const key of keys) currentKeys.set(JSON.stringify(key), key);
+    return keys;
+  };
   QueryBuilder.prototype.getAllFilePaths = function (...args) {
     const files = list.apply(this, args);
     const frames = new Error().stack.split('\n').slice(2, 5);
     const caller = frames.map(frame => frame.trim().replaceAll(dist, 'dist')).join(' <- ');
-    const phase = replayDepth > 0 ? 'replay' : 'other';
+    const phase = currentKeys ? 'replay' : 'other';
     const key = `${phase} ${caller}`;
     const record = lists.get(key) ?? { phase, caller, resolver: frames.some(frame => frame.includes('/resolution/')), calls: 0, visits: 0 };
     record.calls++;
@@ -57,19 +66,22 @@ function install(dist) {
     return files;
   };
   replay.replayOverlay = async function (options) {
-    replayDepth++;
+    assert.equal(currentKeys, undefined, 'UNKNOWN: overlapping replay invocations in one CLI run');
+    currentKeys = new Map();
     try {
       const result = await run.call(this, options);
-      routes.push([options, result]);
+      routes.push([options, result, [...currentKeys.values()]]);
       return result;
-    } finally { replayDepth--; }
+    } finally {
+      currentKeys = undefined;
+    }
   };
   process.once('exit', () => {
     const fileLists = [...lists.values()];
     const resolverLists = fileLists.filter(row => row.resolver);
     const resolverPathVisits = resolverLists.reduce((total, row) => total + row.visits, 0);
     console.error('[replay-routing]', JSON.stringify({
-      routes: routes.map(([options, result]) => summarizeReplayRoute(options, result)),
+      routes: routes.map(([options, result, lookupKeys]) => summarizeReplayRoute(options, result, lookupKeys)),
       resolverPathVisits,
       fileLists,
     }));
