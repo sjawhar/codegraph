@@ -1,5 +1,5 @@
 import { QueryBuilder } from '../db/queries';
-import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
 import { ReferenceResolver } from '../resolution';
 import { createYielder } from '../resolution/cooperative-yield';
 import { ReplayInputChecks } from './witnesses';
@@ -25,8 +25,7 @@ export async function sealReferenceSourceReceipts(
     db.exec(`CREATE TABLE main.${RECEIPTS} (
       probe TEXT NOT NULL, digest TEXT NOT NULL, path TEXT NOT NULL, input_digest TEXT NOT NULL,
       PRIMARY KEY (probe, digest)
-    ) WITHOUT ROWID;
-    CREATE INDEX main.reference_group_receipt_path ON ${RECEIPTS}(path, input_digest);`);
+    ) WITHOUT ROWID;`);
     const put = db.prepare(`INSERT INTO main.${RECEIPTS} VALUES (?, ?, ?, ?)`);
     for (const { probe, digest, path } of probes.iterate()) {
       const pause = maybeYield();
@@ -44,22 +43,25 @@ export async function sealReferenceSourceReceipts(
   }
 }
 
+export function registerSourceReceiptCheck(db: SqliteDatabase, inputs: ReadonlyMap<string, string>): void {
+  registerReplayFunction(db, 'replay_source_receipt_matches', (probe: string, path: string, inputDigest: string) => {
+    if (inputs.get(path) !== inputDigest) return 0;
+    return Number(probe === JSON.stringify(['readFile', [path]]) || probe === JSON.stringify(['getFileLines', [path]]));
+  });
+}
+
 /** Leave any uncertified probe on the existing exact verification path. */
-export function selectReferenceGroupChecks(db: SqliteDatabase, inputs?: ReadonlyMap<string, string>) {
+export function selectReferenceGroupChecks(db: SqliteDatabase) {
   const all = `SELECT c.probe, c.digest FROM base.${CHECKS} c WHERE c.path = ?`;
-  if (!inputs || !db.prepare('SELECT 1 FROM base.sqlite_schema WHERE name = ? AND type = ?').get(RECEIPTS, 'table')) {
+  if (!db.prepare('SELECT 1 FROM base.sqlite_schema WHERE name = ? AND type = ?').get(RECEIPTS, 'table')) {
     return db.prepare(all);
   }
-  db.exec('CREATE TEMP TABLE replay_uncertified_source (path TEXT PRIMARY KEY) WITHOUT ROWID');
-  const mark = db.prepare('INSERT OR IGNORE INTO temp.replay_uncertified_source VALUES (?)');
-  const receipts = db.prepare(`SELECT DISTINCT path, input_digest FROM base.${RECEIPTS}`);
-  db.transaction(() => {
-    for (const { path, input_digest } of receipts.iterate()) {
-      if (inputs.get(path) !== input_digest) mark.run(path);
-    }
-  })();
+  const columns = new Map(db.prepare(`PRAGMA base.table_info(${RECEIPTS})`).all().map(({ name, pk }) => [name, pk]));
+  if (columns.get('probe') !== 1 || columns.get('digest') !== 2 || !columns.has('path') || !columns.has('input_digest')) {
+    return db.prepare(all);
+  }
   return db.prepare(`${all} AND NOT EXISTS (
     SELECT 1 FROM base.${RECEIPTS} r WHERE r.probe = c.probe AND r.digest = c.digest
-      AND NOT EXISTS (SELECT 1 FROM temp.replay_uncertified_source s WHERE s.path = r.path)
+      AND replay_source_receipt_matches(c.probe, r.path, r.input_digest)
   )`);
 }

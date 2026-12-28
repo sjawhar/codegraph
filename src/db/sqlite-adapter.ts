@@ -58,6 +58,8 @@ export interface SqliteDatabase {
   readonly replayStorage?: boolean;
 }
 
+type ReplayFunction<Args extends (number | string | null)[]> = (...args: Args) => number;
+
 /**
  * The active SQLite backend. Only one now (`node:sqlite`); kept as a named type
  * so `codegraph status` and the per-instance reporting have a stable shape.
@@ -191,7 +193,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
     return row;
   }
 
-  registerReplayFunction(name: string, fn: ((id: number) => number) | (() => number)): void {
+  registerReplayFunction<Args extends (number | string | null)[]>(name: string, fn: ReplayFunction<Args>): void {
     this._db.function(name, fn);
   }
 
@@ -232,7 +234,9 @@ class NodeSqliteAdapter implements SqliteDatabase {
   }
 }
 
-export function registerReplayFunction(db: SqliteDatabase, name: string, fn: ((id: number) => number) | (() => number)): void {
+export function registerReplayFunction<Args extends (number | string | null)[]>(
+  db: SqliteDatabase, name: string, fn: ReplayFunction<Args>,
+): void {
   if (!(db instanceof NodeSqliteAdapter)) throw new Error('Replay functions require a physical SQLite connection');
   db.registerReplayFunction(name, fn);
 }

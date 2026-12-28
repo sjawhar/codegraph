@@ -15,13 +15,19 @@ interface Occurrence {
   failed?: boolean;
 }
 
-export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: number; last: number }> {
+interface PositionClosure {
+  first: number;
+  last: number;
+  eligible: boolean;
+}
+
+function positionClosures(facts: readonly Occurrence[]): PositionClosure[] {
   // createEdges keeps the raw coordinates. idx_edges_identity requires both
   // coordinates to match and treats a missing coordinate as -1.
   const positions = facts.map(({ source, line, col }) => `${source}\0${line ?? -1}\0${col ?? -1}`);
   const lastOccurrence = new Map<string, number>();
   for (let i = 0; i < positions.length; i++) lastOccurrence.set(positions[i]!, i);
-  const runs: Array<{ first: number; last: number }> = [];
+  const closures: PositionClosure[] = [];
   let first = 0;
   while (first < facts.length) {
     let last = first;
@@ -31,6 +37,17 @@ export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: n
       last = Math.max(last, lastOccurrence.get(positions[i]!)!);
       eligible &&= fact.eligible;
     }
+    closures.push({ first, last, eligible });
+    first = last + 1;
+  }
+  return closures;
+}
+
+export function sourceClosedRuns(
+  facts: readonly Occurrence[], closures = positionClosures(facts),
+): Array<{ first: number; last: number }> {
+  const runs: Array<{ first: number; last: number }> = [];
+  for (const { first, last, eligible } of closures) {
     // A witnessed parked occurrence keeps only its own row and cannot win an
     // edge collision, even if the rest of its interval needs exact replay.
     for (let i = first; i <= last; i++) {
@@ -41,7 +58,6 @@ export function sourceClosedRuns(facts: readonly Occurrence[]): Array<{ first: n
       if (previous?.last === i - 1 && head && head.batch === fact.batch && head.phase === fact.phase) previous.last = i;
       else runs.push({ first: i, last: i });
     }
-    first = last + 1;
   }
   return runs;
 }
@@ -60,6 +76,11 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
     CREATE TABLE reference_group_contact (
       kind TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (kind, key, path)
     ) WITHOUT ROWID;
+    CREATE TABLE reference_group_contact_range (
+      kind TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, first_raw INTEGER NOT NULL, last_raw INTEGER NOT NULL,
+      PRIMARY KEY (kind, key, path, first_raw)
+    ) WITHOUT ROWID;
+    CREATE TABLE reference_group_failure_rank (first_raw INTEGER PRIMARY KEY, prefix BLOB NOT NULL);
     CREATE TABLE reference_group_check (
       path TEXT NOT NULL, probe TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (path, probe)
     ) WITHOUT ROWID;
@@ -70,6 +91,8 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
   `);
   const putGroup = db.prepare('INSERT INTO reference_group VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const putContact = db.prepare('INSERT OR IGNORE INTO reference_group_contact VALUES (?, ?, ?)');
+  const putContactRange = db.prepare('INSERT INTO reference_group_contact_range VALUES (?, ?, ?, ?, ?)');
+  const putFailureRank = db.prepare('INSERT INTO reference_group_failure_rank VALUES (?, ?)');
   const putCheck = db.prepare('INSERT OR IGNORE INTO reference_group_check VALUES (?, ?, ?)');
   const putWitness = db.prepare('INSERT INTO reference_group_witness VALUES (?, ?)');
   // Visit dense files in extraction order so the producer cursor only advances.
@@ -195,15 +218,19 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         if (pause) await pause;
         candidates.push(classify(fact));
       }
-      const runs = sourceClosedRuns(candidates);
+      const closures = positionClosures(candidates);
+      const runs = sourceClosedRuns(candidates, closures);
       if (!runs.length) continue;
-      const contacts = new Map<string, GroupContact>();
+      const contacts = new Map<string, { contact: GroupContact; ranges: Array<{ first: number; last: number }> }>();
+      let closureIndex = 0;
       const checks = new Map<string, string>();
       const keys: string[] = [];
       const records: unknown[][] = [];
+      const failureRanks: Array<[number, Buffer]> = [];
       for (const { first, last } of runs) {
         const firstRaw = facts[first].id;
         const lastRaw = facts[last].id;
+        const prefix = Buffer.alloc((last - first + 2) * 4);
         let failed = 0;
         let edgeCount = 0;
         let firstEdge: number | null = null;
@@ -213,13 +240,25 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
           if (pause) await pause;
           const candidate = candidates[i]!;
           keys.push(facts[i].key);
-          for (const contact of candidate.contacts!) contacts.set(JSON.stringify(contact), contact);
+          while (closures[closureIndex]!.last < i) closureIndex++;
+          const closure = closures[closureIndex]!;
+          for (const contact of candidate.contacts!) {
+            const key = JSON.stringify(contact);
+            let entry = contacts.get(key);
+            if (!entry) contacts.set(key, entry = { contact, ranges: [] });
+            const start = facts[closure.first].id;
+            const end = facts[closure.last].id;
+            const previous = entry.ranges.at(-1);
+            if (previous && previous.last + 1 >= start) previous.last = end;
+            else entry.ranges.push({ first: start, last: end });
+          }
           for (const [probe, digest] of candidate.probes!) {
             const previous = checks.get(probe);
             if (previous !== undefined && previous !== digest) continue file;
             checks.set(probe, digest);
           }
           if (candidate.failed) failed++;
+          prefix.writeUInt32LE(failed, (i - first + 1) * 4);
           for (const edgeId of candidate.edges ?? []) {
             firstEdge ??= edgeId;
             if (lastEdge !== null && lastEdge >= edgeId) continue file;
@@ -237,9 +276,14 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         records.push([path, candidates[first]!.batch, last - first + 1, firstRaw, lastRaw, firstEdge, lastEdge, failed,
           first, prefixDependent[first], phase === 'dependent' ? prerequisiteBatches : null,
           phase === 'dependent' ? rank : null, phase, phase === 'prerequisite' ? rank : null]);
+        if (failed !== 0 && failed !== last - first + 1) failureRanks.push([firstRaw, prefix]);
       }
       for (const record of records) putGroup.run(...record);
-      for (const [kind, key] of contacts.values()) putContact.run(kind, key, path);
+      for (const { contact: [kind, key], ranges } of contacts.values()) {
+        putContact.run(kind, key, path);
+        for (const { first, last } of ranges) putContactRange.run(kind, key, path, first, last);
+      }
+      for (const [first, prefix] of failureRanks) putFailureRank.run(first, prefix);
       for (const [probe, digest] of checks) putCheck.run(path, probe, digest);
       for (const key of keys) {
         const pause = maybeYield();

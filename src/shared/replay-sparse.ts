@@ -18,9 +18,9 @@ export function seedReplay(
   initializeMasks(sql);
   seedReplayPaths(sql, scanned, changed, deleted);
   const raw = work.grouped && hasRawEdgeGroups(sql) ? new RawEdgeGroups(sql, work) : undefined;
-  if (raw) registerReplayFunction(sql, 'replay_changed_edge_start', (position) => raw.changedStart(position));
+  if (raw) registerReplayFunction(sql, 'replay_changed_edge_start', (position: number) => raw.changedStart(position));
   if (work.measured) {
-    registerReplayFunction(sql, 'replay_raw_reference_visit', (id) => { work.rawReferencesVisited++; return id; });
+    registerReplayFunction(sql, 'replay_raw_reference_visit', (id: number) => { work.rawReferencesVisited++; return id; });
     registerReplayFunction(sql, 'replay_seal_reference_visit', () => ++work.sealReferencesVisited);
     registerReplayFunction(sql, 'replay_main_reference_write', () => ++work.mainReferencesWritten);
     registerReplayFunction(sql, 'replay_temp_reference_write', () => ++work.tempReferencesWritten);

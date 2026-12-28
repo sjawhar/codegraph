@@ -250,9 +250,93 @@ function markPythonMembershipChanges(db: SqliteDatabase): void {
   }
 }
 
+interface RawRange {
+  first: number;
+  last: number;
+}
+
+function changedContactRanges(db: SqliteDatabase): Map<string, RawRange[]> {
+  const changed = db.prepare(`SELECT c.path, c.first_raw AS first, c.last_raw AS last
+    FROM temp.replay_group_contact_changes x
+    CROSS JOIN base.reference_group_contact_range c ON c.kind = x.kind AND c.key = x.key
+    CROSS JOIN temp.replay_reference_files p ON p.path = c.path AND p.local = 0
+    ORDER BY c.path, c.first_raw, c.last_raw`);
+  const byPath = new Map<string, RawRange[]>();
+  for (const { path, first, last } of changed.iterate()) {
+    let ranges = byPath.get(path);
+    if (!ranges) byPath.set(path, ranges = []);
+    const previous = ranges.at(-1);
+    if (previous && previous.last + 1 >= first) previous.last = Math.max(previous.last, last);
+    else ranges.push({ first, last });
+  }
+  return byPath;
+}
+
+function unchangedRanges(first: number, last: number, changed: readonly RawRange[]): RawRange[] {
+  const retained: RawRange[] = [];
+  let low = 0;
+  let high = changed.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (changed[mid]!.last < first) low = mid + 1;
+    else high = mid;
+  }
+  for (let i = low; i < changed.length; i++) {
+    const range = changed[i]!;
+    if (range.first > last) break;
+    if (first < range.first) retained.push({ first, last: range.first - 1 });
+    first = range.last + 1;
+  }
+  if (first <= last) retained.push({ first, last });
+  return retained;
+}
+
+function referenceGroupSlicer(db: SqliteDatabase, batchSize: number, ranked: boolean) {
+  const edgeAt = (direction: 'ASC' | 'DESC') => db.prepare(`SELECT edge_id FROM base.resolution_edge_admission
+    INDEXED BY resolution_admission_reference
+    WHERE raw_id BETWEEN ? AND ? AND phase = ? AND batch = ? AND outcome = 'inserted'
+    ORDER BY raw_id ${direction}, phase ${direction}, batch ${direction}, attempt ${direction} LIMIT 1`);
+  const readRank = ranked ? db.prepare('SELECT prefix FROM base.reference_group_failure_rank WHERE first_raw = ?') : undefined;
+  let firstEdge: ReturnType<typeof edgeAt> | undefined;
+  let lastEdge: ReturnType<typeof edgeAt> | undefined;
+  return (group: ReplayReferenceGroup, baseBatch: number, range: RawRange): ReplayReferenceGroup | undefined => {
+    if (range.first === group.rawStart && range.last === group.rawEnd) return group;
+    const size = range.last - range.first + 1;
+    const offset = range.first - group.rawStart;
+    if (size < 1 || offset < 0 || range.last > group.rawEnd) return undefined;
+    const phaseStart = group.phaseStart + offset;
+    const population = group.rawEnd - group.rawStart + 1;
+    let failed = 0;
+    if (group.failed === population) {
+      failed = size;
+    } else if (group.failed !== 0) {
+      const rank = readRank?.get(group.rawStart)?.prefix;
+      if (!(rank instanceof Uint8Array) || rank.byteLength !== (population + 1) * 4) return undefined;
+      const prefix = Buffer.from(rank.buffer, rank.byteOffset, rank.byteLength);
+      if (prefix.readUInt32LE(0) !== 0 || prefix.readUInt32LE(population * 4) !== group.failed) return undefined;
+      failed = prefix.readUInt32LE((offset + size) * 4) - prefix.readUInt32LE(offset * 4);
+      if (failed < 0 || failed > size) return undefined;
+    }
+    let edgeStart: number | null = null;
+    let edgeEnd: number | null = null;
+    if (failed !== size) {
+      const args = [range.first, range.last, group.phase, baseBatch];
+      edgeStart = (firstEdge ??= edgeAt('ASC')).get(...args)?.edge_id;
+      edgeEnd = (lastEdge ??= edgeAt('DESC')).get(...args)?.edge_id;
+      if (group.edgeStart === null || group.edgeEnd === null || edgeStart === null || edgeEnd === null ||
+        !Number.isSafeInteger(edgeStart) || !Number.isSafeInteger(edgeEnd) ||
+        edgeStart < group.edgeStart || edgeEnd > group.edgeEnd || edgeEnd < edgeStart) return undefined;
+    }
+    return {
+      ...group, phaseStart, first: group.first + offset, last: group.first + offset + size - 1,
+      batch: group.batch + Math.floor(phaseStart / batchSize) - Math.floor(group.phaseStart / batchSize),
+      rawStart: range.first, rawEnd: range.last, edgeStart, edgeEnd, failed,
+    };
+  };
+}
+
 export function planReplayReferenceGroups(
   db: SqliteDatabase, batchSize: number, verify: (probe: string, digest: string) => boolean, rejected?: GroupRejections,
-  inputDigests?: ReadonlyMap<string, string>,
 ): ReplayReferenceGroup[] {
   const groups: ReplayReferenceGroup[] = [];
   const excluded = db.prepare(`SELECT 1 FROM main.raw_nodes n CROSS JOIN temp.replay_path p
@@ -280,14 +364,16 @@ export function planReplayReferenceGroups(
       SELECT 'node', source FROM main.replay_edges WHERE kind IN ('imports', 'calls', 'references');
   `);
   markPythonMembershipChanges(db);
-  db.exec(`
-    CREATE TEMP TABLE replay_group_excluded (path TEXT PRIMARY KEY) WITHOUT ROWID;
-    INSERT OR IGNORE INTO temp.replay_group_excluded SELECT c.path FROM temp.replay_group_contact_changes x
-      CROSS JOIN base.reference_group_contact c ON c.kind = x.kind AND c.key = x.key;
-  `);
+  const hasContactRanges = db.prepare(`SELECT count(*) AS count FROM base.sqlite_schema WHERE type = 'table'
+    AND name IN ('reference_group_contact_range', 'reference_group_failure_rank')`).get().count === 2;
+  const contactRanges = hasContactRanges ? changedContactRanges(db) : undefined;
+  db.exec('CREATE TEMP TABLE replay_group_excluded (path TEXT PRIMARY KEY) WITHOUT ROWID');
+  if (!contactRanges) db.exec(`INSERT OR IGNORE INTO temp.replay_group_excluded
+    SELECT c.path FROM temp.replay_group_contact_changes x
+    CROSS JOIN base.reference_group_contact c ON c.kind = x.kind AND c.key = x.key`);
   const lastFile = db.prepare(`SELECT prior_prerequisites + prerequisites AS total
     FROM temp.replay_reference_files ORDER BY position DESC LIMIT 1`).get();
-  const check = selectReferenceGroupChecks(db, inputDigests);
+  const check = selectReferenceGroupChecks(db);
   const hasCheck = db.prepare('SELECT 1 FROM base.reference_group_check WHERE path = ? LIMIT 1');
   const choices = db.prepare(`SELECT p.*, f.language,
       (SELECT r.id FROM base.raw_unresolved_refs r WHERE r.file_path = p.path ORDER BY r.id LIMIT 1) AS raw_first
@@ -296,10 +382,7 @@ export function planReplayReferenceGroups(
       AND NOT EXISTS (SELECT 1 FROM temp.replay_group_excluded x WHERE x.path = p.path)
     ORDER BY p.position`);
   const runs = db.prepare('SELECT * FROM base.reference_group WHERE path = ? ORDER BY first_raw');
-  const boundaryEdge = (direction: 'ASC' | 'DESC') => db.prepare(`SELECT edge_id FROM base.resolution_edge_admission
-    WHERE raw_id = ? AND phase = ? AND batch = ? AND outcome = 'inserted' ORDER BY attempt ${direction} LIMIT 1`);
-  let firstEdgeAt: ReturnType<typeof boundaryEdge> | undefined;
-  let lastEdgeAt: ReturnType<typeof boundaryEdge> | undefined;
+  const slice = referenceGroupSlicer(db, batchSize, hasContactRanges);
   if (rejected) {
     rejected.contactChanged += db.prepare(`SELECT COALESCE(SUM(g.population), 0) AS population
       FROM temp.replay_group_excluded x CROSS JOIN temp.replay_reference_files p ON p.path = x.path
@@ -309,13 +392,22 @@ export function planReplayReferenceGroups(
   const prerequisiteBatches = Math.ceil((lastFile?.total ?? 0) / batchSize);
   for (const p of choices.iterate()) {
     const proposed = runs.all(p.path);
-    const population = () => proposed.reduce((sum, run) => sum + Number(run.population), 0);
+    const changed = contactRanges?.get(p.path);
+    const retained = changed && proposed.map(run => unchangedRanges(run.first_raw, run.last_raw, changed));
+    const population = () => retained
+      ? retained.reduce((sum, run) => sum + run.reduce((size, range) => size + range.last - range.first + 1, 0), 0)
+      : proposed.reduce((sum, run) => sum + Number(run.population), 0);
+    if (retained) {
+      const remaining = population();
+      if (rejected) rejected.contactChanged += proposed.reduce((sum, run) => sum + Number(run.population), 0) - remaining;
+      if (remaining === 0) continue;
+    }
     const cohort: ReplayReferenceGroup[] = [];
     let acceptedRuns = 0;
     const basePrerequisiteBatches = proposed[0]?.prerequisite_batches;
     let sameDependentRanks = Number.isSafeInteger(basePrerequisiteBatches) && basePrerequisiteBatches >= 0;
     let sameBatches = true;
-    for (const run of proposed) {
+    planRuns: for (const run of proposed) {
       const phase = run.phase ?? 'dependent';
       if (phase !== 'prerequisite' && phase !== 'dependent') break;
       const prerequisite = phase === 'prerequisite';
@@ -352,28 +444,28 @@ export function planReplayReferenceGroups(
         rawStart: run.first_raw, rawEnd: run.last_raw,
         edgeStart: run.first_edge, edgeEnd: run.last_edge, failed: run.failed } satisfies ReplayReferenceGroup;
       const beforeBoundary = batchSize - prior % batchSize;
-      if (run.population <= beforeBoundary) {
+      const ranges = retained?.[acceptedRuns];
+      if (!ranges && run.population <= beforeBoundary) {
         cohort.push(group);
       } else {
-        // The proof covers every occurrence in both fragments. The old
-        // window contains at most one batch, so there is only one new cut.
-        // Seek the producers at the cut without opening the inherited rows.
-        if (!validBaseRank || (run.failed !== 0 && run.failed !== run.population)) break;
-        const rawCut = group.rawStart + beforeBoundary;
-        const edgeBefore = group.edgeEnd === null ? null
-          : (lastEdgeAt ??= boundaryEdge('DESC')).get(rawCut - 1, phase, run.batch)?.edge_id;
-        const edgeAfter = group.edgeStart === null ? null
-          : (firstEdgeAt ??= boundaryEdge('ASC')).get(rawCut, phase, run.batch)?.edge_id;
-        if (group.edgeStart !== null && (!Number.isSafeInteger(edgeBefore) || !Number.isSafeInteger(edgeAfter) ||
-          edgeBefore < group.edgeStart || edgeAfter > group.edgeEnd || edgeBefore >= edgeAfter)) break;
-        const cut = first + beforeBoundary;
-        const failuresBefore = group.failed === 0 ? 0 : beforeBoundary;
-        cohort.push({
-          ...group, last: cut - 1, rawEnd: rawCut - 1, edgeEnd: edgeBefore, failed: failuresBefore,
-        }, {
-          ...group, batch: batch + 1, phaseStart: prior + beforeBoundary, first: cut, rawStart: rawCut,
-          edgeStart: edgeAfter, failed: group.failed - failuresBefore,
-        });
+        // A changed selector excludes its source-position closure. Keep the
+        // complement in the same stream, splitting it at the fresh batch edge.
+        if (!validBaseRank) break;
+        const cut = group.rawStart + beforeBoundary;
+        for (const range of ranges ?? [{ first: group.rawStart, last: group.rawEnd }]) {
+          if (range.first < cut && range.last >= cut) {
+            const left = slice(group, run.batch, { first: range.first, last: cut - 1 });
+            const right = slice(group, run.batch, { first: cut, last: range.last });
+            if (!left || !right || left.edgeEnd !== null && right.edgeStart !== null && left.edgeEnd >= right.edgeStart) {
+              break planRuns;
+            }
+            cohort.push(left, right);
+          } else {
+            const part = slice(group, run.batch, range);
+            if (!part) break planRuns;
+            cohort.push(part);
+          }
+        }
       }
       acceptedRuns++;
     }

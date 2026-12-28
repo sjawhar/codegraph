@@ -19,6 +19,7 @@ import { ReplayInputChecks, type InputWitness } from './witnesses';
 import { ReferenceWitnesses, type ReferenceReuseStats } from './reference-witnesses';
 import { admitReplayReferenceGroup } from './replay-edges';
 import { ReplayGroupAdmission } from './replay-reference-groups';
+import { registerSourceReceiptCheck } from './reference-source-receipts';
 import { ReplayReferences, type ReplayReferenceWrites } from './replay-references';
 
 export interface ReplayOverlayOptions {
@@ -103,6 +104,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const work = createReplayWork(!options.forceExactReplay, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const groups = work.grouped ? new ReplayGroupAdmission(work) : undefined;
+    if (groups) registerSourceReceiptCheck(db, digests);
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, extractedQueries, checks);
     let scanned: string[] = [];
     try {
@@ -177,7 +179,6 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       (canStream) => {
         const feed = references.prepare(canStream, groups && resolver.canAdmitReferenceGroups() ? {
           batchSize: 5000,
-          inputDigests: digests,
           verify: (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected),
           admit: (group) => admitReplayReferenceGroup(logicalDb, group),
         } : undefined);

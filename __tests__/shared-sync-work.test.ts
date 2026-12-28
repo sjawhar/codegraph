@@ -158,6 +158,56 @@ test.runIf(process.platform === 'linux').each(['one file', 'independent files'] 
   }, 60_000,
 );
 
+test.runIf(process.platform === 'linux')('shared sync keeps unrelated occurrences in a dependent Go file inherited', async () => {
+  async function measure(count: number) {
+    const before = Array.from({ length: count }, () => '  steadyTarget()');
+    const after = Array.from({ length: count }, () => '  unrelatedMissing()');
+    const { checkout, generation, basePath } = await fixture(0, 'independent files', {
+      'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+      'client.go': ['package contacts', 'func steadyTarget() {}', 'func reader() {',
+        ...before, '  editedTarget()', ...after, '}', ''].join('\n'),
+    });
+    const { db: base } = createDatabase(basePath, { readOnly: true });
+    try {
+      const raw = base.prepare(`SELECT reference_name AS name, count(*) AS population FROM raw_unresolved_refs
+        WHERE file_path = 'client.go' AND reference_kind = 'calls' GROUP BY reference_name ORDER BY reference_name`);
+      expect(raw.all()).toEqual([
+        { name: 'editedTarget', population: 1 },
+        { name: 'steadyTarget', population: count },
+        { name: 'unrelatedMissing', population: count },
+      ]);
+      expect(base.prepare(`SELECT sum(population) AS population, sum(failed) AS failed FROM reference_group
+        WHERE path = 'client.go'`).get()).toEqual({ population: 2 * count + 1, failed: count + 1 });
+    } finally { base.close(); }
+
+    const results: replay.OverlayReplay[] = [];
+    const original = replay.replayOverlay;
+    const observe = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+      const result = await original({ ...options, measureReplayWork: true });
+      results.push(result);
+      return result;
+    });
+    write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
+    try { expect(await syncShared(checkout)).toBe(generation); } finally { observe.mockRestore(); }
+    const shared = inspectOverlay(checkout, generation, 1, db => {
+      expect(db.prepare(`SELECT source.name AS source, target.name AS target FROM edges e
+        JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+        WHERE source.file_path = 'client.go' AND target.file_path = 'provider.go' AND e.kind = 'calls'`).all())
+        .toEqual([{ source: 'reader', target: 'editedTarget' }]);
+      return graphRows(db);
+    });
+    await expectFreshRows(checkout, shared);
+    expect(results).toHaveLength(1);
+    const { replayWork, referenceReuse } = results[0]!;
+    expect(replayWork.groupRejections.contactChanged).toBeGreaterThan(0);
+    return { visits: replayWork.rawReferencesVisited, resolved: referenceReuse.resolved, reused: referenceReuse.reused };
+  }
+
+  const small = await measure(4);
+  const large = await measure(128);
+  expect(large).toEqual(small);
+}, 60_000);
+
 function pythonTargets(db: SqliteDatabase, filePattern: string, kind = 'calls') {
   return db.prepare(`SELECT s.file_path AS file, t.file_path AS target, t.name AS name
     FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target

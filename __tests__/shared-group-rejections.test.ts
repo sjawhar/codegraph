@@ -51,7 +51,7 @@ it.each(['none', 'noProof', 'contactChanged', 'batchChanged', 'probeChanged'] as
   },
 );
 
-it.each([false, true])('rechecks a text probe when its receipt has a mismatched input digest (%s)', async (mismatch) => {
+it.each(['matching', 'wrong digest', 'wrong path'] as const)('checks a direct text receipt with %s', async (receipt) => {
   const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-receipt-rejections-'));
   const checkoutRoot = path.join(workArea, 'checkout');
   const baseDbPath = path.join(workArea, 'base.db');
@@ -61,6 +61,7 @@ it.each([false, true])('rechecks a text probe when its receipt has a mismatched 
     execFileSync('git', ['init', '-q', checkoutRoot]);
     fs.writeFileSync(path.join(checkoutRoot, 'go.mod'), 'module example.com/test\n\ngo 1.22\n');
     fs.writeFileSync(path.join(checkoutRoot, 'a.go'), 'package test\nfunc target() {}\nfunc caller() { target() }\n');
+    fs.writeFileSync(path.join(checkoutRoot, 'anchor.go'), 'package test\nfunc anchor() {}\n');
     const base = await CodeGraph.init(checkoutRoot);
     try { expect((await base.indexAll({ captureRawFacts: true, captureReferenceWitnesses: true })).success).toBe(true); }
     finally { base.close(); }
@@ -73,9 +74,12 @@ it.each([false, true])('rechecks a text probe when its receipt has a mismatched 
       await sealReferenceSourceReceipts(db, checkoutRoot, digests, admitSourceReads(checkoutRoot, inputs));
       expect(db.prepare('SELECT path, input_digest FROM reference_group_source_receipts WHERE probe = ?').all(probe))
         .toEqual([{ path: 'a.go', input_digest: digests.get('a.go') }]);
-      if (mismatch) {
+      if (receipt === 'wrong digest') {
         expect(db.prepare('UPDATE reference_group_source_receipts SET input_digest = ? WHERE probe = ?')
           .run('0'.repeat(64), probe).changes).toBe(1);
+      } else if (receipt === 'wrong path') {
+        expect(db.prepare('UPDATE reference_group_source_receipts SET path = ?, input_digest = ? WHERE probe = ?')
+          .run('anchor.go', digests.get('anchor.go'), probe).changes).toBe(1);
       }
       db.pragma('journal_mode = DELETE');
     } finally { db.close(); }
@@ -86,7 +90,7 @@ it.each([false, true])('rechecks a text probe when its receipt has a mismatched 
     try {
       result = await replayOverlay({ workArea, checkoutRoot, baseDbPath, added: ['b.go'], changed: [], deleted: [],
         verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true });
-      expect(verify.mock.calls.filter(([actual]) => actual === probe)).toHaveLength(mismatch ? 1 : 0);
+      expect(verify.mock.calls.filter(([actual]) => actual === probe)).toHaveLength(receipt === 'matching' ? 0 : 1);
     } finally { verify.mockRestore(); }
     expect(result.replayWork.groupReferencesAdmitted).toBe(1);
     expect(result.replayWork.groupRejections.probeChanged).toBe(0);
