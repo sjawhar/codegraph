@@ -326,7 +326,7 @@ function timeReads(cli, arms, cases) {
   assertReadBudget(results);
 }
 
-function compareCli(cli, scratch, arms, samples, timed) {
+function compareCli(cli, scratch, arms, samples) {
   const cases = [
     [['files', '--format', 'flat'], (stdout) => {
       assert(stdout.includes(samples[0].file), `UNKNOWN: files did not list ${samples[0].file}`);
@@ -385,12 +385,13 @@ function compareCli(cli, scratch, arms, samples, timed) {
     equalBytes(first, run(cli, args, arms[2], { permitFailure: true }), `shared differs from fresh: ${label}`, i);
   }
   console.log(`Read parity: ${cases.length} cases; stdout, stderr and exit matched both fresh oracles`);
-  if (timed) timeReads(cli, arms, [['status', '--json'], ...cases.map(([args]) => args)]);
+  return [['status', '--json'], ...cases.map(([args]) => args)];
 }
 
 
 try {
-  await runHarness({ run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples, checkPointPlans, compareCli, branch });
+  await runHarness({ run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples,
+    checkPointPlans, compareCli, timeReads, branch });
 } catch (error) {
   console.error(error.stack ?? error);
   process.exitCode = 1;

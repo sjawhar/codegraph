@@ -20,7 +20,8 @@ const stableStatus = status => Object.fromEntries(Object.entries(status).filter(
 ].includes(field)));
 
 export async function runHarness(deps) {
-  const { run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples, checkPointPlans, compareCli, branch } = deps;
+  const { run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples,
+    checkPointPlans, compareCli, timeReads, branch } = deps;
   const { values: options } = parseArgs({ options: {
     cli: { type: 'string' }, dist: { type: 'string' }, scratch: { type: 'string' },
     fixture: { type: 'string', default: 'sparse' }, repo: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' },
@@ -284,6 +285,7 @@ export async function runHarness(deps) {
   const second = new DatabaseSync(join(b.status.indexPath, 'codegraph.db'));
   const attached = DatabaseConnection.openShared(join(overlayDir, overlayNames[0]), base.database);
   const sharedDb = attached.getDb();
+  let readCases;
   try {
     const schema = (db, name) => db.prepare(`SELECT version, description FROM ${name}.schema_versions ORDER BY version`).all();
     assert.equal(sharedDb.prepare('PRAGMA base.journal_mode').get().journal_mode, 'delete', 'published base must use rollback journaling');
@@ -320,12 +322,13 @@ export async function runHarness(deps) {
     const point = full ? scenario.samples.find(sample => sample.role === 'unchanged') : samples[0];
     checkPointPlans(sharedDb, QueryBuilder, point, base.database);
     checkCliControls(ctx, expected, second, arms, zero, differences, samples);
-    compareCli(cli, scratch, arms, samples, full || options['c-r6']);
+    readCases = compareCli(cli, scratch, arms, samples);
   } finally {
     attached.close();
     second.close();
     expected.close();
   }
-  assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, 'indexing changed the checkout inputs');
   await runPublicControls(ctx);
+  if (full || options['c-r6']) timeReads(cli, arms, readCases);
+  assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, 'indexing changed the checkout inputs');
 }
