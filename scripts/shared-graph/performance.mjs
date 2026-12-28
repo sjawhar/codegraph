@@ -169,7 +169,7 @@ export function runPerformance(ctx) {
           const sharedHash = actual.prepare('SELECT content_hash FROM temp.files WHERE path=?');
           for (const path of edited) {
             const hash = stockHash.get(path).content_hash;
-            if (sourceHashes) assert.equal(hash, sourceHashes.get(path), `stock indexed different bytes for ${path}`);
+            assert.equal(hash, sourceHashes.get(path), `stock indexed different bytes for ${path}`);
             assert.equal(sharedHash.get(path)?.content_hash, hash, `shared indexed different bytes for ${path}`);
           }
         } finally {
@@ -248,17 +248,13 @@ export function runPerformance(ctx) {
             checkIndexedEdits(prior, priorHashes);
           }
           applyEdits(checkout, edited, `trial-${trial}`);
-          const sourceHashes = priorCount ? new Map(priorHashes).set(edited[0], hashSource(edited[0])) : undefined;
+          const sourceHashes = new Map(priorHashes);
+          for (const path of edited) sourceHashes.set(path, hashSource(path));
           for (const name of trial % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
             const result = name === 'shared' ? syncShared() : run(stockCli, ['sync'], stock);
             samples[name].push(result.seconds);
           }
-          if (priorCount || delaySeconds !== undefined) {
-            checkIndexedEdits([...prior, ...edited], sourceHashes);
-          } else {
-            checkMode(n);
-            checkStock(edited);
-          }
+          checkIndexedEdits([...prior, ...edited], sourceHashes);
           if (!priorCount) reset();
         }
         return samples;
