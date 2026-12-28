@@ -1,8 +1,62 @@
-import type { QueryBuilder } from '../db/queries';
+import type { EdgeInsertionOutcome, QueryBuilder } from '../db/queries';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { Edge } from '../types';
 
 export type ReferencePhase = 'prerequisite' | 'dependent';
+
+type EdgeIdentity = Pick<Edge, 'source' | 'target' | 'kind' | 'line' | 'column'>;
+
+export interface ResolutionEdgeCandidate {
+  phase: ReferencePhase;
+  batch: number;
+  attempt: number;
+  rawId: number | null;
+  baseEdgeId: number | null;
+  outcome: EdgeInsertionOutcome;
+  source: string;
+  target: string;
+  kind: Edge['kind'];
+  metadata: string | null;
+  line: number | null;
+  column: number | null;
+  provenance: Edge['provenance'] | null;
+}
+
+/** Seek all original attempts at one edge identity, including attempts masked by later passes. */
+export function prepareResolutionEdgeCandidateLookup(
+  db: SqliteDatabase,
+): ((edge: EdgeIdentity) => ResolutionEdgeCandidate[]) | undefined {
+  try {
+    const versions = db.prepare('SELECT version FROM base.resolution_producer_version LIMIT 2').all();
+    if (versions.length !== 1 || versions[0]!.version !== 2) return undefined;
+    const columns = (alias: string) => `${alias}.source, ${alias}.target, ${alias}.kind,
+      ${alias}.metadata, ${alias}.line, ${alias}.col AS column, ${alias}.provenance`;
+    const identity = (alias: string) => `${alias}.source = @source AND ${alias}.target = @target
+      AND ${alias}.kind = @kind AND IFNULL(${alias}.line, -1) = @line AND IFNULL(${alias}.col, -1) = @column`;
+    const admission = 'a.phase, a.batch, a.attempt, a.raw_id AS rawId, a.edge_id AS baseEdgeId, a.outcome';
+    const rank = 'x.phase = a.phase AND x.batch = a.batch AND x.attempt = a.attempt';
+    // An exception owns the attempt's identity even when edge_id now points
+    // at a row with a different identity or no longer points at a row.
+    const seek = db.prepare(`SELECT * FROM (
+      SELECT ${admission}, ${columns('b')}
+      FROM base.edges b INDEXED BY idx_edges_identity
+      CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_edge ON a.edge_id = b.id
+      WHERE ${identity('b')}
+        AND NOT EXISTS (SELECT 1 FROM base.resolution_edge_exceptions x WHERE ${rank})
+      UNION ALL
+      SELECT ${admission}, ${columns('x')}
+      FROM base.resolution_edge_exceptions x INDEXED BY resolution_exception_identity
+      CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_rank ON ${rank}
+      WHERE ${identity('x')}
+    ) ORDER BY phase = 'dependent', batch, attempt`);
+    return edge => seek.all({
+      source: edge.source, target: edge.target, kind: edge.kind, line: edge.line ?? -1, column: edge.column ?? -1,
+    }) as ResolutionEdgeCandidate[];
+  } catch {
+    // Legacy bases and incompatible receipts use exact settlement.
+    return undefined;
+  }
+}
 
 export class ResolutionProducers {
   private readonly edge: SqliteStatement;
@@ -81,6 +135,7 @@ export class ResolutionProducers {
         FROM temp.resolution_edge_producers;
       CREATE UNIQUE INDEX resolution_admission_rank ON resolution_edge_admission(phase, batch, attempt);
       CREATE INDEX resolution_admission_reference ON resolution_edge_admission(raw_id, phase, batch, attempt);
+      CREATE INDEX resolution_admission_edge ON resolution_edge_admission(edge_id) WHERE edge_id IS NOT NULL;
       CREATE TABLE resolution_edge_exceptions AS SELECT p.phase, p.batch, p.attempt,
           p.source, p.target, p.kind, p.metadata, p.line, p.col, p.provenance
         FROM temp.resolution_edge_producers p LEFT JOIN main.edges b ON b.id = p.edge_id
@@ -88,6 +143,7 @@ export class ResolutionProducers {
           OR b.kind IS NOT p.kind OR b.metadata IS NOT p.metadata OR b.line IS NOT p.line OR b.col IS NOT p.col
           OR b.provenance IS NOT p.provenance;
       CREATE UNIQUE INDEX resolution_exception_rank ON resolution_edge_exceptions(phase, batch, attempt);
+      CREATE INDEX resolution_exception_identity ON resolution_edge_exceptions(source, target, kind, IFNULL(line, -1), IFNULL(col, -1));
       DROP TABLE temp.resolution_edge_producers;
     `);
   }
