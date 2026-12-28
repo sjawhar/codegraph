@@ -92,7 +92,8 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     attachImmutableBase(db, baseDbPath);
     let postExtractReferencesStreamed = false;
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (file, phase) =>
-      snapshotReplay(db, file, phase === 'raw' || phase === 'post-extract' && postExtractReferencesStreamed));
+      snapshotReplay(db, file, phase === 'raw' ? 'raw' : phase === 'post-extract' && postExtractReferencesStreamed
+        ? 'streamed' : 'stored'));
     const extracted = DatabaseConnection.initialize(extractedPath);
     const extractedDb = extracted.getDb();
     const extractedQueries = new QueryBuilder(extractedDb);
@@ -176,12 +177,14 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       },
       undefined,
       phases,
-      (canStream) => {
-        const feed = references.prepare(canStream, groups && resolver.canAdmitReferenceGroups() ? {
+      (canStream, appended) => {
+        // Keep the exact control physical when a hook mutates the pending set.
+        const stream = canStream && !(options.forceExactReplay && appended.length > 0);
+        const feed = references.prepare(stream, stream && groups && resolver.canAdmitReferenceGroups() ? {
           batchSize: 5000,
           verify: (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected),
           admit: (group) => admitReplayReferenceGroup(logicalDb, group),
-        } : undefined);
+        } : undefined, appended);
         postExtractReferencesStreamed = feed !== undefined;
         return feed;
       },

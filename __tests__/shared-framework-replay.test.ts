@@ -50,8 +50,8 @@ export function caller() { return target(); }
   return { workArea, checkoutRoot, baseDbPath };
 }
 
-function capturePhases(workArea: string): string {
-  const folder = path.join(workArea, 'phases');
+function capturePhases(workArea: string, name = 'phases'): string {
+  const folder = path.join(workArea, name);
   fs.mkdirSync(folder);
   vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', folder);
   return folder;
@@ -84,34 +84,83 @@ it('admits a plain call cohort without inserting pending refs when React hooks l
   } finally { db.close(); }
 });
 
-it('switches to physical pending refs before React creates cross-file route refs', async () => {
-  const options = await reactFixture();
-  for (const [file, source] of Object.entries(routeFiles)) fs.writeFileSync(path.join(options.checkoutRoot, file), source);
-  const folder = capturePhases(options.workArea);
-  const result = await replayOverlay({ ...options, added: ['routes.tsx', 'router.tsx'], changed: [], deleted: [], verificationInputs: snapshot(options.checkoutRoot).inputs });
-  expect(result.replayWork.groupReferencesAdmitted).toBe(0);
-  expect(result.referenceWrites.inserted).toBeGreaterThan(0);
-  expect(result.referenceWrites.omitted).toBe(0);
-  expect(result.referenceWrites.deleted).toBeGreaterThan(0);
-  expectPhasePending(folder);
-  const raw = createDatabase(path.join(folder, '0-raw.db'), { readOnly: true }).db;
-  const post = createDatabase(path.join(folder, '1-post-extract.db'), { readOnly: true }).db;
-  try {
-    const crossFileRefs = `SELECT r.status FROM unresolved_refs r JOIN nodes n ON n.id = r.from_node_id
-      WHERE n.kind = 'route' AND n.name = '/new'`;
-    expect(raw.prepare(crossFileRefs).all()).toEqual([]);
-    expect(post.prepare(crossFileRefs).all()).toContainEqual({ status: 'pending' });
-  } finally {
-    raw.close();
-    post.close();
+it('streams the React route append with bounded pending work as unrelated calls grow', async () => {
+  const crossFileRefs = `SELECT r.id, r.reference_name, r.status FROM unresolved_refs r
+    JOIN nodes n ON n.id = r.from_node_id WHERE n.kind = 'route' AND n.name = '/new' ORDER BY r.id`;
+  function orderedPending(folder: string) {
+    const post = createDatabase(path.join(folder, '1-post-extract.db'), { readOnly: true }).db;
+    try { return post.prepare('SELECT * FROM unresolved_refs ORDER BY id').all(); }
+    finally { post.close(); }
   }
-  const db = createDatabase(result.stageDbPath, { readOnly: true }).db;
-  try {
-    attachBase(db, options.baseDbPath);
-    expect(db.prepare(`SELECT DISTINCT target.name AS name FROM nodes source JOIN edges e ON e.source = source.id
-      JOIN nodes target ON target.id = e.target WHERE source.kind = 'route' AND source.name = '/new'`).all()).toContainEqual({ name: 'Screen' });
-  } finally { db.close(); }
-});
+  async function exercise(count: number) {
+    vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined);
+    const options = await reactFixture({
+      'go.mod': 'module example.com/padding\n\ngo 1.22\n',
+      'padding.go': `package padding\nfunc goTarget() {}\nfunc goCaller() {\n${'goTarget()\n'.repeat(count)}}\n`,
+      'padding.py': `def python_target():\n    return 1\n\ndef python_caller():\n${'    python_target()\n'.repeat(count)}`,
+    });
+    const base = createDatabase(options.baseDbPath, { readOnly: true }).db;
+    try {
+      expect(base.prepare(`SELECT path, sum(population) AS population FROM reference_group
+        WHERE path IN ('padding.go', 'padding.py') GROUP BY path ORDER BY path`).all())
+        .toEqual([{ path: 'padding.go', population: count }, { path: 'padding.py', population: count }]);
+    } finally { base.close(); }
+    for (const [file, source] of Object.entries(routeFiles)) fs.writeFileSync(path.join(options.checkoutRoot, file), source);
+    const input = { ...options, added: ['routes.tsx', 'router.tsx'], changed: [], deleted: [],
+      verificationInputs: snapshot(options.checkoutRoot).inputs, measureReplayWork: true };
+    const folder = capturePhases(options.workArea);
+    const result = await replayOverlay(input);
+    expectPhasePending(folder);
+    const raw = createDatabase(path.join(folder, '0-raw.db'), { readOnly: true }).db;
+    const post = createDatabase(path.join(folder, '1-post-extract.db'), { readOnly: true }).db;
+    try {
+      expect(raw.prepare(crossFileRefs).all()).toEqual([]);
+      const rawCount = raw.prepare('SELECT count(*) AS population FROM unresolved_refs').get().population;
+      expect(post.prepare(crossFileRefs).all())
+        .toEqual([{ id: rawCount + 1, reference_name: 'Screen', status: 'pending' }]);
+      expect(post.prepare('SELECT count(*) AS population FROM unresolved_refs').get().population).toBe(rawCount + 1);
+    } finally {
+      raw.close();
+      post.close();
+    }
+    const exactFolder = capturePhases(options.workArea, 'phases-exact');
+    const exact = await replayOverlay({ ...input, forceExactReplay: true });
+    expect(orderedPending(folder)).toEqual(orderedPending(exactFolder));
+    const db = createDatabase(result.stageDbPath, { readOnly: true }).db;
+    const oracle = createDatabase(exact.stageDbPath, { readOnly: true }).db;
+    try {
+      attachBase(db, options.baseDbPath);
+      attachBase(oracle, options.baseDbPath);
+      expect(db.prepare(`SELECT DISTINCT target.name AS name FROM nodes source JOIN edges e ON e.source = source.id
+        JOIN nodes target ON target.id = e.target WHERE source.kind = 'route' AND source.name = '/new'`).all())
+        .toContainEqual({ name: 'Screen' });
+      for (const [table, omit] of [
+        ['nodes', ['rowid', 'updated_at']], ['edges', ['id']], ['unresolved_refs', ['id']],
+      ] as const) {
+        const fields = db.prepare(`PRAGMA main.table_info(${table})`).all().map(({ name }) => String(name))
+          .filter(name => !(omit as readonly string[]).includes(name)).join(', ');
+        const sql = `SELECT ${fields} FROM ${table} ORDER BY ${fields}`;
+        expect(db.prepare(sql).all(), table).toEqual(oracle.prepare(sql).all());
+      }
+    } finally {
+      db.close();
+      oracle.close();
+    }
+    return { result, exact };
+  }
+  const small = await exercise(12);
+  const large = await exercise(132);
+  const growth = 240;
+  expect(large.result.replayWork.rawReferencePopulation - small.result.replayWork.rawReferencePopulation).toBe(growth);
+  expect(large.exact.replayWork.rawReferencesVisited - small.exact.replayWork.rawReferencesVisited)
+    .toBeGreaterThanOrEqual(growth);
+  for (const field of ['rawReferencesVisited', 'tempReferencesWritten', 'mainReferencesWritten'] as const) {
+    expect(large.result.replayWork[field] - small.result.replayWork[field], field).toBeLessThanOrEqual(2);
+  }
+  expect(large.result.replayWork.groupReferencesAdmitted - small.result.replayWork.groupReferencesAdmitted).toBe(growth);
+  expect(large.result.referenceWrites.omitted).toBeGreaterThan(0);
+  expect(large.result.referenceWrites.deleted).toBe(0);
+}, 60_000);
 
 it('seals framework-generated reference inputs that are absent from raw extraction', async () => {
   const { baseDbPath } = await reactFixture(routeFiles);

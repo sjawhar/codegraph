@@ -23,6 +23,7 @@ export interface ReplayReferenceWrites {
 
 export interface ReplayReferenceFeed {
   total: number;
+  postExtractStart?: number;
   read(after: number, limit: number, prerequisites: boolean): UnresolvedReference[];
   hasNodeName?(name: string): boolean;
   readWindow?(after: number, limit: number, prerequisites: boolean): ReplayReferenceWindow;
@@ -164,7 +165,7 @@ export class ReplayReferences {
     }
   }
 
-  private populate(planned = 0, dense = false): void {
+  private populate(dense = false): void {
     if (this.populated) return;
     const db = this.db;
     const fact = this.work?.measured ? 'replay_raw_reference_visit(r.rowid)' : 'r.rowid';
@@ -179,11 +180,7 @@ export class ReplayReferences {
       ) ORDER BY position, raw_id`).run().changes;
       if (this.work?.measured) this.work.tempReferencesWritten += this.total;
     }
-    if (this.work) {
-      this.work.rawReferencePopulation = this.total;
-      const rejected = this.work.groupRejections;
-      rejected.noProof = this.total - planned - rejected.contactChanged - rejected.batchChanged - rejected.probeChanged;
-    }
+    if (this.work) this.work.rawReferencePopulation = this.total;
     this.populated = true;
   }
 
@@ -215,37 +212,64 @@ export class ReplayReferences {
     return sealed ? 'sealed' : 'legacy';
   }
 
+  private stagePostExtractReferences(refs: readonly UnresolvedReference[]): void {
+    const db = this.db;
+    db.transaction(() => {
+      db.exec(`CREATE TEMP TABLE replay_post_extract_refs AS SELECT * FROM main.unresolved_refs WHERE 0;
+        CREATE UNIQUE INDEX temp.replay_post_extract_ref_id ON replay_post_extract_refs(id);`);
+      const put = db.prepare(`INSERT INTO temp.replay_post_extract_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '')`);
+      let id = this.total;
+      for (const ref of refs) {
+        put.run(++id, ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column,
+          ref.candidates ? JSON.stringify(ref.candidates) : null, ref.filePath ?? '', ref.language ?? 'unknown');
+      }
+    })();
+    if (this.work?.measured) this.work.tempReferencesWritten += refs.length;
+  }
+
   prepare(canStream: boolean, groupProof?: {
     batchSize: number;
     verify: (probe: string, digest: string) => boolean;
     admit: (group: ReplayReferenceGroup) => void;
-  }): ReplayReferenceFeed | undefined {
+  }, appended: readonly UnresolvedReference[] = []): ReplayReferenceFeed | undefined {
     if (this.materialized) return undefined;
     const db = this.db;
     const schedule = canStream && groupProof && this.admission && !this.populated ? this.seedFileSchedule() : undefined;
     const dense = schedule ? denseOrder(db, this.admission!, schedule === 'sealed', this.work) : undefined;
-    let groups = dense && groupProof &&
-      planReplayReferenceGroups(db, groupProof.batchSize, groupProof.verify, this.work?.groupRejections);
+    if (!canStream && this.denseScheduled) {
+      this.populated = false;
+      if (this.work) {
+        const rejected = this.work.groupRejections;
+        rejected.contactChanged = rejected.batchChanged = rejected.probeChanged = 0;
+      }
+    }
+    this.populate(dense !== undefined);
+    const postExtractStart = appended.length ? this.total + 1 : undefined;
+    if (postExtractStart !== undefined) this.stagePostExtractReferences(appended);
+    const appendedPrerequisites = dense && postExtractStart !== undefined ? db.prepare(`SELECT count(*) AS n
+      FROM temp.replay_post_extract_refs WHERE reference_kind IN (${PREREQUISITE_REFERENCES})`).get().n : 0;
+    let groups = dense && groupProof && planReplayReferenceGroups(
+      db, groupProof.batchSize, groupProof.verify, this.work?.groupRejections, appendedPrerequisites);
     if (groups?.length && !this.admission!.prepare(groups)) groups = undefined;
     const planned = groups?.reduce((sum, group) => sum + group.last - group.first + 1, 0) ?? 0;
-    this.populate(planned, dense !== undefined);
+    if (this.work) {
+      const rejected = this.work.groupRejections;
+      rejected.noProof = this.total - planned - rejected.contactChanged - rejected.batchChanged - rejected.probeChanged;
+    }
     if (!canStream) {
-      if (this.denseScheduled) {
-        this.populated = false;
-        if (this.work) {
-          const rejected = this.work.groupRejections;
-          rejected.contactChanged = rejected.batchChanged = rejected.probeChanged = 0;
-        }
-        this.populate();
-      }
       this.writes.inserted = db.prepare(`INSERT INTO main.unresolved_refs (id, ${this.fields})
         SELECT visit_id, ${this.fields} FROM temp.replay_ref_input ORDER BY id`).run().changes;
+      if (postExtractStart !== undefined) {
+        this.writes.inserted += db.prepare(`INSERT INTO main.unresolved_refs (id, ${this.fields})
+          SELECT id, ${this.fields} FROM temp.replay_post_extract_refs ORDER BY id`).run().changes;
+      }
       this.materialized = true;
       return undefined;
     }
     const batch = dense ? undefined : db.prepare(`SELECT visit_id AS id, ${REFERENCE_FIELDS}
       FROM temp.replay_ref_input r WHERE r.id > ? AND prerequisite = ? AND r.id <= ? ORDER BY r.id LIMIT ?`);
-    const total = this.total;
+    const total = this.total + appended.length;
     // Later flow repairs may insert rows without explicit IDs; reserve every
     // streamed ordinal, including those represented only by an activated row.
     db.prepare(`INSERT INTO main.sqlite_sequence (name, seq) SELECT 'unresolved_refs', ?
@@ -256,6 +280,11 @@ export class ReplayReferences {
       WHERE r.id = ? AND ${sameFailedReference}`);
     const put = dense ? undefined : db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
       SELECT id, ${REFERENCE_FIELDS}, ?, ? FROM temp.replay_ref_input WHERE id = ?`);
+    const suffixBatch = postExtractStart === undefined ? undefined : db.prepare(`SELECT id, ${REFERENCE_FIELDS}
+      FROM temp.replay_post_extract_refs WHERE id > ? AND id <= ?
+      AND (reference_kind IN (${PREREQUISITE_REFERENCES})) = ? ORDER BY id LIMIT ?`);
+    const putAppended = suffixBatch && db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
+      SELECT id, ${REFERENCE_FIELDS}, ?, ? FROM temp.replay_post_extract_refs WHERE id = ?`);
     const persist = db.transaction((unresolved: readonly UnresolvedRef[], deferred: ReadonlySet<number>) => {
       let inserted = 0;
       for (const ref of unresolved) {
@@ -265,7 +294,8 @@ export class ReplayReferences {
         const tail = pending ? '' : ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind);
         // A retained failure is visible to later passes without a new row in
         // main. A deferred pass still needs a physical pending input.
-        const written = dense ? dense.write(ref.rowId, status, tail)
+        const written = putAppended && ref.rowId >= postExtractStart! ? putAppended.run(status, tail, ref.rowId).changes
+          : dense ? dense.write(ref.rowId, status, tail)
           : !pending && retain!.run(ref.rowId, tail).changes === 1 ? 'retained' : put!.run(status, tail, ref.rowId).changes;
         if (written === 'retained') {
           this.writes.retainedFailed++;
@@ -276,14 +306,21 @@ export class ReplayReferences {
       }
       return inserted;
     });
-    const read = (after: number, limit: number, prerequisites: boolean, last = Number.MAX_SAFE_INTEGER) =>
-      (dense ? dense.read(after, limit, prerequisites, last) : batch!.all(after, Number(prerequisites), last, limit))
-        .map((row): UnresolvedReference => ({
+    const read = (after: number, limit: number, prerequisites: boolean, last = Number.MAX_SAFE_INTEGER) => {
+      const rows = dense ? dense.read(after, limit, prerequisites, last)
+        : batch!.all(after, Number(prerequisites), last, limit);
+      // The append follows the entire raw stream in each phase. Fill any
+      // space in this batch after the last eligible raw ordinal.
+      if (suffixBatch && last >= postExtractStart! && rows.length < limit) {
+        for (const row of suffixBatch.all(after, last, Number(prerequisites), limit - rows.length)) rows.push(row);
+      }
+      return rows.map((row): UnresolvedReference => ({
           rowId: row.id as number, fromNodeId: row.from_node_id as string, referenceName: row.reference_name as string,
           referenceKind: row.reference_kind as EdgeKind, line: row.line as number, column: row.col as number,
           filePath: row.file_path as string, language: row.language as Language,
           candidates: row.candidates ? safeJsonParse<string[] | undefined>(row.candidates as string, undefined) : undefined,
         }));
+    };
     // When at most one batch's worth remains exact, seek the names it asks for.
     const indexedName = groupProof && planned !== 0 && total - planned <= groupProof.batchSize
       ? db.prepare('SELECT 1 FROM nodes WHERE name = ? LIMIT 1') : undefined;
@@ -296,6 +333,7 @@ export class ReplayReferences {
     const nextRank = { prerequisite: 0, dependent: 0 };
     return {
       total,
+      postExtractStart,
       read,
       hasNodeName: indexedName && ((name) => {
         const cached = names.get(name);

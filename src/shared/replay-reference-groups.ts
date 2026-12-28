@@ -337,6 +337,7 @@ function referenceGroupSlicer(db: SqliteDatabase, batchSize: number, ranked: boo
 
 export function planReplayReferenceGroups(
   db: SqliteDatabase, batchSize: number, verify: (probe: string, digest: string) => boolean, rejected?: GroupRejections,
+  appendedPrerequisites = 0,
 ): ReplayReferenceGroup[] {
   const groups: ReplayReferenceGroup[] = [];
   const excluded = db.prepare(`SELECT 1 FROM main.raw_nodes n CROSS JOIN temp.replay_path p
@@ -389,7 +390,9 @@ export function planReplayReferenceGroups(
       CROSS JOIN base.reference_group g ON g.path = x.path WHERE p.local = 0`).get().population as number;
   }
   const verified = new LRUCache<string, boolean>(4096);
-  const prerequisiteBatches = Math.ceil((lastFile?.total ?? 0) / batchSize);
+  // An appended prerequisite adds to the phase length without shifting the
+  // earlier ranks. It can still move the first dependent batch.
+  const prerequisiteBatches = Math.ceil(((lastFile?.total ?? 0) + appendedPrerequisites) / batchSize);
   for (const p of choices.iterate()) {
     const proposed = runs.all(p.path);
     const changed = contactRanges?.get(p.path);
