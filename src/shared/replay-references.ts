@@ -217,6 +217,7 @@ export class ReplayReferences {
 
   prepare(canStream: boolean, groupProof?: {
     batchSize: number;
+    inputDigests?: ReadonlyMap<string, string>;
     verify: (probe: string, digest: string) => boolean;
     admit: (group: ReplayReferenceGroup) => void;
   }): ReplayReferenceFeed | undefined {
@@ -224,7 +225,8 @@ export class ReplayReferences {
     const db = this.db;
     const schedule = canStream && groupProof && this.admission && !this.populated ? this.seedFileSchedule() : undefined;
     const dense = schedule ? denseOrder(db, this.admission!, schedule === 'sealed', this.work) : undefined;
-    let groups = dense && groupProof && planReplayReferenceGroups(db, groupProof.batchSize, groupProof.verify, this.work?.groupRejections);
+    let groups = dense && groupProof &&
+      planReplayReferenceGroups(db, groupProof.batchSize, groupProof.verify, this.work?.groupRejections, groupProof.inputDigests);
     if (groups?.length && !this.admission!.prepare(groups)) groups = undefined;
     const planned = groups?.reduce((sum, group) => sum + group.last - group.first + 1, 0) ?? 0;
     this.populate(planned, dense !== undefined);

@@ -177,6 +177,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       (canStream) => {
         const feed = references.prepare(canStream, groups && resolver.canAdmitReferenceGroups() ? {
           batchSize: 5000,
+          inputDigests: digests,
           verify: (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected),
           admit: (group) => admitReplayReferenceGroup(logicalDb, group),
         } : undefined);

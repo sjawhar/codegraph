@@ -2,10 +2,13 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
-import { replayOverlay } from '../src/shared/replay';
+import { ReferenceResolver } from '../src/resolution';
+import { attachBase } from '../src/shared/attachment';
+import { sealReferenceSourceReceipts } from '../src/shared/reference-source-receipts';
+import { admitSourceReads, replayOverlay } from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 
 it.each(['none', 'noProof', 'contactChanged', 'batchChanged', 'probeChanged'] as const)(
@@ -47,3 +50,62 @@ it.each(['none', 'noProof', 'contactChanged', 'batchChanged', 'probeChanged'] as
     } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
   },
 );
+
+it.each([false, true])('rechecks a text probe when its receipt has a mismatched input digest (%s)', async (mismatch) => {
+  const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-receipt-rejections-'));
+  const checkoutRoot = path.join(workArea, 'checkout');
+  const baseDbPath = path.join(workArea, 'base.db');
+  const probe = JSON.stringify(['readFile', ['a.go']]);
+  try {
+    fs.mkdirSync(checkoutRoot);
+    execFileSync('git', ['init', '-q', checkoutRoot]);
+    fs.writeFileSync(path.join(checkoutRoot, 'go.mod'), 'module example.com/test\n\ngo 1.22\n');
+    fs.writeFileSync(path.join(checkoutRoot, 'a.go'), 'package test\nfunc target() {}\nfunc caller() { target() }\n');
+    const base = await CodeGraph.init(checkoutRoot);
+    try { expect((await base.indexAll({ captureRawFacts: true, captureReferenceWitnesses: true })).success).toBe(true); }
+    finally { base.close(); }
+    fs.renameSync(getDatabasePath(checkoutRoot), baseDbPath);
+
+    const { db } = createDatabase(baseDbPath);
+    try {
+      const { inputs } = snapshot(checkoutRoot);
+      const digests = new Map(inputs);
+      await sealReferenceSourceReceipts(db, checkoutRoot, digests, admitSourceReads(checkoutRoot, inputs));
+      expect(db.prepare('SELECT path, input_digest FROM reference_group_source_receipts WHERE probe = ?').all(probe))
+        .toEqual([{ path: 'a.go', input_digest: digests.get('a.go') }]);
+      if (mismatch) {
+        expect(db.prepare('UPDATE reference_group_source_receipts SET input_digest = ? WHERE probe = ?')
+          .run('0'.repeat(64), probe).changes).toBe(1);
+      }
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+
+    fs.writeFileSync(path.join(checkoutRoot, 'b.go'), 'package test\nfunc unrelated() {}\n');
+    const verify = vi.spyOn(ReferenceResolver.prototype, 'verifyReferenceGroupProbe');
+    let result: Awaited<ReturnType<typeof replayOverlay>>;
+    try {
+      result = await replayOverlay({ workArea, checkoutRoot, baseDbPath, added: ['b.go'], changed: [], deleted: [],
+        verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true });
+      expect(verify.mock.calls.filter(([actual]) => actual === probe)).toHaveLength(mismatch ? 1 : 0);
+    } finally { verify.mockRestore(); }
+    expect(result.replayWork.groupReferencesAdmitted).toBe(1);
+    expect(result.replayWork.groupRejections.probeChanged).toBe(0);
+
+    const fresh = await CodeGraph.init(checkoutRoot);
+    try { expect((await fresh.indexAll()).success).toBe(true); }
+    finally { fresh.close(); }
+    const { db: oracle } = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true });
+    const { db: overlay } = createDatabase(result.stageDbPath, { readOnly: true });
+    try {
+      attachBase(overlay, baseDbPath);
+      const calls = `SELECT s.name AS source, t.name AS target, e.line, e.col, e.provenance FROM edges e
+        JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target WHERE e.kind = 'calls' ORDER BY e.id`;
+      const expected = oracle.prepare(calls).all();
+      expect(expected).toMatchObject([{ source: 'caller', target: 'target' }]);
+      expect(overlay.prepare(calls).all()).toEqual(expected);
+    } finally {
+      overlay.close();
+      oracle.close();
+    }
+  } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
+});

@@ -2,6 +2,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { GroupRejections, ReplayWork } from './replay-facts';
 import { LRUCache } from '../resolution/lru-cache';
 import type { ReferencePhase } from './resolution-producers';
+import { selectReferenceGroupChecks } from './reference-source-receipts';
 
 export interface ReplayReferenceGroup {
   phase: ReferencePhase;
@@ -251,6 +252,7 @@ function markPythonMembershipChanges(db: SqliteDatabase): void {
 
 export function planReplayReferenceGroups(
   db: SqliteDatabase, batchSize: number, verify: (probe: string, digest: string) => boolean, rejected?: GroupRejections,
+  inputDigests?: ReadonlyMap<string, string>,
 ): ReplayReferenceGroup[] {
   const groups: ReplayReferenceGroup[] = [];
   const excluded = db.prepare(`SELECT 1 FROM main.raw_nodes n CROSS JOIN temp.replay_path p
@@ -285,7 +287,8 @@ export function planReplayReferenceGroups(
   `);
   const lastFile = db.prepare(`SELECT prior_prerequisites + prerequisites AS total
     FROM temp.replay_reference_files ORDER BY position DESC LIMIT 1`).get();
-  const check = db.prepare('SELECT probe, digest FROM base.reference_group_check WHERE path = ?');
+  const check = selectReferenceGroupChecks(db, inputDigests);
+  const hasCheck = db.prepare('SELECT 1 FROM base.reference_group_check WHERE path = ? LIMIT 1');
   const choices = db.prepare(`SELECT p.*, f.language,
       (SELECT r.id FROM base.raw_unresolved_refs r WHERE r.file_path = p.path ORDER BY r.id LIMIT 1) AS raw_first
     FROM temp.replay_reference_files p JOIN base.files f ON f.path = p.path
@@ -379,7 +382,7 @@ export function planReplayReferenceGroups(
       continue;
     }
     const proof = check.all(p.path);
-    if (proof.length === 0 || !proof.every(({ probe, digest }) => {
+    if ((!proof.length && !hasCheck.get(p.path)) || !proof.every(({ probe, digest }) => {
       const key = JSON.stringify([probe, digest]);
       const previous = verified.get(key);
       if (previous !== undefined) return previous;

@@ -186,6 +186,10 @@ export class ReplayInputChecks {
     }
   }
 
+  hasVerifiedBytes(file: string): boolean {
+    return this.verifiedBytes.has(file);
+  }
+
   observed(): InputWitness[] {
     if (this.changed !== undefined) throw new Error(`Resolver input changed during replay: ${this.changed}`);
     return [...this.observations.values()];

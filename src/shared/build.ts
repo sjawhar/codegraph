@@ -14,6 +14,7 @@ import { firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
 import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 import { admitSourceReads } from './replay';
+import { sealReferenceSourceReceipts } from './reference-source-receipts';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
   for (const name of fs.readdirSync(parent)) {
@@ -118,12 +119,14 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       } finally { supervision.stop(); }
       delete process.env[RECORD_SHARED_INPUTS];
       const resolutionInputs = readInputRecording(buildState);
-      const after = snapshot(source);
-      const changed = firstDifferentInput(before.inputs, after.inputs);
-      if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
       const { db } = createDatabase(workingDb);
+      let after: ReturnType<typeof snapshot>;
       let files: BaseManifest['files'];
       try {
+        await sealReferenceSourceReceipts(db, source, new Map(before.inputs), admitSourceReads(source, before.inputs));
+        after = snapshot(source);
+        const changed = firstDifferentInput(before.inputs, after.inputs);
+        if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
         const put = db.prepare('INSERT INTO project_metadata(key,value,updated_at) VALUES (?,?,?)');
         db.transaction(() => {
           put.run(META.repo, repo, Date.now());
