@@ -10,7 +10,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
-import { generationDirectory, openSharedIndex } from '../src/shared/store';
+import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 
 const repo = 'github.com/example/sync-work';
 const temporary: string[] = [];
@@ -279,4 +279,45 @@ test.runIf(process.platform === 'linux')('shared sync replaces a retained file a
   });
   await expectFreshRows(checkout, actual);
   expect(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual(['a.js']);
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('shared sync reparses a retained file if its proof lookup fails', async () => {
+  const { checkout, generation, directory } = await fixture(4, 'independent files', {
+    'a.js': 'export function a() { return 1; }\n',
+    'b.js': 'export function b() { return 2; }\n',
+  });
+  write(checkout.root, 'a.js', 'export function a() { return probeA(); }\n');
+  write(checkout.root, 'b.js', 'export function b() { return probeB(); }\n');
+  expect(await syncShared(checkout)).toBe(generation);
+
+  const { db: prior } = createDatabase(overlayPath(checkout));
+  try {
+    expect(prior.prepare('SELECT path FROM raw_extraction_reuse_v1 ORDER BY path').all())
+      .toEqual([{ path: 'a.js' }, { path: 'b.js' }]);
+    prior.exec(`ALTER TABLE raw_files RENAME TO retained_files;
+      CREATE VIEW raw_files AS
+      SELECT path, content_hash, language, size, modified_at, indexed_at, errors, generated,
+        CASE WHEN path = 'a.js' THEN abs(-9223372036854775808) ELSE node_count END AS node_count
+      FROM retained_files`);
+    const readNodeCount = prior.prepare('SELECT node_count FROM raw_files WHERE path = ?');
+    expect(() => readNodeCount.get('a.js')).toThrow('integer overflow');
+    expect(readNodeCount.get('b.js')?.node_count).toBeGreaterThan(0);
+  } finally { prior.close(); }
+  expect(inspectOverlay(checkout, generation, 2, callerTargets)).toEqual([{ path: 'first.ts' }]);
+
+  write(checkout.root, 'barrel.ts', edit);
+  const trace = path.join(directory, 'unreadable-proof.parse');
+  vi.stubEnv('CODEGRAPH_TRACE_PARSE', trace);
+  try { expect(await syncShared(checkout)).toBe(generation); } finally { vi.stubEnv('CODEGRAPH_TRACE_PARSE', undefined); }
+  expect(fs.readFileSync(trace, 'utf8').trim().split('\n').sort()).toEqual(['a.js', 'barrel.ts']);
+  const actual = inspectOverlay(checkout, generation, 3, db => {
+    expect(callerTargets(db)).toEqual([{ path: 'second.ts' }]);
+    expect(db.prepare(`SELECT file_path, reference_name FROM main.raw_unresolved_refs
+      WHERE file_path IN ('a.js', 'b.js') ORDER BY id`).all()).toEqual([
+      { file_path: 'a.js', reference_name: 'probeA' },
+      { file_path: 'b.js', reference_name: 'probeB' },
+    ]);
+    return graphRows(db);
+  });
+  await expectFreshRows(checkout, actual);
 }, 60_000);

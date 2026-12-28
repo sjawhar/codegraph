@@ -59,7 +59,14 @@ export function replayExtractionSelection(
   const reuseFile: ExtractionSelection['reuseFile'] = (file, language, stats) => {
     const digest = differing.has(file) ? digests.get(file) : undefined;
     if (digest === undefined) return undefined;
-    const prior = lookup.get(file, digest, signature(file, language));
+    const extractionSignature = signature(file, language);
+    let prior: ReturnType<typeof lookup.get>;
+    try {
+      prior = lookup.get(file, digest, extractionSignature);
+    } catch {
+      // An unreadable prior proof can be rebuilt by parsing this file.
+      return undefined;
+    }
     if (!prior) return undefined;
     return db.transaction(() => {
       let edges = 0;
