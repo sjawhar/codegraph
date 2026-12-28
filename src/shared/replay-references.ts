@@ -9,6 +9,7 @@ import { hasReplayReferenceGroups, planReplayReferenceGroups, type ReplayGroupAd
 import type { OverlayReferenceInput } from './overlay-reference-dependencies';
 import type { AffectedExecution } from './replay-affected-references';
 import type { ReferencePhase } from './resolution-producers';
+import { captureGoEdgeCandidates, prepareCarriedGoCallAdmission, prepareGoEdgeReceipts } from './go-affected-edge-receipts';
 
 export interface ReplayReferenceWindow {
   rows: UnresolvedReference[];
@@ -257,30 +258,49 @@ export class ReplayReferences {
   }
 
   prepareAffected(
-    { population, selected }: AffectedExecution, admit: (group: ReplayReferenceGroup) => void,
-  ): ReplayReferenceFeed {
+    { population, selected, carried }: AffectedExecution, admit: (group: ReplayReferenceGroup) => void,
+    verify?: (probe: string, expected: string) => boolean,
+  ): ReplayReferenceFeed | undefined {
     const db = this.db;
+    if (carried && (!verify || !carried.checks.every(([probe, digest]) => verify(probe, digest)))) {
+      if (this.work) this.work.affectedExecution = { result: 'fallback', reason: 'retained-probe-changed' };
+      return undefined;
+    }
+    prepareGoEdgeReceipts(db, carried);
+    const carriedSlots = carried?.slots ?? [];
     const groups: ReplayReferenceGroup[] = [];
     const retainRange = (first: number, last: number) => {
       if (first <= last) groups.push({ first, last, rawStart: first, rawEnd: last, phase: 'dependent',
         phaseStart: first - 1, batch: 0, failed: last - first + 1, edgeStart: null, edgeEnd: null });
     };
     let first = 1;
-    for (const { rawId } of selected) {
+    const excluded = [...selected, ...carriedSlots].sort((a, b) => a.rawId - b.rawId);
+    for (const { rawId } of excluded) {
       retainRange(first, rawId - 1);
       first = rawId + 1;
     }
     retainRange(first, population);
     if (!this.admission!.prepare(groups)) throw new Error('Overlapping affected replay ranges');
+    // These edges are interleaved by occurrence ID. Their edge IDs belong to
+    // the prior overlay, so they do not enter base range admission.
+    for (const { rawId, edgeId } of carriedSlots) {
+      groups.push({ first: rawId, last: rawId, rawStart: rawId, rawEnd: rawId, phase: 'dependent',
+        phaseStart: rawId - 1, batch: 0, failed: 0, edgeStart: edgeId, edgeEnd: edgeId });
+    }
+    groups.sort((a, b) => a.first - b.first);
+    const admitCarried = carried && prepareCarriedGoCallAdmission(db);
     if (this.work) {
       this.work.rawReferencePopulation = population;
-      this.work.affectedExecution = { result: 'used', producers: selected.length };
+      const execution = { result: 'used' as const, producers: selected.length,
+        retainedProducersCopied: carriedSlots.length, retainedPostingsCopied: carried?.postings ?? 0,
+        retainedEdgePayloadsCopied: carriedSlots.length };
+      this.work.affectedExecution = execution;
     }
     this.reserveReferenceIds(population);
     const visit = this.work?.measured ? 'replay_raw_reference_visit(id)' : 'id';
     const byOccurrence = db.prepare(`SELECT ${visit} AS id, ${REFERENCE_FIELDS}
       FROM base.raw_unresolved_refs INDEXED BY raw_unresolved_refs_file WHERE file_path = ? AND id = ?`);
-    const identities = new Map(selected.map(({ path, rawId }) => [rawId, { path, rawId, local: false }]));
+    const identities = new Map(selected.map(({ path, rawId }) => [rawId, { path, rawId, local: false, captureCarryProof: true }]));
     this.observedInput = id => identities.get(id);
     const put = db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
       SELECT id, ${REFERENCE_FIELDS}, ?, ? FROM base.raw_unresolved_refs INDEXED BY raw_unresolved_refs_file
@@ -295,16 +315,25 @@ export class ReplayReferences {
         return referenceFromRow(row);
       });
     };
+    let exactRows: UnresolvedReference[] = [];
     return {
       total: population,
       read,
       readWindow: (after, limit, prerequisites) => {
         if (prerequisites || after >= population) return { rows: [], groups: [], population: 0, cursor: after };
         if (after !== 0 || limit < population) throw new Error('An affected reference window crossed its fresh batch');
-        return { rows: read(after, limit, false), groups, population, cursor: population };
+        exactRows = read(after, limit, false);
+        return { rows: exactRows, groups, population, cursor: population };
       },
       hasNodeName: name => nameLookup.get(name) !== undefined,
-      admit,
+      admit: group => {
+        if (group.edgeStart !== null && admitCarried) admitCarried(group.first);
+        else admit(group);
+      },
+      phaseBarrier: {
+        beforeLink: (_phase, edges) => captureGoEdgeCandidates(db, exactRows, edges),
+        afterLink: () => { exactRows = []; },
+      },
       persist: db.transaction((unresolved, deferred) => {
         let inserted = 0;
         for (const ref of unresolved) {

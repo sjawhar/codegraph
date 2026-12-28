@@ -9,6 +9,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { seekOverlayReferenceProducers } from '../src/shared/overlay-reference-dependencies';
 import { snapshot } from '../src/shared/snapshot';
 import { openSharedIndex, overlayPath } from '../src/shared/store';
 
@@ -217,6 +218,15 @@ test.runIf(process.platform === 'linux')('retains unrelated published call targe
     const backgroundTargets = (db: SqliteDatabase) => db.prepare(`SELECT t.file_path AS path FROM edges e
       JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
       WHERE e.kind = 'calls' AND s.file_path = 'background.go' ORDER BY abs(e.id)`).all();
+    const expectedCopiedPostings = (graph: SqliteDatabase, excludedTarget: string) => graph.prepare(`SELECT count(*) AS n
+      FROM overlay_reference_posting k JOIN overlay_reference_producers p ON p.id = k.producer_id
+      JOIN nodes t ON t.id = p.target_node_id WHERE t.file_path <> ?`).get(excludedTarget).n;
+    const measured = (result: replay.OverlayReplay, scheduledAllFiles: boolean) => ({
+      execution: result.replayWork.affectedExecution,
+      rawVisits: result.replayWork.rawReferencesVisited,
+      exactAttempts: result.referenceReuse.resolved,
+      scheduledAllFiles,
+    });
     expect(await syncShared(checkout)).toBe(generation);
     const prior = openPublished(checkout);
     try {
@@ -227,28 +237,83 @@ test.runIf(process.platform === 'linux')('retains unrelated published call targe
 
       fs.unlinkSync(path.join(checkout.root, 'provider.go'));
       write(checkout.root, 'replacement.go', 'package affected\nfunc editedTarget() {}\n');
-      const { result, scheduledAllFiles } = await measureSync(checkout, generation, db);
+      const first = await measureSync(checkout, generation, db);
+      const firstPostingCount = expectedCopiedPostings(db, 'provider.go');
       const current = openPublished(checkout);
       try {
         expect(callTargets(current.getDb())).toEqual([{ path: 'replacement.go' }]);
         expect(backgroundTargets(current.getDb())).toEqual(established);
         await expectFresh(checkout, current.getDb());
+
+        const middle = Math.floor(count / 2);
+        const carriedPath = established[middle]!.path;
+        const carriedDb = current.getDb();
+        const target = carriedDb.prepare('SELECT id FROM nodes WHERE file_path = ? AND kind = ?').get(carriedPath, 'function').id;
+        const carriedReceipt = seekOverlayReferenceProducers(carriedDb, [['node', target]]);
+        expect(carriedReceipt.producers).toEqual([expect.objectContaining({
+          identity: expect.objectContaining({ origin: 'base', path: 'background.go' }), targetNodeId: target, outcome: 'resolved',
+        })]);
+        const secondPostingCount = expectedCopiedPostings(carriedDb, carriedPath);
+        fs.unlinkSync(path.join(checkout.root, carriedPath));
+        write(checkout.root, 'later.go', `package affected\nfunc absentBackground${middle}() {}\n`);
+        const repeat = await measureSync(checkout, generation, carriedDb);
+        const latest = openPublished(checkout);
+        try {
+          expect(callTargets(latest.getDb())).toEqual([{ path: 'replacement.go' }]);
+          expect(backgroundTargets(latest.getDb())).toEqual(established.map((file, i) => i === middle ? { path: 'later.go' } : file));
+          await expectFresh(checkout, latest.getDb());
+        } finally { latest.close(); }
+        expect(backgroundTargets(carriedDb)).toEqual(established);
+        expect(callTargets(carriedDb)).toEqual([{ path: 'replacement.go' }]);
+        samples.push({
+          actual: measured(first.result, first.scheduledAllFiles), count, expectedPostings: firstPostingCount,
+        }, {
+          actual: measured(repeat.result, repeat.scheduledAllFiles), count, expectedPostings: secondPostingCount,
+        });
       } finally { current.close(); }
       expect(callTargets(db)).toEqual([{ path: 'provider.go' }]);
       expect(backgroundTargets(db)).toEqual(established);
-      samples.push({
-        execution: result.replayWork.affectedExecution,
-        exactAttempts: result.referenceReuse.resolved,
-        rawVisits: result.replayWork.rawReferencesVisited,
-        scheduledAllFiles,
-      });
     } finally { prior.close(); }
   }
-  const expected = {
-    execution: { result: 'used', producers: 1 }, exactAttempts: 1, rawVisits: 1, scheduledAllFiles: false,
-  };
-  expect(samples, JSON.stringify(samples)).toMatchObject([expected, expected]);
+  expect(samples).toHaveLength(4);
+  for (const { actual, count, expectedPostings } of samples) {
+    expect(expectedPostings).toBeGreaterThan(count);
+    expect(actual, JSON.stringify(samples)).toMatchObject({
+      execution: { result: 'used', producers: 1, retainedProducersCopied: count,
+        retainedEdgePayloadsCopied: count, retainedPostingsCopied: expectedPostings },
+      exactAttempts: 1, rawVisits: 1, scheduledAllFiles: false,
+    });
+  }
 }, 90_000);
+
+test.runIf(process.platform === 'linux')('uses exact replay when a carried edge payload is missing', async () => {
+  const { checkout, generation } = await createCheckout(4);
+  write(checkout.root, 'provider.go', 'package affected\nfunc editedTarget() {}\n');
+  write(checkout.root, 'established.go', 'package affected\nfunc absentBackground0() {}\n');
+  expect(await syncShared(checkout)).toBe(generation);
+  const { db } = createDatabase(overlayPath(checkout));
+  try {
+    const removed = db.prepare(`DELETE FROM edges WHERE id IN (
+      SELECT r.edge_id FROM overlay_reference_edge r JOIN overlay_reference_producers p ON p.base_raw_id = r.raw_id
+      WHERE p.path = 'background.go'
+    )`).run();
+    expect(removed.changes).toBe(1);
+    expect(db.prepare('SELECT replacements FROM overlay_keyed_failure_batch').get()).toBeUndefined();
+  } finally { db.close(); }
+  const prior = openPublished(checkout);
+  try {
+    fs.unlinkSync(path.join(checkout.root, 'provider.go'));
+    write(checkout.root, 'replacement.go', 'package affected\nfunc editedTarget() {}\n');
+    const { result, scheduledAllFiles } = await measureSync(checkout, generation, prior.getDb());
+    expect(result.replayWork.affectedExecution).toMatchObject({ result: 'fallback', reason: 'missing-overlay-batch-proof' });
+    expect(scheduledAllFiles).toBe(true);
+    const latest = openPublished(checkout);
+    try {
+      expect(callTargets(latest.getDb())).toEqual([{ path: 'replacement.go' }]);
+      await expectFresh(checkout, latest.getDb());
+    } finally { latest.close(); }
+  } finally { prior.close(); }
+});
 
 test.runIf(process.platform === 'linux')('keeps exact replay when the base contains prerequisite producers', async () => {
   const { checkout, generation } = await createCheckout(4, true);

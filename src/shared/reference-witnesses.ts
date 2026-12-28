@@ -216,10 +216,6 @@ export class ReferenceWitnesses {
     try {
       const lookup = wrap(context, false);
       const outcome = run(lookup, base ? wrap(base, true) : lookup);
-      if (process.env.CODEGRAPH_INSPECT_TRANSITIVE === '1' && this.mode === 'capture' && ref.filePath !== 'background.ts') {
-        console.error('[transitive-probes]', ref.filePath, ref.referenceName, ref.referenceKind,
-          capture.complete, capture.unsupported, [...capture.probes.keys()]);
-      }
       if (capture.complete) {
         const { result, nameTail } = outcome;
         const stored = result && { ...result, original: { ...result.original, rowId: undefined } };

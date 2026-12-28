@@ -8,6 +8,7 @@ export interface OverlayReferenceInput {
   readonly path: string;
   readonly rawId: number;
   readonly local: boolean;
+  readonly captureCarryProof?: boolean;
 }
 
 type OverlayReferenceIdentity =
@@ -36,12 +37,16 @@ type ProducerWrite = {
   input: OverlayReferenceInput;
   ordinal: number | null;
   target: string | null;
+  carryChecks: string | null;
   contacts: GroupContact[];
 };
 
 export class OverlayReferenceCapture implements ReplayWitnessCapture {
   private readonly receipt?: SqliteStatement;
   private readonly putProducer: SqliteStatement;
+  private readonly indexedSource: SqliteStatement;
+  private readonly uniqueName: SqliteStatement;
+  private readonly uniqueQualifiedName: SqliteStatement;
   private readonly putPosting: SqliteStatement;
   private readonly pending: ProducerWrite[] = [];
 
@@ -51,7 +56,7 @@ export class OverlayReferenceCapture implements ReplayWitnessCapture {
       INSERT INTO overlay_reference_proof VALUES (1);
       CREATE TABLE overlay_reference_producers (
         id INTEGER PRIMARY KEY, path TEXT NOT NULL, base_raw_id INTEGER UNIQUE,
-        extraction_ordinal INTEGER, target_node_id TEXT,
+        extraction_ordinal INTEGER, target_node_id TEXT, carry_checks TEXT,
         UNIQUE (path, extraction_ordinal), CHECK ((base_raw_id IS NULL) != (extraction_ordinal IS NULL))
       );
       CREATE TABLE overlay_reference_posting (
@@ -63,7 +68,10 @@ export class OverlayReferenceCapture implements ReplayWitnessCapture {
         FROM main.${EXTRACTION_RECEIPT} WHERE path = ?`);
     }
     this.putProducer = db.prepare(`INSERT INTO main.overlay_reference_producers
-      (path, base_raw_id, extraction_ordinal, target_node_id) VALUES (?, ?, ?, ?)`);
+      (path, base_raw_id, extraction_ordinal, target_node_id, carry_checks) VALUES (?, ?, ?, ?, ?)`);
+    this.indexedSource = db.prepare('SELECT 1 FROM files WHERE path = ?');
+    this.uniqueName = db.prepare('SELECT 1 FROM nodes WHERE name = ? LIMIT 1 OFFSET 1');
+    this.uniqueQualifiedName = db.prepare('SELECT 1 FROM nodes WHERE qualified_name = ? LIMIT 1 OFFSET 1');
     this.putPosting = db.prepare(`INSERT OR IGNORE INTO main.overlay_reference_posting VALUES (?, ?, ?)`);
   }
 
@@ -85,14 +93,32 @@ export class OverlayReferenceCapture implements ReplayWitnessCapture {
     }
     contacts.push(['node', ref.fromNodeId]);
     if (target !== null) contacts.push(['node', target]);
-    this.pending.push({ input, ordinal, target, contacts });
+    const carryChecks = input.captureCarryProof && !input.local && target !== null && contacts.every(([kind, key]) =>
+      kind !== 'source' || this.indexedSource.get(key) !== undefined) ? this.carryChecks(probes) : null;
+    this.pending.push({ input, ordinal, target, carryChecks, contacts });
+  }
+
+  private carryChecks(serialized: string): string | null {
+    const checks: Array<[string, string]> = [];
+    // Whole-name probes with a single answer cannot change with file order
+    // alone. The postings still invalidate them when a definition changes.
+    for (const [probe, digest] of JSON.parse(serialized) as Array<[string, string]>) {
+      const [method, args] = JSON.parse(probe) as [string, string[]];
+      if ((method === 'getNodesByName' && this.uniqueName.get(args[0])) ||
+          (method === 'getMethodMatches' && this.uniqueName.get(args[1])) ||
+          (method === 'getNodesByQualifiedName' && this.uniqueQualifiedName.get(args[0]))) return null;
+      if (method === 'getGoPackageDir' || method === 'ambientInputs' || method === 'frameworkOrder') {
+        checks.push([probe, digest]);
+      }
+    }
+    return JSON.stringify(checks);
   }
 
   flush(): void {
     if (!this.pending.length) return;
     this.db.transaction(() => {
-      for (const { input, ordinal, target, contacts } of this.pending) {
-        const { lastInsertRowid } = this.putProducer.run(input.path, input.local ? null : input.rawId, ordinal, target);
+      for (const { input, ordinal, target, carryChecks, contacts } of this.pending) {
+        const { lastInsertRowid } = this.putProducer.run(input.path, input.local ? null : input.rawId, ordinal, target, carryChecks);
         for (const [kind, key] of contacts) this.putPosting.run(kind, key, lastInsertRowid);
       }
     })();

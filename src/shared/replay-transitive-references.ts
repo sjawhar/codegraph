@@ -1,13 +1,11 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { referenceNameTail } from '../db/reference-tail';
-import type { Edge } from '../types';
 import { hasOverlayReferenceProof, overlayReferenceContacts } from './overlay-reference-dependencies';
 import { PHASE_CHECK, PHASE_CONTACT, PHASE_PROOF, type PhaseContact } from './phase-reference-proof';
 import type { PriorInputDiscovery } from './replay-affected-references';
 import { PREREQUISITE_REFERENCES, type ReplayWork } from './replay-facts';
 import type { ReplayGroupAdmission, ReplayReferenceGroup } from './replay-reference-groups';
-import { REFERENCE_FIELDS, referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWindow,
-  type ReplayReferenceWrites } from './replay-references';
+import { REFERENCE_FIELDS, referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
 import { prepareResolutionEdgeCandidateLookup, type ReferencePhase } from './resolution-producers';
 
 const OVERLAY_PROOF = 'overlay_phase_base_outcomes';
@@ -104,7 +102,8 @@ export function planTransitiveExecution(
 
   const stats: TransitiveExecutionWork = { result: 'used', directProducers: [], edgeProducers: [], edgeKeysVisited: 0,
     edgePostingsVisited: 0, directPostingsVisited: 0, producerRowsVisited: 0, edgeQueries: 0, edgeRowsVisited: 0 };
-  const postings = db.prepare(`SELECT raw_id FROM base.${PHASE_CONTACT} WHERE kind = ? AND key = ?`);
+  const postings = db.prepare(`SELECT raw_id FROM base.${PHASE_CONTACT}
+    INDEXED BY sqlite_autoindex_${PHASE_CONTACT}_1 WHERE kind = ? AND key = ?`);
   const readProducer = db.prepare('SELECT raw_id AS rawId, phase, outcome FROM base.resolution_reference_producers WHERE raw_id = ?');
   const findCompetitors = prepareResolutionEdgeCandidateLookup(db);
   if (!findCompetitors) return undefined;
@@ -185,6 +184,7 @@ export function planTransitiveExecution(
       payloads.set(rawId, raw);
       return referenceFromRow({ ...raw, id: rawId });
     });
+    work.groupReferencesAdmitted += counts[phase] - rows.length;
     return { rows, groups, population: counts[phase], cursor: total,
       retained: { failed, resolved: counts[phase] - rows.length - failed } };
   };

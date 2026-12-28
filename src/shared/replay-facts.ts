@@ -3,6 +3,8 @@ import type { Language } from '../types';
 import type { GoFuncFieldReplayWork } from './go-func-field-replay';
 import type { AffectedReferenceFallback } from './replay-reference-groups';
 import type { OverlayReferenceSeekWork } from './overlay-reference-dependencies';
+import type { AffectedExecutionWork } from './replay-affected-references';
+import type { TransitiveExecutionWork } from './replay-transitive-references';
 
 export const EXTRACTION_CONTEXT = 'raw_extraction_context';
 export const PREREQUISITE_REFERENCES = "'imports', 'extends', 'implements'";
@@ -22,7 +24,8 @@ export interface ReplayWork {
   readonly groupRejections: GroupRejections;
   affectedReferences?: { postingsVisited: number; producers: number; fallback: AffectedReferenceFallback | null };
   overlayAffectedReferences?: OverlayReferenceSeekWork;
-  affectedExecution?: { result: 'used'; producers: number } | { result: 'fallback'; reason: string };
+  affectedExecution?: AffectedExecutionWork;
+  transitiveExecution?: TransitiveExecutionWork | { result: 'fallback'; reason: string };
   rawEdgeGroupsAdmitted: number;
   rawReferencePopulation: number;
   rawReferencesVisited: number;

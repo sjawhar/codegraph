@@ -127,6 +127,9 @@ export function sealPhaseReferenceProof(db: SqliteDatabase): void {
   const edges = db.prepare(`SELECT a.outcome, a.uses_final_edge, a.edge_id, e.source, e.target, e.kind
     FROM resolution_edge_admission a LEFT JOIN edges e ON e.id = a.edge_id
     WHERE a.raw_id = ? ORDER BY a.attempt`);
+  const superclassTargets = db.prepare(`SELECT target FROM edges INDEXED BY idx_edges_source_kind
+    WHERE source = ? AND kind = 'extends'`);
+  const superclasses = new Map<string, string[]>();
   const matchesFailure = db.prepare(`SELECT 1 FROM unresolved_refs b JOIN raw_unresolved_refs r
     ON r.file_path = ? AND r.id = b.id WHERE b.id = ? AND b.status = 'failed'
     AND b.from_node_id IS r.from_node_id AND b.reference_name IS r.reference_name AND b.reference_kind IS r.reference_kind
@@ -156,6 +159,17 @@ export function sealPhaseReferenceProof(db: SqliteDatabase): void {
       failures[phase]!++;
     }
     trace.contacts.push(['node', row.from_node_id]);
+    // A memoized getSuperclassNodes can return nodes without observing a
+    // separate nodeById for each one. Seal those node dependencies here.
+    for (const [kind, source] of [...trace.contacts]) {
+      if (kind !== 'extends') continue;
+      let targets = superclasses.get(source);
+      if (targets === undefined) {
+        targets = superclassTargets.all(source).map(row => row.target);
+        superclasses.set(source, targets);
+      }
+      for (const target of targets) trace.contacts.push(['node', target]);
+    }
     for (const attempt of attempts) {
       if (attempt.outcome !== 'inserted' || !attempt.uses_final_edge || attempt.source !== row.from_node_id ||
           (phase === 1 && (attempt.kind === 'extends' || attempt.kind === 'implements')) ||
@@ -186,15 +200,15 @@ export function sealPhaseReferenceProof(db: SqliteDatabase): void {
         PRIMARY KEY (kind, key, raw_id)) WITHOUT ROWID;
       CREATE TABLE ${PHASE_CHECK} (probe TEXT PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID;
       CREATE INDEX resolution_admission_phase_input ON resolution_edge_admission(phase, raw_id, attempt);
-      ${['raw_unresolved_refs', 'unresolved_refs', 'resolution_reference_producers', 'resolution_edge_admission',
-        'resolution_edge_exceptions', 'resolution_post_extract_refs', 'resolution_post_extract_removed',
-        'reference_witness', PHASE_CONTACT, PHASE_CHECK].flatMap(table => ['INSERT', 'DELETE', 'UPDATE'].map(op =>
+      ${['files', 'nodes', 'edges', 'raw_unresolved_refs', 'unresolved_refs', 'resolution_reference_producers',
+        'resolution_edge_admission', 'resolution_edge_exceptions', 'resolution_post_extract_refs',
+        'resolution_post_extract_removed', 'reference_witness', PHASE_CONTACT, PHASE_CHECK].flatMap(table => ['INSERT', 'DELETE', 'UPDATE'].map(op =>
         `CREATE TRIGGER phase_proof_${table}_${op.toLowerCase()} AFTER ${op} ON ${table}
           BEGIN DELETE FROM ${PHASE_PROOF}; END;`)).join('\n')}`);
-    db.prepare(`INSERT INTO ${PHASE_PROOF} VALUES (1, ?, ?, ?, ?, ?)`).run(...counts, ...failures, JSON.stringify([...paths]));
     const putContact = db.prepare(`INSERT OR IGNORE INTO ${PHASE_CONTACT} VALUES (?, ?, ?)`);
     for (const { id, contacts } of entries) for (const [kind, key] of contacts) putContact.run(kind, key, id);
     const putCheck = db.prepare(`INSERT INTO ${PHASE_CHECK} VALUES (?, ?)`);
     for (const [probe, digest] of checks) putCheck.run(probe, digest);
+    db.prepare(`INSERT INTO ${PHASE_PROOF} VALUES (1, ?, ?, ?, ?, ?)`).run(...counts, ...failures, JSON.stringify([...paths]));
   })();
 }

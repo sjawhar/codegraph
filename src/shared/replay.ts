@@ -24,6 +24,7 @@ import { ReplayReferences, type ReplayReferenceWrites } from './replay-reference
 import { replayGoFuncFieldSynthesis } from './go-func-field-replay';
 import { OverlayReferenceCapture } from './overlay-reference-dependencies';
 import { planAffectedExecution, sealAffectedExecution, type AffectedExecution, type PriorInputDiscovery } from './replay-affected-references';
+import { planTransitiveExecution, UnprovedPhaseReplay, type TransitiveReplayPlan } from './replay-transitive-references';
 
 export interface ReplayOverlayOptions {
   checkoutRoot: string;
@@ -85,6 +86,17 @@ export function verifyReplayWitnesses(checkoutRoot: string, db: SqliteDatabase, 
 }
 
 export async function replayOverlay(options: ReplayOverlayOptions): Promise<OverlayReplay> {
+  try {
+    return await buildReplayOverlay(options);
+  } catch (error) {
+    if (!(error instanceof UnprovedPhaseReplay)) throw error;
+    // The provisional feed may have admitted a prerequisite before losing
+    // its proof. Start over with fresh stage tables and resolver state.
+    return buildReplayOverlay({ ...options, forceExactReplay: true }, error.message);
+  }
+}
+
+async function buildReplayOverlay(options: ReplayOverlayOptions, transitiveFallback?: string): Promise<OverlayReplay> {
   const { checkoutRoot, baseDbPath, workArea } = options;
   const directory = fs.mkdtempSync(path.join(workArea, '.replay-'));
   const stageDbPath = path.join(directory, 'stage.db');
@@ -92,13 +104,16 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   const connection = DatabaseConnection.initialize(stageDbPath);
   const db = connection.getDb();
   let verificationError: unknown;
+  const snapshotsWritten: string[] = [];
   try {
     // Only a sealed base can be attached without opening its journal.
     attachImmutableBase(db, baseDbPath);
     let postExtractReferencesStreamed = false;
-    const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (file, phase) =>
+    const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (file, phase) => {
       snapshotReplay(db, file, phase === 'raw' ? 'raw' : phase === 'post-extract' && postExtractReferencesStreamed
-        ? 'streamed' : 'stored'));
+        ? 'streamed' : 'stored');
+      snapshotsWritten.push(file);
+    });
     const extracted = DatabaseConnection.initialize(extractedPath);
     const extractedDb = extracted.getDb();
     const extractedQueries = new QueryBuilder(extractedDb);
@@ -109,6 +124,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     const verify = verifySourceReads(checkoutRoot, digests);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const work = createReplayWork(!options.forceExactReplay, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
+    if (transitiveFallback !== undefined) work.transitiveExecution = { result: 'fallback', reason: transitiveFallback };
     const groups = work.grouped ? new ReplayGroupAdmission(work) : undefined;
     if (groups) registerSourceReceiptCheck(db, digests);
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, extractedQueries, checks);
@@ -175,6 +191,8 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     const hasPrior = options.previousOverlayPath !== undefined;
     const batchSize = 5000;
     let affected: AffectedExecution | undefined;
+    let transitive: TransitiveReplayPlan | undefined;
+    const admit = (group: Parameters<typeof admitReplayReferenceGroup>[1]) => admitReplayReferenceGroup(logicalDb, group);
     if (work.grouped && (options.discovery || hasPrior)) {
       if (hasPrior) attachImmutablePriorOverlay(db, options.previousOverlayPath!);
       try {
@@ -183,6 +201,17 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
           options.deleted.length === 0 && changed.size === options.added.length, batchSize, scanned);
       } catch {
         work.affectedExecution = { result: 'fallback', reason: 'unreadable-execution-proof' };
+      }
+      try {
+        if (!affected && groups) {
+          transitive = planTransitiveExecution(logicalDb, work, groups, references.writes, admit, {
+            discovery: options.discovery, hasPrior, modified: options.changed, added: options.added, sourcePaths: scanned,
+            complete: !extractionChangedOutsideDiscovery && deleted.size === 0 && changed.size === differing.size,
+          });
+        }
+      } catch (error) {
+        work.transitiveExecution = { result: 'fallback',
+          reason: error instanceof UnprovedPhaseReplay ? error.message : 'unreadable-phase-proof' };
       } finally {
         if (hasPrior) db.exec('DETACH DATABASE prior_overlay');
       }
@@ -208,25 +237,41 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       undefined,
       phases,
       (canStream, appended) => {
+        if (transitive) {
+          if (canStream && appended.length === 0 && resolver.canExecuteTransitiveReferences()) {
+            const feed = transitive.prepare((probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected));
+            if (feed) {
+              postExtractReferencesStreamed = true;
+              return feed;
+            }
+          } else {
+            work.transitiveExecution = { result: 'fallback', reason: 'post-extract-or-resolver-scope' };
+          }
+        }
         if (affected) {
           if (canStream && appended.length === 0 && resolver.canExecuteAffectedReferences()) {
-            postExtractReferencesStreamed = true;
-            return references.prepareAffected(affected, group => admitReplayReferenceGroup(logicalDb, group));
+            const feed = references.prepareAffected(affected, admit, (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected));
+            if (feed) {
+              postExtractReferencesStreamed = true;
+              return feed;
+            }
+          } else {
+            work.affectedExecution = { result: 'fallback', reason: 'post-extract-or-resolver-scope' };
           }
-          work.affectedExecution = { result: 'fallback', reason: 'post-extract-or-resolver-scope' };
         }
         // Keep the exact control physical when a hook mutates the pending set.
         const stream = canStream && !(options.forceExactReplay && appended.length > 0);
         const feed = references.prepare(stream, stream && groups && resolver.canAdmitReferenceGroups() ? {
           batchSize,
           verify: (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected),
-          admit: (group) => admitReplayReferenceGroup(logicalDb, group),
+          admit,
           hasPriorOverlay: hasPrior,
         } : undefined, appended);
         postExtractReferencesStreamed = feed !== undefined;
         return feed;
       },
     );
+    if (work.transitiveExecution?.result === 'used') transitive!.seal();
     if (work.affectedExecution?.result === 'used') {
       sealAffectedExecution(logicalDb, work.affectedExecution.producers, referenceWitnesses.stats.reused);
     }
@@ -252,6 +297,22 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
         overlayReferencePathsCompared: work.overlayAffectedReferences?.pathsCompared ?? 0,
         overlayReferencePathsVisited: work.overlayAffectedReferences?.pathsVisited ?? 0,
       } : {}),
+      ...(work.affectedExecution?.result === 'used' ? {
+        retainedProducersCopied: work.affectedExecution.retainedProducersCopied,
+        retainedPostingsCopied: work.affectedExecution.retainedPostingsCopied,
+        retainedEdgePayloadsCopied: work.affectedExecution.retainedEdgePayloadsCopied,
+      } : {}),
+      ...(work.transitiveExecution ? { transitiveExecution: Number(work.transitiveExecution.result === 'used') } : {}),
+      ...(work.transitiveExecution?.result === 'used' ? {
+        transitiveDirectProducers: work.transitiveExecution.directProducers.length,
+        transitiveEdgeProducers: work.transitiveExecution.edgeProducers.length,
+        transitiveDirectPostingsVisited: work.transitiveExecution.directPostingsVisited,
+        transitiveEdgePostingsVisited: work.transitiveExecution.edgePostingsVisited,
+        transitiveProducerRowsVisited: work.transitiveExecution.producerRowsVisited,
+        transitiveEdgeKeysVisited: work.transitiveExecution.edgeKeysVisited,
+        transitiveEdgeQueries: work.transitiveExecution.edgeQueries,
+        transitiveEdgeRowsVisited: work.transitiveExecution.edgeRowsVisited,
+      } : {}),
       goFuncFieldReused: Number(work.goFuncField.result === 'reused'),
       goFuncFieldChecks: work.goFuncField.checks,
       goFuncFieldEdgeSeeks: work.goFuncField.edgeSeeks,
@@ -274,6 +335,9 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   } catch (error) {
     connection.close();
     fs.rmSync(directory, { recursive: true, force: true });
+    if (error instanceof UnprovedPhaseReplay) {
+      for (const file of snapshotsWritten) fs.unlinkSync(file);
+    }
     throw error;
   } finally {
     if (db.open) connection.close();

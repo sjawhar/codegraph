@@ -119,18 +119,11 @@ function baseProducers(db: SqliteDatabase) {
     CROSS JOIN base.resolution_reference_producers p ON p.raw_id = r.id ORDER BY p.batch, p.raw_id`).all();
 }
 
-async function measureSync(checkout: SharedCheckout, generation: string, db: SqliteDatabase) {
+async function measureSync(checkout: SharedCheckout, generation: string, db: SqliteDatabase, stages = 1) {
   const derivedId = db.prepare("SELECT id FROM nodes WHERE file_path = 'derived.ts' AND name = 'Derived'").get().id;
   const rightId = db.prepare("SELECT id FROM nodes WHERE file_path = 'right.ts' AND name = 'Right'").get().id;
   const edgeReaderId = db.prepare("SELECT id FROM nodes WHERE file_path = 'derived.ts' AND name = 'runViaSuper'").get().id;
   const results: replay.OverlayReplay[] = [];
-  if (process.env.CODEGRAPH_INSPECT_TRANSITIVE === '1') {
-    console.error('[transitive-ledger]', JSON.stringify(db.prepare(`SELECT r.file_path, r.reference_kind, r.reference_name,
-      p.raw_id, p.outcome AS reference_outcome, a.outcome AS edge_outcome, a.uses_final_edge, a.edge_id
-      FROM base.raw_unresolved_refs r JOIN base.resolution_reference_producers p ON p.raw_id = r.id
-      LEFT JOIN base.resolution_edge_admission a ON a.raw_id = p.raw_id
-      WHERE r.file_path <> 'background.ts' ORDER BY p.batch, p.raw_id`).all()));
-  }
   const run = replay.replayOverlay;
   const executor = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
     const result = await run({ ...options, measureReplayWork: true });
@@ -168,19 +161,32 @@ async function measureSync(checkout: SharedCheckout, generation: string, db: Sql
   });
   const adapter = Object.getPrototypeOf(db) as SqliteDatabase;
   const scripts = vi.spyOn(adapter, 'exec');
+  const prepare = adapter.prepare;
+  const postingPlans: string[][] = [];
+  const statements = vi.spyOn(adapter, 'prepare').mockImplementation(function (this: SqliteDatabase, sql) {
+    const statement = prepare.call(this, sql);
+    if (sql.includes('FROM base.reference_phase_contact')) {
+      postingPlans.push(prepare.call(this, `EXPLAIN QUERY PLAN ${sql}`).all('extends', derivedId).map(row => row.detail));
+    }
+    return statement;
+  });
   const full = vi.spyOn(ReferenceResolver.prototype, 'resolveFullIndex');
   try {
     expect(await syncShared(checkout)).toBe(generation);
     expect(results).toHaveLength(1);
-    expect(full).toHaveBeenCalledTimes(1);
-    expect(events[0]).toEqual({ event: 'right prerequisite admitted' });
-    expect(events.slice(1), JSON.stringify({ exact, edgeReads })).toEqual(
+    expect(full).toHaveBeenCalledTimes(stages);
+    expect(events.slice(0, stages)).toEqual(
+      Array.from({ length: stages }, () => ({ event: 'right prerequisite admitted' })),
+    );
+    expect(events.slice(stages), JSON.stringify({ exact, edgeReads })).toEqual(
       expect.arrayContaining([{ event: 'reader read parents', targets: [rightId] }]),
     );
-    expect(events.slice(1).every(event => event.targets?.length === 1 && event.targets[0] === rightId)).toBe(true);
+    expect(events.slice(stages).every(event => event.targets?.length === 1 && event.targets[0] === rightId)).toBe(true);
     return {
       result: results[0]!, exact,
-      scheduledAllFiles: scripts.mock.calls.some(([sql]) => /INSERT INTO temp\.replay_reference_files/.test(sql)),
+      postingPlans,
+      scheduledAllFiles: [...scripts.mock.calls, ...statements.mock.calls]
+        .some(([sql]) => /INSERT INTO temp\.replay_(?:reference_files|ref_order)/.test(sql)),
     };
   } finally {
     executor.mockRestore();
@@ -188,12 +194,13 @@ async function measureSync(checkout: SharedCheckout, generation: string, db: Sql
     reads.mockRestore();
     admissions.mockRestore();
     scripts.mockRestore();
+    statements.mockRestore();
     full.mockRestore();
   }
 }
 
-function transitiveWork({ replayWork }: replay.OverlayReplay): unknown {
-  return 'transitiveExecution' in replayWork ? replayWork.transitiveExecution : undefined;
+function transitiveWork({ replayWork }: replay.OverlayReplay) {
+  return replayWork.transitiveExecution;
 }
 
 test.runIf(process.platform === 'linux')('schedules the unchanged reader from the retargeted prerequisite edge', async () => {
@@ -218,22 +225,31 @@ test.runIf(process.platform === 'linux')('schedules the unchanged reader from th
       expect(prerequisite!.batch).toBeLessThan(dependent!.batch);
       expect(fs.readFileSync(path.join(checkout.root, 'reader.ts'), 'utf8')).not.toContain('./barrel');
       write(checkout.root, 'barrel.ts', barrel('Right'));
-      const { result, exact, scheduledAllFiles } = await measureSync(checkout, generation, db);
+      const { result, exact, scheduledAllFiles, postingPlans } = await measureSync(checkout, generation, db);
       expect(targetEdges(db)).toEqual(expectedEdges('Left'));
       const latest = openPublished(checkout);
       try {
         expect(targetEdges(latest.getDb())).toEqual(expectedEdges('Right'));
         await expectFresh(checkout, latest.getDb());
       } finally { latest.close(); }
+      expect(postingPlans).toEqual([[expect.stringMatching(/SEARCH (?:base\.)?reference_phase_contact USING PRIMARY KEY \(kind=\? AND key=\?\)/)]]);
       samples.push({ result, exact, scheduledAllFiles,
         prerequisiteId: prerequisite!.rawId, edgeReaderId: dependent!.rawId, directReaderId: directReader!.rawId });
     } finally { prior.close(); }
   }
-  const work = samples.map(({ result }) => ({
-    visits: result.replayWork.rawReferencesVisited, attempts: result.referenceReuse.resolved,
-  }));
+  const work = samples.map(({ result }) => {
+    const phase = transitiveWork(result);
+    return {
+      visits: result.replayWork.rawReferencesVisited, attempts: result.referenceReuse.resolved,
+      ...(phase?.result === 'used' ? {
+        directPostings: phase.directPostingsVisited, producerRows: phase.producerRowsVisited,
+        edgeQueries: phase.edgeQueries, edgeRows: phase.edgeRowsVisited,
+      } : {}),
+    };
+  });
+  const evidence = JSON.stringify(samples.map(({ result }) => transitiveWork(result)));
   for (const { result, exact, scheduledAllFiles, prerequisiteId, edgeReaderId, directReaderId } of samples) {
-    expect(transitiveWork(result), JSON.stringify(work)).toMatchObject({ result: 'used',
+    expect(transitiveWork(result), evidence).toMatchObject({ result: 'used',
       directProducers: expect.arrayContaining([prerequisiteId, directReaderId]), edgeProducers: [edgeReaderId],
       edgeKeysVisited: 1, edgePostingsVisited: 1 });
     expect(transitiveWork(result)).toMatchObject({ directProducers: expect.not.arrayContaining([edgeReaderId]) });
@@ -244,20 +260,49 @@ test.runIf(process.platform === 'linux')('schedules the unchanged reader from th
     expect(exact.find(row => row.path === 'reader.ts' && row.kind === 'calls')?.rowId).toBe(directReaderId);
   }
   expect(work[0]!.visits).toBeGreaterThanOrEqual(3);
-  expect(work[0]!.attempts).toBeGreaterThanOrEqual(3);
+  expect(work[0]!.attempts).toBe(work[0]!.visits);
+  expect(work[0]!.producerRows).toBe(work[0]!.visits);
+  expect(work[0]!.directPostings).toBeGreaterThan(0);
+  expect(work[0]!.edgeRows).toBeGreaterThan(0);
+  expect(work[0]!.edgeQueries).toBeGreaterThan(0);
   expect(work[1]).toEqual(work[0]);
 }, 90_000);
 
-test.runIf(process.platform === 'linux')('settles the same graph through exact replay when a prerequisite producer proof is missing', async () => {
+test.runIf(process.platform === 'linux').each([
+  { proof: 'extends', reason: 'missing-phase-proof', stages: 1 },
+  { proof: 'calls', reason: 'missing-phase-producer', stages: 2 },
+  { proof: 'posting index', reason: 'unreadable-phase-proof', stages: 1 },
+  { proof: 'edge payload', reason: 'missing-phase-proof', stages: 1 },
+])('settles the fresh graph without the sealed $proof proof', async ({ proof, reason, stages }) => {
   const { checkout, generation, base } = await fixture(4);
   const mode = fs.statSync(base).mode & 0o777;
   fs.chmodSync(base, mode | 0o200);
   try {
     const db = createDatabase(base).db;
     try {
-      const removed = db.prepare(`DELETE FROM resolution_reference_producers WHERE raw_id IN (
-        SELECT id FROM raw_unresolved_refs WHERE file_path = 'derived.ts' AND reference_kind = 'extends')`).run();
-      expect(removed.changes).toBe(1);
+      if (proof === 'posting index') {
+        db.exec(`ALTER TABLE reference_phase_contact RENAME TO indexed_phase_contact;
+          CREATE TABLE reference_phase_contact AS SELECT * FROM indexed_phase_contact`);
+      } else if (proof === 'edge payload') {
+        const removed = db.prepare(`DELETE FROM edges WHERE id IN (
+          SELECT a.edge_id FROM resolution_edge_admission a JOIN raw_unresolved_refs r ON r.id = a.raw_id
+          WHERE r.file_path = 'reader.ts' AND r.reference_kind = 'imports' AND r.reference_name = './derived'
+            AND a.uses_final_edge = 1)`).run();
+        expect(removed.changes).toBe(1);
+      } else {
+        if (stages === 2) {
+          // Keep the marker to simulate a missing indexed producer detected
+          // only after admission opens the dependent phase.
+          db.exec('DROP TRIGGER phase_proof_resolution_reference_producers_delete');
+        }
+        const removed = db.prepare(`DELETE FROM resolution_reference_producers WHERE raw_id IN (
+          SELECT id FROM raw_unresolved_refs WHERE file_path = 'derived.ts' AND reference_kind = ?)`).run(proof);
+        expect(removed.changes).toBe(1);
+      }
+      if (proof !== 'edge payload') {
+        expect(db.prepare('SELECT version FROM reference_phase_proof').get())
+          .toEqual(proof === 'extends' ? undefined : { version: 1 });
+      }
       db.pragma('journal_mode = DELETE');
     } finally { db.close(); }
   } finally { fs.chmodSync(base, mode); }
@@ -266,15 +311,57 @@ test.runIf(process.platform === 'linux')('settles the same graph through exact r
   try {
     expect(targetEdges(prior.getDb())).toEqual(expectedEdges('Left'));
     write(checkout.root, 'barrel.ts', barrel('Right'));
-    const { result, scheduledAllFiles } = await measureSync(checkout, generation, prior.getDb());
+    const snapshots = fs.mkdtempSync(path.join(path.dirname(checkout.root), 'snapshots-'));
+    vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', snapshots);
+    const { result, scheduledAllFiles } = await measureSync(checkout, generation, prior.getDb(), stages)
+      .finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    expect(fs.readdirSync(snapshots).sort()).toEqual([
+      '0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db',
+    ]);
     expect(targetEdges(prior.getDb())).toEqual(expectedEdges('Left'));
     const latest = openPublished(checkout);
     try {
       expect(targetEdges(latest.getDb())).toEqual(expectedEdges('Right'));
       await expectFresh(checkout, latest.getDb());
     } finally { latest.close(); }
-    expect(transitiveWork(result)).toMatchObject({ result: 'fallback' });
+    expect(transitiveWork(result)).toEqual({ result: 'fallback', reason });
     expect(scheduledAllFiles).toBe(true);
     expect(result.replayWork.rawReferencesVisited).toBeGreaterThanOrEqual(6);
   } finally { prior.close(); }
+});
+
+test.runIf(process.platform === 'linux')('drops phase reuse when a retained method lookup row changes', async () => {
+  const { checkout, generation, base } = await fixture(4);
+  const mode = fs.statSync(base).mode & 0o777;
+  fs.chmodSync(base, mode | 0o200);
+  try {
+    const db = createDatabase(base).db;
+    try {
+      const updated = db.prepare(`UPDATE nodes SET qualified_name = 'Left::otherName'
+        WHERE file_path = 'left.ts' AND qualified_name = 'Left::inheritedSignal'`).run();
+      expect(updated.changes).toBe(1);
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+  } finally { fs.chmodSync(base, mode); }
+  write(checkout.root, 'independent.ts', 'export function independent() {}\n');
+
+  const replayOverlay = replay.replayOverlay;
+  const work: Array<ReturnType<typeof transitiveWork>> = [];
+  const run = async (forceExactReplay: boolean) => {
+    const executor = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+      const outcome = await replayOverlay({ ...options, forceExactReplay, measureReplayWork: true });
+      work.push(transitiveWork(outcome));
+      return outcome;
+    });
+    try { expect(await syncShared(checkout)).toBe(generation); }
+    finally { executor.mockRestore(); }
+    const ready = openPublished(checkout);
+    try { return { graph: graphRows(ready.getDb()), targets: targetEdges(ready.getDb()) }; }
+    finally { ready.close(); }
+  };
+  const candidate = await run(false);
+  const exact = await run(true);
+  expect(exact.targets.find(row => row.fromName === 'runViaSuper')).toBeUndefined();
+  expect(candidate).toEqual(exact);
+  expect(work[0]).toEqual({ result: 'fallback', reason: 'missing-phase-proof' });
 });
