@@ -95,7 +95,12 @@ function readTrace(stderr, paths, hasPhaseReceipt) {
   assert.equal(trace.routes.length, 1, 'UNKNOWN: missing or duplicate replay invocation');
   const [route] = trace.routes;
   assert.deepEqual(route.keys.map(({ file }) => file).sort(), [...paths].sort(), 'UNKNOWN: replay took a different set of keys');
-  assert(Number.isSafeInteger(trace.resolverPathVisits) && trace.resolverPathVisits > 0, 'UNKNOWN: resolver path-list reader did not run');
+  const queryResolverPathVisits = trace.resolverPathVisits;
+  const patchedResolverPathVisits = route.nativePatchSourceVisits ?? 0;
+  assert([queryResolverPathVisits, patchedResolverPathVisits].every(count => Number.isSafeInteger(count) && count >= 0),
+    'UNKNOWN: invalid resolver path-list count');
+  const resolverPathVisits = queryResolverPathVisits + patchedResolverPathVisits;
+  assert(resolverPathVisits > 0, 'UNKNOWN: resolver path-list reader did not run');
   if (!hasPhaseReceipt && route.fallbacks['transitive:no-phase-plan']) {
     route.fallbacks['transitive:no-base-phase-receipt'] = route.fallbacks['transitive:no-phase-plan'];
     delete route.fallbacks['transitive:no-phase-plan'];
@@ -104,7 +109,7 @@ function readTrace(stderr, paths, hasPhaseReceipt) {
   const witness = [...stderr.matchAll(/^\[reference-witness\] (.+)$/gm)].map(match => JSON.parse(match[1]))
     .filter(value => value.mode === 'reuse');
   assert.equal(witness.length, 1, 'UNKNOWN: missing or duplicate reference witness reason histogram');
-  return { ...trace, witness: witness[0] };
+  return { ...trace, resolverPathVisits, queryResolverPathVisits, patchedResolverPathVisits, witness: witness[0] };
 }
 
 module.exports = { install, readTrace, summarizeReplayRoute };
