@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { isDeepStrictEqual } from 'node:util';
 import { run } from './command.mjs';
 import { runPerformance } from './performance.mjs';
 
@@ -16,7 +15,7 @@ const fileRows = (db, schema) => new Map(db.prepare(`SELECT path, content_hash F
 const hashFile = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const median = times => [...times].sort((a, b) => a - b)[2];
 
-test('c-r9 times one new edit on an overlay with 100 indexed differences', t => {
+function performanceFixture(t) {
   assert(process.env.CODEGRAPH_TEST_CLI && process.env.CODEGRAPH_TEST_STOCK_CLI,
     'provide paths to the candidate and unmodified stock 1.6.7 executables');
   const cli = realpathSync(process.env.CODEGRAPH_TEST_CLI);
@@ -87,6 +86,64 @@ test('c-r9 times one new edit on an overlay with 100 indexed differences', t => 
     const connection = DatabaseConnection.openShared(join(stateDir, overlays[0]), base.database);
     try { return fileRows(connection.getDb(), 'temp'); } finally { connection.close(); }
   };
+  const context = {
+    run, cli, stockCli, DatabaseConnection, checkout, scratch, from, repo, arm, buildBase, readShared,
+    setRevision: commit => {
+      assert.equal(commit, from);
+      git('restore', '--source=HEAD', '--worktree', '--', '.');
+    },
+    measureFirst: false, syncGeneration: 'newest',
+  };
+  return { context, git, indexedFiles, originalHashes, paths, trialPath };
+}
+
+test('c-r9 rejects a same-count wrong-path overlay in the first ordinary pair', t => {
+  const { context, git, indexedFiles, originalHashes, paths } = performanceFixture(t);
+  const { cli, stockCli, checkout, readShared, setRevision } = context;
+  const [edited, wrong] = paths;
+  const editedFile = join(checkout, edited);
+  const wrongFile = join(checkout, wrong);
+  let stockSynced = false;
+  const publishWrongPath = (program, args, options, flags) => {
+    if (args[0] !== 'sync') return run(program, args, options, flags);
+    assert.equal(git('diff', '--name-only'), edited);
+    if (program === stockCli) {
+      const result = run(program, args, options, flags);
+      assert.deepEqual(indexedFiles(options, true), new Map(originalHashes).set(edited, hashFile(editedFile)));
+      stockSynced = true;
+      return result;
+    }
+    assert.equal(program, cli);
+    const intendedBytes = readFileSync(editedFile);
+    const wrongBytes = readFileSync(wrongFile);
+    try {
+      git('restore', '--source=HEAD', '--worktree', '--', edited);
+      appendFileSync(wrongFile, '\n// wrong-path control\n');
+      const result = run(program, args, options, flags);
+      assert.equal(readShared(options).differences, 1);
+      assert.deepEqual(indexedFiles(options, false), new Map(originalHashes).set(wrong, hashFile(wrongFile)));
+      return result;
+    } finally {
+      writeFileSync(wrongFile, wrongBytes);
+      writeFileSync(editedFile, intendedBytes);
+    }
+  };
+  assert.throws(() => runPerformance({ ...context, run: publishWrongPath, setRevision: commit => {
+    assert(!stockSynced, 'wrong-path shared overlay reached the first trial reset');
+    setRevision(commit);
+  } }), {
+    code: 'ERR_ASSERTION',
+    message: /^shared indexed the wrong edits for newest\b/,
+    actual: new Map([[wrong, 'M']]),
+    expected: new Map([[edited, 'M']]),
+  });
+  assert(stockSynced, 'the stock command must index the intended edit');
+});
+
+test('c-r9 times one new edit on an overlay with 100 indexed differences', t => {
+  const { context, git, indexedFiles, originalHashes, paths, trialPath } = performanceFixture(t);
+  const { cli, stockCli, checkout } = context;
+  const label = 'newest 1 file over 100 differences';
   const trials = [];
   const sourceChangeCounts = [];
   let priorHashes;
@@ -116,20 +173,14 @@ test('c-r9 times one new edit on an overlay with 100 indexed differences', t => 
   };
   const logs = [];
   t.mock.method(console, 'log', line => logs.push(line));
-  let timingFailure = '';
+  let timingFailures = [];
   try {
-    runPerformance({ run: observe, cli, stockCli, DatabaseConnection, checkout, scratch, from, repo, arm, buildBase, readShared,
-      setRevision: commit => {
-        assert.equal(commit, from);
-        git('restore', '--source=HEAD', '--worktree', '--', '.');
-      },
-      measureFirst: false, syncGeneration: 'newest',
-    });
+    runPerformance({ ...context, run: observe });
   } catch (error) {
     // The full-tree speed threshold can fail on this sparse fixture with correct trial wiring.
-    const medianFailure = /^newest .+: c-r9: shared median [\d.e+-]+s exceeds stock [\d.e+-]+s$/;
-    if (error.code !== 'ERR_ASSERTION' || !error.message.split('\n').every(line => medianFailure.test(line))) throw error;
-    timingFailure = error.message;
+    const medianFailure = /^newest (?:1|10|30|1 file over 100 differences): c-r9: shared median [\d.e+-]+s exceeds stock [\d.e+-]+s$/;
+    timingFailures = error.message.split('\n');
+    if (error.code !== 'ERR_ASSERTION' || !timingFailures.every(line => medianFailure.test(line))) throw error;
   }
 
   assert.equal(trials.length, 20, 'c-r9 must time five ordinary and five delayed pairs on an established 100-difference overlay');
@@ -150,21 +201,27 @@ test('c-r9 times one new edit on an overlay with 100 indexed differences', t => 
     stock: entries.filter(({ name }) => name === 'stock').map(({ seconds }) => seconds),
     shared: entries.filter(({ name }) => name === 'shared').map(({ seconds }) => seconds),
   });
-  const reports = logs.filter(line => line.startsWith('c-r9 ') && line.includes(': {'))
-    .map(line => JSON.parse(line.slice(line.indexOf(': {') + 2)));
-  const hasReport = report => reports.some(actual => isDeepStrictEqual(actual, report));
+  const caseReports = prefix => logs.filter(line => line.startsWith(prefix + '{'))
+    .map(line => JSON.parse(line.slice(prefix.length)));
   const times = samples(ordinary);
   assert(ordinary.every(({ delay }) => delay === null));
-  assert(hasReport(times), 'c-r9 omitted the observed ordinary sync samples');
+  const reports = caseReports(`c-r9 ${label}: `);
   const stockMedian = median(times.stock);
   const sharedMedian = median(times.shared);
-  if (sharedMedian <= stockMedian) assert(hasReport({ stockMedian, sharedMedian }));
-  else assert(timingFailure.includes(`shared median ${sharedMedian}s exceeds stock ${stockMedian}s`));
+  const failure = timingFailures.filter(line => line.startsWith(`${label}: `));
+  if (sharedMedian <= stockMedian) {
+    assert.deepEqual(reports, [times, { stockMedian, sharedMedian }]);
+    assert.deepEqual(failure, []);
+  } else {
+    assert.deepEqual(reports, [times]);
+    assert.deepEqual(failure, [`${label}: c-r9: shared median ${sharedMedian}s exceeds stock ${stockMedian}s`]);
+  }
   for (const { name, delay, seconds } of delayed) {
     assert.equal(delay, name === 'shared' ? Number(stockMedian.toFixed(6)) : null);
     if (delay !== null) assert(seconds >= delay, 'the command timer did not see the added delay');
   }
   const control = samples(delayed);
-  assert(hasReport({ delaySeconds: stockMedian, ...control }), 'c-r9 omitted the measured delay control');
+  assert.deepEqual(caseReports(`c-r9 ${label} measured delay control: `), [{ delaySeconds: stockMedian, ...control }]);
+  assert(logs.includes(`c-r9 ${label}: measured added-stock-median control rejected`));
   assert(median(control.shared) > median(control.stock), 'the added-stock-median control must exceed the stock median');
 });
