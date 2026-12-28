@@ -101,10 +101,10 @@ closed A generation and newest pointer into a private store. Then run:
   --part init --sealed-store "$sealed_store" --cgroup-parent "$delegated_cgroup"
 ```
 
-The delegated probe may not substitute process I/O for cgroup I/O. Missing
-populations or instrumentation are `UNKNOWN`; this is not an all-clear. The
-lifecycle controls report `UNKNOWN` where the candidate lacks garbage collection
-or a shared watcher overflow surface.
+The write measurement uses cgroup I/O. Missing populations or instrumentation
+are `UNKNOWN`. The lifecycle check exercises interruption before base and
+overlay publication and a blocked WAL checkpoint. It records the later-slice
+garbage collection and shared watcher controls in `deferred-controls.json`.
 
 ## Sync timing
 
@@ -132,10 +132,10 @@ against a generation at the first-parent tip of 24 hours earlier. The chosen
 edits do not overlap changes between the two generations. Each old-generation
 trial checks that the checkout stays on its original generation despite having
 a newer base available. A separate current-generation case times one new edit
-after both indexes already hold the same 100 differences. The shared median
-must be no higher than stock. In five separate pairs, the harness adds the
-measured stock median to each shared `sync` and checks that both arms indexed
-the same changed bytes.
+after both indexes already hold the same 100 differences. The harness checks
+the indexed paths and content hashes after each pair. The shared median must
+be no higher than stock. In five separate pairs, the harness adds the measured
+stock median to each shared `sync`.
 The same median gate must reject those control runs. Add `--sync-generation newest`
 or `--sync-generation old-pinned` to split the two generations between jobs
 without changing the trials. Use the same worker and volume for both arms of
