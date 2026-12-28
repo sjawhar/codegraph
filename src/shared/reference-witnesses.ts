@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
-import type { ResolutionContext, ResolvedRef, UnresolvedRef } from '../resolution/types';
+import { isPythonLookupProbe, type ObservePythonLookup, type ResolutionContext, type ResolvedRef, type UnresolvedRef } from '../resolution/types';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
 
 const LEGACY_VERSION = 5;
-const VERSION = 6;
+const LEGACY_PYTHON_LAYOUT_VERSION = 6;
+const VERSION = 7;
 export const FRAMEWORK_NOOP_VERSION = 1;
 const MAX_REF_PROBES = 256;
 const MAX_MEMO = 65_536;
@@ -82,10 +83,10 @@ export class ReferenceWitnesses {
     } else if (db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_witness_version'`).get() &&
       db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'reference_witness'`).get()) {
       const metadata = db.prepare('SELECT version, ambiguity_ceiling FROM base.reference_witness_version').get();
-      if ((metadata?.version === LEGACY_VERSION || metadata?.version === VERSION) &&
+      if ((metadata?.version === LEGACY_VERSION || metadata?.version === LEGACY_PYTHON_LAYOUT_VERSION || metadata?.version === VERSION) &&
           metadata.ambiguity_ceiling === String(effectiveCeiling)) {
         this.get = db.prepare('SELECT outcome, probes FROM base.reference_witness WHERE key = ?');
-        this.canReusePython = metadata.version === VERSION;
+        this.canReusePython = metadata.version !== LEGACY_VERSION;
       }
     }
   }
@@ -167,15 +168,15 @@ export class ReferenceWitnesses {
     pythonLayout?: ResolutionContext['getPythonModuleLayout']): ReferenceOutcome {
     const capture: Capture = { probes: new Map(), complete: true };
     this.active = capture;
+    const observePythonLookup: ObservePythonLookup = (method, args, answer) => this.observe(method, args, answer);
     const wrap = (view: ResolutionContext, parkingBase: boolean) => new Proxy(view, {
       get: (target, property) => {
         if (!parkingBase && property === 'getAmbientDeclaration') return ambientDeclaration;
         if (!parkingBase && property === 'goUnreadMethod' && goUnreadMethod) return goUnreadMethod;
-        if (property === 'getPythonModuleLayout' && pythonLayout) return () => {
-          const layout = pythonLayout();
-          if (this.observing) this.observe('getPythonModuleLayout', [], layout.fingerprint);
-          return layout;
-        };
+        if (pythonLayout) {
+          if (property === 'getPythonModuleLayout') return pythonLayout;
+          if (property === 'observePythonLookup') return this.observing ? observePythonLookup : undefined;
+        }
         const key = property as keyof ResolutionContext;
         const fn = target[key];
         if (typeof fn !== 'function') return fn;
@@ -239,7 +240,8 @@ export class ReferenceWitnesses {
           method !== 'frameworkNoop' && method !== 'frameworkNoopOrder' &&
           method !== 'goUnreadMethod' && method !== 'classExpressionView' &&
           method !== 'plainTypeScriptScope' && method !== 'filteredTypeScriptScope' &&
-          method !== 'plainJavaScriptScope' && method !== 'plainPythonScope' && method !== 'getPythonModuleLayout') return this.reject();
+          method !== 'plainJavaScriptScope' && method !== 'plainPythonScope' && method !== 'getPythonModuleLayout' &&
+          !isPythonLookupProbe(method)) return this.reject();
         digest = this.digestAnswer(method, read(method, args));
         if (this.memo.size >= MAX_MEMO) this.memo.clear();
         this.memo.set(memoKey, digest);

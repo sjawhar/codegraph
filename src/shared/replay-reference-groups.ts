@@ -191,6 +191,64 @@ export function replayGapTable(db: SqliteDatabase, kind: 'edge' | 'reference', r
   return table;
 }
 
+type PythonMembership = 'python-module-file' | 'python-module-dir' | 'python-folder-suffix';
+
+function visitPythonMembership(file: string, visit: (kind: PythonMembership, key: string) => void): void {
+  const modulePath = file.replace(/\\/g, '/');
+  if (modulePath.endsWith('.py')) {
+    visit('python-module-file', modulePath);
+    for (let i = modulePath.lastIndexOf('/'); i > 0; i = modulePath.lastIndexOf('/', i - 1)) {
+      visit('python-module-dir', modulePath.slice(0, i));
+    }
+  }
+  for (let i = file.lastIndexOf('/'); i > 0; i = file.lastIndexOf('/', i - 1)) {
+    visit('python-folder-suffix', file.slice(0, i));
+    for (let slash = file.indexOf('/'); slash < i; slash = file.indexOf('/', slash + 1)) {
+      visit('python-folder-suffix', file.slice(slash + 1, i));
+    }
+  }
+}
+
+function markPythonMembershipChanges(db: SqliteDatabase): void {
+  if (!db.prepare(`SELECT 1 FROM base.reference_group_contact WHERE kind IN
+    ('python-module-file', 'python-module-dir', 'python-root-head', 'python-folder-suffix') LIMIT 1`).get()) return;
+  const changed = db.prepare(`SELECT m.path, 1 AS membership FROM main.mask_path m
+    WHERE NOT EXISTS (SELECT 1 FROM main.replay_files f WHERE f.path = m.path)
+    UNION ALL SELECT f.path, 2 FROM main.replay_files f
+    WHERE NOT EXISTS (SELECT 1 FROM base.files b WHERE b.path = f.path)`).all();
+  if (changed.length === 0) return;
+
+  // A directory or suffix can have many contributing files. Compare presence,
+  // so adding a sibling in an existing namespace does not reopen its readers.
+  const contacts = new Map<string, { kind: PythonMembership; key: string; membership: number }>();
+  for (const { path, membership } of changed) {
+    visitPythonMembership(path, (kind, key) => {
+      const id = `${kind}\0${key}`;
+      const prior = contacts.get(id);
+      if (prior) prior.membership |= membership;
+      else contacts.set(id, { kind, key, membership });
+    });
+  }
+  if (!contacts.size) return;
+  const unchanged = db.prepare(`SELECT b.path FROM base.files b
+    WHERE NOT EXISTS (SELECT 1 FROM main.mask_path m WHERE m.path = b.path)
+      OR EXISTS (SELECT 1 FROM main.replay_files f WHERE f.path = b.path)`);
+  for (const { path } of unchanged.iterate()) {
+    visitPythonMembership(path, (kind, key) => contacts.delete(`${kind}\0${key}`));
+  }
+  const put = db.prepare(`INSERT OR IGNORE INTO temp.replay_group_contact_changes VALUES (?, ?)`);
+  const moduleHead = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+  for (const { kind, key, membership } of contacts.values()) {
+    if (membership === 3) continue;
+    put.run(kind, key);
+    if (kind === 'python-module-dir') put.run('python-root-head', moduleHead(key));
+    if (kind === 'python-module-file') {
+      put.run('python-root-head', moduleHead(key).slice(0, -3));
+      if (key.endsWith('/__init__.py')) put.run('python-root-head', moduleHead(key.slice(0, key.lastIndexOf('/'))));
+    }
+  }
+}
+
 export function planReplayReferenceGroups(
   db: SqliteDatabase, batchSize: number, verify: (probe: string, digest: string) => boolean, rejected?: GroupRejections,
 ): ReplayReferenceGroup[] {
@@ -218,6 +276,9 @@ export function planReplayReferenceGroups(
     INSERT OR IGNORE INTO temp.replay_group_contact_changes SELECT 'node', from_node_id FROM main.raw_unresolved_refs;
     INSERT OR IGNORE INTO temp.replay_group_contact_changes
       SELECT 'node', source FROM main.replay_edges WHERE kind IN ('imports', 'calls', 'references');
+  `);
+  markPythonMembershipChanges(db);
+  db.exec(`
     CREATE TEMP TABLE replay_group_excluded (path TEXT PRIMARY KEY) WITHOUT ROWID;
     INSERT OR IGNORE INTO temp.replay_group_excluded SELECT c.path FROM temp.replay_group_contact_changes x
       CROSS JOIN base.reference_group_contact c ON c.kind = x.kind AND c.key = x.key;
@@ -232,6 +293,10 @@ export function planReplayReferenceGroups(
       AND NOT EXISTS (SELECT 1 FROM temp.replay_group_excluded x WHERE x.path = p.path)
     ORDER BY p.position`);
   const runs = db.prepare('SELECT * FROM base.reference_group WHERE path = ? ORDER BY first_raw');
+  const boundaryEdge = (direction: 'ASC' | 'DESC') => db.prepare(`SELECT edge_id FROM base.resolution_edge_admission
+    WHERE raw_id = ? AND phase = ? AND batch = ? AND outcome = 'inserted' ORDER BY attempt ${direction} LIMIT 1`);
+  let firstEdgeAt: ReturnType<typeof boundaryEdge> | undefined;
+  let lastEdgeAt: ReturnType<typeof boundaryEdge> | undefined;
   if (rejected) {
     rejected.contactChanged += db.prepare(`SELECT COALESCE(SUM(g.population), 0) AS population
       FROM temp.replay_group_excluded x CROSS JOIN temp.replay_reference_files p ON p.path = x.path
@@ -243,6 +308,7 @@ export function planReplayReferenceGroups(
     const proposed = runs.all(p.path);
     const population = () => proposed.reduce((sum, run) => sum + Number(run.population), 0);
     const cohort: ReplayReferenceGroup[] = [];
+    let acceptedRuns = 0;
     const basePrerequisiteBatches = proposed[0]?.prerequisite_batches;
     let sameDependentRanks = Number.isSafeInteger(basePrerequisiteBatches) && basePrerequisiteBatches >= 0;
     let sameBatches = true;
@@ -273,17 +339,42 @@ export function planReplayReferenceGroups(
       }
       const phasePopulation = prerequisite ? p.prerequisites - run.prior_raw + run.prior_dependent
         : p.population - p.prerequisites - run.prior_dependent;
-      if (!Number.isSafeInteger(prior) || prior < 0 || prior % batchSize + run.population > batchSize ||
+      if (!Number.isSafeInteger(prior) || prior < 0 ||
         run.population < 1 || run.population > phasePopulation || run.prior_raw + run.population > p.population ||
         run.first_raw !== p.raw_first + run.prior_raw || run.last_raw - run.first_raw + 1 !== run.population ||
         run.failed < 0 || run.failed > run.population || (prerequisite && run.failed !== 0) ||
         (run.first_edge === null) !== (run.last_edge === null)) break;
       const first = p.first + run.prior_raw;
-      cohort.push({ phase, batch, phaseStart: prior, first, last: first + run.population - 1,
+      const group = { phase, batch, phaseStart: prior, first, last: first + run.population - 1,
         rawStart: run.first_raw, rawEnd: run.last_raw,
-        edgeStart: run.first_edge, edgeEnd: run.last_edge, failed: run.failed });
+        edgeStart: run.first_edge, edgeEnd: run.last_edge, failed: run.failed } satisfies ReplayReferenceGroup;
+      const beforeBoundary = batchSize - prior % batchSize;
+      if (run.population <= beforeBoundary) {
+        cohort.push(group);
+      } else {
+        // The proof covers every occurrence in both fragments. The old
+        // window contains at most one batch, so there is only one new cut.
+        // Seek the producers at the cut without opening the inherited rows.
+        if (!validBaseRank || (run.failed !== 0 && run.failed !== run.population)) break;
+        const rawCut = group.rawStart + beforeBoundary;
+        const edgeBefore = group.edgeEnd === null ? null
+          : (lastEdgeAt ??= boundaryEdge('DESC')).get(rawCut - 1, phase, run.batch)?.edge_id;
+        const edgeAfter = group.edgeStart === null ? null
+          : (firstEdgeAt ??= boundaryEdge('ASC')).get(rawCut, phase, run.batch)?.edge_id;
+        if (group.edgeStart !== null && (!Number.isSafeInteger(edgeBefore) || !Number.isSafeInteger(edgeAfter) ||
+          edgeBefore < group.edgeStart || edgeAfter > group.edgeEnd || edgeBefore >= edgeAfter)) break;
+        const cut = first + beforeBoundary;
+        const failuresBefore = group.failed === 0 ? 0 : beforeBoundary;
+        cohort.push({
+          ...group, last: cut - 1, rawEnd: rawCut - 1, edgeEnd: edgeBefore, failed: failuresBefore,
+        }, {
+          ...group, batch: batch + 1, phaseStart: prior + beforeBoundary, first: cut, rawStart: rawCut,
+          edgeStart: edgeAfter, failed: group.failed - failuresBefore,
+        });
+      }
+      acceptedRuns++;
     }
-    if (cohort.length !== proposed.length) {
+    if (acceptedRuns !== proposed.length) {
       if (rejected) rejected.batchChanged += population();
       continue;
     }

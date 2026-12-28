@@ -1,7 +1,8 @@
 import { safeJsonParse } from '../utils';
 import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION } from './reference-witnesses';
 
-export type GroupContact = readonly [kind: 'name' | 'lower-name' | 'qualified' | 'node' | 'graph-file' | 'source' | 'ambient' | 'framework', key: string];
+export type GroupContact = readonly [kind: 'name' | 'lower-name' | 'qualified' | 'node' | 'graph-file' | 'source' | 'ambient' | 'framework' |
+  'python-module-file' | 'python-module-dir' | 'python-root-head' | 'python-folder-suffix', key: string];
 
 function validRelative(file: string): boolean {
   return !!file && !file.startsWith('/') && !file.includes('\\') && !file.includes('\0') &&
@@ -25,6 +26,7 @@ export function witnessedGroupContacts(serialized: string,
   let tsSelector: boolean | undefined;
   let pythonScope = false;
   let pythonLayout = false;
+  let pythonRoots = false;
   let readsImports = false;
   let frameworkNoopOrder: string[] | undefined;
   let resolvedFrameworkOrder: string | undefined;
@@ -91,6 +93,28 @@ export function witnessedGroupContacts(serialized: string,
       case 'getPythonModuleLayout':
         if (language !== 'python' || pythonLayout || args.length !== 0) return undefined;
         pythonLayout = true;
+        break;
+      case 'pythonSearchRoots':
+        if (language !== 'python' || pythonRoots || args.length !== 0) return undefined;
+        // The group verifier compares the current roots and reach, including
+        // changes caused by build and tool configs outside the indexed files.
+        pythonRoots = true;
+        break;
+      case 'pythonModuleFile':
+      case 'pythonPackageInit':
+      case 'pythonModuleDirectory':
+      case 'pythonFolderSuffix': {
+        if (language !== 'python' || args.length !== 1 || typeof first !== 'string' || !validRelative(first) ||
+          (probe[1] !== FALSE && probe[1] !== TRUE)) return undefined;
+        if (method === 'pythonPackageInit' && first.split('/').at(-1) !== '__init__.py') return undefined;
+        const kind = method === 'pythonModuleDirectory' ? 'python-module-dir' :
+          method === 'pythonFolderSuffix' ? 'python-folder-suffix' : 'python-module-file';
+        contacts.push([kind, first]);
+        break;
+      }
+      case 'pythonRootHeads':
+        if (language !== 'python' || args.length !== 1 || typeof first !== 'string' || !/^\w+$/.test(first)) return undefined;
+        contacts.push(['python-root-head', first]);
         break;
       case 'plainJavaScriptScope':
         if (language !== 'javascript' || plainJavaScript || args.length !== 0 || probe[1] !== TRUE) return undefined;

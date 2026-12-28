@@ -101,7 +101,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
   const checkMethods = ['readFile', 'getFileLines', 'scanFile', 'fileContains', 'getImportMappings', 'getReExports', 'frameworkOrder',
     'frameworkClaim', 'frameworkNoopOrder', 'ambientInputs', 'getGoPackageDir',
     'plainTypeScriptScope', 'filteredTypeScriptScope', 'plainJavaScriptScope', 'plainPythonScope', 'getWorkspacePackages',
-    'getPythonModuleLayout'];
+    'getPythonModuleLayout', 'pythonSearchRoots'];
   // Fresh resolution drains prerequisites first and reads each phase by
   // raw ID. Use the actual producers so post-extract edits to pending refs
   // cannot turn a raw extraction count into an incorrect phase rank.

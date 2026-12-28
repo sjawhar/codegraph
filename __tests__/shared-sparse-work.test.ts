@@ -335,7 +335,24 @@ it('keeps a real Go source cohort whole across the production resolver batch bou
       } finally { connection.db.close(); }
     }
   } finally { fresh.close(); }
-});
+  fs.unlinkSync(getDatabasePath(checkoutRoot));
+
+  write('a.go', 'package cohort\nfunc ahead() { target(); target() }\n');
+  const shifted = await replayOverlay({ ...options, changed: ['a.go', 'side.go'],
+    verificationInputs: snapshot(checkoutRoot).inputs });
+  await index(checkoutRoot, false);
+  const shiftedFresh = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true }).db;
+  const shiftedOverlay = createDatabase(shifted.stageDbPath, { readOnly: true }).db;
+  try {
+    attachBase(shiftedOverlay, baseDbPath);
+    expect(graphRows(shiftedOverlay)).toEqual(graphRows(shiftedFresh));
+  } finally {
+    shiftedFresh.close();
+    shiftedOverlay.close();
+  }
+  expect(shifted.replayWork.groupReferencesAdmitted).toBe(calls);
+  expect(shifted.replayWork.rawReferencesVisited).toBeLessThan(10);
+}, 60_000);
 
 it('retains dependent groups when only prerequisite batches shift', async () => {
   const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-prerequisite-shift-'));

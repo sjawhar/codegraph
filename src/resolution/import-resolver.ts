@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
-import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
+import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport, type ObservePythonLookup, type PythonLookupProbe } from './types';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
 import { extractLocalExportAliases } from './alias-binding';
@@ -623,12 +623,20 @@ interface PythonModuleIndex {
    * (a regular package or module shadows a namespace portion). Memoised so a
    * large monorepo pays for the scan once per name, not once per reference.
    */
-  headsByName: Map<string, { concrete: string[]; namespace: string[] }>;
+  headsByName: Map<string, PythonRootHeads>;
+}
+
+interface PythonRootHeads {
+  concrete: string[];
+  namespace: string[];
+  fingerprint?: string;
 }
 
 export interface PythonModuleLayout {
   readonly index: PythonModuleIndex;
   readonly folderSuffixes: ReadonlySet<string>;
+  readonly rootsFingerprint: string;
+  /** Whole-layout fingerprint used by version 6 witnesses. */
   readonly fingerprint: string;
 }
 
@@ -714,10 +722,17 @@ export function getPythonModuleLayout(context: ResolutionContext): PythonModuleL
   if (layout) return layout;
   let index: PythonModuleIndex | undefined;
   let folderSuffixes: ReadonlySet<string> | undefined;
+  let rootsFingerprint: string | undefined;
   let fingerprint: string | undefined;
   layout = {
     get index() { return index ??= buildPythonModuleIndex(context); },
     get folderSuffixes() { return folderSuffixes ??= buildProjectFolderSuffixes(context); },
+    get rootsFingerprint() {
+      const { projectRoots, localRoots } = this.index;
+      return rootsFingerprint ??= crypto.createHash('sha256').update(JSON.stringify([
+        [...projectRoots].sort(), [...localRoots.keys()].sort().map(root => [root, localRoots.get(root)]),
+      ])).digest('hex');
+    },
     get fingerprint() {
       if (fingerprint !== undefined) return fingerprint;
       const { files, packageDirs, dirs, projectRoots, localRoots } = this.index;
@@ -736,8 +751,44 @@ export function getPythonModuleLayout(context: ResolutionContext): PythonModuleL
   return layout;
 }
 
-function pythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
-  return (context.getPythonModuleLayout?.() ?? getPythonModuleLayout(context)).index;
+function pythonLayoutFor(context: ResolutionContext): PythonModuleLayout {
+  return context.getPythonModuleLayout?.() ?? getPythonModuleLayout(context);
+}
+
+/** Replay the same path-only lookup that the exact resolver observed. */
+export function readPythonLookup(context: ResolutionContext, probe: PythonLookupProbe, args: unknown[]): boolean | string | undefined {
+  if (probe === 'pythonSearchRoots') return args.length === 0 ? getPythonModuleLayout(context).rootsFingerprint : undefined;
+  const [key] = args;
+  if (args.length !== 1 || typeof key !== 'string') return undefined;
+  const layout = getPythonModuleLayout(context);
+  switch (probe) {
+    case 'pythonModuleFile': return layout.index.files.has(key);
+    case 'pythonPackageInit': {
+      const dir = parentDir(key);
+      return key === joinRel(dir, '__init__.py') ? layout.index.packageDirs.has(dir) : undefined;
+    }
+    case 'pythonModuleDirectory': return layout.index.dirs.has(key);
+    case 'pythonRootHeads': return pythonRootHeadsFingerprint(pythonRootHeads(key, layout.index));
+    case 'pythonFolderSuffix': return layout.folderSuffixes.has(key);
+  }
+}
+
+function pythonModuleFile(file: string, index: PythonModuleIndex, observe?: ObservePythonLookup): boolean {
+  const present = index.files.has(file);
+  observe?.('pythonModuleFile', [file], present);
+  return present;
+}
+
+function pythonPackageDirectory(dir: string, index: PythonModuleIndex, observe?: ObservePythonLookup): boolean {
+  const present = index.packageDirs.has(dir);
+  observe?.('pythonPackageInit', [joinRel(dir, '__init__.py')], present);
+  return present;
+}
+
+function pythonModuleDirectory(dir: string, index: PythonModuleIndex, observe?: ObservePythonLookup): boolean {
+  const present = index.dirs.has(dir);
+  observe?.('pythonModuleDirectory', [dir], present);
+  return present;
 }
 
 function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
@@ -1114,10 +1165,10 @@ let lastIniTables: { content: string; tables: Array<[string, string]> } | null =
  * regular package `base/__init__.py` beats a module `base.py`; a bare
  * directory (a namespace portion) has no file of its own.
  */
-function pythonModuleAt(base: string, index: PythonModuleIndex): string | null {
+function pythonModuleAt(base: string, index: PythonModuleIndex, observe?: ObservePythonLookup): string | null {
   const init = joinRel(base, '__init__.py');
-  if (index.files.has(init)) return init;
-  return index.files.has(`${base}.py`) ? `${base}.py` : null;
+  if (pythonModuleFile(init, index, observe)) return init;
+  return pythonModuleFile(`${base}.py`, index, observe) ? `${base}.py` : null;
 }
 
 /**
@@ -1127,15 +1178,15 @@ function pythonModuleAt(base: string, index: PythonModuleIndex): string | null {
  * (`pkg/sub.py` with no `pkg/sub/__init__.py`) ends the walk, and
  * `pkg.sub.x` does not exist even if `pkg/sub/x.py` does.
  */
-function pythonModuleUnder(root: string, relPath: string, index: PythonModuleIndex): string | null {
+function pythonModuleUnder(root: string, relPath: string, index: PythonModuleIndex, observe?: ObservePythonLookup): string | null {
   const parts = relPath.split('/');
   let base = root;
   for (let i = 0; i < parts.length - 1; i++) {
     base = joinRel(base, parts[i]!);
-    if (index.files.has(joinRel(base, '__init__.py'))) continue;
-    if (index.files.has(`${base}.py`) || !index.dirs.has(base)) return null;
+    if (pythonModuleFile(joinRel(base, '__init__.py'), index, observe)) continue;
+    if (pythonModuleFile(`${base}.py`, index, observe) || !pythonModuleDirectory(base, index, observe)) return null;
   }
-  return pythonModuleAt(joinRel(root, relPath), index);
+  return pythonModuleAt(joinRel(root, relPath), index, observe);
 }
 
 /** How `root` provides the top-level name `head`: concretely, as a namespace portion, or not at all. */
@@ -1146,7 +1197,7 @@ function pythonHeadKind(root: string, head: string, index: PythonModuleIndex): '
 }
 
 /** Every root (project or local) providing the top-level name `head`, by kind. */
-function pythonRootHeads(head: string, index: PythonModuleIndex): { concrete: string[]; namespace: string[] } {
+function pythonRootHeads(head: string, index: PythonModuleIndex): PythonRootHeads {
   let heads = index.headsByName.get(head);
   if (!heads) {
     heads = { concrete: [], namespace: [] };
@@ -1157,6 +1208,14 @@ function pythonRootHeads(head: string, index: PythonModuleIndex): { concrete: st
     index.headsByName.set(head, heads);
   }
   return heads;
+}
+
+function pythonRootHeadsFingerprint(heads: PythonRootHeads): string {
+  // Uniqueness and reach decide the answer. Keep root iteration order for the
+  // solver and leave it out of the proof when membership stays the same.
+  return heads.fingerprint ??= crypto.createHash('sha256').update(JSON.stringify([
+    [...heads.concrete].sort(), [...heads.namespace].sort(),
+  ])).digest('hex');
 }
 
 /**
@@ -1172,7 +1231,9 @@ function resolvePythonModule(
   context: ResolutionContext
 ): string | null {
   if (!/^\.*[\w.]*$/.test(specifier) || specifier === '') return null;
-  const index = pythonModuleIndex(context);
+  const layout = pythonLayoutFor(context);
+  const { index } = layout;
+  const observe = context.observePythonLookup;
   const importerDir = parentDir(fromFile.replace(/\\/g, '/'));
 
   // Relative: leading dots are package levels (one dot = the importer's own
@@ -1184,19 +1245,20 @@ function resolvePythonModule(
       // Python refuses to climb out of the top-level package ("attempted
       // relative import beyond top-level package"). Only a regular package
       // proves where the top is; a namespace package's boundary is unknown.
-      if (index.packageDirs.has(base) && !index.packageDirs.has(parentDir(base))) return null;
+      if (pythonPackageDirectory(base, index, observe) && !pythonPackageDirectory(parentDir(base), index, observe)) return null;
       if (!base) return null;
       base = parentDir(base);
     }
     const rest = specifier.slice(dots);
-    if (rest) return pythonModuleUnder(base, rest.replace(/\./g, '/'), index);
+    if (rest) return pythonModuleUnder(base, rest.replace(/\./g, '/'), index, observe);
     // `from . import x` — the package itself, i.e. its `__init__.py`.
     const init = joinRel(base, '__init__.py');
-    return index.files.has(init) ? init : null;
+    return pythonModuleFile(init, index, observe) ? init : null;
   }
 
   const relPath = specifier.replace(/\./g, '/');
   const head = specifier.split('.')[0]!;
+  observe?.('pythonSearchRoots', [], layout.rootsFingerprint);
 
   // Roots that contain the importer, nearest first — the ones Python would
   // search for this file before any other.
@@ -1205,8 +1267,8 @@ function resolvePythonModule(
     const isRoot =
       index.projectRoots.has(dir) ||
       index.localRoots.has(dir) ||
-      (!index.packageDirs.has(dir) &&
-        (dir === importerDir || importerDir === joinRel(dir, head) || importerDir.startsWith(`${joinRel(dir, head)}/`)));
+      ((dir === importerDir || importerDir === joinRel(dir, head) || importerDir.startsWith(`${joinRel(dir, head)}/`)) &&
+        !pythonPackageDirectory(dir, index, observe));
     if (isRoot) containing.push(dir);
   }
 
@@ -1215,9 +1277,9 @@ function resolvePythonModule(
   // module but not the rest of the path, Python stops there too.
   let headIsLocal = false;
   for (const root of containing) {
-    const hit = pythonModuleUnder(root, relPath, index);
+    const hit = pythonModuleUnder(root, relPath, index, observe);
     if (hit) return hit;
-    if (pythonHeadKind(root, head, index) === 'concrete') headIsLocal = true;
+    if (pythonModuleAt(joinRel(root, head), index, observe)) headIsLocal = true;
   }
   if (headIsLocal) return null;
 
@@ -1225,22 +1287,23 @@ function resolvePythonModule(
   // `sys.path` would rank them: a root holding `head` concretely shadows any
   // namespace portion, and either way the answer must be unambiguous.
   const heads = pythonRootHeads(head, index);
+  observe?.('pythonRootHeads', [head], pythonRootHeadsFingerprint(heads));
   const reaches = (root: string): boolean =>
     !containing.includes(root) &&
     (index.projectRoots.has(root) || isWithin(importerDir, index.localRoots.get(root)!));
   const concrete = heads.concrete.filter(reaches);
   if (concrete.length > 0) {
-    return concrete.length === 1 ? pythonModuleUnder(concrete[0]!, relPath, index) : null;
+    return concrete.length === 1 ? pythonModuleUnder(concrete[0]!, relPath, index, observe) : null;
   }
   let found: string | null = null;
   for (const root of heads.namespace) {
     if (!reaches(root)) continue;
-    const hit = pythonModuleUnder(root, relPath, index);
+    const hit = pythonModuleUnder(root, relPath, index, observe);
     if (!hit) continue;
     if (found !== null && found !== hit) return null;
     found = hit;
   }
-  return found ?? pythonModuleOfScript(specifier, relPath, fromFile, importerDir, index, context);
+  return found ?? pythonModuleOfScript(specifier, relPath, fromFile, importerDir, index, context, observe);
 }
 
 /**
@@ -1264,7 +1327,8 @@ function pythonModuleOfScript(
   fromFile: string,
   importerDir: string,
   index: PythonModuleIndex,
-  context: ResolutionContext
+  context: ResolutionContext,
+  observe?: ObservePythonLookup,
 ): string | null {
   if (PYTHON_STDLIB_MODULES.has(specifier.split('.')[0]!)) return null;
   const taken = importsFrom(context.getImportMappings(fromFile, 'python'), specifier)
@@ -1272,8 +1336,8 @@ function pythonModuleOfScript(
     .map((imp) => imp.exportedName);
   if (taken.length === 0) return null;
   for (let dir = importerDir; dir; dir = parentDir(dir)) {
-    if (dir !== importerDir && index.packageDirs.has(dir)) continue;
-    const file = pythonModuleUnder(dir, relPath, index);
+    if (dir !== importerDir && pythonPackageDirectory(dir, index, observe)) continue;
+    const file = pythonModuleUnder(dir, relPath, index, observe);
     if (!file || importsFrom(context.getImportMappings(file, 'python'), specifier).length > 0) continue;
     const defined = new Set(context.getNodesInFile(file).filter(isPythonModuleLevelDef).map((n) => n.name));
     if (taken.every((name) => defined.has(name))) return file;
@@ -1361,7 +1425,7 @@ export function pythonScriptModuleScope(
   context: ResolutionContext,
   editedFiles: string[]
 ): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
-  const index = pythonModuleIndex(context);
+  const { index } = pythonLayoutFor(context);
   const targetFiles: string[] = [];
   const moduleLeaves: string[] = [];
   for (const raw of editedFiles) {
@@ -1401,7 +1465,7 @@ export function pythonPackageImporters(
   context: ResolutionContext,
   initFiles: string[]
 ): Map<string, Map<string, string | null>> {
-  const index = pythonModuleIndex(context);
+  const { index } = pythonLayoutFor(context);
   const packages = new Set(initFiles.map((f) => f.replace(/\\/g, '/')));
   const out = new Map<string, Map<string, string | null>>();
   const bindingNow = (imp: ImportMapping, file: string): string | null => {
@@ -5239,10 +5303,16 @@ function pythonImportBindingTail(ref: UnresolvedRef, context: ResolutionContext)
  */
 function isProjectPythonModule(source: string, context: ResolutionContext): boolean {
   if (source.startsWith('.')) return true;
-  const folders = (context.getPythonModuleLayout?.() ?? getPythonModuleLayout(context)).folderSuffixes;
+  const { folderSuffixes } = pythonLayoutFor(context);
+  const observe = context.observePythonLookup;
+  const hasFolder = (suffix: string): boolean => {
+    const present = folderSuffixes.has(suffix);
+    observe?.('pythonFolderSuffix', [suffix], present);
+    return present;
+  };
   const modulePath = source.replace(/\./g, '/');
   const slash = modulePath.lastIndexOf('/');
-  return folders.has(modulePath) || (slash > 0 && folders.has(modulePath.slice(0, slash)));
+  return hasFolder(modulePath) || (slash > 0 && hasFolder(modulePath.slice(0, slash)));
 }
 
 /**

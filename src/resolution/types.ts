@@ -7,6 +7,22 @@
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
 import type { PythonModuleLayout } from './import-resolver';
 
+const PYTHON_LOOKUP_PROBES = {
+  pythonSearchRoots: true,
+  pythonModuleFile: true,
+  pythonPackageInit: true,
+  pythonModuleDirectory: true,
+  pythonRootHeads: true,
+  pythonFolderSuffix: true,
+};
+export type PythonLookupProbe = keyof typeof PYTHON_LOOKUP_PROBES;
+
+export function isPythonLookupProbe(method: string): method is PythonLookupProbe {
+  return Object.hasOwn(PYTHON_LOOKUP_PROBES, method);
+}
+
+export type ObservePythonLookup = (probe: PythonLookupProbe, args: [] | [string], answer: boolean | string) => void;
+
 /**
  * An unresolved reference from extraction
  */
@@ -167,8 +183,9 @@ export interface ResolutionContext {
   observeAbsolutePhpInclude?(fromFile: string, target: string, resolved: string | null): void;
   /** Get all files */
   getAllFiles(): string[];
-  /** The shared Python module-layout reads for a witnessed resolution pass. */
+  /** Share the exact Python layout while witnessing only the lookups an attempt makes. */
   getPythonModuleLayout?(): PythonModuleLayout;
+  observePythonLookup?: ObservePythonLookup;
   /** Get nodes by lowercase name (O(1) lookup for fuzzy matching) */
   getNodesByLowerName(lowerName: string): Node[];
   /**

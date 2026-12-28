@@ -20,6 +20,7 @@ import {
   isSupertypeTarget,
   isInheritanceRef,
   isImportableKind,
+  isPythonLookupProbe,
   CPP_DEFINE_SIGNATURE,
 } from './types';
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
@@ -79,7 +80,7 @@ import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcom
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
 import { safeJsonParse } from '../utils';
 import type { ResolutionProducers } from '../shared/resolution-producers';
-import { resolvePhpIncludePath } from './import-resolver';
+import { readPythonLookup, resolvePhpIncludePath } from './import-resolver';
 
 function snapshotFrameworkResult(result: ResolvedRef | null): unknown {
   return result && { ...result, original: { ...result.original, rowId: undefined } };
@@ -2960,7 +2961,7 @@ export class ReferenceResolver {
 
   verifyReferenceGroupProbe(probe: string, expected: string): boolean {
     const parsed = safeJsonParse<[string, unknown[]] | null>(probe, null);
-    if (!Array.isArray(parsed) || parsed.length !== 2 || !Array.isArray(parsed[1])) return false;
+    if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== 'string' || !Array.isArray(parsed[1])) return false;
     const [method, args] = parsed;
     let result: unknown;
     switch (method) {
@@ -3021,7 +3022,9 @@ export class ReferenceResolver {
         break;
       }
       default:
-        return false;
+        if (!isPythonLookupProbe(method)) return false;
+        result = readPythonLookup(this.context, method, args);
+        if (result === undefined) return false;
     }
     return fingerprintReferenceProbe(result) === expected;
   }
@@ -3088,6 +3091,7 @@ export class ReferenceResolver {
               ? snapshotFrameworkResult(framework.resolve(ref, effective)) : undefined;
           }
           default: {
+            if (isPythonLookupProbe(method)) return plainPython ? readPythonLookup(base, method, args) : undefined;
             const inBase = method.startsWith('base:');
             const key = (inBase ? method.slice(5) : method) as keyof ResolutionContext;
             const operation = (inBase ? base : effective)[key] as ((...args: unknown[]) => unknown) | undefined;

@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { ReferenceResolver } from '../src/resolution';
 import { attachBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
@@ -112,8 +113,12 @@ async function expectFreshRows(checkout: SharedCheckout, expected: Record<string
     expect(result).toMatchObject({ success: true, filesErrored: 0 });
     expect(result.filesIndexed).toBeGreaterThan(0);
   } finally { fresh.close(); }
-  const { db } = createDatabase(getDatabasePath(checkout.root), { readOnly: true });
-  try { expect(expected).toEqual(graphRows(db)); } finally { db.close(); }
+  const oracle = getDatabasePath(checkout.root);
+  const { db } = createDatabase(oracle, { readOnly: true });
+  try { expect(expected).toEqual(graphRows(db)); } finally {
+    db.close();
+    fs.unlinkSync(oracle);
+  }
 }
 
 async function expectFreshGraph(checkout: SharedCheckout, generation: string, priorDifferences: number) {
@@ -226,14 +231,21 @@ async function pythonReferenceWork(count: number) {
   });
   // Reuse statistics omit missed witnesses. Observe the real lookup entry point.
   const lookups = vi.spyOn(ReferenceWitnesses.prototype, 'reuse');
+  const groupChecks = vi.spyOn(ReferenceResolver.prototype, 'verifyReferenceGroupProbe');
   let witnessLookups: number;
   let backgroundWitnessLookups: number;
+  let backgroundSourceChecks: number;
   try {
     expect(await syncShared(checkout)).toBe(generation);
     witnessLookups = lookups.mock.calls.length;
     backgroundWitnessLookups = lookups.mock.calls.filter(([ref]) => ref.filePath.startsWith('stable_client_')).length;
+    backgroundSourceChecks = groupChecks.mock.calls.filter(([probe]) => {
+      const [method, [file]] = JSON.parse(probe) as [string, string[]];
+      return (method === 'readFile' || method === 'getFileLines') && file?.startsWith('stable_client_');
+    }).length;
   } finally {
     lookups.mockRestore();
+    groupChecks.mockRestore();
     observer.mockRestore();
   }
 
@@ -266,7 +278,7 @@ async function pythonReferenceWork(count: number) {
   expect(referenceReuse.resolved).toBeGreaterThanOrEqual(affectedKeys.length);
   return {
     affectedKeys, backgroundRefs, rawVisits: replayWork.rawReferencesVisited,
-    exactAttempts: referenceReuse.resolved, witnessLookups, backgroundWitnessLookups,
+    exactAttempts: referenceReuse.resolved, witnessLookups, backgroundWitnessLookups, backgroundSourceChecks,
   };
 }
 
@@ -281,6 +293,39 @@ test.runIf(process.platform === 'linux')('shared sync work stays flat when unrel
   expect.soft(large.witnessLookups, 'witness lookups by shared sync').toBe(small.witnessLookups);
   expect.soft(small.backgroundWitnessLookups, 'witness lookups for unrelated Python calls in the small checkout').toBe(0);
   expect.soft(large.backgroundWitnessLookups, 'witness lookups for unrelated Python calls in the large checkout').toBe(0);
+  expect.soft(small.backgroundSourceChecks, 'group text probes for verified unchanged Python sources').toBe(0);
+  expect.soft(large.backgroundSourceChecks, 'group text probes after the unrelated Python population grows').toBe(0);
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('shared sync distinguishes an unrelated Python module from a shadowing package', async () => {
+  const { checkout, generation } = await fixture(0, 'independent files', {
+    'client.py': 'import provider\n\ndef call_provider():\n    return provider.action()\n',
+    'provider.py': 'def action():\n    return 1\n',
+  });
+  const inspectProvider = (differences: number, target: string) => inspectOverlay(checkout, generation, differences, db => {
+    expect(pythonTargets(db, 'client.py', 'imports').map(row => row.target)).toEqual([target]);
+    return graphRows(db);
+  });
+  inspectProvider(0, 'provider.py');
+
+  const lookups = vi.spyOn(ReferenceWitnesses.prototype, 'reuse');
+  let unrelatedLookups: string[];
+  try {
+    write(checkout.root, 'unrelated_module.py', 'def standalone():\n    return 2\n');
+    expect(await syncShared(checkout)).toBe(generation);
+    unrelatedLookups = lookups.mock.calls.flatMap(([ref]) => ref.filePath === 'client.py' ? [ref.referenceName] : []);
+  } finally { lookups.mockRestore(); }
+  await expectFreshRows(checkout, inspectProvider(1, 'provider.py'));
+
+  fs.mkdirSync(path.join(checkout.root, 'provider'));
+  write(checkout.root, 'provider/__init__.py', 'def other():\n    return 3\n');
+  expect(await syncShared(checkout)).toBe(generation);
+  await expectFreshRows(checkout, inspectProvider(2, 'provider/__init__.py'));
+
+  fs.unlinkSync(path.join(checkout.root, 'provider', '__init__.py'));
+  expect(await syncShared(checkout)).toBe(generation);
+  await expectFreshRows(checkout, inspectProvider(1, 'provider.py'));
+  expect(unrelatedLookups).toEqual([]);
 }, 60_000);
 
 test.runIf(process.platform === 'linux')('shared sync parses only the new edit with 100 prior overlay differences', async () => {
