@@ -2997,6 +2997,10 @@ function constantEventName(expr: string, file: string, ctx: ResolutionContext, m
   return value;
 }
 
+const RN_LISTENER_EXTENSIONS: Readonly<Record<string, true>> = {
+  '.js': true, '.jsx': true, '.ts': true, '.tsx': true, '.mjs': true, '.cjs': true,
+};
+
 async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
   const constants = new Map<string, string | null>();
@@ -3008,6 +3012,13 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
 
   for (const file of ctx.getAllFiles()) {
     if ((++scannedFiles & 15) === 0) await onYield();
+    const extension = file.slice(file.lastIndexOf('.'));
+    const objc = extension === '.m' || extension === '.mm';
+    const swift = extension === '.swift';
+    const jvm = extension === '.java' || extension === '.kt';
+    const listener = Object.hasOwn(RN_LISTENER_EXTENSIONS, extension);
+    if (!objc && !swift && !jvm && !listener) continue;
+
     const content = ctx.readFile(file);
     if (!content) continue;
 
@@ -3023,7 +3034,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
 
     // ObjC side: `sendEventWithName:@"X"` only fires inside `.m`/`.mm`
     // files (RCTEventEmitter subclasses).
-    if (file.endsWith('.m') || file.endsWith('.mm')) {
+    if (objc) {
       RN_OBJC_SEND_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = RN_OBJC_SEND_RE.exec(content))) {
@@ -3037,7 +3048,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
     }
 
     // Swift side: same RCTEventEmitter method, parens/named-args syntax.
-    if (file.endsWith('.swift')) {
+    if (swift) {
       RN_SWIFT_SEND_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = RN_SWIFT_SEND_RE.exec(content))) {
@@ -3058,7 +3069,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
     // `sendEvent(ctx, "X", body)` wrapper. (We pattern-match anywhere in the
     // file; the JS in-language path uses a separate emitter object pattern and
     // is already handled by eventEmitterEdges.)
-    if (file.endsWith('.java') || file.endsWith('.kt')) {
+    if (jvm) {
       let m: RegExpExecArray | null;
       RN_JVM_EMIT_RE.lastIndex = 0;
       while ((m = RN_JVM_EMIT_RE.exec(content))) {
@@ -3081,14 +3092,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
     // files so a native file's `addListener:` (the ObjC method) doesn't
     // get mistaken for a JS subscription — they're entirely different
     // things despite sharing a name.
-    if (
-      file.endsWith('.js') ||
-      file.endsWith('.jsx') ||
-      file.endsWith('.ts') ||
-      file.endsWith('.tsx') ||
-      file.endsWith('.mjs') ||
-      file.endsWith('.cjs')
-    ) {
+    if (listener) {
       // Match BOTH the named-handler form (`.addListener('x', fn)`) and
       // an unnamed-handler form (`.addListener('x', listener)` where
       // `listener` is a parameter — common in RN wrapper APIs like
