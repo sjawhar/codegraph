@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'node:url';
-import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { ExtractionSelection } from '../extraction';
 import type { Language } from '../types';
 import { columns } from './replay-facts';
@@ -46,20 +46,27 @@ export function replayExtractionSelection(
   if (!previousOverlayPath) return { onFileStored };
 
   attachImmutablePriorOverlay(db, previousOverlayPath);
-  if (!hasProof(db, 'prior_overlay')) return { onFileStored };
-
-  const lookup = db.prepare(`SELECT p.*, f.node_count FROM prior_overlay.${EXTRACTION_RECEIPT} p
-    JOIN prior_overlay.raw_files f ON f.path = p.path
-    WHERE p.path = ? AND p.digest = ? AND p.signature = ?`);
-  const copyFile = db.prepare(`INSERT INTO main.files
-    (path, content_hash, language, size, modified_at, indexed_at, node_count, errors, generated)
-    SELECT path, content_hash, language, size, ?, ?, node_count, errors, generated
-    FROM prior_overlay.raw_files WHERE path = ?`);
-  const copyFacts = FACTS.map(table => {
-    const fields = columns(db, table).filter(name => table === 'nodes' || name !== 'id').join(', ');
-    return db.prepare(`INSERT INTO main.${table} (${fields}) SELECT ${fields} FROM prior_overlay.raw_${table}
-      WHERE rowid > ? AND rowid <= ? ORDER BY rowid`);
-  });
+  let lookup: SqliteStatement;
+  let copyFile: SqliteStatement;
+  let copyFacts: SqliteStatement[];
+  try {
+    if (!hasProof(db, 'prior_overlay')) return { onFileStored };
+    lookup = db.prepare(`SELECT ${BOUNDS.map(name => `p.${name}`).join(', ')}, f.node_count
+      FROM prior_overlay.${EXTRACTION_RECEIPT} p JOIN prior_overlay.raw_files f ON f.path = p.path
+      WHERE p.path = ? AND p.digest = ? AND p.signature = ?`);
+    copyFile = db.prepare(`INSERT INTO main.files
+      (path, content_hash, language, size, modified_at, indexed_at, node_count, errors, generated)
+      SELECT path, content_hash, language, size, ?, ?, node_count, errors, generated
+      FROM prior_overlay.raw_files WHERE path = ?`);
+    copyFacts = FACTS.map(table => {
+      const fields = columns(db, table).filter(name => table === 'nodes' || name !== 'id').join(', ');
+      return db.prepare(`INSERT INTO main.${table} (${fields}) SELECT ${fields} FROM prior_overlay.raw_${table}
+        WHERE rowid > ? AND rowid <= ? ORDER BY rowid`);
+    });
+  } catch {
+    // An incompatible optional receipt leaves every file eligible for parsing.
+    return { onFileStored };
+  }
   const reuseFile: ExtractionSelection['reuseFile'] = (file, language, stats) => {
     const digest = differing.has(file) ? digests.get(file) : undefined;
     if (digest === undefined) return undefined;

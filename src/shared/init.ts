@@ -11,12 +11,13 @@ import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry }
 import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
 import { startSharedPhase } from './phases';
 import { replayOverlay, verifyReplayWitnesses } from './replay';
-import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
+import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta, type InputDifference } from './snapshot';
 import { engineId, generationDirectory, openSharedIndex, META, newest, overlayPath, readFailure, readManifest,
   readRefusalMarker, refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
 import type { InputWitness } from './witnesses';
 
 const STAGING_OWNER = '.shared-overlay-staging';
+const OVERLAY_INPUT_DIFFERENCES = 'shared_overlay_input_differences_v1';
 
 function hasOverlay(overlay: string): boolean {
   try {
@@ -109,9 +110,31 @@ function prepareOverlay(checkout: SharedCheckout, generation: string, base: stri
   return { manifest, delta, differences, replay };
 }
 
+function compareOverlayInputs(current: readonly InputDifference[], previous: string | undefined) {
+  if (previous === undefined) return undefined;
+  let rows: unknown;
+  try { rows = JSON.parse(previous); } catch { return undefined; }
+  if (!Array.isArray(rows)) return undefined;
+  const before = new Map<string, string | null>();
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' ||
+        (row[1] !== null && typeof row[1] !== 'string') || before.has(row[0])) return undefined;
+    before.set(row[0], row[1]);
+  }
+  let comparisons = before.size;
+  const paths: string[] = [];
+  for (const [file, digest] of current) {
+    if (!before.has(file)) comparisons++;
+    if (before.get(file) !== digest) paths.push(file);
+    before.delete(file);
+  }
+  for (const file of before.keys()) paths.push(file);
+  return { paths, comparisons };
+}
+
 async function publishOverlay(
   checkout: SharedCheckout, overlay: string, base: string, prepared: PreparedOverlay,
-  previousOverlayPath?: string,
+  previousOverlayPath?: string, previousInputDifferences?: string,
 ): Promise<void> {
   const { manifest, delta, differences, replay } = prepared;
   const local = path.dirname(overlay);
@@ -122,11 +145,16 @@ async function publishOverlay(
     let witnesses: InputWitness[] | undefined;
     let replayPaths: readonly string[] | undefined;
     if (replay) {
+      const discovery = compareOverlayInputs(delta.inputDifferences,
+        previousOverlayPath ? previousInputDifferences : '[]');
+      const added = new Set(delta.added);
       const result = await replayOverlay({
         checkoutRoot: checkout.root, baseDbPath: base, added: delta.added, changed: delta.changed,
         deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
         reuseSourceScan: true,
         previousOverlayPath,
+        discovery,
+        onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
       });
       stagedDb = result.stageDbPath;
       witnesses = result.witnesses;
@@ -156,6 +184,7 @@ async function publishOverlay(
         if (replay) {
           verifyOverlayReferences(db);
           put.run(SHARED_HAS_DELTA_KEY, '1', Date.now());
+          put.run(OVERLAY_INPUT_DIFFERENCES, JSON.stringify(delta.inputDifferences), Date.now());
         }
       })();
       db.exec('DETACH DATABASE base');
@@ -283,7 +312,9 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       const hasDelta = connection.getDb().prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
         .get(SHARED_HAS_DELTA_KEY) !== undefined;
       if (prepared.replay || hasDelta) {
-        await publishOverlay(checkout, overlay, base, prepared, hasDelta ? overlay : undefined);
+        const previous = hasDelta ? connection.getDb().prepare('SELECT value FROM main.project_metadata WHERE key = ?')
+          .get(OVERLAY_INPUT_DIFFERENCES)?.value : undefined;
+        await publishOverlay(checkout, overlay, base, prepared, hasDelta ? overlay : undefined, previous);
         return generation;
       }
     } finally { connection.close(); }

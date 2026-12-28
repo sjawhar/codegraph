@@ -22,6 +22,7 @@ export interface ReplayWork {
   readonly groupRejections: GroupRejections;
   affectedReferences?: { postingsVisited: number; producers: number; fallback: AffectedReferenceFallback | null };
   overlayAffectedReferences?: OverlayReferenceSeekWork;
+  affectedExecution?: { result: 'used'; producers: number } | { result: 'fallback'; reason: string };
   rawEdgeGroupsAdmitted: number;
   rawReferencePopulation: number;
   rawReferencesVisited: number;

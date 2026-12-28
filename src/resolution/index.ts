@@ -2947,6 +2947,11 @@ export class ReferenceResolver {
         (!framework.crossFileNodes || framework.name === 'react'));
   }
 
+  canExecuteAffectedReferences(): boolean {
+    return this.canAdmitReferenceGroups() &&
+      this.frameworks.every(framework => !framework.postExtract && !framework.crossFileNodes);
+  }
+
   private plainPythonScope(): boolean {
     return this.frameworksFor('python').length === 0 && this.manualMockNames() === null;
   }

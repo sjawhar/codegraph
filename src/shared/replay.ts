@@ -22,7 +22,8 @@ import { ReplayGroupAdmission } from './replay-reference-groups';
 import { registerSourceReceiptCheck } from './reference-source-receipts';
 import { ReplayReferences, type ReplayReferenceWrites } from './replay-references';
 import { replayGoFuncFieldSynthesis } from './go-func-field-replay';
-import { OverlayReferenceCapture, seekPreviousOverlayReferences } from './overlay-reference-dependencies';
+import { OverlayReferenceCapture } from './overlay-reference-dependencies';
+import { planAffectedExecution, sealAffectedExecution, type AffectedExecution, type PriorInputDiscovery } from './replay-affected-references';
 
 export interface ReplayOverlayOptions {
   checkoutRoot: string;
@@ -35,6 +36,8 @@ export interface ReplayOverlayOptions {
   reuseSourceScan?: boolean;
   /** The published overlay on this base, under the checkout lock and base lease. */
   previousOverlayPath?: string;
+  discovery?: PriorInputDiscovery;
+  onlyAddedInputs?: boolean;
   onParse?: (file: string) => void;
   forceExactReplay?: boolean;
   measureReplayWork?: boolean;
@@ -109,6 +112,8 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     const groups = work.grouped ? new ReplayGroupAdmission(work) : undefined;
     if (groups) registerSourceReceiptCheck(db, digests);
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, extractedQueries, checks);
+    const discoveredPaths = new Set(options.discovery?.paths);
+    let extractionChangedOutsideDiscovery = false;
     let scanned: string[] = [];
     try {
       const baseFiles = new Map<string, { language: Language; signature: string }>();
@@ -136,7 +141,10 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
           try { verify(file, bytes, true, stats.size); }
           catch (error) { verificationError ??= error; throw error; }
         },
-        onParse: options.onParse,
+        onParse: (file) => {
+          if (options.previousOverlayPath && !discoveredPaths.has(file)) extractionChangedOutsideDiscovery = true;
+          options.onParse?.(file);
+        },
       });
       if (verificationError !== undefined) throw verificationError;
       if (!result.success || result.filesErrored > 0 || result.filesIndexed + result.filesSkipped !== result.filesDiscovered) {
@@ -164,10 +172,20 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
     const references = new ReplayReferences(logicalDb, work, groups);
     const overlayCapture = options.forceExactReplay ? undefined
       : new OverlayReferenceCapture(logicalDb, ref => references.overlayInput(ref));
-    if (work.grouped && work.measured && options.previousOverlayPath) {
-      attachImmutablePriorOverlay(db, options.previousOverlayPath);
-      try { work.overlayAffectedReferences = seekPreviousOverlayReferences(logicalDb); }
-      finally { db.exec('DETACH DATABASE prior_overlay'); }
+    const hasPrior = options.previousOverlayPath !== undefined;
+    const batchSize = 5000;
+    let affected: AffectedExecution | undefined;
+    if (work.grouped && (options.discovery || hasPrior)) {
+      if (hasPrior) attachImmutablePriorOverlay(db, options.previousOverlayPath!);
+      try {
+        affected = planAffectedExecution(logicalDb, work, options.discovery, hasPrior,
+          options.onlyAddedInputs === true && !extractionChangedOutsideDiscovery && options.changed.length === 0 &&
+          options.deleted.length === 0 && changed.size === options.added.length, batchSize, scanned);
+      } catch {
+        work.affectedExecution = { result: 'fallback', reason: 'unreadable-execution-proof' };
+      } finally {
+        if (hasPrior) db.exec('DETACH DATABASE prior_overlay');
+      }
     }
     const queries = new QueryBuilder(logicalDb, false, true);
     phases?.checkpoint('raw');
@@ -190,18 +208,28 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       undefined,
       phases,
       (canStream, appended) => {
+        if (affected) {
+          if (canStream && appended.length === 0 && resolver.canExecuteAffectedReferences()) {
+            postExtractReferencesStreamed = true;
+            return references.prepareAffected(affected, group => admitReplayReferenceGroup(logicalDb, group));
+          }
+          work.affectedExecution = { result: 'fallback', reason: 'post-extract-or-resolver-scope' };
+        }
         // Keep the exact control physical when a hook mutates the pending set.
         const stream = canStream && !(options.forceExactReplay && appended.length > 0);
         const feed = references.prepare(stream, stream && groups && resolver.canAdmitReferenceGroups() ? {
-          batchSize: 5000,
+          batchSize,
           verify: (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected),
           admit: (group) => admitReplayReferenceGroup(logicalDb, group),
-          hasPriorOverlay: options.previousOverlayPath !== undefined,
+          hasPriorOverlay: hasPrior,
         } : undefined, appended);
         postExtractReferencesStreamed = feed !== undefined;
         return feed;
       },
     );
+    if (work.affectedExecution?.result === 'used') {
+      sealAffectedExecution(logicalDb, work.affectedExecution.producers, referenceWitnesses.stats.reused);
+    }
     finishReferences(undefined, { ...referenceWitnesses.stats, ...references.writes,
       ...(referenceBatchPopulation === undefined ? {} : { referenceBatchPopulation }),
       rawReferencePopulation: work.rawReferencePopulation,
@@ -218,6 +246,11 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       ...(work.overlayAffectedReferences ? {
         overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers,
+      } : {}),
+      ...(work.affectedExecution ? {
+        affectedExecution: Number(work.affectedExecution.result === 'used'),
+        overlayReferencePathsCompared: work.overlayAffectedReferences?.pathsCompared ?? 0,
+        overlayReferencePathsVisited: work.overlayAffectedReferences?.pathsVisited ?? 0,
       } : {}),
       goFuncFieldReused: Number(work.goFuncField.result === 'reused'),
       goFuncFieldChecks: work.goFuncField.checks,

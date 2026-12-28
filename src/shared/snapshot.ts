@@ -11,6 +11,7 @@ import { git } from './config';
 import { SharedIndexError, type BaseManifest } from './store';
 
 export type InputFile = readonly [path: string, digest: string];
+export type InputDifference = readonly [path: string, digest: string | null];
 
 export function firstDifferentInput(base: readonly InputFile[], checkout: readonly InputFile[]): string | undefined {
   for (let i = 0; i < Math.max(base.length, checkout.length); i++) {
@@ -54,6 +55,7 @@ export interface CheckoutDelta {
   changed: string[];
   deleted: string[];
   nonIndexed: string[];
+  inputDifferences: InputDifference[];
 }
 
 export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta {
@@ -81,13 +83,20 @@ export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta
   }
 
   const before = new Map(base.inputs);
+  const inputDifferences: InputDifference[] = [];
   // Git can miss files with racy stat data or assume-unchanged, and can report
   // index edits whose worktree bytes already match the base.
   for (const [file, digest] of current.inputs) {
-    if (before.get(file) !== digest) candidates.set(file, true);
+    if (before.get(file) !== digest) {
+      candidates.set(file, true);
+      inputDifferences.push([file, digest]);
+    }
     before.delete(file);
   }
-  for (const file of before.keys()) candidates.set(file, true);
+  for (const file of before.keys()) {
+    candidates.set(file, true);
+    inputDifferences.push([file, null]);
+  }
 
   const baseFiles = new Map<string, BaseIndexedFile>();
   for (const file of base.files) {
@@ -98,7 +107,7 @@ export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta
     if (!baseFiles.has(file) && !candidates.has(file)) candidates.set(file, false);
   }
 
-  const delta: CheckoutDelta = { snapshot: current, added: [], changed: [], deleted: [], nonIndexed: [] };
+  const delta: CheckoutDelta = { snapshot: current, added: [], changed: [], deleted: [], nonIndexed: [], inputDifferences };
   for (const file of [...candidates.keys()].sort()) {
     const prior = baseFiles.get(file);
     const size = indexed.get(file);

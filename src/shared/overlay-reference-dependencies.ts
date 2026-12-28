@@ -23,7 +23,9 @@ interface OverlayReferenceProducer {
 export interface OverlayReferenceSeekWork {
   postingsVisited: number;
   producers: number;
-  fallback: 'missing-overlay-proof' | 'incomplete-overlay-proof';
+  pathsCompared?: number;
+  pathsVisited?: number;
+  fallback: 'missing-overlay-proof' | 'incomplete-overlay-proof' | 'missing-changed-paths';
 }
 
 interface OverlayReferenceSeek extends Omit<OverlayReferenceSeekWork, 'producers'> {
@@ -100,10 +102,24 @@ export class OverlayReferenceCapture implements ReplayWitnessCapture {
 
 type OverlaySchema = 'main' | 'prior_overlay';
 
-function hasOverlayReferenceProof(db: SqliteDatabase, schema: OverlaySchema): boolean {
-  const tables = db.prepare(`SELECT count(*) AS n FROM ${schema}.sqlite_schema WHERE type = 'table'
-    AND name IN ('overlay_reference_proof', 'overlay_reference_producers', 'overlay_reference_posting', ?)`);
-  return tables.get(EXTRACTION_RECEIPT).n === 4 &&
+export function hasOverlayReferenceProof(db: SqliteDatabase, schema: OverlaySchema): boolean {
+  const info = (table: string) => db.prepare(`PRAGMA ${schema}.table_info(${table})`).all();
+  const hasColumns = (table: string, names: readonly string[]) => {
+    const fields = info(table);
+    return names.every(name => fields.some(field => field.name === name));
+  };
+  const hasKey = (table: string, names: readonly string[]) => {
+    const key = info(table).filter(field => field.pk > 0).sort((a, b) => a.pk - b.pk);
+    return key.length === names.length && names.every((name, index) => key[index]!.name === name);
+  };
+  return hasKey('overlay_reference_proof', ['version']) &&
+    hasKey('overlay_reference_producers', ['id']) &&
+    hasColumns('overlay_reference_producers', ['path', 'base_raw_id', 'extraction_ordinal', 'target_node_id']) &&
+    hasKey('overlay_reference_posting', ['kind', 'key', 'producer_id']) &&
+    hasKey(EXTRACTION_RECEIPT, ['path']) &&
+    hasColumns(EXTRACTION_RECEIPT, ['digest', 'signature', 'unresolved_refs_through', 'unresolved_refs_after',
+      'nodes_after', 'nodes_through']) &&
+    hasKey('raw_nodes', ['raw_order']) && hasColumns('raw_nodes', ['id', 'name', 'qualified_name']) &&
     db.prepare(`SELECT 1 FROM ${schema}.overlay_reference_proof WHERE version = 1`).get() !== undefined;
 }
 
@@ -145,37 +161,23 @@ export function seekOverlayReferenceProducers(
   return { postingsVisited, producers: [...selected.values()], fallback: 'incomplete-overlay-proof' };
 }
 
-export function seekPreviousOverlayReferences(db: SqliteDatabase): OverlayReferenceSeekWork {
-  if (!hasOverlayReferenceProof(db, 'prior_overlay') || !db.prepare(`SELECT 1 FROM main.sqlite_schema
-    WHERE type = 'table' AND name = ?`).get(EXTRACTION_RECEIPT)) {
-    return { postingsVisited: 0, producers: 0, fallback: 'missing-overlay-proof' };
-  }
-  const changes = db.prepare(`WITH paths AS MATERIALIZED (
-    SELECT f.path FROM main.raw_files f
-    LEFT JOIN main.${EXTRACTION_RECEIPT} n ON n.path = f.path
-    LEFT JOIN prior_overlay.${EXTRACTION_RECEIPT} o ON o.path = f.path
-    WHERE n.digest IS NULL OR o.digest IS NULL OR n.digest IS NOT o.digest OR n.signature IS NOT o.signature
-    UNION SELECT f.path FROM prior_overlay.raw_files f WHERE NOT EXISTS (SELECT 1 FROM main.raw_files n WHERE n.path = f.path)
-    UNION SELECT m.path FROM main.mask_path m WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path o WHERE o.path = m.path)
-    UNION SELECT m.path FROM prior_overlay.mask_path m WHERE NOT EXISTS (SELECT 1 FROM main.mask_path n WHERE n.path = m.path)
-  ), changed_nodes AS MATERIALIZED (
+export function overlayReferenceContacts(db: SqliteDatabase, paths: readonly string[], hasPrior: boolean): GroupContact[] {
+  const localNodes = (schema: OverlaySchema) => `
     SELECT n.id, n.name, n.qualified_name FROM paths p
-    CROSS JOIN main.${EXTRACTION_RECEIPT} r ON r.path = p.path
-    CROSS JOIN main.raw_nodes n ON n.raw_order > r.nodes_after AND n.raw_order <= r.nodes_through
-    UNION ALL SELECT n.id, n.name, n.qualified_name FROM paths p
-    CROSS JOIN prior_overlay.${EXTRACTION_RECEIPT} r ON r.path = p.path
-    CROSS JOIN prior_overlay.raw_nodes n ON n.raw_order > r.nodes_after AND n.raw_order <= r.nodes_through
+    CROSS JOIN ${schema}.${EXTRACTION_RECEIPT} r ON r.path = p.path
+    CROSS JOIN ${schema}.raw_nodes n ON n.raw_order > r.nodes_after AND n.raw_order <= r.nodes_through`;
+  const changes = db.prepare(`WITH paths AS MATERIALIZED (
+    SELECT value AS path FROM json_each(?)
+  ), changed_nodes AS MATERIALIZED (
+    ${localNodes('main')}
+    ${hasPrior ? `UNION ALL ${localNodes('prior_overlay')}` : ''}
     UNION ALL SELECT n.id, n.name, n.qualified_name FROM paths p
     CROSS JOIN base.nodes n INDEXED BY idx_nodes_file_path ON n.file_path = p.path
   ) SELECT 'source' AS kind, path AS key FROM paths
-    UNION SELECT 'graph-file', path FROM paths
-    UNION SELECT 'name', name FROM changed_nodes
-    UNION SELECT 'lower-name', lower(name) FROM changed_nodes
-    UNION SELECT 'qualified', qualified_name FROM changed_nodes
-    UNION SELECT 'node', id FROM changed_nodes`);
-  function* contacts(): IterableIterator<GroupContact> {
-    for (const { kind, key } of changes.iterate()) yield [kind, key];
-  }
-  const { postingsVisited, producers, fallback } = seekOverlayReferenceProducers(db, contacts(), 'prior_overlay');
-  return { postingsVisited, producers: producers.length, fallback };
+  UNION SELECT 'graph-file', path FROM paths
+  UNION SELECT 'name', name FROM changed_nodes
+  UNION SELECT 'lower-name', lower(name) FROM changed_nodes
+  UNION SELECT 'qualified', qualified_name FROM changed_nodes
+  UNION SELECT 'node', id FROM changed_nodes`);
+  return changes.all(JSON.stringify(paths)).map(({ kind, key }) => [kind, key]);
 }

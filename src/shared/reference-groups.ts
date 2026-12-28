@@ -13,6 +13,7 @@ interface Occurrence {
   phase?: ReferencePhase;
   eligible: boolean;
   failed?: boolean;
+  keyedFailure?: boolean;
 }
 
 interface PositionClosure {
@@ -71,6 +72,29 @@ function appendClosure(ranges: RawRange[], first: number, last: number): void {
   const previous = ranges.at(-1);
   if (previous && previous.last + 1 >= first) previous.last = last;
   else ranges.push({ first, last });
+}
+
+function isKeyedFailure(probes: readonly [string, string][], path: string): boolean {
+  return probes.every(([probe]) => {
+    const [method, args] = JSON.parse(probe) as [string, unknown[]];
+    switch (method) {
+      case 'knownName':
+      case 'isAbsentName':
+      case 'getNodesByName':
+      case 'getNodeById':
+      case 'nodeById':
+      case 'frameworkClaim':
+        return true;
+      case 'readFile':
+      case 'getFileLines':
+      case 'scanFile':
+      case 'fileContains':
+      case 'getImportMappings':
+        return args[0] === path;
+      default:
+        return false;
+    }
+  });
 }
 
 /** Seal phase runs closed over edge positions, indexed by their common file proof. */
@@ -164,6 +188,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
     };
   };
   const phases = { prerequisite: phaseCursor('prerequisite'), dependent: phaseCursor('dependent') };
+  let keyedFailures = 0;
   // The synchronous transaction helper cannot span a yield; the private
   // builder keeps these proof rows in one transaction while yielding to the watchdog.
   db.exec('BEGIN');
@@ -204,7 +229,8 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         if (!owned) return exact;
         const contacts = witnessedGroupContacts(fact.probes, language, fact.outcome === 'resolved');
         if (!contacts) return exact;
-        const probes = (JSON.parse(fact.probes) as [string, string][]).filter(([probe]) => {
+        const trace = JSON.parse(fact.probes) as [string, string][];
+        const probes = trace.filter(([probe]) => {
           const [method] = JSON.parse(probe) as [string];
           // Plain JavaScript and Python prove the registry empty for every name.
           if ((language === 'javascript' || python) && (method === 'frameworkOrder' || method === 'frameworkClaim')) return false;
@@ -216,7 +242,10 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         if (fact.outcome === 'failed') {
           const tail = fact.name_tail ?? referenceNameTail(fact.reference_name, fact.reference_kind);
           contacts.push(['node', fact.source]);
-          return failures.get(path, fact.id, tail) ? { ...exact, eligible: true, contacts, probes, failed: true } : exact;
+          if (!failures.get(path, fact.id, tail)) return exact;
+          const keyedFailure = language === 'go' && fact.reference_kind === 'calls' &&
+            fact.batch === 0 && isKeyedFailure(trace, path);
+          return { ...exact, eligible: true, contacts, probes, failed: true, keyedFailure };
         }
         if (fact.outcome !== 'resolved') return exact;
         const admitted: number[] = [];
@@ -297,6 +326,9 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         if (failed !== 0 && failed !== last - first + 1) failureRanks.push([firstRaw, prefix]);
       }
       for (const record of records) putGroup.run(...record);
+      for (const { first, last } of runs) {
+        for (let i = first; i <= last; i++) if (candidates[i]!.keyedFailure) keyedFailures++;
+      }
       for (const { contact: [kind, key], ranges } of contacts.values()) {
         putContact.run(kind, key, path);
         for (const { first, last } of ranges) putContactRange.run(kind, key, path, first, last);
@@ -345,6 +377,25 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
       ['INSERT', 'DELETE', 'UPDATE'].map(op => `CREATE TRIGGER reference_coverage_${table}_${op.toLowerCase()}
         AFTER ${op} ON ${table} BEGIN DELETE FROM reference_producer_coverage; END;`)).join('\n')}
   `);
+  // One dependent batch whose base outcomes can be restored by ID without
+  // reading its unaffected payloads or verifying per-producer witnesses.
+  db.exec(`CREATE TABLE reference_keyed_failure_batch (
+      version INTEGER PRIMARY KEY, population INTEGER NOT NULL, ordered_paths TEXT NOT NULL
+    );
+    ${['INSERT', 'DELETE', 'UPDATE'].map(op => `CREATE TRIGGER reference_keyed_failure_${op.toLowerCase()}
+      AFTER ${op} ON unresolved_refs BEGIN DELETE FROM reference_keyed_failure_batch; END;`).join('\n')}`);
+  if (keyedFailures > 0) db.prepare(`INSERT INTO reference_keyed_failure_batch
+    WITH file_runs AS (
+      SELECT file_path, min(id) AS first, max(id) AS last FROM raw_unresolved_refs GROUP BY file_path
+    )
+    SELECT 2, @population, (SELECT json_group_array(file_path ORDER BY first) FROM file_runs) WHERE
+      (SELECT count(*) FROM raw_unresolved_refs) = @population AND
+      (SELECT min(id) FROM raw_unresolved_refs) = 1 AND (SELECT max(id) FROM raw_unresolved_refs) = @population AND
+      (SELECT sum(last - first + 1) FROM file_runs) = @population AND
+      (SELECT count(*) FROM unresolved_refs) = @population AND
+      EXISTS (SELECT 1 FROM reference_producer_coverage WHERE population = @population AND covered = @population) AND
+      NOT EXISTS (SELECT 1 FROM resolution_post_extract_refs) AND
+      NOT EXISTS (SELECT 1 FROM resolution_post_extract_removed)`).run({ population: keyedFailures });
   // A base is sealed read-only. Mutation tests and offline maintenance must
   // not leave a trusted group after REPLACE, which can suppress DELETE triggers.
   db.exec(`CREATE TRIGGER reference_group_witness_deleted AFTER DELETE ON reference_witness BEGIN

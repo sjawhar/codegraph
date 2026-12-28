@@ -7,6 +7,7 @@ import { safeJsonParse } from '../utils';
 import { columns, PREREQUISITE_REFERENCES, type ReplayWork } from './replay-facts';
 import { hasReplayReferenceGroups, planReplayReferenceGroups, type ReplayGroupAdmission, type ReplayReferenceGroup } from './replay-reference-groups';
 import type { OverlayReferenceInput } from './overlay-reference-dependencies';
+import type { AffectedExecution } from './replay-affected-references';
 
 export interface ReplayReferenceWindow {
   rows: UnresolvedReference[];
@@ -43,6 +44,15 @@ interface ReferenceFileRun {
 }
 
 const REFERENCE_FIELDS = 'from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language';
+
+function referenceFromRow(row: Record<string, unknown>): UnresolvedReference {
+  return {
+    rowId: row.id as number, fromNodeId: row.from_node_id as string, referenceName: row.reference_name as string,
+    referenceKind: row.reference_kind as EdgeKind, line: row.line as number, column: row.col as number,
+    filePath: row.file_path as string, language: row.language as Language,
+    candidates: row.candidates ? safeJsonParse<string[] | undefined>(row.candidates as string, undefined) : undefined,
+  };
+}
 
 /** Dense raw IDs already encode the within-file order; keep only a file offset. */
 function denseOrder(db: SqliteDatabase, admission: ReplayGroupAdmission, sealed: boolean, work?: ReplayWork) {
@@ -240,6 +250,83 @@ export class ReplayReferences {
     if (this.work?.measured) this.work.tempReferencesWritten += refs.length;
   }
 
+  prepareAffected(
+    { population, selected }: AffectedExecution, admit: (group: ReplayReferenceGroup) => void,
+  ): ReplayReferenceFeed {
+    const db = this.db;
+    const groups: ReplayReferenceGroup[] = [];
+    const retainRange = (first: number, last: number) => {
+      if (first <= last) groups.push({ first, last, rawStart: first, rawEnd: last, phase: 'dependent',
+        phaseStart: first - 1, batch: 0, failed: last - first + 1, edgeStart: null, edgeEnd: null });
+    };
+    let first = 1;
+    for (const { rawId } of selected) {
+      retainRange(first, rawId - 1);
+      first = rawId + 1;
+    }
+    retainRange(first, population);
+    if (!this.admission!.prepare(groups)) throw new Error('Overlapping affected replay ranges');
+    if (this.work) {
+      this.work.rawReferencePopulation = population;
+      this.work.affectedExecution = { result: 'used', producers: selected.length };
+    }
+    this.reserveReferenceIds(population);
+    const visit = this.work?.measured ? 'replay_raw_reference_visit(id)' : 'id';
+    const byOccurrence = db.prepare(`SELECT ${visit} AS id, ${REFERENCE_FIELDS}
+      FROM base.raw_unresolved_refs INDEXED BY raw_unresolved_refs_file WHERE file_path = ? AND id = ?`);
+    const identities = new Map(selected.map(({ path, rawId }) => [rawId, { path, rawId, local: false }]));
+    this.observedInput = id => identities.get(id);
+    const put = db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
+      SELECT id, ${REFERENCE_FIELDS}, ?, ? FROM base.raw_unresolved_refs INDEXED BY raw_unresolved_refs_file
+      WHERE file_path = ? AND id = ?`);
+    const baseFailure = db.prepare('SELECT name_tail FROM base.unresolved_refs WHERE id = ?');
+    const nameLookup = db.prepare('SELECT 1 FROM nodes WHERE name = ? LIMIT 1');
+    const read = (after: number, limit: number, prerequisites: boolean) => {
+      if (prerequisites || after >= population) return [];
+      return selected.filter(({ rawId }) => rawId > after).slice(0, limit).map(({ path, rawId }) => {
+        const row = byOccurrence.get(path, rawId);
+        if (!row) throw new Error('An affected producer lost its source occurrence');
+        return referenceFromRow(row);
+      });
+    };
+    return {
+      total: population,
+      read,
+      readWindow: (after, limit, prerequisites) => {
+        if (prerequisites || after >= population) return { rows: [], groups: [], population: 0, cursor: after };
+        if (after !== 0 || limit < population) throw new Error('An affected reference window crossed its fresh batch');
+        return { rows: read(after, limit, false), groups, population, cursor: population };
+      },
+      hasNodeName: name => nameLookup.get(name) !== undefined,
+      admit,
+      persist: db.transaction((unresolved, deferred) => {
+        let inserted = 0;
+        for (const ref of unresolved) {
+          const id = ref.rowId!;
+          const pending = deferred.has(id);
+          const tail = pending ? '' : ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind);
+          if (!pending && baseFailure.get(id)?.name_tail === tail && this.admission!.retainReference(id, id)) {
+            this.writes.retainedFailed++;
+          } else {
+            if (put.run(pending ? 'pending' : 'failed', tail, ref.filePath, id).changes !== 1) {
+              throw new Error('An affected producer lost its source occurrence');
+            }
+            inserted++;
+          }
+        }
+        this.writes.inserted += inserted;
+        return inserted;
+      }),
+      writes: this.writes,
+    };
+  }
+
+  private reserveReferenceIds(total: number): void {
+    this.db.prepare(`INSERT INTO main.sqlite_sequence (name, seq) SELECT 'unresolved_refs', ?
+      WHERE NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = 'unresolved_refs')`).run(total);
+    this.db.prepare(`UPDATE main.sqlite_sequence SET seq = max(seq, ?) WHERE name = 'unresolved_refs'`).run(total);
+  }
+
   prepare(canStream: boolean, groupProof?: {
     batchSize: number;
     verify: (probe: string, digest: string) => boolean;
@@ -291,9 +378,7 @@ export class ReplayReferences {
     const total = this.total + appended.length;
     // Later flow repairs may insert rows without explicit IDs; reserve every
     // streamed ordinal, including those represented only by an activated row.
-    db.prepare(`INSERT INTO main.sqlite_sequence (name, seq) SELECT 'unresolved_refs', ?
-      WHERE NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = 'unresolved_refs')`).run(total);
-    db.prepare(`UPDATE main.sqlite_sequence SET seq = max(seq, ?) WHERE name = 'unresolved_refs'`).run(total);
+    this.reserveReferenceIds(total);
     const retain = dense ? undefined : db.prepare(`INSERT OR IGNORE INTO temp.replay_retained_ref (base_id, replay_id)
       SELECT b.id, r.id FROM temp.replay_ref_input r JOIN base.unresolved_refs b ON b.id = r.base_hint
       WHERE r.id = ? AND ${sameFailedReference}`);
@@ -333,12 +418,7 @@ export class ReplayReferences {
       if (suffixBatch && last >= postExtractStart! && rows.length < limit) {
         for (const row of suffixBatch.all(after, last, Number(prerequisites), limit - rows.length)) rows.push(row);
       }
-      return rows.map((row): UnresolvedReference => ({
-          rowId: row.id as number, fromNodeId: row.from_node_id as string, referenceName: row.reference_name as string,
-          referenceKind: row.reference_kind as EdgeKind, line: row.line as number, column: row.col as number,
-          filePath: row.file_path as string, language: row.language as Language,
-          candidates: row.candidates ? safeJsonParse<string[] | undefined>(row.candidates as string, undefined) : undefined,
-        }));
+      return rows.map(referenceFromRow);
     };
     // When at most one batch's worth remains exact, seek the names it asks for.
     const indexedName = groupProof && planned !== 0 && total - planned <= groupProof.batchSize
