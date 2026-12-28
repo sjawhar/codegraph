@@ -80,19 +80,22 @@ it.each([0, 128])('seeks original edge competitors with %i unrelated attempts', 
       ('target', 'function', 'target', 'target', 'target.ts', 'typescript', 1, 4, 0, 1, 0)`);
     const query = new QueryBuilder(db);
     const producers = new ResolutionProducers(db);
-    const edge = { source: 'caller', target: 'target', kind: 'calls' } as const;
-    producers.recordEdges('prerequisite', 0, [3], [{ ...edge, metadata: { witness: 'first' } }], query);
+    const edge = { source: 'caller', target: 'target', kind: 'calls', column: 9 } as const;
+    // Give the phases separate batch ranks to test phase precedence directly.
+    producers.recordEdges('prerequisite', 8, [3], [{ ...edge, metadata: { witness: 'first' }, provenance: 'scip' }], query);
     producers.recordEdges('dependent', 1, [1, 2, 4], [
-      { ...edge, line: -1, metadata: { witness: 'second' } },
-      { ...edge, line: 5, metadata: { witness: 'unchanged' } },
-      { ...edge, target: 'missing', metadata: { witness: 'missing endpoint' } },
+      { ...edge, line: -1, metadata: { witness: 'second' }, provenance: 'heuristic' },
+      { ...edge, line: 5, metadata: { witness: 'unchanged' }, provenance: 'tree-sitter' },
+      { ...edge, target: 'missing', metadata: { witness: 'missing endpoint' }, provenance: 'heuristic' },
     ], query);
     const noise = Array.from({ length: unrelated }, (_, i) => ({ ...edge, line: i + 20 }));
     producers.recordEdges('dependent', 2, noise.map((_, i) => i + 10), noise, query);
+    const duplicates = Array.from({ length: unrelated }, () => edge);
+    producers.recordEdges('dependent', 3, duplicates.map((_, i) => i + unrelated + 10), duplicates, query);
     // A later pass can change the visible identity under the same edge ID.
     db.exec('UPDATE edges SET line = 4 WHERE line IS NULL');
     producers.seal();
-    expect(db.prepare('SELECT count(*) AS total FROM resolution_edge_admission').get()?.total).toBe(unrelated + 4);
+    expect(db.prepare('SELECT count(*) AS total FROM resolution_edge_admission').get()?.total).toBe(2 * unrelated + 4);
     base.close();
 
     const reader = replay.getDb();
@@ -102,22 +105,37 @@ it.each([0, 128])('seeks original edge competitors with %i unrelated attempts', 
     const statements = prepare.mock.calls.map(([sql]) => sql);
     prepare.mockRestore();
     expect(candidates).toBeDefined();
-    const picked = (key: Edge) => candidates!(key).map(({ rawId, line, metadata, outcome }) =>
-      ({ rawId, line, metadata: metadata === null ? null : JSON.parse(metadata).witness, outcome }));
-    expect(picked(edge)).toEqual([
-      { rawId: 3, line: null, metadata: 'first', outcome: 'inserted' },
-      { rawId: 1, line: -1, metadata: 'second', outcome: 'duplicate' },
+    const picked = candidates!;
+    const original = picked(edge);
+    const edgeId = (line: number) => reader.prepare('SELECT id FROM base.edges WHERE line = ?').get(line)?.id;
+    expect(original).toHaveLength(unrelated + 2);
+    expect(original.slice(0, 2)).toEqual([
+      { ...edge, phase: 'prerequisite', batch: 8, attempt: 0, rawId: 3, baseEdgeId: edgeId(4),
+        line: null, metadata: '{"witness":"first"}', provenance: 'scip', outcome: 'inserted' },
+      { ...edge, phase: 'dependent', batch: 1, attempt: 0, rawId: 1, baseEdgeId: edgeId(4),
+        line: -1, metadata: '{"witness":"second"}', provenance: 'heuristic', outcome: 'duplicate' },
     ]);
     expect(picked({ ...edge, line: 4 })).toEqual([]);
+    const indexSql = reader.prepare(`SELECT sql FROM base.sqlite_schema
+      WHERE name = 'resolution_admission_edge'`).get()?.sql;
+    const predicate = /\bWHERE\s+(.+)$/is.exec(indexSql)?.[1];
+    expect(predicate).toBeDefined();
+    const admissionsInBucket = reader.prepare(`SELECT count(*) AS total
+      FROM base.resolution_edge_admission INDEXED BY resolution_admission_edge
+      WHERE edge_id = (SELECT id FROM base.edges WHERE line = ?) AND (${predicate})`);
+    expect(admissionsInBucket.get(4)?.total).toBe(0);
+    expect(admissionsInBucket.get(5)?.total).toBe(1);
     expect(picked({ ...edge, line: 5 })).toEqual([
-      { rawId: 2, line: 5, metadata: 'unchanged', outcome: 'inserted' },
+      { ...edge, phase: 'dependent', batch: 1, attempt: 1, rawId: 2, baseEdgeId: edgeId(5),
+        line: 5, metadata: '{"witness":"unchanged"}', provenance: 'tree-sitter', outcome: 'inserted' },
     ]);
     expect(picked({ ...edge, target: 'missing' })).toEqual([
-      { rawId: 4, line: null, metadata: 'missing endpoint', outcome: 'missing-endpoint' },
+      { ...edge, target: 'missing', phase: 'dependent', batch: 1, attempt: 2, rawId: 4, baseEdgeId: null,
+        line: null, metadata: '{"witness":"missing endpoint"}', provenance: 'heuristic', outcome: 'missing-endpoint' },
     ]);
     const plan = statements.filter(sql => /FROM base\.edges/.test(sql))
       .flatMap(sql => reader.prepare(`EXPLAIN QUERY PLAN ${sql}`)
-        .all({ source: edge.source, target: edge.target, kind: edge.kind, line: -1, column: -1 }).map(row => row.detail));
+        .all({ ...edge, line: -1 }).map(row => row.detail));
     expect(plan).toContainEqual(expect.stringMatching(/SEARCH .* USING INDEX idx_edges_identity/));
     expect(plan).toContainEqual(expect.stringMatching(/SEARCH .* USING INDEX resolution_admission_edge/));
     expect(plan).toContainEqual(expect.stringMatching(/SEARCH .* USING INDEX resolution_exception_identity/));

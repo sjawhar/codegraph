@@ -35,14 +35,13 @@ export function prepareResolutionEdgeCandidateLookup(
       AND ${alias}.kind = @kind AND IFNULL(${alias}.line, -1) = @line AND IFNULL(${alias}.col, -1) = @column`;
     const admission = 'a.phase, a.batch, a.attempt, a.raw_id AS rawId, a.edge_id AS baseEdgeId, a.outcome';
     const rank = 'x.phase = a.phase AND x.batch = a.batch AND x.attempt = a.attempt';
-    // An exception owns the attempt's identity even when edge_id now points
-    // at a row with a different identity or no longer points at a row.
+    // Each arm's index contains only attempts with that original identity.
+    // An exception can retain its old edge_id after the visible row moves.
     const seek = db.prepare(`SELECT * FROM (
       SELECT ${admission}, ${columns('b')}
       FROM base.edges b INDEXED BY idx_edges_identity
       CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_edge ON a.edge_id = b.id
-      WHERE ${identity('b')}
-        AND NOT EXISTS (SELECT 1 FROM base.resolution_edge_exceptions x WHERE ${rank})
+      WHERE ${identity('b')} AND a.uses_final_edge = 1
       UNION ALL
       SELECT ${admission}, ${columns('x')}
       FROM base.resolution_edge_exceptions x INDEXED BY resolution_exception_identity
@@ -131,11 +130,10 @@ export class ResolutionProducers {
     this.db.exec(`
       CREATE TABLE resolution_producer_version (version INTEGER PRIMARY KEY);
       INSERT INTO resolution_producer_version VALUES (2);
-      CREATE TABLE resolution_edge_admission AS SELECT phase, batch, attempt, raw_id, outcome, edge_id
+      CREATE TABLE resolution_edge_admission AS SELECT phase, batch, attempt, raw_id, outcome, edge_id, 1 AS uses_final_edge
         FROM temp.resolution_edge_producers;
       CREATE UNIQUE INDEX resolution_admission_rank ON resolution_edge_admission(phase, batch, attempt);
       CREATE INDEX resolution_admission_reference ON resolution_edge_admission(raw_id, phase, batch, attempt);
-      CREATE INDEX resolution_admission_edge ON resolution_edge_admission(edge_id) WHERE edge_id IS NOT NULL;
       CREATE TABLE resolution_edge_exceptions AS SELECT p.phase, p.batch, p.attempt,
           p.source, p.target, p.kind, p.metadata, p.line, p.col, p.provenance
         FROM temp.resolution_edge_producers p LEFT JOIN main.edges b ON b.id = p.edge_id
@@ -144,6 +142,9 @@ export class ResolutionProducers {
           OR b.provenance IS NOT p.provenance;
       CREATE UNIQUE INDEX resolution_exception_rank ON resolution_edge_exceptions(phase, batch, attempt);
       CREATE INDEX resolution_exception_identity ON resolution_edge_exceptions(source, target, kind, IFNULL(line, -1), IFNULL(col, -1));
+      UPDATE resolution_edge_admission AS a SET uses_final_edge = 0
+        FROM resolution_edge_exceptions AS x WHERE x.phase = a.phase AND x.batch = a.batch AND x.attempt = a.attempt;
+      CREATE INDEX resolution_admission_edge ON resolution_edge_admission(edge_id) WHERE uses_final_edge = 1;
       DROP TABLE temp.resolution_edge_producers;
     `);
   }
