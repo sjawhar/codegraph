@@ -170,7 +170,7 @@ export function witnessedGroupContacts(serialized: string,
         resolvedFrameworkOrder = probe[1];
         break;
       case 'frameworkClaim':
-        if (first !== language || language !== 'go' && probe[1] !== FALSE) return undefined;
+        if (first !== language || typeof second !== 'string' || args.length !== 2 || probe[1] !== FALSE) return undefined;
         break;
       case 'frameworkResult':
         // The Go fallback has no direct filesystem or edge reads. Its

@@ -2940,7 +2940,7 @@ export class ReferenceResolver {
 
   canAdmitReferenceGroups(): boolean {
     return this.referenceWitnesses?.canReuse === true &&
-      this.frameworksFor('go').every(({ name }) => name === 'go') &&
+      this.frameworksFor('go').every(framework => framework === goResolver && framework.claimsReference === undefined) &&
       this.frameworks.every(framework => (!framework.postExtract || framework.name === 'express' || framework.name === 'react') &&
         (!framework.crossFileNodes || framework.name === 'react'));
   }

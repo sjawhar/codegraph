@@ -161,7 +161,8 @@ test.runIf(process.platform === 'linux').each(['one file', 'independent files'] 
 test.runIf(process.platform === 'linux')('shared sync keeps unrelated occurrences in a dependent Go file inherited', async () => {
   async function measure(count: number) {
     const before = Array.from({ length: count }, () => '  steadyTarget()');
-    const after = Array.from({ length: count }, () => '  unrelatedMissing()');
+    const missing = Array.from({ length: count }, (_, i) => `unrelatedMissing${String(i).padStart(3, '0')}`);
+    const after = missing.map(name => `  ${name}()`);
     const { checkout, generation, basePath } = await fixture(0, 'independent files', {
       'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
       'client.go': ['package contacts', 'func steadyTarget() {}', 'func reader() {',
@@ -174,7 +175,7 @@ test.runIf(process.platform === 'linux')('shared sync keeps unrelated occurrence
       expect(raw.all()).toEqual([
         { name: 'editedTarget', population: 1 },
         { name: 'steadyTarget', population: count },
-        { name: 'unrelatedMissing', population: count },
+        ...missing.map(name => ({ name, population: 1 })),
       ]);
       expect(base.prepare(`SELECT sum(population) AS population, sum(failed) AS failed FROM reference_group
         WHERE path = 'client.go'`).get()).toEqual({ population: 2 * count + 1, failed: count + 1 });
@@ -187,8 +188,19 @@ test.runIf(process.platform === 'linux')('shared sync keeps unrelated occurrence
       results.push(result);
       return result;
     });
+    const verify = vi.spyOn(ReferenceResolver.prototype, 'verifyReferenceGroupProbe');
+    let unrelatedClaims: number;
     write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
-    try { expect(await syncShared(checkout)).toBe(generation); } finally { observe.mockRestore(); }
+    try {
+      expect(await syncShared(checkout)).toBe(generation);
+      unrelatedClaims = verify.mock.calls.filter(([probe]) => {
+        const [method, [language, name]] = JSON.parse(probe) as [string, string[]];
+        return method === 'frameworkClaim' && language === 'go' && name?.startsWith('unrelatedMissing');
+      }).length;
+    } finally {
+      verify.mockRestore();
+      observe.mockRestore();
+    }
     const shared = inspectOverlay(checkout, generation, 1, db => {
       expect(db.prepare(`SELECT source.name AS source, target.name AS target FROM edges e
         JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
@@ -200,12 +212,13 @@ test.runIf(process.platform === 'linux')('shared sync keeps unrelated occurrence
     expect(results).toHaveLength(1);
     const { replayWork, referenceReuse } = results[0]!;
     expect(replayWork.groupRejections.contactChanged).toBeGreaterThan(0);
-    return { visits: replayWork.rawReferencesVisited, resolved: referenceReuse.resolved, reused: referenceReuse.reused };
+    return { visits: replayWork.rawReferencesVisited, resolved: referenceReuse.resolved, reused: referenceReuse.reused, unrelatedClaims };
   }
 
   const small = await measure(4);
   const large = await measure(128);
   expect(large).toEqual(small);
+  expect(large.unrelatedClaims).toBe(0);
 }, 60_000);
 
 function pythonTargets(db: SqliteDatabase, filePattern: string, kind = 'calls') {

@@ -28,9 +28,13 @@ it.each(receiptCases)('rechecks a changed Go package directory with %s', async (
     write('b/go.mod', 'module example.com/other\n\ngo 1.22\n');
     write('a/lib.go', 'package api\nfunc Handler() int { return 1 }\n');
     write('b/lib.go', 'package api\nfunc Handler() int { return 2 }\n');
+    const steadyCalls = 32;
     write('consumer.go', `package runs
 import api "example.com/lib"
 func register() { callback := api.Handler; _ = callback }
+func steadyTarget() {}
+func steadyCaller() {
+${'    steadyTarget()\n'.repeat(steadyCalls)}}
 `);
     const graph = await CodeGraph.init(checkoutRoot);
     try {
@@ -65,31 +69,37 @@ func register() { callback := api.Handler; _ = callback }
       }
       base.pragma('journal_mode = DELETE');
     } finally { base.close(); }
-    const value = (file: string) => {
+    const steadyEdges = `SELECT e.line, e.col FROM edges e JOIN nodes s ON s.id = e.source
+      JOIN nodes t ON t.id = e.target WHERE s.name = 'steadyCaller' AND t.name = 'steadyTarget' AND e.kind = 'calls'
+      ORDER BY e.line, e.col`;
+    const read = (file: string, sql: string) => {
       const db = createDatabase(file, { readOnly: true }).db;
-      try { attachBase(db, baseDbPath); return db.prepare(valueTarget).all(); }
+      try { attachBase(db, baseDbPath); return db.prepare(sql).all(); }
       finally { db.close(); }
     };
     const run = () => replayOverlay({ workArea, checkoutRoot, baseDbPath, added: ['other.go'], changed: [], deleted: [],
       verificationInputs: snapshot(checkoutRoot).inputs });
     write('other.go', 'package runs\nfunc unrelated() {}\n');
     const unchanged = await run();
-    expect(unchanged.replayWork.groupReferencesAdmitted).toBeGreaterThan(0);
-    expect(value(unchanged.stageDbPath)).toEqual([original]);
+    expect(unchanged.replayWork.groupReferencesAdmitted).toBe(steadyCalls + 1);
+    expect(read(unchanged.stageDbPath, valueTarget)).toEqual([original]);
 
     // Only package configuration changes; the grouped caller and both graph
     // endpoints retain their source files and IDs.
     write('a/go.mod', 'module example.com/other\n\ngo 1.22\n');
     write('b/go.mod', 'module example.com/lib\n\ngo 1.22\n');
     const retargeted = await run();
-    expect(retargeted.replayWork.groupReferencesAdmitted).toBeLessThan(unchanged.replayWork.groupReferencesAdmitted);
-    expect(value(retargeted.stageDbPath)).toEqual([{ source: original.source, file: 'b/lib.go' }]);
+    expect(read(retargeted.stageDbPath, valueTarget)).toEqual([{ source: original.source, file: 'b/lib.go' }]);
     const fresh = await CodeGraph.init(checkoutRoot);
     try { expect((await fresh.indexAll()).success).toBe(true); }
     finally { fresh.close(); }
     const oracle = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true }).db;
-    try { expect(oracle.prepare(valueTarget).all()).toEqual(value(retargeted.stageDbPath)); }
-    finally { oracle.close(); }
+    try {
+      expect(oracle.prepare(valueTarget).all()).toEqual(read(retargeted.stageDbPath, valueTarget));
+      expect(oracle.prepare(steadyEdges).all()).toHaveLength(steadyCalls);
+      expect(oracle.prepare(steadyEdges).all()).toEqual(read(retargeted.stageDbPath, steadyEdges));
+    } finally { oracle.close(); }
+    expect(retargeted.replayWork.groupReferencesAdmitted).toBe(steadyCalls);
   } finally {
     fs.rmSync(workArea, { recursive: true, force: true });
   }

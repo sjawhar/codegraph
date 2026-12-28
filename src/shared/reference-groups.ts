@@ -62,6 +62,17 @@ export function sourceClosedRuns(
   return runs;
 }
 
+interface RawRange {
+  first: number;
+  last: number;
+}
+
+function appendClosure(ranges: RawRange[], first: number, last: number): void {
+  const previous = ranges.at(-1);
+  if (previous && previous.last + 1 >= first) previous.last = last;
+  else ranges.push({ first, last });
+}
+
 /** Seal phase runs closed over edge positions, indexed by their common file proof. */
 export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeYield = createYielder()): Promise<void> {
   db.exec(`
@@ -84,6 +95,10 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
     CREATE TABLE reference_group_check (
       path TEXT NOT NULL, probe TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (path, probe)
     ) WITHOUT ROWID;
+    CREATE TABLE reference_group_check_range (
+      path TEXT NOT NULL, probe TEXT NOT NULL, digest TEXT NOT NULL, first_raw INTEGER NOT NULL, last_raw INTEGER NOT NULL,
+      PRIMARY KEY (path, probe, digest, first_raw)
+    ) WITHOUT ROWID;
     CREATE TABLE reference_group_witness (
       key TEXT PRIMARY KEY, path TEXT NOT NULL
     ) WITHOUT ROWID;
@@ -94,6 +109,7 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
   const putContactRange = db.prepare('INSERT INTO reference_group_contact_range VALUES (?, ?, ?, ?, ?)');
   const putFailureRank = db.prepare('INSERT INTO reference_group_failure_rank VALUES (?, ?)');
   const putCheck = db.prepare('INSERT OR IGNORE INTO reference_group_check VALUES (?, ?, ?)');
+  const putCheckRange = db.prepare('INSERT INTO reference_group_check_range VALUES (?, ?, ?, ?, ?)');
   const putWitness = db.prepare('INSERT INTO reference_group_witness VALUES (?, ?)');
   // Visit dense files in extraction order so the producer cursor only advances.
   const paths = db.prepare(`SELECT f.path, f.language FROM main.files f
@@ -192,6 +208,9 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
           const [method] = JSON.parse(probe) as [string];
           // Plain JavaScript and Python prove the registry empty for every name.
           if ((language === 'javascript' || python) && (method === 'frameworkOrder' || method === 'frameworkClaim')) return false;
+          // The replay gate admits only the built-in Go resolver without a
+          // claimsReference hook. The witness compiler requires a false claim.
+          if (language === 'go' && method === 'frameworkClaim') return false;
           return checkMethods.includes(method);
         });
         if (fact.outcome === 'failed') {
@@ -221,9 +240,9 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
       const closures = positionClosures(candidates);
       const runs = sourceClosedRuns(candidates, closures);
       if (!runs.length) continue;
-      const contacts = new Map<string, { contact: GroupContact; ranges: Array<{ first: number; last: number }> }>();
+      const contacts = new Map<string, { contact: GroupContact; ranges: RawRange[] }>();
       let closureIndex = 0;
-      const checks = new Map<string, string>();
+      const checks = new Map<string, { digest: string; ranges: RawRange[] }>();
       const keys: string[] = [];
       const records: unknown[][] = [];
       const failureRanks: Array<[number, Buffer]> = [];
@@ -242,20 +261,19 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
           keys.push(facts[i].key);
           while (closures[closureIndex]!.last < i) closureIndex++;
           const closure = closures[closureIndex]!;
+          const start = facts[closure.first].id;
+          const end = facts[closure.last].id;
           for (const contact of candidate.contacts!) {
             const key = JSON.stringify(contact);
             let entry = contacts.get(key);
             if (!entry) contacts.set(key, entry = { contact, ranges: [] });
-            const start = facts[closure.first].id;
-            const end = facts[closure.last].id;
-            const previous = entry.ranges.at(-1);
-            if (previous && previous.last + 1 >= start) previous.last = end;
-            else entry.ranges.push({ first: start, last: end });
+            appendClosure(entry.ranges, start, end);
           }
           for (const [probe, digest] of candidate.probes!) {
-            const previous = checks.get(probe);
-            if (previous !== undefined && previous !== digest) continue file;
-            checks.set(probe, digest);
+            let entry = checks.get(probe);
+            if (!entry) checks.set(probe, entry = { digest, ranges: [] });
+            if (entry.digest !== digest) continue file;
+            if (probe.startsWith('["getGoPackageDir",')) appendClosure(entry.ranges, start, end);
           }
           if (candidate.failed) failed++;
           prefix.writeUInt32LE(failed, (i - first + 1) * 4);
@@ -284,7 +302,10 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
         for (const { first, last } of ranges) putContactRange.run(kind, key, path, first, last);
       }
       for (const [first, prefix] of failureRanks) putFailureRank.run(first, prefix);
-      for (const [probe, digest] of checks) putCheck.run(path, probe, digest);
+      for (const [probe, { digest, ranges }] of checks) {
+        putCheck.run(path, probe, digest);
+        for (const { first, last } of ranges) putCheckRange.run(path, probe, digest, first, last);
+      }
       for (const key of keys) {
         const pause = maybeYield();
         if (pause) await pause;
@@ -299,13 +320,17 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
     phases.prerequisite.close();
     phases.dependent.close();
   }
-  // The extraction counts belong to the sealed raw input. An offline edit
-  // invalidates the dense schedule before replay can use those counts.
+  // The schedule and range proofs describe the sealed raw stream. Invalidating
+  // their marker after offline writes keeps a repaired base on the exact path.
   db.exec(`CREATE TABLE reference_group_schedule (version INTEGER PRIMARY KEY);
     INSERT INTO reference_group_schedule VALUES (1);
-    ${['raw_unresolved_refs', 'raw_reference_file_counts'].flatMap(table =>
+    ${['raw_unresolved_refs', 'raw_reference_file_counts', 'reference_group_contact_range',
+      'reference_group_failure_rank', 'reference_group_check_range'].flatMap(table =>
       ['INSERT', 'DELETE', 'UPDATE'].map(op => `CREATE TRIGGER reference_schedule_${table}_${op.toLowerCase()}
         AFTER ${op} ON ${table} BEGIN DELETE FROM reference_group_schedule; END;`)).join('\n')}
+    CREATE TRIGGER reference_schedule_group_edge_bounds
+      AFTER UPDATE OF first_edge, last_edge, failed ON reference_group
+      BEGIN DELETE FROM reference_group_schedule; END;
     CREATE INDEX raw_unresolved_refs_dependent ON raw_unresolved_refs(file_path, id)
       WHERE NOT (reference_kind IN (${PREREQUISITE_REFERENCES}));`);
   // A base is sealed read-only. Mutation tests and offline maintenance must

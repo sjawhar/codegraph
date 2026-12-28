@@ -113,3 +113,57 @@ it.each(['matching', 'wrong digest', 'wrong path'] as const)('checks a direct te
     }
   } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
 });
+
+const rangeDamage = ['missing contact posting', 'miscounted failure prefix', 'renamed contact column'] as const;
+
+it.each(rangeDamage)('falls back after %s in a private base', async (damage) => {
+  const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-contact-range-rejections-'));
+  const checkoutRoot = path.join(workArea, 'checkout');
+  const baseDbPath = path.join(workArea, 'base.db');
+  try {
+    fs.mkdirSync(checkoutRoot);
+    execFileSync('git', ['init', '-q', checkoutRoot]);
+    fs.writeFileSync(path.join(checkoutRoot, 'go.mod'), 'module example.com/test\n\ngo 1.22\n');
+    fs.writeFileSync(path.join(checkoutRoot, 'a.go'), `package test
+func steadyTarget() {}
+func caller() {
+    steadyTarget()
+    editedTarget()
+    unrelatedMissing()
+}
+`);
+    const base = await CodeGraph.init(checkoutRoot);
+    try { expect((await base.indexAll({ captureRawFacts: true, captureReferenceWitnesses: true })).success).toBe(true); }
+    finally { base.close(); }
+    fs.renameSync(getDatabasePath(checkoutRoot), baseDbPath);
+    const { db } = createDatabase(baseDbPath);
+    try {
+      expect(db.prepare('SELECT population, failed FROM reference_group').all()).toEqual([{ population: 3, failed: 2 }]);
+      if (damage === 'missing contact posting') {
+        expect(db.prepare(`DELETE FROM reference_group_contact_range WHERE path = 'a.go'`).run().changes).toBeGreaterThan(0);
+      } else if (damage === 'miscounted failure prefix') {
+        const expected = Buffer.from('00000000000000000100000002000000', 'hex');
+        expect(Buffer.from(db.prepare('SELECT prefix FROM reference_group_failure_rank').get().prefix)).toEqual(expected);
+        const wrong = Buffer.from('00000000010000000100000002000000', 'hex');
+        expect(db.prepare('UPDATE reference_group_failure_rank SET prefix = ?').run(wrong).changes).toBe(1);
+      } else {
+        db.exec('ALTER TABLE reference_group_contact_range RENAME COLUMN first_raw TO unavailable');
+      }
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+
+    fs.writeFileSync(path.join(checkoutRoot, 'b.go'), 'package test\nfunc editedTarget() {}\n');
+    const replay = await replayOverlay({ workArea, checkoutRoot, baseDbPath, added: ['b.go'], changed: [], deleted: [],
+      verificationInputs: snapshot(checkoutRoot).inputs, measureReplayWork: true });
+    const { db: overlay } = createDatabase(replay.stageDbPath, { readOnly: true });
+    try {
+      attachBase(overlay, baseDbPath);
+      expect(overlay.prepare(`SELECT t.name AS target FROM edges e JOIN nodes s ON s.id = e.source
+        JOIN nodes t ON t.id = e.target WHERE s.name = 'caller' AND e.kind = 'calls' ORDER BY e.line`).all())
+        .toEqual([{ target: 'steadyTarget' }, { target: 'editedTarget' }]);
+      expect(overlay.prepare('SELECT reference_name AS name FROM unresolved_refs ORDER BY id').all())
+        .toEqual([{ name: 'unrelatedMissing' }]);
+    } finally { overlay.close(); }
+    expect(replay.replayWork.groupReferencesAdmitted).toBe(0);
+  } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
+});
