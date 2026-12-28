@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { Language } from '../types';
 import type { GoFuncFieldReplayWork } from './go-func-field-replay';
+import type { AffectedReferenceFallback } from './replay-reference-groups';
 
 export const EXTRACTION_CONTEXT = 'raw_extraction_context';
 export const PREREQUISITE_REFERENCES = "'imports', 'extends', 'implements'";
@@ -18,6 +19,7 @@ export interface ReplayWork {
   groupsAdmitted: number;
   groupReferencesAdmitted: number;
   readonly groupRejections: GroupRejections;
+  affectedReferences?: { postingsVisited: number; producers: number; fallback: AffectedReferenceFallback | null };
   rawEdgeGroupsAdmitted: number;
   rawReferencePopulation: number;
   rawReferencesVisited: number;

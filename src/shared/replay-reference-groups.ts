@@ -1,8 +1,9 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import type { GroupRejections, ReplayWork } from './replay-facts';
+import type { ReplayWork } from './replay-facts';
 import { LRUCache } from '../resolution/lru-cache';
 import type { ReferencePhase } from './resolution-producers';
 import { selectReferenceGroupChecks } from './reference-source-receipts';
+import type { GroupContact } from './reference-group-dependencies';
 
 export interface ReplayReferenceGroup {
   phase: ReferencePhase;
@@ -266,19 +267,117 @@ function appendRange(ranges: RawRange[], first: number, last: number): void {
   else ranges.push({ first, last });
 }
 
-function changedContactRanges(db: SqliteDatabase): Map<string, RawRange[]> {
-  const changed = db.prepare(`SELECT c.path, c.first_raw AS first, c.last_raw AS last
-    FROM temp.replay_group_contact_changes x
-    CROSS JOIN base.reference_group_contact_range c ON c.kind = x.kind AND c.key = x.key
-    CROSS JOIN temp.replay_reference_files p ON p.path = c.path AND p.local = 0
-    ORDER BY c.path, c.first_raw, c.last_raw`);
+export interface AffectedReferenceProducer {
+  path: string;
+  rawId: number;
+  phase: ReferencePhase;
+  batch: number;
+  outcome: 'resolved' | 'failed' | 'deferred';
+}
+
+export type AffectedReferenceFallback = 'missing-base-proof' | 'missing-overlay-proof' |
+  'uncovered-base-producers' | 'missing-producer';
+
+interface AffectedReferenceRanges {
+  readonly ranges: Map<string, RawRange[]> | undefined;
+  readonly postingsVisited: number;
+  readonly sealed: boolean;
+}
+
+interface AffectedReferenceSeek {
+  readonly ranges: Map<string, RawRange[]> | undefined;
+  readonly producers: AffectedReferenceProducer[];
+  readonly postingsVisited: number;
+  readonly coverage: { population: number; covered: number } | undefined;
+  readonly fallback: AffectedReferenceFallback | null;
+}
+
+/**
+ * Find sealed base producers for the supplied contacts. Group postings include
+ * their source-position closure. The caller must still prove current resolver
+ * inputs and supply all changed keys before using this set to schedule work.
+ */
+export function seekAffectedReferenceProducers(
+  db: SqliteDatabase, contacts: Iterable<GroupContact>, hasPriorOverlay = false,
+): AffectedReferenceSeek {
+  return readAffectedReferenceProducers(db, seekAffectedReferenceRanges(db, contacts), hasPriorOverlay);
+}
+
+function seekAffectedReferenceRanges(db: SqliteDatabase, contacts?: Iterable<GroupContact>): AffectedReferenceRanges {
+  const hasTable = db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?`);
+  const hasSchedule = hasTable.get('reference_group_schedule') !== undefined;
+  if (!hasRangeColumns(db, 'reference_group_contact_range', ['kind', 'key', 'path', 'first_raw', 'last_raw']) ||
+      (hasSchedule &&
+        !db.prepare('SELECT 1 FROM base.reference_group_schedule WHERE version = 1').get())) {
+    return { ranges: undefined, postingsVisited: 0, sealed: false };
+  }
+
+  const source = contacts === undefined
+    ? `temp.replay_group_contact_changes x
+      CROSS JOIN base.reference_group_contact_range c ON c.kind = x.kind AND c.key = x.key
+      CROSS JOIN temp.replay_reference_files p ON p.path = c.path AND p.local = 0`
+    : `json_each(?) x
+      CROSS JOIN base.reference_group_contact_range c
+        ON c.kind = json_extract(x.value, '$[0]') AND c.key = json_extract(x.value, '$[1]')`;
+  const args: string[] = [];
+  if (contacts !== undefined) {
+    const unique = new Set<string>();
+    for (const contact of contacts) unique.add(JSON.stringify(contact));
+    args.push(`[${[...unique].join(',')}]`);
+  }
+  const postings = db.prepare(`SELECT c.path, c.first_raw AS first, c.last_raw AS last
+    FROM ${source} ORDER BY c.path, c.first_raw, c.last_raw`);
   const byPath = new Map<string, RawRange[]>();
-  for (const { path, first, last } of changed.iterate()) {
+  let postingsVisited = 0;
+  for (const { path, first, last } of postings.iterate(...args)) {
+    postingsVisited++;
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first) {
+      return { ranges: undefined, postingsVisited, sealed: false };
+    }
     let ranges = byPath.get(path);
     if (!ranges) byPath.set(path, ranges = []);
     appendRange(ranges, first, last);
   }
-  return byPath;
+  return { ranges: byPath, postingsVisited, sealed: hasSchedule };
+}
+
+function readAffectedReferenceProducers(
+  db: SqliteDatabase, { ranges, postingsVisited, sealed }: AffectedReferenceRanges, hasPriorOverlay: boolean,
+): AffectedReferenceSeek {
+  const unavailable: AffectedReferenceSeek = {
+    ranges, postingsVisited, producers: [], coverage: undefined, fallback: 'missing-base-proof',
+  };
+  // Legacy groups still have their own checks for using the contact ranges.
+  if (!ranges || !sealed ||
+      !hasRangeColumns(db, 'resolution_producer_version', ['version']) ||
+      !hasRangeColumns(db, 'resolution_reference_producers', ['raw_id', 'phase', 'batch', 'outcome']) ||
+      !hasRangeColumns(db, 'reference_producer_coverage', ['version', 'population', 'covered']) ||
+      !db.prepare(`SELECT 1 FROM base.sqlite_schema
+        WHERE type = 'index' AND name = 'raw_unresolved_refs_file'`).get()) return unavailable;
+
+  const coverage = db.prepare(`SELECT population, covered FROM base.reference_producer_coverage
+    WHERE version = 1 AND EXISTS (SELECT 1 FROM base.resolution_producer_version WHERE version = 2)`).get();
+  if (!coverage || !Number.isSafeInteger(coverage.population) || !Number.isSafeInteger(coverage.covered) ||
+      coverage.covered < 0 || coverage.covered > coverage.population) return unavailable;
+
+  const read = db.prepare(`SELECT r.file_path AS path, p.raw_id AS rawId, p.phase, p.batch, p.outcome
+    FROM base.raw_unresolved_refs r INDEXED BY raw_unresolved_refs_file
+    CROSS JOIN base.resolution_reference_producers p ON p.raw_id = r.id
+    WHERE r.file_path = ? AND r.id BETWEEN ? AND ?`);
+  const producers: AffectedReferenceProducer[] = [];
+  let missing = false;
+  for (const [path, spans] of ranges) {
+    for (const { first, last } of spans) {
+      const start = producers.length;
+      for (const producer of read.iterate(path, first, last)) producers.push(producer);
+      if (producers.length - start !== last - first + 1) missing = true;
+    }
+  }
+  producers.sort((a, b) => Number(b.phase === 'prerequisite') - Number(a.phase === 'prerequisite') ||
+    a.batch - b.batch || a.rawId - b.rawId);
+  const fallback = hasPriorOverlay ? 'missing-overlay-proof' : missing ? 'missing-producer' :
+    coverage.covered < coverage.population ? 'uncovered-base-producers' : null;
+  return { ranges, producers, postingsVisited, coverage, fallback };
 }
 
 function unchangedRanges(first: number, last: number, changed: readonly RawRange[]): RawRange[] {
@@ -345,9 +444,10 @@ function referenceGroupSlicer(db: SqliteDatabase, batchSize: number, ranked: boo
 }
 
 export function planReplayReferenceGroups(
-  db: SqliteDatabase, batchSize: number, verify: (probe: string, digest: string) => boolean, rejected?: GroupRejections,
-  appendedPrerequisites = 0,
+  db: SqliteDatabase, batchSize: number, verify: (probe: string, digest: string) => boolean, work?: ReplayWork,
+  appendedPrerequisites = 0, hasPriorOverlay = false,
 ): ReplayReferenceGroup[] {
+  const rejected = work?.groupRejections;
   const groups: ReplayReferenceGroup[] = [];
   const excluded = db.prepare(`SELECT 1 FROM main.raw_nodes n CROSS JOIN temp.replay_path p
       ON p.path = n.file_path WHERE p.changed = 0 LIMIT 1`).get();
@@ -376,9 +476,13 @@ export function planReplayReferenceGroups(
   markPythonMembershipChanges(db);
   const hasCheckRanges = hasRangeColumns(db, 'reference_group_check_range', ['path', 'probe', 'digest', 'first_raw', 'last_raw']);
   const hasContactRanges = hasCheckRanges &&
-    hasRangeColumns(db, 'reference_group_contact_range', ['kind', 'key', 'path', 'first_raw', 'last_raw']) &&
     hasRangeColumns(db, 'reference_group_failure_rank', ['first_raw', 'prefix']);
-  const contactRanges = hasContactRanges ? changedContactRanges(db) : undefined;
+  const seek = hasContactRanges ? seekAffectedReferenceRanges(db) : undefined;
+  const contactRanges = seek?.ranges;
+  if (work?.measured && seek) {
+    const { postingsVisited, producers, fallback } = readAffectedReferenceProducers(db, seek, hasPriorOverlay);
+    work.affectedReferences = { postingsVisited, producers: producers.length, fallback };
+  }
   db.exec('CREATE TEMP TABLE replay_group_excluded (path TEXT PRIMARY KEY) WITHOUT ROWID');
   if (!contactRanges) db.exec(`INSERT OR IGNORE INTO temp.replay_group_excluded
     SELECT c.path FROM temp.replay_group_contact_changes x
@@ -396,7 +500,7 @@ export function planReplayReferenceGroups(
       AND NOT EXISTS (SELECT 1 FROM temp.replay_group_excluded x WHERE x.path = p.path)
     ORDER BY p.position`);
   const runs = db.prepare('SELECT * FROM base.reference_group WHERE path = ? ORDER BY first_raw');
-  const slice = referenceGroupSlicer(db, batchSize, hasContactRanges);
+  const slice = referenceGroupSlicer(db, batchSize, contactRanges !== undefined);
   if (rejected) {
     rejected.contactChanged += db.prepare(`SELECT COALESCE(SUM(g.population), 0) AS population
       FROM temp.replay_group_excluded x CROSS JOIN temp.replay_reference_files p ON p.path = x.path

@@ -333,6 +333,18 @@ export async function sealReferenceGroups(db: SqliteDatabase, maybeYield: MaybeY
       BEGIN DELETE FROM reference_group_schedule; END;
     CREATE INDEX raw_unresolved_refs_dependent ON raw_unresolved_refs(file_path, id)
       WHERE NOT (reference_kind IN (${PREREQUISITE_REFERENCES}));`);
+  db.exec(`
+    CREATE TABLE reference_producer_coverage (
+      version INTEGER PRIMARY KEY, population INTEGER NOT NULL, covered INTEGER NOT NULL
+    );
+    INSERT INTO reference_producer_coverage
+      SELECT 1, (SELECT count(*) FROM resolution_reference_producers),
+        (SELECT coalesce(sum(population), 0) FROM reference_group);
+    ${['reference_group', 'reference_witness', 'resolution_reference_producers',
+      'resolution_producer_version', 'resolution_post_extract_refs', 'resolution_post_extract_removed'].flatMap(table =>
+      ['INSERT', 'DELETE', 'UPDATE'].map(op => `CREATE TRIGGER reference_coverage_${table}_${op.toLowerCase()}
+        AFTER ${op} ON ${table} BEGIN DELETE FROM reference_producer_coverage; END;`)).join('\n')}
+  `);
   // A base is sealed read-only. Mutation tests and offline maintenance must
   // not leave a trusted group after REPLACE, which can suppress DELETE triggers.
   db.exec(`CREATE TRIGGER reference_group_witness_deleted AFTER DELETE ON reference_witness BEGIN

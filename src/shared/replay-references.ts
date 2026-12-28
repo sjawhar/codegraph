@@ -232,6 +232,7 @@ export class ReplayReferences {
     batchSize: number;
     verify: (probe: string, digest: string) => boolean;
     admit: (group: ReplayReferenceGroup) => void;
+    hasPriorOverlay?: boolean;
   }, appended: readonly UnresolvedReference[] = []): ReplayReferenceFeed | undefined {
     if (this.materialized) return undefined;
     const db = this.db;
@@ -250,7 +251,7 @@ export class ReplayReferences {
     const appendedPrerequisites = dense && postExtractStart !== undefined ? db.prepare(`SELECT count(*) AS n
       FROM temp.replay_post_extract_refs WHERE reference_kind IN (${PREREQUISITE_REFERENCES})`).get().n : 0;
     let groups = dense && groupProof && planReplayReferenceGroups(
-      db, groupProof.batchSize, groupProof.verify, this.work?.groupRejections, appendedPrerequisites);
+      db, groupProof.batchSize, groupProof.verify, this.work, appendedPrerequisites, groupProof.hasPriorOverlay);
     if (groups?.length && !this.admission!.prepare(groups)) groups = undefined;
     const planned = groups?.reduce((sum, group) => sum + group.last - group.first + 1, 0) ?? 0;
     if (this.work) {

@@ -188,6 +188,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
           batchSize: 5000,
           verify: (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected),
           admit: (group) => admitReplayReferenceGroup(logicalDb, group),
+          hasPriorOverlay: options.previousOverlayPath !== undefined,
         } : undefined, appended);
         postExtractReferencesStreamed = feed !== undefined;
         return feed;
@@ -201,6 +202,11 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       groupRejectedContactChanged: work.groupRejections.contactChanged,
       groupRejectedBatchChanged: work.groupRejections.batchChanged,
       groupRejectedProbeChanged: work.groupRejections.probeChanged,
+      ...(work.affectedReferences ? {
+        affectedReferencePostingsVisited: work.affectedReferences.postingsVisited,
+        affectedReferenceProducers: work.affectedReferences.producers,
+        affectedReferenceFallback: Number(work.affectedReferences.fallback !== null),
+      } : {}),
       goFuncFieldReused: Number(work.goFuncField.result === 'reused'),
       goFuncFieldChecks: work.goFuncField.checks,
       goFuncFieldEdgeSeeks: work.goFuncField.edgeSeeks,
