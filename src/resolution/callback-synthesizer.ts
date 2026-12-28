@@ -25,6 +25,7 @@ import type { Edge, Language, Node, NodeKind } from '../types';
 import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext } from './types';
 import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
+import { synthesisProposalKey } from '../shared/synthesis-proposals';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { stripCommentsForRegex } from './strip-comments';
 import { escapeRegExp, maxOf } from '../utils';
@@ -5483,6 +5484,18 @@ function manualMockNodeIds(ctx: ResolutionContext): Set<string> {
   }
   return ids;
 }
+
+/** Apply the manual-mock rule to the first proposal for a pair. */
+export function admitSynthesisProposal(
+  proposal: Edge,
+  isMockTarget: (id: string) => boolean,
+  ctx: Pick<ResolutionContext, 'getNodeById'>,
+): Edge | undefined {
+  if (!isMockTarget(proposal.target)) return proposal;
+  const source = ctx.getNodeById?.(proposal.source);
+  return !source || isTestPath(source.filePath) ? proposal : undefined;
+}
+
 export async function synthesizeCallbackEdges(
   queries: QueryBuilder,
   ctx: ResolutionContext,
@@ -5607,6 +5620,7 @@ export async function synthesizeCallbackEdges(
     emit(passesDone);
   };
   let publishGo: (() => void) | undefined;
+  let allPassesCompleted = true;
   const runPassOnMain = async (i: number): Promise<void> => {
     const pass = SYNTH_PASSES[i]!;
     const t0 = Date.now();
@@ -5679,6 +5693,7 @@ export async function synthesizeCallbackEdges(
         if (graphNodes > MAIN_RETRY_MAX_NODES) {
           // Worker died at a scale where the main-thread retry is a process
           // OOM risk: skip the pass, keep the index alive, and say so.
+          allPassesCompleted = false;
           console.error(
             `[synthesis] pass '${pass.name}' failed on a worker at ${graphNodes} nodes — skipped (edges from this pass are absent): ${err instanceof Error ? err.message : String(err)}`
           );
@@ -5722,18 +5737,15 @@ export async function synthesizeCallbackEdges(
   // A Jest or Vitest manual mock answers only for test code (#2455): whatever
   // pass paired them, production code never links into a `__mocks__/` file.
   const mockNodes = manualMockNodeIds(ctx);
-  const fromTestCode = (id: string): boolean => {
-    const source = ctx.getNodeById?.(id);
-    return !source || isTestPath(source.filePath);
-  };
+  const isMockTarget = (id: string): boolean => mockNodes.has(id);
   const merged: Edge[] = [];
   const seen = new Set<string>();
   for (const e of passEdges.flat()) {
-    const key = `${e.source}>${e.target}`;
+    const key = synthesisProposalKey(e.source, e.target);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (mockNodes.size > 0 && mockNodes.has(e.target) && !fromTestCode(e.source)) continue;
-    merged.push(e);
+    const admitted = admitSynthesisProposal(e, isMockTarget, ctx);
+    if (admitted) merged.push(admitted);
   }
   __mark('dedupe-merge');
   // Chunked insert with yields: on the Linux kernel the merged synthesized
@@ -5748,6 +5760,18 @@ export async function synthesizeCallbackEdges(
   // The sealed sequence comes from the Go slot before duplicate or mock
   // filtering. Store it only after this synthesis run completes.
   publishGo?.();
+  // passEdges still holds every proposal in registry order. A skipped worker
+  // failure cannot certify that its slot would have been empty.
+  if (goSynthesis?.sealProposals && allPassesCompleted) {
+    await goSynthesis.sealProposals({
+      passes: SYNTH_PASSES.map(({ name }, i) => ({ name, edges: passEdges[i]! })),
+      goMethodContains,
+      goImplements: goImpl,
+    }, async () => {
+      await yieldToLoop();
+      await foldIfOver();
+    });
+  }
   __mark('insertMergedEdges');
   return merged.length + goImpl.length + goMethodContains.length;
 }

@@ -7,6 +7,7 @@ import {
 } from '../resolution/go-func-field-inputs';
 import type { ResolutionContext } from '../resolution/types';
 import { startSharedPhase } from './phases';
+import { sealSynthesisProposals, type SynthesisRun } from './synthesis-proposals';
 
 export const GO_FUNC_FIELD_PROPOSALS_KEY = 'shared_go_func_field_proposals';
 const VERSION = 1;
@@ -14,6 +15,7 @@ const VERSION = 1;
 export interface GoFuncFieldSynthesis {
   seal?: (edges: Edge[], proof: GoFuncFieldProof) => (() => void) | undefined;
   reuse?: (queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield) => Promise<Edge[] | undefined>;
+  sealProposals?: (run: SynthesisRun, betweenBatches: () => Promise<void>) => Promise<void>;
 }
 
 export interface GoFuncFieldReplayWork {
@@ -25,8 +27,9 @@ export interface GoFuncFieldReplayWork {
   proposals: number;
 }
 
-export function captureGoFuncFieldSynthesis(queries: QueryBuilder): GoFuncFieldSynthesis {
+export function captureGoFuncFieldSynthesis(queries: QueryBuilder, db: SqliteDatabase): GoFuncFieldSynthesis {
   return {
+    sealProposals: (run, betweenBatches) => sealSynthesisProposals(db, run, betweenBatches),
     seal(edges, proof) {
       try {
         if (!isGoFuncFieldProof(proof)) return undefined;
