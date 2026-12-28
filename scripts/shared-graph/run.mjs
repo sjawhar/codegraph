@@ -159,6 +159,15 @@ export async function runHarness(deps) {
     let loaded;
     if (sealed) {
       loaded = sealed;
+      if (sealed === restoredOld) {
+        const repoDir = join(store, repo);
+        const bases = join(repoDir, 'bases');
+        mkdirSync(bases, { recursive: true });
+        cpSync(sealed.dir, join(bases, sealed.manifest.generation), { recursive: true, errorOnExist: true, force: false });
+        cpSync(join(sealed.repoDir, 'sealed-receipt.json'), join(repoDir, 'sealed-receipt.json'));
+        writeFileSync(join(repoDir, 'newest'), `${sealed.manifest.generation}\n`, { flag: 'wx' });
+        loaded = loadSealedBase(store, commit);
+      }
       console.log(`Restored base ${label}: ${commit}; generation=${loaded.manifest.generation}`);
     } else {
       const buildEnv = trace ? { ...env, CODEGRAPH_TRACE_REFERENCE_WITNESS: '1' } : env;
@@ -184,7 +193,7 @@ export async function runHarness(deps) {
     if (git('rev-parse', 'HEAD') !== commit) git('checkout', '--detach', '--no-overwrite-ignore', commit);
     assert.equal(git('status', '--porcelain', '--untracked-files=all'), '', 'fixture restoration left changes');
   };
-  const init = (target, label, io = false, snapshotDir) => {
+  const index = (args, target, label, io, snapshotDir) => {
     const trace = join(scratch, `${label}.parse`);
     writeFileSync(trace, '', { flag: 'wx' });
     const opts = { ...target, env: { ...target.env, CODEGRAPH_TRACE_PARSE: trace } };
@@ -192,14 +201,15 @@ export async function runHarness(deps) {
       mkdirSync(snapshotDir);
       opts.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS = snapshotDir;
     }
-    const args = ['init', '--yes', '--local-only'];
     const result = io ? measure(label, cli, args, opts) : run(cli, args, opts);
     assert(!result.stderr.includes('CODEGRAPH_TRACE_PARSE is incomplete'), `UNKNOWN: ${label} parser trace is incomplete`);
     const paths = parsePaths(trace, target.cwd);
-    console.log(`${label} init: ${result.seconds.toFixed(3)} s; ${paths.length} parses`
+    console.log(`${label} ${args[0]}: ${result.seconds.toFixed(3)} s; ${paths.length} parses`
       + (io ? `; io.stat ${result.device} wbytes=${result.writes}` : ''));
     return { paths, ...result };
   };
+  const init = (target, label, io = false, snapshotDir) =>
+    index(['init', '--yes', '--local-only'], target, label, io, snapshotDir);
   const readShared = (target) => {
     const { status } = readStatus(cli, target, target.cwd, target.env.CODEGRAPH_DIR);
     assert.equal(status.mode, 'shared');
@@ -226,9 +236,15 @@ export async function runHarness(deps) {
   const zero = arm('unchanged', base.store);
   checkAllocationAndParsing(ctx, base, zero);
   if (historical) historicalControl(ctx, to);
+  setRevision(from);
+  const sharedArm = arm('shared', base.store);
+  init(sharedArm, 'shared-base');
+  const sharedBase = readShared(sharedArm);
+  assert.equal(sharedBase.generation, base.manifest.generation);
+  assert.equal(sharedBase.differences, 0);
+  assert(sharedBase.fileCount > 0, 'UNKNOWN: shared comparison arm did not open its base');
   const stockArm = graph && arm('stock-diagnostic');
   if (stockArm) {
-    setRevision(from);
     assert.match(run(stockCli, ['--version'], stockArm).stdout.toString().trim(), /^(?:codegraph(?: version)?\s+)?v?1\.6\.7$/i,
       'the stock diagnostic requires upstream 1.6.7');
     run(stockCli, ['init', '--yes', '--local-only'], stockArm);
@@ -240,9 +256,9 @@ export async function runHarness(deps) {
     writeFileSync(join(checkout, 'src', 'untracked.ts'), 'export function fixtureUntracked() { return unresolvedFixtureAddition(); }\n');
   }
   const inputs = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
-  const arms = [arm('fresh-a'), arm('fresh-b'), arm('shared', base.store)];
+  const arms = [arm('fresh-a'), arm('fresh-b'), sharedArm];
   const snapshots = ['fresh', 'overlay'].map(label => join(scratch, `${label}-phases`));
-  const sharedInit = init(arms[2], 'shared', false, snapshots[1]);
+  const sharedSync = index(['sync'], sharedArm, 'shared', false, snapshots[1]);
   if (stockArm) {
     const diagnostic = run(stockCli, ['sync'], stockArm);
     console.log(`Stock A→B sync: ${diagnostic.seconds.toFixed(3)} s`);
@@ -278,7 +294,7 @@ export async function runHarness(deps) {
     assert.equal(shared.status.differences, differences.size);
     if (!full) assert.deepEqual(differences, new Map([['src/core.ts', 'M'], ['src/untracked.ts', 'A']]));
     writeFileSync(join(scratch, 'parity-differences.json'), JSON.stringify([...differences].sort()));
-    if (!full) expectParses(checkout, sharedInit.paths, ['src/core.ts', 'src/untracked.ts'], 'public divergent init');
+    if (!full) expectParses(checkout, sharedSync.paths, ['src/core.ts', 'src/untracked.ts'], 'public divergent sync');
     checkRowControls(expected, second);
     compareRows(expected, second, 'main', 'fresh oracles');
     if (stockArm) {

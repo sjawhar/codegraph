@@ -272,6 +272,17 @@ function assertReadBudget(results) {
     failures.map(([action, p95]) => `c-r6 ${action}: p95 ratio ${p95.toFixed(3)} exceeds 1.5`).join('\n'));
 }
 
+function runRead(cli, args, arm) {
+  if (args[0] !== 'cycles') return run(cli, args, arm);
+  const result = run(cli, args, arm, { permitFailure: true });
+  assert(result.stdout.length, 'UNKNOWN: cycles did not return its graph result');
+  const { count, cycles } = JSON.parse(result.stdout.toString());
+  assert(Array.isArray(cycles));
+  assert.equal(count, cycles.length);
+  assert.equal(result.status, count > 0 ? 1 : 0, 'cycles exit did not match its graph result');
+  return result;
+}
+
 function timeReads(cli, arms, cases) {
   const byAction = new Map();
   for (const args of cases) {
@@ -279,8 +290,8 @@ function timeReads(cli, arms, cases) {
     for (let trial = 0; trial < 5; trial++) {
       // Swap the lead arm on alternate pairs to reduce cache/order bias.
       const [first, second] = trial % 2 ? [2, 0] : [0, 2];
-      const firstTime = run(cli, args, arms[first]).seconds;
-      const secondTime = run(cli, args, arms[second]).seconds;
+      const firstTime = runRead(cli, args, arms[first]).seconds;
+      const secondTime = runRead(cli, args, arms[second]).seconds;
       pairs.push(first === 0 ? [firstTime, secondTime] : [secondTime, firstTime]);
     }
     const action = args[0] === 'query' && args.includes('--json') ? 'query --json' : args[0];
@@ -293,13 +304,14 @@ function timeReads(cli, arms, cases) {
     const ratios = pairs.map(([fresh, shared]) => shared / fresh);
     const equalTime = `${action} equal-time control`;
     assertReadBudget([[equalTime, readP95(equalTime, pairs.map(([fresh]) => fresh / fresh))]]);
-    const clean = run(cli, controlArgs, arms[2]);
+    const clean = runRead(cli, controlArgs, arms[2]);
     const observedControl = [];
     for (let trial = 0; trial < 5; trial++) {
-      const fresh = run(cli, controlArgs, arms[0]);
-      const delayed = runWithDelay(run, cli, controlArgs, arms[2], fresh.seconds);
+      const fresh = runRead(cli, controlArgs, arms[0]);
+      const delayed = runWithDelay((program, args, arm) =>
+        run(program, args, arm, { permitFailure: controlArgs[0] === 'cycles' }), cli, controlArgs, arms[2], fresh.seconds);
       assert(delayed.seconds >= fresh.seconds, `UNKNOWN: ${action} timer did not see the injected delay`);
-      assert(delayed.stdout.equals(clean.stdout) && delayed.stderr.equals(clean.stderr),
+      assert(delayed.status === clean.status && delayed.stdout.equals(clean.stdout) && delayed.stderr.equals(clean.stderr),
         `UNKNOWN: ${action} delay control changed command output`);
       observedControl.push([fresh.seconds, delayed.seconds]);
     }
@@ -319,6 +331,7 @@ function compareCli(cli, scratch, arms, samples, timed) {
     [['files', '--format', 'flat'], (stdout) => {
       assert(stdout.includes(samples[0].file), `UNKNOWN: files did not list ${samples[0].file}`);
     }],
+    [['cycles', '--json']],
     ...samples.flatMap(({ symbol, file, affected, locations }) => [
       [['query', symbol]],
       [['query', symbol, '--json'], (stdout) => {
@@ -326,11 +339,13 @@ function compareCli(cli, scratch, arms, samples, timed) {
         assert(hits.some(({ node }) => node.name === symbol && node.filePath === file), `UNKNOWN: query missed ${symbol} in ${file}`);
       }],
       [['explore', symbol]],
+      [['context', symbol]],
       [['node', symbol, '--file', file]],
       [['node', '--file', file, '--limit', '20']],
       [['callers', symbol, '--file', file]],
       [['callees', symbol, '--file', file]],
       [['impact', symbol, '--file', file]],
+      [['implementations', symbol, '--file', file]],
       [['affected', file, '--json'], affected && ((stdout) => {
         assert(JSON.parse(stdout.toString()).affectedTests.includes(affected), `UNKNOWN: affected did not find ${affected}`);
       })],
@@ -350,7 +365,7 @@ function compareCli(cli, scratch, arms, samples, timed) {
   }
   for (const [i, [args, checkHit, ambiguityControl]] of cases.entries()) {
     const label = args.join(' ');
-    const first = run(cli, args, arms[0]);
+    const first = runRead(cli, args, arms[0]);
     assert(first.stdout.length > 0, `UNKNOWN: no stdout from ${label}`);
     if (checkHit) checkHit(first.stdout);
     if (i === 0) {

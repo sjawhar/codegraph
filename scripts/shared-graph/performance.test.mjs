@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { run } from './command.mjs';
+import { pinned } from './fixtures.mjs';
 import { runPerformance } from './performance.mjs';
+import { runHarness } from './run.mjs';
 
 const require = createRequire(import.meta.url);
 const fileRows = (db, schema) => new Map(db.prepare(`SELECT path, content_hash FROM ${schema}.files`).all()
@@ -224,4 +226,154 @@ test('c-r9 times one new edit on an overlay with 100 indexed differences', t => 
   assert.deepEqual(caseReports(`c-r9 ${label} measured delay control: `), [{ delaySeconds: stockMedian, ...control }]);
   assert(logs.includes(`c-r9 ${label}: measured added-stock-median control rejected`));
   assert(median(control.shared) > median(control.stock), 'the added-stock-median control must exceed the stock median');
+});
+
+function oldPinnedFixture(t) {
+  const { context, git, paths } = performanceFixture(t);
+  const { cli, stockCli, checkout: source, scratch, from: oldCommit, repo } = context;
+  const { env } = context.arm('seal', true);
+  const old = context.buildBase(oldCommit);
+  const newPath = 'newest-only.ts';
+  writeFileSync(join(source, newPath), 'import { fixture0 } from "./prior-00";\nexport function added() { return fixture0(); }\n');
+  git('add', '--', newPath);
+  const oldSeconds = Number(git('show', '-s', '--format=%ct', oldCommit));
+  assert(oldSeconds > 0);
+  const newDate = `@${oldSeconds + 2 * 86400} +0000`;
+  run('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'New base'],
+    { cwd: source, env: { ...env, GIT_AUTHOR_DATE: newDate, GIT_COMMITTER_DATE: newDate } });
+  const newCommit = git('rev-parse', 'HEAD');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'Fixture endpoint');
+  const to = git('rev-parse', 'HEAD');
+  assert.equal(git('diff', '--name-status', oldCommit, newCommit), `A\t${newPath}`);
+
+  const store = join(scratch, 'new-store');
+  git('update-ref', 'refs/remotes/origin/main', newCommit);
+  run(cli, ['base', 'build', '--repo', repo], { cwd: source, env: { ...env, CODEGRAPH_SHARED_DIR: store } });
+  const repoDir = join(store, repo);
+  const newGeneration = readFileSync(join(repoDir, 'newest'), 'utf8').trim();
+  const newDir = join(repoDir, 'bases', newGeneration);
+  const newManifestPath = join(newDir, 'manifest.json');
+  const manifestBytes = readFileSync(newManifestPath);
+  const manifest = JSON.parse(manifestBytes);
+  const database = join(newDir, 'codegraph.db');
+  assert.equal(manifest.commit, newCommit);
+  assert.notEqual(newGeneration, old.manifest.generation);
+  assert.deepEqual(manifest.files.map(({ path }) => path).sort(), [...paths, newPath].sort());
+
+  const oldRepoDir = join(old.store, repo);
+  const releaseSha = 'a'.repeat(64);
+  const receipt = (commit, generation) => JSON.stringify({ releaseSha, repo, commit, generation });
+  const oldReceipt = receipt(oldCommit, old.manifest.generation);
+  const newReceipt = receipt(newCommit, newGeneration);
+  writeFileSync(join(oldRepoDir, 'sealed-receipt.json'), oldReceipt);
+  writeFileSync(join(repoDir, 'sealed-receipt.json'), newReceipt);
+  assert.equal(pinned[repo], undefined);
+  pinned[repo] = [newCommit, to];
+  t.after(() => { delete pinned[repo]; });
+
+  const readStatus = target => JSON.parse(run(cli, ['status', '--json'], target).stdout.toString());
+  const benchmark = async ({ allowTiming = true } = {}) => {
+    const argv = process.argv;
+    const sqliteTmp = process.env.SQLITE_TMPDIR;
+    const firstPair = new Error('old-pinned completed the first timing pair');
+    const initialized = [];
+    const sampled = [];
+    let checkout;
+    process.argv = [...argv.slice(0, 2), '--fixture', 'full', '--performance', '--sync-generation', 'old-pinned',
+      '--repo', source, '--from', newCommit, '--to', to, '--cli', cli, '--stock-cli', stockCli, '--scratch', scratch,
+      '--sealed-store', store, '--sealed-old-store', old.store, '--sealed-release-sha', releaseSha];
+    try {
+      await assert.rejects(runHarness({
+        fixture(runScratch) {
+          checkout = join(runScratch, 'checkout');
+          git('worktree', 'add', '--detach', checkout, newCommit);
+          return { checkout, source, repo, commit: newCommit,
+            git: (...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: checkout, env })
+              .stdout.toString().trimEnd() };
+        },
+        branch: 'main',
+        isolatedEnv(runScratch, label) {
+          return { ...env, CODEGRAPH_DIR: `.codegraph-${label}`, XDG_CONFIG_HOME: join(runScratch, `config-${label}`) };
+        },
+        configure(targetEnv, targetStore) {
+          const config = join(targetEnv.XDG_CONFIG_HOME, 'codegraph');
+          mkdirSync(config, { recursive: true });
+          writeFileSync(join(config, 'shared.json'), JSON.stringify({
+            store: targetStore, repositories: [{ repo, defaultBranch: 'main', sourceClone: source }],
+          }));
+        },
+        readStatus: (_program, target) => ({ status: readStatus(target) }),
+        run(program, args, target, flags) {
+          const sync = target.cwd === checkout && args[0] === 'sync' && [cli, stockCli].includes(program);
+          assert(!sync || allowTiming, 'timed sync started before the newer generation was verified');
+          const result = run(program, args, target, flags);
+          if (program === cli && args[0] === 'init') initialized.push(target);
+          if (sync) {
+            sampled.push(program);
+            // This test needs one real pair and does not judge its timing.
+            if (sampled.length === 2) throw firstPair;
+          }
+          return result;
+        },
+      }), error => {
+        if (error !== firstPair) throw error;
+        return true;
+      });
+    } finally {
+      process.argv = argv;
+      if (sqliteTmp === undefined) delete process.env.SQLITE_TMPDIR;
+      else process.env.SQLITE_TMPDIR = sqliteTmp;
+    }
+    assert.deepEqual(sampled, [cli, stockCli]);
+    return { checkout, statuses: initialized.map(readStatus) };
+  };
+  const checkGenerations = ({ checkout, statuses }) => {
+    assert.equal(statuses.length, 2, 'the timed checkout and a separate checkout must both initialize');
+    const oldStatus = statuses.find(status => status.projectPath === checkout);
+    const newStatus = statuses.find(status => status.projectPath !== checkout);
+    assert(oldStatus && newStatus);
+    assert.equal(oldStatus.store, newStatus.store);
+    assert.equal(readFileSync(join(oldStatus.store, repo, 'newest'), 'utf8').trim(), newGeneration);
+    for (const [status, generation, differences, fileCount] of [
+      [oldStatus, old.manifest.generation, 1, paths.length],
+      [newStatus, newGeneration, 0, paths.length + 1],
+    ]) {
+      assert.equal(status.mode, 'shared');
+      assert.equal(status.state, 'ready');
+      assert.equal(status.generation, generation);
+      assert.equal(status.differences, differences);
+      assert.equal(status.fileCount, fileCount);
+    }
+  };
+  const checkSealedOld = () => {
+    assert.equal(readFileSync(join(oldRepoDir, 'newest'), 'utf8').trim(), old.manifest.generation);
+    assert.equal(readFileSync(join(oldRepoDir, 'sealed-receipt.json'), 'utf8'), oldReceipt);
+    assert.deepEqual(readdirSync(join(oldRepoDir, 'bases')), [old.manifest.generation]);
+  };
+  return { benchmark, checkGenerations, checkSealedOld, database, newManifestPath, manifestBytes, repoDir, newReceipt };
+}
+
+test('old-pinned preflight rejects a published newer generation with a missing database', async t => {
+  const { benchmark, checkGenerations, database, newManifestPath, manifestBytes, repoDir, newReceipt } = oldPinnedFixture(t);
+  const backup = `${database}.saved`;
+  renameSync(database, backup);
+  try {
+    assert(!existsSync(database));
+    assert.deepEqual(readFileSync(newManifestPath), manifestBytes);
+    assert.equal(readFileSync(join(repoDir, 'sealed-receipt.json'), 'utf8'), newReceipt);
+    await assert.rejects(() => benchmark({ allowTiming: false }), /(?:ENOENT|missing|not found)[^\n]*codegraph\.db/i);
+  } finally {
+    renameSync(backup, database);
+  }
+  checkGenerations(await benchmark());
+});
+
+test('old-pinned preflight is repeatable with the same sealed input stores', async t => {
+  const { benchmark, checkGenerations, checkSealedOld } = oldPinnedFixture(t);
+  const first = await benchmark();
+  const second = await benchmark();
+  assert.notEqual(first.checkout, second.checkout);
+  checkGenerations(first);
+  checkGenerations(second);
+  checkSealedOld();
 });

@@ -119,7 +119,7 @@ export async function runPublicControls(ctx) {
   const git = (...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], builder).stdout.toString().trim();
   git('init', '--initial-branch', branch);
   git('remote', 'add', 'origin', `https://${repo}.git`);
-  setFile(root, '.gitignore', '.codegraph-*/\nforced/\n');
+  setFile(root, '.gitignore', '.codegraph-*/\nforced/\nnode_modules/\n');
   setFile(root, 'codegraph.json', '{"include":["forced/"]}\n');
   setFile(root, 'src/marker.ts', 'export function oldMarker() { return unknownFixtureRef(); }\n');
   setFile(root, 'src/removed.ts', 'export function removedMarker() { return 1; }\n');
@@ -135,6 +135,8 @@ export async function runPublicControls(ctx) {
   const alias = (target) => JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@target': [target] } } });
   setFile(root, 'tsconfig.json', alias('src/one'));
   if (fixture === 'full') {
+    setFile(root, 'src/installed-import.ts', "import { parseFixtureToken } from 'fixture-tokenlib';\nexport function callFixtureToken() { return parseFixtureToken('test'); }\n");
+    setFile(root, 'src/token.ts', 'export function parseFixtureToken(token: string) { return token; }\n');
     setFile(root, 'Cargo.toml', '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n');
     setFile(root, 'crates/demo/Cargo.toml', '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n');
     setFile(root, 'crates/demo/src/lib.rs', 'pub fn fixture_crate() -> usize { 1 }\n');
@@ -160,6 +162,9 @@ export async function runPublicControls(ctx) {
   assert.equal(endpoints.length, 2, 'UNKNOWN: public registration endpoints were not indexed');
   assert.equal(synth().length, 1, 'UNKNOWN: public registration does not synthesize an edge through the third file');
   assert(hit(run(cli, queries('oldMarker'), shared), 'oldMarker'));
+  // Base resolver inputs are checked on an unchanged checkout.
+  const refusal = fixture === 'full' ? arm('public-refusal-control', true) : null;
+  if (refusal) checkInstalledInputRefusal(ctx, refusal, git, generation, commit);
   const marker = join(root, 'src/marker.ts');
   const stat = statSync(marker, { bigint: true });
   const stamp = join(scratch, 'same-stat-stamp');
@@ -188,8 +193,10 @@ export async function runPublicControls(ctx) {
     const oldMarker = () => oldRead.getDb().prepare("SELECT count(*) AS n FROM nodes WHERE name='oldMarker'").get().n;
     try {
       assert.equal(oldMarker(), 1, 'UNKNOWN: old reader did not pin the previous graph');
-      await checkPublication(ctx, shared, 'overlay', ['sync'], () => {
-        assert(hit(run(cli, queries('oldMarker'), shared), 'oldMarker'), 'reader saw unpublished overlay');
+      await checkPublication(ctx, shared, 'overlay', ['sync'], {
+        whilePaused: () => {
+          assert(hit(run(cli, queries('oldMarker'), shared), 'oldMarker'), 'reader saw unpublished overlay');
+        },
       });
       run(cli, ['sync'], timedShared);
       assert.equal(oldMarker(), 1, 'already-open reader changed graph after publication');
@@ -202,12 +209,12 @@ export async function runPublicControls(ctx) {
   for (const name of ['newMarker', 'forcedMarker', 'untrackedMarker']) assert(hit(run(cli, queries(name), shared), name));
   for (const name of ['oldMarker', 'removedMarker', 'goneMarker']) assert(!hit(run(cli, queries(name), shared), name));
   const fresh = arm('public-control-fresh');
-  const oracleTrace = trace && phaseDir(ctx, 'registration-fresh');
+  const oracleTrace = trace && join(scratch, 'registration-fresh-phases');
   ctx.init(fresh, 'public-control-fresh', false, oracleTrace);
   if (trace) comparePhaseSnapshots(oracleTrace, trace);
-  function parity(label, oracleArm = fresh) {
-    const a = new DatabaseSync(database(oracleArm), { readOnly: true });
-    const b = DatabaseConnection.openShared(database(shared), baseDb);
+  function parity(label, oracleDb = database(fresh), overlayArm = shared) {
+    const a = new DatabaseSync(oracleDb, { readOnly: true });
+    const b = DatabaseConnection.openShared(database(overlayArm), baseDb);
     try { compareRows(a, b.getDb(), 'temp', label); } finally { b.close(); a.close(); }
   }
   parity('public visibility and same-stat edit');
@@ -245,13 +252,15 @@ export async function runPublicControls(ctx) {
   assert.deepEqual(aliasDestination(), ['src/two.ts'], 'config-only retargeting did not change the target');
   const configOracle = arm('public-config-fresh');
   run(cli, initArgs, configOracle);
-  parity('config-only retargeting', configOracle);
+  parity('config-only retargeting', database(configOracle));
   setFile(root, 'tsconfig.json', alias('src/one'));
   setFile(root, 'src/competitor.ts', 'export function unknownFixtureRef() { return 5; }\n');
-  run(cli, ['sync'], shared);
+  if (fixture === 'full') {
+    await interruptDirtyOverlay(ctx, shared, baseDb);
+  } else run(cli, ['sync'], shared);
   const competitor = arm('public-competitor-fresh');
   run(cli, initArgs, competitor);
-  parity('added name competitor', competitor);
+  parity('added name competitor', database(competitor));
   rmSync(join(root, 'src/competitor.ts'));
   run(cli, ['sync'], shared);
   assert.deepEqual(aliasDestination(), ['src/one.ts'], 'config-only revert did not restore the target');
@@ -302,19 +311,112 @@ export async function runPublicControls(ctx) {
     // The branch-rename control changed the local default ref. The builder
     // can still resolve the original fixture commit through its remote ref.
     git('update-ref', `refs/remotes/origin/${branch}`, commit);
-    await runLifecycleControls(ctx, builder, store, repo);
+    const rebuiltBase = await runLifecycleControls(ctx, builder, store, repo);
+    assert(rebuiltBase, 'UNKNOWN: lifecycle controls produced no independent base');
+    // The lifecycle retry built the original tree again in a separate store.
+    parity('installed resolver input refusal recovery', rebuiltBase, refusal);
+    console.log('c-r2 installed resolver input: persisted refusal cleared on a clean sync and rows matched fresh');
   }
 }
 
-async function checkPublication(ctx, target, kind, args, whilePaused) {
-  const ready = join(ctx.scratch, `${kind}.ready`);
-  const release = join(ctx.scratch, `${kind}.release`);
+function checkInstalledInputRefusal(ctx, target, git, generation, commit) {
+  const { cli, run } = ctx;
+  const installed = 'node_modules/fixture-tokenlib';
+  const reason = 'Resolver input differs from the base: src/installed-import.ts (fixture-tokenlib)';
+  run(cli, initArgs, target);
+  const query = queries('oldMarker');
+  assert(hit(run(cli, query, target), 'oldMarker', 'src/marker.ts'), 'UNKNOWN: refusal control could not read the initial overlay');
+
+  setFile(target.cwd, `${installed}/package.json`, '{"name":"fixture-tokenlib","version":"1.0.0","main":"index.js"}\n');
+  setFile(target.cwd, `${installed}/index.js`, 'exports.parseFixtureToken = token => token;\n');
+  assert.equal(git('status', '--porcelain=v1', '--untracked-files=all'), '', 'Git reported the installed resolver input as a checkout change');
+
+  const refuse = (args) => {
+    const { status, stdout, stderr } = run(cli, args, target, { permitFailure: true });
+    const output = `${stdout}${stderr}`;
+    assert.equal(status, 1, `expected ${args[0]} to refuse the installed resolver input: ${output}`);
+    assert(output.includes(`needs-rebase: ${reason}`), `${args[0]} refused for a different reason: ${output}`);
+    return stdout;
+  };
+  const assertReadRefuses = () => {
+    assert.equal(refuse(query).length, 0, 'refused query returned graph output');
+  };
+  const overlay = database(target);
+  const reader = new DatabaseSync(overlay, { readOnly: true });
+  try {
+    // A real read transaction prevents the writer from storing the refusal in SQLite.
+    reader.exec('BEGIN');
+    assert.equal(reader.prepare("SELECT value FROM project_metadata WHERE key='shared_differences'").get()?.value, '0');
+    refuse(['sync']);
+    assertReadRefuses();
+  } finally {
+    reader.close();
+  }
+  const marker = `${overlay}.refusal`;
+  assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), { generation, head: commit, reason });
+
+  rmSync(join(target.cwd, installed), { recursive: true });
+  assertReadRefuses();
+  const persisted = JSON.parse(run(cli, ['status', '--json'], target).stdout);
+  assert.equal(persisted.state, 'needs-rebase');
+  assert.equal(persisted.initialized, false);
+  assert.equal(persisted.refusal, reason);
+
+  run(cli, ['sync'], target);
+  const recovered = JSON.parse(run(cli, ['status', '--json'], target).stdout);
+  assert.equal(recovered.state, 'ready', 'sync did not recover from the persisted refusal');
+  assert.equal(recovered.mode, 'shared');
+  assert.equal(recovered.initialized, true);
+  assert.equal(recovered.generation, generation);
+  assert.equal(recovered.differences, 0);
+  assert.equal(recovered.refusal, undefined);
+  assert(!existsSync(marker), 'successful sync left the refusal marker on disk');
+  assert(hit(run(cli, query, target), 'oldMarker', 'src/marker.ts'), 'recovered checkout could not read the overlay');
+}
+
+async function interruptDirtyOverlay(ctx, target, baseDb) {
+  const { cli, run, DatabaseConnection } = ctx;
+  const previous = DatabaseConnection.openShared(database(target), baseDb);
+  const pendingName = 'unknownFixtureRef';
+  const pendingPath = 'src/competitor.ts';
+  const previousNodes = previous.getDb().prepare(`SELECT name FROM nodes
+    WHERE (name='newMarker' AND file_path='src/marker.ts') OR (name=? AND file_path=?) ORDER BY name`);
+  const assertPreviousReader = (when) => {
+    assert.deepEqual(previousNodes.all(pendingName, pendingPath).map(({ name }) => name), ['newMarker'],
+      `previous reader changed graph ${when}`);
+  };
+  const assertFreshReader = (when) => {
+    assert(hit(run(cli, queries('newMarker'), target), 'newMarker', 'src/marker.ts'), `fresh reader lost the dirty overlay ${when}`);
+    assert(!hit(run(cli, queries(pendingName), target), pendingName, pendingPath), `fresh reader saw the unpublished edit ${when}`);
+  };
+  try {
+    assertPreviousReader('before the dirty sync');
+    await checkPublication(ctx, target, 'overlay', ['sync'], {
+      label: 'dirty-overlay',
+      whilePaused: () => {
+        assertPreviousReader('while the dirty sync was paused');
+        assertFreshReader('while the dirty sync was paused');
+      },
+    });
+    assertPreviousReader('after the dirty writer was killed');
+    assertFreshReader('after the dirty writer was killed');
+    run(cli, ['sync'], target);
+    assertPreviousReader('after the dirty sync retry published');
+    assert(hit(run(cli, queries(pendingName), target), pendingName, pendingPath), 'fresh reader missed the edit after the dirty sync retry');
+  } finally {
+    previous.close();
+  }
+}
+
+async function checkPublication(ctx, target, kind, args, { label = kind, whilePaused } = {}) {
+  const ready = join(ctx.scratch, `${label}.ready`);
+  const release = join(ctx.scratch, `${label}.release`);
   const child = spawnCase(ctx, args, target, {
     NODE_OPTIONS: `--require ${JSON.stringify(faultPreload)}`,
     CODEGRAPH_HARNESS_FAULT: JSON.stringify({ kind, ready, release }),
-  }, kind);
+  }, label);
   try {
-    await reached(child, ready, kind);
+    await reached(child, ready, label);
     if (whilePaused) whilePaused();
   } finally {
     if (!child.closed() && kind !== 'checkpoint') child.p.kill('SIGKILL');
@@ -324,9 +426,9 @@ async function checkPublication(ctx, target, kind, args, whilePaused) {
     assert.equal(JSON.parse(readFileSync(ready, 'utf8')).busy, 1);
     assert.notEqual(result.status, 0, 'busy WAL checkpoint published a base');
   } else {
-    assert.equal(result.signal, 'SIGKILL', `${kind} did not kill the writer before rename`);
+    assert.equal(result.signal, 'SIGKILL', `${label} did not kill the writer before rename`);
   }
-  console.log(`c-r2 ${kind}: ${kind === 'checkpoint' ? 'busy checkpoint refused' : 'writer stopped before publication'}`);
+  console.log(`c-r2 ${label}: ${kind === 'checkpoint' ? 'busy checkpoint refused' : 'writer stopped before publication'}`);
 }
 
 async function resolverRace(ctx, target, kind, path, mutate) {
@@ -361,13 +463,18 @@ async function resolverRace(ctx, target, kind, path, mutate) {
 
 async function runLifecycleControls(ctx, builder, store, repo) {
   const { cli, run } = ctx;
+  let rebuiltBase;
   for (const kind of ['base-db', 'base-pointer', 'checkpoint']) {
     const stagedStore = `${store}-${kind}`;
     const target = { ...builder, env: { ...builder.env, CODEGRAPH_SHARED_DIR: stagedStore } };
     await checkPublication(ctx, target, kind, ['base', 'build', '--repo', repo]);
-    assert(!existsSync(join(stagedStore, repo, 'newest')), `${kind} published a partial base`);
+    const repoDir = join(stagedStore, repo);
+    const newest = join(repoDir, 'newest');
+    assert(!existsSync(newest), `${kind} published a partial base`);
     run(cli, ['base', 'build', '--repo', repo], target);
-    assert(existsSync(join(stagedStore, repo, 'newest')), `${kind} could not recover the builder`);
+    assert(existsSync(newest), `${kind} could not recover the builder`);
+    const generation = readFileSync(newest, 'utf8').trim();
+    rebuiltBase = join(repoDir, 'bases', generation, 'codegraph.db');
   }
   const deferred = [
     { control: 'first open during garbage collection and registration expiry', slice: 'T3' },
@@ -375,4 +482,5 @@ async function runLifecycleControls(ctx, builder, store, repo) {
   ];
   writeFileSync(join(ctx.scratch, 'deferred-controls.json'), JSON.stringify(deferred, null, 2) + '\n');
   console.log(`c-r2 deferred controls: ${JSON.stringify(deferred)}`);
+  return rebuiltBase;
 }

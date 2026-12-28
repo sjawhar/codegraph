@@ -139,6 +139,14 @@ export function runPerformance(ctx) {
     if (kind === 'old-pinned') {
       ctx.publishNewest(base, latest);
       assert.equal(readFileSync(join(base.repoDir, 'newest'), 'utf8').trim(), latest.manifest.generation);
+      const witness = { ...arm('performance-old-pinned-newest', base.store), cwd: join(scratch, 'newest-checkout') };
+      run('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.sparseCheckout=false',
+        'worktree', 'add', '--detach', witness.cwd, latest.manifest.commit], { cwd: ctx.source, env: witness.env });
+      run(cli, init, witness);
+      const status = readShared(witness);
+      assert.equal(status.store, base.store, 'newer checkout opened a different store');
+      assert.equal(status.generation, latest.manifest.generation, 'newer checkout did not open the published generation');
+      assert.equal(status.differences, 0, 'newer checkout differs from its base');
     }
     const latestFiles = new Map(latest.manifest.files.map(({ path, contentHash }) => [path, contentHash]));
     const unchanged = new Set(base.manifest.files.filter(({ path, contentHash }) => latestFiles.get(path) === contentHash).map(({ path }) => path));
