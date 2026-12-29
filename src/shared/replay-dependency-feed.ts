@@ -300,10 +300,15 @@ function plan(
     WHERE a.raw_id = ? ORDER BY a.phase, a.batch, a.attempt`);
   const findPriorCompetitors = hasPrior && db.prepare(`SELECT raw_id FROM prior_overlay.resolution_edge_attempts
     INDEXED BY resolution_attempts_identity WHERE source = ? AND target = ? AND kind = ? AND ifnull(line, -1) = ? AND ifnull(col, -1) = ?`);
-  const hasRetainedBaseCompetitor = (edge: Attempt | Edge) => {
+  const hasRetainedBaseCompetitor = (edge: Attempt | Edge, baseWinner?: number) => {
     const rows = findBaseCompetitors({ ...edge, line: edge.line ?? undefined, column: edge.column ?? undefined });
     stats.baseEdgeRowsRead += rows.length;
-    return rows.some(row => row.rawId === null || !prior.has(row.rawId) && !exact.has(row.rawId));
+    const retained = rows.filter(row => row.rawId === null || !prior.has(row.rawId) && !exact.has(row.rawId));
+    // A base interval never inserts a duplicate. Its original winner can
+    // still write the edge at the exact slot that beat these attempts.
+    return retained.length > 0 && !(baseWinner !== undefined &&
+      rows.some(row => row.rawId === baseWinner && row.outcome === 'inserted') &&
+      retained.every(row => row.rawId !== null && row.outcome === 'duplicate'));
   };
   const hasRetainedPriorCompetitor = (edge: Attempt | Edge) => {
     const rows = findPriorCompetitors ? findPriorCompetitors.all(...identity(edge)) : [];
@@ -316,15 +321,16 @@ function plan(
   for (const raw of db.prepare('SELECT source, target, kind, line, col AS column FROM main.raw_edges').iterate()) {
     stats.rawEdgeRowsRead++;
     proved(!affectsResolutionVisibility(raw.kind), 'raw-dependency-visibility');
-    proved(!hasRetainedBaseCompetitor(raw), 'raw-edge-competes-with-retained-producer');
-    if (retainedInPlace) proved(!hasRetainedPriorCompetitor(raw), 'raw-edge-competes-with-retained-producer');
+    proved(!hasRetainedBaseCompetitor(raw) && !hasRetainedPriorCompetitor(raw),
+      'raw-edge-competes-with-retained-producer');
   }
-  if (retainedInPlace) {
+  {
     // A removed raw winner can expose an old, unselected resolution attempt.
     // Seek the old raw identities in the touched files as well as the new ones.
-    const extraction = db.prepare(`SELECT edges_after, edges_through FROM prior_overlay.${EXTRACTION_RECEIPT} WHERE path = ?`);
-    const priorRawEdges = db.prepare(`SELECT source, target, kind, line, col AS column FROM prior_overlay.raw_edges
-      WHERE id > ? AND id <= ?`);
+    const extraction = hasPrior ? db.prepare(`SELECT edges_after, edges_through
+      FROM prior_overlay.${EXTRACTION_RECEIPT} WHERE path = ?`) : undefined;
+    const priorRawEdges = hasPrior ? db.prepare(`SELECT source, target, kind, line, col AS column
+      FROM prior_overlay.raw_edges WHERE id > ? AND id <= ?`) : undefined;
     const basalOwners = db.prepare(`SELECT id FROM base.nodes INDEXED BY idx_nodes_file_path WHERE file_path = @path
       UNION SELECT id FROM base.raw_nodes INDEXED BY raw_nodes_file WHERE file_path = @path`);
     const basalRawEdges = db.prepare(`SELECT e.source, e.target, e.kind, e.line, e.col AS column
@@ -338,8 +344,8 @@ function plan(
       proved(!hasRetainedBaseCompetitor(raw) && !hasRetainedPriorCompetitor(raw), 'withdrawn-raw-edge-competes-with-retained-producer');
     };
     for (const path of options.changedPaths) {
-      const range = extraction.get(path);
-      if (range) {
+      const range = extraction?.get(path);
+      if (range && priorRawEdges) {
         for (const edge of priorRawEdges.iterate(range.edges_after, range.edges_through)) {
           stats.priorRawEdgeRowsRead++;
           checkWithdrawal(edge);
@@ -360,14 +366,15 @@ function plan(
       a.outcome AS admission, a.uses_final_edge AS finalPayload, ${attemptFields('e')}
     FROM base.resolution_edge_admission a INDEXED BY resolution_admission_reference
     LEFT JOIN base.edges e ON e.id = a.edge_id WHERE a.raw_id = ? ORDER BY a.phase, a.batch, a.attempt`);
-  const oldAttempts = (row: Producer): Attempt[] => {
+  const oldAttempts = (row: Producer, baseWinnersOnly = false): Attempt[] => {
     const fromPrior = prior.has(row.raw_id);
     const statement = fromPrior ? allPriorAttempts : oldBaseAttempts;
     proved(statement, 'missing-prior-edge-attempts');
-    const attempts = statement.all(row.raw_id) as (Attempt & { admission?: string; finalPayload?: number })[];
-    if (fromPrior) stats.priorAttemptRowsRead += attempts.length;
+    const recorded = statement.all(row.raw_id) as (Attempt & { admission?: string; finalPayload?: number })[];
+    const attempts = baseWinnersOnly && !fromPrior ? recorded.filter(edge => edge.admission === 'inserted') : recorded;
+    if (fromPrior) stats.priorAttemptRowsRead += recorded.length;
     else {
-      stats.baseEdgeRowsRead += attempts.length;
+      stats.baseEdgeRowsRead += recorded.length;
       proved(attempts.every(edge => edge.admission === 'inserted' && edge.finalPayload === 1),
         'selected-base-edge-admission-exception');
     }
@@ -503,7 +510,6 @@ function plan(
       first = id + 1;
       if (slot.outcome === 'failed') failures--;
       if (exact.has(id)) {
-        if (phase === 'dependent' && prior.has(id)) oldAttempts(slot);
         rows.push(readExactReference(id));
         continue;
       }
@@ -573,10 +579,12 @@ function plan(
     proved(captured.length === edges.length && captured.every((edge, i) => edge.attempt === i && exact.get(edge.raw_id)?.batch === batch.batch),
       'missing-exact-dependency-attempts');
     if (!retainedInPlace) exactEdgeCounts.set(batch.batch, captured.length);
-    for (const edge of edges) {
+    for (const edge of captured) {
       proved(!affectsResolutionVisibility(edge.kind) ||
         visibility && phase === 'prerequisite' && visibilitySources.has(edge.source), 'linked-dependency-visibility');
-      proved(!hasRetainedBaseCompetitor(edge) && !hasRetainedPriorCompetitor(edge), 'unselected-edge-competitor');
+      const baseWinner = !retainedInPlace && !prior.has(edge.raw_id) ? edge.raw_id : undefined;
+      proved(!hasRetainedBaseCompetitor(edge, baseWinner) && !hasRetainedPriorCompetitor(edge),
+        'unselected-edge-competitor');
     }
     if (retainedInPlace) {
       for (const edge of captured) {
@@ -590,7 +598,7 @@ function plan(
       }
     }
     const currentByProducer = new Map<number, Attempt[]>();
-    if (phase === 'prerequisite') {
+    if (!retainedInPlace || phase === 'prerequisite') {
       for (const edge of captured) {
         const current = currentByProducer.get(edge.raw_id);
         if (current) current.push(edge);
@@ -603,15 +611,30 @@ function plan(
       const result = readResult.get(row.raw_id);
       proved(validProducer(result) && result.phase === phase && result.batch === batch.batch, 'missing-or-deferred-exact-outcome');
       stats.exactAttempts++;
-      if (phase !== 'prerequisite') continue;
+      const current = currentByProducer.get(row.raw_id) ?? [];
+      if (phase !== 'prerequisite') {
+        if (!retainedInPlace) {
+          const emitted = new Set(current.map(edge => JSON.stringify(identity(edge))));
+          for (const old of oldAttempts(row, true)) {
+            if (!emitted.has(JSON.stringify(identity(old)))) {
+              proved(!hasRetainedBaseCompetitor(old) && !hasRetainedPriorCompetitor(old),
+                'unproved-prior-edge-competitor');
+            }
+          }
+        }
+        continue;
+      }
       const old = previous?.get(row.raw_id);
       if (old) proved(old.outcome === result.outcome, 'changed-prerequisite-outcome');
       const attempts = old?.attempts ?? oldAttempts(row);
-      const current = currentByProducer.get(row.raw_id) ?? [];
       proved(attempts.length === current.length && attempts.every((edge, i) => {
         const replacement = current[i]!;
-        if (affectsResolutionVisibility(edge.kind) && edge.kind === replacement.kind &&
-            edge.source === replacement.source && visibilitySources.has(edge.source)) return true;
+        if (previous && edge.kind === replacement.kind) {
+          // Stable slots still publish these attempts. Later resolution windows
+          // read inheritance edges, while imports are read from source mappings.
+          if (!affectsResolutionVisibility(edge.kind) ||
+              edge.source === replacement.source && visibilitySources.has(edge.source)) return true;
+        }
         const candidate = payload(replacement);
         return payload(edge).every((value, field) => value === candidate[field]);
       }), 'changed-prerequisite-edge');

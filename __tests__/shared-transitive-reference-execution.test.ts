@@ -26,7 +26,7 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-async function fixture(background: number) {
+async function fixture(background: number, { middle = false, legacy = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-transitive-'));
   directories.push(directory);
   const root = path.join(directory, 'checkout');
@@ -46,8 +46,11 @@ async function fixture(background: number) {
   write(root, 'left.ts', 'export class Left { inheritedSignal() {} }\n');
   write(root, 'right.ts', 'export class Right { inheritedSignal() {} }\n');
   write(root, 'barrel.ts', barrel('Left'));
+  if (middle) {
+    write(root, 'middle.ts', "import { Parent } from './barrel';\nexport class Middle extends Parent {}\n");
+  }
   write(root, 'derived.ts', [
-    "import { Parent } from './barrel';",
+    middle ? "import { Middle as Parent } from './middle';" : "import { Parent } from './barrel';",
     'export class Derived extends Parent {',
     '  runViaSuper() { return super.inheritedSignal(); }',
     '}',
@@ -64,10 +67,24 @@ async function fixture(background: number) {
   const checkout = sharedCheckout(root);
   if (!checkout) throw new Error('Shared fixture was not configured');
   const { generation } = await buildBase(repo);
+  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  if (legacy) {
+    // Keep the phase-posting controls on their own route now that a complete
+    // common dependency schedule takes precedence.
+    const mode = fs.statSync(base).mode & 0o777;
+    fs.chmodSync(base, mode | 0o200);
+    try {
+      const db = createDatabase(base).db;
+      try {
+        expect(db.prepare('DELETE FROM resolution_dependency_schedule').run().changes).toBe(1);
+        db.pragma('journal_mode = DELETE');
+      } finally { db.close(); }
+    } finally { fs.chmodSync(base, mode); }
+  }
   expect(await initShared(checkout)).toBe(generation);
   write(root, 'established.ts', 'export function established() {}\n');
   expect(await syncShared(checkout)).toBe(generation);
-  return { checkout, generation, base: path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db') };
+  return { checkout, generation, base };
 }
 
 function openPublished(checkout: SharedCheckout) {
@@ -80,14 +97,15 @@ function targetEdges(db: SqliteDatabase) {
   return db.prepare(`SELECT s.name AS fromName, e.kind, t.qualified_name AS target,
     json_extract(e.metadata, '$.resolvedBy') AS resolvedBy FROM edges e
     JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
-    WHERE (s.name = 'Derived' AND e.kind = 'extends') OR (s.name IN ('run', 'runViaSuper') AND e.kind = 'calls')
+    WHERE (s.name IN ('Derived', 'Middle') AND e.kind = 'extends') OR (s.name IN ('run', 'runViaSuper') AND e.kind = 'calls')
     ORDER BY s.file_path, e.line, e.col, t.id`).all();
 }
 
-function expectedEdges(side: 'Left' | 'Right') {
+function expectedEdges(side: 'Left' | 'Right', middle = false) {
   return [
-    { fromName: 'Derived', kind: 'extends', target: side, resolvedBy: 'import' },
+    { fromName: 'Derived', kind: 'extends', target: middle ? 'Middle' : side, resolvedBy: 'import' },
     { fromName: 'runViaSuper', kind: 'calls', target: `${side}::inheritedSignal`, resolvedBy: 'instance-method' },
+    ...(middle ? [{ fromName: 'Middle', kind: 'extends', target: side, resolvedBy: 'import' }] : []),
     { fromName: 'run', kind: 'calls', target: `${side}::inheritedSignal`, resolvedBy: 'instance-method' },
   ];
 }
@@ -119,8 +137,11 @@ function baseProducers(db: SqliteDatabase) {
     CROSS JOIN base.resolution_reference_producers p ON p.raw_id = r.id ORDER BY p.batch, p.raw_id`).all();
 }
 
-async function measureSync(checkout: SharedCheckout, generation: string, db: SqliteDatabase, stages = 1) {
+async function measureSync(checkout: SharedCheckout, generation: string, db: SqliteDatabase, stages = 1, middle = false) {
   const derivedId = db.prepare("SELECT id FROM nodes WHERE file_path = 'derived.ts' AND name = 'Derived'").get().id;
+  const prerequisiteOwner = middle
+    ? db.prepare("SELECT id FROM nodes WHERE file_path = 'middle.ts' AND name = 'Middle'").get().id
+    : derivedId;
   const rightId = db.prepare("SELECT id FROM nodes WHERE file_path = 'right.ts' AND name = 'Right'").get().id;
   const edgeReaderId = db.prepare("SELECT id FROM nodes WHERE file_path = 'derived.ts' AND name = 'runViaSuper'").get().id;
   const results: replay.OverlayReplay[] = [];
@@ -146,7 +167,7 @@ async function measureSync(checkout: SharedCheckout, generation: string, db: Sql
   const reads = vi.spyOn(QueryBuilder.prototype, 'getOutgoingEdges').mockImplementation(function (this: QueryBuilder, id, kinds, provenance, limit) {
     const edges = getOutgoingEdges.call(this, id, kinds, provenance, limit);
     if (id === derivedId) edgeReads.push({ kinds, fromEdgeReader: isReader });
-    if (isReader && id === derivedId && kinds?.includes('extends')) {
+    if (isReader && id === prerequisiteOwner && kinds?.includes('extends')) {
       events.push({ event: 'reader read parents', targets: edges.filter(edge => edge.kind === 'extends').map(edge => edge.target) });
     }
     return edges;
@@ -154,7 +175,7 @@ async function measureSync(checkout: SharedCheckout, generation: string, db: Sql
   const insertEdges = QueryBuilder.prototype.insertEdges;
   const admissions = vi.spyOn(QueryBuilder.prototype, 'insertEdges').mockImplementation(function (this: QueryBuilder, edges, observe) {
     const result = insertEdges.call(this, edges, observe);
-    if (edges.some(edge => edge.source === derivedId && edge.kind === 'extends' && edge.target === rightId)) {
+    if (edges.some(edge => edge.source === prerequisiteOwner && edge.kind === 'extends' && edge.target === rightId)) {
       events.push({ event: 'right prerequisite admitted' });
     }
     return result;
@@ -183,7 +204,7 @@ async function measureSync(checkout: SharedCheckout, generation: string, db: Sql
     );
     expect(events.slice(stages).every(event => event.targets?.length === 1 && event.targets[0] === rightId)).toBe(true);
     return {
-      result: results[0]!, exact,
+      result: results[0]!, exact, edgeReads,
       postingPlans,
       scheduledAllFiles: [...scripts.mock.calls, ...statements.mock.calls]
         .some(([sql]) => /INSERT INTO temp\.replay_(?:reference_files|ref_order)/.test(sql)),
@@ -206,7 +227,7 @@ function transitiveWork({ replayWork }: replay.OverlayReplay) {
 test.runIf(process.platform === 'linux')('schedules the unchanged reader from the retargeted prerequisite edge', async () => {
   const samples = [];
   for (const background of [4, 128]) {
-    const { checkout, generation } = await fixture(background);
+    const { checkout, generation } = await fixture(background, { legacy: true });
     const prior = openPublished(checkout);
     try {
       const db = prior.getDb();
@@ -269,12 +290,57 @@ test.runIf(process.platform === 'linux')('schedules the unchanged reader from th
 }, 90_000);
 
 test.runIf(process.platform === 'linux').each([
+  { middle: false, background: 4 },
+  { middle: false, background: 128 },
+  { middle: true, background: 4 },
+])('reads a retargeted prerequisite (middle class: $middle, unrelated producers per phase: $background)', async ({ middle, background }) => {
+  const { checkout, generation } = await fixture(background, { middle });
+  const prior = openPublished(checkout);
+  try {
+    const db = prior.getDb();
+    expect(targetEdges(db)).toEqual(expectedEdges('Left', middle));
+    const producers = baseProducers(db);
+    for (const phase of ['prerequisite', 'dependent']) {
+      expect(producers.filter(row => row.path === 'background.ts' && row.phase === phase)).toHaveLength(background);
+    }
+    const reader = producers.find(row => row.path === 'derived.ts' && row.kind === 'calls');
+    expect(reader).toMatchObject({ phase: 'dependent', name: 'inheritedSignal' });
+    const derived = db.prepare("SELECT id FROM nodes WHERE file_path = 'derived.ts' AND name = 'Derived'").get();
+    expect(db.prepare(`SELECT producer FROM base.resolution_dependency_posting
+      WHERE kind = 'extends' AND key = ? AND producer = ?`).get(derived.id, reader!.rawId))
+      .toEqual({ producer: reader!.rawId });
+    if (middle) {
+      const parent = db.prepare("SELECT id FROM nodes WHERE file_path = 'middle.ts' AND name = 'Middle'").get();
+      expect(db.prepare(`SELECT producer FROM base.resolution_dependency_posting
+        WHERE kind = 'extends' AND key = ? AND producer = ?`).get(parent.id, reader!.rawId))
+        .toEqual({ producer: reader!.rawId });
+    }
+    write(checkout.root, 'barrel.ts', barrel('Right'));
+    const { result, exact, edgeReads } = await measureSync(checkout, generation, db, 1, middle);
+    expect(targetEdges(db)).toEqual(expectedEdges('Left', middle));
+    const latest = openPublished(checkout);
+    try {
+      expect(targetEdges(latest.getDb())).toEqual(expectedEdges('Right', middle));
+      await expectFresh(checkout, latest.getDb());
+    } finally { latest.close(); }
+    expect(exact.find(row => row.path === 'derived.ts' && row.kind === 'calls')?.rowId).toBe(reader!.rawId);
+    expect(result.replayWork.dependencySelection?.producers).not.toContain(reader!.rawId);
+    expect(exact.some(row => row.path === 'background.ts')).toBe(false);
+    expect(edgeReads.some(row => row.fromEdgeReader && row.kinds?.includes('extends'))).toBe(true);
+    expect(result.replayWork.dependencyExecution).toMatchObject({
+      route: 'keyed', producerVisits: 7, postingReads: 13, exactAttempts: 7, donorBytes: 0,
+    });
+    expect(result.publication?.work.clone).toBe('in-place');
+  } finally { prior.close(); }
+}, 120_000);
+
+test.runIf(process.platform === 'linux').each([
   { proof: 'extends', reason: 'missing-phase-proof', stages: 1 },
   { proof: 'calls', reason: 'missing-phase-producer', stages: 2 },
   { proof: 'posting index', reason: 'unreadable-phase-proof', stages: 1 },
   { proof: 'edge payload', reason: 'missing-phase-proof', stages: 1 },
 ])('settles the fresh graph without the sealed $proof proof', async ({ proof, reason, stages }) => {
-  const { checkout, generation, base } = await fixture(4);
+  const { checkout, generation, base } = await fixture(4, { legacy: true });
   const mode = fs.statSync(base).mode & 0o777;
   fs.chmodSync(base, mode | 0o200);
   try {
@@ -331,7 +397,7 @@ test.runIf(process.platform === 'linux').each([
 });
 
 test.runIf(process.platform === 'linux')('drops phase reuse when a retained method lookup row changes', async () => {
-  const { checkout, generation, base } = await fixture(4);
+  const { checkout, generation, base } = await fixture(4, { legacy: true });
   const mode = fs.statSync(base).mode & 0o777;
   fs.chmodSync(base, mode | 0o200);
   try {

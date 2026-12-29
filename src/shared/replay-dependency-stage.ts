@@ -72,17 +72,22 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
   let completedBatches = 0;
   if (schedule?.visibility) registerReplayFunction(db, 'dependency_completed_batches', () => completedBatches);
   const newPrerequisites = schedule?.visibility ? `OR e.kind IN ('extends', 'implements')` : '';
-  // Only committed prerequisite batches are visible to the next exact window.
-  const priorPrerequisites = schedule?.visibility ? `OR e.kind IN ('extends', 'implements') AND CASE WHEN e.id < 0 THEN EXISTS (
-    SELECT 1 FROM base.resolution_edge_admission a INDEXED BY resolution_admission_edge
-    WHERE a.edge_id = -e.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted' AND a.phase = 'prerequisite'
-      AND a.batch < dependency_completed_batches()
-  ) ELSE EXISTS (
-    SELECT 1 FROM prior_overlay.resolution_edge_attempts a INDEXED BY resolution_attempts_identity
-    WHERE a.source = e.source AND a.target = e.target AND a.kind = e.kind
-      AND ifnull(a.line, -1) = ifnull(e.line, -1) AND ifnull(a.col, -1) = ifnull(e.col, -1)
-      AND a.phase = 'prerequisite' AND a.batch < dependency_completed_batches()
-  ) END` : '';
+  // A prior attempt can keep a physical base row. Visibility follows the
+  // effective prerequisite attempts, including the base attempt if it survived.
+  const priorPrerequisites = schedule?.visibility ? `OR (e.kind IN ('extends', 'implements') AND (
+    EXISTS (
+      SELECT 1 FROM prior_overlay.resolution_edge_attempts a INDEXED BY resolution_attempts_identity
+      WHERE a.source = e.source AND a.target = e.target AND a.kind = e.kind
+        AND ifnull(a.line, -1) = ifnull(e.line, -1) AND ifnull(a.col, -1) = ifnull(e.col, -1)
+        AND a.phase = 'prerequisite' AND a.batch < dependency_completed_batches()
+    ) OR (e.id < 0 AND EXISTS (
+      SELECT 1 FROM base.resolution_edge_admission a INDEXED BY resolution_admission_edge
+      WHERE a.edge_id = -e.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted' AND a.phase = 'prerequisite'
+        AND a.batch < dependency_completed_batches()
+        AND NOT EXISTS (SELECT 1 FROM prior_overlay.resolution_reference_producers p WHERE p.raw_id = a.raw_id)
+        AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_ref m WHERE m.base_id = a.raw_id)
+    ))
+  ))` : '';
   let deferredStep = 0;
   if (retainsDeferred) registerReplayFunction(db, 'dependency_deferred_step', () => deferredStep);
   const pending = (phase: string) => `CASE ${phase} WHEN 'conformance' THEN 1 WHEN 'this-member' THEN 2 END
