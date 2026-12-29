@@ -22,11 +22,9 @@ TRACER_GRACE = 5
 SHM_BYTES = 32 * 1024
 HELPER = str(Path(__file__).resolve())
 FORK_CALLS = ('clone', 'clone3', 'fork', 'vfork')
-TRACE_CALLS = (
-    *FORK_CALLS, 'execve', 'execveat', 'mmap', 'mprotect', 'pkey_mprotect', 'munmap',
-    'mremap', 'remap_file_pages', 'shmat', 'write', 'writev', 'pwrite64', 'pwritev',
-    'pwritev2', 'fsync', 'fdatasync', 'ftruncate', 'rt_sigaction',
-)
+MAPPING_CALLS = ('mmap', 'mprotect', 'pkey_mprotect', 'munmap', 'mremap')
+TRACE_CALLS = (*FORK_CALLS, 'execve', 'execveat', *MAPPING_CALLS,
+               'remap_file_pages', 'shmat', 'rt_sigaction')
 
 
 class UnknownMeasurement(Exception):
@@ -215,27 +213,28 @@ def trace_calls(trace):
             if not match:
                 raise UnknownMeasurement(f'unreadable strace record at line {number}')
             pid, event = int(match[1]), match[2]
+            began = number
             finished = re.fullmatch(r'\+\+\+ (exited with \d+|killed by SIG[A-Z0-9]+(?: \(core dumped\))?) \+\+\+', event)
             if finished:
                 if pid in pending:
                     raise UnknownMeasurement(f'incomplete strace syscall for PID {pid}')
-                yield pid, 'exit', '', finished[1]
+                yield number, number, pid, 'exit', '', finished[1]
                 continue
             if event.startswith('--- ') and event.endswith(' ---'):
                 continue
             resumed = re.fullmatch(r'<\.\.\. (\w+) resumed>(.*)', event)
             if resumed:
-                start = pending.pop(pid, '')
+                began, start = pending.pop(pid, (number, ''))
                 if not start.startswith(f'{resumed[1]}('):
                     raise UnknownMeasurement(f'unmatched resumed strace syscall for PID {pid}')
                 event = start + resumed[2]
             if event.endswith(' <unfinished ...>') and pid not in pending:
-                pending[pid] = event.removesuffix(' <unfinished ...>')
+                pending[pid] = (number, event.removesuffix(' <unfinished ...>'))
                 continue
             call = re.fullmatch(r'(\w+)\((.*)\)\s+= (.+)', event)
             if not call or pid in pending or call[1] not in TRACE_CALLS:
                 raise UnknownMeasurement(f'unreadable strace syscall at line {number}')
-            yield pid, call[1], call[2], call[3]
+            yield began, number, pid, call[1], call[2], call[3]
     if pending:
         raise UnknownMeasurement('strace ended with unfinished syscalls')
 
@@ -263,7 +262,7 @@ def protection_writes(protection):
     return 'PROT_WRITE' in flags
 
 
-def shared_mapping(args, result, page_size):
+def shared_mapping(args, span):
     _, length, protection, flags, fd_and_offset = args.split(', ', 4)
     writable = protection_writes(protection)
     flags = set(flags.split('|'))
@@ -280,9 +279,9 @@ def shared_mapping(args, result, page_size):
         return None  # A kernel ring has no backing file to dirty.
     if not path.startswith('/'):
         raise UnknownMeasurement('strace did not identify a shared mapping backing file')
-    start, length = int(result, 16), int(length)
-    end = start + ((length + page_size - 1) // page_size) * page_size
-    return dict(start=start, end=end, path=path, length=length, offset=int(offset, 0), writable_at_mmap=writable)
+    start, end = span
+    return dict(start=start, end=end, path=path, length=int(length), offset=int(offset, 0),
+                writable_at_mmap=writable)
 
 
 def audit_sigchld(args):
@@ -299,12 +298,132 @@ def audit_sigchld(args):
         raise UnknownMeasurement('strace could not classify installed SIGCHLD flags')
 
 
+def overlaps(left, right):
+    return left[0] < right[1] and right[0] < left[1]
+
+
+class AddressSpace:
+    def __init__(self, ranges=()):
+        self.ranges = list(ranges)
+        self.pending = []
+
+    def remove(self, span):
+        lo, hi = span
+        remaining = []
+        for start, end, mapping in self.ranges:
+            if not overlaps((start, end), span):
+                remaining.append((start, end, mapping))
+                continue
+            if start < lo:
+                remaining.append((start, lo, mapping))
+            if hi < end:
+                remaining.append((hi, end, mapping))
+        self.ranges = remaining
+
+    def check_order(self, began, ended, spans, touches_shared, copies_space=False):
+        self.pending = [entry for entry in self.pending if entry[0] > began]
+        for _, prior, prior_shared, prior_copy in self.pending:
+            if ((copies_space and prior_shared) or (prior_copy and touches_shared)
+                    or ((touches_shared or prior_shared)
+                        and any(overlaps(a, b) for a in spans for b in prior))):
+                raise UnknownMeasurement('strace cannot order concurrent changes to shared file mappings')
+        if ended > began:
+            self.pending.append((ended, spans, touches_shared, copies_space))
+
+
+def shares_address_space(call, args):
+    if call in ('fork', 'vfork'):
+        return call == 'vfork'
+    flags = re.search(r'\bflags=([^,}]+)', args)
+    if not flags or not re.fullmatch(r'0|CLONE_\w+(?:\|(?:CLONE_\w+|SIG\w+))*|SIG\w+', flags[1]):
+        raise UnknownMeasurement('strace could not decode clone address space flags')
+    return 'CLONE_VM' in flags[1].split('|')
+
+
+def audit_mappings(timeline, state, meter):
+    page_size = os.sysconf('SC_PAGE_SIZE')
+    spaces = {meter: AddressSpace()}
+    charged = []
+
+    def address_range(address, length):
+        start = 0 if address == 'NULL' else int(address, 16)
+        size = ((int(length) + page_size - 1) // page_size) * page_size
+        return start, start + size
+
+    # An unfinished syscall can overlap syscalls from another task. Replay in
+    # entry order and refuse overlapping changes whose kernel order matters.
+    for began, ended, pid, call, args, result in sorted(timeline):
+        space = spaces[pid]
+        if call in FORK_CALLS:
+            if shares_address_space(call, args):
+                spaces[int(result)] = space
+            else:
+                space.check_order(began, ended, (), False, copies_space=True)
+                spaces[int(result)] = AddressSpace(space.ranges)
+            continue
+        if call in ('execve', 'execveat'):
+            spaces[pid] = AddressSpace()
+            continue
+        if call == 'mmap':
+            _, length, _, flags, _ = args.split(', ', 4)
+            span = address_range(result, length)
+            mapping = shared_mapping(args, span)
+            replaces = any(overlaps(span, entry[:2]) for entry in space.ranges)
+            space.check_order(began, ended, (span,), replaces or mapping is not None)
+            if replaces and 'MAP_FIXED' not in flags.split('|'):
+                raise UnknownMeasurement('strace saw a new mapping over a live shared file range')
+            if replaces:
+                space.remove(span)
+            if mapping is not None:
+                space.ranges.append((*span, mapping))
+                if mapping['writable_at_mmap']:
+                    if (not sqlite_shm(mapping['path'], state) or mapping['length'] != SHM_BYTES
+                            or span[1] - span[0] != SHM_BYTES or mapping['offset'] % SHM_BYTES != 0):
+                        raise UnknownMeasurement('unclassified writable shared file mapping in strace (see private trace)')
+                    charged.append(dict(pid=pid, **mapping, write_source='mmap'))
+            continue
+
+        address, length, *extra = args.split(', ')
+        span = address_range(address, length)
+        if call == 'mremap' and span[0] == span[1]:
+            span = span[0], span[0] + 1  # Linux can duplicate a shared mapping with old_size == 0.
+        live = [entry for entry in space.ranges if overlaps(span, entry[:2])]
+        if call == 'munmap':
+            space.check_order(began, ended, (span,), bool(live))
+            space.remove(span)
+        elif call in ('mprotect', 'pkey_mprotect'):
+            space.check_order(began, ended, (span,), bool(live))
+            # Linux can apply an upgrade to part of the range even on error.
+            if protection_writes(extra[0]) and any(not entry[2]['writable_at_mmap'] for entry in live):
+                raise UnknownMeasurement('unclassified writable shared file mapping in strace (see private trace)')
+        elif call == 'mremap':
+            new_length, flags, *fixed = extra
+            failed = result.startswith('-1 ')
+            if failed and flags == '0':
+                continue
+            dest = address_range(fixed[0] if failed else result, new_length) if not failed or fixed else None
+            replaces = dest and any(overlaps(dest, entry[:2]) and entry not in live for entry in space.ranges)
+            spans = (span, dest) if dest else (span,)
+            space.check_order(began, ended, spans, bool(live or replaces))
+            if replaces:
+                raise UnknownMeasurement('strace saw mremap replacing a live shared file mapping')
+            if not live:
+                continue
+            if any(entry[2]['writable_at_mmap'] for entry in live):
+                raise UnknownMeasurement('strace saw mremap overlapping a shared file mapping')
+            if (failed or int(length) == 0 or len(live) != 1 or live[0][:2] != span
+                    or set(flags.split('|')) not in ({'0'}, {'MREMAP_MAYMOVE'}, {'MREMAP_MAYMOVE', 'MREMAP_FIXED'})):
+                raise UnknownMeasurement('strace could not follow a shared file mremap')
+            space.remove(span)
+            space.ranges.append((*dest, live[0][2]))
+    return dict(mapping_allowance=len(charged) * SHM_BYTES, writable_shared_mappings=charged)
+
+
 def mapping_allowance(trace, report, state):
     starts, exits = {}, {}
     seen, executed, mapped = set(), set(), set()
-    mappings, upgrades, remaps = [], [], []
-    page_size = os.sysconf('SC_PAGE_SIZE')
-    for pid, call, args, result in trace_calls(trace):
+    timeline = []
+    for began, ended, pid, call, args, result in trace_calls(trace):
         seen.add(pid)
         if call == 'exit':
             if pid in exits:
@@ -314,26 +433,20 @@ def mapping_allowance(trace, report, state):
             if int(result) in starts:
                 raise UnknownMeasurement('strace reported a reused PID')
             starts[int(result)] = pid
+            timeline.append((began, ended, pid, call, args, result))
         elif call in ('execve', 'execveat') and result == '0':
             executed.add(pid)
+            timeline.append((began, ended, pid, call, args, result))
         elif call == 'rt_sigaction' and result == '0':
             audit_sigchld(args)
-        elif call == 'mmap' and not result.startswith('-1 '):
-            mapped.add(pid)
-            mapping = shared_mapping(args, result, page_size)
-            if mapping is not None:
-                mappings.append(dict(pid=pid, **mapping))
-        elif call in ('mprotect', 'pkey_mprotect'):
-            # Linux can change some VMAs before returning an error for the rest.
-            address, length, prot, *_ = args.split(', ')
-            if protection_writes(prot):
-                upgrades.append((int(address, 16) if address != 'NULL' else 0, int(length)))
-        elif call == 'mremap':
-            address, length, _, flags, *_ = args.split(', ')
-            # Failed fixed moves can partially move multiple ranges on Linux.
-            if flags == '0' and result.startswith('-1 '):
+        elif call in MAPPING_CALLS:
+            if call == 'mmap' and result.startswith('-1 '):
                 continue
-            remaps.append((int(address, 16), max(1, int(length))))
+            if call == 'munmap' and result != '0':
+                continue
+            if call == 'mmap':
+                mapped.add(pid)
+            timeline.append((began, ended, pid, call, args, result))
         elif call in ('remap_file_pages', 'shmat') and not result.startswith('-1 '):
             raise UnknownMeasurement(f'unclassified {call} in strace')
 
@@ -344,22 +457,7 @@ def mapping_allowance(trace, report, state):
             or exits[meter] != 'exited with 0' or exits[child] != f"exited with {report['status']}"):
         raise UnknownMeasurement('strace did not cover the meter, measured command and all traced descendants')
 
-    # Retain shared ranges across the entire trace. Forks inherit them and threads
-    # share them. An ambiguous reuse of an address can cause a refusal, never an
-    # uncharged upgrade. No descendant can move such a range outside the audit.
-    charged = []
-    for mapping in mappings:
-        start, end = mapping['start'], mapping['end']
-        if any(addr < end and start < addr + length for addr, length in remaps):
-            raise UnknownMeasurement('strace saw mremap overlapping a shared file mapping')
-        writable = mapping['writable_at_mmap']
-        if not writable and not any(addr < end and start < addr + length for addr, length in upgrades):
-            continue
-        if (not sqlite_shm(mapping['path'], state) or mapping['length'] != SHM_BYTES
-                or end - start != SHM_BYTES or mapping['offset'] % SHM_BYTES != 0):
-            raise UnknownMeasurement('unclassified writable shared file mapping in strace (see private trace)')
-        charged.append(dict(mapping, write_source='mmap' if writable else 'protection upgrade'))
-    return dict(mapping_allowance=len(charged) * SHM_BYTES, writable_shared_mappings=charged)
+    return audit_mappings(timeline, state, meter)
 
 
 def trace_measurement(receipt, trace, command, *, timeout=INIT_TIMEOUT):

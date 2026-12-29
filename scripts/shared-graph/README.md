@@ -2,7 +2,7 @@
 
 Use the Linux x64 release archive built from the revision under test. Run the
 harness with the archive's Node.js. It needs Git, `flock`, GNU Coreutils and a
-private scratch directory. The Linux process write controls need Python 3.
+private scratch directory.
 The harness does not download code, install dependencies or start cluster
 jobs. It retains the scratch path, exact mismatched byte streams,
 phase databases, parser traces, and the path-level input differences.
@@ -91,8 +91,9 @@ historical control uses upstream 1.6.4 to reproduce the 24 missing edges and
 
 Use `--part graph` in a Job without a delegated control group. For the
 separate startup and write check, install the matching sealed generation and
-its newest pointer into a private store. You need Python 3 for the Linux
-process measurements.
+its newest pointer into a private store. The Linux process meter needs Python 3
+and `strace` with `--kill-on-exit` support. The runner must permit tracing child
+processes and let the meter read `/proc/self/io`.
 
 ```sh
 "$bundle/node" scripts/test-shared-graph.mjs \
@@ -101,10 +102,18 @@ process measurements.
   --part init --sealed-store "$sealed_store" --control
 ```
 
-For each measured command, `<label>.process-io.json` records `wchar` and
-`write_bytes` before it starts and after reaping all descendants. The limit uses
-`wchar`. A detached 96 MiB writer must be counted, and an init with an extra
-65 MiB write must exceed the 64 MiB limit. Missing measurements are `UNKNOWN`.
+For each audited command, `<label>.process-io.json` records the `wchar` and
+`write_bytes` counters before the command and after the meter reaps its
+descendants. It identifies the meter and its direct child by process ID.
+Compare only a receipt with `measurement` set to `measured`. The 64 MiB limit
+uses the increase in `wchar` plus `mapping_allowance`, which adds 32 KiB for each
+accepted writable SQLite write-ahead log shared-memory mapping. The receipt
+lists those mappings in `writable_shared_mappings`.
+
+The detached 96 MiB writer must be counted. An init with an extra 65 MiB write
+must exceed the limit. If the meter returns `UNKNOWN`, inspect the private
+`<label>.strace` syscall trace and `<label>.strace.stderr` tracer diagnostics.
+The command's own stderr is in `<label>.cli.stderr`.
 Use `--cgroup-parent "$delegated_cgroup"` in place of `--control` to retain
 delegated cgroup I/O measurements.
 
