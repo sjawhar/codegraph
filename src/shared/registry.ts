@@ -61,7 +61,7 @@ export function ensureCheckoutIdentity(root: string): string {
   const filename = checkoutIdentityPath(root);
   if (filename === undefined) {
     throw new Error(`The Git administrative directory does not identify checkout ${root}. ` +
-      'Use a checkout with its own .git directory or repair the linked worktree with "git worktree repair". Then reinitialize CodeGraph inside that checkout.');
+      'Create a fresh Git worktree or clone, then run "codegraph init" there.');
   }
   const existing = readCheckoutIdentity(filename);
   if (existing !== undefined) return existing;

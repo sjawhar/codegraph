@@ -94,7 +94,8 @@ export function readManifest(repoDir: string, generation: string): BaseManifest 
 }
 
 const overlayOwnerName = '.shared-overlay-owner';
-const unknownOverlayOwner = 'checkout ownership is unknown because the index ownership record does not match this checkout. Put the index directory inside this checkout and run "codegraph init --force"';
+const unknownOverlayOwner = 'checkout ownership is unknown because the index ownership record does not match this checkout. ' +
+  'If the index path is a link, replace the link with a fresh directory inside this checkout. Then run "codegraph init --force"';
 
 function unsafeOverlayDirectory(directory: string, reason: string): never {
   throw new SharedIndexError('incompatible', `Unsafe shared index path: ${directory} (${reason})`);
