@@ -523,7 +523,13 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(fs.existsSync(path.join(f.source, '.codegraph'))).toBe(false);
   });
 
-  test.each([false, true])('reparses only surviving files whose framework extraction changed, retained page=%s', retainPage => {
+  test.each([
+    { retainPage: false, legacySignature: false },
+    { retainPage: true, legacySignature: false },
+    { retainPage: false, legacySignature: true },
+  ])('reparses only surviving files whose framework extraction changed (retainPage=$retainPage, legacySignature=$legacySignature)', ({
+    retainPage, legacySignature,
+  }) => {
     const f = fixture();
     fs.mkdirSync(path.join(f.source, 'app'));
     fs.writeFileSync(path.join(f.source, 'app/page.tsx'),
@@ -531,14 +537,39 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     fs.mkdirSync(path.join(f.source, 'lib'));
     fs.writeFileSync(path.join(f.source, 'lib/helper.tsx'),
       'export function helper() { return <aside>Help</aside>; }\n');
+    fs.mkdirSync(path.join(f.source, 'src'));
+    fs.writeFileSync(path.join(f.source, 'src/caller.ts'), 'export function scopeCaller() { return 1; }\n');
+    fs.writeFileSync(path.join(f.source, 'src/other.ts'), 'export function scopeOther() { return 2; }\n');
     fs.writeFileSync(path.join(f.source, 'next.config.ts'), 'export default {};\n');
     fs.writeFileSync(path.join(f.source, 'stable.go'), 'package example\nfunc Stable() {}\n');
-    commit(f.source, 'Add a Next.js project, a TSX helper and an unrelated Go file');
+    commit(f.source, 'Add a Next.js route and unrelated source files');
     const parent = legacyBuild(f);
     expect(readValue(f.database(parent.generation), db =>
       db.prepare("SELECT 1 FROM nodes WHERE file_path = 'app/page.tsx' AND kind = 'route'").get())).toBeDefined();
+    const unchanged = ['lib/helper.tsx', 'src/caller.ts', 'src/other.ts'];
+    expect(parent.files.map(file => file.path)).toEqual(expect.arrayContaining(unchanged));
+    if (legacySignature) {
+      const filename = f.database(parent.generation);
+      fs.chmodSync(filename, 0o600);
+      try {
+        const db = new DatabaseSync(filename);
+        try {
+          // Older bases recorded Next.js for every TypeScript file in scope.
+          const read = db.prepare('SELECT signature FROM raw_extraction_context WHERE path = ?');
+          const update = db.prepare('UPDATE raw_extraction_context SET signature = ? WHERE path = ?');
+          for (const file of unchanged) {
+            const stored = read.get(file)?.signature;
+            if (typeof stored !== 'string') throw new Error(`Missing extraction signature for ${file}`);
+            const [override, language, frameworks] = JSON.parse(stored);
+            expect(frameworks).not.toContain('nextjs');
+            const signature = JSON.stringify([override, language, [...frameworks, 'nextjs'].sort()]);
+            expect(update.run(signature, file).changes).toBe(1);
+          }
+        } finally { db.close(); }
+      } finally { fs.chmodSync(filename, 0o400); }
+    }
 
-    fs.writeFileSync(path.join(f.source, '.gitignore'), `*.ts\n${retainPage ? '' : '/app/\n'}`);
+    fs.writeFileSync(path.join(f.source, '.gitignore'), `/next.config.ts\n${retainPage ? '' : '/app/\n'}`);
     const target = commit(f.source, 'Change only the scope of the Next.js files');
     expect(git(f.source, 'diff', '--name-only', parent.commit, target)).toBe('.gitignore');
     const trace = path.join(f.tmp, 'parse.log');
@@ -549,7 +580,8 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     const reparsed = retainPage ? ['app/page.tsx'] : [];
     expect(fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean)).toEqual(reparsed);
     expect(updated.reparsedRetainedFiles).toBe(reparsed.length);
-    expect(updated.files.map(file => file.path)).toEqual([...reparsed, 'lib/helper.tsx', 'stable.go']);
+    expect(updated.files.map(file => file.path)).toEqual(parent.files.map(file => file.path)
+      .filter(file => file !== 'next.config.ts' && (retainPage || file !== 'app/page.tsx')));
     expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(updated.generation);
     expect(readValue(f.database(updated.generation), db =>
       db.prepare("SELECT 1 FROM nodes WHERE file_path = 'app/page.tsx' AND kind = 'route'").get())).toBeUndefined();
