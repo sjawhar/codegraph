@@ -2573,20 +2573,6 @@ export class ExtractionOrchestrator {
     return kept.length === names.length ? names : kept;
   }
 
-  extractionFrameworkContext(directories: readonly string[]) {
-    const extractors = this.ensureDetectedFrameworks().filter(name => getFrameworkResolver(name)?.extract);
-    const scopes: Array<[string, string[]]> = [];
-    if (!extractors.some(name => this.gatedFrameworks.has(name))) return { extractors, scopes };
-    // A manifest for a different gated framework can end the ancestor search.
-    const gates = new Set([...this.gatedFrameworks.values()].flat());
-    for (const directory of directories) {
-      const declared = this.dependenciesDeclaredIn(directory);
-      const dependencies = declared ? [...declared].filter(name => gates.has(name)).sort() : [];
-      if (dependencies.length) scopes.push([directory, dependencies]);
-    }
-    return { extractors, gates: [...this.gatedFrameworks.keys()], scopes };
-  }
-
   extractionSignature(filePath: string, language: Language): string {
     const applicable = this.frameworksForFile(filePath, this.ensureDetectedFrameworks()).filter((name) => {
       const fw = getFrameworkResolver(name);

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { fullScenario } from './fixtures.mjs';
+import { fileDifferences, fullScenario } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
 import { checkOrigins } from './rows.mjs';
 
@@ -86,6 +86,23 @@ test('update chain requires fixed samples before opening a bundle or checkout', 
   assert.ifError(run.error);
   assert.equal(run.status, 1);
   assert.match(run.stderr, /UNKNOWN: update-chain requires --scenario/);
+});
+
+test('the file census detects crossing the parse limit with an identical content hash', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT, size INTEGER);
+      INSERT INTO files VALUES ('entry.ts', 'same', 12), ('unchanged.ts', 'also-same', 50);`);
+    const prior = [
+      { path: 'entry.ts', contentHash: 'same', size: 4_194_305 },
+      { path: 'unchanged.ts', contentHash: 'also-same', size: 49 },
+    ];
+    assert.deepEqual(fileDifferences(prior, db), new Map([['entry.ts', 'M']]));
+    db.exec('DELETE FROM files');
+    assert.throws(() => fileDifferences(prior, db), { message: /^UNKNOWN: checkout enumerated no indexed files/ });
+  } finally {
+    db.close();
+  }
 });
 
 test('cluster jobs stage the inputs used by each base-update check', () => {

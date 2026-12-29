@@ -1,10 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getDatabasePath } from '../db';
 import CodeGraph from '../index';
 import { createDatabase } from '../db/sqlite-adapter';
-import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME } from '../project-config';
 import { readRegularFileSync } from '../file-limits';
@@ -16,13 +16,11 @@ import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry }
 import { startSharedPhase } from './phases';
 import { admitSourceReads } from './replay';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
-import { authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot } from './snapshot';
+import { authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
 import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 import { engine, engineId, generationDirectory, generationName, META, readManifest, type BaseManifest } from './store';
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
-const BUILD_STATE_NAME = /^\.codegraph-build-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
-const BUILD_STATE_OWNER = '.codegraph-build-state';
 const STATUS_ARGS = ['status', '--porcelain=v1', '--untracked-files=normal', '-z'];
 
 interface BuildOptions {
@@ -30,19 +28,24 @@ interface BuildOptions {
   generation?: string;
 }
 
-function removeAbandonedBuildDirs(parent: string, names: RegExp, inCheckout = false): void {
-  for (const name of fs.readdirSync(parent)) {
-    if (!names.test(name)) continue;
-    const directory = path.join(parent, name);
+function removeAbandonedBuildDirs(bases: string): void {
+  for (const name of fs.readdirSync(bases)) {
+    if (!BUILD_STAGE_NAME.test(name)) continue;
+    const directory = path.join(bases, name);
     ownedEntry(directory, true);
-    if (inCheckout) {
-      try { ownedEntry(path.join(directory, BUILD_STATE_OWNER)); }
-      catch (error) { if (missing(error)) continue; throw error; }
-      // A checkout can track a directory with this name.
-      if (git(parent, ['ls-files', '-z', '--', name])) continue;
-    }
     fs.rmSync(directory, { recursive: true });
   }
+}
+
+function requireUnusedGeneration(directories: readonly string[], destination: string, generation: string): void {
+  try {
+    for (const directory of directories) ownedEntry(directory, true);
+    fs.lstatSync(destination);
+  } catch (error) {
+    if (missing(error)) return;
+    throw error;
+  }
+  throw new Error(`Base generation ${generation} already exists`);
 }
 
 function resolveCommit(sourceClone: string, defaultBranch: string, explicit?: string): string {
@@ -59,23 +62,34 @@ function resolveCommit(sourceClone: string, defaultBranch: string, explicit?: st
   return git(sourceClone, ['rev-parse', '--verify', `${refs.includes(remote) ? remote : local}^{commit}`]).trim();
 }
 
-function privateSource(sourceClone: string, repoDir: string, repo: string, commit: string): string {
-  const source = path.join(repoDir, 'source');
-  if (!fs.existsSync(source)) {
-    git(sourceClone, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', source, commit]);
-  }
-  ownedEntry(source, true);
-  ownedEntry(path.join(source, '.git'));
-  const gitDir = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
-  const sourceGitDir = git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
-  if (gitDir !== sourceGitDir || checkoutOrigin(source) !== repo ||
-      fs.realpathSync(git(source, ['rev-parse', '--show-toplevel']).trimEnd()) !== fs.realpathSync(source)) {
-    throw new Error(`Base source is not a worktree of the configured source clone: ${source}`);
-  }
-  removeAbandonedBuildDirs(source, BUILD_STATE_NAME, true);
-  if (git(source, ['rev-parse', 'HEAD']).trim() !== commit && !git(source, STATUS_ARGS)) {
-    git(source, ['-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', '--quiet', '--no-overwrite-ignore', commit]);
-  }
+function privateSource(sourceClone: string, staged: string, commit: string): string {
+  const source = path.join(staged, 'source');
+  const env = { ...process.env };
+  for (const name of git(sourceClone, ['rev-parse', '--local-env-vars']).trim().split('\n')) delete env[name];
+  env.GIT_CONFIG_GLOBAL = '/dev/null';
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_ATTR_NOSYSTEM = '1';
+  const privateGit = (root: string, args: string[]) => execFileSync('git', ['-C', root, ...args], {
+    env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const format = git(sourceClone, ['rev-parse', '--show-object-format']).trim();
+  privateGit(staged, ['init', '--quiet', '--template=', `--object-format=${format}`, source]);
+  const gitDir = path.join(source, '.git');
+  ownedEntry(gitDir, true);
+
+  // Git falls back to copying objects when cloning a shallow source with --shared.
+  const objects = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-path', 'objects']).trimEnd();
+  if (objects.includes('\n')) throw new Error('Git object directory contains a newline');
+  fs.writeFileSync(path.join(gitDir, 'objects', 'info', 'alternates'), `${objects}\n`, { flag: 'wx' });
+  const shallow = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-path', 'shallow']).trimEnd();
+  try { fs.copyFileSync(shallow, path.join(gitDir, 'shallow'), fs.constants.COPYFILE_EXCL); }
+  catch (error) { if (!missing(error)) throw error; }
+
+  privateGit(source, ['config', '--local', 'core.excludesFile', '/dev/null']);
+  privateGit(source, [
+    '-c', 'core.hooksPath=/dev/null', '-c', 'core.attributesFile=/dev/null',
+    'checkout', '--quiet', '--detach', commit,
+  ]);
   return source;
 }
 
@@ -101,6 +115,15 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
   const config = readSharedConfig();
   const entry = config?.repositories.find(repository => repository.repo === repo);
   if (!config || !entry?.sourceClone) throw new Error(`No source clone is configured for shared CodeGraph repository ${repo}`);
+
+  const directories = [config.store];
+  for (const segment of repo.split('/')) directories.push(path.join(directories.at(-1)!, segment));
+  const repoDir = directories.at(-1)!;
+  const bases = path.join(repoDir, 'bases');
+  directories.push(bases);
+  const destination = generationDirectory(repoDir, generation);
+  requireUnusedGeneration(directories, destination, generation);
+
   const sourceClone = fs.realpathSync(entry.sourceClone);
   if (checkoutOrigin(sourceClone) !== repo || fs.realpathSync(git(sourceClone, ['rev-parse', '--show-toplevel']).trimEnd()) !== sourceClone) {
     throw new Error(`Configured source is not a Git checkout root with origin ${repo}`);
@@ -109,29 +132,19 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
   ownedDirectory(config.store);
   const releaseStore = holdLock(path.join(config.store, 'build.lock'), 'try-exclusive');
   let releaseParent: (() => void) | undefined;
-  let releaseSource: (() => void) | undefined;
   try {
-    let repoDir = config.store;
-    for (const segment of repo.split('/')) {
-      repoDir = path.join(repoDir, segment);
-      ownedDirectory(repoDir);
-    }
-    const destination = generationDirectory(repoDir, generation);
-    try {
-      fs.lstatSync(destination);
-      throw new Error(`Base generation ${generation} already exists`);
-    } catch (error) { if (!missing(error)) throw error; }
-    const bases = path.join(repoDir, 'bases');
-    ownedDirectory(bases);
-    removeAbandonedBuildDirs(bases, BUILD_STAGE_NAME);
+    requireUnusedGeneration(directories, destination, generation);
+    for (const directory of directories.slice(1)) ownedDirectory(directory);
+    removeAbandonedBuildDirs(bases);
 
-    const commit = parentId === undefined ? resolveCommit(sourceClone, entry.defaultBranch, options.commit)
-      : git(sourceClone, ['rev-parse', '--verify', 'HEAD^{commit}']).trim();
+    const commit = withoutGitFetch(() => {
+      if (parentId === undefined) return resolveCommit(sourceClone, entry.defaultBranch, options.commit);
+      const head = git(sourceClone, ['rev-parse', '--verify', 'HEAD^{commit}']).trim();
+      requireCleanSource(sourceClone, head);
+      return head;
+    });
     let parent: { manifest: BaseManifest; database: string } | undefined;
-    let source: string;
-    if (parentId === undefined) {
-      source = privateSource(sourceClone, repoDir, repo, commit);
-    } else {
+    if (parentId !== undefined) {
       const parentDir = generationDirectory(repoDir, parentId);
       ownedEntry(parentDir, true);
       releaseParent = holdLock(path.join(parentDir, 'lease'), 'shared');
@@ -143,17 +156,16 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       const database = path.join(parentDir, 'codegraph.db');
       ownedEntry(database);
       parent = { manifest, database };
-      source = sourceClone;
-      const gitDir = git(source, ['rev-parse', '--absolute-git-dir']).trimEnd();
-      releaseSource = holdLock(path.join(gitDir, 'codegraph-base-update.lock'), 'try-exclusive');
-      removeAbandonedBuildDirs(source, BUILD_STATE_NAME, true);
     }
-    requireCleanSource(source, commit);
-    const tree = git(source, ['rev-parse', `${commit}^{tree}`]).trim();
     const staged = fs.mkdtempSync(path.join(bases, '.building-'));
     try {
+      const source = withoutGitFetch(() => privateSource(sourceClone, staged, commit));
+      requireCleanSource(source, commit);
+      const tree = git(source, ['rev-parse', `${commit}^{tree}`]).trim();
       const manifest = await indexGeneration(source, staged, repo, generation, commit, tree, parent);
       requireCleanSource(source, commit);
+      if (parent) withoutGitFetch(() => requireCleanSource(sourceClone, commit));
+      fs.rmSync(source, { recursive: true });
       const database = path.join(staged, 'codegraph.db');
       const { db } = createDatabase(database);
       try {
@@ -182,7 +194,6 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       return manifest;
     } finally { fs.rmSync(staged, { recursive: true, force: true }); }
   } finally {
-    releaseSource?.();
     releaseParent?.();
     releaseStore();
   }
@@ -194,15 +205,10 @@ async function indexGeneration(
 ): Promise<BaseManifest> {
   const dirSetting = process.env.CODEGRAPH_DIR;
   const recordingSetting = process.env[RECORD_SHARED_INPUTS];
-  process.env.CODEGRAPH_DIR = `.codegraph-build-${generation}`;
-  const buildState = getCodeGraphDir(source);
+  const buildState = fs.mkdtempSync(path.join(source, '.codegraph-build-'));
+  process.env.CODEGRAPH_DIR = path.basename(buildState);
   const workingDb = getDatabasePath(source);
-  let ownsBuildState = false;
   try {
-    fs.mkdirSync(buildState, { mode: 0o700 });
-    ownsBuildState = true;
-    fs.writeFileSync(path.join(buildState, BUILD_STATE_OWNER), '', { flag: 'wx', mode: 0o600 });
-    fsyncPath(buildState);
     const delta = parent && compareSnapshot(source, {
       commit: parent.manifest.commit, inputs: parent.manifest.extractionInputs, blobs: {}, files: parent.manifest.files,
     }, 'commit');
@@ -231,10 +237,11 @@ async function indexGeneration(
                 sourceScan: authorizedSourceScan(source, before.inputs),
                 verifyRead: (file, bytes, stats) => verifySource(file, bytes, true, stats.size),
                 beforeParse: () => {
-                  context = extractionContextDigest(source, before, orchestrator);
+                  context = extractionContextDigest(source);
                   if (parent && context !== parent.manifest.extractionContextDigest) {
                     throw new BaseInvariantError('extraction_context', 'Extraction context differs from the parent base');
                   }
+                  reuse?.verifyContext((file, language) => orchestrator.extractionSignature(file, language));
                 },
               },
             };
@@ -270,12 +277,9 @@ async function indexGeneration(
     }
     const materialize = startSharedPhase('base-materialize');
     const database = path.join(staged, 'codegraph.db');
-    try { fs.renameSync(workingDb, database); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
-      fs.copyFileSync(workingDb, database, fs.constants.COPYFILE_EXCL);
-    }
+    fs.renameSync(workingDb, database);
     materialize();
+    fs.rmSync(buildState, { recursive: true });
     return {
       repo, generation, parent: parent?.manifest.generation ?? null, commit, tree, engine,
       extractionInputs: after.inputs, extractionContextDigest: context, resolutionInputs, files,
@@ -285,7 +289,6 @@ async function indexGeneration(
     else process.env.CODEGRAPH_DIR = dirSetting;
     if (recordingSetting === undefined) delete process.env[RECORD_SHARED_INPUTS];
     else process.env[RECORD_SHARED_INPUTS] = recordingSetting;
-    if (ownsBuildState) fs.rmSync(buildState, { recursive: true, force: true });
   }
 }
 

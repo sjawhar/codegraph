@@ -391,7 +391,7 @@ fs.renameSync = (from, to) => {
   }
 }, 85_000);
 
-test.runIf(process.platform === 'linux')('base build retries a stopped build after the default branch advances', () => {
+test.runIf(process.platform === 'linux')('base build retries in its own staging directory after the default branch advances', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-base-retry-'));
   try {
     const source = path.join(tmp, 'source');
@@ -401,7 +401,7 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
     const repoDir = path.join(store, repo);
     const worktree = path.join(repoDir, 'source');
     const staging = path.join(repoDir, 'bases', '.building-Ab123Z');
-    const stopped = path.join(worktree, '.codegraph-build-11111111-1111-4111-8111-111111111111');
+    const stopped = path.join(staging, 'source', '.codegraph-build-11111111-1111-4111-8111-111111111111');
     fs.mkdirSync(source);
     fs.mkdirSync(config, { recursive: true });
     const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' });
@@ -415,8 +415,7 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
     git('remote', 'add', 'origin', `https://${repo}.git`);
     const old = commit('export function retryBase() { return 1; }\n');
     git('worktree', 'add', '--detach', worktree, old);
-    fs.mkdirSync(staging, { recursive: true });
-    fs.mkdirSync(stopped);
+    fs.mkdirSync(stopped, { recursive: true });
     fs.writeFileSync(path.join(stopped, '.gitignore'), '*\n!.gitignore\n');
     fs.writeFileSync(path.join(stopped, 'codegraph.db'), 'incomplete staging data');
     const current = commit('export function retryBase() { return 2; }\n');
@@ -430,16 +429,14 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
     });
     const unknown = path.join(worktree, 'not-owned-by-build.txt');
     fs.writeFileSync(unknown, 'keep');
-    const dirty = build();
-    expect(dirty.status).toBe(1);
-    expect(fs.readFileSync(unknown, 'utf8')).toBe('keep');
-    expect(git('-C', worktree, 'rev-parse', 'HEAD').trim()).toBe(old);
-    fs.unlinkSync(unknown);
     const retried = build();
     expect(retried.status, retried.stdout + retried.stderr).toBe(0);
+    expect(fs.readFileSync(unknown, 'utf8')).toBe('keep');
+    expect(git('-C', worktree, 'rev-parse', 'HEAD').trim()).toBe(old);
     const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
     const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, 'bases', generation, 'manifest.json'), 'utf8'));
     expect(manifest.commit).toBe(current);
+    expect(fs.readdirSync(path.join(repoDir, 'bases'))).toEqual([generation]);
     expect(fs.existsSync(stopped)).toBe(false);
     expect(fs.existsSync(staging)).toBe(false);
   } finally {

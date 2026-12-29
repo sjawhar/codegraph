@@ -51,6 +51,7 @@ interface CheckoutBase {
 
 export interface CheckoutDelta {
   snapshot: Snapshot;
+  indexedSizes: ReadonlyMap<string, number>;
   added: string[];
   changed: string[];
   deleted: string[];
@@ -64,23 +65,10 @@ export function compareSnapshot(root: string, base: CheckoutBase, source: 'check
   }
 
   const indexed = new Map<string, number>();
-  // The production scanner launches Git itself. Keep even those child processes
-  // offline; the protocol restriction also covers Git without lazy-fetch control.
-  const noLazyFetch = process.env.GIT_NO_LAZY_FETCH;
-  const allowProtocol = process.env.GIT_ALLOW_PROTOCOL;
-  process.env.GIT_NO_LAZY_FETCH = '1';
-  process.env.GIT_ALLOW_PROTOCOL = '';
-  let current: Snapshot;
-  let candidates: Map<string, boolean>;
-  try {
-    current = readSnapshot(root, indexed, source);
-    candidates = trackedCandidates(root, base, current.blobs);
-  } finally {
-    if (noLazyFetch === undefined) delete process.env.GIT_NO_LAZY_FETCH;
-    else process.env.GIT_NO_LAZY_FETCH = noLazyFetch;
-    if (allowProtocol === undefined) delete process.env.GIT_ALLOW_PROTOCOL;
-    else process.env.GIT_ALLOW_PROTOCOL = allowProtocol;
-  }
+  const [current, candidates] = withoutGitFetch(() => {
+    const current = readSnapshot(root, indexed, source);
+    return [current, trackedCandidates(root, base, current.blobs)] as const;
+  });
 
   const before = new Map(base.inputs);
   const inputDifferences: InputDifference[] = [];
@@ -107,7 +95,9 @@ export function compareSnapshot(root: string, base: CheckoutBase, source: 'check
     if (!baseFiles.has(file) && !candidates.has(file)) candidates.set(file, false);
   }
 
-  const delta: CheckoutDelta = { snapshot: current, added: [], changed: [], deleted: [], nonIndexed: [], inputDifferences };
+  const delta: CheckoutDelta = {
+    snapshot: current, indexedSizes: indexed, added: [], changed: [], deleted: [], nonIndexed: [], inputDifferences,
+  };
   for (const file of [...candidates.keys()].sort()) {
     const prior = baseFiles.get(file);
     const size = indexed.get(file);
@@ -120,6 +110,22 @@ export function compareSnapshot(root: string, base: CheckoutBase, source: 'check
     }
   }
   return delta;
+}
+
+export function withoutGitFetch<T>(operation: () => T): T {
+  // The protocol restriction also covers Git without lazy-fetch control.
+  const noLazyFetch = process.env.GIT_NO_LAZY_FETCH;
+  const allowProtocol = process.env.GIT_ALLOW_PROTOCOL;
+  process.env.GIT_NO_LAZY_FETCH = '1';
+  process.env.GIT_ALLOW_PROTOCOL = '';
+  try {
+    return operation();
+  } finally {
+    if (noLazyFetch === undefined) delete process.env.GIT_NO_LAZY_FETCH;
+    else process.env.GIT_NO_LAZY_FETCH = noLazyFetch;
+    if (allowProtocol === undefined) delete process.env.GIT_ALLOW_PROTOCOL;
+    else process.env.GIT_ALLOW_PROTOCOL = allowProtocol;
+  }
 }
 
 function trackedCandidates(root: string, base: CheckoutBase, blobs: ReadonlyMap<string, string>): Map<string, boolean> {

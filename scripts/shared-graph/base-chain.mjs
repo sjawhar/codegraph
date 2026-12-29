@@ -105,7 +105,7 @@ export function runUpdateChain(ctx, { index, selectedSamples, compareCli, readSt
       }
       const parserObservation = {
         commit, parent: parent.manifest.generation, generation: candidate.manifest.generation,
-        parentFiles: parentFiles.map(({ path, contentHash }) => ({ path, contentHash })),
+        parentFiles: parentFiles.map(({ path, contentHash, size }) => ({ path, contentHash, size })),
         targetFiles, expectedParses, unchangedParserControl: unchangedPath ?? null,
       };
       writeFileSync(join(stepScratch, 'parser-observation.json'), `${JSON.stringify(parserObservation, null, 2)}\n`, { mode: 0o600 });

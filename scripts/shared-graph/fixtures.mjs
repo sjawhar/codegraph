@@ -71,7 +71,7 @@ export function performanceRevisions(git, from, measureFirst, syncGeneration) {
 export function* indexedFiles(db, schema = 'main') {
   assert(['main', 'temp'].includes(schema));
   try {
-    yield* db.prepare(`SELECT path, content_hash AS contentHash FROM ${schema}.files ORDER BY path`).iterate();
+    yield* db.prepare(`SELECT path, content_hash AS contentHash, size FROM ${schema}.files ORDER BY path`).iterate();
   } catch (cause) {
     throw new Error(`UNKNOWN: could not read ${schema}.files: ${cause.message}`, { cause });
   }
@@ -81,23 +81,28 @@ export function fileDifferences(baseFiles, checkoutDb, schema = 'main') {
   return compareFilePopulations(baseFiles, indexedFiles(checkoutDb, schema));
 }
 
+const parseSizeLimit = 4 * 1024 * 1024;
+
 export function compareFilePopulations(baseFiles, targetFiles) {
   assert(Array.isArray(baseFiles) && baseFiles.length > 0, 'UNKNOWN: base manifest enumerated no indexed files');
   const remaining = new Map();
   for (const file of baseFiles) {
     assert(typeof file?.path === 'string' && file.path, 'UNKNOWN: missing path in base manifest');
     assert(typeof file.contentHash === 'string' && file.contentHash, `UNKNOWN: missing base content hash for ${file.path}`);
-    remaining.set(file.path, file.contentHash);
+    assert(Number.isSafeInteger(file.size) && file.size >= 0, `UNKNOWN: missing base file size for ${file.path}`);
+    remaining.set(file.path, file);
   }
   assert.equal(remaining.size, baseFiles.length, 'duplicate base file path');
   const result = new Map();
   let count = 0;
-  for (const { path, contentHash } of targetFiles) {
+  for (const { path, contentHash, size } of targetFiles) {
     count++;
     assert(typeof path === 'string' && path, 'UNKNOWN: missing path in checkout index');
     assert(typeof contentHash === 'string' && contentHash, `UNKNOWN: missing content hash for ${path}`);
-    if (!remaining.has(path)) result.set(path, 'A');
-    else if (remaining.get(path) !== contentHash) result.set(path, 'M');
+    assert(Number.isSafeInteger(size) && size >= 0, `UNKNOWN: missing indexed size for ${path}`);
+    const prior = remaining.get(path);
+    if (!prior) result.set(path, 'A');
+    else if (prior.contentHash !== contentHash || (prior.size > parseSizeLimit) !== (size > parseSizeLimit)) result.set(path, 'M');
     remaining.delete(path);
   }
   assert(count > 0, 'UNKNOWN: checkout enumerated no indexed files');
