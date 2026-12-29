@@ -805,7 +805,7 @@ function collectIncludedFiles(
 ): Set<string> {
   const out = new Set<string>();
   const defaults = defaultsOnlyIgnore();
-  const visited = new Set<string>();
+  const ancestors = new Set<string>();
   const includedFile = (rel: string): boolean =>
     !defaults.ignores(rel) && include.ignores(rel) && !exclude?.ignores(rel) && isSourceFile(rel, overrides, rootDir);
   const excludedDirectory = (rel: string): boolean =>
@@ -829,8 +829,7 @@ function collectIncludedFiles(
       if (!isMissingPathError(error)) onIncomplete?.(relDir.slice(0, -1) || '.');
       return;
     }
-    if (visited.has(realDir)) return; // symlink-cycle guard
-    visited.add(realDir);
+    if (ancestors.has(realDir)) return;
 
     let entries: fs.Dirent[];
     try {
@@ -839,22 +838,28 @@ function collectIncludedFiles(
       if (!isMissingPathError(error)) onIncomplete?.(relDir.slice(0, -1) || '.');
       return;
     }
-    for (const entry of entries) {
-      if (entry.name === '.git' || isCodeGraphDataDir(entry.name)) continue;
-      const abs = path.join(absDir, entry.name);
-      const rel = normalizePath(path.relative(rootDir, abs));
-      if (!rel || escapesRoot(rel)) continue;
-      if (entry.isSymbolicLink()) {
-        if (excludedDirectory(rel + '/') && !includedFile(rel)) continue;
-        try {
-          const st = fs.statSync(fs.realpathSync(abs));
-          consider(abs, rel, st.isDirectory());
-        } catch (error) {
-          if (!isMissingPathError(error)) onIncomplete?.(rel);
+    // Break real symlink cycles without dropping separately included spellings.
+    ancestors.add(realDir);
+    try {
+      for (const entry of entries) {
+        if (entry.name === '.git') continue;
+        const abs = path.join(absDir, entry.name);
+        const rel = normalizePath(path.relative(rootDir, abs));
+        if (!rel || escapesRoot(rel)) continue;
+        if (entry.isSymbolicLink()) {
+          if (excludedDirectory(rel + '/') && !includedFile(rel)) continue;
+          try {
+            const st = fs.statSync(fs.realpathSync(abs));
+            consider(abs, rel, st.isDirectory());
+          } catch (error) {
+            if (!isMissingPathError(error)) onIncomplete?.(rel);
+          }
+          continue;
         }
-        continue;
+        consider(abs, rel, entry.isDirectory());
       }
-      consider(abs, rel, entry.isDirectory());
+    } finally {
+      ancestors.delete(realDir);
     }
   }
 
@@ -1739,7 +1744,7 @@ function collectGitFiles(
       // node_modules is an npm git-dependency, not project code.
       const full = normalizePath(prefix + rel);
       // Git does not list descendants of this path, even when the manifest walk would.
-      if (opaqueGitRoots && manifestWalkReaches(`${full}package.json`)) opaqueGitRoots.push(full);
+      if (opaqueGitRoots && manifestWalkReaches(`${prefix}${rel}package.json`)) opaqueGitRoots.push(full);
       if (exclude?.ignores(full)) continue;
       const childDir = path.join(repoDir, rel);
       // A git worktree surfaces here as an opaque untracked dir too — skip it,
