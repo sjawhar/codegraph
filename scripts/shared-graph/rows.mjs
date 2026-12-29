@@ -7,6 +7,9 @@ import { defineCheck, expectCheckFailure } from './check-failure.mjs';
 
 const payload = defineCheck('rows.payload', 'ROW_MISMATCH');
 const schema = defineCheck('rows.schema', 'ROW_MISMATCH');
+const unresolvedOrder = defineCheck('rows.unresolved-order', 'ROW_MISMATCH');
+const searchIndex = defineCheck('rows.search-index', 'ROW_MISMATCH');
+const sealedReceipts = defineCheck('rows.sealed-receipts', 'ROW_MISMATCH');
 const physicalIds = defineCheck('rows.physical-ids', 'PHYSICAL_ID_MISMATCH');
 const physicalCorrespondence = defineCheck('rows.physical-correspondence', 'ROW_MISMATCH');
 const cliBytes = defineCheck('rows.cli-bytes', 'BYTE_MISMATCH');
@@ -42,13 +45,14 @@ function normalizeJson(value) {
 
 // Stream rows sorted by every non-JSON field. Buffer only ties so object key
 // order inside JSON cannot change the comparison or hide repeated references.
-function* stableRows(db, schema, table, names, json) {
+function* stableRows(db, source, names, json, observe, extra = []) {
   const scalars = names.filter((name) => !json.includes(name));
   const order = scalars.map((name) => `${quote(name)} COLLATE BINARY`).join(', ');
-  const selected = [...scalars, ...json].map(quote).join(', ');
+  const selected = [...scalars, ...json, ...extra].map(quote).join(', ');
   let key;
   let payloads = [];
-  for (const row of db.prepare(`SELECT ${selected} FROM ${schema}.${quote(table)} ORDER BY ${order}`).iterate()) {
+  for (const row of db.prepare(`SELECT ${selected} FROM ${source} ORDER BY ${order}`).iterate()) {
+    observe?.(row);
     const next = JSON.stringify(scalars.map((name) => row[name]));
     if (key !== next) {
       for (const payload of payloads.sort()) yield [key, payload];
@@ -77,8 +81,174 @@ function rowOrder([aKey, aPayload], [bKey, bPayload]) {
   return aPayload === bPayload ? 0 : aPayload < bPayload ? -1 : 1;
 }
 
-export function compareRows(expected, actual, schema, label, options) {
-  return compareLogicalRows(expected, actual, schema, label, payload, options);
+export function compareRows(expected, actual, schema, label, options = {}) {
+  const counts = compareLogicalRows(expected, actual, schema, label, payload, options);
+  if (!options.published) return counts;
+  compareUnresolvedOrder(expected, actual, schema, label);
+  return { ...counts, ...compareSearchIndexes(expected, actual, schema, label, options.requireSearchPopulation) };
+}
+
+function compareUnresolvedOrder(expected, actual, schema, label) {
+  const table = 'unresolved_refs';
+  const names = columns(expected, 'main', table).filter(name => name !== 'id' && name !== 'rowid');
+  const query = namespace => `SELECT id, ${names.map(quote).join(', ')}
+    FROM ${namespace}.unresolved_refs ORDER BY abs(id), id DESC`;
+  const a = expected.prepare(query('main')).iterate();
+  const b = actual.prepare(query(schema)).iterate();
+  const value = row => names.map(name =>
+    name === 'candidates' && row[name] !== null ? normalizeJson(JSON.parse(row[name])) : row[name]);
+  let previous = 0;
+  try {
+    for (const row of a) {
+      const next = b.next();
+      unresolvedOrder.assert(!next.done, { table }, `${label}: missing reference after ordinal ${previous}`);
+      const wanted = Math.abs(row.id), observed = Math.abs(next.value.id);
+      unresolvedOrder.assert(Number.isSafeInteger(wanted) && wanted > previous, { table },
+        `${label}: invalid or repeated fresh reference ordinal ${wanted}`);
+      unresolvedOrder.assert(Number.isSafeInteger(observed) && observed > previous, { table },
+        `${label}: invalid or repeated published reference ordinal ${observed}`);
+      unresolvedOrder.assert(wanted === observed && JSON.stringify(value(row)) === JSON.stringify(value(next.value)),
+        { table }, `${label}: reference at ordinal ${wanted} in ${row.file_path} differs from ordinal ${observed} in ${next.value.file_path}`);
+      previous = wanted;
+    }
+    unresolvedOrder.assert(b.next().done, { table }, `${label}: unexpected reference after ordinal ${previous}`);
+  } finally {
+    a.return();
+    b.return();
+  }
+}
+
+function compareSearchIndexes(expected, actual, schema, label, requirePopulation) {
+  assert(['main', 'temp'].includes(schema), `${label}: unsupported published graph namespace ${schema}`);
+  const temporary = [];
+  const counts = { searchRowsByShard: {} };
+  const shards = schema === 'temp' ? ['main', 'base'] : ['main'];
+  const membership = shards.map(shard => `in_${shard}`);
+  const compare = (table, left, right, names, mayBeEmpty) => {
+    const populations = { fresh: 0, ...Object.fromEntries(shards.map(shard => [shard, 0])) };
+    const a = stableRows(expected, left, names, [], () => { populations.fresh++; });
+    const b = stableRows(actual, right, names, [], row => {
+      for (const shard of shards) populations[shard] += row[`in_${shard}`];
+    }, membership);
+    counts[table] = compareRowStreams(a, b, table, label, searchIndex, mayBeEmpty);
+    counts.searchRowsByShard[table] = populations;
+    if (requirePopulation) {
+      for (const [shard, count] of Object.entries(populations)) {
+        assert(count > 0, `UNKNOWN: ${label}: ${shard}.${table} enumerated zero visible rows`);
+      }
+    }
+  };
+  // Reading an external-content FTS table without MATCH reads its backing
+  // content, even when the inverted index is empty. Read the postings instead.
+  const postings = (db, table, shard, prefix, relation, rowId, ownerId) => {
+    const vocabulary = quote(`parity_${prefix}_${shard}_${table}`);
+    db.exec(`CREATE VIRTUAL TABLE temp.${vocabulary} USING fts5vocab('${shard}', '${table}', 'instance')`);
+    temporary.push([db, vocabulary]);
+    const source = shards.map(name => `${Number(name === shard)} AS in_${name}`);
+    return `SELECT r.${ownerId} AS owner, v.term, v.col, v.offset, ${source.join(', ')} FROM temp.${vocabulary} v
+      JOIN ${shard}.${relation} r ON r.${rowId} = v.doc
+      ${shard === 'base' ? `WHERE NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = r.${ownerId})` : ''}`;
+  };
+  try {
+    for (const [table, relation, rowId, ownerId] of [
+      ['nodes_fts', 'nodes', 'rowid', 'id'],
+      ['object_members_fts', 'object_members', 'id', 'owner'],
+    ]) {
+      const left = postings(expected, table, 'main', 'fresh', relation, rowId, ownerId);
+      const right = shards.map(shard => postings(actual, table, shard, 'published', relation, rowId, ownerId));
+      compare(table, `(${left})`, `(${right.join(' UNION ALL ')})`, ['owner', 'term', 'col', 'offset'],
+        table === 'object_members_fts');
+    }
+    const visibleVocabulary = (ns, source = []) => `(SELECT ${['v.segment', 'v.name', ...source].join(', ')}
+      FROM ${ns}.name_segment_vocab v
+      WHERE EXISTS (SELECT 1 FROM ${ns}.nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import')))`;
+    // Count which shard supplied each visible proposal without changing the
+    // de-duplicated rows supplied by the reader's vocabulary view.
+    const sources = shards.map(shard => schema === 'main' ? '1 AS in_main' :
+      `EXISTS (SELECT 1 FROM ${shard}.name_segment_vocab p WHERE p.segment = v.segment AND p.name = v.name) AS in_${shard}`);
+    compare('name_segment_vocab', visibleVocabulary('main'), visibleVocabulary(schema, sources), ['segment', 'name'], true);
+    return counts;
+  } finally {
+    for (const [db, vocabulary] of temporary) db.exec(`DROP TABLE temp.${vocabulary}`);
+  }
+}
+
+const digest = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+
+function manifestRows(entries, table, split, label) {
+  assert(Array.isArray(entries) && entries.length, `UNKNOWN: ${label} has no ${table} evidence`);
+  const rows = new Map();
+  for (const entry of entries) {
+    const [key, hash] = split(entry);
+    sealedReceipts.assert(typeof key === 'string' && digest(hash) && !rows.has(key), { table },
+      `${label}: invalid or repeated ${table} entry`);
+    rows.set(key, hash);
+  }
+  return rows;
+}
+
+// A producer refers to the pending input after extraction hooks have run.
+// Use its position within the file because independent builds can allocate
+// different global IDs. Include the input payload to detect a wrong binding.
+const effectiveDependencyInputs = `
+    SELECT * FROM main.resolution_post_extract_refs
+    UNION ALL
+    SELECT r.* FROM main.raw_unresolved_refs r
+    WHERE NOT EXISTS (SELECT 1 FROM main.resolution_post_extract_refs x WHERE x.id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM main.resolution_post_extract_removed x WHERE x.id = r.id)`;
+
+const dependencyPostingRows = `(
+  WITH numbered AS (
+    SELECT *, row_number() OVER (PARTITION BY file_path ORDER BY id) AS occurrence
+    FROM (${effectiveDependencyInputs})
+  )
+  SELECT r.file_path, r.occurrence, r.from_node_id, r.reference_name, r.reference_kind, r.line, r.col,
+    r.language, r.candidates, p.kind, p.key, p.empty
+  FROM main.resolution_dependency_posting p LEFT JOIN numbered r ON r.id = p.producer
+)`;
+
+export function compareSealedReceipts(expected, actual, manifests, label) {
+  const counts = {};
+  for (const [table, split] of [
+    ['extractionInputs', entry => Array.isArray(entry) && entry.length === 2 ? entry : []],
+    ['resolutionInputs', entry => {
+      const op = entry?.op;
+      return op && typeof op.op === 'string' && typeof op.path === 'string' && typeof op.profile === 'string'
+        ? [JSON.stringify(normalizeJson(op)), entry.digest] : [];
+    }],
+  ]) {
+    const [a, b] = manifests.map(manifest => manifestRows(manifest[table], table, split, label));
+    sealedReceipts.assert(a.size === b.size, { table }, `${label}: ${table} entries ${a.size}/${b.size}`);
+    for (const [key, hash] of a) {
+      sealedReceipts.assert(b.get(key) === hash, { table }, `${label}: ${table} differs at ${key}`);
+    }
+    counts[table] = a.size;
+  }
+
+  const context = 'raw_extraction_context';
+  const posting = 'resolution_dependency_posting';
+  let mayBeEmpty = true;
+  for (const db of [expected, actual]) {
+    for (const table of [context, posting, 'raw_unresolved_refs', 'resolution_post_extract_refs',
+      'resolution_post_extract_removed', 'resolution_dependency_seal']) {
+      columns(db, 'main', table);
+    }
+    assert(db.prepare('SELECT 1 FROM main.resolution_dependency_seal WHERE version = 1').get(),
+      `UNKNOWN: ${label} has no sealed dependency postings`);
+    sealedReceipts.assert(!db.prepare(`SELECT f.path FROM main.files f LEFT JOIN main.${context} c USING (path)
+      WHERE c.signature IS NULL OR c.signature = ''
+      UNION ALL SELECT c.path FROM main.${context} c LEFT JOIN main.files f USING (path) WHERE f.path IS NULL
+      LIMIT 1`).get(), { table: context }, `${label}: extraction signatures do not cover the indexed paths`);
+    mayBeEmpty = !db.prepare(`SELECT 1 FROM (${effectiveDependencyInputs}) WHERE status = 'pending' LIMIT 1`).get() && mayBeEmpty;
+  }
+  counts[context] = compareTable(expected, actual, 'main', context, ['path', 'signature'], [], label, sealedReceipts);
+  const postings = db => stableRows(db, dependencyPostingRows,
+    ['file_path', 'occurrence', 'from_node_id', 'reference_name', 'reference_kind', 'line', 'col',
+      'language', 'kind', 'key', 'empty', 'candidates'], ['candidates'], row => {
+      sealedReceipts.assert(row.file_path !== null, { table: posting }, `${label}: posting has no input occurrence`);
+    });
+  counts[posting] = compareRowStreams(postings(expected), postings(actual), posting, label, sealedReceipts, mayBeEmpty);
+  return counts;
 }
 
 function compareLogicalRows(expected, actual, namespace, label, check, { only = Object.keys(tables), zero = [] } = {}) {
@@ -94,8 +264,12 @@ function compareLogicalRows(expected, actual, namespace, label, check, { only = 
 }
 
 function compareTable(expected, actual, namespace, table, names, json, label, check, mayBeEmpty = false) {
-  const a = stableRows(expected, 'main', table, names, json);
-  const b = stableRows(actual, namespace, table, names, json);
+  const a = stableRows(expected, `main.${quote(table)}`, names, json);
+  const b = stableRows(actual, `${namespace}.${quote(table)}`, names, json);
+  return compareRowStreams(a, b, table, label, check, mayBeEmpty);
+}
+
+function compareRowStreams(a, b, table, label, check, mayBeEmpty) {
   let count = 0, expectedOnly = 0, actualOnly = 0;
   try {
     let left = a.next(), right = b.next();

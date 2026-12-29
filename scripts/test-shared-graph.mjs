@@ -70,12 +70,20 @@ function fixture(scratch, options, env, normalizeOrigin) {
       'export function fixtureAnchor() { return fixtureLeaf(2); }',
       'export function fixtureUnresolved() { return unknownFixtureTarget(); }',
       'export function fixtureAmbiguous() { return fixtureAnchor(); }',
+      'export const fixtureChangedSettings = {',
+      '  fixtureFiller: "This fixture literal exceeds the initializer signature budget and is indexed by member name.",',
+      '  fixtureOldMember: 1,',
+      '};',
       '',
     ].join('\n'));
     writeFileSync(join(source, 'src', 'caller.ts'), [
       'import { fixtureAnchor } from "./core";',
       'export function fixtureCaller() { return fixtureAnchor(); }',
       'export function fixtureAmbiguous() { return fixtureCaller(); }',
+      'export const fixtureHeldSettings = {',
+      '  fixtureFiller: "This fixture literal exceeds the initializer signature budget and is indexed by member name.",',
+      '  fixtureHeldMember: 1,',
+      '};',
       '',
     ].join('\n'));
     writeFileSync(join(source, 'src', 'caller.test.ts'), [

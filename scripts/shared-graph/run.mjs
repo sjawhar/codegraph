@@ -6,7 +6,8 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { ioMeasurement } from './cgroup.mjs';
-import { checkOrigins, checkPhysicalIds, checkRowControls, comparePhaseSnapshots, comparePhysicalIds, compareRows } from './rows.mjs';
+import { checkOrigins, checkPhysicalIds, checkRowControls, comparePhaseSnapshots, comparePhysicalIds, compareRows,
+  compareSealedReceipts } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
 import { fileDifferences, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
@@ -15,9 +16,26 @@ import { checkCliControls, runPublicControls } from './controls.mjs';
 
 const require = createRequire(import.meta.url);
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
+// The draft spec's Terms put status outside c-r2's byte comparison and
+// require pending changes to agree. That field stays in this comparison.
 const stableStatus = status => Object.fromEntries(Object.entries(status).filter(([field]) => ![
-  'projectPath', 'indexPath', 'lastIndexed', 'dbSizeBytes', 'walSizeBytes', 'journalMode',
-  'mode', 'repo', 'store', 'generation', 'differences', 'state',
+  // The draft spec names these fields explicitly.
+  'projectPath', // Absolute path of the checkout.
+  'indexPath', // Directory of the index selected for this arm.
+  'lastIndexed', // The time this arm wrote its index.
+  'dbSizeBytes', // The bytes used by this arm's database layout.
+  // The harness also omits two SQLite storage details.
+  'walSizeBytes', // Size of this arm's write-ahead log, if present.
+  'journalMode', // A sealed base uses rollback journaling. The harness checks it directly.
+  // The draft spec permits fields naming the mode and the base. The harness
+  // verifies these shared values against the fixture and the selected base.
+  'mode', // Mode of the shared arm. Standalone status omits this field.
+  'repo', // Repository that owns the selected base.
+  'store', // Local store that supplied the selected base.
+  'generation', // Identifier of the selected base.
+  // The harness checks these shared-only fields separately.
+  'differences', // Indexed paths that differ from the selected base.
+  'state', // Readiness of the shared checkout.
 ].includes(field)));
 
 export async function runHarness(deps) {
@@ -183,11 +201,11 @@ export async function runHarness(deps) {
   const restored = options['sealed-store']
     ? loadSealedBase(options['sealed-store'], prepareOld ? performanceCommits.old : from) : null;
   const restoredOld = options['sealed-old-store'] ? loadSealedBase(options['sealed-old-store'], performanceCommits.old) : null;
-  const buildBase = (commit, label) => {
+  const buildBase = (commit, label, { cold = false } = {}) => {
     const store = join(scratch, `store-${label}`);
     run('git', ['update-ref', `refs/remotes/origin/${branch}`, commit], { cwd: source, env });
     const trace = options['require-reuse'];
-    const sealed = commit === from ? restored : commit === performanceCommits?.old ? restoredOld : null;
+    const sealed = cold ? null : commit === from ? restored : commit === performanceCommits?.old ? restoredOld : null;
     let loaded;
     if (sealed) {
       loaded = sealed;
@@ -281,6 +299,21 @@ export async function runHarness(deps) {
 
   const base = buildBase(from, physicalOnly ? 'physical-ids' : 'parity');
   if (physicalOnly) return checkUnchangedPhysicalIds(ctx, base);
+  const receiptOracle = buildBase(from, 'receipt-oracle', { cold: true });
+  assert.notEqual(receiptOracle.manifest.generation, base.manifest.generation, 'receipt oracle reused the base under test');
+  assert.notEqual(receiptOracle.database, base.database, 'receipt oracle reused the database under test');
+  const baseReceipts = new DatabaseSync(base.database, { readOnly: true });
+  try {
+    const oracleReceipts = new DatabaseSync(receiptOracle.database, { readOnly: true });
+    try {
+      const receipts = compareSealedReceipts(oracleReceipts, baseReceipts, [receiptOracle.manifest, base.manifest],
+        'independently built sealed bases');
+      for (const [table, count] of Object.entries(receipts)) {
+        assert(count > 0, `UNKNOWN: cold and selected sealed bases enumerated zero ${table} rows`);
+      }
+      console.log(`Sealed base receipt parity, rows in each base: ${JSON.stringify(receipts)}`);
+    } finally { oracleReceipts.close(); }
+  } finally { baseReceipts.close(); }
   const zero = arm('unchanged', base.store);
   checkAllocationAndParsing(ctx, base, zero);
   if (historical) historicalControl(ctx, to);
@@ -300,7 +333,8 @@ export async function runHarness(deps) {
   setRevision(to);
   if (!full) {
     const file = join(checkout, 'src', 'core.ts');
-    writeFileSync(file, readFileSync(file, 'utf8').replace('return value + 1', 'return value + 2'));
+    writeFileSync(file, readFileSync(file, 'utf8').replace('return value + 1', 'return value + 2')
+      .replace('fixtureOldMember', 'fixtureNewMember'));
     writeFileSync(join(checkout, 'src', 'untracked.ts'), 'export function fixtureUntracked() { return unresolvedFixtureAddition(); }\n');
   }
   const inputs = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
@@ -345,7 +379,9 @@ export async function runHarness(deps) {
     writeFileSync(join(scratch, 'parity-differences.json'), JSON.stringify([...differences].sort()));
     if (!full) expectParses(checkout, sharedSync.paths, ['src/core.ts', 'src/untracked.ts'], 'public divergent sync');
     checkRowControls(expected, second);
-    compareRows(expected, second, 'main', 'fresh oracles');
+    const published = { published: true, requireSearchPopulation: true };
+    const freshCounts = compareRows(expected, second, 'main', 'fresh oracles', published);
+    console.log(`Fresh search rows by database: ${JSON.stringify(freshCounts.searchRowsByShard)}`);
     if (stockArm) {
       const stock = new DatabaseSync(join(checkout, stockArm.env.CODEGRAPH_DIR, 'codegraph.db'), { readOnly: true });
       try {
@@ -358,7 +394,13 @@ export async function runHarness(deps) {
         }
       } finally { stock.close(); }
     }
-    const counts = compareRows(expected, sharedDb, 'temp', 'shared vs fresh');
+    const counts = compareRows(expected, sharedDb, 'temp', 'shared vs fresh', published);
+    if (!full) {
+      for (const [shard, member] of [['base', 'fixture AND held AND member'], ['main', 'fixture AND new AND member']]) {
+        assert(sharedDb.prepare(`SELECT 1 FROM ${shard}.object_members_fts WHERE object_members_fts MATCH ?`).get(member),
+          `UNKNOWN: public fixture has no ${shard} object-member posting for ${member}`);
+      }
+    }
     checkOrigins(sharedDb, 'temp', 'shared graph');
     comparePhaseSnapshots(...snapshots);
     for (const [field, table] of [['fileCount', 'files'], ['nodeCount', 'nodes'], ['edgeCount', 'edges']]) {
