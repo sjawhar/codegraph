@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { fullScenario } from './fixtures.mjs';
+import { fileDifferences, fullScenario } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
 import { checkOrigins } from './rows.mjs';
 
@@ -76,14 +76,82 @@ const harness = fileURLToPath(new URL('../test-shared-graph.mjs', import.meta.ur
 test('full acceptance refuses to report success without a private scenario', () => {
   const run = spawnSync(process.execPath, [harness, '--fixture', 'full', '--cli', '/not-opened'], { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2);
   assert.match(run.stderr, /UNKNOWN: full acceptance requires --scenario/);
+});
+
+test('update chain requires fixed samples before opening a bundle or checkout', () => {
+  const run = spawnSync(process.execPath, [harness, '--fixture', 'full', '--part', 'update-chain', '--cli', '/not-opened'],
+    { encoding: 'utf8' });
+  assert.ifError(run.error);
+  assert.equal(run.status, 2);
+  assert.match(run.stderr, /UNKNOWN: update-chain requires --scenario/);
+});
+
+test('the file census detects crossing the parse limit with an identical content hash', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT, size INTEGER);
+      INSERT INTO files VALUES ('entry.ts', 'same', 12), ('unchanged.ts', 'also-same', 50);`);
+    const prior = [
+      { path: 'entry.ts', contentHash: 'same', size: 4_194_305 },
+      { path: 'unchanged.ts', contentHash: 'also-same', size: 49 },
+    ];
+    assert.deepEqual(fileDifferences(prior, db), new Map([['entry.ts', 'M']]));
+    db.exec('DELETE FROM files');
+    assert.throws(() => fileDifferences(prior, db), { message: /^UNKNOWN: checkout enumerated no indexed files/ });
+  } finally {
+    db.close();
+  }
+});
+
+test('cluster jobs stage the inputs used by each base-update check', () => {
+  const renderer = fileURLToPath(new URL('./cluster-job.cjs', import.meta.url));
+  const head = '1'.repeat(40);
+  const annotation = { 'theorem.dev/head': head };
+  const label = { 'theorem.dev/omp-session': '00000000-0000-0000-0000-000000000000' };
+  const template = {
+    kind: 'Job', metadata: { namespace: 'builds', annotations: annotation, labels: label },
+    spec: { template: { metadata: { annotations: {}, labels: {} }, spec: {
+      volumes: [{ name: 'scratch', ephemeral: { volumeClaimTemplate: { spec: { resources: { requests: {} } } } } }],
+      containers: [{ name: 'build', command: ['/bin/bash', '-c'] }],
+    } } },
+  };
+  for (const mode of ['update-controls', 'update-chain', 'parity']) {
+    const rendered = spawnSync(process.execPath, [renderer, 'agent-infra', mode, head, '2'.repeat(64), '10'],
+      { input: JSON.stringify(template), encoding: 'utf8' });
+    assert.ifError(rendered.error);
+    assert.equal(rendered.status, 0, rendered.stderr);
+    const job = JSON.parse(rendered.stdout);
+    assert.equal(job.metadata.namespace, 'builds');
+    const [script] = job.spec.template.spec.containers[0].args;
+    assert.match(script, new RegExp(`--part ${mode}(?=\\s)`));
+    const repo = script.match(/--repo '([^']+)'/)?.[1];
+    const stock = script.match(/--stock-cli \.\/([^/]+)\//)?.[1];
+    const historical = script.match(/--legacy-cli \.\/([^/]+)\//)?.[1];
+    const [line] = script.split('\n').filter(line => line.startsWith('archives='));
+    const staged = new Set([...line.matchAll(/'([^']+)'/g)].map(match => match[1]));
+    assert.equal(Boolean(repo), mode !== 'update-controls');
+    assert.equal(Boolean(stock), mode === 'parity');
+    assert.equal(Boolean(historical), mode === 'parity');
+    assert.equal(script.includes(' --scenario ./scenario.json'), Boolean(repo));
+    assert.equal(script.includes(' --fixture full '), Boolean(repo));
+    const release = script.match(/--cli \.\/([^/]+)\//)?.[1];
+    assert(release && staged.has(`${release}.tar.gz`), 'job must stage the archive of the CLI it runs');
+    for (const input of [repo, stock, historical].filter(Boolean)) {
+      assert(staged.has(`${input}.tgz`), `job uses ${input} without staging its archive`);
+    }
+    assert.equal([...staged].filter(file => file.endsWith('.git.tgz')).length, repo ? 1 : 0);
+    const syntax = spawnSync('bash', ['-n'], { input: script, encoding: 'utf8' });
+    assert.ifError(syntax.error);
+    assert.equal(syntax.status, 0, syntax.stderr);
+  }
 });
 
 test('performance mode refuses to substitute the candidate binary for stock', () => {
   const run = spawnSync(process.execPath, [harness, '--performance', '--cli', '/not-opened'], { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2);
   assert.match(run.stderr, /UNKNOWN: performance requires --stock-cli/);
 });
 
@@ -118,7 +186,7 @@ test('generation filtering is restricted to c-r9 acceptance and accepts only nam
   ]) {
     const run = spawnSync(process.execPath, [harness, '--cli', '/not-opened', ...args], { encoding: 'utf8' });
     assert.ifError(run.error);
-    assert.equal(run.status, 1);
+    assert.equal(run.status, 2);
     assert.match(run.stderr, expected);
   }
 });
@@ -183,7 +251,7 @@ test('sealed full sync requires the exact release archive identity before openin
     '--from', '1'.repeat(40), '--to', '2'.repeat(40), '--sealed-store', '/not-opened-store'];
   const missing = spawnSync(process.execPath, args, { encoding: 'utf8' });
   assert.ifError(missing.error);
-  assert.equal(missing.status, 1);
+  assert.equal(missing.status, 2);
   assert.match(missing.stderr, /UNKNOWN: full sealed store requires --sealed-release-sha/);
 });
 
@@ -193,6 +261,6 @@ test('refuses an old sealed generation without a verified newest generation to c
     '--repo', '/not-opened-repo', '--from', '1'.repeat(40), '--to', '2'.repeat(40),
     '--sealed-old-store', '/not-opened-old', '--sealed-release-sha', '3'.repeat(64)], { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2);
   assert.match(run.stderr, /UNKNOWN: old sealed generation requires a verified newest generation/);
 });

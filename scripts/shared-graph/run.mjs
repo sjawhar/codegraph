@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import { ioMeasurement } from './cgroup.mjs';
 import { checkOrigins, checkPhysicalIds, checkRowControls, comparePhaseSnapshots, comparePhysicalIds, compareRows } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
@@ -12,6 +13,8 @@ import { fileDifferences, fullScenario, performanceRevisions, pinned, sourcePath
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
 import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs';
 import { checkCliControls, runPublicControls } from './controls.mjs';
+import { publishedBase, runBaseControls, runLeaseProbe, updateArgs, updateWriteBytes } from './base-controls.mjs';
+import { runUpdateChain } from './base-chain.mjs';
 
 const require = createRequire(import.meta.url);
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -40,8 +43,10 @@ export async function runHarness(deps) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
       + '  --quick [--c-r6]\n'
       + '  --part physical-ids\n'
+      + '  --part lease-probe|update-smoke|update-controls\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH\n'
-      + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph] [--legacy-cli PATH]\n'
+      + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph | --part parity] [--legacy-cli PATH]\n'
+      + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --part update-chain\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
       + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned] [--edit-sample PRIVATE_JSON] [--old-edit-sample PRIVATE_JSON]\n'
@@ -85,13 +90,17 @@ export async function runHarness(deps) {
   assert(['sparse', 'full'].includes(options.fixture), '--fixture must be sparse or full');
   const full = options.fixture === 'full';
   assert(!full || !options.quick, '--quick cannot be combined with --fixture full');
-  assert(['all', 'graph', 'init', 'parity', 'physical-ids'].includes(options.part),
-    '--part must be all, graph, init, parity or physical-ids');
+  const publicParts = ['physical-ids', 'lease-probe', 'update-smoke', 'update-controls'];
+  assert(['all', 'graph', 'init', 'parity', 'update-chain', ...publicParts].includes(options.part), 'unknown --part');
   const physicalOnly = options.part === 'physical-ids';
-  assert(!physicalOnly || !full && !options.performance && !options['c-r6'], '--part physical-ids uses the unchanged public fixture');
   const initOnly = options.part === 'init';
-  const graph = full && !initOnly && !options.performance;
-  assert(full || (!options.performance && ['all', 'parity', 'physical-ids'].includes(options.part)),
+  const parityOnly = options.part === 'parity';
+  const updateSmoke = options.part === 'update-smoke';
+  const updateChain = options.part === 'update-chain';
+  assert(!full || !publicParts.includes(options.part), `--part ${options.part} uses the public fixture`);
+  assert(!physicalOnly || !options['c-r6'], '--part physical-ids uses the unchanged public fixture');
+  const graph = full && !initOnly && !updateChain && !options.performance;
+  assert(full || (!options.performance && ['all', 'parity', ...publicParts].includes(options.part)),
     'split and performance modes require --fixture full');
   assert(!options.performance || options.part === 'all', '--part and --performance are separate modes');
   if (full) {
@@ -99,6 +108,7 @@ export async function runHarness(deps) {
       assert(options.scenario, 'UNKNOWN: full acceptance requires --scenario');
       assert(options['stock-cli'], 'UNKNOWN: full acceptance requires --stock-cli for the same-stat control');
     }
+    if (updateChain) assert(options.scenario, 'UNKNOWN: update-chain requires --scenario with fixed read samples');
     assert(options.repo && /^[0-9a-f]{40}$/.test(options.from ?? '') &&
       (initOnly || (/^[0-9a-f]{40}$/.test(options.to ?? '') && options.from !== options.to)),
     'UNKNOWN: full acceptance requires --repo LOCAL_CLONE --from FULL_SHA and (unless --part init) --to DISTINCT_FULL_SHA');
@@ -136,7 +146,14 @@ export async function runHarness(deps) {
       'UNKNOWN: checkout is not one of the full pinned repository pairs');
     if (!initOnly) assert.equal(git('rev-parse', '--verify', `${to}^{commit}`), to);
   }
-  const scenario = graph ? fullScenario(json(options.scenario), git, from) : null;
+  const scenario = graph ? fullScenario(json(options.scenario), git, from) : updateChain ? json(options.scenario) : null;
+  if (updateChain) {
+    assert(Array.isArray(scenario.samples) && scenario.samples.length > 0, 'UNKNOWN: update-chain has no fixed read samples');
+    for (const { file, symbol } of scenario.samples) {
+      sourcePath(file);
+      assert(typeof symbol === 'string' && symbol && !symbol.startsWith('-'), 'invalid fixed sample symbol');
+    }
+  }
   const historical = graph && repo === 'github.com/theorem-labs/agent-infra';
   if (historical) assert(options['legacy-cli'], 'UNKNOWN: c-r2 requires --legacy-cli for the historical Agent Infrastructure control');
   const legacyCli = options['legacy-cli'] && executable(options['legacy-cli']);
@@ -150,19 +167,22 @@ export async function runHarness(deps) {
     return { cwd: checkout, env: environment };
   };
   const decoy = join(scratch, 'config-store-decoy');
-  configure(env, decoy, repo, source);
+  const baseEnv = { ...env };
+  configure(baseEnv, decoy, repo, source);
   const loadBase = (store, commit) => {
     const repoDir = join(store, repo);
     const generation = readFileSync(join(repoDir, 'newest'), 'utf8').trim();
     assert.match(generation, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
     const dir = join(repoDir, 'bases', generation);
-    const manifest = json(join(dir, 'manifest.json'));
+    let manifest;
+    try { manifest = json(join(dir, 'manifest.json')); }
+    catch (cause) { throw new Error(`UNKNOWN: could not read base manifest for ${generation}: ${cause.message}`, { cause }); }
+    assert(Array.isArray(manifest?.files) && manifest.files.length > 0, 'UNKNOWN: base enumerated no files');
     assert.equal(manifest.commit, commit, 'base built from the wrong commit');
     assert.equal(manifest.generation, generation, 'base manifest did not match the published generation');
     assert.equal(manifest.repo, repo, 'base manifest belongs to the wrong repository');
     const database = join(dir, 'codegraph.db');
     assert(!existsSync(`${database}-wal`) && !existsSync(`${database}-shm`), 'published base has WAL sidecars');
-    assert(manifest.files.length, 'UNKNOWN: base enumerated no files');
     return { store, repoDir, dir, database, manifest };
   };
   const loadSealedBase = (root, commit) => {
@@ -202,7 +222,7 @@ export async function runHarness(deps) {
       }
       console.log(`Restored base ${label}: ${commit}; generation=${loaded.manifest.generation}`);
     } else {
-      const buildEnv = trace ? { ...env, CODEGRAPH_TRACE_REFERENCE_WITNESS: '1' } : env;
+      const buildEnv = trace ? { ...baseEnv, CODEGRAPH_TRACE_REFERENCE_WITNESS: '1' } : baseEnv;
       const build = run(cli, ['base', 'build', '--repo', repo],
         { cwd: checkout, env: { ...buildEnv, CODEGRAPH_SHARED_DIR: store } }, { liveStderr: trace });
       console.log(`Base ${label}: ${commit}; ${build.seconds.toFixed(3)} s`);
@@ -278,11 +298,48 @@ export async function runHarness(deps) {
       scenario: performanceCommits });
   }
   if (initOnly) return checkInitWithSealedBase(ctx, restored);
+  if (options.part === 'lease-probe') return runLeaseProbe(ctx);
+  if (options.part === 'update-controls') return runBaseControls(ctx);
+  if (updateChain) return runUpdateChain(ctx, { index, selectedSamples, compareCli, readStatus, stableStatus, options });
+  if (updateSmoke) {
+    const base = buildBase(from, 'update-smoke');
+    const target = { ...arm('update-smoke', base.store), cwd: source };
+    const sourceGit = (...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], target).stdout.toString().trim();
+    const changed = join('src', 'core.ts');
+    writeFileSync(join(source, changed), 'export function fixtureAnchor() { return 42; }\n');
+    sourceGit('add', '--', changed);
+    sourceGit('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Update public fixture');
+    const commit = sourceGit('rev-parse', 'HEAD');
+    const shallow = join(scratch, 'update-smoke-depth-one');
+    sourceGit('init', shallow);
+    const updateTarget = { ...arm('update-smoke-depth-one', base.store), cwd: shallow };
+    const shallowGit = (...args) => run('git', args, updateTarget).stdout.toString().trim();
+    shallowGit('fetch', '--depth=1', pathToFileURL(source).href, commit);
+    shallowGit('checkout', '--detach', 'FETCH_HEAD');
+    shallowGit('remote', 'add', 'origin', `https://${repo}.git`);
+    assert.equal(shallowGit('rev-parse', 'HEAD'), commit);
+    assert.equal(shallowGit('rev-parse', '--is-shallow-repository'), 'true');
+    assert.notEqual(run('git', ['cat-file', '-e', `${from}^{commit}`], updateTarget, { permitFailure: true }).status, 0,
+      'UNKNOWN: the depth-one builder already holds the parent commit');
+    configure(updateTarget.env, base.store, repo, shallow);
+    rmSync(join(base.repoDir, 'newest'));
+    const updated = index(updateArgs(repo, base.manifest.generation), updateTarget, 'update-smoke', false);
+    publishedBase(updated, base.repoDir, commit, base.manifest.generation);
+    expectParses(shallow, updated.paths, [changed], 'public base update');
+    const bytes = updateWriteBytes(updated);
+    console.log(`Public base update: depth-one target, installed parent without Git history or newest, and parser entry matched; write_bytes=${bytes ?? 'UNKNOWN'}`);
+    return;
+  }
 
   const base = buildBase(from, physicalOnly ? 'physical-ids' : 'parity');
   if (physicalOnly) return checkUnchangedPhysicalIds(ctx, base);
   const zero = arm('unchanged', base.store);
-  checkAllocationAndParsing(ctx, base, zero);
+  if (parityOnly) {
+    init(zero, 'unchanged');
+    const status = readShared(zero);
+    assert.equal(status.generation, base.manifest.generation);
+    assert.equal(status.differences, 0);
+  } else checkAllocationAndParsing(ctx, base, zero);
   if (historical) historicalControl(ctx, to);
   setRevision(from);
   const sharedArm = arm('shared', base.store);
@@ -366,8 +423,10 @@ export async function runHarness(deps) {
     }
     console.log(`Logical row parity: ${JSON.stringify(counts)}`);
     const samples = selectedSamples(options, scenario, expected);
-    const point = full ? scenario.samples.find(sample => sample.role === 'unchanged') : samples[0];
-    checkPointPlans(sharedDb, QueryBuilder, point, base.database);
+    if (!parityOnly) {
+      const point = full ? scenario.samples.find(sample => sample.role === 'unchanged') : samples[0];
+      checkPointPlans(sharedDb, QueryBuilder, point, base.database);
+    }
     checkCliControls(ctx, expected, second, arms, zero, differences, samples);
     readCases = compareCli(cli, scratch, arms, samples);
   } finally {
@@ -376,7 +435,7 @@ export async function runHarness(deps) {
     expected.close();
   }
   await runPublicControls(ctx);
-  if (full || options['c-r6']) timeReads(cli, arms, readCases);
+  if (!parityOnly && (full || options['c-r6'])) timeReads(cli, arms, readCases);
   assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, 'indexing changed the checkout inputs');
 }
 

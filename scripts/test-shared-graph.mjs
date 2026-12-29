@@ -180,7 +180,7 @@ export function checkAmbiguousImpact(stdout, symbol, locations) {
   const result = JSON.parse(stdout.toString());
   const shown = new Set(result.definitions.map(({ definition }) => `${definition.filePath}:${definition.startLine}`));
   ambiguousDefinitions.assert(result.symbol === symbol && result.ambiguous === true && shown.size === locations.length
-    && locations.every((location) => shown.has(location)), {},
+    && locations.every((location) => shown.has(location)), { subject: symbol },
     `UNKNOWN: impact did not show the distinct definitions of ${symbol} at ${locations.join(', ')}`);
 }
 
@@ -434,9 +434,15 @@ function compareCli(cli, scratch, arms, samples) {
     }
     if (ambiguityControl) {
       const changed = JSON.parse(first.stdout.toString());
-      changed.definitions.pop();
+      const removed = changed.definitions.pop();
+      const missingLocation = `${removed.definition.filePath}:${removed.definition.startLine}`;
+      assert.equal(changed.definitions.length, 1, 'UNKNOWN: ambiguity control must leave one definition');
+      const kept = changed.definitions[0].definition;
+      assert.notEqual(`${kept.filePath}:${kept.startLine}`, missingLocation,
+        'UNKNOWN: ambiguity control removed a duplicate location');
       const missing = { ...first, stdout: Buffer.from(`${JSON.stringify(changed, null, 2)}\n`) };
-      expectCheckFailure(() => checkHit(missing.stdout), 'MISSING_DEFINITION', { check: 'harness.ambiguous-definitions' });
+      const failure = expectCheckFailure(() => checkHit(missing.stdout), 'MISSING_DEFINITION', { check: 'harness.ambiguous-definitions' });
+      assert.equal(failure.detail.subject, args[1]);
       expectCheckFailure(() => equalBytes(first, missing, 'Ambiguous stdout control', 'ambiguous-control'),
         'BYTE_MISMATCH', { check: 'rows.cli-bytes' });
       console.log('Ambiguous stdout control: missing definition rejected');
@@ -446,7 +452,8 @@ function compareCli(cli, scratch, arms, samples) {
     }
     equalBytes(first, run(cli, args, arms.at(-1), { permitFailure: true }), `shared differs from fresh: ${label}`, i);
   }
-  console.log(`Read parity: ${cases.length} cases; stdout, stderr and exit matched fresh`);
+  const oracles = arms.length === 3 ? 'both fresh oracles' : 'the fresh full index';
+  console.log(`Read parity: ${cases.length} cases; stdout, stderr and exit matched ${oracles}`);
   return [['status', '--json'], ...cases.map(([args]) => args)];
 }
 

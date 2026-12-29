@@ -13,6 +13,7 @@ import { atomicWrite, fsyncPath, holdLock, ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
+import { registerOverlay } from './registry';
 
 export const engine = {
   cli: CodeGraphPackageVersion,
@@ -27,7 +28,7 @@ export const engine = {
   valueReferences: process.env.CODEGRAPH_VALUE_REFS !== '0',
 };
 export const engineId = JSON.stringify(engine);
-const engineHash = createHash('sha256').update(engineId).digest('hex');
+export const engineHash = createHash('sha256').update(engineId).digest('hex');
 export const overlayName = `overlay-${engineHash}.db`;
 
 export interface BaseManifest {
@@ -38,6 +39,7 @@ export interface BaseManifest {
   tree: string;
   engine: typeof engine;
   extractionInputs: InputFile[];
+  extractionContextDigest?: string;
   resolutionInputs: InputWitness[];
   files: Array<{ path: string; size: number; contentHash: string; blob: string | null; language: string }>;
 }
@@ -68,7 +70,7 @@ export class SharedIndexError extends Error {
   }
 }
 
-function generationName(value: unknown): value is string {
+export function generationName(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 }
 
@@ -278,7 +280,13 @@ function inspectSharedIndex(
   // A legacy overlay can be migrated between the two opens. A writer
   // installs the lease before publishing a WAL database at this path.
   checkOverlay();
-  const connection = DatabaseConnection.openShared(overlay, base, purpose, unlock);
+  let connection: DatabaseConnection;
+  try { connection = DatabaseConnection.openShared(overlay, base, purpose, unlock); }
+  catch (error) {
+    if (!missing(error)) throw error;
+    status.state = 'needs-rebase';
+    return { status, connection: null };
+  }
   try {
     const donor = metadata(connection, 'base');
     // Read overlay metadata again on the attached handle: a writer may have
@@ -304,6 +312,7 @@ function inspectSharedIndex(
     status.differences = differences;
     if (refusal !== undefined) status.refusal = refusal;
     status.state = 'ready';
+    if (purpose === 'read') registerOverlay(checkout, generation, engineHash);
     return { status, connection };
   } catch (error) {
     connection.close();
