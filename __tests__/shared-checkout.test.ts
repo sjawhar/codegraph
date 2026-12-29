@@ -238,6 +238,82 @@ fs.renameSync = (from, to) => {
   }
 }, 85_000);
 
+test.runIf(process.platform === 'linux')('shared sync publishes an unrelated edit with an oversized generated Go file', () => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-go-oversize-'));
+  try {
+    const root = path.join(temporary, 'checkout');
+    const config = path.join(temporary, 'config');
+    const store = path.join(temporary, 'store');
+    const write = (file: string, content: string) => {
+      const full = path.join(root, file);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    write('go.mod', 'module example.com/app\n\ngo 1.22\n');
+    write('api/types.go', 'package api\ntype Meta struct{}\nfunc (*Meta) String() string { return "" }\ntype Pod struct { Meta }\n');
+    const generated = 'api/generated.pb.go';
+    write(generated, `package api\nfunc (*Pod) String() string { return "" }\n/*${' '.repeat(4 * 1024 * 1024)}*/\n`);
+    expect(fs.statSync(path.join(root, generated)).size).toBe(4_194_363);
+    write('client/caller.go', 'package client\nimport "example.com/app/api"\nfunc caller(pod *api.Pod) string { return pod.String() }\n');
+    const environment = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, env: environment, stdio: 'pipe' });
+    git('init', '-q', '--initial-branch=main');
+    git('remote', 'add', 'origin', `https://${repo}.git`);
+    git('add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture');
+    fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+    fs.writeFileSync(path.join(config, 'codegraph', 'shared.json'), JSON.stringify({
+      store, repositories: [{ repo, defaultBranch: 'main', sourceClone: root }],
+    }));
+
+    const run = (shared: boolean, ...args: string[]) => {
+      const result = spawnSync(process.execPath, [cli, ...args], {
+        cwd: root, encoding: 'utf8', timeout: 45_000,
+        env: { ...environment, XDG_CONFIG_HOME: shared ? config : path.join(temporary, 'fresh-config'),
+          CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' },
+      });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      return result.stdout;
+    };
+    run(true, 'base', 'build', '--repo', repo);
+    run(true, 'init', '--yes');
+    // Source builds lack the bundled search extension needed by shared CLI
+    // reads. Inspect the published pair through the same verifier as sync.
+    const checkout = { root, repoDir: path.join(store, repo), store,
+      repository: { repo, defaultBranch: 'main', sourceClone: root } };
+    const before = openSharedIndex(checkout, 'verify');
+    before.connection?.close();
+    expect(before.status).toMatchObject({ mode: 'shared', state: 'ready', differences: 0 });
+    expect(before.status.generation).toEqual(expect.any(String));
+
+    const added = 'other/irrelevant.go';
+    write(added, 'package other\nfunc Irrelevant() {}\n');
+    run(true, 'sync');
+    const published = openSharedIndex(checkout, 'verify');
+    const callerEdges = `SELECT t.name AS name, t.file_path AS file, e.kind, e.line, e.col
+      FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE s.file_path = 'client/caller.go' AND s.name = 'caller' ORDER BY e.kind, e.line, e.col, t.id`;
+    try {
+      expect(published.status).toMatchObject({
+        mode: 'shared', state: 'ready', generation: before.status.generation, differences: 1,
+      });
+      expect(published.status.refusal).toBeUndefined();
+      if (!published.connection) throw new Error('Published overlay did not open');
+      const db = published.connection.getDb();
+      expect(db.prepare('SELECT path FROM files WHERE path = ?').get(added)).toEqual({ path: added });
+      const sharedEdges = db.prepare(callerEdges).all();
+      expect(sharedEdges).toEqual([
+        expect.objectContaining({ name: 'Pod', file: 'api/types.go', kind: 'references' }),
+      ]);
+      expect(run(false, 'init', '--yes', '--local-only')).toMatch(/over the .*size limit.*api\/generated\.pb\.go/);
+      const fresh = createDatabase(path.join(root, '.codegraph', 'codegraph.db'), { readOnly: true }).db;
+      try { expect(fresh.prepare(callerEdges).all()).toEqual(sharedEdges); } finally { fresh.close(); }
+    } finally { published.connection?.close(); }
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+}, 85_000);
+
 test.runIf(process.platform === 'linux')('shared init refuses installed packages and untracked config inputs outside the base', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-inputs-'));
   try {

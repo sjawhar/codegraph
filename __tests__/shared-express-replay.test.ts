@@ -9,7 +9,7 @@ import { attachBase } from '../src/shared/attachment';
 import { replayOverlay } from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 
-it.each(['none', 'old', 'new'])('streams Express mount changes and rejects a touched Go group contact (%s)', async (contact) => {
+it.each(['none', 'old', 'new', 'unrelated'] as const)('streams Express mount changes and rejects a touched Go group contact (%s)', async (contact) => {
   const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-express-'));
   const checkoutRoot = path.join(workArea, 'checkout');
   try {
@@ -49,6 +49,9 @@ export default routes;`);
         expect(base.prepare(`INSERT INTO reference_group_contact_range
           SELECT 'name', ?, path, first_raw, last_raw FROM reference_group WHERE path = 'call.go'`)
           .run(`GET /${contact}/item`).changes).toBe(1);
+        // The insert invalidates the schedule. This fixture changes only the
+        // contact, so restore the marker to exercise sealed group admission.
+        expect(base.prepare('INSERT INTO reference_group_schedule VALUES (1)').run().changes).toBe(1);
       }
       base.pragma('journal_mode = DELETE');
     } finally { base.close(); }
@@ -73,10 +76,10 @@ export default routes;`);
         expect(db.prepare(calls).all()).toEqual(oracle.prepare(calls).all());
       } finally { oracle.close(); }
     } finally { db.close(); }
-    if (contact === 'none') {
-      expect(result.replayWork.groupReferencesAdmitted).toBe(1);
-    } else {
-      expect(result.replayWork.groupReferencesAdmitted).toBe(0);
+    const touched = contact === 'old' || contact === 'new';
+    expect(result.replayWork.groupRejections.contactChanged).toBe(touched ? 1 : 0);
+    expect(result.replayWork.groupReferencesAdmitted).toBe(touched ? 0 : 1);
+    if (touched) {
       expect(result.referenceReuse.reused).toBeGreaterThan(0);
       expect(result.referenceWrites.omitted).toBeGreaterThan(0);
     }
