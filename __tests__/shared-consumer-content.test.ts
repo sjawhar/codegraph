@@ -1,9 +1,10 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CodeGraph } from '../src';
+import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
@@ -187,4 +188,109 @@ describe.runIf(process.platform === 'linux')('shared overlay content verificatio
       fs.chmodSync(file, mode);
     }
   });
+
+  it.each([
+    { fault: 'withdrawal', diagnostic: 'base-withdrawn' },
+    { fault: 'directory fsync', diagnostic: 'fixture newest directory fsync failure' },
+  ])('restores newest after $fault during first base publication', ({ fault, diagnostic }) => {
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const buildStore = path.join(fs.realpathSync(temp), `build-${fault}`);
+    const repoDir = path.join(buildStore, repo);
+    const newest = path.join(repoDir, 'newest');
+    const config = `${buildStore}.json`;
+    const preload = `${buildStore}.cjs`;
+    const stdout = `${buildStore}.stdout`;
+    const renamed = `${buildStore}.renamed`;
+    const rollbackSynced = `${buildStore}.rollback-synced`;
+    const scorer = path.resolve(path.dirname(cli), '../db');
+    fs.writeFileSync(config, JSON.stringify({
+      store: buildStore, repositories: [{ repo, defaultBranch: 'main', sourceClone: root }],
+    }));
+    fs.writeFileSync(preload, `
+if (!require('node:worker_threads').isMainThread) return;
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const scorer = ${JSON.stringify(scorer)};
+if (!fs.existsSync(path.join(scorer, 'codegraph-fts-scorer.so'))) {
+  require(path.join(scorer, 'fts-scorer.js')).loadFtsScorer = db => db.enableLoadExtension(false);
+}
+const fault = process.env.FIXTURE_NEWEST_FAULT;
+const newest = ${JSON.stringify(newest)};
+const repoDir = path.dirname(newest);
+const rename = fs.renameSync;
+const fsync = fs.fsyncSync;
+let justPublished = false;
+let fsyncFailed = false;
+fs.renameSync = (from, to) => {
+  rename(from, to);
+  if (to !== newest) return;
+  justPublished = true;
+  fs.writeFileSync(${JSON.stringify(renamed)}, fs.readFileSync(newest));
+};
+fs.fsyncSync = fd => {
+  if (!justPublished || fs.readlinkSync('/proc/self/fd/' + fd) !== repoDir) return fsync(fd);
+  if (fault === 'directory fsync' && !fsyncFailed) {
+    fsyncFailed = true;
+    assert.ok(fs.fstatSync(fd).isDirectory());
+    throw new Error('fixture newest directory fsync failure');
+  }
+  fsync(fd);
+  if (!fs.existsSync(newest)) fs.writeFileSync(${JSON.stringify(rollbackSynced)}, '');
+};
+if (fault === 'withdrawal') {
+  const childProcess = require('node:child_process');
+  const spawn = childProcess.spawnSync;
+  childProcess.spawnSync = (command, args, options) => {
+    const result = spawn(command, args, options);
+    const fd = options?.stdio?.[3];
+    if (command !== 'flock' || args[0] !== '-s' || typeof fd !== 'number' || result.status !== 0) return result;
+    if (!fs.existsSync(newest)) return result;
+    const generation = fs.readFileSync(newest, 'utf8').trimEnd();
+    const lease = path.join(repoDir, 'bases', generation, 'lease');
+    if (fs.readlinkSync('/proc/self/fd/' + fd) !== lease) return result;
+    assert.equal(spawn('flock', ['-xn', lease, 'true']).status, 1);
+    const withdrawn = path.join(repoDir, 'withdrawn');
+    fs.mkdirSync(withdrawn, { recursive: true });
+    fs.writeFileSync(path.join(withdrawn, generation), '', { flag: 'wx' });
+    return result;
+  };
+}
+`);
+    function runBuild(injection?: string) {
+      const output = fs.openSync(stdout, 'w');
+      try {
+        const result = spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, '--require', preload, cli, 'base', 'build', '--repo', repo], {
+          cwd: root, stdio: ['ignore', output, 'pipe'], encoding: 'utf8', timeout: 20_000,
+          env: { ...process.env, CODEGRAPH_SHARED_CONFIG: config, CODEGRAPH_TELEMETRY: '0', FIXTURE_NEWEST_FAULT: injection },
+        });
+        expect(result.error).toBeUndefined();
+        return { ...result, stdout: fs.readFileSync(stdout, 'utf8') };
+      } finally {
+        fs.closeSync(output);
+      }
+    }
+
+    const refused = runBuild(fault);
+    expect(refused.status, refused.stderr).toBe(1);
+    expect(refused.stderr).toContain(diagnostic);
+    expect(refused.stdout).toBe('');
+    const abandoned = fs.readFileSync(renamed, 'utf8');
+    expect(fs.existsSync(newest)).toBe(false);
+    expect(fs.existsSync(rollbackSynced)).toBe(true);
+
+    const live = runBuild();
+    expect(live.status, live.stderr).toBe(0);
+    const published = fs.readFileSync(newest, 'utf8');
+    expect(published).not.toBe(abandoned);
+    expect(live.stdout).toContain(`Shared base ${published.trimEnd()} for ${repo}`);
+
+    if (fault === 'withdrawal') {
+      const existing = runBuild(fault);
+      expect(existing.status, existing.stderr).toBe(1);
+      expect(existing.stderr).toContain(diagnostic);
+      expect(existing.stdout).toBe('');
+      expect(fs.readFileSync(newest, 'utf8')).toBe(published);
+    }
+  }, 60_000);
 });

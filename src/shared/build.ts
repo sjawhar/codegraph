@@ -28,18 +28,35 @@ const BUILD_STATE_NAME = /^\.codegraph-build-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f
 
 type ReportBase = (manifest: BaseManifest, checkout: SharedCheckout) => Promise<void>;
 
-async function reportBuiltBase(checkout: SharedCheckout, generation: string, report?: ReportBase): Promise<BaseManifest> {
-  checkBaseForRelease(checkout, generation);
-  const release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared');
+async function reportBuiltBase(
+  checkout: SharedCheckout, generation: string, report?: ReportBase, newestPath?: string,
+): Promise<BaseManifest> {
+  let release: (() => void) | undefined;
   try {
+    if (newestPath) atomicWrite(newestPath, `${generation}\n`);
+    checkBaseForRelease(checkout, generation);
+    release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared');
     checkLocalBase(checkout, generation);
     const manifest = readManifest(checkout.repoDir, generation);
     if (manifest.repo !== checkout.repository.repo) throw new Error('Published base belongs to another repository');
     checkBaseForRelease(checkout, generation);
     if (report) await report(manifest, checkout);
     return manifest;
+  } catch (error) {
+    if (newestPath) {
+      // atomicWrite can fail after rename. Remove only the pointer this build installed.
+      try {
+        if (newest(checkout.repoDir) === generation) {
+          fs.unlinkSync(newestPath);
+          fsyncPath(checkout.repoDir);
+        }
+      } catch (rollbackError) {
+        console.warn(`Could not restore ${newestPath}: ${String(rollbackError)}`);
+      }
+    }
+    throw error;
   } finally {
-    release();
+    release?.();
   }
 }
 
@@ -163,8 +180,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
       fs.renameSync(staged, generationDirectory(repoDir, generation));
       fsyncPath(bases);
       checkBaseForRelease(checkout, generation);
-      atomicWrite(path.join(repoDir, 'newest'), `${generation}\n`);
-      return await reportBuiltBase(checkout, generation, report);
+      return await reportBuiltBase(checkout, generation, report, path.join(repoDir, 'newest'));
     } finally {
       if (dirSetting === undefined) delete process.env.CODEGRAPH_DIR;
       else process.env.CODEGRAPH_DIR = dirSetting;
