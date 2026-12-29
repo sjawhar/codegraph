@@ -108,7 +108,7 @@ interface ReadBarrier {
 
 export class ReplayInputChecks {
   private readonly observations = new Map<string, InputWitness>();
-  private readonly verifiedBytes = new Set<string>();
+  private readonly verifiedSizes = new Map<string, number>();
   private changed: string | undefined;
   private barrier: ReadBarrier | undefined;
 
@@ -128,7 +128,7 @@ export class ReplayInputChecks {
   }
 
   record: InputRecorder = (kind, input, detail, answer) => {
-    if ((kind === 'text' || kind === 'contains') && this.verifiedBytes.has(input)) return;
+    if ((kind === 'text' || kind === 'contains') && this.verifiedSizes.has(input)) return;
     const key = JSON.stringify([kind, input, detail]);
     const result = typeof answer === 'function' ? answer() : answer;
     const previous = this.observations.get(key);
@@ -162,19 +162,27 @@ export class ReplayInputChecks {
   readText(file: string, mode: 'utf8' | 'latin1' | 'disk'): string | null {
     const absolute = path.join(this.root, file);
     let bytes: Buffer | null = null;
+    let skippedVerifiedSize = false;
     try {
       bytes = this.probe('text', file, () => {
         if (mode === 'disk') return readRegularFileSync(absolute);
         const fd = fs.openSync(absolute, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
         try {
           const stats = fs.fstatSync(fd);
-          return stats.isFile() && stats.size <= MAX_SOURCE_FILE_SIZE_BYTES ? fs.readFileSync(fd) : null;
+          if (!stats.isFile()) return null;
+          if (stats.size > MAX_SOURCE_FILE_SIZE_BYTES) {
+            // The Go method witness can verify a file beyond the ordinary
+            // source limit. A bounded read can skip the same regular file.
+            skippedVerifiedSize = this.verifiedSizes.get(file) === stats.size;
+            return null;
+          }
+          return fs.readFileSync(fd);
         } finally {
           fs.closeSync(fd);
         }
       });
     } finally {
-      if (bytes === null && this.verifiedBytes.has(file)) this.changed ??= file;
+      if (bytes === null && !skippedVerifiedSize && this.verifiedSizes.has(file)) this.changed ??= file;
     }
     if (bytes !== null) this.check(file, bytes);
     return bytes?.toString(mode === 'latin1' ? 'latin1' : 'utf8') ?? null;
@@ -182,7 +190,7 @@ export class ReplayInputChecks {
 
   check(file: string, bytes: Buffer): void {
     try {
-      if (this.verifyBytes(file, bytes)) this.verifiedBytes.add(file);
+      if (this.verifyBytes(file, bytes)) this.verifiedSizes.set(file, bytes.length);
       else this.record('bytes', file, '', () => createHash('sha256').update(bytes).digest('hex'));
     } catch {
       // Framework and synthesis passes may catch read failures and move on.
@@ -192,7 +200,7 @@ export class ReplayInputChecks {
   }
 
   hasVerifiedBytes(file: string): boolean {
-    return this.verifiedBytes.has(file);
+    return this.verifiedSizes.has(file);
   }
 
   observed(): InputWitness[] {

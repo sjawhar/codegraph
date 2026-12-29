@@ -46,6 +46,9 @@ export default routes;`);
         // mutates only the reverse dependency, not the resolver or graph.
         expect(base.prepare(`INSERT INTO reference_group_contact VALUES ('name', ?, 'call.go')`)
           .run(`GET /${contact}/item`).changes).toBe(1);
+        expect(base.prepare(`INSERT INTO reference_group_contact_range
+          SELECT 'name', ?, path, first_raw, last_raw FROM reference_group WHERE path = 'call.go'`)
+          .run(`GET /${contact}/item`).changes).toBe(1);
       }
       base.pragma('journal_mode = DELETE');
     } finally { base.close(); }
