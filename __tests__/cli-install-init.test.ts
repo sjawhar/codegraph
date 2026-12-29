@@ -12,11 +12,22 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'child_process';
+import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
+const TRACE_READER = path.resolve(__dirname, '../scripts/shared-graph/parse-trace.mjs');
+
+function parseTrace(trace: string, checkout: string) {
+  return spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { parsePaths } from ${JSON.stringify(pathToFileURL(TRACE_READER).href)};
+    const [trace, checkout] = process.argv.slice(1);
+    console.log(JSON.stringify(parsePaths(trace, checkout)));
+  `, trace, checkout], { encoding: 'utf8', timeout: 10_000 });
+}
 
 interface RunResult {
   status: number;
@@ -120,14 +131,22 @@ describe('codegraph install --init / init --yes (#1578)', () => {
       CODEGRAPH_TRACE_PARSE_COMPLETE: '1',
     });
     expect(initial.status, initial.stdout + initial.stderr).toBe(0);
-    expect(fs.readFileSync(first, 'utf8')).toBe('a.ts\n\0codegraph-parse-complete 5\n');
+    const digest = createHash('sha256').update('a.ts\n').digest('hex');
+    expect(fs.readFileSync(first, 'utf8')).toBe(`a.ts\n\0codegraph-parse-complete 5 ${digest}\n`);
+    const initialPaths = parseTrace(first, tempDir);
+    expect(initialPaths.status, initialPaths.stderr).toBe(0);
+    expect(JSON.parse(initialPaths.stdout)).toEqual([path.join(tempDir, 'a.ts')]);
 
     const unchanged = runCodegraph(['sync', '--quiet'], tempDir, {
       CODEGRAPH_TRACE_PARSE: next,
       CODEGRAPH_TRACE_PARSE_COMPLETE: '1',
     });
     expect(unchanged.status, unchanged.stdout + unchanged.stderr).toBe(0);
-    expect(fs.readFileSync(next, 'utf8')).toBe('\0codegraph-parse-complete 0\n');
+    const emptyDigest = createHash('sha256').digest('hex');
+    expect(fs.readFileSync(next, 'utf8')).toBe(`\0codegraph-parse-complete 0 ${emptyDigest}\n`);
+    const unchangedPaths = parseTrace(next, tempDir);
+    expect(unchangedPaths.status, unchangedPaths.stderr).toBe(0);
+    expect(JSON.parse(unchangedPaths.stdout)).toEqual([]);
   });
 
   it('leaves the trace unattested when a worker record is lost before completion', () => {
@@ -140,14 +159,17 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     const preload = path.join(tempDir, 'prefooter.cjs');
     fs.writeFileSync(preload, `
 const fs = require('node:fs');
-const { threadId } = require('node:worker_threads');
+const { Worker } = require('node:worker_threads');
 const { ATTEST_TEST_WORKER, ATTEST_TEST_LOST, CODEGRAPH_TRACE_PARSE } = process.env;
-const append = fs.appendFileSync;
-fs.appendFileSync = function (file, data, ...args) {
-  if (file === CODEGRAPH_TRACE_PARSE && data === 'a.ts\\n') {
-    fs.writeFileSync(ATTEST_TEST_WORKER, String(threadId), { flag: 'wx' });
-  }
-  return append.call(this, file, data, ...args);
+const on = Worker.prototype.on;
+Worker.prototype.on = function (event, listener) {
+  if (event !== 'message') return on.call(this, event, listener);
+  return on.call(this, event, (message) => {
+    if (message?.type === 'parse-trace' && message.record === 'a.ts\\n') {
+      fs.writeFileSync(ATTEST_TEST_WORKER, String(this.threadId), { flag: 'wx' });
+    }
+    listener.call(this, message);
+  });
 };
 const stat = fs.statSync;
 fs.statSync = function (file, ...args) {
@@ -171,6 +193,139 @@ fs.statSync = function (file, ...args) {
     expect(fs.readFileSync(lost, 'utf8')).toBe('a.ts\n');
     expect(result.stderr).toContain('CODEGRAPH_TRACE_PARSE is incomplete: Expected 5 parser trace bytes, found 0');
     expect(fs.readFileSync(trace, 'utf8')).toBe('');
+  });
+
+  it('leaves the trace unattested when a worker message is lost before delivery', () => {
+    const checkout = path.join(tempDir, 'checkout');
+    fs.mkdirSync(checkout);
+    fs.renameSync(path.join(tempDir, 'a.ts'), path.join(checkout, 'a.ts'));
+    const trace = path.join(tempDir, 'init.parse');
+    const dropped = path.join(tempDir, 'dropped');
+    const preload = path.join(tempDir, 'drop-trace-message.cjs');
+    fs.writeFileSync(trace, '');
+    fs.writeFileSync(preload, `
+const { parentPort } = require('node:worker_threads');
+if (parentPort) {
+  const send = parentPort.postMessage;
+  parentPort.postMessage = function (message, ...args) {
+    if (message?.type === 'parse-trace' && message.record === 'a.ts\\n') {
+      require('node:fs').writeFileSync(process.env.ATTEST_TEST_DROPPED, message.record, { flag: 'wx' });
+      return;
+    }
+    return send.call(this, message, ...args);
+  };
+}
+`);
+    const result = runCodegraph(['init', '--yes', '--local-only'], checkout, {
+      CODEGRAPH_TRACE_PARSE: trace,
+      CODEGRAPH_TRACE_PARSE_COMPLETE: '1',
+      CODEGRAPH_PARSE_WORKERS: '1',
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      ATTEST_TEST_DROPPED: dropped,
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(fs.readFileSync(dropped, 'utf8')).toBe('a.ts\n');
+    expect(result.stderr).toContain('Parser trace delivery mismatch: 1 unaccounted worker records');
+    const files = runCodegraph(['files', '--json'], checkout);
+    expect(files.status, files.stderr).toBe(0);
+    expect(JSON.parse(files.stdout)).toEqual([expect.objectContaining({ path: 'a.ts', nodeCount: expect.any(Number) })]);
+    expect(JSON.parse(files.stdout)[0].nodeCount).toBeGreaterThan(1);
+    const checked = parseTrace(trace, checkout);
+    expect(checked.status, checked.stdout).toBe(1);
+    expect(checked.stderr).toContain('missing or malformed completion footer');
+  });
+
+  it('revokes the trace when a parser record arrives after completion', () => {
+    const checkout = path.join(tempDir, 'checkout');
+    fs.mkdirSync(checkout);
+    fs.renameSync(path.join(tempDir, 'a.ts'), path.join(checkout, 'a.ts'));
+    const trace = path.join(tempDir, 'init.parse');
+    const preload = path.join(tempDir, 'late-trace.cjs');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const path = require('node:path');
+const trace = process.env.CODEGRAPH_TRACE_PARSE;
+const append = fs.appendFileSync;
+fs.appendFileSync = function (file, data, ...args) {
+  if (file === trace && data === 'late.ts\\n') return;
+  append.call(this, file, data, ...args);
+  if (file === trace && data.startsWith('\\0codegraph-parse-complete ')) {
+    setImmediate(() => {
+      const { createParseTraceOnce } = require(path.join(path.dirname(process.argv[1]), '../extraction/parse-trace.js'));
+      createParseTraceOnce('late.ts')();
+    });
+  }
+};
+`);
+    const result = runCodegraph(['init', '--yes', '--local-only'], checkout, {
+      CODEGRAPH_TRACE_PARSE: trace,
+      CODEGRAPH_TRACE_PARSE_COMPLETE: '1',
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stderr).toContain('Late parser trace record after completion');
+    expect(fs.readFileSync(trace, 'utf8')).toBe('a.ts\n');
+    const checked = parseTrace(trace, checkout);
+    expect(checked.status, checked.stdout).toBe(1);
+    expect(checked.stderr).toContain('missing or malformed completion footer');
+  });
+
+  it('waits for a recycled parser worker to exit before writing the footer', () => {
+    const checkout = path.join(tempDir, 'checkout');
+    fs.mkdirSync(checkout);
+    fs.renameSync(path.join(tempDir, 'a.ts'), path.join(checkout, 'a.ts'));
+    for (let i = 0; i < 250; i++) {
+      fs.writeFileSync(path.join(checkout, `f${i}.ts`), `export const value${i} = ${i};\n`);
+    }
+    const trace = path.join(tempDir, 'init.parse');
+    const events = path.join(tempDir, 'events');
+    const preload = path.join(tempDir, 'hold-recycled-worker.cjs');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const { Worker } = require('node:worker_threads');
+const { CODEGRAPH_TRACE_PARSE, RECYCLE_TEST_EVENTS } = process.env;
+const append = fs.appendFileSync;
+const terminate = Worker.prototype.terminate;
+let retired;
+let release;
+Worker.prototype.terminate = function (...args) {
+  const stack = new Error().stack;
+  if (!retired && stack.includes('ParseWorkerPool.recycle')) {
+    retired = this;
+    append(RECYCLE_TEST_EVENTS, 'retire requested\\n');
+    retired.once('exit', () => append(RECYCLE_TEST_EVENTS, 'retired worker exited\\n'));
+    return new Promise((resolve, reject) => {
+      release = () => { release = undefined; terminate.apply(retired, args).then(resolve, reject); };
+    });
+  }
+  const exiting = terminate.apply(this, args);
+  if (retired && stack.includes('ParseWorkerPool.terminateSettled')) {
+    // Keep the real recycled thread alive after the active thread exits.
+    void exiting.then(() => setTimeout(() => release?.(), 300));
+  }
+  return exiting;
+};
+fs.appendFileSync = function (file, data, ...args) {
+  append.call(this, file, data, ...args);
+  if (file === CODEGRAPH_TRACE_PARSE && data.startsWith('\\0codegraph-parse-complete ')) {
+    append(RECYCLE_TEST_EVENTS, 'footer written\\n');
+    release?.();
+  }
+};
+`);
+    const result = runCodegraph(['init', '--yes', '--local-only'], checkout, {
+      CODEGRAPH_TRACE_PARSE: trace,
+      CODEGRAPH_TRACE_PARSE_COMPLETE: '1',
+      CODEGRAPH_PARSE_WORKERS: '1',
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      RECYCLE_TEST_EVENTS: events,
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(fs.readFileSync(events, 'utf8').trim().split('\n'))
+      .toEqual(['retire requested', 'retired worker exited', 'footer written']);
+    const checked = parseTrace(trace, checkout);
+    expect(checked.status, checked.stderr).toBe(0);
+    expect(JSON.parse(checked.stdout)).toHaveLength(251);
   });
 
   it('traces framework-only inputs but not tracked files that no framework parses', () => {

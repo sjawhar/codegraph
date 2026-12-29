@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -111,23 +112,30 @@ for (const prefix of ['', 'expected.ts\n']) {
   });
 }
 
-test('c-r3 checks the parser footer byte count and accepts an attested empty trace', t => {
+test('c-r3 verifies ordered UTF-8 parser records and an attested empty trace', t => {
   const scratch = mkdtempSync(join(tmpdir(), 'codegraph-parse-footer-'));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const trace = join(scratch, 'init.parse');
   const expected = 'café.ts';
   const unexpected = 'other.ts';
+  const substituted = 'othar.ts';
   writeFileSync(join(scratch, expected), '');
   writeFileSync(join(scratch, unexpected), '');
-  writeFileSync(trace, '\0codegraph-parse-complete 0\n');
+  writeFileSync(join(scratch, substituted), '');
+  const footerFor = (records) => `\0codegraph-parse-complete ${Buffer.byteLength(records)} ${createHash('sha256').update(records).digest('hex')}\n`;
+  writeFileSync(trace, footerFor(''));
   assert.deepEqual(parsePaths(trace, scratch), []);
 
   const records = `${expected}\n${unexpected}\n`;
-  const footer = `\0codegraph-parse-complete ${Buffer.byteLength(records)}\n`;
+  const footer = footerFor(records);
   writeFileSync(trace, records + footer);
   assert.deepEqual(parsePaths(trace, scratch), [join(scratch, expected), join(scratch, unexpected)]);
+  writeFileSync(trace, `${expected}\n${substituted}\n` + footer);
+  assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: parser trace SHA-256 mismatch/);
+  writeFileSync(trace, `${unexpected}\n${expected}\n` + footer);
+  assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: parser trace SHA-256 mismatch/);
   writeFileSync(trace, `${expected}\n` + footer);
-  assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: incomplete parser trace/);
+  assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: incomplete parser trace .*expected .* record bytes, found/);
   writeFileSync(trace, records + footer.slice(0, -1));
   assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: incomplete parser trace/);
   writeFileSync(trace, records + footer + `${unexpected}\n`);
@@ -135,7 +143,7 @@ test('c-r3 checks the parser footer byte count and accepts an attested empty tra
 
   writeFileSync(join(scratch, '\ufffd.ts'), '');
   const malformed = Buffer.from([0xf0, 0x90, 0x80, 0x2e, 0x74, 0x73, 0x0a]);
-  writeFileSync(trace, Buffer.concat([malformed, Buffer.from(`\0codegraph-parse-complete ${malformed.length}\n`)]));
+  writeFileSync(trace, Buffer.concat([malformed, Buffer.from(footerFor(malformed))]));
   assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: invalid parser trace text/);
 });
 
@@ -762,14 +770,71 @@ test('c-r3 refuses a syscall trace missing the meter exit record', { skip: proce
   const { scratch, target, meter } = processIOFixture(t);
   const wrapped = wrapStrace(scratch, target, `
     lines = log.read_text().splitlines(keepends=True)
-    assert lines[-1].endswith('+++ exited with 0 +++\\n')
-    log.write_text(''.join(lines[:-1]))
+    meter_exit = max(i for i, line in enumerate(lines) if line.endswith('+++ exited with 0 +++\\n'))
+    del lines[meter_exit]
+    log.write_text(''.join(lines))
 `);
   assert.throws(() => meter.measure('missing-exit', 'python3', ['-I', '-c', 'print("measured")'], wrapped),
     /UNKNOWN: .*strace did not cover the meter/);
   const receipt = JSON.parse(readFileSync(join(scratch, 'missing-exit.process-io.json'), 'utf8'));
   assert.equal(receipt.measurement, 'UNKNOWN');
   assert(receipt.wchar >= 9);
+});
+
+test('c-r3 reconciles a syscall without a return when the tracee exits', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  const wrapped = wrapStrace(scratch, target, `
+    lines = log.read_text().splitlines(keepends=True)
+    exits = [i for i, line in enumerate(lines) if line.endswith('+++ killed by SIGKILL +++\\n')]
+    assert len(exits) == 1
+    i = exits[0]
+    pid = lines[i].split()[0]
+    # strace prints a bare "?" if the task dies before a syscall return.
+    # It never increments its completed-syscall count for this event.
+    lines.insert(i, f'{pid} munmap(0x10000, 4096) = ?\\n')
+    log.write_text(''.join(lines))
+`);
+  const command = ['-I', '-c', `
+import os, signal
+child = os.fork()
+if child == 0:
+    os.kill(os.getpid(), signal.SIGKILL)
+assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == -signal.SIGKILL
+`];
+  const result = meter.measure('cancelled-syscall', 'python3', command, wrapped);
+  assert.equal(result.writes, result.wchar);
+});
+
+test('c-r3 refuses a silently omitted SQLite shared-memory mapping', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  const state = join(scratch, '.codegraph');
+  mkdirSync(state);
+  const shm = join(state, 'codegraph.db-shm');
+  writeFileSync(shm, Buffer.alloc(32768));
+  const command = ['-I', '-c', `
+import mmap, sys
+with open(sys.argv[1], 'r+b') as f:
+    with mmap.mmap(f.fileno(), 32768, flags=mmap.MAP_SHARED) as mapping:
+        mapping[0] += 1
+`, shm];
+  const intact = meter.measure('intact-mapping', 'python3', command, target);
+  assert.equal(intact.writes - intact.wchar, 32768n);
+
+  const wrapped = wrapStrace(scratch, target, `
+    lines = log.read_text().splitlines(keepends=True)
+    lost = [i for i, line in enumerate(lines) if 'mmap(NULL, 32768, PROT_READ|PROT_WRITE, MAP_SHARED,' in line
+            and '/codegraph.db-shm>' in line and ' = 0x' in line]
+    assert len(lost) == 1
+    del lines[lost[0]]
+    log.write_text(''.join(lines))
+`);
+  assert.throws(() => meter.measure('omitted-mapping', 'python3', command, wrapped),
+    /UNKNOWN: .*strace syscall census does not match trace records/);
+  assert.equal(statSync(join(scratch, 'omitted-mapping.strace.stderr')).size, 0);
+  const receipt = JSON.parse(readFileSync(join(scratch, 'omitted-mapping.process-io.json'), 'utf8'));
+  assert.equal(receipt.status, 0);
+  assert.equal(receipt.measurement, 'UNKNOWN');
+  assert.equal(readFileSync(shm)[0], 2);
 });
 
 test('c-r3 refuses a tracer output error when a writable mmap record is missing', { skip: process.platform !== 'linux' }, t => {
@@ -780,7 +845,7 @@ test('c-r3 refuses a tracer output error when a writable mmap record is missing'
     lines = log.read_text().splitlines(keepends=True)
     lost = [line for line in lines if 'mmap(' in line and 'PROT_WRITE' in line
             and 'MAP_SHARED' in line and 'unexpected.db>' in line]
-    assert len(lost) == 1 and lines[-1].endswith('+++ exited with 0 +++\\n')
+    assert len(lost) == 1 and any(line.endswith('+++ exited with 0 +++\\n') for line in lines)
     log.write_text(''.join(line for line in lines if line != lost[0]))
     print(f'strace: {log}: No space left on device', file=sys.stderr)
 `);

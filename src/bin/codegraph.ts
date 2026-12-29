@@ -263,7 +263,10 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
   }
 });
 if (process.env.CODEGRAPH_TRACE_PARSE_COMPLETE === '1') {
-  program.hook('preAction', startParseTrace);
+  program.hook('preAction', () => startParseTrace(() => {
+    // Node can hang joining a worker stuck in native code even in process.exit().
+    process.kill(process.pid, 'SIGKILL');
+  }));
   program.hook('postAction', completeParseTrace);
 }
 

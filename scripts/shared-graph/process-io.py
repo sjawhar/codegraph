@@ -1,3 +1,4 @@
+from collections import Counter
 import ctypes
 from dataclasses import dataclass, replace
 import json
@@ -219,24 +220,50 @@ def exercise_syscall_personality():
             raise UnknownMeasurement('could not exercise the compatibility syscall personality')
 
 
+def read_syscall_census(lines):
+    separator = r'-+\s+-+\n'
+    if not re.fullmatch(separator, next(lines, '')):
+        raise UnknownMeasurement('malformed strace syscall census')
+    counts = {}
+    for line in lines:
+        if re.fullmatch(separator, line):
+            break
+        row = re.fullmatch(r'(\w+)\s+([1-9][0-9]*)\n', line)
+        if not row or row[1] not in TRACE_CALLS or row[1] in counts:
+            raise UnknownMeasurement('malformed strace syscall census row')
+        counts[row[1]] = int(row[2])
+    total = re.fullmatch(r'total\s+([1-9][0-9]*)\n', next(lines, ''))
+    if not total or not counts or sum(counts.values()) != int(total[1]) or next(lines, None) is not None:
+        raise UnknownMeasurement('incomplete strace syscall census')
+    return counts
+
+
 def trace_calls(trace):
     pending = {}
+    unreturned = set()
+    observed = Counter()
     with trace.open(encoding='utf-8') as lines:
         for number, line in enumerate(lines, 1):
+            if line.split() == ['syscall', 'calls']:
+                expected = read_syscall_census(lines)
+                break
             match = re.fullmatch(r'\s*(\d+)\s+(.+)\n', line)
             if not match:
                 raise UnknownMeasurement(f'unreadable strace record at line {number}')
             pid, event = int(match[1]), match[2]
-            personality = re.fullmatch(rf'\[ Process PID={pid} runs in (.+) mode\. \]', event)
-            if personality:
-                yield number, number, pid, 'personality', '', personality[1]
-                continue
             began = number
             finished = re.fullmatch(r'\+\+\+ (exited with \d+|killed by SIG[A-Z0-9]+(?: \(core dumped\))?) \+\+\+', event)
             if finished:
                 if pid in pending:
                     raise UnknownMeasurement(f'incomplete strace syscall for PID {pid}')
+                unreturned.discard(pid)
                 yield number, number, pid, 'exit', '', finished[1]
+                continue
+            if pid in unreturned:
+                raise UnknownMeasurement(f'strace recorded a syscall without a return before PID {pid} exited')
+            personality = re.fullmatch(rf'\[ Process PID={pid} runs in (.+) mode\. \]', event)
+            if personality:
+                yield number, number, pid, 'personality', '', personality[1]
                 continue
             if event.startswith('--- ') and event.endswith(' ---'):
                 continue
@@ -252,9 +279,21 @@ def trace_calls(trace):
             call = re.fullmatch(r'(\w+)\((.*)\)\s+= (.+)', event)
             if not call or pid in pending or call[1] not in TRACE_CALLS:
                 raise UnknownMeasurement(f'unreadable strace syscall at line {number}')
+            if call[3] == '?':
+                # strace prints this at task exit without counting a syscall return.
+                unreturned.add(pid)
+            else:
+                observed[call[1]] += 1
             yield began, number, pid, call[1], call[2], call[3]
-    if pending:
+        else:
+            raise UnknownMeasurement('strace syscall census is missing')
+    if pending or unreturned:
         raise UnknownMeasurement('strace ended with unfinished syscalls')
+    if observed != expected:
+        missing = {call: (observed[call], expected.get(call, 0))
+                   for call in sorted(observed.keys() | expected.keys())
+                   if observed[call] != expected.get(call, 0)}
+        raise UnknownMeasurement(f'strace syscall census does not match trace records (observed, expected): {missing}')
 
 
 def sqlite_shm(path, state):
@@ -531,8 +570,9 @@ def trace_measurement(receipt, trace, command, *, timeout=INIT_TIMEOUT):
         try:
             # Keep personality notices: the syscall selector covers native calls.
             # A tracee changing ABI makes the measurement unknown.
+            # strace's own per-syscall totals witness records lost from its detailed log.
             tracer = subprocess.Popen(['strace', '-f', '--quiet=attach', '--kill-on-exit', '-yy', '-s', '0',
-                                       '-e', f'trace={syscalls}', '-o', str(trace), '--',
+                                       '-C', '-U', 'name,calls', '-e', f'trace={syscalls}', '-o', str(trace), '--',
                                        sys.executable, '-I', HELPER, 'traced-meter',
                                        str(receipt), str(cli_stderr), str(timeout), *command],
                                       stdin=subprocess.DEVNULL, stdout=stdout, stderr=tracer_stderr,

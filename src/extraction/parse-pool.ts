@@ -30,6 +30,7 @@
 import { Worker } from 'worker_threads';
 import type { Language, ExtractionResult } from '../types';
 import { DEFAULT_PARSE_TIMEOUT_MS, resolveParseBudgetMs } from './parse-budget';
+import { appendWorkerParseTrace, failParseTraceWorkerTeardown, trackParseTraceWorker } from './parse-trace';
 
 export { resolveParseBudgetMs, resolveParseTimeoutMs } from './parse-budget';
 
@@ -94,6 +95,8 @@ const HARD_KILL_MULTIPLIER = 3;
  * under heavy load; the cap only bounds a start that is wedged.
  */
 const GRAMMAR_LOAD_SETTLE_MS = 15_000;
+/** Extra time for termination after the grammar load wait. Native code can block exit. */
+const TRACE_WORKER_EXIT_MS = 5_000;
 /**
  * Max workers cold-starting at once. A worker's cold start is heavy (module load
  * + grammar WASM compile); starting the whole pool simultaneously thrashes CPU.
@@ -174,6 +177,7 @@ interface ParseWorkerMessage {
   result?: ExtractionResult;
   /** Worker-side parse duration — the worker's own clock, immune to main-thread stalls. */
   parseMs?: number;
+  record?: string;
 }
 
 export interface ParseWorkerPoolOptions {
@@ -223,10 +227,12 @@ export class ParseWorkerPool {
   // goes away — what destroy() waits on before terminating it (see
   // GRAMMAR_LOAD_SETTLE_MS).
   private loads = new Map<ParsePoolWorker, { settled: Promise<void>; settle: () => void }>();
+  private traceWorkers = new Map<ParsePoolWorker, { exited: Promise<void>; settle: () => void }>();
   private parseCounts = new Map<ParsePoolWorker, number>();
   private nextId = 1;
   private totalCrashes = 0;
   private destroyed = false;
+  private shutdown?: Promise<void>;
   private parsesDone = 0;
   private parsesMeasured = 0;
   private parseMsMeasured = 0;
@@ -330,9 +336,20 @@ export class ParseWorkerPool {
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
     this.loads.set(w, { settled, settle });
+    const traceExit = trackParseTraceWorker();
+    if (traceExit) {
+      let settleExit!: () => void;
+      const exited = new Promise<void>((resolve) => { settleExit = resolve; });
+      this.traceWorkers.set(w, { exited, settle: () => { traceExit(); settleExit(); } });
+    }
     w.on('message', (m) => this.onMessage(w, (m ?? {}) as ParseWorkerMessage));
     w.on('error', (e) => { this.loadSettled(w); this.onWorkerGone(w, `Worker error: ${e?.message ?? 'unknown'}`); });
-    w.on('exit', (code) => { this.loadSettled(w); if (code !== 0) this.onWorkerGone(w, `Worker exited with code ${code}`); });
+    w.on('exit', (code) => {
+      this.loadSettled(w);
+      this.traceWorkers.get(w)?.settle();
+      this.traceWorkers.delete(w);
+      this.onWorkerGone(w, `Worker exited with code ${code}`, true);
+    });
     // Load grammars; the worker replies 'grammars-loaded' and only then is idle.
     // Pre-read WASM bytes (when the orchestrator provided them) make this a
     // memory load instead of a per-spawn disk read.
@@ -340,6 +357,12 @@ export class ParseWorkerPool {
   }
 
   private onMessage(w: ParsePoolWorker, m: ParseWorkerMessage): void {
+    if (m.type === 'parse-trace' && typeof m.record === 'string') {
+      // Exit is emitted after the worker's last message, including when the
+      // worker has already left the pool's scheduling sets.
+      appendWorkerParseTrace(m.record);
+      return;
+    }
     if (m.type === 'grammars-loaded') {
       this.loadSettled(w);
       if (!this.workers.has(w)) return; // recycled/destroyed before ready
@@ -387,13 +410,13 @@ export class ParseWorkerPool {
 
   /** A worker died (crash hook / OOM exit / spawn error). Reject its in-flight
    *  parse so the caller's retry pass can re-attempt it, then respawn. */
-  private onWorkerGone(w: ParsePoolWorker, message: string): void {
+  private onWorkerGone(w: ParsePoolWorker, message: string, exited = false): void {
     if (!this.workers.has(w)) return; // already handled (error+exit both fire), or recycled
     this.removeWorker(w);
     this.totalCrashes++;
     const job = this.inflight.get(w);
     this.inflight.delete(w);
-    try { void w.terminate(); } catch { /* already gone */ }
+    if (!exited) void this.terminateWorker(w);
     if (job) this.settle(job, undefined, new Error(message));
     if (this.healthy) this.spawnOne(); // keep capacity
     this.drain();
@@ -404,8 +427,7 @@ export class ParseWorkerPool {
   private recycle(w: ParsePoolWorker): void {
     this.log(`Recycling worker after ${this.parseCounts.get(w)} parses (heap: ${Math.round(process.memoryUsage().rss / 1024 / 1024)}MB RSS)`);
     this.removeWorker(w);
-    // Fire-and-forget: worker.terminate() can hang if WASM is wedged.
-    try { void w.terminate(); } catch { /* already gone */ }
+    void this.terminateWorker(w);
     if (this.healthy && !this.destroyed) this.spawnOne();
   }
 
@@ -432,6 +454,10 @@ export class ParseWorkerPool {
       ]);
       clearTimeout(cap);
     }
+    await this.terminateWorker(w);
+  }
+
+  private async terminateWorker(w: ParsePoolWorker): Promise<void> {
     try { await w.terminate(); } catch { /* already gone */ }
   }
 
@@ -488,7 +514,7 @@ export class ParseWorkerPool {
     // so the orchestrator's retry pass re-attempts the file.
     this.removeWorker(w);
     this.inflight.delete(w);
-    try { void w.terminate(); } catch { /* already gone */ }
+    void this.terminateWorker(w);
     this.settle(job, undefined, new Error(`Parse timed out after ${totalMs}ms`));
     if (this.healthy) this.spawnOne();
     this.drain();
@@ -542,8 +568,12 @@ export class ParseWorkerPool {
   }
 
   /** Terminate all workers and reject any outstanding parses. */
-  async destroy(): Promise<void> {
-    if (this.destroyed) return;
+  destroy(): Promise<void> {
+    this.shutdown ??= this.shutdownWorkers();
+    return this.shutdown;
+  }
+
+  private async shutdownWorkers(): Promise<void> {
     this.destroyed = true;
     const ws = [...this.workers];
     this.workers.clear();
@@ -555,6 +585,20 @@ export class ParseWorkerPool {
     }
     this.inflight.clear();
     this.queue = [];
-    await Promise.all(ws.map((w) => this.terminateSettled(w)));
+    const active = ws.map((w) => this.terminateSettled(w));
+    if (!this.traceWorkers.size) {
+      await Promise.all(active);
+      return;
+    }
+
+    let timer: NodeJS.Timeout | undefined;
+    const exited = await Promise.race([
+      Promise.all([...this.traceWorkers.values()].map((worker) => worker.exited)).then(() => true),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), this.loadSettleMs + TRACE_WORKER_EXIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (!exited) failParseTraceWorkerTeardown(this.traceWorkers.size);
   }
 }
