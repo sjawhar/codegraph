@@ -8,6 +8,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { pathToFileURL } from 'node:url';
 import { isWslWindowsDrive } from './sync/watch-policy';
 import { loadNodeSqlite } from './db/node-sqlite';
 import { sensitiveDirectoryRefusal } from './utils';
@@ -166,6 +167,18 @@ export function isInitialized(projectRoot: string): boolean {
   return isLegacyDatabaseInitialized(path.join(getCodeGraphDir(projectRoot), 'codegraph.db'));
 }
 
+/** Discover a candidate without creating a lease or opening a SQLite journal. */
+export function isInitializedWithoutWrites(projectRoot: string): boolean {
+  const database = path.join(getCodeGraphDir(projectRoot), 'codegraph.db');
+  let st: fs.Stats;
+  try { st = fs.statSync(database); } catch { return false; }
+  if (!st.isFile() || st.size < SQLITE_HEADER_SIZE) return false;
+  const probe = probeSchema(database, 'immutable');
+  if (probe === 'schema' || probe === 'unknown') return true;
+  // An uncheckpointed schema will be settled by the real opener.
+  return probe === 'no-schema' && (fs.statSync(`${database}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 32;
+}
+
 export function isLegacyDatabaseInitialized(dbPath: string, leaseHeld = false): boolean {
   let st: fs.Stats;
   try {
@@ -236,7 +249,7 @@ function hasCodeGraphSchema(dbPath: string, st: fs.Stats, leaseHeld: boolean): b
  * its writer. SQLite's own connections share one lock table per file, so a
  * second connection opened and closed here leaves the first one's locks alone.
  */
-function probeSchema(dbPath: string, leaseHeld = false): 'schema' | 'no-schema' | 'not-sqlite' | 'unknown' | 'missing' {
+function probeSchema(dbPath: string, leaseHeld: boolean | 'immutable' = false): 'schema' | 'no-schema' | 'not-sqlite' | 'unknown' | 'missing' {
   let release: (() => void) | undefined;
   if (!leaseHeld) {
     try { release = holdLegacyDatabaseLock(dbPath); } catch (error) {
@@ -252,7 +265,9 @@ function probeSchema(dbPath: string, leaseHeld = false): 'schema' | 'no-schema' 
     // A runtime without node:sqlite can't inspect the file: `unknown`, so the
     // command goes on to open it and reports why that is impossible.
     const { DatabaseSync } = loadNodeSqlite();
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    const uri = leaseHeld === 'immutable' ? pathToFileURL(dbPath) : undefined;
+    if (uri) uri.search = '?mode=ro&immutable=1';
+    db = new DatabaseSync(uri?.href ?? dbPath, { readOnly: true });
     const row = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get();
     return row !== undefined ? 'schema' : 'no-schema';
   } catch (error) {
@@ -393,12 +408,12 @@ export function isSameIndexRoot(a: string, b: string): boolean {
   return id !== null && id === statInode(getCodeGraphDir(b));
 }
 
-export function findNearestCodeGraphRoot(startPath: string): string | null {
+export function findNearestCodeGraphRoot(startPath: string, initialized = isInitialized): string | null {
   let current = path.resolve(startPath);
   const root = path.parse(current).root;
 
   while (current !== root) {
-    if (isInitialized(current)) {
+    if (initialized(current)) {
       return current;
     }
     const parent = path.dirname(current);
@@ -407,7 +422,7 @@ export function findNearestCodeGraphRoot(startPath: string): string | null {
   }
 
   // Check root as well
-  if (isInitialized(current)) {
+  if (initialized(current)) {
     return current;
   }
 
@@ -449,12 +464,13 @@ function escapeRegExp(s: string): string {
  */
 export function findIndexedSubprojectRoots(
   root: string,
-  opts: { maxDepth?: number; max?: number } = {},
+  opts: { maxDepth?: number; max?: number; initialized?: (projectRoot: string) => boolean } = {},
 ): string[] {
   // A stray workspace manifest must not enable scanning home or broader roots (#1454).
   if (unsafeIndexRootReason(root) !== null) return [];
   const maxDepth = opts.maxDepth ?? 4;
   const max = opts.max ?? 64;
+  const initialized = opts.initialized ?? isInitialized;
   const out: string[] = [];
   const walk = (dir: string, depth: number): void => {
     if (out.length >= max || depth > maxDepth) return;
@@ -465,7 +481,7 @@ export function findIndexedSubprojectRoots(
       if (!e.isDirectory()) continue;
       if (e.name.startsWith('.') || SUBPROJECT_SCAN_SKIP.has(e.name)) continue;
       const child = path.join(dir, e.name);
-      if (isInitialized(child)) { out.push(child); continue; } // don't descend into an indexed project
+      if (initialized(child)) { out.push(child); continue; } // don't descend into an indexed project
       walk(child, depth + 1);
     }
   };
@@ -890,14 +906,14 @@ export interface FrontloadPlan {
  *      the agent passes `projectPath`, rather than guessing wrong.
  *   3. **nothing indexed reachable** → do nothing (the agent's own tools apply).
  */
-export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
+export function planFrontload(cwd: string, prompt: string, initialized = isInitialized): FrontloadPlan {
   const none: FrontloadPlan = { exploreRoot: null, nudgeProjects: [], viaSubScan: false };
 
   // 1. up-walk — nearest indexed ancestor (incl. cwd). Cheap; covers the common
   //    single-project case without a down-scan.
   let dir = path.resolve(cwd);
   for (let i = 0; i < 6; i++) {
-    if (isInitialized(dir)) return { exploreRoot: dir, nudgeProjects: [], viaSubScan: false };
+    if (initialized(dir)) return { exploreRoot: dir, nudgeProjects: [], viaSubScan: false };
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -907,7 +923,7 @@ export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
   //    non-project cwd (e.g. $HOME) is a cheap no-op, not a deep crawl.
   const base = path.resolve(cwd);
   if (!looksLikeProjectRoot(base)) return none;
-  const subs = findIndexedSubprojectRoots(base);
+  const subs = findIndexedSubprojectRoots(base, { initialized });
   if (subs.length === 0) return none;
   if (subs.length === 1) return { exploreRoot: subs[0]!, nudgeProjects: [], viaSubScan: true };
 

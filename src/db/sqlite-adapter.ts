@@ -72,6 +72,7 @@ interface DatabaseOptions {
   verifyLegacyFile?: boolean;
   requireSealedOverlay?: boolean;
   mustExist?: boolean;
+  immutable?: boolean;
 }
 
 /**
@@ -94,8 +95,8 @@ class NodeSqliteAdapter implements SqliteDatabase {
     const checkLegacyFile = opts?.verifyLegacyFile && hasLegacyFileExtension();
     if (opts?.requireSealedOverlay && !checkLegacyFile) throw new Error('Cannot verify the sealed overlay database');
     this._dbPath = dbPath;
-    const uri = opts?.mustExist ? pathToFileURL(dbPath) : undefined;
-    uri?.searchParams.set('mode', 'rw');
+    const uri = opts?.mustExist || opts?.immutable ? pathToFileURL(dbPath) : undefined;
+    if (uri) uri.search = opts?.immutable ? '?mode=ro&immutable=1' : '?mode=rw';
     this._db = new DatabaseSync(uri?.href ?? dbPath, {
       readOnly: opts?.readOnly ?? false,
       allowExtension: Boolean(opts?.trustedFtsScorer || checkLegacyFile),

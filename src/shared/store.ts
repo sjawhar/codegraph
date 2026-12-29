@@ -135,7 +135,7 @@ export interface OverlayLocation {
   insideCheckout: boolean;
 }
 
-export function overlayLocation(checkout: SharedCheckout): OverlayLocation {
+export function overlayLocation(checkout: Pick<SharedCheckout, 'root'>): OverlayLocation {
   const local = getCodeGraphDir(checkout.root);
   const entry = fs.lstatSync(local, { throwIfNoEntry: false });
   if (!entry) return { directory: local, insideCheckout: true };
@@ -163,7 +163,9 @@ export interface LockedOverlay {
   release: () => void;
 }
 
-export function lockOverlay(location: OverlayLocation, mode: 'shared' | 'wait-exclusive', create = false): LockedOverlay | undefined {
+export function lockOverlay(
+  location: OverlayLocation, mode: 'shared' | 'wait-exclusive', createFor?: string,
+): LockedOverlay | undefined {
   const { directory, insideCheckout } = location;
   let fd: number;
   try {
@@ -183,21 +185,32 @@ export function lockOverlay(location: OverlayLocation, mode: 'shared' | 'wait-ex
     }
     const anchor = `/proc/self/fd/${fd}`;
     const filename = path.join(anchor, overlayName);
+    const lock = path.join(anchor, 'shared-init.lock');
+    const verifyDirectory = () => {
+      const held = fs.fstatSync(fd, { bigint: true });
+      const current = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+      if (held.dev !== current?.dev || held.ino !== current.ino || !current.isDirectory()) {
+        unsafeOverlayDirectory(directory, 'the resolved data directory changed while acquiring the lock');
+      }
+    };
     try {
-      unlock = holdLock(path.join(anchor, 'shared-init.lock'), mode, { existing: !create, verifyEntry: true });
+      unlock = holdLock(lock, mode, { existing: true, verifyEntry: true });
     } catch (error) {
       if (!missing(error)) throw error;
-      if (!insideCheckout || fs.lstatSync(filename, { throwIfNoEntry: false })) {
-        unsafeOverlayDirectory(directory, unknownOverlayOwner);
+      if (createFor && insideCheckout) {
+        verifyDirectory();
+        checkoutWitness(createFor);
+        directoryIdentity(fd, directory);
+        unlock = holdLock(lock, mode, { verifyEntry: true });
+      } else {
+        if (!insideCheckout || fs.lstatSync(filename, { throwIfNoEntry: false })) {
+          unsafeOverlayDirectory(directory, unknownOverlayOwner);
+        }
+        release();
+        return undefined;
       }
-      release();
-      return undefined;
     }
-    const held = fs.fstatSync(fd, { bigint: true });
-    const current = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
-    if (held.dev !== current?.dev || held.ino !== current.ino || !current.isDirectory()) {
-      unsafeOverlayDirectory(directory, 'the resolved data directory changed while acquiring the lock');
-    }
+    verifyDirectory();
     return { filename, location, directoryIdentity: () => directoryIdentity(fd, directory), release };
   } catch (error) {
     release();
@@ -210,18 +223,18 @@ export function readOverlayOwner(
   overlay: LockedOverlay,
   { record = readOverlayOwnerRecord(overlay.filename) }: { record?: string } = {},
 ): string | undefined {
-  return readOverlayBinding(checkout, overlay, record, 'verify')?.id;
+  return readOverlayBinding(checkout.root, overlay, record, 'verify')?.id;
 }
 
 function readOverlayBinding(
-  checkout: SharedCheckout,
+  root: string,
   overlay: LockedOverlay,
   record: string | undefined,
   purpose: 'read' | 'verify',
 ): { id: string; degraded: boolean } | undefined {
   const saved = record && /^v3 ([a-f0-9]{64}) ([a-f0-9]{64}) ([a-f0-9]{64}) [a-f0-9-]{36}\n$/.exec(record);
   if (!saved) return undefined;
-  const identity = checkoutIdentity(checkout.root);
+  const identity = checkoutIdentity(root);
   if (!identity || saved[1] !== checkoutHash(identity)) return undefined;
   const unavailable: DirectoryIdentityUnavailableError[] = [];
   function matches(expected: string, witness: () => string): boolean {
@@ -231,7 +244,7 @@ function readOverlayBinding(
       return true;
     }
   }
-  if (!matches(saved[2]!, () => checkoutWitness(checkout.root)) ||
+  if (!matches(saved[2]!, () => checkoutWitness(root)) ||
       !matches(saved[3]!, overlay.directoryIdentity)) return undefined;
   for (const error of unavailable) {
     console.warn(`CodeGraph shared overlay ownership is degraded. ${error.message}`);
@@ -239,11 +252,36 @@ function readOverlayBinding(
   return { id: checkoutHash(record), degraded: unavailable.length > 0 };
 }
 
+/** The source list can be older than the overlay. Classify the overlay before refreshing it or probing legacy SQLite. */
+export function withUnlistedOverlay<T>(root: string, proceed: () => T): T {
+  const filename = path.join(getCodeGraphDir(root), overlayName);
+  try {
+    fs.lstatSync(filename);
+  } catch (error) {
+    if (missing(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return proceed();
+    throw error;
+  }
+  const overlay = lockOverlay(overlayLocation({ root }), 'shared');
+  if (!overlay) throw new SharedIndexError('incompatible', `Could not verify the shared overlay at ${filename}`);
+  try {
+    const binding = readOverlayBinding(root, overlay, readOverlayOwnerRecord(overlay.filename), 'read');
+    if (!binding) refuseOverlayOwnership(overlay);
+    readOverlayMetadata(overlay, binding.id, undefined, binding.degraded);
+    if (binding.degraded) {
+      throw new SharedIndexError('incompatible', 'An unlisted checkout with degraded overlay ownership cannot refresh the source list');
+    }
+    return proceed();
+  } finally {
+    overlay.release();
+  }
+}
+
 export function newOverlayOwner(checkout: SharedCheckout, overlay: LockedOverlay): { id: string; record: string } {
   if (!overlay.location.insideCheckout) refuseOverlayOwnership(overlay);
+  const checkoutHandle = checkoutHash(checkoutWitness(checkout.root));
+  const overlayHandle = checkoutHash(overlay.directoryIdentity());
   const identity = ensureCheckoutIdentity(checkout.root);
-  const record = `v3 ${checkoutHash(identity)} ${checkoutHash(checkoutWitness(checkout.root))} ` +
-    `${checkoutHash(overlay.directoryIdentity())} ${randomUUID()}\n`;
+  const record = `v3 ${checkoutHash(identity)} ${checkoutHandle} ${overlayHandle} ${randomUUID()}\n`;
   return { id: checkoutHash(record), record };
 }
 
@@ -270,7 +308,8 @@ export function readOverlayMetadata(
 ): Map<string, string> {
   if (!owner) refuseOverlayOwnership(overlay);
   const identity = expected ?? overlayFileIdentity(overlay.filename);
-  const { db } = createDatabase(overlay.filename, { readOnly: true, verifyLegacyFile: true, requireSealedOverlay });
+  // The durable owner row must be read without opening or recovering a journal.
+  const { db } = createDatabase(overlay.filename, { readOnly: true, immutable: true, verifyLegacyFile: true, requireSealedOverlay });
   try { return checkOverlayOwner(db, overlay, owner, identity); } finally { db.close(); }
 }
 
@@ -335,21 +374,41 @@ function hasFreshObservation(observedAt: unknown): boolean {
     observedAt > 0 && observedAt <= now && now - observedAt < 60 * 60 * 1_000;
 }
 
-export function refreshBaseMarks(checkout: SharedCheckout, generation: string, readOnly = false): void {
-  const baseDir = generationDirectory(checkout.repoDir, generation);
+interface BaseSupplier {
+  bucket: string;
+  receiptKey: string | undefined;
+}
+
+function readSourceBucket(checkout: SharedCheckout, generation: string): string | undefined {
   checkWithdrawalMarker(path.join(checkout.repoDir, 'withdrawn', generation), generation);
-  if (!checkout.consumerRoot) return;
-  let bucket: string;
+  if (!checkout.consumerRoot) return undefined;
+  const filename = path.join(generationDirectory(checkout.repoDir, generation), 'source-bucket');
   try {
-    const filename = path.join(baseDir, 'source-bucket');
     ownedEntry(filename);
-    bucket = fs.readFileSync(filename, 'utf8').trimEnd();
+    return fs.readFileSync(filename, 'utf8').trimEnd();
   } catch (error) {
-    if (missing(error)) return;
+    if (missing(error)) return undefined;
     throw error;
   }
+}
+
+function readBaseSupplier(checkout: SharedCheckout, generation: string): BaseSupplier | null {
+  const bucket = readSourceBucket(checkout, generation);
+  return bucket === undefined ? null : { bucket, receiptKey: supplyingReceiptKey(checkout, generation) };
+}
+
+function checkBaseSupplier(checkout: SharedCheckout, generation: string, supplier: BaseSupplier | null): void {
+  if (readSourceBucket(checkout, generation) !== supplier?.bucket) {
+    throw new SharedIndexError('incompatible', `The supplying bucket for base ${generation} changed while it was open`);
+  }
+}
+
+export function refreshBaseMarks(
+  checkout: SharedCheckout, generation: string, readOnly = false, supplier = readBaseSupplier(checkout, generation),
+): void {
+  if (!supplier || !checkout.consumerRoot) return;
+  const { bucket, receiptKey } = supplier;
   const filename = path.join(checkout.store, 'marks-read');
-  const receiptKey = supplyingReceiptKey(checkout, generation);
   if (hasFreshObservation(readMarksObservation(filename, receiptKey, bucket))) return;
   if (readOnly) {
     throw new SharedIndexError('incompatible', `No fresh withdrawal observation for base ${generation} from ${bucket}`);
@@ -368,9 +427,13 @@ export function checkLocalBase(checkout: SharedCheckout, generation: string): vo
   for (const file of ['codegraph.db', 'manifest.json', 'lease']) ownedEntry(path.join(baseDir, file));
 }
 
-export function checkBaseForRelease(checkout: SharedCheckout, generation: string, readOnly = false): void {
+export function checkBaseForRelease(
+  checkout: SharedCheckout, generation: string, readOnly = false, supplier?: BaseSupplier | null,
+): void {
   if (readOnly) checkLocalBase(checkout, generation);
-  refreshBaseMarks(checkout, generation, readOnly);
+  if (supplier !== undefined) checkBaseSupplier(checkout, generation, supplier);
+  refreshBaseMarks(checkout, generation, readOnly, supplier);
+  if (supplier !== undefined) checkBaseSupplier(checkout, generation, supplier);
   checkLocalBase(checkout, generation);
 }
 
@@ -449,10 +512,16 @@ export interface OpenSharedIndex {
   connection: DatabaseConnection | null;
 }
 
-const degradedSharedReads = new WeakSet<SharedIndex>();
+const sharedReadPolicies = new WeakMap<SharedIndex, { supplier: BaseSupplier | null; degraded: boolean }>();
 
 export function isDegradedSharedRead(status: SharedIndex): boolean {
-  return degradedSharedReads.has(status);
+  return sharedReadPolicies.get(status)?.degraded === true;
+}
+
+export function checkSharedReadForRelease(checkout: SharedCheckout, status: SharedIndex): void {
+  const policy = sharedReadPolicies.get(status);
+  if (!policy || !status.generation) throw new Error('Shared reply has no leased base');
+  checkBaseForRelease(checkout, status.generation, policy.degraded, policy.supplier);
 }
 
 export function openSharedIndex(checkout: SharedCheckout): OpenSharedIndex {
@@ -491,7 +560,7 @@ export function openLockedSharedIndex(
       throw error;
     }
     const binding = owner === undefined
-      ? readOverlayBinding(checkout, overlay, readOverlayOwnerRecord(filename), purpose)
+      ? readOverlayBinding(checkout.root, overlay, readOverlayOwnerRecord(filename), purpose)
       : { id: owner, degraded: false };
     if (!binding) refuseOverlayOwnership(overlay);
     const { id: verifiedOwner, degraded } = binding;
@@ -503,7 +572,8 @@ export function openLockedSharedIndex(
     }
     status.generation = generation;
     const baseDir = generationDirectory(repoDir, generation);
-    checkBaseForRelease(checkout, generation, degraded);
+    const supplier = readBaseSupplier(checkout, generation);
+    checkBaseForRelease(checkout, generation, degraded, supplier);
     const marker = readRefusalMarker(filename);
     if (marker && marker.generation !== generation) {
       status.state = 'incompatible';
@@ -516,7 +586,10 @@ export function openLockedSharedIndex(
       return { status, connection: null };
     }
     connection = DatabaseConnection.openShared(filename, path.join(baseDir, 'codegraph.db'), purpose,
-      purpose === 'read' ? overlay.release : undefined, () => checkLocalBase(checkout, generation), db => {
+      purpose === 'read' ? overlay.release : undefined, () => {
+        checkLocalBase(checkout, generation);
+        checkBaseSupplier(checkout, generation, supplier);
+      }, db => {
         const reopened = checkOverlayOwner(db, overlay, verifiedOwner, expected);
         if (!matchesBase(reopened, repo, generation) || reopened.get(META.refusal) !== saved.get(META.refusal)) {
           unsafeOverlayDirectory(overlay.location.directory, 'the overlay changed while acquiring the base lease');
@@ -528,8 +601,8 @@ export function openLockedSharedIndex(
     }
     const differences = connection.sharedDifferenceCount;
     if (differences === null) throw new SharedIndexError('incompatible', 'Invalid overlay difference count');
-    if (degraded) degradedSharedReads.add(status);
-    else if (purpose === 'read') registerOverlay(checkout, verifiedOwner, generation, engineHash);
+    sharedReadPolicies.set(status, { supplier, degraded });
+    if (!degraded && purpose === 'read') registerOverlay(checkout, verifiedOwner, generation, engineHash);
     status.differences = differences;
     if (refusal !== undefined) status.refusal = refusal;
     status.state = 'ready';

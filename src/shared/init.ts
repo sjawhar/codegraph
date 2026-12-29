@@ -15,7 +15,7 @@ import { checkBaseForRelease, checkDonorMetadata, checkLocalBase, checkOverlayEn
   OverlayOwnershipError, overlayOwnerPath, readFailure, readManifest, readOverlayMetadata, readOverlayOwner,
   readOverlayOwnerRecord, readRefusalMarker, refusalMarkerPath, refuseOverlayOwnership, refreshBaseMarks,
   SharedIndexError, type LockedOverlay, type OpenSharedIndex } from './store';
-import { consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
+import { checkoutWitness, consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
   releaseOverlayPublications, releasePublicationRegistration, restoreOverlayRegistration, unregisterOverlay } from './registry';
 
 export function initShared(checkout: SharedCheckout, options: { base?: string; force?: boolean } = {}): string {
@@ -26,15 +26,17 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
   // An unusable base must not leave a new index directory in the checkout.
   if (!fs.existsSync(local)) {
     if (!location.insideCheckout) throw new SharedIndexError('incompatible', `Overlay directory disappeared at ${local}`);
+    checkoutWitness(checkout.root);
     selected ??= newest(checkout.repoDir) ?? undefined;
     if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
     const release = lockBase(checkout, selected);
     try { verifyInputs(checkout, selected); } finally { release(); }
     ownedDirectory(local);
   }
-  const locked = lockOverlay(location, 'wait-exclusive', location.insideCheckout);
+  const locked = lockOverlay(location, 'wait-exclusive', checkout.root);
   if (!locked) throw new SharedIndexError('incompatible', `Could not lock the overlay directory at ${local}`);
   const overlay = locked.filename;
+  let releasePrevious: (() => void) | undefined;
   try {
     const replacing = existsOverlay(overlay);
     const previousOwnerRecord = readOverlayOwnerRecord(overlay);
@@ -54,7 +56,14 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
         if (connection && !options.force && (!options.base || options.base === status.generation)) {
           return syncOpened(checkout, locked, owner, opened, options.base !== undefined);
         }
-        connection?.close();
+        if (connection) {
+          try {
+            // Carry the predecessor lease through publication and rollback.
+            // Its ready record can be old enough for the collector to ignore.
+            const lease = path.join(generationDirectory(checkout.repoDir, status.generation!), 'lease');
+            releasePrevious = holdLock(lease, 'shared', { verifyEntry: true });
+          } finally { connection.close(); }
+        }
         if (!options.force && !options.base) throw readFailure(status, checkout);
         if (connection) selected ??= status.generation ?? undefined;
       } catch (error) {
@@ -63,12 +72,13 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
     }
     selected ??= newest(checkout.repoDir) ?? undefined;
     if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
+    const nextOwner = owner === undefined ? newOverlayOwner(checkout, locked) : { id: owner };
     const forced = options.force || replacing || olderOverlayFiles(overlay).length > 0;
     const rebuild = forced ? holdLock(path.join(checkout.store, 'rebuild.lock'), 'wait-exclusive') : undefined;
     try {
       buildOverlay(checkout, locked, {
         generation: selected, previousGeneration, explicit: options.base !== undefined,
-        owner: owner === undefined ? newOverlayOwner(checkout, locked) : { id: owner },
+        owner: nextOwner,
         previousOwner, previousOwnerRecord,
       });
     } finally {
@@ -76,7 +86,7 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
     }
     return selected;
   } finally {
-    locked.release();
+    try { releasePrevious?.(); } finally { locked.release(); }
   }
 }
 
@@ -116,14 +126,7 @@ function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: 
   const { generation, previousGeneration, explicit, owner, previousOwner, previousOwnerRecord } = options;
   const overlay = locked.filename;
   const release = lockBase(checkout, generation);
-  let releasePrevious: (() => void) | undefined;
   try {
-    if (previousGeneration && previousGeneration !== generation) {
-      const lease = path.join(generationDirectory(checkout.repoDir, previousGeneration), 'lease');
-      try { releasePrevious = holdLock(lease, 'shared', { verifyEntry: true }); } catch (error) {
-        if (!missing(error)) throw error;
-      }
-    }
     verifyInputs(checkout, generation);
     const local = path.dirname(overlay);
     makeGitignoreLocalOnly(checkout.root, local);
@@ -169,7 +172,7 @@ function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: 
     }
     if (explicit) consumePrepareRegistration(checkout, generation);
   } finally {
-    try { releasePrevious?.(); } finally { release(); }
+    release();
   }
 }
 

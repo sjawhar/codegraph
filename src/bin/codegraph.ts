@@ -43,16 +43,15 @@ import { requestedViewerCommand, viewerEnabled } from './viewer-gate';
   }
 }
 
-// Persist V8 compile artifacts across runs. Every invocation — and every worker
-// thread, which re-requires the whole extraction module graph — skips
-// recompiling unchanged sources.
-import '../compile-cache';
+// A configured consumer can enable the cache after classifying the checkout.
+if (!process.env.CODEGRAPH_SHARED_CONFIG) require('../compile-cache');
 
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
+import { isInitializedWithoutWrites } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
@@ -253,14 +252,41 @@ program
 // end, AFTER its consent prompt — a flush here would fire the first-run
 // notice before the user ever sees the toggle.
 const TELEMETRY_FLUSH_COMMANDS = new Set(['init', 'uninit', 'index', 'sync', 'upgrade']);
+const NON_PROJECT_COMMANDS: Record<string, true> = {
+  base: true,
+  daemon: true,
+  telemetry: true,
+  uninstall: true,
+  upgrade: true,
+  version: true,
+};
+let enableCommandTelemetry: (() => void) | undefined;
+
+function allowCommandPersistence(): void {
+  require('../compile-cache');
+  const enable = enableCommandTelemetry;
+  enableCommandTelemetry = undefined;
+  enable?.();
+}
 program.hook('preAction', (_thisCommand, actionCommand) => {
   try {
     // The detached daemon re-invokes `serve --mcp` internally — not a user action.
     if (process.env.CODEGRAPH_DAEMON_INTERNAL) return;
     const name = actionCommand.name();
     if (name === 'telemetry') return; // managing telemetry is not usage
-    getTelemetry().recordUsage('cli_command', name, true);
-    if (TELEMETRY_FLUSH_COMMANDS.has(name)) getTelemetry().maybeFlush();
+    const telemetry = getTelemetry();
+    if (process.env.CODEGRAPH_SHARED_CONFIG && actionCommand.parent?.name() !== 'base' &&
+        !Object.hasOwn(NON_PROJECT_COMMANDS, name) && (name !== 'install' || actionCommand.opts().init)) {
+      const allow = telemetry.deferPersistence();
+      enableCommandTelemetry = () => {
+        allow();
+        if (TELEMETRY_FLUSH_COMMANDS.has(name)) telemetry.maybeFlush();
+      };
+    } else {
+      require('../compile-cache');
+    }
+    telemetry.recordUsage('cli_command', name, true);
+    if (!enableCommandTelemetry && TELEMETRY_FLUSH_COMMANDS.has(name)) telemetry.maybeFlush();
   } catch {
     /* telemetry must never break the CLI */
   }
@@ -271,16 +297,17 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
 // =============================================================================
 
 const sharedCheckouts = new Map<string, { checkout: SharedCheckout | null; refreshed: boolean }>();
+const discoverInitialized = process.env.CODEGRAPH_SHARED_CONFIG ? isInitializedWithoutWrites : isInitialized;
 
 function sharedCheckout(location: string, refresh: 'never' | 'missing' | 'always' = 'missing'): SharedCheckout | null {
   const key = path.resolve(location);
   let cached = sharedCheckouts.get(key);
   if (!cached) {
-    cached = { checkout: findSharedCheckout(key), refreshed: false };
+    cached = { checkout: findSharedCheckout(key, { checkUnlistedOverlay: true }), refreshed: false };
     sharedCheckouts.set(key, cached);
   }
   if (!cached.checkout && !cached.refreshed && process.env.CODEGRAPH_SHARED_CONFIG &&
-    (refresh === 'always' || (refresh === 'missing' && !isInitialized(key)))) {
+    (refresh === 'always' || (refresh === 'missing' && !discoverInitialized(key)))) {
     cached.checkout = findSharedCheckout(key, { refresh: true });
     cached.refreshed = true;
   }
@@ -299,7 +326,7 @@ function resolveProjectPath(pathArg?: string, beforeWrite = false): string {
   if (shared) return shared.root;
 
   // If exact path is initialized (has codegraph.db), use it
-  if (isInitialized(absolutePath)) {
+  if (discoverInitialized(absolutePath)) {
     return absolutePath;
   }
   const refreshed = sharedCheckout(absolutePath, 'always');
@@ -316,7 +343,7 @@ function resolveProjectPath(pathArg?: string, beforeWrite = false): string {
     current = parent;
 
     if (sharedCheckout(current, 'never')) break;
-    if (isInitialized(current)) return current;
+    if (discoverInitialized(current)) return current;
   }
 
   // Not found - return original path (will fail later with helpful error)
@@ -324,7 +351,7 @@ function resolveProjectPath(pathArg?: string, beforeWrite = false): string {
 }
 
 function missingReadIndex(projectPath: string): boolean {
-  return !sharedCheckout(projectPath, 'never') && !isInitialized(projectPath) && !sharedCheckout(projectPath, 'always');
+  return !sharedCheckout(projectPath, 'never') && !discoverInitialized(projectPath) && !sharedCheckout(projectPath, 'always');
 }
 
 /**
@@ -470,13 +497,16 @@ class GraphReply {
     const { checkout, generation, status } = this.base;
     if (!generation) throw new Error('Shared reply has no base generation');
     // The store loads the SQLite reader. Leave it lazy for commands that need no graph.
-    const { checkBaseForRelease, isDegradedSharedRead } = await import('../shared/store');
+    const { checkBaseForRelease, checkSharedReadForRelease, isDegradedSharedRead } = await import('../shared/store');
     const degraded = status !== undefined && isDegradedSharedRead(status);
-    const check = () => checkBaseForRelease(checkout, generation, degraded);
+    const check = status
+      ? () => checkSharedReadForRelease(checkout, status)
+      : () => checkBaseForRelease(checkout, generation);
     if (!this.output.length && !this.diagnostics.length) check();
     if (this.output.length) await this.releaseTo(1, process.stdout.isTTY, this.output, check);
     if (this.diagnostics.length) await this.releaseTo(2, process.stderr.isTTY, this.diagnostics, check);
     if (!degraded) {
+      allowCommandPersistence();
       for (const { filename, text } of this.sidecars) this.releaseSidecar(filename, text, check);
     }
   }
@@ -571,6 +601,7 @@ async function openLegacyIndexToRead(Engine: typeof CodeGraph, projectPath: stri
     if (!isPerCheckoutGraph(cg, projectPath)) {
       throw new Error('Could not confirm that the opened index is per-checkout. Retry the command.');
     }
+    allowCommandPersistence();
     return cg;
   } catch (error) {
     cg.destroy();
@@ -599,8 +630,11 @@ async function openIndexToRead(projectPath: string): Promise<{ cg: CodeGraph; re
   const shared = sharedCheckout(projectPath);
   if (shared) {
     const { graph, status } = CodeGraph.openShared(shared);
-    if (graph) return { cg: graph, reply: new GraphReply({ checkout: shared, generation: status.generation, status }) };
-    const { readFailure } = await import('../shared/store');
+    const { readFailure, isDegradedSharedRead } = await import('../shared/store');
+    if (graph) {
+      if (!isDegradedSharedRead(status)) allowCommandPersistence();
+      return { cg: graph, reply: new GraphReply({ checkout: shared, generation: status.generation, status }) };
+    }
     throw readFailure(status, shared);
   }
   const cg = await openLegacyIndexToRead(CodeGraph, projectPath);
@@ -1041,6 +1075,7 @@ async function runInit(
       process.exitCode = 1;
       return;
     }
+    allowCommandPersistence();
 
     if (isInitialized(projectPath)) {
       // `.codegraph/` alone isn't a working index: a first run that was killed
@@ -1202,9 +1237,11 @@ program
         }
         const { uninitShared } = await import('../shared/init');
         uninitShared(shared);
+        allowCommandPersistence();
         success(`Removed shared overlay in ${shared.root}`);
         return;
       }
+      allowCommandPersistence();
       if (!isInitialized(projectPath)) {
         warn(`CodeGraph is not initialized in ${projectPath}`);
         return;
@@ -1286,6 +1323,7 @@ program
       if (shared) {
         const { initShared } = await import('../shared/init');
         const generation = initShared(shared, options);
+        allowCommandPersistence();
         if (!options.quiet) await releaseSharedMessage(shared, generation, `Ready on shared base ${generation}`);
         return;
       }
@@ -1300,6 +1338,7 @@ program
         }
         process.exit(1);
       }
+      allowCommandPersistence();
 
       const { tryAcquireWriterLock, releaseWriterLock, writerLockHeldMessage } = await import('../mcp/writer-lock');
       const rebuild = tryAcquireWriterLock(projectPath, 'rebuild', 'rebuild.pid');
@@ -1416,6 +1455,7 @@ program
       if (shared) {
         const { syncShared } = await import('../shared/init');
         const generation = syncShared(shared);
+        allowCommandPersistence();
         if (!options.quiet) await releaseSharedMessage(shared, generation, `Up to date on shared base ${generation}`);
         return;
       }
@@ -1425,6 +1465,7 @@ program
         }
         process.exit(1);
       }
+      allowCommandPersistence();
 
       const { default: CodeGraph } = await loadCodeGraph();
       const cg = await CodeGraph.open(projectPath);
@@ -2168,8 +2209,13 @@ program
       // root (it only walked up), so the validated adoption lever never fired
       // exactly where the agent most needs it.
       const cwd = String(input.cwd || process.cwd());
-      const shared = sharedCheckout(cwd);
-      const plan = shared ? { exploreRoot: shared.root, nudgeProjects: [], viaSubScan: false } : planFrontload(cwd, prompt);
+      let shared = sharedCheckout(cwd, 'never');
+      let plan = shared ? { exploreRoot: shared.root, nudgeProjects: [], viaSubScan: false }
+        : planFrontload(cwd, prompt, discoverInitialized);
+      if (!shared && (!plan.exploreRoot || !sharedCheckout(plan.exploreRoot, 'never'))) {
+        shared = sharedCheckout(cwd);
+        if (shared) plan = { exploreRoot: shared.root, nudgeProjects: [], viaSubScan: false };
+      }
       if (!plan.exploreRoot && plan.nudgeProjects.length === 0) { gate('noop-no-index'); return; } // nothing reachable — the agent's normal tools apply
 
       // A "pass projectPath" line for indexed sub-projects we did NOT front-load.
@@ -2667,7 +2713,7 @@ program
 
     // The current project's daemon floats to the top and is pre-selected.
     let cwdRoot: string | null = null;
-    const found = findNearestCodeGraphRoot(process.cwd());
+    const found = findNearestCodeGraphRoot(process.cwd(), discoverInitialized);
     if (found) { try { cwdRoot = fs.realpathSync(found); } catch { cwdRoot = found; } }
 
     const clack = await importESM('@clack/prompts');
@@ -2809,6 +2855,7 @@ ${BROWSER_ENV}=none to never open one.
       printNoIndexGuidance(projectPath);
       process.exit(1);
     }
+    allowCommandPersistence();
 
     const { startUiServer, openBrowser, createGraphApi, ViewerMissingError } = await import(
       '../ui-server'
@@ -2928,6 +2975,7 @@ program
         }
         // Start MCP server - it handles initialization lazily based on rootUri from client
         const { MCPServer } = await import('../mcp/index');
+        if (projectPath && !sharedCheckout(projectPath, 'never')) allowCommandPersistence();
         const server = new MCPServer(projectPath);
         await server.start();
         // Server will run until terminated
@@ -2982,6 +3030,7 @@ program
         error(`CodeGraph not initialized in ${projectPath}`);
         return;
       }
+      allowCommandPersistence();
 
       const lockPath = path.join(getCodeGraphDir(projectPath), 'codegraph.lock');
       let removed = false;
@@ -3713,6 +3762,15 @@ program
       process.exit(1);
     }
     try {
+      if (opts.init) {
+        const checkout = sharedCheckout(process.cwd());
+        if (checkout) {
+          const { withUnlistedOverlay } = await import('../shared/store');
+          withUnlistedOverlay(checkout.root, allowCommandPersistence);
+        } else {
+          allowCommandPersistence();
+        }
+      }
       // Commander's `--no-permissions` makes `opts.permissions === false`;
       // omitting the flag leaves it `true` (the positive-form default).
       // We MUST treat the default-true as "user did not override — let

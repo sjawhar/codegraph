@@ -126,24 +126,35 @@ export function checkoutOrigin(root: string): string | null {
   return values.length === 2 && url ? normalizeOrigin(url) : null;
 }
 
-export function sharedCheckout(location: string, options: { refresh?: boolean } = {}): SharedCheckout | null {
+function checkOverlay<T>(root: string, proceed: () => T): T {
+  const { withUnlistedOverlay }: typeof import('./store') = require('./store');
+  return withUnlistedOverlay(root, proceed);
+}
+
+export function sharedCheckout(location: string, options: { refresh?: boolean; checkUnlistedOverlay?: boolean } = {}): SharedCheckout | null {
   const filename = consumerConfigPath();
   if (!filename) return null;
   let config = readConfigFile(filename);
-  if (!config?.repositories.length && !options.refresh) return null;
+  if (!config?.repositories.length && !options.refresh && !options.checkUnlistedOverlay) return null;
   let root: string;
-  let origin: string | null;
   try {
     root = realpathSync(git(location, ['rev-parse', '--show-toplevel']).trimEnd());
-    origin = checkoutOrigin(root);
   } catch (error) {
-    if (error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128)) return null;
+    if (error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128)) {
+      return options.checkUnlistedOverlay ? checkOverlay(path.resolve(location), () => null) : null;
+    }
     throw error;
   }
-  if (!origin) return null;
+  let origin: string | null;
+  try { origin = checkoutOrigin(root); } catch (error) {
+    if (!(error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128))) throw error;
+    origin = null;
+  }
+  if (!origin) return options.checkUnlistedOverlay ? checkOverlay(root, () => null) : null;
   let repository = config?.repositories.find((entry) => entry.repo === origin);
-  if (!repository && options.refresh) {
-    const refreshed = runConsumerCommand('sources');
+  if (!repository && (options.refresh || options.checkUnlistedOverlay)) {
+    const refreshed = checkOverlay(root, () => options.refresh && runConsumerCommand('sources'));
+    if (!options.refresh) return null;
     config = readConfigFile(filename);
     const repositories = refreshed ? config?.repositories ?? [] : imageRepositories(config);
     repository = repositories.find((entry) => entry.repo === origin);
