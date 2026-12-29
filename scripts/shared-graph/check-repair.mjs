@@ -9,13 +9,13 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CHECK_CODES, CheckFailure, isCheckFailure } from './check-failure.mjs';
-import { Fixture, PUBLIC_FIXTURE, sweepFile, Unknown } from './repair-fixture.mjs';
+import { Fixture, Unknown } from './repair-fixture.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const faults = join(here, 'faults.cjs');
@@ -97,105 +97,6 @@ function damagedSource(cell, options, name, damage, restore) {
   const after = fixture.codegraph(fixture.checkout, query, { label: 'recovery-query' });
   if (recovered.status !== 0 || after.stdout !== healthy.stdout) throw new Unknown('the restored source did not recover the read', fixture);
   return { fixture: fixture.root, streams: fixture.streams };
-}
-
-// B: the states that reach each window. `warmups` plain dirty syncs come
-// first (the first publishes a sealed overlay; a later one can take the
-// in-place WAL route), then the observed sync. `transition` forces the
-// product's own UnprovedOverlayPatch fallback to the private-swap route.
-const ROUTE_STATES = {
-  'initial-verification': { warmups: 0 },
-  'late-revalidation/wal': { warmups: 1 },
-  'late-revalidation/private-swap': { warmups: 0 },
-  'late-revalidation/private-swap/backup': { warmups: 1, transition: 'unproved-patch' },
-  'publication/wal': { warmups: 1 },
-  'publication/private-swap': { warmups: 0 },
-};
-
-// B: every ordinal of a window, one fresh fixture each, until the window has no
-// more calls. A fault that leaves a shared read answering is STALE_READ.
-function faultSweep(cell, options, window, route, stateKey = windowKey(window, route)) {
-  const state = ROUTE_STATES[stateKey];
-  const key = windowKey(window, route);
-  const swept = [];
-  const plan = (dir, at) => ({ mode: 'throw', window, ...(route ? { route } : {}), at, error: 'EIO', dir,
-    ...(state.transition ? { transition: state.transition } : {}) });
-  const label = stateKey.replaceAll('/', '-');
-  const inventoryCell = mkdtempSync(join(cell, `inventory-${label}-`));
-  const census = sweepFixture(cell, options, `census-${label}`, { mode: 'inventory', dir: inventoryCell,
-    ...(state.transition ? { transition: state.transition } : {}) }, state);
-  const population = windowPopulation(readRecords(inventoryCell))[key];
-  if (population.unknown) throw new Unknown(`${stateKey}: ${population.unknown}`, census.fixture);
-  for (let at = 1; at <= population.calls; at++) {
-    const dir = mkdtempSync(join(cell, `fault-${label}-${at}-`));
-    const result = sweepFixture(cell, options, `fault-${label}-${at}`, plan(dir, at), state);
-    const injected = readRecords(dir).filter((record) => record.injected);
-    swept.push({ at, injected: injected.map(({ op, path, argv, pid }) => ({ op, path, argv, pid })), sync: result.sync.status,
-      read: result.read.status, readStdout: result.read.stdout.trim().slice(0, 200), fixture: result.fixture.root });
-    if (injected.length === 0) continue;
-    const answered = result.read.status === 0 && result.read.stdout.length > 0;
-    const current = answered && names(result.read.stdout).includes('sweepAdded');
-    if ((result.sync.status !== 0 && answered) || (result.sync.status === 0 && !current)) {
-      throw failWith('STALE_READ', { subject: `${stateKey}#${at}`, path: injected[0].path ?? injected[0].op },
-        `fault at ${stateKey} ordinal ${at} (${injected[0].op}): sync exited ${result.sync.status}, ` +
-        `then query exited ${result.read.status} with ${result.read.stdout.trim().slice(0, 80)}`, result.fixture);
-    }
-  }
-  if (!swept.some(({ injected }) => injected.length)) throw new Unknown(`no fault was injected in ${stateKey}`, census.fixture);
-  return { population, swept: swept.length, injected: swept.filter(({ injected }) => injected.length).length, cases: swept };
-}
-
-function readRecords(dir) {
-  return readdirSync(dir).filter((name) => /^faults\.\d+\.jsonl$/.test(name))
-    .flatMap((name) => readFileSync(join(dir, name), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)));
-}
-
-// The sweep subject. The first sync adds one untracked file, which lets the
-// writer seal a dependency schedule and publish a WAL overlay; each later sync
-// edits that indexed file, which the in-place WAL route can patch. The plan
-// applies to the last sync child only.
-function sweepFixture(cell, options, name, plan, { warmups = 0 } = {}) {
-  const fixture = new Fixture(cell, name, PUBLIC_FIXTURE, options).setUp();
-  const added = join(fixture.checkout, 'src/added.ts');
-  for (let step = 1; step <= warmups; step++) {
-    writeFileSync(added, sweepFile([`sweepWarm${step}`]));
-    const warm = fixture.codegraph(fixture.checkout, ['sync'], { label: `warm-sync-${step}` });
-    if (warm.status !== 0) throw new Unknown(`warm-up sync ${step} exited ${warm.status}`, fixture);
-  }
-  writeFileSync(added, sweepFile([...(warmups ? [`sweepWarm${warmups}`] : []), 'sweepAdded']));
-  const receipts = join(fixture.root, 'windows.jsonl');
-  const sync = fixture.codegraph(fixture.checkout, ['sync'], { label: 'shared-sync', extra: {
-    NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
-    CODEGRAPH_HARNESS_FAULT: JSON.stringify({ receipts }), CODEGRAPH_FAULT_PLAN: JSON.stringify(plan),
-  } });
-  const read = fixture.codegraph(fixture.checkout, ['query', 'sweepAdded', '--json'], { label: 'shared-query' });
-  return { fixture, sync, read, receipts };
-}
-
-// B: the census behind the sweeps. Each route state gets its own fixture and
-// inventory; a window no state reached stays UNKNOWN.
-function inventoryCensus(cell, options) {
-  const states = {};
-  const merged = [];
-  for (const [stateKey, state] of Object.entries({ 'first-sync': { warmups: 0 }, 'second-sync': { warmups: 1 },
-    'forced-fallback': { warmups: 1, transition: 'unproved-patch' } })) {
-    const dir = mkdtempSync(join(cell, `inventory-${stateKey}-`));
-    const result = sweepFixture(cell, options, `inventory-${stateKey}`, { mode: 'inventory', dir,
-      ...(state.transition ? { transition: state.transition } : {}) }, state);
-    const records = readRecords(dir);
-    merged.push(...records);
-    const receipts = existsSync(result.receipts) ? readFileSync(result.receipts, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
-    states[stateKey] = { fixture: result.fixture.root, inventory: dir, receipts: result.receipts, sync: result.sync.status,
-      read: result.read.status, windows: receipts.map(({ window, route, edge, publish }) => [window, route, edge, publish].filter(Boolean).join(':')),
-      transitions: records.filter(({ kind }) => kind === 'transition').length,
-      population: Object.fromEntries(Object.entries(windowPopulation(records)).map(([key, value]) =>
-        [key, value.unknown ? value.unknown : `${value.calls} main-thread calls, ${value.workerCalls} worker calls`])) };
-  }
-  const population = windowPopulation(merged);
-  const unknown = Object.entries(population).filter(([, value]) => value.unknown).map(([key, value]) => `${key}: ${value.unknown}`);
-  if (unknown.length) throw new Unknown(`windows not reached: ${unknown.join('; ')}; states ${JSON.stringify(states)}`);
-  return { states, population: Object.fromEntries(Object.entries(population).map(([key, { calls, workerCalls, publish }]) =>
-    [key, { calls, workerCalls, publish }])) };
 }
 
 // A: an empty untracked directory beside the Cargo members changes no fresh
@@ -458,17 +359,7 @@ async function runCase(cls, name, options) {
     case 'B:mode-000':
       if (process.getuid?.() === 0) throw new Unknown('mode 000 needs a non-root identity');
       return damagedSource(cell, options, name, (file) => chmodSync(file, 0), (file) => chmodSync(file, 0o644));
-    case 'B:inventory': return inventoryCensus(cell, options);
-    case 'B:fault-sweep-initial': return faultSweep(cell, options, 'initial-verification');
-    case 'B:fault-sweep-late-wal': return faultSweep(cell, options, 'late-revalidation', 'wal');
-    case 'B:fault-sweep-late-private-swap': return faultSweep(cell, options, 'late-revalidation', 'private-swap');
-    case 'B:fault-sweep-late-backup':
-      return faultSweep(cell, options, 'late-revalidation', 'private-swap', 'late-revalidation/private-swap/backup');
-    case 'B:fault-sweep-late': return {
-      wal: faultSweep(cell, options, 'late-revalidation', 'wal'),
-      privateSwap: faultSweep(cell, options, 'late-revalidation', 'private-swap'),
-      backup: faultSweep(cell, options, 'late-revalidation', 'private-swap', 'late-revalidation/private-swap/backup'),
-    };
+    case 'B:inventory': return delegated('sync-controls.mjs', 'runOrdinalSweep', options, 'fault-sweep-census');
     case 'C:order': return orderCase(options);
     case 'D:harness-codes': return harnessRun(options, name, ['--quick'], { scramble: true, accept: acceptHarnessCodes });
     case 'E:physical-ids':

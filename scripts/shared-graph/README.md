@@ -293,15 +293,17 @@ The preload stops at load if it has neither a `kind` nor a plan.
 Exit 0 is a pass. Exit 1 is a named-class failure, and the JSON names the
 case, the fixture and the stream files. Exit 2 is UNKNOWN. Cases:
 
-- A `cargo-target-empty`: an empty `target/` beside the Cargo members must not
-  make shared `sync` or reads refuse (`FALSE_REFUSAL`).
-- B `symlink-loop`, `mode-000`: an unreadable source must not leave the old
-  answer readable (`STALE_READ`). `inventory` runs the census across a first
-  sync, a second sync and a forced fallback. `fault-sweep-initial`,
-  `fault-sweep-late-wal`, `fault-sweep-late-private-swap` and
-  `fault-sweep-late-backup` fail each ordinal of a window in turn, one fresh
-  fixture each. Every other B case goes to Task 2's
-  `runSyncControls` in `sync-controls.mjs`.
+- Class A checks Cargo, project files, workspace export order, supported
+  untracked additions and package location, and audits recorded inputs.
+  `cargo-target-empty` checks that an empty `target/` leaves the answer readable.
+- Class B `symlink-loop` and `mode-000` exercise unreadable sources.
+  `sync-controls` exercises writer interruption and recovery. `inventory`
+  inventories verification calls for the sweep. Use
+  `fault-sweep-<route>-<error>` for an entire error and route, or append
+  `-<first>-<last>` for an inclusive ordinal range. Routes are `initial`,
+  `late-wal`, `late-private-swap` and `late-backup`. Errors are `EACCES`,
+  `ELOOP`, `EIO`, `EMFILE` and `Error`. Use `fault-sweep-<route>-census`
+  to obtain the expected population for each route.
 - C `order`: runs `order-baseline.cjs` (Task 3's fixture and reads) on
   `--cli` and `--baseline`, and compares both with `decision-65-pinned.json`.
   The subject must give one answer on its fresh, synced and shared arms, equal
@@ -319,11 +321,14 @@ node scripts/shared-graph/audit-reads.mjs --root "$checkout" --snapshot "$cell/s
   --inventory "$cell" --trace "$trace" --manifest "$manifest" [--allow allow.json] [--subject-without-trace]
 ```
 
-Each fs read, stat or listing under the root, on any thread, must be a tracked
-file whose bytes match the snapshot, a top-level traced operation with a
-manifest witness for the same op, path, profile and digest, or a nested traced
-operation whose top-level ancestor has such a witness. Anything else fails
-`UNRECORDED_READ`. An empty inventory or trace is UNKNOWN.
+Each filesystem read, stat or listing under the root, on any thread, needs
+snapshot evidence, a matching manifest witness, or an explicit allowance.
+Tracked content reads must match the bytes in the snapshot. Traced reads
+match the process, thread and operation and require a witness with the same
+descriptor and digest. Nested reads use the witnessed derived ancestor.
+The audit only accepts a bounded file read's hash after the preload observes
+all bytes through end of file. A missing read fails `UNRECORDED_READ`; an
+empty inventory or trace is UNKNOWN.
 
 ### Standalone parity: `standalone-parity.mjs` and `project-query-json.mjs`
 
