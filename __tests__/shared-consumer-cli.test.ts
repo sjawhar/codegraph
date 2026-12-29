@@ -486,6 +486,49 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.existsSync(overlay)).toBe(false);
   }, 60_000);
 
+  test.each([false, true])('keeps a moved worktree’s overlay available with an external index set to %s', (relocated) => {
+    const f = fixture();
+    const { generations: [generation] } = prepared(f);
+    const original = path.join(f.root, 'original-checkout');
+    const moved = path.join(f.root, 'moved-checkout');
+    git(f.source, 'worktree', 'add', '--detach', original);
+    const initialized = f.run(['init', '--yes', '--base', generation!], {}, original);
+    expect(initialized.status, initialized.stderr).toBe(0);
+    if (relocated) {
+      const index = path.join(original, '.codegraph');
+      const target = path.join(f.root, 'worktree-index');
+      fs.renameSync(index, target);
+      fs.symlinkSync(target, index, 'dir');
+    }
+    git(f.source, 'worktree', 'move', original, moved);
+    const read = f.run(['query', 'sharedConsumerFixture', '--json'], {}, moved);
+    expect(read.status, read.stderr).toBe(0);
+    expect(read.stdout).toContain('sharedConsumerFixture');
+    const removed = f.run(['uninit', '--force'], {}, moved);
+    expect(removed.status, removed.stderr).toBe(0);
+  }, 60_000);
+
+  test('requires reinitialization inside the checkout before using an external overlay with unknown ownership', () => {
+    const f = fixture();
+    const { generations: [generation] } = prepared(f);
+    f.success(['init', '--yes', '--base', generation!]);
+    const relocated = path.join(f.root, 'unmarked-index');
+    fs.renameSync(f.index, relocated);
+    fs.symlinkSync(relocated, f.index, 'dir');
+    const owner = path.join(relocated, '.shared-overlay-owner');
+    fs.writeFileSync(owner, f.source);
+    for (const command of [['files', '--json'], ['init', '--yes', '--force'], ['uninit', '--force']]) {
+      const result = f.run(command);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('checkout ownership is unknown');
+    }
+    expect(fs.readFileSync(owner, 'utf8')).toBe(f.source);
+    fs.unlinkSync(f.index);
+    fs.renameSync(relocated, f.index);
+    f.success(['init', '--yes', '--force']);
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
+  }, 60_000);
+
   test('removes the checkout registration on uninit without consuming a prepare reservation', () => {
     const f = fixture();
     const { engine, generations: [generation], overlay, registration } = prepared(f);
@@ -640,10 +683,13 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.readFileSync(path.join(f.index, stages[0]!, 'previous.db.refusal'), 'utf8')).toBe(originalMarker);
   }, 60_000);
 
-  test('keeps the visible overlay and protects its generation if publication is killed', () => {
+  test.each(['init', 'uninit'])('protects the generation after a publication crash and clears the pin on %s', (recovery) => {
     const f = fixture();
-    const { engine, generations: [first, second], overlay, registration } = prepared(f, 2);
+    const { engine, generations: [first, second], overlay, registration, newest } = prepared(f, 2);
     f.success(['init', '--yes', '--base', first!]);
+    fs.writeFileSync(newest, `${first}\n`);
+    const prepare = prepareRegistration(f.source, registration, second!, engine);
+    const savedPrepare = fs.readFileSync(prepare, 'utf8');
     const pin = path.join(path.dirname(registration), `${hash(`publication\0${f.source}\0${second}`)}.json`);
     expect(fs.existsSync(pin)).toBe(false);
     const stopped = f.run(['init', '--yes', '--base', second!], { FIXTURE_KILL_ON_OVERLAY_RENAME: overlay });
@@ -651,10 +697,17 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.existsSync(overlay)).toBe(true);
     expect(JSON.parse(fs.readFileSync(registration, 'utf8')).generation).toBe(first);
     expect(JSON.parse(fs.readFileSync(pin, 'utf8'))).toMatchObject({ checkout: f.source, generation: second, engine });
-    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: second });
-    f.success(['init', '--yes', '--base', second!]);
+    if (recovery === 'init') {
+      expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: second });
+      f.success(['init', '--yes', '--base', second!]);
+      expect(fs.existsSync(prepare)).toBe(false);
+      expect(fs.readdirSync(f.index).filter(name => name.startsWith('.overlay-'))).toEqual([]);
+    } else {
+      f.success(['uninit', '--force']);
+      expect(fs.existsSync(overlay)).toBe(false);
+      expect(fs.readFileSync(prepare, 'utf8')).toBe(savedPrepare);
+    }
     expect(fs.existsSync(pin)).toBe(false);
-    expect(fs.readdirSync(f.index).filter(name => name.startsWith('.overlay-'))).toEqual([]);
   }, 60_000);
 
   test('removes abandoned stages and older-engine files on ordinary sync of a ready overlay', () => {

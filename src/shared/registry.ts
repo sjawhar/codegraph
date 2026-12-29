@@ -79,6 +79,35 @@ export function releasePublicationRegistration(checkout: SharedCheckout, generat
   removeReservation(checkout, generation, 'publication');
 }
 
+// Uninit holds the checkout lock and has durably removed the overlay.
+export function releaseCheckoutPublications(checkout: SharedCheckout, engine: string): void {
+  const directory = path.dirname(overlayRegistrationPath(checkout));
+  let entries: fs.Dirent[];
+  try {
+    ownedEntry(directory, true);
+    entries = fs.readdirSync(directory, { withFileTypes: true });
+  } catch (error) {
+    if (missing(error)) return;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
+    const filename = path.join(directory, entry.name);
+    let record: { checkout?: string; engine?: string; generation?: string } | null;
+    try {
+      record = JSON.parse(readRegistration(filename) ?? 'null');
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) console.warn(`Could not read registration ${filename}: ${String(error)}`);
+      continue;
+    }
+    if (record?.checkout === checkout.root && record.engine === engine &&
+        typeof record.generation === 'string' &&
+        filename === reservationPath(checkout, record.generation, 'publication')) {
+      removeRegistration(filename);
+    }
+  }
+}
+
 function removeReservation(checkout: SharedCheckout, generation: string, kind: 'prepare' | 'publication'): void {
   const filename = reservationPath(checkout, generation, kind);
   try {

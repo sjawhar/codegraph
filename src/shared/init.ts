@@ -13,10 +13,10 @@ import { checkBaseForRelease, checkDonorMetadata, checkLocalBase, checkoutLockPa
   missingBaseState, openSharedIndex, META, newest, overlayPath, readFailure, readManifest, readRefusalMarker,
   recordOverlayOwner, refusalMarkerPath, refreshBaseMarks, SharedIndexError } from './store';
 import { consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
-  releasePublicationRegistration, restoreOverlayRegistration, unregisterOverlay } from './registry';
+  releaseCheckoutPublications, releasePublicationRegistration, restoreOverlayRegistration, unregisterOverlay } from './registry';
 
 export function initShared(checkout: SharedCheckout, options: { base?: string; force?: boolean } = {}): string {
-  const overlay = overlayPath(checkout);
+  const overlay = overlayPath(checkout, options.force === true);
   const local = path.dirname(overlay);
   const repo = checkout.repository.repo;
   let selected = options.base;
@@ -453,6 +453,7 @@ export function uninitShared(checkout: SharedCheckout): void {
       }
       fsyncPath(path.dirname(overlay));
       unregisterOverlay(checkout);
+      releaseCheckoutPublications(checkout, engineHash);
     } finally { unlock(); }
   } catch (error) {
     if (!missing(error)) throw error;
