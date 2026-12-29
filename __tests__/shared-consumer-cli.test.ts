@@ -414,10 +414,10 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
 
       const unlock = holdLock(lock, 'wait-exclusive');
       try {
-        fs.renameSync(replacement, f.shared);
-        expect(JSON.parse(fs.readFileSync(f.shared, 'utf8')).listRevision).toBe(5);
         fs.writeSync(writer!, '1');
         await expectLockWait([worker]);
+        fs.renameSync(replacement, f.shared);
+        expect(JSON.parse(fs.readFileSync(f.shared, 'utf8')).listRevision).toBe(5);
       } finally {
         unlock();
       }
@@ -434,6 +434,22 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
       await worker.done;
     }
   }, 30_000);
+
+  test.each(['invalid configuration', 'unsafe publication lock'])('reports %s even during quiet sync', (problem) => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, f.listed(store, 4, false));
+    jsonFile(f.latest, f.listed(store, 4, false));
+    if (problem === 'invalid configuration') {
+      jsonFile(f.shared, { store, repositories: null });
+    } else {
+      fs.symlinkSync(f.shared, path.join(f.consumer, 'sources.lock'));
+    }
+    const result = f.run(['sync', '--quiet'], { CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(problem === 'invalid configuration' ? 'Expected repositories array' : 'sources.lock');
+    expect(fs.existsSync(f.trace)).toBe(false);
+  });
 
   test('uses a newer managed image list even when refresh succeeds with an older copy', () => {
     const f = fixture();

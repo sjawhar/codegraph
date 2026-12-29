@@ -1364,11 +1364,10 @@ program
   .description('Sync changes since last index')
   .option('-q, --quiet', 'Suppress output (for git hooks)')
   .action(async (pathArg: string | undefined, options: { quiet?: boolean }) => {
-    let shared: SharedCheckout | null = null;
+    const projectPath = resolveProjectPath(pathArg, true);
+    const shared = sharedCheckoutForBuild(projectPath);
 
     try {
-      const projectPath = resolveProjectPath(pathArg, true);
-      shared = sharedCheckoutForBuild(projectPath);
       if (shared) {
         const { syncShared } = await import('../shared/init');
         const generation = syncShared(shared);
