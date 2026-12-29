@@ -11,9 +11,10 @@
  */
 
 import { loadNodeSqlite } from './node-sqlite';
-import { hasLegacyFileExtension, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
+import { hasLegacyFileExtension, legacyDatabaseUri, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
 import { toDatabaseOpenError } from './open-error';
 import { toWslSharedIndexError } from './wsl-shared-index';
+import { acquireLegacyDatabaseLease, type LegacyDatabaseLease } from '../directory';
 
 export interface SqliteStatement {
   run(...params: any[]): { changes: number; lastInsertRowid: number | bigint };
@@ -69,6 +70,7 @@ interface DatabaseOptions {
   readOnly?: boolean;
   trustedFtsScorer?: boolean;
   verifyLegacyFile?: boolean;
+  legacyLease?: LegacyDatabaseLease;
 }
 
 /**
@@ -84,17 +86,27 @@ class NodeSqliteAdapter implements SqliteDatabase {
   private _db: any;
   private _txDepth = 0;
   private readonly _dbPath: string;
+  private releaseLegacySidecar?: () => void;
   readonly hasMovedFromPath?: () => boolean;
 
   constructor(dbPath: string, opts?: DatabaseOptions) {
-    const { DatabaseSync } = loadNodeSqlite();
-    const checkLegacyFile = opts?.verifyLegacyFile && hasLegacyFileExtension();
     this._dbPath = dbPath;
-    this._db = new DatabaseSync(dbPath, {
-      readOnly: opts?.readOnly ?? false,
-      allowExtension: Boolean(opts?.trustedFtsScorer || checkLegacyFile),
-    });
+    const owned = opts?.legacyLease ? undefined : acquireLegacyDatabaseLease(dbPath, !opts?.readOnly);
+    const lease = opts?.legacyLease ?? owned;
+    this.releaseLegacySidecar = owned?.release;
     try {
+      if (lease && !hasLegacyFileExtension()) {
+        throw new Error(`Cannot verify the SQLite retirement lock for ${dbPath}. Use the bundled Linux CodeGraph release.`);
+      }
+      const { DatabaseSync } = loadNodeSqlite();
+      lease?.revalidate();
+      const checkLegacyFile = (lease || opts?.verifyLegacyFile) && hasLegacyFileExtension();
+      const filename = lease ? legacyDatabaseUri(lease.filename, lease.identity, opts?.readOnly) : dbPath;
+      this._db = new DatabaseSync(filename, {
+        readOnly: opts?.readOnly ?? false,
+        allowExtension: Boolean(opts?.trustedFtsScorer || checkLegacyFile),
+      });
+      lease?.revalidate();
       if (opts?.trustedFtsScorer) {
         const available = this._db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS available").get().available;
         if (available) loadFtsScorer(this._db);
@@ -106,7 +118,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
         this.hasMovedFromPath = () => check.get().moved !== 0;
       }
     } catch (error) {
-      this._db.close();
+      this.close();
       throw error;
     }
   }
@@ -238,7 +250,10 @@ class NodeSqliteAdapter implements SqliteDatabase {
   close(): void {
     // node:sqlite's DatabaseSync.close() throws if already closed; make it
     // idempotent to match better-sqlite3 (callers may close more than once).
-    if (this._db.isOpen) this._db.close();
+    if (this._db?.isOpen) this._db.close();
+    const release = this.releaseLegacySidecar;
+    this.releaseLegacySidecar = undefined;
+    release?.();
   }
 }
 

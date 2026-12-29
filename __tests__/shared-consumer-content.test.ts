@@ -11,8 +11,9 @@ import { git, sharedCheckout } from '../src/shared/config';
 import { verifyOverlayContent } from '../src/shared/content-check';
 import { initShared } from '../src/shared/init';
 
-// File records do not use ranking, and the source test build has no native scorer.
-vi.mock('../src/db/fts-scorer', () => ({
+// This suite doesn't use ranking. Keep the real native reader and file checks.
+vi.mock(import('../src/db/fts-scorer'), async importOriginal => ({
+  ...(await importOriginal()),
   loadFtsScorer: (db: { enableLoadExtension(enabled: boolean): void }) => db.enableLoadExtension(false),
 }));
 

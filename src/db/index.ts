@@ -12,7 +12,7 @@ import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migr
 import { acquireLegacyDatabaseLease, getCodeGraphDir, isCodeGraphDataDir, statInode, withLegacyValidation } from '../directory';
 import type { LegacyDatabaseLease } from '../directory';
 import { toDatabaseOpenError } from './open-error';
-import { hasLegacyFileExtension } from './fts-scorer';
+import { legacyDatabaseUri } from './fts-scorer';
 import { attachBase, SHARED_GENERATION_KEY } from '../shared/attachment';
 import { holdLock, missing, ownedEntry } from '../shared/files';
 
@@ -167,7 +167,7 @@ export function resolveWalHealBytes(envVal: string | undefined): number {
 // pathname in the worker too, immediately before it opens a new connection.
 const offThreadOpen = `
   function openDatabase() {
-    const { dbPath, legacyIdentity, sqliteAdapter } = workerData;
+    const { dbPath, legacyIdentity, legacyUri } = workerData;
     const { DatabaseSync } = require('node:sqlite');
     if (!legacyIdentity) return new DatabaseSync(dbPath);
     const fs = require('node:fs');
@@ -178,14 +178,9 @@ const offThreadOpen = `
       }
     };
     revalidate();
-    const db = sqliteAdapter
-      ? require(sqliteAdapter).createDatabase(dbPath, { verifyLegacyFile: true }).db
-      : new DatabaseSync(dbPath);
+    const db = new DatabaseSync(legacyUri);
     try {
       revalidate();
-      if (db.hasMovedFromPath?.()) {
-        throw new Error('Cannot verify the per-checkout CodeGraph database at ' + dbPath);
-      }
       return db;
     } catch (error) {
       db.close();
@@ -347,7 +342,7 @@ export class DatabaseConnection {
       if (validate) withLegacyValidation(lease, validate);
       const filename = lease?.filename ?? dbPath;
       lease?.revalidate();
-      const { db, backend } = createDatabase(filename, { ...options, verifyLegacyFile: !!lease });
+      const { db, backend } = createDatabase(filename, { ...options, legacyLease: lease });
       const connection = withOpenFailures(db, dbPath, () => {
         lease?.revalidate();
         if (lease && db.hasMovedFromPath?.()) {
@@ -1202,7 +1197,7 @@ export class DatabaseConnection {
     return {
       dbPath: this.dbPath,
       legacyIdentity: lease?.identity,
-      sqliteAdapter: lease && hasLegacyFileExtension() ? require.resolve('./sqlite-adapter') : undefined,
+      legacyUri: lease && legacyDatabaseUri(lease.filename, lease.identity),
     };
   }
 

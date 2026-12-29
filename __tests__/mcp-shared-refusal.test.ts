@@ -277,6 +277,7 @@ describe.runIf(process.platform === 'linux')('MCP shared checkout guidance', () 
 
     let injected = false;
     let moved: boolean | undefined;
+    let openRefused = false;
     const spy = vi.spyOn(adapter, 'createDatabase').mockImplementation((filename, options) => {
       if (filename !== target) return originalOpen(filename, options);
       injected = true;
@@ -291,6 +292,11 @@ describe.runIf(process.platform === 'linux')('MCP shared checkout guidance', () 
       let connection: { db: AdapterModule.SqliteDatabase; backend: AdapterModule.SqliteBackend };
       try {
         connection = originalOpen(filename, options);
+      } catch (error) {
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toMatch(/Cannot verify the per-checkout CodeGraph database/);
+        openRefused = true;
+        throw error;
       } finally {
         fs.renameSync(target, candidate);
         fs.renameSync(parked, target);
@@ -304,7 +310,7 @@ describe.runIf(process.platform === 'linux')('MCP shared checkout guidance', () 
         graph.close();
       }).toThrow(/Cannot verify the per-checkout CodeGraph database/);
       expect(injected).toBe(true);
-      if (native && fault === 'swap and restore') expect(moved).toBe(true);
+      if (native && fault === 'swap and restore') expect(openRefused || moved === true).toBe(true);
     } finally {
       spy.mockRestore();
     }

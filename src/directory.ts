@@ -13,8 +13,8 @@ import type { createDatabase as CreateDatabase, SqliteDatabase } from './db/sqli
 import type { sharedCheckout as SharedCheckoutForPath } from './shared/config';
 import { sensitiveDirectoryRefusal } from './utils';
 import { readRegularFileSync, writeRegularFileSync } from './file-limits';
-import { fileIdentity, holdDatabaseFile, holdLock, missing } from './shared/files';
-import type { HeldDatabaseFile, HeldFileLock } from './shared/files';
+import { fileIdentity, holdLock, missing } from './shared/files';
+import type { HeldFileLock } from './shared/files';
 
 /** The default per-project data directory name. */
 export const DEFAULT_CODEGRAPH_DIR = '.codegraph';
@@ -153,12 +153,12 @@ function holdLegacySidecar(filename: string): HeldFileLock {
 export interface LegacyDatabaseLease {
   filename: string;
   originalPath: string;
-  identity: string;
+  readonly identity: string | undefined;
   revalidate: () => void;
   release: () => void;
 }
 
-/** Lock the canonical sidecar first, then the database inode itself. */
+/** Hold the canonical sidecar before opening the SQLite VFS that locks the database. */
 export function acquireLegacyDatabaseLease(dbPath: string, create = false): LegacyDatabaseLease | undefined {
   if (process.platform !== 'linux' || path.basename(dbPath) !== 'codegraph.db' ||
       !isCodeGraphDataDir(path.basename(path.dirname(path.resolve(dbPath))))) return;
@@ -166,40 +166,37 @@ export function acquireLegacyDatabaseLease(dbPath: string, create = false): Lega
   const directory = path.dirname(filename);
   const directoryIdentity = fileIdentity(fs.statSync(directory, { bigint: true }));
   const initial = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+  if (!initial && !create) throw Object.assign(new Error(`Database is missing at ${dbPath}`), { code: 'ENOENT' });
+  if (initial && !initial.isFile()) throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+  let identity = initial && fileIdentity(initial);
   const releaseSidecar = holdLegacySidecar(`${filename}.flock`);
-  let database: HeldDatabaseFile | undefined;
+  const revalidate = (): void => {
+    releaseSidecar.revalidate();
+    if (canonicalLegacyFilename(dbPath) !== filename ||
+        fileIdentity(fs.statSync(directory, { bigint: true })) !== directoryIdentity) {
+      throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+    }
+    const current = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+    if (!current) {
+      if (create && identity === undefined) return;
+      throw Object.assign(new Error(`Database is missing at ${dbPath}`), { code: 'ENOENT' });
+    }
+    if (!current.isFile() || (identity !== undefined && fileIdentity(current) !== identity)) {
+      throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+    }
+    identity ??= fileIdentity(current);
+  };
   try {
-    const checkPath = (): void => {
-      releaseSidecar.revalidate();
-      if (canonicalLegacyFilename(dbPath) !== filename ||
-          fileIdentity(fs.statSync(directory, { bigint: true })) !== directoryIdentity) {
-        throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
-      }
-    };
-    checkPath();
-    const selected = holdDatabaseFile(filename, create && initial === undefined);
-    database = selected;
-    const revalidate = (): void => {
-      checkPath();
-      selected.revalidate();
-      const current = fs.lstatSync(filename, { bigint: true });
-      if (!current.isFile() || fileIdentity(current) !== selected.identity ||
-          (initial && fileIdentity(initial) !== selected.identity)) {
-        throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
-      }
-    };
     revalidate();
     return {
       filename,
       originalPath: path.resolve(dbPath),
-      identity: selected.identity,
+      get identity() { return identity; },
       revalidate,
-      release: () => {
-        try { selected.release(); } finally { releaseSidecar(); }
-      },
+      release: releaseSidecar,
     };
   } catch (error) {
-    try { database?.release(); } finally { releaseSidecar(); }
+    releaseSidecar();
     throw error;
   }
 }
@@ -242,8 +239,8 @@ export function isLegacyDatabaseInitialized(dbPath: string, leaseHeld = false): 
   let st: fs.Stats;
   try {
     st = fs.statSync(dbPath);
-  } catch {
-    return false;
+  } catch (error) {
+    return !missing(error) && (error as NodeJS.ErrnoException).code !== 'ENOTDIR';
   }
   const lease = leaseHeld && validationLease?.originalPath === path.resolve(dbPath) ? validationLease : undefined;
   return hasCodeGraphSchema(dbPath, st, lease);
@@ -290,7 +287,8 @@ function hasCodeGraphSchema(dbPath: string, st: fs.Stats, lease?: LegacyDatabase
   }
   const probe = probeSchema(dbPath, lease);
   if (probe === 'missing') return false;
-  const ok = probe === 'schema' || probe === 'unknown';
+  if (probe === 'unknown') return true;
+  const ok = probe === 'schema';
   schemaProbeCache.set(dbPath, { mtimeMs: st.mtimeMs, size: st.size, ok });
   return ok;
 }
@@ -325,26 +323,24 @@ function probeSchema(
   if (isListedLegacyDatabase(dbPath)) return 'missing';
   let lease: LegacyDatabaseLease | undefined;
   try { lease = heldLease ?? acquireLegacyDatabaseLease(dbPath); } catch (error) {
-    if (missing(error)) return 'missing';
-    const { code } = error as NodeJS.ErrnoException;
-    if (code === 'EACCES' || code === 'EROFS') return 'unknown';
-    throw error;
+    if (missing(error) && !fs.lstatSync(dbPath, { throwIfNoEntry: false })) return 'missing';
+    return 'unknown';
   }
   let db: SqliteDatabase | undefined;
   try {
     const filename = lease?.filename ?? dbPath;
-    if (!fs.existsSync(filename)) return 'missing';
+    if (!fs.lstatSync(filename, { throwIfNoEntry: false })) return 'missing';
     lease?.revalidate();
     // A runtime without node:sqlite can't inspect the file: `unknown`, so the
     // command goes on to open it and reports why that is impossible.
     const createDatabase: typeof CreateDatabase = require('./db/sqlite-adapter').createDatabase;
-    db = createDatabase(filename, { readOnly: true, verifyLegacyFile: !!lease }).db;
+    db = createDatabase(filename, { readOnly: true, legacyLease: lease }).db;
     lease?.revalidate();
-    if (db.hasMovedFromPath?.()) return 'missing';
+    if (db.hasMovedFromPath?.()) return 'unknown';
     const row = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get();
     return row !== undefined ? 'schema' : 'no-schema';
   } catch (error) {
-    if (missing(error)) return 'missing';
+    if (missing(error) && !fs.lstatSync(dbPath, { throwIfNoEntry: false })) return 'missing';
     return error && typeof error === 'object' && 'errcode' in error && error.errcode === SQLITE_NOTADB
       ? 'not-sqlite' : 'unknown';
   } finally {

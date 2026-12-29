@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_pr
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { CodeGraph, DatabaseConnection } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
@@ -74,8 +75,16 @@ function lockProbe(lock: string, mode: '-s' | '-x'): number | null {
   return result.status;
 }
 
+// Model an independent pre-fork SQLite client, leaving first sidecar creation
+// and the new reader's inode lease to the CLI under test.
+function independentSqlitePath(dbPath: string): string {
+  const uri = pathToFileURL(dbPath);
+  uri.searchParams.set('vfs', 'unix');
+  return uri.href;
+}
+
 function openWalWriter(dbPath: string) {
-  const { db } = createDatabase(dbPath);
+  const { db } = createDatabase(independentSqlitePath(dbPath));
   db.exec('PRAGMA wal_autocheckpoint = 0');
   db.prepare(`INSERT INTO nodes
     (id, kind, name, qualified_name, file_path, language, start_line, end_line,
@@ -321,7 +330,7 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     fs.chmodSync(directory, 0o555);
     try {
       expect(() => fs.accessSync(directory, fs.constants.W_OK)).toThrow(/EACCES/);
-      const { db } = createDatabase(dbPath, { readOnly: true });
+      const { db } = createDatabase(independentSqlitePath(dbPath), { readOnly: true });
       try {
         expect(db.prepare('SELECT name FROM nodes WHERE name = ?').get(symbol)).toMatchObject({ name: symbol });
       } finally {
