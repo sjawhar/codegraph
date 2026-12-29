@@ -14,7 +14,7 @@ import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed } from 
 import { dependencyPublication } from './replay-dependency-publication';
 import { stageGoReferenceReceipts } from './replay-dependency-go-receipts';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, DEPENDENCY_SCHEDULE,
-  sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+  readBaseSynthesisEdgeSpan, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { installDependencyStage, writeDependencySnapshot } from './replay-dependency-stage';
 import { attachPriorOverlay, replayExtractionSelection, seedReplayExtraction } from './replay-extraction';
@@ -106,8 +106,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const columns = new Set(db.prepare(`PRAGMA prior_overlay.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
     requirePatch(columns.has('edge_closure'), 'unproved-predecessor-derived-output');
     requirePatch(columns.has('edge_order'), 'unproved-predecessor-edge-order');
-    const graph = db.prepare(`SELECT edge_closure, edge_order FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
-    requirePatch(graph?.edge_closure === 1, 'unproved-predecessor-derived-output');
+    const graph = db.prepare(`SELECT * FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
+    const synthesis = readBaseSynthesisEdgeSpan(db);
+    requirePatch(graph?.edge_closure === 1 &&
+      (graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
+      (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'unproved-predecessor-derived-output');
     const shifted = db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
     requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
@@ -162,11 +165,13 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const goReceipts = stageGoReferenceReceipts(db, selection.producers, discovery, work, !fromBase);
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
+    resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
     resolver.referenceDependencies = { capture, producer, exact: () => true,
       outcomes: new ReplayDependencyOutcomes(db, producer, () => false),
       rejectDerivedReplay: (phase, cause) => {
+        if (cause instanceof UnprovedOverlayPatch) throw cause;
         throw new UnprovedDependencyFeed(phase === 'parameter-flow'
           ? 'unsupported-derived-reference-mutation' : 'failed-derived-edge-synthesis', { cause });
       },

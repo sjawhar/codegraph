@@ -1,7 +1,7 @@
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
 import { overlayBaseEdgeOrder } from './attachment';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
-import { DEPENDENCY_FILES, readBaseDependencySchedule } from './replay-dependency-schedule';
+import { DEPENDENCY_FILES, readBaseDependencySchedule, readBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import type { AlignedReferenceSlot } from './replay-dependency-selection';
 import { baseRawRows, columns } from './replay-facts';
 import { EXTRACTION_RECEIPT, seedReplayExtraction } from './replay-extraction';
@@ -14,6 +14,7 @@ export interface DependencyStage {
   afterBatch(batch: number): void;
   linked(): void;
   afterDeferred(phase: DeferredReferencePhase): void;
+  captureSynthesis(): () => void;
 }
 
 export const DEPENDENCY_STAGE_EDGES = 'dependency_stage_edges';
@@ -71,6 +72,14 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
   const retainsDeferred = schedule?.version === 2;
   let completedBatches = 0;
   if (schedule?.visibility) registerReplayFunction(db, 'dependency_completed_batches', () => completedBatches);
+  const synthesis = readBaseSynthesisEdgeSpan(db);
+  let synthesizing = false;
+  let synthesized = false;
+  registerReplayFunction(db, 'dependency_synthesizing', () => Number(synthesizing));
+  const outsideSynthesis = synthesis && synthesis.through > synthesis.after
+    ? `(e.id >= -${synthesis.after} OR e.id < -${synthesis.through})` : '';
+  const hideSynthesis = outsideSynthesis ? `AND (${outsideSynthesis} OR dependency_synthesized())` : '';
+  if (outsideSynthesis) registerReplayFunction(db, 'dependency_synthesized', () => Number(synthesized));
   const newPrerequisites = schedule?.visibility ? `OR e.kind IN ('extends', 'implements')` : '';
   // A prior attempt can keep a physical base row. Visibility follows the
   // effective prerequisite attempts, including the base attempt if it survived.
@@ -126,10 +135,15 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
           AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.source)
           AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.target);
     CREATE TEMP VIEW dependency_raw_edges AS
-      SELECT id, ${PATCH_EDGE_FIELDS} FROM main.raw_edges
-      UNION ALL SELECT -r.id, ${edgeFields('r')} FROM prior_overlay.raw_edges r
+      SELECT coalesce(o.visible_id, r.id) AS id, ${edgeFields('r')} FROM main.raw_edges r
+        LEFT JOIN temp.dependency_linked_edge_ordinal o ON o.edge_id = r.id + ${floor}
+      UNION ALL SELECT ${outsideSynthesis ? 'coalesce(o.visible_id, e.id, -r.id)' : '-r.id'}, ${edgeFields('r')}
+        FROM prior_overlay.raw_edges r
+        ${outsideSynthesis ? `LEFT JOIN prior_overlay.edges e ON e.source = r.source AND e.target = r.target AND e.kind = r.kind
+          AND ifnull(e.line, -1) = ifnull(r.line, -1) AND ifnull(e.col, -1) = ifnull(r.col, -1)
+        LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id` : ''}
         WHERE NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = r.source)
-      UNION ALL SELECT -r.id, ${edgeFields('r')} FROM (${basalRawEdges}) r
+      UNION ALL SELECT ${outsideSynthesis ? baseOrder.visibleId('r.id') : '-r.id'}, ${edgeFields('r')} FROM (${basalRawEdges}) r
         WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node n WHERE n.node_id = r.source)
           AND NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = r.source);
     CREATE TEMP VIEW edges AS
@@ -141,10 +155,13 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
       FROM dependency_old_edges e LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id
       WHERE (dependency_linked() ${priorPrerequisites})
         AND NOT EXISTS (SELECT 1 FROM dependency_withdrawn_edge w WHERE w.id = e.id)
-        ${deferEdge};
+        ${deferEdge} ${hideSynthesis};
     CREATE TEMP TRIGGER dependency_insert_edge INSTEAD OF INSERT ON edges BEGIN
-      INSERT OR IGNORE INTO ${DEPENDENCY_STAGE_EDGES} (${PATCH_EDGE_FIELDS}) VALUES (NEW.source, NEW.target, NEW.kind, NEW.metadata,
-        NEW.line, NEW.col, NEW.provenance);
+      INSERT OR IGNORE INTO ${DEPENDENCY_STAGE_EDGES} (${PATCH_EDGE_FIELDS})
+        SELECT NEW.source, NEW.target, NEW.kind, NEW.metadata, NEW.line, NEW.col, NEW.provenance
+        WHERE NOT dependency_synthesizing() OR NOT EXISTS (
+          SELECT 1 FROM temp.edges e WHERE e.source = NEW.source AND e.target = NEW.target AND e.kind = NEW.kind
+            AND ifnull(e.line, -1) = ifnull(NEW.line, -1) AND ifnull(e.col, -1) = ifnull(NEW.col, -1));
     END;
     CREATE TEMP VIEW unresolved_refs AS
       SELECT * FROM main.unresolved_refs UNION ALL SELECT r.* FROM prior_overlay.unresolved_refs r
@@ -155,7 +172,10 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
           AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = r.from_node_id)
           AND NOT EXISTS (SELECT 1 FROM dependency_selected_ref s WHERE s.id = r.id)
           ${deferFailure}
-      ${pendingRefs};`);
+      ${pendingRefs};
+    CREATE TEMP VIEW replay_visible_refs AS
+      SELECT abs(id) AS id, from_node_id, reference_name, reference_kind, line, col,
+        candidates, file_path, language, status, name_tail FROM temp.unresolved_refs;`);
   // The sealed source order fixes the original positions. An aligned bundle
   // may replace a slot's payload without assigning it a new producer ID.
   const rawFields = columns(db, 'raw_unresolved_refs').filter(field => field !== 'id').map(field =>
@@ -171,10 +191,40 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
   // Raw extraction owns these edges. An incident link outside the file is
   // removed separately only if the dependency feed selects its producer.
   const withdraw = db.prepare('INSERT OR IGNORE INTO temp.dependency_withdrawn_edge VALUES (?)');
-  const rawEdges = db.prepare(`SELECT id, target FROM dependency_old_edges WHERE source = ? AND kind = 'contains'`);
+  const rawEdges = db.prepare(`SELECT e.id, e.target, ${outsideSynthesis ? visibleId('e.id') : 'e.id'} AS visible_id
+    FROM dependency_old_edges e
+    ${outsideSynthesis ? 'LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id' : ''}
+    WHERE e.source = ? AND e.kind = 'contains' ${outsideSynthesis ? `AND ${outsideSynthesis}` : ''}`);
   const touched = db.prepare('SELECT 1 FROM temp.dependency_touched_node WHERE id = ?');
+  const oldRawSlots = new Map<string, { id: number; visible_id: number }[]>();
+  const oldFile = outsideSynthesis ? db.prepare(`SELECT file_path FROM prior_overlay.nodes WHERE id = ?
+    UNION ALL SELECT file_path FROM base.nodes WHERE id = ? LIMIT 1`) : undefined;
   for (const { id } of db.prepare('SELECT id FROM temp.dependency_touched_node').iterate()) {
-    for (const edge of rawEdges.iterate(id)) if (touched.get(edge.target)) withdraw.run(edge.id);
+    for (const edge of rawEdges.iterate(id)) {
+      if (!touched.get(edge.target)) continue;
+      withdraw.run(edge.id);
+      if (!oldFile) continue;
+      const file = oldFile.get(id, id)?.file_path;
+      requirePatch(typeof file === 'string', 'unproved-raw-edge-order');
+      const slots = oldRawSlots.get(file) ?? [];
+      slots.push(edge);
+      oldRawSlots.set(file, slots);
+    }
+  }
+  if (outsideSynthesis) {
+    // Re-extraction preserves discovery order. A file may replace its raw
+    // payloads while keeping the same positions in the extraction sequence.
+    for (const slots of oldRawSlots.values()) slots.sort((a, b) => Math.abs(b.visible_id) - Math.abs(a.visible_id));
+    const project = db.prepare('INSERT INTO temp.dependency_linked_edge_ordinal VALUES (?, ?, ?)');
+    let lastOrdinal = 0;
+    for (const edge of db.prepare(`SELECT e.id, n.file_path FROM main.${DEPENDENCY_STAGE_EDGES} e
+      LEFT JOIN main.nodes n ON n.id = e.source ORDER BY e.id`).iterate()) {
+      const old = oldRawSlots.get(edge.file_path)?.pop();
+      requirePatch(old && Math.abs(old.visible_id) > lastOrdinal, 'unproved-raw-edge-order');
+      project.run(edge.id, old.id, old.visible_id);
+      lastOrdinal = Math.abs(old.visible_id);
+    }
+    requirePatch([...oldRawSlots.values()].every(slots => slots.length === 0), 'unproved-raw-edge-order');
   }
   return {
     select(previous, slots) {
@@ -217,6 +267,30 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
     },
     afterDeferred(phase) {
       deferredStep = phase === 'conformance' ? 1 : 2;
+    },
+    captureSynthesis() {
+      const stagedBefore = db.prepare(`SELECT coalesce(max(id), 0) AS id FROM main.${DEPENDENCY_STAGE_EDGES}`).get().id;
+      synthesizing = true;
+      return () => {
+        const inherited = db.prepare(`SELECT ${edgeFields('e')} FROM base.edges e WHERE e.id > ? AND e.id <= ?
+          AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_edge m WHERE m.base_id = e.id)
+          AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.source)
+          AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.target)
+          AND NOT EXISTS (SELECT 1 FROM temp.dependency_withdrawn_edge w WHERE w.id = -e.id)
+          ORDER BY e.id`)
+          .iterate(synthesis?.after ?? 0, synthesis?.through ?? 0);
+        try {
+          for (const edge of db.prepare(`SELECT ${PATCH_EDGE_FIELDS} FROM main.${DEPENDENCY_STAGE_EDGES}
+            WHERE id > ? ORDER BY id`).iterate(stagedBefore)) {
+            requirePatch(JSON.stringify(edge) === JSON.stringify(inherited.next().value), 'changed-derived-edge-output');
+          }
+          requirePatch(inherited.next().done, 'changed-derived-edge-output');
+        } finally { inherited.return?.(); }
+        // Keep the inherited IDs, including their effective overlay ordinals.
+        db.prepare(`DELETE FROM main.${DEPENDENCY_STAGE_EDGES} WHERE id > ?`).run(stagedBefore);
+        synthesizing = false;
+        synthesized = true;
+      };
     },
   };
 }

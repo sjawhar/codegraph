@@ -3,7 +3,7 @@ import { splitIdentifierSegments } from '../search/identifier-segments';
 import { OVERLAY_EDGE_ORDINAL } from './attachment';
 import { GO_BATCH } from './go-overlay-patch-proof';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
-import { DEPENDENCY_BATCH_DELTA } from './replay-dependency-schedule';
+import { DEPENDENCY_BATCH_DELTA, readBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { DEPENDENCY_STAGE_EDGES } from './replay-dependency-stage';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
@@ -57,7 +57,9 @@ export function dependencyPublication(
     WHERE outcome = 'inserted' AND phase IN ('dependent', 'prerequisite') AND batch > ? LIMIT 1`);
   const laterPriorBatch = stage.prepare(`SELECT 1 FROM prior_overlay.resolution_edge_attempts INDEXED BY dependency_overlay_attempt_schedule
     WHERE phase IN ('dependent', 'prerequisite') AND batch > ? LIMIT 1`);
-  const laterDeferred = stage.prepare(`SELECT 1 FROM base.resolution_edge_admission INDEXED BY resolution_admission_dependency_input
+  const synthesisSpan = readBaseSynthesisEdgeSpan(stage);
+  const laterDerived = (synthesisSpan && synthesisSpan.through > synthesisSpan.after) || stage.prepare(
+    `SELECT 1 FROM base.resolution_edge_admission INDEXED BY resolution_admission_dependency_input
     WHERE phase IN ('conformance', 'this-member') AND outcome = 'inserted' LIMIT 1`).get();
   const failureDelta = new Map<number, number>();
   for (const producer of producers) {
@@ -66,22 +68,24 @@ export function dependencyPublication(
     if (old.length < fresh.length) {
       requirePatch(!laterBase.get(producer.phase, producer.batch, producer.raw_id) &&
         !laterPrior.get(producer.phase, producer.batch, producer.raw_id) &&
-        !laterBaseBatch.get(producer.batch) && !laterPriorBatch.get(producer.batch) && !laterDeferred, 'unproved-appended-edge-order');
+        !laterBaseBatch.get(producer.batch) && !laterPriorBatch.get(producer.batch) && !laterDerived, 'unproved-appended-edge-order');
     }
     for (const [index, attempt] of fresh.entries()) {
       const edge = assigned.get(key(attempt));
       requirePatch(edge, 'missing-new-edge-attempt');
       const rank = linkedOrdinal.get(edge.id);
       requirePatch(rank?.old_id === old[index]?.id, 'missing-staged-edge-ordinal');
-      if (rank) {
-        if (rank.old_id > 0) edge.id = rank.old_id;
-        if (rank.visible_id < 0) projectedOrdinals.set(Number(edge.id), rank.visible_id);
-      }
     }
     const previous = previousProducers.get(producer.raw_id);
     requirePatch(previous, 'missing-predecessor-outcome');
     const delta = Number(producer.outcome === 'failed') - Number(previous.outcome === 'failed');
     if (delta) failureDelta.set(producer.batch, (failureDelta.get(producer.batch) ?? 0) + delta);
+  }
+  for (const edge of freshEdges) {
+    const rank = linkedOrdinal.get(edge.id);
+    if (!rank) continue;
+    if (rank.old_id > 0) edge.id = rank.old_id;
+    if (rank.visible_id < 0) projectedOrdinals.set(Number(edge.id), rank.visible_id);
   }
   const synthesis = stage.prepare(`SELECT file_path FROM main.synthesis_inputs
     WHERE EXISTS (SELECT 1 FROM temp.files WHERE path = file_path)`).all().map(row => row.file_path as string);

@@ -15,6 +15,7 @@ import { type BaseManifest, engine, engineId, generationDirectory, META, newest,
 import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 import { admitSourceReads } from './replay';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
+import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
   for (const name of fs.readdirSync(parent)) {
@@ -123,6 +124,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       let after: ReturnType<typeof snapshot>;
       let files: BaseManifest['files'];
       try {
+        sealBaseSynthesisEdgeSpan(db);
         await sealReferenceSourceReceipts(db, source, new Map(before.inputs), admitSourceReads(source, before.inputs));
         after = snapshot(source);
         const changed = firstDifferentInput(before.inputs, after.inputs);

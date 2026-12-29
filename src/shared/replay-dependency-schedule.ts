@@ -5,6 +5,7 @@ import { PREREQUISITE_REFERENCES } from './replay-facts';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 import { DEFERRED_PRODUCERS } from './resolution-producers';
+import { readSynthesisEdgeSpan, SYNTHESIS_EDGE_SPAN, type SynthesisEdgeSpan } from './synthesis-edge-span';
 
 export const DEPENDENCY_SCHEDULE = 'resolution_dependency_schedule';
 export const DEPENDENCY_BATCHES = 'resolution_dependency_batches';
@@ -36,10 +37,40 @@ export function readBaseDependencySchedule(db: SqliteDatabase) {
   return { version: row.version, population: row.population as number, visibility: row.prerequisite_visibility === 1 };
 }
 
+const synthesisSpanKey = ({ after, through }: SynthesisEdgeSpan) => JSON.stringify([after, through]);
+
+/** Seal the span once, after raw and reference ownership are both known. */
+export function sealBaseSynthesisEdgeSpan(db: SqliteDatabase): void {
+  const span = readSynthesisEdgeSpan(db, 'main', 0);
+  if (!span || !db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(DEPENDENCY_SCHEDULE)) return;
+  if (db.prepare(`SELECT 1 FROM main.raw_edge_other_final f
+    WHERE (f.id <= ? OR f.id > ?) AND NOT EXISTS (
+      SELECT 1 FROM main.resolution_edge_admission a INDEXED BY resolution_admission_edge
+      WHERE a.edge_id = f.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted') LIMIT 1`)
+    .get(span.after, span.through)) return;
+  db.transaction(() => {
+    db.prepare(`UPDATE main.${DEPENDENCY_SCHEDULE} SET synthesis_span = ?`).run(synthesisSpanKey(span));
+    db.prepare(`UPDATE main.${SYNTHESIS_EDGE_SPAN} SET closed = 1 WHERE version = 1`).run();
+  })();
+}
+
+export function readBaseSynthesisEdgeSpan(db: SqliteDatabase): SynthesisEdgeSpan | undefined {
+  const span = readSynthesisEdgeSpan(db, 'base', 1);
+  if (!span) return;
+  try {
+    return db.prepare(`SELECT 1 FROM base.${DEPENDENCY_SCHEDULE} WHERE synthesis_span = ?`).get(synthesisSpanKey(span))
+      ? span : undefined;
+  } catch {
+    // A span without the matching base schedule does not certify edge ownership.
+    return undefined;
+  }
+}
+
 /** Certify the source order and edge closure before the first keyed update. */
 export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: readonly string[]): void {
   db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (
-      version INTEGER PRIMARY KEY, source_order TEXT NOT NULL, edge_closure INTEGER NOT NULL, edge_order INTEGER NOT NULL
+      version INTEGER PRIMARY KEY, source_order TEXT NOT NULL, edge_closure INTEGER NOT NULL, edge_order INTEGER NOT NULL,
+      synthesis_after INTEGER, synthesis_through INTEGER
     );
     CREATE TABLE main.${DEPENDENCY_BATCH_DELTA} (
       batch INTEGER PRIMARY KEY, failed INTEGER NOT NULL
@@ -57,9 +88,22 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
     CREATE INDEX main.dependency_overlay_attempt_schedule ON resolution_edge_attempts(phase, batch, raw_id, attempt);
     CREATE INDEX main.dependency_overlay_attempt_visibility ON resolution_edge_attempts(kind)
       WHERE kind IN ('extends', 'implements');`);
-  const extraBaseEdges = db.prepare(`SELECT 1 FROM base.raw_edge_other_final f
-    WHERE NOT EXISTS (SELECT 1 FROM base.resolution_edge_admission a INDEXED BY resolution_admission_edge
-      WHERE a.edge_id = f.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted') LIMIT 1`).get();
+  const synthesis = readBaseSynthesisEdgeSpan(db);
+  const extraBaseEdges = synthesis ? db.prepare(`SELECT 1 FROM main.mask_edge m
+    WHERE m.base_id > @after AND m.base_id <= @through
+    UNION ALL SELECT 1 FROM main.mask_node m
+      CROSS JOIN base.edges e ON e.source = m.node_id
+      WHERE e.id > @after AND e.id <= @through
+    UNION ALL SELECT 1 FROM main.mask_node m
+      CROSS JOIN base.edges e ON e.target = m.node_id
+      WHERE e.id > @after AND e.id <= @through
+    UNION ALL SELECT 1 FROM main.edges e CROSS JOIN base.edges b INDEXED BY idx_edges_identity
+      ON b.source = e.source AND b.target = e.target AND b.kind = e.kind
+        AND ifnull(b.line, -1) = ifnull(e.line, -1) AND ifnull(b.col, -1) = ifnull(e.col, -1)
+      WHERE b.id > @after AND b.id <= @through LIMIT 1`).get(synthesis)
+    : db.prepare(`SELECT 1 FROM base.raw_edge_other_final f
+      WHERE NOT EXISTS (SELECT 1 FROM base.resolution_edge_admission a INDEXED BY resolution_admission_edge
+        WHERE a.edge_id = f.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted') LIMIT 1`).get();
   const same = (alias: string) => `e.source = ${alias}.source AND e.target = ${alias}.target
     AND e.kind = ${alias}.kind AND ifnull(e.line, -1) = ifnull(${alias}.line, -1)
     AND ifnull(e.col, -1) = ifnull(${alias}.col, -1)
@@ -78,8 +122,9 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
       CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_edge ON a.edge_id = m.base_id
       WHERE a.uses_final_edge = 1 AND a.phase IN ('conformance', 'this-member') LIMIT 1`).get();
   const shifted = db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
-  db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1, ?, ?, ?)`)
-    .run(dependencySourceOrder(paths), Number(!extraBaseEdges && !extraOverlayEdges && !hiddenDeferred), shifted ? 2 : 1);
+  db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1, ?, ?, ?, ?, ?)`)
+    .run(dependencySourceOrder(paths), Number(!extraBaseEdges && !extraOverlayEdges && !hiddenDeferred), shifted ? 2 : 1,
+      synthesis?.after ?? null, synthesis?.through ?? null);
 }
 
 /** A change to these edges can change what a later batch reads. */
@@ -173,9 +218,10 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
 
   db.exec(`
     CREATE TABLE main.${DEPENDENCY_SCHEDULE} (
-      version INTEGER PRIMARY KEY, population INTEGER NOT NULL, prerequisite_visibility INTEGER NOT NULL
+      version INTEGER PRIMARY KEY, population INTEGER NOT NULL, prerequisite_visibility INTEGER NOT NULL, synthesis_span TEXT
     );
-    INSERT INTO main.${DEPENDENCY_SCHEDULE} VALUES (${checked.deferred ? 2 : 1}, ${producers}, ${Number(!!visibility)});
+    INSERT INTO main.${DEPENDENCY_SCHEDULE} (version, population, prerequisite_visibility)
+      VALUES (${checked.deferred ? 2 : 1}, ${producers}, ${Number(!!visibility)});
     CREATE TABLE main.${DEPENDENCY_BATCHES} (
       batch INTEGER PRIMARY KEY, phase TEXT NOT NULL, first_raw INTEGER NOT NULL, last_raw INTEGER NOT NULL,
       population INTEGER NOT NULL, failed INTEGER NOT NULL, deferred INTEGER NOT NULL

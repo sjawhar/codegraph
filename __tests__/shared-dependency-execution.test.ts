@@ -415,6 +415,149 @@ test.runIf(process.platform === 'linux')('replays the first edit using the base 
   } finally { held.close(); }
 });
 
+test.runIf(process.platform === 'linux').each([
+  { scenario: 'intact', reason: null, mutation: null },
+  { scenario: 'truncated', reason: 'unproved-predecessor-derived-output',
+    mutation: 'UPDATE synthesis_edge_span SET after_id = after_id + 1 WHERE closed = 1' },
+  { scenario: 'missing after publication', reason: 'unproved-predecessor-derived-output',
+    mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
+  { scenario: 'masked after publication', reason: 'changed-derived-edge-output', mutation: null },
+  { scenario: 'unreadable receipt', reason: 'unproved-predecessor-derived-output',
+    mutation: 'INSERT INTO synthesis_edge_span VALUES (2, 0, 9007199254740992, 0)' },
+  { scenario: 'substituted receipt', reason: 'unproved-predecessor-derived-output', mutation: null },
+  { scenario: 'changed output', reason: 'changed-derived-edge-output', mutation: null },
+  { scenario: 'appended reference edge', reason: 'unproved-appended-edge-order', mutation: null },
+] as const)('keeps unchanged synthesis edges at the canonical barrier and order ($scenario)', async ({ scenario, reason, mutation }) => {
+  const appendsReferenceEdge = scenario === 'appended reference edge' || scenario === 'substituted receipt';
+  const { checkout, generation, directory, base } = await fixture(0, false, {
+    [providerPath]: `${provider}\ndef alternate_action():\n    return 2\n\ndef intermediate_action():\n    return 3\n`,
+    [readerPath]: appendsReferenceEdge ? reader : reader.replace(callName, 'changing_provider.existing_action'),
+    'owners.go': 'package background\ntype Alpha struct{}\ntype Beta struct{}\ntype Firster interface{ First() }\n',
+    'methods.go': 'package background\nfunc (*Alpha) First() {}\nfunc (*Beta) Second() {}\n',
+  }, 'clean');
+  const synthesized = (db: SqliteDatabase) => db.prepare(`SELECT abs(e.id) AS ordinal, s.qualified_name AS source,
+      t.qualified_name AS target, e.kind, e.line, json_extract(e.metadata, '$.synthesizedBy') AS synthesizedBy
+    FROM edges e CROSS JOIN nodes s ON s.id = e.source CROSS JOIN nodes t ON t.id = e.target
+    WHERE json_extract(e.metadata, '$.synthesizedBy') IN ('go-method-contains', 'go-implements', 'interface-impl')
+    ORDER BY ordinal`).all();
+  const expected = [
+    { source: 'Alpha', target: 'Alpha::First', kind: 'contains', synthesizedBy: 'go-method-contains' },
+    { source: 'Beta', target: 'Beta::Second', kind: 'contains', synthesizedBy: 'go-method-contains' },
+    { source: 'Alpha', target: 'Firster', kind: 'implements', synthesizedBy: 'go-implements' },
+    { source: 'Firster::First', target: 'Alpha::First', kind: 'calls', synthesizedBy: 'interface-impl' },
+  ];
+  if (scenario === 'missing after publication' || scenario === 'masked after publication') {
+    write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.intermediate_action'));
+    const first = await observeSync(checkout);
+    expect(first.runs).toHaveLength(1);
+    if (first.outcome.kind === 'refused') throw first.outcome.error;
+    expect(dependencyExecution(first.runs[0]!.result)).toMatchObject({ route: 'keyed' });
+  }
+  if (mutation || scenario === 'substituted receipt') {
+    const mode = fs.statSync(base).mode;
+    fs.chmodSync(base, mode | 0o200);
+    try {
+      const { db } = createDatabase(base);
+      try {
+        if (mutation) {
+          expect(db.prepare(mutation).run().changes).toBe(1);
+          expect(db.prepare('SELECT count(*) AS n FROM synthesis_edge_span').get().n)
+            .toBe(scenario === 'unreadable receipt' ? 2 : Number(scenario === 'truncated'));
+        } else {
+          db.exec(`ALTER TABLE synthesis_edge_span RENAME TO former_synthesis_edge_span;
+            CREATE TABLE synthesis_edge_span AS SELECT 1 AS version, 0 AS after_id, 0 AS through_id, 1 AS closed;`);
+        }
+        db.pragma('journal_mode = DELETE');
+      } finally { db.close(); }
+    } finally { fs.chmodSync(base, mode); }
+  }
+  const held = openPublished(checkout, generation);
+  try {
+    const inherited = synthesized(held.getDb());
+    expect(inherited).toMatchObject(expected);
+    if (scenario === 'masked after publication') {
+      const { db } = createDatabase(overlayPath(checkout));
+      try {
+        db.exec(`ALTER TABLE mask_edge RENAME TO former_mask_edge;
+          CREATE TABLE mask_edge (base_id INTEGER PRIMARY KEY);
+          INSERT INTO mask_edge SELECT base_id FROM former_mask_edge`);
+        expect(db.prepare('INSERT INTO mask_edge VALUES (?)').run(inherited[0].ordinal).changes).toBe(1);
+      } finally { db.close(); }
+    }
+    write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.alternate_action'));
+    if (scenario === 'changed output') {
+      write(checkout.root, 'methods.go', 'package background\n\nfunc (*Alpha) First() {}\nfunc (*Beta) Second() {}\n');
+    }
+    const actualPhases = fs.mkdtempSync(path.join(directory, 'synthesis-barrier-'));
+    vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
+    const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    expect(measured.runs).toHaveLength(1);
+    const execution = dependencyExecution(measured.runs[0]!.result);
+    expect(execution, execution?.reason).toMatchObject(reason === null
+      ? { route: 'keyed', donorBytes: 0 }
+      : { route: 'fallback', reason });
+    for (const [i, phase] of phases.entries()) {
+      const db = createDatabase(path.join(actualPhases, phase), { readOnly: true }).db;
+      try {
+        const derived = synthesized(db);
+        expect(derived, phase).toMatchObject(i < 2 ? [] : expected);
+        if (i >= 2) {
+          const ordinary = db.prepare(`SELECT abs(e.id) AS ordinal FROM edges e
+            CROSS JOIN nodes n ON n.id = e.source WHERE n.name = 'read_provider' AND e.kind = 'calls'`).get();
+          expect(ordinary?.ordinal, phase).toBeLessThan(derived[0].ordinal);
+          const raw = db.prepare(`SELECT max(abs(e.id)) AS ordinal FROM edges e
+            CROSS JOIN nodes n ON n.id = e.source WHERE n.file_path = ? AND e.kind = 'contains'`).get(readerPath);
+          expect(raw?.ordinal, phase).toBeLessThan(ordinary?.ordinal);
+        }
+      } finally { db.close(); }
+    }
+    const latest = openPublished(checkout, generation);
+    try {
+      if (scenario === 'changed output') {
+        expect(synthesized(latest.getDb())[0].line).toBe(inherited[0].line + 1);
+      } else if (appendsReferenceEdge) {
+        expect(synthesized(latest.getDb())).toMatchObject(expected);
+      } else {
+        expect(synthesized(latest.getDb())).toEqual(inherited);
+      }
+      await expectFresh(checkout.root, directory, latest.getDb(), actualPhases, [
+        { name: 'alternate_action', path: providerPath, kind: 'function' },
+      ]);
+    } finally { latest.close(); }
+    expect(synthesized(held.getDb())).toEqual(inherited);
+  } finally { held.close(); }
+}, 120_000);
+
+test.runIf(process.platform === 'linux')('does not withdraw synthesis as raw when both endpoints change', async () => {
+  const owners = 'package background\ntype Owner struct{}\n';
+  const methods = 'package background\nfunc (*Owner) Work() {}\n';
+  const { checkout, generation, directory } = await fixture(0, false, {
+    [readerPath]: reader.replace(callName, 'changing_provider.existing_action'),
+    'owners.go': `${owners}// owner note\n`, 'methods.go': `${methods}// method note\n`,
+  }, 'clean');
+  const ownership = (db: SqliteDatabase) => db.prepare(`SELECT abs(id) AS ordinal, source, target, line, metadata
+    FROM edges WHERE kind = 'contains' AND json_extract(metadata, '$.synthesizedBy') = 'go-method-contains'`).all();
+  const held = openPublished(checkout, generation);
+  try {
+    const before = ownership(held.getDb());
+    expect(before).toHaveLength(1);
+    write(checkout.root, 'owners.go', `${owners}// new owner note\n`);
+    write(checkout.root, 'methods.go', `${methods}// new method note\n`);
+    const measured = await observeSync(checkout);
+    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    const latest = openPublished(checkout, generation);
+    try {
+      expect(ownership(latest.getDb())).toEqual(before);
+      await expectFresh(checkout.root, directory, latest.getDb(), undefined, [
+        { name: 'existing_action', path: providerPath, kind: 'function' },
+      ]);
+    } finally { latest.close(); }
+    expect(dependencyExecution(measured.runs[0]!.result)).toMatchObject({ route: 'fallback', reason: 'unselected-incident-edge' });
+    expect(ownership(held.getDb())).toEqual(before);
+  } finally { held.close(); }
+}, 120_000);
+
 test.runIf(process.platform === 'linux')('keeps a first-edit retarget ahead of a later retained call in every phase', async () => {
   const { checkout, generation, directory } = await fixture(0, false, {
     [providerPath]: `${provider}\ndef alternate_action():\n    return 2\n`,
