@@ -9,7 +9,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
-import { execFileSync, spawnSync } from 'child_process';
+import { execFileSync, spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
 import {
   Language,
   FileRecord,
@@ -839,6 +839,7 @@ function collectIncludedFiles(
       const rel = normalizePath(path.relative(rootDir, abs));
       if (!rel || escapesRoot(rel)) continue;
       if (entry.isSymbolicLink()) {
+        if (exclude?.ignores(rel)) continue;
         try {
           const st = fs.statSync(fs.realpathSync(abs));
           consider(abs, rel, st.isDirectory());
@@ -871,7 +872,7 @@ function collectIncludedFilesForRoot(
   const patterns = loadIncludePatterns(rootDir);
   if (patterns.length === 0) return new Set();
   const roots = includeStaticRoots(patterns);
-  const searchRoots = onIncomplete ? includeSearchRoots(patterns, exclude) : [];
+  const searchRoots = onIncomplete ? includeSearchRoots(patterns, null) : [];
   const report = onIncomplete && ((rel: string) => {
     // The walker starts above exact file includes. An unreadable sibling need
     // not make that scan incomplete, while an unreadable ancestor still can.
@@ -1506,53 +1507,60 @@ function mayContainIncludedRepo(dir: string, remainingDepth: number, roots: stri
     (root.startsWith(directory) && root.slice(directory.length).split('/').length - 1 <= remainingDepth));
 }
 
-/** Git's stderr quotes paths without escaping them, even when stdout uses -z. */
+/** Directory warnings name Git-root paths; stdout is relative to the invocation. */
+export function gitDirectoryWarnings(repoDir: string, stderr: string): { gitPath: string; relative: string }[] | null {
+  const lines = stderr.split(/\r?\n/);
+  if (lines.pop() !== '' || lines.length === 0) return null;
+  try {
+    const repoPrefix = execFileSync('git', ['rev-parse', '--show-prefix'], {
+      ...gitFileListingOptions(repoDir), timeout: 5000,
+    }).replace(/\r?\n$/, '');
+    const directories: { gitPath: string; relative: string }[] = [];
+    for (const line of lines) {
+      // Git quotes stderr paths without escaping them, even with -z.
+      const match = /^warning: could not open directory '([^'"\\\r\n\ufffd]+\/)': Permission denied$/.exec(line);
+      const gitPath = match?.[1];
+      if (!gitPath?.startsWith(repoPrefix)) return null;
+      const relative = gitPath.slice(repoPrefix.length);
+      if (relative.slice(0, -1).split('/').some((part) => !part || part === '.' || part === '..')) return null;
+      directories.push({ gitPath, relative });
+    }
+    return directories;
+  } catch {
+    return null;
+  }
+}
+
+export function sameGitListingWithoutDirectories(
+  args: string[], options: SpawnSyncOptionsWithStringEncoding, paths: readonly string[], stdout: string,
+): boolean {
+  // Multiple warnings could be one filename. Require Git to repeat its
+  // listing with no warnings and with only the verified literal paths pruned.
+  const pathspecs = [...new Set(paths)].map((directory) => `:(exclude,top,literal)${directory}`);
+  const retry = spawnSync('git', [...args, '--', '.', ...pathspecs], {
+    ...options,
+    env: {
+      ...process.env, LC_ALL: 'C', GIT_LITERAL_PATHSPECS: '0', GIT_GLOB_PATHSPECS: '0',
+      GIT_NOGLOB_PATHSPECS: '0', GIT_ICASE_PATHSPECS: '0',
+    },
+  });
+  return !retry.error && retry.status === 0 && !retry.stderr && retry.stdout === stdout;
+}
+
 function gitListingIncompletePath(warning: GitListingDiagnostic, scope: ScopeIgnore): string | null {
   const { repoDir, prefix, args, stderr, stdout } = warning;
   const opaque = prefix.slice(0, -1) || '.';
   if (stdout === undefined) return opaque;
-  const lines = stderr.split(/\r?\n/);
-  if (lines.pop() !== '' || lines.length === 0) return opaque;
-  const paths: string[] = [];
-  for (const line of lines) {
-    const match = /^warning: could not open directory '([^'"\\\r\n\ufffd]+\/)': Permission denied$/.exec(line);
-    if (!match) return opaque;
-    paths.push(match[1]!);
+  const directories = gitDirectoryWarnings(repoDir, stderr);
+  if (!directories) return opaque;
+  const scoped = directories.map(({ relative }) => normalizePath(prefix + relative));
+  if (scoped.length === 1) {
+    const directory = scoped[0]!;
+    return scope.ignores(directory) ? null : directory.slice(0, -1);
   }
-
-  try {
-    // Unlike stdout, warning paths are Git-root-relative even when the
-    // invocation runs in a project below the repository's root.
-    const options = gitFileListingOptions(repoDir);
-    const repoPrefix = execFileSync('git', ['rev-parse', '--show-prefix'], {
-      ...options, timeout: 5000,
-    }).replace(/\r?\n$/, '');
-    const scoped: string[] = [];
-    for (const directory of paths) {
-      if (!directory.startsWith(repoPrefix)) return opaque;
-      const rel = directory.slice(repoPrefix.length);
-      if (rel.slice(0, -1).split('/').some((part) => !part || part === '.' || part === '..')) return opaque;
-      scoped.push(normalizePath(prefix + rel));
-    }
-    if (scoped.length === 1) {
-      const directory = scoped[0]!;
-      return scope.ignores(directory) ? null : directory.slice(0, -1);
-    }
-    if (scoped.some((directory) => !scope.ignores(directory))) return opaque;
-
-    // Multiple lines could be one filename. Treat the parsed paths as candidates
-    // until Git repeats the same listing with only those directories excluded.
-    const pathspecs = [...new Set(paths)].map((directory) => `:(exclude,top,literal)${directory}`);
-    const retry = spawnSync('git', [...args, '--', '.', ...pathspecs], {
-      ...options,
-      env: {
-        ...process.env, LC_ALL: 'C', GIT_LITERAL_PATHSPECS: '0', GIT_GLOB_PATHSPECS: '0',
-        GIT_NOGLOB_PATHSPECS: '0', GIT_ICASE_PATHSPECS: '0',
-      },
-    });
-    if (!retry.error && retry.status === 0 && !retry.stderr && retry.stdout === stdout) return null;
-  } catch { /* no reliable path for this warning */ }
-  return opaque;
+  if (scoped.some((directory) => !scope.ignores(directory))) return opaque;
+  return sameGitListingWithoutDirectories(args, gitFileListingOptions(repoDir), directories.map(({ gitPath }) => gitPath), stdout)
+    ? null : opaque;
 }
 
 /**
@@ -1659,7 +1667,7 @@ function isGitlinkEntry(entry: string): boolean {
  */
 function collectGitFiles(
   repoDir: string, prefix: string, files: Set<string>, embeddedRoots: Set<string>,
-  includeIgnored: Ignore | null, exclude: Ignore | null, gitlinks?: string[], diagnostics?: GitScanDiagnostics,
+  includeIgnored: Ignore | null, exclude: Ignore | null, opaqueGitRoots?: string[], diagnostics?: GitScanDiagnostics,
 ): void {
   // Tracked files. --recurse-submodules pulls in files from active submodules,
   // which the index would otherwise represent only as a commit pointer.
@@ -1700,7 +1708,7 @@ function collectGitFiles(
     const rel = entry.slice(tab + 1);
     if (isGitlinkEntry(entry)) {
       gitlinkRels.push(rel); // an unexpanded gitlink — recursed into below, not a source file itself
-      gitlinks?.push(normalizePath(prefix + rel));
+      opaqueGitRoots?.push(normalizePath(prefix + rel));
       continue;
     }
     if (entry[0] === 'S' && !fs.existsSync(path.join(repoDir, rel))) continue;
@@ -1723,7 +1731,11 @@ function collectGitFiles(
       // descend into default-ignored locations — an embedded repo inside
       // node_modules is an npm git-dependency, not project code.
       const full = normalizePath(prefix + rel);
-      if (exclude?.ignores(full)) continue;
+      if (exclude?.ignores(full)) {
+        // Source pruning does not make the Git listing complete for workspace manifests.
+        opaqueGitRoots?.push(full);
+        continue;
+      }
       const childDir = path.join(repoDir, rel);
       // A git worktree surfaces here as an opaque untracked dir too — skip it,
       // it's a duplicate working view of an already-indexed repo (#848).
@@ -1858,7 +1870,7 @@ function getGitVisibleFiles(
 
     const files = new Set<string>();
     const embeddedRoots = new Set<string>();
-    const gitlinks: string[] = [];
+    const opaqueGitRoots: string[] = [];
     const exclude = loadExcludeMatcher(rootDir);
     const diagnostics: GitScanDiagnostics | undefined = onIncomplete && {
       listingWarnings: [],
@@ -1866,7 +1878,7 @@ function getGitVisibleFiles(
       warningDirs: new Set<string>(),
       onIncomplete,
     };
-    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), exclude, gitlinks, diagnostics);
+    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), exclude, opaqueGitRoots, diagnostics);
     // Apply built-in default ignores uniformly — to tracked files too, since
     // committing a dependency/build dir doesn't make it project code. A
     // `.gitignore` negation (e.g. `!vendor/`) is the explicit opt-in. (issue #407)
@@ -1890,7 +1902,7 @@ function getGitVisibleFiles(
     // it with what the last walk found (see trustedManifestList).
     if (onManifestEvidence) {
       onManifestEvidence(manifestEvidence(rootDir, files, ignoredEntries!,
-        embeddedRoots.size === 0 && gitlinks.length === 0 && !fs.existsSync(path.join(gitRoot, '.gitmodules'))));
+        embeddedRoots.size === 0 && opaqueGitRoots.length === 0 && !fs.existsSync(path.join(gitRoot, '.gitmodules'))));
     }
     const visible = new Set([...files].filter((f) => !ig.ignores(f)));
     // Force-include first-party source the project whitelisted in
