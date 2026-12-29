@@ -259,6 +259,37 @@ test('inventory counts real calls per reported window and UNKNOWN covers an empt
   assert.equal(windowPopulation([])['initial-verification'].unknown, 'window never reported');
 });
 
+test('a FileHandle read in verification is counted and can receive the selected fault', () => {
+  const dir = cell();
+  const { root, script, env } = product(dir, {
+    mode: 'throw', window: 'initial-verification', at: 3, error: 'EIO', dir,
+  });
+  writeFileSync(script, `
+    const fs = require('node:fs');
+    const file = require('node:path').join(process.argv[2], 'a.txt');
+    const report = globalThis[Symbol.for('codegraph.harness.verification-window')];
+    (async () => {
+      report({ pid: process.pid, window: 'initial-verification', route: null, edge: 'start' });
+      const handle = await fs.promises.open(file, 'r');
+      try {
+        await handle.stat();
+        await handle.read(Buffer.alloc(1), 0, 1, 0);
+      } finally {
+        await handle.close();
+      }
+    })().catch(error => { console.error(error.code); process.exitCode = 1; });
+  `);
+  const result = spawnSync(process.execPath, [script, root], { env, encoding: 'utf8' });
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stderr.trim(), 'EIO');
+  const calls = lines(join(dir, `faults.${result.pid}.jsonl`)).filter(({ kind }) => kind === 'call');
+  assert.deepEqual(calls.filter(({ window }) => window === 'initial-verification')
+    .map(({ op, ordinal, injected }) => [op, ordinal, injected === true]), [
+    ['promises.open', 1, false], ['FileHandle.stat', 2, false],
+    ['FileHandle.read', 3, true], ['FileHandle.close', 4, false],
+  ]);
+});
+
 for (const error of ['EACCES', 'ELOOP', 'EIO', 'EMFILE', 'Error']) {
   test(`throw at ordinal 1 of each window injects ${error} from the child PID`, () => {
     for (const [window, route] of [['initial-verification'], ['late-revalidation', 'wal'], ['publication', 'wal']]) {
@@ -591,6 +622,62 @@ test('the read audit ties bounded bytes to the same open and through the recorde
   }
   fixture.inventory[3] = observed;
   fixture.inventory.push({ ...read, readIndex: 3 });
+  assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'src/a.ts');
+});
+
+test('the read audit counts FileHandle reads and checks their own byte receipts', () => {
+  const fixture = auditFixture();
+  const open = { ...fixture.inventory[0], op: 'promises.open', fileId: 1, fd: 12, sha256: undefined };
+  const read = { ...open, op: 'FileHandle.read', readIndex: 1, position: 0, bytesRead: 4 };
+  const eof = { ...read, readIndex: 2, position: 4, bytesRead: 0 };
+  const receipt = { ...eof, kind: 'content', throughReadIndex: 2, sha256: 'aa' };
+  fixture.inventory.splice(0, 1, open, read, eof, receipt);
+  assert.equal(auditReads(fixture).categories.tracked, 4);
+  fixture.inventory.push({ ...read, path: '/checkout/.untracked', fileId: 9 });
+  assert.throws(() => auditReads(fixture), (error) =>
+    isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === '.untracked');
+});
+
+test('a containment probe is covered by its exact witnessed detection operation', () => {
+  const fixture = auditFixture();
+  const operation = { op: 'kind', path: 'config/routes.rb', profile: 'detection' };
+  fixture.manifest.push({ op: operation, digest: 'missing-routes' });
+  fixture.trace.push({ ...operation, pid: 1, thread: 0, seq: 9, parent: null, recorded: true, digest: 'missing-routes' });
+  const probe = { kind: 'call', pid: 1, thread: 0, path: '/checkout/config/routes.rb', op: 'realpathSync', inputSeq: 9 };
+  fixture.inventory.push(probe);
+  assert.equal(auditReads(fixture).categories.traced, 2);
+  for (const misplaced of [{ ...probe, inputSeq: undefined }, { ...probe, inputSeq: 8 }, { ...probe, thread: 1 }]) {
+    fixture.inventory[fixture.inventory.length - 1] = misplaced;
+    assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'config/routes.rb');
+  }
+});
+
+test('a replay trace must still match the sealed answer', () => {
+  const fixture = auditFixture();
+  fixture.trace[0] = { ...fixture.trace[0], recorded: false, replayed: true };
+  assert.equal(auditReads(fixture).categories.traced, 1);
+  fixture.trace[0].digest = 'changed';
+  assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'package.json');
+});
+
+test('only the stamped metadata probe is outside the resolver witness population', () => {
+  const fixture = auditFixture();
+  const probe = { kind: 'call', pid: 1, thread: 0, path: '/checkout/tsconfig.json', op: 'statSync', inputSeq: 'standalone-config-stamp' };
+  fixture.inventory.push(probe);
+  assert.equal(auditReads(fixture).categories.allowed, 1);
+  for (const misplaced of [{ ...probe, inputSeq: undefined }, { ...probe, op: 'realpathSync' }]) {
+    fixture.inventory[fixture.inventory.length - 1] = misplaced;
+    assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'tsconfig.json');
+  }
+});
+
+test('a tracked path still requires its observed canonical target', () => {
+  const fixture = auditFixture();
+  fixture.snapshot.locations = { 'src/a.ts': 'src/a.ts' };
+  const record = { kind: 'call', pid: 1, thread: 0, path: '/checkout/src/a.ts', op: 'realpathSync', resolvedPath: '/checkout/src/a.ts' };
+  fixture.inventory.push(record);
+  assert.equal(auditReads(fixture).categories.tracked, 3);
+  record.resolvedPath = '/checkout/src/b.ts';
   assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'src/a.ts');
 });
 

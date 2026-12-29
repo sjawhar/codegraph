@@ -684,6 +684,8 @@ function auditBuild(scratch, cli, name, writeSnapshot, seeded = false) {
     inventory: records,
     trace: jsonLines(fixture, trace),
     manifest: fixture.manifestWitnesses(),
+    // This generation's private working database and witness spool are outputs.
+    exclude: ['.codegraph', `.codegraph-build-${fixture.generation}`],
   };
 }
 
@@ -736,8 +738,10 @@ async function readAudit(scratch, cli) {
     ...['lstat', 'stat', 'readFile', 'exists'].map((op) => ({
       path: '.git', op, reason: 'Inspect Git worktree metadata outside the indexed graph',
     })),
+    { path: '.gitmodules', op: 'exists', reason: 'Check Git submodule metadata for the fixture’s tracked-source snapshot' },
   ];
   fixture.evidence.audit.allow = allow;
+  fixture.evidence.audit.exclude = clean.exclude;
 
   try {
     const report = auditReads({ ...clean, allow });

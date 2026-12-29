@@ -6,7 +6,7 @@ import { test, expect } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { AMBIGUOUS_NAME_CEILING } from '../src/resolution/semantic-settings';
 import { holdLock } from '../src/shared/files';
-import { openSharedIndex } from '../src/shared/store';
+import { openSharedIndex, refusalMarkerPath } from '../src/shared/store';
 
 const cli = path.resolve('dist/bin/codegraph.js');
 const repo = 'github.com/example/shared-checkout';
@@ -142,11 +142,11 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     // Source builds do not bundle the native scorer. Open the same pair the CLI
     // verified and test the logical graph; the release harness also runs search.
     const descriptor = { root, repoDir, store, repository: { repo, defaultBranch: 'main', sourceClone: root } };
-    const readOverlay = (differences: number, present: boolean) => {
+    const readOverlay = (differences: number, present: boolean, refusal?: string) => {
       const { connection, status } = openSharedIndex(descriptor, 'verify');
       try {
         expect(status).toMatchObject({ state: 'ready', differences });
-        expect(status.refusal).toBeUndefined();
+        expect(status.refusal).toBe(refusal);
         expect(connection).not.toBeNull();
         const found = connection!.getDb().prepare('SELECT file_path FROM nodes WHERE name = ?').all('localOnlySymbol');
         expect(found).toEqual(present ? [{ file_path: 'added.ts' }] : []);
@@ -174,24 +174,34 @@ process.kill(process.pid, 'SIGKILL');
     const editBeforePublication = path.join(tmp, 'edit-before-publication.cjs');
     fs.writeFileSync(editBeforePublication, `
 const fs = require('node:fs');
-const append = fs.appendFileSync;
-fs.appendFileSync = (name, content, ...args) => {
-  if (name === process.env.CODEGRAPH_TRACE_SHARED_PHASES && String(content).includes('"phase":"publication"')) {
+globalThis[Symbol.for('codegraph.harness.verification-window')] = ({ window, edge }) => {
+  if (window === 'late-revalidation' && edge === 'start') {
     fs.writeFileSync('racing.ts', 'export function racing() { return 3; }');
   }
-  return append(name, content, ...args);
 };
 `);
     const raced = spawnSync(process.execPath, [cli, 'sync'], {
       cwd: root, encoding: 'utf8', timeout: 45_000, env: {
         ...environment(true), NODE_OPTIONS: `--require=${editBeforePublication}`,
-        CODEGRAPH_TRACE_SHARED_PHASES: path.join(tmp, 'raced-phases.jsonl'),
+        CODEGRAPH_HARNESS_FAULT: '{}',
       },
     });
     expect(raced.status).toBe(1);
-    expect(raced.stdout + raced.stderr).toContain('Checkout changed during overlay build: racing.ts');
-    readOverlay(1, false);
+    const raceReason = 'Checkout changed during overlay build: racing.ts';
+    expect(raced.stdout + raced.stderr).toContain(`needs-rebase: ${raceReason}`);
+    expect(fs.existsSync(refusalMarkerPath(overlayFile))).toBe(false);
+    readOverlay(1, false, raceReason);
+    const refused = run(true, 'query', 'sharedFixture', '--json');
+    expect(refused.status, refused.stderr).toBe(1);
+    expect(refused.stdout).toBe('');
+    expect(refused.stderr).toContain(raceReason);
     fs.unlinkSync(path.join(root, 'racing.ts'));
+    const heldAddition = path.join(tmp, 'added.ts');
+    fs.renameSync(added, heldAddition);
+    const recovered = run(true, 'sync');
+    expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
+    readOverlay(1, false);
+    fs.renameSync(heldAddition, added);
     const killBeforePublish = path.join(tmp, 'kill-before-publish.cjs');
     fs.writeFileSync(killBeforePublish, `
 const fs = require('node:fs');

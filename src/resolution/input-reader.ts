@@ -54,6 +54,7 @@ interface ReaderOptions {
   verifyText?: (file: string, bytes: Buffer | null, size?: number) => boolean;
   observe?: (operation: InputOperation, answer: unknown) => void;
   trace?: boolean;
+  replayed?: true;
 }
 
 interface ReaderState {
@@ -65,6 +66,17 @@ interface ReaderState {
 }
 const readerState = new WeakMap<InputReader, ReaderState>();
 let sequence = 0;
+
+const HARNESS_INPUT_OPERATION = Symbol.for('codegraph.harness.input-operation');
+type HarnessInputOperation = <T>(scope: number | string, run: () => T) => T;
+
+function withInputOperation<T>(scope: number | string, run: () => T): T {
+  const hook = (globalThis as Record<symbol, unknown>)[HARNESS_INPUT_OPERATION];
+  if (typeof hook !== 'function') return run();
+  // The read-audit preload installs a synchronous wrapper at this symbol.
+  const runScoped = hook as HarnessInputOperation;
+  return runScoped(scope, run);
+}
 
 export function csharpProjectFileNames(reader: InputReader, directory: string): string[] {
   return reader.list(directory, { entries: 'any' }).filter(name => /\.(?:csproj|props)$/i.test(name));
@@ -206,6 +218,9 @@ export function createInputReader(root: string, record?: InputRecorder, options:
   const trace = options.trace === false ? undefined : process.env.CODEGRAPH_INPUT_TRACE;
   const state: { discovery?: ManifestDiscovery | null } = {};
   const probe = options.probe ?? (<T>(_op: InputOperation, read: () => T) => read());
+  // The replay barrier and trace writes stay outside the filesystem scope.
+  const probeRead = <T>(operation: InputOperation, seq: number, read: () => T): T =>
+    probe(operation, seq === 0 ? read : () => withInputOperation(seq, read));
   const filename = (relative: string, profile: ReadProfile) => profile === 'detection'
     ? validatePathWithinRoot(root, relative, { readOnly: true })
     : path.resolve(root, relative);
@@ -220,7 +235,8 @@ export function createInputReader(root: string, record?: InputRecorder, options:
         if (trace) {
           const bytesDigest = Buffer.isBuffer(answer) ? createHash('sha256').update(answer).digest('hex') : undefined;
           fs.appendFileSync(trace, JSON.stringify({
-            pid: process.pid, thread: threadId, threadId, seq, ...operation, digest, parent, recorded, bytesDigest,
+            pid: process.pid, thread: threadId, threadId, seq, ...operation, digest, parent, recorded,
+            replayed: options.replayed, bytesDigest,
           }) + '\n');
         }
       }
@@ -231,7 +247,7 @@ export function createInputReader(root: string, record?: InputRecorder, options:
       const operation: InputOperation = { op: 'readText', path: relativePath(relative), profile: opts.profile ?? profile };
       if (opts.maxBytes !== undefined) operation.maxBytes = opts.maxBytes;
       const seq = trace ? ++sequence : 0;
-      const read = probe(operation, () => {
+      const read = probeRead(operation, seq, () => {
         const full = filename(operation.path, operation.profile);
         return full === null ? { bytes: null } : readTextBytes(full, operation.maxBytes);
       });
@@ -246,7 +262,7 @@ export function createInputReader(root: string, record?: InputRecorder, options:
         profile: opts?.profile ?? profile,
       };
       const seq = trace ? ++sequence : 0;
-      const answer = probe(operation, (): InputKind => {
+      const answer = probeRead(operation, seq, (): InputKind => {
         const relative = checkoutAbsolute ? lexicalPathWithinRoot(root, operation.path) : operation.path;
         if (relative === null) return 'absent';
         const full = filename(relative, operation.profile);
@@ -272,7 +288,7 @@ export function createInputReader(root: string, record?: InputRecorder, options:
           ...(opts.dot === undefined ? {} : { dot: opts.dot }),
         };
         const seq = trace ? ++sequence : 0;
-        const answer = probe(operation, () => {
+        const answer = probeRead(operation, seq, () => {
           const full = filename(operation.path, operation.profile);
           if (!full) return [];
           try {
@@ -308,13 +324,16 @@ export function createInputReader(root: string, record?: InputRecorder, options:
       read: text,
       kind,
       realPath(file) {
+        const seq = trace ? ++sequence : 0;
         let resolved: string | null = null;
-        try { resolved = fs.realpathSync(file); } catch { /* A missing or broken link has no target. */ }
+        try {
+          resolved = seq === 0 ? fs.realpathSync(file) : withInputOperation(seq, () => fs.realpathSync(file));
+        } catch { /* A missing or broken link has no target. */ }
         if (trace) {
           const digest = createHash('sha256').update(resolved === null ? 'absent' : JSON.stringify(relativePath(resolved))).digest('hex');
           fs.appendFileSync(trace, JSON.stringify({
-            pid: process.pid, thread: threadId, threadId, seq: ++sequence,
-            op: 'realpath', path: relativePath(file), profile, digest, parent, recorded: false,
+            pid: process.pid, thread: threadId, threadId, seq,
+            op: 'realpath', path: relativePath(file), profile, digest, parent, recorded: false, replayed: options.replayed,
           }) + '\n');
         }
         return resolved;
@@ -355,7 +374,7 @@ export function observeInputText(input: InputReader, observe: (file: string, ans
 }
 
 export function replayInput(root: string, witness: InputWitness): boolean {
-  const reader = createInputReader(root, undefined, { trace: false });
+  const reader = createInputReader(root, undefined, { replayed: true });
   const operation = witness.op;
   let answer: unknown;
   switch (operation.op) {
@@ -412,6 +431,6 @@ export function contextReads(input: InputReader, options: ContextReadOptions = {
 
 /** Stat stamps for standalone invalidation, separate from the recorded resolver answers. */
 export function inputStat(file: string): fs.Stats | undefined {
-  try { return fs.statSync(file, { throwIfNoEntry: false }); }
+  try { return withInputOperation('standalone-config-stamp', () => fs.statSync(file, { throwIfNoEntry: false })); }
   catch { return undefined; }
 }

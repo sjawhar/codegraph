@@ -28,6 +28,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { isUtf8 } = require('node:buffer');
 const { DatabaseSync } = require('node:sqlite');
 const { isProxy } = require('node:util/types');
 const { fileURLToPath } = require('node:url');
@@ -124,6 +125,15 @@ function installPlan(plan) {
   };
   const write = (record) => {
     if (log) quietly(() => original.appendFileSync(log, `${JSON.stringify({ pid: process.pid, thread, ...record, t: Date.now() })}\n`));
+  };
+
+  // Resolver probes call this around synchronous operations, including nested
+  // probes. Capture scope at call entry so it cannot change before logging.
+  let inputSeq;
+  globalThis[Symbol.for('codegraph.harness.input-operation')] = (seq, run) => {
+    const previous = inputSeq;
+    inputSeq = Number.isSafeInteger(seq) || seq === 'standalone-config-stamp' ? seq : undefined;
+    try { return run(); } finally { inputSeq = previous; }
   };
 
   // The current window lives in shared memory so worker records carry the
@@ -229,35 +239,57 @@ function installPlan(plan) {
     return typeof encoding === 'string' && /^utf-?8$/i.test(encoding);
   }
 
-  // Audit synchronous descriptors opened by this thread. Internal opens,
-  // FileHandles and descriptors passed from another thread have no identity
-  // here. Each open gets a new ID even when the OS reuses the same number.
+  // Each open gets a new ID even when the OS reuses the descriptor number.
   const descriptors = new Map();
   let nextFileId = 0;
 
-  function boundedDigest(file, call, args, count) {
-    call.readIndex = ++file.readIndex;
-    file.fresh = false;
+  function openedFile(call, fd) {
+    const file = { path: call.path, fileId: ++nextFileId, cursor: 0, readIndex: 0, bounded: { nextPosition: 0 } };
+    Object.assign(call, { fd, fileId: file.fileId });
+    return file;
+  }
+
+  function forgetReadPosition(file) {
+    file.cursor = undefined;
+    file.bounded = undefined;
+  }
+
+  function boundedDigest(file, call, count, [buffer, offset, length, requestedPosition]) {
     if (count !== undefined) call.bytesRead = count;
-    // A zero-length request can return zero without reaching EOF.
-    const [, buffer, offset, length, position] = args;
-    const positioned = Buffer.isBuffer(buffer) && Number.isSafeInteger(offset) && offset >= 0 &&
-      Number.isSafeInteger(length) && length > 0 && Number.isSafeInteger(position) && position >= 0;
-    if (positioned) call.position = position;
+    const implicit = requestedPosition == null;
+    const position = implicit ? file.cursor : requestedPosition;
+    // A request for zero bytes cannot certify EOF.
+    if (!Buffer.isBuffer(buffer) || !Number.isSafeInteger(offset) || offset < 0 ||
+        !Number.isSafeInteger(length) || length <= 0 || !Number.isSafeInteger(position) || position < 0 ||
+        !Number.isSafeInteger(count) || count < 0 || count > length || offset + count > buffer.length) {
+      forgetReadPosition(file);
+      return undefined;
+    }
+    call.position = position;
+    call.requestedLength = length;
+    if (implicit) file.cursor += count;
+    const chunk = count > 0 ? buffer.subarray(offset, offset + count) : undefined;
+    if (chunk) call.chunkSha256 = createHash('sha256').update(chunk).digest('hex');
 
     const bounded = file.bounded;
-    if (!positioned || count === undefined || !bounded || position !== bounded.nextPosition) {
+    if (!bounded || position !== bounded.nextPosition) {
       file.bounded = undefined;
       return undefined;
     }
     bounded.hash ??= createHash('sha256');
-    if (count === 0) {
+    if (!chunk) {
       file.bounded = undefined;
       return bounded.hash.digest('hex');
     }
-    bounded.hash.update(buffer.subarray(offset, offset + count));
+    bounded.hash.update(chunk);
     bounded.nextPosition += count;
     return undefined;
+  }
+
+  function writeContent(call, sha256) {
+    if (sha256 === undefined) return;
+    const { op, path, fd, fileId, readIndex, window, route, publish, inputSeq } = call;
+    write({ kind: 'content', op, path, fd, fileId, throughReadIndex: readIndex, sha256, window, route, publish, inputSeq });
   }
 
   // Each call is decided before it runs: count, maybe pause, maybe fail, and
@@ -267,7 +299,7 @@ function installPlan(plan) {
   function enter(op, target, options) {
     if (internal || depth > 0 || (target.path !== undefined && excluded.has(target.path))) return null;
     const state = current();
-    const call = { kind: 'call', ...state, op, ...target };
+    const call = { kind: 'call', ...state, op, ...target, inputSeq };
     if (main) Object.assign(call, ordinalFor(state));
     else Object.assign(call, { ordinal: null, routeOrdinal: null });
     let inject = false;
@@ -280,6 +312,11 @@ function installPlan(plan) {
   }
   function finish(entry, threw, value) {
     if (!entry) return;
+    const { call } = entry;
+    if (!threw && /^(?:promises\.)?realpath(?:Sync)?(?:\.native)?$/.test(call.op)) {
+      if (typeof value === 'string') call.resolvedPath = value;
+      else if (Buffer.isBuffer(value) && isUtf8(value)) call.resolvedPath = value.toString('utf8');
+    }
     // A decoded UTF-8 string can stand for the input bytes only if decoding
     // did not replace anything. Buffer results already hold the input bytes.
     const sha256 = !threw && readFileOp.test(entry.call.op) &&
@@ -292,33 +329,24 @@ function installPlan(plan) {
     if (!entry) return;
     const { call } = entry;
     if (log && call.op === 'openSync' && !threw && call.path !== undefined) {
-      descriptors.set(value, {
-        path: call.path, fileId: ++nextFileId, fresh: true, readIndex: 0, bounded: { nextPosition: 0 },
-      });
-      call.fd = value;
+      descriptors.set(value, openedFile(call, value));
     }
     const file = descriptors.get(call.fd);
     if (file) Object.assign(call, { path: file.path, fileId: file.fileId });
 
     let content;
     if (call.op === 'readSync' && file) {
-      content = boundedDigest(file, call, args, threw ? undefined : value);
+      call.readIndex = ++file.readIndex;
+      content = boundedDigest(file, call, threw ? undefined : value, args.slice(1));
     } else if (call.op === 'closeSync') {
       if (!entry.inject) descriptors.delete(call.fd);
     } else if (call.fd !== undefined && call.op !== 'openSync') {
-      // A descriptor readFileSync is relative to the current cursor. A
-      // fresh open with only fstatSync calls in between starts at zero.
-      if (call.op === 'readFileSync' && (!file?.fresh || !Buffer.isBuffer(value))) value = undefined;
-      if (file && (call.op !== 'fstatSync' || threw || !value?.isFile())) {
-        file.fresh = false;
-        file.bounded = undefined;
-      }
+      // A descriptor readFileSync starts at the current file position.
+      if (call.op === 'readFileSync' && file?.cursor !== 0) value = undefined;
+      if (file && (call.op !== 'fstatSync' || threw || !value?.isFile())) forgetReadPosition(file);
     }
     finish(entry, threw, value);
-    if (content !== undefined) {
-      const { op, path, fd, fileId, readIndex, window, route, publish } = call;
-      write({ kind: 'content', op, path, fd, fileId, throughReadIndex: readIndex, sha256: content, window, route, publish });
-    }
+    writeContent(call, content);
   }
 
   function wrapSync(owner, name, op) {
@@ -358,10 +386,7 @@ function installPlan(plan) {
       const file = entry && descriptors.get(entry.call.fd);
       if (file) {
         if (op === 'close') descriptors.delete(entry.call.fd);
-        else if (op !== 'fstat') {
-          file.fresh = false;
-          file.bounded = undefined;
-        }
+        else if (op !== 'fstat') forgetReadPosition(file);
       }
       if (callback) {
         args[last] = function (error, ...rest) {
@@ -382,6 +407,53 @@ function installPlan(plan) {
     return Object.assign(wrapped, fn);
   }
 
+  // FileHandle methods in readBoundedSource bypass the exported fs wrappers,
+  // so enter the same ordinal and byte-observation paths on these instances.
+  function observeFileHandle(handle, openCall) {
+    const fd = handle.fd;
+    const file = openedFile(openCall, fd);
+    file.cursor = undefined; // Only positional FileHandle reads are observed.
+    let pendingReads = 0;
+    let overlappingReads = false;
+    for (const name of ['stat', 'read', 'close']) {
+      const method = handle[name];
+      handle[name] = function (...args) {
+        if (this !== handle) return method.apply(this, args);
+        const entry = enter(`FileHandle.${name}`, { path: file.path, fd, fileId: file.fileId });
+        if (!entry) return method.apply(this, args);
+        const { call } = entry;
+        if (name === 'read') {
+          call.readIndex = ++file.readIndex;
+          if (++pendingReads > 1) overlappingReads = true;
+        }
+        function settled(threw, value) {
+          let content;
+          if (name === 'read') {
+            pendingReads--;
+            if (threw || overlappingReads || value?.buffer !== args[0]) {
+              if (value !== undefined) call.bytesRead = value.bytesRead;
+              forgetReadPosition(file);
+            } else {
+              content = boundedDigest(file, call, value.bytesRead, args);
+            }
+          } else if (name === 'close' || threw || !value?.isFile()) {
+            forgetReadPosition(file);
+          }
+          finish(entry, threw);
+          writeContent(call, content);
+        }
+        if (entry.inject) {
+          settled(true);
+          return Promise.reject(faultError(call.op, call.path));
+        }
+        let pending;
+        try { pending = method.apply(this, args); } catch (error) { settled(true); throw error; }
+        return pending.then((value) => { settled(false, value); return value; },
+          (error) => { settled(true); throw error; });
+      };
+    }
+  }
+
   function wrapPromise(owner, name, op) {
     const fn = owner[name];
     return Object.assign(function (...args) {
@@ -391,8 +463,11 @@ function installPlan(plan) {
       let pending;
       try { pending = fn.apply(this, args); } catch (error) { finish(entry, true); throw error; } finally { depth--; }
       if (!pending || typeof pending.then !== 'function') { finish(entry, false, pending); return pending; }
-      return pending.then((value) => { finish(entry, false, value); return value; },
-        (error) => { finish(entry, true); throw error; });
+      return pending.then((value) => {
+        if (op === 'promises.open' && entry?.call.path !== undefined) observeFileHandle(value, entry.call);
+        finish(entry, false, value);
+        return value;
+      }, (error) => { finish(entry, true); throw error; });
     }, fn);
   }
 

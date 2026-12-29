@@ -19,7 +19,7 @@ import { openSharedIndex, overlayPath, readRefusalMarker, refusalMarkerPath } fr
 const repo = 'github.com/example/verification-pending';
 const pendingReason = 'verification did not finish';
 const original = 'export function staleAnchor() { return 9; }\n';
-const resolverReason = 'Resolver input differs from the base: src/installed-import.ts (fixture-tokenlib)';
+const resolverReason = 'input derived src/installed-import.ts';
 const unprivileged = process.platform !== 'win32' && process.getuid?.() !== 0;
 const temporary: string[] = [];
 

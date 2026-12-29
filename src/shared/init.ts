@@ -155,10 +155,10 @@ function verifyPublicationInputs(
   const current = snapshot(root);
   const changed = firstDifferentInput(delta.snapshot.inputs, current.inputs);
   stop();
-  if (changed !== undefined) throw new Error(`Checkout changed during overlay build: ${changed}`);
+  if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout changed during overlay build: ${changed}`);
   if (replayPaths && (replayPaths.length !== current.sourcePaths.length ||
       replayPaths.some((file, index) => file !== current.sourcePaths[index]))) {
-    throw new Error('Checkout changed during overlay build: source discovery order');
+    throw new SharedIndexError('needs-rebase', 'Checkout changed during overlay build: source discovery order');
   }
 }
 

@@ -6,13 +6,13 @@ import CodeGraph from '../index';
 import { createDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
-import { PROJECT_CONFIG_FILENAME } from '../project-config';
+import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
 import { checkoutOrigin, git, readSharedConfig } from './config';
 import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './files';
 import { admitSourceReads, firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
-import { createInputReader, replayInput } from '../resolution/input-reader';
+import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 
@@ -92,14 +92,19 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
     const buildState = getCodeGraphDir(source);
     const workingDb = getDatabasePath(source);
     let ownsBuildState = false;
+    let releaseConfig: (() => void) | undefined;
     try {
       fs.mkdirSync(buildState, { mode: 0o700 });
       ownsBuildState = true;
+      // The indexer and both snapshots must consume the same witnessed configuration.
+      const configInputs: InputWitness[] = [];
+      const configText = createInputReader(source, witness => { configInputs.push(witness); }).readText(PROJECT_CONFIG_FILENAME);
+      releaseConfig = useSealedProjectConfig(source, configText);
       const before = snapshot(source);
       prepareInputRecording(buildState, before.inputs);
       process.env[RECORD_SHARED_INPUTS] = '1';
       const recording = openInputRecording(source, admitSourceReads)!;
-      createInputReader(source, recording.record, { verifyText: recording.verifyText }).readText(PROJECT_CONFIG_FILENAME);
+      for (const witness of configInputs) recording.record(witness);
       const supervision = installCommandSupervision('init', { progressPaths: [workingDb, `${workingDb}-wal`] });
       try {
         const graph = await CodeGraph.init(source);
@@ -159,6 +164,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       atomicWrite(path.join(repoDir, 'newest'), `${generation}\n`);
       return manifest;
     } finally {
+      releaseConfig?.();
       if (dirSetting === undefined) delete process.env.CODEGRAPH_DIR;
       else process.env.CODEGRAPH_DIR = dirSetting;
       if (recordingSetting === undefined) delete process.env[RECORD_SHARED_INPUTS];

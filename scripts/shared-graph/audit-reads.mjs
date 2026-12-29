@@ -21,7 +21,7 @@
 // Exit 0 pass, 1 UNRECORDED_READ, 2 UNKNOWN.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -43,13 +43,14 @@ const TRACE_OPS = {
   list: new Set(['list', 'readdir']),
 };
 
-const baseOp = (op) => op.replace(/^promises\./, '').replace(/\.native$/, '').replace(/Sync$/, '');
+const baseOp = (op) => op === 'FileHandle.stat' ? 'fstat'
+  : op.replace(/^(?:promises|FileHandle)\./, '').replace(/\.native$/, '').replace(/Sync$/, '');
 
 // A witness is the whole operation descriptor and its digest, not a path. A
 // different operation at the same path, or the same operation with another
 // argument (a package name, a filter), is another witness. Trace bookkeeping
 // is not part of the descriptor.
-const TRACE_FIELDS = new Set(['pid', 'thread', 'threadId', 'seq', 'parent', 'recorded', 'digest', 'bytesDigest']);
+const TRACE_FIELDS = new Set(['pid', 'thread', 'threadId', 'seq', 'parent', 'recorded', 'replayed', 'digest', 'bytesDigest']);
 const descriptorOf = (entry) => Object.fromEntries(Object.entries(entry)
   .filter(([key, value]) => !TRACE_FIELDS.has(key) && value !== undefined));
 const canonical = (descriptor) => JSON.stringify(Object.entries(descriptor).sort(([a], [b]) => (a < b ? -1 : 1)));
@@ -67,6 +68,7 @@ export function auditReads({
   root, snapshot, inventory, trace, manifest, subjectWithoutTrace = false, allow = [], exclude = ['.codegraph'],
 }) {
   const absoluteRoot = resolve(root);
+  const relativePath = (path) => relative(absoluteRoot, path).split(sep).join('/') || '.';
   const files = snapshot?.files ?? {};
   const trackedDirs = new Set(['.']);
   for (const file of Object.keys(files)) {
@@ -90,6 +92,7 @@ export function auditReads({
     records.push(entry);
   }
   const witnessed = (entry) => {
+    if (entry.recorded !== true && entry.replayed !== true) return false;
     const key = witnessKey(descriptorOf(entry), entry.digest);
     return key !== null && witnesses.has(key);
   };
@@ -99,7 +102,7 @@ export function auditReads({
       if (seen.has(current)) return false;
       seen.add(current);
       if (current.parent === null || current.parent === undefined) {
-        return current !== entry && current.op === 'derived' && current.recorded === true && witnessed(current);
+        return current !== entry && current.op === 'derived' && witnessed(current);
       }
     }
     return false;
@@ -109,13 +112,17 @@ export function auditReads({
   const fileKey = (record) => JSON.stringify([record.pid, readerThread(record), record.fileId, record.path]);
   const fullReads = new Map();
   const boundedReads = new Map();
+  const initialReads = new Map();
   for (const record of inventory) {
-    if (record.fileId === undefined || typeof record.sha256 !== 'string') continue;
+    if (record.fileId === undefined) continue;
     const key = fileKey(record);
-    if (record.kind === 'content' && record.op === 'readSync' && Number.isSafeInteger(record.throughReadIndex)) {
+    if (record.kind === 'content' && baseOp(record.op) === 'read' && typeof record.sha256 === 'string' &&
+        Number.isSafeInteger(record.throughReadIndex)) {
       boundedReads.set(key, record);
-    } else if (record.kind === 'call' && baseOp(record.op) === 'readFile' && !record.threw) {
-      fullReads.set(key, record.sha256);
+    } else if (record.kind === 'call' && !record.threw) {
+      if (baseOp(record.op) === 'readFile' && typeof record.sha256 === 'string') fullReads.set(key, record.sha256);
+      if (baseOp(record.op) === 'read' && record.readIndex === 1 && record.position === 0 &&
+          typeof record.chunkSha256 === 'string') initialReads.set(key, record.chunkSha256);
     }
   }
 
@@ -125,9 +132,9 @@ export function auditReads({
     const receipt = boundedReads.get(key);
     if (op === 'read') {
       return receipt && Number.isSafeInteger(record.readIndex) && record.readIndex <= receipt.throughReadIndex
-        ? receipt.sha256 : undefined;
+        ? receipt.sha256 : record.position === 0 ? record.chunkSha256 : undefined;
     }
-    if (op === 'open' || op === 'fstat') return fullReads.get(key) ?? receipt?.sha256;
+    if (op === 'open' || op === 'fstat') return fullReads.get(key) ?? receipt?.sha256 ?? initialReads.get(key);
     return record.sha256;
   }
 
@@ -158,21 +165,38 @@ export function auditReads({
       continue;
     }
     if ((trackedFile && kind === 'content' && observed !== undefined && observed === files[path]) ||
-        (kind === 'kind' && (trackedFile || trackedDirs.has(path)))) {
+        (kind === 'kind' && (trackedFile || trackedDirs.has(path))) ||
+        (op === 'realpath' && typeof record.resolvedPath === 'string' &&
+          snapshot?.locations?.[path] === relativePath(record.resolvedPath))) {
       categories.tracked++;
       continue;
     }
-    const reads = traceByPath.get(traceKey(record, path)) ?? [];
-    const matches = reads.filter((entry) => TRACE_OPS[kind].has(entry.op) &&
-      (kind !== 'content' || (observed === undefined
+    const scoped = Number.isSafeInteger(record.inputSeq);
+    const reads = scoped ? [traceBySeq.get(traceKey(record, record.inputSeq))].filter(Boolean)
+      : traceByPath.get(traceKey(record, path)) ?? [];
+    const matches = reads.filter((entry) => {
+      if (entry.path !== path) return false;
+      if (kind === 'location') {
+        // Detection's containment probe is part of its read, list or kind answer.
+        return op === 'realpath' && (entry.op === 'realpath' ||
+          (scoped && entry.profile === 'detection' && ['readText', 'kind', 'list'].includes(entry.op)));
+      }
+      return TRACE_OPS[kind].has(entry.op) && (kind !== 'content' || (observed === undefined
         ? record.threw === true && entry.bytesDigest === undefined
-        : entry.bytesDigest === observed)));
-    if (matches.some((entry) => entry.parent == null && entry.recorded === true && witnessed(entry))) {
+        : entry.bytesDigest === observed));
+    });
+    if (matches.some((entry) => entry.parent == null && witnessed(entry))) {
       categories.traced++;
       continue;
     }
     if (matches.some(ancestorWitnessed)) {
       categories.nested++;
+      continue;
+    }
+    // These stats seed the standalone invalidation cache and do not supply a
+    // resolver answer. The boundary tags the stat call itself.
+    if (op === 'stat' && record.inputSeq === 'standalone-config-stamp') {
+      categories.allowed++;
       continue;
     }
     if (allow.some((entry) => entry.path === path && (entry.op === undefined || entry.op === op))) {
@@ -215,14 +239,17 @@ function readManifest(path) {
 export function writeSnapshot(root, out) {
   const list = execFileSync('git', ['-C', root, 'ls-files', '-z', '--cached'], { encoding: 'buffer' });
   const files = {};
+  const locations = {};
+  const absoluteRoot = realpathSync(root);
   for (const path of list.toString('utf8').split('\0').filter(Boolean).sort()) {
     try {
       files[path] = createHash('sha256').update(readFileSync(join(root, path))).digest('hex');
+      locations[path] = relative(absoluteRoot, realpathSync(join(root, path))).split(sep).join('/') || '.';
     } catch (error) {
       if (error.code !== 'ENOENT' && error.code !== 'EISDIR') throw error;
     }
   }
-  writeFileSync(out, `${JSON.stringify({ root: resolve(root), files }, null, 2)}\n`);
+  writeFileSync(out, `${JSON.stringify({ root: absoluteRoot, files, locations }, null, 2)}\n`);
   return Object.keys(files).length;
 }
 

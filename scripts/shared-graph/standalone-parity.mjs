@@ -27,8 +27,10 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { CheckFailure, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
+import { CheckFailure, defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
+
+const standaloneReadBytes = defineCheck('standalone.read-bytes', 'BYTE_MISMATCH');
 
 const UPDATED_AT = new Set(['raw', 'project', 'fork']);
 
@@ -44,20 +46,20 @@ const isQueryJson = (args) => args[0] === 'query' && args.includes('--json');
 export function compareReadStreams(a, b, { label, updatedAt = 'raw' }) {
   if (!UPDATED_AT.has(updatedAt)) throw new TypeError(`Unknown updatedAt rule: ${updatedAt}`);
   const subject = label;
-  if (a.status !== b.status) throw new CheckFailure('BYTE_MISMATCH', { subject }, `${label}: exit ${a.status} against ${b.status}`);
-  if (!Buffer.from(a.stderr).equals(Buffer.from(b.stderr))) throw new CheckFailure('BYTE_MISMATCH', { subject }, `${label}: stderr differs`);
+  if (a.status !== b.status) throw standaloneReadBytes.fail({ subject }, `${label}: exit ${a.status} against ${b.status}`);
+  if (!Buffer.from(a.stderr).equals(Buffer.from(b.stderr))) throw standaloneReadBytes.fail({ subject }, `${label}: stderr differs`);
   const [left, right] = [Buffer.from(a.stdout), Buffer.from(b.stdout)];
   if (updatedAt === 'fork') {
     try {
       compareForkPatchedQueryJson(right, left);
     } catch (error) {
-      if (isCheckFailure(error, 'BYTE_MISMATCH')) throw new CheckFailure('BYTE_MISMATCH', { subject }, `${label}: ${error.message}`);
+      if (isCheckFailure(error, 'BYTE_MISMATCH')) throw standaloneReadBytes.fail({ subject }, `${label}: ${error.message}`);
       throw error;
     }
     return;
   }
   const projected = updatedAt === 'project' ? [removeNodeUpdatedAt(left), removeNodeUpdatedAt(right)] : [left, right];
-  if (!projected[0].equals(projected[1])) throw new CheckFailure('BYTE_MISMATCH', { subject }, `${label}: stdout differs`);
+  if (!projected[0].equals(projected[1])) throw standaloneReadBytes.fail({ subject }, `${label}: stdout differs`);
 }
 
 // ---------------------------------------------------------------------------
@@ -313,7 +315,8 @@ function negativeControls(tools, arms, checkout, out, options, base, candidate) 
   controls.push('graph comparison reported one removed call edge');
   const callers = base.answers.find(({ args }) => args[0] === 'callers');
   const changed = { ...callers, stdout: Buffer.from(callers.stdout.toString().replace('fixtureCaller', 'fixtureCallex')) };
-  expectCheckFailure(() => compareReadStreams(callers, changed, { label: 'control', updatedAt: 'raw' }), 'BYTE_MISMATCH');
+  expectCheckFailure(() => compareReadStreams(callers, changed, { label: 'control', updatedAt: 'raw' }),
+    'BYTE_MISMATCH', { check: 'standalone.read-bytes' });
   controls.push('read comparison reported one changed byte');
   return controls;
 }
