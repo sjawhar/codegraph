@@ -80,7 +80,7 @@ import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_D
 import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
-import { sharedCheckout as findSharedCheckout, type SharedCheckout } from '../shared/config';
+import { recheckBuildAdmission, sharedCheckout as findSharedCheckout, type SharedCheckout } from '../shared/config';
 import { engine, engineHash } from '../shared/engine-id';
 import { isPerCheckoutGraph } from '../shared/read-provenance';
 import type { SharedIndex } from '../shared/store';
@@ -284,6 +284,12 @@ function sharedCheckout(location: string, refresh: 'never' | 'missing' | 'always
   }
   if (cached.checkout) sharedCheckouts.set(cached.checkout.root, cached);
   return cached.checkout;
+}
+
+function sharedCheckoutForBuild(location: string, repeat = false): SharedCheckout | null {
+  // An interactive rerun gets a new admission decision, including its own refresh.
+  const checkout = repeat ? findSharedCheckout(location, { refresh: true }) : sharedCheckout(location, 'always');
+  return checkout ?? recheckBuildAdmission(location);
 }
 
 /**
@@ -744,7 +750,7 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
 async function offerIndexIgnoredRepos(
   clack: typeof import('@clack/prompts'),
   projectPath: string,
-  reindex: () => Promise<IndexResult>,
+  reindex: () => Promise<IndexResult | undefined>,
   opts: { interactive: boolean },
 ): Promise<IndexResult | undefined> {
   let repos: string[];
@@ -803,7 +809,7 @@ async function offerIndexIgnoredRepos(
   clack.log.success(`Added ${formatNumber(added)} ${added === 1 ? 'entry' : 'entries'} to ${PROJECT_CONFIG_FILENAME} ${getGlyphs().dash} re-indexing…`);
 
   const result = await reindex();
-  printIndexResult(clack, result, projectPath);
+  if (result) printIndexResult(clack, result, projectPath);
   return result;
 }
 
@@ -949,6 +955,12 @@ async function runInit(
 
   clack.intro('Initializing CodeGraph');
   let shared: SharedCheckout | null = null;
+  const initOnSharedBase = async (checkout: SharedCheckout): Promise<void> => {
+    shared = checkout;
+    const { initShared } = await import('../shared/init');
+    const generation = initShared(checkout, options);
+    clack.log.success(`Ready on shared base ${generation}`);
+  };
 
   try {
     // Refuse to index your home directory / a filesystem root — it pulls in
@@ -963,11 +975,9 @@ async function runInit(
       return;
     }
 
-    shared = sharedCheckout(projectPath, 'always');
-    if (shared) {
-      const { initShared } = await import('../shared/init');
-      const generation = initShared(shared, options);
-      clack.log.success(`Ready on shared base ${generation}`);
+    const checkout = sharedCheckoutForBuild(projectPath);
+    if (checkout) {
+      await initOnSharedBase(checkout);
       clack.outro('');
       return;
     }
@@ -1060,7 +1070,12 @@ async function runInit(
     // Under --yes the offer prints its one-line opt-in snippet instead of
     // prompting (same as a non-TTY run).
     if (result.nodesCreated === 0) {
-      await offerIndexIgnoredRepos(clack, projectPath, runIndex, { interactive: !options.yes });
+      await offerIndexIgnoredRepos(clack, projectPath, async () => {
+        const checkout = sharedCheckoutForBuild(projectPath, true);
+        if (!checkout) return runIndex();
+        await initOnSharedBase(checkout);
+        return undefined;
+      }, { interactive: !options.yes });
     }
 
     try {
@@ -1214,11 +1229,14 @@ program
         process.exit(1);
       }
 
-      const shared = sharedCheckout(projectPath, 'always');
-      if (shared) {
+      const initOnSharedBase = async (checkout: SharedCheckout): Promise<void> => {
         const { initShared } = await import('../shared/init');
-        const generation = initShared(shared, options);
+        const generation = initShared(checkout, options);
         if (!options.quiet) success(`Ready on shared base ${generation}`);
+      };
+      const shared = sharedCheckoutForBuild(projectPath);
+      if (shared) {
+        await initOnSharedBase(shared);
         return;
       }
 
@@ -1303,7 +1321,12 @@ program
             // name them and offer to opt in instead of a silent 0-node result (#1156).
             let finalResult = result;
             if (result.nodesCreated === 0) {
-              finalResult = (await offerIndexIgnoredRepos(clack, projectPath, renderIndex, { interactive: true })) ?? result;
+              finalResult = (await offerIndexIgnoredRepos(clack, projectPath, async () => {
+                const checkout = sharedCheckoutForBuild(projectPath, true);
+                if (!checkout) return renderIndex();
+                await initOnSharedBase(checkout);
+                return undefined;
+              }, { interactive: true })) ?? result;
             }
 
             if (!finalResult.success) {
@@ -1341,10 +1364,11 @@ program
   .description('Sync changes since last index')
   .option('-q, --quiet', 'Suppress output (for git hooks)')
   .action(async (pathArg: string | undefined, options: { quiet?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg, true);
-    const shared = sharedCheckout(projectPath, 'always');
+    let shared: SharedCheckout | null = null;
 
     try {
+      const projectPath = resolveProjectPath(pathArg, true);
+      shared = sharedCheckoutForBuild(projectPath);
       if (shared) {
         const { syncShared } = await import('../shared/init');
         const generation = syncShared(shared);
