@@ -329,30 +329,53 @@ fs.appendFileSync = function (file, data, ...args) {
     expect(JSON.parse(checked.stdout)).toHaveLength(251);
   });
 
-  it('aborts and leaves the trace incomplete when a parser worker cannot exit', () => {
+  it('aborts and leaves the trace incomplete when a parser worker cannot exit', async () => {
     const checkout = path.join(tempDir, 'checkout');
     fs.mkdirSync(checkout);
     fs.renameSync(path.join(tempDir, 'a.ts'), path.join(checkout, 'a.ts'));
     const trace = path.join(tempDir, 'init.parse');
     const blocked = path.join(tempDir, 'worker-blocked');
+    const terminationRequested = path.join(tempDir, 'termination-requested');
+    const helperLaunching = path.join(tempDir, 'helper-launching');
+    const helperExited = path.join(tempDir, 'helper-exited');
     const preload = path.join(tempDir, 'block-parser-exit.cjs');
     fs.writeFileSync(preload, `
 const fs = require('node:fs');
 const { Worker, parentPort } = require('node:worker_threads');
-const blocked = process.env.PARSER_TEST_BLOCKED;
+const {
+  PARSER_TEST_BLOCKED: blocked,
+  PARSER_TEST_TERMINATION: terminationRequested,
+  PARSER_TEST_HELPER_LAUNCH: helperLaunching,
+  PARSER_TEST_HELPER_EXIT: helperExited,
+} = process.env;
 if (parentPort) {
   parentPort.on('message', (message) => {
     if (message?.type !== 'block-parser-exit') return;
+    fs.writeFileSync(helperLaunching, '');
     // The helper writes the marker from inside the worker's synchronous call.
     // It exits when the CLI is gone, or after a bounded wait.
     require('node:child_process').spawnSync(process.execPath, ['-e', \`
-      const owner = process.ppid;
+      const fs = require('node:fs');
+      const [pid, blocked, exited] = process.argv.slice(1);
+      const owner = Number(pid);
+      process.on('exit', () => {
+        const pending = exited + '.tmp';
+        fs.writeFileSync(pending, 'exited');
+        fs.renameSync(pending, exited);
+      });
       const watch = setInterval(() => {
         try { process.kill(owner, 0); } catch { clearInterval(watch); }
       }, 25);
       setTimeout(() => clearInterval(watch), 45_000).unref();
-      require('node:fs').writeFileSync(process.argv[1], 'blocked');
-    \`, blocked], { env: { ...process.env, NODE_OPTIONS: '' }, stdio: 'ignore' });
+      fs.writeFileSync(blocked, 'blocked');
+    \`, String(process.pid), blocked, helperExited], {
+      cwd: require('node:os').tmpdir(),
+      // On Windows the helper must outlive the CLI's kill-on-close job.
+      detached: process.platform === 'win32',
+      windowsHide: true,
+      env: { ...process.env, NODE_OPTIONS: '' },
+      stdio: 'ignore',
+    });
   });
 } else {
   const terminate = Worker.prototype.terminate;
@@ -363,7 +386,9 @@ if (parentPort) {
     const watch = setInterval(() => {
       if (!fs.existsSync(blocked)) return;
       clearInterval(watch);
-      resolve(terminate.apply(this, args));
+      const exiting = terminate.apply(this, args);
+      fs.writeFileSync(terminationRequested, 'requested');
+      resolve(exiting);
     }, 5);
     return promise;
   };
@@ -384,12 +409,20 @@ if (parentPort) {
         CODEGRAPH_PARSE_WORKERS: '1',
         NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
         PARSER_TEST_BLOCKED: blocked,
+        PARSER_TEST_TERMINATION: terminationRequested,
+        PARSER_TEST_HELPER_LAUNCH: helperLaunching,
+        PARSER_TEST_HELPER_EXIT: helperExited,
       },
       timeout: 35_000,
       killSignal: 'SIGKILL',
     });
+    // Finish the helper's cleanup even if the CLI died before it signalled readiness.
+    if (fs.existsSync(helperLaunching)) {
+      await expect.poll(() => fs.existsSync(helperExited), { timeout: 5000 }).toBe(true);
+    }
     expect(fs.existsSync(blocked), result.stderr).toBe(true);
     expect(fs.readFileSync(blocked, 'utf8')).toBe('blocked');
+    expect(fs.readFileSync(terminationRequested, 'utf8')).toBe('requested');
     expect(result.error, result.stderr).toBeUndefined();
     expect(result.status ?? -1, result.stderr).not.toBe(0);
     if (process.platform !== 'win32') expect(result.signal).toBe('SIGKILL');
