@@ -192,7 +192,14 @@ export class ReferenceWitnesses {
         if (!parkingBase && property === 'goUnreadMethod' && goUnreadMethod) return goUnreadMethod;
         if (pythonLayout) {
           if (property === 'getPythonModuleLayout') return pythonLayout;
-          if (property === 'observePythonLookup') return this.observing ? observePythonLookup : undefined;
+          if (property === 'observePythonLookup') {
+            const upstream = view.observePythonLookup;
+            if (!upstream && !this.observing) return undefined;
+            return (...[method, args, answer]: Parameters<ObservePythonLookup>) => {
+              upstream?.(method, args, answer);
+              observePythonLookup(method, args, answer);
+            };
+          }
         }
         const key = property as keyof ResolutionContext;
         const fn = target[key];
@@ -200,7 +207,8 @@ export class ReferenceWitnesses {
         return (...args: never[]) => {
           // These forward through the current context; the leaf reads are
           // recorded there. Every other unknown capability fails closed.
-          if (key === 'rememberNode' || key === 'resolveImport' || key === 'resolveModuleFile') {
+          if (key === 'rememberNode' || key === 'resolveImport' || key === 'resolveModuleFile' ||
+              key === 'observeDependency' || key === 'captureDependencyMemo' || key === 'replayDependencyMemo') {
             return (fn as (...args: never[]) => unknown)(...args);
           }
           if (!Object.hasOwn(CONTEXT_PROBES, key) ||

@@ -186,6 +186,10 @@ export interface ResolutionContext {
   /** Share the exact Python layout while witnessing only the lookups an attempt makes. */
   getPythonModuleLayout?(): PythonModuleLayout;
   observePythonLookup?: ObservePythonLookup;
+  /** Internal semantic reads that take place above the graph context. */
+  observeDependency?(kind: string, key: string, empty?: boolean): void;
+  captureDependencyMemo?<T>(memo: object, key: string, read: () => T): T;
+  replayDependencyMemo?(memo: object, key: string): void;
   /** Get nodes by lowercase name (O(1) lookup for fuzzy matching) */
   getNodesByLowerName(lowerName: string): Node[];
   /**

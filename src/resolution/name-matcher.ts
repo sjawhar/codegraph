@@ -1455,7 +1455,12 @@ const PYTHON_NAME_SCANS = new WeakMap<ResolutionContext, Map<string, unknown>>()
 function pythonNameScan<T>(context: ResolutionContext, key: string, scan: () => T): T {
   let memo = PYTHON_NAME_SCANS.get(context);
   if (!memo) { memo = new Map(); PYTHON_NAME_SCANS.set(context, memo); }
-  if (!memo.has(key)) memo.set(key, scan());
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+  } else {
+    const answer = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, scan) : scan();
+    memo.set(key, answer);
+  }
   return memo.get(key) as T;
 }
 

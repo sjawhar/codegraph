@@ -304,6 +304,7 @@ function commonJsDefaultExport(filePath: string, context: ResolutionContext): { 
 }
 
 function getFileExportIndex(filePath: string, context: ResolutionContext): FileExportIndex {
+  context.observeDependency?.('graph-file', filePath);
   let perFile = fileExportIndexes.get(context);
   if (!perFile) {
     perFile = new Map();
@@ -396,7 +397,10 @@ export function isStatedDefaultExport(node: Node, context: ResolutionContext): b
 /** What this file exports as `name`: an exported declaration, else a local export clause's binding. */
 function exportedByName(filePath: string, idx: FileExportIndex, name: string, context: ResolutionContext): Node | undefined {
   const direct = idx.byName.get(name);
-  if (direct) return direct;
+  if (direct) {
+    context.observeDependency?.('export-name', JSON.stringify([filePath, name]), false);
+    return direct;
+  }
   if (idx.clauseAliases === undefined) {
     // Bind names introduced by a local export clause to their declarations, so
     // an importer asking for the renamed name gets the real symbol instead of
@@ -413,7 +417,13 @@ function exportedByName(filePath: string, idx: FileExportIndex, name: string, co
       }
     }
   }
-  return idx.clauseAliases.get(name);
+  const alias = idx.clauseAliases.get(name);
+  if (context.observeDependency) {
+    context.observeDependency('source', filePath);
+    context.observeDependency('graph-file', filePath);
+    context.observeDependency('export-name', JSON.stringify([filePath, name]), alias === undefined);
+  }
+  return alias;
 }
 
 /** Per context: an include path, by language → where the project's include directories find it. */
@@ -444,8 +454,13 @@ export function resolveImportPath(
   }
   const key = `${language}\0${fromFile}\0${importPath}`;
   const hit = memo.get(key);
-  if (hit !== undefined || memo.has(key)) return hit ?? null;
-  const resolved = resolveImportPathUncached(importPath, fromFile, language, context);
+  if (hit !== undefined || memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return hit ?? null;
+  }
+  const resolved = context.captureDependencyMemo
+    ? context.captureDependencyMemo(memo, key, () => resolveImportPathUncached(importPath, fromFile, language, context))
+    : resolveImportPathUncached(importPath, fromFile, language, context);
   memo.set(key, resolved);
   return resolved;
 }
@@ -1532,6 +1547,7 @@ function pythonModuleFileNode(specifier: string, fromFile: string, context: Reso
 const pythonStarExportMemos = new WeakMap<ResolutionContext, Map<string, Set<string> | null>>();
 
 function pythonStarExports(filePath: string, context: ResolutionContext): Set<string> | null {
+  context.observeDependency?.('source', filePath);
   let memo = pythonStarExportMemos.get(context);
   if (!memo) {
     memo = new Map();
@@ -4829,8 +4845,13 @@ function findExportedSymbol(
       exportedSymbolMemos.set(context, memo);
     }
     const key = `${filePath}\0${want.isDefault ? 1 : 0}${want.isNamespace ? 1 : 0}\0${want.exportedName}\0${want.memberName ?? ''}\0${language}`;
-    if (memo.has(key)) return memo.get(key);
-    const result = findExportedSymbolWalk(filePath, want, language, context, visited, depth, members);
+    if (memo.has(key)) {
+      context.replayDependencyMemo?.(memo, key);
+      return memo.get(key);
+    }
+    const result = context.captureDependencyMemo
+      ? context.captureDependencyMemo(memo, key, () => findExportedSymbolWalk(filePath, want, language, context, visited, depth, members))
+      : findExportedSymbolWalk(filePath, want, language, context, visited, depth, members);
     memo.set(key, result);
     return result;
   }

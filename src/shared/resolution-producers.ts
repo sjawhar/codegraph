@@ -1,6 +1,8 @@
 import type { EdgeInsertionOutcome, QueryBuilder } from '../db/queries';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { Edge } from '../types';
+import { ResolutionDependencyCapture } from './resolution-dependencies';
+import { sealBaseDependencySchedule } from './replay-dependency-schedule';
 
 export type ReferencePhase = 'prerequisite' | 'dependent';
 
@@ -60,8 +62,10 @@ export function prepareResolutionEdgeCandidateLookup(
 export class ResolutionProducers {
   private readonly edge: SqliteStatement;
   private readonly ref: SqliteStatement;
+  readonly dependencies: ResolutionDependencyCapture;
 
   constructor(private readonly db: SqliteDatabase) {
+    this.dependencies = new ResolutionDependencyCapture(db);
     db.exec(`CREATE TEMP TABLE resolution_edge_producers (
       phase TEXT NOT NULL, batch INTEGER NOT NULL, attempt INTEGER NOT NULL, raw_id INTEGER,
       outcome TEXT NOT NULL, edge_id INTEGER, source TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL,
@@ -147,5 +151,8 @@ export class ResolutionProducers {
       CREATE INDEX resolution_admission_edge ON resolution_edge_admission(edge_id) WHERE uses_final_edge = 1;
       DROP TABLE temp.resolution_edge_producers;
     `);
+    this.dependencies.flush();
+    sealBaseDependencySchedule(this.db);
+    this.dependencies.seal();
   }
 }

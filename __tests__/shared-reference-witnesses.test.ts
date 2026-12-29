@@ -33,6 +33,8 @@ export function newCaller() { return lateTarget(); }
   const baseDb = createDatabase(baseDbPath).db;
   try {
     expect(baseDb.prepare("SELECT status FROM unresolved_refs WHERE reference_name = 'lateTarget'").get()).toMatchObject({ status: 'failed' });
+    // Exercise the per-reference receipt independently of cohort admission.
+    expect(baseDb.prepare('DELETE FROM reference_group_schedule WHERE version = 1').run().changes).toBe(1);
     baseDb.pragma('journal_mode = DELETE');
   } finally { baseDb.close(); }
 
@@ -42,9 +44,9 @@ export function newCaller() { return lateTarget(); }
     verificationInputs: snapshot(checkoutRoot).inputs,
   });
   expect(result.referenceReuse).toBeDefined();
-  expect(result.referenceReuse.reused).toBeGreaterThan(0);
-  expect(result.referenceReuse.invalidated).toBeGreaterThan(0);
-  expect(result.referenceWrites.omitted).toBeGreaterThanOrEqual(2);
+  expect(result.referenceReuse).toMatchObject({ reused: 1, invalidated: 1, resolved: 1 });
+  expect(result.replayWork.groupReferencesAdmitted).toBe(0);
+  expect(result.referenceWrites.omitted).toBe(2);
   expect(result.referenceWrites.deleted).toBe(0);
   const overlay = createDatabase(result.stageDbPath, { readOnly: true }).db;
   try {

@@ -1,0 +1,311 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import CodeGraph, { getDatabasePath } from '../src';
+import * as ftsScorer from '../src/db/fts-scorer';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { ReferenceResolver } from '../src/resolution';
+import { buildBase } from '../src/shared/build';
+import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
+import { initShared, syncShared } from '../src/shared/init';
+import * as replay from '../src/shared/replay';
+import { generationDirectory, openSharedIndex, SharedIndexError } from '../src/shared/store';
+
+const repo = 'github.com/example/dependency-execution';
+const readerPath = 'reader.py';
+const providerPath = 'changing_provider.py';
+const targetName = 'new_action';
+const callName = 'changing_provider.new_action';
+const provider = 'def existing_action():\n    return 1\n';
+const reader = 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action()\n';
+const expectedCall = [{ path: providerPath, name: targetName, kind: 'function' }];
+const phases = ['0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db'];
+const directories: string[] = [];
+
+beforeEach(() => {
+  // The native scorer is built by the bundle tests. Traversal uses real SQLite without FTS ranking.
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+function write(root: string, file: string, source: string): void {
+  fs.writeFileSync(path.join(root, file), source);
+}
+
+async function fixture(background: number, mockless = false) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-dependency-execution-'));
+  directories.push(directory);
+  const root = path.join(directory, 'checkout');
+  const store = path.join(directory, 'store');
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(root);
+  fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+  vi.stubEnv('XDG_CONFIG_HOME', config);
+  vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+  vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+  write(path.join(config, 'codegraph'), 'shared.json', JSON.stringify({
+    store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+  }));
+  git(root, ['init', '-q', '--initial-branch=main']);
+  git(root, ['config', 'core.autocrlf', 'false']);
+  git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
+  write(root, readerPath, reader);
+  write(root, providerPath, provider);
+  if (mockless) {
+    fs.mkdirSync(path.join(root, '__mocks__'));
+    write(root, '__mocks__/worker.ts', 'export function new_action() {}\n');
+  }
+  write(root, 'go.mod', 'module example.com/background\n\ngo 1.22\n');
+  for (let i = 0; i < background; i++) {
+    write(root, `background${i}.go`, `package background\nfunc background${i}() { unrelatedTarget${i}() }\n`);
+  }
+  git(root, ['add', '.']);
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+  const checkout = sharedCheckout(root);
+  if (!checkout) throw new Error('Shared fixture was not configured');
+  const { generation } = await buildBase(repo);
+  expect(await initShared(checkout)).toBe(generation);
+
+  // Resolve the background calls in a separate publication before changing Python.
+  for (let i = 0; i < background; i++) {
+    write(root, `established${i}.go`, `package background\nfunc unrelatedTarget${i}() {}\n`);
+  }
+  expect(await syncShared(checkout)).toBe(generation);
+  return { checkout, generation, directory, base: path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db') };
+}
+
+function openPublished(checkout: SharedCheckout, generation: string) {
+  const { connection, status } = openSharedIndex(checkout);
+  if (!connection) throw new Error(`The published fixture did not open (${status.state}: ${status.refusal ?? ''})`);
+  expect(status).toMatchObject({ state: 'ready', generation });
+  return connection;
+}
+
+function workerCalls(graph: CodeGraph) {
+  const caller = graph.getNodesInFile(readerPath).find(node => node.name === 'read_provider' && node.kind === 'function');
+  if (!caller) throw new Error(`The read graph has no caller in ${readerPath}`);
+  return graph.getCallees(caller.id).map(({ node }) => ({ path: node.filePath, name: node.name, kind: node.kind }));
+}
+
+function readerFailures(db: SqliteDatabase) {
+  return db.prepare(`SELECT reference_name AS name, status FROM unresolved_refs
+    WHERE file_path = ? AND reference_kind = 'calls'`).all(readerPath);
+}
+
+function graphRows(db: SqliteDatabase, tables?: readonly string[]) {
+  return Object.fromEntries(Object.entries({
+    files: ['modified_at', 'indexed_at'], nodes: ['rowid', 'updated_at'], edges: ['id'],
+    unresolved_refs: ['id'], object_members: ['id'], synthesis_inputs: [],
+  }).filter(([table]) => !tables || tables.includes(table)).map(([table, omit]) => {
+    const columns = db.prepare(`PRAGMA main.table_info(${table})`).all()
+      .map(({ name }) => name as string).filter(name => !omit.includes(name)).join(', ');
+    return [table, db.prepare(`SELECT ${columns} FROM ${table} ORDER BY ${columns}`).all()];
+  }));
+}
+
+function compareGraphs(actual: SqliteDatabase, expected: SqliteDatabase, label: string, tables?: readonly string[]): void {
+  expect(graphRows(actual, tables), label).toEqual(graphRows(expected, tables));
+  const callOrder = (db: SqliteDatabase) => db.prepare(`SELECT source, target, line, col FROM edges
+    WHERE kind = 'calls' ORDER BY abs(id)`).all();
+  const failureOrder = (db: SqliteDatabase) => db.prepare(`SELECT file_path, line, col, reference_name
+    FROM unresolved_refs ORDER BY abs(id)`).all();
+  expect(callOrder(actual), `${label} call order`).toEqual(callOrder(expected));
+  expect(failureOrder(actual), `${label} reference order`).toEqual(failureOrder(expected));
+}
+
+async function expectFresh(root: string, directory: string, published: SqliteDatabase, actualPhases?: string): Promise<void> {
+  const freshPhases = fs.mkdtempSync(path.join(directory, 'fresh-phases-'));
+  vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', freshPhases);
+  try {
+    // This builds a standalone graph in codegraph.db, alongside the published overlay.
+    const fresh = await CodeGraph.init(root);
+    try {
+      expect(await fresh.indexAll()).toMatchObject({ success: true, filesErrored: 0 });
+      expect(workerCalls(fresh)).toEqual(expectedCall);
+    } finally { fresh.close(); }
+  } finally { vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined); }
+
+  const oracle = createDatabase(getDatabasePath(root), { readOnly: true }).db;
+  try { compareGraphs(published, oracle, 'published graph'); }
+  finally { oracle.close(); }
+  if (!actualPhases) return;
+  expect(fs.readdirSync(actualPhases).sort()).toEqual(phases);
+  expect(fs.readdirSync(freshPhases).sort()).toEqual(phases);
+  for (const phase of phases) {
+    const actual = createDatabase(path.join(actualPhases, phase), { readOnly: true }).db;
+    const expected = createDatabase(path.join(freshPhases, phase), { readOnly: true }).db;
+    try { compareGraphs(actual, expected, phase, ['files', 'nodes', 'edges', 'unresolved_refs']); }
+    finally { expected.close(); actual.close(); }
+  }
+}
+
+// This field is the proposed scheduler receipt and is absent before the implementation.
+interface DependencyExecution {
+  route: 'keyed' | 'fallback';
+  producerVisits: number;
+  postingReads: number;
+  exactAttempts: number;
+  donorBytes: number;
+  reason?: string;
+}
+
+function dependencyExecution(result: replay.OverlayReplay): DependencyExecution | undefined {
+  const work: typeof result.replayWork & { dependencyExecution?: DependencyExecution } = result.replayWork;
+  return work.dependencyExecution;
+}
+
+async function observeSync(checkout: SharedCheckout) {
+  const runs: { result: replay.OverlayReplay; inputs: number; discoveredChanges: readonly string[] | undefined }[] = [];
+  const replayOverlay = replay.replayOverlay;
+  const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await replayOverlay({ ...options, measureReplayWork: true });
+    runs.push({ result, inputs: options.verificationInputs.length, discoveredChanges: options.discovery?.paths });
+    return result;
+  });
+  const resolve = vi.spyOn(ReferenceResolver.prototype, 'resolveOne');
+  try {
+    const outcome = await syncShared(checkout).then(
+      generation => ({ kind: 'ready' as const, generation }),
+      (error: unknown) => ({ kind: 'refused' as const, error }),
+    );
+    const attempts = resolve.mock.calls.map(([ref]) => ({ path: ref.filePath, name: ref.referenceName, kind: ref.referenceKind }));
+    return { outcome, runs, attempts };
+  } finally { resolve.mockRestore(); observed.mockRestore(); }
+}
+
+async function runIntact(background: number) {
+  const { checkout, generation, directory } = await fixture(background);
+  const prior = openPublished(checkout, generation);
+  const held = CodeGraph.openSync(checkout.root, { readOnly: true });
+  try {
+    const db = prior.getDb();
+    expect(workerCalls(held)).toEqual([]);
+    expect(readerFailures(db)).toEqual([{ name: callName, status: 'failed' }]);
+    expect(db.prepare(`SELECT reference_name AS name FROM base.raw_unresolved_refs
+      WHERE file_path = ? AND language = 'python' AND reference_kind = 'calls'`).all(readerPath)).toEqual([{ name: callName }]);
+    expect(db.prepare('SELECT 1 FROM nodes WHERE name = ?').get(targetName)).toBeUndefined();
+    const baseReferences = db.prepare(`SELECT count(*) AS n FROM base.raw_unresolved_refs
+      WHERE file_path GLOB 'background*.go' AND language = 'go' AND reference_kind = 'calls'`).get()!.n;
+    const overlayProducers = db.prepare(`SELECT count(*) AS n FROM base.raw_unresolved_refs r
+      JOIN main.edges e ON e.source = r.from_node_id AND e.line IS r.line AND e.col IS r.col
+      JOIN nodes n ON n.id = e.target AND n.name = r.reference_name
+      WHERE r.file_path GLOB 'background*.go' AND r.reference_kind = 'calls'
+        AND e.kind = 'calls' AND n.file_path GLOB 'established*.go'`).get()!.n;
+    expect(baseReferences).toBe(background);
+    expect(overlayProducers).toBe(background);
+    expect(db.prepare(`SELECT count(DISTINCT p.producer) AS n FROM main.resolution_dependency_posting p
+      JOIN base.raw_unresolved_refs r ON r.id = p.producer
+      WHERE p.kind = 'name' AND p.key = r.reference_name AND r.file_path GLOB 'background*.go'`).get()?.n)
+      .toBe(background);
+    expect(db.prepare(`SELECT count(*) AS n FROM main.resolution_edge_attempts a
+      JOIN base.raw_unresolved_refs r ON r.id = a.raw_id
+      WHERE r.file_path GLOB 'background*.go' AND a.phase = 'dependent' AND a.kind = 'calls'`).get()?.n)
+      .toBe(background);
+
+    write(checkout.root, providerPath, `${provider}\ndef new_action():\n    return 2\n`);
+    expect(git(checkout.root, ['diff', '--name-only']).trim()).toBe(providerPath);
+    expect(fs.readFileSync(path.join(checkout.root, readerPath), 'utf8')).toBe(reader);
+    const actualPhases = fs.mkdtempSync(path.join(directory, 'shared-phases-'));
+    vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
+    const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    expect(measured.outcome.generation).toBe(generation);
+    expect(workerCalls(held)).toEqual([]);
+    expect(readerFailures(db)).toEqual([{ name: callName, status: 'failed' }]);
+    const latest = openPublished(checkout, generation);
+    const worker = CodeGraph.openSync(checkout.root, { readOnly: true });
+    try {
+      expect(workerCalls(worker)).toEqual(expectedCall);
+      expect(readerFailures(latest.getDb())).toEqual([]);
+      await expectFresh(checkout.root, directory, latest.getDb(), actualPhases);
+    } finally { worker.close(); latest.close(); }
+    expect(measured.runs).toHaveLength(1);
+    const { result, inputs, discoveredChanges } = measured.runs[0]!;
+    return {
+      baseReferences, overlayProducers, work: dependencyExecution(result), attempts: measured.attempts,
+      selection: result.replayWork.dependencySelection,
+      baseline: { rawVisits: result.replayWork.rawReferencesVisited, exactAttempts: result.referenceReuse.resolved },
+      paths: { inputs, enumerated: result.sourcePaths.length, discoveredChanges },
+    };
+  } finally { held.close(); prior.close(); }
+}
+
+test.runIf(process.platform === 'linux')('Python dependency execution stays keyed as base and overlay producers grow', async () => {
+  const small = await runIntact(4);
+  const large = await runIntact(32);
+  expect(large.baseReferences).toBeGreaterThan(small.baseReferences);
+  expect(large.overlayProducers).toBeGreaterThan(small.overlayProducers);
+  expect(large.paths.inputs).toBeGreaterThan(small.paths.inputs);
+  expect(large.paths.enumerated).toBeGreaterThan(small.paths.enumerated);
+  const evidence = JSON.stringify([small, large].map(({ attempts, ...arm }) => ({ ...arm, resolverCalls: attempts.length })));
+  for (const { work, attempts } of [small, large]) {
+    expect(work, evidence).toMatchObject({ route: 'keyed', donorBytes: 0 });
+    expect(work!.producerVisits).toBeGreaterThan(0);
+    expect(work!.postingReads).toBeGreaterThan(0);
+    expect(work!.exactAttempts).toBe(attempts.length);
+    expect(attempts).toContainEqual({ path: readerPath, name: callName, kind: 'calls' });
+    expect(attempts.some(attempt => attempt.path?.endsWith('.go'))).toBe(false);
+  }
+  expect(large.work, evidence).toEqual(small.work);
+});
+
+function deleteEmptyPosting(base: string): void {
+  const fileMode = fs.statSync(base).mode & 0o777;
+  fs.chmodSync(base, fileMode | 0o200);
+  try {
+    const db = createDatabase(base).db;
+    try {
+      expect(db.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?`)
+        .get('resolution_dependency_posting'), 'published base must contain the dependency posting receipt').toBeDefined();
+      const key = JSON.stringify([providerPath, targetName]);
+      const posting = db.prepare(`SELECT p.producer FROM resolution_dependency_posting p
+        JOIN raw_unresolved_refs r ON r.id = p.producer
+        WHERE p.kind = 'export-name' AND p.key = ? AND p.empty = 1
+          AND r.file_path = ? AND r.reference_kind = 'calls' AND r.reference_name = ?`);
+      const matches = posting.all(key, readerPath, callName);
+      expect(matches, 'the unchanged Python call must have one observed empty export lookup').toHaveLength(1);
+      const deleted = db.prepare(`DELETE FROM resolution_dependency_posting
+        WHERE kind = 'export-name' AND key = ? AND producer = ? AND empty = 1`).run(key, matches[0]!.producer);
+      expect(deleted.changes).toBe(1);
+      expect(posting.all(key, readerPath, callName)).toEqual([]);
+      expect(db.prepare('PRAGMA journal_mode = DELETE').get()?.journal_mode).toBe('delete');
+    } finally { db.close(); }
+  } finally { fs.chmodSync(base, fileMode); }
+}
+
+test.runIf(process.platform === 'linux').each([
+  { view: 'the default view', mockless: false },
+  { view: 'a view that hides manual mocks', mockless: true },
+])('Python dependency execution handles a deleted empty lookup posting in $view', async ({ mockless }) => {
+  const { checkout, generation, directory, base } = await fixture(4, mockless);
+  deleteEmptyPosting(base);
+  write(checkout.root, providerPath, `${provider}\ndef new_action():\n    return 2\n`);
+  const measured = await observeSync(checkout);
+  if (measured.outcome.kind === 'refused') {
+    expect(measured.outcome.error).toBeInstanceOf(SharedIndexError);
+    expect(measured.outcome.error).toMatchObject({ state: 'needs-rebase' });
+    const { graph, status } = CodeGraph.openShared(checkout);
+    graph?.close();
+    expect(graph).toBeNull();
+    expect(status).toMatchObject({ state: 'needs-rebase', generation, refusal: expect.stringMatching(/\S/) });
+    return;
+  }
+  expect(measured.outcome.generation).toBe(generation);
+  const result = measured.runs.at(-1)?.result;
+  expect(result, 'an explicit exact fallback must publish a replay receipt').toBeDefined();
+  expect(dependencyExecution(result!)).toMatchObject({ route: 'fallback', reason: expect.stringMatching(/\S/) });
+  expect(measured.attempts).toContainEqual({ path: readerPath, name: callName, kind: 'calls' });
+  const latest = openPublished(checkout, generation);
+  const worker = CodeGraph.openSync(checkout.root, { readOnly: true });
+  try {
+    expect(workerCalls(worker)).toEqual(expectedCall);
+    expect(readerFailures(latest.getDb())).toEqual([]);
+    await expectFresh(checkout.root, directory, latest.getDb());
+  } finally { worker.close(); latest.close(); }
+});

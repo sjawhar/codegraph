@@ -5,6 +5,7 @@ import type { AffectedReferenceFallback } from './replay-reference-groups';
 import type { OverlayReferenceSeekWork } from './overlay-reference-dependencies';
 import type { AffectedExecutionWork } from './replay-affected-references';
 import type { TransitiveExecutionWork } from './replay-transitive-references';
+import type { DependencySelection } from './replay-dependency-selection';
 
 export const EXTRACTION_CONTEXT = 'raw_extraction_context';
 export const PREREQUISITE_REFERENCES = "'imports', 'extends', 'implements'";
@@ -14,6 +15,15 @@ export interface GroupRejections {
   contactChanged: number;
   batchChanged: number;
   probeChanged: number;
+}
+
+export interface DependencyExecutionWork {
+  route: 'keyed' | 'fallback';
+  producerVisits: number;
+  postingReads: number;
+  exactAttempts: number;
+  donorBytes: number;
+  reason?: string;
 }
 
 export interface ReplayWork {
@@ -27,6 +37,8 @@ export interface ReplayWork {
   affectedExecution?: AffectedExecutionWork;
   sparsePublicationFallback?: string;
   transitiveExecution?: TransitiveExecutionWork | { result: 'fallback'; reason: string };
+  dependencyExecution?: DependencyExecutionWork;
+  dependencySelection?: DependencySelection;
   rawEdgeGroupsAdmitted: number;
   rawReferencePopulation: number;
   rawReferencesVisited: number;
@@ -114,6 +126,7 @@ export function sealBaseFacts(db: SqliteDatabase): void {
       `);
       if (table === 'edges') db.exec(`CREATE INDEX raw_edges_source_kind ON raw_edges(source, kind);
         CREATE INDEX raw_edges_target_kind ON raw_edges(target, kind);`);
+      if (table === 'nodes') db.exec('CREATE INDEX raw_nodes_file ON raw_nodes(file_path, raw_order)');
     }
     db.exec(`CREATE TABLE raw_edge_other_final (id INTEGER PRIMARY KEY);
       INSERT INTO raw_edge_other_final SELECT e.id FROM main.edges e

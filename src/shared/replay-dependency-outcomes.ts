@@ -1,0 +1,90 @@
+import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
+import type { ResolutionResult, UnresolvedRef } from '../resolution/types';
+import type { Edge } from '../types';
+import type { ReferencePhase } from './resolution-producers';
+import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
+
+const edgeFields = ['source', 'target', 'kind', 'metadata', 'line', 'col', 'provenance'] as const;
+
+function edgePayload(edge: Edge) {
+  return [edge.source, edge.target, edge.kind, edge.metadata ? JSON.stringify(edge.metadata) : null,
+    edge.line ?? null, edge.column ?? null, edge.provenance ?? null] as const;
+}
+
+/** Overlay replacements use the same producer identity as their read postings. */
+export class ReplayDependencyOutcomes {
+  private readonly writeReference: SqliteStatement;
+  private readonly writeEdge: SqliteStatement;
+  private readonly postTarget: SqliteStatement;
+
+  stable = true;
+
+  constructor(private readonly db: SqliteDatabase, private readonly producer: (ref: UnresolvedRef) => number | undefined,
+    private readonly compareBase: () => boolean) {
+    db.exec(`CREATE TABLE main.resolution_reference_producers (
+      raw_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, batch INTEGER NOT NULL, outcome TEXT NOT NULL
+    );
+    CREATE TABLE main.resolution_edge_attempts (
+      phase TEXT NOT NULL, batch INTEGER NOT NULL, attempt INTEGER NOT NULL, raw_id INTEGER NOT NULL,
+      source TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, metadata TEXT,
+      line INTEGER, col INTEGER, provenance TEXT,
+      PRIMARY KEY (phase, batch, attempt)
+    ) WITHOUT ROWID;
+    CREATE INDEX main.resolution_attempts_producer ON resolution_edge_attempts(raw_id, phase, batch, attempt);
+    CREATE INDEX main.resolution_attempts_identity
+      ON resolution_edge_attempts(source, target, kind, ifnull(line, -1), ifnull(col, -1));`);
+    this.writeReference = db.prepare('INSERT INTO main.resolution_reference_producers VALUES (?, ?, ?, ?)');
+    this.writeEdge = db.prepare('INSERT INTO main.resolution_edge_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    this.postTarget = db.prepare(`INSERT OR IGNORE INTO main.${DEPENDENCY_POSTINGS} VALUES ('node', ?, ?, 0)`);
+  }
+
+  record(phase: ReferencePhase, batch: number, result: ResolutionResult, deferred: ReadonlySet<number>,
+    edges: readonly Edge[], ordinals: readonly (number | undefined)[]): void {
+    const compare = this.compareBase();
+    const baseReference = compare && this.db.prepare('SELECT phase, batch, outcome FROM base.resolution_reference_producers WHERE raw_id = ?');
+    const baseEdges = compare && this.db.prepare(`SELECT ${edgeFields.map(field =>
+      `CASE a.uses_final_edge WHEN 1 THEN e.${field} ELSE x.${field} END AS ${field}`).join(', ')}
+      FROM base.resolution_edge_admission a INDEXED BY resolution_admission_reference
+      LEFT JOIN base.edges e ON e.id = a.edge_id
+      LEFT JOIN base.resolution_edge_exceptions x ON x.phase = a.phase AND x.batch = a.batch AND x.attempt = a.attempt
+      WHERE a.raw_id = ? ORDER BY a.phase, a.batch, a.attempt`);
+    const attempts = new Map<number, { rank: number; payload: ReturnType<typeof edgePayload> }[]>();
+    for (const [rank, edge] of edges.entries()) {
+      const ordinal = ordinals[rank];
+      if (ordinal === undefined) {
+        if (compare) this.stable = false;
+        continue;
+      }
+      const candidates = attempts.get(ordinal);
+      const entry = { rank, payload: edgePayload(edge) };
+      if (candidates) candidates.push(entry);
+      else attempts.set(ordinal, [entry]);
+    }
+    const record = (ref: UnresolvedRef, outcome: 'resolved' | 'failed' | 'deferred') => {
+      const producer = this.producer(ref);
+      if (producer === undefined || ref.rowId === undefined) {
+        if (compare) this.stable = false;
+        return;
+      }
+      const candidates = attempts.get(ref.rowId) ?? [];
+      if (baseReference && baseEdges) {
+        const previous = baseReference.get(producer);
+        if (!previous || previous.phase !== phase || previous.batch !== batch || outcome === 'deferred') this.stable = false;
+        if (previous?.outcome === outcome) {
+          const before = baseEdges.all(producer);
+          if (before.length === candidates.length && before.every((edge, i) =>
+            edgeFields.every((field, n) => edge[field] === candidates[i]!.payload[n]))) return;
+        }
+      }
+      this.writeReference.run(producer, phase, batch, outcome);
+      for (const { rank, payload } of candidates) {
+        this.writeEdge.run(phase, batch, rank, producer, ...payload);
+        this.postTarget.run(payload[1], producer);
+      }
+    };
+    this.db.transaction(() => {
+      for (const { original } of result.resolved) record(original, 'resolved');
+      for (const ref of result.unresolved) record(ref, ref.rowId !== undefined && deferred.has(ref.rowId) ? 'deferred' : 'failed');
+    })();
+  }
+}

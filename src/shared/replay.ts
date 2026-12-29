@@ -26,6 +26,13 @@ import { OverlayReferenceCapture } from './overlay-reference-dependencies';
 import { planAffectedExecution, sealAffectedExecution, type AffectedExecution, type PriorInputDiscovery } from './replay-affected-references';
 import { planTransitiveExecution, UnprovedPhaseReplay, type TransitiveReplayPlan } from './replay-transitive-references';
 import { sealGoOverlayPatchProof, tryPatchOverlay, type PatchPublication } from './replay-patch';
+import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
+import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
+import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
+import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
+import { EXTRACTION_RECEIPT } from './replay-extraction';
+
+class UnprovedDependencyReplay extends Error {}
 
 export interface ReplayOverlayOptions {
   checkoutRoot: string;
@@ -97,11 +104,12 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   try {
     return await buildReplayOverlay(options, { sparsePublicationFallback });
   } catch (error) {
-    if (!(error instanceof UnprovedPhaseReplay)) throw error;
-    // The provisional feed may have admitted a prerequisite before losing
-    // its proof. Start over with fresh stage tables and resolver state.
+    const dependencyFallback = error instanceof UnprovedDependencyReplay || error instanceof UnprovedDependencyFeed;
+    if (!(dependencyFallback || error instanceof UnprovedPhaseReplay)) throw error;
+    // Discard any staged writes before using the exact-capable driver.
     return buildReplayOverlay({ ...options, forceExactReplay: true }, {
-      sparsePublicationFallback, transitiveFallback: error.message,
+      sparsePublicationFallback,
+      ...(dependencyFallback ? { dependencyFallback: error.message } : { transitiveFallback: error.message }),
     });
   }
 }
@@ -109,6 +117,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
 async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
   sparsePublicationFallback?: string;
   transitiveFallback?: string;
+  dependencyFallback?: string;
 }): Promise<OverlayReplay> {
   const { checkoutRoot, baseDbPath, workArea } = options;
   const directory = fs.mkdtempSync(path.join(workArea, '.replay-'));
@@ -121,6 +130,10 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
   try {
     // Only a sealed base can be attached without opening its journal.
     attachImmutableBase(db, baseDbPath);
+    const baseDependencyReceipt = dependencyReceipt(db, 'base');
+    if (!options.forceExactReplay && baseDependencyReceipt === 'damaged') {
+      throw new UnprovedDependencyReplay('damaged-dependency-receipt');
+    }
     let postExtractReferencesStreamed = false;
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (file, phase) => {
       snapshotReplay(db, file, phase === 'raw' ? 'raw' : phase === 'post-extract' && postExtractReferencesStreamed
@@ -139,6 +152,10 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const work = createReplayWork(!options.forceExactReplay, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     if (fallbacks.sparsePublicationFallback !== undefined) work.sparsePublicationFallback = fallbacks.sparsePublicationFallback;
     if (fallbacks.transitiveFallback !== undefined) work.transitiveExecution = { result: 'fallback', reason: fallbacks.transitiveFallback };
+    if (fallbacks.dependencyFallback !== undefined) {
+      work.dependencyExecution = { route: 'fallback', reason: fallbacks.dependencyFallback,
+        producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
+    }
     const groups = work.grouped ? new ReplayGroupAdmission(work) : undefined;
     if (groups) registerSourceReceiptCheck(db, digests);
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, extractedQueries, checks);
@@ -206,34 +223,76 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const batchSize = 5000;
     let affected: AffectedExecution | undefined;
     let transitive: TransitiveReplayPlan | undefined;
+    let dependencyFeed: DependencyFeedPlan | undefined;
     const admit = (group: Parameters<typeof admitReplayReferenceGroup>[1]) => admitReplayReferenceGroup(logicalDb, group);
     if (work.grouped && (options.discovery || hasPrior)) {
       if (hasPrior) attachImmutablePriorOverlay(db, options.previousOverlayPath!);
       try {
-        affected = planAffectedExecution(logicalDb, work, options.discovery, hasPrior,
-          options.onlyAddedInputs === true && !extractionChangedOutsideDiscovery && options.changed.length === 0 &&
-          options.deleted.length === 0 && changed.size === options.added.length, batchSize, scanned);
-      } catch {
-        work.affectedExecution = { result: 'fallback', reason: 'unreadable-execution-proof' };
-      }
-      try {
-        if (!affected && groups) {
-          transitive = planTransitiveExecution(logicalDb, work, groups, references.writes, admit, {
-            discovery: options.discovery, hasPrior, modified: options.changed, added: options.added, sourcePaths: scanned,
-            complete: !extractionChangedOutsideDiscovery && deleted.size === 0 && changed.size === differing.size,
-          });
+        const discovery = options.discovery;
+        const priorCovered = hasPrior && db.prepare('SELECT 1 FROM prior_overlay.sqlite_schema WHERE name = ?')
+          .get(DEPENDENCY_COVERAGE) !== undefined;
+        if (priorCovered && dependencyReceipt(db, 'prior_overlay') === 'damaged') {
+          throw new UnprovedDependencyReplay('damaged-prior-dependency-receipt');
         }
-      } catch (error) {
-        work.transitiveExecution = { result: 'fallback',
-          reason: error instanceof UnprovedPhaseReplay ? error.message : 'unreadable-phase-proof' };
+        if ((priorCovered || work.measured) && discovery && !extractionChangedOutsideDiscovery) {
+          const selection = seekChangedReferenceDependencies(logicalDb, discovery.paths, hasPrior);
+          work.dependencySelection = selection;
+          if (priorCovered && selection && groups) {
+            dependencyFeed = planDependencyFeed(logicalDb, selection, work, groups, references.writes, admit, {
+              hasPrior, batchSize, sourcePaths: scanned, changedPaths: discovery.paths,
+              complete: selection.existingFiles && deleted.size === 0 && changed.size === differing.size,
+            });
+          }
+        }
+        if (!dependencyFeed) {
+          try {
+            affected = planAffectedExecution(logicalDb, work, discovery, hasPrior,
+              options.onlyAddedInputs === true && !extractionChangedOutsideDiscovery && options.changed.length === 0 &&
+              options.deleted.length === 0 && changed.size === options.added.length, batchSize, scanned);
+          } catch {
+            work.affectedExecution = { result: 'fallback', reason: 'unreadable-execution-proof' };
+          }
+          try {
+            if (!affected && groups) {
+              transitive = planTransitiveExecution(logicalDb, work, groups, references.writes, admit, {
+                discovery, hasPrior, modified: options.changed, added: options.added, sourcePaths: scanned,
+                complete: !extractionChangedOutsideDiscovery && deleted.size === 0 && changed.size === differing.size,
+              });
+            }
+          } catch (error) {
+            work.transitiveExecution = { result: 'fallback',
+              reason: error instanceof UnprovedPhaseReplay ? error.message : 'unreadable-phase-proof' };
+          }
+        }
       } finally {
-        if (hasPrior) db.exec('DETACH DATABASE prior_overlay');
+        if (hasPrior && !dependencyFeed) db.exec('DETACH DATABASE prior_overlay');
       }
     }
     const queries = new QueryBuilder(logicalDb, false, true);
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false, overlayCapture);
+    let captureBaseSlots = false;
+    const basePopulation = !affected && !transitive && !hasPrior && work.grouped && options.onlyAddedInputs &&
+      options.changed.length === 0 && options.deleted.length === 0 && !extractionChangedOutsideDiscovery &&
+      changed.size === differing.size ? matchingBaseReferencePopulation(logicalDb, scanned) : undefined;
+    const baseFrameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
+    const referenceScopeHeld = () => !resolver.hasPostExtractFrameworkHooks() &&
+      JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks;
+    const dependencyCapture = work.grouped && baseDependencyReceipt === 'sealed'
+      ? new ResolutionDependencyCapture(logicalDb, () => captureBaseSlots) : undefined;
+    if (dependencyCapture) {
+      const exact = () => captureBaseSlots || dependencyFeed !== undefined;
+      const producer = (ref: Parameters<ReplayReferences['overlayInput']>[0]) => {
+        if (exact()) return ref.rowId;
+        const input = references.overlayInput(ref);
+        // Local occurrence IDs live in the overlay's raw extraction table.
+        return input && (input.local ? -input.rawId : input.rawId);
+      };
+      resolver.referenceDependencies = {
+        capture: dependencyCapture, producer, outcomes: new ReplayDependencyOutcomes(logicalDb, producer, () => captureBaseSlots), exact,
+      };
+    }
     if (!options.forceExactReplay) {
       resolver.referenceWitnesses = referenceWitnesses;
       resolver.goFuncFieldSynthesis = replayGoFuncFieldSynthesis(logicalDb, work.goFuncField);
@@ -246,11 +305,18 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
         referenceBatchPopulation = pendingPopulation;
         const result = await resolver.resolveAndPersistBatched(resolve, undefined, link, undefined, true, feed, references.writes);
         if (options.forceExactReplay) referenceWitnesses.stats.resolved = result.stats.total;
+        if (work.dependencyExecution?.route === 'fallback') work.dependencyExecution.exactAttempts = result.stats.total;
         return result;
       },
       undefined,
       phases,
       (canStream, appended) => {
+        if (dependencyFeed) {
+          if (!canStream || appended.length || !referenceScopeHeld()) throw new UnprovedDependencyFeed('changed-post-extract-scope');
+          const feed = dependencyFeed.prepare();
+          postExtractReferencesStreamed = true;
+          return feed;
+        }
         if (transitive) {
           if (canStream && appended.length === 0 && resolver.canExecuteTransitiveReferences()) {
             const feed = transitive.prepare((probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected));
@@ -273,6 +339,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
             work.affectedExecution = { result: 'fallback', reason: 'post-extract-or-resolver-scope' };
           }
         }
+        captureBaseSlots = basePopulation !== undefined && canStream && appended.length === 0 && referenceScopeHeld();
         // Keep the exact control physical when a hook mutates the pending set.
         const stream = canStream && !(options.forceExactReplay && appended.length > 0);
         const feed = references.prepare(stream, stream && groups && resolver.canAdmitReferenceGroups() ? {
@@ -285,6 +352,10 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
         return feed;
       },
     );
+    if (dependencyFeed) {
+      dependencyFeed.seal();
+      db.exec('DETACH DATABASE prior_overlay');
+    }
     if (work.transitiveExecution?.result === 'used') transitive!.seal();
     if (work.affectedExecution?.result === 'used') {
       sealAffectedExecution(logicalDb, work.affectedExecution.producers, referenceWitnesses.stats.reused);
@@ -339,6 +410,18 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     verifyReplayWitnesses(checkoutRoot, logicalDb, witnesses);
     phases?.enter('seal-replay');
     sealReplay(logicalDb, work, groups);
+    if (dependencyCapture) {
+      const covered = captureBaseSlots && referenceBatchPopulation === basePopulation && resolver.referenceDependencies?.outcomes.stable;
+      const tables = ['resolution_reference_producers', 'resolution_edge_attempts', 'raw_files', 'raw_nodes',
+        'raw_unresolved_refs', EXTRACTION_RECEIPT];
+      if (covered) {
+        db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (version INTEGER PRIMARY KEY);
+          INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1);`);
+        tables.push(DEPENDENCY_COVERAGE);
+      }
+      if (dependencyFeed) tables.push(DEPENDENCY_COVERAGE);
+      dependencyCapture.seal(tables);
+    }
     connection.endBulkNodeLoad();
     sealGoOverlayPatchProof(db, options, scanned, witnesses);
     if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
@@ -350,7 +433,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
   } catch (error) {
     connection.close();
     fs.rmSync(directory, { recursive: true, force: true });
-    if (error instanceof UnprovedPhaseReplay) {
+    if (error instanceof UnprovedPhaseReplay || error instanceof UnprovedDependencyFeed) {
       for (const file of snapshotsWritten) fs.unlinkSync(file);
     }
     throw error;

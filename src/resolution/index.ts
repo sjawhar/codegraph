@@ -81,6 +81,9 @@ import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcom
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
 import { safeJsonParse } from '../utils';
 import type { ResolutionProducers } from '../shared/resolution-producers';
+import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
+import type { ReplayDependencyOutcomes } from '../shared/replay-dependency-outcomes';
+import { observeResolutionContext } from './dependency-reads';
 import { readPythonLookup, resolvePhpIncludePath } from './import-resolver';
 
 function snapshotFrameworkResult(result: ResolvedRef | null): unknown {
@@ -624,6 +627,15 @@ export class ReferenceResolver {
   private readonly recordInput: InputRecorder | undefined;
   referenceWitnesses?: ReferenceWitnesses;
   resolutionProducers?: ResolutionProducers;
+  referenceDependencies?: {
+    capture: ResolutionDependencyCapture;
+    producer: (ref: UnresolvedRef) => number | undefined;
+    outcomes: ReplayDependencyOutcomes;
+    exact: () => boolean;
+  };
+  private dependencyContext?: { capture: ResolutionDependencyCapture; context: ResolutionContext };
+  private dependencyViews = new WeakMap<ResolutionContext, ResolutionContext>();
+  private activeDependencyCapture?: ResolutionDependencyCapture;
   baseBuildProgress?: BaseBuildProgress;
   goFuncFieldSynthesis?: GoFuncFieldSynthesis;
   private ambientWitnessInputs?: string;
@@ -684,6 +696,7 @@ export class ReferenceResolver {
       frameworks = getResolvingFrameworks(this.frameworks, language);
       this.frameworksByLanguage.set(language, frameworks);
     }
+    this.activeDependencyCapture?.read('framework-set', language, frameworks.length === 0);
     return frameworks;
   }
 
@@ -692,6 +705,9 @@ export class ReferenceResolver {
       if (!framework.claimsReference) return false;
       const claim = framework.claimsReference(ref.referenceName);
       const routerDeclines = ref.language === 'typescript' && framework === reactRouterResolver && !claim;
+      if (this.activeDependencyCapture && !hasWitnessedFrameworkReads(framework) && !routerDeclines) {
+        this.activeDependencyCapture.read('scope', 'project');
+      }
       if (!hasWitnessedFrameworkReads(framework) && !routerDeclines) this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
       return claim;
     });
@@ -881,11 +897,13 @@ export class ReferenceResolver {
     const cached = this.nodeByIdCache.get(id);
     if (cached !== undefined) {
       this.referenceWitnesses?.observe('nodeById', [id], cached);
+      this.activeDependencyCapture?.read('node', id, false);
       return cached;
     }
     const node = this.queries.getNodeById(id);
     if (node) this.nodeByIdCache.set(id, node);
     this.referenceWitnesses?.observe('nodeById', [id], node);
+    this.activeDependencyCapture?.read('node', id, node === null);
     return node;
   }
 
@@ -937,6 +955,8 @@ export class ReferenceResolver {
     this.goPackageDirs.clear();
     this.cachesWarmed = false;
     this.pythonFileBindings = null;
+    this.dependencyContext = undefined;
+    this.dependencyViews = new WeakMap();
     // The import-resolver's and name-matcher's per-context memos assume the
     // same stable window as the caches above — drop them together.
     if (this.context) {
@@ -1688,7 +1708,9 @@ export class ReferenceResolver {
   private knownLowerNames: Set<string> | null = null;
 
   private hasKnownName(name: string): boolean {
-    return this.knownNames?.has(name) ?? this.replayNodeName?.(name) ?? false;
+    const known = this.knownNames?.has(name) ?? this.replayNodeName?.(name) ?? false;
+    this.activeDependencyCapture?.read('name', name, !known);
+    return known;
   }
 
   /** `hasAnyPossibleMatch` for a language whose names ignore case: the name, or any `.`/`::`/`->` part of it. */
@@ -1702,8 +1724,12 @@ export class ReferenceResolver {
       for (const known of this.knownNames) this.knownLowerNames.add(known.toLowerCase());
     }
     const lower = name.toLowerCase();
-    if (this.knownLowerNames.has(lower)) return true;
-    return lower.split(/::|->|\./).some((part) => part.length > 0 && this.knownLowerNames!.has(part));
+    const known = (part: string) => {
+      const present = this.knownLowerNames!.has(part);
+      this.activeDependencyCapture?.read('folded-name', part, !present);
+      return present;
+    };
+    return known(lower) || lower.split(/::|->|\./).some((part) => part.length > 0 && known(part));
   }
 
   /**
@@ -1899,8 +1925,9 @@ export class ReferenceResolver {
 
   resolveOne(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
     if (selectedView) {
-      this.lastResolved = { ref, context: selectedView };
-      return this.resolveOneWith(selectedView, ref);
+      const context = this.observeDependencyView(selectedView);
+      this.lastResolved = { ref, context };
+      return this.resolveOneWith(context, ref);
     }
     // Production code is resolved as if the project's manual mocks were not
     // indexed (see mocklessContextFor), and code outside the named class
@@ -1911,9 +1938,22 @@ export class ReferenceResolver {
     const unviewed = this.classExpressionFreeBases.get(outer) ?? outer;
     const base = unviewed === this.mocklessContext && this.mocklessBase ? this.mocklessBase : unviewed;
     const mockless = this.mocklessContextFor(ref, base) ?? base;
-    const context = this.classExpressionFreeContextFor(ref, mockless) ?? mockless;
+    const context = this.observeDependencyView(this.classExpressionFreeContextFor(ref, mockless) ?? mockless);
     this.lastResolved = { ref, context };
     return this.resolveOneWith(context, ref);
+  }
+
+  private observeDependencyView(view: ResolutionContext): ResolutionContext {
+    const capture = this.activeDependencyCapture;
+    if (!capture || view.observeDependency) return view;
+    let observed = this.dependencyViews.get(view);
+    if (!observed) {
+      observed = observeResolutionContext(view, capture);
+      this.dependencyViews.set(view, observed);
+      const base = this.classExpressionFreeBases.get(view);
+      if (base) this.classExpressionFreeBases.set(observed, base);
+    }
+    return observed;
   }
 
   /** The reference resolveOne read last and the context it read it through, for parkable. */
@@ -2003,6 +2043,7 @@ export class ReferenceResolver {
       const specifier = this.context.getAmbientDeclaration
         ? this.context.getAmbientDeclaration(resolved.targetNodeId)
         : ambientModuleDeclarations(this.context).get(resolved.targetNodeId);
+      this.activeDependencyCapture?.read('ambient', 'declaration-files', specifier === undefined);
       const declaringFile = specifier === undefined ? undefined : this.nodeById(resolved.targetNodeId)?.filePath;
       if (declaringFile !== undefined && declaringFile !== ref.filePath &&
           !reachesAmbientModule(ref, specifier!, declaringFile, this.context)) return null;
@@ -2362,6 +2403,9 @@ export class ReferenceResolver {
       const witness = this.referenceWitnesses;
       const noop = witness?.observing && frameworkNoop(framework, ref, this.context);
       if (!noop && !hasWitnessedFrameworkReads(framework)) witness?.invalidate(`framework:${framework.name}`);
+      if (this.activeDependencyCapture && !noop && !hasWitnessedFrameworkReads(framework)) {
+        this.activeDependencyCapture.read('scope', 'project');
+      }
       const candidate = framework.resolve(ref, this.context);
       if (witness?.observing) {
         if (noop) {
@@ -2394,6 +2438,7 @@ export class ReferenceResolver {
     if (frameworks.some((f) => {
       if (!f.ownsReference) return false;
       this.referenceWitnesses?.invalidate(`framework-ownership:${f.name}`);
+      this.activeDependencyCapture?.read('scope', 'project');
       return f.ownsReference(ref, this.context);
     })) {
       return candidates.length > 0
@@ -2720,6 +2765,7 @@ export class ReferenceResolver {
 
   private deferReference(ref: UnresolvedRef, queue: UnresolvedRef[]): void {
     this.referenceWitnesses?.invalidate();
+    this.activeDependencyCapture?.read('scope', 'deferred');
     queue.push(ref);
     if (ref.rowId != null) this.deferredRowIds.add(ref.rowId);
   }
@@ -2947,9 +2993,12 @@ export class ReferenceResolver {
         (!framework.crossFileNodes || framework.name === 'react'));
   }
 
+  hasPostExtractFrameworkHooks(): boolean {
+    return this.frameworks.some(framework => framework.postExtract || framework.crossFileNodes);
+  }
+
   canExecuteAffectedReferences(): boolean {
-    return this.canAdmitReferenceGroups() &&
-      this.frameworks.every(framework => !framework.postExtract && !framework.crossFileNodes);
+    return this.canAdmitReferenceGroups() && !this.hasPostExtractFrameworkHooks();
   }
 
   canExecuteTransitiveReferences(): boolean {
@@ -3088,7 +3137,7 @@ export class ReferenceResolver {
     // scope. Builtins and excluded graph views still take the exact path.
     const reuseScope = ref.language !== 'python' || witnesses.canReusePython ||
       (ref.referenceKind === 'calls' && !name.includes('.'));
-    if (eligible && witnesses.mode === 'reuse' && reuseScope) {
+    if (eligible && witnesses.mode === 'reuse' && reuseScope && !this.referenceDependencies?.exact()) {
       const hit = witnesses.reuse(ref, candidates, (method, args) => {
         switch (method) {
           case 'nodeById': return this.nodeById(args[0] as string);
@@ -3193,41 +3242,60 @@ export class ReferenceResolver {
     this.advanceSupertypeGeneration();
     this.referenceWitnesses?.beginBatch();
 
+    const capture = this.resolutionProducers?.dependencies ?? this.referenceDependencies?.capture;
+    const original = this.context;
+    if (capture) {
+      this.activeDependencyCapture = capture;
+      if (this.dependencyContext?.capture !== capture) {
+        this.dependencyContext = { capture, context: observeResolutionContext(original, capture) };
+      }
+      this.context = this.dependencyContext.context;
+    }
     const resolved: ResolvedRef[] = [];
     const unresolved: UnresolvedRef[] = [];
     const byMethod: Record<string, number> = {};
-
-    for (const raw of batch) {
-      const ref: UnresolvedRef = {
-        fromNodeId: raw.fromNodeId,
-        referenceName: raw.referenceName,
-        referenceKind: raw.referenceKind,
-        line: raw.line,
-        column: raw.column,
-        filePath: raw.filePath || this.getFilePathFromNodeId(raw.fromNodeId),
-        language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
-        rowId: raw.rowId,
-      };
-      const outcome = this.referenceWitnesses && this.resolveWitnessed(ref, raw.candidates, this.referenceWitnesses,
-        (raw.rowId ?? 0) >= postExtractStart);
-      const result = outcome ? outcome.result : this.resolveOneTimed(ref);
-      if (result) {
-        resolved.push(result);
-        byMethod[result.resolvedBy] = (byMethod[result.resolvedBy] || 0) + 1;
-      } else {
-        if (outcome) {
-          if (outcome.nameTail !== undefined) ref.nameTail = outcome.nameTail;
-          unresolved.push(ref);
+    try {
+      for (const raw of batch) {
+        const previousReuse = this.referenceWitnesses?.stats.reused;
+        const ref: UnresolvedRef = {
+          fromNodeId: raw.fromNodeId,
+          referenceName: raw.referenceName,
+          referenceKind: raw.referenceKind,
+          line: raw.line,
+          column: raw.column,
+          filePath: raw.filePath || this.getFilePathFromNodeId(raw.fromNodeId),
+          language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
+          rowId: raw.rowId,
+        };
+        capture?.begin(this.referenceDependencies ? this.referenceDependencies.producer(ref) : raw.rowId, raw.fromNodeId);
+        const outcome = this.referenceWitnesses && this.resolveWitnessed(ref, raw.candidates, this.referenceWitnesses,
+          (raw.rowId ?? 0) >= postExtractStart);
+        const result = outcome ? outcome.result : this.resolveOneTimed(ref);
+        if (result) {
+          resolved.push(result);
+          byMethod[result.resolvedBy] = (byMethod[result.resolvedBy] || 0) + 1;
         } else {
-          unresolved.push(this.parkable(ref));
+          if (outcome) {
+            if (outcome.nameTail !== undefined) ref.nameTail = outcome.nameTail;
+            unresolved.push(ref);
+          } else {
+            unresolved.push(this.parkable(ref));
+          }
         }
+        capture?.end(this.referenceWitnesses?.stats.reused === previousReuse);
+        // Fast-path the per-ref yield check: awaiting the async no-op costs a
+        // microtask hop per ref, which dominates at ~10⁵ refs (see MaybeYield).
+        const y = maybeYield();
+        if (y) await y;
       }
-      // Fast-path the per-ref yield check: awaiting the async no-op costs a
-      // microtask hop per ref, which dominates at ~10⁵ refs (see MaybeYield).
-      const y = maybeYield();
-      if (y) await y;
+      this.referenceWitnesses?.flush();
+      capture?.flush();
+    } finally {
+      if (capture) {
+        this.activeDependencyCapture = undefined;
+        this.context = original;
+      }
     }
-    this.referenceWitnesses?.flush();
 
     return {
       resolved,
@@ -3846,8 +3914,11 @@ export class ReferenceResolver {
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
       const producerOrdinals: (number | undefined)[] | undefined =
-        this.resolutionProducers || window.groups.some(group => group.edgeStart !== null) ? [] : undefined;
+        this.resolutionProducers || this.referenceDependencies || window.groups.some(group => group.edgeStart !== null) ? [] : undefined;
       const edges = this.createEdges(result.resolved, producerOrdinals);
+      if (this.referenceDependencies && producerOrdinals) {
+        this.referenceDependencies.outcomes.record(phase, batchOrdinal, result, this.deferredRowIds, edges, producerOrdinals);
+      }
       lp('createEdges', tLp);
       phaseBarrier?.beforeLink(phase, edges);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
@@ -5490,6 +5561,7 @@ export class ReferenceResolver {
   private manualMocks: { names: Set<string>; lowerNames: Set<string> } | null | undefined;
 
   private manualMockNames(): { names: Set<string>; lowerNames: Set<string> } | null {
+    this.activeDependencyCapture?.read('manual-mocks', '');
     if (this.manualMocks !== undefined) return this.manualMocks;
     const files = [...(this.knownFiles ?? this.queries.getAllFilePaths())].filter(isManualMockPath);
     const names = new Set<string>();
@@ -5615,6 +5687,7 @@ export class ReferenceResolver {
   private classExpressionSourceFiles?: ReadonlySet<string>;
 
   private classExpressions(): ClassExpressionIndex | null {
+    this.activeDependencyCapture?.read('class-expressions', '');
     if (this.classExpressionIndex !== undefined) return this.classExpressionIndex;
     const byName = new Map<string, Node[]>();
     const byFile = new Map<string, Node[]>();

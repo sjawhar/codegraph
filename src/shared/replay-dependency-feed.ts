@@ -1,0 +1,504 @@
+import { referenceNameTail } from '../db/reference-tail';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { Edge } from '../types';
+import {
+  affectsResolutionVisibility, DEPENDENCY_BATCHES, DEPENDENCY_COVERAGE, DEPENDENCY_FILES, DEPENDENCY_SCHEDULE,
+} from './replay-dependency-schedule';
+import type { DependencySelection } from './replay-dependency-selection';
+import type { DependencyExecutionWork, ReplayWork } from './replay-facts';
+import type { ReplayGroupAdmission, ReplayReferenceGroup } from './replay-reference-groups';
+import { REFERENCE_FIELDS, referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
+import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
+import { prepareResolutionEdgeCandidateLookup, type ReferencePhase } from './resolution-producers';
+
+export { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
+
+export class UnprovedDependencyFeed extends Error {}
+
+export interface DependencyFeedOptions {
+  hasPrior: boolean;
+  batchSize: number;
+  /** The caller verified the prior-relative fact selection and resolver's operation scope. */
+  complete: boolean;
+  sourcePaths: readonly string[];
+  changedPaths: readonly string[];
+}
+
+interface DependencyFeedWork extends DependencyExecutionWork {
+  scheduleBatchesRead: number;
+  schedulePathsRead: number;
+  rawEdgeRowsRead: number;
+  baseEdgeRowsRead: number;
+  baseCoverageProducerRowsRead: number;
+  priorRawEdgeRowsRead: number;
+  priorProducerRowsRead: number;
+  priorPostingRowsRead: number;
+  priorAttemptRowsRead: number;
+  priorFailureRowsRead: number;
+  priorProducerRowsCopied: number;
+  priorPostingRowsCopied: number;
+  priorAttemptRowsCopied: number;
+  retainedEdgeWrites: number;
+  retainedEdgeActivations: number;
+  retainedFailureWrites: number;
+}
+
+export interface DependencyFeedPlan {
+  readonly stats: Readonly<DependencyFeedWork>;
+  /** Call only after post-extract hooks are known to leave the ordered input and graph visibility intact. */
+  prepare(): ReplayReferenceFeed;
+  /** Call after the full-index driver and before sealing dependency capture. */
+  seal(): void;
+}
+
+interface Batch {
+  batch: number;
+  phase: ReferencePhase;
+  first_raw: number;
+  last_raw: number;
+  population: number;
+  failed: number;
+}
+
+type Producer = Pick<Batch, 'phase' | 'batch'> & { raw_id: number; outcome: 'resolved' | 'failed' };
+type Attempt = Pick<Batch, 'phase' | 'batch'> & { raw_id: number; attempt: number } & {
+  source: string; target: string; kind: Edge['kind']; metadata: string | null;
+  line: number | null; column: number | null; provenance: Edge['provenance'] | null;
+};
+
+const attemptFields = (table: string) => `${table}.source, ${table}.target, ${table}.kind, ${table}.metadata,
+  ${table}.line, ${table}.col AS column, ${table}.provenance`;
+const REFERENCE_COLUMNS = REFERENCE_FIELDS.split(', ');
+const FAILURE_FIELDS = `${REFERENCE_FIELDS}, status, name_tail`;
+const payload = (edge: Attempt) => [edge.source, edge.target, edge.kind, edge.metadata, edge.line, edge.column, edge.provenance];
+const identity = (edge: Attempt | Edge) => [edge.source, edge.target, edge.kind, edge.line ?? -1, edge.column ?? -1];
+
+function proved(condition: unknown, reason: string): asserts condition {
+  if (!condition) throw new UnprovedDependencyFeed(reason);
+}
+
+function readSchedule(db: SqliteDatabase, stats: DependencyFeedWork, options: DependencyFeedOptions) {
+  const receipt = db.prepare(`SELECT population FROM base.${DEPENDENCY_SCHEDULE} WHERE version = 1`).get();
+  proved(receipt && Number.isSafeInteger(receipt.population) && receipt.population >= 0, 'missing-base-dependency-schedule');
+  const batches = db.prepare(`SELECT * FROM base.${DEPENDENCY_BATCHES} ORDER BY batch`).all() as Batch[];
+  stats.scheduleBatchesRead = batches.length;
+  let scheduled = 0;
+  for (const [i, batch] of batches.entries()) {
+    const previous = batches[i - 1];
+    proved(batch.batch === i && (batch.phase === 'prerequisite' || batch.phase === 'dependent') &&
+      [batch.first_raw, batch.last_raw, batch.population, batch.failed].every(Number.isSafeInteger) &&
+      batch.first_raw > 0 && batch.last_raw >= batch.first_raw && batch.last_raw <= receipt.population &&
+      batch.population > 0 && batch.population <= options.batchSize && batch.population <= batch.last_raw - batch.first_raw + 1 &&
+      batch.failed >= 0 && batch.failed <= batch.population &&
+      !(previous?.phase === 'dependent' && batch.phase === 'prerequisite') &&
+      (previous?.phase !== batch.phase || previous.last_raw < batch.first_raw && previous.population === options.batchSize),
+    'changed-dependency-batches');
+    scheduled += batch.population;
+  }
+  proved(scheduled === receipt.population, 'changed-dependency-population');
+
+  // The existing stage order comes from the verified source scan. Files with
+  // zero slots may come and go without shifting a reference's original rank.
+  const paths = db.prepare(`SELECT f.path, p.position, p.changed FROM base.${DEPENDENCY_FILES} f
+    LEFT JOIN temp.replay_path p ON p.path = f.path ORDER BY f.first_raw`);
+  let previousPosition = -1;
+  for (const row of paths.iterate()) {
+    stats.schedulePathsRead++;
+    proved(row.changed === 0 && row.position > previousPosition && options.sourcePaths[row.position] === row.path,
+      'changed-dependency-slot-order');
+    previousPosition = row.position;
+  }
+  proved(!db.prepare('SELECT 1 FROM main.raw_unresolved_refs LIMIT 1').get(), 'local-dependency-slots');
+  return { total: scheduled, batches };
+}
+
+/** Build the original batch windows with only selected raw inputs in `rows`. */
+export function planDependencyFeed(
+  db: SqliteDatabase, selection: DependencySelection, work: ReplayWork, admission: ReplayGroupAdmission,
+  writes: ReplayReferenceWrites, admit: (group: ReplayReferenceGroup) => void, options: DependencyFeedOptions,
+): DependencyFeedPlan | undefined {
+  const stats: DependencyFeedWork = {
+    route: 'fallback', producerVisits: 0, postingReads: selection.basePostings + selection.overlayPostings,
+    exactAttempts: 0, donorBytes: 0, scheduleBatchesRead: 0, schedulePathsRead: 0, rawEdgeRowsRead: 0, baseEdgeRowsRead: 0,
+    baseCoverageProducerRowsRead: 0, priorRawEdgeRowsRead: 0, priorProducerRowsRead: 0,
+    priorPostingRowsRead: 0, priorAttemptRowsRead: 0,
+    priorFailureRowsRead: 0, priorProducerRowsCopied: 0, priorPostingRowsCopied: 0, priorAttemptRowsCopied: 0,
+    retainedEdgeWrites: 0, retainedEdgeActivations: 0, retainedFailureWrites: 0,
+  };
+  work.dependencyExecution = stats;
+  try {
+    return plan(db, selection, work, admission, writes, admit, options, stats);
+  } catch (error) {
+    stats.reason = error instanceof UnprovedDependencyFeed ? error.message : 'unreadable-dependency-schedule';
+    return undefined;
+  }
+}
+
+function plan(
+  db: SqliteDatabase, selection: DependencySelection, work: ReplayWork, admission: ReplayGroupAdmission,
+  writes: ReplayReferenceWrites, admit: (group: ReplayReferenceGroup) => void, options: DependencyFeedOptions,
+  stats: DependencyFeedWork,
+): DependencyFeedPlan {
+  const { hasPrior, batchSize } = options;
+  proved(options.complete && options.changedPaths.length && selection.changedOccurrences === 0 &&
+    Number.isSafeInteger(batchSize) && batchSize > 0, 'unproved-dependency-inputs');
+  proved(dependencyReceipt(db, 'base') === 'sealed', 'missing-base-dependency-receipt');
+  const { total, batches } = readSchedule(db, stats, options);
+  const findBaseCompetitors = prepareResolutionEdgeCandidateLookup(db);
+  proved(findBaseCompetitors, 'missing-base-edge-competitors');
+
+  if (hasPrior) {
+    proved(dependencyReceipt(db, 'prior_overlay') === 'sealed', 'missing-prior-dependency-receipt');
+    const hasCoverage = db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?").get(DEPENDENCY_COVERAGE);
+    proved(hasCoverage && db.prepare(`SELECT 1 FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get() &&
+      !db.prepare('SELECT 1 FROM prior_overlay.raw_unresolved_refs LIMIT 1').get(), 'missing-prior-dependency-coverage');
+    // Removing an inheritance edge is just as visible to a later batch as
+    // adding one. Check the prior raw input as well as the current stage.
+    const rawEdges = db.prepare(`SELECT count(*) AS population,
+      coalesce(max(kind IN ('extends', 'implements')), 0) AS visible FROM prior_overlay.raw_edges`).get();
+    stats.priorRawEdgeRowsRead = rawEdges.population;
+    proved(rawEdges.visible === 0, 'prior-raw-dependency-visibility');
+  }
+
+  const readBaseProducer = db.prepare('SELECT raw_id, phase, batch, outcome FROM base.resolution_reference_producers WHERE raw_id = ?');
+  const validProducer = (row: Producer | undefined): row is Producer => {
+    const batch = row && batches[row.batch];
+    return !!batch && row.phase === batch.phase && row.raw_id >= batch.first_raw && row.raw_id <= batch.last_raw &&
+      (row.outcome === 'resolved' || row.outcome === 'failed');
+  };
+  const exact = new Map<number, Producer>();
+  const prior = new Map<number, Producer>();
+  const slotsByBatch = batches.map(() => new Map<number, Producer>());
+  for (const id of selection.producers) {
+    proved(Number.isSafeInteger(id) && id > 0 && !exact.has(id), 'unsupported-dependency-producer');
+    const row = readBaseProducer.get(id) as Producer | undefined;
+    if (row) stats.producerVisits++;
+    proved(validProducer(row), 'missing-base-dependency-producer');
+    exact.set(id, row);
+    slotsByBatch[row.batch]!.set(id, row);
+  }
+  if (hasPrior) {
+    for (const row of db.prepare('SELECT raw_id, phase, batch, outcome FROM prior_overlay.resolution_reference_producers').iterate() as Iterable<Producer>) {
+      stats.priorProducerRowsRead++;
+      const basal = exact.get(row.raw_id) ?? readBaseProducer.get(row.raw_id) as Producer | undefined;
+      if (basal && !exact.has(row.raw_id)) stats.baseCoverageProducerRowsRead++;
+      proved(validProducer(row) && validProducer(basal) && row.phase === basal.phase && row.batch === basal.batch,
+        'changed-prior-dependency-slots');
+      prior.set(row.raw_id, row);
+      slotsByBatch[row.batch]!.set(row.raw_id, basal);
+    }
+  }
+
+  const allPriorAttempts = hasPrior && db.prepare(`SELECT a.raw_id, a.phase, a.batch, a.attempt, ${attemptFields('a')}
+    FROM prior_overlay.resolution_edge_attempts a INDEXED BY resolution_attempts_producer
+    WHERE a.raw_id = ? ORDER BY a.phase, a.batch, a.attempt`);
+  const findPriorCompetitors = hasPrior && db.prepare(`SELECT raw_id FROM prior_overlay.resolution_edge_attempts
+    INDEXED BY resolution_attempts_identity WHERE source = ? AND target = ? AND kind = ? AND ifnull(line, -1) = ? AND ifnull(col, -1) = ?`);
+  const hasRetainedBaseCompetitor = (edge: Attempt | Edge) => {
+    const rows = findBaseCompetitors({ ...edge, line: edge.line ?? undefined, column: edge.column ?? undefined });
+    stats.baseEdgeRowsRead += rows.length;
+    return rows.some(row => row.rawId === null || !prior.has(row.rawId) && !exact.has(row.rawId));
+  };
+  const hasRetainedPriorCompetitor = (edge: Attempt | Edge) => {
+    const rows = findPriorCompetitors ? findPriorCompetitors.all(...identity(edge)) : [];
+    stats.priorAttemptRowsRead += rows.length;
+    return rows.some(row => !exact.has(row.raw_id));
+  };
+
+  // A retained base interval bypasses normal INSERT OR IGNORE, so a local
+  // extraction attempt at the same identity needs the exact admission path.
+  for (const raw of db.prepare('SELECT source, target, kind, line, col AS column FROM main.raw_edges').iterate()) {
+    stats.rawEdgeRowsRead++;
+    proved(!affectsResolutionVisibility(raw.kind), 'raw-dependency-visibility');
+    proved(!hasRetainedBaseCompetitor(raw), 'raw-edge-competes-with-retained-producer');
+  }
+
+  const oldBaseAttempts = db.prepare(`SELECT a.raw_id, a.phase, a.batch, a.attempt, ${attemptFields('e')}
+    FROM base.resolution_edge_admission a INDEXED BY resolution_admission_reference
+    CROSS JOIN base.edges e ON e.id = a.edge_id WHERE a.raw_id = ? ORDER BY a.phase, a.batch, a.attempt`);
+  const oldAttempts = (row: Producer): Attempt[] => {
+    const fromPrior = prior.has(row.raw_id);
+    const statement = fromPrior ? allPriorAttempts : oldBaseAttempts;
+    proved(statement, 'missing-prior-edge-attempts');
+    const attempts = statement.all(row.raw_id) as Attempt[];
+    if (fromPrior) stats.priorAttemptRowsRead += attempts.length;
+    else stats.baseEdgeRowsRead += attempts.length;
+    const previous = prior.get(row.raw_id) ?? row;
+    proved((previous.outcome === 'resolved' || !attempts.length) && attempts.every(edge =>
+      edge.phase === row.phase && edge.batch === row.batch && !affectsResolutionVisibility(edge.kind)), 'unsupported-prior-edge-attempt');
+    return attempts;
+  };
+  const baseBound = (order: 'ASC' | 'DESC') => db.prepare(`SELECT raw_id, edge_id
+    FROM base.resolution_edge_admission INDEXED BY resolution_admission_dependency_input
+    WHERE phase = ? AND batch = ? AND raw_id >= ? AND raw_id <= ? ORDER BY raw_id ${order}, attempt ${order} LIMIT 1`);
+  const firstBaseEdge = baseBound('ASC');
+  const lastBaseEdge = baseBound('DESC');
+  const hasName = db.prepare('SELECT 1 FROM nodes WHERE name = ? LIMIT 1');
+  const hasNode = db.prepare('SELECT 1 FROM nodes WHERE id = ?');
+  const findVisibleEdge = db.prepare(`SELECT id FROM edges WHERE source = ? AND target = ? AND kind = ?
+    AND ifnull(line, -1) = ? AND ifnull(col, -1) = ?`);
+  const putEdge = db.prepare('INSERT INTO edges (source, target, kind, metadata, line, col, provenance) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  const getRaw = db.prepare(`SELECT id, ${REFERENCE_FIELDS} FROM base.raw_unresolved_refs WHERE rowid = ?`);
+  const baseFailure = db.prepare("SELECT name_tail FROM base.unresolved_refs WHERE id = ? AND status = 'failed'");
+  const priorFailure = hasPrior && db.prepare(`SELECT ${FAILURE_FIELDS} FROM prior_overlay.unresolved_refs WHERE id = ?`);
+  const priorMasksFailure = hasPrior && db.prepare('SELECT 1 FROM prior_overlay.mask_ref WHERE base_id = ?');
+  // Prepared during planning, before the caller necessarily creates current capture tables.
+  const putFailure = db.prepare(`INSERT INTO main.unresolved_refs (id, ${FAILURE_FIELDS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const exactPayloads = new Map<number, Record<string, unknown>>();
+  const batchesByPhase = {
+    prerequisite: batches.filter(batch => batch.phase === 'prerequisite'),
+    dependent: batches.filter(batch => batch.phase === 'dependent'),
+  };
+  const next = { prerequisite: 0, dependent: 0 };
+  const exactEdgeCounts = new Map<number, number>();
+  let linked = 0;
+  let active: Batch | undefined;
+  let carriedGroups = new Map<ReplayReferenceGroup, Attempt[]>();
+  let retainedPriorFailures: number[] = [];
+  let prepared = false;
+
+  const windowFor: NonNullable<ReplayReferenceFeed['readWindow']> = (after, limit, prerequisites) => {
+    const phase = prerequisites ? 'prerequisite' : 'dependent';
+    const schedule = batchesByPhase[phase];
+    const index = next[phase];
+    proved(limit === batchSize && !active && after === (schedule[index - 1]?.last_raw ?? 0), 'changed-dependency-window');
+    const batch = schedule[index];
+    if (!batch) return { rows: [], groups: [], population: 0, cursor: after };
+    proved(batch.batch === linked, 'changed-dependency-window-order');
+    next[phase]++;
+    active = batch;
+    carriedGroups = new Map();
+    retainedPriorFailures = [];
+    const rows = [];
+    const groups: ReplayReferenceGroup[] = [];
+    const baseGroups: ReplayReferenceGroup[] = [];
+    const group = (first: number, last: number, edgeStart: number, edgeEnd: number): ReplayReferenceGroup => ({
+      phase, batch: batch.batch, phaseStart: 0, first, last, rawStart: first, rawEnd: last,
+      edgeStart, edgeEnd, failed: 0, population: 0,
+    });
+    const addBaseInterval = (first: number, last: number) => {
+      if (first > last) return;
+      const from = firstBaseEdge.get(phase, batch.batch, first, last);
+      if (!from) return;
+      const to = lastBaseEdge.get(phase, batch.batch, first, last);
+      stats.baseEdgeRowsRead += to ? 2 : 1;
+      proved(to && to.edge_id >= from.edge_id, 'damaged-base-dependency-interval');
+      const inherited = group(from.raw_id, to.raw_id, from.edge_id, to.edge_id);
+      baseGroups.push(inherited);
+      groups.push(inherited);
+    };
+    let first = batch.first_raw;
+    let failures = batch.failed;
+    const slots = [...slotsByBatch[batch.batch]!.values()].sort((a, b) => a.raw_id - b.raw_id);
+    for (const slot of slots) {
+      const id = slot.raw_id;
+      addBaseInterval(first, id - 1);
+      first = id + 1;
+      if (slot.outcome === 'failed') failures--;
+      if (exact.has(id)) {
+        if (phase === 'dependent' && prior.has(id)) oldAttempts(slot);
+        const raw = getRaw.get(id);
+        if (raw) work.rawReferencesVisited++;
+        proved(raw?.id === id, 'missing-base-dependency-payload');
+        exactPayloads.set(id, raw);
+        rows.push(referenceFromRow(raw));
+        continue;
+      }
+      const retained = prior.get(id)!;
+      if (retained.outcome === 'failed') {
+        failures++;
+        retainedPriorFailures.push(id);
+      }
+      const attempts = oldAttempts(slot);
+      if (attempts.length) {
+        // The driver flushes exact writes before a group's first producer.
+        // Its edge range is only a linking cue for these materialized groups.
+        const carried = group(id, id, id, id);
+        groups.push(carried);
+        carriedGroups.set(carried, attempts);
+      }
+    }
+    addBaseInterval(first, batch.last_raw);
+    proved(failures >= 0 && failures <= batch.population - rows.length && admission.prepare(baseGroups),
+      'invalid-retained-dependency-window');
+    work.groupReferencesAdmitted += batch.population - rows.length;
+    return { rows, groups, population: batch.population, cursor: batch.last_raw,
+      retained: { failed: failures, resolved: batch.population - rows.length - failures } };
+  };
+
+  function persistPriorFailure(id: number): void {
+    proved(priorFailure && priorMasksFailure, 'missing-prior-failure-store');
+    const failed = priorFailure.get(id);
+    if (failed) stats.priorFailureRowsRead++;
+    if (!failed && !priorMasksFailure.get(id) && baseFailure.get(id)) {
+      proved(admission.retainReference(id, id), 'overlapping-prior-failure');
+      writes.retainedFailed++;
+      return;
+    }
+    const raw = getRaw.get(id);
+    if (raw) work.rawReferencesVisited++;
+    proved(failed?.status === 'failed' && raw && REFERENCE_COLUMNS.every(field => raw[field] === failed[field]),
+      'missing-prior-dependency-failure');
+    const inserted = putFailure.run(id, ...REFERENCE_COLUMNS.map(field => failed[field]), failed.status, failed.name_tail).changes;
+    stats.retainedFailureWrites += inserted;
+    writes.inserted += inserted;
+  }
+
+  function carry(group: ReplayReferenceGroup): void {
+    const attempts = carriedGroups.get(group);
+    if (!attempts) { admit(group); return; }
+    db.transaction(() => {
+      for (const edge of attempts) {
+        proved(!hasRetainedBaseCompetitor(edge) && !findVisibleEdge.get(...identity(edge)) &&
+          hasNode.get(edge.source) && hasNode.get(edge.target), 'unproved-retained-edge-admission');
+        putEdge.run(...payload(edge));
+        const inserted = findVisibleEdge.get(...identity(edge));
+        proved(inserted, 'missing-retained-edge-write');
+        if (inserted.id < 0) stats.retainedEdgeWrites++;
+        else stats.retainedEdgeActivations++;
+      }
+    })();
+    work.groupsAdmitted++;
+  }
+
+  function beforeLink(phase: ReferencePhase, edges: readonly Edge[]): void {
+    const batch = active;
+    proved(batch?.phase === phase, 'unexpected-dependency-barrier');
+    const captured = db.prepare(`SELECT a.raw_id, a.phase, a.batch, a.attempt, ${attemptFields('a')}
+      FROM main.resolution_edge_attempts a WHERE a.phase = ? AND a.batch = ? ORDER BY a.attempt`).all(phase, batch.batch) as Attempt[];
+    proved(captured.length === edges.length && captured.every((edge, i) => edge.attempt === i && exact.get(edge.raw_id)?.batch === batch.batch),
+      'missing-exact-dependency-attempts');
+    exactEdgeCounts.set(batch.batch, captured.length);
+    for (const edge of edges) {
+      proved(!affectsResolutionVisibility(edge.kind), 'linked-dependency-visibility');
+      proved(!hasRetainedBaseCompetitor(edge) && !hasRetainedPriorCompetitor(edge), 'unselected-edge-competitor');
+    }
+    const currentByProducer = new Map<number, Attempt[]>();
+    if (phase === 'prerequisite') {
+      for (const edge of captured) {
+        const current = currentByProducer.get(edge.raw_id);
+        if (current) current.push(edge);
+        else currentByProducer.set(edge.raw_id, [edge]);
+      }
+    }
+    const readResult = db.prepare('SELECT raw_id, phase, batch, outcome FROM main.resolution_reference_producers WHERE raw_id = ?');
+    for (const row of slotsByBatch[batch.batch]!.values()) {
+      if (!exact.has(row.raw_id)) continue;
+      const result = readResult.get(row.raw_id);
+      proved(validProducer(result) && result.phase === phase && result.batch === batch.batch, 'missing-or-deferred-exact-outcome');
+      stats.exactAttempts++;
+      if (phase !== 'prerequisite') continue;
+      const previous = oldAttempts(row);
+      const current = currentByProducer.get(row.raw_id) ?? [];
+      proved(previous.length === current.length && previous.every((edge, i) => {
+        const candidate = payload(current[i]!);
+        return payload(edge).every((value, field) => value === candidate[field]);
+      }), 'changed-prerequisite-edge');
+    }
+  }
+
+  return {
+    stats,
+    prepare() {
+      proved(!prepared && !db.prepare('SELECT 1 FROM main.unresolved_refs LIMIT 1').get(), 'post-extract-dependency-inputs');
+      // The sealed base starts without inheritance edges visible to resolution.
+      // Check the stage's physical edge table after post-extract as well.
+      proved(!db.prepare("SELECT 1 FROM main.replay_edges WHERE kind IN ('extends', 'implements') LIMIT 1").get(),
+        'raw-dependency-visibility');
+      const captureTables = db.prepare(`SELECT count(*) AS n FROM main.sqlite_schema
+        WHERE type = 'table' AND name IN ('resolution_reference_producers', 'resolution_edge_attempts', ?)`).get(DEPENDENCY_POSTINGS);
+      proved(captureTables.n === 3, 'missing-current-dependency-capture');
+      prepared = true;
+      stats.route = 'keyed';
+      work.rawReferencePopulation = total;
+      const ranges = [];
+      let first = 1;
+      const replaced = new Set([...exact.keys(), ...prior.keys()]);
+      for (const id of [...replaced].sort((a, b) => a - b)) {
+        if (first < id) ranges.push({ first, last: id - 1 });
+        first = id + 1;
+      }
+      if (first <= total) ranges.push({ first, last: total });
+      admission.retainFailureRanges(ranges);
+      db.prepare(`INSERT INTO main.sqlite_sequence (name, seq) SELECT 'unresolved_refs', ?
+        WHERE NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = 'unresolved_refs')`).run(total);
+      db.prepare(`UPDATE main.sqlite_sequence SET seq = max(seq, ?) WHERE name = 'unresolved_refs'`).run(total);
+      return {
+        total, writes, readWindow: windowFor, read: (after, limit, prerequisites) => windowFor(after, limit, prerequisites).rows,
+        admit: carry, hasNodeName: name => hasName.get(name) !== undefined,
+        phaseBarrier: {
+          beforeLink,
+          afterLink(phase) {
+            proved(active?.phase === phase, 'unexpected-dependency-barrier');
+            for (const id of retainedPriorFailures) persistPriorFailure(id);
+            linked++;
+            active = undefined;
+          },
+        },
+        persist(unresolved, deferred) {
+          return db.transaction(() => {
+            let inserted = 0;
+            for (const ref of unresolved) {
+              const id = ref.rowId!;
+              const raw = exactPayloads.get(id);
+              proved(raw && !deferred.has(id), 'unproved-deferred-dependency-outcome');
+              const tail = ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind);
+              if (baseFailure.get(id)?.name_tail === tail && admission.retainReference(id, id)) writes.retainedFailed++;
+              else inserted += putFailure.run(id, ...REFERENCE_COLUMNS.map(field => raw[field]), 'failed', tail).changes;
+            }
+            writes.inserted += inserted;
+            return inserted;
+          })();
+        },
+      };
+    },
+    seal() {
+      proved(prepared && linked === batches.length && stats.exactAttempts === exact.size, 'incomplete-dependency-execution');
+      sealOverlayDependencySchedule(db, exactPayloads, exact, prior, exactEdgeCounts, hasPrior, stats);
+    },
+  };
+}
+
+function sealOverlayDependencySchedule(
+  db: SqliteDatabase, payloads: ReadonlyMap<number, Record<string, unknown>>, exact: ReadonlyMap<number, Producer>,
+  prior: ReadonlyMap<number, Producer>, exactEdgeCounts: Map<number, number>, hasPrior: boolean, stats: DependencyFeedWork,
+): void {
+  db.transaction(() => {
+    const hasPosting = db.prepare(`SELECT 1 FROM main.${DEPENDENCY_POSTINGS} WHERE kind = 'node' AND key = ? AND producer = ?`);
+    const postTargets = db.prepare(`INSERT OR IGNORE INTO main.${DEPENDENCY_POSTINGS}
+      SELECT 'node', target, raw_id, 0 FROM main.resolution_edge_attempts INDEXED BY resolution_attempts_producer
+      WHERE raw_id = ?`);
+    for (const [id, raw] of payloads) {
+      proved(hasPosting.get(raw.from_node_id, id), 'missing-exact-dependency-postings');
+      postTargets.run(id);
+    }
+    if (hasPrior) {
+      const copyPosting = db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES (?, ?, ?, ?)`);
+      for (const row of db.prepare(`SELECT kind, key, producer, empty FROM prior_overlay.${DEPENDENCY_POSTINGS}`).iterate()) {
+        stats.priorPostingRowsRead++;
+        if (!exact.has(row.producer)) stats.priorPostingRowsCopied += copyPosting.run(row.kind, row.key, row.producer, row.empty).changes;
+      }
+    }
+    if (prior.size) {
+      const copyProducer = db.prepare(`INSERT INTO main.resolution_reference_producers
+        SELECT * FROM prior_overlay.resolution_reference_producers WHERE raw_id = ?`);
+      const copyAttempts = db.prepare(`INSERT INTO main.resolution_edge_attempts
+        SELECT phase, batch, ? + row_number() OVER (ORDER BY attempt) - 1, raw_id,
+          source, target, kind, metadata, line, col, provenance
+        FROM prior_overlay.resolution_edge_attempts INDEXED BY resolution_attempts_producer WHERE raw_id = ?`);
+      for (const row of prior.values()) {
+        if (exact.has(row.raw_id)) continue;
+        const producers = copyProducer.run(row.raw_id).changes;
+        const attempts = copyAttempts.run(exactEdgeCounts.get(row.batch), row.raw_id).changes;
+        proved(producers === 1, 'missing-carried-dependency-receipt');
+        stats.priorProducerRowsRead += producers;
+        stats.priorAttemptRowsRead += attempts;
+        stats.priorProducerRowsCopied += producers;
+        stats.priorAttemptRowsCopied += attempts;
+        exactEdgeCounts.set(row.batch, exactEdgeCounts.get(row.batch)! + attempts);
+      }
+    }
+    db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (version INTEGER PRIMARY KEY);
+      INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1);`);
+  })();
+}
