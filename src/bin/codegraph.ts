@@ -2269,8 +2269,9 @@ program
         );
         gate('nudge-projects');
       }
-    } catch {
-      // Degradable by contract: never surface an error to the prompt pipeline.
+    } catch (err) {
+      // Preserve the hook's success exit and empty context on withdrawal.
+      if (err instanceof Error && 'state' in err && err.state === 'base-withdrawn') error(err.message);
     }
   });
 

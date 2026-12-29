@@ -207,6 +207,10 @@ case "$1" in
     ;;
   marks)
     [ "$#" = 3 ] && [ "$2" = '--store' ] && [ "$3" = "$(dirname "$CODEGRAPH_SHARED_CONFIG")" ] || exit 2
+    if [ -n "$FIXTURE_MARKS_WARNING" ]; then
+      echo 'fixture supplying index unavailable' >&2
+      exit 0
+    fi
     if [ -n "$FIXTURE_MARKS_INDEX" ]; then
       if [ -f "$FIXTURE_MARKS_INDEX" ]; then touch "$FIXTURE_TOMBSTONE" || exit 1; fi
       printf '{"test-fallback":%s}\n' "$(cat "$FIXTURE_QUERY_PAUSE.clock")" > "$FIXTURE_MARKS_READ"
@@ -677,6 +681,32 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: second });
   }, 60_000);
 
+  test('uses the supplying repository and bucket observation and logs a partial refresh outage', () => {
+    const f = fixture();
+    const { repoDir, store, generations: [generation] } = prepared(f);
+    f.success(['init', '--yes', '--base', generation!]);
+    const base = path.join(repoDir, 'bases', generation!);
+    const manifest = path.join(base, 'manifest.json');
+    const bucket = 'test-fallback';
+    jsonFile(manifest, { ...JSON.parse(fs.readFileSync(manifest, 'utf8')), repositoryId: 12345 });
+    fs.writeFileSync(path.join(base, 'source-bucket'), bucket);
+    const observation = path.join(store, 'marks-read');
+    jsonFile(observation, { [`v1/${repo}/repositories/12345`]: { [bucket]: Date.now() } });
+    expect(f.success(['files'])).toContain('main.ts');
+    expect.soft(f.log()).toEqual([]);
+    const callsBeforeOutage = f.log().length;
+
+    jsonFile(observation, {
+      [bucket]: Date.now(),
+      [`v1/${repo}/repositories/12346`]: { [bucket]: Date.now() },
+    });
+    const result = f.run(['files'], { FIXTURE_MARKS_WARNING: '1' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('main.ts');
+    expect.soft(result.stderr).toContain('fixture supplying index unavailable');
+    expect(f.log().slice(callsBeforeOutage)).toEqual([`marks --store ${f.consumer}`, `marks --store ${f.consumer}`]);
+  }, 60_000);
+
   test.each(['live', 'expired observation', 'fresh tombstone', 'fresh in-base mark', 'blocked output', 'impact warning', 'status withdrawal'])(
     'checks withdrawal before releasing a paused query answer (%s)', async (scenario) => {
       const f = fixture();
@@ -856,6 +886,21 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(query.stderr).toContain(generation!);
     expect(query.stdout).toBe('');
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'base-withdrawn', generation });
+  }, 60_000);
+
+  test('reports withdrawal on the selected generation even when no overlay was initialized', () => {
+    const f = fixture();
+    const { repoDir, generations: [generation] } = prepared(f);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'not-initialized', generation });
+    const tombstones = path.join(repoDir, 'withdrawn');
+    fs.mkdirSync(tombstones);
+    fs.writeFileSync(path.join(tombstones, generation!), '');
+    fs.renameSync(path.join(repoDir, 'bases', generation!), path.join(f.root, 'collected'));
+    expect.soft(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'base-withdrawn', generation });
+    const result = f.run(['query', 'sharedConsumerFixture', '--json']);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('base-withdrawn:');
   }, 60_000);
 
   test('checks overlay contents only when explicitly requested in JSON status', () => {

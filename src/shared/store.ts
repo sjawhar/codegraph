@@ -17,6 +17,7 @@ export const overlayName = `overlay-${engineHash}.db`;
 
 export interface BaseManifest {
   repo: string;
+  repositoryId?: number;
   generation: string;
   parent: string | null;
   commit: string;
@@ -78,6 +79,8 @@ export function readManifest(repoDir: string, generation: string): BaseManifest 
   ownedEntry(filename);
   const value: BaseManifest = JSON.parse(fs.readFileSync(filename, 'utf8'));
   if (value.generation !== generation || JSON.stringify(value.engine) !== engineId ||
+    (value.repositoryId !== undefined &&
+      (!Number.isSafeInteger(value.repositoryId) || value.repositoryId <= 0)) ||
     !Array.isArray(value.extractionInputs) ||
     !value.extractionInputs.every((entry, index, inputs) =>
       Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && entry[0].length > 0 &&
@@ -109,6 +112,18 @@ function checkWithdrawalMarker(filename: string, generation: string): void {
   }
 }
 
+const supplyingRepositories = new WeakMap<SharedCheckout, { generation: string; receiptKey?: string }>();
+
+function supplyingReceiptKey(checkout: SharedCheckout, generation: string): string | undefined {
+  const cached = supplyingRepositories.get(checkout);
+  if (cached?.generation === generation) return cached.receiptKey;
+  const { repo, repositoryId } = readManifest(checkout.repoDir, generation);
+  if (repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
+  const receiptKey = repositoryId === undefined ? undefined : `v1/${repo}/repositories/${repositoryId}`;
+  supplyingRepositories.set(checkout, { generation, receiptKey });
+  return receiptKey;
+}
+
 export function refreshBaseMarks(checkout: SharedCheckout, generation: string): void {
   const baseDir = generationDirectory(checkout.repoDir, generation);
   checkWithdrawalMarker(path.join(checkout.repoDir, 'withdrawn', generation), generation);
@@ -122,7 +137,7 @@ export function refreshBaseMarks(checkout: SharedCheckout, generation: string): 
     if (missing(error)) return;
     throw error;
   }
-  let marks: Record<string, number> = {};
+  let marks: Record<string, unknown> | undefined;
   const filename = path.join(checkout.store, 'marks-read');
   try {
     ownedEntry(filename);
@@ -130,8 +145,15 @@ export function refreshBaseMarks(checkout: SharedCheckout, generation: string): 
   } catch (error) {
     if (!missing(error)) throw error;
   }
-  const lastRead = marks?.[bucket];
-  if (typeof lastRead !== 'number' || Date.now() - lastRead >= 60 * 60 * 1_000) {
+  const receiptKey = supplyingReceiptKey(checkout, generation);
+  const observations = receiptKey === undefined
+    ? (process.env.CODEGRAPH_BASES_BUCKETS ? undefined : marks)
+    : marks?.[receiptKey];
+  const lastRead = observations && typeof observations === 'object' && Object.hasOwn(observations, bucket)
+    ? (observations as Record<string, unknown>)[bucket] : undefined;
+  const now = Date.now();
+  if (typeof lastRead !== 'number' || !Number.isSafeInteger(lastRead) || lastRead <= 0 ||
+      lastRead > now || now - lastRead >= 60 * 60 * 1_000) {
     runConsumerCommand('marks', '--store', checkout.consumerRoot);
   }
 }
@@ -201,7 +223,12 @@ function withoutOverlay(checkout: SharedCheckout, status: SharedIndex): { status
       status.state = 'not-initialized';
       return { status, connection: null };
     } catch (error) {
-      if (!missing(error) && !(error instanceof SharedIndexError && error.state === 'base-withdrawn')) throw error;
+      if (error instanceof SharedIndexError && error.state === 'base-withdrawn') {
+        status.generation = generation;
+        status.state = error.state;
+        return { status, connection: null };
+      }
+      if (!missing(error)) throw error;
     }
   }
   status.state = missingBaseState(checkout);
