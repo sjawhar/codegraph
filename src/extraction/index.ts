@@ -37,7 +37,7 @@ import type { ResolutionContext } from '../resolution/types';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
-import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
+import { manifestEvidence, manifestWalkReaches, type ManifestEvidence } from '../resolution/workspace-packages';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync, type BoundedSource } from '../file-limits';
 export { oversizeStamp };
 
@@ -800,22 +800,21 @@ function collectIncludedFiles(
   const out = new Set<string>();
   const defaults = defaultsOnlyIgnore();
   const visited = new Set<string>();
+  const includedFile = (rel: string): boolean =>
+    !defaults.ignores(rel) && include.ignores(rel) && !exclude?.ignores(rel) && isSourceFile(rel, overrides, rootDir);
+  const excludedDirectory = (rel: string): boolean => defaults.ignores(rel) || !!exclude?.ignores(rel);
 
   const consider = (abs: string, rel: string, isDir: boolean): void => {
     if (isDir) {
       walk(abs, rel + '/');
-    } else {
-      if (defaults.ignores(rel)) return;
-      if (!include.ignores(rel)) return;
-      if (exclude && exclude.ignores(rel)) return;
-      if (!isSourceFile(rel, overrides, rootDir)) return;
+    } else if (includedFile(rel)) {
       out.add(rel);
     }
   };
 
   function walk(absDir: string, relDir: string): void {
     // Configured roots and their children both obey the same exclusions.
-    if (relDir && (defaults.ignores(relDir) || exclude?.ignores(relDir))) return;
+    if (relDir && excludedDirectory(relDir)) return;
     let realDir: string;
     try {
       realDir = walkRealpath(absDir);
@@ -839,7 +838,7 @@ function collectIncludedFiles(
       const rel = normalizePath(path.relative(rootDir, abs));
       if (!rel || escapesRoot(rel)) continue;
       if (entry.isSymbolicLink()) {
-        if (exclude?.ignores(rel) && exclude.ignores(rel + '/')) continue;
+        if (excludedDirectory(rel + '/') && !includedFile(rel)) continue;
         try {
           const st = fs.statSync(fs.realpathSync(abs));
           consider(abs, rel, st.isDirectory());
@@ -1732,11 +1731,9 @@ function collectGitFiles(
       // descend into default-ignored locations — an embedded repo inside
       // node_modules is an npm git-dependency, not project code.
       const full = normalizePath(prefix + rel);
-      if (exclude?.ignores(full)) {
-        // Source pruning does not make the Git listing complete for workspace manifests.
-        opaqueGitRoots?.push(full);
-        continue;
-      }
+      // Git does not list descendants of this path, even when the manifest walk would.
+      if (opaqueGitRoots && manifestWalkReaches(`${full}package.json`)) opaqueGitRoots.push(full);
+      if (exclude?.ignores(full)) continue;
       const childDir = path.join(repoDir, rel);
       // A git worktree surfaces here as an opaque untracked dir too — skip it,
       // it's a duplicate working view of an already-indexed repo (#848).
