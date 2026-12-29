@@ -8,7 +8,7 @@ import { columns, PREREQUISITE_REFERENCES, type ReplayWork } from './replay-fact
 import { hasReplayReferenceGroups, planReplayReferenceGroups, type ReplayGroupAdmission, type ReplayReferenceGroup } from './replay-reference-groups';
 import type { OverlayReferenceInput } from './overlay-reference-dependencies';
 import type { AffectedExecution } from './replay-affected-references';
-import type { ReferencePhase } from './resolution-producers';
+import type { DeferredReferencePhase, ReferencePhase } from './resolution-producers';
 import { captureGoEdgeCandidates, prepareCarriedGoCallAdmission, prepareGoEdgeReceipts } from './go-affected-edge-receipts';
 
 export interface ReplayReferenceWindow {
@@ -16,7 +16,7 @@ export interface ReplayReferenceWindow {
   groups: ReplayReferenceGroup[];
   population: number;
   cursor: number;
-  retained?: { resolved: number; failed: number };
+  retained?: { resolved: number; failed: number; deferred?: number };
 }
 
 export interface ReplayReferenceWrites {
@@ -37,6 +37,7 @@ export interface ReplayReferenceFeed {
     beforeLink(phase: ReferencePhase, edges: readonly Edge[]): void;
     afterLink(phase: ReferencePhase): void;
   };
+  afterDeferred?(phase: DeferredReferencePhase): void;
   persist(unresolved: readonly UnresolvedRef[], deferredIds: ReadonlySet<number>): number;
   writes: ReplayReferenceWrites;
 }

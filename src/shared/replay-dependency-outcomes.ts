@@ -1,7 +1,7 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { ResolutionResult, UnresolvedRef } from '../resolution/types';
 import type { Edge } from '../types';
-import type { ReferencePhase } from './resolution-producers';
+import { DEFERRED_PRODUCERS, type DeferredReferencePhase, type ReferencePhase } from './resolution-producers';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 
 const edgeFields = ['source', 'target', 'kind', 'metadata', 'line', 'col', 'provenance'] as const;
@@ -18,6 +18,7 @@ export class ReplayDependencyOutcomes {
   private readonly postTarget: SqliteStatement;
 
   stable = true;
+  private deferredObserved = 0;
 
   constructor(private readonly db: SqliteDatabase, private readonly producer: (ref: UnresolvedRef) => number | undefined,
     private readonly compareBase: () => boolean, retainOutcomes = true) {
@@ -51,7 +52,7 @@ export class ReplayDependencyOutcomes {
       FROM base.resolution_edge_admission a INDEXED BY resolution_admission_reference
       LEFT JOIN base.edges e ON e.id = a.edge_id
       LEFT JOIN base.resolution_edge_exceptions x ON x.phase = a.phase AND x.batch = a.batch AND x.attempt = a.attempt
-      WHERE a.raw_id = ? ORDER BY a.phase, a.batch, a.attempt`);
+      WHERE a.raw_id = ? AND a.phase = ? ORDER BY a.attempt`);
     const attempts = new Map<number, { rank: number; payload: ReturnType<typeof edgePayload> }[]>();
     for (const [rank, edge] of edges.entries()) {
       const ordinal = ordinals[rank];
@@ -73,9 +74,10 @@ export class ReplayDependencyOutcomes {
       const candidates = attempts.get(ref.rowId) ?? [];
       if (baseReference && baseEdges) {
         const previous = baseReference.get(producer);
-        if (!previous || previous.phase !== phase || previous.batch !== batch || outcome === 'deferred') this.stable = false;
+        if (!previous || previous.phase !== phase || previous.batch !== batch ||
+            (outcome === 'deferred') !== (previous.outcome === 'deferred')) this.stable = false;
         if (previous?.outcome === outcome) {
-          const before = baseEdges.all(producer);
+          const before = baseEdges.all(producer, phase);
           if (before.length === candidates.length && before.every((edge, i) =>
             edgeFields.every((field, n) => edge[field] === candidates[i]!.payload[n]))) return;
         }
@@ -90,5 +92,45 @@ export class ReplayDependencyOutcomes {
       for (const { original } of result.resolved) record(original, 'resolved');
       for (const ref of result.unresolved) record(ref, ref.rowId !== undefined && deferred.has(ref.rowId) ? 'deferred' : 'failed');
     })();
+  }
+
+  observesDeferred(): boolean {
+    return this.compareBase() && this.stable;
+  }
+
+  verifyDeferred(phase: DeferredReferencePhase, result: ResolutionResult, edges: readonly Edge[],
+    ordinals: readonly (number | undefined)[]): void {
+    if (!this.compareBase() || !this.stable) return;
+    const read = this.db.prepare(`SELECT raw_id, outcome FROM base.${DEFERRED_PRODUCERS} WHERE phase = ? AND raw_id = ?`);
+    const before = this.db.prepare(`SELECT ${edgeFields.map(field => `e.${field}`).join(', ')}
+      FROM base.resolution_edge_admission a INDEXED BY resolution_admission_reference
+      CROSS JOIN base.edges e ON e.id = a.edge_id
+      WHERE a.raw_id = ? AND a.phase = ? ORDER BY a.attempt`);
+    const candidates = new Map<number | undefined, ReturnType<typeof edgePayload>[]>();
+    for (const [index, edge] of edges.entries()) {
+      const ordinal = ordinals[index];
+      let attempts = candidates.get(ordinal);
+      if (!attempts) candidates.set(ordinal, attempts = []);
+      attempts.push(edgePayload(edge));
+    }
+    this.stable = !candidates.has(undefined);
+    const check = (ref: UnresolvedRef, outcome: 'resolved' | 'failed'): void => {
+      const id = this.producer(ref);
+      const row = id === undefined ? undefined : read.get(phase, id);
+      const expected = id === undefined ? [] : before.all(id, phase);
+      const observed = candidates.get(ref.rowId) ?? [];
+      this.stable &&= row?.outcome === outcome && expected.length === observed.length &&
+        expected.every((edge, i) => edgeFields.every((field, j) => edge[field] === observed[i]![j]));
+      this.deferredObserved++;
+    };
+    for (const { original } of result.resolved) check(original, 'resolved');
+    for (const ref of result.unresolved) check(ref, 'failed');
+  }
+
+  coversDeferredPopulation(): boolean {
+    if (!this.stable) return false;
+    const hasDeferred = this.db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE name = ?`).get(DEFERRED_PRODUCERS);
+    const base = hasDeferred ? this.db.prepare(`SELECT count(*) AS n FROM base.${DEFERRED_PRODUCERS}`).get().n : 0;
+    return this.deferredObserved === base;
   }
 }

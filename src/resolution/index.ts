@@ -80,7 +80,7 @@ import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
 import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
 import { safeJsonParse } from '../utils';
-import type { ResolutionProducers } from '../shared/resolution-producers';
+import type { DeferredReferencePhase, ResolutionProducers } from '../shared/resolution-producers';
 import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import type { ReplayDependencyOutcomes } from '../shared/replay-dependency-outcomes';
 import { observeResolutionContext } from './dependency-reads';
@@ -2844,11 +2844,19 @@ export class ReferenceResolver {
     return result;
   }
 
-  private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield): Promise<number> {
+  private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield,
+    phase?: DeferredReferencePhase): Promise<number> {
     const PERSIST_CHUNK = 1000;
-    const edges = this.createEdges(result.resolved);
+    const producers = phase === undefined ? undefined : this.resolutionProducers;
+    const outcomes = phase === undefined ? undefined : this.referenceDependencies?.outcomes;
+    const ordinals: (number | undefined)[] | undefined = producers || outcomes?.observesDeferred() ? [] : undefined;
+    const edges = this.createEdges(result.resolved, ordinals);
+    if (phase && ordinals) outcomes?.verifyDeferred(phase, result, edges, ordinals);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
-      this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
+      const stop = i + PERSIST_CHUNK;
+      const chunk = edges.slice(i, stop);
+      if (producers && phase && ordinals) producers.recordEdges(phase, 0, ordinals.slice(i, stop), chunk, this.queries, i);
+      else this.queries.insertEdges(chunk);
       await maybeYield();
     }
 
@@ -2876,7 +2884,8 @@ export class ReferenceResolver {
   }
 
   /** Finalize the durable queue only AFTER its edges have been inserted. */
-  private async persistDeferredReferences(deferred: UnresolvedRef[], resolved: ResolvedRef[]): Promise<number> {
+  private async persistDeferredReferences(phase: DeferredReferencePhase,
+    deferred: UnresolvedRef[], resolved: ResolvedRef[]): Promise<number> {
     for (const ref of deferred) if (ref.rowId != null) this.deferredRowIds.delete(ref.rowId);
     const matched = new Set(resolved.map((ref) => ref.original));
     const unresolved = deferred.filter((ref) => !matched.has(ref));
@@ -2884,9 +2893,39 @@ export class ReferenceResolver {
       resolved,
       unresolved,
       stats: { total: deferred.length, resolved: resolved.length, unresolved: unresolved.length, byMethod: {} },
-    }, createYielder());
+    }, createYielder(), phase);
+    const producers = this.resolutionProducers;
+    if (producers) {
+      producers.recordDeferred(phase, deferred.map(ref => ref.rowId),
+        new Set(resolved.flatMap(({ original }) => original.rowId === undefined ? [] : [original.rowId])));
+      producers.dependencies.flush();
+    }
     if (count > 0) this.clearCaches();
     return count;
+  }
+
+  private observeDeferred<T>(ref: UnresolvedRef, settle: () => T): T {
+    const dependencies = this.referenceDependencies;
+    const capture = this.resolutionProducers?.dependencies ??
+      (dependencies?.outcomes.observesDeferred() ? dependencies.capture : undefined);
+    if (!capture) return settle();
+    const original = this.context;
+    if (this.dependencyContext?.capture !== capture) {
+      this.dependencyContext = { capture, context: observeResolutionContext(original, capture) };
+    }
+    this.context = this.dependencyContext.context;
+    this.activeDependencyCapture = capture;
+    capture.begin(dependencies ? dependencies.producer(ref) : ref.rowId, ref.fromNodeId, true);
+    let recorded = false;
+    try {
+      const result = settle();
+      recorded = true;
+      return result;
+    } finally {
+      capture.end(recorded);
+      this.activeDependencyCapture = undefined;
+      this.context = original;
+    }
   }
 
   /** Same two phases as the bounded DB reader: persist wiring before calls. */
@@ -2943,18 +2982,21 @@ export class ReferenceResolver {
       // inference + resolveMethodOnType conformance walk); `::`-receiver
       // languages (Rust) split on `::` (matchScopedCallChain); other
       // dotted-receiver languages on `.` (matchDottedCallChain).
-      const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
-        ? matchMethodCall(ref, this.context)
-        : NEW_RECEIVER_SHAPE.test(ref.referenceName)
-        ? matchNewReceiverCall(ref, this.context)
-        : SCOPED_CHAIN_LANGUAGES.has(ref.language)
-        ? matchScopedCallChain(ref, this.context)
-        : matchDottedCallChain(ref, this.context);
-      const match = this.gateLanguage(chainMatch, ref);
+      const match = this.observeDeferred(ref, () => {
+        this.activeDependencyCapture?.read('scope', 'project');
+        const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
+          ? matchMethodCall(ref, this.context)
+          : NEW_RECEIVER_SHAPE.test(ref.referenceName)
+          ? matchNewReceiverCall(ref, this.context)
+          : SCOPED_CHAIN_LANGUAGES.has(ref.language)
+          ? matchScopedCallChain(ref, this.context)
+          : matchDottedCallChain(ref, this.context);
+        return this.gateLanguage(chainMatch, ref);
+      });
       if (match) resolved.push(match);
       await maybeYield();
     }
-    return this.persistDeferredReferences(deferred, resolved);
+    return this.persistDeferredReferences('conformance', deferred, resolved);
   }
 
   private readGoMethodWitness(typeName: string, methodName: string, dir: string, context: ResolutionContext) {
@@ -3506,11 +3548,13 @@ export class ReferenceResolver {
     const tChained = Date.now();
     const conformance = this.baseBuildProgress?.('deferred-conformance');
     await this.resolveChainedCallsViaConformance();
+    feed?.afterDeferred?.('conformance');
     conformance?.();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
     const tDeferred = Date.now();
     const deferredMembers = this.baseBuildProgress?.('deferred-this-members');
     await this.resolveDeferredThisMemberRefs();
+    feed?.afterDeferred?.('this-member');
     deferredMembers?.();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
     const parameterFlow = this.baseBuildProgress?.('parameter-flow');
@@ -3941,7 +3985,8 @@ export class ReferenceResolver {
         edgeStart = end;
       };
       let groupedFailed = window.retained?.failed ?? 0;
-      let grouped = (window.retained?.resolved ?? 0) + groupedFailed;
+      const groupedDeferred = window.retained?.deferred ?? 0;
+      let grouped = (window.retained?.resolved ?? 0) + groupedFailed + groupedDeferred;
       for (const group of window.groups) {
         if (group.batch !== batchOrdinal || !referenceFeed?.admit) {
           throw new Error('A proven reference group reached the wrong linking batch');
@@ -4021,8 +4066,8 @@ export class ReferenceResolver {
 
       // Aggregate stats
       aggregateStats.total += result.stats.total + grouped;
-      aggregateStats.resolved += result.stats.resolved + grouped - groupedFailed;
-      aggregateStats.unresolved += result.stats.unresolved + groupedFailed;
+      aggregateStats.resolved += result.stats.resolved + grouped - groupedFailed - groupedDeferred;
+      aggregateStats.unresolved += result.stats.unresolved + groupedFailed + groupedDeferred;
       for (const [method, count] of Object.entries(result.stats.byMethod)) {
         aggregateStats.byMethod[method] = (aggregateStats.byMethod[method] || 0) + count;
       }
@@ -5221,20 +5266,25 @@ export class ReferenceResolver {
     // edges, and each supertype's callable members by name, once.
     const supertypeEdges = new Map<string, Edge[]>();
     const callableMembers = new Map<string, Map<string, Node[]>>();
+    const membersReadOutsideOwner = new Set<string>();
     const supertypesOf = (id: string): Edge[] => {
       let edges = supertypeEdges.get(id);
       if (!edges) {
         edges = this.queries.getOutgoingEdges(id, ['implements', 'extends']);
         supertypeEdges.set(id, edges);
       }
+      this.activeDependencyCapture?.read('hierarchy', id, edges.length === 0);
       return edges;
     };
-    const callableMembersOf = (id: string): Map<string, Node[]> => {
+    const callableMembersOf = (owner: Node): Map<string, Node[]> => {
+      const id = owner.id;
+      this.activeDependencyCapture?.read('deferred-member-file', owner.filePath);
       let byName = callableMembers.get(id);
       if (!byName) {
         byName = new Map();
         for (const c of this.queries.getOutgoingEdges(id, ['contains'])) {
           const m = this.nodeById(c.target);
+          if (!m || m.filePath !== owner.filePath) membersReadOutsideOwner.add(id);
           if (!m || (m.kind !== 'function' && m.kind !== 'method')) continue;
           const list = byName.get(m.name);
           if (list) list.push(m);
@@ -5242,13 +5292,13 @@ export class ReferenceResolver {
         }
         callableMembers.set(id, byName);
       }
+      if (membersReadOutsideOwner.has(id)) this.activeDependencyCapture?.read('scope', 'project');
       return byName;
     };
-    for (const ref of deferred) {
-      await maybeYield();
+    const settle = (ref: UnresolvedRef): ResolvedRef | null => {
       const member = ref.referenceName.slice('this.'.length);
       const written = this.nodeById(ref.fromNodeId);
-      if (!written || !member) continue;
+      if (!written || !member) return null;
       const fromNode = thisScopeCaller(written, this.context);
       // Class-body-level hooks (Ruby) attribute to the CLASS node itself.
       let className: string;
@@ -5256,7 +5306,7 @@ export class ReferenceResolver {
         className = fromNode.name;
       } else {
         const sep = fromNode.qualifiedName.lastIndexOf('::');
-        if (sep <= 0) continue;
+        if (sep <= 0) return null;
         const classPrefix = fromNode.qualifiedName.slice(0, sep);
         className = classPrefix.includes('::')
           ? classPrefix.slice(classPrefix.lastIndexOf('::') + 2)
@@ -5299,7 +5349,7 @@ export class ReferenceResolver {
             if (!SUPERTYPE_BEARING_KINDS.has(superNode.kind)) continue;
             // Member lookup anchored on the supertype's contains edges.
             target =
-              callableMembersOf(superNode.id)
+              callableMembersOf(superNode)
                 .get(member)
                 ?.find((m) => sameLanguageFamily(m.language, ref.language)) ?? null;
             if (target) break;
@@ -5310,16 +5360,16 @@ export class ReferenceResolver {
         frontierNodes = next;
       }
 
-      if (target) {
-        resolved.push({
-          original: ref,
-          targetNodeId: target.id,
-          confidence: 0.85,
-          resolvedBy: 'function-ref',
-        });
-      }
+      if (!target) return null;
+      this.activeDependencyCapture?.read('node', target.id);
+      return { original: ref, targetNodeId: target.id, confidence: 0.85, resolvedBy: 'function-ref' };
+    };
+    for (const ref of deferred) {
+      await maybeYield();
+      const match = this.observeDeferred(ref, () => settle(ref));
+      if (match) resolved.push(match);
     }
-    return this.persistDeferredReferences(deferred, resolved);
+    return this.persistDeferredReferences('this-member', deferred, resolved);
   }
 
   /**

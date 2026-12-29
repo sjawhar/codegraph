@@ -274,6 +274,74 @@ test.runIf(process.platform === 'linux')('Python dependency execution stays keye
   expect(large.edgeWrites, evidence).toEqual(small.edgeWrites);
 });
 
+test.runIf(process.platform === 'linux').each([true, false])('keeps deferred work in its phase (register resolves: %s)', async (register) => {
+  const callback = 'export class Listener { run(): void { register(this.missing); } }\n';
+  const { checkout, generation, directory } = await fixture(4, false, {
+    'listener.ts': (register ? 'function register(cb: () => void): void {}\n' : '') + callback,
+    'unrelated.ts': 'export class Noise { missing(): void {} }\n',
+  });
+  const held = openPublished(checkout, generation);
+  try {
+    const db = held.getDb();
+    expect(db.prepare(`SELECT p.outcome, u.status FROM base.raw_unresolved_refs r
+      JOIN base.resolution_reference_producers p ON p.raw_id = r.id
+      JOIN base.unresolved_refs u ON u.id = r.id
+      WHERE r.file_path = 'listener.ts' AND r.reference_name = 'this.missing'`).all())
+      .toEqual([{ outcome: 'deferred', status: 'failed' }]);
+    expect(db.prepare(`SELECT 1 FROM main.files WHERE path = 'established0.go'`).get()).toBeDefined();
+    expect(db.prepare('SELECT version FROM base.resolution_dependency_schedule').all()).toEqual([{ version: 2 }]);
+    expect(db.prepare('SELECT edge_closure FROM main.resolution_dependency_schedule_coverage').get())
+      .toEqual({ edge_closure: 1 });
+    write(checkout.root, providerPath, `${provider}\ndef new_action():\n    return 2\n`);
+    const actualPhases = fs.mkdtempSync(path.join(directory, 'deferred-phases-'));
+    vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
+    const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    const latest = openPublished(checkout, generation);
+    try {
+      await expectFresh(checkout.root, directory, latest.getDb(), actualPhases);
+      const linked = createDatabase(path.join(actualPhases, '2-resolve-and-link.db'), { readOnly: true }).db;
+      try {
+        expect(linked.prepare(`SELECT status FROM unresolved_refs
+          WHERE file_path = 'listener.ts' AND reference_name = 'this.missing'`).all())
+          .toEqual([{ status: 'pending' }]);
+      } finally { linked.close(); }
+    } finally { latest.close(); }
+    expect(readerFailures(db)).toEqual([{ name: callName, status: 'failed' }]);
+    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({ route: 'keyed', donorBytes: 0 });
+    expect(measured.attempts.some(attempt => attempt.path === 'listener.ts')).toBe(false);
+  } finally { held.close(); }
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('seals deferred settlement, reads, and admissions separately from initial linking', async () => {
+  const { base } = await fixture(0, false, {
+    'base.ts': 'export class Base { inherited(): void {} }\n',
+    'listener.ts': "import { Base } from './base';\nfunction register(cb: () => void): void {}\n" +
+      'export class Listener extends Base { run(): void { register(this.inherited); register(this.missing); } }\n',
+    'unrelated.ts': 'export class Noise { missing(): void {} }\n',
+  }, 'clean');
+  const db = createDatabase(base, { readOnly: true }).db;
+  try {
+    const deferred = db.prepare(`SELECT r.reference_name AS name, p.outcome AS linked, d.phase, d.ordinal,
+      d.outcome AS settled, f.status AS final
+      FROM raw_unresolved_refs r JOIN resolution_reference_producers p ON p.raw_id = r.id
+      JOIN resolution_deferred_producers d ON d.raw_id = r.id LEFT JOIN unresolved_refs f ON f.id = r.id
+      WHERE r.file_path = 'listener.ts' AND r.reference_name IN ('this.inherited', 'this.missing')
+      ORDER BY d.ordinal`).all();
+    expect(deferred).toEqual([
+      { name: 'this.inherited', linked: 'deferred', phase: 'this-member', ordinal: 0, settled: 'resolved', final: null },
+      { name: 'this.missing', linked: 'deferred', phase: 'this-member', ordinal: 1, settled: 'failed', final: 'failed' },
+    ]);
+    expect(db.prepare(`SELECT p.kind, n.name FROM resolution_dependency_posting p
+      JOIN nodes n ON n.id = p.key JOIN resolution_deferred_producers d ON p.producer = d.raw_id
+      WHERE p.kind = 'hierarchy' AND n.name = 'Listener' ORDER BY d.ordinal`).all())
+      .toEqual([{ kind: 'hierarchy', name: 'Listener' }, { kind: 'hierarchy', name: 'Listener' }]);
+    expect(db.prepare(`SELECT a.phase, a.attempt, a.outcome, e.kind, n.name FROM resolution_edge_admission a
+      JOIN edges e ON e.id = a.edge_id JOIN nodes n ON n.id = e.target WHERE a.phase = 'this-member'`).all())
+      .toEqual([{ phase: 'this-member', attempt: 0, outcome: 'inserted', kind: 'references', name: 'inherited' }]);
+  } finally { db.close(); }
+}, 60_000);
+
 test.runIf(process.platform === 'linux')('replays the first edit using the base as predecessor', async () => {
   const { checkout, generation, directory } = await fixture(4, false, {}, 'clean');
   const { connection: held, status } = openSharedIndex(checkout);

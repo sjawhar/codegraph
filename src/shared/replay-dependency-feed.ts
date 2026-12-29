@@ -11,7 +11,7 @@ import { EXTRACTION_RECEIPT } from './replay-extraction';
 import type { ReplayGroupAdmission, ReplayReferenceGroup } from './replay-reference-groups';
 import { REFERENCE_FIELDS, referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
-import { prepareResolutionEdgeCandidateLookup, type ReferencePhase } from './resolution-producers';
+import { prepareResolutionEdgeCandidateLookup, type DeferredReferencePhase, type ReferencePhase } from './resolution-producers';
 
 export { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
 
@@ -25,7 +25,7 @@ export interface DependencyFeedOptions {
   sourcePaths: readonly string[];
   changedPaths: readonly string[];
   /** The stage exposes only raw edges while linking. This hook adds the retained graph before synthesis. */
-  retainedInPlace?: { linked(): void };
+  retainedInPlace?: { linked(): void; afterDeferred(phase: DeferredReferencePhase): void };
 }
 
 interface DependencyFeedWork extends DependencyExecutionWork {
@@ -70,6 +70,7 @@ interface Batch {
   last_raw: number;
   population: number;
   failed: number;
+  deferred?: number;
 }
 
 type Producer = Pick<Batch, 'phase' | 'batch'> & { raw_id: number; outcome: 'resolved' | 'failed' };
@@ -90,8 +91,9 @@ function proved(condition: unknown, reason: string): asserts condition {
 }
 
 function readSchedule(db: SqliteDatabase, stats: DependencyFeedWork, options: DependencyFeedOptions) {
-  const receipt = db.prepare(`SELECT population FROM base.${DEPENDENCY_SCHEDULE} WHERE version = 1`).get();
+  const receipt = db.prepare(`SELECT version, population FROM base.${DEPENDENCY_SCHEDULE} WHERE version IN (1, 2)`).get();
   proved(receipt && Number.isSafeInteger(receipt.population) && receipt.population >= 0, 'missing-base-dependency-schedule');
+  proved(receipt.version === 1 || options.retainedInPlace, 'unproved-copy-of-deferred-output');
   const batches = db.prepare(`SELECT * FROM base.${DEPENDENCY_BATCHES} ORDER BY batch`).all() as Batch[];
   stats.scheduleBatchesRead = batches.length;
   let scheduled = 0;
@@ -102,6 +104,8 @@ function readSchedule(db: SqliteDatabase, stats: DependencyFeedWork, options: De
       batch.first_raw > 0 && batch.last_raw >= batch.first_raw && batch.last_raw <= receipt.population &&
       batch.population > 0 && batch.population <= options.batchSize && batch.population <= batch.last_raw - batch.first_raw + 1 &&
       batch.failed >= 0 && batch.failed <= batch.population &&
+      (receipt.version === 1 || Number.isSafeInteger(batch.deferred) && batch.deferred! >= 0 &&
+        batch.deferred! + batch.failed <= batch.population && (batch.phase === 'dependent' || batch.deferred === 0)) &&
       !(previous?.phase === 'dependent' && batch.phase === 'prerequisite') &&
       (previous?.phase !== batch.phase || previous.last_raw < batch.first_raw && previous.population === options.batchSize),
     'changed-dependency-batches');
@@ -205,6 +209,7 @@ function plan(
     proved(Number.isSafeInteger(id) && id > 0 && !exact.has(id), 'unsupported-dependency-producer');
     const row = readBaseProducer.get(id) as Producer | undefined;
     if (row) stats.producerVisits++;
+    proved((row as { outcome?: string } | undefined)?.outcome !== 'deferred', 'selected-deferred-producer');
     proved(validProducer(row), 'missing-base-dependency-producer');
     exact.set(id, row);
     slotsByBatch[row.batch]!.set(id, row);
@@ -393,12 +398,13 @@ function plan(
         proved(old, 'missing-selected-dependency-outcome');
         if (old.outcome === 'failed') failed--;
       }
+      const deferred = batch.deferred ?? 0;
       proved(Number.isSafeInteger(priorFailed) && priorFailed >= 0 && priorFailed <= batch.population &&
-        failed >= 0 && failed <= retainedPopulation, 'invalid-prior-dependency-batch-delta');
+        failed >= 0 && failed + deferred <= retainedPopulation, 'invalid-prior-dependency-batch-delta');
       const rows = slots.map(slot => readExactReference(slot.raw_id));
       work.groupReferencesAdmitted += retainedPopulation;
       return { rows, groups: [], population: batch.population, cursor: batch.last_raw,
-        retained: { failed, resolved: retainedPopulation - failed } };
+        retained: { failed, deferred, resolved: retainedPopulation - failed - deferred } };
     }
     carriedGroups = new Map();
     retainedPriorFailures = [];
@@ -583,6 +589,7 @@ function plan(
             finishLinking();
           },
         },
+        ...(retainedInPlace && { afterDeferred: (phase: DeferredReferencePhase) => retainedInPlace.afterDeferred(phase) }),
         persist(unresolved, deferred) {
           return db.transaction(() => {
             let inserted = 0;

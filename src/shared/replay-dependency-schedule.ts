@@ -4,6 +4,7 @@ import { OVERLAY_EDGE_ORDINAL } from './attachment';
 import { PREREQUISITE_REFERENCES } from './replay-facts';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
+import { DEFERRED_PRODUCERS } from './resolution-producers';
 
 export const DEPENDENCY_SCHEDULE = 'resolution_dependency_schedule';
 export const DEPENDENCY_BATCHES = 'resolution_dependency_batches';
@@ -55,8 +56,17 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
     WHERE NOT EXISTS (SELECT 1 FROM main.raw_edges r WHERE ${same('r')})
       AND NOT EXISTS (SELECT 1 FROM main.resolution_edge_attempts a WHERE ${same('a')})
       AND NOT EXISTS (SELECT 1 FROM base.edges b WHERE ${same('b')}) LIMIT 1`).get();
+  const deferred = db.prepare(`SELECT 1 FROM base.${DEPENDENCY_SCHEDULE} WHERE version = 2`).get();
+  const hiddenDeferred = deferred && db.prepare(`SELECT 1 FROM main.mask_ref m
+      CROSS JOIN base.${DEFERRED_PRODUCERS} d ON d.raw_id = m.base_id
+    UNION ALL SELECT 1 FROM main.mask_node m
+      CROSS JOIN base.${DEPENDENCY_POSTINGS} p ON p.kind = 'node' AND p.key = m.node_id
+      CROSS JOIN base.${DEFERRED_PRODUCERS} d ON d.raw_id = p.producer
+    UNION ALL SELECT 1 FROM main.mask_edge m
+      CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_edge ON a.edge_id = m.base_id
+      WHERE a.uses_final_edge = 1 AND a.phase IN ('conformance', 'this-member') LIMIT 1`).get();
   db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1, ?, ?)`)
-    .run(dependencySourceOrder(paths), Number(!extraBaseEdges && !extraOverlayEdges));
+    .run(dependencySourceOrder(paths), Number(!extraBaseEdges && !extraOverlayEdges && !hiddenDeferred));
 }
 
 /** A change to these edges can change what a later batch reads. */
@@ -74,12 +84,17 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
     UNION ALL SELECT 1 FROM temp.before_edges WHERE kind IN ('extends', 'implements') LIMIT 1`).get()) return;
 
   const producers = db.prepare(`SELECT count(*) AS n FROM main.resolution_reference_producers`).get().n;
-  const checked = db.prepare(`SELECT count(*) AS n, coalesce(sum(p.outcome = 'failed'), 0) AS failed
+  const checked = db.prepare(`SELECT count(*) AS n, coalesce(sum(coalesce(d.outcome, p.outcome) = 'failed'), 0) AS failed,
+      coalesce(sum(p.outcome = 'deferred'), 0) AS deferred
     FROM main.raw_unresolved_refs r CROSS JOIN main.resolution_reference_producers p ON p.raw_id = r.id
+    LEFT JOIN main.${DEFERRED_PRODUCERS} d ON d.raw_id = r.id
     LEFT JOIN main.unresolved_refs f ON f.id = r.id
     WHERE r.id = r.rowid AND r.status = 'pending'
       AND p.phase = CASE WHEN r.reference_kind IN (${PREREQUISITE_REFERENCES}) THEN 'prerequisite' ELSE 'dependent' END
-      AND (p.outcome = 'resolved' AND f.id IS NULL OR p.outcome = 'failed' AND f.status = 'failed'
+      AND (p.outcome = 'deferred' AND p.phase = 'dependent' AND d.phase IN ('conformance', 'this-member')
+        OR p.outcome IN ('resolved', 'failed') AND d.raw_id IS NULL)
+      AND (coalesce(d.outcome, p.outcome) = 'resolved' AND f.id IS NULL
+        OR coalesce(d.outcome, p.outcome) = 'failed' AND f.status = 'failed'
         AND f.from_node_id IS r.from_node_id AND f.reference_name IS r.reference_name
         AND f.reference_kind IS r.reference_kind AND f.line IS r.line AND f.col IS r.col
         AND f.candidates IS r.candidates AND f.file_path IS r.file_path AND f.language IS r.language)
@@ -87,7 +102,19 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
         WHERE d.kind = 'node' AND d.key = r.from_node_id AND d.producer = r.id)`).get();
   // Raw CTAS rowids start at 1. Equality for every row above proves dense input IDs.
   if (checked.n !== producers || checked.n !== db.prepare('SELECT count(*) AS n FROM main.raw_unresolved_refs').get().n ||
-      checked.failed !== db.prepare('SELECT count(*) AS n FROM main.unresolved_refs').get().n) return;
+      checked.failed !== db.prepare('SELECT count(*) AS n FROM main.unresolved_refs').get().n ||
+      checked.deferred !== db.prepare(`SELECT count(*) AS n FROM main.${DEFERRED_PRODUCERS}`).get().n) return;
+
+  // The deferred queue is a subsequence of the dependent input order.
+  if (db.prepare(`SELECT 1 FROM (
+    SELECT ordinal, raw_id, lag(raw_id) OVER queue AS previous_raw,
+      row_number() OVER queue AS position
+    FROM main.${DEFERRED_PRODUCERS} WINDOW queue AS (PARTITION BY phase ORDER BY ordinal)
+  ) WHERE ordinal <> position - 1 OR previous_raw >= raw_id LIMIT 1`).get()) return;
+  if (db.prepare(`SELECT 1 FROM main.${DEFERRED_PRODUCERS} d
+    WHERE d.outcome = 'resolved' AND NOT EXISTS (
+      SELECT 1 FROM main.resolution_edge_admission a INDEXED BY resolution_admission_reference
+      WHERE a.raw_id = d.raw_id AND a.phase = d.phase) LIMIT 1`).get()) return;
 
   // Intervals can only stand in for original writes when they contain exactly
   // the inserted attempts and preserve their order. Any loser, missing endpoint,
@@ -98,8 +125,11 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
     FROM main.resolution_edge_admission a
     WINDOW in_batch AS (PARTITION BY a.phase, a.batch ORDER BY a.attempt)
   ) a LEFT JOIN main.resolution_reference_producers p ON p.raw_id = a.raw_id
+    LEFT JOIN main.${DEFERRED_PRODUCERS} d ON d.raw_id = a.raw_id
     LEFT JOIN main.edges e ON e.id = a.edge_id
-    WHERE p.raw_id IS NULL OR p.phase <> a.phase OR p.batch <> a.batch OR p.outcome <> 'resolved'
+    WHERE NOT coalesce(
+      (p.phase = a.phase AND p.batch = a.batch AND p.outcome = 'resolved')
+      OR (d.phase = a.phase AND a.batch = 0 AND d.outcome = 'resolved'), 0)
       OR a.outcome <> 'inserted' OR a.uses_final_edge <> 1 OR e.id IS NULL
       OR e.kind IN ('extends', 'implements') OR a.attempt <> a.position - 1
       OR a.previous_raw > a.raw_id OR a.previous_edge + 1 <> a.edge_id LIMIT 1`).get()) return;
@@ -110,13 +140,13 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
 
   db.exec(`
     CREATE TABLE main.${DEPENDENCY_SCHEDULE} (version INTEGER PRIMARY KEY, population INTEGER NOT NULL);
-    INSERT INTO main.${DEPENDENCY_SCHEDULE} VALUES (1, ${producers});
+    INSERT INTO main.${DEPENDENCY_SCHEDULE} VALUES (${checked.deferred ? 2 : 1}, ${producers});
     CREATE TABLE main.${DEPENDENCY_BATCHES} (
       batch INTEGER PRIMARY KEY, phase TEXT NOT NULL, first_raw INTEGER NOT NULL, last_raw INTEGER NOT NULL,
-      population INTEGER NOT NULL, failed INTEGER NOT NULL
+      population INTEGER NOT NULL, failed INTEGER NOT NULL, deferred INTEGER NOT NULL
     );
     INSERT INTO main.${DEPENDENCY_BATCHES}
-      SELECT batch, phase, min(raw_id), max(raw_id), count(*), sum(outcome = 'failed')
+      SELECT batch, phase, min(raw_id), max(raw_id), count(*), sum(outcome = 'failed'), sum(outcome = 'deferred')
       FROM main.resolution_reference_producers GROUP BY batch, phase;
     CREATE TABLE main.${DEPENDENCY_FILES} (first_raw INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
     INSERT INTO main.${DEPENDENCY_FILES} SELECT min(id), file_path FROM main.raw_unresolved_refs GROUP BY file_path;
@@ -129,7 +159,7 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
   // plans may still use their own proof or restart when these rows change.
   for (const table of [DEPENDENCY_BATCHES, DEPENDENCY_FILES, 'files', 'nodes', 'edges', 'raw_unresolved_refs',
     'unresolved_refs', 'resolution_producer_version', 'resolution_reference_producers', 'resolution_edge_admission',
-    'resolution_edge_exceptions', 'resolution_post_extract_refs', 'resolution_post_extract_removed']) {
+    'resolution_edge_exceptions', 'resolution_post_extract_refs', 'resolution_post_extract_removed', DEFERRED_PRODUCERS]) {
     for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
       db.exec(`CREATE TRIGGER main.dependency_schedule_${table}_${operation.toLowerCase()}
         AFTER ${operation} ON ${table} BEGIN DELETE FROM ${DEPENDENCY_SCHEDULE}; END;`);

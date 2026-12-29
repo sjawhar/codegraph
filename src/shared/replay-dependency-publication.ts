@@ -57,6 +57,8 @@ export function dependencyPublication(
     WHERE phase IN ('dependent', 'prerequisite') AND batch > ? LIMIT 1`);
   const laterPriorBatch = stage.prepare(`SELECT 1 FROM prior_overlay.resolution_edge_attempts INDEXED BY dependency_overlay_attempt_schedule
     WHERE phase IN ('dependent', 'prerequisite') AND batch > ? LIMIT 1`);
+  const laterDeferred = stage.prepare(`SELECT 1 FROM base.resolution_edge_admission INDEXED BY resolution_admission_dependency_input
+    WHERE phase IN ('conformance', 'this-member') LIMIT 1`).get();
   const failureDelta = new Map<number, number>();
   for (const producer of producers) {
     const old = oldAttempt.all(producer.raw_id);
@@ -64,7 +66,7 @@ export function dependencyPublication(
     if (old.length < fresh.length) {
       requirePatch(!laterBase.get(producer.phase, producer.batch, producer.raw_id) &&
         !laterPrior.get(producer.phase, producer.batch, producer.raw_id) &&
-        !laterBaseBatch.get(producer.batch) && !laterPriorBatch.get(producer.batch), 'unproved-appended-edge-order');
+        !laterBaseBatch.get(producer.batch) && !laterPriorBatch.get(producer.batch) && !laterDeferred, 'unproved-appended-edge-order');
     }
     for (const [index, attempt] of fresh.entries()) {
       const edge = assigned.get(key(attempt));

@@ -5,11 +5,15 @@ import { ResolutionDependencyCapture } from './resolution-dependencies';
 import { sealBaseDependencySchedule } from './replay-dependency-schedule';
 
 export type ReferencePhase = 'prerequisite' | 'dependent';
+export type DeferredReferencePhase = 'conformance' | 'this-member';
+type AdmissionPhase = ReferencePhase | DeferredReferencePhase;
+
+export const DEFERRED_PRODUCERS = 'resolution_deferred_producers';
 
 type EdgeIdentity = Pick<Edge, 'source' | 'target' | 'kind' | 'line' | 'column'>;
 
 export interface ResolutionEdgeCandidate {
-  phase: ReferencePhase;
+  phase: AdmissionPhase;
   batch: number;
   attempt: number;
   rawId: number | null;
@@ -49,7 +53,8 @@ export function prepareResolutionEdgeCandidateLookup(
       FROM base.resolution_edge_exceptions x INDEXED BY resolution_exception_identity
       CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_rank ON ${rank}
       WHERE ${identity('x')}
-    ) ORDER BY phase = 'dependent', batch, attempt`);
+    ) ORDER BY CASE phase WHEN 'prerequisite' THEN 0 WHEN 'dependent' THEN 1
+      WHEN 'conformance' THEN 2 WHEN 'this-member' THEN 3 END, batch, attempt`);
     return edge => seek.all({
       source: edge.source, target: edge.target, kind: edge.kind, line: edge.line ?? -1, column: edge.column ?? -1,
     }) as ResolutionEdgeCandidate[];
@@ -62,6 +67,7 @@ export function prepareResolutionEdgeCandidateLookup(
 export class ResolutionProducers {
   private readonly edge: SqliteStatement;
   private readonly ref: SqliteStatement;
+  private readonly deferred: SqliteStatement;
   readonly dependencies: ResolutionDependencyCapture;
 
   constructor(private readonly db: SqliteDatabase) {
@@ -75,6 +81,10 @@ export class ResolutionProducers {
     CREATE TABLE resolution_reference_producers (
       raw_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, batch INTEGER NOT NULL, outcome TEXT NOT NULL
     );
+    CREATE TABLE ${DEFERRED_PRODUCERS} (
+      raw_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, ordinal INTEGER NOT NULL, outcome TEXT NOT NULL,
+      UNIQUE (phase, ordinal)
+    );
     CREATE TEMP TABLE resolution_post_extract_touched (id INTEGER PRIMARY KEY);
     CREATE TEMP TRIGGER resolution_post_extract_insert AFTER INSERT ON main.unresolved_refs BEGIN
       INSERT OR IGNORE INTO resolution_post_extract_touched VALUES (NEW.id);
@@ -87,6 +97,7 @@ export class ResolutionProducers {
     END;`);
     this.edge = db.prepare(`INSERT INTO temp.resolution_edge_producers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     this.ref = db.prepare(`INSERT INTO main.resolution_reference_producers VALUES (?, ?, ?, ?)`);
+    this.deferred = db.prepare(`INSERT INTO main.${DEFERRED_PRODUCERS} VALUES (?, ?, ?, ?)`);
   }
 
   capturePostExtractReferences(): void {
@@ -111,7 +122,7 @@ export class ResolutionProducers {
     })();
   }
 
-  recordEdges(phase: ReferencePhase, batch: number, ordinals: readonly (number | undefined)[], edges: Edge[],
+  recordEdges(phase: AdmissionPhase, batch: number, ordinals: readonly (number | undefined)[], edges: Edge[],
     queries: QueryBuilder, offset = 0): void {
     if (ordinals.length !== edges.length) throw new Error('A resolution producer lost its input occurrence');
     queries.insertEdges(edges, (attempt, outcome, edgeId) => {
@@ -127,6 +138,15 @@ export class ResolutionProducers {
     this.db.transaction(() => {
       for (const id of resolved) if (id !== undefined) this.ref.run(id, phase, batch, 'resolved');
       for (const id of unresolved) if (id !== undefined) this.ref.run(id, phase, batch, deferred.has(id) ? 'deferred' : 'failed');
+    })();
+  }
+
+  recordDeferred(phase: DeferredReferencePhase, queue: readonly (number | undefined)[],
+    resolved: ReadonlySet<number>): void {
+    this.db.transaction(() => {
+      for (const [ordinal, id] of queue.entries()) {
+        if (id !== undefined) this.deferred.run(id, phase, ordinal, resolved.has(id) ? 'resolved' : 'failed');
+      }
     })();
   }
 
@@ -153,6 +173,6 @@ export class ResolutionProducers {
     `);
     this.dependencies.flush();
     sealBaseDependencySchedule(this.db);
-    this.dependencies.seal();
+    this.dependencies.seal([DEFERRED_PRODUCERS]);
   }
 }

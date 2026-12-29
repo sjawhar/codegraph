@@ -88,6 +88,10 @@ export function snapshotReplay(db: SqliteDatabase, filename: string, refs: 'raw'
                 JOIN temp.replay_path p ON p.path = r.file_path
             ) ${hasAppends ? `UNION ALL SELECT id, ${payload} FROM temp.replay_post_extract_refs` : ''}
             ORDER BY id`);
+        } else if (table === 'edges') {
+          const payload = fields.filter(name => name !== 'id').join(', ');
+          db.exec(`CREATE TABLE checkpoint.edges AS
+            SELECT replay_order AS id, ${payload} FROM temp.edges ORDER BY replay_order`);
         } else {
           const rows = table === 'unresolved_refs' ? 'temp.replay_visible_refs' : table;
           db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields.join(', ')} FROM ${rows}`);

@@ -30,7 +30,7 @@ function phaseOf(ref: Record<string, unknown>): 'prerequisite' | 'dependent' {
 export function matchingBaseReferencePopulation(db: SqliteDatabase, paths: readonly string[]): number | undefined {
   if (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'resolution_dependency_schedule'`).get() ||
       db.prepare(`SELECT 1 FROM main.raw_unresolved_refs LIMIT 1`).get()) return undefined;
-  const schedule = db.prepare('SELECT population FROM base.resolution_dependency_schedule WHERE version = 1').get();
+  const schedule = db.prepare('SELECT population FROM base.resolution_dependency_schedule WHERE version IN (1, 2)').get();
   if (!schedule) return undefined;
   const ordered = db.prepare('SELECT path FROM base.resolution_dependency_files ORDER BY first_raw').all().map(row => row.path);
   const rawPaths = new Set(ordered);
@@ -100,6 +100,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   const putNode = (node: Record<string, unknown>) => {
     const { id, language, kind, name, qualified_name: qualified, file_path: file } = node as Record<string, string>;
     add('node', id!);
+    add('hierarchy', id!);
     add('graph-file', file!);
     add('name', name!);
     add('folded-name', name!.toLowerCase());
@@ -129,6 +130,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     if (/\.jsonc?$/i.test(file)) add('alias-config', '');
     if (/(?:^|\/)go\.mod$/.test(file)) add('go-module-layout', '');
     add('source', file);
+    add('deferred-member-file', file);
     const nextNodes = new Map(current.nodes.map(node => [node.id, node]));
     for (const node of old.nodes) {
       const next = nextNodes.get(node.id);

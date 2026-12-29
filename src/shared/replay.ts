@@ -8,7 +8,7 @@ import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
 import type { Language } from '../types';
-import { attachImmutableBase } from './attachment';
+import { attachImmutableBase, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
 import { attachPriorOverlay, replayExtractionSelection } from './replay-extraction';
@@ -439,7 +439,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     phases?.enter('seal-replay');
     sealReplay(logicalDb, work, groups);
     if (dependencyCapture) {
-      const covered = captureBaseSlots && referenceBatchPopulation === basePopulation && resolver.referenceDependencies?.outcomes.stable;
+      const covered = captureBaseSlots && referenceBatchPopulation === basePopulation &&
+        resolver.referenceDependencies?.outcomes.coversDeferredPopulation();
       const tables: string[] = [...DEPENDENCY_OVERLAY_EXTRACTION];
       if (covered || dependencyFeed) {
         tables.push(...DEPENDENCY_OVERLAY_OUTCOMES);
@@ -449,6 +450,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
       if (covered) {
         sealInitialOverlayDependencySchedule(db, scanned);
         tables.push(...DEPENDENCY_OVERLAY_GRAPH);
+        if (db.prepare('SELECT 1 FROM main.sqlite_schema WHERE type = ? AND name = ?')
+          .get('table', OVERLAY_BASE_EDGE_ORDER)) tables.push(OVERLAY_BASE_EDGE_ORDER);
       }
       if (dependencyFeed) tables.push(DEPENDENCY_COVERAGE);
       dependencyCapture.seal(tables);

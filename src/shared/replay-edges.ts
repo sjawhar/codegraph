@@ -1,6 +1,7 @@
-import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
+import { OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import type { ReplayWork } from './replay-facts';
-import type { RawEdgeGroups } from './replay-edge-groups';
+import { overlayEdgeOrdinalRanges, type EdgeOrdinalRange, type RawEdgeGroups } from './replay-edge-groups';
 import { replayGapTable, type ReplayGroupAdmission, type ReplayReferenceGroup } from './replay-reference-groups';
 
 const PAGE_BITS = 4096;
@@ -9,6 +10,7 @@ const COLUMNS = EDGE_PAYLOAD.join(', ');
 
 type Register = (name: string, fn: ((id: number) => number) | (() => number)) => void;
 
+const edgeActivations = new WeakMap<SqliteDatabase, EdgeActivation>();
 const rawGroupReaders = new WeakMap<SqliteDatabase, RawEdgeGroups>();
 const groupAdmissions = new WeakMap<SqliteDatabase, { state: ReplayGroupAdmission; reserve: (count: number) => number }>();
 
@@ -28,6 +30,25 @@ class EdgeActivation {
 
   ordinal(id: number): number {
     return this.pages.get(Math.floor(id / PAGE_BITS))?.[id % PAGE_BITS] ?? 0;
+  }
+
+  *ordinalRanges(): IterableIterator<EdgeOrdinalRange> {
+    let range: EdgeOrdinalRange | undefined;
+    for (const [index, page] of [...this.pages].sort(([a], [b]) => a - b)) {
+      for (let slot = 0; slot < page.length; slot++) {
+        const ordinal = page[slot]!;
+        if (ordinal === 0) continue;
+        const id = index * PAGE_BITS + slot;
+        const offset = ordinal - id;
+        if (range && range.last + 1 === id && range.offset === offset) {
+          range.last = id;
+        } else {
+          if (range) yield range;
+          range = { first: id, last: id, offset };
+        }
+      }
+    }
+    if (range) yield range;
   }
 
   next(count = 1): number {
@@ -167,9 +188,32 @@ export function installReplayEdges(db: SqliteDatabase, register: Register, work?
     },
     close() { db.close(); },
   };
+  edgeActivations.set(logical, activation);
   if (raw) rawGroupReaders.set(logical, raw);
   if (groups) groupAdmissions.set(logical, { state: groups, reserve: count => activation.next(count) });
   return logical;
+}
+
+function sealBaseEdgeOrder(db: SqliteDatabase, ranges: Iterable<EdgeOrdinalRange>): void {
+  let pending: EdgeOrdinalRange | undefined;
+  let insert: SqliteStatement | undefined;
+  for (const range of ranges) {
+    if (range.offset === 0) continue;
+    if (!insert) {
+      db.exec(`CREATE TABLE main.${OVERLAY_BASE_EDGE_ORDER} (
+        first_id INTEGER PRIMARY KEY, last_id INTEGER NOT NULL, offset INTEGER NOT NULL
+      );
+      CREATE INDEX main.overlay_base_edge_order_max ON ${OVERLAY_BASE_EDGE_ORDER}(last_id + offset);`);
+      insert = db.prepare(`INSERT INTO main.${OVERLAY_BASE_EDGE_ORDER} VALUES (?, ?, ?)`);
+    }
+    if (pending && pending.last + 1 === range.first && pending.offset === range.offset) {
+      pending.last = range.last;
+    } else {
+      if (pending) insert.run(pending.first, pending.last, pending.offset);
+      pending = { ...range };
+    }
+  }
+  if (pending) insert!.run(pending.first, pending.last, pending.offset);
 }
 
 export function sealReplayEdges(db: SqliteDatabase, work?: ReplayWork): void {
@@ -177,17 +221,22 @@ export function sealReplayEdges(db: SqliteDatabase, work?: ReplayWork): void {
   const groups = groupAdmissions.get(db)?.state;
   const visit = work?.measured ? 'replay_edge_seal_visit() AND ' : '';
   db.transaction(() => {
-    const gaps = replayGapTable(db, 'edge', groups?.edgeRanges() ?? []);
+    const admitted = groups?.edgeRanges() ?? [];
+    const gaps = replayGapTable(db, 'edge', admitted);
+    const inherited = overlayEdgeOrdinalRanges(raw?.ordinalRanges() ?? [], admitted);
+    const activated = edgeActivations.get(db)!.ordinalRanges();
+    sealBaseEdgeOrder(db, overlayEdgeOrdinalRanges(inherited, activated));
     const fromBase = raw
       ? `${gaps ? `${gaps} gap CROSS JOIN base.raw_edge_other_final x ON x.id BETWEEN gap.first AND gap.last` : 'base.raw_edge_other_final x'}
         CROSS JOIN base.edges b ON b.id = x.id`
       : `${gaps ? `${gaps} gap CROSS JOIN base.edges b ON b.id BETWEEN gap.first AND gap.last` : 'base.edges b'}`;
-    // Publication hides edges incident on a masked base node even when its
-    // replacement keeps the ID. Seek those incident rows by either endpoint.
-    db.exec(`INSERT INTO main.replay_edges (${COLUMNS}) WITH incident AS (
+    // Publication hides edges incident on a masked base node. Copy live rows
+    // at their replay ordinals, which are unoccupied in the local arm.
+    db.exec(`INSERT INTO main.replay_edges (id, ${COLUMNS}) WITH incident AS (
       SELECT b.id FROM main.mask_node m CROSS JOIN base.edges b INDEXED BY idx_edges_source_kind ON b.source = m.node_id
       UNION SELECT b.id FROM main.mask_node m CROSS JOIN base.edges b INDEXED BY idx_edges_target_kind ON b.target = m.node_id
-    ) SELECT ${EDGE_PAYLOAD.map(name => `b.${name}`).join(', ')}
+    ) SELECT ${raw ? 'coalesce(nullif(replay_edge_ordinal(b.id), 0), replay_raw_edge_ordinal(b.id))' : 'replay_edge_ordinal(b.id)'},
+      ${EDGE_PAYLOAD.map(name => `b.${name}`).join(', ')}
       FROM incident i CROSS JOIN base.edges b ON b.id = i.id
       WHERE ${visit}(replay_edge_ordinal(b.id) != 0 ${raw ? 'OR EXISTS (SELECT 1 FROM temp.replay_raw_edges r WHERE r.id = b.id)' : ''});`);
     db.exec(`INSERT INTO main.mask_edge SELECT b.id FROM ${fromBase}
@@ -201,7 +250,7 @@ export function sealReplayEdges(db: SqliteDatabase, work?: ReplayWork): void {
     }
     if (raw) {
       raw.sealWithdrawn(db, work);
-      db.exec(`INSERT INTO main.replay_edges (${COLUMNS}) SELECT ${COLUMNS}
+      db.exec(`INSERT INTO main.replay_edges (id, ${COLUMNS}) SELECT replay_order, ${COLUMNS}
         FROM temp.replay_raw_edges WHERE id > ${raw.lastFinalId}`);
     }
     db.exec('DROP VIEW temp.edges');

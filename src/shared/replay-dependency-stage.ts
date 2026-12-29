@@ -1,15 +1,18 @@
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
+import { overlayBaseEdgeOrder } from './attachment';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
-import { DEPENDENCY_FILES } from './replay-dependency-schedule';
+import { DEPENDENCY_FILES, DEPENDENCY_SCHEDULE } from './replay-dependency-schedule';
 import type { AlignedReferenceSlot } from './replay-dependency-selection';
 import { baseRawRows, columns } from './replay-facts';
 import { EXTRACTION_RECEIPT, seedReplayExtraction } from './replay-extraction';
 import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
 import type { SharedCheckpoint } from './phases';
+import { DEFERRED_PRODUCERS, type DeferredReferencePhase } from './resolution-producers';
 
 export interface DependencyStage {
   select(previous: NonNullable<DependencyFeedPlan['previous']>, slots: readonly AlignedReferenceSlot[]): void;
   linked(): void;
+  afterDeferred(phase: DeferredReferencePhase): void;
 }
 
 export const DEPENDENCY_STAGE_EDGES = 'dependency_stage_edges';
@@ -49,15 +52,34 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
     requirePatch(!db.prepare(`SELECT 1 FROM temp.dependency_touched_node n
       CROSS JOIN ${schema}.object_members o ON o.owner = n.id LIMIT 1`).get(), 'touched-predecessor-object-members');
   }
-  // New rows must not use addresses currently occupied by retained producers.
+  const baseOrder = overlayBaseEdgeOrder(db, 'prior_overlay');
+  const visibleId = (id: string) =>
+    `coalesce(o.visible_id, CASE WHEN ${id} < 0 THEN ${baseOrder.visibleId(`-${id}`)} ELSE ${id} END)`;
+  // New rows need both a free physical ID and an order after inherited edges.
   const floor = db.prepare(`SELECT max(coalesce((SELECT max(id) FROM base.edges), 0),
     coalesce((SELECT max(id) FROM prior_overlay.edges), 0),
-    coalesce((SELECT max(id) FROM main.edges), 0)) AS id`).get().id as number;
+    coalesce((SELECT max(id) FROM main.edges), 0), ${baseOrder.maxOrdinal}) AS id`).get().id as number;
   db.prepare('UPDATE main.edges SET id = id + ?').run(floor);
   db.prepare("UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT coalesce(max(id), ?) FROM main.edges)) WHERE name = 'edges'").run(floor);
+  db.prepare(`INSERT INTO main.sqlite_sequence (name, seq)
+    SELECT 'edges', ? WHERE NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = 'edges')`).run(floor);
   db.exec(`ALTER TABLE main.edges RENAME TO ${DEPENDENCY_STAGE_EDGES}`);
   let linked = false;
   registerReplayFunction(db, 'dependency_linked', () => Number(linked));
+  const retainsDeferred = !!db.prepare(`SELECT 1 FROM base.${DEPENDENCY_SCHEDULE} WHERE version = 2`).get();
+  let deferredStep = 0;
+  if (retainsDeferred) registerReplayFunction(db, 'dependency_deferred_step', () => deferredStep);
+  const pending = (phase: string) => `CASE ${phase} WHEN 'conformance' THEN 1 WHEN 'this-member' THEN 2 END
+    > dependency_deferred_step()`;
+  const deferEdge = retainsDeferred ? `AND (e.id > 0 OR dependency_deferred_step() = 2 OR NOT EXISTS (
+    SELECT 1 FROM base.resolution_edge_admission a INDEXED BY resolution_admission_edge
+    WHERE a.edge_id = -e.id AND a.uses_final_edge = 1 AND ${pending('a.phase')}))` : '';
+  const deferFailure = retainsDeferred ? `AND (dependency_deferred_step() = 2 OR NOT EXISTS (
+    SELECT 1 FROM base.${DEFERRED_PRODUCERS} d WHERE d.raw_id = r.id AND ${pending('d.phase')}))` : '';
+  const pendingRefs = retainsDeferred ? `UNION ALL SELECT -r.rowid, r.from_node_id,
+    r.reference_name, r.reference_kind, r.line, r.col, r.candidates, r.file_path, r.language, r.status, r.name_tail
+    FROM base.${DEFERRED_PRODUCERS} d CROSS JOIN base.raw_unresolved_refs r ON r.rowid = d.raw_id
+    WHERE dependency_deferred_step() < 2 AND ${pending('d.phase')}` : '';
   db.exec(`CREATE TEMP VIEW files AS
       SELECT * FROM main.files UNION ALL SELECT f.* FROM prior_overlay.files f
         WHERE NOT EXISTS (SELECT 1 FROM dependency_touched_file p WHERE p.path = f.path)
@@ -94,10 +116,11 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
       UNION ALL SELECT coalesce(o.visible_id, e.id), ${edgeFields('e')}
       FROM main.${DEPENDENCY_STAGE_EDGES} e LEFT JOIN temp.dependency_linked_edge_ordinal o ON o.edge_id = e.id
       WHERE dependency_linked()
-      UNION ALL SELECT coalesce(o.visible_id, e.id), ${edgeFields('e')}
+      UNION ALL SELECT ${visibleId('e.id')}, ${edgeFields('e')}
       FROM dependency_old_edges e LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id
       WHERE dependency_linked()
-        AND NOT EXISTS (SELECT 1 FROM dependency_withdrawn_edge w WHERE w.id = e.id);
+        AND NOT EXISTS (SELECT 1 FROM dependency_withdrawn_edge w WHERE w.id = e.id)
+        ${deferEdge};
     CREATE TEMP TRIGGER dependency_insert_edge INSTEAD OF INSERT ON edges BEGIN
       INSERT OR IGNORE INTO ${DEPENDENCY_STAGE_EDGES} (${PATCH_EDGE_FIELDS}) VALUES (NEW.source, NEW.target, NEW.kind, NEW.metadata,
         NEW.line, NEW.col, NEW.provenance);
@@ -109,7 +132,9 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
         r.file_path, r.language, r.status, r.name_tail FROM base.unresolved_refs r
         WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_ref m WHERE m.base_id = r.id)
           AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = r.from_node_id)
-          AND NOT EXISTS (SELECT 1 FROM dependency_selected_ref s WHERE s.id = r.id);`);
+          AND NOT EXISTS (SELECT 1 FROM dependency_selected_ref s WHERE s.id = r.id)
+          ${deferFailure}
+      ${pendingRefs};`);
   // The sealed source order fixes the original positions. An aligned bundle
   // may replace a slot's payload without assigning it a new producer ID.
   const rawFields = columns(db, 'raw_unresolved_refs').filter(field => field !== 'id').map(field =>
@@ -159,12 +184,15 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
           SELECT a.*, row_number() OVER (PARTITION BY raw_id ORDER BY attempt) AS rank
           FROM temp.dependency_old_attempt_edge a
         )
-        SELECT e.id, p.id, coalesce(o.visible_id, p.id)
+        SELECT e.id, p.id, ${visibleId('p.id')}
         FROM current c JOIN predecessor p ON p.raw_id = c.raw_id AND p.rank = c.rank
         JOIN main.${DEPENDENCY_STAGE_EDGES} e ON e.source = c.source AND e.target = c.target
           AND e.kind = c.kind AND e.line IS c.line AND e.col IS c.col
         LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = p.id`);
       linked = true;
+    },
+    afterDeferred(phase) {
+      deferredStep = phase === 'conformance' ? 1 : 2;
     },
   };
 }

@@ -4,6 +4,22 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 export const SHARED_DIFFERENCES_KEY = 'shared_differences';
 export const SHARED_HAS_DELTA_KEY = 'shared_has_delta';
 export const OVERLAY_EDGE_ORDINAL = 'overlay_edge_ordinal';
+export const OVERLAY_BASE_EDGE_ORDER = 'overlay_base_edge_order';
+
+export function overlayBaseEdgeOrder(db: SqliteDatabase, schema: 'main' | 'prior_overlay') {
+  const present = db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`)
+    .get(OVERLAY_BASE_EDGE_ORDER);
+  const ranges = `${schema}.${OVERLAY_BASE_EDGE_ORDER}`;
+  return {
+    visibleId(id: string): string {
+      // Seek the nearest range start once, then check its end for gaps.
+      return present ? `-(${id}) - coalesce((
+        SELECT CASE WHEN (${id}) <= last_id THEN offset END FROM ${ranges}
+        WHERE first_id <= (${id}) ORDER BY first_id DESC LIMIT 1), 0)` : `-(${id})`;
+    },
+    maxOrdinal: present ? `coalesce((SELECT last_id + offset FROM ${ranges} ORDER BY last_id + offset DESC LIMIT 1), 0)` : '0',
+  };
+}
 
 export function initializeMasks(db: SqliteDatabase): void {
   db.exec(`
@@ -83,6 +99,7 @@ export function attachBase(db: SqliteDatabase, basePath: string): number | null 
     ? `SELECT coalesce(o.visible_id, m.id) AS id, m.source, m.target, m.kind, m.metadata, m.line, m.col, m.provenance
        FROM main.edges m LEFT JOIN main.${OVERLAY_EDGE_ORDINAL} o ON o.edge_id = m.id`
     : 'SELECT * FROM main.edges';
+  const baseEdgeId = overlayBaseEdgeOrder(db, 'main').visibleId('e.id');
   db.exec(`
     CREATE TEMP VIEW files AS
       SELECT * FROM main.files UNION ALL
@@ -92,7 +109,7 @@ export function attachBase(db: SqliteDatabase, basePath: string): number | null 
       SELECT -n.rowid AS rowid, n.* FROM base.nodes n WHERE NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = n.id);
     CREATE TEMP VIEW edges AS
       ${overlayEdges} UNION ALL
-      SELECT -e.id, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance FROM base.edges e
+      SELECT ${baseEdgeId} AS id, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance FROM base.edges e
       WHERE NOT EXISTS (SELECT 1 FROM main.mask_edge m WHERE m.base_id = e.id)
         AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.source)
         AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.target);
