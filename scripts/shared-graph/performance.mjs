@@ -4,6 +4,7 @@ import { constants, cpSync, readFileSync, readdirSync, rmSync, writeFileSync } f
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 import { applyMergeEdit, editSizes, editsPerSize, indexedEdit, trialsPerEdit } from './edit-sample.mjs';
 import { applyEdits, editableFiles, fileDifferences } from './fixtures.mjs';
 import { compareRows } from './rows.mjs';
@@ -11,8 +12,10 @@ import { runWithDelay } from './timed-control.mjs';
 
 const init = ['init', '--yes', '--local-only'];
 const preload = fileURLToPath(new URL('./stock-profile.cjs', import.meta.url));
+const syncTiming = defineCheck('performance.sync-budget', 'SYNC_BUDGET');
 
 function median(samples, count = trialsPerEdit) {
+  assert(Number.isSafeInteger(count) && count > 0, 'UNKNOWN: c-r9 sync timing requires a positive sample count');
   assert.equal(samples.length, count, 'UNKNOWN: c-r9 timing sample count differs');
   assert(samples.every(value => Number.isFinite(value) && value > 0), 'UNKNOWN: invalid sync timing');
   const ordered = samples.toSorted((a, b) => a - b);
@@ -23,7 +26,7 @@ function median(samples, count = trialsPerEdit) {
 export function syncBudget(stock, shared, count = trialsPerEdit) {
   const stockMedian = median(stock, count);
   const sharedMedian = median(shared, count);
-  assert(sharedMedian <= stockMedian, `c-r9: shared median ${sharedMedian}s exceeds stock ${stockMedian}s`);
+  syncTiming.assert(sharedMedian <= stockMedian, {}, `c-r9: shared median ${sharedMedian}s exceeds stock ${stockMedian}s`);
   return { stockMedian, sharedMedian };
 }
 
@@ -212,8 +215,8 @@ function measureEditSample(ctx, kind, base, latest, shared, stock, checkMode, re
   }));
   record({ kind, trialsPerArm: count, stockMedian, sharedMedian, bySize });
   const control = measure(stockMedian);
-  assert.throws(() => syncBudget(combine(control, 'stock'), combine(control, 'shared'), count),
-    { message: /^c-r9: shared median/ });
+  expectCheckFailure(() => syncBudget(combine(control, 'stock'), combine(control, 'shared'), count),
+    'SYNC_BUDGET', { check: 'performance.sync-budget' });
   record({ kind, delaySeconds: stockMedian, controlRejected: true });
   return [`${kind} all edits`, { stock: combine(measured, 'stock'), shared: combine(measured, 'shared') }, count];
 }
@@ -403,7 +406,7 @@ export function runPerformance(ctx) {
       const delaySeconds = median(times.stock);
       const control = timeTrials(delaySeconds);
       console.log(`c-r9 ${label} measured delay control: ${JSON.stringify({ delaySeconds, ...control })}`);
-      assert.throws(() => syncBudget(control.stock, control.shared), { message: /^c-r9: shared median/ });
+      expectCheckFailure(() => syncBudget(control.stock, control.shared), 'SYNC_BUDGET', { check: 'performance.sync-budget' });
       console.log(`c-r9 ${label}: measured added-stock-median control rejected`);
       if (priorCount) reset();
       thresholds.push([label, times]);
@@ -416,8 +419,9 @@ export function runPerformance(ctx) {
     try {
       console.log(`c-r9 ${label}: ${JSON.stringify(syncBudget(times.stock, times.shared, count))}`);
     } catch (error) {
+      if (!isCheckFailure(error, 'SYNC_BUDGET')) throw error;
       failures.push(`${label}: ${error.message}`);
     }
   }
-  assert(!failures.length, failures.join('\n'));
+  syncTiming.assert(failures.length === 0, {}, failures.join('\n'));
 }
