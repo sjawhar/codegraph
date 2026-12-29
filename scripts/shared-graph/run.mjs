@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { ioMeasurement } from './cgroup.mjs';
+import { checkExtraWrite, processIOMeasurement } from './process-io.mjs';
 import { checkOrigins, checkRowControls, comparePhaseSnapshots, compareRows } from './rows.mjs';
 import { fileDifferences, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
@@ -29,6 +30,7 @@ export async function runHarness(deps) {
     cli: { type: 'string' }, dist: { type: 'string' }, scratch: { type: 'string' },
     fixture: { type: 'string', default: 'sparse' }, repo: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' },
     quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, 'cgroup-parent': { type: 'string' }, help: { type: 'boolean' },
+    control: { type: 'boolean' },
     scenario: { type: 'string' }, performance: { type: 'boolean' }, 'stock-cli': { type: 'string' }, 'legacy-cli': { type: 'string' },
     part: { type: 'string', default: 'all' }, 'sealed-store': { type: 'string' }, 'measure-first': { type: 'boolean' },
     'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' },
@@ -41,7 +43,9 @@ export async function runHarness(deps) {
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH\n'
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph | --part parity] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --part update-chain\n'
-      + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
+      + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --control\n'
+      + '    --control measures process I/O on Linux and runs the known-write and extra-write controls.\n'
+      + '    Use --cgroup-parent DIR for the delegated cgroup measurement.\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
       + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned]\n'
       + '  Full graph and timing checks can reuse the --from base with --sealed-store DIR --sealed-release-sha SHA256.\n'
@@ -69,6 +73,8 @@ export async function runHarness(deps) {
   const publicParts = ['lease-probe', 'update-smoke', 'update-controls'];
   assert(['all', 'graph', 'init', 'parity', 'update-chain', ...publicParts].includes(options.part), 'unknown --part');
   const initOnly = options.part === 'init';
+  assert(!options.control || (initOnly && options.fixture === 'full' && !options['cgroup-parent']),
+    '--control requires --fixture full --part init without --cgroup-parent');
   const parityOnly = options.part === 'parity';
   const updateSmoke = options.part === 'update-smoke';
   const updateChain = options.part === 'update-chain';
@@ -85,7 +91,9 @@ export async function runHarness(deps) {
     assert(options.repo && /^[0-9a-f]{40}$/.test(options.from ?? '') &&
       (initOnly || (/^[0-9a-f]{40}$/.test(options.to ?? '') && options.from !== options.to)),
     'UNKNOWN: full acceptance requires --repo LOCAL_CLONE --from FULL_SHA and (unless --part init) --to DISTINCT_FULL_SHA');
-    if (initOnly || (graph && options.part === 'all')) assert(options['cgroup-parent'], 'UNKNOWN: full c-r3 requires --cgroup-parent');
+    if (initOnly || (graph && options.part === 'all')) {
+      assert(options.control || options['cgroup-parent'], 'UNKNOWN: full c-r3 requires --control or --cgroup-parent');
+    }
     if (initOnly) assert(options['sealed-store'], 'UNKNOWN: init-only requires --sealed-store from the exact candidate build');
     if (options['sealed-release-sha'] || options['sealed-store'] && !initOnly) {
       assert(options['sealed-store'] && /^[0-9a-f]{64}$/.test(options['sealed-release-sha'] ?? ''),
@@ -111,7 +119,10 @@ export async function runHarness(deps) {
   console.log(`Private scratch retained at ${scratch}`);
   process.env.SQLITE_TMPDIR = scratch;
   const env = isolatedEnv(scratch, 'builder');
-  const measure = options['cgroup-parent'] ? ioMeasurement(options['cgroup-parent'], scratch, run, { cwd: scratch, env }) : null;
+  const processIO = options.control ? processIOMeasurement(scratch, run) : null;
+  if (processIO) processIO.qualify({ cwd: scratch, env });
+  const measure = options['cgroup-parent'] ? ioMeasurement(options['cgroup-parent'], scratch, run, { cwd: scratch, env })
+    : processIO?.measure;
   const { checkout, repo, source, commit: from, git, blob } = fixture(scratch, options, env, normalizeOrigin);
   const to = options.to ?? from;
   if (full) {
@@ -226,7 +237,7 @@ export async function runHarness(deps) {
     assert(!result.stderr.includes('CODEGRAPH_TRACE_PARSE is incomplete'), `UNKNOWN: ${label} parser trace is incomplete`);
     const paths = parsePaths(trace, target.cwd);
     console.log(`${label} ${args[0]}: ${result.seconds.toFixed(3)} s; ${paths.length} parses`
-      + (io ? `; io.stat ${result.device} wbytes=${result.writes}` : ''));
+      + (io && !processIO ? `; io.stat ${result.device} wbytes=${result.writes}` : ''));
     return { paths, ...result };
   };
   const init = (target, label, io = false, snapshotDir) =>
@@ -251,7 +262,17 @@ export async function runHarness(deps) {
     return runPerformance({ ...ctx, measureFirst, requireReuse: Boolean(options['require-reuse']), syncGeneration,
       scenario: performanceCommits });
   }
-  if (initOnly) return checkInitWithSealedBase(ctx, restored);
+  if (initOnly) {
+    if (processIO) {
+      const control = arm('sealed-write-control', restored.store);
+      const measured = checkExtraWrite(control, join(dist, 'bin', 'codegraph.js'), init);
+      const status = readShared(control);
+      assert.equal(status.generation, restored.manifest.generation);
+      assert.equal(status.differences, 0);
+      expectParses(checkout, measured.paths, [], 'extra-write control');
+    }
+    return checkInitWithSealedBase(ctx, restored);
+  }
   if (options.part === 'lease-probe') return runLeaseProbe(ctx);
   if (options.part === 'update-controls') return runBaseControls(ctx);
   if (updateChain) return runUpdateChain(ctx, { index, selectedSamples, compareCli, readStatus, stableStatus, options });

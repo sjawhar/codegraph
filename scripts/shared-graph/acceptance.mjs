@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { applyEdits, editableFiles, fileDifferences, transplantPullRequest } from './fixtures.mjs';
 import { compareRows } from './rows.mjs';
+import { requireWriteLimit } from './process-io.mjs';
 
 const MiB = 1024 * 1024;
 
@@ -29,7 +30,7 @@ function editThirty(manifest, checkout) {
 
 export function checkInitWithSealedBase(ctx, base) {
   const { arm, checkout, init, measure, readShared, setRevision, scratch } = ctx;
-  assert(measure, 'UNKNOWN: c-r3 requires a delegated I/O cgroup');
+  assert(measure, 'UNKNOWN: c-r3 requires an I/O measurement');
   const unchanged = arm('sealed-unchanged', base.store);
   const zero = init(unchanged, 'sealed-unchanged', true);
   const status = readShared(unchanged);
@@ -45,7 +46,8 @@ export function checkInitWithSealedBase(ctx, base) {
   expectParses(checkout, changed.paths, paths, '30 differences');
   expectParses(checkout, zero.paths, [], 'unchanged');
   assert(zero.seconds <= 60, 'c-r3: unchanged init exceeded 60 seconds');
-  assert(zero.writes <= BigInt(64 * MiB), 'c-r3: unchanged init exceeded 64 MiB of writes');
+  if (zero.device === '/proc/self/io') requireWriteLimit(zero.writes);
+  else assert(zero.writes <= BigInt(64 * MiB), 'c-r3: unchanged init exceeded 64 MiB of writes');
   writeFileSync(join(scratch, 'sealed-thirty.differences.json'), JSON.stringify([...differences]));
   setRevision(base.manifest.commit);
 }

@@ -4,7 +4,7 @@ const sqlite = require('node:sqlite');
 const { DatabaseSync } = sqlite;
 const { fileURLToPath } = require('node:url');
 
-const { kind, ready, release, base, overlay, lease, repoDir } = JSON.parse(process.env.CODEGRAPH_HARNESS_FAULT);
+const { kind, ready, release, base, overlay, lease, repoDir, entry } = JSON.parse(process.env.CODEGRAPH_HARNESS_FAULT);
 const sleepWord = new Int32Array(new SharedArrayBuffer(4));
 
 function markReady(details) {
@@ -20,7 +20,26 @@ function pause(details = {}) {
   if (!fs.existsSync(release)) throw new Error(`fault ${kind} was not released`);
 }
 
-if (kind === 'lease-before-open') {
+if (kind === 'extra-write') {
+  const { isMainThread } = require('node:worker_threads');
+  if (isMainThread && entry === process.argv[1] && process.argv[2] === 'init') {
+    const block = Buffer.alloc(1024 * 1024);
+    const fd = fs.openSync(path.join(process.env.TMPDIR, 'extra-write.bin'), 'wx', 0o600);
+    try {
+      for (let i = 0; i < 65; i++) {
+        let offset = 0;
+        while (offset < block.length) {
+          const written = fs.writeSync(fd, block, offset, block.length - offset);
+          if (written <= 0) throw new Error('extra-write control made no progress');
+          offset += written;
+        }
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+} else if (kind === 'lease-before-open') {
   sqlite.DatabaseSync = new Proxy(DatabaseSync, {
     construct(original, args, newTarget) {
       const db = Reflect.construct(original, args, newTarget);

@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { run } from './command.mjs';
 import { fileDifferences, fullScenario } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
+import { checkExtraWrite, processIOMeasurement, requireWriteLimit } from './process-io.mjs';
 import { checkOrigins } from './rows.mjs';
 
 test('its origin oracle detects an absent base parent without correlated scans', () => {
@@ -86,6 +88,64 @@ test('update chain requires fixed samples before opening a bundle or checkout', 
   assert.ifError(run.error);
   assert.equal(run.status, 1);
   assert.match(run.stderr, /UNKNOWN: update-chain requires --scenario/);
+});
+
+function processIOFixture(t) {
+  const scratch = mkdtempSync(join(tmpdir(), 'codegraph-process-io-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const tmp = join(scratch, 'tmp');
+  mkdirSync(tmp);
+  const target = { cwd: scratch, env: { PATH: process.env.PATH, TMPDIR: tmp } };
+  return { scratch, tmp, target, meter: processIOMeasurement(scratch, run) };
+}
+
+test('c-r3 counts a detached 96 MiB writer after reaping it', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  meter.qualify(target);
+  const receipt = JSON.parse(readFileSync(join(scratch, 'known-write.process-io.json'), 'utf8'));
+  assert.equal(receipt.reaped, 1);
+  assert(receipt.wchar >= 100663296);
+});
+
+test('c-r3 reports UNKNOWN when a detached descendant fails', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  const writer = `
+import os, time
+if os.fork() == 0:
+    os.setsid()
+    os._exit(3)
+survivor = os.fork()
+if survivor == 0:
+    os.setsid()
+    os.close(1)
+    os.close(2)
+    time.sleep(120)
+    os._exit(0)
+with open('survivor.pid', 'w') as receipt:
+    receipt.write(str(survivor))
+`;
+  assert.throws(() => meter.measure('failed-descendant', 'python3', ['-I', '-c', writer], target),
+    /UNKNOWN: c-r3 process I\/O meter failed: UNKNOWN: .*an adopted init descendant failed/);
+  assert.equal(statSync(join(scratch, 'failed-descendant.process-io.json'), { throwIfNoEntry: false }), undefined);
+  const survivor = Number(readFileSync(join(scratch, 'survivor.pid'), 'utf8'));
+  assert(Number.isSafeInteger(survivor) && survivor > 1);
+  assert.throws(() => process.kill(survivor, 0), { code: 'ESRCH' });
+});
+
+test('c-r3 rejects a measured 65 MiB extra-write fault and accepts the clean init', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, tmp, target, meter } = processIOFixture(t);
+  const entry = join(scratch, 'codegraph.cjs');
+  writeFileSync(entry, 'if (process.argv[2] !== "init") process.exit(3);\n');
+  const init = (options, label) => meter.measure(label, process.execPath, [entry, 'init'], options);
+  assert.throws(() => checkExtraWrite(target, `${entry}.unused`,
+    (options) => meter.measure('missing-extra-write', process.execPath, [entry, 'init'], options)),
+  /UNKNOWN: c-r3 extra-write control did not write 65 MiB/);
+  checkExtraWrite(target, entry, init);
+  const receipt = JSON.parse(readFileSync(join(scratch, 'sealed-write-control.process-io.json'), 'utf8'));
+  assert.equal(statSync(join(tmp, 'extra-write.bin')).size, 68157440);
+  assert(receipt.wchar >= 68157440);
+  assert.throws(() => requireWriteLimit(BigInt(receipt.wchar)), { name: 'WriteLimitExceeded' });
+  requireWriteLimit(init(target, 'clean-init').writes);
 });
 
 test('the file census detects crossing the parse limit with an identical content hash', () => {
