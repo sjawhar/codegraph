@@ -217,7 +217,11 @@ async function indexGeneration(
       observe: (_operation, answer) => { configBytes = Buffer.isBuffer(answer) ? answer : null; },
     }).readText(PROJECT_CONFIG_FILENAME);
     releaseConfig = useSealedProjectConfig(source, configText);
-    const capturedConfig = { path: PROJECT_CONFIG_FILENAME, bytes: configBytes };
+    const capturedConfig = {
+      path: PROJECT_CONFIG_FILENAME,
+      bytes: configBytes,
+      confirmAbsent: () => configInputs.every(witness => replayInput(source, witness)),
+    };
     const delta = parent && compareSnapshot(source, {
       commit: parent.manifest.commit, inputs: parent.manifest.extractionInputs, blobs: {}, files: parent.manifest.files,
     }, 'commit', capturedConfig);
