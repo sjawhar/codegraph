@@ -300,6 +300,20 @@ test('a fault at the same ordinal and a different private-stage leaf is a mismat
   assert.notDeepEqual(wrong, census);
 });
 
+test('a git diff fault matches only its fixture’s base commit operand', () => {
+  const root = '/fixture';
+  const overlay = join(root, 'overlay.db');
+  const leftCommit = '1'.repeat(40);
+  const rightCommit = '2'.repeat(40);
+  const normalizeDiff = (sourceCommit, observed) => sweepOperation({
+    op: 'child_process.execFileSync',
+    argv: ['git', '--no-optional-locks', '-C', root, 'diff', '--name-status', observed, '--'],
+  }, { root }, { overlay, generation: 'test-generation', sourceCommit });
+  const census = normalizeDiff(leftCommit, leftCommit);
+  assert.deepEqual(normalizeDiff(rightCommit, rightCommit), census);
+  assert.notDeepEqual(normalizeDiff(rightCommit, leftCommit), census);
+});
+
 test('a FileHandle read in verification is counted and can receive the selected fault', () => {
   const dir = cell();
   const { root, script, env } = product(dir, {

@@ -322,7 +322,7 @@ function prepareWriterFixture(fixture, spec, subject) {
     expectReady(fixture.codegraph(checkout, ['sync'], { label: 'warm-sync' }), 'warm sync', fixture);
   }
   installDecoy(fixture);
-  const pair = locatePair(fixture);
+  const pair = { ...locatePair(fixture), sourceCommit: fixture.git(fixture.source, ['rev-parse', 'HEAD']).trim() };
   const { old, oldPath, added, path, body } = subject;
   const detail = { subject: fixture.caseName, path: pair.overlay };
   const read = (symbol, label, cwd = checkout) => fixture.codegraph(cwd, query(symbol), { label });
@@ -554,7 +554,14 @@ export function sweepOperation(call, fixture, pair) {
     }
     return value.replaceAll(fixture.root, '<fixture>').replaceAll(pair.generation, '<generation>');
   };
-  return { op: call.op, path: normalize(call.path), dest: normalize(call.dest), argv: call.argv?.map(normalize) };
+  const argv = call.argv?.map(normalize);
+  // Each independent fixture commits the same source separately. Only its
+  // known base commit in the git diff revision slot represents the same read.
+  if (argv?.[0] === 'git' && argv[1] === '--no-optional-locks' && argv[2] === '-C' &&
+      argv[4] === 'diff' && argv.at(-1) === '--' && pair.sourceCommit && argv.at(-2) === pair.sourceCommit) {
+    argv[argv.length - 2] = '<base-commit>';
+  }
+  return { op: call.op, path: normalize(call.path), dest: normalize(call.dest), argv };
 }
 
 function readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, when) {
