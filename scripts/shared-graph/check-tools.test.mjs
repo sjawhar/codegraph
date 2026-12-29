@@ -16,6 +16,7 @@ import {
 import { windowPopulation } from './check-repair.mjs';
 import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
 import { compareReadStreams } from './standalone-parity.mjs';
+import { sweepOperation } from './sync-controls.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const faults = join(here, 'faults.cjs');
@@ -258,6 +259,45 @@ test('inventory counts real calls per reported window and UNKNOWN covers an empt
   const empty = windowPopulation(records.filter((record) => !(record.kind === 'call' && record.window === 'late-revalidation')));
   assert.equal(empty['late-revalidation/wal'].unknown, 'window reported but no call reached it');
   assert.equal(windowPopulation([])['initial-verification'].unknown, 'window never reported');
+});
+
+test('a fault at the same ordinal and a different private-stage leaf is a mismatch', () => {
+  function observedWrite(leaf, inject) {
+    const dir = cell();
+    const plan = inject ? { mode: 'throw', window: 'initial-verification', at: 1, error: 'EIO', dir }
+      : { mode: 'inventory', dir };
+    const { root, script, env } = product(dir, plan);
+    const stage = mkdtempSync(join(root, '.overlay-'));
+    const replay = mkdtempSync(join(stage, '.replay-'));
+    const target = join(replay, leaf);
+    writeFileSync(script, `
+      const fs = require('node:fs');
+      const report = globalThis[Symbol.for('codegraph.harness.verification-window')];
+      report({ pid: process.pid, window: 'initial-verification', route: null, edge: 'start' });
+      try { fs.writeFileSync(process.argv[2], 'marker'); }
+      catch (error) { console.error(error.code); process.exitCode = 1; }
+      report({ pid: process.pid, window: 'initial-verification', route: null, edge: 'end' });
+    `);
+    const run = spawnSync(process.execPath, [script, target], { env, encoding: 'utf8' });
+    assert.equal(run.status, inject ? 1 : 0, run.stderr);
+    assert.equal(run.stderr.trim(), inject ? 'EIO' : '');
+    assert.equal(existsSync(target), !inject);
+    const calls = lines(join(dir, `faults.${run.pid}.jsonl`))
+      .filter(row => row.kind === 'call' && row.window === 'initial-verification');
+    assert.equal(calls.length, 1);
+    const [call] = calls;
+    assert.equal(call.ordinal, 1);
+    assert.equal(call.path, target);
+    assert.equal(call.threw, inject);
+    assert.equal(call.injected === true, inject);
+    return sweepOperation(call, { root: dir }, { overlay: join(root, 'overlay.db'), generation: 'test-generation' });
+  }
+
+  const census = observedWrite('.shared-overlay-staging', false);
+  assert.deepEqual(observedWrite('.shared-overlay-staging', true), census);
+  const wrong = observedWrite('.another-staging-leaf', true);
+  assert.equal(wrong.op, census.op);
+  assert.notDeepEqual(wrong, census);
 });
 
 test('a FileHandle read in verification is counted and can receive the selected fault', () => {

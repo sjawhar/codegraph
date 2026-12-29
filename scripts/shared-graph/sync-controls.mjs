@@ -540,9 +540,20 @@ function sweepWindow(fixture, spec, writer, complete) {
 
 const ordinalOf = (call, spec) => spec.route ? call.routeOrdinal : call.ordinal;
 
-function operation(call, fixture, pair) {
-  const normalize = (value) => typeof value === 'string' ? value.replaceAll(fixture.root, '<fixture>')
-    .replaceAll(pair.generation, '<generation>') : value;
+export function sweepOperation(call, fixture, pair) {
+  const privatePrefix = join(dirname(pair.overlay), '.overlay-');
+  const normalize = (value) => {
+    if (typeof value !== 'string') return value;
+    if (value.startsWith(privatePrefix)) {
+      // Each fixture gets its own mkdtemp suffixes. Keep the operation and
+      // basename intact so an injection at a different file still fails.
+      const relative = value.slice(privatePrefix.length)
+        .replace(/^[A-Za-z0-9]{6}(?=\/|$)/, '<staged>')
+        .replace(/^<staged>\/\.replay-[A-Za-z0-9]{6}(?=\/|$)/, '<staged>/.replay-<work>');
+      value = privatePrefix + relative;
+    }
+    return value.replaceAll(fixture.root, '<fixture>').replaceAll(pair.generation, '<generation>');
+  };
   return { op: call.op, path: normalize(call.path), dest: normalize(call.dest), argv: call.argv?.map(normalize) };
 }
 
@@ -582,7 +593,7 @@ function censusSweep(fixture, spec, subject, setup, DatabaseConnection) {
     if (isCheckFailure(error)) throw new Unknown(`unfaulted control could not establish the expected graph: ${error.message}`, fixture);
     throw error;
   }
-  const ordinals = calls.map((call) => operation(call, fixture, pair));
+  const ordinals = calls.map((call) => sweepOperation(call, fixture, pair));
   writeFileSync(join(fixture.root, 'census.json'), JSON.stringify({
     writer: writer.sync.pid, window: spec.window, route: spec.route ?? null, publish: spec.publish ?? null,
     population: ordinals.length, ordinals: ordinals.map((call, index) => ({ ordinal: index + 1, ...call })),
@@ -599,7 +610,7 @@ function injectSweep(fixture, spec, subject, setup, DatabaseConnection, census, 
   const injected = writer.records.filter((record) => record.injected);
   if (injected.length !== 1 || !calls.includes(injected[0]) || injected[0].threw !== true ||
       ordinalOf(injected[0], spec) !== at ||
-      !isDeepStrictEqual(operation(injected[0], fixture, pair), census.ordinals[at - 1])) {
+      !isDeepStrictEqual(sweepOperation(injected[0], fixture, pair), census.ordinals[at - 1])) {
     throw new Unknown(`ordinal ${at} did not inject ${error} exactly once at the enumerated call`, fixture);
   }
   if (spec.fallback) assertFallback(fixture, pair, writer.records.filter((record) => record.thread === 0));
