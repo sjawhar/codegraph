@@ -1,17 +1,63 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { SharedCheckout } from './config';
-import { atomicWrite, fsyncPath, missing, ownedDirectory, ownedEntry } from './files';
+import { git, type SharedCheckout } from './config';
+import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 
 export function checkoutHash(root: string): string {
   return createHash('sha256').update(root).digest('hex');
 }
 
-// A move and another mount of the same checkout preserve its directory identity.
-export function checkoutIdentity(root: string): string {
-  const { dev, ino } = fs.statSync(root, { bigint: true });
-  return `${dev}:${ino}`;
+function checkoutIdentityPath(root: string): string {
+  // Each worktree keeps its own Git administration directory when it moves.
+  const gitDir = git(root, ['rev-parse', '--absolute-git-dir']).replace(/\r?\n$/, '');
+  return path.join(gitDir, '.codegraph-shared-id');
+}
+
+function readCheckoutIdentity(filename: string): string | undefined {
+  let fd: number;
+  try {
+    fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (error) {
+    if (missing(error)) return undefined;
+    throw error;
+  }
+  try {
+    const witness = fs.fstatSync(fd, { bigint: true });
+    if (!witness.isFile() || witness.nlink !== 1n ||
+        (process.getuid && witness.uid !== BigInt(process.getuid()))) {
+      throw new Error(`Unsafe checkout identity file ${filename}`);
+    }
+    const uuid = fs.readFileSync(fd, 'utf8');
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(uuid)) {
+      throw new Error(`Invalid checkout identity in ${filename}`);
+    }
+    // Copying a Git directory copies the UUID bytes but creates a different token file.
+    return `${uuid}:${witness.dev}:${witness.ino}`;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function checkoutIdentity(root: string): string | undefined {
+  return readCheckoutIdentity(checkoutIdentityPath(root));
+}
+
+export function ensureCheckoutIdentity(root: string): string {
+  const filename = checkoutIdentityPath(root);
+  const existing = readCheckoutIdentity(filename);
+  if (existing !== undefined) return existing;
+  const unlock = holdLock(`${filename}.lock`, 'wait-exclusive');
+  try {
+    const saved = readCheckoutIdentity(filename);
+    if (saved !== undefined) return saved;
+    atomicWrite(filename, randomUUID());
+    const identity = readCheckoutIdentity(filename);
+    if (identity === undefined) throw new Error(`Cannot read new checkout identity ${filename}`);
+    return identity;
+  } finally {
+    unlock();
+  }
 }
 
 export function registerOverlay(checkout: Pick<SharedCheckout, 'repoDir' | 'root'>, generation: string, engineHash: string): void {
@@ -24,7 +70,7 @@ function overlayRegistrationPath(checkout: Pick<SharedCheckout, 'repoDir' | 'roo
 
 function reservationPath(
   checkout: SharedCheckout, generation: string, kind: 'prepare' | 'publication',
-  identity = kind === 'publication' ? checkoutIdentity(checkout.root) : checkout.root,
+  identity: string,
 ): string {
   const key = checkoutHash(`${kind}\0${identity}\0${generation}`);
   return path.join(checkout.repoDir, 'overlays', `${key}.json`);
@@ -38,7 +84,7 @@ function writeRegistration(checkout: Pick<SharedCheckout, 'repoDir' | 'root'>, f
 
 export function holdPublicationRegistration(checkout: SharedCheckout, generation: string, engineHash: string): () => void {
   // Prepare renews and removes its own records independently of the checkout lock.
-  const filename = reservationPath(checkout, generation, 'publication');
+  const filename = reservationPath(checkout, generation, 'publication', ensureCheckoutIdentity(checkout.root));
   const previous = readRegistration(filename);
   const restore = () => restoreRegistration(filename, previous);
   try {
@@ -81,11 +127,12 @@ export function unregisterOverlay(checkout: SharedCheckout): void {
 }
 
 export function consumePrepareRegistration(checkout: SharedCheckout, generation: string): void {
-  removeReservation(checkout, generation, 'prepare');
+  removeReservation(reservationPath(checkout, generation, 'prepare', checkout.root), 'prepare');
 }
 
 export function releasePublicationRegistration(checkout: SharedCheckout, generation: string): void {
-  removeReservation(checkout, generation, 'publication');
+  const identity = checkoutIdentity(checkout.root);
+  if (identity !== undefined) removeReservation(reservationPath(checkout, generation, 'publication', identity), 'publication');
 }
 
 // Uninit holds the checkout lock and has durably removed the overlay.
@@ -100,6 +147,7 @@ export function releaseCheckoutPublications(checkout: SharedCheckout, engine: st
     throw error;
   }
   const identity = checkoutIdentity(checkout.root);
+  if (identity === undefined) return;
   for (const entry of entries) {
     if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
     const filename = path.join(directory, entry.name);
@@ -118,8 +166,7 @@ export function releaseCheckoutPublications(checkout: SharedCheckout, engine: st
   }
 }
 
-function removeReservation(checkout: SharedCheckout, generation: string, kind: 'prepare' | 'publication'): void {
-  const filename = reservationPath(checkout, generation, kind);
+function removeReservation(filename: string, kind: 'prepare' | 'publication'): void {
   try {
     removeRegistration(filename);
   } catch (error) {

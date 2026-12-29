@@ -10,7 +10,7 @@ import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
 import { runConsumerCommand } from './consumer-command';
 import { engine, engineHash, engineId } from './engine-id';
-import { checkoutHash, checkoutIdentity, registerOverlay } from './registry';
+import { checkoutHash, checkoutIdentity, ensureCheckoutIdentity, registerOverlay } from './registry';
 
 export { engine, engineHash, engineId };
 export const overlayName = `overlay-${engineHash}.db`;
@@ -99,11 +99,7 @@ function unsafeOverlayDirectory(directory: string, reason: string): never {
   throw new SharedIndexError('incompatible', `Unsafe shared index path: ${directory} (${reason})`);
 }
 
-function checkoutOwner(root: string): string {
-  return `v1 ${checkoutIdentity(root)}\n`;
-}
-
-function overlayOwner(directory: string, expected: string): 'unmarked' | 'unknown' | 'owned' | 'foreign' {
+function overlayOwner(directory: string, root: string): 'unmarked' | 'unknown' | 'owned' {
   const filename = path.join(directory, overlayOwnerName);
   try {
     ownedEntry(filename);
@@ -112,8 +108,9 @@ function overlayOwner(directory: string, expected: string): 'unmarked' | 'unknow
     throw error;
   }
   const owner = fs.readFileSync(filename, 'utf8');
-  if (owner === expected) return 'owned';
-  return /^v1 \d+:\d+\n$/.test(owner) ? 'foreign' : 'unknown';
+  if (!owner.startsWith('v2 ')) return 'unknown';
+  const identity = checkoutIdentity(root);
+  return identity !== undefined && owner === `v2 ${identity}\n` ? 'owned' : 'unknown';
 }
 
 function isInCheckout(directory: string, root: string): boolean {
@@ -145,8 +142,7 @@ export function overlayPath(checkout: SharedCheckout, reinitialize = false): str
     insideCheckout = isInCheckout(directory, checkout.root);
   }
   ownedEntry(directory, true);
-  const owner = overlayOwner(directory, checkoutOwner(checkout.root));
-  if (owner === 'foreign') unsafeOverlayDirectory(local, 'overlay directory belongs to another checkout');
+  const owner = overlayOwner(directory, checkout.root);
   if (owner !== 'owned' && (!insideCheckout || (owner === 'unknown' && !reinitialize))) {
     unsafeOverlayDirectory(local, 'checkout ownership is unknown; reinitialize inside the checkout before relocating the index');
   }
@@ -156,12 +152,10 @@ export function overlayPath(checkout: SharedCheckout, reinitialize = false): str
 // The caller holds the exclusive checkout lock in this directory.
 export function recordOverlayOwner(checkout: SharedCheckout, overlay: string): void {
   const directory = path.dirname(overlay);
-  const expected = checkoutOwner(checkout.root);
-  const owner = overlayOwner(directory, expected);
+  const owner = overlayOwner(directory, checkout.root);
   if (owner === 'owned') return;
-  if (owner === 'foreign') unsafeOverlayDirectory(directory, 'overlay directory belongs to another checkout');
   if (!isInCheckout(directory, checkout.root)) unsafeOverlayDirectory(directory, 'checkout ownership is unknown');
-  atomicWrite(path.join(directory, overlayOwnerName), expected);
+  atomicWrite(path.join(directory, overlayOwnerName), `v2 ${ensureCheckoutIdentity(checkout.root)}\n`);
 }
 
 export function checkoutLockPath(overlay: string): string {
