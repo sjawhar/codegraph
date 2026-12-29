@@ -2,8 +2,9 @@
 
 Use the Linux x64 release archive built from the revision under test. Run the
 harness with the archive's Node.js. It needs Git, `flock`, GNU Coreutils and a
-private scratch directory. It does not download code, install dependencies or
-start cluster jobs. It retains the scratch path, exact mismatched byte streams,
+private scratch directory. The Linux process write controls need Python 3.
+The harness does not download code, install dependencies or start cluster
+jobs. It retains the scratch path, exact mismatched byte streams,
 phase databases, parser traces, and the path-level input differences.
 
 ## Public smoke
@@ -100,11 +101,12 @@ process measurements.
   --part init --sealed-store "$sealed_store" --control
 ```
 
-The process meter records both `wchar` and `write_bytes` after reaping init
-and its descendants. A detached 96 MiB writer must be counted, and an init
-with an extra 65 MiB write must exceed the 64 MiB limit. Missing measurements
-are `UNKNOWN`. You can use `--cgroup-parent "$delegated_cgroup"` in place of
-`--control` to measure delegated cgroup I/O.
+For each measured command, `<label>.process-io.json` records `wchar` and
+`write_bytes` before it starts and after reaping all descendants. The limit uses
+`wchar`. A detached 96 MiB writer must be counted, and an init with an extra
+65 MiB write must exceed the 64 MiB limit. Missing measurements are `UNKNOWN`.
+Use `--cgroup-parent "$delegated_cgroup"` in place of `--control` to retain
+delegated cgroup I/O measurements.
 
 Use `--part parity` for only the pinned pair's graph and read
 comparisons, with the same `c-r2` controls, including interruption before base

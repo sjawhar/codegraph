@@ -44,7 +44,7 @@ export async function runHarness(deps) {
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph | --part parity] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --part update-chain\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --control\n'
-      + '    --control measures process I/O on Linux and runs the known-write and extra-write controls.\n'
+      + '    In init-only mode, --control measures process I/O on Linux and runs both write controls.\n'
       + '    Use --cgroup-parent DIR for the delegated cgroup measurement.\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
       + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned]\n'
@@ -91,10 +91,14 @@ export async function runHarness(deps) {
     assert(options.repo && /^[0-9a-f]{40}$/.test(options.from ?? '') &&
       (initOnly || (/^[0-9a-f]{40}$/.test(options.to ?? '') && options.from !== options.to)),
     'UNKNOWN: full acceptance requires --repo LOCAL_CLONE --from FULL_SHA and (unless --part init) --to DISTINCT_FULL_SHA');
-    if (initOnly || (graph && options.part === 'all')) {
-      assert(options.control || options['cgroup-parent'], 'UNKNOWN: full c-r3 requires --control or --cgroup-parent');
+    if (graph && options.part === 'all') {
+      assert(options['cgroup-parent'],
+        'UNKNOWN: combined full acceptance requires --cgroup-parent. Otherwise run --part graph and --part init --control separately');
     }
-    if (initOnly) assert(options['sealed-store'], 'UNKNOWN: init-only requires --sealed-store from the exact candidate build');
+    if (initOnly) {
+      assert(options.control || options['cgroup-parent'], 'UNKNOWN: init-only c-r3 requires --control or --cgroup-parent');
+      assert(options['sealed-store'], 'UNKNOWN: init-only requires --sealed-store from the exact candidate build');
+    }
     if (options['sealed-release-sha'] || options['sealed-store'] && !initOnly) {
       assert(options['sealed-store'] && /^[0-9a-f]{64}$/.test(options['sealed-release-sha'] ?? ''),
         'UNKNOWN: full sealed store requires --sealed-release-sha and --sealed-store');

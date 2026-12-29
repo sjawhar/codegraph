@@ -28,12 +28,12 @@ def reap_descendants(deadline):
             pid, status = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
             return reaped
+        if time.monotonic() >= deadline:
+            raise UnknownMeasurement('an init descendant remained alive 60 seconds after init exited')
         if pid:
             if os.waitstatus_to_exitcode(status) != 0:
                 raise UnknownMeasurement('an adopted init descendant failed')
             reaped += 1
-        elif time.monotonic() >= deadline:
-            raise UnknownMeasurement('an init descendant remained alive 60 seconds after init exited')
         else:
             time.sleep(0.02)
 

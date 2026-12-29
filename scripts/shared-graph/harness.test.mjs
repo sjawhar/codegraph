@@ -90,6 +90,15 @@ test('update chain requires fixed samples before opening a bundle or checkout', 
   assert.match(run.stderr, /UNKNOWN: update-chain requires --scenario/);
 });
 
+test('full combined acceptance without delegated I/O points to the two runnable modes', () => {
+  const result = spawnSync(process.execPath, [harness, '--cli', '/not-opened', '--fixture', 'full',
+    '--repo', '/not-opened', '--from', '1'.repeat(40), '--to', '2'.repeat(40),
+    '--scenario', '/not-opened', '--stock-cli', '/not-opened'], { encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /combined full acceptance requires --cgroup-parent.*--part graph.*--part init --control/);
+});
+
 function processIOFixture(t) {
   const scratch = mkdtempSync(join(tmpdir(), 'codegraph-process-io-'));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));

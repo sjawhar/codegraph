@@ -39,7 +39,7 @@ export function checkInitWithSealedBase(ctx, base) {
   const differences = editThirty(base.manifest, checkout);
   const target = arm('sealed-thirty', base.store);
   const changed = init(target, 'sealed-thirty', true);
-  assert(changed.writes > 0n && changed.device === zero.device, 'UNKNOWN: the exercised 30-difference arm did not validate I/O accounting');
+  assert(changed.writes > 0n && changed.device === zero.device, 'UNKNOWN: changed init lacks a positive write delta on the same meter');
   assert.equal(readShared(target).differences, 30);
   const paths = [...differences].filter(([, type]) => type !== 'D').map(([path]) => path);
   assert.throws(() => expectParses(checkout, changed.paths, [], 'changed trace control'), { message: /^changed trace control:/ });
