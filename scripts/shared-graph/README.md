@@ -163,20 +163,55 @@ Compare the two `main-15m` shared times in the two private
 the jobs may run on separate workers, so sum the measured durations rather
 than subtract their timestamps. Measure-first is not a c-r9 verdict.
 
-Remove `--measure-first` for `c-r9`. It runs five interleaved shared/stock
-pairs for 1, 10 and 30 edits, first against the current generation and then
-against a generation at the first-parent tip of 24 hours earlier. The chosen
-edits do not overlap changes between the two generations. Each old-generation
-trial checks that the checkout stays on its original generation despite having
-a newer base available. A separate current-generation case times one new edit
-after both indexes already hold the same 100 differences. The harness checks
-the indexed paths and content hashes after each pair. The shared median must
-be no higher than stock. In five separate pairs, the harness adds the measured
-stock median to each shared `sync`.
-The same median gate must reject those control runs. Add `--sync-generation newest`
-or `--sync-generation old-pinned` to split the two generations between jobs
-without changing the trials. Use the same worker and volume for both arms of
-each pair.
+Remove `--measure-first` for `c-r9`. The harness checks the fixed sample
+against the SHA-256 pinned for its base in `samples/manifest.json`. Legion
+uses `samples/legion-edits-v1.json` and `samples/legion-old-edits-v1.json`.
+Stage the private Agent Infrastructure samples separately. Pass the newest
+file with `--edit-sample` and the older file with `--old-edit-sample`.
+
+The harness reverses each sampled pull request onto the pinned tree using its
+first parent's file bytes. It times five interleaved pairs per edit, resetting
+both indexes before each pair. Each timed graph is compared with a fresh
+full index of the edited tree. It reports both arms' medians over 150 runs
+and separately over the 50 runs in each size. The overall shared median must
+be at most the stock median. A second pass adds the observed stock median
+as a delay to each shared sync and requires the median check to reject it.
+
+The 24-hour-old generation uses a separately qualified sample from the same
+merged pull request history. The harness checks that the newest generation
+would give at least one old edit more indexed differences and that the old
+checkout stays pinned to its original generation. The newest job also times
+one edit after both indexes hold 100 differences. Use `--sync-generation
+newest` or `--sync-generation old-pinned` to run the generations in separate jobs.
+Keep both arms of each pair on the same worker and volume.
+
+To prepare both samples, use the same verified pull request history bytes.
+The JSON object has `repo`, `base` set to the newest pin, `complete: true`
+and `pullRequests`. Each entry has `number`, `mergedAt`, `changedFiles` and
+`merge`. Use a Git fixture with the merged commits and their first-parent
+trees. The harness derives the changed paths from those trees so a rename
+includes its source and destination. Run preparation on the verified store
+for that generation in a build job.
+
+```sh
+"$bundle/node" scripts/test-shared-graph.mjs \
+  --cli "$bundle/bin/codegraph" --scratch "$scratch" \
+  --fixture full --repo "$local_clone" --from "$a" --to "$b" --performance \
+  --sealed-store "$sealed_store" --sealed-release-sha "$archive_sha256" \
+  --edit-sample-history "$history" --edit-sample-history-sha "$history_sha256" \
+  --prepare-edit-sample "$selected_output"
+```
+
+For older preparation, add `--sync-generation old-pinned`, point
+`--sealed-store` at the older store, and keep the same `--from` and history.
+Preparation reports examined, skipped and selected counts and the output
+digest. It exits nonzero if any size has fewer than ten qualifying edits.
+The manifest has `version: 1` and `repositories`, keyed by normalized
+repository name. Each entry holds the verified `historySha256`, `base` and
+`sha256` for the newest sample and an `old` object with the older `base` and
+`sha256`. The history digest applies to both samples. Include the
+manifest and both Legion samples in the harness archive. Keep the Agent
+Infrastructure selections and all private preparation inputs in private staging.
 
 To keep base builds out of the timing container, restore the verified archives
 into separate private stores. Pass the pinned `--from` store as `--sealed-store`
@@ -222,13 +257,18 @@ in the same bucket, followed by `TARGET-MODE/`. Synthetic modes stage only the
 release and harness archives. Full Legion modes stage Legion repository
 inputs.
 
-For full-tree jobs, pack the bare clone named `TARGET.git` as `TARGET.git.tgz`,
-including the required history. Stage `TARGET.scenario.json` for `graph`,
-`parity` and `update-chain`. Use the verified `stock-1.6.7.tgz` for `graph`,
-`parity` and the timing modes. Agent Infrastructure `graph` and `parity` also
-use `stock-1.6.4.tgz`. The stock archives' top-level folders must match their
-filenames without `.tgz`. Verify each upstream archive against its release
-checksum before staging.
+For full-tree jobs, pack the bare clone named `TARGET.git` as `TARGET.git.tgz`
+with the pinned trees and merge history. Include the first-parent blobs needed
+to replay the performance sample edits offline. Stage `TARGET.scenario.json`
+for `graph`, `parity` and `update-chain`. Use the verified `stock-1.6.7.tgz`
+for `graph`, `parity` and the timing modes. Agent Infrastructure `graph` and
+`parity` also use `stock-1.6.4.tgz`. The stock archives' top-level folders must
+match their filenames without `.tgz`. Verify each upstream archive against its
+release checksum before staging.
+
+For Agent Infrastructure `performance`, stage `agent-infra.edits-v1.json` and
+`agent-infra.old-edits-v1.json` under the protected input prefix. Keep credentials
+out of archives, manifests and job arguments.
 
 ```sh
 node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" \
@@ -256,3 +296,139 @@ within the admitted deadline, submit with
 `kubectl --context "$manager_context" -n builds create -f "$job_file"`.
 The job writes `run.log`, `observations.tgz` and, for
 `graph` and `parity`, `phase-snapshots.tgz` under its output prefix.
+
+## Class checks (t7b root fixes)
+
+These tools are test-only. They live in this directory and in no product
+path. Run their self-checks with Node.js 22.12 or newer:
+
+```sh
+node --test scripts/shared-graph/check-tools.test.mjs
+```
+
+Each self-check breaks the subject of its instrument and requires the
+instrument to report it. A tool that has nothing to read reports UNKNOWN, not
+a pass.
+
+### Failure codes: `check-failure.mjs`
+
+Every check throws `CheckFailure(code, detail, message, {check})`. `code` is
+one of `CHECK_CODES`. `detail` takes only the string keys `subject`, `table`
+and `path`. `defineCheck('<area>.<check>', code)` names one check and binds it
+to one code. Self-controls use `expectCheckFailure(fn, code, {check})` or
+`expectCheckFailureAsync`. These match the code and the check name, and never
+the message.
+
+### Message scrambler: `scramble-check-message.cjs`
+
+```sh
+CODEGRAPH_SCRAMBLE_CHECK_MESSAGE='{"log":"<cell>/scramble.jsonl","only":{"matcher":"<text>"}}' \
+  NODE_OPTIONS="--require scripts/shared-graph/scramble-check-message.cjs" <harness command>
+```
+
+The preload replaces the message of each error thrown inside `assert.throws`,
+`assert.rejects` and every `CheckFailure`, before a matcher sees it. It keeps
+the object, its class and its `code`. It logs `{pid, via, check, code, site,
+scrambled, original}`. `only` limits it to one control, by `code` or by text in
+the expectation. If a callback does not throw, the preload does not make an
+error. A log with no line for the intended control proves nothing.
+
+### Verification window receipts and faults: `faults.cjs`
+
+The product reports each verification window only while `CODEGRAPH_HARNESS_FAULT`
+is set (`reportVerificationWindow` in `src/shared/phases.ts`):
+`initial-verification` (route `null`), `late-revalidation` and `publication` on
+route `wal` (publish `commit`) or `private-swap` (publish `backup` or `rename`).
+`{"receipts":"<file>"}` in that variable appends one JSON line per edge. These
+are product receipts. They are not harness records.
+
+The preload supports the c-r2 publication pauses and the base-update and lease
+controls described above. Each `ready` file contains a JSON receipt with the
+process ID and details of the observed operation. `CODEGRAPH_FAULT_PLAN` adds:
+
+- `{mode:'inventory', dir}`: one line per call to `<dir>/faults.<pid>.jsonl`,
+  `{kind:'call', pid, thread, window, route, publish, op, path|fd|argv, ordinal,
+  threw, sha256?}`, plus `{kind:'window'}` lines at window edges. Calls are
+  every `fs` method (sync, callback and promises) and every Git child process.
+  Ordinals count the main thread's top-level calls in each window. Worker calls
+  carry the window but no ordinal. A call that Node makes inside another
+  wrapped call is not recorded.
+- `{mode:'throw', window, route?, at:N, error}`: the N-th call fails the way
+  that API fails, with `EACCES`, `ELOOP`, `EIO`, `EMFILE` or a plain `Error`.
+- `{mode:'pause', window, route?, at:N|'start'|'end'|'backup', ready, release,
+  timeoutMs?}`: writes `ready` (JSON) and blocks until `release` exists.
+  `at:'backup'` stops inside SQLite's online backup at a progress step that
+  still has pages left.
+- `transition:'unproved-patch'` (any mode): at the first WAL late-revalidation
+  start, the preload throws the product's own `UnprovedOverlayPatch`, so the
+  writer takes the private-swap fallback. A `{kind:'transition'}` line marks
+  this.
+
+The preload stops at load if it has neither a `kind` nor a plan.
+
+### Driver: `check-repair.mjs`
+
+```sh
+"$runtime" --disable-warning=ExperimentalWarning scripts/shared-graph/check-repair.mjs \
+  --class {A|B|C|D|E} --cli "$pkg/bin/codegraph" --source "$code" \
+  --baseline "$stock/bin/codegraph" --scratch "$cell" [--case <name>]
+```
+
+Exit 0 is a pass. Exit 1 is a named-class failure, and the JSON names the
+case, the fixture and the stream files. Exit 2 is UNKNOWN. Cases:
+
+- Class A checks Cargo, project files, workspace export order, supported
+  untracked additions and package location, and audits recorded inputs.
+  `cargo-target-empty` checks that an empty `target/` leaves the answer readable.
+- Class B `symlink-loop` and `mode-000` exercise unreadable sources.
+  `sync-controls` exercises writer interruption and recovery. `inventory`
+  inventories verification calls for the sweep. Use
+  `fault-sweep-<route>-<error>` for an entire error and route, or append
+  `-<first>-<last>` for an inclusive ordinal range. Routes are `initial`,
+  `late-wal`, `late-private-swap` and `late-backup`. Errors are `EACCES`,
+  `ELOOP`, `EIO`, `EMFILE` and `Error`. Use `fault-sweep-<route>-census`
+  to obtain the expected population for each route.
+- C `order`: runs `order-baseline.cjs` (Task 3's fixture and reads) on
+  `--cli` and `--baseline`, and compares both with `decision-65-pinned.json`.
+  The subject must give one answer on its fresh, synced and shared arms, equal
+  to the pinned `fork` answer. The baseline must equal the pinned `offer`
+  answer and must fail the arm check. `--order-driver` and `--order-pinned`
+  override the two files. `optin` (`xdg-mode-000`): with
+  `CODEGRAPH_SHARED_CONFIG` unset, a mode-000 XDG `shared.json` must not change
+  a standalone read (`CONFIG_ACCESS`).
+
+### Read audit: `audit-reads.mjs`
+
+```sh
+node scripts/shared-graph/audit-reads.mjs --write-snapshot "$checkout" "$cell/snapshot.json"
+node scripts/shared-graph/audit-reads.mjs --root "$checkout" --snapshot "$cell/snapshot.json" \
+  --inventory "$cell" --trace "$trace" --manifest "$manifest" [--allow allow.json] [--subject-without-trace]
+```
+
+Each filesystem read, stat or listing under the root, on any thread, needs
+snapshot evidence, a matching manifest witness, or an explicit allowance.
+Tracked content reads must match the bytes in the snapshot. Traced reads
+match the process, thread and operation and require a witness with the same
+descriptor and digest. Nested reads use the witnessed derived ancestor.
+The audit only accepts a bounded file read's hash after the preload observes
+all bytes through end of file. A missing read fails `UNRECORDED_READ`; an
+empty inventory or trace is UNKNOWN.
+
+### Standalone parity: `standalone-parity.mjs` and `project-query-json.mjs`
+
+```sh
+node scripts/shared-graph/standalone-parity.mjs --before "$a/bin/codegraph" --after "$b/bin/codegraph" \
+  [--wasm] [--updated-at raw|project|fork] [--project <dir>]... [--fork-rows rows.json]
+```
+
+The tool builds fresh standalone indexes with a private HOME and
+`CODEGRAPH_SHARED_CONFIG` unset. It attests the parser on both arms and
+compares the four graph tables row for row, keeping repeated rows. It also
+compares each read's stdout, stderr and exit status. It runs t7a's
+removed-call controls on the built-in fixture. `--updated-at project` removes
+`node.updatedAt` from `query --json` on both arms (`removeNodeUpdatedAt`).
+`fork` requires the fork to omit it and to equal pristine without it
+(`compareForkPatchedQueryJson`). A difference is explained only by a
+`--fork-rows` entry `{name, case, command, before:{stdoutSha256},
+after:{stdoutSha256}}` for that exact read. c-r2's `--part parity` uses neither
+projection. It compares raw streams.

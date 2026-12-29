@@ -156,3 +156,57 @@ it.each([0, 128])('seeks original edge competitors with %i unrelated attempts', 
     fs.rmSync(area, { recursive: true, force: true });
   }
 });
+
+it.each([false, true])('certifies a noncontiguous admission run only when the gap has no edge (%s)', (fillGap) => {
+  const area = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-admission-gap-'));
+  const connection = DatabaseConnection.initialize(path.join(area, 'base.db'));
+  try {
+    const db = connection.getDb();
+    db.exec(`INSERT INTO nodes
+      (id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column, end_column, updated_at) VALUES
+      ('caller', 'function', 'caller', 'caller', 'caller.ts', 'typescript', 1, 5, 0, 1, 0),
+      ('target', 'function', 'target', 'target', 'caller.ts', 'typescript', 1, 5, 0, 1, 0);
+      INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, file_path, language) VALUES
+      ('caller', 'first', 'calls', 1, 0, 'caller.ts', 'typescript'),
+      ('caller', 'alias', 'calls', 2, 0, 'caller.ts', 'typescript'),
+      ('caller', 'missing', 'calls', 3, 0, 'caller.ts', 'typescript'),
+      ('caller', 'last', 'calls', 4, 0, 'caller.ts', 'typescript');
+      CREATE TABLE raw_unresolved_refs AS SELECT * FROM unresolved_refs ORDER BY id;
+      CREATE TEMP TABLE before_edges AS SELECT * FROM edges;`);
+    const queries = new QueryBuilder(db);
+    const producers = new ResolutionProducers(db);
+    producers.capturePostExtractReferences();
+    const refs = db.prepare('SELECT id FROM raw_unresolved_refs ORDER BY id').all().map(row => row.id as number);
+    for (const id of refs) {
+      producers.dependencies.begin(id, 'caller');
+      producers.dependencies.end(true);
+    }
+    const first: Edge = { source: 'caller', target: 'target', kind: 'calls', line: 1 };
+    producers.recordEdges('dependent', 0, [refs[0]!], [first], queries);
+    if (fillGap) queries.insertEdges([{ ...first, line: 5 }]);
+    producers.recordEdges('dependent', 0, refs.slice(1), [
+      { ...first, metadata: { candidate: 'alias' } }, { ...first, line: 3, target: 'absent' }, { ...first, line: 4 },
+    ], queries, 1);
+    producers.recordReferences('dependent', 0, refs, [], new Set());
+    db.exec('DELETE FROM unresolved_refs');
+    producers.seal();
+    const attempts = db.prepare('SELECT outcome, edge_id FROM resolution_edge_admission ORDER BY attempt').all();
+    expect(attempts).toEqual([
+      { outcome: 'inserted', edge_id: 1 },
+      { outcome: 'duplicate', edge_id: 1 },
+      { outcome: 'missing-endpoint', edge_id: null },
+      { outcome: 'inserted', edge_id: fillGap ? 4 : 3 },
+    ]);
+    const schedule = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'resolution_dependency_schedule'").get();
+    if (fillGap) {
+      expect(schedule).toBeUndefined();
+    } else {
+      expect(schedule).toBeDefined();
+      expect(db.prepare(`SELECT producer, empty FROM resolution_dependency_posting
+        WHERE kind = 'node' AND key = 'absent'`).all()).toEqual([{ producer: refs[2], empty: 1 }]);
+    }
+  } finally {
+    connection.close();
+    fs.rmSync(area, { recursive: true, force: true });
+  }
+});

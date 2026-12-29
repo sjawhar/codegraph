@@ -5,6 +5,8 @@ import * as path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import CodeGraph, { DatabaseConnection, getDatabasePath } from '../src';
 import { createDatabase, registerReplayFunction, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
+import { contextReads, createInputReader, readResolverSource } from '../src/resolution/input-reader';
 import { snapshot } from '../src/shared/snapshot';
 import { replayOverlay } from '../src/shared/replay';
 import { attachBase, attachImmutableBase } from '../src/shared/attachment';
@@ -130,21 +132,25 @@ it('refuses when the bytes read by the changed-file parser do not match the admi
   })).rejects.toThrow(/input changed.*barrel\.ts/i);
 });
 
-it.each(['utf8', 'latin1', 'disk'] as const)('refuses a verified source lost during a %s replay read', mode => {
+it.each(['resolver', 'detection', 'resolver source'] as const)('refuses a verified source lost during a %s replay read', mode => {
   const { checkoutRoot, put } = fixture();
   const admitted = snapshot(checkoutRoot);
   const source = "export { run } from './first';\n";
   const checks = new ReplayInputChecks(checkoutRoot, (file, bytes) =>
     file === 'barrel.ts' && bytes.equals(Buffer.from(source)));
-  expect(checks.readText('barrel.ts', mode)).toBe(source);
+  const input = createInputReader(checkoutRoot, checks.record, { probe: checks.probe, verifyText: checks.verifyText });
+  const read = () => {
+    switch (mode) {
+      case 'resolver': return contextReads(input).readFile('barrel.ts');
+      case 'detection': return input.readText('barrel.ts', { profile: 'detection' });
+      case 'resolver source': return readResolverSource(input, 'barrel.ts', MAX_SOURCE_FILE_SIZE_BYTES).bytes?.toString('latin1') ?? null;
+    }
+  };
+  expect(read()).toBe(source);
   expect(checks.hasVerifiedBytes('barrel.ts')).toBe(true);
 
   fs.unlinkSync(path.join(checkoutRoot, 'barrel.ts'));
-  let reread: string | null = null;
-  try { reread = checks.readText('barrel.ts', mode); } catch (error) {
-    expect(error).toMatchObject({ code: 'ENOENT' });
-  }
-  expect(reread).toBeNull();
+  expect(read()).toBeNull();
   put('barrel.ts', source);
   expect(snapshot(checkoutRoot).inputs).toEqual(admitted.inputs);
   expect(() => checks.observed()).toThrow(/input changed.*barrel\.ts/i);

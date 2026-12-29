@@ -128,7 +128,6 @@ export function sealGoOverlayPatchProof(
   };
   db.transaction(() => {
     db.exec(`CREATE TABLE main.${GO_PATCH_PROOF} (version INTEGER PRIMARY KEY, proof TEXT NOT NULL);
-      CREATE INDEX main.overlay_reference_posting_by_producer ON overlay_reference_posting(producer_id);
       ${['files', 'nodes', 'edges', 'object_members', 'unresolved_refs', 'synthesis_inputs', 'name_segment_vocab',
         'mask_path', 'mask_node', 'mask_edge', 'mask_ref', 'mask_synthesis', GO_BATCH, 'raw_edges', 'raw_object_members',
       ].flatMap(table => ['INSERT', 'UPDATE', 'DELETE'].map(op =>

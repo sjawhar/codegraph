@@ -147,8 +147,12 @@ export function applyEdits(checkout, paths, value = 'changed') {
 }
 
 export function transplantPullRequest(pr, checkout, git, blob) {
-  const names = pullRequestPaths(pr, git);
-  const entries = new Map(git('ls-tree', '-rz', pr.merge).split('\0').filter(Boolean).map(row => {
+  return writeRevisionPaths(pr.merge, pullRequestPaths(pr, git), checkout, git, blob);
+}
+
+export function writeRevisionPaths(revision, names, checkout, git, blob) {
+  if (!names.length) return names;
+  const entries = new Map(git('--literal-pathspecs', 'ls-tree', '-rz', '--full-tree', revision, '--', ...names).split('\0').filter(Boolean).map(row => {
     const tab = row.indexOf('\t');
     return [row.slice(tab + 1), row.slice(0, tab).split(' ')];
   }));
@@ -170,7 +174,7 @@ export function transplantPullRequest(pr, checkout, git, blob) {
     if (!entry) continue;
     const path = localPath(pathname);
     const [mode, type, oid] = entry;
-    assert.equal(type, 'blob', `UNKNOWN: PR ${pr.number} changed a Git submodule: ${pathname}`);
+    assert.equal(type, 'blob', `UNKNOWN: fixture revision ${revision} contains a Git submodule at ${pathname}`);
     mkdirSync(dirname(path), { recursive: true });
     const data = blob(oid);
     if (mode === '120000') symlinkSync(data, path);

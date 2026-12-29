@@ -76,6 +76,7 @@ for (const annotations of [job.metadata.annotations, pod.metadata.annotations]) 
 const [a, b] = pins[target];
 const legacy = target === 'agent-infra' && phaseSnapshots;
 const scenario = phaseSnapshots || chain;
+const privateSample = privateRoute && mode === 'performance';
 const archives = ['codegraph-linux-x64.tar.gz', 'harness.tgz'];
 if (!publicMode) archives.push(`${target}.git.tgz`);
 if (!publicMode && !chain) archives.push('stock-1.6.7.tgz');
@@ -88,6 +89,7 @@ if (phaseSnapshots) modeArgs.push(`--part ${mode}`);
 if (legacy) modeArgs.push('--legacy-cli ./stock-1.6.4/bin/codegraph');
 if (mode === 'performance' || mode === 'measure-first') modeArgs.push('--performance');
 if (mode === 'measure-first') modeArgs.push('--measure-first');
+if (privateSample) modeArgs.push('--edit-sample ./agent-infra.edits-v1.json', '--old-edit-sample ./agent-infra.old-edits-v1.json');
 const build = pod.spec.containers.find(({ name }) => name === 'build');
 assert.deepEqual(build.command, ['/bin/bash', '-c']);
 build.args = [`set -euo pipefail
@@ -103,6 +105,9 @@ for archive in "\${archives[@]}"; do gcloud storage cp '${input}'"$archive" .; d
 printf '%s  %s\\n' '${archiveSha256}' codegraph-linux-x64.tar.gz | sha256sum -c -
 for archive in "\${archives[@]}"; do tar -xzf "$archive"; done
 ${scenario ? `gcloud storage cp '${input}${target}.scenario.json' ./scenario.json` : ''}
+${privateSample ? `umask 077
+gcloud storage cp '${input}agent-infra.edits-v1.json' ./agent-infra.edits-v1.json
+gcloud storage cp '${input}agent-infra.old-edits-v1.json' ./agent-infra.old-edits-v1.json` : ''}
 status=0
 ./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\
   --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results \\
@@ -110,7 +115,7 @@ status=0
   2>&1 | tee /scratch/results/run.log || status=$?
 printf 'Harness exit: %s\\n' "$status"
 gcloud storage cp /scratch/results/run.log '${output}run.log'
-find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' -o -name '*.ready' \\) -print0 \\
+find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' -o -name '*.status' -o -name '*.ready' \\) -print0 \\
   | tar -czf - --null -T - | gcloud storage cp - '${output}observations.tgz'
 ${phaseSnapshots ? `find /scratch/results -type f -path '*-phases/*.db' -print0 \\
   | tar -cf - --null -T - | gzip -1 | gcloud storage cp - '${output}phase-snapshots.tgz'` : ''}

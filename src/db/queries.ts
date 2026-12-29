@@ -32,6 +32,10 @@ import { matchingNodes, NATIVE_NODE_BM25, NODE_SEARCH_ORDER, SHARED_SEARCH_SCHEM
 
 // A vocabulary row proposes a name; a mask can remove its last definition.
 const VISIBLE_VOCAB_NAME = "AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import'))";
+const SHARED_VISIBLE_VOCAB_NAME = `AND (${SHARED_SEARCH_SCHEMAS.map(schema =>
+  `EXISTS (SELECT 1 FROM ${schema}.nodes n
+    WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import')${visibleOwner(schema, 'n.id')})`
+).join(' OR ')})`;
 
 /**
  * Files that should not be candidates for "dominant file" detection: tests,
@@ -76,6 +80,31 @@ const FOLDER_SPECIFIERS: readonly string[] = (() => {
 /** A name a member reference's receiver can be: not a file's name, nor a `module:` key. */
 const RECEIVER_NAME = /^[A-Za-z_$][\w$]*$/;
 
+/** Test an incident edge without joining two compound graph views. */
+function ambientEdgeExists(
+  shared: boolean, endpoint: 'source' | 'target', nodeId: string, edgeFilter: string, sourceFilter?: string,
+): string {
+  const source = (table: string, visible = '') =>
+    `EXISTS (SELECT 1 FROM ${table} s WHERE s.id = e.source AND ${sourceFilter}${visible})`;
+  const seek = (table: string, filters: string[]) =>
+    `EXISTS (SELECT 1 FROM ${table} e WHERE e.${endpoint} = ${nodeId}${filters.map(filter => ` AND ${filter}`).join('')})`;
+  const filters = edgeFilter ? [edgeFilter] : [];
+  if (!shared) return seek('edges', sourceFilter ? [...filters, source('nodes')] : filters);
+
+  // A correlated endpoint predicate can stay outside the UNION view.
+  // Constrain it on the tables that hold each adjacency index.
+  const local = seek('main.edges', sourceFilter ? [...filters, `(${source('main.nodes')} OR
+    ${source('base.nodes', ' AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = s.id)')})`] : filters);
+  const base = seek('base.edges', [
+    ...filters,
+    'NOT EXISTS (SELECT 1 FROM main.mask_edge m WHERE m.base_id = e.id)',
+    'NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.source)',
+    'NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.target)',
+    ...(sourceFilter ? [source('base.nodes')] : []),
+  ]);
+  return `(${local} OR ${base})`;
+}
+
 /**
  * A SQL predicate: is the node aliased `alias` a member an INTERFACE declares?
  *
@@ -89,10 +118,8 @@ const RECEIVER_NAME = /^[A-Za-z_$][\w$]*$/;
  * Seeks `idx_edges_target_kind`, so it costs a key lookup per row rather than a
  * join over the whole edge table.
  */
-const IS_INTERFACE_MEMBER = (alias: string): string => `EXISTS (
-  SELECT 1 FROM edges ce JOIN nodes owner ON owner.id = ce.source
-   WHERE ce.target = ${alias}.id AND ce.kind = 'contains' AND owner.kind = 'interface'
-)`;
+const isInterfaceMember = (shared: boolean, alias: string): string =>
+  ambientEdgeExists(shared, 'target', `${alias}.id`, "e.kind = 'contains'", "s.kind = 'interface'");
 
 /**
  * A SQL predicate: is the reference name in `column` written through one of
@@ -474,6 +501,46 @@ export const DOMINANT_FILE_SQL = `
   ORDER BY edge_count DESC, n.file_path
 `;
 
+// A row can be hidden by its own mask and by either endpoint's mask.
+const MASKED_BASE_EDGE_IDS = `
+  SELECT base_id AS id FROM main.mask_edge
+  UNION
+  SELECT e.id FROM main.mask_node m CROSS JOIN base.edges e ON e.source = m.node_id
+  UNION
+  SELECT e.id FROM main.mask_node m CROSS JOIN base.edges e ON e.target = m.node_id
+`;
+
+// Base edges have two base endpoints. Joining the combined node view instead
+// materializes it twice and builds transient indexes over the whole graph.
+// Overlay edges resolve endpoints through point lookups on each physical shard.
+const SHARED_DOMINANT_FILE_SQL = `
+  WITH overlay_edge_paths AS MATERIALIZED (
+    SELECT coalesce(
+             (SELECT file_path FROM main.nodes WHERE id = e.source),
+             (SELECT file_path FROM base.nodes WHERE id = e.source AND id NOT IN (SELECT node_id FROM main.mask_node))
+           ) AS source_file,
+           coalesce(
+             (SELECT file_path FROM main.nodes WHERE id = e.target),
+             (SELECT file_path FROM base.nodes WHERE id = e.target AND id NOT IN (SELECT node_id FROM main.mask_node))
+           ) AS target_file
+    FROM main.edges e
+  ), file_edges AS (
+    SELECT n.file_path, COUNT(*) AS edge_count
+    FROM base.edges e
+    CROSS JOIN base.nodes n ON n.id = e.source
+    CROSS JOIN base.nodes m ON m.id = e.target
+    WHERE e.id NOT IN (${MASKED_BASE_EDGE_IDS})
+      AND n.file_path = m.file_path
+    GROUP BY n.file_path
+    UNION ALL
+    SELECT source_file, COUNT(*) FROM overlay_edge_paths
+    WHERE source_file = target_file
+    GROUP BY source_file
+  )
+  SELECT file_path, SUM(edge_count) AS edge_count FROM file_edges
+  GROUP BY file_path ORDER BY edge_count DESC, file_path
+`;
+
 /**
  * Ranked candidates the low-value filter is asked about at a time, in
  * `computeDominantFile`: the generated flag is a database lookup, so it is
@@ -564,6 +631,7 @@ export class QueryBuilder {
     getNodesByQualifiedNameExact?: NodeStatement;
     getNodesByLowerName?: NodeStatement;
     hasFilesOfLanguage?: SqliteStatement;
+    getFilePathsOfLanguage?: SqliteStatement;
     getCobolIncludesByMember?: SqliteStatement;
     getCobolFilesByStem?: SqliteStatement;
     getUnresolvedCount?: SqliteStatement;
@@ -1230,7 +1298,7 @@ export class QueryBuilder {
         `SELECT name, COUNT(DISTINCT CASE segment ${whens} END) AS matches
          FROM name_segment_vocab
          WHERE segment IN (${placeholders})
-         ${this.shared ? VISIBLE_VOCAB_NAME : ''}
+         ${this.shared ? SHARED_VISIBLE_VOCAB_NAME : ''}
          GROUP BY name
          HAVING matches >= ?
          ORDER BY matches DESC, length(name) ASC, name
@@ -1254,7 +1322,7 @@ export class QueryBuilder {
       .prepare(
         `SELECT segment, COUNT(*) AS n FROM name_segment_vocab
          WHERE segment IN (${placeholders})
-         ${this.shared ? VISIBLE_VOCAB_NAME : ''}
+         ${this.shared ? SHARED_VISIBLE_VOCAB_NAME : ''}
          GROUP BY segment`,
       )
       .all(...segments) as Array<{ segment: string; n: number }>;
@@ -1266,7 +1334,7 @@ export class QueryBuilder {
     if (!this.hasSchema('name_segment_vocab')) return [];
     const rows = this.db
       .prepare(`SELECT name FROM name_segment_vocab WHERE segment = ?
-        ${this.shared ? VISIBLE_VOCAB_NAME : ''}
+        ${this.shared ? SHARED_VISIBLE_VOCAB_NAME : ''}
         ORDER BY length(name) ASC, name LIMIT ?`)
       .all(segment, limit) as Array<{ name: string }>;
     return rows.map((r) => r.name);
@@ -1590,7 +1658,7 @@ export class QueryBuilder {
       // (470 edges) by 4×, and the boost would push the agent toward
       // generated code.
       // Edges-first and tie-broken by path on purpose: see DOMINANT_FILE_SQL (#2571).
-      this.stmts.getDominantFile = this.db.prepare(DOMINANT_FILE_SQL);
+      this.stmts.getDominantFile = this.db.prepare(this.shared ? SHARED_DOMINANT_FILE_SQL : DOMINANT_FILE_SQL);
     }
     const rows = this.stmts.getDominantFile.all() as Array<{ file_path: string; edge_count: number }>;
     // The first two files the filter keeps, in rank order: the dominant file
@@ -1980,6 +2048,14 @@ export class QueryBuilder {
     return this.stmts.hasFilesOfLanguage.get(language) !== undefined;
   }
 
+  /** The paths of the index's files of this language. Seeks idx_files_language. */
+  getFilePathsOfLanguage(language: string): string[] {
+    if (!this.stmts.getFilePathsOfLanguage) {
+      this.stmts.getFilePathsOfLanguage = this.db.prepare('SELECT path FROM files WHERE language = ?');
+    }
+    return (this.stmts.getFilePathsOfLanguage.all(language) as Array<{ path: string }>).map((row) => row.path);
+  }
+
   /**
    * COBOL copybook includes naming `member`: the `import` node the COBOL
    * extractor makes for every `COPY member` and `EXEC SQL INCLUDE member`,
@@ -2331,12 +2407,13 @@ export class QueryBuilder {
     // Vocab rows can outlive deleted definitions, so verify them against nodes.
     // An index from before schema v7 has no vocab: FTS alone answers (#2913).
     const vocab = this.hasSchema('name_segment_vocab');
+    const visibleName = this.shared ? SHARED_VISIBLE_VOCAB_NAME : VISIBLE_VOCAB_NAME;
     const rows = this.db.prepare(`
       WITH words(word, pattern) AS (VALUES ${checked.map(() => '(?, ?)').join(', ')})
       SELECT word, (
         ${this.nodeMatchesExist('pattern')}${vocab ? `
         OR EXISTS (
-          SELECT 1 FROM name_segment_vocab WHERE segment = word ${VISIBLE_VOCAB_NAME}
+          SELECT 1 FROM name_segment_vocab WHERE segment = word ${visibleName}
         )` : ''}
       ) AS matched FROM words
     `).all(...checked.flatMap(w => [w, `{name qualified_name signature docstring} : "${w}"*`])) as
@@ -2350,7 +2427,7 @@ export class QueryBuilder {
         ${checked.map(() => `
           SELECT name FROM (
             SELECT name FROM name_segment_vocab WHERE segment = ?
-            ${VISIBLE_VOCAB_NAME} ORDER BY name LIMIT ${candidateLimit}
+            ${visibleName} ORDER BY name LIMIT ${candidateLimit}
           )
         `).join(' UNION ALL ')}
       ) ORDER BY name LIMIT ${candidateLimit}
@@ -4753,7 +4830,7 @@ export class QueryBuilder {
         .prepare(`
           SELECT n.file_path AS file_path,
                  SUM(CASE WHEN n.kind NOT IN ('file','import','export','parameter')
-                           AND NOT ${IS_INTERFACE_MEMBER('n')}
+                           AND NOT ${isInterfaceMember(this.shared, 'n')}
                           THEN 1 ELSE 0 END) AS declared,
                  SUM(CASE WHEN n.kind IN ('interface','type_alias','enum','enum_member','namespace')
                           THEN 1 ELSE 0 END) AS typeDeclared
@@ -4780,18 +4857,18 @@ export class QueryBuilder {
       // so an edge attributed to one is not evidence about this file.
       disqualify(`
         SELECT DISTINCT n.file_path AS file_path
-        FROM edges e JOIN nodes n ON n.id = e.source
-        WHERE e.kind IN ('calls','instantiates') AND n.file_path IN ($IN$)
-          AND NOT ${IS_INTERFACE_MEMBER('n')}
+        FROM nodes n
+        WHERE n.file_path IN ($IN$) AND NOT ${isInterfaceMember(this.shared, 'n')}
+          AND ${ambientEdgeExists(this.shared, 'source', 'n.id', "e.kind IN ('calls','instantiates')")}
       `);
       // (4) something outside the file depends on it — but a call that lands on
       // an interface's own signature is a use of the API, not a dependency on
       // this file's structure. The edges aimed at the interface still count.
       disqualify(`
         SELECT DISTINCT t.file_path AS file_path
-        FROM edges e JOIN nodes t ON t.id = e.target JOIN nodes s ON s.id = e.source
-        WHERE t.file_path IN ($IN$) AND s.file_path <> t.file_path
-          AND NOT ${IS_INTERFACE_MEMBER('t')}
+        FROM nodes t
+        WHERE t.file_path IN ($IN$) AND NOT ${isInterfaceMember(this.shared, 't')}
+          AND ${ambientEdgeExists(this.shared, 'target', 't.id', '', 's.file_path <> t.file_path')}
       `);
       for (const path of candidates) found.add(path);
     }
@@ -6424,45 +6501,37 @@ export class QueryBuilder {
    * Get graph statistics
    */
   getStats(): GraphStats {
-    // Single query for all three aggregate counts
-    const counts = this.db.prepare(`
-      SELECT
-        (SELECT COUNT(*) FROM nodes) AS node_count,
-        (SELECT COUNT(*) FROM edges) AS edge_count,
-        (SELECT COUNT(*) FROM files) AS file_count
-    `).get() as { node_count: number; edge_count: number; file_count: number };
-
-    const nodesByKind = {} as Record<NodeKind, number>;
-    const nodeKindRows = this.db
-      .prepare('SELECT kind, COUNT(*) as count FROM nodes GROUP BY kind')
-      .all() as Array<{ kind: string; count: number }>;
-    for (const row of nodeKindRows) {
-      nodesByKind[row.kind as NodeKind] = row.count;
+    type Table = 'nodes' | 'edges' | 'files';
+    const countBy = (table: Table, key: 'kind' | 'language', hidden: string) => {
+      const grouped = (from: string) => `SELECT ${key} AS key, COUNT(*) AS count FROM ${from} GROUP BY ${key}`;
+      // Read covering indexes on the physical tables and subtract each
+      // masked base row once. The overlay can hide the same edge three ways.
+      return this.shared ? `SELECT '${table}' AS table_name, key, SUM(count) AS count FROM (
+        ${grouped(`base.${table}`)}
+        UNION ALL ${grouped(`main.${table}`)}
+        UNION ALL SELECT ${key}, -COUNT(*) FROM (${hidden}) GROUP BY ${key}
+      ) GROUP BY key HAVING SUM(count) > 0` : `SELECT '${table}' AS table_name, key, count FROM (${grouped(table)})`;
+    };
+    // One statement keeps the totals and distributions on the same snapshot
+    // even when a separate connection commits during a standalone read.
+    const rows = this.db.prepare([
+      countBy('nodes', 'kind', 'SELECT b.kind FROM main.mask_node m CROSS JOIN base.nodes b ON b.id = m.node_id'),
+      countBy('edges', 'kind', `SELECT b.kind FROM (${MASKED_BASE_EDGE_IDS}) m CROSS JOIN base.edges b ON b.id = m.id`),
+      countBy('files', 'language', 'SELECT b.language FROM main.mask_path m CROSS JOIN base.files b ON b.path = m.path'),
+    ].join('\nUNION ALL\n')).all() as Array<{ table_name: Table; key: string; count: number }>;
+    const totals = { nodes: 0, edges: 0, files: 0 };
+    const counts: Record<Table, Record<string, number>> = { nodes: {}, edges: {}, files: {} };
+    for (const { table_name, key, count } of rows) {
+      totals[table_name] += count;
+      counts[table_name][key] = count;
     }
-
-    const edgesByKind = {} as Record<EdgeKind, number>;
-    const edgeKindRows = this.db
-      .prepare('SELECT kind, COUNT(*) as count FROM edges GROUP BY kind')
-      .all() as Array<{ kind: string; count: number }>;
-    for (const row of edgeKindRows) {
-      edgesByKind[row.kind as EdgeKind] = row.count;
-    }
-
-    const filesByLanguage = {} as Record<Language, number>;
-    const languageRows = this.db
-      .prepare('SELECT language, COUNT(*) as count FROM files GROUP BY language')
-      .all() as Array<{ language: string; count: number }>;
-    for (const row of languageRows) {
-      filesByLanguage[row.language as Language] = row.count;
-    }
-
     return {
-      nodeCount: counts.node_count,
-      edgeCount: counts.edge_count,
-      fileCount: counts.file_count,
-      nodesByKind,
-      edgesByKind,
-      filesByLanguage,
+      nodeCount: totals.nodes,
+      edgeCount: totals.edges,
+      fileCount: totals.files,
+      nodesByKind: counts.nodes as GraphStats['nodesByKind'],
+      edgesByKind: counts.edges as GraphStats['edgesByKind'],
+      filesByLanguage: counts.files as GraphStats['filesByLanguage'],
       dbSizeBytes: 0, // Set by caller using DatabaseConnection.getSize()
       walSizeBytes: 0, // Set by caller using DatabaseConnection.getWalSizeBytes()
       lastUpdated: Date.now(),

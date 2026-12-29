@@ -1,7 +1,21 @@
 import assert from 'node:assert/strict';
-import { readdirSync } from 'node:fs';
+import { chmodSync, constants, copyFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { defineCheck, expectCheckFailure } from './check-failure.mjs';
+
+const payload = defineCheck('rows.payload', 'ROW_MISMATCH');
+const schema = defineCheck('rows.schema', 'ROW_MISMATCH');
+const physicalIds = defineCheck('rows.physical-ids', 'PHYSICAL_ID_MISMATCH');
+const physicalCorrespondence = defineCheck('rows.physical-correspondence', 'ROW_MISMATCH');
+const cliBytes = defineCheck('rows.cli-bytes', 'BYTE_MISMATCH');
+
+export function compareStreams(a, b, label, saveMismatch) {
+  if (a.status === b.status && a.stdout.equals(b.stdout) && a.stderr.equals(b.stderr)) return;
+  saveMismatch?.(a, b);
+  throw cliBytes.fail({}, `${label}; exits ${a.status}/${b.status}`);
+}
 
 const tables = {
   files: { exclude: ['modified_at', 'indexed_at'], json: ['errors'] },
@@ -63,35 +77,87 @@ function rowOrder([aKey, aPayload], [bKey, bPayload]) {
   return aPayload === bPayload ? 0 : aPayload < bPayload ? -1 : 1;
 }
 
-export function compareRows(expected, actual, schema, label, { only = Object.keys(tables), zero = [] } = {}) {
+export function compareRows(expected, actual, schema, label, options) {
+  return compareLogicalRows(expected, actual, schema, label, payload, options);
+}
+
+function compareLogicalRows(expected, actual, namespace, label, check, { only = Object.keys(tables), zero = [] } = {}) {
   const counts = {};
   for (const table of only) {
     const { exclude, json } = tables[table];
     const names = columns(expected, 'main', table).filter((name) => !exclude.includes(name));
-    const other = columns(actual, schema, table).filter((name) => !exclude.includes(name));
-    assert.deepEqual(other.sort(), [...names].sort(), `${label}: ${table} schema`);
-    const a = stableRows(expected, 'main', table, names, json);
-    const b = stableRows(actual, schema, table, names, json);
-    let count = 0, expectedOnly = 0, actualOnly = 0;
-    try {
-      let left = a.next(), right = b.next();
-      while (!left.done || !right.done) {
-        const order = left.done ? 1 : right.done ? -1 : rowOrder(left.value, right.value);
-        if (order < 0) expectedOnly++;
-        else if (order > 0) actualOnly++;
-        else count++;
-        if (order <= 0) left = a.next();
-        if (order >= 0) right = b.next();
-      }
-    } finally {
-      a.return();
-      b.return();
-    }
-    assert(!expectedOnly && !actualOnly, `${label}: ${table} payload mismatch: ${expectedOnly} expected-only, ${actualOnly} actual-only`);
-    assert(count > 0 || zero.includes(table), `UNKNOWN: ${label} enumerated no ${table} rows`);
-    counts[table] = count;
+    const other = columns(actual, namespace, table).filter((name) => !exclude.includes(name));
+    schema.assert(other.sort().join('\0') === [...names].sort().join('\0'), { table }, `${label}: ${table} schema`);
+    counts[table] = compareTable(expected, actual, namespace, table, names, json, label, check, zero.includes(table));
   }
   return counts;
+}
+
+function compareTable(expected, actual, namespace, table, names, json, label, check, mayBeEmpty = false) {
+  const a = stableRows(expected, 'main', table, names, json);
+  const b = stableRows(actual, namespace, table, names, json);
+  let count = 0, expectedOnly = 0, actualOnly = 0;
+  try {
+    let left = a.next(), right = b.next();
+    while (!left.done || !right.done) {
+      const order = left.done ? 1 : right.done ? -1 : rowOrder(left.value, right.value);
+      if (order < 0) expectedOnly++;
+      else if (order > 0) actualOnly++;
+      else count++;
+      if (order <= 0) left = a.next();
+      if (order >= 0) right = b.next();
+    }
+  } finally {
+    a.return();
+    b.return();
+  }
+  check.assert(!expectedOnly && !actualOnly, { table },
+    `${label}: ${table} payload mismatch: ${expectedOnly} expected-only, ${actualOnly} actual-only`);
+  assert(count > 0 || mayBeEmpty, `UNKNOWN: ${label} enumerated no ${table} rows`);
+  return count;
+}
+
+export function comparePhysicalIds(freshDb, baseDb, label = 'unchanged physical IDs') {
+  const url = pathToFileURL(baseDb);
+  url.search = '?mode=ro&immutable=1';
+  freshDb.prepare('ATTACH DATABASE ? AS base').run(url.href);
+  try {
+    compareLogicalRows(freshDb, freshDb, 'base', label, physicalCorrespondence, { only: ['nodes', 'edges'] });
+    // SQLite's hidden nodes.rowid is absent from PRAGMA table_info.
+    const nodes = compareTable(freshDb, freshDb, 'base', 'nodes', ['id', 'rowid'], [], label, physicalIds);
+    const edges = compareTable(freshDb, freshDb, 'base', 'edges',
+      columns(freshDb, 'main', 'edges'), tables.edges.json, label, physicalIds);
+    return { nodes, edges };
+  } finally {
+    freshDb.exec('DETACH DATABASE base');
+  }
+}
+
+export function checkPhysicalIds(freshDb, baseDb, scratch, symbol) {
+  const counts = comparePhysicalIds(freshDb, baseDb);
+  const mutants = [];
+  for (const [table, sql, args] of [
+    ['nodes', `UPDATE nodes SET rowid = (SELECT max(rowid) FROM nodes) + 1
+      WHERE rowid = (SELECT min(rowid) FROM nodes WHERE name = ?)`, [symbol]],
+    ['edges', 'UPDATE edges SET id = (SELECT max(id) FROM edges) + 1 WHERE id = (SELECT min(id) FROM edges)', []],
+  ]) {
+    const file = join(scratch, `physical-${table}-mutant.db`);
+    copyFileSync(baseDb, file, constants.COPYFILE_EXCL);
+    chmodSync(file, 0o600);
+    const mutant = new DatabaseSync(file);
+    let logicalRows;
+    try {
+      assert.equal(mutant.prepare(sql).run(...args).changes, 1, `UNKNOWN: ${table} control did not change one row`);
+      logicalRows = compareRows(freshDb, mutant, 'main', `${table} ID mutant logical rows`);
+    } finally {
+      mutant.close();
+    }
+    const failure = expectCheckFailure(() => comparePhysicalIds(freshDb, file, `${table} ID mutant`),
+      'PHYSICAL_ID_MISMATCH', { check: 'rows.physical-ids' });
+    assert.equal(failure.detail.table, table);
+    mutants.push({ table, code: failure.code, check: failure.check, logicalRows });
+  }
+  return { ...counts, mutants };
 }
 
 export function checkOrigins(db, schema, label) {
@@ -150,8 +216,9 @@ function checkParkedReference(expected, control, rawPath) {
       SELECT ${columns.map(name => name === 'status' ? "'failed'" : quote(name)).join(',')}
       FROM raw.unresolved_refs WHERE rowid=?`).run(retained.ref).changes, 1);
     for (const table of ['edges', 'unresolved_refs']) {
-      assert.throws(() => compareRows(expected, control, 'main', 'parked reference control', { only: [table] }),
-        { message: new RegExp(`^parked reference control: ${table} payload mismatch`) });
+      const failure = expectCheckFailure(() => compareRows(expected, control, 'main', 'parked reference control', { only: [table] }),
+        'ROW_MISMATCH', { check: 'rows.payload' });
+      assert.equal(failure.detail.table, table);
     }
   } finally {
     control.exec('ROLLBACK; DETACH DATABASE raw');
@@ -162,9 +229,9 @@ function checkMutation(expected, db, table, mutation) {
   db.exec('BEGIN');
   try {
     assert.equal(db.prepare(mutation).run().changes, 1, `UNKNOWN: ${table} control did not affect exactly one row`);
-    assert.throws(() => compareRows(expected, db, 'main', 'control', { only: [table] }), {
-      message: new RegExp(`^control: ${table} payload mismatch`),
-    });
+    const failure = expectCheckFailure(() => compareRows(expected, db, 'main', 'control', { only: [table] }),
+      'ROW_MISMATCH', { check: 'rows.payload' });
+    assert.equal(failure.detail.table, table);
   } finally {
     db.exec('ROLLBACK');
   }

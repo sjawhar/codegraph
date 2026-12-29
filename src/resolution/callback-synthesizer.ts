@@ -5583,6 +5583,7 @@ export async function synthesizeCallbackEdges(
     if (bp) await bp;
   };
 
+  const completeEdgeSpan = goSynthesis?.captureEdgeSpan?.();
   const goMethodContains = has('go') ? await goCrossFileMethodContainsEdges(queries, yieldToLoop) : NONE;
   for (let i = 0; i < goMethodContains.length; i += 2000) {
     queries.insertEdges(goMethodContains.slice(i, i + 2000));
@@ -5764,6 +5765,7 @@ export async function synthesizeCallbackEdges(
   // The sealed sequence comes from the Go slot before duplicate or mock
   // filtering. Store it only after this synthesis run completes.
   publishGo?.();
+  if (allPassesCompleted) completeEdgeSpan?.();
   // passEdges still holds every proposal in registry order. A skipped worker
   // failure cannot certify that its slot would have been empty.
   if (goSynthesis?.sealProposals && allPassesCompleted) {

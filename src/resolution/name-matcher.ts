@@ -5,9 +5,7 @@
  */
 
 import { importsBoundTo } from './import-lookup';
-import * as fs from 'fs';
 import * as path from 'path';
-import { readRegularFileSync } from '../file-limits';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
@@ -9066,17 +9064,21 @@ function csharpStaticUsings(file: string, context: ResolutionContext): Set<strin
   return owners;
 }
 
-export function csharpProjectFileNames(directory: string): string[] {
-  try { return fs.readdirSync(directory).filter(entry => /\.(?:csproj|props)$/i.test(entry)); }
-  catch { return []; }
+
+/**
+ * What C# resolution reads from one project or props file: the types of its
+ * `<Using Include="A.B.Type" Static="true"/>` (by their last segment), the
+ * namespaces of its other `<Using Include>`, and whether it turns on the SDK's
+ * implicit usings. Each is used as a set.
+ */
+export function csharpProjectSettings(text: string): { staticUsings: string[]; usings: string[]; implicitUsings: boolean } {
+  return {
+    staticUsings: Array.from(text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi), (m) => m[1]!.split('.').pop()!),
+    usings: Array.from(text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"(?![^>]*\bStatic\s*=\s*"true")[^>]*>/gi), (m) => m[1]!),
+    implicitUsings: /<ImplicitUsings>\s*(?:enable|true)\s*<\/ImplicitUsings>/i.test(text),
+  };
 }
 
-function csharpProjectFileText(context: ResolutionContext, directory: string, entry: string): string | null {
-  const relative = path.join(directory, entry);
-  if (context.readDiskFile) return context.readDiskFile(relative);
-  try { return readRegularFileSync(path.join(context.getProjectRoot(), relative), 'utf8'); }
-  catch { return null; }
-}
 
 /** Static usings that apply to every file under `dir`: project files on the way up, and every `global using static`. */
 function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo: Map<string, Set<string>>): Set<string> {
@@ -9095,12 +9097,7 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
   } else {
     owners = new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
   }
-  const entries = context.listCsharpProjectFiles?.(dir) ?? csharpProjectFileNames(path.join(context.getProjectRoot(), dir));
-  for (const entry of entries) {
-    const text = csharpProjectFileText(context, dir, entry);
-    if (text === null) continue;
-    for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi)) owners.add(m[1]!.split('.').pop()!);
-  }
+  for (const owner of context.readCSharpProjectFiles(dir).staticUsings) owners.add(owner);
   memo.set(key, owners);
   return owners;
 }
@@ -9151,19 +9148,15 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
   const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
   const usings = new Set<string>(parent?.usings ?? []);
   let project = parent?.project ?? false;
-  const entries = context.listCsharpProjectFiles?.(dir) ?? csharpProjectFileNames(path.join(context.getProjectRoot(), dir));
-  for (const entry of entries) {
-    const text = csharpProjectFileText(context, dir, entry);
-    if (text === null) continue;
-    if (/\.csproj$/i.test(entry) && !project) {
-      project = true;
-      for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
-    }
-    for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"(?![^>]*\bStatic\s*=\s*"true")[^>]*>/gi)) usings.add(m[1]!);
-    // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
-    if (/<ImplicitUsings>\s*(?:enable|true)\s*<\/ImplicitUsings>/i.test(text)) {
-      for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
-    }
+  const settings = context.readCSharpProjectFiles(dir);
+  if (settings.project && !project) {
+    project = true;
+    for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
+  }
+  for (const u of settings.usings) usings.add(u);
+  // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
+  if (settings.implicitUsings) {
+    for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
   }
   const result = { usings, project };
   memo.set(key, result);
@@ -32433,15 +32426,8 @@ function goUnreadFileMethods(filePath: string, context: ResolutionContext): Set<
   if (!memo) GO_UNREAD_METHODS.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
   if (hit !== undefined) return hit;
-  let methods: Set<string> | null = null;
-  try {
-    const abs = path.join(context.getProjectRoot(), filePath);
-    if (fs.statSync(abs).size <= GO_UNREAD_SCAN_BYTES) {
-      methods = goUnreadDeclarations(fs.readFileSync(abs, 'utf8'));
-    }
-  } catch {
-    methods = null;
-  }
+  const text = context.input.readText(filePath, { maxBytes: GO_UNREAD_SCAN_BYTES });
+  const methods = text === null ? null : goUnreadDeclarations(text);
   memo.set(filePath, methods);
   return methods;
 }

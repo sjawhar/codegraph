@@ -1,16 +1,24 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { isJsFamilyFile } from '../resolution/import-resolver';
+import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isManualMockPath } from '../resolution/name-matcher';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { columns } from './replay-facts';
 import { REFERENCE_FIELDS } from './replay-references';
 
+// The extraction marks named class expressions with a signature. A change
+// within one can affect CommonJS export binding even if the node is unchanged.
+function hasClassExpression(nodes: readonly Record<string, unknown>[]): boolean {
+  return nodes.some(node => node.kind === 'class' && node.signature &&
+    typeof node.language === 'string' && CLASS_EXPRESSION_REF_LANGUAGES.has(node.language));
+}
+
 export interface DependencySelection {
   keys: number;
   basePostings: number;
   overlayPostings: number;
   producers: readonly number[];
+  changedNodes: ReadonlySet<string>;
   changedOccurrences: number;
   existingFiles: boolean;
   alignedSlots?: readonly AlignedReferenceSlot[];
@@ -30,7 +38,7 @@ function phaseOf(ref: Record<string, unknown>): 'prerequisite' | 'dependent' {
 export function matchingBaseReferencePopulation(db: SqliteDatabase, paths: readonly string[]): number | undefined {
   if (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'resolution_dependency_schedule'`).get() ||
       db.prepare(`SELECT 1 FROM main.raw_unresolved_refs LIMIT 1`).get()) return undefined;
-  const schedule = db.prepare('SELECT population FROM base.resolution_dependency_schedule WHERE version = 1').get();
+  const schedule = db.prepare('SELECT population FROM base.resolution_dependency_schedule WHERE version IN (1, 2)').get();
   if (!schedule) return undefined;
   const ordered = db.prepare('SELECT path FROM base.resolution_dependency_files ORDER BY first_raw').all().map(row => row.path);
   const rawPaths = new Set(ordered);
@@ -96,10 +104,15 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   const before = hasPrior ? overlayBundle('prior_overlay') : fromBase;
   const after = overlayBundle('main');
   const contacts = new Map<string, [kind: string, key: string]>();
+  const changedNodes = new Set<string>();
+  const changedNames = new Set<string>();
   const add = (kind: string, key: string) => contacts.set(`${kind}\0${key}`, [kind, key]);
   const putNode = (node: Record<string, unknown>) => {
     const { id, language, kind, name, qualified_name: qualified, file_path: file } = node as Record<string, string>;
+    changedNodes.add(id!);
+    changedNames.add(name!);
     add('node', id!);
+    add('hierarchy', id!);
     add('graph-file', file!);
     add('name', name!);
     add('folded-name', name!.toLowerCase());
@@ -121,7 +134,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     const current = after(file);
     existingFiles &&= old.exists && current.exists;
     if (isManualMockPath(file)) add('manual-mocks', '');
-    if (isJsFamilyFile(file)) add('class-expressions', '');
+    if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
     if (/(?:^|\/)package\.json$/.test(file)) {
       add('workspace-set', '');
       add('declared-package', '');
@@ -129,6 +142,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     if (/\.jsonc?$/i.test(file)) add('alias-config', '');
     if (/(?:^|\/)go\.mod$/.test(file)) add('go-module-layout', '');
     add('source', file);
+    add('deferred-member-file', file);
     const nextNodes = new Map(current.nodes.map(node => [node.id, node]));
     for (const node of old.nodes) {
       const next = nextNodes.get(node.id);
@@ -162,6 +176,19 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       changedOccurrences++;
     }
   }
+  // A declaration outside an expression can also change whether the name
+  // is visible globally. Probe only names whose effective node facts changed.
+  if (!contacts.has('class-expressions\0') && changedNames.size > 0) {
+    const from = (schema: 'base' | 'prior_overlay') => `SELECT kind, signature, language FROM ${schema}.nodes
+      INDEXED BY idx_nodes_name WHERE name = @name AND kind = 'class' AND signature <> ''`;
+    const named = db.prepare(hasPrior ? `${from('base')} UNION ALL ${from('prior_overlay')}` : from('base'));
+    for (const name of changedNames) {
+      if (hasClassExpression(named.all({ name }))) {
+        add('class-expressions', '');
+        break;
+      }
+    }
+  }
   if (paths.length) add('scope', 'project');
   const seek = (schema: 'base' | 'prior_overlay') => {
     const read = db.prepare(`SELECT producer FROM ${schema}.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
@@ -177,5 +204,5 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   const basePostings = seek('base');
   const overlayPostings = hasPrior ? seek('prior_overlay') : 0;
   return { keys: contacts.size, basePostings, overlayPostings, producers: [...producers].sort((a, b) => a - b),
-    changedOccurrences, existingFiles, ...(aligned ? { alignedSlots } : {}) };
+    changedNodes, changedOccurrences, existingFiles, ...(aligned ? { alignedSlots } : {}) };
 }

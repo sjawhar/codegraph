@@ -59,14 +59,16 @@ export interface CheckoutDelta {
   inputDifferences: InputDifference[];
 }
 
-export function compareSnapshot(root: string, base: CheckoutBase, source: 'checkout' | 'commit' = 'checkout'): CheckoutDelta {
+export function compareSnapshot(
+  root: string, base: CheckoutBase, source: 'checkout' | 'commit' = 'checkout', priorTextRead?: PriorTextRead,
+): CheckoutDelta {
   if (!/^(?:[\da-f]{40}|[\da-f]{64})$/.test(base.commit)) {
     throw new SharedIndexError('incompatible', 'Invalid shared base commit');
   }
 
   const indexed = new Map<string, number>();
   const [current, candidates] = withoutGitFetch(() => {
-    const current = readSnapshot(root, indexed, source);
+    const current = readSnapshot(root, indexed, source, priorTextRead);
     return [current, trackedCandidates(root, base, current.blobs)] as const;
   });
 
@@ -168,6 +170,27 @@ export function snapshotFileDigest(root: string, file: string, indexed: boolean,
   return hashEntry(root, file, 'file', indexed, Buffer.allocUnsafe(SNAPSHOT_READ_SIZE), undefined, expectedSize);
 }
 
+export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
+  return verifySourceReads(root, new Map(inputs));
+}
+
+export function verifySourceReads(root: string, admitted: ReadonlyMap<string, string>) {
+  return (file: string, bytes: Buffer | null, indexed?: boolean, expectedSize?: number): boolean => {
+    const expected = admitted.get(file);
+    if (expected === undefined && indexed === undefined) return false;
+    const absolute = path.join(root, file);
+    const stat = fs.lstatSync(absolute);
+    const target = stat.isSymbolicLink() ? fs.readlinkSync(absolute, { encoding: 'buffer' }) : undefined;
+    const flags = indexed === undefined ? [true, false] : [indexed];
+    if (!flags.some((inScope) => expected === (bytes === null
+      ? snapshotFileDigest(root, file, inScope, expectedSize)
+      : digestSnapshotFile(bytes, inScope, target)))) {
+      throw new Error(`Source input changed before parsing or resolution: ${file}`);
+    }
+    return true;
+  };
+}
+
 function fileDigest(indexed: boolean, link?: Uint8Array): Hash {
   const digest = createHash('sha256').update(indexed ? 'indexed\0' : 'not-indexed\0');
   if (link !== undefined) digest.update('link\0').update(link).update('\0');
@@ -178,11 +201,16 @@ const SNAPSHOT_READ_SIZE = 128 * 1024;
 
 // Unindexed Git inputs can change framework detection or resolution (e.g.
 // package manifests). A source-only hash would miss those edits.
-export function snapshot(root: string, source: 'checkout' | 'commit' = 'checkout'): Snapshot {
-  return readSnapshot(root, undefined, source);
+/** A read required by discovery before the snapshot knows which files it owns. */
+type PriorTextRead = { path: string; bytes: Buffer | null; confirmAbsent: () => boolean };
+
+export function snapshot(root: string, source: 'checkout' | 'commit' = 'checkout', priorTextRead?: PriorTextRead): Snapshot {
+  return readSnapshot(root, undefined, source, priorTextRead);
 }
 
-function readSnapshot(root: string, indexed: Map<string, number> | undefined, source: 'checkout' | 'commit'): Snapshot {
+function readSnapshot(
+  root: string, indexed: Map<string, number> | undefined, source: 'checkout' | 'commit', priorTextRead?: PriorTextRead,
+): Snapshot {
   const entries = new Map<string, string>();
   const blobs = new Map<string, string>();
   const links: string[] = [];
@@ -226,13 +254,18 @@ function readSnapshot(root: string, indexed: Map<string, number> | undefined, so
     if (commit) throw new Error(`Base source is outside the committed file set: ${file}`);
     entries.set(file, 'file');
   }
+  if (priorTextRead && !entries.has(priorTextRead.path) &&
+      (priorTextRead.bytes !== null || !priorTextRead.confirmAbsent())) {
+    throw new Error(`Source input changed before parsing or resolution: ${priorTextRead.path}`);
+  }
 
   const buffer = Buffer.allocUnsafe(SNAPSHOT_READ_SIZE);
   const inputs: InputFile[] = [];
   const paths: string[] = [];
   for (const file of [...entries.keys()].sort()) {
     const kind = entries.get(file)!;
-    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, commit)]);
+    const priorBytes = priorTextRead?.path === file ? priorTextRead.bytes : undefined;
+    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, commit, priorBytes)]);
     if (kind === 'file') paths.push(file);
   }
   // A filesystem fallback has no Git evidence. Replay can still scan normally.
@@ -242,6 +275,16 @@ function readSnapshot(root: string, indexed: Map<string, number> | undefined, so
     sourceScans.set(inputs, Object.freeze({ root, paths: Object.freeze(sourcePaths), skipStats, manifestEvidence }));
   }
   return { inputs, blobs, paths, sourcePaths };
+}
+
+function confirmSnapshotText(
+  file: string, digest: string, priorBytes: Buffer | null | undefined, indexed: boolean, link?: Buffer, regular = false,
+): string {
+  if (priorBytes !== undefined &&
+      (regular ? priorBytes === null || digestSnapshotFile(priorBytes, indexed, link) !== digest : priorBytes !== null)) {
+    throw new Error(`Source input changed before parsing or resolution: ${file}`);
+  }
+  return digest;
 }
 
 function commitSourcePath(root: string, file: string, blobs: ReadonlyMap<string, string>): string {
@@ -256,9 +299,11 @@ function commitSourcePath(root: string, file: string, blobs: ReadonlyMap<string,
 
 function hashEntry(
   root: string, file: string, kind: string, indexed: boolean, buffer: Buffer, indexedFiles?: Map<string, number>,
-  expectedSize?: number, commit?: { root: string; blobs: ReadonlyMap<string, string> },
+  expectedSize?: number, commit?: { root: string; blobs: ReadonlyMap<string, string> }, priorBytes?: Buffer | null,
 ): string {
-  if (kind !== 'file') return fileDigest(indexed).update(`${kind}\0`).digest('hex');
+  if (kind !== 'file') {
+    return confirmSnapshotText(file, fileDigest(indexed).update(`${kind}\0`).digest('hex'), priorBytes, indexed);
+  }
   const filename = path.join(root, file);
   let sourcePath = filename;
   let link: Buffer | undefined;
@@ -275,15 +320,15 @@ function hashEntry(
             relative.split(path.sep).some((part) => part === '.git' || isCodeGraphDataDir(part))) {
           throw new SharedIndexError('needs-rebase', `Directory link leaves the shared input tree: ${file}`);
         }
-        return fileDigest(indexed, link).update(`directory:${relative}\0`).digest('hex');
+        return confirmSnapshotText(file, fileDigest(indexed, link).update(`directory:${relative}\0`).digest('hex'), priorBytes, indexed, link);
       }
     }
   } catch (error) {
     if (!isMissingPathError(error)) throw error;
-    return fileDigest(indexed, link).update('missing\0').digest('hex');
+    return confirmSnapshotText(file, fileDigest(indexed, link).update('missing\0').digest('hex'), priorBytes, indexed, link);
   }
   const digest = fileDigest(indexed, link);
-  if (stat.isDirectory()) return digest.update('directory\0').digest('hex');
+  if (stat.isDirectory()) return confirmSnapshotText(file, digest.update('directory\0').digest('hex'), priorBytes, indexed, link);
   if (!stat.isFile()) throw new Error(`Non-regular file in shared checkout: ${file}`);
   const fd = fs.openSync(sourcePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
@@ -312,7 +357,7 @@ function hashEntry(
     const after = fs.fstatSync(fd);
     if (after.ctimeMs !== before.ctimeMs || after.size !== before.size) throw new Error(`File changed during shared snapshot: ${file}`);
     if (indexed && !skipped) indexedFiles?.set(file, before.size);
-    return digest.digest('hex');
+    return confirmSnapshotText(file, digest.digest('hex'), priorBytes, indexed, link, true);
   } finally {
     fs.closeSync(fd);
   }

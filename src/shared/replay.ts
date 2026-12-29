@@ -7,13 +7,14 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
+import { replayInput } from '../resolution/input-reader';
 import type { Language } from '../types';
-import { attachImmutableBase } from './attachment';
+import { attachImmutableBase, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
 import { attachPriorOverlay, replayExtractionSelection } from './replay-extraction';
 import { sealReplay, seedReplay, snapshotReplay } from './replay-sparse';
-import { authorizedSourceScan, digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapshot';
+import { authorizedSourceScan, verifySourceReads, type InputFile } from './snapshot';
 import { SharedIndexError } from './store';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
 import { ReferenceWitnesses, type ReferenceReuseStats } from './reference-witnesses';
@@ -30,7 +31,8 @@ import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dep
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
-import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
+  sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 
 class UnprovedDependencyReplay extends Error {}
@@ -68,35 +70,12 @@ export interface OverlayReplay {
   publication?: PatchPublication;
 }
 
-export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
-  return verifySourceReads(root, new Map(inputs));
-}
+export { admitSourceReads } from './snapshot';
 
-function verifySourceReads(root: string, admitted: ReadonlyMap<string, string>) {
-  return (file: string, bytes: Buffer | null, indexed?: boolean, expectedSize?: number): boolean => {
-    const expected = admitted.get(file);
-    if (expected === undefined && indexed === undefined) return false;
-    const absolute = path.join(root, file);
-    const stat = fs.lstatSync(absolute);
-    const target = stat.isSymbolicLink() ? fs.readlinkSync(absolute, { encoding: 'buffer' }) : undefined;
-    const flags = indexed === undefined ? [true, false] : [indexed];
-    if (!flags.some((inScope) => expected === (bytes === null
-      ? snapshotFileDigest(root, file, inScope, expectedSize)
-      : digestSnapshotFile(bytes, inScope, target)))) {
-      throw new Error(`Source input changed before parsing or resolution: ${file}`);
-    }
-    return true;
-  };
-}
-
-export function verifyReplayWitnesses(
-  checkoutRoot: string, db: SqliteDatabase, witnesses: readonly InputWitness[], queries = new QueryBuilder(db),
-): void {
-  const resolver = new ReferenceResolver(checkoutRoot, queries);
-  resolver.initialize();
+export function verifyReplayWitnesses(checkoutRoot: string, witnesses: readonly InputWitness[]): void {
   for (const witness of witnesses) {
-    if (resolver.replayInput(witness) !== witness.answer) {
-      throw new Error(`Resolver input changed during replay: ${witness.input}`);
+    if (!replayInput(checkoutRoot, witness)) {
+      throw new SharedIndexError('needs-rebase', `input ${witness.op.op} ${witness.op.path}`);
     }
   }
 }
@@ -298,7 +277,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false, overlayCapture);
     let captureBaseSlots = false;
-    const basePopulation = !affected && !transitive && !hasPrior && work.grouped && options.onlyAddedInputs &&
+    const basePopulation = !hasPrior && work.grouped && options.onlyAddedInputs &&
       options.changed.length === 0 && options.deleted.length === 0 && !extractionChangedOutsideDiscovery &&
       changed.size === differing.size ? matchingBaseReferencePopulation(logicalDb, scanned) : undefined;
     const baseFrameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
@@ -306,6 +285,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
       JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks;
     const dependencyCapture = work.grouped && baseDependencyReceipt === 'sealed'
       ? new ResolutionDependencyCapture(logicalDb, () => captureBaseSlots) : undefined;
+    const mightProveOutcomes = basePopulation !== undefined || dependencyFeed !== undefined;
     if (dependencyCapture) {
       const exact = () => captureBaseSlots || dependencyFeed !== undefined;
       const producer = (ref: Parameters<ReplayReferences['overlayInput']>[0]) => {
@@ -315,7 +295,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
         return input && (input.local ? -input.rawId : input.rawId);
       };
       resolver.referenceDependencies = {
-        capture: dependencyCapture, producer, outcomes: new ReplayDependencyOutcomes(logicalDb, producer, () => captureBaseSlots), exact,
+        capture: dependencyCapture, producer, exact,
+        outcomes: new ReplayDependencyOutcomes(logicalDb, producer, () => captureBaseSlots, mightProveOutcomes),
       };
     }
     if (!options.forceExactReplay) {
@@ -342,7 +323,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
           postExtractReferencesStreamed = true;
           return feed;
         }
-        if (transitive) {
+        captureBaseSlots = basePopulation !== undefined && canStream && appended.length === 0 && referenceScopeHeld();
+        if (!captureBaseSlots && transitive) {
           if (canStream && appended.length === 0 && resolver.canExecuteTransitiveReferences()) {
             const feed = transitive.prepare((probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected));
             if (feed) {
@@ -353,7 +335,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
             work.transitiveExecution = { result: 'fallback', reason: 'post-extract-or-resolver-scope' };
           }
         }
-        if (affected) {
+        if (!captureBaseSlots && affected) {
           if (canStream && appended.length === 0 && resolver.canExecuteAffectedReferences()) {
             const feed = references.prepareAffected(affected, admit, (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected));
             if (feed) {
@@ -364,7 +346,6 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
             work.affectedExecution = { result: 'fallback', reason: 'post-extract-or-resolver-scope' };
           }
         }
-        captureBaseSlots = basePopulation !== undefined && canStream && appended.length === 0 && referenceScopeHeld();
         // Keep the exact control physical when a hook mutates the pending set.
         const stream = canStream && !(options.forceExactReplay && appended.length > 0);
         const feed = references.prepare(stream, stream && groups && resolver.canAdmitReferenceGroups() ? {
@@ -432,15 +413,23 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length);
     phases?.enter('verify-replay-inputs');
     const witnesses = checks.observed();
-    verifyReplayWitnesses(checkoutRoot, logicalDb, witnesses);
+    verifyReplayWitnesses(checkoutRoot, witnesses);
     phases?.enter('seal-replay');
     sealReplay(logicalDb, work, groups);
     if (dependencyCapture) {
-      const covered = captureBaseSlots && referenceBatchPopulation === basePopulation && resolver.referenceDependencies?.outcomes.stable;
-      const tables: string[] = [...DEPENDENCY_OVERLAY_INPUTS];
+      const covered = captureBaseSlots && referenceBatchPopulation === basePopulation &&
+        resolver.referenceDependencies?.outcomes.coversDeferredPopulation();
+      const tables: string[] = [...DEPENDENCY_OVERLAY_EXTRACTION];
+      if (covered || dependencyFeed) {
+        tables.push(...DEPENDENCY_OVERLAY_OUTCOMES);
+      } else if (mightProveOutcomes) {
+        for (const table of DEPENDENCY_OVERLAY_OUTCOMES) db.exec(`DROP TABLE main.${table}`);
+      }
       if (covered) {
         sealInitialOverlayDependencySchedule(db, scanned);
         tables.push(...DEPENDENCY_OVERLAY_GRAPH);
+        if (db.prepare('SELECT 1 FROM main.sqlite_schema WHERE type = ? AND name = ?')
+          .get('table', OVERLAY_BASE_EDGE_ORDER)) tables.push(OVERLAY_BASE_EDGE_ORDER);
       }
       if (dependencyFeed) tables.push(DEPENDENCY_COVERAGE);
       dependencyCapture.seal(tables);

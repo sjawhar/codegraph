@@ -3,6 +3,7 @@ import type { ReplayWork } from './replay-facts';
 import { LRUCache } from '../resolution/lru-cache';
 import type { ReferencePhase } from './resolution-producers';
 import { selectReferenceGroupChecks } from './reference-source-receipts';
+import type { EdgeOrdinalRange } from './replay-edge-groups';
 import type { GroupContact } from './reference-group-dependencies';
 
 export { seekOverlayReferenceProducers } from './overlay-reference-dependencies';
@@ -47,8 +48,8 @@ function prepareRanges(ranges: ActiveRange[]): boolean {
   return ranges.every((range, index) => range.first <= range.last && (index === 0 || ranges[index - 1]!.last < range.first));
 }
 
-function committedRanges(ranges: readonly ActiveRange[]): readonly ActiveRange[] {
-  return ranges.every(range => range.offset !== undefined) ? ranges : ranges.filter(range => range.offset !== undefined);
+function committedRanges(ranges: readonly ActiveRange[]): readonly EdgeOrdinalRange[] {
+  return ranges.filter((range): range is EdgeOrdinalRange => range.offset !== undefined);
 }
 
 export class ReplayGroupAdmission {
@@ -147,7 +148,7 @@ export class ReplayGroupAdmission {
     return this.changedEdges;
   }
 
-  edgeRanges(): readonly ActiveRange[] {
+  edgeRanges(): readonly EdgeOrdinalRange[] {
     return committedRanges(this.activeEdges);
   }
 

@@ -568,6 +568,93 @@ test.runIf(process.platform === 'linux')('seeks the new target dependency of a p
   } finally { prior.close(); }
 });
 
+test.runIf(process.platform === 'linux')('keeps Go lookups when upgrading an older keyed predecessor', async () => {
+  const { checkout, generation } = await fixture(0, 'independent files', {
+    'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+    'client.go': 'package contacts\nfunc reader() { editedTarget() }\n',
+    'steady-reader.go': 'package contacts\nfunc steadyReader() { steadyTarget() }\n',
+  });
+  write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
+  write(checkout.root, 'steady-provider.go', 'package contacts\nfunc steadyTarget() {}\n');
+  expect(await syncShared(checkout)).toBe(generation);
+
+  const donor = createDatabase(overlayPath(checkout)).db;
+  try {
+    donor.exec('DROP INDEX main.overlay_reference_posting_by_producer');
+  } finally { donor.close(); }
+
+  const prior = openSharedIndex(checkout, 'verify').connection;
+  if (!prior) throw new Error('The overlay with the older receipt schema did not open');
+  try {
+    const previous = prior.getDb();
+    const target = goCallTargets(previous, 'steady-reader.go');
+    expect(target).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
+    const key = [['node', target[0]!.id]] as const;
+    const retained = referenceGroups.seekOverlayReferenceProducers(previous, key);
+    expect(retained.producers).toEqual([expect.objectContaining({ targetNodeId: target[0]!.id })]);
+    expect(retained.postingsVisited).toBe(1);
+
+    write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
+    const work = await syncWithOverlayWork(checkout, generation);
+    expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
+    expect(goCallTargets(previous, 'client.go')).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
+    expect(referenceGroups.seekOverlayReferenceProducers(previous, key)).toEqual(retained);
+    await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+      expect(goCallTargets(db, 'client.go')).toEqual([]);
+      expect(referenceGroups.seekOverlayReferenceProducers(db, key)).toEqual(retained);
+      expect(db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'index'
+        AND name = 'overlay_reference_posting_by_producer'`).get()).toBeDefined();
+      return graphRows(db);
+    }));
+  } finally { prior.close(); }
+});
+
+test.runIf(process.platform === 'linux')('keeps a Go negative receipt when an unrelated masked base name matches it', async () => {
+  const { checkout, generation } = await fixture(0, 'independent files', {
+    'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+    'client.go': 'package contacts\nfunc reader() { missingOriginal() }\n',
+    'provider.go': 'package contacts\nfunc oldName() {}\n',
+  });
+  write(checkout.root, 'client.go', 'package contacts\nfunc reader() { oldName() }\n');
+  write(checkout.root, 'provider.go', 'package contacts\nfunc middleName() {}\n');
+  expect((await syncWithOverlayWork(checkout, generation)).dependencyExecution).toMatchObject({ route: 'keyed' });
+  const key = [['name', 'oldName']] as const;
+  const prior = inspectOverlay(checkout, generation, 2, db => referenceGroups.seekOverlayReferenceProducers(db, key));
+  expect(prior.producers).toEqual([expect.objectContaining({
+    identity: expect.objectContaining({ path: 'client.go', origin: 'local' }), outcome: 'failed',
+  })]);
+
+  write(checkout.root, 'provider.go', 'package contacts\nfunc newName() {}\n');
+  expect((await syncWithOverlayWork(checkout, generation)).dependencyExecution).toMatchObject({ route: 'keyed' });
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(referenceGroups.seekOverlayReferenceProducers(db, key)).toEqual(prior);
+    return graphRows(db);
+  }));
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('records keyed Go postings without hashing unrelated declarations', async () => {
+  const { checkout, generation } = await fixture(0, 'independent files', {
+    'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+    'client.go': 'package contacts\nfunc reader() { editedTarget() }\n',
+    'provider.go': 'package contacts\nfunc stableTarget() {}\n',
+    'unrelated.d.ts': 'declare module \"unrelated\" { export function sample(): void; }\n',
+  });
+  write(checkout.root, 'provider.go', 'package contacts\nfunc stableTarget() {}\nfunc editedTarget() {}\n');
+  const resolver = ReferenceResolver.prototype as unknown as { fingerprintAmbientInputs(): string };
+  const fingerprint = vi.spyOn(resolver, 'fingerprintAmbientInputs');
+  try {
+    expect((await syncWithOverlayWork(checkout, generation)).dependencyExecution).toMatchObject({ route: 'keyed' });
+    expect(fingerprint).not.toHaveBeenCalled();
+  } finally { fingerprint.mockRestore(); }
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 1, db => {
+    const targets = goCallTargets(db, 'client.go');
+    expect(targets).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
+    expect(referenceGroups.seekOverlayReferenceProducers(db, [['node', targets[0]!.id]]).producers)
+      .toEqual([expect.objectContaining({ targetNodeId: targets[0]!.id })]);
+    return graphRows(db);
+  }));
+}, 60_000);
+
 function pythonTargets(db: SqliteDatabase, filePattern: string, kind = 'calls') {
   return db.prepare(`SELECT s.file_path AS file, t.file_path AS target, t.name AS name
     FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target

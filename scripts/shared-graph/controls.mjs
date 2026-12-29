@@ -5,10 +5,13 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { comparePhaseSnapshots, compareRows } from './rows.mjs';
+import { defineCheck, expectCheckFailure } from './check-failure.mjs';
+import { comparePhaseSnapshots, compareRows, compareStreams } from './rows.mjs';
 
 const faultPreload = fileURLToPath(new URL('./faults.cjs', import.meta.url));
 const initArgs = ['init', '--yes', '--local-only'];
+const installedRefusal = defineCheck('controls.installed-input-refusal', 'STALE_READ');
+const resolverRaceRejection = defineCheck('controls.resolver-race-rejection', 'STALE_READ');
 export const same = (a, b) => a.status === b.status && a.stdout.equals(b.stdout) && a.stderr.equals(b.stderr);
 const queries = symbol => ['query', symbol, '--json'];
 const hit = (result, symbol, path) => result.status === 0 && JSON.parse(result.stdout).some(({ node }) => node.name === symbol && (!path || node.filePath === path));
@@ -17,7 +20,9 @@ export function checkCliControls(ctx, oracle, second, arms, zero, differences, s
   const { cli, run } = ctx;
   const fileArgs = ['files', '--format', 'flat'];
   const unmasked = run(cli, fileArgs, zero);
-  assert(!same(run(cli, fileArgs, arms[0]), unmasked), 'c-r2 base without masks was not detected');
+  const masked = run(cli, fileArgs, arms[0]);
+  assert(masked.stdout.length && unmasked.stdout.length, 'UNKNOWN: mask control did not list files on both arms');
+  expectCheckFailure(() => compareStreams(masked, unmasked, 'c-r2 base without masks'), 'BYTE_MISMATCH', { check: 'rows.cli-bytes' });
   const selected = oracle.prepare(`SELECT e.id, n.name AS symbol, n.file_path AS path, src.name AS caller FROM edges e
     JOIN nodes n ON n.id=e.target JOIN nodes src ON src.id=e.source
     WHERE n.name=? AND n.file_path=? AND e.kind='calls' AND src.id<>n.id ORDER BY e.id`).all(samples[0].symbol, samples[0].file);
@@ -30,17 +35,18 @@ export function checkCliControls(ctx, oracle, second, arms, zero, differences, s
     WHERE target IN (SELECT id FROM nodes WHERE name=? AND file_path=?) AND kind='calls'`).run(symbol, path);
   try {
     assert(second.prepare('DELETE FROM edges WHERE id IN (SELECT id FROM excluded_edges)').run().changes > 0);
-    assert.throws(() => compareRows(oracle, second, 'main', 'dropped caller edges', { only: ['edges'] }),
-      { message: /^dropped caller edges: edges payload mismatch/ });
+    const failure = expectCheckFailure(() => compareRows(oracle, second, 'main', 'dropped caller edges', { only: ['edges'] }),
+      'ROW_MISMATCH', { check: 'rows.payload' });
+    assert.equal(failure.detail.table, 'edges');
     const missing = run(cli, args, arms[1], { permitFailure: true });
     assert.equal(missing.status, 0, 'caller control did not execute a read');
-    assert(!same(correct, missing), 'c-r2 removed caller did not fail raw-byte comparison');
+    expectCheckFailure(() => compareStreams(correct, missing, 'c-r2 removed caller'), 'BYTE_MISMATCH', { check: 'rows.cli-bytes' });
   } finally {
     const fields = second.prepare('PRAGMA main.table_info(edges)').all().map(({ name }) => name).filter(name => name !== 'id');
     const cols = fields.map(name => `"${name.replaceAll('"', '""')}"`).join(',');
     second.exec(`INSERT INTO edges (${cols}) SELECT ${cols} FROM excluded_edges ORDER BY id DESC; DROP TABLE excluded_edges`);
   }
-  assert(same(correct, run(cli, args, arms[1])), 'c-r2 restored calls with reversed insertion order changed output');
+  compareStreams(correct, run(cli, args, arms[1]), 'c-r2 restored calls with reversed insertion order changed output');
   if (ctx.fixture === 'full') {
     for (const sample of ctx.scenario.samples) {
       if (sample.role === 'changed') assert(differences.has(sample.file), `UNKNOWN: changed sample ${sample.file} is unchanged`);
@@ -242,7 +248,7 @@ export async function runPublicControls(ctx) {
     });
     await resolverRace(ctx, shared, 'directory', 'crates', () => {
       const temp = join(root, 'crates', 'temporary-probe');
-      mkdirSync(temp);
+      setFile(root, 'crates/temporary-probe/Cargo.toml', '[package]\nname = "temporary_probe"\nversion = "0.1.0"\n');
       return () => rmSync(temp, { recursive: true });
     });
   }
@@ -277,7 +283,7 @@ export async function runPublicControls(ctx) {
   git('worktree', 'add', '--detach', linked, commit);
   const linkedArm = { ...arm('linked-control', true), cwd: linked };
   run(cli, initArgs, linkedArm);
-  assert(same(run(cli, queries('oldMarker'), cloneArm), run(cli, queries('oldMarker'), linkedArm)), 'clone and worktree queries differ');
+  compareStreams(run(cli, queries('oldMarker'), cloneArm), run(cli, queries('oldMarker'), linkedArm), 'clone and worktree queries differ');
   const withoutBase = join(scratch, 'missing-base-commit-clone');
   const shallow = { ...arm('shallow-control', true), cwd: withoutBase };
   const donor = { ...linkedArm, cwd: linked };
@@ -324,7 +330,7 @@ export async function runPublicControls(ctx) {
 function checkInstalledInputRefusal(ctx, target, git, generation, commit) {
   const { cli, run } = ctx;
   const installed = 'node_modules/fixture-tokenlib';
-  const reason = 'Resolver input differs from the base: src/installed-import.ts (fixture-tokenlib)';
+  const path = 'src/installed-import.ts';
   run(cli, initArgs, target);
   const query = queries('oldMarker');
   assert(hit(run(cli, query, target), 'oldMarker', 'src/marker.ts'), 'UNKNOWN: refusal control could not read the initial overlay');
@@ -336,25 +342,32 @@ function checkInstalledInputRefusal(ctx, target, git, generation, commit) {
   const refuse = (args) => {
     const { status, stdout, stderr } = run(cli, args, target, { permitFailure: true });
     const output = `${stdout}${stderr}`;
-    assert.equal(status, 1, `expected ${args[0]} to refuse the installed resolver input: ${output}`);
-    assert(output.includes(`needs-rebase: ${reason}`), `${args[0]} refused for a different reason: ${output}`);
+    installedRefusal.assert(status === 1, { path }, `expected ${args[0]} to refuse the installed resolver input: ${output}`);
     return stdout;
   };
   const assertReadRefuses = () => {
-    assert.equal(refuse(query).length, 0, 'refused query returned graph output');
+    installedRefusal.assert(refuse(query).length === 0, { path }, 'refused query returned graph output');
   };
   const overlay = database(target);
   const reader = new DatabaseSync(overlay, { readOnly: true });
+  const marker = `${overlay}.refusal`;
+  let reason;
   try {
     // A real read transaction prevents the writer from storing the refusal in SQLite.
     reader.exec('BEGIN');
     assert.equal(reader.prepare("SELECT value FROM project_metadata WHERE key='shared_differences'").get()?.value, '0');
     refuse(['sync']);
     assertReadRefuses();
+    const persisted = JSON.parse(run(cli, ['status', '--json'], target).stdout);
+    installedRefusal.assert(persisted.state === 'needs-rebase' && persisted.initialized === false, { path },
+      'installed resolver input did not leave the checkout in needs-rebase');
+    reason = persisted.refusal;
+    installedRefusal.assert(reason === `input derived ${path}`, { path },
+      `refusal did not name the installed resolver input: ${reason}`);
   } finally {
     reader.close();
   }
-  const marker = `${overlay}.refusal`;
+  // The marker must carry the observed concrete reason, even after the input is restored.
   assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), { generation, head: commit, reason });
 
   rmSync(join(target.cwd, installed), { recursive: true });
@@ -474,8 +487,12 @@ async function resolverRace(ctx, target, kind, path, mutate) {
     throw error;
   }
   const result = await child.result;
-  assert(result.status !== 0 && `${result.stdout}${result.stderr}`.includes('Resolver input changed during replay'),
-    `c-r2 resolver ${kind} did not report rejection of the changed observation`);
+  const detail = kind === 'directory' ? 'derived .' : `${kind === 'exists' ? 'kind' : 'readText'} ${path}`;
+  const changedPath = kind === 'directory' ? '.' : path;
+  const output = `${result.stdout}${result.stderr}`;
+  resolverRaceRejection.assert(result.status !== 0 && (output.includes(`Resolver input changed during replay: ${changedPath}`) ||
+    output.includes(`needs-rebase: input ${detail}`)), { path },
+    `c-r2 resolver ${kind} did not report rejection of the changed observation: ${output}`);
   rmSync(trigger);
   ctx.run(ctx.cli, ['sync'], target);
 }

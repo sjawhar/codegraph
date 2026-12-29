@@ -1,13 +1,22 @@
-import assert from 'node:assert/strict';
+import assert, { AssertionError } from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, posix, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineCheck, expectCheckFailure, isCheckFailure } from './shared-graph/check-failure.mjs';
 import { run } from './shared-graph/command.mjs';
+import { compareStreams } from './shared-graph/rows.mjs';
 import { runHarness } from './shared-graph/run.mjs';
 import { runWithDelay } from './shared-graph/timed-control.mjs';
 
 const branch = 'shared-graph-fixture';
 const publicOrigin = 'https://example.invalid/codegraph/shared-fixture.git';
 const stateName = (label) => `.codegraph-${label}`;
+
+const ambiguousDefinitions = defineCheck('harness.ambiguous-definitions', 'MISSING_DEFINITION');
+const pointPlan = defineCheck('harness.point-plan', 'NOT_INDEXED');
+const pointPlanDatabase = defineCheck('harness.point-plan-database', 'WRONG_DATABASE');
+const attachedBase = defineCheck('harness.attached-base', 'WRONG_DATABASE');
+const readBudget = defineCheck('harness.read-budget', 'READ_BUDGET');
 
 function isolatedEnv(scratch, label) {
   const home = join(scratch, `home-${label}`);
@@ -165,11 +174,11 @@ function selectedSamples(options, scenario, db) {
 }
 
 
-function checkAmbiguousImpact(stdout, symbol, locations) {
+export function checkAmbiguousImpact(stdout, symbol, locations) {
   const result = JSON.parse(stdout.toString());
   const shown = new Set(result.definitions.map(({ definition }) => `${definition.filePath}:${definition.startLine}`));
-  assert(result.symbol === symbol && result.ambiguous === true && shown.size === locations.length
-    && locations.every((location) => shown.has(location)),
+  ambiguousDefinitions.assert(result.symbol === symbol && result.ambiguous === true && shown.size === locations.length
+    && locations.every((location) => shown.has(location)), {},
     `UNKNOWN: impact did not show the distinct definitions of ${symbol} at ${locations.join(', ')}`);
 }
 
@@ -190,16 +199,35 @@ function assertIndexedPointPlan(plan, aliases, table, keys, label) {
   const steps = plan.map(({ detail }) => detail);
   const search = (step) => {
     const [, name] = /^SEARCH (\S+) USING /.exec(step) ?? [];
-    return aliases.has(name) && keys.some(key => step.includes(`(${key}=?`) || step.includes(`AND ${key}=?`));
+    return name && keys.some(key => step.includes(`(${key}=?`) || step.includes(`AND ${key}=?`)) ? name : null;
   };
   assert(steps.length, `UNKNOWN: c-r6 ${label} has no plan steps`);
-  assert(steps.some(search) && !steps.some(step => scanBase(step, aliases)),
+  const seeks = steps.map(search).filter(Boolean);
+  const seeksBase = seeks.some(name => aliases.has(name));
+  const scansBase = steps.some(step => scanBase(step, aliases));
+  pointPlanDatabase.assert(seeksBase || scansBase || seeks.length === 0, { table },
+    `c-r6 ${label}: indexed ${table} lookup used a different source; got ${steps.join('; ')}`);
+  pointPlan.assert(seeksBase && !scansBase, { table },
     `c-r6 ${label}: expected an indexed base ${table} lookup by ${keys.join(' or ')} without a base scan; got ${steps.join('; ')}`);
 }
 
-function checkPointPlans(db, QueryBuilder, sample, baseDb) {
-  assert.equal(db.prepare('PRAGMA database_list').all().find(({ name }) => name === 'base')?.file, baseDb,
-    'UNKNOWN: query plans are not for the published base');
+function assertAttachedBase(db, baseDb) {
+  const file = db.prepare('PRAGMA database_list').all().find(({ name }) => name === 'base')?.file;
+  attachedBase.assert(file === baseDb, { path: baseDb }, 'query plans are not for the published base');
+}
+
+function rejectWrongControl(control, decoy) {
+  try {
+    control();
+  } catch (error) {
+    if (error instanceof AssertionError && error.operator === 'expectCheckFailure' && error.actual === decoy) return;
+    throw error;
+  }
+  throw new Error('harness failure matcher accepted an unrelated failure');
+}
+
+export function checkPointPlans(db, QueryBuilder, sample, baseDb) {
+  assertAttachedBase(db, baseDb);
   const explain = (sql, ...params) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
   const { file, symbol } = sample;
   const node = db.prepare('SELECT id FROM base.nodes WHERE file_path = ? AND name = ? ORDER BY start_line, id LIMIT 1').get(file, symbol);
@@ -210,16 +238,40 @@ function checkPointPlans(db, QueryBuilder, sample, baseDb) {
   const forcedScan = explain('SELECT * FROM nodes WHERE +id = ?', id);
   assert(forcedScan.some(({ detail }) => scanBase(detail, nodes)),
     `UNKNOWN: forced plan did not scan base nodes: ${JSON.stringify(forcedScan)}`);
-  assert.throws(() => assertIndexedPointPlan(forcedScan, nodes, 'nodes', ['id'], 'forced scan control'),
-    { message: /^c-r6 forced scan control:/ });
+  const scanned = expectCheckFailure(() => assertIndexedPointPlan(forcedScan, nodes, 'nodes', ['id'], 'forced scan control'),
+    'NOT_INDEXED', { check: 'harness.point-plan' });
+  assert.equal(scanned.detail.table, 'nodes');
+  const wrongDatabase = explain('SELECT * FROM main.nodes AS local_node WHERE local_node.id = ?', id);
+  assert(wrongDatabase.some(({ detail }) => /^SEARCH local_node USING .*\(id=\?\)/.test(detail)),
+    `UNKNOWN: wrong database control did not seek main.nodes: ${JSON.stringify(wrongDatabase)}`);
+  const wrongSeek = expectCheckFailure(
+    () => assertIndexedPointPlan(wrongDatabase, nodes, 'nodes', ['id'], 'wrong database seek control'),
+    'WRONG_DATABASE', { check: 'harness.point-plan-database' });
+  assert.equal(wrongSeek.detail.table, 'nodes');
+  rejectWrongControl(() => expectCheckFailure(() => { throw scanned; },
+    'WRONG_DATABASE', { check: 'harness.point-plan-database' }), scanned);
+  rejectWrongControl(() => expectCheckFailure(() => { throw wrongSeek; },
+    'WRONG_DATABASE', { check: 'harness.attached-base' }), wrongSeek);
+  let unrelated;
+  try {
+    db.prepare('SELECT no_such_harness_column FROM main.nodes');
+  } catch (error) {
+    unrelated = error;
+  }
+  assert(unrelated, 'UNKNOWN: unrelated SQL error did not fire');
+  rejectWrongControl(() => expectCheckFailure(() => { throw unrelated; },
+    'NOT_INDEXED', { check: 'harness.point-plan' }), unrelated);
+  console.log('Harness failure matcher: rejected wrong code, wrong check and unrelated check');
 
   const files = basePlanNames(db, 'files');
   const forcedAlias = explain(`SELECT path FROM files WHERE path = ?
     UNION ALL SELECT f.path FROM base.files AS f WHERE +f.path = ?`, file, file);
   assert(forcedAlias.some(({ detail }) => /^SCAN f\b/.test(detail)),
     `UNKNOWN: forced plan did not scan the base alias f: ${JSON.stringify(forcedAlias)}`);
-  assert.throws(() => assertIndexedPointPlan(forcedAlias, new Set([...files, 'f']), 'files', ['path'], 'forced alias scan control'),
-    { message: /^c-r6 forced alias scan control:/ });
+  const aliasScan = expectCheckFailure(
+    () => assertIndexedPointPlan(forcedAlias, new Set([...files, 'f']), 'files', ['path'], 'forced alias scan control'),
+    'NOT_INDEXED', { check: 'harness.point-plan' });
+  assert.equal(aliasScan.detail.table, 'files');
   const materialized = explain(`WITH picked AS MATERIALIZED (SELECT path FROM files WHERE path = ?) SELECT * FROM picked`, file);
   assert(materialized.some(({ detail }) => /^SCAN picked\b/.test(detail)), 'UNKNOWN: temporary table control did not scan its result');
   assertIndexedPointPlan(materialized, files, 'files', ['path'], 'materialized result control');
@@ -266,9 +318,11 @@ function readP95(action, ratios) {
   return ordered[Math.ceil(0.95 * ordered.length) - 1];
 }
 
-function assertReadBudget(results) {
+export function assertReadBudget(results) {
+  assert(results.length && results.every(([, p95]) => Number.isFinite(p95) && p95 > 0),
+    'UNKNOWN: c-r6 read budgets have missing or invalid p95 ratios');
   const failures = results.filter(([, p95]) => p95 > 1.5);
-  assert(failures.length === 0,
+  readBudget.assert(failures.length === 0, {},
     failures.map(([action, p95]) => `c-r6 ${action}: p95 ratio ${p95.toFixed(3)} exceeds 1.5`).join('\n'));
 }
 
@@ -317,7 +371,7 @@ function timeReads(cli, arms, cases) {
     }
     const control = `${action} delay control`;
     const controlP95 = readP95(control, observedControl.map(([fresh, delayed]) => delayed / fresh));
-    assert.throws(() => assertReadBudget([[control, controlP95]]), { message: /delay control: p95 ratio .* exceeds 1\.5$/ });
+    expectCheckFailure(() => assertReadBudget([[control, controlP95]]), 'READ_BUDGET', { check: 'harness.read-budget' });
     console.log(`c-r6 ${control}: ${JSON.stringify(observedControl)} s [fresh, delayed shared]; p95=${controlP95.toFixed(3)}`);
     const p95 = readP95(action, ratios);
     results.push([action, p95]);
@@ -353,32 +407,36 @@ function compareCli(cli, scratch, arms, samples) {
         (stdout) => checkAmbiguousImpact(stdout, symbol, locations), true]] : []),
     ]),
   ];
-  function equalBytes(a, b, label, index) {
-    const same = a.status === b.status && a.stdout.equals(b.stdout) && a.stderr.equals(b.stderr);
-    if (!same) {
-      for (const [i, result] of [a, b].entries()) {
-        writeFileSync(join(scratch, `read-${index}-${i}.stdout`), result.stdout);
-        writeFileSync(join(scratch, `read-${index}-${i}.stderr`), result.stderr);
-      }
+  const equalBytes = (a, b, label, index) => compareStreams(a, b, `${label}; byte streams saved under ${scratch}`, (...results) => {
+    for (const [i, result] of results.entries()) {
+      writeFileSync(join(scratch, `read-${index}-${i}.stdout`), result.stdout);
+      writeFileSync(join(scratch, `read-${index}-${i}.stderr`), result.stderr);
+      writeFileSync(join(scratch, `read-${index}-${i}.status`), `${result.status}\n`);
     }
-    assert(same, `${label}; exits ${a.status}/${b.status}; byte streams saved under ${scratch}`);
-  }
+  });
   for (const [i, [args, checkHit, ambiguityControl]] of cases.entries()) {
     const label = args.join(' ');
     const first = runRead(cli, args, arms[0]);
     assert(first.stdout.length > 0, `UNKNOWN: no stdout from ${label}`);
     if (checkHit) checkHit(first.stdout);
     if (i === 0) {
-      const changed = { ...first, stdout: Buffer.concat([first.stdout, Buffer.from('\n')]) };
-      assert.throws(() => equalBytes(first, changed, 'CLI byte comparator control', 'control'), { message: /^CLI byte comparator control/ });
+      const stdout = { ...first, stdout: Buffer.concat([first.stdout, Buffer.from('\n')]) };
+      const stderr = { ...first, stderr: Buffer.concat([first.stderr, Buffer.from('\n')]) };
+      const exit = { ...first, status: first.status === 0 ? 1 : 0 };
+      expectCheckFailure(() => equalBytes(first, stdout, 'CLI byte comparator control', 'control'),
+        'BYTE_MISMATCH', { check: 'rows.cli-bytes' });
+      expectCheckFailure(() => equalBytes(first, stderr, 'CLI stderr comparator control', 'stderr-control'),
+        'BYTE_MISMATCH', { check: 'rows.cli-bytes' });
+      expectCheckFailure(() => equalBytes(first, exit, 'CLI exit comparator control', 'exit-control'),
+        'BYTE_MISMATCH', { check: 'rows.cli-bytes' });
     }
     if (ambiguityControl) {
       const changed = JSON.parse(first.stdout.toString());
       changed.definitions.pop();
       const missing = { ...first, stdout: Buffer.from(`${JSON.stringify(changed, null, 2)}\n`) };
-      assert.throws(() => checkHit(missing.stdout), { message: /^UNKNOWN: impact did not show the distinct definitions/ });
-      assert.throws(() => equalBytes(first, missing, 'Ambiguous stdout control', 'ambiguous-control'),
-        { message: /^Ambiguous stdout control/ });
+      expectCheckFailure(() => checkHit(missing.stdout), 'MISSING_DEFINITION', { check: 'harness.ambiguous-definitions' });
+      expectCheckFailure(() => equalBytes(first, missing, 'Ambiguous stdout control', 'ambiguous-control'),
+        'BYTE_MISMATCH', { check: 'rows.cli-bytes' });
       console.log('Ambiguous stdout control: missing definition rejected');
     }
     if (arms.length === 3) {
@@ -392,10 +450,18 @@ function compareCli(cli, scratch, arms, samples) {
 }
 
 
-try {
-  await runHarness({ run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples,
-    checkPointPlans, compareCli, timeReads, branch });
-} catch (error) {
-  console.error(error.stack ?? error);
-  process.exitCode = 1;
+const entry = process.argv[1];
+if (entry && existsSync(entry) && realpathSync(entry) === fileURLToPath(import.meta.url)) {
+  try {
+    await runHarness({ run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples,
+      checkPointPlans, compareCli, timeReads, branch });
+  } catch (error) {
+    console.error(error.stack ?? error);
+    if (isCheckFailure(error)) {
+      console.error(`Harness check failure: ${JSON.stringify({ code: error.code, check: error.check, detail: error.detail })}`);
+      process.exitCode = 1;
+    } else {
+      process.exitCode = 2;
+    }
+  }
 }

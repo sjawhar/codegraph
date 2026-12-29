@@ -18,7 +18,7 @@ export function dependencyReceipt(db: SqliteDatabase, schema: DependencySchema):
 
 /** One occurrence's observations include empty answers and cached reads. */
 export class ResolutionDependencyCapture {
-  private active: { producer: number; dependencies: Map<string, ResolutionDependency> } | undefined;
+  private active: { producer: number; deferred: boolean; dependencies: Map<string, ResolutionDependency> } | undefined;
   private readonly memoReads = new WeakMap<object, Map<string, readonly ResolutionDependency[]>>();
   private pending: Array<NonNullable<ResolutionDependencyCapture['active']>> = [];
 
@@ -31,9 +31,9 @@ export class ResolutionDependencyCapture {
     CREATE TABLE main.${DEPENDENCY_SEAL} (version INTEGER PRIMARY KEY);`);
   }
 
-  begin(producer: number | undefined, from: string): void {
+  begin(producer: number | undefined, from: string, deferred = false): void {
     if (producer === undefined) return;
-    this.active = { producer, dependencies: new Map() };
+    this.active = { producer, deferred, dependencies: new Map() };
     this.read('node', from);
   }
 
@@ -52,7 +52,7 @@ export class ResolutionDependencyCapture {
   captureMemo<T>(memo: object, key: string, read: () => T): T {
     const previous = this.active;
     if (!previous) return read();
-    const current = { producer: previous.producer, dependencies: new Map<string, ResolutionDependency>() };
+    const current = { ...previous, dependencies: new Map<string, ResolutionDependency>() };
     this.active = current;
     try {
       const answer = read();
@@ -80,16 +80,19 @@ export class ResolutionDependencyCapture {
   flush(): void {
     if (this.pending.length === 0) return;
     const put = this.db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES (?, ?, ?, ?)`);
+    const extend = this.db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES (?, ?, ?, ?)
+      ON CONFLICT (kind, key, producer) DO UPDATE SET empty = 1 WHERE excluded.empty = 1`);
     const base = this.compareBase?.() && this.db.prepare(`SELECT kind, key, empty
       FROM base.${DEPENDENCY_POSTINGS} INDEXED BY resolution_dependency_by_producer WHERE producer = ?`);
     this.db.transaction(() => {
-      for (const { producer, dependencies } of this.pending) {
-        if (base) {
+      for (const { producer, deferred, dependencies } of this.pending) {
+        if (base && !deferred) {
           const stored = base.all(producer);
           if (stored.length === dependencies.size && stored.every(({ kind, key, empty }) =>
             dependencies.get(`${kind}\0${key}`)?.[2] === Boolean(empty))) continue;
         }
-        for (const [kind, key, empty] of dependencies.values()) put.run(kind, key, producer, Number(empty));
+        const write = deferred ? extend : put;
+        for (const [kind, key, empty] of dependencies.values()) write.run(kind, key, producer, Number(empty));
       }
     })();
     this.pending = [];

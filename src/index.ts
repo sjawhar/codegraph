@@ -1439,12 +1439,13 @@ export class CodeGraph {
         // re-opened for the sweep below, as a moved workspace map re-opens
         // the ES-module imports. Cargo manifests and a compile database count
         // too. Looked at on every sync, read only when one's stamp moved.
-        // An index stamped by an older engine has no snapshot: record one.
+        // An older index also reopens C# and VB.NET once, before it records
+        // their first snapshot, to account for changes since it was built.
         {
           const tConfig = Date.now();
           const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
           const snapshot = this.resolver.getModuleConfigSnapshot(stored, result.filesAdded > 0 || result.filesRemoved > 0);
-          const changed = stored === null ? [] : changedModuleConfigs(parseModuleConfigSnapshot(stored), snapshot);
+          const changed = changedModuleConfigs(stored === null ? null : parseModuleConfigSnapshot(stored), snapshot);
           if (changed.length > 0) {
             this.resolver.resetModuleConfig();
             let reopened = 0;

@@ -1,5 +1,6 @@
 import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import { getPythonModuleLayout } from './import-resolver';
+import { observeInputText } from './input-reader';
 import type { ResolutionContext } from './types';
 
 /** Observe capability answers after the capability's cache, not just its SQL. */
@@ -9,8 +10,10 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
   const captureMemo = capture.captureMemo.bind(capture);
   const replayMemo = capture.replayMemo.bind(capture);
   const pythonLayout = () => getPythonModuleLayout(context);
+  const input = observeInputText(context.input, (file, answer) => capture.read('source', file, answer === null));
   return new Proxy(context, {
     get(target, property) {
+      if (property === 'input') return input;
       if (property === 'observeDependency') return observeDependency;
       if (property === 'captureDependencyMemo') return captureMemo;
       if (property === 'replayDependencyMemo') return replayMemo;
@@ -52,7 +55,6 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'rememberNode':
       case 'resolveImport':
       case 'resolveModuleFile':
-      case 'observeAbsolutePhpInclude':
       case 'noteModuleConfigFile': break;
       case 'getNodesByName': capture.read('name', first, empty); break;
       case 'isAbsentName': capture.read('name', first, answer === true); break;
@@ -67,7 +69,6 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'fileHasExportedNode': capture.read('graph-file', first, empty); break;
       case 'readFile':
       case 'scanFile':
-      case 'readDiskFile':
       case 'getFileLines':
       case 'fileContains':
       case 'getImportMappings':

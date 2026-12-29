@@ -7,7 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { ioMeasurement } from './cgroup.mjs';
-import { checkOrigins, checkRowControls, comparePhaseSnapshots, compareRows } from './rows.mjs';
+import { checkOrigins, checkPhysicalIds, checkRowControls, comparePhaseSnapshots, comparePhysicalIds, compareRows } from './rows.mjs';
+import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
 import { fileDifferences, fullScenario, hasObservedManifestFiles, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
 import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs';
@@ -25,6 +26,7 @@ const stableStatus = status => Object.fromEntries(Object.entries(status).filter(
 export async function runHarness(deps) {
   const { run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples,
     checkPointPlans, compareCli, timeReads, branch } = deps;
+  const loadPerformanceSample = deps.loadPerformanceSample ?? loadEditSample;
   const { values: options } = parseArgs({ options: {
     cli: { type: 'string' }, dist: { type: 'string' }, scratch: { type: 'string' },
     fixture: { type: 'string', default: 'sparse' }, repo: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' },
@@ -34,24 +36,42 @@ export async function runHarness(deps) {
     'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' },
     'sync-generation': { type: 'string' }, 'require-reuse': { type: 'boolean' },
     'repository-id': { type: 'string' },
+    'edit-sample': { type: 'string' }, 'edit-sample-history': { type: 'string' }, 'prepare-edit-sample': { type: 'string' },
+    'edit-sample-history-sha': { type: 'string' },
+    'old-edit-sample': { type: 'string' },
   } });
   if (options.help) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
       + '  --quick [--c-r6]\n'
       + '  --part lease-probe|update-smoke|update-controls\n'
+      + '  --part physical-ids\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH\n'
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph | --part parity] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --part update-chain\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
-      + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned]\n'
+      + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned] [--edit-sample PRIVATE_JSON] [--old-edit-sample PRIVATE_JSON]\n'
+      + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance\n'
+      + '    --edit-sample-history MERGED_PRS_JSON --prepare-edit-sample OUTPUT [--sync-generation old-pinned]\n'
+      + '    --edit-sample-history-sha SHA256\n'
+      + '    --sealed-store DIR --sealed-release-sha SHA256\n'
       + '  --repository-id ID seals and checks a verified numeric repository ID for a full fixture.\n'
       + '  Full graph and timing checks can reuse the --from base with --sealed-store DIR --sealed-release-sha SHA256.\n'
       + '  Performance acceptance can reuse the 24-hour-old base with --sealed-old-store DIR.');
     return;
   }
   assert(options.cli, '--cli must name the executable from the extracted release archive');
-  if (options.performance) assert(options['stock-cli'], 'UNKNOWN: performance requires --stock-cli');
+  const sampleOutput = options['prepare-edit-sample'];
+  const sampleHistory = options['edit-sample-history'];
+  const historySha = options['edit-sample-history-sha'];
+  if (options.performance && !sampleOutput) assert(options['stock-cli'], 'UNKNOWN: performance requires --stock-cli');
+  if (sampleOutput || sampleHistory || historySha) {
+    assert(sampleOutput && sampleHistory && /^[0-9a-f]{64}$/.test(historySha ?? '') && options.performance &&
+      options['sealed-store'] && !options['measure-first'] && !options['edit-sample'] && !options['old-edit-sample'],
+    'sample preparation requires --performance, --edit-sample-history, --edit-sample-history-sha, --prepare-edit-sample and a sealed base');
+  }
+  assert(!(options['edit-sample'] || options['old-edit-sample']) || options.performance && !options['measure-first'],
+    'edit sample options require performance acceptance');
   assert(!options['measure-first'] || options.performance, '--measure-first requires --performance');
   assert(!options['require-reuse'] || options['measure-first'], '--require-reuse requires --measure-first');
   const syncGeneration = options['sync-generation'];
@@ -59,8 +79,12 @@ export async function runHarness(deps) {
     assert(options.performance && !options['measure-first'], '--sync-generation requires --performance without --measure-first');
     assert(['newest', 'old-pinned'].includes(syncGeneration), '--sync-generation must be newest or old-pinned');
   }
+  assert(!options['old-edit-sample'] || syncGeneration !== 'newest',
+    '--old-edit-sample requires performance acceptance with the old generation');
+  assert(syncGeneration !== 'old-pinned' || !(options['edit-sample'] && options['old-edit-sample']),
+    'provide one edit sample when measuring only the old generation');
   if (options['sealed-old-store']) {
-    assert(options.performance && !options['measure-first'] && syncGeneration !== 'newest',
+    assert(options.performance && !sampleOutput && !options['measure-first'] && syncGeneration !== 'newest',
       '--sealed-old-store requires performance acceptance with the old generation');
     assert(options['sealed-store'] && /^[0-9a-f]{64}$/.test(options['sealed-release-sha'] ?? ''),
       'UNKNOWN: old sealed generation requires a verified newest generation');
@@ -74,15 +98,18 @@ export async function runHarness(deps) {
       '--repository-id requires a positive safe integer and --fixture full');
   }
   assert(!full || !options.quick, '--quick cannot be combined with --fixture full');
-  const publicParts = ['lease-probe', 'update-smoke', 'update-controls'];
+  const publicParts = ['physical-ids', 'lease-probe', 'update-smoke', 'update-controls'];
   assert(['all', 'graph', 'init', 'parity', 'update-chain', ...publicParts].includes(options.part), 'unknown --part');
+  const physicalOnly = options.part === 'physical-ids';
   const initOnly = options.part === 'init';
-  const parityOnly = options.part === 'parity';
+  const parityOnly = full && options.part === 'parity';
   const updateSmoke = options.part === 'update-smoke';
   const updateChain = options.part === 'update-chain';
   assert(!full || !publicParts.includes(options.part), `--part ${options.part} uses the public fixture`);
+  assert(!physicalOnly || !options['c-r6'], '--part physical-ids uses the unchanged public fixture');
   const graph = full && !initOnly && !updateChain && !options.performance;
-  assert(full || (!options.performance && (options.part === 'all' || publicParts.includes(options.part))), 'split and performance modes require --fixture full');
+  assert(full || (!options.performance && ['all', 'parity', ...publicParts].includes(options.part)),
+    'split and performance modes require --fixture full');
   assert(!options.performance || options.part === 'all', '--part and --performance are separate modes');
   if (full) {
     if (graph) {
@@ -178,8 +205,11 @@ export async function runHarness(deps) {
     return base;
   };
   const measureFirst = Boolean(options['measure-first']);
-  const performanceCommits = options.performance ? performanceRevisions(git, from, measureFirst, syncGeneration) : null;
-  const restored = options['sealed-store'] ? loadSealedBase(options['sealed-store'], from) : null;
+  const prepareOld = sampleOutput && syncGeneration === 'old-pinned';
+  const performanceCommits = options.performance && (!sampleOutput || prepareOld)
+    ? performanceRevisions(git, from, measureFirst, syncGeneration) : null;
+  const restored = options['sealed-store']
+    ? loadSealedBase(options['sealed-store'], prepareOld ? performanceCommits.old : from) : null;
   const restoredOld = options['sealed-old-store'] ? loadSealedBase(options['sealed-old-store'], performanceCommits.old) : null;
   const buildBase = (commit, label) => {
     const store = join(scratch, `store-${label}`);
@@ -257,6 +287,21 @@ export async function runHarness(deps) {
     buildBase, readShared, publishNewest, run, cli, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
   };
   if (options.performance) {
+    if (sampleOutput || !measureFirst) {
+      const { compareSnapshot } = require(join(dist, 'shared', 'snapshot.js'));
+      if (sampleOutput) {
+        return prepareEditSample({ ...ctx, compareSnapshot }, restored, sampleHistory, historySha, sampleOutput);
+      }
+      const selectedEdits = {};
+      if (syncGeneration !== 'old-pinned') {
+        selectedEdits.newest = loadPerformanceSample(repo, from, git, options['edit-sample']);
+      }
+      if (syncGeneration !== 'newest') {
+        const oldSample = options['old-edit-sample'] ?? (syncGeneration === 'old-pinned' ? options['edit-sample'] : undefined);
+        selectedEdits['old-pinned'] = loadPerformanceSample(repo, performanceCommits.old, git, oldSample);
+      }
+      return runPerformance({ ...ctx, compareSnapshot, compareCli, selectedEdits, measureFirst, syncGeneration, scenario: performanceCommits });
+    }
     return runPerformance({ ...ctx, measureFirst, requireReuse: Boolean(options['require-reuse']), syncGeneration,
       scenario: performanceCommits });
   }
@@ -294,7 +339,8 @@ export async function runHarness(deps) {
     return;
   }
 
-  const base = buildBase(from, 'parity');
+  const base = buildBase(from, physicalOnly ? 'physical-ids' : 'parity');
+  if (physicalOnly) return checkUnchangedPhysicalIds(ctx, base);
   const zero = arm('unchanged', base.store);
   if (parityOnly) {
     init(zero, 'unchanged');
@@ -399,4 +445,24 @@ export async function runHarness(deps) {
   await runPublicControls(ctx);
   if (!parityOnly && (full || options['c-r6'])) timeReads(cli, arms, readCases);
   assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, 'indexing changed the checkout inputs');
+}
+
+function checkUnchangedPhysicalIds({ arm, checkout, git, init, scratch }, base) {
+  const compare = (label, check) => {
+    const fresh = arm(label);
+    const result = init(fresh, label);
+    assert(result.paths.length > 0, `UNKNOWN: ${label} did not build a fresh index`);
+    const db = new DatabaseSync(join(checkout, fresh.env.CODEGRAPH_DIR, 'codegraph.db'), { readOnly: true });
+    try {
+      assert.equal(fileDifferences(base.manifest.files, db).size, 0, `${label} differs from the base inputs`);
+      return check(db);
+    } finally {
+      db.close();
+    }
+  };
+  const freshB = compare('physical-fresh-b', db => comparePhysicalIds(db, base.database));
+  const { mutants, ...freshA } = compare('physical-fresh-a',
+    db => checkPhysicalIds(db, base.database, scratch, 'fixtureAmbiguous'));
+  assert.equal(git('status', '--porcelain=v1', '--untracked-files=all'), '', 'physical ID check changed the public fixture');
+  console.log(`Physical ID parity: ${JSON.stringify({ freshA, freshB, mutants })}`);
 }

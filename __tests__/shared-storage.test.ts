@@ -218,3 +218,244 @@ test('renders the same eight path-ordered dependents for direct and attached ind
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('graph stats describe one committed database state', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-stats-snapshot-'));
+  const database = path.join(dir, 'graph.db');
+  const writer = DatabaseConnection.initialize(database);
+  const reader = DatabaseConnection.open(database, { readOnly: true });
+  try {
+    writer.getDb().exec(`
+      INSERT INTO files (path, content_hash, language, size, modified_at, indexed_at)
+        VALUES ('core.go', 'hash', 'go', 20, 0, 0);
+      INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line,
+        end_line, start_column, end_column, updated_at)
+        VALUES ('core', 'function', 'core', 'core', 'core.go', 'go', 1, 1, 0, 1, 0);
+      INSERT INTO edges (source, target, kind) VALUES ('core', 'core', 'calls');
+    `);
+    const db = reader.getDb();
+    const prepare = db.prepare.bind(db);
+    let cleared = false;
+    db.prepare = (sql: string) => {
+      const stmt = prepare(sql);
+      return { ...stmt, all: (...params: unknown[]) => {
+        const rows = stmt.all(...params);
+        if (!cleared) {
+          writer.getDb().exec('BEGIN; DELETE FROM edges; DELETE FROM nodes; DELETE FROM files; COMMIT;');
+          cleared = true;
+        }
+        return rows;
+      } };
+    };
+    const queries = new QueryBuilder(db);
+    try {
+      expect(queries.getStats()).toMatchObject({
+        nodeCount: 1, edgeCount: 1, fileCount: 1, nodesByKind: { function: 1 },
+        edgesByKind: { calls: 1 }, filesByLanguage: { go: 1 },
+      });
+    } finally { db.prepare = prepare; }
+    expect(cleared).toBe(true);
+    expect(queries.getStats()).toMatchObject({ nodeCount: 0, edgeCount: 0, fileCount: 0 });
+  } finally {
+    reader.close();
+    writer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shared explore ranking and stats apply masks without scanning compound graph views', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-dominant-'));
+  const basePath = path.join(dir, 'base.db');
+  const base = DatabaseConnection.initialize(basePath);
+  const overlay = DatabaseConnection.initialize(path.join(dir, 'overlay.db'));
+  try {
+    const insertNode = `INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line,
+      start_column, end_column, updated_at) VALUES (?, 'function', ?, ?, ?, 'go', 1, 1, 0, 1, 0)`;
+    const insertFile = `INSERT INTO files (path, content_hash, language, size, modified_at, indexed_at)
+      VALUES (?, 'hash', ?, 20, 0, 0)`;
+    const donor = base.getDb();
+    donor.prepare(insertFile).run('core.go', 'go');
+    donor.prepare(insertFile).run('runner.go', 'go');
+    donor.prepare(insertFile).run('removed.py', 'python');
+    for (const [id, file] of [
+      ['core', 'core.go'], ['base-helper', 'core.go'], ['old-helper', 'core.go'], ['runner', 'runner.go'],
+    ] as const) {
+      donor.prepare(insertNode).run(id, id, id, file);
+    }
+    donor.exec(`
+      INSERT INTO edges(source, target, kind, line)
+        SELECT 'core', 'base-helper', 'calls', value FROM json_each('[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22]');
+      INSERT INTO edges(source, target, kind, line) VALUES
+        ('core', 'old-helper', 'calls', 25), ('old-helper', 'core', 'references', 26),
+        ('base-helper', 'old-helper', 'calls', 21),
+        ('runner', 'runner', 'calls', 1), ('runner', 'runner', 'calls', 2),
+        ('runner', 'core', 'calls', 3);
+    `);
+    donor.pragma('journal_mode = DELETE');
+
+    const db = overlay.getDb();
+    initializeMasks(db);
+    new QueryBuilder(db).setMetadata('shared_differences', '3');
+    db.prepare(insertFile).run('extra.ts', 'typescript');
+    db.prepare(insertNode).run('new-helper', 'new-helper', 'new-helper', 'core.go');
+    attachBase(db, basePath);
+    db.exec(`PRAGMA foreign_keys = OFF;
+      INSERT INTO main.mask_node VALUES ('old-helper');
+      INSERT INTO main.mask_path VALUES ('removed.py');
+      INSERT INTO main.mask_edge SELECT id FROM base.edges WHERE source = 'core' AND line IN (22, 25);
+      INSERT INTO main.edges(source, target, kind, line) VALUES
+        ('new-helper', 'core', 'calls', 27), ('core', 'new-helper', 'calls', 28);`);
+    const queries = new QueryBuilder(db, true);
+    expect(queries.getIncomingEdges('core').map(edge => edge.source).sort()).toEqual(['new-helper', 'runner']);
+    expect(queries.getOutgoingEdges('core').filter(edge => (edge.line ?? 0) >= 22).map(edge => edge.target))
+      .toEqual(['new-helper']);
+
+    const prepare = db.prepare.bind(db);
+    const plans: string[] = [];
+    db.prepare = (sql: string) => {
+      if (/COUNT\(\*\)/.test(sql)) plans.push(...prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => row.detail));
+      return prepare(sql);
+    };
+    try {
+      expect(queries.getDominantFile()).toEqual({ filePath: 'core.go', edgeCount: 23, nextEdgeCount: 2 });
+      expect(plans.join('\n')).toMatch(/SEARCH n USING .+ \(id=\?\)/);
+      expect(plans.join('\n')).toMatch(/SEARCH m USING .+ \(id=\?\)/);
+      plans.length = 0;
+      expect(queries.getStats()).toMatchObject({
+        nodeCount: 4, edgeCount: 26, fileCount: 3, nodesByKind: { function: 4 },
+        edgesByKind: { calls: 26 }, filesByLanguage: { go: 2, typescript: 1 },
+      });
+      expect(plans.join('\n')).toMatch(/SEARCH e USING (?:COVERING )?INDEX .+ \(source=\?\)/);
+      expect(plans.join('\n')).toMatch(/SEARCH e USING (?:COVERING )?INDEX .+ \(target=\?\)/);
+      expect(plans.join('\n')).not.toMatch(/(?:MATERIALIZE|CO-ROUTINE) (?:nodes|edges|files)\b|USING AUTOMATIC\b|SCAN e\b/);
+    } finally {
+      db.prepare = prepare;
+    }
+  } finally {
+    overlay.close();
+    base.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shared ambient declaration checks seek incident edges without materializing graph views', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-ambient-'));
+  const basePath = path.join(dir, 'base.db');
+  const base = DatabaseConnection.initialize(basePath);
+  const overlay = DatabaseConnection.initialize(path.join(dir, 'overlay.db'));
+  try {
+    const insertNode = `INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line,
+      end_line, start_column, end_column, updated_at) VALUES (?, ?, ?, ?, ?, 'typescript', 1, 1, 0, 1, 0)`;
+    const donor = base.getDb();
+    const basal = donor.prepare(insertNode);
+    for (const [id, kind, file] of [
+      ['ambient', 'interface', 'ambient.ts'], ['signature', 'method', 'ambient.ts'],
+      ['masked', 'type_alias', 'masked.ts'], ['used', 'type_alias', 'used.ts'],
+      ['exterior', 'type_alias', 'exterior.ts'], ['owner', 'interface', 'owner.ts'],
+      ['unowned', 'method', 'owner.ts'], ['caller', 'function', 'caller.ts'],
+      ['masked-source', 'function', 'masked-source.ts'], ['node-mask', 'type_alias', 'node-mask.ts'],
+      ['behaviour', 'interface', 'behaviour.ts'],
+    ] as const) basal.run(id, kind, id, id, file);
+    donor.exec(`INSERT INTO edges(source, target, kind) VALUES
+      ('ambient', 'signature', 'contains'), ('owner', 'unowned', 'contains'),
+      ('caller', 'signature', 'calls'), ('caller', 'masked', 'references'),
+      ('caller', 'used', 'references'), ('behaviour', 'behaviour', 'calls'),
+      ('masked-source', 'node-mask', 'references')`);
+    donor.pragma('journal_mode = DELETE');
+
+    const db = overlay.getDb();
+    initializeMasks(db);
+    new QueryBuilder(db).setMetadata('shared_differences', '3');
+    const local = db.prepare(insertNode);
+    local.run('local-caller', 'function', 'local-caller', 'local-caller', 'local-caller.ts');
+    local.run('local-owner', 'interface', 'local-owner', 'local-owner', 'local.ts');
+    local.run('local-signature', 'property', 'local-signature', 'local-signature', 'local.ts');
+    attachBase(db, basePath);
+    db.exec(`PRAGMA foreign_keys = OFF;
+      INSERT INTO main.mask_node VALUES ('masked-source');
+      INSERT INTO main.mask_edge SELECT id FROM base.edges WHERE target IN ('masked', 'unowned');
+      INSERT INTO main.edges(source, target, kind) VALUES
+        ('local-owner', 'local-signature', 'contains'), ('local-caller', 'exterior', 'references'),
+        ('caller', 'local-signature', 'references');`);
+
+    const plans: string[] = [];
+    const prepare = db.prepare.bind(db);
+    db.prepare = (sql: string) => {
+      const statement = prepare(sql);
+      return { ...statement, all: (...params: unknown[]) => {
+        plans.push(...prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row => row.detail));
+        return statement.all(...params);
+      } };
+    };
+    try {
+      const queries = new QueryBuilder(db, true);
+      expect([...queries.getAmbientDeclarationPathsAmong([
+        'ambient.ts', 'masked.ts', 'used.ts', 'exterior.ts', 'owner.ts', 'behaviour.ts', 'local.ts', 'node-mask.ts', 'missing.ts',
+      ])].sort()).toEqual(['ambient.ts', 'local.ts', 'masked.ts', 'node-mask.ts']);
+      expect(plans.join('\n')).toMatch(/SEARCH .+idx_edges_target_kind/);
+      expect(plans.join('\n')).toMatch(/SEARCH .+idx_edges_(?:source_kind|identity)/);
+      expect(plans.join('\n')).not.toMatch(/MATERIALIZE (?:ce|e|n|owner|s|t|edges|nodes)\b|USING AUTOMATIC\b|SCAN (?:e|s|main\.edges)\b/);
+    } finally { db.prepare = prepare; }
+  } finally {
+    overlay.close();
+    base.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shared segment vocabulary seeks visible definitions on each physical shard', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-vocab-'));
+  const basePath = path.join(dir, 'base.db');
+  const base = DatabaseConnection.initialize(basePath);
+  const overlay = DatabaseConnection.initialize(path.join(dir, 'overlay.db'));
+  try {
+    const donor = base.getDb();
+    donor.exec(`
+      INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line,
+        end_line, start_column, end_column, updated_at) VALUES
+        ('base', 'function', 'baseThing', 'baseThing', 'base.ts', 'typescript', 1, 1, 0, 1, 0),
+        ('gone', 'function', 'goneThing', 'goneThing', 'gone.ts', 'typescript', 1, 1, 0, 1, 0);
+      INSERT INTO name_segment_vocab VALUES
+        ('thing', 'baseThing'), ('base', 'baseThing'), ('thing', 'goneThing'), ('base', 'goneThing');
+    `);
+    donor.pragma('journal_mode = DELETE');
+
+    const db = overlay.getDb();
+    initializeMasks(db);
+    new QueryBuilder(db).setMetadata('shared_differences', '1');
+    db.exec(`
+      INSERT INTO main.nodes (id, kind, name, qualified_name, file_path, language, start_line,
+        end_line, start_column, end_column, updated_at) VALUES
+        ('local', 'function', 'localThing', 'localThing', 'local.ts', 'typescript', 1, 1, 0, 1, 0),
+        ('file', 'file', 'goneThing', 'goneThing', 'file.ts', 'typescript', 1, 1, 0, 1, 0);
+      INSERT INTO main.name_segment_vocab VALUES
+        ('thing', 'localThing'), ('local', 'localThing'), ('thing', 'baseThing');
+      INSERT INTO main.mask_node VALUES ('gone');
+    `);
+    attachBase(db, basePath);
+    const queries = new QueryBuilder(db, true);
+    const prepare = db.prepare.bind(db);
+    const plans: string[] = [];
+    db.prepare = (sql: string) => {
+      const stmt = prepare(sql);
+      return { ...stmt, all: (...params: unknown[]) => {
+        plans.push(...prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row => row.detail));
+        return stmt.all(...params);
+      } };
+    };
+    try {
+      const variants = [{ segment: 'thing', word: 'thing' }, { segment: 'base', word: 'place' }, { segment: 'local', word: 'place' }];
+      expect(queries.getSegmentCoOccurrence(variants, 2, 10)).toEqual([
+        { name: 'baseThing', matches: 2 }, { name: 'localThing', matches: 2 },
+      ]);
+      expect(queries.getSegmentNameCounts(['thing'])).toEqual(new Map([['thing', 2]]));
+      expect(queries.getNamesForSegment('thing', 10)).toEqual(['baseThing', 'localThing']);
+      expect(plans.filter(row => /SEARCH .+idx_nodes_name \(name=\?\)/.test(row))).toHaveLength(6);
+      expect(plans.join('\n')).not.toMatch(/CO-ROUTINE nodes\b|MATERIALIZE nodes\b|USING AUTOMATIC\b/);
+    } finally { db.prepare = prepare; }
+  } finally {
+    overlay.close();
+    base.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

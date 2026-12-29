@@ -18,8 +18,8 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { detectFrameworks } from '../src/resolution/frameworks';
 import { clearDeclaredDependencies, declaredDependencies } from '../src/resolution/frameworks/package-deps';
-import { readBoundedSourceSync } from '../src/file-limits';
 import type { ResolutionContext } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 // Pass-through wrappers, so a test can count framework detections and see the git commands run.
 vi.mock('child_process', async (importOriginal) => {
@@ -30,11 +30,8 @@ vi.mock('../src/resolution/frameworks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/resolution/frameworks')>();
   return { ...actual, detectFrameworks: vi.fn(actual.detectFrameworks) };
 });
-// And one to see which files a detection reads from disk.
-vi.mock('../src/file-limits', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/file-limits')>();
-  return { ...actual, readBoundedSourceSync: vi.fn(actual.readBoundedSourceSync) };
-});
+// The copy allows a spy on openSync while the real detectors run.
+vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof fs>() }));
 
 const EXPRESS = JSON.stringify({ dependencies: { express: '^4.18.0' } });
 const ROUTES = "const app = express();\napp.get('/hello', function hello(req, res) {});\n";
@@ -220,31 +217,38 @@ describe('what framework detection read is kept only by a graph that watches (#2
   it('keeps them while it watches, so detecting again reads only what changed, and lets them go after', async () => {
     cg = CodeGraph.initSync(root);
     await cg.indexAll();
-    expect(cg.watch({ debounceMs: 600_000 })).toBe(true);
+    expect(cg.watch({ inertForTests: true })).toBe(true);
     expect(orchestrator().keepDetectionContents).toBe(true);
     write('src/Util.java', 'class Util { int two() { return 2; } }\n');
     await cg.sync({ paths: ['src/Util.java'] });
     expect(kept()).toEqual(['src/Main.java', 'src/Util.java']);
+    const manifests = ['pom.xml', 'build.gradle', 'build.gradle.kts'];
+    for (const manifest of manifests) expect(orchestrator().detectionReads.get(manifest)?.content).toBeNull();
 
-    // The files a detection reads, by name, while it runs.
+    // Watch Java source and the cached missing manifests.
     const detect = vi.mocked(detectFrameworks).getMockImplementation()!;
-    const read = vi.mocked(readBoundedSourceSync).getMockImplementation()!;
-    let detecting = false;
+    const open = vi.spyOn(fs, 'openSync');
     const readWhileDetecting: string[] = [];
-    vi.mocked(detectFrameworks).mockImplementation((ctx) => { detecting = true; try { return detect(ctx); } finally { detecting = false; } });
-    vi.mocked(readBoundedSourceSync).mockImplementation((file, ...rest) => {
-      if (detecting) readWhileDetecting.push(path.basename(String(file)));
-      return read(file, ...rest);
+    vi.mocked(detectFrameworks).mockImplementation((ctx) => {
+      const before = open.mock.calls.length;
+      try {
+        return detect(ctx);
+      } finally {
+        for (const [file] of open.mock.calls.slice(before)) {
+          const relative = path.relative(root, String(file));
+          if (path.extname(relative) === '.java' || manifests.includes(relative)) readWhileDetecting.push(relative);
+        }
+      }
     });
     try {
       write('src/Util.java', 'class Util { int three() { return 3; } }\n');
       vi.mocked(detectFrameworks).mockClear();
       await cg.sync({ paths: ['src/Util.java'] });
       expect(vi.mocked(detectFrameworks)).toHaveBeenCalledTimes(1);
-      expect(readWhileDetecting).toEqual(['Util.java']);
+      expect(readWhileDetecting).toEqual([path.join('src', 'Util.java')]);
     } finally {
       vi.mocked(detectFrameworks).mockImplementation(detect);
-      vi.mocked(readBoundedSourceSync).mockImplementation(read);
+      open.mockRestore();
     }
     expect(kept()).toEqual(['src/Main.java', 'src/Util.java']);
     cg.unwatch();
@@ -296,8 +300,10 @@ describe('declared dependencies in a long-lived graph (#2519)', () => {
     const files = ['a.js'];
     const context = {
       getAllFiles: () => files,
-      fileExists: (rel: string) => fs.existsSync(path.join(root, rel)),
-      readFile: (rel: string) => (fs.existsSync(path.join(root, rel)) ? fs.readFileSync(path.join(root, rel), 'utf8') : null),
+      ...testContextReads({
+        fileExists: (rel: string) => fs.existsSync(path.join(root, rel)),
+        readFile: (rel: string) => (fs.existsSync(path.join(root, rel)) ? fs.readFileSync(path.join(root, rel), 'utf8') : null),
+      }),
     } as unknown as ResolutionContext;
     expect([...declaredDependencies(context)]).toEqual(['react']);
     write('package.json', EXPRESS);

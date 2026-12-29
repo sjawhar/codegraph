@@ -8,20 +8,23 @@ import * as path from 'node:path';
 import { getCargoWorkspaceCrateMap } from '../src/resolution/frameworks/cargo-workspace';
 import type { ResolutionContext } from '../src/resolution/types';
 import { escapesRoot } from '../src/utils';
+import { testContextReads } from './resolution-context-input';
 
 function stubContext(files: Record<string, string>, dirs: Record<string, string[]>) {
   const read: string[] = [];
   const listed: string[] = [];
   const context = {
-    readFile: (p: string) => {
-      read.push(p);
-      return files[p] ?? null;
-    },
-    listDirectories: (p: string) => {
-      listed.push(p);
-      return dirs[p] ?? [];
-    },
-    fileExists: (p: string) => p in files,
+    ...testContextReads({
+      readFile: (p: string) => {
+        read.push(p);
+        return files[p] ?? null;
+      },
+      listDirectories: (p: string) => {
+        listed.push(p);
+        return dirs[p] ?? [];
+      },
+      fileExists: (p: string) => p in files,
+    }),
   } as unknown as ResolutionContext;
   return { context, read, listed };
 }

@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileDifferences, fullScenario, hasObservedManifestFiles } from './fixtures.mjs';
 import { expectParses } from './acceptance.mjs';
 import * as baseChain from './base-chain.mjs';
+import { expectCheckFailure } from './check-failure.mjs';
 import * as performanceChecks from './performance.mjs';
 import { checkOrigins } from './rows.mjs';
 
@@ -78,7 +79,7 @@ const harness = fileURLToPath(new URL('../test-shared-graph.mjs', import.meta.ur
 test('full acceptance refuses to report success without a private scenario', () => {
   const run = spawnSync(process.execPath, [harness, '--fixture', 'full', '--cli', '/not-opened'], { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2);
   assert.match(run.stderr, /UNKNOWN: full acceptance requires --scenario/);
 });
 
@@ -86,7 +87,7 @@ test('update chain requires fixed samples before opening a bundle or checkout', 
   const run = spawnSync(process.execPath, [harness, '--fixture', 'full', '--part', 'update-chain', '--cli', '/not-opened'],
     { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2);
   assert.match(run.stderr, /UNKNOWN: update-chain requires --scenario/);
 });
 
@@ -123,10 +124,10 @@ test('the chain oracle distinguishes retained extraction changes from extra pars
   assert.deepEqual(expectedParses, [app, changed]);
   assert.deepEqual(retainedExtractionChanges, [app]);
   expectParses('/fixture', [`/fixture/${app}`, `/fixture/${changed}`], expectedParses, 'fresh extraction control');
-  assert.throws(() => expectParses('/fixture', [`/fixture/${changed}`], expectedParses, 'missed scope parse'),
-    /missed scope parse: unexpected parser-entry paths/);
-  assert.throws(() => expectParses('/fixture', [`/fixture/${app}`, `/fixture/${changed}`, `/fixture/${helper}`], expectedParses, 'extra scope parse'),
-    /extra scope parse: unexpected parser-entry paths/);
+  expectCheckFailure(() => expectParses('/fixture', [`/fixture/${changed}`], expectedParses, 'missed scope parse'),
+    'PARSED_FILES', { check: 'acceptance.parse-trace' });
+  expectCheckFailure(() => expectParses('/fixture', [`/fixture/${app}`, `/fixture/${changed}`, `/fixture/${helper}`], expectedParses, 'extra scope parse'),
+    'PARSED_FILES', { check: 'acceptance.parse-trace' });
 });
 
 test('an empty manifest requires an independently empty file table', () => {
@@ -294,7 +295,7 @@ test('synthetic and Legion jobs keep shared routing without staging Agent Infras
 test('performance mode refuses to substitute the candidate binary for stock', () => {
   const run = spawnSync(process.execPath, [harness, '--performance', '--cli', '/not-opened'], { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2);
   assert.match(run.stderr, /UNKNOWN: performance requires --stock-cli/);
 });
 
@@ -329,7 +330,7 @@ test('generation filtering is restricted to c-r9 acceptance and accepts only nam
   ]) {
     const run = spawnSync(process.execPath, [harness, '--cli', '/not-opened', ...args], { encoding: 'utf8' });
     assert.ifError(run.error);
-    assert.equal(run.status, 1);
+    assert.equal(run.status, 2);
     assert.match(run.stderr, expected);
   }
 });
@@ -394,7 +395,7 @@ test('sealed full sync requires the exact release archive identity before openin
     '--from', '1'.repeat(40), '--to', '2'.repeat(40), '--sealed-store', '/not-opened-store'];
   const missing = spawnSync(process.execPath, args, { encoding: 'utf8' });
   assert.ifError(missing.error);
-  assert.equal(missing.status, 1);
+  assert.equal(missing.status, 2);
   assert.match(missing.stderr, /UNKNOWN: full sealed store requires --sealed-release-sha/);
 });
 
@@ -404,6 +405,6 @@ test('refuses an old sealed generation without a verified newest generation to c
     '--repo', '/not-opened-repo', '--from', '1'.repeat(40), '--to', '2'.repeat(40),
     '--sealed-old-store', '/not-opened-old', '--sealed-release-sha', '3'.repeat(64)], { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2);
   assert.match(run.stderr, /UNKNOWN: old sealed generation requires a verified newest generation/);
 });

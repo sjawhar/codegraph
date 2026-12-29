@@ -1,25 +1,32 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { constants, cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
+import { applyMergeEdit, editSizes, editsPerSize, indexedEdit, trialsPerEdit } from './edit-sample.mjs';
 import { applyEdits, editableFiles, fileDifferences } from './fixtures.mjs';
+import { compareRows } from './rows.mjs';
 import { runWithDelay } from './timed-control.mjs';
 
 const init = ['init', '--yes', '--local-only'];
 const preload = fileURLToPath(new URL('./stock-profile.cjs', import.meta.url));
+const syncTiming = defineCheck('performance.sync-budget', 'SYNC_BUDGET');
 
-function median(samples) {
-  assert.equal(samples.length, 5, 'UNKNOWN: c-r9 requires five trials');
+function median(samples, count = trialsPerEdit) {
+  assert(Number.isSafeInteger(count) && count > 0, 'UNKNOWN: c-r9 sync timing requires a positive sample count');
+  assert.equal(samples.length, count, 'UNKNOWN: c-r9 timing sample count differs');
   assert(samples.every(value => Number.isFinite(value) && value > 0), 'UNKNOWN: invalid sync timing');
-  return samples.toSorted((a, b) => a - b)[2];
+  const ordered = samples.toSorted((a, b) => a - b);
+  const middle = Math.floor(ordered.length / 2);
+  return ordered.length % 2 ? ordered[middle] : (ordered[middle - 1] + ordered[middle]) / 2;
 }
 
-export function syncBudget(stock, shared) {
-  const stockMedian = median(stock);
-  const sharedMedian = median(shared);
-  assert(sharedMedian <= stockMedian, `c-r9: shared median ${sharedMedian}s exceeds stock ${stockMedian}s`);
+export function syncBudget(stock, shared, count = trialsPerEdit) {
+  const stockMedian = median(stock, count);
+  const sharedMedian = median(shared, count);
+  syncTiming.assert(sharedMedian <= stockMedian, {}, `c-r9: shared median ${sharedMedian}s exceeds stock ${stockMedian}s`);
   return { stockMedian, sharedMedian };
 }
 
@@ -97,9 +104,138 @@ function collectProfile(run, scratch, label, cli, arm, shared, traceWitnesses = 
   return metrics;
 }
 
+function saveIndexes(scratch, label, dirs) {
+  const copies = dirs.map((dir, index) => {
+    const copy = join(scratch, `${label}-reset-${index}`);
+    cpSync(dir, copy, { recursive: true, mode: constants.COPYFILE_FICLONE });
+    return { dir, copy };
+  });
+  return () => {
+    for (const { dir, copy } of copies) {
+      rmSync(dir, { recursive: true });
+      cpSync(copy, dir, { recursive: true, mode: constants.COPYFILE_FICLONE });
+    }
+  };
+}
+
+function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record) {
+  const { checkout, scratch, run, cli, stockCli, arm, setRevision, compareSnapshot, compareCli, git } = ctx;
+  const start = base.manifest.commit;
+  const targets = { shared, stock };
+  const indexDir = target => join(checkout, target.env.CODEGRAPH_DIR);
+  const readFull = target => new DatabaseSync(join(indexDir(target), 'codegraph.db'), { readOnly: true });
+  const restore = saveIndexes(scratch, kind, Object.values(targets).map(indexDir));
+  const reset = () => {
+    setRevision(start);
+    restore();
+  };
+  const preflight = selectedEdits.map(edit => {
+    try {
+      const paths = applyMergeEdit(ctx, edit, start);
+      const expected = indexedEdit(compareSnapshot, checkout, base.manifest);
+      assert(expected.size, `UNKNOWN: ${kind} PR ${edit.number} has no indexed differences`);
+      assert.deepEqual(paths, edit.paths, `c-r9 ${kind} PR ${edit.number}: checkout file count differs from the sample`);
+      assert.deepEqual([...expected], edit.differences, `c-r9 ${kind} PR ${edit.number}: indexed differences differ from the sample`);
+      const newestCount = kind === 'old-pinned' ? indexedEdit(compareSnapshot, checkout, latest.manifest).size : expected.size;
+      return { edit, paths, expected, newestCount };
+    } finally {
+      setRevision(start);
+    }
+  });
+  writeFileSync(join(scratch, `${kind}-edit-differences.json`), JSON.stringify(preflight.map(
+    ({ edit, paths, expected, newestCount }) => ({ number: edit.number, paths, differences: [...expected], newestCount })),
+  ), { flag: 'wx', mode: 0o600 });
+  const witness = kind === 'old-pinned' ? preflight.find(({ expected, newestCount }) => newestCount > expected.size) : undefined;
+  if (kind === 'old-pinned') assert(witness, 'UNKNOWN: the newest base gives none of the old-pinned edits more indexed differences');
+
+  const measure = (delaySeconds) => {
+    const timings = [];
+    for (const [index, { edit, paths, expected }] of preflight.entries()) {
+      const label = `${kind} PR ${edit.number}`;
+      const fresh = arm(`performance-${kind}-oracle`);
+      const samples = { stock: [], shared: [] };
+      let oracle;
+      try {
+        for (let trial = 0; trial < trialsPerEdit; trial++) {
+          reset();
+          assert.deepEqual(applyMergeEdit(ctx, edit, start), paths);
+          const inputs = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
+          for (const name of (index * trialsPerEdit + trial) % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
+            const program = name === 'shared' ? cli : stockCli;
+            const result = name === 'shared' && delaySeconds !== undefined
+              ? runWithDelay(run, program, ['sync'], targets[name], delaySeconds) : run(program, ['sync'], targets[name]);
+            samples[name].push(result.seconds);
+          }
+          assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, `${label}: sync modified the input paths`);
+          const status = checkMode(expected.size);
+          const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
+          assert.equal(overlays.length, 1, `${label}: sync did not leave exactly one overlay`);
+          if (!oracle && delaySeconds === undefined) {
+            run(cli, init, fresh);
+            oracle = readFull(fresh);
+            assert.deepEqual(fileDifferences(base.manifest.files, oracle), expected, `${label}: fresh index disagrees with discovery`);
+            if (witness?.edit === edit) {
+              const newestCount = fileDifferences(latest.manifest.files, oracle).size;
+              assert.equal(newestCount, witness.newestCount, `${label}: fresh index disagrees with newest-base discovery`);
+              assert(newestCount > expected.size, `${label}: fresh index did not prove more differences against the newest base`);
+              record({ kind, ageWitness: { number: edit.number, oldCount: expected.size, newestCount } });
+              const sample = oracle.prepare(`SELECT name AS symbol, file_path AS file FROM nodes
+                WHERE kind IN ('function', 'method') AND name GLOB '[a-zA-Z]*'
+                ORDER BY file_path, start_line, id LIMIT 1`).get();
+              assert(sample, `UNKNOWN: ${label} fresh index has no callable symbol for read parity`);
+              compareCli(cli, scratch, [fresh, shared], [sample]);
+            }
+          }
+          const stockDb = readFull(stock);
+          try {
+            const attached = ctx.DatabaseConnection.openShared(join(status.indexPath, overlays[0]), base.database);
+            try {
+              const graph = attached.getDb();
+              assert.deepEqual(fileDifferences(base.manifest.files, stockDb), expected, `${label}: stock indexed the wrong edits`);
+              assert.deepEqual(fileDifferences(base.manifest.files, graph, 'temp'), expected, `${label}: shared indexed the wrong edits`);
+              if (oracle) {
+                const rowOptions = { zero: ['unresolved_refs'] };
+                compareRows(oracle, graph, 'temp', `${label}: shared vs fresh`, rowOptions);
+                compareRows(oracle, stockDb, 'main', `${label}: stock vs fresh`, rowOptions);
+              }
+            } finally {
+              attached.close();
+            }
+          } finally {
+            stockDb.close();
+          }
+        }
+      } finally {
+        oracle?.close();
+        rmSync(indexDir(fresh), { recursive: true, force: true });
+      }
+      timings.push({ size: edit.paths.length, number: edit.number, ...samples });
+      record({ kind, number: edit.number, size: edit.paths.length, differenceCount: expected.size, delaySeconds, ...samples });
+    }
+    reset();
+    return timings;
+  };
+  const measured = measure();
+  const combine = (timings, name) => timings.flatMap(edit => edit[name]);
+  const count = editSizes.length * editsPerSize * trialsPerEdit;
+  const stockMedian = median(combine(measured, 'stock'), count);
+  const sharedMedian = median(combine(measured, 'shared'), count);
+  const bySize = Object.fromEntries(editSizes.map(size => {
+    const group = measured.filter(edit => edit.size === size);
+    const n = editsPerSize * trialsPerEdit;
+    return [size, { stockMedian: median(combine(group, 'stock'), n), sharedMedian: median(combine(group, 'shared'), n) }];
+  }));
+  record({ kind, trialsPerArm: count, stockMedian, sharedMedian, bySize });
+  const control = measure(stockMedian);
+  expectCheckFailure(() => syncBudget(combine(control, 'stock'), combine(control, 'shared'), count),
+    'SYNC_BUDGET', { check: 'performance.sync-budget' });
+  record({ kind, delaySeconds: stockMedian, controlRejected: true });
+  return [`${kind} all edits`, { stock: combine(measured, 'stock'), shared: combine(measured, 'shared') }, count];
+}
+
 export function runPerformance(ctx) {
   const { run, cli, stockCli, checkout, scratch, scenario, from, setRevision, arm, buildBase, readShared,
-    measureFirst, requireReuse, syncGeneration } = ctx;
+    measureFirst, requireReuse, selectedEdits: editsByGeneration, syncGeneration } = ctx;
   const stockVersion = run(stockCli, ['--version'], arm('stock-version')).stdout.toString().trim();
   assert.match(stockVersion, /^(?:codegraph(?: version)?\s+)?v?1\.6\.7$/i, 'stock timing requires unmodified upstream 1.6.7');
   const latest = buildBase(from, 'newest');
@@ -109,16 +245,17 @@ export function runPerformance(ctx) {
   if (!measureFirst && syncGeneration !== 'newest') cases.push(['old-pinned', () => buildBase(scenario.old, 'old')]);
 
   const summaries = [];
-  const record = summary => {
-    const record = { repo: ctx.repo, base: from, ...summary };
-    summaries.push(record);
-    console.log(`performance decision ${JSON.stringify(record)}`);
-    if (measureFirst) writeFileSync(join(scratch, 'measure-first-summary.json'), JSON.stringify(summaries));
-  };
   const thresholds = [];
   for (const [kind, seed] of cases) {
     const base = typeof seed === 'function' ? seed() : seed;
     const start = base.manifest.commit;
+    const selectedEdits = editsByGeneration?.[kind];
+    const record = summary => {
+      const result = { repo: ctx.repo, base: start, ...summary };
+      summaries.push(result);
+      console.log(`performance decision ${JSON.stringify(result)}`);
+      if (measureFirst) writeFileSync(join(scratch, 'measure-first-summary.json'), JSON.stringify(summaries));
+    };
     setRevision(start);
     const shared = arm(`performance-${kind}-shared`, base.store);
     const stock = arm(`performance-${kind}-stock`);
@@ -137,6 +274,12 @@ export function runPerformance(ctx) {
     };
     const originalGeneration = base.manifest.generation;
     if (kind === 'old-pinned') {
+      if (selectedEdits) {
+        const commitTime = commit => Number(ctx.git('show', '-s', '--format=%ct', commit));
+        const separationSeconds = commitTime(from) - commitTime(start);
+        assert(Number.isSafeInteger(separationSeconds) && separationSeconds >= 86400, 'old-pinned base is less than 24 hours older');
+        record({ kind, oldBase: start, separationSeconds });
+      }
       ctx.publishNewest(base, latest);
       assert.equal(readFileSync(join(base.repoDir, 'newest'), 'utf8').trim(), latest.manifest.generation);
       const witness = { ...arm('performance-old-pinned-newest', base.store), cwd: join(scratch, 'newest-checkout') };
@@ -150,18 +293,17 @@ export function runPerformance(ctx) {
     }
     const latestFiles = new Map(latest.manifest.files.map(({ path, contentHash }) => [path, contentHash]));
     const unchanged = new Set(base.manifest.files.filter(({ path, contentHash }) => latestFiles.get(path) === contentHash).map(({ path }) => path));
-    if (kind === 'old-pinned') {
+    if (kind === 'old-pinned' && !selectedEdits) {
       const different = base.manifest.files.filter(({ path, contentHash }) => latestFiles.get(path) !== contentHash).length;
       assert(different > 0 || latestFiles.size > unchanged.size, 'UNKNOWN: newest would not add differences to old-pinned checkout');
     }
-    const paths = kind === 'main-15m' ? [] : editableFiles(base.manifest, checkout, unchanged);
     const checkMode = (count) => {
       const status = readShared(shared);
       assert.equal(status.generation, originalGeneration, `${kind} sync rebased onto another generation`);
       assert.equal(status.differences, count, `${kind} sync indexed the wrong number of differences`);
       return status;
     };
-    const checkIndexedEdits = (edited, sourceHashes) => {
+    const checkIndexedEdits = (edited, sourceHashes, oracle) => {
       const status = checkMode(edited.length);
       const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
       assert.equal(overlays.length, 1, 'UNKNOWN: sync did not leave exactly one overlay');
@@ -179,6 +321,11 @@ export function runPerformance(ctx) {
             const hash = stockHash.get(path).content_hash;
             assert.equal(hash, sourceHashes.get(path), `stock indexed different bytes for ${path}`);
             assert.equal(sharedHash.get(path)?.content_hash, hash, `shared indexed different bytes for ${path}`);
+          }
+          if (oracle) {
+            const rowOptions = { zero: ['unresolved_refs'] };
+            compareRows(oracle, actual, 'temp', `${kind}: established shared vs fresh`, rowOptions);
+            compareRows(oracle, expected, 'main', `${kind}: established stock vs fresh`, rowOptions);
           }
         } finally {
           connection.close();
@@ -211,7 +358,12 @@ export function runPerformance(ctx) {
         stockSeconds: baseline.wallSeconds, overThirtyMinutes: overlay.wallSeconds > 1800 });
       continue;
     }
-    const editCounts = (measureFirst ? [1, 30] : [1, 10, 30]).map(n => [n, 0]);
+    if (selectedEdits) {
+      thresholds.push(measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record));
+      if (kind === 'old-pinned') continue;
+    }
+    const paths = editableFiles(base.manifest, checkout, unchanged);
+    const editCounts = selectedEdits ? [] : (measureFirst ? [1, 30] : [1, 10, 30]).map(n => [n, 0]);
     if (!measureFirst && kind === 'newest') {
       assert(paths.length >= 101, 'UNKNOWN: 1-file edit over 100 differences requires 101 editable indexed paths');
       editCounts.push([1, 100]);
@@ -238,11 +390,16 @@ export function runPerformance(ctx) {
       const priorHashes = new Map();
       const trialFile = join(checkout, edited[0]);
       const originalBytes = priorCount ? readFileSync(trialFile) : null;
+      let restoreEstablished;
+      let establishedOracle;
+      const establishedFresh = priorCount ? arm(`performance-${kind}-established-oracle`) : undefined;
+      const establishedFreshPath = establishedFresh && join(checkout, establishedFresh.env.CODEGRAPH_DIR);
       if (priorCount) {
         applyEdits(checkout, prior, 'already indexed');
         for (const path of prior) priorHashes.set(path, hashSource(path));
         syncBoth();
         checkIndexedEdits(prior, priorHashes);
+        restoreEstablished = saveIndexes(scratch, `${kind}-established`, [shared, stock].map(target => join(checkout, target.env.CODEGRAPH_DIR)));
       }
       const timeTrials = (delaySeconds) => {
         const samples = { stock: [], shared: [] };
@@ -250,43 +407,55 @@ export function runPerformance(ctx) {
           ? () => run(cli, ['sync'], shared)
           : () => runWithDelay(run, cli, ['sync'], shared, delaySeconds);
         for (let trial = 0; trial < 5; trial++) {
-          if (priorCount && (trial > 0 || delaySeconds !== undefined)) {
+          if (restoreEstablished) {
             writeFileSync(trialFile, originalBytes);
-            syncBoth();
+            restoreEstablished();
             checkIndexedEdits(prior, priorHashes);
           }
-          applyEdits(checkout, edited, `trial-${trial}`);
+          applyEdits(checkout, edited, restoreEstablished ? 'established trial' : `trial-${trial}`);
           const sourceHashes = new Map(priorHashes);
           for (const path of edited) sourceHashes.set(path, hashSource(path));
           for (const name of trial % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
             const result = name === 'shared' ? syncShared() : run(stockCli, ['sync'], stock);
             samples[name].push(result.seconds);
           }
-          checkIndexedEdits([...prior, ...edited], sourceHashes);
+          if (establishedFreshPath && !establishedOracle) {
+            run(cli, init, establishedFresh);
+            establishedOracle = new DatabaseSync(join(establishedFreshPath, 'codegraph.db'), { readOnly: true });
+          }
+          checkIndexedEdits([...prior, ...edited], sourceHashes, establishedOracle);
           if (!priorCount) reset();
         }
         return samples;
       };
-      const times = timeTrials();
-      console.log(`c-r9 ${label}: ${JSON.stringify(times)}`);
-      const delaySeconds = median(times.stock);
-      const control = timeTrials(delaySeconds);
-      console.log(`c-r9 ${label} measured delay control: ${JSON.stringify({ delaySeconds, ...control })}`);
-      assert.throws(() => syncBudget(control.stock, control.shared), { message: /^c-r9: shared median/ });
-      console.log(`c-r9 ${label}: measured added-stock-median control rejected`);
-      if (priorCount) reset();
-      thresholds.push([label, times]);
+      try {
+        const times = timeTrials();
+        console.log(`c-r9 ${label}: ${JSON.stringify(times)}`);
+        const delaySeconds = median(times.stock);
+        const control = timeTrials(delaySeconds);
+        console.log(`c-r9 ${label} measured delay control: ${JSON.stringify({ delaySeconds, ...control })}`);
+        expectCheckFailure(() => syncBudget(control.stock, control.shared),
+          'SYNC_BUDGET', { check: 'performance.sync-budget' });
+        console.log(`c-r9 ${label}: measured added-stock-median control rejected`);
+        if (priorCount) reset();
+        thresholds.push([label, times]);
+      } finally {
+        establishedOracle?.close();
+        if (establishedFreshPath) rmSync(establishedFreshPath, { recursive: true, force: true });
+      }
     }
   }
   console.log(`performance summary ${JSON.stringify(summaries)}`);
   if (measureFirst) return;
   const failures = [];
-  for (const [label, times] of thresholds) {
+  for (const [label, times, count] of thresholds) {
     try {
-      console.log(`c-r9 ${label}: ${JSON.stringify(syncBudget(times.stock, times.shared))}`);
+      console.log(`c-r9 ${label}: ${JSON.stringify(syncBudget(times.stock, times.shared, count))}`);
     } catch (error) {
-      failures.push(`${label}: ${error.message}`);
+      if (!isCheckFailure(error, 'SYNC_BUDGET') || error.check !== syncTiming.check) throw error;
+      failures.push({ label, message: error.message });
     }
   }
-  assert(!failures.length, failures.join('\n'));
+  syncTiming.assert(failures.length === 0, { subject: failures.map(({ label }) => label).join('\n') },
+    failures.map(({ label, message }) => `${label}: ${message}`).join('\n'));
 }

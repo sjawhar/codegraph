@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { expectParses } from './acceptance.mjs';
 import { publishedBase, updateArgs, updateWriteBytes } from './base-controls.mjs';
+import { expectCheckFailure } from './check-failure.mjs';
 import { same } from './controls.mjs';
 import { compareFilePopulations, indexedFiles } from './fixtures.mjs';
 import { checkEdgeControl, checkOrigins, compareRows } from './rows.mjs';
@@ -187,21 +188,17 @@ export function runUpdateChain(ctx, { index, selectedSamples, compareCli, readSt
       expectParses(checkout, update.paths, expectedParses, label);
       if (unchangedPath) {
         const control = `${label} unchanged parser control`;
-        assert.throws(() => expectParses(checkout, [...update.paths, join(checkout, unchangedPath)], expectedParses, control),
-          {
-            code: 'ERR_ASSERTION',
-            actual: [...expectedParses, unchangedPath].sort(),
-            expected: expectedParses,
-            operator: 'deepStrictEqual',
-          });
+        expectCheckFailure(() => expectParses(checkout, [...update.paths, join(checkout, unchangedPath)], expectedParses, control),
+          'PARSED_FILES', { check: 'acceptance.parse-trace' });
         rejectedUnchangedParse = true;
         console.log(`c-r11 ${label}: extra unchanged parser entry rejected`);
       }
       if (!droppedUpdateDetected && delta.size) {
         const stale = new DatabaseSync(parent.database, { readOnly: true });
         try {
-          assert.throws(() => compareRows(expected, stale, 'main', 'dropped update', { only: ['files'] }),
-            { message: /^dropped update: files payload mismatch/ });
+          const failure = expectCheckFailure(() => compareRows(expected, stale, 'main', 'dropped update', { only: ['files'] }),
+            'ROW_MISMATCH', { check: 'rows.payload' });
+          assert.equal(failure.detail.table, 'files');
           droppedUpdateDetected = true;
           console.log(`c-r2 ${label}: the previous generation without this update failed the comparison`);
         } finally { stale.close(); }

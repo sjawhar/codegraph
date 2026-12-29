@@ -6,6 +6,15 @@
 
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
 import type { PythonModuleLayout } from './import-resolver';
+import type { CSharpProjectUsings, InputReader } from './input-reader';
+
+/** A VB.NET project's settings as resolution reads them, lowercased. */
+export interface VbProjectInfo {
+  /** The root namespace every file of the project declares its namespaces inside, as segments. */
+  root: string[];
+  /** The namespaces the project imports into every file (`<Import Include="…" />`). */
+  imports: string[];
+}
 
 const PYTHON_LOOKUP_PROBES = {
   pythonSearchRoots: true,
@@ -110,6 +119,7 @@ export interface ResolutionResult {
  * Context for resolution - provides access to the graph
  */
 export interface ResolutionContext {
+  readonly input: InputReader;
   /** Get all nodes in a file */
   getNodesInFile(filePath: string): Node[];
   /** Whether any node in the file is exported (`getNodesInFile(f).some(n => n.isExported)`), as one indexed probe. */
@@ -180,7 +190,6 @@ export interface ResolutionContext {
   getMethodMatches?(typeName: string, methodName: string, language: Language): Node[];
   /** Get project root */
   getProjectRoot(): string;
-  observeAbsolutePhpInclude?(fromFile: string, target: string, resolved: string | null): void;
   /** Get all files */
   getAllFiles(): string[];
   /** Share the exact Python layout while witnessing only the lookups an attempt makes. */
@@ -321,13 +330,13 @@ export interface ResolutionContext {
    * List immediate subdirectories of `relativePath` (relative to the
    * project root). Returns an empty array when the path doesn't exist
    * or isn't a directory. Used by framework resolvers that need to
-   * walk build-system metadata (e.g. Cargo workspace globs). Optional
-   * so external context implementations and test fixtures compile
-   * without modification.
+   * walk build-system metadata.
    */
-  listDirectories?(relativePath: string): string[];
-  listCsharpProjectFiles?(relativePath: string): string[];
-  readDiskFile?(relativePath: string): string | null;
+  listDirectories(relativePath: string): string[];
+  /** The effective settings of the readable `.csproj` and `.props` files directly in `directory`. */
+  readCSharpProjectFiles(directory: string): CSharpProjectUsings;
+  /** The settings of the first `.vbproj` directly in `directory`, in directory order, or null when it has none. */
+  readVbProjectInfo(directory: string): VbProjectInfo | null;
   /**
    * C/C++ include search directories (relative to project root),
    * extracted from compile_commands.json or discovered by heuristic.

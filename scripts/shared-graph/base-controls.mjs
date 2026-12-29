@@ -5,6 +5,7 @@ import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { expectParses } from './acceptance.mjs';
+import { defineCheck, expectCheckFailure } from './check-failure.mjs';
 import { database, faultEnvironment, runFault, same } from './controls.mjs';
 import { hasObservedManifestFiles } from './fixtures.mjs';
 
@@ -12,6 +13,10 @@ const day = 24 * 60 * 60 * 1000;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const newest = (repoDir) => readFileSync(join(repoDir, 'newest'), 'utf8').trim();
+const publishedSymbol = defineCheck('base-controls.published-symbol', 'MISSING_DEFINITION');
+const retainedCall = defineCheck('base-controls.retained-call', 'ROW_MISMATCH');
+const publicationSymbol = 'fixturePublished';
+const publicationPath = 'src/publication.ts';
 const gcArgs = (repo) => ['base', 'gc', '--repo', repo];
 const query = (symbol) => ['query', symbol, '--json'];
 export const updateArgs = (repo, parent) => ['base', 'update', '--repo', repo, '--parent', parent];
@@ -186,8 +191,9 @@ function checkPublishedSymbol(file, label) {
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     assert.equal(db.prepare('PRAGMA quick_check').get().quick_check, 'ok');
-    assert(db.prepare("SELECT 1 FROM nodes WHERE name = 'fixturePublished' AND file_path = 'src/publication.ts'").get(),
-      `${label}: missing fixturePublished in src/publication.ts`);
+    const definition = db.prepare('SELECT 1 FROM nodes WHERE name = ? AND file_path = ?').get(publicationSymbol, publicationPath);
+    publishedSymbol.assert(definition, { subject: publicationSymbol, path: publicationPath },
+      `${label}: missing ${publicationSymbol} in ${publicationPath}`);
   } finally { db.close(); }
 }
 
@@ -219,6 +225,7 @@ function readParentGraph(file) {
 function checkRetainedCall(file, label, control = false) {
   const db = new DatabaseSync(file, { readOnly: true });
   const missing = `${label}: missing the retained fixtureAnchor call to fixtureLeaf in src/core.ts`;
+  const detail = { table: 'edges', path: 'src/core.ts' };
   const call = () => db.prepare(`SELECT e.id FROM edges e
     JOIN main.nodes caller ON caller.id = e.source
     JOIN main.nodes callee ON callee.id = e.target
@@ -226,10 +233,12 @@ function checkRetainedCall(file, label, control = false) {
       AND caller.file_path = 'src/core.ts' AND callee.file_path = 'src/core.ts'`).get();
   try {
     const edge = call();
-    assert(edge && Number.isSafeInteger(edge.id), missing);
+    retainedCall.assert(edge && Number.isSafeInteger(edge.id), detail, missing);
     if (control) {
       db.exec(`CREATE TEMP VIEW edges AS SELECT * FROM main.edges WHERE id <> ${edge.id}`);
-      assert.throws(() => assert(call(), missing), { code: 'ERR_ASSERTION', message: missing });
+      const failure = expectCheckFailure(() => retainedCall.assert(call(), detail, missing),
+        'ROW_MISMATCH', { check: 'base-controls.retained-call' });
+      assert.deepEqual(failure.detail, detail);
       console.log(`c-r2 ${label}: omitting the retained call failed the retry witness`);
     }
   } finally { db.close(); }
@@ -316,8 +325,9 @@ async function checkInterruptedUpdates(ctx, parent, targetCommit) {
     const retry = publishedBase(result, repoDir, targetCommit, parentId);
     assert.notEqual(retry.manifest.generation, attempt, 'retry reused the killed builder’s generation');
     const control = `${kind} parent control`;
-    assert.throws(() => checkPublishedSymbol(parentDb, control),
-      { code: 'ERR_ASSERTION', message: `${control}: missing fixturePublished in src/publication.ts` });
+    const failure = expectCheckFailure(() => checkPublishedSymbol(parentDb, control),
+      'MISSING_DEFINITION', { check: 'base-controls.published-symbol' });
+    assert.deepEqual(failure.detail, { subject: publicationSymbol, path: publicationPath });
     checkPublishedSymbol(retry.database, `${kind} retry base`);
     checkRetainedCall(retry.database, `${kind} retry base`, kind === 'update-snapshot');
     const reader = { ...ctx.arm(`${kind}-read`, store), cwd: source };
@@ -326,7 +336,7 @@ async function checkInterruptedUpdates(ctx, parent, targetCommit) {
     const status = ctx.readShared(reader);
     assert.equal(status.generation, retry.manifest.generation);
     assert.equal(status.differences, 0, `${kind} read arm can hide a base discrepancy with an overlay`);
-    hasHit(run(cli, query('fixturePublished'), reader), 'fixturePublished', 'src/publication.ts');
+    hasHit(run(cli, query(publicationSymbol), reader), publicationSymbol, publicationPath);
     console.log(`c-r2 retry symbol control ${kind}: parent rejected for missing symbol, retry base supplied it before reader init`);
     console.log(`c-r2 ${kind}: SIGKILL; store remained readable; retry published ${retry.manifest.generation}; write_bytes=${bytes ?? 'UNKNOWN'}`);
   }
@@ -364,7 +374,7 @@ export async function runBaseControls(ctx) {
 
   const current = build(addSource('src/newest.ts', 'export const fixtureNewest = 2;'));
   await checkCollector(ctx, reader, collector, oldest, recent, current, oracle);
-  const tip = addSource('src/publication.ts', 'export function fixturePublished() { return 3; }');
+  const tip = addSource(publicationPath, `export function ${publicationSymbol}() { return 3; }`);
   await checkInterruptedUpdates(ctx, current, tip);
   await checkBusyUpdate(ctx, current);
 }

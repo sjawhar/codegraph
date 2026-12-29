@@ -7,18 +7,20 @@ import { QueryBuilder } from '../db/queries';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
-import { attachImmutableBase, initializeMasks } from './attachment';
+import { replayInput } from '../resolution/input-reader';
+import { attachImmutableBase, initializeMasks, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed } from './replay-dependency-feed';
 import { dependencyPublication } from './replay-dependency-publication';
+import { stageGoReferenceReceipts } from './replay-dependency-go-receipts';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, DEPENDENCY_SCHEDULE,
-  sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+  readBaseSynthesisEdgeSpan, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { installDependencyStage, writeDependencySnapshot } from './replay-dependency-stage';
 import { attachPriorOverlay, replayExtractionSelection, seedReplayExtraction } from './replay-extraction';
 import { createReplayWork } from './replay-facts';
-import { patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
+import { PatchRows, patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import type { ReplayReferenceWrites } from './replay-references';
 import { admitSourceReads, type OverlayReplay, type ReplayOverlayOptions } from './replay';
@@ -32,12 +34,8 @@ export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
   constructor(reason: string, readonly verifiedExtractionPath?: string, readonly verifiedPriorExtractionPath?: string) { super(reason); }
 }
 
-function baseInputsMatch(root: string, base: string, inputs: readonly InputWitness[]): boolean {
-  const connection = DatabaseConnection.open(base, { readOnly: true });
-  try {
-    const resolver = new ReferenceResolver(root, new QueryBuilder(connection.getDb()));
-    return inputs.every(witness => resolver.replayInput(witness) === witness.answer);
-  } finally { connection.close(); }
+function baseInputsMatch(root: string, inputs: readonly InputWitness[]): boolean {
+  return inputs.every(witness => replayInput(root, witness));
 }
 
 /** An empty checkout's predecessor contains only metadata and inherits all graph rows. */
@@ -90,7 +88,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     if (fromBase && (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?`).get(DEPENDENCY_SCHEDULE) ||
         !stageBasePredecessor(predecessor, baseDbPath, scan.paths, options.publicationPageSize))) return undefined;
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
-    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, baseDbPath, inheritedInputs)) return undefined;
+    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) return undefined;
     attachPriorOverlay(db, predecessor);
     const coverage = db.prepare('SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = ? AND name = ?')
       .get('table', DEPENDENCY_COVERAGE);
@@ -102,9 +100,16 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
     if (changed.some(file => !alreadyIndexed.get({ path: file }))) return undefined;
-    requirePatch(db.prepare(`PRAGMA prior_overlay.table_info(${DEPENDENCY_COVERAGE})`).all().some(row => row.name === 'edge_closure') &&
-      db.prepare(`SELECT edge_closure FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get()?.edge_closure === 1,
-    'unproved-predecessor-derived-output');
+    const columns = new Set(db.prepare(`PRAGMA prior_overlay.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
+    requirePatch(columns.has('edge_closure'), 'unproved-predecessor-derived-output');
+    requirePatch(columns.has('edge_order'), 'unproved-predecessor-edge-order');
+    const graph = db.prepare(`SELECT * FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
+    const synthesis = readBaseSynthesisEdgeSpan(db);
+    requirePatch(graph?.edge_closure === 1 &&
+      (graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
+      (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'unproved-predecessor-derived-output');
+    const shifted = db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
+    requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
     const verify = admitSourceReads(checkoutRoot, verificationInputs);
@@ -154,13 +159,16 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       sourcePaths: scan.paths, changedPaths: changed, retainedInPlace: stage });
     requirePatch(plan && plan.previous, work.dependencyExecution?.reason ?? 'missing-in-place-dependency-proof');
     stage.select(plan.previous, selection.alignedSlots);
+    const goReceipts = stageGoReferenceReceipts(db, selection.producers, discovery, work, !fromBase);
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
+    resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
     resolver.referenceDependencies = { capture, producer, exact: () => true,
       outcomes: new ReplayDependencyOutcomes(db, producer, () => false),
       rejectDerivedReplay: (phase, cause) => {
+        if (cause instanceof UnprovedOverlayPatch) throw cause;
         throw new UnprovedDependencyFeed(phase === 'parameter-flow'
           ? 'unsupported-derived-reference-mutation' : 'failed-derived-edge-synthesis', { cause });
       },
@@ -170,16 +178,26 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const finish = startSharedPhase('reference-replay');
     await resolver.resolveFullIndex(undefined, (resolve, link, feed) =>
       resolver.resolveAndPersistBatched(resolve, BATCH_SIZE, link, undefined, true, feed, writes), undefined, phases,
-    (canStream, appended) => {
-      requirePatch(canStream && !appended.length && !resolver.hasPostExtractFrameworkHooks() &&
+    (canStream, appended, postExtractUnchanged) => {
+      if (resolver.hasPostExtractFrameworkHooks()) {
+        requirePatch(graph.raw_node_closure === 1, 'unproved-predecessor-post-extract-graph');
+      }
+      requirePatch(canStream && !appended.length && postExtractUnchanged &&
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
       return plan.prepare();
     });
     plan.seal();
     finish(undefined, { dependencyProducerVisits: plan.stats.producerVisits, dependencyPostingReads: plan.stats.postingReads,
-      dependencyExactAttempts: plan.stats.exactAttempts, dependencyDonorBytes: plan.stats.donorBytes });
+      dependencyExactAttempts: plan.stats.exactAttempts, dependencyDonorBytes: plan.stats.donorBytes,
+      ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
+        overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length);
-    const apply = dependencyPublication(db, changed, plan.previous, publication);
+    const applyGraph = dependencyPublication(db, changed, plan.previous, publication);
+    const applyGoReceipts = goReceipts?.seal();
+    const apply: typeof applyGraph = candidate => {
+      applyGraph(candidate);
+      applyGoReceipts?.(new PatchRows(candidate, publication));
+    };
     const witnesses = [...inheritedInputs, ...checks.observed()];
     publication.source.witnesses = witnesses.length;
     publication.source.filePathVisits = scan.paths.length;

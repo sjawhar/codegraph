@@ -1,17 +1,40 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { ReplayWork } from './replay-facts';
 
-interface EdgeGroup {
+export interface EdgeOrdinalRange {
   first: number;
   last: number;
-  start: number;
+  offset: number;
+}
+
+/** Both inputs are sorted and disjoint within each stream. */
+export function* overlayEdgeOrdinalRanges(inherited: Iterable<EdgeOrdinalRange>,
+  overrides: Iterable<EdgeOrdinalRange>): IterableIterator<EdgeOrdinalRange> {
+  const source = inherited[Symbol.iterator]();
+  let prior = source.next();
+  for (const range of overrides) {
+    while (!prior.done && prior.value.last < range.first) {
+      yield prior.value;
+      prior = source.next();
+    }
+    if (!prior.done && prior.value.first < range.first) yield { ...prior.value, last: range.first - 1 };
+    yield range;
+    while (!prior.done && prior.value.last <= range.last) prior = source.next();
+    if (!prior.done && prior.value.first <= range.last) {
+      prior = { done: false, value: { ...prior.value, first: range.last + 1 } };
+    }
+  }
+  while (!prior.done) {
+    yield prior.value;
+    prior = source.next();
+  }
 }
 
 export class RawEdgeGroups {
   readonly lastFinalId: number;
   readonly lastRawId: number;
   readonly lastRawOrder: number;
-  private readonly groups: EdgeGroup[] = [];
+  private readonly groups: EdgeOrdinalRange[] = [];
   private readonly withdrawn = new Set<number>();
   private readonly undo: number[] = [];
   private depth = 0;
@@ -32,7 +55,7 @@ export class RawEdgeGroups {
         this.changedStarts.set(row.position, end);
         end += row.changed_count;
       } else {
-        this.groups.push({ first: row.first_id, last: row.last_id, start: end + 1 });
+        this.groups.push({ first: row.first_id, last: row.last_id, offset: end + 1 - row.first_id });
         end += row.last_id - row.first_id + 1;
       }
     }
@@ -54,9 +77,13 @@ export class RawEdgeGroups {
       const group = this.groups[mid]!;
       if (rawId < group.first) last = mid;
       else if (rawId > group.last) first = mid + 1;
-      else return group.start + rawId - group.first;
+      else return rawId + group.offset;
     }
     return 0;
+  }
+
+  ordinalRanges(): readonly EdgeOrdinalRange[] {
+    return this.groups;
   }
 
   changedStart(position: number): number {

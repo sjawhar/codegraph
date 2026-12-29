@@ -6,19 +6,19 @@ import { getDatabasePath } from '../db';
 import CodeGraph from '../index';
 import { createDatabase } from '../db/sqlite-adapter';
 import { installCommandSupervision } from '../bin/command-supervision';
-import { PROJECT_CONFIG_FILENAME } from '../project-config';
-import { readRegularFileSync } from '../file-limits';
+import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
+import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
 import { BaseInvariantError, BASE_FILE_ROWS, verifyBaseInvariants } from './base-invariants';
 import { reuseBaseExtraction, type BaseExtractionReuse } from './base-reuse';
 import { checkoutOrigin, git, readSharedConfig, resolveSharedStore, type SharedRepository } from './config';
 import { extractionContextDigest } from './extraction-context';
 import { atomicWrite, fsyncPath, holdLock, holdRepositoryFetchLock, missing, ownedDirectory, ownedEntry } from './files';
 import { startSharedPhase } from './phases';
-import { admitSourceReads } from './replay';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
-import { authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
-import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
+import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
+import { admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
 import { engine, engineId, generationDirectory, generationName, hasWithdrawalTombstone, META, readManifest, SharedIndexError, type BaseManifest } from './store';
+import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
 const STATUS_ARGS = ['status', '--porcelain=v1', '--untracked-files=normal', '-z'];
@@ -235,19 +235,30 @@ async function indexGeneration(
   const buildState = fs.mkdtempSync(path.join(source, '.codegraph-build-'));
   process.env.CODEGRAPH_DIR = path.basename(buildState);
   const workingDb = getDatabasePath(source);
+  let releaseConfig: (() => void) | undefined;
   try {
+    // Detection, extraction and the first committed snapshot must agree on these captured bytes.
+    const configInputs: InputWitness[] = [];
+    let configBytes: Buffer | null = null;
+    const configText = createInputReader(source, witness => { configInputs.push(witness); }, {
+      observe: (_operation, answer) => { configBytes = Buffer.isBuffer(answer) ? answer : null; },
+    }).readText(PROJECT_CONFIG_FILENAME);
+    releaseConfig = useSealedProjectConfig(source, configText);
+    const capturedConfig = {
+      path: PROJECT_CONFIG_FILENAME,
+      bytes: configBytes,
+      confirmAbsent: () => configInputs.every(witness => replayInput(source, witness)),
+    };
     const delta = parent && compareSnapshot(source, {
       commit: parent.manifest.commit, inputs: parent.manifest.extractionInputs, blobs: {}, files: parent.manifest.files,
-    }, 'commit');
-    const before = delta?.snapshot ?? snapshot(source, 'commit');
+    }, 'commit', capturedConfig);
+    const before = delta?.snapshot ?? snapshot(source, 'commit', capturedConfig);
     const emptyScope = before.sourcePaths.length === 0;
     const verifySource = admitSourceReads(source, before.inputs);
-    prepareInputRecording(buildState, before.paths);
+    prepareInputRecording(buildState, before.inputs);
     process.env[RECORD_SHARED_INPUTS] = '1';
-    let configText: string | null = null;
-    try { configText = readRegularFileSync(path.join(source, PROJECT_CONFIG_FILENAME), 'utf8'); }
-    catch (error) { if (!missing(error)) throw error; }
-    openInputRecorder(source)?.('text', PROJECT_CONFIG_FILENAME, 'disk', () => digestText(configText));
+    const recording = openInputRecording(source, admitSourceReads)!;
+    for (const witness of configInputs) recording.record(witness);
     const supervision = installCommandSupervision('init', { progressPaths: [workingDb, `${workingDb}-wal`] });
     let context: string | undefined;
     let reuse: BaseExtractionReuse | undefined;
@@ -291,11 +302,15 @@ async function indexGeneration(
     let after: ReturnType<typeof snapshot>;
     let files: BaseManifest['files'];
     try {
+      sealBaseSynthesisEdgeSpan(db);
       await sealReferenceSourceReceipts(db, source, new Map(before.inputs), verifySource);
       after = snapshot(source, 'commit');
       const changed = firstDifferentInput(before.inputs, after.inputs);
       if (changed !== undefined) {
         throw new Error(`Private base source changed during its build: ${changed}`);
+      }
+      for (const witness of resolutionInputs) {
+        if (!replayInput(source, witness)) throw new Error(`Resolver input changed during the base build: ${witness.op.path}`);
       }
       const put = db.prepare('INSERT INTO project_metadata(key,value,updated_at) VALUES (?,?,?)');
       db.transaction(() => {
@@ -324,6 +339,7 @@ async function indexGeneration(
       ...(reuse ? { reparsedRetainedFiles: reuse.reparsedRetainedFiles } : {}),
     };
   } finally {
+    releaseConfig?.();
     if (dirSetting === undefined) delete process.env.CODEGRAPH_DIR;
     else process.env.CODEGRAPH_DIR = dirSetting;
     if (recordingSetting === undefined) delete process.env[RECORD_SHARED_INPUTS];
