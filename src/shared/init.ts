@@ -241,7 +241,7 @@ async function publishOverlay(
       stagedDb = result.stageDbPath;
       // Patch paths can be relative to the predecessor. Keep the prepared
       // base-relative count unless full replay supplies its expanded count.
-      differences = result.effectiveDifferences ?? differences;
+      if (!result.publication) differences = result.effectiveDifferences ?? differences;
       witnesses = fallback === undefined && inherited
         ? mergeReplayWitnesses(inherited, result.witnesses) : result.witnesses;
       replayPaths = result.sourcePaths;
