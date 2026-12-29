@@ -28,6 +28,7 @@ export function requirePerCheckoutGraph(graph: CodeGraph, projectRoot: string): 
 
 /** Check the checkout itself, even when index discovery would walk past it. */
 export function isMcpSharedCheckout(location: string): boolean {
+  if (!process.env.CODEGRAPH_SHARED_CONFIG) return false;
   let directory = resolve(location);
   // A missing path can include components below a file, so check existence before stat.
   while (!existsSync(directory) || !statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
@@ -42,10 +43,13 @@ export function resolveMcpServerRoot(
   searchFrom: string,
   opts?: Parameters<typeof resolveServerRoot>[1],
 ): ServerRootResolution & { shared: boolean } {
+  const refusal = sensitiveDirectoryRefusal(searchFrom);
+  if (refusal || isMcpSharedCheckout(searchFrom)) {
+    return { root: null, viaSubScan: false, candidates: [], refusal, shared: refusal === null };
+  }
   const result = resolveServerRoot(searchFrom, opts);
-  if (result.refusal || (!result.root && sensitiveDirectoryRefusal(searchFrom))) return { ...result, shared: false };
-  const shared = isMcpSharedCheckout(searchFrom) ||
-    (result.root !== null && result.root !== resolve(searchFrom) && isMcpSharedCheckout(result.root));
+  const shared = !result.refusal && result.root !== null &&
+    result.root !== resolve(searchFrom) && isMcpSharedCheckout(result.root);
   return shared
     ? { root: null, viaSubScan: false, candidates: [], refusal: null, shared }
     : { ...result, shared };
