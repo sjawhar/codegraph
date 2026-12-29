@@ -93,6 +93,19 @@ if (killOnOverlay || failRegistration || failRollback || failFsync) {
     if (from === killOnOverlay || to === killOnOverlay) process.kill(process.pid, 'SIGKILL');
   };
 }
+const sidecarFault = process.env.FIXTURE_SIDECAR_PARTIAL_WRITE;
+if (sidecarFault) {
+  const fs = require('node:fs');
+  const write = fs.writeFileSync;
+  fs.writeFileSync = (destination, data, options) => {
+    if (typeof data === 'string' && data.includes('"codegraph_explore"')) {
+      write(destination, data.slice(0, 24), options);
+      write(sidecarFault, 'partial write attempted');
+      throw new Error('fixture sidecar write failed after a prefix');
+    }
+    return write(destination, data, options);
+  };
+}
 if (process.env.FIXTURE_FLOCK_PATH) {
   const fs = require('node:fs');
   const childProcess = require('node:child_process');
@@ -211,6 +224,7 @@ case "$1" in
       echo 'fixture supplying index unavailable' >&2
       exit 0
     fi
+    if [ -n "$FIXTURE_MARKS_NO_RECEIPT" ]; then exit 0; fi
     if [ -n "$FIXTURE_MARKS_INDEX" ]; then
       if [ -f "$FIXTURE_MARKS_INDEX" ]; then touch "$FIXTURE_TOMBSTONE" || exit 1; fi
       printf '{"test-fallback":%s}\n' "$(cat "$FIXTURE_QUERY_PAUSE.clock")" > "$FIXTURE_MARKS_READ"
@@ -442,6 +456,34 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     jsonFile(registration, { ...saved, lastCommand: 1 });
     expect(f.success(['files'])).toContain('main.ts');
     expect(JSON.parse(fs.readFileSync(registration, 'utf8')).lastCommand).toBeGreaterThan(1);
+  }, 60_000);
+
+  test('reads and maintains an overlay through a symlinked checkout data directory', () => {
+    const f = fixture();
+    const { repoDir, generations: [generation], overlay, registration } = prepared(f);
+    f.success(['init', '--yes', '--base', generation!]);
+    const args = ['query', 'sharedConsumerFixture', '--json'];
+    const ordinary = f.success(args);
+    expect(ordinary).toContain('sharedConsumerFixture');
+
+    const target = path.join(f.root, 'relocated-index');
+    fs.renameSync(f.index, target);
+    fs.symlinkSync(target, f.index, 'dir');
+    const linked = f.run(args);
+    expect.soft(linked.status, linked.stderr).toBe(0);
+    expect.soft(linked.stdout).toBe(ordinary);
+    expect.soft(f.run(['sync', '--quiet']).status).toBe(0);
+    expect(JSON.parse(fs.readFileSync(registration, 'utf8')).generation).toBe(generation);
+
+    const tombstones = path.join(repoDir, 'withdrawn');
+    fs.mkdirSync(tombstones);
+    fs.writeFileSync(path.join(tombstones, generation!), '');
+    const withdrawn = f.run(args);
+    expect.soft(withdrawn.status).toBe(1);
+    expect.soft(withdrawn.stderr).toContain('base-withdrawn:');
+    expect.soft(withdrawn.stdout).toBe('');
+    expect.soft(f.run(['uninit', '--force']).status).toBe(0);
+    expect(fs.existsSync(overlay)).toBe(false);
   }, 60_000);
 
   test('removes the checkout registration on uninit without consuming a prepare reservation', () => {
@@ -704,7 +746,13 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain('main.ts');
     expect.soft(result.stderr).toContain('fixture supplying index unavailable');
-    expect(f.log().slice(callsBeforeOutage)).toEqual([`marks --store ${f.consumer}`, `marks --store ${f.consumer}`]);
+    expect.soft(f.log().slice(callsBeforeOutage)).toEqual([`marks --store ${f.consumer}`, `marks --store ${f.consumer}`]);
+
+    jsonFile(observation, { [`v1/${repo}/repositories/12346`]: { [bucket]: Date.now() } });
+    const noReceipt = f.run(['files'], { FIXTURE_MARKS_NO_RECEIPT: '1' });
+    expect(noReceipt.status, noReceipt.stderr).toBe(0);
+    expect(noReceipt.stdout).toContain('main.ts');
+    expect(noReceipt.stderr).toContain('No fresh withdrawal observation');
   }, 60_000);
 
   test.each(['live', 'expired observation', 'fresh tombstone', 'fresh in-base mark', 'blocked output', 'impact warning', 'status withdrawal'])(
@@ -851,6 +899,27 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
       }
     }, 60_000,
   );
+
+  test('preserves completed exploration diagnostics when appending the new report fails partway', () => {
+    const f = fixture();
+    prepared(f);
+    f.success(['init', '--yes']);
+    const sidecar = path.join(f.root, 'diagnostics.jsonl');
+    const attempt = path.join(f.root, 'partial-sidecar-write');
+    const args = ['explore', 'Where is sharedConsumerFixture?'];
+    const env = { CODEGRAPH_EXPLORE_DEBUG: sidecar };
+    expect(f.success(args, env)).toContain('sharedConsumerFixture');
+    const existing = fs.readFileSync(sidecar, 'utf8');
+    expect(JSON.parse(existing).tool).toBe('codegraph_explore');
+    const failed = f.run(args, { ...env, FIXTURE_SIDECAR_PARTIAL_WRITE: attempt });
+    expect(failed.status, failed.stderr).toBe(0);
+    expect(failed.stdout).toContain('sharedConsumerFixture');
+    expect(fs.readFileSync(attempt, 'utf8')).toBe('partial write attempted');
+    expect(fs.readFileSync(sidecar, 'utf8')).toBe(existing);
+    f.success(args, env);
+    const records = fs.readFileSync(sidecar, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+    expect(records.map(record => record.tool)).toEqual(['codegraph_explore', 'codegraph_explore']);
+  }, 60_000);
 
   test('refuses a base opened by the legacy fallback after the source list changes', () => {
     const f = fixture();

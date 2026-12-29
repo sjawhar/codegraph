@@ -35,7 +35,7 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
     const replacing = existsOverlay(overlay);
     let previousGeneration: string | null = null;
     if (replacing) {
-      const opened = openSharedIndex(checkout, 'verify');
+      const opened = openSharedIndex(checkout, 'verify', overlay);
       const { status, connection } = opened;
       previousGeneration = status.generation;
       if (connection && !options.force && (!options.base || options.base === status.generation)) {
@@ -312,13 +312,13 @@ export function syncShared(checkout: SharedCheckout): string {
   const overlay = overlayPath(checkout);
   const local = path.dirname(overlay);
   if (!fs.existsSync(local)) {
-    const { status, connection } = openSharedIndex(checkout);
+    const { status, connection } = openSharedIndex(checkout, 'read', overlay);
     if (!connection) throw readFailure(status, checkout);
     connection.close();
   }
   ownedEntry(local, true);
   const unlock = holdLock(checkoutLockPath(overlay), 'wait-exclusive');
-  try { return syncOpened(checkout, overlay, openSharedIndex(checkout, 'verify')); } finally { unlock(); }
+  try { return syncOpened(checkout, overlay, openSharedIndex(checkout, 'verify', overlay)); } finally { unlock(); }
 }
 
 function syncOpened(checkout: SharedCheckout, overlay: string, { status, connection }: ReturnType<typeof openSharedIndex>, explicit = false): string {

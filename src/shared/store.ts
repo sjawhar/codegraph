@@ -94,7 +94,13 @@ export function readManifest(repoDir: string, generation: string): BaseManifest 
 }
 
 export function overlayPath(checkout: SharedCheckout): string {
-  return path.join(getCodeGraphDir(checkout.root), overlayName);
+  const directory = getCodeGraphDir(checkout.root);
+  try {
+    return path.join(fs.realpathSync.native(directory), overlayName);
+  } catch (error) {
+    if (!missing(error)) throw error;
+    return path.join(directory, overlayName);
+  }
 }
 
 export function checkoutLockPath(overlay: string): string {
@@ -124,6 +130,28 @@ function supplyingReceiptKey(checkout: SharedCheckout, generation: string): stri
   return receiptKey;
 }
 
+function readMarksObservation(filename: string, receiptKey: string | undefined, bucket: string): unknown {
+  try {
+    ownedEntry(filename);
+    const marks: Record<string, unknown> | null = JSON.parse(fs.readFileSync(filename, 'utf8'));
+    const observations = receiptKey === undefined
+      ? (process.env.CODEGRAPH_BASES_BUCKETS ? undefined : marks)
+      : marks?.[receiptKey];
+    if (observations && typeof observations === 'object' && Object.hasOwn(observations, bucket)) {
+      return (observations as Record<string, unknown>)[bucket];
+    }
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+  return undefined;
+}
+
+function hasFreshObservation(observedAt: unknown): boolean {
+  const now = Date.now();
+  return typeof observedAt === 'number' && Number.isSafeInteger(observedAt) &&
+    observedAt > 0 && observedAt <= now && now - observedAt < 60 * 60 * 1_000;
+}
+
 export function refreshBaseMarks(checkout: SharedCheckout, generation: string): void {
   const baseDir = generationDirectory(checkout.repoDir, generation);
   checkWithdrawalMarker(path.join(checkout.repoDir, 'withdrawn', generation), generation);
@@ -137,24 +165,12 @@ export function refreshBaseMarks(checkout: SharedCheckout, generation: string): 
     if (missing(error)) return;
     throw error;
   }
-  let marks: Record<string, unknown> | undefined;
   const filename = path.join(checkout.store, 'marks-read');
-  try {
-    ownedEntry(filename);
-    marks = JSON.parse(fs.readFileSync(filename, 'utf8'));
-  } catch (error) {
-    if (!missing(error)) throw error;
-  }
   const receiptKey = supplyingReceiptKey(checkout, generation);
-  const observations = receiptKey === undefined
-    ? (process.env.CODEGRAPH_BASES_BUCKETS ? undefined : marks)
-    : marks?.[receiptKey];
-  const lastRead = observations && typeof observations === 'object' && Object.hasOwn(observations, bucket)
-    ? (observations as Record<string, unknown>)[bucket] : undefined;
-  const now = Date.now();
-  if (typeof lastRead !== 'number' || !Number.isSafeInteger(lastRead) || lastRead <= 0 ||
-      lastRead > now || now - lastRead >= 60 * 60 * 1_000) {
-    runConsumerCommand('marks', '--store', checkout.consumerRoot);
+  if (hasFreshObservation(readMarksObservation(filename, receiptKey, bucket))) return;
+  if (runConsumerCommand('marks', '--store', checkout.consumerRoot) &&
+      !hasFreshObservation(readMarksObservation(filename, receiptKey, bucket))) {
+    console.error(`No fresh withdrawal observation for base ${generation} from ${bucket}. Using held marks.`);
   }
 }
 
@@ -238,10 +254,10 @@ function withoutOverlay(checkout: SharedCheckout, status: SharedIndex): { status
 export function openSharedIndex(
   checkout: SharedCheckout,
   purpose: 'read' | 'verify' = 'read',
+  overlay = overlayPath(checkout),
 ): { status: SharedIndex; connection: DatabaseConnection | null } {
   const { repoDir, store, repository: { repo } } = checkout;
   const status: SharedIndex = { mode: 'shared', repo, store, engine: engineHash, generation: null, differences: null, state: 'base-missing' };
-  const overlay = overlayPath(checkout);
   let unlock: (() => void) | undefined;
   let connection: DatabaseConnection | undefined;
   try {
