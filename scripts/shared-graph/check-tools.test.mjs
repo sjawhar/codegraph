@@ -3,6 +3,7 @@
 // elsewhere means the instrument could have failed.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -523,6 +524,60 @@ test('preload records bytes from a descriptor only after a complete read', () =>
   assert.equal(records.find(({ op, fileId }) => op === 'readFileSync' && fileId === opens[2].fileId)?.sha256, sha256);
 });
 
+test('the read audit rejects a real same-path prefix of a changed tracked file', () => {
+  const dir = cell();
+  const file = join(dir, 'seed.txt');
+  writeFileSync(file, 'seed');
+  const sha256 = createHash('sha256').update(readFileSync(file)).digest('hex');
+  const snapshot = { files: { 'seed.txt': sha256 } };
+  const audit = (mode = 'unchanged') => {
+    const program = `
+      const fs = require('node:fs');
+      const file = process.argv[1];
+      const fd = fs.openSync(file, 'r');
+      fs.fstatSync(fd);
+      const buffer = Buffer.alloc(4);
+      if (fs.readSync(fd, buffer, 0, buffer.length, null) !== 4 || buffer.toString() !== 'seed') {
+        throw new Error('the control did not read the expected prefix');
+      }
+      if (process.argv[2] === 'changed-time') fs.utimesSync(file, 0, 0);
+      fs.fstatSync(fd);
+      fs.closeSync(fd);
+    `;
+    const result = spawnSync(process.execPath, ['--require', faults, '-e', program, file, mode], {
+      env: { ...process.env, CODEGRAPH_FAULT_PLAN: JSON.stringify({ mode: 'inventory', dir }) }, encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return lines(join(dir, `faults.${result.pid}.jsonl`)).filter((record) => record.path === file);
+  };
+  const check = inventory => auditReads({ root: dir, snapshot, inventory, trace: [], manifest: [], subjectWithoutTrace: true });
+
+  writeFileSync(file, 'seed-extra');
+  const incomplete = audit();
+  const prefix = incomplete.find(({ op }) => op === 'readSync');
+  assert.equal(prefix?.chunkSha256, sha256);
+  assert(!incomplete.some(({ kind }) => kind === 'content'));
+  assert.throws(() => check(incomplete), (error) =>
+    isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'seed.txt');
+
+  writeFileSync(file, 'seed');
+  const complete = audit();
+  const receipt = complete.find(({ kind }) => kind === 'content');
+  assert.equal(receipt?.completion, 'stable-stat');
+  assert.equal(receipt?.sha256, sha256);
+  assert.equal(check(complete).result, 'pass');
+
+  const changed = audit('changed-time');
+  const [before, after] = changed.filter(({ op }) => op === 'fstatSync').map(({ stat }) => stat);
+  assert.equal(before.ino, after.ino);
+  assert.equal(before.dev, after.dev);
+  assert.equal(before.size, after.size);
+  assert.notEqual(before.mtimeMs, after.mtimeMs);
+  assert(!changed.some(({ kind }) => kind === 'content'));
+  assert.throws(() => check(changed), (error) =>
+    isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'seed.txt');
+});
+
 function auditFixture() {
   const root = '/checkout';
   const snapshot = { files: { 'src/a.ts': 'aa', 'Cargo.toml': 'cc' } };
@@ -603,6 +658,32 @@ test('a same-digest witness for another derivation or package cannot cover a nes
   assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'members');
   fixture.manifest[1].op = { packageName: '@scope/one', op: 'derived', path: '.', profile: 'resolver', name: 'package-location' };
   assert.equal(auditReads(fixture).result, 'pass');
+});
+
+test('the read audit can witness a prefix only in its exact bounded scope', () => {
+  const fixture = auditFixture();
+  const operation = { op: 'readText', path: 'src/a.ts', profile: 'resolver', maxBytes: 4 };
+  const trace = { ...operation, pid: 1, thread: 0, seq: 9, digest: 'bounded', bytesDigest: 'aa', recorded: true };
+  fixture.trace.push(trace);
+  fixture.manifest.push({ op: operation, digest: trace.digest });
+  const open = { ...fixture.inventory[0], op: 'openSync', fileId: 1, fd: 12, sha256: undefined, inputSeq: 9 };
+  const stat = { ...open, op: 'fstatSync' };
+  const read = { ...open, op: 'readSync', readIndex: 1, position: 0, bytesRead: 4, chunkSha256: 'aa' };
+  fixture.inventory.splice(0, 1, open, stat, read);
+  assert.deepEqual(auditReads(fixture).categories, { tracked: 1, traced: 4, nested: 2, allowed: 0 });
+  const reject = () => assert.throws(() => auditReads(fixture), (error) =>
+    isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'src/a.ts');
+
+  for (const wrongScope of [undefined, 8]) {
+    read.inputSeq = wrongScope;
+    reject();
+  }
+  read.inputSeq = 9;
+  for (const maxBytes of [undefined, 3]) {
+    trace.maxBytes = maxBytes;
+    operation.maxBytes = maxBytes;
+    reject();
+  }
 });
 
 test('the read audit ties bounded bytes to the same open and through the recorded EOF', () => {

@@ -279,17 +279,45 @@ function installPlan(plan) {
     bounded.hash ??= createHash('sha256');
     if (!chunk) {
       file.bounded = undefined;
-      return bounded.hash.digest('hex');
+      return { op: call.op, throughReadIndex: call.readIndex, sha256: bounded.hash.digest('hex'), completion: 'eof' };
     }
     bounded.hash.update(chunk);
     bounded.nextPosition += count;
     return undefined;
   }
 
-  function writeContent(call, sha256) {
-    if (sha256 === undefined) return;
-    const { op, path, fd, fileId, readIndex, window, route, publish, inputSeq } = call;
-    write({ kind: 'content', op, path, fd, fileId, throughReadIndex: readIndex, sha256, window, route, publish, inputSeq });
+  function statDigest(file, call, stats, readOp, bracketed = true) {
+    if (!stats?.isFile()) {
+      forgetReadPosition(file);
+      return undefined;
+    }
+    const { dev, ino, size, mtimeMs, ctimeMs } = stats;
+    const bounded = file.bounded;
+    if (![dev, ino, size].every(Number.isSafeInteger) || size < 0 ||
+        !Number.isFinite(mtimeMs) || !Number.isFinite(ctimeMs)) {
+      if (bounded) bounded.before = undefined;
+      return undefined;
+    }
+    const observed = call.stat = { dev, ino, size, mtimeMs, ctimeMs };
+    if (!bounded) return undefined;
+    const before = bounded.before;
+    if (!bracketed || !before || before.dev !== dev || before.ino !== ino || before.size !== size ||
+        before.mtimeMs !== mtimeMs || before.ctimeMs !== ctimeMs) {
+      // The first stat must precede the first read. A later stat cannot
+      // establish what the file size was when a prefix was consumed.
+      bounded.before = bracketed && file.readIndex === 0 ? observed : undefined;
+      return undefined;
+    }
+    if (bounded.nextPosition !== size) return undefined;
+    bounded.before = undefined;
+    const sha256 = (bounded.hash?.copy() ?? createHash('sha256')).digest('hex');
+    return { op: readOp, throughReadIndex: file.readIndex, sha256, completion: 'stable-stat' };
+  }
+
+  function writeContent(call, receipt) {
+    if (!receipt) return;
+    const { path, fd, fileId, window, route, publish, inputSeq } = call;
+    write({ kind: 'content', path, fd, fileId, window, route, publish, inputSeq, ...receipt });
   }
 
   // Each call is decided before it runs: count, maybe pause, maybe fail, and
@@ -343,7 +371,8 @@ function installPlan(plan) {
     } else if (call.fd !== undefined && call.op !== 'openSync') {
       // A descriptor readFileSync starts at the current file position.
       if (call.op === 'readFileSync' && file?.cursor !== 0) value = undefined;
-      if (file && (call.op !== 'fstatSync' || threw || !value?.isFile())) forgetReadPosition(file);
+      if (file && call.op === 'fstatSync') content = statDigest(file, call, threw ? undefined : value, 'readSync');
+      else if (file) forgetReadPosition(file);
     }
     finish(entry, threw, value);
     writeContent(call, content);
@@ -422,6 +451,8 @@ function installPlan(plan) {
         const entry = enter(`FileHandle.${name}`, { path: file.path, fd, fileId: file.fileId });
         if (!entry) return method.apply(this, args);
         const { call } = entry;
+        const readsAtEntry = file.readIndex;
+        const statBetweenReads = name === 'stat' && pendingReads === 0;
         if (name === 'read') {
           call.readIndex = ++file.readIndex;
           if (++pendingReads > 1) overlappingReads = true;
@@ -436,7 +467,10 @@ function installPlan(plan) {
             } else {
               content = boundedDigest(file, call, value.bytesRead, args);
             }
-          } else if (name === 'close' || threw || !value?.isFile()) {
+          } else if (name === 'stat') {
+            const bracketed = statBetweenReads && pendingReads === 0 && readsAtEntry === file.readIndex;
+            content = statDigest(file, call, threw ? undefined : value, 'FileHandle.read', bracketed);
+          } else {
             forgetReadPosition(file);
           }
           finish(entry, threw);

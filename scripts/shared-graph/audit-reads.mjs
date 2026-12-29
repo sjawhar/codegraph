@@ -112,7 +112,7 @@ export function auditReads({
   const fileKey = (record) => JSON.stringify([record.pid, readerThread(record), record.fileId, record.path]);
   const fullReads = new Map();
   const boundedReads = new Map();
-  const initialReads = new Map();
+  const scopedPrefixes = new Map();
   for (const record of inventory) {
     if (record.fileId === undefined) continue;
     const key = fileKey(record);
@@ -122,20 +122,28 @@ export function auditReads({
     } else if (record.kind === 'call' && !record.threw) {
       if (baseOp(record.op) === 'readFile' && typeof record.sha256 === 'string') fullReads.set(key, record.sha256);
       if (baseOp(record.op) === 'read' && record.readIndex === 1 && record.position === 0 &&
-          typeof record.chunkSha256 === 'string') initialReads.set(key, record.chunkSha256);
+          Number.isSafeInteger(record.inputSeq) && Number.isSafeInteger(record.bytesRead) && record.bytesRead > 0 &&
+          typeof record.chunkSha256 === 'string') scopedPrefixes.set(key, record);
     }
   }
 
-  function bytesObserved(record, op) {
+  function completeBytes(record, op) {
     if (record.threw || record.fileId === undefined) return record.sha256;
     const key = fileKey(record);
     const receipt = boundedReads.get(key);
     if (op === 'read') {
-      return receipt && Number.isSafeInteger(record.readIndex) && record.readIndex <= receipt.throughReadIndex
-        ? receipt.sha256 : record.position === 0 ? record.chunkSha256 : undefined;
+      return receipt && Number.isSafeInteger(record.readIndex) && record.readIndex > 0 &&
+        record.readIndex <= receipt.throughReadIndex ? receipt.sha256 : undefined;
     }
-    if (op === 'open' || op === 'fstat') return fullReads.get(key) ?? receipt?.sha256 ?? initialReads.get(key);
+    if (op === 'open' || op === 'fstat') return fullReads.get(key) ?? receipt?.sha256;
     return record.sha256;
+  }
+
+  function witnessedPrefix(record, op) {
+    if (record.threw || !Number.isSafeInteger(record.inputSeq) || record.fileId === undefined ||
+        (op !== 'open' && op !== 'fstat' && !(op === 'read' && record.readIndex === 1))) return undefined;
+    const prefix = scopedPrefixes.get(fileKey(record));
+    return prefix?.inputSeq === record.inputSeq ? prefix : undefined;
   }
 
   const categories = { tracked: 0, traced: 0, nested: 0, allowed: 0 };
@@ -147,8 +155,9 @@ export function auditReads({
     if (record.kind !== 'call') continue;
     if (record.op.startsWith('child_process.')) { ignored.git++; continue; }
     const op = baseOp(record.op);
-    const observed = bytesObserved(record, op);
-    const kind = op === 'fstat' && observed !== undefined ? 'content' : READ_OPS.get(op);
+    const observed = completeBytes(record, op);
+    const prefix = observed === undefined ? witnessedPrefix(record, op) : undefined;
+    const kind = op === 'fstat' && (observed !== undefined || prefix) ? 'content' : READ_OPS.get(op);
     if (kind === undefined) { ignored.writes++; continue; }
     if (typeof record.path !== 'string') { ignored.fd++; continue; }
     const rel = relative(absoluteRoot, record.path);
@@ -181,9 +190,14 @@ export function auditReads({
         return op === 'realpath' && (entry.op === 'realpath' ||
           (scoped && entry.profile === 'detection' && ['readText', 'kind', 'list'].includes(entry.op)));
       }
-      return TRACE_OPS[kind].has(entry.op) && (kind !== 'content' || (observed === undefined
-        ? record.threw === true && entry.bytesDigest === undefined
-        : entry.bytesDigest === observed));
+      if (!TRACE_OPS[kind].has(entry.op)) return false;
+      if (kind !== 'content') return true;
+      if (observed !== undefined) return entry.bytesDigest === observed;
+      if (record.threw) return entry.bytesDigest === undefined;
+      // A prefix can match the exact bounded operation that delivered it.
+      // It cannot establish the bytes of the tracked file.
+      return prefix !== undefined && Number.isSafeInteger(entry.maxBytes) &&
+        entry.maxBytes >= prefix.bytesRead && entry.bytesDigest === prefix.chunkSha256;
     });
     if (matches.some((entry) => entry.parent == null && witnessed(entry))) {
       categories.traced++;
