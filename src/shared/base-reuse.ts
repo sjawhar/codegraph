@@ -1,0 +1,63 @@
+import type { QueryBuilder } from '../db/queries';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { hashContent, type ExtractionSelection } from '../extraction';
+import { attachImmutableBase } from './attachment';
+import { BaseInvariantError } from './base-invariants';
+import { baseRawRows, columns, EXTRACTION_CONTEXT } from './replay-facts';
+import type { CheckoutDelta } from './snapshot';
+import { engineId, META, type BaseManifest } from './store';
+
+export function reuseBaseExtraction(
+  db: SqliteDatabase, queries: QueryBuilder, filename: string, parent: BaseManifest, delta: CheckoutDelta,
+): { selection: ExtractionSelection; close: () => void } {
+  attachImmutableBase(db, filename);
+  const close = () => db.exec('DETACH DATABASE base');
+  try {
+    const identity = new Map(db.prepare('SELECT key, value FROM base.project_metadata WHERE key IN (?, ?, ?)')
+      .all(META.repo, META.generation, META.engine).map(({ key, value }) => [key, value]));
+    if (identity.get(META.repo) !== parent.repo || identity.get(META.generation) !== parent.generation ||
+        identity.get(META.engine) !== engineId) throw new Error('Parent database does not match its manifest');
+
+    const changed = new Set(delta.changed);
+    const retained = new Map(parent.files.map(file => [file.path, file]));
+    const before = baseRawRows(db, 'nodes', 'n.file_path = ?');
+    const nodeIds = `SELECT id FROM (${before})`;
+    const copy = (table: string, rows: string, order: string) => {
+      const fields = columns(db, table).filter(name => table === 'nodes' || name !== 'id').join(', ');
+      return db.prepare(`INSERT INTO main.${table} (${fields}) SELECT ${fields} FROM (${rows}) ORDER BY ${order}`);
+    };
+    const nodes = copy('nodes', before, 'raw_order');
+    const edges = copy('edges', baseRawRows(db, 'edges', `n.source IN (${nodeIds})`), 'raw_order');
+    const members = copy('object_members', baseRawRows(db, 'object_members', `n.owner IN (${nodeIds})`), 'raw_order');
+    const refs = copy('unresolved_refs', 'SELECT * FROM base.raw_unresolved_refs WHERE file_path = ?', 'id');
+    const files = db.prepare(`INSERT INTO main.files
+      (path, content_hash, language, size, modified_at, indexed_at, node_count, errors, generated)
+      SELECT path, content_hash, language, ?, ?, ?, node_count, errors, generated FROM base.files WHERE path = ?`);
+    const original = db.prepare(`SELECT f.size, f.content_hash, f.language, f.node_count
+      FROM base.files f JOIN base.${EXTRACTION_CONTEXT} c ON c.path = f.path WHERE f.path = ?`);
+    const lastNode = db.prepare('SELECT coalesce(max(rowid), 0) AS last FROM main.nodes');
+    const names = db.prepare("SELECT DISTINCT name FROM main.nodes WHERE rowid > ? AND kind NOT IN ('file', 'import')");
+
+    const selection: ExtractionSelection = {
+      reuseFile(file, language, stats, content) {
+        const prior = retained.get(file);
+        if (!prior || (changed.has(file) && hashContent(content) !== prior.contentHash)) return undefined;
+        return db.transaction(() => {
+          const saved = original.get(file);
+          if (!saved || saved.size !== prior.size || saved.language !== language || saved.content_hash !== prior.contentHash) {
+            throw new BaseInvariantError('raw_facts', `Parent extraction facts do not match ${file}`);
+          }
+          const previousRow = lastNode.get().last;
+          nodes.run(file, file);
+          const { changes } = edges.run(file, file, file, file);
+          members.run(file, file, file, file);
+          refs.run(file);
+          files.run(stats.size, stats.mtimeMs, Date.now(), file);
+          queries.insertNameSegmentsBatch(names.all(previousRow).map(({ name }) => name));
+          return { nodes: saved.node_count, edges: changes };
+        });
+      },
+    };
+    return { selection, close };
+  } catch (error) { close(); throw error; }
+}

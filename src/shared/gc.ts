@@ -1,0 +1,80 @@
+import { createHash, randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { absoluteSetting, readSharedConfig, validRepo } from './config';
+import { fsyncPath, missing, ownedEntry, tryHoldExistingLease } from './files';
+import { generationDirectory, generationName, newest } from './store';
+
+const RECENT_MS = 7 * 24 * 60 * 60 * 1000;
+const REMOVED_GENERATION = /^\.deleting-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function isOwnedEntry(filename: string, directory = false): boolean {
+  try { ownedEntry(filename, directory); return true; }
+  catch (error) { if (missing(error)) return false; throw error; }
+}
+
+function hasRecentRegistration(repoDir: string, generation: string): boolean {
+  const registry = path.join(repoDir, 'overlays');
+  if (!isOwnedEntry(registry, true)) return false;
+  const cutoff = Date.now() - RECENT_MS;
+  let generationEngine: string | undefined;
+  for (const name of fs.readdirSync(registry)) {
+    if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
+    const filename = path.join(registry, name);
+    try {
+      ownedEntry(filename);
+      const entry = JSON.parse(fs.readFileSync(filename, 'utf8'));
+      if (entry?.generation === generation && typeof entry.checkout === 'string' && path.isAbsolute(entry.checkout) &&
+          Number.isSafeInteger(entry.lastCommand) && entry.lastCommand >= cutoff) {
+        if (generationEngine === undefined) {
+          const manifestPath = path.join(generationDirectory(repoDir, generation), 'manifest.json');
+          ownedEntry(manifestPath);
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          if (manifest?.generation !== generation || !manifest.engine || typeof manifest.engine !== 'object') {
+            throw new Error(`Invalid base engine in manifest for ${generation}`);
+          }
+          generationEngine = createHash('sha256').update(JSON.stringify(manifest.engine)).digest('hex');
+        }
+        if (entry.engine === generationEngine) return true;
+      }
+    } catch (error) { if (!missing(error)) throw error; }
+  }
+  return false;
+}
+
+export function gcBases(repo: string): void {
+  if (!validRepo(repo)) throw new Error(`Invalid configured repository: ${repo}`);
+  const store = process.env.CODEGRAPH_SHARED_DIR || readSharedConfig()?.store;
+  if (!store) throw new Error('No CodeGraph shared store is configured');
+  let repoDir = absoluteSetting(store);
+  if (!isOwnedEntry(repoDir, true)) return;
+  for (const segment of repo.split('/')) {
+    repoDir = path.join(repoDir, segment);
+    if (!isOwnedEntry(repoDir, true)) return;
+  }
+  const bases = path.join(repoDir, 'bases');
+  if (!isOwnedEntry(bases, true)) return;
+  for (const name of fs.readdirSync(bases)) {
+    const directory = path.join(bases, name);
+    if (REMOVED_GENERATION.test(name) && isOwnedEntry(directory, true)) {
+      fs.rmSync(directory, { recursive: true, force: true });
+      continue;
+    }
+    if (!generationName(name) || !isOwnedEntry(directory, true)) continue;
+    let release: (() => void) | undefined;
+    try { release = tryHoldExistingLease(path.join(directory, 'lease')); }
+    catch (error) { if (missing(error)) continue; throw error; }
+    if (!release) continue;
+    try {
+      const withdrawn = isOwnedEntry(path.join(directory, 'withdrawn'));
+      // Publish and register under shared leases. Recheck after locking so that
+      // a writer which just released its lease can still keep this generation.
+      if (!withdrawn && (newest(repoDir) === name || hasRecentRegistration(repoDir, name))) continue;
+      const removed = path.join(bases, `.deleting-${randomUUID()}`);
+      fs.renameSync(directory, removed);
+      fsyncPath(bases);
+      fs.rmSync(removed, { recursive: true, force: true });
+      fsyncPath(bases);
+    } finally { release(); }
+  }
+}

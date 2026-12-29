@@ -19,6 +19,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### New Features
 
 - Configured repositories share a read-only CodeGraph index across clones and worktrees, with each checkout storing only its own graph changes.
+- Build a shared base at a specific commit with `codegraph base build --commit` and advance it with `codegraph base update`, which reuses extraction for unchanged files.
+- Use `codegraph base gc` to reclaim space from unused shared bases while active readers keep their generations.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.

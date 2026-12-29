@@ -1,0 +1,126 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { isMainThread } = require('node:worker_threads');
+
+const {
+  BASE_TEST_BASES: bases, BASE_TEST_FAULT: fault, BASE_TEST_FAULT_REPORT: faultReport,
+  BASE_TEST_PARENT: parent, BASE_TEST_LEASE_REPORT: leaseReport,
+  BASE_TEST_REGISTRATION: registration,
+  BASE_TEST_IO_REPORT: ioReport, BASE_TEST_IO_UNAVAILABLE: unavailable,
+  BASE_TEST_SOURCE_EDIT: sourceEdit,
+  CODEGRAPH_TRACE_SHARED_PHASES: phases,
+} = process.env;
+
+if (isMainThread && sourceEdit) {
+  const mkdtemp = fs.mkdtempSync;
+  fs.mkdtempSync = function (prefix, ...args) {
+    if (path.dirname(prefix) === bases && path.basename(prefix) === '.building-') {
+      fs.appendFileSync(sourceEdit, 'export const concurrentFixtureEdit = 1;\n');
+    }
+    return mkdtemp.call(this, prefix, ...args);
+  };
+}
+
+function recordLease() {
+  const lease = path.join(parent, 'lease');
+  const shared = spawnSync('flock', ['-sn', lease, 'true'], { stdio: 'ignore' }).status;
+  const exclusive = spawnSync('flock', ['-xn', lease, 'true'], { stdio: 'ignore' }).status;
+  fs.writeFileSync(leaseReport, JSON.stringify({ shared, exclusive }), { flag: 'wx' });
+}
+
+if (isMainThread && registration) {
+  // Source builds omit the bundled scorer. Status reads metadata and counts.
+  const load = DatabaseSync.prototype.loadExtension;
+  DatabaseSync.prototype.loadExtension = function (filename, ...args) {
+    if (path.basename(filename) !== 'codegraph-fts-scorer.so') return load.call(this, filename, ...args);
+  };
+  const rename = fs.renameSync;
+  fs.renameSync = function (from, to) {
+    if (to === registration) recordLease();
+    return rename.call(this, from, to);
+  };
+}
+
+if (isMainThread && (parent || ioReport)) {
+  const read = fs.readFileSync;
+  const observations = [];
+  let checkedLease = false;
+  fs.readFileSync = function (filename, ...args) {
+    if (parent && !registration && !checkedLease && filename === path.join(parent, 'manifest.json')) {
+      checkedLease = true;
+      recordLease();
+    }
+    if (ioReport && (filename === '/proc/self/io' || filename === `/proc/${process.pid}/io`)) {
+      if (unavailable) {
+        observations.push(null);
+        throw Object.assign(new Error('process I/O counters unavailable'), { code: 'ENOENT' });
+      }
+      const result = read.call(this, filename, ...args);
+      const match = /^write_bytes:\s+(\d+)$/m.exec(String(result));
+      assert(match, 'Linux procfs returned no write_bytes counter');
+      observations.push(Number(match[1]));
+      return result;
+    }
+    return read.call(this, filename, ...args);
+  };
+  if (ioReport) process.once('exit', () => fs.writeFileSync(ioReport, JSON.stringify(observations)));
+}
+
+if (isMainThread && fault) {
+  const append = fs.appendFileSync;
+  fs.appendFileSync = function (filename, data, ...args) {
+    if (filename === phases && JSON.parse(String(data)).phase === 'base-materialize') {
+      const stages = fs.readdirSync(bases).filter(name => name.startsWith('.building-'));
+      assert.equal(stages.length, 1);
+      const candidate = path.join(bases, stages[0], 'codegraph.db');
+      assert(fs.statSync(candidate).mode & 0o200, 'candidate was already sealed');
+      const db = new DatabaseSync(candidate, { enableForeignKeyConstraints: false });
+      try { corrupt(db); } finally { db.close(); }
+      fs.writeFileSync(faultReport, fault, { flag: 'wx' });
+    }
+    return append.call(this, filename, data, ...args);
+  };
+}
+
+function corrupt(db) {
+  const quickCheck = () => db.prepare('PRAGMA quick_check').get().quick_check;
+  assert.equal(quickCheck(), 'ok');
+  switch (fault) {
+    case 'quick_check':
+      db.exec(`CREATE TABLE fixture_check (value INTEGER CHECK (value = 0));
+        PRAGMA ignore_check_constraints = ON;
+        INSERT INTO fixture_check VALUES (1);
+        PRAGMA ignore_check_constraints = OFF`);
+      assert.match(quickCheck(), /CHECK constraint failed in fixture_check/);
+      return;
+    case 'edge':
+      assert.equal(db.prepare(`UPDATE edges SET target = 'missing-fixture-node'
+        WHERE id = (SELECT min(id) FROM edges)`).run().changes, 1);
+      assert(db.prepare("SELECT 1 FROM pragma_foreign_key_check('edges')").get());
+      break;
+    case 'fts': {
+      const integrity = "INSERT INTO nodes_fts(nodes_fts, rank) VALUES ('integrity-check', 1)";
+      db.exec(integrity);
+      const columns = 'rowid, id, name, qualified_name, docstring, signature';
+      const remove = db.prepare(`INSERT INTO nodes_fts(nodes_fts, ${columns})
+        SELECT 'delete', ${columns} FROM nodes WHERE name = 'caller' AND kind = 'function'`);
+      const replace = db.prepare(`INSERT INTO nodes_fts(${columns})
+        SELECT rowid, id, 'ftsfixturesentinel', qualified_name, docstring, signature
+        FROM nodes WHERE name = 'caller' AND kind = 'function'`);
+      assert.equal(remove.run().changes, 1);
+      assert.equal(replace.run().changes, 1);
+      assert(db.prepare("SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH 'ftsfixturesentinel'").get());
+      assert.throws(() => db.exec(integrity));
+      break;
+    }
+    case 'files':
+      assert.equal(db.prepare("UPDATE files SET content_hash = 'incorrect' WHERE path = 'caller.ts'").run().changes, 1);
+      break;
+    default:
+      assert.fail(`unknown fault ${fault}`);
+  }
+  assert.equal(quickCheck(), 'ok');
+}

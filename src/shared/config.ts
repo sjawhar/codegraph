@@ -47,12 +47,12 @@ export function normalizeOrigin(origin: string): string | null {
   return validRepo(repo) ? repo : null;
 }
 
-function validRepo(repo: string): boolean {
+export function validRepo(repo: string): boolean {
   return /^[a-z0-9][a-z0-9.-]*\/[\w.-]+\/[\w.-]+$/.test(repo) &&
     repo.split('/').every((segment) => segment !== '.' && segment !== '..');
 }
 
-function absoluteSetting(value: string): string {
+export function absoluteSetting(value: string): string {
   const resolved = value.startsWith('~/') ? path.join(homedir(), value.slice(2)) : value;
   if (!path.isAbsolute(resolved)) throw new Error('CodeGraph shared paths must be absolute');
   return path.normalize(resolved);

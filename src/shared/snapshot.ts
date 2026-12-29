@@ -58,7 +58,9 @@ export interface CheckoutDelta {
   inputDifferences: InputDifference[];
 }
 
-export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta {
+export function compareSnapshot(
+  root: string, base: CheckoutBase, source: 'checkout' | 'commit' = 'checkout', priorTextRead?: PriorTextRead,
+): CheckoutDelta {
   if (!/^(?:[\da-f]{40}|[\da-f]{64})$/.test(base.commit)) {
     throw new SharedIndexError('incompatible', 'Invalid shared base commit');
   }
@@ -73,7 +75,7 @@ export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta
   let current: Snapshot;
   let candidates: Map<string, boolean>;
   try {
-    current = readSnapshot(root, indexed);
+    current = readSnapshot(root, indexed, source, priorTextRead);
     candidates = trackedCandidates(root, base, current.blobs);
   } finally {
     if (noLazyFetch === undefined) delete process.env.GIT_NO_LAZY_FETCH;
@@ -196,13 +198,16 @@ const SNAPSHOT_READ_SIZE = 128 * 1024;
 /** A read required by discovery before the snapshot knows which files it owns. */
 type PriorTextRead = { path: string; bytes: Buffer | null };
 
-export function snapshot(root: string, priorTextRead?: PriorTextRead): Snapshot {
-  return readSnapshot(root, undefined, priorTextRead);
+export function snapshot(root: string, source: 'checkout' | 'commit' = 'checkout', priorTextRead?: PriorTextRead): Snapshot {
+  return readSnapshot(root, undefined, source, priorTextRead);
 }
 
-function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead?: PriorTextRead): Snapshot {
+function readSnapshot(
+  root: string, indexed: Map<string, number> | undefined, source: 'checkout' | 'commit', priorTextRead?: PriorTextRead,
+): Snapshot {
   const entries = new Map<string, string>();
   const blobs = new Map<string, string>();
+  const links: string[] = [];
   for (const row of git(root, ['ls-files', '--stage', '-z']).split('\0')) {
     if (!row) continue;
     const tab = row.indexOf('\t');
@@ -218,10 +223,19 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
     } else {
       entries.set(file, 'file');
       blobs.set(file, oid);
+      if (mode === '120000') links.push(file);
     }
   }
-  for (const file of git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0')) {
-    if (file && !file.endsWith('/') && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
+  const commit = source === 'commit' ? { root: fs.realpathSync(root), blobs } : undefined;
+  if (commit) {
+    for (const file of links) {
+      try { commitSourcePath(commit.root, file, commit.blobs); }
+      catch (error) { if (!isMissingPathError(error)) throw error; }
+    }
+  } else {
+    for (const file of git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0')) {
+      if (file && !file.endsWith('/') && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
+    }
   }
   const skipStats: ScanSkipStats | undefined = indexed && { unsupportedByExtension: new Map() };
   let manifestEvidence: ManifestEvidence | undefined;
@@ -229,7 +243,11 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
     ? evidence => { manifestEvidence = evidence; }
     : undefined);
   const scope = new Set(sourcePaths);
-  for (const file of scope) if (!entries.has(file)) entries.set(file, 'file');
+  for (const file of scope) {
+    if (entries.has(file)) continue;
+    if (commit) throw new Error(`Base source is outside the committed file set: ${file}`);
+    entries.set(file, 'file');
+  }
 
   const buffer = Buffer.allocUnsafe(SNAPSHOT_READ_SIZE);
   const inputs: InputFile[] = [];
@@ -237,7 +255,7 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
   for (const file of [...entries.keys()].sort()) {
     const kind = entries.get(file)!;
     const priorBytes = priorTextRead?.path === file ? priorTextRead.bytes : undefined;
-    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, priorBytes)]);
+    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, commit, priorBytes)]);
     if (kind === 'file') paths.push(file);
   }
   // A filesystem fallback has no Git evidence. Replay can still scan normally.
@@ -259,9 +277,19 @@ function confirmSnapshotText(
   return digest;
 }
 
+function commitSourcePath(root: string, file: string, blobs: ReadonlyMap<string, string>): string {
+  const resolved = fs.realpathSync(path.join(root, file));
+  const relative = path.relative(root, resolved);
+  if (escapesRoot(relative)) throw new Error(`Base source link points outside the checkout: ${file}`);
+  if (fs.statSync(resolved).isFile() && !blobs.has(relative.split(path.sep).join('/'))) {
+    throw new Error(`Base source link points to an untracked file: ${file}`);
+  }
+  return resolved;
+}
+
 function hashEntry(
   root: string, file: string, kind: string, indexed: boolean, buffer: Buffer, indexedFiles?: Map<string, number>,
-  expectedSize?: number, priorBytes?: Buffer | null,
+  expectedSize?: number, commit?: { root: string; blobs: ReadonlyMap<string, string> }, priorBytes?: Buffer | null,
 ): string {
   if (kind !== 'file') {
     return confirmSnapshotText(file, fileDigest(indexed).update(`${kind}\0`).digest('hex'), priorBytes, indexed);
@@ -274,7 +302,7 @@ function hashEntry(
     stat = fs.lstatSync(filename);
     if (stat.isSymbolicLink()) {
       link = fs.readlinkSync(filename, { encoding: 'buffer' });
-      sourcePath = fs.realpathSync(filename);
+      sourcePath = commit ? commitSourcePath(commit.root, file, commit.blobs) : fs.realpathSync(filename);
       stat = fs.lstatSync(sourcePath);
       if (stat.isDirectory()) {
         const relative = path.relative(root, sourcePath);

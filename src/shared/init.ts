@@ -13,10 +13,11 @@ import { reportVerificationWindow, startSharedPhase } from './phases';
 import { replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
+import { registerOverlay } from './registry';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
-  overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
+import { beginVerification, clearRefusalMarker, endVerification, engineHash, engineId, generationDirectory, openSharedIndex,
+  META, newest, overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
   SharedIndexError, type BaseManifest } from './store';
 import { inputOperationKey, isInputWitness, type InputWitness } from './witnesses';
 
@@ -61,6 +62,7 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
     try {
       makeGitignoreLocalOnly(checkout.root);
       await publishOverlay(checkout, overlay, base, prepared);
+      registerOverlay(checkout, generation, engineHash);
     } finally { finish(); }
   } finally { unlock(); }
   return generation;
@@ -473,7 +475,9 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
         const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'
           ? db.pragma('main.page_size', { simple: true }) as number : undefined;
         await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize });
-        return generation;
+      } else if (status.refusal !== undefined) {
+        writeRefusal(overlay, null);
+        clearRefusalMarker(overlay);
       }
       storedRefusal = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) !== undefined;
     } finally { connection.close(); }
@@ -488,6 +492,7 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
   reportVerificationWindow('initial-verification', null, 'end');
   if (storedRefusal) writeRefusal(overlay, null);
   endVerification(overlay);
+  registerOverlay(checkout, generation, engineHash);
   return generation;
 }
 

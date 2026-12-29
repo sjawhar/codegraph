@@ -31,6 +31,7 @@ import {
   Language,
 } from './types';
 import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from './db';
+import type { SqliteDatabase } from './db/sqlite-adapter';
 import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
 import { logWarn } from './errors';
 import { QueryBuilder, type DeprioritizedPathMatcher, type ObjectMemberScanBudget } from './db/queries';
@@ -41,7 +42,7 @@ import {
   removeDirectory,
   validateDirectory,
 } from './directory';
-import type { ExtractionOrchestrator, IndexProgress, IndexResult, SyncResult } from './extraction';
+import type { ExtractionOrchestrator, ExtractionSelection, IndexProgress, IndexResult, SyncResult } from './extraction';
 import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLanguage, yieldsSymbols } from './extraction/grammars';
 import type { ReferenceResolver, ResolutionResult } from './resolution';
 import { engine } from './lazy-engine';
@@ -146,6 +147,8 @@ export interface IndexOptions {
   captureRawFacts?: boolean;
   captureReferenceWitnesses?: boolean;
   verifySource?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
+  prepareExtraction?: (db: SqliteDatabase, orchestrator: ExtractionOrchestrator, queries: QueryBuilder) =>
+    { selection: ExtractionSelection; close?: () => void };
 }
 
 /**
@@ -794,17 +797,21 @@ export class CodeGraph {
         if (freshDb) this.db.beginBulkParseLoad();
         let result: IndexResult;
         try {
-          result = await this.orchestrator.indexAll(
-            options.onProgress,
-            options.signal,
-            options.verbose,
-            walValve ? () => walValve!.backpressure() : undefined,
-            // Store-writer offload is fresh-DB-only: with any pre-existing
-            // data the store path must read (existing-file checks, cross-file
-            // edge snapshots) and delete, which belongs on one thread.
-            freshDb ? { dbPath: this.db.getPath(), fastInit } : null,
-            options.verifySource ? { verifyRead: options.verifySource } : undefined,
-          );
+          const prepared = options.prepareExtraction?.(this.db.getDb(), this.orchestrator, this.queries);
+          try {
+            result = await this.orchestrator.indexAll(
+              options.onProgress,
+              options.signal,
+              options.verbose,
+              walValve ? () => walValve!.backpressure() : undefined,
+              // Reuse writes to this connection in parse order, so it cannot
+              // run alongside the separate store writer.
+              freshDb && !prepared?.selection.reuseFile ? { dbPath: this.db.getPath(), fastInit } : null,
+              prepared?.selection ?? (options.verifySource ? { verifyRead: options.verifySource } : undefined),
+            );
+          } finally {
+            prepared?.close?.();
+          }
         } finally {
           if (freshDb) {
             const tIdx = Date.now();
