@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
+import { ownedEntry } from './files';
 
 export interface SharedRepository {
   repo: string;
@@ -91,6 +92,32 @@ export function readSharedConfig(): SharedConfig | null {
     };
   });
   return { store: absoluteSetting(store), repositories };
+}
+
+export function resolveSharedStore(storeOverride = process.env.CODEGRAPH_SHARED_DIR): { store: string; fetchLockRoot: string } {
+  const managedConfig = process.env.CODEGRAPH_SHARED_CONFIG;
+  if (!managedConfig) {
+    const store = storeOverride || readSharedConfig()?.store;
+    if (!store) throw new Error('No CodeGraph shared store is configured');
+    const root = absoluteSetting(store);
+    return { store: root, fetchLockRoot: root };
+  }
+
+  try {
+    const configFile = absoluteSetting(managedConfig);
+    ownedEntry(configFile);
+    const root = path.dirname(configFile);
+    const configuredStore = absoluteSetting(JSON.parse(readFileSync(configFile, 'utf8')).store);
+    const store = storeOverride ? absoluteSetting(storeOverride) : configuredStore;
+    for (const engineStore of [configuredStore, store]) {
+      if (path.dirname(engineStore) !== root || !/^[a-f0-9]{64}$/.test(path.basename(engineStore))) {
+        throw new Error(`Expected ${engineStore} to be an engine store directly under ${root}`);
+      }
+    }
+    return { store, fetchLockRoot: root };
+  } catch (cause) {
+    throw new Error(`Cannot resolve the shared store root from ${managedConfig}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
 }
 
 export function checkoutOrigin(root: string): string | null {

@@ -9,11 +9,11 @@ import { baseRawRows, columns, EXTRACTION_CONTEXT } from './replay-facts';
 import type { CheckoutDelta } from './snapshot';
 import { engineId, META, type BaseManifest } from './store';
 
-type ExtractionSignature = (file: string, language: Language) => string;
+type ExtractionContextMatches = (file: string, language: Language, stored: string) => boolean;
 
 export interface BaseExtractionReuse {
   selection: ExtractionSelection;
-  markChangedExtraction: (signature: ExtractionSignature) => void;
+  markChangedExtraction: (matches: ExtractionContextMatches) => void;
   readonly reparsedRetainedFiles: number;
   close: () => void;
 }
@@ -51,7 +51,7 @@ export function reuseBaseExtraction(
     const lastNode = db.prepare('SELECT coalesce(max(rowid), 0) AS last FROM main.nodes');
     const names = db.prepare("SELECT DISTINCT name FROM main.nodes WHERE rowid > ? AND kind NOT IN ('file', 'import')");
 
-    const markChangedExtraction = (signature: ExtractionSignature): void => {
+    const markChangedExtraction = (matches: ExtractionContextMatches): void => {
       for (const prior of parent.files) {
         const size = delta.indexedSizes.get(prior.path);
         if (size === undefined || size > MAX_SOURCE_FILE_SIZE_BYTES || prior.size > MAX_SOURCE_FILE_SIZE_BYTES) continue;
@@ -60,7 +60,7 @@ export function reuseBaseExtraction(
         if (typeof saved?.signature !== 'string') {
           throw new BaseInvariantError('extraction_context', `Parent base has no extraction signature for ${prior.path}`);
         }
-        if (saved.signature !== signature(prior.path, saved.language)) changedExtraction.add(prior.path);
+        if (!matches(prior.path, saved.language, saved.signature)) changedExtraction.add(prior.path);
       }
     };
 

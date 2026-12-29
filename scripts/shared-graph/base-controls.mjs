@@ -35,7 +35,7 @@ function installedBase(repoDir, generation) {
   const file = join(dir, 'codegraph.db');
   const manifest = json(join(dir, 'manifest.json'));
   assert.equal(manifest.generation, generation);
-  assert(hasObservedManifestFiles(manifest), 'UNKNOWN: installed base has no verified file population');
+  assert(hasObservedManifestFiles(manifest, file), 'UNKNOWN: installed base has no verified file population');
   assert.deepEqual(readdirSync(dir).sort(), ['codegraph.db', 'lease', 'manifest.json'], 'published base has incomplete contents or journal sidecars');
   assert.equal(statSync(file).mode & 0o777, 0o400);
   const lease = statSync(join(dir, 'lease'));
@@ -216,6 +216,25 @@ function readParentGraph(file) {
   } finally { db.close(); }
 }
 
+function checkRetainedCall(file, label, control = false) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  const missing = `${label}: missing the retained fixtureAnchor call to fixtureLeaf in src/core.ts`;
+  const call = () => db.prepare(`SELECT e.id FROM edges e
+    JOIN main.nodes caller ON caller.id = e.source
+    JOIN main.nodes callee ON callee.id = e.target
+    WHERE e.kind = 'calls' AND caller.name = 'fixtureAnchor' AND callee.name = 'fixtureLeaf'
+      AND caller.file_path = 'src/core.ts' AND callee.file_path = 'src/core.ts'`).get();
+  try {
+    const edge = call();
+    assert(edge && Number.isSafeInteger(edge.id), missing);
+    if (control) {
+      db.exec(`CREATE TEMP VIEW edges AS SELECT * FROM main.edges WHERE id <> ${edge.id}`);
+      assert.throws(() => assert(call(), missing), { code: 'ERR_ASSERTION', message: missing });
+      console.log(`c-r2 ${label}: omitting the retained call failed the retry witness`);
+    }
+  } finally { db.close(); }
+}
+
 function checkEarlyReach(kind, repoDir, source, parentDb, parentGraph, { pid, stage, ...reached }) {
   const bases = join(repoDir, 'bases');
   const stages = readdirSync(bases).filter(name => /^\.building-[a-zA-Z0-9]{6}$/.test(name));
@@ -281,6 +300,7 @@ async function checkInterruptedUpdates(ctx, parent, targetCommit) {
         assert.equal(manifest.commit, targetCommit);
         assert.equal(manifest.parent, parentId);
         checkPublishedSymbol(file, 'visible generation');
+        checkRetainedCall(file, 'visible generation');
       }
     };
     await runFault(ctx, target, kind, [...args, '--generation', attempt], {
@@ -299,6 +319,7 @@ async function checkInterruptedUpdates(ctx, parent, targetCommit) {
     assert.throws(() => checkPublishedSymbol(parentDb, control),
       { code: 'ERR_ASSERTION', message: `${control}: missing fixturePublished in src/publication.ts` });
     checkPublishedSymbol(retry.database, `${kind} retry base`);
+    checkRetainedCall(retry.database, `${kind} retry base`, kind === 'update-snapshot');
     const reader = { ...ctx.arm(`${kind}-read`, store), cwd: source };
     const initialized = ctx.init(reader, `${kind}-read`);
     expectParses(source, initialized.paths, [], `${kind} read arm`);

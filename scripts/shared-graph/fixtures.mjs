@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, mkdirSync, lstatSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const censusWorker = fileURLToPath(new URL('./file-difference-census.mjs', import.meta.url));
@@ -72,9 +73,19 @@ export function performanceRevisions(git, from, measureFirst, syncGeneration) {
   };
 }
 
-export function hasObservedManifestFiles(manifest) {
-  return Array.isArray(manifest?.files) &&
-    (manifest.files.length === 0 ? manifest.emptyScope === true : manifest.emptyScope === undefined);
+export function hasObservedManifestFiles(manifest, database) {
+  if (!Array.isArray(manifest?.files)) return false;
+  if (manifest.files.length > 0) return manifest.emptyScope === undefined;
+  if (manifest.emptyScope !== true) return false;
+  let db;
+  try {
+    db = new DatabaseSync(database, { readOnly: true });
+    return db.prepare('SELECT 1 FROM main.files LIMIT 1').get() === undefined;
+  } catch (cause) {
+    throw new Error(`UNKNOWN: could not verify the empty file table in ${database}: ${cause.message}`, { cause });
+  } finally {
+    db?.close();
+  }
 }
 
 export function* indexedFiles(db, schema = 'main') {

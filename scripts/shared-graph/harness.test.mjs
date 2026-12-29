@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { fileDifferences, fullScenario } from './fixtures.mjs';
+import { fileDifferences, fullScenario, hasObservedManifestFiles } from './fixtures.mjs';
+import { expectParses } from './acceptance.mjs';
+import * as baseChain from './base-chain.mjs';
 import * as performanceChecks from './performance.mjs';
 import { checkOrigins } from './rows.mjs';
 
@@ -102,6 +104,47 @@ test('the file census detects crossing the parse limit with an identical content
     assert.throws(() => fileDifferences(prior, db), { message: /^UNKNOWN: checkout enumerated no indexed files/ });
   } finally {
     db.close();
+  }
+});
+
+test('the chain oracle distinguishes retained extraction changes from extra parses', () => {
+  const app = 'app/page.tsx';
+  const helper = 'lib/helper.tsx';
+  const changed = 'src/changed.ts';
+  const row = (path, contentHash, rawFacts) => ({ path, contentHash, size: 12, rawFacts });
+  const before = [
+    row(app, 'page', '1'.repeat(64)), row(helper, 'helper', '2'.repeat(64)),
+    row('next.config.ts', 'config', '3'.repeat(64)), row(changed, 'before', '4'.repeat(64)),
+  ];
+  const target = [
+    row(app, 'page', '5'.repeat(64)), row(helper, 'helper', '2'.repeat(64)), row(changed, 'after', '6'.repeat(64)),
+  ];
+  const { expectedParses, retainedExtractionChanges } = baseChain.classifyUpdateParses(before, target, [app, helper, changed]);
+  assert.deepEqual(expectedParses, [app, changed]);
+  assert.deepEqual(retainedExtractionChanges, [app]);
+  expectParses('/fixture', [`/fixture/${app}`, `/fixture/${changed}`], expectedParses, 'fresh extraction control');
+  assert.throws(() => expectParses('/fixture', [`/fixture/${changed}`], expectedParses, 'missed scope parse'),
+    /missed scope parse: unexpected parser-entry paths/);
+  assert.throws(() => expectParses('/fixture', [`/fixture/${app}`, `/fixture/${changed}`, `/fixture/${helper}`], expectedParses, 'extra scope parse'),
+    /extra scope parse: unexpected parser-entry paths/);
+});
+
+test('an empty manifest requires an independently empty file table', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'codegraph-empty-manifest-'));
+  const database = join(scratch, 'codegraph.db');
+  const db = new DatabaseSync(database);
+  const manifest = { files: [], emptyScope: true };
+  try {
+    db.exec("CREATE TABLE files (path TEXT PRIMARY KEY); INSERT INTO files VALUES ('entry.ts')");
+    assert.equal(hasObservedManifestFiles(manifest, database), false);
+    db.exec('DELETE FROM files');
+    assert.equal(hasObservedManifestFiles(manifest, database), true);
+    assert.equal(hasObservedManifestFiles({ files: [] }, database), false);
+    db.exec('DROP TABLE files');
+    assert.throws(() => hasObservedManifestFiles(manifest, database), /UNKNOWN: could not verify the empty file table/);
+  } finally {
+    db.close();
+    rmSync(scratch, { recursive: true });
   }
 });
 

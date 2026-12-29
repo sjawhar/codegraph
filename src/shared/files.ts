@@ -21,10 +21,7 @@ export function ownedDirectory(directory: string): void {
   ownedEntry(directory, true);
 }
 
-// Consumer stores put the engine hash under the store root. The fetch lock
-// covers the repository across all of those engine directories.
-export function holdRepositoryFetchLock(store: string, repo: string, inherited?: string): () => void {
-  const root = /^[a-f0-9]{64}$/.test(path.basename(store)) ? path.dirname(store) : store;
+export function holdRepositoryFetchLock(root: string, repo: string, inherited?: string): () => void {
   const filename = path.join(root, repo, 'fetch.lock');
   if (inherited === undefined) {
     ownedDirectory(path.dirname(filename));

@@ -2556,11 +2556,24 @@ export class ExtractionOrchestrator {
   extractionSignature(filePath: string, language: Language): string {
     const applicable = this.frameworksForFile(filePath, this.ensureDetectedFrameworks()).filter((name) => {
       const fw = getFrameworkResolver(name);
-      return !!fw?.extract && (!fw.languages || fw.languages.includes(language));
+      return !!fw?.extract && (!fw.languages || fw.languages.includes(language)) && fw.extractsFile?.(filePath) !== false;
     });
     const overrides = loadExtensionOverrides(this.rootDir);
     const ext = filePath.slice(filePath.lastIndexOf('.')).toLowerCase();
     return JSON.stringify([overrides[ext] ?? null, detectLanguage(filePath, undefined, overrides, this.rootDir), applicable.sort()]);
+  }
+
+  matchesExtractionSignature(filePath: string, language: Language, stored: string): boolean {
+    const current = this.extractionSignature(filePath, language);
+    if (current === stored) return true;
+    let prior: unknown;
+    try { prior = JSON.parse(stored); } catch { return false; }
+    if (!Array.isArray(prior) || prior.length !== 3 || !Array.isArray(prior[2]) ||
+        !prior[2].every((name) => typeof name === 'string')) return false;
+    const [override, detected, frameworks] = prior;
+    // Earlier signatures included extractors whose path checks skipped this file.
+    return current === JSON.stringify([override, detected,
+      frameworks.filter(name => getFrameworkResolver(name)?.extractsFile?.(filePath) !== false)]);
   }
 
   private frameworkAppliesIn(dir: string, name: string): boolean {

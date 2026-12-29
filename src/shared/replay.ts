@@ -186,7 +186,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
           return paths.filter((file) => {
             if (deleted.has(file)) return false;
             const old = baseFiles.get(file);
-            if (old && old.signature !== orchestrator.extractionSignature(file, old.language)) changed.add(file);
+            if (old && !orchestrator.matchesExtractionSignature(file, old.language, old.signature)) changed.add(file);
             return changed.has(file);
           });
         },

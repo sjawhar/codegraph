@@ -11,7 +11,7 @@ import { createInputReader, replayInput, type InputWitness } from '../resolution
 import { BaseInvariantError, BASE_FILE_ROWS, verifyBaseInvariants } from './base-invariants';
 import { openBaseBuildMemory } from './base-build-progress';
 import { reuseBaseExtraction, type BaseExtractionReuse } from './base-reuse';
-import { checkoutOrigin, git, readSharedConfig, type SharedRepository } from './config';
+import { checkoutOrigin, git, readSharedConfig, resolveSharedStore, type SharedRepository } from './config';
 import { extractionContextDigest } from './extraction-context';
 import { atomicWrite, fsyncPath, holdLock, holdRepositoryFetchLock, missing, ownedDirectory, ownedEntry } from './files';
 import { startSharedPhase } from './phases';
@@ -129,6 +129,7 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
   const config = readSharedConfig();
   const entry = config?.repositories.find(repository => repository.repo === repo);
   if (!config || !entry?.sourceClone) throw new Error(`No source clone is configured for shared CodeGraph repository ${repo}`);
+  const { fetchLockRoot } = resolveSharedStore(config.store);
 
   const directories = [config.store];
   for (const segment of repo.split('/')) directories.push(path.join(directories.at(-1)!, segment));
@@ -209,7 +210,7 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       // GC can enumerate the new generation as soon as the directory is renamed.
       const release = holdLock(lease, 'shared');
       try {
-        const releaseFetch = holdRepositoryFetchLock(config.store, repo);
+        const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, repo);
         try {
           if (hasWithdrawalTombstone(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
           if (parentId !== undefined && hasWithdrawalTombstone(repoDir, parentId)) {
@@ -282,7 +283,7 @@ async function indexGeneration(
                     extractionContextDigest(source, 'legacy') !== parent.manifest.extractionContextDigest) {
                     throw new BaseInvariantError('extraction_context', 'Extraction context differs from the parent base');
                   }
-                  reuse?.markChangedExtraction((file, language) => orchestrator.extractionSignature(file, language));
+                  reuse?.markChangedExtraction((file, language, stored) => orchestrator.matchesExtractionSignature(file, language, stored));
                 },
               },
             };

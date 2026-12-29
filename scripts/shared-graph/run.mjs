@@ -202,15 +202,15 @@ export async function runHarness(deps) {
     const generation = readFileSync(join(repoDir, 'newest'), 'utf8').trim();
     assert.match(generation, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
     const dir = join(repoDir, 'bases', generation);
+    const database = join(dir, 'codegraph.db');
     let manifest;
     try { manifest = json(join(dir, 'manifest.json')); }
     catch (cause) { throw new Error(`UNKNOWN: could not read base manifest for ${generation}: ${cause.message}`, { cause }); }
-    assert(hasObservedManifestFiles(manifest), 'UNKNOWN: base manifest has no verified file population');
+    assert(hasObservedManifestFiles(manifest, database), 'UNKNOWN: base manifest has no verified file population');
     assert.equal(manifest.commit, commit, 'base built from the wrong commit');
     assert.equal(manifest.generation, generation, 'base manifest did not match the published generation');
     assert.equal(manifest.repo, repo, 'base manifest belongs to the wrong repository');
     assert.equal(manifest.repositoryId, repositoryId, 'base manifest has a different GitHub repository ID');
-    const database = join(dir, 'codegraph.db');
     assert(!existsSync(`${database}-wal`) && !existsSync(`${database}-shm`), 'published base has WAL sidecars');
     return { store, repoDir, dir, database, manifest };
   };
