@@ -471,7 +471,8 @@ fs.renameSync = (from, to) => {
     const linked = path.join(tmp, 'linked');
     git('worktree', 'add', '--detach', linked, 'HEAD');
     const external = path.join(tmp, 'external.ts');
-    fs.writeFileSync(external, 'export function afterLink() { return 2; }\n');
+    fs.writeFileSync(external, 'export function beforeLink() { return 2; }\n');
+    expect(fs.statSync(external).size).toBe(fs.statSync(path.join(linked, linkTarget)).size);
     fs.unlinkSync(path.join(linked, linkTarget));
     fs.symlinkSync(external, path.join(linked, linkTarget));
     git('-C', linked, 'add', linkTarget);
