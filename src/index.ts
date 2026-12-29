@@ -62,6 +62,8 @@ import { CodeGraphPackageVersion } from './mcp/version';
 import { extractSegmentSearchWords, segmentLookupVariants, splitIdentifierSegments } from './search/identifier-segments';
 import { createYielder } from './resolution/cooperative-yield';
 import { withoutObjectDataMembers } from './resolution/object-members';
+import { sharedCheckout, type SharedCheckout } from './shared/config';
+import { openSharedIndex, readFailure, SharedIndexError, type SharedIndex } from './shared/store';
 
 // Re-export types for consumers
 export * from './types';
@@ -223,7 +225,8 @@ export class CodeGraph {
     db: DatabaseConnection,
     queries: QueryBuilder,
     projectRoot: string,
-    rebuildLock?: FileLock
+    rebuildLock?: FileLock,
+    private readonly sharedStatus?: SharedIndex,
   ) {
     this.db = db;
     this.queries = queries;
@@ -388,6 +391,7 @@ export class CodeGraph {
 
   /** The body of {@link reopenIfReplaced}, without the in-flight-sync guard. */
   private reopenReplacedDatabase(): boolean {
+    if (this.sharedStatus) return false;
     if (!this.db.isReplacedOnDisk()) return false;
     const dbPath = this.db.getPath();
     // Open the live file FIRST — if that throws (e.g. mid-recreate), the old
@@ -477,8 +481,10 @@ export class CodeGraph {
    * @returns A CodeGraph instance
    */
   static async open(projectRoot: string, options: OpenOptions = {}): Promise<CodeGraph> {
-    await initGrammars();
     const resolvedRoot = path.resolve(projectRoot);
+    const shared = sharedCheckout(resolvedRoot);
+    if (shared) return CodeGraph.requireShared(shared, options.readOnly && !options.sync);
+    await initGrammars();
 
     // Check if initialized
     if (!isInitialized(resolvedRoot)) {
@@ -544,6 +550,7 @@ export class CodeGraph {
   static async recreate(projectRoot: string): Promise<CodeGraph> {
     await initGrammars();
     const resolvedRoot = path.resolve(projectRoot);
+    if (sharedCheckout(resolvedRoot)) throw new Error('Use codegraph index in a shared checkout');
 
     // Check if initialized — recreate REBUILDS an existing project; it is not a
     // first-time `init`.
@@ -598,6 +605,8 @@ export class CodeGraph {
     options: Pick<OpenOptions, 'readOnly'> & { deferIndexRecovery?: boolean; repairGitignore?: boolean } = {},
   ): CodeGraph {
     const resolvedRoot = path.resolve(projectRoot);
+    const shared = sharedCheckout(resolvedRoot);
+    if (shared) return CodeGraph.requireShared(shared, options.readOnly);
 
     // Check if initialized
     if (!isInitialized(resolvedRoot)) {
@@ -616,6 +625,24 @@ export class CodeGraph {
     const queries = new QueryBuilder(db.getDb());
 
     return new CodeGraph(db, queries, resolvedRoot);
+  }
+
+  static openShared(checkout: SharedCheckout): { status: SharedIndex; graph: CodeGraph | null } {
+    const { status, connection } = openSharedIndex(checkout);
+    if (!connection) return { status, graph: null };
+    try {
+      return { status, graph: new CodeGraph(connection, new QueryBuilder(connection.getDb(), true), checkout.root, undefined, status) };
+    } catch (error) {
+      connection.close();
+      throw error;
+    }
+  }
+
+  private static requireShared(checkout: SharedCheckout, readOnly?: boolean): CodeGraph {
+    if (!readOnly) throw new SharedIndexError('incompatible', 'Use CodeGraph CLI read commands for this shared checkout');
+    const { status, graph } = CodeGraph.openShared(checkout);
+    if (!graph) throw readFailure(status);
+    return graph;
   }
 
   /**
@@ -2957,6 +2984,7 @@ export class CodeGraph {
       try { return this.queries.isNameSegmentVocabEmpty(); } catch { return false; }
     })();
     if (!empty) return true;
+    if (this.sharedStatus) return false;
     if (this.queries.getNodeAndEdgeCount().nodes === 0) return false;
     return this.indexMutex.withLock(async () => {
       try {
@@ -3497,6 +3525,7 @@ export class CodeGraph {
    * WARNING: This permanently deletes all CodeGraph data for the project.
    */
   uninitialize(): void {
+    if (this.sharedStatus) throw new Error('Use codegraph uninit to detach a shared checkout');
     this.close();
     removeDirectory(this.projectRoot);
   }

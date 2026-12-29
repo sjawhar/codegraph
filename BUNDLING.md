@@ -3,16 +3,15 @@
 CodeGraph ships a **vendored Node runtime** alongside the app. Because Node 22.5+
 has a built-in real SQLite (`node:sqlite`, with WAL + FTS5), bundling Node means:
 
-- **No native build** — `better-sqlite3` is gone, so there are zero native addons
-  to compile or rebuild.
+- **SQLite ships in Node**. Full-text search uses SQLite's built-in ranking.
 - **No wasm fallback** — and therefore no more `database is locked` (issue #238).
 - **No Node-version dependence** — the app always runs on the bundled Node,
   whatever the user has (or doesn't have) installed.
 
 ## What's in a bundle
 
-Built by [`scripts/build-bundle.sh`](scripts/build-bundle.sh) — one archive per
-platform, identical recipe (only the Node download differs):
+Built by [`scripts/build-bundle.sh`](scripts/build-bundle.sh), one archive per
+platform:
 
 ```
 codegraph-<target>/
@@ -37,11 +36,8 @@ The Node runtime is the official nodejs.org release named by the script's
 default `NODE_VERSION` (or its second argument). The download is refused
 unless it matches the SHA-256 listed in that release's `SHASUMS256.txt`.
 
-Because dropping better-sqlite3 left **zero native addons**, building a bundle is
-pure file-packaging — **any** target builds on **any** OS (the whole matrix builds
-on one Linux runner). Cross-compilation isn't a concern; only *run-testing* a
-bundle needs the target platform (or emulation, e.g. `docker run --platform
-linux/amd64`).
+See the [public shared-index fixture](scripts/shared-graph/README.md) for the
+commands that check an extracted Linux x64 bundle.
 
 ## Install channels (all deliver the same bundle)
 

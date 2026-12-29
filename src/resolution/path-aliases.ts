@@ -287,10 +287,9 @@ export function loadProjectAliases(projectRoot: string, read?: Set<string>): Ali
   // The fallback is for the Nx layouts where that never happens — a
   // solution-style root config (`references`, no `extends`, no `paths`), or
   // no root `tsconfig.json` at all.
-  const candidates = ['tsconfig.json', 'jsconfig.json', 'tsconfig.base.json'];
   let effective: EffectiveOptions | null = null;
   let usedFile: string | null = null;
-  for (const name of candidates) {
+  for (const name of ['tsconfig.json', 'jsconfig.json', 'tsconfig.base.json']) {
     const p = path.join(projectRoot, name);
     if (!fs.existsSync(p)) continue;
     const opts = loadEffectiveOptions(p, new Set(), 0, read);

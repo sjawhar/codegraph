@@ -79,7 +79,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
   constructor(dbPath: string, opts?: { readOnly?: boolean }) {
     const { DatabaseSync } = loadNodeSqlite();
     this._dbPath = dbPath;
-    this._db = opts?.readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+    this._db = new DatabaseSync(dbPath, { readOnly: opts?.readOnly ?? false });
   }
 
   /**

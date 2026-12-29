@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
 #
 # Build a self-contained CodeGraph bundle: an official Node runtime + the
-# compiled app + its production deps, so CodeGraph runs with NO system Node and
-# NO native build — node:sqlite is built into the bundled Node. One archive per
-# platform.
-#
-# Because dropping better-sqlite3 left zero native addons, the recipe is pure
-# file-packaging (download the target's Node, copy the app, archive) — so any
-# platform's bundle can be built on any OS. No cross-compile, no native runners.
+# compiled app + its production deps. SQLite ships in the bundled Node.
 #
 # Usage:
 #   scripts/build-bundle.sh <target> [node-version]

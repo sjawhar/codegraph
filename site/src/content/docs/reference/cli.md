@@ -8,6 +8,7 @@ codegraph                         # Run interactive installer
 codegraph install                 # Run installer (explicit)
 codegraph uninstall               # Remove CodeGraph from your agents and the CLI itself (--keep-cli keeps the CLI)
 codegraph init [path]             # Initialize a project + build its graph (--local-only)
+codegraph base build --repo <repo> # Build a local base index for unchanged Git checkouts
 codegraph uninit [path]           # Remove CodeGraph from a project (--force to skip prompt)
 codegraph index [path]            # Rebuild the full index from scratch (--quiet, --verbose, --force)
 codegraph sync [path]             # Incremental update (--quiet)

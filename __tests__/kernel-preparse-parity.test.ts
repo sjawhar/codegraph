@@ -122,6 +122,7 @@ import { META } from '../src/extraction/kernel/layout';
 import { NONE, REF, REF_ROW_SIZE, REF_FLAG_FILE_PATH, REF_LANGUAGE_FILE } from '../src/extraction/kernel/layout';
 import { EDGE_KINDS } from '../src/types';
 import { kernelWritesCommonJsRequires, materializeKernelResult } from '../src/extraction/kernel';
+import { ParseWorkerPool } from '../src/extraction/parse-pool';
 import type { ExtractionResult, Language } from '../src/types';
 import { preParsePascal } from '../src/extraction/languages/pascal-preparse';
 import ts from 'typescript';
@@ -2617,20 +2618,26 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       }
     });
 
-    it("the parse worker's fast path takes a .mm file as a document, and its transport decodes it to the reference's", () => {
-      const worker = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'parse-worker.ts'), 'utf8');
-      expect(worker).toMatch(/tryKernelExtractRaw\(filePath!, content!, language, objcpp \? 'objcpp' : undefined\)/);
-      for (const name of ['torture-objcpp.mm', 'torture-plain.mm', 'objcpp-shapes.mm']) {
-        const text = fixture(name);
-        const filePath = `src/raw/${name}`;
-        const raw = kernelCalls(() => tryKernelExtractRaw(filePath, text, 'objc', 'objcpp'));
-        expect(raw.calls.map((c) => c.fn), name).toEqual(['extractDocument']);
-        expect(raw.value!.requiresWritten).toBe(false);
-        const carried: ExtractionResult = { nodes: [], edges: [], unresolvedReferences: [], errors: raw.value!.errors, durationMs: 0, kernelBuffers: raw.value!.buffers };
-        expectSame(`${name} materialized`, materializeKernelResult(carried, filePath, 'objc'), reference(filePath, text, 'objc'));
-        expectSame(`${name} decoded`, decodeExtractBuffers(raw.value!.buffers as KernelBuffers, filePath, 'objc'), reference(filePath, text, 'objc'));
+    it('transports and decodes the native document tables for real .mm files', async () => {
+      const workerScriptPath = path.join(__dirname, '..', 'dist', 'extraction', 'parse-worker.js');
+      const pool = new ParseWorkerPool({ size: 1, languages: ['objc', 'cpp'], workerScriptPath });
+      try {
+        for (const name of ['torture-objcpp.mm', 'torture-plain.mm', 'objcpp-shapes.mm']) {
+          const text = fixture(name);
+          const filePath = `src/raw/${name}`;
+          const raw = kernelCalls(() => tryKernelExtractRaw(filePath, text, 'objc', 'objcpp'));
+          expect(raw.calls.map((c) => c.fn), name).toEqual(['extractDocument']);
+          expect(raw.value!.requiresWritten).toBe(false);
+          const carried = await pool.requestParse({ filePath, content: text, language: 'objc' });
+          expect(carried.kernelCounts?.nodes, name).toBeGreaterThan(0);
+          expect(carried.kernelBuffers, name).toBeDefined();
+          expectSame(`${name} materialized`, materializeKernelResult(carried, filePath, 'objc'), reference(filePath, text, 'objc'));
+          expectSame(`${name} decoded`, decodeExtractBuffers(raw.value!.buffers as KernelBuffers, filePath, 'objc'), reference(filePath, text, 'objc'));
+        }
+      } finally {
+        await pool.destroy();
       }
-    });
+    }, 30_000);
 
     it('the kill switch and CODEGRAPH_KERNEL_LANGS: objc routes the document, cpp alone does not', () => {
       const text = fixture('torture-objcpp.mm');

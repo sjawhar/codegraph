@@ -6,6 +6,13 @@
 
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
 
+export interface VbProjectInfo {
+  /** The root namespace every file of the project declares its namespaces inside, as segments. */
+  root: string[];
+  /** The namespaces the project imports into every file (`<Import Include="…" />`). */
+  imports: string[];
+}
+
 /**
  * An unresolved reference from extraction
  */
@@ -161,6 +168,10 @@ export interface ResolutionContext {
   getMethodMatches?(typeName: string, methodName: string, language: Language): Node[];
   /** Get project root */
   getProjectRoot(): string;
+  observeAbsolutePhpInclude?(fromFile: string, target: string, resolved: string | null): void;
+  readCSharpProjectFiles?(directory: string): Array<[name: string, text: string]>;
+  hasVbProjectFile?(directory: string): boolean;
+  readVbProjectInfo?(directory: string): VbProjectInfo;
   /** Get all files */
   getAllFiles(): string[];
   /** Get nodes by lowercase name (O(1) lookup for fuzzy matching) */
@@ -429,8 +440,10 @@ export interface FrameworkResolver {
    * that link those nodes to handlers (view classes, controller methods,
    * included modules). Unresolved references flow into the normal resolution
    * pipeline; the framework's own `resolve()` is one of the strategies tried.
+   * A framework that parses a file without a language parser calls `onParse`
+   * after its path checks, before reading the file's source.
    */
-  extract?(filePath: string, content: string): FrameworkExtractionResult;
+  extract?(filePath: string, content: string, onParse?: () => void): FrameworkExtractionResult;
   /**
    * Cross-file finalization pass, called once after all per-file extraction
    * completes (and again on every incremental sync). Used by frameworks where

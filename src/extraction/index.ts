@@ -37,6 +37,7 @@ import { createYielder, type MaybeYield } from '../resolution/cooperative-yield'
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
 import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
+import { digestText, openInputRecorder, type InputRecorder } from '../shared/witnesses';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
 export { oversizeStamp };
 
@@ -2596,6 +2597,7 @@ function pairReindexedNodes(
 export class ExtractionOrchestrator {
   private rootDir: string;
   private queries: QueryBuilder;
+  private readonly recordInput: InputRecorder | undefined;
   private callerRecovery?: {
     deferred: Set<string>;
     reconciled: Set<string>;
@@ -2652,6 +2654,7 @@ export class ExtractionOrchestrator {
   constructor(rootDir: string, queries: QueryBuilder) {
     this.rootDir = rootDir;
     this.queries = queries;
+    this.recordInput = openInputRecorder(rootDir);
   }
 
   /**
@@ -2864,14 +2867,17 @@ export class ExtractionOrchestrator {
     // Kept until the next detection, so an edit of this manifest must bring one about.
     const rel = dir ? `${dir}/package.json` : 'package.json';
     if (this.detectionInputs && !this.detectionInputs.diskPaths.has(rel)) this.detectionInputs.diskPaths.set(rel, diskSignature(manifest));
+    let text: string | null = null;
     try {
-      const pkg = JSON.parse(readRegularFileSync(manifest, 'utf8')) as Record<string, unknown>;
+      text = readRegularFileSync(manifest, 'utf8');
+      const pkg = JSON.parse(text) as Record<string, unknown>;
       declared = new Set();
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies']) {
         const group = pkg[field];
         if (group && typeof group === 'object') for (const name of Object.keys(group)) declared.add(name);
       }
     } catch { /* no or unreadable manifest */ }
+    this.recordInput?.('text', rel, 'disk', () => digestText(text));
     this.manifestDependencies.set(dir, declared);
     return declared;
   }

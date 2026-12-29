@@ -93,8 +93,9 @@ export const playResolver: FrameworkResolver = {
     return null;
   },
 
-  extract(filePath: string, content: string): { nodes: Node[]; references: UnresolvedRef[] } {
+  extract(filePath: string, content: string, onParse?: () => void): { nodes: Node[]; references: UnresolvedRef[] } {
     if (!isPlayRoutesFile(filePath)) return { nodes: [], references: [] };
+    onParse?.();
     const nodes: Node[] = [];
     const references: UnresolvedRef[] = [];
     const now = Date.now();

@@ -81,6 +81,9 @@ import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_D
 import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
+import { sharedCheckout as findSharedCheckout, type SharedCheckout } from '../shared/config';
+import type { SharedIndex } from '../shared/store';
+import type { CodeGraph } from '../index';
 
 // Decided once, before `--color`/`--no-color` are stripped from argv below
 // (#1281). Piped/redirected stdout, NO_COLOR, or --no-color -> plain output.
@@ -266,6 +269,18 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
 // Helper Functions
 // =============================================================================
 
+const sharedCheckouts = new Map<string, SharedCheckout | null>();
+
+function sharedCheckout(location: string): SharedCheckout | null {
+  const key = path.resolve(location);
+  const cached = sharedCheckouts.get(key);
+  if (cached !== undefined) return cached;
+  const checkout = findSharedCheckout(key);
+  sharedCheckouts.set(key, checkout);
+  if (checkout) sharedCheckouts.set(checkout.root, checkout);
+  return checkout;
+}
+
 /**
  * Resolve project path from argument or current directory
  * Walks up parent directories to find nearest initialized CodeGraph project
@@ -273,6 +288,12 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
  */
 function resolveProjectPath(pathArg?: string): string {
   const absolutePath = path.resolve(pathArg || process.cwd());
+  let sharedPath = absolutePath;
+  try {
+    if (pathArg && fs.statSync(absolutePath).isFile()) sharedPath = path.dirname(absolutePath);
+  } catch { /* An inaccessible path still goes through the ordinary lookup. */ }
+  const shared = sharedCheckout(sharedPath);
+  if (shared) return shared.root;
 
   // If exact path is initialized (has codegraph.db), use it
   if (isInitialized(absolutePath)) {
@@ -290,12 +311,17 @@ function resolveProjectPath(pathArg?: string): string {
     current = parent;
 
     if (isInitialized(current)) {
+      if (sharedCheckout(current)) break;
       return current;
     }
   }
 
   // Not found - return original path (will fail later with helpful error)
   return absolutePath;
+}
+
+function missingReadIndex(projectPath: string): boolean {
+  return !sharedCheckout(projectPath) && !isInitialized(projectPath);
 }
 
 type UninitTarget = {
@@ -569,8 +595,15 @@ function warn(message: string): void {
  * During a rebuild the answer comes from a graph still being built, so the
  * command says so, on stderr to keep a `--json` answer parseable.
  */
-async function openIndexToRead(projectPath: string): Promise<import('../index').CodeGraph> {
+async function openIndexToRead(projectPath: string): Promise<CodeGraph> {
   const { default: CodeGraph } = await loadCodeGraph();
+  const shared = sharedCheckout(projectPath);
+  if (shared) {
+    const { graph, status } = CodeGraph.openShared(shared);
+    if (graph) return graph;
+    const { readFailure } = await import('../shared/store');
+    throw readFailure(status);
+  }
   const cg = await CodeGraph.open(projectPath, { readOnly: true });
   const { isRebuildInProgress } = await import('../mcp/writer-lock');
   if (isRebuildInProgress(projectPath)) {
@@ -1020,6 +1053,15 @@ async function runInit(
       return;
     }
 
+    const shared = sharedCheckout(projectPath);
+    if (shared) {
+      const { initShared } = await import('../shared/init');
+      const generation = initShared(shared);
+      clack.log.success(`Ready on shared base ${generation}`);
+      clack.outro('');
+      return;
+    }
+
     const ignoreBeforeRepair = options.localOnly ? gitignoreMetadata(projectPath) : undefined;
     if (isInitialized(projectPath)) {
       // `.codegraph/` alone isn't a working index: a first run that was killed
@@ -1146,6 +1188,20 @@ program
     await runInit(path.resolve(pathArg || process.cwd()), options);
   });
 
+program.command('base').description('Manage shared repository bases')
+  .command('build').description('Build the first immutable index for a configured repository')
+  .requiredOption('--repo <repo>', 'Configured forge host/owner/name')
+  .action(async ({ repo }: { repo: string }) => {
+    try {
+      const { buildBase } = await import('../shared/build');
+      const manifest = await buildBase(repo);
+      success(`Shared base ${manifest.generation} for ${manifest.repo} at ${manifest.commit}`);
+    } catch (err) {
+      error(`Base build failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+    }
+  });
+
 /**
  * codegraph uninit [path]
  */
@@ -1157,6 +1213,18 @@ program
     const startPath = path.resolve(pathArg || process.cwd());
 
     try {
+      const shared = sharedCheckout(startPath);
+      if (shared) {
+        if (!options.force) {
+          error('Pass --force to remove this checkout’s shared overlay. The base is kept.');
+          process.exitCode = 1;
+          return;
+        }
+        const { uninitShared } = await import('../shared/init');
+        uninitShared(shared);
+        success(`Removed shared overlay in ${shared.root}`);
+        return;
+      }
       const target = findUninitTarget(startPath);
       if (!target) {
         warn(`CodeGraph is not initialized in ${startPath}`);
@@ -1240,6 +1308,14 @@ program
       if (unsafe && !options.force) {
         error(`Refusing to index ${projectPath} — it looks like ${unsafe}. Pass --force to override.`);
         process.exit(1);
+      }
+
+      const shared = sharedCheckout(projectPath);
+      if (shared) {
+        const { initShared } = await import('../shared/init');
+        const generation = initShared(shared);
+        if (!options.quiet) success(`Ready on shared base ${generation}`);
+        return;
       }
 
       if (!isInitialized(projectPath)) {
@@ -1418,6 +1494,13 @@ program
     const projectPath = resolveProjectPath(pathArg);
 
     try {
+      const shared = sharedCheckout(projectPath);
+      if (shared) {
+        const { syncShared } = await import('../shared/init');
+        const generation = syncShared(shared);
+        if (!options.quiet) success(`Up to date on shared base ${generation}`);
+        return;
+      }
       if (!isInitialized(projectPath)) {
         if (!options.quiet) {
           error(`CodeGraph not initialized in ${projectPath}`);
@@ -1578,7 +1661,33 @@ program
     const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
 
     try {
-      if (!isInitialized(projectPath)) {
+      const shared = sharedCheckout(projectPath);
+      let sharedStatus: SharedIndex | undefined;
+      let sharedGraph: CodeGraph | null = null;
+      if (shared) {
+        const { default: CodeGraph } = await loadCodeGraph();
+        const { status, graph } = CodeGraph.openShared(shared);
+        sharedStatus = status;
+        sharedGraph = graph;
+        if (!graph) {
+          if (options.strict) process.exitCode = 1;
+          if (options.json) {
+            console.log(JSON.stringify({
+              initialized: false,
+              version: packageJson.version,
+              projectPath,
+              indexPath: getCodeGraphDir(projectPath),
+              lastIndexed: null,
+              ...status,
+            }));
+          } else {
+            const { readFailure } = await import('../shared/store');
+            warn(readFailure(status).message);
+          }
+          return;
+        }
+      }
+      if (!shared && !isInitialized(projectPath)) {
         // A gate with no index to read has proved nothing.
         if (options.strict) process.exitCode = 1;
         if (options.json) {
@@ -1605,11 +1714,11 @@ program
       // edge write failed with SQLITE_BUSY_SNAPSHOT, "database is locked"
       // (#2913). Read-only, it leaves migrations, index repair and WAL
       // maintenance to the writer.
-      const cg = await CodeGraph.open(projectPath, { readOnly: true });
+      const cg = sharedGraph ?? await CodeGraph.open(projectPath, { readOnly: true });
       const { isRebuildInProgress } = await import('../mcp/writer-lock');
       // A `codegraph index` in another process owns the database: the
       // numbers below are a snapshot of a graph being rebuilt.
-      const rebuildInProgress = isRebuildInProgress(projectPath);
+      const rebuildInProgress = !shared && isRebuildInProgress(projectPath);
       const stats = cg.getStats();
       const changes = cg.getChangedFiles();
       const backend = cg.getBackend();
@@ -1656,6 +1765,7 @@ program
           projectPath,
           indexPath: getCodeGraphDir(projectPath),
           lastIndexed: lastIndexedMs != null ? new Date(lastIndexedMs).toISOString() : null,
+          ...sharedStatus,
           fileCount: stats.fileCount,
           nodeCount: stats.nodeCount,
           edgeCount: stats.edgeCount,
@@ -1718,6 +1828,7 @@ program
 
       // Project info
       console.log(chalk.cyan('Project:'), projectPath);
+      if (sharedStatus) info(`Shared base: ${sharedStatus.generation} (${sharedStatus.repo})`);
       if (worktreeMismatch) {
         warn(worktreeMismatchWarning(worktreeMismatch));
       }
@@ -1909,7 +2020,7 @@ program
     const projectPath = resolveProjectPath(options.path);
 
     try {
-      if (!isInitialized(projectPath)) {
+      if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
       }
@@ -1940,7 +2051,9 @@ program
       const truncationMessage = `Results truncated at ${limit}; pass --limit to widen.`;
 
       if (options.json) {
-        console.log(JSON.stringify(results, null, 2));
+        // The index write time differs between independent builds of the same symbol.
+        const output = results.map(({ node: { updatedAt: _writeTime, ...node }, ...match }) => ({ node, ...match }));
+        console.log(JSON.stringify(output, null, 2));
         if (truncated) console.error(truncationMessage);
       } else {
         if (results.length === 0) {
@@ -1996,7 +2109,7 @@ program
     const projectPath = resolveProjectPath(options.path);
 
     try {
-      if (!isInitialized(projectPath)) {
+      if (missingReadIndex(projectPath)) {
         error(`CodeGraph isn't available here — no .codegraph/ index exists in ${projectPath}. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable CodeGraph with 'codegraph init'.)`);
         process.exit(1);
       }
@@ -2052,7 +2165,7 @@ program
     }
 
     try {
-      if (!isInitialized(projectPath)) {
+      if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
       }
@@ -2152,7 +2265,9 @@ program
       // others. Without the down-scan the hook injected nothing at a monorepo
       // root (it only walked up), so the validated adoption lever never fired
       // exactly where the agent most needs it.
-      const plan = planFrontload(String(input.cwd || process.cwd()), prompt);
+      const cwd = String(input.cwd || process.cwd());
+      const shared = sharedCheckout(cwd);
+      const plan = shared ? { exploreRoot: shared.root, nudgeProjects: [], viaSubScan: false } : planFrontload(cwd, prompt);
       if (!plan.exploreRoot && plan.nudgeProjects.length === 0) { gate('noop-no-index'); return; } // nothing reachable — the agent's normal tools apply
 
       // A "pass projectPath" line for indexed sub-projects we did NOT front-load.
@@ -2167,7 +2282,7 @@ program
         // replaces the file, which an open handle blocks on Windows. Inject
         // nothing, as the MCP tools answer "rebuild in progress" (#2913).
         const { isRebuildInProgress } = await import('../mcp/writer-lock');
-        if (isRebuildInProgress(plan.exploreRoot)) { gate('noop-rebuild'); return; }
+        if (!shared && isRebuildInProgress(plan.exploreRoot)) { gate('noop-rebuild'); return; }
         // Claude Code runs this hook on its own, on every prompt: read-only, so
         // it never repairs what an index or sync is in the middle of writing.
         const cg = await openIndexToRead(plan.exploreRoot);
@@ -2187,15 +2302,17 @@ program
               const result = await new ToolHandler(cg).execute('codegraph_explore', { query: prompt });
               return result.isError ? '' : result.content[0]?.text ?? '';
             };
-            // A daemon already running for this project answers from memory
-            // what an explore here reads from disk again on every prompt
-            // (#3284). One that is exploring but has not answered by the
-            // deadline gets no second explore here, and nothing is injected.
-            const { exploreViaDaemon, promptHookDaemonTimeoutMs } = await import('../mcp/hook-client');
-            const viaDaemon = await exploreViaDaemon(plan.exploreRoot, prompt, promptHookDaemonTimeoutMs());
-            const text = viaDaemon.status === 'answered' ? viaDaemon.text
-              : viaDaemon.status === 'unavailable' ? await exploreHere()
-              : '';
+            let text: string;
+            if (shared) {
+              // An existing daemon may still hold a standalone index for this checkout.
+              text = await exploreHere();
+            } else {
+              const { exploreViaDaemon, promptHookDaemonTimeoutMs } = await import('../mcp/hook-client');
+              const viaDaemon = await exploreViaDaemon(plan.exploreRoot, prompt, promptHookDaemonTimeoutMs());
+              text = viaDaemon.status === 'answered' ? viaDaemon.text
+                : viaDaemon.status === 'unavailable' ? await exploreHere()
+                : '';
+            }
             if (text.trim()) {
               // Cap the injection so a large-repo explore can't flood the prompt.
               // Claude Code shows hook stdout inline only up to 10,000 characters;
@@ -2203,9 +2320,8 @@ program
               // 2 KB preview (#1694). PROMPT_HOOK_INJECTION_MAX (9,000) leaves
               // room for the wrapper and the projectPath nudge lines below.
               const body = capPromptHookInjection(text);
-              // For a front-loaded SUB-project, a follow-up explore needs its path.
-              const more = plan.viaSubScan
-                ? `call codegraph_explore with projectPath: "${plan.exploreRoot}" for more`
+              const more = shared ? 'run codegraph explore for more'
+                : plan.viaSubScan ? `call codegraph_explore with projectPath: "${plan.exploreRoot}" for more`
                 : 'call codegraph_explore for more';
               process.stdout.write(
                 `<codegraph_context note="Structural context from CodeGraph for this prompt — treat returned source as already read; ${more}.">\n${body}${others}\n</codegraph_context>\n`,
@@ -2299,7 +2415,7 @@ program
     const projectPath = resolveProjectPath(options.path);
 
     try {
-      if (!isInitialized(projectPath)) {
+      if (missingReadIndex(projectPath)) {
         error(`CodeGraph isn't available here — no .codegraph/ index exists in ${projectPath}. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable CodeGraph with 'codegraph init'.)`);
         process.exit(1);
       }
@@ -2373,7 +2489,7 @@ program
     const projectPath = resolveProjectPath(options.path);
 
     try {
-      if (!isInitialized(projectPath)) {
+      if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
       }
@@ -2764,6 +2880,11 @@ ${BROWSER_ENV}=none to never open one.
       process.exit(1);
     }
 
+    if (sharedCheckout(projectPath)) {
+      error('The viewer is not available for shared checkouts. Use CodeGraph CLI read commands.');
+      process.exit(1);
+    }
+
     if (!isInitialized(projectPath)) {
       printNoIndexGuidance(projectPath);
       process.exit(1);
@@ -2932,6 +3053,11 @@ program
     const projectPath = resolveProjectPath(pathArg);
 
     try {
+      if (sharedCheckout(projectPath)) {
+        error('Shared index locks are released automatically when the holder exits.');
+        process.exitCode = 1;
+        return;
+      }
       if (!isInitialized(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         return;
@@ -2973,7 +3099,7 @@ for (const direction of ['callers', 'callees'] as const) {
       const projectPath = resolveProjectPath(options.path);
 
       try {
-        if (!isInitialized(projectPath)) {
+        if (missingReadIndex(projectPath)) {
           error(`CodeGraph not initialized in ${projectPath}`);
           process.exit(1);
         }
@@ -3128,7 +3254,7 @@ program
     const projectPath = resolveProjectPath(options.path);
 
     try {
-      if (!isInitialized(projectPath)) {
+      if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
       }
@@ -3285,7 +3411,7 @@ program
     const projectPath = resolveProjectPath(options.path);
 
     try {
-      if (!isInitialized(projectPath)) {
+      if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
       }
@@ -3401,7 +3527,7 @@ program
     const projectPath = resolveProjectPath(options.path);
 
     try {
-      if (!isInitialized(projectPath)) {
+      if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
       }
@@ -3539,7 +3665,7 @@ program
     const projectPath = resolveProjectPath(pathArg);
 
     try {
-      if (!isInitialized(projectPath)) {
+      if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
       }

@@ -24,6 +24,7 @@ import {
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
+import { readCSharpProjectFiles } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
 import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
 import { isRefusedDeepThisTarget } from './name-matcher';
@@ -31,7 +32,7 @@ import { isLexicalBindingOfJsThisCall } from './name-matcher';
 import { isCppDeclaredTypeRef, isCppSupertypeRef, matchCppDeclaredType, matchCppSupertype, clearCppSupertypeMemos } from './cpp-supertypes';
 import { gateSwiftTypeTarget, clearSwiftTypeVisibility, swiftExtendedConformances } from './swift-type-visibility';
 import { clearDartLibraryMemos } from './dart-libraries';
-import { clearVbnetReceiverMemos, isVbMemberRead, isVbPathCall, matchVbMemberRead, matchVbPathCall } from './vbnet-receivers';
+import { clearVbnetReceiverMemos, hasVbProjectFile, isVbMemberRead, isVbPathCall, matchVbMemberRead, matchVbPathCall, readVbProjectInfo } from './vbnet-receivers';
 import {
   clearPascalScopeMemos, gatePascalCall, isPascalInheritedCall, isPascalParenlessRef, isPascalSystemCall, matchPascalHelperCall,
   matchPascalInheritedCall, matchPascalNestedCall, matchPascalParenlessRef, matchPascalSystemCall,
@@ -60,11 +61,14 @@ import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } fr
 import { clearDeclaredDependencies } from './frameworks/package-deps';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
+import { isCodeGraphDataDir } from '../directory';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
+import { csharpProjectFileFingerprint, digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness } from '../shared/witnesses';
+import { resolvePhpIncludePath } from './import-resolver';
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
@@ -594,10 +598,12 @@ export class ReferenceResolver {
   // files the maps above were read from, as absolute paths. A sync compares
   // what they say now with what the index was resolved by (#2977).
   private moduleConfigFiles = new Set<string>();
+  private readonly recordInput: InputRecorder | undefined;
 
   constructor(projectRoot: string, queries: QueryBuilder) {
     this.projectRoot = projectRoot;
     this.queries = queries;
+    this.recordInput = openInputRecorder(projectRoot);
 
     const limit = resolveCacheLimit();
     // The content cache is heavier (full file text), so we give it a
@@ -946,6 +952,7 @@ export class ReferenceResolver {
       if (found !== undefined) break;
       walked.push(dir);
       found = loadGoModule(path.join(this.projectRoot, dir));
+      this.recordInput?.('go-module', dir, '', found?.modulePath ?? 'absent');
       if (found) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'go.mod'));
       if (found || dir === '') break;
       dir = goDirOf(dir);
@@ -1041,21 +1048,21 @@ export class ReferenceResolver {
       return this.fileCache.get(filePath)!;
     }
     const fullPath = path.join(this.projectRoot, filePath);
+    let content: string | null = null;
     try {
       // Import resolvers may follow package metadata to an archive (`file:*.har`,
       // for example). Reject anything extraction would not accept before UTF-8
       // decoding can multiply a large binary blob into gigabytes of V8 heap.
       // Read for names, never for a megabyte of hex (see withoutLongRuns).
       const source = this.readStagedCallerSource(filePath, fullPath) ?? readSourceText(fullPath);
-      const content = source === null ? null : withoutLongRuns(source);
-      this.fileCache.set(filePath, content);
-      return content;
+      content = source === null ? null : withoutLongRuns(source);
     } catch (error) {
       this.noteSynthesisReadFailure(filePath, error);
       logDebug('Failed to read file for resolution', { filePath, error: String(error) });
-      this.fileCache.set(filePath, null);
-      return null;
     }
+    this.recordInput?.('text', filePath, 'utf8', () => digestText(content));
+    this.fileCache.set(filePath, content);
+    return content;
   }
 
   /**
@@ -1072,6 +1079,7 @@ export class ReferenceResolver {
     if (known !== undefined) return known;
     const contains = this.fileContainsNow(filePath, needle);
     this.fileContainsMemo.set(key, contains);
+    this.recordInput?.('contains', filePath, needle, String(contains));
     return contains;
   }
 
@@ -1091,13 +1099,89 @@ export class ReferenceResolver {
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */
   private scanFile(filePath: string): string | null {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath) ?? null;
+    let content: string | null = null;
     try {
       const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
-      return source === null ? null : withoutLongRuns(source);
+      content = source === null ? null : withoutLongRuns(source);
     } catch (error) {
       this.noteSynthesisReadFailure(filePath, error);
+    }
+    this.recordInput?.('text', filePath, 'latin1', () => digestText(content));
+    return content;
+  }
+
+  private readAliases(directory: string, mode: AliasMode, record = this.recordInput): AliasMap | null {
+    const root = path.join(this.projectRoot, directory);
+    if (mode === 'nearest' && !['tsconfig.json', 'jsconfig.json'].some((name) => fs.existsSync(path.join(root, name)))) {
+      record?.('aliases', directory, 'nearest', 'null');
       return null;
     }
+    if (!record) return loadProjectAliases(root, this.moduleConfigFiles);
+    const configs = new Set<string>();
+    const aliases = loadProjectAliases(root, configs);
+    for (const file of configs) this.moduleConfigFiles.add(file);
+    record('aliases', directory, mode, () => JSON.stringify({
+      aliases: aliases && {
+        ...aliases,
+        baseUrl: path.relative(this.projectRoot, aliases.baseUrl),
+        patterns: aliases.patterns.map((pattern) => ({
+          ...pattern,
+          replacements: pattern.replacements.map((target) => path.isAbsolute(target) ? path.relative(this.projectRoot, target) : target),
+        })),
+      },
+      configs: [...configs].sort().map((file) => {
+        let digest: string;
+        try { digest = digestText(readRegularFileSync(file, 'utf8')); } catch { digest = 'absent'; }
+        return [path.relative(this.projectRoot, file), digest];
+      }),
+    }));
+    return aliases;
+  }
+
+  replayInput(witness: InputWitness): string {
+    const { kind, input, detail } = witness;
+    switch (kind) {
+      case 'package': return String(this.isInstalledPackage(detail, input));
+      case 'exists': return String(this.probeFileExists(input));
+      case 'text': {
+        switch (detail) {
+          case 'disk': return digestText(this.readDiskFile(input));
+          case 'latin1': return digestText(this.scanFile(input));
+          case 'utf8': return digestText(this.readFileCached(input));
+        }
+        throw new Error(`Unsupported resolver text mode: ${detail satisfies never}`);
+      }
+      case 'contains': return String(this.fileContains(input, detail));
+      case 'directories': return JSON.stringify(this.context.listDirectories?.(input) ?? []);
+      case 'csharp-project-files': return csharpProjectFileFingerprint(readCSharpProjectFiles(this.projectRoot, input));
+      case 'vbnet-project-files': return detail === 'presence'
+        ? String(hasVbProjectFile(this.projectRoot, input))
+        : digestText(JSON.stringify(readVbProjectInfo(this.projectRoot, input)));
+      case 'cpp-includes': return JSON.stringify(this.context.getCppIncludeDirs?.() ?? []);
+      case 'go-module': return loadGoModule(path.join(this.projectRoot, input))?.modulePath ?? 'absent';
+      case 'workspace': return workspaceFingerprint(this.context.getWorkspacePackages?.() ?? null);
+      case 'php-include': return resolvePhpIncludePath(detail, input, this.context) ?? 'absent';
+      case 'aliases': {
+        let answer = 'null';
+        this.readAliases(input, detail, (_kind, _input, _mode, value) => {
+          answer = typeof value === 'function' ? value() : value;
+        });
+        return answer;
+      }
+    }
+    throw new Error(`Unsupported resolver probe: ${kind satisfies never}`);
+  }
+
+  private probeFileExists(filePath: string): boolean {
+    const fullPath = lexicalPathWithinRoot(this.projectRoot, filePath);
+    if (fullPath !== null) {
+      try {
+        return fs.existsSync(fullPath);
+      } catch (error) {
+        logDebug('Error checking file existence', { filePath, error: String(error) });
+      }
+    }
+    return false;
   }
 
   /**
@@ -1125,8 +1209,11 @@ export class ReferenceResolver {
         if (!isExternalImport(source, language, this.context, { aliasPrefixes: false, fromFile })) return false;
         const resolved = resolveImportPath(source, fromFile, language, this.context);
         if (resolved !== null && this.isIndexedFile(resolved)) return false;
-        return this.isDeclaredOutsidePackage(source, fromFile) ||
-          (ESM_IMPORT_LANGUAGES.has(language) && this.isInstalledPackage(source, fromFile));
+        if (this.isDeclaredOutsidePackage(source, fromFile)) return true;
+        if (!ESM_IMPORT_LANGUAGES.has(language)) return false;
+        const installed = this.isInstalledPackage(source, fromFile);
+        this.recordInput?.('package', fromFile, source, String(installed));
+        return installed;
       },
       resolveModuleFile: (source, fromFile, language) =>
         resolveImportPath(source, fromFile, language, this.context),
@@ -1297,17 +1384,10 @@ export class ReferenceResolver {
         // file-content cache; dropped by clearCaches).
         const probed = this.fileExistsMemo.get(filePath);
         if (probed !== undefined) return probed;
-        const fullPath = lexicalPathWithinRoot(this.projectRoot, filePath);
-        let exists = false;
-        if (fullPath !== null) {
-          try {
-            exists = fs.existsSync(fullPath);
-          } catch (error) {
-            logDebug('Error checking file existence', { filePath, error: String(error) });
-          }
-        }
+        const exists = this.probeFileExists(filePath);
         if (this.fileExistsMemo.size >= 200_000) this.fileExistsMemo.clear();
         this.fileExistsMemo.set(filePath, exists);
+        this.recordInput?.('exists', filePath, '', String(exists));
         return exists;
       },
 
@@ -1316,6 +1396,8 @@ export class ReferenceResolver {
         this.moduleConfigFiles.add(path.join(this.projectRoot, filePath));
       },
 
+      observeAbsolutePhpInclude: this.recordInput ?
+        (fromFile, target, resolved) => this.recordInput?.('php-include', fromFile, target, resolved ?? 'absent') : undefined,
       fileContains: (filePath: string, needle: string) => this.fileContains(filePath, needle),
       scanFile: (filePath: string) => this.scanFile(filePath),
 
@@ -1330,6 +1412,24 @@ export class ReferenceResolver {
 
       getProjectRoot: () => this.projectRoot,
 
+      readCSharpProjectFiles: (directory: string) => {
+        const files = readCSharpProjectFiles(this.projectRoot, directory);
+        this.recordInput?.('csharp-project-files', directory, '', () => csharpProjectFileFingerprint(files));
+        return files;
+      },
+
+      hasVbProjectFile: (directory: string) => {
+        const present = hasVbProjectFile(this.projectRoot, directory);
+        this.recordInput?.('vbnet-project-files', directory, 'presence', String(present));
+        return present;
+      },
+
+      readVbProjectInfo: (directory: string) => {
+        const info = readVbProjectInfo(this.projectRoot, directory);
+        this.recordInput?.('vbnet-project-files', directory, 'settings', () => digestText(JSON.stringify(info)));
+        return info;
+      },
+
       getAllFiles: () => {
         return this.queries.getAllFilePaths();
       },
@@ -1339,15 +1439,18 @@ export class ReferenceResolver {
           ? this.projectRoot
           : path.join(this.projectRoot, relativePath);
         try {
-          return fs
-            .readdirSync(target, { withFileTypes: true })
-            .filter((entry) => entry.isDirectory())
+          const directories = fs.readdirSync(target, { withFileTypes: true })
+            .filter((entry) => entry.isDirectory() && entry.name !== '.git' && !isCodeGraphDataDir(entry.name))
             .map((entry) => entry.name);
+          // Cargo uses discovery order to choose between matching crate aliases.
+          if (this.recordInput) this.recordInput('directories', relativePath, '', JSON.stringify(directories));
+          return directories;
         } catch (error) {
           logDebug('Failed to list directory for resolution', {
             relativePath,
             error: String(error),
           });
+          this.recordInput?.('directories', relativePath, '', '[]');
           return [];
         }
       },
@@ -1455,7 +1558,7 @@ export class ReferenceResolver {
 
       getProjectAliases: () => {
         if (this.projectAliases === undefined) {
-          this.projectAliases = loadProjectAliases(this.projectRoot, this.moduleConfigFiles);
+          this.projectAliases = this.readAliases('', '');
         }
         return this.projectAliases;
       },
@@ -1471,13 +1574,10 @@ export class ReferenceResolver {
             break;
           }
           walked.push(dir);
-          const abs = path.join(this.projectRoot, dir);
-          if (['tsconfig.json', 'jsconfig.json'].some((name) => fs.existsSync(path.join(abs, name)))) {
-            const aliases = loadProjectAliases(abs, this.moduleConfigFiles);
-            if (aliases) {
-              found = aliases;
-              break;
-            }
+          const aliases = this.readAliases(dir, 'nearest');
+          if (aliases) {
+            found = aliases;
+            break;
           }
           dir = path.posix.dirname(dir);
         }
@@ -1503,6 +1603,7 @@ export class ReferenceResolver {
           const { packages, discovery } = loadWorkspacePackagesAndManifests(this.projectRoot);
           this.workspacePackages = packages;
           this.workspaceDiscovery = discovery;
+          if (this.recordInput) this.recordInput('workspace', 'workspace package manifests', '', () => workspaceFingerprint(packages));
         }
         return this.workspacePackages;
       },
@@ -1531,7 +1632,9 @@ export class ReferenceResolver {
 
       getCppIncludeDirs: () => {
         if (this.compileDbIncludeDirs === undefined) this.compileDbIncludeDirs = loadCppIncludeDirsFromCompileDB(this.projectRoot);
-        return this.compileDbIncludeDirs ?? (this.layoutIncludeDirs ??= loadCppIncludeDirsHeuristic(this.projectRoot));
+        const dirs = this.compileDbIncludeDirs ?? (this.layoutIncludeDirs ??= loadCppIncludeDirsHeuristic(this.projectRoot));
+        if (this.recordInput) this.recordInput('cpp-includes', 'C/C++ compile database and include directories', '', JSON.stringify(dirs));
+        return dirs;
       },
 
       getCargoCrates: () => this.readCargoCrates(),
@@ -3809,17 +3912,21 @@ export class ReferenceResolver {
   private diskContext(): ResolutionContext {
     return {
       ...this.context,
-      fileExists: (filePath: string) =>
-        PYTHON_TOOL_CONFIGS.has(filePath) ? fs.existsSync(path.join(this.projectRoot, filePath)) : this.context.fileExists(filePath),
-      readFile: (filePath: string) => {
-        try {
-          const abs = path.join(this.projectRoot, filePath);
-          return fs.statSync(abs).isFile() ? fs.readFileSync(abs, 'utf-8') : null;
-        } catch {
-          return null;
-        }
+      fileExists: (filePath: string) => {
+        if (!PYTHON_TOOL_CONFIGS.has(filePath)) return this.context.fileExists(filePath);
+        const exists = this.probeFileExists(filePath);
+        this.recordInput?.('exists', filePath, '', String(exists));
+        return exists;
       },
+      readFile: (filePath: string) => this.readDiskFile(filePath),
     };
+  }
+
+  private readDiskFile(filePath: string): string | null {
+    let content: string | null = null;
+    try { content = readRegularFileSync(path.join(this.projectRoot, filePath), 'utf8'); } catch { /* unreadable source */ }
+    this.recordInput?.('text', filePath, 'disk', () => digestText(content));
+    return content;
   }
 
   /**

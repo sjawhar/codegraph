@@ -543,6 +543,7 @@ codegraph                         # Run interactive installer
 codegraph install                 # Run installer (explicit)
 codegraph uninstall               # Remove CodeGraph from your agents AND the CLI (--keep-cli for configs only)
 codegraph init [path]             # Initialize a project + build its graph (one step; --local-only keeps .codegraph/ out of git)
+codegraph base build --repo <repo> # Build a local base index for unchanged Git checkouts
 codegraph uninit [path]           # Remove CodeGraph from a project (--force to skip prompt)
 codegraph index [path]            # Rebuild the full index from scratch (--quiet for less output; --force to allow a home folder or drive root)
 codegraph sync [path]             # Incremental update
@@ -662,8 +663,9 @@ that drive the graph directly: `DatabaseConnection`, `QueryBuilder`,
 
 Next to none — CodeGraph is **zero-config by default**, with nothing to write or
 keep in sync to get started. Language support is automatic from the file
-extension; there's nothing to wire up per language. The one optional file is for
-mapping [custom file extensions](#custom-file-extensions).
+extension. You can also [map custom file extensions](#custom-file-extensions).
+
+On Linux x64, you can [share an index across unchanged Git checkouts](scripts/shared-graph/README.md).
 
 What it skips out of the box:
 

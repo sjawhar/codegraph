@@ -20,7 +20,7 @@ import { PROMPT_EXPLORE_BUSY, PROMPT_EXPLORE_METHOD } from './prompt-explore';
 import { SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS_NO_ROOT_INDEX, openCodeInstructions } from './server-instructions';
 import { isOpenCodeClient, withOpenCodeToolNames } from './opencode-tool-names';
 import { CodeGraphPackageVersion } from './version';
-import { resolveServerRoot } from '../directory';
+import { resolveMcpServerRoot, SHARED_CHECKOUT_GUIDANCE } from './project-root';
 import { getTelemetry, ClientInfo } from '../telemetry';
 import { getUpdateNotice } from '../upgrade/update-check';
 import { ExploreSessionState } from './explore-session-state';
@@ -337,14 +337,18 @@ export class MCPSession {
     // pending), cwd is the best predictor of where the default will resolve.
     // A root in a sensitive folder resolves to null here as in the engine, so
     // that session gets the no-default-project variant too.
-    const indexed = resolveServerRoot(explicitPath ?? process.cwd()).root !== null;
+    const resolved = resolveMcpServerRoot(explicitPath ?? process.cwd());
+    const instructions = resolved.root ? SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS_NO_ROOT_INDEX;
 
     // Respond to the handshake BEFORE doing any heavy init — see issue #172.
     this.transport.sendResult(request.id, {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: {} },
       serverInfo: SERVER_INFO,
-      instructions: instructionsForClient(indexed ? SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS_NO_ROOT_INDEX, this.clientInfo?.name),
+      instructions: instructionsForClient(
+        resolved.shared ? `${SHARED_CHECKOUT_GUIDANCE}\n\n${instructions}` : instructions,
+        this.clientInfo?.name,
+      ),
     });
 
     if (explicitPath) {
@@ -466,7 +470,7 @@ export class MCPSession {
 
     // Last resort: walk from the best candidate (sync open). Picks up
     // projects that appeared after the server started.
-    const candidate = hint ?? process.cwd();
+    const candidate = this.explicitProjectPath ?? this.engine.getProjectPath() ?? process.cwd();
     this.engine.retryInitializeSync(candidate);
   }
 

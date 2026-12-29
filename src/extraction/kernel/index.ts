@@ -982,7 +982,8 @@ export function tryKernelExtractRaw(
   language: Language,
   // A document kind the caller names, as tryKernelExtract's (an
   // Objective-C++ file's `objcpp`, from the parse worker).
-  documentKind?: string
+  documentKind?: string,
+  onParse?: (() => void) | null
 ): KernelRawResult | null {
   if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) || POST_PASSES[language] : !kernelRoutes(language) || POST_PASSES[language] || unreadDocument(filePath, language)) return null;
   const kind = documentKind ?? documentKindOf(filePath, language);
@@ -1004,6 +1005,7 @@ export function tryKernelExtractRaw(
   // on this path only when the binary mints them).
   const mint = macroMethodsMintedByKernel(language === 'cpp', pre, language);
   try {
+    onParse?.();
     const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind, mint);
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {

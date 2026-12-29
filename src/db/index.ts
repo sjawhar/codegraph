@@ -13,6 +13,9 @@ import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migr
 import { getCodeGraphDir, inspectCodeGraphRemovalSchema, statInode } from '../directory';
 import { loadNodeSqlite } from './node-sqlite';
 import { toDatabaseOpenError } from './open-error';
+import { attachBase } from '../shared/attachment';
+import { holdLock, ownedEntry } from '../shared/files';
+import type { SearchSchema } from '../shared/search';
 
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
 export { DatabaseOpenError } from './open-error';
@@ -143,6 +146,12 @@ export class DatabaseConnection {
    * falls back to LIKE + fuzzy matching (#1532).
    */
   readonly fts5Available: boolean;
+  private baseLease?: () => void;
+  private differenceCount: number | null = null;
+
+  get sharedDifferenceCount(): number | null {
+    return this.differenceCount;
+  }
 
   private constructor(db: SqliteDatabase, dbPath: string, backend: SqliteBackend, fts5Available: boolean, readonly readOnly = false) {
     this.db = db;
@@ -247,6 +256,27 @@ export class DatabaseConnection {
     return withOpenFailures(db, dbPath, () => DatabaseConnection.openOn(db, backend, dbPath, options));
   }
 
+  static openShared(overlayPath: string, basePath: string, _purpose: 'read' | 'verify' = 'read'): DatabaseConnection {
+    const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
+    try {
+      ownedEntry(basePath);
+      ownedEntry(overlayPath);
+      const { db, backend } = createDatabase(overlayPath, { readOnly: true });
+      return withOpenFailures(db, overlayPath, () => {
+        configureConnection(db, true);
+        const differences = attachBase(db, basePath);
+        const fts5Available = DatabaseConnection.hasSearchIndex(db, 'base');
+        const connection = new DatabaseConnection(db, overlayPath, backend, fts5Available, true);
+        connection.differenceCount = differences;
+        connection.baseLease = release;
+        return connection;
+      });
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
   /** The rest of {@link open}: configure the connection, then migrate and repair a writable one. */
   private static openOn(
     db: SqliteDatabase,
@@ -256,13 +286,7 @@ export class DatabaseConnection {
   ): DatabaseConnection {
     configureConnection(db, options.readOnly);
 
-    // Detect FTS5 availability for search fallback (#1532)
-    let fts5Available = true;
-    try {
-      db.exec("SELECT * FROM nodes_fts LIMIT 0");
-    } catch {
-      fts5Available = false;
-    }
+    const fts5Available = DatabaseConnection.hasSearchIndex(db, 'main');
 
     // Check and run migrations if needed
     const conn = new DatabaseConnection(db, dbPath, backend, fts5Available, options.readOnly);
@@ -287,6 +311,15 @@ export class DatabaseConnection {
     void conn.healOversizedWal();
 
     return conn;
+  }
+
+  private static hasSearchIndex(db: SqliteDatabase, schema: SearchSchema): boolean {
+    try {
+      db.exec(`SELECT * FROM ${schema}.nodes_fts LIMIT 0`);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1020,7 +1053,13 @@ export class DatabaseConnection {
    * Close the database connection
    */
   close(): void {
-    this.db.close();
+    try {
+      this.db.close();
+    } finally {
+      const release = this.baseLease;
+      this.baseLease = undefined;
+      release?.();
+    }
   }
 
   /**

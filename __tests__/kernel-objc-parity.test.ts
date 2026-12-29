@@ -20,8 +20,8 @@
  *
  * Objective-C++: a `.mm` file is read by extractFromSource (the C++ split in
  * objcpp-extractor.ts), its Objective-C part through the kernel. Both `.mm`
- * fixtures are compared on that path, and the parse worker's undecoded fast
- * path is pinned to step aside for them.
+ * fixtures are compared with the reference, and a real parse worker tests
+ * the native buffer transport for a mixed `.mm` file.
  *
  * The full-repo sweep lives in scripts/kernel-parity.mjs (AFNetworking /
  * SDWebImage / react-native for the §5 gate); this suite keeps the invariant
@@ -36,7 +36,8 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { getKernel, kernelRoutes, tryKernelExtract, tryKernelExtractRaw, resetKernelForTests } from '../src/extraction/kernel';
+import { getKernel, kernelRoutes, materializeKernelResult, tryKernelExtract, tryKernelExtractRaw, resetKernelForTests } from '../src/extraction/kernel';
+import { ParseWorkerPool } from '../src/extraction/parse-pool';
 import type { ExtractionResult } from '../src/types';
 
 const KERNEL_PATH = path.join(
@@ -286,18 +287,30 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
     }
   });
 
-  it("the parse worker's undecoded fast path takes a .mm file as a document of kind objcpp", () => {
-    // Read whole as Objective-C, an Objective-C++ file would skip the C++
-    // split. The worker names the kind for a `.mm` (parse-worker.ts), which
-    // the kernel reads with the split, as extractFromSource does; the raw
-    // entry point itself still reads whatever it is given.
-    const worker = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'parse-worker.ts'), 'utf8');
-    expect(worker).toMatch(/const objcpp = language === 'objc' && path\.extname\(filePath!\)\.toLowerCase\(\) === '\.mm'/);
-    expect(worker).toMatch(/tryKernelExtractRaw\(filePath!, content!, language, objcpp \? 'objcpp' : undefined\)/);
+  it('sends native tables for a mixed Objective-C++ file through the parse worker', async () => {
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtractRaw('fixtures/torture.m', read('torture.m'), 'objc')).not.toBeNull();
-  });
+    const filePath = 'fixtures/torture-objcpp.mm';
+    const content = read('torture-objcpp.mm');
+    const workerScriptPath = path.join(__dirname, '..', 'dist', 'extraction', 'parse-worker.js');
+    const pool = new ParseWorkerPool({ size: 1, languages: ['objc', 'cpp'], workerScriptPath });
+    try {
+      const parsed = await pool.requestParse({ filePath, content, language: 'objc' });
+      expect(parsed.kernelCounts?.nodes).toBeGreaterThan(0);
+      expect(parsed.kernelBuffers).toBeDefined();
+      const result = materializeKernelResult(parsed, filePath, 'objc');
+      expect(result.nodes).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'class', qualifiedName: 'engine::Counter', language: 'cpp' }),
+        expect.objectContaining({ kind: 'class', name: 'EngineBridge', language: 'objc' }),
+      ]));
+      process.env.CODEGRAPH_KERNEL = '0';
+      const reference = extractFromSource(filePath, content, 'objc');
+      expect(reference.kernelBuffers).toBeUndefined();
+      expect(canon(result)).toEqual(canon(reference));
+    } finally {
+      await pool.destroy();
+    }
+  }, 30_000);
 
   it('an indexed project holds the same Objective-C and Objective-C++ graph on both arms (the worker path)', async () => {
     const files: Record<string, string> = {

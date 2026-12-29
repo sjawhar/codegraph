@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync } from '../file-limits';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
-import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
+import { escapeRegExp, escapesRoot, lexicalPathWithinRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
@@ -9181,13 +9181,35 @@ function csharpStaticUsings(file: string, context: ResolutionContext): Set<strin
   return owners;
 }
 
+export function readCSharpProjectFiles(root: string, directory: string): Array<[name: string, text: string]> {
+  const target = lexicalPathWithinRoot(root, directory);
+  if (target === null) return [];
+  let names: string[];
+  try {
+    names = fs.readdirSync(target);
+  } catch {
+    return [];
+  }
+  const files: Array<[string, string]> = [];
+  for (const name of names) {
+    if (!/\.(?:csproj|props)$/i.test(name)) continue;
+    try {
+      files.push([name, readRegularFileSync(path.join(target, name), 'utf8')]);
+    } catch {
+      // Unreadable settings do not contribute to C# resolution.
+    }
+  }
+  return files;
+}
+
 /** Static usings that apply to every file under `dir`: project files on the way up, and every `global using static`. */
 function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo: Map<string, Set<string>>): Set<string> {
   const key = `dir:${dir}`;
   const hit = memo.get(key);
   if (hit) return hit;
   let owners: Set<string>;
-  if (dir === '.' || dir === '' || dir === '/') {
+  const root = dir === '.' || dir === '' || dir === '/';
+  if (root) {
     owners = new Set();
     for (const f of context.getAllFiles()) {
       if (!f.endsWith('.cs')) continue;
@@ -9198,20 +9220,9 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
   } else {
     owners = new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
   }
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir));
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
+  const directory = root ? '' : dir;
+  const files = context.readCSharpProjectFiles?.(directory) ?? readCSharpProjectFiles(context.getProjectRoot(), directory);
+  for (const [, text] of files) {
     for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi)) owners.add(m[1]!.split('.').pop()!);
   }
   memo.set(key, owners);
@@ -9264,20 +9275,9 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
   const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
   const usings = new Set<string>(parent?.usings ?? []);
   let project = parent?.project ?? false;
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), root ? '' : dir));
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
+  const directory = root ? '' : dir;
+  const files = context.readCSharpProjectFiles?.(directory) ?? readCSharpProjectFiles(context.getProjectRoot(), directory);
+  for (const [entry, text] of files) {
     if (/\.csproj$/i.test(entry) && !project) {
       project = true;
       for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);

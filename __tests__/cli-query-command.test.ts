@@ -62,4 +62,23 @@ describe('codegraph query — score rendering (#1045)', () => {
     expect(parsed.length).toBeGreaterThan(0);
     expect(typeof parsed[0].score).toBe('number');
   });
+
+  it('prints identical JSON after independently indexing the same source tree', async () => {
+    const firstGraph = CodeGraph.openSync(tempDir, { readOnly: true });
+    const firstTimestamp = firstGraph.searchNodes('parseToken').find(result => result.node.name === 'parseToken')?.node.updatedAt;
+    firstGraph.close();
+    const first = query(tempDir, ['--json']);
+
+    const secondGraph = await CodeGraph.recreate(tempDir);
+    const rebuilt = await secondGraph.indexAll();
+    expect(rebuilt.success).toBe(true);
+    const secondTimestamp = secondGraph.searchNodes('parseToken').find(result => result.node.name === 'parseToken')?.node.updatedAt;
+    secondGraph.close();
+    expect(firstTimestamp).toBeTypeOf('number');
+    expect(secondTimestamp).toBeTypeOf('number');
+    expect(secondTimestamp).not.toBe(firstTimestamp);
+
+    const second = query(tempDir, ['--json']);
+    expect(second).toBe(first);
+  });
 });
