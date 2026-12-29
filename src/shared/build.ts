@@ -7,13 +7,12 @@ import { createDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME } from '../project-config';
-import { readRegularFileSync } from '../file-limits';
 import { checkoutOrigin, git, readSharedConfig } from './config';
 import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './files';
-import { firstDifferentInput, snapshot } from './snapshot';
+import { admitSourceReads, firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
-import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
-import { admitSourceReads } from './replay';
+import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
+import { createInputReader, replayInput } from '../resolution/input-reader';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 
@@ -97,12 +96,10 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       fs.mkdirSync(buildState, { mode: 0o700 });
       ownsBuildState = true;
       const before = snapshot(source);
-      prepareInputRecording(buildState, before.paths);
+      prepareInputRecording(buildState, before.inputs);
       process.env[RECORD_SHARED_INPUTS] = '1';
-      let configText: string | null = null;
-      try { configText = readRegularFileSync(path.join(source, PROJECT_CONFIG_FILENAME), 'utf8'); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-      openInputRecorder(source)?.('text', PROJECT_CONFIG_FILENAME, 'disk', () => digestText(configText));
+      const recording = openInputRecording(source, admitSourceReads)!;
+      createInputReader(source, recording.record, { verifyText: recording.verifyText }).readText(PROJECT_CONFIG_FILENAME);
       const supervision = installCommandSupervision('init', { progressPaths: [workingDb, `${workingDb}-wal`] });
       try {
         const graph = await CodeGraph.init(source);
@@ -129,6 +126,9 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
         after = snapshot(source);
         const changed = firstDifferentInput(before.inputs, after.inputs);
         if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
+        for (const witness of resolutionInputs) {
+          if (!replayInput(source, witness)) throw new Error(`Resolver input changed during the base build: ${witness.op.path}`);
+        }
         const put = db.prepare('INSERT INTO project_metadata(key,value,updated_at) VALUES (?,?,?)');
         db.transaction(() => {
           put.run(META.repo, repo, Date.now());

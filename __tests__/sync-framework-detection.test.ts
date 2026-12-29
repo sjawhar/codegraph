@@ -20,6 +20,7 @@ import { detectFrameworks } from '../src/resolution/frameworks';
 import { clearDeclaredDependencies, declaredDependencies } from '../src/resolution/frameworks/package-deps';
 import { readBoundedSourceSync } from '../src/file-limits';
 import type { ResolutionContext } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 // Pass-through wrappers, so a test can count framework detections and see the git commands run.
 vi.mock('child_process', async (importOriginal) => {
@@ -296,8 +297,10 @@ describe('declared dependencies in a long-lived graph (#2519)', () => {
     const files = ['a.js'];
     const context = {
       getAllFiles: () => files,
-      fileExists: (rel: string) => fs.existsSync(path.join(root, rel)),
-      readFile: (rel: string) => (fs.existsSync(path.join(root, rel)) ? fs.readFileSync(path.join(root, rel), 'utf8') : null),
+      ...testContextReads({
+        fileExists: (rel: string) => fs.existsSync(path.join(root, rel)),
+        readFile: (rel: string) => (fs.existsSync(path.join(root, rel)) ? fs.readFileSync(path.join(root, rel), 'utf8') : null),
+      }),
     } as unknown as ResolutionContext;
     expect([...declaredDependencies(context)]).toEqual(['react']);
     write('package.json', EXPRESS);

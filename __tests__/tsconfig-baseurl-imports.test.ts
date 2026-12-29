@@ -24,6 +24,7 @@ import { CodeGraph } from '../src';
 import { resolveImportPath } from '../src/resolution/import-resolver';
 import type { AliasMap } from '../src/resolution/path-aliases';
 import type { ResolutionContext } from '../src/resolution';
+import { testContextReads } from './resolution-context-input';
 
 const ROOT = path.join(os.tmpdir(), 'cg-baseurl-stub');
 
@@ -39,8 +40,7 @@ function stubContext(files: string[], opts: {
     getNodesByName: () => [],
     getNodesByQualifiedName: () => [],
     getNodesByKind: () => [],
-    fileExists: (p: string) => set.has(p),
-    readFile: () => null,
+    ...testContextReads({ fileExists: (p: string) => set.has(p) }),
     getProjectRoot: () => ROOT,
     getAllFiles: () => files,
     getImportMappings: () => [],
@@ -126,7 +126,7 @@ describe('resolving a bare specifier through the app’s own config', () => {
     };
     const ctx = {
       ...stubContext([...indexed], { project: star }),
-      fileExists: (p: string) => onDisk.has(p),
+      ...testContextReads({ fileExists: (p: string) => onDisk.has(p) }),
       isIndexedFile: (p: string) => indexed.has(p),
     } as unknown as ResolutionContext;
     expect(resolveImportPath('assets', 'src/App.jsx', 'jsx', ctx)).toBeNull();

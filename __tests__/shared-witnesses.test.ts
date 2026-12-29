@@ -3,27 +3,41 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
+import { createInputReader } from '../src/resolution/input-reader';
 import { isInputWitness, ReplayInputChecks } from '../src/shared/witnesses';
 
-const witness = (kind: string, detail: string) => ({ kind, detail, input: 'src/app.ts', answer: 'result' });
+const base = { path: 'src/app.ts', profile: 'resolver' };
+const witness = (op: unknown) => ({ op, digest: 'a'.repeat(64) });
 
-describe('recorded resolver input selectors', () => {
+describe('version 4 resolver input records', () => {
   test.each([
-    ['text', 'utf-8'],
-    ['text', 'utf16le'],
-    ['aliases', 'root'],
-    ['aliases', 'nearst'],
-    ['exists', 'ignored'],
-  ])('rejects unknown selector %s / %s before replay', (kind, detail) => {
-    expect(isInputWitness(witness(kind, detail))).toBe(false);
+    { ...base, op: 'text' },
+    { ...base, op: 'readText', maxBytes: -1 },
+    { ...base, op: 'readText', maxBytes: '5' },
+    { ...base, op: 'kind', profile: 'other' },
+    { ...base, op: 'list', entries: 'symlinks' },
+    { ...base, op: 'list', entries: 'file', skip: [0] },
+    { ...base, op: 'derived', name: 'constructor' },
+    { ...base, op: 'derived', name: 'package-location' },
+    { ...base, op: 'derived', name: 'package-location', packageName: '../escape' },
+  ])('rejects invalid operation %j before replay', op => {
+    expect(isInputWitness(witness(op))).toBe(false);
   });
 
   test.each([
-    ['text', 'utf8'], ['text', 'latin1'], ['text', 'disk'],
-    ['aliases', ''], ['aliases', 'nearest'], ['exists', ''],
-    ['package', '@fixture/lib/util'], ['contains', 'module.exports'],
-  ])('keeps valid witness %s / %s readable', (kind, detail) => {
-    expect(isInputWitness(witness(kind, detail))).toBe(true);
+    { ...base, op: 'readText' },
+    { ...base, op: 'readText', maxBytes: 0, profile: 'detection' },
+    { ...base, op: 'kind' },
+    { ...base, op: 'list', entries: 'directory', skip: ['target'], dot: false },
+    { ...base, op: 'derived', name: 'workspace-fingerprint' },
+    { ...base, op: 'derived', name: 'package-location', packageName: '@fixture/lib' },
+  ])('accepts valid operation %j', op => {
+    expect(isInputWitness(witness(op))).toBe(true);
+  });
+
+  test('rejects an old record and a malformed digest', () => {
+    expect(isInputWitness({ kind: 'text', input: 'src/app.ts', detail: 'latin1', answer: 'absent' })).toBe(false);
+    expect(isInputWitness({ op: { ...base, op: 'kind' }, digest: 'absent' })).toBe(false);
   });
 });
 
@@ -38,7 +52,8 @@ test.each([false, true])('a bounded read skips a previously verified oversized f
     checks.check(file, fs.readFileSync(absolute));
     expect(checks.hasVerifiedBytes(file)).toBe(true);
     if (changed) fs.truncateSync(absolute, contents.length + 1);
-    expect(checks.readText(file, 'utf8')).toBeNull();
+    const input = createInputReader(root, checks.record, { probe: checks.probe, verifyText: checks.verifyText });
+    expect(input.readText(file, { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES })).toBeNull();
     if (changed) expect(() => checks.observed()).toThrow(`Resolver input changed during replay: ${file}`);
     else expect(checks.observed()).toEqual([]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }

@@ -244,7 +244,7 @@ export async function runPublicControls(ctx) {
     });
     await resolverRace(ctx, shared, 'directory', 'crates', () => {
       const temp = join(root, 'crates', 'temporary-probe');
-      mkdirSync(temp);
+      setFile(root, 'crates/temporary-probe/Cargo.toml', '[package]\nname = "temporary_probe"\nversion = "0.1.0"\n');
       return () => rmSync(temp, { recursive: true });
     });
   }
@@ -358,7 +358,7 @@ function checkInstalledInputRefusal(ctx, target, git, generation, commit) {
     installedRefusal.assert(persisted.state === 'needs-rebase' && persisted.initialized === false, { path },
       'installed resolver input did not leave the checkout in needs-rebase');
     reason = persisted.refusal;
-    installedRefusal.assert(typeof reason === 'string' && reason.includes(path), { path },
+    installedRefusal.assert(reason === `input derived ${path}`, { path },
       `refusal did not name the installed resolver input: ${reason}`);
   } finally {
     reader.close();
@@ -466,8 +466,12 @@ async function resolverRace(ctx, target, kind, path, mutate) {
     throw error;
   }
   const result = await child.result;
-  resolverRaceRejection.assert(result.status !== 0 && `${result.stdout}${result.stderr}`.includes('Resolver input changed during replay'), { path },
-    `c-r2 resolver ${kind} did not report rejection of the changed observation`);
+  const detail = kind === 'directory' ? 'derived .' : `${kind === 'exists' ? 'kind' : 'readText'} ${path}`;
+  const changedPath = kind === 'directory' ? '.' : path;
+  const output = `${result.stdout}${result.stderr}`;
+  resolverRaceRejection.assert(result.status !== 0 && (output.includes(`Resolver input changed during replay: ${changedPath}`) ||
+    output.includes(`needs-rebase: input ${detail}`)), { path },
+    `c-r2 resolver ${kind} did not report rejection of the changed observation: ${output}`);
   rmSync(trigger);
   ctx.run(ctx.cli, ['sync'], target);
 }

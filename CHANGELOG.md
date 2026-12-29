@@ -30,6 +30,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - This fork returns equally ranked search matches in file and line order in shared and standalone checkouts, so the same code answers the same query the same way however it was indexed.
 - This fork's `codegraph_explore` lists the names it suggests after a miss in name order, and adds names that only start with a query word when too few names contain that word, in shared and standalone checkouts.
+- Reordering equally specific `exports` entries in a workspace package now updates resolution on the next `codegraph sync`.
+- Editing a C# or VB.NET project or props file now updates resolution on the next `codegraph sync`.
+- `codegraph query --json` omits each symbol's index write time so rebuilding the same tree does not change its search results.
 
 ## [1.6.7] - 2026-11-30
 

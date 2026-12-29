@@ -13,6 +13,7 @@ import { CodeGraph } from '../src';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import { drupalResolver } from '../src/resolution/frameworks/drupal';
 import type { ResolutionContext } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -21,18 +22,18 @@ import type { ResolutionContext } from '../src/resolution/types';
 function makeContext(
   overrides: Partial<ResolutionContext> = {},
 ): ResolutionContext {
+  const { readFile, fileExists, listDirectories, ...graph } = overrides;
   return {
     getNodesInFile: () => [],
     getNodesByName: () => [],
     getNodesByQualifiedName: () => [],
     getNodesByKind: () => [],
-    fileExists: () => false,
-    readFile: () => null,
+    ...testContextReads({ readFile, fileExists, listDirectories }),
     getProjectRoot: () => '/project',
     getAllFiles: () => [],
     getNodesByLowerName: () => [],
     getImportMappings: () => [],
-    ...overrides,
+    ...graph,
   };
 }
 
