@@ -73,6 +73,14 @@ const CASES = Object.freeze({
   'older-reader': { older: true },
 });
 
+const sweepRoutes = Object.freeze({
+  initial: { window: 'initial-verification' },
+  'late-wal': { window: 'late-revalidation', route: 'wal', publish: 'commit', warm: true },
+  'late-private-swap': { window: 'late-revalidation', route: 'private-swap', publish: 'rename' },
+  'late-backup': { window: 'late-revalidation', route: 'private-swap', publish: 'backup', warm: true, fallback: true },
+});
+const sweepCase = /^fault-sweep-(initial|late-wal|late-private-swap|late-backup)-(census|EACCES|ELOOP|EIO|EMFILE|Error)(?:-([1-9]\d*)-([1-9]\d*))?$/;
+
 const packaged = (cli, file) => join(dirname(realpathSync(cli)), '..', 'lib', 'dist', file);
 const query = (symbol) => ['query', symbol, '--json'];
 const json = (stdout) => {
@@ -187,11 +195,7 @@ async function withStoppedWriter(fixture, pair, spec, whilePaused) {
     mode: 'pause', window, ...(route ? { route } : {}), at, ready, release, timeoutMs: pauseTimeoutMs, dir: fixture.root,
   };
   if (spec.rename) Object.assign(harness, { kind: 'overlay', ready, release });
-  if (spec.fallback) {
-    const patchModule = packaged(fixture.cli, 'shared/replay-patch-storage.js');
-    if (!existsSync(patchModule)) throw new Unknown(`missing packaged fallback class at ${patchModule}`, fixture);
-    Object.assign(plan, { transition: 'unproved-patch', patchModule });
-  }
+  if (spec.fallback) Object.assign(plan, fallbackPlan(fixture));
   if (spec.storage) preload.push(storagePreload(fixture, pair, ready, release));
   const child = spawn(fixture.cli, ['sync'], { cwd: fixture.checkout, env: fixture.env(fixture.checkout, {
     NODE_OPTIONS: preload.map((path) => `--require ${JSON.stringify(path)}`).join(' '),
@@ -253,6 +257,12 @@ async function withStoppedWriter(fixture, pair, spec, whilePaused) {
   }
 }
 
+function fallbackPlan(fixture) {
+  const patchModule = packaged(fixture.cli, 'shared/replay-patch-storage.js');
+  if (!existsSync(patchModule)) throw new Unknown(`missing packaged fallback class at ${patchModule}`, fixture);
+  return { transition: 'unproved-patch', patchModule };
+}
+
 function verifyPause(fixture, pair, spec, ready, windows, pid) {
   const { window, route = null, publish, at } = spec;
   const detail = { subject: fixture.caseName, path: pair.marker };
@@ -281,6 +291,11 @@ function verifyPause(fixture, pair, spec, ready, windows, pid) {
     throw new Unknown(`writer ${pid} paused before enumerating the checkout's inputs in ${window}`, fixture);
   }
   if (!spec.fallback) return;
+  assertFallback(fixture, pair, records);
+}
+
+function assertFallback(fixture, pair, records) {
+  const detail = { subject: fixture.caseName, path: pair.marker };
   const wal = records.findIndex((r) => r.kind === 'window' && r.window === 'late-revalidation' && r.route === 'wal' &&
     r.edge === 'start' && r.publish === 'commit');
   const transitions = records.flatMap((r, i) => r.kind === 'transition' && r.transition === 'unproved-patch' ? [i] : []);
@@ -293,7 +308,7 @@ function verifyPause(fixture, pair, spec, ready, windows, pid) {
     detail, 'fallback entered private-swap verification without rewriting the pending marker');
 }
 
-async function checkWriterWindow(fixture, spec, subject, DatabaseConnection) {
+function prepareWriterFixture(fixture, spec, subject) {
   const { checkout, fresh } = fixture;
   const sibling = join(fixture.root, 'sibling');
   fixture.git(fixture.source, ['worktree', 'add', '-q', '--detach', sibling, 'HEAD']);
@@ -324,6 +339,36 @@ async function checkWriterWindow(fixture, spec, subject, DatabaseConnection) {
   writeFileSync(join(checkout, path), body);
   writeFileSync(join(fresh, path), body);
   expectReady(fixture.codegraph(fresh, initArgs, { label: 'oracle-init' }), 'independent fresh index', fixture);
+  return { pair, detail, read, sibling, oldCli, absentCli, siblingCli, absentDecoy };
+}
+
+function assertSibling(read, sibling, expected, when, detail) {
+  const actual = read(siblingSymbol, `${when}-sibling`, sibling);
+  unchangedGraph.assert(sameStreams(actual, expected), detail, `${when}: the populated sibling checkout changed`);
+}
+
+const sameStreams = (a, b) => a.status === b.status && a.stdout === b.stdout && a.stderr === b.stderr;
+
+function assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, label) {
+  const current = openReader(DatabaseConnection, pair);
+  try {
+    const oracle = new DatabaseSync(join(fixture.fresh, '.codegraph', 'codegraph.db'), { readOnly: true });
+    try {
+      const counts = compareRows(oracle, current.getDb(), 'temp', fixture.caseName, {
+        zero: spec.warm ? ['unresolved_refs'] : [],
+      });
+      writeFileSync(join(fixture.root, `${label}-rows.json`), JSON.stringify(counts));
+    } catch (error) {
+      if (isCheckFailure(error)) throw error;
+      throw recoveredGraph.fail(detail, error.message);
+    } finally { oracle.close(); }
+  } finally { current.close(); }
+}
+
+async function checkWriterWindow(fixture, spec, subject, DatabaseConnection) {
+  const { pair, detail, read, sibling, oldCli, absentCli, siblingCli, absentDecoy } = prepareWriterFixture(fixture, spec, subject);
+  const { checkout } = fixture;
+  const { old, added, path } = subject;
   const reader = openReader(DatabaseConnection, pair);
   try {
     const previous = graphRows(reader);
@@ -355,9 +400,7 @@ async function checkWriterWindow(fixture, spec, subject, DatabaseConnection) {
             `${when}: fresh graph rows changed before publication`);
         } finally { freshReader.close(); }
       }
-      const neighbor = read(siblingSymbol, `${when}-sibling`, sibling);
-      unchangedGraph.assert(neighbor.status === 0 && neighbor.stdout === siblingCli.stdout && neighbor.stderr === siblingCli.stderr,
-        detail, `${when}: the populated sibling checkout changed`);
+      assertSibling(read, sibling, siblingCli, when, detail);
       unchangedGraph.assert(isDeepStrictEqual(graphRows(reader), previous), detail, `${when}: the held snapshot changed`);
     };
     await withStoppedWriter(fixture, pair, spec, () => assertReaders('paused'));
@@ -368,19 +411,7 @@ async function checkWriterWindow(fixture, spec, subject, DatabaseConnection) {
     recovery.assert(retry.status === 0 && !existsSync(pair.marker) &&
       resultNames(published)?.includes(`${added}@${path}`) && isDeepStrictEqual(resultNames(stillAbsent), []),
     detail, 'healthy retry did not publish the edit and remove the refusal marker');
-    const current = openReader(DatabaseConnection, pair);
-    try {
-      const oracle = new DatabaseSync(join(fresh, '.codegraph', 'codegraph.db'), { readOnly: true });
-      try {
-        const counts = compareRows(oracle, current.getDb(), 'temp', fixture.caseName, {
-          zero: spec.warm ? ['unresolved_refs'] : [],
-        });
-        writeFileSync(join(fixture.root, 'retry-rows.json'), JSON.stringify(counts));
-      } catch (error) {
-        if (isCheckFailure(error)) throw error;
-        throw recoveredGraph.fail(detail, error.message);
-      } finally { oracle.close(); }
-    } finally { current.close(); }
+    assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, 'retry');
     unchangedGraph.assert(isDeepStrictEqual(graphRows(reader), previous), detail, 'healthy retry changed the held graph');
   } finally { reader.close(); }
 }
@@ -414,7 +445,9 @@ function checkOlderReader(fixture, cli) {
 }
 
 export async function runSyncControls({ cli, baseline, source, scratch, caseName }) {
+  if (caseName?.startsWith('fault-sweep-')) return runOrdinalSweep({ cli, baseline, source, scratch, caseName });
   const executed = [], unknown = [];
+  mkdirSync(scratch, { recursive: true });
   const names = caseName === undefined ? Object.keys(CASES) : [caseName];
   for (const name of names) {
     if (!Object.hasOwn(CASES, name)) {
@@ -457,6 +490,218 @@ export async function runSyncControls({ cli, baseline, source, scratch, caseName
         streams: fixture?.streams ?? [],
       }, null, 2));
     }
+  }
+  return { executed, unknown };
+}
+
+function sweepWriter(fixture, spec, plan) {
+  const receipts = join(fixture.root, 'windows.jsonl');
+  const faultPlan = { ...plan, dir: fixture.root, ...(spec.fallback ? fallbackPlan(fixture) : {}) };
+  writeFileSync(join(fixture.root, 'fault-plan.json'), JSON.stringify(faultPlan));
+  const sync = fixture.codegraph(fixture.checkout, ['sync'], { label: 'sweep-sync', extra: {
+    NODE_OPTIONS: `--require ${JSON.stringify(faultPreload)}`,
+    CODEGRAPH_HARNESS_FAULT: JSON.stringify({ receipts }),
+    CODEGRAPH_FAULT_PLAN: JSON.stringify(faultPlan),
+  } });
+  if (!Number.isInteger(sync.pid) || !Number.isInteger(sync.status) || sync.signal) {
+    throw new Unknown(`sweep writer did not exit normally (${outcome(sync)})`, fixture);
+  }
+  const file = join(fixture.root, `faults.${sync.pid}.jsonl`);
+  const records = captures(file);
+  const windows = captures(receipts).filter((record) => record.pid === sync.pid);
+  if (records.length === 0 || windows.length === 0 || records.some((record) => record.pid !== sync.pid)) {
+    throw new Unknown(`no matching inventory and phase receipts from writer ${sync.pid}`, fixture);
+  }
+  return { sync, windows, records };
+}
+
+function isSweepWindow(record, spec) {
+  return record.window === spec.window && record.route === (spec.route ?? null) &&
+    (record.publish ?? undefined) === spec.publish;
+}
+
+function sweepWindow(fixture, spec, writer, complete) {
+  const { windows, records } = writer;
+  const edges = windows.filter((record) => isSweepWindow(record, spec)).map(({ edge }) => edge);
+  const started = isDeepStrictEqual(edges, ['start']);
+  const finished = isDeepStrictEqual(edges, ['start', 'end']);
+  if (!finished && (complete || !started)) {
+    throw new Unknown(`writer did not reach exactly one ${spec.window}/${spec.route ?? '-'}/${spec.publish ?? '-'} window`, fixture);
+  }
+  const main = records.filter((record) => record.thread === 0);
+  const start = main.findIndex((record) => record.kind === 'window' && record.edge === 'start' && isSweepWindow(record, spec));
+  if (start < 0) throw new Unknown('fault log did not locate the phase start', fixture);
+  // Call records keep their window from entry, even if a callback finishes
+  // after the end receipt.
+  const calls = main.slice(start + 1).filter((record) => record.kind === 'call' && isSweepWindow(record, spec));
+  if (calls.length === 0) throw new Unknown('the reached sweep window had no main-thread calls', fixture);
+  return calls;
+}
+
+const ordinalOf = (call, spec) => spec.route ? call.routeOrdinal : call.ordinal;
+
+function operation(call, fixture, pair) {
+  const normalize = (value) => typeof value === 'string' ? value.replaceAll(fixture.root, '<fixture>')
+    .replaceAll(pair.generation, '<generation>') : value;
+  return { op: call.op, path: normalize(call.path), dest: normalize(call.dest), argv: call.argv?.map(normalize) };
+}
+
+function readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, when) {
+  const { pair, read, detail } = setup;
+  const { old, oldPath, added, path } = subject;
+  const queries = [read(old, `${when}-old`), read(added, `${when}-new`), read(decoySymbol, `${when}-decoy`)];
+  const status = fixture.codegraph(fixture.checkout, statusArgs, { label: `${when}-strict` });
+  const state = json(status.stdout);
+  recovery.assert(!existsSync(pair.marker) && resultNames(queries[0])?.includes(`${old}@${oldPath}`) &&
+    resultNames(queries[1])?.includes(`${added}@${path}`) && isDeepStrictEqual(resultNames(queries[2]), []) &&
+    status.status === 0 && state?.mode === 'shared' && state.state === 'ready' && state.generation === pair.generation,
+  detail, `${when}: the shared checkout did not publish the expected graph`);
+  assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, when);
+  return queries;
+}
+
+function censusSweep(fixture, spec, subject, setup, DatabaseConnection) {
+  const writer = sweepWriter(fixture, spec, { mode: 'inventory' });
+  expectReady(writer.sync, 'unfaulted inventory sync', fixture);
+  const calls = sweepWindow(fixture, spec, writer, true).sort((a, b) => ordinalOf(a, spec) - ordinalOf(b, spec));
+  if (spec.publish && !writer.windows.some((record) => record.window === 'publication' && record.edge === 'end' &&
+      record.route === spec.route && record.publish === spec.publish)) {
+    throw new Unknown('the unfaulted sync did not publish on the enumerated route', fixture);
+  }
+  if (calls.some((call, index) => ordinalOf(call, spec) !== index + 1) ||
+      writer.records.some((record) => record.injected)) {
+    throw new Unknown('inventory did not enumerate contiguous, uninjected ordinals for the requested route', fixture);
+  }
+  const { pair, detail, read, sibling, siblingCli } = setup;
+  if (spec.fallback) assertFallback(fixture, pair, writer.records.filter((record) => record.thread === 0));
+  let queries;
+  try {
+    queries = readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, 'census');
+    assertSibling(read, sibling, siblingCli, 'census', detail);
+  } catch (error) {
+    if (isCheckFailure(error)) throw new Unknown(`unfaulted control could not establish the expected graph: ${error.message}`, fixture);
+    throw error;
+  }
+  const ordinals = calls.map((call) => operation(call, fixture, pair));
+  writeFileSync(join(fixture.root, 'census.json'), JSON.stringify({
+    writer: writer.sync.pid, window: spec.window, route: spec.route ?? null, publish: spec.publish ?? null,
+    population: ordinals.length, ordinals: ordinals.map((call, index) => ({ ordinal: index + 1, ...call })),
+  }, null, 2));
+  return { ordinals, queries };
+}
+
+function injectSweep(fixture, spec, subject, setup, DatabaseConnection, census, at, error) {
+  const { pair, detail, read, sibling, siblingCli } = setup;
+  const writer = sweepWriter(fixture, spec, {
+    mode: 'throw', window: spec.window, ...(spec.route ? { route: spec.route } : {}), at, error,
+  });
+  const calls = sweepWindow(fixture, spec, writer, false);
+  const injected = writer.records.filter((record) => record.injected);
+  if (injected.length !== 1 || !calls.includes(injected[0]) || injected[0].threw !== true ||
+      ordinalOf(injected[0], spec) !== at ||
+      !isDeepStrictEqual(operation(injected[0], fixture, pair), census.ordinals[at - 1])) {
+    throw new Unknown(`ordinal ${at} did not inject ${error} exactly once at the enumerated call`, fixture);
+  }
+  if (spec.fallback) assertFallback(fixture, pair, writer.records.filter((record) => record.thread === 0));
+  fixture.evidence = { injection: injected[0], error, writerStatus: writer.sync.status };
+  assertSibling(read, sibling, siblingCli, 'fault', detail);
+
+  let queries;
+  if (writer.sync.status === 0) {
+    // An optional read can handle the injected error. The live graph still
+    // has to equal the independently indexed graph before a retry can hide it.
+    queries = readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, 'handled');
+  } else {
+    if (existsSync(pair.marker)) copyFileSync(pair.marker, join(fixture.root, 'fault-refusal.json'));
+    const refused = [read(subject.old, 'fault-old'), read(subject.added, 'fault-new'), read(decoySymbol, 'fault-decoy')];
+    const status = fixture.codegraph(fixture.checkout, statusArgs, { label: 'fault-strict' });
+    const state = json(status.stdout);
+    stale.assert(refused.every((result) => Number.isInteger(result.status) && result.status > 0 && result.stdout === '') &&
+      status.status === 1 && state?.mode === 'shared' && ['needs-rebase', 'not-initialized', 'incompatible'].includes(state.state) &&
+      state.initialized === false && state.generation === pair.generation,
+    detail, `fresh reads did not refuse the attached generation after the injected ${error}`);
+    const retry = fixture.codegraph(fixture.checkout, ['sync'], { label: 'retry-sync' });
+    recovery.assert(retry.status === 0, detail, `healthy retry exited ${outcome(retry)}`);
+    queries = readySweepGraph(fixture, spec, subject, setup, DatabaseConnection, 'retry');
+    assertSibling(read, sibling, siblingCli, 'retry', detail);
+  }
+  unchangedGraph.assert(queries.every((result, index) => sameStreams(result, census.queries[index])), detail,
+    'the published query streams differ from the unfaulted shared sync');
+  return writer.sync.status === 0 ? 'handled' : 'refused-and-retried';
+}
+
+function recordSweepCase({ cli, source, scratch }, spec, name, run) {
+  const cell = mkdtempSync(join(scratch, `${name}-`));
+  const subject = spec.warm ? walSubject : publicSubject;
+  let fixture, verdict;
+  try {
+    fixture = new Fixture(cell, 'fixture', subject.files, { cli, extraEnv: { GIT_ALLOW_PROTOCOL: 'file' } });
+    fixture.caseName = name;
+    fixture.setUp();
+    const { DatabaseConnection } = require(packaged(cli, 'db/index.js'));
+    const setup = prepareWriterFixture(fixture, spec, subject);
+    const value = run(fixture, subject, setup, DatabaseConnection);
+    verdict = { result: 'pass', ...(typeof value === 'string' ? { observation: value } : { population: value.ordinals.length }) };
+    return { value, path: cell };
+  } catch (error) {
+    if (isCheckFailure(error)) {
+      error.fixture = fixture;
+      verdict = { result: 'fail', code: error.code, check: error.check, detail: error.detail, message: error.message };
+      throw error;
+    }
+    verdict = { result: 'unknown', message: error.message };
+    return { unknown: `${name}: ${error.message} (${cell})`, path: cell };
+  } finally {
+    writeFileSync(join(cell, 'case-result.json'), JSON.stringify({
+      case: name, source, cli, ...verdict, evidence: fixture?.evidence, streams: fixture?.streams ?? [],
+    }, null, 2));
+  }
+}
+
+export async function runOrdinalSweep({ cli, baseline, source, scratch, caseName }) {
+  const executed = [], unknown = [];
+  const selected = sweepCase.exec(caseName ?? '');
+  if (caseName !== 'fault-sweep-census' && (!selected || (selected[2] === 'census' && selected[3]))) {
+    return { executed, unknown: [`${caseName}: expected fault-sweep-<route>-<error>[-<first>-<last>] or a census case`] };
+  }
+  mkdirSync(scratch, { recursive: true });
+  const options = { cli, source, scratch };
+  const routes = selected ? [selected[1]] : Object.keys(sweepRoutes);
+  const populations = {};
+  try {
+    for (const route of routes) {
+      const spec = sweepRoutes[route];
+      const censusName = `fault-sweep-${route}-census`;
+      const census = recordSweepCase(options, spec, censusName,
+        (fixture, subject, setup, db) => censusSweep(fixture, spec, subject, setup, db));
+      if (census.unknown) {
+        unknown.push(census.unknown);
+        continue;
+      }
+      const { ordinals } = census.value;
+      populations[route] = { count: ordinals.length, casePath: census.path };
+      if (!selected || selected[2] === 'census') {
+        executed.push(censusName);
+        continue;
+      }
+      const [, , error, from, to] = selected;
+      const first = from === undefined ? 1 : Number(from);
+      const last = to === undefined ? ordinals.length : Number(to);
+      if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first > last || last > ordinals.length) {
+        unknown.push(`${caseName}: requested range must fit the census of ${ordinals.length} ordinals`);
+        continue;
+      }
+      for (let at = first; at <= last; at++) {
+        const name = `fault-sweep-${route}-${error}-${at}`;
+        const result = recordSweepCase(options, spec, name,
+          (fixture, subject, setup, db) => injectSweep(fixture, spec, subject, setup, db, census.value, at, error));
+        if (result.unknown) unknown.push(result.unknown);
+        else executed.push(name);
+      }
+    }
+  } finally {
+    const cell = mkdtempSync(join(scratch, 'ordinal-results-'));
+    writeFileSync(join(cell, 'ordinal-results.json'), JSON.stringify({ caseName, cli, baseline, source, populations, executed, unknown }, null, 2));
   }
   return { executed, unknown };
 }
