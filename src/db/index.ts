@@ -29,18 +29,59 @@ interface DatabaseOpenOptions {
   deferIndexRecovery?: boolean;
 }
 
-/** An index must be a file owned by this checkout's directory entry, with no aliases. */
-function legacyFileIdentity(filename: string): string | null {
+interface LegacyFileIdentity {
+  filename: string;
+  identity: string;
+  changeTime: string;
+}
+
+/** Check the checkout's directory entry without assuming it is SQLite's descriptor. */
+function legacyFileIdentity(filename: string): LegacyFileIdentity | null {
   try {
     const directory = path.dirname(filename);
     const checkout = fs.realpathSync.native(path.dirname(directory));
-    const expected = path.join(checkout, path.basename(directory), path.basename(filename));
+    const dataDirectory = path.join(checkout, path.basename(directory));
+    const expected = path.join(dataDirectory, path.basename(filename));
     if (fs.realpathSync.native(filename) !== expected) return null;
     const stat = fs.lstatSync(expected, { bigint: true });
     if (!stat.isFile() || stat.nlink !== 1n) return null;
-    return `${expected}:${stat.dev}:${stat.ino}`;
+    const parent = fs.lstatSync(dataDirectory, { bigint: true });
+    if (!parent.isDirectory()) return null;
+
+    // A bind mount can have one link and the expected realpath. Read this
+    // process's mount table, including escapes used within a mount point.
+    const mountedEntries = new Set([dataDirectory, expected].map(entry =>
+      entry.replace(/[ \t\n\\]/g, char => `\\${char.charCodeAt(0).toString(8).padStart(3, '0')}`)));
+    const mountInfo = fs.readFileSync('/proc/self/mountinfo', 'utf8');
+    if (mountInfo.split('\n').some(line => mountedEntries.has(line.split(' ', 5)[4]))) return null;
+
+    return {
+      filename: expected,
+      identity: `${expected}:${parent.dev}:${parent.ino}:${stat.dev}:${stat.ino}`,
+      changeTime: `${parent.ctimeNs}:${stat.ctimeNs}`,
+    };
   } catch {
     return null;
+  }
+}
+
+function requireLegacyFileIdentity(filename: string): LegacyFileIdentity {
+  const legacy = legacyFileIdentity(filename);
+  if (!legacy) throw new Error(`Cannot verify the per-checkout CodeGraph database at ${filename}`);
+  return legacy;
+}
+
+function verifyLegacyConnection(db: SqliteDatabase, filename: string, pathChangedDuringOpen = false): void {
+  const databases = db.pragma('database_list') as { name: string; file: string }[];
+  if ((db.hasMovedFromPath?.() ?? pathChangedDuringOpen) ||
+      databases.find(row => row.name === 'main')?.file !== filename ||
+      databases.some(row => row.name !== 'main' && row.name !== 'temp')) {
+    throw new Error(`Cannot verify the per-checkout CodeGraph database at ${filename}`);
+  }
+  // A physical copy has a new inode, but it still contains a shared generation.
+  const hasMetadata = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'").get();
+  if (hasMetadata && db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(SHARED_GENERATION_KEY)) {
+    throw new Error(`Cannot open a shared generation as the per-checkout CodeGraph database at ${filename}`);
   }
 }
 
@@ -233,16 +274,25 @@ export class DatabaseConnection {
    */
   static open(dbPath: string, options: DatabaseOpenOptions = {}, validate?: () => void): DatabaseConnection {
     if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
-    let legacyIdentity: string | undefined;
+    let legacy: LegacyFileIdentity | undefined;
     if (process.platform === 'linux' && process.env.CODEGRAPH_SHARED_CONFIG &&
         path.basename(dbPath) === DATABASE_FILENAME && isCodeGraphDataDir(path.basename(path.dirname(dbPath)))) {
-      legacyIdentity = legacyFileIdentity(dbPath) ?? undefined;
-      if (!legacyIdentity) throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+      legacy = requireLegacyFileIdentity(dbPath);
     }
-    const connection = DatabaseConnection.connectWithLegacyLease(dbPath, options, (db, backend) =>
-      DatabaseConnection.openOn(db, backend, dbPath, options, legacyIdentity), () => {
+    const openOptions = legacy ? { ...options, verifyLegacyFile: true } : options;
+    const connection = DatabaseConnection.connectWithLegacyLease(dbPath, openOptions, (db, backend) =>
+      DatabaseConnection.openOn(db, backend, dbPath, options, legacy), () => {
         if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
         validate?.();
+        if (legacy) {
+          // The flock and initialization check can create files alongside the
+          // database. Take the change-time snapshot immediately before SQLite opens.
+          const current = requireLegacyFileIdentity(dbPath);
+          if (current.identity !== legacy.identity) {
+            throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+          }
+          legacy = current;
+        }
       });
     if (!options.readOnly) void connection.healOversizedWal();
     return connection;
@@ -250,7 +300,7 @@ export class DatabaseConnection {
 
   private static connectWithLegacyLease(
     dbPath: string,
-    options: DatabaseOpenOptions,
+    options: DatabaseOpenOptions & { verifyLegacyFile?: boolean },
     finish: (db: SqliteDatabase, backend: SqliteBackend) => DatabaseConnection,
     validate?: () => void,
   ): DatabaseConnection {
@@ -301,7 +351,7 @@ export class DatabaseConnection {
     backend: SqliteBackend,
     dbPath: string,
     options: DatabaseOpenOptions,
-    legacyIdentity?: string,
+    legacy?: LegacyFileIdentity,
   ): DatabaseConnection {
     const fifo = process.platform === 'linux' ? process.env.CODEGRAPH_TEST_HOLD_AFTER_OPEN : undefined;
     if (fifo && path.basename(dbPath) === 'codegraph.db') {
@@ -315,18 +365,14 @@ export class DatabaseConnection {
         fs.closeSync(fd);
       }
     }
-    if (legacyIdentity !== undefined) {
-      // SQLite reports the file it opened even if the supplied name was a symlink.
-      const opened = db.prepare('SELECT file FROM pragma_database_list WHERE name = ?').get('main')?.file;
-      if (typeof opened !== 'string' || legacyFileIdentity(opened) !== legacyIdentity ||
-          legacyFileIdentity(dbPath) !== legacyIdentity) {
+    if (legacy) {
+      const current = requireLegacyFileIdentity(dbPath);
+      if (current.identity !== legacy.identity) {
         throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
       }
-      // A physical copy has a new inode, but it still contains a shared generation.
-      const hasMetadata = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'").get();
-      if (hasMetadata && db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(SHARED_GENERATION_KEY)) {
-        throw new Error(`Cannot open a shared generation as the per-checkout CodeGraph database at ${dbPath}`);
-      }
+      // Without the native VFS check, detect changes during open. In particular,
+      // two renames can restore the original inode after SQLite opened another.
+      verifyLegacyConnection(db, legacy.filename, current.changeTime !== legacy.changeTime);
     }
     configureConnection(db, options.readOnly);
 
@@ -340,7 +386,7 @@ export class DatabaseConnection {
 
     // Check and run migrations if needed
     const conn = new DatabaseConnection(db, dbPath, backend, fts5Available, options.readOnly);
-    conn.verifiedLegacyIdentity = legacyIdentity;
+    conn.verifiedLegacyIdentity = legacy?.identity;
     // A concurrent reader must leave migrations, bulk-load repair, and WAL
     // maintenance to the writer, including when versions differ (#1963).
     if (options.readOnly) return conn;
@@ -751,8 +797,15 @@ export class DatabaseConnection {
   }
 
   isVerifiedLegacyFile(filename: string): boolean {
-    return this.verifiedLegacyIdentity !== undefined &&
-      legacyFileIdentity(filename) === this.verifiedLegacyIdentity;
+    if (this.verifiedLegacyIdentity === undefined) return false;
+    const current = legacyFileIdentity(filename);
+    if (!current || current.identity !== this.verifiedLegacyIdentity) return false;
+    try {
+      verifyLegacyConnection(this.db, current.filename);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**

@@ -169,4 +169,25 @@ int sqlite3_codegraph_stdio_init(sqlite3 *db, char **error, const sqlite3_api_ro
   return sqlite3_create_function(db, "codegraph_try_send", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY,
                                  NULL, try_send, NULL, NULL);
 }
+
+/* Ask the VFS about the open database file on this SQLite connection. */
+static void legacy_file_has_moved(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  (void)argc;
+  (void)argv;
+  int moved = 0;
+  const int rc = sqlite3_file_control(sqlite3_context_db_handle(ctx), "main", SQLITE_FCNTL_HAS_MOVED, &moved);
+  if (rc == SQLITE_OK) {
+    sqlite3_result_int(ctx, moved != 0);
+  } else {
+    sqlite3_result_error_code(ctx, rc);
+  }
+}
+
+__attribute__((visibility("default")))
+int sqlite3_codegraph_provenance_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
+  (void)error;
+  sqlite3_api = api;
+  return sqlite3_create_function(db, "codegraph_legacy_file_has_moved", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+                                 NULL, legacy_file_has_moved, NULL, NULL);
+}
 #endif

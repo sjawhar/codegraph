@@ -2546,6 +2546,9 @@ export class ToolHandler {
     if (!this.cg) return withRequiredProjectPath(visible);
 
     try {
+      if (this.options.allowSharedIndex === false && !isPerCheckoutGraph(this.cg, this.cg.getProjectRoot())) {
+        return withRequiredProjectPath(visible);
+      }
       const stats = this.cg.getStats();
       const budget = getExploreBudget(stats.fileCount);
 
@@ -2885,9 +2888,8 @@ export class ToolHandler {
    * before handing it to a tool. Otherwise the daemon keeps serving the
    * pre-removal snapshot from its now-unlinked file handle until restart — and
    * because the daemon registry is keyed by path, a same-path recreate routes
-   * new clients straight back to this same stale daemon (#925). The check is one
-   * stat() and a no-op unless the inode actually changed; it never throws into a
-   * tool call.
+   * new clients straight back to this same stale daemon (#925). When a reopen
+   * fails, check that the old connection is still eligible before serving it.
    */
   private freshen(cg: CodeGraph): CodeGraph {
     try {
@@ -2899,10 +2901,17 @@ export class ToolHandler {
         this.onDatabaseReopened?.(cg);
       }
     } catch {
-      // Best-effort self-heal — a failed reopen must never break the tool call;
-      // the (still stale) handle keeps serving and the next call retries.
+      // A transient reopen failure leaves the connection in place for the
+      // next attempt.
     }
+    this.requireReadableProject(cg);
     return cg;
+  }
+
+  private requireReadableProject(cg: CodeGraph): void {
+    if (this.options.allowSharedIndex === false && !isPerCheckoutGraph(cg, cg.getProjectRoot())) {
+      throw new McpSharedCheckoutError();
+    }
   }
 
   /**
@@ -3321,6 +3330,7 @@ export class ToolHandler {
       // auto-banner wrapper to avoid duplicating its own pending-files section.
       if (toolName === 'codegraph_status') {
         const result = await this.handleStatus(args);
+        this.requireReadableProject(project);
         return this.withIndexVersionNotice(
           result,
           args.projectPath as string | undefined,
@@ -3385,9 +3395,11 @@ export class ToolHandler {
           // Text only: Claude Code shows the model a result's structuredContent
           // in place of its text (#2088). The text names every stale file and
           // the first unchecked ones; the rest only need a narrower query.
+          this.requireReadableProject(project);
           return this.textResult(lines.join('\n'));
         }
       }
+      this.requireReadableProject(project);
       // Record + STRIP before anything else touches the result: the emission is
       // internal bookkeeping and must never reach the client, whether or not a
       // caller passed session state.

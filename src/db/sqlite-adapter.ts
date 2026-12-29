@@ -11,7 +11,7 @@
  */
 
 import { loadNodeSqlite } from './node-sqlite';
-import { loadFtsScorer } from './fts-scorer';
+import { hasLegacyFileExtension, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
 import { toDatabaseOpenError } from './open-error';
 import { toWslSharedIndexError } from './wsl-shared-index';
 
@@ -52,6 +52,8 @@ export interface SqliteDatabase {
   pragma(str: string, options?: { simple?: boolean }): any;
   transaction<T>(fn: (...args: any[]) => T, options?: TransactionOptions): (...args: any[]) => T;
   close(): void;
+  /** Undefined without the native Linux check or when this connection did not request it. */
+  hasMovedFromPath?(): boolean;
   readonly open: boolean;
   /** Undefined on a runtime without `isTransaction`; callers must then not memoize. */
   readonly inTransaction?: boolean;
@@ -62,6 +64,12 @@ export interface SqliteDatabase {
  * so `codegraph status` and the per-instance reporting have a stable shape.
  */
 export type SqliteBackend = 'node-sqlite';
+
+interface DatabaseOptions {
+  readOnly?: boolean;
+  trustedFtsScorer?: boolean;
+  verifyLegacyFile?: boolean;
+}
 
 /**
  * Wraps Node's built-in `node:sqlite` (`DatabaseSync`) to match the
@@ -76,23 +84,30 @@ class NodeSqliteAdapter implements SqliteDatabase {
   private _db: any;
   private _txDepth = 0;
   private readonly _dbPath: string;
+  readonly hasMovedFromPath?: () => boolean;
 
-  constructor(dbPath: string, opts?: { readOnly?: boolean; trustedFtsScorer?: boolean }) {
+  constructor(dbPath: string, opts?: DatabaseOptions) {
     const { DatabaseSync } = loadNodeSqlite();
+    const checkLegacyFile = opts?.verifyLegacyFile && hasLegacyFileExtension();
     this._dbPath = dbPath;
     this._db = new DatabaseSync(dbPath, {
       readOnly: opts?.readOnly ?? false,
-      allowExtension: opts?.trustedFtsScorer ?? false,
+      allowExtension: Boolean(opts?.trustedFtsScorer || checkLegacyFile),
     });
-    if (opts?.trustedFtsScorer) {
-      try {
+    try {
+      if (opts?.trustedFtsScorer) {
         const available = this._db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS available").get().available;
         if (available) loadFtsScorer(this._db);
         else this._db.enableLoadExtension(false);
-      } catch (error) {
-        this._db.close();
-        throw error;
       }
+      if (checkLegacyFile) {
+        loadLegacyFileExtension(this._db);
+        const check = this.prepare('SELECT codegraph_legacy_file_has_moved() AS moved');
+        this.hasMovedFromPath = () => check.get().moved !== 0;
+      }
+    } catch (error) {
+      this._db.close();
+      throw error;
     }
   }
 
@@ -234,7 +249,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
  * report it per-instance — MCP can open multiple project DBs in one process, so
  * a process-global would race.
  */
-export function createDatabase(dbPath: string, opts?: { readOnly?: boolean; trustedFtsScorer?: boolean }): { db: SqliteDatabase; backend: SqliteBackend } {
+export function createDatabase(dbPath: string, opts?: DatabaseOptions): { db: SqliteDatabase; backend: SqliteBackend } {
   try {
     return { db: new NodeSqliteAdapter(dbPath, opts), backend: 'node-sqlite' };
   } catch (error) {

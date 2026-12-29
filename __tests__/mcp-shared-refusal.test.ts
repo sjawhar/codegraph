@@ -11,6 +11,7 @@ import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import type { ToolResult } from '../src/mcp/tools';
 import type * as EngineModule from '../src/mcp/engine';
 import type * as CodeGraphModule from '../src/index';
+import type * as AdapterModule from '../src/db/sqlite-adapter';
 import type * as ScorerModule from '../src/db/fts-scorer';
 
 const { MCPEngine } = require('../dist/mcp/engine') as typeof EngineModule;
@@ -252,6 +253,101 @@ describe.runIf(process.platform === 'linux')('MCP shared checkout guidance', () 
       }
     },
   );
+
+  it.each(['swap and restore', 'attachment'])('rejects a connection opened with a legacy %s', (fault) => {
+    const target = path.join(standalone, '.codegraph', 'codegraph.db');
+    const parked = path.join(tmp, 'parked.db');
+    const candidate = path.join(tmp, 'candidate.db');
+    fs.copyFileSync(target, candidate);
+    const adapter = require('../dist/db/sqlite-adapter') as typeof AdapterModule;
+    const originalOpen = adapter.createDatabase;
+    const repoDir = path.join(tmp, 'store', repo);
+    const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
+    const baseDb = path.join(repoDir, 'bases', generation, 'codegraph.db');
+    const baseUrl = pathToFileURL(baseDb);
+    baseUrl.searchParams.set('immutable', '1');
+    const native = fs.existsSync(path.resolve(__dirname, '../dist/db/codegraph-fts-scorer.so'));
+    const live = CodeGraph.openSync(standalone, { readOnly: true });
+    try {
+      expect(live.getFiles().map(file => file.path)).toContain('local.ts');
+      if (native) expect(live['db'].getDb().hasMovedFromPath?.()).toBe(false);
+    } finally {
+      live.close();
+    }
+
+    let injected = false;
+    let moved: boolean | undefined;
+    const spy = vi.spyOn(adapter, 'createDatabase').mockImplementation((filename, options) => {
+      if (filename !== target) return originalOpen(filename, options);
+      injected = true;
+      if (fault === 'attachment') {
+        const connection = originalOpen(filename, options);
+        connection.db.prepare('ATTACH DATABASE ? AS donor').run(baseUrl.href);
+        expect(connection.db.prepare('SELECT path FROM donor.files').get().path).toBe('main.ts');
+        return connection;
+      }
+      fs.renameSync(target, parked);
+      fs.renameSync(candidate, target);
+      let connection: { db: AdapterModule.SqliteDatabase; backend: AdapterModule.SqliteBackend };
+      try {
+        connection = originalOpen(filename, options);
+      } finally {
+        fs.renameSync(target, candidate);
+        fs.renameSync(parked, target);
+      }
+      moved = connection.db.hasMovedFromPath?.();
+      return connection;
+    });
+    try {
+      expect(() => {
+        const graph = CodeGraph.openSync(standalone, { readOnly: true });
+        graph.close();
+      }).toThrow(/Cannot verify the per-checkout CodeGraph database/);
+      expect(injected).toBe(true);
+      if (native && fault === 'swap and restore') expect(moved).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each(['default', 'explicit'])('refuses a replaced database on the cached %s root', async (route) => {
+    const root = path.join(tmp, `cached-${route}`);
+    const index = path.join(root, '.codegraph');
+    const filename = path.join(index, 'codegraph.db');
+    const parked = path.join(tmp, `cached-${route}.db`);
+    const repository = path.join(tmp, 'store', repo);
+    const generation = fs.readFileSync(path.join(repository, 'newest'), 'utf8').trim();
+    fs.mkdirSync(index, { recursive: true });
+    fs.copyFileSync(path.join(standalone, 'local.ts'), path.join(root, 'local.ts'));
+    fs.copyFileSync(path.join(standalone, '.codegraph', 'codegraph.db'), filename);
+
+    const engine = new MCPEngine({ readOnly: true, watch: false });
+    const toolName = 'codegraph_explore';
+    const args = route === 'default' ? {} : { projectPath: root };
+    try {
+      await engine.ensureInitialized(route === 'default' ? root : standalone);
+      const handler = engine.getToolHandler();
+      const ask = () => handler.execute(toolName, { ...args, query: 'standaloneFixture' });
+      expect((await ask()).content[0].text).toContain('export function standaloneFixture');
+      const description = () => handler.getTools().find(tool => tool.name === toolName)?.description;
+      expect(description()).toMatch(/files indexed/);
+
+      fs.renameSync(filename, parked);
+      fs.copyFileSync(path.join(repository, 'bases', generation, 'codegraph.db'), filename);
+      try {
+        const refused = guidance(await ask());
+        expect(refused).not.toContain('export function standaloneFixture');
+        if (route === 'default') expect(description()).not.toMatch(/files indexed/);
+      } finally {
+        fs.renameSync(parked, filename);
+      }
+
+      expect((await ask()).content[0].text).toContain('export function standaloneFixture');
+      expect(description()).toMatch(/files indexed/);
+    } finally {
+      await engine.stop();
+    }
+  });
 
   it('gives CLI guidance from a query worker with a configured default or explicit checkout', async () => {
     const worker = new Worker(workerPath, { workerData: { root: legacy } });
