@@ -76,7 +76,7 @@ function unavailableLegacyIdentity(filename: string): Error {
 
 function verifyLegacyConnection(db: SqliteDatabase, filename: string): void {
   if (!db.hasMovedFromPath) throw unavailableLegacyIdentity(filename);
-  const databases = db.pragma('database_list') as { name: string; file: string }[];
+  const databases: { name: string; file: string }[] = db.prepare('PRAGMA database_list').all();
   if (db.hasMovedFromPath() ||
       databases.find(row => row.name === 'main')?.file !== filename ||
       databases.some(row => row.name !== 'main' && row.name !== 'temp')) {
