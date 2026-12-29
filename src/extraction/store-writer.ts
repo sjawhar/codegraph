@@ -10,7 +10,7 @@
 import { Worker } from 'worker_threads';
 import type { ExtractionResult, Language, FileRecord } from '../types';
 import { terminateOnceStarted, workerStarted } from '../worker-teardown';
-import type { FileExtractionFacts } from './file-facts';
+import { finalizeFileFacts, type FileExtractionFacts } from './file-facts';
 
 /** One file's complete store payload (pre-filtered — see storeFileBundle). */
 export type StoreBundle = FileExtractionFacts;
@@ -29,6 +29,17 @@ export interface KernelStoreBundle {
   file: FileRecord;
   /** References read beside the kernel's tables (a CommonJS `require`). */
   extraRefs?: ExtractionResult['unresolvedReferences'];
+}
+
+/** Preserve the bundle helper for callers that import this module directly. */
+export function finalizeStoreBundle(
+  result: Pick<ExtractionResult, 'nodes' | 'edges' | 'unresolvedReferences'>,
+  filePath: string,
+  language: Language,
+  file: FileRecord
+): StoreBundle {
+  const facts = finalizeFileFacts(result, { ...file, path: filePath, language });
+  return { ...facts, file };
 }
 
 export class StoreWriter {
