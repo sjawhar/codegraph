@@ -8,11 +8,12 @@ import { ReferenceResolver } from '../src/resolution';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
+import { DEPENDENCY_SCHEDULE } from '../src/shared/replay-dependency-schedule';
 import * as replay from '../src/shared/replay';
 import { seekOverlayReferenceProducers } from '../src/shared/overlay-reference-dependencies';
 import { prepareOverlayInputReceipt } from '../src/shared/overlay-input-receipt';
 import { snapshot } from '../src/shared/snapshot';
-import { openSharedIndex, overlayPath, readManifest } from '../src/shared/store';
+import { generationDirectory, openSharedIndex, overlayPath, readManifest } from '../src/shared/store';
 
 const repo = 'github.com/example/affected-execution';
 const directories: string[] = [];
@@ -60,6 +61,17 @@ async function createCheckout(count: number, usesPrerequisites = false, earlierC
   const checkout = sharedCheckout(root);
   if (!checkout) throw new Error('Shared fixture was not configured');
   const { generation } = await buildBase(repo);
+  // These assertions exercise the legacy affected feed and its own receipts.
+  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  const mode = fs.statSync(base).mode;
+  fs.chmodSync(base, mode | 0o200);
+  try {
+    const { db } = createDatabase(base);
+    try {
+      expect(db.prepare(`DELETE FROM ${DEPENDENCY_SCHEDULE}`).run().changes).toBe(1);
+      db.pragma('journal_mode = DELETE');
+    } finally { db.close(); }
+  } finally { fs.chmodSync(base, mode); }
   expect(await initShared(checkout)).toBe(generation);
   return { checkout, generation };
 }
