@@ -11,10 +11,10 @@ const digestPattern = /^[a-f0-9]{64}$/;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
 
-export function readSampleBytes(file, digest) {
-  assert.match(digest ?? '', digestPattern, 'UNKNOWN: missing pinned c-r9 sample digest');
+export function readSampleBytes(file, digest, label = 'sample') {
+  assert.match(digest ?? '', digestPattern, `UNKNOWN: missing pinned c-r9 ${label} digest`);
   const bytes = readFileSync(file);
-  assert.equal(sha256(bytes), digest, 'UNKNOWN: c-r9 sample digest differs');
+  assert.equal(sha256(bytes), digest, `UNKNOWN: c-r9 ${label} digest differs`);
   return JSON.parse(bytes);
 }
 
@@ -25,7 +25,7 @@ function editOrder(a, b) {
 function checkPullRequest(pr) {
   assert(Number.isSafeInteger(pr.number) && pr.number > 0, 'invalid c-r9 pull request number');
   assert.match(pr.merge ?? '', sha, `UNKNOWN: PR ${pr.number} lacks a merge commit`);
-  assert(Number.isSafeInteger(pr.changedFiles) && pr.changedFiles > 0, `invalid PR ${pr.number} changedFiles`);
+  assert(Number.isSafeInteger(pr.changedFiles) && pr.changedFiles >= 0, `invalid PR ${pr.number} changedFiles`);
 }
 
 function changedPaths(git, base, parent, scope) {
@@ -50,16 +50,12 @@ export function mergeEdit(git, base, pr, ancestors) {
   const parent = git('rev-parse', `${pr.merge}^1`);
   assert.match(parent, sha);
   const { number, mergedAt, merge, changedFiles } = pr;
-  assert(Array.isArray(pr.pullRequestPaths), `UNKNOWN: missing file list for PR ${number}`);
-  const pullRequestPaths = pr.pullRequestPaths.map(sourcePath).sort();
-  assert(pullRequestPaths.length && pullRequestPaths.length <= changedFiles, `invalid file list for PR ${number}`);
-  assert.equal(new Set(pullRequestPaths).size, pullRequestPaths.length, `duplicate file path for PR ${number}`);
+  const reported = git('diff', '--no-renames', '--name-only', '-z', parent, merge).split('\0');
+  assert.equal(reported.pop(), '', `invalid Git changed path list for PR ${number}`);
+  const pullRequestPaths = reported.map(sourcePath).sort();
+  assert.equal(new Set(pullRequestPaths).size, pullRequestPaths.length, `duplicate Git path for PR ${number}`);
+  if (!pullRequestPaths.length) return null;
   const paths = changedPaths(git, base, parent, pullRequestPaths);
-  if (pr.pathsComplete === false) {
-    assert(paths.length > editSizes.at(-1), `UNKNOWN: partial file list for PR ${number} cannot rule out a sample size`);
-    return null;
-  }
-  assert.equal(pullRequestPaths.length, changedFiles, `UNKNOWN: incomplete file list for PR ${number}`);
   return { number, mergedAt, merge, parent, changedFiles, pullRequestPaths, paths };
 }
 
@@ -121,6 +117,8 @@ export function loadEditSample(repo, base, git, explicitFile) {
   assert.equal(sample.version, 1);
   assert.equal(sample.repo, repo);
   assert.equal(sample.base, base);
+  assert.match(newest.historySha256 ?? '', digestPattern, 'UNKNOWN: c-r9 verified history digest is not pinned');
+  assert.equal(sample.historySha256, newest.historySha256, 'UNKNOWN: sample came from a different c-r9 history');
   checkComplete(sample.edits);
   assert.equal(new Set(sample.edits.map(edit => edit.number)).size, sample.edits.length, 'duplicate c-r9 pull request');
   assert.deepEqual(sample.edits, sample.edits.toSorted(editOrder), 'c-r9 sample order is not newest first');
@@ -128,15 +126,16 @@ export function loadEditSample(repo, base, git, explicitFile) {
     assert(Number.isFinite(Date.parse(edit.mergedAt)), `invalid PR ${edit.number} merge time`);
     const rebuilt = mergeEdit(git, base, edit);
     assert.equal(rebuilt?.parent, edit.parent, `c-r9 PR ${edit.number} does not have the recorded first parent`);
+    assert.deepEqual(rebuilt.pullRequestPaths, edit.pullRequestPaths, `c-r9 PR ${edit.number} has a different Git merge path set`);
     assert.deepEqual(rebuilt.paths, edit.paths, `c-r9 PR ${edit.number} changed a different file set on the pinned base`);
     checkDifferences(edit);
   }
   return sample.edits;
 }
 
-export function prepareEditSample(ctx, base, historyFile, output) {
+export function prepareEditSample(ctx, base, historyFile, historySha256, output) {
   const { checkout, from, git, repo, setRevision, compareSnapshot } = ctx;
-  const history = readJson(historyFile);
+  const history = readSampleBytes(historyFile, historySha256, 'history');
   assert.equal(history.repo, repo, 'c-r9 history is for a different repository');
   assert(history.complete && history.base === from, 'UNKNOWN: c-r9 history is incomplete or belongs to a different base');
   const start = base.manifest.commit;
@@ -153,7 +152,6 @@ export function prepareEditSample(ctx, base, historyFile, output) {
   const examined = Object.fromEntries(editSizes.map(size => [size, { sized: 0, noIndexedDifference: 0, selected: 0 }]));
   for (const pr of history.pullRequests.toSorted(editOrder)) {
     assert(Number.isFinite(Date.parse(pr.mergedAt)), `invalid PR ${pr.number} merge time`);
-    if (pr.changedFiles === 0) continue;
     const edit = mergeEdit(git, start, pr, ancestors);
     if (!edit || !Object.hasOwn(examined, edit.paths.length)) continue;
     const entry = examined[edit.paths.length];
@@ -173,9 +171,9 @@ export function prepareEditSample(ctx, base, historyFile, output) {
     }
     if (edits.length === editsPerSize * editSizes.length) break;
   }
-  const sample = { version: 1, repo, base: start, edits };
+  const sample = { version: 1, repo, base: start, historySha256, edits };
   const bytes = `${JSON.stringify(sample, null, 2)}\n`;
   writeFileSync(output, bytes, { flag: 'wx', mode: 0o600 });
-  console.log(`c-r9 sample preparation ${JSON.stringify({ repo, base: start, examined, sha256: sha256(bytes) })}`);
+  console.log(`c-r9 sample preparation ${JSON.stringify({ repo, base: start, historySha256, examined, sha256: sha256(bytes) })}`);
   checkComplete(edits);
 }

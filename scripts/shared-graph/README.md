@@ -148,20 +148,21 @@ one edit after both indexes hold 100 differences. Use `--sync-generation
 newest` or `--sync-generation old-pinned` to run the generations in separate jobs.
 Keep both arms of each pair on the same worker and volume.
 
-To prepare both samples, collect complete GitHub metadata and changed path
-lists for merges ancestral to the newest pin. Use a JSON object with `repo`,
-`base` set to the newest pin, `complete: true` and `pullRequests`. Each entry
-has `number`, `mergedAt`, `changedFiles`, `merge` and `pullRequestPaths`. A
-truncated path list needs `pathsComplete: false` and at least 31 paths that
-differ by content on the base being qualified. Run preparation on the
-candidate's verified store for that generation in a build job.
+To prepare both samples, use the same verified pull request history bytes.
+The JSON object has `repo`, `base` set to the newest pin, `complete: true`
+and `pullRequests`. Each entry has `number`, `mergedAt`, `changedFiles` and
+`merge`. Use a Git fixture with the merged commits and their first-parent
+trees. The harness derives the changed paths from those trees so a rename
+includes its source and destination. Run preparation on the verified store
+for that generation in a build job.
 
 ```sh
 "$bundle/node" scripts/test-shared-graph.mjs \
   --cli "$bundle/bin/codegraph" --scratch "$scratch" \
   --fixture full --repo "$local_clone" --from "$a" --to "$b" --performance \
   --sealed-store "$sealed_store" --sealed-release-sha "$archive_sha256" \
-  --edit-sample-history "$history" --prepare-edit-sample "$selected_output"
+  --edit-sample-history "$history" --edit-sample-history-sha "$history_sha256" \
+  --prepare-edit-sample "$selected_output"
 ```
 
 For older preparation, add `--sync-generation old-pinned`, point
@@ -169,8 +170,9 @@ For older preparation, add `--sync-generation old-pinned`, point
 Preparation reports examined, skipped and selected counts and the output
 digest. It exits nonzero if any size has fewer than ten qualifying edits.
 The manifest has `version: 1` and `repositories`, keyed by normalized
-repository name. Each entry holds `base` and `sha256` for the newest sample
-and an `old` object with those fields for the older sample. Include the
+repository name. Each entry holds the verified `historySha256`, `base` and
+`sha256` for the newest sample and an `old` object with the older `base` and
+`sha256`. The history digest applies to both samples. Include the
 manifest and both Legion samples in the harness archive. Keep the Agent
 Infrastructure selections and all private preparation inputs in private staging.
 

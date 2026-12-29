@@ -3,7 +3,11 @@
   "repositories": {
     "github.com/theorem-labs/agent-infra": {
       "base": "3af40b0261f54a0ce197bf202792a33acae53064",
-      "sha256": "17da339a06a5ce6ba96c84c7157513339c5349e79a3222f2a66d0843cbd13263"
+      "historySha256": "c222727c652bf3a29ff9052395f7f21613c6458716be82d7fd23ffd5c751df9e"
+    },
+    "github.com/cybermonklabs/legion": {
+      "base": "629b2dfbb7c3309774e30eceecefb4d4df1e81eb",
+      "historySha256": "d79d6c688a7adfc348dcd9d68eac97cb5f2c5b8174b9922687e5eb7cc7691fef"
     }
   }
 }

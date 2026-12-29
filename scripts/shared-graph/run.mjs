@@ -33,6 +33,7 @@ export async function runHarness(deps) {
     'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' },
     'sync-generation': { type: 'string' }, 'require-reuse': { type: 'boolean' },
     'edit-sample': { type: 'string' }, 'edit-sample-history': { type: 'string' }, 'prepare-edit-sample': { type: 'string' },
+    'edit-sample-history-sha': { type: 'string' },
     'old-edit-sample': { type: 'string' },
   } });
   if (options.help) {
@@ -45,6 +46,7 @@ export async function runHarness(deps) {
       + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned] [--edit-sample PRIVATE_JSON] [--old-edit-sample PRIVATE_JSON]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance\n'
       + '    --edit-sample-history MERGED_PRS_JSON --prepare-edit-sample OUTPUT [--sync-generation old-pinned]\n'
+      + '    --edit-sample-history-sha SHA256\n'
       + '    --sealed-store DIR --sealed-release-sha SHA256\n'
       + '  Full graph and timing checks can reuse the --from base with --sealed-store DIR --sealed-release-sha SHA256.\n'
       + '  Performance acceptance can reuse the 24-hour-old base with --sealed-old-store DIR.');
@@ -53,11 +55,12 @@ export async function runHarness(deps) {
   assert(options.cli, '--cli must name the executable from the extracted release archive');
   const sampleOutput = options['prepare-edit-sample'];
   const sampleHistory = options['edit-sample-history'];
+  const historySha = options['edit-sample-history-sha'];
   if (options.performance && !sampleOutput) assert(options['stock-cli'], 'UNKNOWN: performance requires --stock-cli');
-  if (sampleOutput || sampleHistory) {
-    assert(sampleOutput && sampleHistory && options.performance && options['sealed-store'] &&
-      !options['measure-first'] && !options['edit-sample'] && !options['old-edit-sample'],
-    'sample preparation requires --performance, --edit-sample-history, --prepare-edit-sample and a sealed base');
+  if (sampleOutput || sampleHistory || historySha) {
+    assert(sampleOutput && sampleHistory && /^[0-9a-f]{64}$/.test(historySha ?? '') && options.performance &&
+      options['sealed-store'] && !options['measure-first'] && !options['edit-sample'] && !options['old-edit-sample'],
+    'sample preparation requires --performance, --edit-sample-history, --edit-sample-history-sha, --prepare-edit-sample and a sealed base');
   }
   assert(!(options['edit-sample'] || options['old-edit-sample']) || options.performance && !options['measure-first'],
     'edit sample options require performance acceptance');
@@ -254,7 +257,7 @@ export async function runHarness(deps) {
     if (sampleOutput || !measureFirst) {
       const { compareSnapshot } = require(join(dist, 'shared', 'snapshot.js'));
       if (sampleOutput) {
-        return prepareEditSample({ ...ctx, compareSnapshot }, restored, sampleHistory, sampleOutput);
+        return prepareEditSample({ ...ctx, compareSnapshot }, restored, sampleHistory, historySha, sampleOutput);
       }
       const selectedEdits = {};
       if (syncGeneration !== 'old-pinned') {

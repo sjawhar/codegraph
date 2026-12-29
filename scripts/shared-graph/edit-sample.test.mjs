@@ -26,17 +26,18 @@ test('c-r9 checks each age against only its pinned sample digest', async () => {
   }
   const { loadEditSample } = await import(pathToFileURL(join(temp, 'edit-sample.mjs')));
   const repo = 'example.invalid/codegraph/sample-digests';
+  const historySha256 = 'c'.repeat(64);
   const samples = ['a', 'b'].map(name => {
     const base = name.repeat(40);
     const file = join(temp, `${name}.json`);
-    const bytes = JSON.stringify({ version: 1, repo, base, edits: [] });
+    const bytes = JSON.stringify({ version: 1, repo, base, historySha256, edits: [] });
     writeFileSync(file, bytes);
     return { base, file, sha256: createHash('sha256').update(bytes).digest('hex') };
   });
   const [newest, old] = samples;
   mkdirSync(join(temp, 'samples'));
   writeFileSync(join(temp, 'samples', 'manifest.json'), JSON.stringify({ version: 1, repositories: {
-    [repo]: { base: newest.base, sha256: newest.sha256, old: { base: old.base, sha256: old.sha256 } },
+    [repo]: { base: newest.base, sha256: newest.sha256, historySha256, old: { base: old.base, sha256: old.sha256 } },
   } }));
   for (const [own, other] of [[newest, old], [old, newest]]) {
     assert.throws(() => loadEditSample(repo, own.base, undefined, other.file), /sample digest differs/);
@@ -67,9 +68,13 @@ test('reversing a merge computes size on the pinned tree and restores exact blob
   const edit = mergeEdit(git, base, { number: 1, merge, changedFiles: 3, pullRequestPaths: ['a.ts', 'added.ts', 'deleted.ts'] });
   assert.equal(edit.parent, parent);
   assert.deepEqual(edit.paths, ['added.ts', 'deleted.ts']);
-  assert.throws(() => mergeEdit(git, base, {
-    number: 1, merge, changedFiles: 3, pathsComplete: false, pullRequestPaths: ['added.ts'],
-  }), /partial file list.*cannot rule out a sample size/);
+  const partial = { number: 1, merge, changedFiles: 3, pathsComplete: false, pullRequestPaths: ['added.ts'] };
+  assert.deepEqual(mergeEdit(git, base, partial), edit);
+  const truncatedGit = (...args) => {
+    const output = git(...args);
+    return args.includes('--name-only') ? output.slice(0, -1) : output;
+  };
+  assert.throws(() => mergeEdit(truncatedGit, base, partial), /invalid Git changed path list/);
   assert.equal(mergeEdit(git, parent, { number: 1, merge, changedFiles: 3, pullRequestPaths: ['a.ts'] }), null);
   applyMergeEdit({ checkout, git, blob: oid => gitBytes('cat-file', 'blob', oid) }, edit, base);
   assert.equal(existsSync(join(checkout, 'added.ts')), false);
@@ -77,6 +82,25 @@ test('reversing a merge computes size on the pinned tree and restores exact blob
   assert.deepEqual(git('diff', '--cached', '--no-renames', '--name-status').split('\n'), ['D\tadded.ts', 'A\tdeleted.ts']);
   git('restore', '--staged', '--worktree', '--source=HEAD', '--', '.');
   assert.equal(git('status', '--porcelain'), '');
+});
+
+test('reversing a merge restores both paths of a rename reported only as its destination', () => {
+  const checkout = mkdtempSync(join(tmpdir(), 'sample-rename-'));
+  const gitBytes = (...args) => execFileSync('git', ['-C', checkout, '-c', 'core.hooksPath=/dev/null', ...args]);
+  const git = (...args) => gitBytes(...args).toString().replace(/\n$/, '');
+  const commit = label => git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', label);
+  git('init', '-q', '--initial-branch=main');
+  writeFileSync(join(checkout, 'before.ts'), 'export function f() {}\n');
+  git('add', 'before.ts');
+  commit('before');
+  git('mv', 'before.ts', 'after.ts');
+  commit('rename');
+  const merge = git('rev-parse', 'HEAD');
+  const edit = mergeEdit(git, merge, { number: 1, merge, changedFiles: 1, pullRequestPaths: ['after.ts'] });
+  assert.deepEqual(edit.paths, ['after.ts', 'before.ts']);
+  applyMergeEdit({ checkout, git, blob: oid => gitBytes('cat-file', 'blob', oid) }, edit, merge);
+  assert.equal(existsSync(join(checkout, 'after.ts')), false);
+  assert.equal(readFileSync(join(checkout, 'before.ts'), 'utf8'), 'export function f() {}\n');
 });
 
 test('sample preparation uses the sealed base for ancestry and sizes while keeping the newest history pin', (t) => {
@@ -110,6 +134,7 @@ test('sample preparation uses the sealed base for ancestry and sizes while keepi
     { number: 3, merge: late, mergedAt: '2026-01-03T00:00:00Z', changedFiles: 1, pullRequestPaths: ['b.ts'] },
   ] };
   writeFileSync(historyFile, JSON.stringify(history));
+  const historySha256 = createHash('sha256').update(readFileSync(historyFile)).digest('hex');
   const ctx = {
     checkout, repo, from: newest, git, blob: oid => gitBytes('cat-file', 'blob', oid),
     setRevision: (revision) => {
@@ -129,14 +154,15 @@ test('sample preparation uses the sealed base for ancestry and sizes while keepi
   });
   for (const [base, number, path] of [[older, 1, 'a.ts'], [newest, 3, 'b.ts']]) {
     const output = join(checkout, '.git', base + '.sample.json');
-    assert.throws(() => prepareEditSample(ctx, { manifest: { commit: base } }, historyFile, output),
+    assert.throws(() => prepareEditSample(ctx, { manifest: { commit: base } }, historyFile, historySha256, output),
       /selected \{"1":1,"10":0,"30":0\}/);
     const bytes = readFileSync(output);
     const sample = JSON.parse(bytes);
     assert.equal(sample.base, base);
+    assert.equal(sample.historySha256, historySha256);
     assert.deepEqual(sample.edits.map(edit => [edit.number, ...edit.paths]), [[number, path]]);
     assert.deepEqual(trace.splice(0), [{
-      repo, base,
+      repo, base, historySha256,
       examined: { 1: { sized: 2, noIndexedDifference: 1, selected: 1 },
         10: { sized: 0, noIndexedDifference: 0, selected: 0 }, 30: { sized: 0, noIndexedDifference: 0, selected: 0 } },
       sha256: createHash('sha256').update(bytes).digest('hex'),
@@ -144,7 +170,10 @@ test('sample preparation uses the sealed base for ancestry and sizes while keepi
   }
   writeFileSync(historyFile, JSON.stringify({ ...history, base: older }));
   const invalid = join(checkout, '.git', 'wrong-history.sample.json');
-  assert.throws(() => prepareEditSample(ctx, { manifest: { commit: older } }, historyFile, invalid),
+  assert.throws(() => prepareEditSample(ctx, { manifest: { commit: older } }, historyFile, historySha256, invalid),
+    /history digest differs/);
+  const wrongBaseSha = createHash('sha256').update(readFileSync(historyFile)).digest('hex');
+  assert.throws(() => prepareEditSample(ctx, { manifest: { commit: older } }, historyFile, wrongBaseSha, invalid),
     /history is incomplete or belongs to a different base/);
   assert.equal(existsSync(invalid), false);
 });
