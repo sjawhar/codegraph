@@ -262,6 +262,20 @@ test('the full fixture identifies a proven empty shard and refuses zero postings
   assert.throws(compareShards, /UNKNOWN: .*base\.nodes_fts enumerated zero visible rows/);
 });
 
+test('the full fixture reports an unread vocabulary population even when both enumerations are empty', t => {
+  const { fresh, published } = openAttachedFixture(t);
+  const compareShards = () => compareRows(fresh, published, 'temp', 'full vocabulary',
+    { published: true, requireSearchPopulation: 'verify-empty' });
+  assert.equal(compareShards().name_segment_vocab, 2);
+  for (const db of [fresh, published]) {
+    db.exec("UPDATE main.name_segment_vocab SET name = name || '-outside-the-reader-scope'");
+    assert.equal(db.prepare('SELECT count(*) AS n FROM main.name_segment_vocab').get().n, 2);
+  }
+  assert.throws(compareShards, /UNKNOWN: full vocabulary: fresh\.name_segment_vocab enumerated zero visible rows/);
+  fresh.exec('DROP TABLE main.name_segment_vocab');
+  assert.throws(compareShards, /UNKNOWN: main\.name_segment_vocab has no schema/);
+});
+
 test('a duplicated vocabulary row does not excuse a reader view that drops its base source', t => {
   const { fresh, published } = openAttachedFixture(t);
   for (const db of [fresh, published]) {

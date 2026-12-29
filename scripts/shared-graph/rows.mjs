@@ -135,15 +135,12 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
     FROM ${source}.name_segment_vocab v
     WHERE EXISTS (SELECT 1 FROM ${nodes}.nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))`;
   const emptySources = {};
-  const sourceHasRows = (table, source) => {
-    const db = source === 'fresh' ? expected : actual;
-    const shard = source === 'fresh' ? 'main' : source;
+  const sourceHasRows = (table, shard) => {
     if (table === 'name_segment_vocab') {
-      const nodes = source === 'fresh' ? 'main' : schema;
-      return db.prepare(`${visibleVocabulary(shard, nodes)} LIMIT 1`).get() !== undefined;
+      return actual.prepare(`${visibleVocabulary(shard, schema)} LIMIT 1`).get() !== undefined;
     }
     const relation = table === 'nodes_fts' ? 'nodes' : 'object_members';
-    return db.prepare(`SELECT 1 FROM ${shard}.${relation} AS backing
+    return actual.prepare(`SELECT 1 FROM ${shard}.${relation} AS backing
       ${visibleOwner(shard, table === 'nodes_fts' ? 'backing.id' : 'backing.owner')} LIMIT 1`).get() !== undefined;
   };
   const compare = (table, left, right, names, mayBeEmpty) => {
@@ -168,7 +165,7 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
       ? () => {
           for (const [shard, count] of Object.entries(populations)) {
             if (count > 0) continue;
-            assert(requireSearchPopulation === 'verify-empty' && !sourceHasRows(table, shard),
+            assert(requireSearchPopulation === 'verify-empty' && schema === 'temp' && shard !== 'fresh' && !sourceHasRows(table, shard),
               `UNKNOWN: ${label}: ${shard}.${table} enumerated zero visible rows`);
             (emptySources[table] ??= []).push(shard);
           }
@@ -191,6 +188,10 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
       ${visibleOwner(shard, `r.${ownerId}`)}`;
   };
   try {
+    for (const table of ['nodes_fts', 'object_members_fts', 'object_members', 'name_segment_vocab']) {
+      columns(expected, 'main', table);
+      for (const shard of shards) columns(actual, shard, table);
+    }
     for (const [table, relation, rowId, ownerId] of [
       ['nodes_fts', 'nodes', 'rowid', 'id'],
       ['object_members_fts', 'object_members', 'id', 'owner'],
@@ -207,7 +208,10 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
     compare('object_members', `(${memberLists('main')})`, `(${shards.map(memberLists).join(' UNION ALL ')})`,
       ['owner', 'lines', 'names'], true);
     const freshVocabulary = visibleVocabulary('main', 'main', '1 AS in_main');
-    if (schema === 'temp') checkVocabularySources(actual, baseOnlySearch ? ['base'] : shards, label);
+    if (schema === 'temp') {
+      columns(actual, schema, 'name_segment_vocab');
+      checkVocabularySources(actual, baseOnlySearch ? ['base'] : shards, label);
+    }
     // Enumerate both physical sources directly, then check the de-duplicated
     // reader view against their union. A matching row in another shard does
     // not stand in for reading that shard.
@@ -216,7 +220,7 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
       MAX(in_main) AS in_main, MAX(in_base) AS in_base, MAX(in_reader) AS in_reader
       FROM (${[...union, visibleVocabulary('temp', 'temp', '0 AS in_main, 0 AS in_base, 1 AS in_reader')].join(' UNION ALL ')})
       GROUP BY segment, name`;
-    compare('name_segment_vocab', `(${freshVocabulary})`, `(${publishedVocabulary})`, ['segment', 'name'], true);
+    compare('name_segment_vocab', `(${freshVocabulary})`, `(${publishedVocabulary})`, ['segment', 'name'], false);
     if (Object.keys(emptySources).length > 0) counts.searchEmptyByShard = emptySources;
     return counts;
   } finally {
