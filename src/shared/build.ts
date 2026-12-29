@@ -9,7 +9,7 @@ import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME } from '../project-config';
 import { readRegularFileSync } from '../file-limits';
 import { checkoutOrigin, consumerConfigPath, git, readSharedConfig, type SharedCheckout } from './config';
-import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './files';
+import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, checkBaseForRelease, checkLocalBase, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
 import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
@@ -28,12 +28,80 @@ const BUILD_STATE_NAME = /^\.codegraph-build-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f
 
 type ReportBase = (manifest: BaseManifest, checkout: SharedCheckout) => Promise<void>;
 
+const NEWEST_PENDING = 'newest.pending';
+
+interface PendingNewest {
+  generation: string;
+  previous: string | null;
+}
+
+function readPendingNewest(repoDir: string): PendingNewest | null {
+  const filename = path.join(repoDir, NEWEST_PENDING);
+  let text: string;
+  try {
+    if (ownedEntry(filename).size > 128) throw new Error(`Invalid base publication record: ${filename}`);
+    text = fs.readFileSync(filename, 'utf8');
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
+  const record: Partial<PendingNewest> | null = JSON.parse(text);
+  if (typeof record?.generation !== 'string' || (record.previous !== null && typeof record.previous !== 'string') ||
+      record.previous === record.generation) throw new Error(`Invalid base publication record: ${filename}`);
+  generationDirectory(repoDir, record.generation);
+  if (record.previous !== null) generationDirectory(repoDir, record.previous);
+  return { generation: record.generation, previous: record.previous };
+}
+
+function clearPendingNewest(repoDir: string): void {
+  fs.rmSync(path.join(repoDir, NEWEST_PENDING), { force: true });
+  fsyncPath(repoDir);
+}
+
+function restoreNewest(checkout: SharedCheckout, { generation, previous }: PendingNewest): void {
+  const { repoDir } = checkout;
+  if (newest(repoDir) !== generation) return;
+  let release: (() => void) | undefined;
+  let fallback = previous;
+  try {
+    if (previous) {
+      try {
+        checkLocalBase(checkout, previous);
+        release = holdLock(path.join(generationDirectory(repoDir, previous), 'lease'), 'shared');
+        checkBaseForRelease(checkout, previous);
+        if (readManifest(repoDir, previous).repo !== checkout.repository.repo) fallback = null;
+      } catch {
+        // An unverified predecessor cannot become newest.
+        fallback = null;
+      }
+    }
+    if (newest(repoDir) !== generation) return;
+    const filename = path.join(repoDir, 'newest');
+    if (fallback) {
+      atomicWrite(filename, `${fallback}\n`);
+    } else {
+      fs.unlinkSync(filename);
+      fsyncPath(repoDir);
+    }
+  } finally {
+    release?.();
+  }
+}
+
 async function reportBuiltBase(
-  checkout: SharedCheckout, generation: string, report?: ReportBase, newestPath?: string,
+  checkout: SharedCheckout, generation: string, report?: ReportBase,
+  publication?: { previous: string | null; install: boolean },
 ): Promise<BaseManifest> {
+  const { repoDir } = checkout;
+  const newestPath = path.join(repoDir, 'newest');
+  const pending = publication && { generation, previous: publication.previous };
   let release: (() => void) | undefined;
   try {
-    if (newestPath) atomicWrite(newestPath, `${generation}\n`);
+    if (pending && publication?.install) {
+      // Keep the rollback record through release so a killed publisher can be recovered under build.lock.
+      atomicWrite(path.join(repoDir, NEWEST_PENDING), JSON.stringify(pending));
+      atomicWrite(newestPath, `${generation}\n`);
+    }
     checkBaseForRelease(checkout, generation);
     release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared');
     checkLocalBase(checkout, generation);
@@ -41,15 +109,20 @@ async function reportBuiltBase(
     if (manifest.repo !== checkout.repository.repo) throw new Error('Published base belongs to another repository');
     checkBaseForRelease(checkout, generation);
     if (report) await report(manifest, checkout);
+    if (pending) {
+      try {
+        clearPendingNewest(repoDir);
+      } catch (error) {
+        console.warn(`Could not clear pending publication for ${newestPath}: ${String(error)}`);
+      }
+    }
     return manifest;
   } catch (error) {
-    if (newestPath) {
-      // atomicWrite can fail after rename. Remove only the pointer this build installed.
+    if (pending) {
       try {
-        if (newest(checkout.repoDir) === generation) {
-          fs.unlinkSync(newestPath);
-          fsyncPath(checkout.repoDir);
-        }
+        // atomicWrite can throw after renaming newest. Keep the record if rollback fails.
+        restoreNewest(checkout, pending);
+        clearPendingNewest(repoDir);
       } catch (rollbackError) {
         console.warn(`Could not restore ${newestPath}: ${String(rollbackError)}`);
       }
@@ -81,6 +154,13 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
     const checkout: SharedCheckout = { root: sourceClone, store: config.store, repository: entry, repoDir,
       consumerRoot: path.dirname(filename) };
     const published = newest(repoDir);
+    const pending = readPendingNewest(repoDir);
+    if (pending) {
+      if (published === pending.generation) {
+        return await reportBuiltBase(checkout, published, report, { previous: pending.previous, install: false });
+      }
+      clearPendingNewest(repoDir);
+    }
     if (published) return await reportBuiltBase(checkout, published, report);
 
     const source = path.join(repoDir, 'source');
@@ -180,7 +260,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
       fs.renameSync(staged, generationDirectory(repoDir, generation));
       fsyncPath(bases);
       checkBaseForRelease(checkout, generation);
-      return await reportBuiltBase(checkout, generation, report, path.join(repoDir, 'newest'));
+      return await reportBuiltBase(checkout, generation, report, { previous: newest(repoDir), install: true });
     } finally {
       if (dirSetting === undefined) delete process.env.CODEGRAPH_DIR;
       else process.env.CODEGRAPH_DIR = dirSetting;
