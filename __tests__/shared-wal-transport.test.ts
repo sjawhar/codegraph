@@ -11,6 +11,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared, uninitShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { DEPENDENCY_COVERAGE } from '../src/shared/replay-dependency-schedule';
+import { createReplayWork } from '../src/shared/replay-facts';
 import { patchWork, UnprovedOverlayPatch } from '../src/shared/replay-patch-storage';
 import { authorizedSourceScan } from '../src/shared/snapshot';
 import { META, openSharedIndex, overlayPath } from '../src/shared/store';
@@ -100,8 +101,6 @@ async function fixture() {
   });
   putSource('oldProvider');
   expect(await syncShared(checkout)).toBe(generation);
-  const [first] = stage.mock.results;
-  const bootstrap = await first!.value;
   const overlay = overlayPath(checkout);
   const before = readPublication(checkout);
   expect(before).toMatchObject({
@@ -111,12 +110,15 @@ async function fixture() {
   function patch(apply: (db: SqliteDatabase) => void, validate: (db: SqliteDatabase) => void = () => {}) {
     stage.mockImplementationOnce(async options => {
       const scan = authorizedSourceScan(options.checkoutRoot, options.verificationInputs);
-      if (!scan) throw new Error('Missing authorized source scan for the patch fixture');
+      if (!scan || !options.discovery) throw new Error('Missing authorized discovery for the patch fixture');
       return {
-        ...bootstrap,
+        changedPaths: [...options.discovery.paths],
         sourcePaths: scan.paths,
         stageDbPath: path.join(options.workArea, 'unused.db'),
         witnesses: [],
+        referenceReuse: { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 },
+        referenceWrites: { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 },
+        replayWork: createReplayWork(false, false),
         publication: { kind: 'patched', apply, validate, discardSnapshots() {}, work: patchWork(0) },
       };
     });

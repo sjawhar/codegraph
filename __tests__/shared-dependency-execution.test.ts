@@ -188,6 +188,32 @@ async function observeSync(checkout: SharedCheckout) {
   } finally { resolve.mockRestore(); observed.mockRestore(); }
 }
 
+test.runIf(process.platform === 'linux')('publishes the base-relative count after a real bounded patch', async () => {
+  const established = 4;
+  const { checkout, generation } = await fixture(established);
+  write(checkout.root, providerPath, `${provider}\ndef new_action():\n    return 2\n`);
+
+  const original = replay.replayOverlay;
+  const injectRelativeCount = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, measureReplayWork: true });
+    expect(dependencyExecution(result)?.route).toBe('keyed');
+    expect(result.publication?.apply).toBeTypeOf('function');
+    expect(result.changedPaths).toEqual([providerPath]);
+    expect(result.effectiveDifferences).toBeUndefined();
+    // Inject the count of paths relative to the predecessor at the transport
+    // boundary. It cannot stand in for the base-relative publication count.
+    result.effectiveDifferences = result.changedPaths.length;
+    return result;
+  });
+  expect(await syncShared(checkout)).toBe(generation);
+  expect(injectRelativeCount).toHaveBeenCalledTimes(1);
+  const { connection, status } = openSharedIndex(checkout);
+  try {
+    expect(connection).toBeDefined();
+    expect(status).toMatchObject({ state: 'ready', generation, differences: established + 1 });
+  } finally { connection?.close(); }
+});
+
 async function runIntact(background: number) {
   const { checkout, generation, directory } = await fixture(background);
   const previousFile = fs.statSync(overlayPath(checkout), { bigint: true });
