@@ -17,6 +17,7 @@ import { pathToFileURL } from 'node:url';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { buildRelaunchArgv } from '../src/extraction/wasm-runtime-flags';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 const TRACE_READER = path.resolve(__dirname, '../scripts/shared-graph/parse-trace.mjs');
@@ -327,6 +328,77 @@ fs.appendFileSync = function (file, data, ...args) {
     expect(checked.status, checked.stderr).toBe(0);
     expect(JSON.parse(checked.stdout)).toHaveLength(251);
   });
+
+  it('aborts and leaves the trace incomplete when a parser worker cannot exit', () => {
+    const checkout = path.join(tempDir, 'checkout');
+    fs.mkdirSync(checkout);
+    fs.renameSync(path.join(tempDir, 'a.ts'), path.join(checkout, 'a.ts'));
+    const trace = path.join(tempDir, 'init.parse');
+    const blocked = path.join(tempDir, 'worker-blocked');
+    const preload = path.join(tempDir, 'block-parser-exit.cjs');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const { Worker, parentPort } = require('node:worker_threads');
+const blocked = process.env.PARSER_TEST_BLOCKED;
+if (parentPort) {
+  parentPort.on('message', (message) => {
+    if (message?.type !== 'block-parser-exit') return;
+    // The helper writes the marker from inside the worker's synchronous call.
+    // It exits when the CLI is gone, or after a bounded wait.
+    require('node:child_process').spawnSync(process.execPath, ['-e', \`
+      const owner = process.ppid;
+      const watch = setInterval(() => {
+        try { process.kill(owner, 0); } catch { clearInterval(watch); }
+      }, 25);
+      setTimeout(() => clearInterval(watch), 45_000).unref();
+      require('node:fs').writeFileSync(process.argv[1], 'blocked');
+    \`, blocked], { env: { ...process.env, NODE_OPTIONS: '' }, stdio: 'ignore' });
+  });
+} else {
+  const terminate = Worker.prototype.terminate;
+  Worker.prototype.terminate = function (...args) {
+    if (!new Error().stack.includes('ParseWorkerPool.terminateSettled')) return terminate.apply(this, args);
+    this.postMessage({ type: 'block-parser-exit' });
+    const { promise, resolve } = Promise.withResolvers();
+    const watch = setInterval(() => {
+      if (!fs.existsSync(blocked)) return;
+      clearInterval(watch);
+      resolve(terminate.apply(this, args));
+    }, 5);
+    return promise;
+  };
+}
+`);
+    const args = buildRelaunchArgv(BIN, ['init', '--yes', '--local-only'], []);
+    // Exercise the CLI's real shutdown deadline. The longer spawn timeout
+    // bounds a broken CLI and is reported separately from its own abort.
+    const result = spawnSync(process.execPath, args, {
+      cwd: checkout,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CODEGRAPH_NO_DAEMON: '1',
+        CODEGRAPH_TELEMETRY: '0',
+        CODEGRAPH_TRACE_PARSE: trace,
+        CODEGRAPH_TRACE_PARSE_COMPLETE: '1',
+        CODEGRAPH_PARSE_WORKERS: '1',
+        NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+        PARSER_TEST_BLOCKED: blocked,
+      },
+      timeout: 35_000,
+      killSignal: 'SIGKILL',
+    });
+    expect(fs.existsSync(blocked), result.stderr).toBe(true);
+    expect(fs.readFileSync(blocked, 'utf8')).toBe('blocked');
+    expect(result.error, result.stderr).toBeUndefined();
+    expect(result.status ?? -1, result.stderr).not.toBe(0);
+    if (process.platform !== 'win32') expect(result.signal).toBe('SIGKILL');
+    expect(result.stderr).toContain('Could not prove parser worker shutdown');
+    expect(fs.readFileSync(trace, 'utf8')).toBe('a.ts\n');
+    const checked = parseTrace(trace, checkout);
+    expect(checked.status, checked.stdout).toBe(1);
+    expect(checked.stderr).toContain('missing or malformed completion footer');
+  }, 45_000);
 
   it('traces framework-only inputs but not tracked files that no framework parses', () => {
     fs.writeFileSync(path.join(tempDir, 'composer.json'), '{"name":"drupal/fixture"}');

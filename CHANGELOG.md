@@ -27,6 +27,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixes
 
 - `codegraph query --json` omits each symbol's index write time so rebuilding the same tree does not change its search results.
+- `CODEGRAPH_TRACE_PARSE_COMPLETE=1` adds a byte count and SHA-256 digest to the completed parser trace so a measurement can reject missing or altered records.
 
 ## [1.6.7] - 2026-11-30
 

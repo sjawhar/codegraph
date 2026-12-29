@@ -53,8 +53,16 @@ If a trace write fails, CodeGraph reports the incomplete trace on standard
 error and continues indexing. Do not use that trace to count parses.
 
 For a single CLI measurement, start with an empty file and also set
-`CODEGRAPH_TRACE_PARSE_COMPLETE=1`. After an indexing action returns, CodeGraph
-compares the trace size with the bytes the parser threads recorded and appends
-a final record only when they agree. The record starts with a NUL byte, followed
-by `codegraph-parse-complete <bytes>` and a newline. Require the record and verify
-the byte count before reading the paths. A complete trace can have zero parser entries.
+`CODEGRAPH_TRACE_PARSE_COMPLETE=1`. CodeGraph writes a footer after the
+indexing action returns, all parser workers have exited, and all records
+have been written. The CLI aborts if a parser worker misses the shutdown
+deadline. A parser record that arrives after completion invalidates the
+footer.
+
+The footer starts with a NUL byte, followed by
+`codegraph-parse-complete <bytes> <sha256>` and a newline. `<bytes>` is the
+decimal count of all preceding record bytes. `<sha256>` is their SHA-256
+digest in file order, encoded as 64 lowercase hexadecimal characters.
+Read the trace after the CLI exits. Require a successful exit, a valid
+footer, and matching byte count and digest before using the paths. A
+complete trace can have zero parser entries.
