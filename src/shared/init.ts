@@ -14,9 +14,10 @@ import { startSharedPhase } from './phases';
 import { replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
+import { registerOverlay } from './registry';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { engineId, generationDirectory, openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars,
+import { engineHash, engineId, generationDirectory, openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars,
   readFailure, readManifest, readRefusalMarker, refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
 import type { InputWitness } from './witnesses';
 
@@ -57,6 +58,7 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
     try {
       makeGitignoreLocalOnly(checkout.root);
       await publishOverlay(checkout, overlay, base, prepared);
+      registerOverlay(checkout, generation, engineHash);
     } finally { finish(); }
   } finally { unlock(); }
   return generation;
@@ -416,18 +418,17 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
         const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'
           ? db.pragma('main.page_size', { simple: true }) as number : undefined;
         await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize });
-        return generation;
+      } else if (status.refusal !== undefined) {
+        writeRefusal(overlay, null);
+        clearRefusalMarker(overlay);
       }
+      registerOverlay(checkout, generation, engineHash);
     } finally { connection.close(); }
   } catch (error) {
     if (error instanceof SharedIndexError && error.state === 'needs-rebase') {
       if (status.refusal !== error.detail) persistRefusal(checkout, overlay, generation, error.detail);
     }
     throw error;
-  }
-  if (status.refusal !== undefined) {
-    writeRefusal(overlay, null);
-    clearRefusalMarker(overlay);
   }
   return generation;
 }

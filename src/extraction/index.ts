@@ -91,12 +91,13 @@ export interface IndexProgress {
 }
 
 export interface ExtractionSelection {
+  beforeParse?: (files: readonly string[]) => void;
   /** Shared replay can supply the source order already read for its verified inputs. */
   sourceScan?: OrderedSourceScan;
   selectFiles?: (files: string[]) => string[];
   verifyRead?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
   // Reuse only after the same bounded source read and verification as parsing.
-  reuseFile?: (filePath: string, language: Language, stats: fs.Stats) => (() => { nodes: number; edges: number }) | undefined;
+  reuseFile?: (filePath: string, language: Language, stats: fs.Stats, content: string) => (() => { nodes: number; edges: number }) | undefined;
   onFileStored?: (filePath: string, language: Language, clean: boolean) => void;
   onParse?: (filePath: string) => void;
 }
@@ -2572,6 +2573,20 @@ export class ExtractionOrchestrator {
     return kept.length === names.length ? names : kept;
   }
 
+  extractionFrameworkContext(directories: readonly string[]) {
+    const extractors = this.ensureDetectedFrameworks().filter(name => getFrameworkResolver(name)?.extract);
+    const scopes: Array<[string, string[]]> = [];
+    if (!extractors.some(name => this.gatedFrameworks.has(name))) return { extractors, scopes };
+    // A manifest for a different gated framework can end the ancestor search.
+    const gates = new Set([...this.gatedFrameworks.values()].flat());
+    for (const directory of directories) {
+      const declared = this.dependenciesDeclaredIn(directory);
+      const dependencies = declared ? [...declared].filter(name => gates.has(name)).sort() : [];
+      if (dependencies.length) scopes.push([directory, dependencies]);
+    }
+    return { extractors, gates: [...this.gatedFrameworks.keys()], scopes };
+  }
+
   extractionSignature(filePath: string, language: Language): string {
     const applicable = this.frameworksForFile(filePath, this.ensureDetectedFrameworks()).filter((name) => {
       const fw = getFrameworkResolver(name);
@@ -2766,6 +2781,7 @@ export class ExtractionOrchestrator {
     this.detectionReads.clear();
     const tFw = Date.now();
     const frameworkNames = this.ensureDetectedFrameworks(scanned);
+    selection?.beforeParse?.(scanned);
     const files = selection?.selectFiles?.(scanned) ?? scanned;
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] framework-detect: ${Date.now() - tFw}ms`);
 
@@ -3044,7 +3060,7 @@ export class ExtractionOrchestrator {
       const p = (async () => {
         try {
           const language = selection?.reuseFile ? detectLanguage(filePath, content, overrides, this.rootDir) : undefined;
-          const reuse = language === undefined ? undefined : selection?.reuseFile?.(filePath, language, stats);
+          const reuse = language === undefined ? undefined : selection?.reuseFile?.(filePath, language, stats, content);
           if (reuse && language !== undefined) {
             completed.set(seq, { filePath, language, reuse });
           } else {
