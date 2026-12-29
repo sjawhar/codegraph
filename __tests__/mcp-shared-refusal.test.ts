@@ -156,7 +156,7 @@ describe.runIf(process.platform === 'linux')('MCP shared checkout guidance', () 
     }
   });
 
-  it.each(['database symlink', 'database hard link', 'symlinked database parent'])(
+  it.each(['database symlink', 'database hard link', 'symlinked database parent', 'database copy'])(
     'refuses a withdrawn generation through a legacy %s', async (alias) => {
       const root = path.join(tmp, alias.replaceAll(' ', '-'));
       const index = path.join(root, '.codegraph');
@@ -193,10 +193,12 @@ describe.runIf(process.platform === 'linux')('MCP shared checkout guidance', () 
         } else {
           fs.mkdirSync(index);
           if (alias === 'database hard link') fs.linkSync(baseDb, aliasDb);
+          else if (alias === 'database copy') fs.copyFileSync(baseDb, aliasDb);
           else fs.symlinkSync(baseDb, aliasDb, 'file');
         }
         const { dev, ino } = fs.statSync(baseDb);
-        expect(fs.statSync(aliasDb)).toMatchObject({ dev, ino });
+        if (alias === 'database copy') expect(fs.statSync(aliasDb).ino).not.toBe(ino);
+        else expect(fs.statSync(aliasDb)).toMatchObject({ dev, ino });
 
         const localRead = read(standalone, 'standaloneFixture');
         expect(localRead.status, localRead.stderr).toBe(0);

@@ -5,7 +5,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
 import type { SharedCheckout } from './config';
 import { holdLock, ownedEntry, missing } from './files';
-import { SHARED_DIFFERENCES_KEY } from './attachment';
+import { SHARED_DIFFERENCES_KEY, SHARED_GENERATION_KEY } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
 import { runConsumerCommand } from './consumer-command';
@@ -42,7 +42,7 @@ export interface SharedIndex {
 
 export const META = {
   repo: 'shared_repo',
-  generation: 'shared_generation',
+  generation: SHARED_GENERATION_KEY,
   engine: 'shared_engine',
   differences: SHARED_DIFFERENCES_KEY,
   refusal: 'shared_refusal',

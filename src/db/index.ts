@@ -11,7 +11,7 @@ import { SchemaVersion } from '../types';
 import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
 import { getCodeGraphDir, holdLegacyDatabaseLock, isCodeGraphDataDir, statInode } from '../directory';
 import { toDatabaseOpenError } from './open-error';
-import { attachBase } from '../shared/attachment';
+import { attachBase, SHARED_GENERATION_KEY } from '../shared/attachment';
 import { holdLock, ownedEntry } from '../shared/files';
 
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
@@ -321,6 +321,11 @@ export class DatabaseConnection {
       if (typeof opened !== 'string' || legacyFileIdentity(opened) !== legacyIdentity ||
           legacyFileIdentity(dbPath) !== legacyIdentity) {
         throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+      }
+      // A physical copy has a new inode, but it still contains a shared generation.
+      const hasMetadata = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'").get();
+      if (hasMetadata && db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(SHARED_GENERATION_KEY)) {
+        throw new Error(`Cannot open a shared generation as the per-checkout CodeGraph database at ${dbPath}`);
       }
     }
     configureConnection(db, options.readOnly);

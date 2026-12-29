@@ -2,6 +2,7 @@ import { pathToFileURL } from 'node:url';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 
 export const SHARED_DIFFERENCES_KEY = 'shared_differences';
+export const SHARED_GENERATION_KEY = 'shared_generation';
 
 export function initializeMasks(db: SqliteDatabase): void {
   db.exec(`
