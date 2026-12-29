@@ -303,6 +303,10 @@ def overlaps(left, right):
     return max(left[0], right[0]) < min(left[1], right[1])
 
 
+def contains(outer, inner):
+    return outer[0] <= inner[0] < inner[1] <= outer[1]
+
+
 @dataclass(frozen=True)
 class FileRange:
     span: tuple[int, int]
@@ -330,6 +334,14 @@ class AddressSpace:
                 remaining.append(replace(entry, span=(hi, end)))
         self.ranges = remaining
         return removed
+
+    def replaces_shared_bytes(self, source, destination):
+        for entry in self.ranges:
+            start = max(destination[0], entry.span[0])
+            end = min(destination[1], entry.span[1])
+            if start < end and not contains(source, (start, end)):
+                return True
+        return False
 
     def check_order(self, began, ended, spans, touches_shared, copies_space=False):
         self.pending = [entry for entry in self.pending if entry[0] > began]
@@ -418,7 +430,7 @@ def audit_mappings(timeline, state, meter):
             if failed and flags == '0':
                 continue
             dest = address_range(fixed[0] if failed else result, new_length) if not failed or fixed else None
-            replaces = dest and any(overlaps(dest, entry.span) and entry not in live for entry in space.ranges)
+            replaces = dest is not None and space.replaces_shared_bytes(span, dest)
             spans = (span, dest) if dest else (span,)
             space.check_order(began, ended, spans, bool(live or replaces))
             if replaces:
@@ -427,7 +439,9 @@ def audit_mappings(timeline, state, meter):
                 continue
             if any(entry.mapping['writable_at_mmap'] for entry in live):
                 raise UnknownMeasurement('strace saw mremap overlapping a shared file mapping')
-            if (failed or int(length) == 0 or len(live) != 1 or live[0].span != span
+            # Protection changes can split kernel VMAs without changing our
+            # read-only range. Move exactly the proven source extent.
+            if (failed or int(length) == 0 or len(live) != 1 or not contains(live[0].span, span)
                     or set(flags.split('|')) not in ({'0'}, {'MREMAP_MAYMOVE'}, {'MREMAP_MAYMOVE', 'MREMAP_FIXED'})):
                 raise UnknownMeasurement('strace could not follow a shared file mremap')
             space.remove(span)

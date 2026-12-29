@@ -470,8 +470,13 @@ with open(sys.argv[1], 'r+b') as f:
   });
 }
 
-test('c-r3 allows a read-only remap after downgrading its writable neighbor',
-  { skip: process.platform !== 'linux' }, t => {
+for (const [mode, behavior] of [
+  ['whole', 'allows a read-only remap after downgrading its writable neighbor'],
+  ['subrange', 'allows a read-only subrange to grow after its neighbor loses access'],
+  ['replace', 'refuses a read-only remap over a live shared range outside its source'],
+  ['upgrade', 'refuses write access to a shared range left behind by a read-only remap'],
+]) {
+  test(`c-r3 ${behavior}`, { skip: process.platform !== 'linux' }, t => {
     const { scratch, target, meter } = processIOFixture(t);
     const state = join(scratch, '.codegraph');
     mkdirSync(state);
@@ -490,21 +495,39 @@ libc.mremap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctype
 failed = ctypes.c_void_p(-1).value
 page, shm_size = mmap.PAGESIZE, 32768
 shared_fixed = mmap.MAP_SHARED | 0x10
-with open(sys.argv[1], 'r+b') as shm, open(sys.argv[2], 'rb') as db:
+mode = sys.argv[3]
+with open(sys.argv[1], 'r+b') as shm, open(sys.argv[2], 'r+b') as db:
     start = libc.mmap(None, shm_size + 3 * page, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
     assert start != failed
     addr = start + shm_size
     assert libc.mmap(start, shm_size, mmap.PROT_READ | mmap.PROT_WRITE, shared_fixed, shm.fileno(), 0) == start
     assert libc.mmap(addr, 2 * page, mmap.PROT_READ, shared_fixed, db.fileno(), 0) == addr
-    assert libc.mprotect(addr - page, 2 * page, mmap.PROT_READ) == 0
+    assert libc.mprotect(addr - page, 2 * page, mmap.PROT_READ if mode == 'whole' else 0) == 0
     assert libc.munmap(addr + 2 * page, page) == 0
-    grown = libc.mremap(addr, 2 * page, 3 * page, 1)
-    assert grown != failed
-    assert ctypes.c_ubyte.from_address(grown + 2 * page).value == 42
+    if mode == 'replace':
+        # MREMAP_MAYMOVE | MREMAP_FIXED overwrites the first page with the second.
+        assert libc.mremap(addr + page, page, page, 3, ctypes.c_void_p(addr)) == addr
+    else:
+        src, size = (addr, 2 * page) if mode == 'whole' else (addr + page, page)
+        grown = libc.mremap(src, size, size + page, 1)
+        assert grown != failed
+        assert ctypes.c_ubyte.from_address(grown + size).value == 42
+        if mode == 'upgrade':
+            assert libc.mprotect(addr, page, mmap.PROT_READ | mmap.PROT_WRITE) == 0
+            ctypes.c_ubyte.from_address(addr).value = 24
 `;
-    const result = meter.measure('neighbor-downgrade', 'python3', ['-I', '-c', writer, shm, database], target);
-    assert.equal(result.writes, result.wchar + 32768n);
+    const measure = () => meter.measure('neighbor-downgrade', 'python3', ['-I', '-c', writer, shm, database, mode], target);
+    if (mode === 'replace') {
+      assert.throws(measure, /UNKNOWN: .*mremap replacing a live shared file mapping/);
+    } else if (mode === 'upgrade') {
+      assert.throws(measure, /UNKNOWN: .*unclassified writable shared file mapping/);
+      assert.equal(readFileSync(database)[0], 24);
+    } else {
+      const result = measure();
+      assert.equal(result.writes, result.wchar + 32768n);
+    }
   });
+}
 
 test('c-r3 ignores a writable upgrade after a shared file range is unmapped and reused',
   { skip: process.platform !== 'linux' }, t => {
