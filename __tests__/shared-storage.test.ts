@@ -219,7 +219,7 @@ test('renders the same eight path-ordered dependents for direct and attached ind
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('shared explore ranking seeks dominant-file endpoints by their physical indexes', () => {
+test('shared explore ranking and stats apply masks without scanning compound graph views', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-dominant-'));
   const basePath = path.join(dir, 'base.db');
   const base = DatabaseConnection.initialize(basePath);
@@ -227,7 +227,12 @@ test('shared explore ranking seeks dominant-file endpoints by their physical ind
   try {
     const insertNode = `INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line,
       start_column, end_column, updated_at) VALUES (?, 'function', ?, ?, ?, 'go', 1, 1, 0, 1, 0)`;
+    const insertFile = `INSERT INTO files (path, content_hash, language, size, modified_at, indexed_at)
+      VALUES (?, 'hash', ?, 20, 0, 0)`;
     const donor = base.getDb();
+    donor.prepare(insertFile).run('core.go', 'go');
+    donor.prepare(insertFile).run('runner.go', 'go');
+    donor.prepare(insertFile).run('removed.py', 'python');
     for (const [id, file] of [
       ['core', 'core.go'], ['base-helper', 'core.go'], ['old-helper', 'core.go'], ['runner', 'runner.go'],
     ] as const) {
@@ -237,7 +242,7 @@ test('shared explore ranking seeks dominant-file endpoints by their physical ind
       INSERT INTO edges(source, target, kind, line)
         SELECT 'core', 'base-helper', 'calls', value FROM json_each('[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22]');
       INSERT INTO edges(source, target, kind, line) VALUES
-        ('core', 'old-helper', 'calls', 25), ('old-helper', 'core', 'calls', 26),
+        ('core', 'old-helper', 'calls', 25), ('old-helper', 'core', 'references', 26),
         ('runner', 'runner', 'calls', 1), ('runner', 'runner', 'calls', 2),
         ('runner', 'core', 'calls', 3);
     `);
@@ -246,11 +251,13 @@ test('shared explore ranking seeks dominant-file endpoints by their physical ind
     const db = overlay.getDb();
     initializeMasks(db);
     new QueryBuilder(db).setMetadata('shared_differences', '3');
+    db.prepare(insertFile).run('extra.ts', 'typescript');
     db.prepare(insertNode).run('new-helper', 'new-helper', 'new-helper', 'core.go');
     attachBase(db, basePath);
     db.exec(`PRAGMA foreign_keys = OFF;
       INSERT INTO main.mask_node VALUES ('old-helper');
-      INSERT INTO main.mask_edge SELECT id FROM base.edges WHERE source = 'core' AND line = 22;
+      INSERT INTO main.mask_path VALUES ('removed.py');
+      INSERT INTO main.mask_edge SELECT id FROM base.edges WHERE source = 'core' AND line IN (22, 25);
       INSERT INTO main.edges(source, target, kind, line) VALUES
         ('new-helper', 'core', 'calls', 27), ('core', 'new-helper', 'calls', 28);`);
     const queries = new QueryBuilder(db, true);
@@ -266,8 +273,13 @@ test('shared explore ranking seeks dominant-file endpoints by their physical ind
     };
     try {
       expect(queries.getDominantFile()).toEqual({ filePath: 'core.go', edgeCount: 23, nextEdgeCount: 2 });
+      expect(queries.getStats()).toMatchObject({
+        nodeCount: 4, edgeCount: 26, fileCount: 3, nodesByKind: { function: 4 },
+        edgesByKind: { calls: 26 }, filesByLanguage: { go: 2, typescript: 1 },
+      });
+      expect(queries.getStats().edgesByKind).not.toHaveProperty('references');
       expect(plans.length).toBeGreaterThan(0);
-      expect(plans.join('\n')).not.toMatch(/MATERIALIZE nodes\b|USING AUTOMATIC\b/);
+      expect(plans.join('\n')).not.toMatch(/(?:MATERIALIZE|CO-ROUTINE) (?:nodes|edges|files)\b|USING AUTOMATIC\b/);
     } finally {
       db.prepare = prepare;
     }

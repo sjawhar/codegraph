@@ -497,6 +497,15 @@ export const DOMINANT_FILE_SQL = `
   ORDER BY edge_count DESC, n.file_path
 `;
 
+// A row can be hidden by its own mask and by either endpoint's mask.
+const MASKED_BASE_EDGE_IDS = `
+  SELECT base_id AS id FROM main.mask_edge
+  UNION
+  SELECT e.id FROM main.mask_node m CROSS JOIN base.edges e ON e.source = m.node_id
+  UNION
+  SELECT e.id FROM main.mask_node m CROSS JOIN base.edges e ON e.target = m.node_id
+`;
+
 // Base edges have two base endpoints. Joining the combined node view instead
 // materializes it twice and builds transient indexes over the whole graph.
 // Overlay edges resolve endpoints through point lookups on each physical shard.
@@ -517,9 +526,14 @@ const SHARED_DOMINANT_FILE_SQL = `
     CROSS JOIN base.nodes n ON n.id = e.source
     CROSS JOIN base.nodes m ON m.id = e.target
     WHERE n.file_path = m.file_path
-      AND e.id NOT IN (SELECT base_id FROM main.mask_edge)
-      AND e.source NOT IN (SELECT node_id FROM main.mask_node)
-      AND e.target NOT IN (SELECT node_id FROM main.mask_node)
+    GROUP BY n.file_path
+    UNION ALL
+    SELECT n.file_path, -COUNT(*) AS edge_count
+    FROM (${MASKED_BASE_EDGE_IDS}) hidden
+    CROSS JOIN base.edges e ON e.id = hidden.id
+    CROSS JOIN base.nodes n ON n.id = e.source
+    CROSS JOIN base.nodes m ON m.id = e.target
+    WHERE n.file_path = m.file_path
     GROUP BY n.file_path
     UNION ALL
     SELECT source_file, COUNT(*) FROM overlay_edge_paths
@@ -527,7 +541,7 @@ const SHARED_DOMINANT_FILE_SQL = `
     GROUP BY source_file
   )
   SELECT file_path, SUM(edge_count) AS edge_count FROM file_edges
-  GROUP BY file_path ORDER BY edge_count DESC, file_path
+  GROUP BY file_path HAVING SUM(edge_count) > 0 ORDER BY edge_count DESC, file_path
 `;
 
 /**
@@ -6480,45 +6494,31 @@ export class QueryBuilder {
    * Get graph statistics
    */
   getStats(): GraphStats {
-    // Single query for all three aggregate counts
-    const counts = this.db.prepare(`
-      SELECT
-        (SELECT COUNT(*) FROM nodes) AS node_count,
-        (SELECT COUNT(*) FROM edges) AS edge_count,
-        (SELECT COUNT(*) FROM files) AS file_count
-    `).get() as { node_count: number; edge_count: number; file_count: number };
-
-    const nodesByKind = {} as Record<NodeKind, number>;
-    const nodeKindRows = this.db
-      .prepare('SELECT kind, COUNT(*) as count FROM nodes GROUP BY kind')
-      .all() as Array<{ kind: string; count: number }>;
-    for (const row of nodeKindRows) {
-      nodesByKind[row.kind as NodeKind] = row.count;
-    }
-
-    const edgesByKind = {} as Record<EdgeKind, number>;
-    const edgeKindRows = this.db
-      .prepare('SELECT kind, COUNT(*) as count FROM edges GROUP BY kind')
-      .all() as Array<{ kind: string; count: number }>;
-    for (const row of edgeKindRows) {
-      edgesByKind[row.kind as EdgeKind] = row.count;
-    }
-
-    const filesByLanguage = {} as Record<Language, number>;
-    const languageRows = this.db
-      .prepare('SELECT language, COUNT(*) as count FROM files GROUP BY language')
-      .all() as Array<{ language: string; count: number }>;
-    for (const row of languageRows) {
-      filesByLanguage[row.language as Language] = row.count;
-    }
-
+    const countBy = (table: 'nodes' | 'edges' | 'files', key: 'kind' | 'language', hidden: string) => {
+      const grouped = (from: string) => `SELECT ${key} AS key, COUNT(*) AS count FROM ${from} GROUP BY ${key}`;
+      // Read covering indexes on the physical tables and subtract each
+      // masked base row once. The overlay can hide the same edge three ways.
+      const sql = this.shared ? `SELECT key, SUM(count) AS count FROM (
+        ${grouped(`base.${table}`)}
+        UNION ALL ${grouped(`main.${table}`)}
+        UNION ALL SELECT ${key}, -COUNT(*) FROM (${hidden}) GROUP BY ${key}
+      ) GROUP BY key HAVING SUM(count) > 0 ORDER BY key` : grouped(table);
+      const rows = this.db.prepare(sql).all() as Array<{ key: string; count: number }>;
+      return {
+        total: rows.reduce((sum, row) => sum + row.count, 0),
+        distribution: Object.fromEntries(rows.map(row => [row.key, row.count])),
+      };
+    };
+    const nodes = countBy('nodes', 'kind', 'SELECT b.kind FROM main.mask_node m CROSS JOIN base.nodes b ON b.id = m.node_id');
+    const edges = countBy('edges', 'kind', `SELECT b.kind FROM (${MASKED_BASE_EDGE_IDS}) m CROSS JOIN base.edges b ON b.id = m.id`);
+    const files = countBy('files', 'language', 'SELECT b.language FROM main.mask_path m CROSS JOIN base.files b ON b.path = m.path');
     return {
-      nodeCount: counts.node_count,
-      edgeCount: counts.edge_count,
-      fileCount: counts.file_count,
-      nodesByKind,
-      edgesByKind,
-      filesByLanguage,
+      nodeCount: nodes.total,
+      edgeCount: edges.total,
+      fileCount: files.total,
+      nodesByKind: nodes.distribution as GraphStats['nodesByKind'],
+      edgesByKind: edges.distribution as GraphStats['edgesByKind'],
+      filesByLanguage: files.distribution as GraphStats['filesByLanguage'],
       dbSizeBytes: 0, // Set by caller using DatabaseConnection.getSize()
       walSizeBytes: 0, // Set by caller using DatabaseConnection.getWalSizeBytes()
       lastUpdated: Date.now(),
