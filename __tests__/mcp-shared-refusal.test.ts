@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -10,8 +10,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import type { ToolResult } from '../src/mcp/tools';
 import type * as EngineModule from '../src/mcp/engine';
+import type * as CodeGraphModule from '../src/index';
+import type * as ScorerModule from '../src/db/fts-scorer';
 
 const { MCPEngine } = require('../dist/mcp/engine') as typeof EngineModule;
+const { CodeGraph } = require('../dist/index') as typeof CodeGraphModule;
 const workerPath = path.resolve(__dirname, '../dist/mcp/query-worker.js');
 const cli = path.resolve(__dirname, '../dist/bin/codegraph.js');
 const repo = 'github.com/example/mcp-shared-refusal';
@@ -101,6 +104,55 @@ describe.runIf(process.platform === 'linux')('MCP shared checkout guidance', () 
       expect(local.content[0].text).toContain('export function standaloneFixture');
     } finally {
       await engine.stop();
+    }
+  });
+
+  it('refuses to cache a default graph that became listed during a read-only open', async () => {
+    const config = process.env.CODEGRAPH_SHARED_CONFIG!;
+    const listed = fs.readFileSync(config, 'utf8');
+    const settings = JSON.parse(listed);
+    const unlisted = JSON.stringify({ ...settings, repositories: [] });
+    const repository = path.join(settings.store, repo);
+    const generation = fs.readFileSync(path.join(repository, 'newest'), 'utf8').trim();
+    const lease = path.join(repository, 'bases', generation, 'lease');
+    const probe = () => spawnSync('flock', ['-xn', lease, 'true']).status;
+    const scorerModule = require('../dist/db/fts-scorer') as typeof ScorerModule;
+    const scorer = fs.existsSync(path.resolve(__dirname, '../dist/db/codegraph-fts-scorer.so'))
+      ? undefined : vi.spyOn(scorerModule, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+    const normal = new MCPEngine({ readOnly: true });
+    const raced = new MCPEngine({ readOnly: true });
+    const open = CodeGraph.open;
+    const mockedOpen = vi.spyOn(CodeGraph, 'open');
+    try {
+      fs.writeFileSync(config, unlisted);
+      await normal.ensureInitialized(legacy);
+      expect(normal.hasDefaultCodeGraph()).toBe(true);
+      const good = await normal.getToolHandler().execute('codegraph_explore', query);
+      expect(good.isError).toBeFalsy();
+      expect(good.content[0].text).toContain('export function sharedFixture');
+
+      let duringOpen: number | null | undefined;
+      mockedOpen.mockImplementationOnce(async (...args) => {
+        fs.writeFileSync(config, listed);
+        try {
+          const graph = await open.apply(CodeGraph, args);
+          duringOpen = probe();
+          return graph;
+        } finally {
+          fs.writeFileSync(config, unlisted);
+        }
+      });
+      await raced.ensureInitialized(legacy);
+      expect(duringOpen).toBe(1);
+      guidance(await raced.getToolHandler().execute('codegraph_explore', query));
+      expect(raced.hasDefaultCodeGraph()).toBe(false);
+      expect(probe()).toBe(0);
+    } finally {
+      fs.writeFileSync(config, listed);
+      mockedOpen.mockRestore();
+      scorer?.mockRestore();
+      await normal.stop();
+      await raced.stop();
     }
   });
 

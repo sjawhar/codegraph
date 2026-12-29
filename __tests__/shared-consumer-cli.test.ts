@@ -43,11 +43,15 @@ function fixture() {
   const trace = path.join(root, 'parse-trace');
   const index = path.join(source, '.codegraph');
   const preload = path.join(root, 'source-scorer.cjs');
-  // Source builds omit the bundled extension. These reads do not use FTS ranking.
+  // The source test build omits the bundled extension. The pause test checks
+  // that a matching row is returned, independently of its ranking.
   const scorer = path.resolve(path.dirname(cli), '../db');
   fs.writeFileSync(preload, `
 if (!require('node:fs').existsSync(${JSON.stringify(path.join(scorer, 'codegraph-fts-scorer.so'))})) {
-  require(${JSON.stringify(path.join(scorer, 'fts-scorer.js'))}).loadFtsScorer = db => db.enableLoadExtension(false);
+  require(${JSON.stringify(path.join(scorer, 'fts-scorer.js'))}).loadFtsScorer = db => {
+    if (process.env.FIXTURE_QUERY_PAUSE) db.function('codegraph_bm25', { varargs: true }, () => 0);
+    db.enableLoadExtension(false);
+  };
 }
 const killOnOverlay = process.env.FIXTURE_KILL_ON_OVERLAY_RENAME;
 const failRegistration = process.env.FIXTURE_FAIL_ON_REGISTRATION_RENAME;
@@ -92,6 +96,63 @@ if (process.env.FIXTURE_FLOCK_PATH) {
     return spawnSync(command, args, options);
   };
 }
+if (process.env.FIXTURE_QUERY_PAUSE) {
+  const fs = require('node:fs');
+  const { spawnSync } = require('node:child_process');
+  const { CodeGraph } = require(${JSON.stringify(path.resolve(scorer, '../index.js'))});
+  if (process.env.FIXTURE_BLOCKED_OUTPUT) {
+    const writeSync = fs.writeSync;
+    fs.writeSync = (fd, ...args) => {
+      try {
+        return writeSync(fd, ...args);
+      } catch (error) {
+        if (error.code === 'EAGAIN') fs.appendFileSync(process.env.FIXTURE_BLOCKED_OUTPUT, fd + '\\n');
+        throw error;
+      }
+    };
+  }
+  const drift = process.env.FIXTURE_PAUSE_ON_FILE_DRIFT;
+  const target = drift ? require(${JSON.stringify(path.resolve(scorer, '../graph/file-drift.js'))}) : CodeGraph.prototype;
+  const method = drift ? 'filesChangedSinceIndexed' : process.env.FIXTURE_PAUSE_ON_STATS ? 'getStats' : 'searchNodes';
+  const read = target[method];
+  target[method] = function (...args) {
+    const results = read.apply(this, args);
+    fs.writeFileSync(process.env.FIXTURE_QUERY_PAUSE + '.ready', String(results.length ?? results.fileCount));
+    // The parent changes the index while this invocation still holds its base lease.
+    const fd = fs.openSync(process.env.FIXTURE_QUERY_PAUSE, 'r');
+    try {
+      fs.readSync(fd, Buffer.alloc(1));
+    } finally {
+      fs.closeSync(fd);
+    }
+    Date.now = () => Number(fs.readFileSync(process.env.FIXTURE_QUERY_PAUSE + '.clock', 'utf8'));
+    return results;
+  };
+  process.once('exit', () => {
+    // Check before process teardown could release a leaked file descriptor.
+    const probe = spawnSync('flock', ['-xn', process.env.FIXTURE_QUERY_LEASE, 'true']);
+    fs.writeFileSync(process.env.FIXTURE_QUERY_PAUSE + '.lease', String(probe.status));
+  });
+}
+if (process.env.FIXTURE_LATE_SHARED_OPEN) {
+  const fs = require('node:fs');
+  const { spawnSync } = require('node:child_process');
+  const { CodeGraph } = require(${JSON.stringify(path.resolve(scorer, '../index.js'))});
+  const open = CodeGraph.open;
+  CodeGraph.open = async function (...args) {
+    const config = process.env.CODEGRAPH_SHARED_CONFIG;
+    const unlisted = fs.readFileSync(config);
+    fs.copyFileSync(process.env.FIXTURE_SOURCES, config);
+    try {
+      const graph = await open.apply(this, args);
+      const probe = spawnSync('flock', ['-xn', process.env.FIXTURE_QUERY_LEASE, 'true']);
+      fs.writeFileSync(process.env.FIXTURE_LATE_SHARED_OPEN, String(probe.status));
+      return graph;
+    } finally {
+      fs.writeFileSync(config, unlisted);
+    }
+  };
+}
 `);
   fs.mkdirSync(source);
   fs.mkdirSync(tools);
@@ -128,6 +189,11 @@ case "$1" in
     ;;
   marks)
     [ "$#" = 3 ] && [ "$2" = '--store' ] && [ "$3" = "$(dirname "$CODEGRAPH_SHARED_CONFIG")" ] || exit 2
+    if [ -n "$FIXTURE_MARKS_INDEX" ]; then
+      if [ -f "$FIXTURE_MARKS_INDEX" ]; then touch "$FIXTURE_TOMBSTONE" || exit 1; fi
+      printf '{"test-fallback":%s}\n' "$(cat "$FIXTURE_QUERY_PAUSE.clock")" > "$FIXTURE_MARKS_READ"
+      exit
+    fi
     if [ -n "$FIXTURE_WITHDRAW" ]; then touch "$FIXTURE_WITHDRAW"; fi
     echo 'fixture marks index unavailable' >&2
     exit 1
@@ -519,12 +585,14 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(unmarked.status, unmarked.stderr).toBe(0);
     expect(unmarked.stderr).toContain('fixture marks index unavailable');
     expect(unmarked.stdout).toContain('main.ts');
+    const marks = `marks --store ${f.consumer}`;
+    expect(f.log()).toEqual([marks, marks]);
     const withdrawn = f.run(['files'], { FIXTURE_WITHDRAW: mark });
     expect(withdrawn.status).toBe(1);
     expect(withdrawn.stderr).toContain('fixture marks index unavailable');
     expect(withdrawn.stderr).toContain('base-withdrawn:');
     expect(withdrawn.stdout).not.toContain('main.ts');
-    expect(f.log()).toEqual([`marks --store ${f.consumer}`, `marks --store ${f.consumer}`]);
+    expect(f.log()).toEqual([marks, marks, marks]);
     jsonFile(path.join(store, 'marks-read'), { 'test-fallback': Date.now() });
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'base-withdrawn', generation: first });
     const refused = f.run(['init', '--yes', '--force', '--base', first!]);
@@ -535,6 +603,171 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(quietSync.stderr).toContain('base-withdrawn:');
     f.success(['init', '--yes', '--force', '--base', second!]);
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: second });
+  }, 60_000);
+
+  test.each(['live', 'expired observation', 'fresh tombstone', 'fresh in-base mark', 'blocked output', 'impact warning', 'status withdrawal'])(
+    'checks withdrawal before releasing a paused query answer (%s)', async (scenario) => {
+      const f = fixture();
+      const { repoDir, store, generations: [generation] } = prepared(f);
+      f.success(['init', '--yes', '--base', generation!]);
+      const base = path.join(repoDir, 'bases', generation!);
+      const lease = path.join(base, 'lease');
+      const marksRead = path.join(store, 'marks-read');
+      const index = path.join(f.root, 'supplying-index-withdrawal');
+      const tombstone = path.join(repoDir, 'withdrawn', generation!);
+      fs.writeFileSync(path.join(base, 'source-bucket'), 'test-fallback');
+      fs.mkdirSync(path.dirname(tombstone));
+
+      const queryPause = path.join(f.root, 'query-pause');
+      execFileSync('mkfifo', [queryPause]);
+      const fifo = fs.openSync(queryPause, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+      const fullOutput = scenario === 'blocked output' ? path.join(f.root, 'stdout-full') : undefined;
+      let outputFd: number | undefined;
+      let writerFd: number | undefined;
+      let fillerBytes = 0;
+      if (fullOutput) {
+        const outputPipe = path.join(f.root, 'stdout-fifo');
+        execFileSync('mkfifo', [outputPipe]);
+        outputFd = fs.openSync(outputPipe, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+        const filler = Buffer.alloc(4096, 'x');
+        try {
+          while (true) fillerBytes += fs.writeSync(outputFd, filler);
+        } catch (error) {
+          expect(error).toMatchObject({ code: 'EAGAIN' });
+          expect(fillerBytes).toBeGreaterThan(0);
+        }
+        // Node resets its inherited stdio to blocking mode on exit. Do not
+        // share that file description with the test's nonblocking reader.
+        writerFd = fs.openSync(outputPipe, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+      }
+      const observedAt = Date.now();
+      jsonFile(marksRead, { 'test-fallback': observedAt });
+      const impact = scenario === 'impact warning';
+      if (impact) fs.appendFileSync(path.join(f.source, 'main.ts'), '// changed since indexing\n');
+      const status = scenario === 'status withdrawal';
+      const args = status ? ['status'] : [impact ? 'impact' : 'query', 'sharedConsumerFixture'];
+      if (scenario !== 'fresh in-base mark') args.push('--json');
+      const child = spawn(process.execPath, cliArgs(f.preload, args), {
+        cwd: f.source,
+        env: {
+          ...f.env,
+          FIXTURE_QUERY_PAUSE: queryPause,
+          FIXTURE_QUERY_LEASE: lease,
+          FIXTURE_MARKS_INDEX: index,
+          FIXTURE_TOMBSTONE: tombstone,
+          FIXTURE_MARKS_READ: marksRead,
+          FIXTURE_BLOCKED_OUTPUT: fullOutput,
+          FIXTURE_PAUSE_ON_FILE_DRIFT: impact ? '1' : undefined,
+          FIXTURE_PAUSE_ON_STATS: status ? '1' : undefined,
+        },
+        stdio: ['ignore', writerFd ?? 'pipe', 'pipe'],
+        timeout: 30_000,
+        killSignal: 'SIGKILL',
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout?.setEncoding('utf8').on('data', text => { stdout += text; });
+      child.stderr!.setEncoding('utf8').on('data', text => { stderr += text; });
+      const { promise: done, resolve, reject } = Promise.withResolvers<number | null>();
+      child.once('close', resolve);
+      child.once('error', reject);
+      try {
+        const deadline = Date.now() + 8_000;
+        const ready = queryPause + '.ready';
+        while (!fs.existsSync(ready) && child.exitCode === null && Date.now() < deadline) await delay(20);
+        expect(fs.existsSync(ready), stderr).toBe(true);
+        expect(Number(fs.readFileSync(ready, 'utf8'))).toBeGreaterThan(0);
+        expect(spawnSync('flock', ['-xn', lease, 'true']).status).toBe(1);
+        expect(stdout).toBe('');
+        expect(f.log()).toEqual([]);
+
+        if (scenario === 'expired observation') fs.writeFileSync(index, '');
+        if (scenario === 'fresh tombstone' || impact || status) fs.writeFileSync(tombstone, '');
+        if (scenario === 'fresh in-base mark') fs.writeFileSync(path.join(base, 'withdrawn'), '');
+        fs.writeFileSync(queryPause + '.clock', String(observedAt + (scenario === 'expired observation' ? 3_600_001 : 1)));
+        fs.writeSync(fifo, '1');
+        if (fullOutput && outputFd !== undefined && writerFd !== undefined) {
+          const outputDeadline = Date.now() + 8_000;
+          while (!fs.existsSync(fullOutput) && child.exitCode === null && Date.now() < outputDeadline) await delay(20);
+          expect(fs.existsSync(fullOutput), stderr).toBe(true);
+          expect(spawnSync('flock', ['-xn', lease, 'true']).status).toBe(1);
+          const sibling = spawnSync(process.execPath, ['-e', 'void process.stdout.isTTY'], {
+            stdio: ['ignore', writerFd, 'pipe'],
+          });
+          expect(sibling.status, String(sibling.stderr)).toBe(0);
+          const flags = fs.readFileSync(`/proc/self/fdinfo/${writerFd}`, 'utf8').match(/^flags:\s+([0-7]+)$/m);
+          expect(flags).not.toBeNull();
+          expect(parseInt(flags![1]!, 8) & fs.constants.O_NONBLOCK).toBe(0);
+          const firstWrite = fs.readFileSync(fullOutput, 'utf8');
+          while (fs.readFileSync(fullOutput, 'utf8') === firstWrite && child.exitCode === null && Date.now() < outputDeadline) {
+            await delay(20);
+          }
+          const attempts = fs.readFileSync(fullOutput, 'utf8').trim().split('\n').map(Number);
+          expect(attempts.length).toBeGreaterThan(1);
+          expect(attempts).not.toContain(1);
+          fs.writeFileSync(index, '');
+          fs.writeFileSync(queryPause + '.clock.next', String(observedAt + 3_600_001));
+          fs.renameSync(queryPause + '.clock.next', queryPause + '.clock');
+          const filler = Buffer.alloc(fillerBytes);
+          let drained = 0;
+          while (drained < filler.length) {
+            const count = fs.readSync(outputFd, filler, drained, filler.length - drained);
+            expect(count).toBeGreaterThan(0);
+            drained += count;
+          }
+          expect(filler.equals(Buffer.alloc(fillerBytes, 'x'))).toBe(true);
+        }
+
+        const exit = await done;
+        if (outputFd !== undefined) {
+          expect(() => fs.readSync(outputFd, Buffer.alloc(1))).toThrow(expect.objectContaining({ code: 'EAGAIN' }));
+        }
+        expect(fs.readFileSync(queryPause + '.lease', 'utf8'), scenario).toBe('0');
+        if (scenario === 'live') {
+          expect(exit, stderr).toBe(0);
+          expect(JSON.parse(stdout)).toContainEqual(expect.objectContaining({
+            node: expect.objectContaining({ name: 'sharedConsumerFixture', filePath: 'main.ts' }),
+          }));
+        } else if (status) {
+          expect(exit, stderr).toBe(0);
+          const refusal = JSON.parse(stdout);
+          expect(refusal).toMatchObject({ initialized: false, state: 'base-withdrawn', generation, differences: null });
+          expect(refusal).not.toHaveProperty('nodeCount');
+        } else {
+          expect(stderr).not.toContain('changed on disk');
+          expect(stdout, scenario).toBe('');
+          expect(exit, stderr).toBe(1);
+          expect(stderr).toContain(`base-withdrawn: Base ${generation}`);
+        }
+        expect(f.log()).toEqual(scenario === 'expired observation' || fullOutput ? [`marks --store ${f.consumer}`] : []);
+      } finally {
+        fs.closeSync(fifo);
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        await done;
+        if (writerFd !== undefined) fs.closeSync(writerFd);
+        if (outputFd !== undefined) fs.closeSync(outputFd);
+      }
+    }, 60_000,
+  );
+
+  test('refuses a base opened by the legacy fallback after the source list changes', () => {
+    const f = fixture();
+    f.success(['init', '--yes', '--local-only'], { CODEGRAPH_SHARED_CONFIG: undefined });
+    const { repoDir, store, generations: [generation] } = prepared(f);
+    f.success(['init', '--yes', '--base', generation!]);
+    const lease = path.join(repoDir, 'bases', generation!, 'lease');
+    const openEvent = path.join(f.root, 'shared-open');
+    jsonFile(f.latest, f.listed(store, 5));
+    jsonFile(f.shared, f.listed(store, 4, false));
+
+    const args = ['files', '--json'];
+    expect(JSON.parse(f.success(args))).toContainEqual(expect.objectContaining({ path: 'main.ts' }));
+    const result = f.run(args, { FIXTURE_LATE_SHARED_OPEN: openEvent, FIXTURE_QUERY_LEASE: lease });
+    expect(fs.readFileSync(openEvent, 'utf8')).toBe('1'); // The fallback opened a shared base.
+    expect(result.stdout).toBe('');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Could not confirm that the opened index is per-checkout');
+    expect(spawnSync('flock', ['-xn', lease, 'true']).status).toBe(0);
   }, 60_000);
 
   test('retains withdrawal after the generation directory has been collected', () => {

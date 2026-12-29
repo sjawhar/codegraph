@@ -8,6 +8,7 @@ import type CodeGraph from '../index';
 import type { QueryPool } from './query-pool';
 import { findNearestCodeGraphRoot, isSameIndexRoot } from '../directory';
 import { isMcpSharedCheckout, McpSharedCheckoutError } from './project-root';
+import { isPerCheckoutGraph } from '../shared/read-provenance';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
 import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
@@ -2753,6 +2754,11 @@ export class ToolHandler {
     // before the project is served (awaitIndexRecovery, #1887).
     const open = () => loadCodeGraph().openSync(canonicalRoot, { deferIndexRecovery: true });
     const cg = this.projectLifecycle?.open(canonicalRoot, open) ?? open();
+    if (this.options.allowSharedIndex === false && !isPerCheckoutGraph(cg, canonicalRoot)) {
+      if (this.projectLifecycle) void this.projectLifecycle.release(cg);
+      else cg.close();
+      throw new McpSharedCheckoutError();
+    }
     this.projectCache.set(canonicalRoot, cg);
     this.projectUsedAt.set(canonicalRoot, Date.now());
     this.trimProjects();

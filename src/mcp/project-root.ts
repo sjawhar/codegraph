@@ -1,7 +1,9 @@
 import { existsSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { resolveServerRoot, type ServerRootResolution } from '../directory';
+import type CodeGraph from '../index';
 import { sharedCheckout } from '../shared/config';
+import { isPerCheckoutGraph } from '../shared/read-provenance';
 import { sensitiveDirectoryRefusal } from '../utils';
 
 export const SHARED_CHECKOUT_GUIDANCE =
@@ -11,6 +13,16 @@ export const SHARED_CHECKOUT_GUIDANCE =
 export class McpSharedCheckoutError extends Error {
   constructor() {
     super(SHARED_CHECKOUT_GUIDANCE);
+  }
+}
+
+export function requirePerCheckoutGraph(graph: CodeGraph, projectRoot: string): CodeGraph {
+  try {
+    if (!isPerCheckoutGraph(graph, projectRoot)) throw new McpSharedCheckoutError();
+    return graph;
+  } catch (error) {
+    graph.close();
+    throw error;
   }
 }
 

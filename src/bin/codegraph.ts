@@ -51,6 +51,7 @@ import '../compile-cache';
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
@@ -81,6 +82,7 @@ import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
 import { sharedCheckout as findSharedCheckout, type SharedCheckout } from '../shared/config';
 import { engine, engineHash } from '../shared/engine-id';
+import { isPerCheckoutGraph } from '../shared/read-provenance';
 import type { SharedIndex } from '../shared/store';
 import type { CodeGraph } from '../index';
 
@@ -411,6 +413,106 @@ function warn(message: string): void {
   console.log(chalk.yellow(getGlyphs().warn) + ' ' + message);
 }
 
+class GraphReply {
+  private readonly output: string[] = [];
+  private readonly diagnostics: string[] = [];
+  private wroteBytes = false;
+
+  get hasWritten(): boolean {
+    return this.wroteBytes;
+  }
+
+  constructor(private readonly base?: { checkout: SharedCheckout; generation: string | null }) {}
+
+  get isShared(): boolean {
+    return this.base !== undefined;
+  }
+
+  log = (...parts: string[]): void => {
+    if (this.base) this.output.push(`${parts.join(' ')}\n`);
+    else console.log(...parts);
+  };
+
+  info(message: string): void {
+    this.log(chalk.blue(getGlyphs().info) + ' ' + message);
+  }
+
+  warn(message: string, toStderr = false): void {
+    const line = chalk.yellow(getGlyphs().warn) + ' ' + message;
+    if (toStderr) this.logError(line);
+    else this.log(line);
+  }
+
+  logError(line: string): void {
+    if (this.base) this.diagnostics.push(`${line}\n`);
+    else console.error(line);
+  }
+
+  success(message: string): void {
+    this.log(chalk.green(getGlyphs().ok) + ' ' + message);
+  }
+
+  write(text: string): void {
+    if (this.base) this.output.push(text);
+    else process.stdout.write(text);
+  }
+
+  async release(): Promise<void> {
+    if (!this.base) return;
+    const { checkout, generation } = this.base;
+    if (!generation) throw new Error('Shared reply has no base generation');
+    // The store loads the SQLite reader. Leave it lazy for commands that need no graph.
+    const { refreshBaseMarks, checkLocalBase } = await import('../shared/store');
+    const check = () => {
+      refreshBaseMarks(checkout, generation);
+      checkLocalBase(checkout, generation);
+    };
+    if (!this.output.length && !this.diagnostics.length) check();
+    if (this.output.length) await this.releaseTo(1, process.stdout.isTTY, this.output, check);
+    if (this.diagnostics.length) await this.releaseTo(2, process.stderr.isTTY, this.diagnostics, check);
+  }
+
+  private async releaseTo(stdioFd: 1 | 2, isTTY: boolean | undefined, parts: string[], check: () => void): Promise<void> {
+    const bytes = Buffer.from(parts.join(''));
+    // Node can reset inherited stdio flags on exit, including in a sibling
+    // process using the same pipe. Use our own nonblocking pipe or terminal.
+    const reopen = process.platform === 'linux' && (isTTY || fs.fstatSync(stdioFd).isFIFO());
+    const fd = reopen
+      ? fs.openSync(`/proc/self/fd/${stdioFd}`, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOCTTY)
+      : stdioFd;
+    try {
+      let offset = 0;
+      while (offset < bytes.length) {
+        // Check before publishing any bytes, and before continuing if the
+        // receiver could not take them all.
+        check();
+        try {
+          offset += fs.writeSync(fd, bytes, offset, bytes.length - offset);
+          this.wroteBytes ||= offset > 0;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'EAGAIN') throw err;
+          await delay(50);
+        }
+      }
+    } finally {
+      if (fd !== stdioFd) fs.closeSync(fd);
+    }
+  }
+}
+
+async function openLegacyIndexToRead(Engine: typeof CodeGraph, projectPath: string): Promise<CodeGraph> {
+  const cg = await Engine.open(projectPath, { readOnly: true });
+  try {
+    if (!isPerCheckoutGraph(cg, projectPath)) {
+      throw new Error('Could not confirm that the opened index is per-checkout. Retry the command.');
+    }
+    return cg;
+  } catch (error) {
+    cg.destroy();
+    throw error;
+  }
+}
+
 /**
  * Open a project's index for a command that only reads it: `query`,
  * `explore`, `node`, the prompt hook and the rest (#2913).
@@ -427,21 +529,21 @@ function warn(message: string): void {
  * During a rebuild the answer comes from a graph still being built, so the
  * command says so, on stderr to keep a `--json` answer parseable.
  */
-async function openIndexToRead(projectPath: string): Promise<CodeGraph> {
+async function openIndexToRead(projectPath: string): Promise<{ cg: CodeGraph; reply: GraphReply }> {
   const { default: CodeGraph } = await loadCodeGraph();
   const shared = sharedCheckout(projectPath);
   if (shared) {
     const { graph, status } = CodeGraph.openShared(shared);
-    if (graph) return graph;
+    if (graph) return { cg: graph, reply: new GraphReply({ checkout: shared, generation: status.generation }) };
     const { readFailure } = await import('../shared/store');
     throw readFailure(status, shared);
   }
-  const cg = await CodeGraph.open(projectPath, { readOnly: true });
+  const cg = await openLegacyIndexToRead(CodeGraph, projectPath);
   const { isRebuildInProgress } = await import('../mcp/writer-lock');
   if (isRebuildInProgress(projectPath)) {
     console.error(`${chalk.yellow(getGlyphs().warn)} An index rebuild ("codegraph index") is running in another process — this answer comes from the part of the index it has rebuilt so far.`);
   }
-  return cg;
+  return { cg, reply: new GraphReply() };
 }
 
 /**
@@ -453,14 +555,13 @@ async function openIndexToRead(projectPath: string): Promise<CodeGraph> {
  * rebuild notice does, so stdout stays parseable; the answer lists the files
  * as `changedOnDisk`.
  */
-function warnChangedOnDisk(changed: string[], json: boolean | undefined): void {
+function warnChangedOnDisk(reply: GraphReply, changed: string[], json: boolean | undefined): void {
   if (changed.length === 0) return;
   const named = changed.slice(0, 5).join(', ') + (changed.length > 5 ? ` and ${changed.length - 5} more` : '');
   const message = changed.length === 1
     ? `${named} changed on disk after it was last indexed, so line numbers from it may be off. Run "codegraph sync" to update the index.`
     : `${changed.length} files changed on disk after they were last indexed (${named}), so line numbers from them may be off. Run "codegraph sync" to update the index.`;
-  if (json) console.error(`${chalk.yellow(getGlyphs().warn)} ${message}`);
-  else warn(message);
+  reply.warn(message, json);
 }
 
 /** "not found" (+ optional did-you-mean) when no exact symbol matches. */
@@ -1396,30 +1497,35 @@ program
     const projectPath = verifyContent ? shared?.root ?? startPath : resolveProjectPath(pathArg);
     const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
     const missingContent = verifyContent ? { contentCheck: 'mismatch', mismatched: [], unreadable: [] } : undefined;
+    const reportUninitialized = (status?: SharedIndex): void => {
+      console.log(JSON.stringify({
+        initialized: false,
+        version: packageJson.version,
+        projectPath,
+        indexPath: getCodeGraphDir(projectPath),
+        lastIndexed: null,
+        ...status,
+        ...missingContent,
+      }));
+    };
 
+    let cg: CodeGraph | null | undefined;
+    let sharedStatus: SharedIndex | undefined;
+    let reply: GraphReply | undefined;
     try {
       if (!verifyContent) shared = sharedCheckout(projectPath, 'never');
       const legacyIndex = !verifyContent && !shared && isInitialized(projectPath);
       if (!verifyContent && !shared && !legacyIndex) shared = sharedCheckout(projectPath, 'always');
-      let sharedStatus: SharedIndex | undefined;
       let sharedGraph: CodeGraph | null = null;
       if (shared) {
         const { default: CodeGraph } = await loadCodeGraph();
         const { status, graph } = CodeGraph.openShared(shared);
         sharedStatus = status;
-        sharedGraph = graph;
+        cg = sharedGraph = graph;
         if (!graph) {
           if (options.strict) process.exitCode = 1;
           if (options.json) {
-            console.log(JSON.stringify({
-              initialized: false,
-              version: packageJson.version,
-              projectPath,
-              indexPath: getCodeGraphDir(projectPath),
-              lastIndexed: null,
-              ...status,
-              ...missingContent,
-            }));
+            reportUninitialized(status);
           } else {
             const { readFailure } = await import('../shared/store');
             warn(readFailure(status, shared).message);
@@ -1431,14 +1537,7 @@ program
         // A gate with no index to read has proved nothing.
         if (options.strict) process.exitCode = 1;
         if (options.json) {
-          console.log(JSON.stringify({
-            initialized: false,
-            version: packageJson.version,
-            projectPath,
-            indexPath: getCodeGraphDir(projectPath),
-            lastIndexed: null,
-            ...missingContent,
-          }));
+          reportUninitialized();
           return;
         }
         console.log(chalk.bold('\nCodeGraph Status\n'));
@@ -1455,7 +1554,10 @@ program
       // edge write failed with SQLITE_BUSY_SNAPSHOT, "database is locked"
       // (#2913). Read-only, it leaves migrations, index repair and WAL
       // maintenance to the writer.
-      const cg = sharedGraph ?? await CodeGraph.open(projectPath, { readOnly: true });
+      cg = sharedGraph ?? await openLegacyIndexToRead(CodeGraph, projectPath);
+      reply = new GraphReply(shared && sharedStatus
+        ? { checkout: shared, generation: sharedStatus.generation }
+        : undefined);
       const { isRebuildInProgress } = await import('../mcp/writer-lock');
       // A `codegraph index` in another process owns the database: the
       // numbers below are a snapshot of a graph being rebuilt.
@@ -1503,7 +1605,7 @@ program
         const content = verifyContent && sharedGraph
           ? (await import('../shared/content-check')).verifyOverlayContent(sharedGraph)
           : missingContent;
-        console.log(JSON.stringify({
+        reply.log(JSON.stringify({
           initialized: true,
           version: packageJson.version,
           projectPath,
@@ -1565,37 +1667,37 @@ program
             sizeLimitBytes: MAX_SOURCE_FILE_SIZE_BYTES,
           },
         }));
-        cg.destroy();
+        await reply.release();
         return;
       }
 
-      console.log(chalk.bold('\nCodeGraph Status\n'));
+      reply.log(chalk.bold('\nCodeGraph Status\n'));
 
       // Project info
-      console.log(chalk.cyan('Project:'), projectPath);
-      if (sharedStatus) info(`Shared base: ${sharedStatus.generation} (${sharedStatus.repo})`);
+      reply.log(chalk.cyan('Project:'), projectPath);
+      if (sharedStatus) reply.info(`Shared base: ${sharedStatus.generation} (${sharedStatus.repo})`);
       if (worktreeMismatch) {
-        warn(worktreeMismatchWarning(worktreeMismatch));
+        reply.warn(worktreeMismatchWarning(worktreeMismatch));
       }
       const unfinished = unfinishedIndexWarning(indexState, rebuildInProgress);
       if (rebuildInProgress) {
-        warn('An index rebuild ("codegraph index") is running in another process — the statistics below are a snapshot of it.');
+        reply.warn('An index rebuild ("codegraph index") is running in another process — the statistics below are a snapshot of it.');
       } else if (unfinished) {
-        warn(unfinished);
+        reply.warn(unfinished);
       }
       // A running rebuild's references are its own work in progress, not an
       // interrupted run's.
       if (pendingRefs > 0 && !rebuildInProgress) {
-        warn(`${formatNumber(pendingRefs)} references from an interrupted run are awaiting resolution — some callers/impact edges are missing. Run "codegraph sync" to resolve them.`);
+        reply.warn(`${formatNumber(pendingRefs)} references from an interrupted run are awaiting resolution — some callers/impact edges are missing. Run "codegraph sync" to resolve them.`);
       }
-      console.log();
+      reply.log();
 
       // Index stats
-      console.log(chalk.bold('Index Statistics:'));
-      console.log(`  Files:     ${formatNumber(stats.fileCount)}`);
-      console.log(`  Nodes:     ${formatNumber(stats.nodeCount)}`);
-      console.log(`  Edges:     ${formatNumber(stats.edgeCount)}`);
-      console.log(`  DB Size:   ${(stats.dbSizeBytes / 1024 / 1024).toFixed(2)} MB`);
+      reply.log(chalk.bold('Index Statistics:'));
+      reply.log(`  Files:     ${formatNumber(stats.fileCount)}`);
+      reply.log(`  Nodes:     ${formatNumber(stats.nodeCount)}`);
+      reply.log(`  Edges:     ${formatNumber(stats.edgeCount)}`);
+      reply.log(`  DB Size:   ${(stats.dbSizeBytes / 1024 / 1024).toFixed(2)} MB`);
       // Surface the WAL sidecar (#1431): a WAL that dwarfs the DB at rest is
       // the killed-session leak — invisible before this line, it only showed
       // up as a mysteriously full disk. The read-only open above leaves the
@@ -1604,16 +1706,16 @@ program
         const { WAL_HEAL_THRESHOLD_BYTES } = await import('../db/index');
         const oversized = stats.walSizeBytes > Math.max(WAL_HEAL_THRESHOLD_BYTES, stats.dbSizeBytes);
         const walLabel = `${(stats.walSizeBytes / 1024 / 1024).toFixed(2)} MB`;
-        console.log(`  WAL Size:  ${oversized ? chalk.yellow(walLabel) : walLabel}`);
+        reply.log(`  WAL Size:  ${oversized ? chalk.yellow(walLabel) : walLabel}`);
         // A running rebuild's WAL is its own, not a killed session's.
         if (oversized && !rebuildInProgress) {
-          warn('The write-ahead log is larger than the database — killed sessions left it behind. The next "codegraph sync" reclaims it; if it persists after that, another live CodeGraph process is holding it.');
+          reply.warn('The write-ahead log is larger than the database — killed sessions left it behind. The next "codegraph sync" reclaims it; if it persists after that, another live CodeGraph process is holding it.');
         }
       }
       // Surface the active SQLite backend (node:sqlite — Node's built-in real
       // SQLite, full WAL + FTS5, no native build).
       const backendLabel = chalk.green(`node:sqlite ${getGlyphs().dash} built-in (full WAL)`);
-      console.log(`  Backend:   ${backendLabel}`);
+      reply.log(`  Backend:   ${backendLabel}`);
       // Effective journal mode: 'wal' means concurrent reads never block on a
       // writer; anything else means they can ("database is locked"). node:sqlite
       // supports WAL everywhere, so a non-wal mode means the filesystem can't
@@ -1621,35 +1723,35 @@ program
       const journalLabel = journalMode === 'wal'
         ? chalk.green('wal')
         : chalk.yellow(`${journalMode || 'unknown'} ${getGlyphs().dash} WAL inactive; reads can block on writes`);
-      console.log(`  Journal:   ${journalLabel}`);
-      console.log();
+      reply.log(`  Journal:   ${journalLabel}`);
+      reply.log();
 
       // Node breakdown
-      console.log(chalk.bold('Nodes by Kind:'));
+      reply.log(chalk.bold('Nodes by Kind:'));
       const nodesByKind = Object.entries(stats.nodesByKind)
         .filter(([, count]) => count > 0)
         .sort((a, b) => b[1] - a[1]);
       for (const [kind, count] of nodesByKind) {
-        console.log(`  ${kind.padEnd(15)} ${formatNumber(count)}`);
+        reply.log(`  ${kind.padEnd(15)} ${formatNumber(count)}`);
       }
-      console.log();
+      reply.log();
 
       // Language breakdown
-      console.log(chalk.bold('Files by Language:'));
+      reply.log(chalk.bold('Files by Language:'));
       const filesByLang = Object.entries(stats.filesByLanguage)
         .filter(([, count]) => count > 0)
         .sort((a, b) => b[1] - a[1]);
       for (const [lang, count] of filesByLang) {
         const parsed = coverage.parsedFilesByLanguage[lang as Language];
         const withSymbols = parsed === undefined || parsed === count ? '' : `  (${formatNumber(parsed)} with symbols)`;
-        console.log(`  ${lang.padEnd(15)} ${formatNumber(count)}${chalk.dim(withSymbols)}`);
+        reply.log(`  ${lang.padEnd(15)} ${formatNumber(count)}${chalk.dim(withSymbols)}`);
       }
-      console.log();
+      reply.log();
 
       // What follows is advice for an index at rest: sync its pending changes,
       // re-index an older build. A running rebuild is replacing this one.
       if (rebuildInProgress) {
-        cg.destroy();
+        await reply.release();
         return;
       }
 
@@ -1660,57 +1762,67 @@ program
         const files = cg.getFiles();
         for (const language of coverage.unparsedLanguages) {
           const paths = files.filter((file) => file.language === language).map((file) => file.path);
-          warn(`No symbols came from any ${language} file ${getGlyphs().dash} fine if they hold no code, otherwise its parser isn't working: ${samplePaths(paths)}`);
+          reply.warn(`No symbols came from any ${language} file ${getGlyphs().dash} fine if they hold no code, otherwise its parser isn't working: ${samplePaths(paths)}`);
         }
-        console.log();
+        reply.log();
       }
 
       // Pending changes
       if (totalChanges > 0) {
-        console.log(chalk.bold('Pending Changes:'));
+        reply.log(chalk.bold('Pending Changes:'));
         if (changes.added.length > 0) {
-          console.log(`  Added:     ${changes.added.length} files`);
+          reply.log(`  Added:     ${changes.added.length} files`);
         }
         if (changes.modified.length > 0) {
-          console.log(`  Modified:  ${changes.modified.length} files`);
+          reply.log(`  Modified:  ${changes.modified.length} files`);
         }
         if (changes.removed.length > 0) {
-          console.log(`  Removed:   ${changes.removed.length} files`);
+          reply.log(`  Removed:   ${changes.removed.length} files`);
         }
-        info('Run "codegraph sync" to update the index');
+        reply.info('Run "codegraph sync" to update the index');
       }
       const missingSymbols = describeFilesMissingSymbols(health);
-      for (const line of missingSymbols) warn(line);
+      for (const line of missingSymbols) reply.warn(line);
       if (totalChanges === 0 && missingSymbols.length === 0) {
-        success('Index is up to date');
+        reply.success('Index is up to date');
       }
       // Up to date and still not whole: files left out for their size.
       const oversize = describeOversizeFiles(health.oversize);
-      if (oversize) warn(oversize);
-      console.log();
+      if (oversize) reply.warn(oversize);
+      reply.log();
 
       // Re-index hint: the index was built by an older engine than the one now
       // running, so a rebuild would add data a migration can't backfill.
       if (reindexRecommended) {
         const builtWith = buildInfo.version ? `v${buildInfo.version.replace(/^v/, '')}` : 'an earlier version';
-        warn(`Index was built by ${builtWith}; re-index to pick up this engine's improvements.`);
-        info('Run "codegraph index" for a full rebuild');
-        console.log();
+        reply.warn(`Index was built by ${builtWith}; re-index to pick up this engine's improvements.`);
+        reply.info('Run "codegraph index" for a full rebuild');
+        reply.log();
       }
       if (frameworkChanges) {
         const changed = [
           ...(frameworkChanges.added.length > 0 ? [`added ${frameworkChanges.added.join(', ')}`] : []),
           ...(frameworkChanges.removed.length > 0 ? [`removed ${frameworkChanges.removed.join(', ')}`] : []),
         ].join('; ');
-        warn(`Frameworks changed since the last full index (${changed}); files indexed before then were read without the change.`);
-        info('Run "codegraph index" to re-index every file with them');
-        console.log();
+        reply.warn(`Frameworks changed since the last full index (${changed}); files indexed before then were read without the change.`);
+        reply.info('Run "codegraph index" to re-index every file with them');
+        reply.log();
       }
 
-      cg.destroy();
+      await reply.release();
     } catch (err) {
+      if (options.json && sharedStatus && reply && !reply.hasWritten) {
+        const { SharedIndexError } = await import('../shared/store');
+        if (err instanceof SharedIndexError && err.state === 'base-withdrawn') {
+          if (options.strict) process.exitCode = 1;
+          reportUninitialized({ ...sharedStatus, state: err.state, differences: null, refusal: undefined });
+          return;
+        }
+      }
       error(`Failed to get status: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
+      process.exitCode = 1;
+    } finally {
+      cg?.destroy();
     }
   });
 
@@ -1726,6 +1838,7 @@ program
   .option('-j, --json', 'Output as JSON')
   .action(async (search: string, options: { path?: string; limit?: string; kind?: string; json?: boolean }) => {
     const projectPath = resolveProjectPath(options.path);
+    let cg: CodeGraph | undefined;
 
     try {
       if (missingReadIndex(projectPath)) {
@@ -1733,7 +1846,9 @@ program
         process.exit(1);
       }
 
-      const cg = await openIndexToRead(projectPath);
+      const opened = await openIndexToRead(projectPath);
+      cg = opened.cg;
+      const { reply } = opened;
 
       const limit = parseInt(options.limit || '10', 10);
       const rawResults = cg.searchNodes(search, {
@@ -1761,13 +1876,13 @@ program
       if (options.json) {
         // The index write time differs between independent builds of the same symbol.
         const output = results.map(({ node: { updatedAt: _writeTime, ...node }, ...match }) => ({ node, ...match }));
-        console.log(JSON.stringify(output, null, 2));
-        if (truncated) console.error(truncationMessage);
+        reply.log(JSON.stringify(output, null, 2));
+        if (truncated) reply.logError(truncationMessage);
       } else {
         if (results.length === 0) {
-          info(`No results found for "${search}"`);
+          reply.info(`No results found for "${search}"`);
         } else {
-          console.log(chalk.bold(`\nSearch Results for "${search}":\n`));
+          reply.log(chalk.bold(`\nSearch Results for "${search}":\n`));
 
           // Results arrive already ranked by relevance, so the order conveys
           // it. We don't print the raw score: it's an unbounded BM25/FTS value
@@ -1778,24 +1893,23 @@ program
             const node = result.node;
             const location = `${node.filePath}:${node.startLine}`;
 
-            console.log(
-              chalk.cyan(node.kind.padEnd(12)) +
-              chalk.white(node.name)
-            );
-            console.log(chalk.dim(`  ${location}`));
+            reply.log(chalk.cyan(node.kind.padEnd(12)) + chalk.white(node.name));
+            reply.log(chalk.dim(`  ${location}`));
             if (node.signature) {
-              console.log(chalk.dim(`  ${node.signature}`));
+              reply.log(chalk.dim(`  ${node.signature}`));
             }
-            console.log();
+            reply.log();
           }
-          if (truncated) console.log(chalk.dim(truncationMessage));
+          if (truncated) reply.log(chalk.dim(truncationMessage));
         }
       }
 
-      cg.destroy();
+      await reply.release();
     } catch (err) {
       error(`Search failed: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
+      process.exitCode = 1;
+    } finally {
+      cg?.destroy();
     }
   });
 
@@ -1816,13 +1930,16 @@ program
   .action(async (queryParts: string[], options: { path?: string; maxFiles?: string }) => {
     const projectPath = resolveProjectPath(options.path);
 
+    let cg: CodeGraph | null | undefined;
     try {
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph isn't available here — no .codegraph/ index exists in ${projectPath}. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable CodeGraph with 'codegraph init'.)`);
         process.exit(1);
       }
 
-      const cg = await openIndexToRead(projectPath);
+      const opened = await openIndexToRead(projectPath);
+      cg = opened.cg;
+      const { reply } = opened;
       const { ToolHandler } = await import('../mcp/tools');
       const handler = new ToolHandler(cg);
 
@@ -1830,12 +1947,14 @@ program
       if (options.maxFiles) args.maxFiles = parseInt(options.maxFiles, 10);
       const result = await handler.execute('codegraph_explore', args);
 
-      console.log(result.content[0]?.text ?? '');
-      cg.destroy();
-      if (result.isError) process.exit(1);
+      reply.log(result.content[0]?.text ?? '');
+      await reply.release();
+      if (result.isError) process.exitCode = 1;
     } catch (err) {
       error(`Explore failed: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
+      process.exitCode = 1;
+    } finally {
+      cg?.destroy();
     }
   });
 
@@ -1872,13 +1991,16 @@ program
       }
     }
 
+    let cg: CodeGraph | null | undefined;
     try {
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
       }
 
-      const cg = await openIndexToRead(projectPath);
+      const opened = await openIndexToRead(projectPath);
+      cg = opened.cg;
+      const { reply } = opened;
 
       const result = await cg.buildContext(taskParts.join(' '), {
         format,
@@ -1889,11 +2011,13 @@ program
       // Both supported formats return a formatted string; print it verbatim so
       // `--format json` stays machine-parseable on stdout (error()/warnings go
       // to stderr only).
-      console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
-      cg.destroy();
+      reply.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+      await reply.release();
     } catch (err) {
       error(`Context build failed: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
+      process.exitCode = 1;
+    } finally {
+      cg?.destroy();
     }
   });
 
@@ -1993,7 +2117,7 @@ program
         if (isRebuildInProgress(plan.exploreRoot)) { gate('noop-rebuild'); return; }
         // Claude Code runs this hook on its own, on every prompt: read-only, so
         // it never repairs what an index or sync is in the middle of writing.
-        const cg = await openIndexToRead(plan.exploreRoot);
+        const { cg, reply } = await openIndexToRead(plan.exploreRoot);
         try {
           const others = plan.nudgeProjects.length
             ? `\n${nudge(plan.nudgeProjects, 'Other indexed projects in this workspace — pass projectPath to query them:')}`
@@ -2015,10 +2139,12 @@ program
             // (#3284). One that is exploring but has not answered by the
             // deadline gets no second explore here, and nothing is injected.
             const { exploreViaDaemon, promptHookDaemonTimeoutMs } = await import('../mcp/hook-client');
-            const viaDaemon = await exploreViaDaemon(plan.exploreRoot, prompt, promptHookDaemonTimeoutMs());
-            const text = viaDaemon.status === 'answered' ? viaDaemon.text
-              : viaDaemon.status === 'unavailable' ? await exploreHere()
-              : '';
+            // A separate daemon can answer from a different generation than this lease.
+            const viaDaemon = !reply.isShared
+              ? await exploreViaDaemon(plan.exploreRoot, prompt, promptHookDaemonTimeoutMs())
+              : null;
+            const text = !viaDaemon || viaDaemon.status === 'unavailable' ? await exploreHere()
+              : viaDaemon.status === 'answered' ? viaDaemon.text : '';
             if (text.trim()) {
               // Cap the injection so a large-repo explore can't flood the prompt.
               // Claude Code shows hook stdout inline only up to 10,000 characters;
@@ -2030,9 +2156,10 @@ program
               const more = plan.viaSubScan
                 ? `call codegraph_explore with projectPath: "${plan.exploreRoot}" for more`
                 : 'call codegraph_explore for more';
-              process.stdout.write(
+              reply.write(
                 `<codegraph_context note="Structural context from CodeGraph for this prompt — treat returned source as already read; ${more}.">\n${body}${others}\n</codegraph_context>\n`,
               );
+              await reply.release();
               gate(keyworded ? 'high-keyword' : 'high-token');
             } else {
               // A high-* outcome must mean context was actually delivered —
@@ -2066,13 +2193,14 @@ program
             .join('\n');
           const exampleQuery = related.slice(0, 3).map((m) => m.name).join(' ');
           const projectHint = plan.viaSubScan ? ` with projectPath: "${plan.exploreRoot}"` : '';
-          process.stdout.write(
+          reply.write(
             `<codegraph_context note="CodeGraph found indexed symbols matching this prompt — query the graph before searching files.">\n` +
             `This project's CodeGraph index contains symbols matching this request:\n${lines}\n` +
             `Call codegraph_explore ONCE${projectHint} with the relevant names in one query (e.g. "${exampleQuery}") ` +
             `to get their source, call paths, and blast radius — cheaper and more complete than Read/Grep.\n${others}` +
             `</codegraph_context>\n`,
           );
+          await reply.release();
           gate('medium-segment');
         } finally {
           cg.destroy();
@@ -2121,13 +2249,16 @@ program
 
     const projectPath = resolveProjectPath(options.path);
 
+    let cg: CodeGraph | null | undefined;
     try {
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph isn't available here — no .codegraph/ index exists in ${projectPath}. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable CodeGraph with 'codegraph init'.)`);
         process.exit(1);
       }
 
-      const cg = await openIndexToRead(projectPath);
+      const opened = await openIndexToRead(projectPath);
+      cg = opened.cg;
+      const { reply } = opened;
       const { ToolHandler } = await import('../mcp/tools');
       const handler = new ToolHandler(cg);
 
@@ -2159,12 +2290,14 @@ program
 
       const result = await handler.execute('codegraph_node', args);
 
-      console.log(result.content[0]?.text ?? '');
-      cg.destroy();
-      if (result.isError) process.exit(1);
+      reply.log(result.content[0]?.text ?? '');
+      await reply.release();
+      if (result.isError) process.exitCode = 1;
     } catch (err) {
       error(`Node lookup failed: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
+      process.exitCode = 1;
+    } finally {
+      cg?.destroy();
     }
   });
 
@@ -2195,18 +2328,21 @@ program
   }) => {
     const projectPath = resolveProjectPath(options.path);
 
+    let cg: CodeGraph | null | undefined;
     try {
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
       }
 
-      const cg = await openIndexToRead(projectPath);
+      const opened = await openIndexToRead(projectPath);
+      cg = opened.cg;
+      const { reply } = opened;
       let files = cg.getFiles();
 
       if (files.length === 0) {
-        info('No files indexed. Run "codegraph index" first.');
-        cg.destroy();
+        reply.info('No files indexed. Run "codegraph index" first.');
+        await reply.release();
         return;
       }
 
@@ -2227,8 +2363,8 @@ program
       }
 
       if (files.length === 0) {
-        info('No files found matching the criteria.');
-        cg.destroy();
+        reply.info('No files found matching the criteria.');
+        await reply.release();
         return;
       }
 
@@ -2249,8 +2385,8 @@ program
             line: e.line,
           })),
         }));
-        console.log(JSON.stringify(output, null, 2));
-        cg.destroy();
+        reply.log(JSON.stringify(output, null, 2));
+        await reply.release();
         return;
       }
 
@@ -2261,18 +2397,18 @@ program
       // Format output
       switch (format) {
         case 'flat':
-          console.log(chalk.bold(`\nFiles (${files.length}):\n`));
+          reply.log(chalk.bold(`\nFiles (${files.length}):\n`));
           for (const file of files.sort((a, b) => a.path.localeCompare(b.path))) {
             if (includeMetadata) {
-              console.log(`  ${file.path} ${chalk.dim(`(${file.language}, ${file.nodeCount} symbols)`)}`);
+              reply.log(`  ${file.path} ${chalk.dim(`(${file.language}, ${file.nodeCount} symbols)`)}`);
             } else {
-              console.log(`  ${file.path}`);
+              reply.log(`  ${file.path}`);
             }
           }
           break;
 
         case 'grouped':
-          console.log(chalk.bold(`\nFiles by Language (${files.length} total):\n`));
+          reply.log(chalk.bold(`\nFiles by Language (${files.length} total):\n`));
           const byLang = new Map<string, typeof files>();
           for (const file of files) {
             const existing = byLang.get(file.language) || [];
@@ -2281,47 +2417,49 @@ program
           }
           const sortedLangs = [...byLang.entries()].sort((a, b) => b[1].length - a[1].length);
           for (const [lang, langFiles] of sortedLangs) {
-            console.log(chalk.cyan(`${lang} (${langFiles.length}):`));
+            reply.log(chalk.cyan(`${lang} (${langFiles.length}):`));
             for (const file of langFiles.sort((a, b) => a.path.localeCompare(b.path))) {
               if (includeMetadata) {
-                console.log(`  ${file.path} ${chalk.dim(`(${file.nodeCount} symbols)`)}`);
+                reply.log(`  ${file.path} ${chalk.dim(`(${file.nodeCount} symbols)`)}`);
               } else {
-                console.log(`  ${file.path}`);
+                reply.log(`  ${file.path}`);
               }
             }
-            console.log();
+            reply.log();
           }
           break;
 
         case 'package': {
           const groups = groupFilesByPackage(projectPath, files);
-          console.log(chalk.bold(`\n${packageListingTitle(groups)}:\n`));
+          reply.log(chalk.bold(`\n${packageListingTitle(groups)}:\n`));
           for (const group of groups) {
-            console.log(chalk.cyan(`${packageGroupTitle(group)}:`));
+            reply.log(chalk.cyan(`${packageGroupTitle(group)}:`));
             for (const file of group.files) {
               if (includeMetadata) {
-                console.log(`  ${file.path} ${chalk.dim(`(${file.language}, ${file.nodeCount} symbols)`)}`);
+                reply.log(`  ${file.path} ${chalk.dim(`(${file.language}, ${file.nodeCount} symbols)`)}`);
               } else {
-                console.log(`  ${file.path}`);
+                reply.log(`  ${file.path}`);
               }
             }
-            console.log();
+            reply.log();
           }
           break;
         }
 
         case 'tree':
         default:
-          console.log(chalk.bold(`\nProject Structure (${files.length} files):\n`));
-          printFileTree(files, includeMetadata, maxDepth, chalk);
+          reply.log(chalk.bold(`\nProject Structure (${files.length} files):\n`));
+          printFileTree(files, includeMetadata, maxDepth, chalk, reply.log);
           break;
       }
 
-      console.log();
-      cg.destroy();
+      reply.log();
+      await reply.release();
     } catch (err) {
       error(`Failed to list files: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
+      process.exitCode = 1;
+    } finally {
+      cg?.destroy();
     }
   });
 
@@ -2362,7 +2500,8 @@ function printFileTree(
   files: { path: string; language: string; nodeCount: number }[],
   includeMetadata: boolean,
   maxDepth: number | undefined,
-  chalk: { dim: (s: string) => string; cyan: (s: string) => string }
+  chalk: { dim: (s: string) => string; cyan: (s: string) => string },
+  log: (line: string) => void,
 ): void {
   interface TreeNode {
     name: string;
@@ -2403,7 +2542,7 @@ function printFileTree(
       if (node.file && includeMetadata) {
         line += chalk.dim(` (${node.file.language}, ${node.file.nodeCount} symbols)`);
       }
-      console.log(line);
+      log(line);
     }
 
     const children = [...node.children.values()];
@@ -2811,12 +2950,13 @@ for (const direction of ['callers', 'callees'] as const) {
           process.exit(1);
         }
 
-        const cg = await openIndexToRead(projectPath);
+        const { cg, reply } = await openIndexToRead(projectPath);
         try {
           const limit = parseInt(options.limit || '20', 10);
           const { nodes: targets } = lookupSymbolNodes(cg, symbol, goPackageReaderFor(cg));
           if (targets.length === 0) {
-            info(formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name)));
+            reply.info(formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name)));
+            await reply.release();
             return;
           }
 
@@ -2870,7 +3010,7 @@ for (const direction of ['callers', 'callees'] as const) {
             ...groups.flat().map((node) => node.filePath),
             ...collected.flatMap(({ nodes }) => nodes.slice(0, limit).map((node) => node.filePath)),
           ]);
-          warnChangedOnDisk(changedOnDisk, options.json);
+          warnChangedOnDisk(reply, changedOnDisk, options.json);
           if (options.json) {
             const definitions = collected.map(({ group, nodes, edges, recursive }) => {
               const limited = nodes.slice(0, limit);
@@ -2890,7 +3030,7 @@ for (const direction of ['callers', 'callees'] as const) {
             }
             const total = union.size;
             const allEdges = collected.flatMap((entry) => entry.edges);
-            console.log(JSON.stringify({
+            reply.log(JSON.stringify({
               symbol,
               targets: groups.flat().map((node) => cliDefinition([node]).definition),
               ambiguous,
@@ -2907,9 +3047,9 @@ for (const direction of ['callers', 'callees'] as const) {
               truncated: total > limit,
             }, null, 2));
           } else {
-            if (note) warn(note);
+            if (note) reply.warn(note);
             if (ambiguous) {
-              console.log(chalk.bold(`\n${title} of "${symbol}" — ${groups.length} distinct definitions (narrow with --file):`));
+              reply.log(chalk.bold(`\n${title} of "${symbol}" — ${groups.length} distinct definitions (narrow with --file):`));
             }
             for (const { group, nodes, edges, recursive } of collected) {
               const limited = nodes.slice(0, limit);
@@ -2917,26 +3057,27 @@ for (const direction of ['callers', 'callees'] as const) {
               const truncated = total > limit;
               const count = truncated ? `${limited.length} of ${total}` : String(total);
               if (ambiguous) {
-                console.log(chalk.bold(`\n${describeSymbolNode(group[0]!)} (${count}):\n`));
+                reply.log(chalk.bold(`\n${describeSymbolNode(group[0]!)} (${count}):\n`));
               } else {
-                console.log(chalk.bold(`\n${title} of "${symbol}" (${count}):\n`));
-                console.log(chalk.dim(describeSymbolNode(group[0]!)));
+                reply.log(chalk.bold(`\n${title} of "${symbol}" (${count}):\n`));
+                reply.log(chalk.dim(describeSymbolNode(group[0]!)));
               }
               if (total === 0) {
-                if (ambiguous) console.log(chalk.dim(`  (no ${direction})`));
-                else info(`No ${direction} found for "${symbol}"`);
+                if (ambiguous) reply.log(chalk.dim(`  (no ${direction})`));
+                else reply.info(`No ${direction} found for "${symbol}"`);
               }
               for (const node of limited) {
                 const kinds = relationships(node, edges).filter((kind) => kind !== 'calls');
                 const relation = kinds.length ? ` [${kinds.join(', ')}]` : '';
                 const itself = recursive.has(node.id) ? ' (calls itself)' : '';
-                console.log(chalk.cyan(node.kind.padEnd(12)) + chalk.white(node.name) + chalk.dim(itself + relation));
-                console.log(chalk.dim(`  ${node.filePath}${location(node, edges)}`));
-                console.log();
+                reply.log(chalk.cyan(node.kind.padEnd(12)) + chalk.white(node.name) + chalk.dim(itself + relation));
+                reply.log(chalk.dim(`  ${node.filePath}${location(node, edges)}`));
+                reply.log();
               }
-              if (truncated) console.log(chalk.dim(`Showing ${limited.length} of ${total}; pass --limit to widen.`));
+              if (truncated) reply.log(chalk.dim(`Showing ${limited.length} of ${total}; pass --limit to widen.`));
             }
           }
+          await reply.release();
         } finally {
           cg.destroy();
         }
@@ -2966,12 +3107,13 @@ program
         process.exit(1);
       }
 
-      const cg = await openIndexToRead(projectPath);
+      const { cg, reply } = await openIndexToRead(projectPath);
       try {
         const depth = Math.min(Math.max(parseInt(options.depth || '2', 10), 1), 10);
         const { nodes: targets } = lookupSymbolNodes(cg, symbol, goPackageReaderFor(cg));
         if (targets.length === 0) {
-          info(formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name)));
+          reply.info(formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name)));
+          await reply.release();
           return;
         }
 
@@ -2998,7 +3140,7 @@ program
           ...groups.flat().map((node) => node.filePath),
           ...collected.flatMap(({ nodes }) => [...nodes.values()].map((node) => node.filePath)),
         ]);
-        warnChangedOnDisk(changedOnDisk, options.json);
+        warnChangedOnDisk(reply, changedOnDisk, options.json);
 
         if (options.json) {
           const unionNodes = new Map<string, Node>();
@@ -3015,7 +3157,7 @@ program
               edges: [...edges.values()],
             };
           });
-          console.log(JSON.stringify({
+          reply.log(JSON.stringify({
             symbol,
             depth,
             targets: groups.flat().map((node) => cliDefinition([node]).definition),
@@ -3032,16 +3174,16 @@ program
             affected: [...unionNodes.values()].map(cliNode),
           }, null, 2));
         } else {
-          if (note) warn(note);
+          if (note) reply.warn(note);
           if (ambiguous) {
-            console.log(chalk.bold(`\nImpact of changing "${symbol}" — ${groups.length} distinct definitions (each with its own blast radius; narrow with --file):`));
+            reply.log(chalk.bold(`\nImpact of changing "${symbol}" — ${groups.length} distinct definitions (each with its own blast radius; narrow with --file):`));
           }
           for (const { group, nodes } of collected) {
             if (ambiguous) {
-              console.log(chalk.bold(`\n${describeSymbolNode(group[0]!)} — ${nodes.size} affected symbols:\n`));
+              reply.log(chalk.bold(`\n${describeSymbolNode(group[0]!)} — ${nodes.size} affected symbols:\n`));
             } else {
-              console.log(chalk.bold(`\nImpact of changing "${symbol}" — ${nodes.size} affected symbols:\n`));
-              console.log(chalk.dim(describeSymbolNode(group[0]!)));
+              reply.log(chalk.bold(`\nImpact of changing "${symbol}" — ${nodes.size} affected symbols:\n`));
+              reply.log(chalk.dim(describeSymbolNode(group[0]!)));
             }
             const byFile = new Map<string, Node[]>();
             for (const node of nodes.values()) {
@@ -3050,16 +3192,17 @@ program
               byFile.set(node.filePath, list);
             }
             for (const [file, affected] of byFile) {
-              console.log(chalk.cyan(file));
+              reply.log(chalk.cyan(file));
               for (const node of affected) {
                 const loc = node.startLine ? `:${node.startLine}` : '';
-                console.log(`  ${chalk.dim(node.kind.padEnd(12))}${node.name}${chalk.dim(loc)}`);
+                reply.log(`  ${chalk.dim(node.kind.padEnd(12))}${node.name}${chalk.dim(loc)}`);
               }
-              console.log();
+              reply.log();
             }
           }
-          if (truncated) warn('Result truncated at the safety limit. Narrow it with --file or a smaller --depth.');
+          if (truncated) reply.warn('Result truncated at the safety limit. Narrow it with --file or a smaller --depth.');
         }
+        await reply.release();
       } finally {
         cg.destroy();
       }
@@ -3123,17 +3266,19 @@ program
         process.exit(1);
       }
 
-      const cg = await openIndexToRead(projectPath);
+      const { cg, reply } = await openIndexToRead(projectPath);
       try {
         const depth = Math.min(Math.max(parseInt(options.depth || '1', 10) || 1, 1), MAX_DESCENDANT_DEPTH);
         const { nodes: found } = lookupSymbolNodes(cg, symbol, goPackageReaderFor(cg));
         if (found.length === 0) {
-          info(formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name)));
+          reply.info(formatSymbolNotFound(symbol, cg.searchNodes(symbol, { limit: 5 }).map((m) => m.node.name)));
+          await reply.release();
           return;
         }
         const targets = found.filter(canHaveHierarchy);
         if (targets.length === 0) {
-          info(`"${symbol}" is ${describeSymbolNode(found[0]!)} — not a type something can implement or extend.`);
+          reply.info(`"${symbol}" is ${describeSymbolNode(found[0]!)} — not a type something can implement or extend.`);
+          await reply.release();
           return;
         }
 
@@ -3171,7 +3316,7 @@ program
         });
 
         if (options.json) {
-          console.log(JSON.stringify({
+          reply.log(JSON.stringify({
             symbol,
             depth,
             targets: groups.flat().map((node) => cliDefinition([node]).definition),
@@ -3187,20 +3332,21 @@ program
             })),
           }, null, 2));
         } else {
-          if (note) warn(note);
+          if (note) reply.warn(note);
           for (const { group, implementations, directSubtypes, bounded } of collected) {
             const deeper = depth > 1 ? `, ${implementations.length} within ${depth} levels` : '';
-            console.log(chalk.bold(`\nImplementations of ${describeSymbolNode(group[0]!)} — ${directSubtypes} direct${deeper}:\n`));
-            if (implementations.length === 0) console.log(chalk.dim('  (none in the index)'));
+            reply.log(chalk.bold(`\nImplementations of ${describeSymbolNode(group[0]!)} — ${directSubtypes} direct${deeper}:\n`));
+            if (implementations.length === 0) reply.log(chalk.dim('  (none in the index)'));
             for (const r of implementations) {
               const tags = [r.test ? '[test]' : '', r.synthesized ? '[synthesized]' : ''].filter(Boolean).join(' ');
               const via = r.via ? ` ${r.via}` : '';
-              console.log(`  ${'  '.repeat(r.depth - 1)}${chalk.dim(r.kind.padEnd(10))}${r.name}  ${chalk.dim(r.relation + via)}  ${chalk.cyan(`${r.filePath}:${r.startLine}`)}${tags ? `  ${chalk.dim(tags)}` : ''}`);
+              reply.log(`  ${'  '.repeat(r.depth - 1)}${chalk.dim(r.kind.padEnd(10))}${r.name}  ${chalk.dim(r.relation + via)}  ${chalk.cyan(`${r.filePath}:${r.startLine}`)}${tags ? `  ${chalk.dim(tags)}` : ''}`);
             }
-            if (bounded) console.log(chalk.dim(`\n  …the walk stops at ${MAX_DESCENDANTS} subtypes or ${MAX_DESCENDANT_DEPTH} levels; more exist.`));
-            console.log();
+            if (bounded) reply.log(chalk.dim(`\n  …the walk stops at ${MAX_DESCENDANTS} subtypes or ${MAX_DESCENDANT_DEPTH} levels; more exist.`));
+            reply.log();
           }
         }
+        await reply.release();
       } finally {
         cg.destroy();
       }
@@ -3233,6 +3379,7 @@ program
   .action(async (fileArgs: string[], options: { path?: string; stdin?: boolean; depth?: string; filter?: string; json?: boolean; quiet?: boolean; crossTier?: boolean }) => {
     const projectPath = resolveProjectPath(options.path);
 
+    let cg: CodeGraph | null | undefined;
     try {
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
@@ -3273,7 +3420,9 @@ program
         }
       }
 
-      const cg = await openIndexToRead(projectPath);
+      const opened = await openIndexToRead(projectPath);
+      cg = opened.cg;
+      const { reply } = opened;
       const maxDepth = parseInt(options.depth || '5', 10);
 
       // One notion of "a test" for the whole tool (#1507): the CLI used to keep
@@ -3327,29 +3476,31 @@ program
 
       // Output
       if (options.json) {
-        console.log(JSON.stringify({
+        reply.log(JSON.stringify({
           changedFiles,
           affectedTests: sortedTests,
           totalDependentsTraversed: allDependents.size,
         }, null, 2));
       } else if (options.quiet) {
-        for (const t of sortedTests) console.log(t);
+        for (const t of sortedTests) reply.log(t);
       } else {
         if (sortedTests.length === 0) {
-          info('No test files affected by the changed files.');
+          reply.info('No test files affected by the changed files.');
         } else {
-          console.log(chalk.bold(`\nAffected test files (${sortedTests.length}):\n`));
+          reply.log(chalk.bold(`\nAffected test files (${sortedTests.length}):\n`));
           for (const t of sortedTests) {
-            console.log('  ' + chalk.cyan(t));
+            reply.log('  ' + chalk.cyan(t));
           }
-          console.log();
+          reply.log();
         }
       }
 
-      cg.destroy();
+      await reply.release();
     } catch (err) {
       error(`Affected analysis failed: ${err instanceof Error ? err.message : String(err)}`);
-      process.exit(1);
+      process.exitCode = 1;
+    } finally {
+      cg?.destroy();
     }
   });
 
@@ -3377,27 +3528,28 @@ program
         process.exit(1);
       }
 
-      const cg = await openIndexToRead(projectPath);
+      const { cg, reply } = await openIndexToRead(projectPath);
       try {
         const cycles = cg.findCircularDependencies();
         if (options.json) {
-          console.log(JSON.stringify({ count: cycles.length, cycles }, null, 2));
+          reply.log(JSON.stringify({ count: cycles.length, cycles }, null, 2));
         } else if (cycles.length === 0) {
-          success('No circular imports found');
+          reply.success('No circular imports found');
         } else {
           const files = cycles.reduce((sum, group) => sum + group.length, 0);
-          console.log(chalk.bold(`\nCircular imports: ${cycles.length} group${cycles.length === 1 ? '' : 's'}, ${files} files\n`));
+          reply.log(chalk.bold(`\nCircular imports: ${cycles.length} group${cycles.length === 1 ? '' : 's'}, ${files} files\n`));
           cycles.forEach((group, i) => {
-            console.log(chalk.cyan(`${i + 1}. ${group.length} files`));
-            for (const file of group.slice(0, CLI_CYCLE_FILES_SHOWN)) console.log(`   ${file}`);
+            reply.log(chalk.cyan(`${i + 1}. ${group.length} files`));
+            for (const file of group.slice(0, CLI_CYCLE_FILES_SHOWN)) reply.log(`   ${file}`);
             if (group.length > CLI_CYCLE_FILES_SHOWN) {
-              console.log(chalk.dim(`   ... and ${group.length - CLI_CYCLE_FILES_SHOWN} more (--json lists them all)`));
+              reply.log(chalk.dim(`   ... and ${group.length - CLI_CYCLE_FILES_SHOWN} more (--json lists them all)`));
             }
-            console.log();
+            reply.log();
           });
         }
         // exitCode, not exit(): a piped --json has to reach its reader whole.
         if (cycles.length > 0) process.exitCode = 1;
+        await reply.release();
       } finally {
         cg.destroy();
       }
