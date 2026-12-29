@@ -777,6 +777,12 @@ function walkRealpath(dir: string): string {
 
 type IncompleteScan = (relativePath: string) => void;
 
+// Directory paths carry a trailing slash. For files, check only their parents.
+function inCodeGraphDataDirectory(relative: string): boolean {
+  const slash = relative.lastIndexOf('/');
+  return slash !== -1 && relative.slice(0, slash).split('/').some(isCodeGraphDataDir);
+}
+
 /**
  * Actively discover the source files an `include` whitelist forces in. `git
  * ls-files` never lists gitignored files, so a filtered filesystem walk of just
@@ -803,7 +809,7 @@ function collectIncludedFiles(
   const includedFile = (rel: string): boolean =>
     !defaults.ignores(rel) && include.ignores(rel) && !exclude?.ignores(rel) && isSourceFile(rel, overrides, rootDir);
   const excludedDirectory = (rel: string): boolean =>
-    rel.split('/').some(isCodeGraphDataDir) || defaults.ignores(rel) || !!exclude?.ignores(rel);
+    inCodeGraphDataDirectory(rel) || defaults.ignores(rel) || !!exclude?.ignores(rel);
 
   const consider = (abs: string, rel: string, isDir: boolean): void => {
     if (isDir) {
@@ -1231,7 +1237,7 @@ export class ScopeIgnore {
   }
 
   ignores(rel: string): boolean {
-    if (rel.split('/').some(isCodeGraphDataDir)) return true;
+    if (inCodeGraphDataDirectory(rel)) return true;
     // User `exclude` (#999) is checked first and against the full root-relative
     // path: it must drop git-TRACKED paths (which `.gitignore` can't) and apply
     // everywhere, including ancestors of embedded repos.
