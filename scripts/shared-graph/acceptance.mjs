@@ -3,8 +3,9 @@ import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { defineCheck, expectCheckFailure } from './check-failure.mjs';
-import { applyEdits, editableFiles, fileDifferences, transplantPullRequest } from './fixtures.mjs';
+import { applyEdits, editableFiles, freshFileDifferenceCensus, transplantPullRequest } from './fixtures.mjs';
 import { compareRows } from './rows.mjs';
+import { assertEffectiveStatusDifferences } from './status.mjs';
 
 const MiB = 1024 * 1024;
 const allocation = defineCheck('acceptance.allocation-budget', 'ALLOCATION_BUDGET');
@@ -57,7 +58,7 @@ export function checkInitWithSealedBase(ctx, base) {
 }
 
 export function checkAllocationAndParsing(ctx, base, zero) {
-  const { arm, checkout, scenario, init, setRevision, run, fixture, allocated, readShared, scratch, measure } = ctx;
+  const { arm, checkout, scenario, init, setRevision, fixture, allocated, readShared, scratch, measure } = ctx;
   const { manifest, database } = base;
   const size = allocated(database, zero);
   const verifyAllocation = (state, differenceCount, label) => {
@@ -115,29 +116,31 @@ export function checkAllocationAndParsing(ctx, base, zero) {
   ];
   for (const [label, mutate] of fixtures) {
     const candidate = arm(`accept-${label}`, base.store);
-    const oracle = arm(`oracle-${label}`);
     const expected = mutate();
     const changed = init(candidate, label, label === 'thirty' && Boolean(measure));
     const status = readShared(candidate);
-    if (expected) assert.equal(status.differences, expected.size, `${label}: wrong indexed difference count`);
-    let independentlyMeasured = expected;
-    if (!expected || label === 'thirty') {
+    const oracle = arm(`oracle-${label}`);
+    const oracleDir = join(checkout, oracle.env.CODEGRAPH_DIR);
+    try {
       const control = init(oracle, `oracle-${label}`, false);
-      const db = new DatabaseSync(join(checkout, oracle.env.CODEGRAPH_DIR, 'codegraph.db'), { readOnly: true });
-      try { independentlyMeasured = fileDifferences(manifest.files, db); } finally { db.close(); }
-      assert(independentlyMeasured.size > 0, `UNKNOWN: ${label} enumerated no indexed differences`);
-      if (expected) assert.deepEqual(independentlyMeasured, expected);
+      const census = freshFileDifferenceCensus(ctx, base, join(oracleDir, 'codegraph.db'), oracle);
+      assert(census.effective.size > 0, `UNKNOWN: ${label} enumerated no effective indexed differences`);
+      writeFileSync(join(scratch, `${label}.differences.json`), JSON.stringify([...census.effective].sort()));
+      for (const [path, kind] of expected ?? []) {
+        assert.equal(census.content.get(path), kind, `${label}: fresh index did not show the planned content edit to ${path}`);
+      }
+      assertEffectiveStatusDifferences(status, census, `${label} status`);
       if (label === 'thirty') {
-        const parseable = [...independentlyMeasured].filter(([, kind]) => kind !== 'D').map(([file]) => file);
+        assert.deepEqual(census.effective, expected, '30-difference fixture must witness exactly the planned paths');
+        const parseable = [...census.effective].filter(([, kind]) => kind !== 'D').map(([file]) => file);
         expectCheckFailure(() => expectParses(checkout, control.paths, parseable, 'parse-all-on-delta control'),
           'PARSED_FILES', { check: 'acceptance.parse-trace' });
         expectParses(checkout, changed.paths, parseable, '30 differences');
       }
-      rmSync(join(checkout, oracle.env.CODEGRAPH_DIR), { recursive: true });
+      verifyAllocation(status, census.effective.size, label);
+    } finally {
+      rmSync(oracleDir, { recursive: true, force: true });
     }
-    assert.equal(status.differences, independentlyMeasured.size, `${label}: difference count differs from oracle`);
-    writeFileSync(join(scratch, `${label}.differences.json`), JSON.stringify([...independentlyMeasured].sort()));
-    verifyAllocation(status, independentlyMeasured.size, label);
     rmSync(status.indexPath, { recursive: true });
     setRevision(manifest.commit, { clean: true });
   }

@@ -9,11 +9,11 @@ import { ioMeasurement } from './cgroup.mjs';
 import { checkOrigins, checkPhysicalIds, checkRowControls, comparePhaseSnapshots, comparePhysicalIds, compareRows,
   compareSealedReceipts } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
-import { effectiveFileDifferences, fileDifferences, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
+import { fileDifferences, freshFileDifferenceCensus, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
 import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs';
 import { checkCliControls, runPublicControls } from './controls.mjs';
-import { assertSharedStatus, checkStatusControls } from './status.mjs';
+import { assertEffectiveSharedStatus, assertSharedStatus, checkStatusControls } from './status.mjs';
 
 const require = createRequire(import.meta.url);
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -144,7 +144,6 @@ export async function runHarness(deps) {
   const { DatabaseConnection } = require(join(dist, 'db', 'index.js'));
   const { QueryBuilder } = require(join(dist, 'db', 'queries.js'));
   const { normalizeOrigin } = require(join(dist, 'shared', 'config.js'));
-  const { ExtractionOrchestrator } = require(join(dist, 'extraction', 'index.js'));
   assert.equal(typeof DatabaseConnection.openShared, 'function', 'bundle does not contain the shared database attachment');
 
   const scratch = mkdtempSync(join(realpathSync(options.scratch ?? tmpdir()), 'codegraph-shared-'));
@@ -279,7 +278,7 @@ export async function runHarness(deps) {
   };
   const ctx = {
     arm, checkout, scratch, source, from, to, repo, git, blob, env, scenario, init, allocated, measure, setRevision,
-    buildBase, readShared, publishNewest, run, cli, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
+    buildBase, readShared, publishNewest, run, cli, dist, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
   };
   if (options.performance) {
     if (sampleOutput || !measureFirst) {
@@ -357,29 +356,24 @@ export async function runHarness(deps) {
   const freshA = init(arms[0], 'fresh-a', false, snapshots[0]);
   assert(freshA.paths.length, 'UNKNOWN: first fresh parser trace did not witness parsing');
   const shared = readStatus(cli, sharedArm, checkout, 'shared');
-  const baseRaw = new DatabaseSync(base.database, { readOnly: true });
-  const freshRaw = new DatabaseSync(join(snapshots[0], '0-raw.db'), { readOnly: true });
-  try {
-    const signature = new ExtractionOrchestrator(checkout, new QueryBuilder(freshRaw));
-    const content = fileDifferences(base.manifest.files, freshRaw);
-    const effective = effectiveFileDifferences(content, baseRaw, freshRaw,
-      (path, language) => signature.extractionSignature(path, language));
-    assert(effective.size, 'UNKNOWN: parity fixture has no effective indexed differences');
-    if (!full) {
-      assert.deepEqual(content, new Map([['src/core.ts', 'M'], ['src/untracked.ts', 'A']]));
-      assert.deepEqual(effective, new Map([...content, ['src/context.mjs', 'M']]));
-      const before = base.manifest.files.find(({ path }) => path === 'src/context.mjs');
+  const freshRawPath = join(snapshots[0], '0-raw.db');
+  const census = freshFileDifferenceCensus(ctx, base, freshRawPath, arms[0]);
+  const { content, effective } = census;
+  assert(effective.size, 'UNKNOWN: parity fixture has no effective indexed differences');
+  if (!full) {
+    assert.deepEqual(content, new Map([['src/core.ts', 'M'], ['src/untracked.ts', 'A']]));
+    assert.deepEqual(effective, new Map([...content, ['src/context.mjs', 'M']]));
+    const before = base.manifest.files.find(({ path }) => path === 'src/context.mjs');
+    const freshRaw = new DatabaseSync(freshRawPath, { readOnly: true });
+    try {
       const after = freshRaw.prepare('SELECT content_hash, language FROM main.files WHERE path = ?').get('src/context.mjs');
       assert.equal(after.content_hash, before.contentHash, 'status control changed held source bytes');
       assert.equal(after.language, 'typescript', 'status control did not change the held parser');
-      expectParses(checkout, sharedSync.paths, [...effective.keys()], 'public divergent sync');
-      checkStatusControls(shared.stdout, { ...sharedStatusExpected, differences: effective.size }, content.size);
-    }
-    assertSharedStatus(shared.stdout, { ...sharedStatusExpected, differences: effective.size });
-  } finally {
-    freshRaw.close();
-    baseRaw.close();
+    } finally { freshRaw.close(); }
+    expectParses(checkout, sharedSync.paths, [...effective.keys()], 'public divergent sync');
+    checkStatusControls(shared.stdout, sharedStatusExpected, census);
   }
+  assertEffectiveSharedStatus(shared.stdout, sharedStatusExpected, census);
   if (statusOnly) {
     assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, 'indexing changed the checkout inputs');
     console.log('Shared status matched the first emitted JSON sample');

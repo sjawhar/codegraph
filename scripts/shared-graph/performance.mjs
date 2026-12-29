@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 import { applyMergeEdit, editSizes, editsPerSize, indexedEdit, trialsPerEdit } from './edit-sample.mjs';
-import { applyEdits, editableFiles, fileDifferences } from './fixtures.mjs';
+import { applyEdits, editableFiles, fileDifferences, freshFileDifferenceCensus } from './fixtures.mjs';
 import { compareRows } from './rows.mjs';
+import { assertEffectiveStatusDifferences } from './status.mjs';
 import { runWithDelay } from './timed-control.mjs';
 
 const init = ['init', '--yes', '--local-only'];
@@ -118,6 +119,12 @@ function saveIndexes(scratch, label, dirs) {
   };
 }
 
+export function measureAgeWitness(ctx, oldBase, newestBase, freshDatabasePath, freshArm) {
+  const old = freshFileDifferenceCensus(ctx, oldBase, freshDatabasePath, freshArm);
+  const newest = freshFileDifferenceCensus(ctx, newestBase, freshDatabasePath, freshArm);
+  return { old, newest, qualifies: newest.effective.size > old.effective.size };
+}
+
 function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record) {
   const { checkout, scratch, run, cli, stockCli, arm, setRevision, compareSnapshot, compareCli, git } = ctx;
   const start = base.manifest.commit;
@@ -136,23 +143,24 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
       assert(expected.size, `UNKNOWN: ${kind} PR ${edit.number} has no indexed differences`);
       assert.deepEqual(paths, edit.paths, `c-r9 ${kind} PR ${edit.number}: checkout file count differs from the sample`);
       assert.deepEqual([...expected], edit.differences, `c-r9 ${kind} PR ${edit.number}: indexed differences differ from the sample`);
-      const newestCount = kind === 'old-pinned' ? indexedEdit(compareSnapshot, checkout, latest.manifest).size : expected.size;
-      return { edit, paths, expected, newestCount };
+      return { edit, paths, expected };
     } finally {
       setRevision(start);
     }
   });
   writeFileSync(join(scratch, `${kind}-edit-differences.json`), JSON.stringify(preflight.map(
-    ({ edit, paths, expected, newestCount }) => ({ number: edit.number, paths, differences: [...expected], newestCount })),
+    ({ edit, paths, expected }) => ({ number: edit.number, paths, differences: [...expected] })),
   ), { flag: 'wx', mode: 0o600 });
-  const witness = kind === 'old-pinned' ? preflight.find(({ expected, newestCount }) => newestCount > expected.size) : undefined;
-  if (kind === 'old-pinned') assert(witness, 'UNKNOWN: the newest base gives none of the old-pinned edits more indexed differences');
+  const ageComparisons = [];
+  let witnessedAge = false;
 
+  const censuses = new Map();
   const measure = (delaySeconds) => {
     const timings = [];
     for (const [index, { edit, paths, expected }] of preflight.entries()) {
       const label = `${kind} PR ${edit.number}`;
       const fresh = arm(`performance-${kind}-oracle`);
+      const freshDatabasePath = join(indexDir(fresh), 'codegraph.db');
       const samples = { stock: [], shared: [] };
       let oracle;
       try {
@@ -167,23 +175,36 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
             samples[name].push(result.seconds);
           }
           assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, `${label}: sync modified the input paths`);
-          const status = checkMode(expected.size);
-          const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
-          assert.equal(overlays.length, 1, `${label}: sync did not leave exactly one overlay`);
+          let age;
           if (!oracle && delaySeconds === undefined) {
             run(cli, init, fresh);
+            if (kind === 'old-pinned' && !witnessedAge) {
+              age = measureAgeWitness(ctx, base, latest, freshDatabasePath, fresh);
+            }
+            const census = age?.old ?? freshFileDifferenceCensus(ctx, base, freshDatabasePath, fresh);
             oracle = readFull(fresh);
-            assert.deepEqual(fileDifferences(base.manifest.files, oracle), expected, `${label}: fresh index disagrees with discovery`);
-            if (witness?.edit === edit) {
-              const newestCount = fileDifferences(latest.manifest.files, oracle).size;
-              assert.equal(newestCount, witness.newestCount, `${label}: fresh index disagrees with newest-base discovery`);
-              assert(newestCount > expected.size, `${label}: fresh index did not prove more differences against the newest base`);
-              record({ kind, ageWitness: { number: edit.number, oldCount: expected.size, newestCount } });
+            assert.deepEqual(census.content, expected, `${label}: fresh index disagrees with discovery`);
+            censuses.set(edit, census);
+          }
+          // The delayed run repeats the same Git transplant. Reuse the
+          // ordinary run's fresh census after the timed commands finish.
+          const census = censuses.get(edit);
+          assert(census, `UNKNOWN: ${label} has no ordinary fresh census`);
+          const status = checkMode(census);
+          const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
+          assert.equal(overlays.length, 1, `${label}: sync did not leave exactly one overlay`);
+          if (age) {
+            const ageWitness = { number: edit.number, oldCount: age.old.effective.size, newestCount: age.newest.effective.size };
+            ageComparisons.push({ ...ageWitness, oldContentCount: age.old.content.size,
+              newestContentCount: age.newest.content.size, qualifies: age.qualifies });
+            if (age.qualifies) {
               const sample = oracle.prepare(`SELECT name AS symbol, file_path AS file FROM nodes
                 WHERE kind IN ('function', 'method') AND name GLOB '[a-zA-Z]*'
                 ORDER BY file_path, start_line, id LIMIT 1`).get();
               assert(sample, `UNKNOWN: ${label} fresh index has no callable symbol for read parity`);
               compareCli(cli, scratch, [fresh, shared], [sample]);
+              witnessedAge = true;
+              record({ kind, ageWitness });
             }
           }
           const stockDb = readFull(stock);
@@ -210,12 +231,17 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
         rmSync(indexDir(fresh), { recursive: true, force: true });
       }
       timings.push({ size: edit.paths.length, number: edit.number, ...samples });
-      record({ kind, number: edit.number, size: edit.paths.length, differenceCount: expected.size, delaySeconds, ...samples });
+      record({ kind, number: edit.number, size: edit.paths.length, differenceCount: expected.size,
+        effectiveDifferenceCount: censuses.get(edit).effective.size, delaySeconds, ...samples });
     }
     reset();
     return timings;
   };
   const measured = measure();
+  if (kind === 'old-pinned') {
+    writeFileSync(join(scratch, `${kind}-age-comparisons.json`), JSON.stringify(ageComparisons), { flag: 'wx', mode: 0o600 });
+    assert(witnessedAge, 'UNKNOWN: the newest base gives none of the old-pinned edits more effective indexed differences');
+  }
   const combine = (timings, name) => timings.flatMap(edit => edit[name]);
   const count = editSizes.length * editsPerSize * trialsPerEdit;
   const stockMedian = median(combine(measured, 'stock'), count);
@@ -262,16 +288,15 @@ export function runPerformance(ctx) {
     run(cli, init, shared);
     run(stockCli, init, stock);
     const stockDb = join(checkout, stock.env.CODEGRAPH_DIR, 'codegraph.db');
-    const checkStock = (wanted) => {
+    const readStock = check => {
       const db = new DatabaseSync(stockDb, { readOnly: true });
-      try {
-        const actual = fileDifferences(base.manifest.files, db);
-        if (wanted) assert.deepEqual([...actual.keys()].sort(), [...wanted].sort(), `stock indexed the wrong edits for ${kind}`);
-        return actual;
-      } finally {
-        db.close();
-      }
+      try { return check(db); } finally { db.close(); }
     };
+    const checkStock = wanted => readStock(db => {
+      const actual = fileDifferences(base.manifest.files, db);
+      if (wanted) assert.deepEqual([...actual.keys()].sort(), [...wanted].sort(), `stock indexed the wrong edits for ${kind}`);
+      return actual;
+    });
     const originalGeneration = base.manifest.generation;
     if (kind === 'old-pinned') {
       if (selectedEdits) {
@@ -297,43 +322,54 @@ export function runPerformance(ctx) {
       const different = base.manifest.files.filter(({ path, contentHash }) => latestFiles.get(path) !== contentHash).length;
       assert(different > 0 || latestFiles.size > unchanged.size, 'UNKNOWN: newest would not add differences to old-pinned checkout');
     }
-    const checkMode = (count) => {
-      const status = readShared(shared);
-      assert.equal(status.generation, originalGeneration, `${kind} sync rebased onto another generation`);
-      assert.equal(status.differences, count, `${kind} sync indexed the wrong number of differences`);
-      return status;
-    };
-    const checkIndexedEdits = (edited, sourceHashes, oracle) => {
-      const status = checkMode(edited.length);
-      const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
-      assert.equal(overlays.length, 1, 'UNKNOWN: sync did not leave exactly one overlay');
-      const expected = new DatabaseSync(stockDb, { readOnly: true });
+    const freshCensus = () => {
+      const oracle = arm(`performance-${kind}-status-oracle`);
+      const dir = join(checkout, oracle.env.CODEGRAPH_DIR);
       try {
-        const connection = ctx.DatabaseConnection.openShared(join(status.indexPath, overlays[0]), base.database);
-        try {
-          const actual = connection.getDb();
-          const differences = new Map(edited.map(path => [path, 'M']));
-          assert.deepEqual(fileDifferences(base.manifest.files, expected), differences, `stock indexed the wrong edits for ${kind}`);
-          assert.deepEqual(fileDifferences(base.manifest.files, actual, 'temp'), differences, `shared indexed the wrong edits for ${kind}`);
-          const stockHash = expected.prepare('SELECT content_hash FROM files WHERE path=?');
-          const sharedHash = actual.prepare('SELECT content_hash FROM temp.files WHERE path=?');
-          for (const path of edited) {
-            const hash = stockHash.get(path).content_hash;
-            assert.equal(hash, sourceHashes.get(path), `stock indexed different bytes for ${path}`);
-            assert.equal(sharedHash.get(path)?.content_hash, hash, `shared indexed different bytes for ${path}`);
-          }
-          if (oracle) {
-            const rowOptions = { zero: ['unresolved_refs'] };
-            compareRows(oracle, actual, 'temp', `${kind}: established shared vs fresh`, rowOptions);
-            compareRows(oracle, expected, 'main', `${kind}: established stock vs fresh`, rowOptions);
-          }
-        } finally {
-          connection.close();
-        }
+        run(cli, init, oracle);
+        return freshFileDifferenceCensus(ctx, base, join(dir, 'codegraph.db'), oracle);
       } finally {
-        expected.close();
+        rmSync(dir, { recursive: true, force: true });
       }
     };
+    const readMode = () => {
+      const status = readShared(shared);
+      assert.equal(status.generation, originalGeneration, `${kind} sync rebased onto another generation`);
+      return status;
+    };
+    const checkMode = census => {
+      const status = readMode();
+      assertEffectiveStatusDifferences(status, census, `${kind} sync status`);
+      return status;
+    };
+    const checkIndexedEdits = (edited, sourceHashes, census, oracle) => readStock(expected => {
+      const differences = new Map(edited.map(path => [path, 'M']));
+      const stockContent = fileDifferences(base.manifest.files, expected);
+      assert.deepEqual(stockContent, differences, `stock indexed the wrong edits for ${kind}`);
+      assert.deepEqual(census.content, differences, `fresh indexed the wrong edits for ${kind}`);
+      const status = checkMode(census);
+      const overlays = readdirSync(status.indexPath).filter(name => /^overlay-.+\.db$/.test(name));
+      assert.equal(overlays.length, 1, 'UNKNOWN: sync did not leave exactly one overlay');
+      const connection = ctx.DatabaseConnection.openShared(join(status.indexPath, overlays[0]), base.database);
+      try {
+        const actual = connection.getDb();
+        assert.deepEqual(fileDifferences(base.manifest.files, actual, 'temp'), differences, `shared indexed the wrong edits for ${kind}`);
+        const stockHash = expected.prepare('SELECT content_hash FROM files WHERE path=?');
+        const sharedHash = actual.prepare('SELECT content_hash FROM temp.files WHERE path=?');
+        for (const path of edited) {
+          const hash = stockHash.get(path).content_hash;
+          assert.equal(hash, sourceHashes.get(path), `stock indexed different bytes for ${path}`);
+          assert.equal(sharedHash.get(path)?.content_hash, hash, `shared indexed different bytes for ${path}`);
+        }
+        if (oracle) {
+          const rowOptions = { zero: ['unresolved_refs'] };
+          compareRows(oracle, actual, 'temp', `${kind}: established shared vs fresh`, rowOptions);
+          compareRows(oracle, expected, 'main', `${kind}: established stock vs fresh`, rowOptions);
+        }
+      } finally {
+        connection.close();
+      }
+    });
     const syncBoth = () => {
       run(cli, ['sync'], shared);
       run(stockCli, ['sync'], stock);
@@ -342,20 +378,22 @@ export function runPerformance(ctx) {
       setRevision(start);
       syncBoth();
       checkStock([]);
-      checkMode(0);
+      assert.equal(readMode().differences, 0, `${kind} sync did not restore the clean checkout`);
     };
     checkStock([]);
-    checkMode(0);
+    assert.equal(readMode().differences, 0, `${kind} sync did not start at the clean checkout`);
     if (kind === 'main-15m') {
       setRevision(from);
       const overlay = collectProfile(run, scratch, `${kind}-shared`, cli, shared, true);
       const baseline = collectProfile(run, scratch, `${kind}-stock`, stockCli, stock, false);
       const changed = checkStock();
-      assert(changed.size > 0, 'UNKNOWN: 15-minute main delta has no indexed differences');
-      checkMode(changed.size);
+      const census = freshCensus();
+      assert(census.effective.size, 'UNKNOWN: 15-minute fresh checkout has no effective indexed differences');
       writeFileSync(join(scratch, `${kind}-differences.json`), JSON.stringify([...changed].sort()));
-      record({ kind, from: start, to: from, changed: changed.size, sharedSeconds: overlay.wallSeconds,
-        stockSeconds: baseline.wallSeconds, overThirtyMinutes: overlay.wallSeconds > 1800 });
+      writeFileSync(join(scratch, `${kind}-effective-differences.json`), JSON.stringify([...census.effective].sort()));
+      checkMode(census);
+      record({ kind, from: start, to: from, changed: changed.size, effectiveDifferenceCount: census.effective.size,
+        sharedSeconds: overlay.wallSeconds, stockSeconds: baseline.wallSeconds, overThirtyMinutes: overlay.wallSeconds > 1800 });
       continue;
     }
     if (selectedEdits) {
@@ -377,10 +415,11 @@ export function runPerformance(ctx) {
           ? assertObservedReuse(overlay.phases, `${kind}-${n}-shared`) : undefined;
         if (referenceReuse) console.log(`reference reuse ${JSON.stringify(referenceReuse)}`);
         const baseline = collectProfile(run, scratch, `${kind}-${n}-stock`, stockCli, stock, false);
-        checkMode(n);
         checkStock(edited);
+        const census = freshCensus();
+        checkMode(census);
         record({ kind: `${n}-file`, edited, sharedSeconds: overlay.wallSeconds, stockSeconds: baseline.wallSeconds,
-          referenceReuse, slowerThanStock: overlay.wallSeconds > baseline.wallSeconds });
+          effectiveDifferenceCount: census.effective.size, referenceReuse, slowerThanStock: overlay.wallSeconds > baseline.wallSeconds });
         reset();
         continue;
       }
@@ -392,13 +431,16 @@ export function runPerformance(ctx) {
       const originalBytes = priorCount ? readFileSync(trialFile) : null;
       let restoreEstablished;
       let establishedOracle;
+      const trialCensuses = new Map();
+      let priorCensus;
       const establishedFresh = priorCount ? arm(`performance-${kind}-established-oracle`) : undefined;
       const establishedFreshPath = establishedFresh && join(checkout, establishedFresh.env.CODEGRAPH_DIR);
       if (priorCount) {
         applyEdits(checkout, prior, 'already indexed');
         for (const path of prior) priorHashes.set(path, hashSource(path));
         syncBoth();
-        checkIndexedEdits(prior, priorHashes);
+        priorCensus = freshCensus();
+        checkIndexedEdits(prior, priorHashes, priorCensus);
         restoreEstablished = saveIndexes(scratch, `${kind}-established`, [shared, stock].map(target => join(checkout, target.env.CODEGRAPH_DIR)));
       }
       const timeTrials = (delaySeconds) => {
@@ -410,7 +452,7 @@ export function runPerformance(ctx) {
           if (restoreEstablished) {
             writeFileSync(trialFile, originalBytes);
             restoreEstablished();
-            checkIndexedEdits(prior, priorHashes);
+            checkIndexedEdits(prior, priorHashes, priorCensus);
           }
           applyEdits(checkout, edited, restoreEstablished ? 'established trial' : `trial-${trial}`);
           const sourceHashes = new Map(priorHashes);
@@ -419,11 +461,23 @@ export function runPerformance(ctx) {
             const result = name === 'shared' ? syncShared() : run(stockCli, ['sync'], stock);
             samples[name].push(result.seconds);
           }
-          if (establishedFreshPath && !establishedOracle) {
-            run(cli, init, establishedFresh);
-            establishedOracle = new DatabaseSync(join(establishedFreshPath, 'codegraph.db'), { readOnly: true });
+          // Established trials repeat the same bytes. Other trials repeat
+          // only between the ordinary pair and its delayed control.
+          const censusKey = restoreEstablished ? 0 : trial;
+          if (!trialCensuses.has(censusKey)) {
+            assert(delaySeconds === undefined, `UNKNOWN: ${label} has no ordinary fresh census for trial ${trial}`);
+            let census;
+            if (establishedFreshPath) {
+              run(cli, init, establishedFresh);
+              const file = join(establishedFreshPath, 'codegraph.db');
+              census = freshFileDifferenceCensus(ctx, base, file, establishedFresh);
+              establishedOracle = new DatabaseSync(file, { readOnly: true });
+            } else {
+              census = freshCensus();
+            }
+            trialCensuses.set(censusKey, census);
           }
-          checkIndexedEdits([...prior, ...edited], sourceHashes, establishedOracle);
+          checkIndexedEdits([...prior, ...edited], sourceHashes, trialCensuses.get(censusKey), establishedOracle);
           if (!priorCount) reset();
         }
         return samples;

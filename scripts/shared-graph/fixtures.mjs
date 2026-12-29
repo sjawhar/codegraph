@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, mkdirSync, lstatSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const censusWorker = fileURLToPath(new URL('./file-difference-census.mjs', import.meta.url));
 
 export const pinned = {
   'github.com/theorem-labs/agent-infra': ['3af40b0261f54a0ce197bf202792a33acae53064', 'ce31aaa01644e2c15b2efdc1be2bcc84689c35e3'],
@@ -87,20 +91,24 @@ export function fileDifferences(baseFiles, checkoutDb, schema = 'main') {
   return result;
 }
 
-export function effectiveFileDifferences(content, baseDb, freshDb, signature) {
-  const baseSignatures = new Map(baseDb.prepare('SELECT path, signature FROM raw_extraction_context').all()
-    .map(({ path, signature }) => [path, signature]));
-  assert(baseSignatures.size, 'UNKNOWN: base has no extraction signatures');
-  const effective = new Map(content);
-  for (const { path, language } of freshDb.prepare('SELECT path, language FROM main.files ORDER BY path').iterate()) {
-    if (content.has(path)) continue;
-    const before = baseSignatures.get(path);
-    assert(typeof before === 'string' && before, `UNKNOWN: missing base extraction signature for ${path}`);
-    const after = signature(path, language);
-    assert(typeof after === 'string' && after, `UNKNOWN: missing fresh extraction signature for ${path}`);
-    if (before !== after) effective.set(path, 'M');
+export function freshFileDifferenceCensus({ cli, dist }, base, freshDatabasePath, freshArm) {
+  assert(freshArm?.cwd && freshArm.env, 'UNKNOWN: fresh census requires the candidate index arm');
+  const bundle = dist ?? join(dirname(dirname(cli)), 'lib', 'dist');
+  // Framework detection can run Git. Use the same checkout and environment
+  // as the candidate index so the harness's Git configuration cannot leak in.
+  const result = spawnSync(process.execPath, [censusWorker, bundle, freshDatabasePath, base.database], {
+    cwd: freshArm.cwd, env: freshArm.env, input: JSON.stringify(base.manifest.files),
+    encoding: 'utf8', maxBuffer: 128 * 1024 * 1024,
+  });
+  const label = `fresh difference census for ${freshDatabasePath} against ${base.database}`;
+  if (result.error) throw new Error(`${label}: ${result.error.message}`, { cause: result.error });
+  if (result.status !== 0) throw new Error(`${label}: exited ${result.status ?? result.signal}\n${result.stderr}${result.stdout}`);
+  try {
+    const { content, effective } = JSON.parse(result.stdout);
+    return { content: new Map(content), effective: new Map(effective) };
+  } catch (error) {
+    throw new Error(`${label}: invalid census output\n${result.stderr}${result.stdout.slice(0, 1000)}`, { cause: error });
   }
-  return effective;
 }
 
 export function editableFiles(manifest, checkout, branchFiles = null) {
