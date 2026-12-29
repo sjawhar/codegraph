@@ -109,14 +109,19 @@ export function runUpdateChain(ctx, { index, selectedSamples, compareCli, readSt
         targetFiles, expectedParses, unchangedParserControl: unchangedPath ?? null,
       };
       writeFileSync(join(stepScratch, 'parser-observation.json'), `${JSON.stringify(parserObservation, null, 2)}\n`, { mode: 0o600 });
+      expectParses(checkout, update.paths, expectedParses, label);
       if (unchangedPath) {
         const control = `${label} unchanged parser control`;
         assert.throws(() => expectParses(checkout, [...update.paths, join(checkout, unchangedPath)], expectedParses, control),
-          { code: 'ERR_ASSERTION', message: `${control}: unexpected parser-entry paths` });
+          {
+            code: 'ERR_ASSERTION',
+            actual: [...expectedParses, unchangedPath].sort(),
+            expected: expectedParses,
+            operator: 'deepStrictEqual',
+          });
         rejectedUnchangedParse = true;
         console.log(`c-r11 ${label}: extra unchanged parser entry rejected`);
       }
-      expectParses(checkout, update.paths, expectedParses, label);
       if (!droppedUpdateDetected && delta.size) {
         const stale = new DatabaseSync(parent.database, { readOnly: true });
         try {
