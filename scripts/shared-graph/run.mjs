@@ -267,7 +267,7 @@ export async function runHarness(deps) {
         const oldSample = options['old-edit-sample'] ?? (syncGeneration === 'old-pinned' ? options['edit-sample'] : undefined);
         selectedEdits['old-pinned'] = loadPerformanceSample(repo, performanceCommits.old, git, oldSample);
       }
-      return runPerformance({ ...ctx, compareSnapshot, selectedEdits, measureFirst, syncGeneration, scenario: performanceCommits });
+      return runPerformance({ ...ctx, compareSnapshot, compareCli, selectedEdits, measureFirst, syncGeneration, scenario: performanceCommits });
     }
     return runPerformance({ ...ctx, measureFirst, requireReuse: Boolean(options['require-reuse']), syncGeneration,
       scenario: performanceCommits });

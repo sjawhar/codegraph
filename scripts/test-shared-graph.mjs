@@ -381,10 +381,12 @@ function compareCli(cli, scratch, arms, samples) {
         { message: /^Ambiguous stdout control/ });
       console.log('Ambiguous stdout control: missing definition rejected');
     }
-    equalBytes(first, run(cli, args, arms[1], { permitFailure: true }), `fresh oracles disagree: ${label}`, i);
-    equalBytes(first, run(cli, args, arms[2], { permitFailure: true }), `shared differs from fresh: ${label}`, i);
+    if (arms.length === 3) {
+      equalBytes(first, run(cli, args, arms[1], { permitFailure: true }), `fresh oracles disagree: ${label}`, i);
+    }
+    equalBytes(first, run(cli, args, arms.at(-1), { permitFailure: true }), `shared differs from fresh: ${label}`, i);
   }
-  console.log(`Read parity: ${cases.length} cases; stdout, stderr and exit matched both fresh oracles`);
+  console.log(`Read parity: ${cases.length} cases; stdout, stderr and exit matched fresh`);
   return [['status', '--json'], ...cases.map(([args]) => args)];
 }
 

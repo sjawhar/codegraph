@@ -196,8 +196,9 @@ test('c-r9 times one new edit on an overlay with 100 indexed differences', t => 
       if (i > 0) assert.notEqual(first.name, group[i - 2].name, 'alternate which command runs first');
     }
   }
-  assert(sourceChangeCounts.slice(trials[0].sync, trials.at(-1).sync + 1).every(count => count >= 100),
-    'trial cleanup removed the 100 prior edits');
+  assert(sourceChangeCounts.slice(trials[0].sync, trials.at(-1).sync + 1).every(count => count === paths.length),
+    'trial cleanup ran sync instead of restoring the established indexes');
+  assert.equal(new Set(trials.map(({ trialHash }) => trialHash)).size, 1, 'trials must repeat the same new edit');
 
   const samples = entries => ({
     stock: entries.filter(({ name }) => name === 'stock').map(({ seconds }) => seconds),
