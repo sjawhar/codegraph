@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "repositories": {
+    "github.com/theorem-labs/agent-infra": {
+      "base": "3af40b0261f54a0ce197bf202792a33acae53064",
+      "sha256": "17da339a06a5ce6ba96c84c7157513339c5349e79a3222f2a66d0843cbd13263"
+    }
+  }
+}

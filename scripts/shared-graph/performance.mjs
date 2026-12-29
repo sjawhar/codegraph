@@ -101,8 +101,8 @@ function collectProfile(run, scratch, label, cli, arm, shared, traceWitnesses = 
   return metrics;
 }
 
-function measureEditSample(ctx, kind, base, latest, shared, stock, checkMode, record) {
-  const { checkout, scratch, run, cli, stockCli, arm, setRevision, compareSnapshot, selectedEdits, git } = ctx;
+function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record) {
+  const { checkout, scratch, run, cli, stockCli, arm, setRevision, compareSnapshot, git } = ctx;
   const start = base.manifest.commit;
   const targets = { shared, stock };
   const indexDir = target => join(checkout, target.env.CODEGRAPH_DIR);
@@ -125,10 +125,8 @@ function measureEditSample(ctx, kind, base, latest, shared, stock, checkMode, re
       const paths = applyMergeEdit(ctx, edit, start);
       const expected = indexedEdit(compareSnapshot, checkout, base.manifest);
       assert(expected.size, `UNKNOWN: ${kind} PR ${edit.number} has no indexed differences`);
-      if (kind === 'newest') {
-        assert.deepEqual(paths, edit.paths, `c-r9 PR ${edit.number}: checkout file count differs from the sample`);
-        assert.deepEqual([...expected], edit.differences, `c-r9 PR ${edit.number}: indexed differences differ from the sample`);
-      }
+      assert.deepEqual(paths, edit.paths, `c-r9 ${kind} PR ${edit.number}: checkout file count differs from the sample`);
+      assert.deepEqual([...expected], edit.differences, `c-r9 ${kind} PR ${edit.number}: indexed differences differ from the sample`);
       const newestCount = kind === 'old-pinned' ? indexedEdit(compareSnapshot, checkout, latest.manifest).size : expected.size;
       return { edit, paths, expected, newestCount };
     } finally {
@@ -220,7 +218,7 @@ function measureEditSample(ctx, kind, base, latest, shared, stock, checkMode, re
 
 export function runPerformance(ctx) {
   const { run, cli, stockCli, checkout, scratch, scenario, from, setRevision, arm, buildBase, readShared,
-    measureFirst, requireReuse, selectedEdits, syncGeneration } = ctx;
+    measureFirst, requireReuse, selectedEdits: editsByGeneration, syncGeneration } = ctx;
   const stockVersion = run(stockCli, ['--version'], arm('stock-version')).stdout.toString().trim();
   assert.match(stockVersion, /^(?:codegraph(?: version)?\s+)?v?1\.6\.7$/i, 'stock timing requires unmodified upstream 1.6.7');
   const latest = buildBase(from, 'newest');
@@ -230,16 +228,17 @@ export function runPerformance(ctx) {
   if (!measureFirst && syncGeneration !== 'newest') cases.push(['old-pinned', () => buildBase(scenario.old, 'old')]);
 
   const summaries = [];
-  const record = summary => {
-    const record = { repo: ctx.repo, base: from, ...summary };
-    summaries.push(record);
-    console.log(`performance decision ${JSON.stringify(record)}`);
-    if (measureFirst) writeFileSync(join(scratch, 'measure-first-summary.json'), JSON.stringify(summaries));
-  };
   const thresholds = [];
   for (const [kind, seed] of cases) {
     const base = typeof seed === 'function' ? seed() : seed;
     const start = base.manifest.commit;
+    const selectedEdits = editsByGeneration?.[kind];
+    const record = summary => {
+      const result = { repo: ctx.repo, base: start, ...summary };
+      summaries.push(result);
+      console.log(`performance decision ${JSON.stringify(result)}`);
+      if (measureFirst) writeFileSync(join(scratch, 'measure-first-summary.json'), JSON.stringify(summaries));
+    };
     setRevision(start);
     const shared = arm(`performance-${kind}-shared`, base.store);
     const stock = arm(`performance-${kind}-stock`);
@@ -338,7 +337,7 @@ export function runPerformance(ctx) {
       continue;
     }
     if (selectedEdits) {
-      thresholds.push(measureEditSample(ctx, kind, base, latest, shared, stock, checkMode, record));
+      thresholds.push(measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record));
       if (kind === 'old-pinned') continue;
     }
     const paths = editableFiles(base.manifest, checkout, unchanged);

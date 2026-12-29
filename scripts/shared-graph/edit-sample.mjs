@@ -111,11 +111,12 @@ export function loadEditSample(repo, base, git, explicitFile) {
   assert(existsSync(manifestFile), 'UNKNOWN: missing c-r9 samples/manifest.json with the pinned sample digests');
   const manifest = readJson(manifestFile);
   assert.equal(manifest.version, 1, 'UNKNOWN: unsupported c-r9 sample manifest');
-  const pinned = manifest.repositories[repo];
+  const newest = manifest.repositories?.[repo];
+  const pinned = newest?.base === base ? newest : newest?.old;
   assert(pinned && pinned.base === base, 'UNKNOWN: c-r9 sample digest is not pinned to this repository and base');
   const file = explicitFile ?? (repo === 'github.com/cybermonklabs/legion'
-    ? new URL('./samples/legion-edits-v1.json', import.meta.url) : null);
-  assert(file, 'UNKNOWN: the private c-r9 sample must be staged via --edit-sample');
+    ? new URL(pinned === newest ? './samples/legion-edits-v1.json' : './samples/legion-old-edits-v1.json', import.meta.url) : null);
+  assert(file, 'UNKNOWN: the private c-r9 sample must be staged for this generation');
   const sample = readSampleBytes(file, pinned.sha256);
   assert.equal(sample.version, 1);
   assert.equal(sample.repo, repo);
@@ -138,24 +139,28 @@ export function prepareEditSample(ctx, base, historyFile, output) {
   const history = readJson(historyFile);
   assert.equal(history.repo, repo, 'c-r9 history is for a different repository');
   assert(history.complete && history.base === from, 'UNKNOWN: c-r9 history is incomplete or belongs to a different base');
+  const start = base.manifest.commit;
+  assert.match(start ?? '', sha, 'UNKNOWN: sealed c-r9 base is missing a pinned commit');
+  assert(start === from || !git('rev-list', '-1', `${from}..${start}`),
+    'UNKNOWN: sealed c-r9 base is not ancestral to the history pin');
   assert(Array.isArray(history.pullRequests) && history.pullRequests.length > 0, 'UNKNOWN: c-r9 pull request history is empty');
   assert.equal(new Set(history.pullRequests.map(pr => pr.number)).size, history.pullRequests.length, 'duplicate PR in c-r9 history');
-  const ancestors = new Set(git('rev-list', from).split('\n'));
-  assert(ancestors.has(from), 'UNKNOWN: pinned commit history could not be enumerated');
-  setRevision(from);
+  const ancestors = new Set(git('rev-list', start).split('\n'));
+  assert(ancestors.has(start), 'UNKNOWN: pinned commit history could not be enumerated');
+  setRevision(start);
   assert.equal(indexedEdit(compareSnapshot, checkout, base.manifest).size, 0, 'c-r9 preparation did not start at the sealed base');
   const edits = [];
   const examined = Object.fromEntries(editSizes.map(size => [size, { sized: 0, noIndexedDifference: 0, selected: 0 }]));
   for (const pr of history.pullRequests.toSorted(editOrder)) {
     assert(Number.isFinite(Date.parse(pr.mergedAt)), `invalid PR ${pr.number} merge time`);
     if (pr.changedFiles === 0) continue;
-    const edit = mergeEdit(git, from, pr, ancestors);
+    const edit = mergeEdit(git, start, pr, ancestors);
     if (!edit || !Object.hasOwn(examined, edit.paths.length)) continue;
     const entry = examined[edit.paths.length];
     if (entry.selected === editsPerSize) continue;
     entry.sized++;
     try {
-      applyMergeEdit(ctx, edit, from);
+      applyMergeEdit(ctx, edit, start);
       const differences = [...indexedEdit(compareSnapshot, checkout, base.manifest)];
       if (differences.length === 0) {
         entry.noIndexedDifference++;
@@ -164,13 +169,13 @@ export function prepareEditSample(ctx, base, historyFile, output) {
       edits.push({ ...edit, differenceCount: differences.length, differences });
       entry.selected++;
     } finally {
-      setRevision(from);
+      setRevision(start);
     }
     if (edits.length === editsPerSize * editSizes.length) break;
   }
-  const sample = { version: 1, repo, base: from, edits };
+  const sample = { version: 1, repo, base: start, edits };
   const bytes = `${JSON.stringify(sample, null, 2)}\n`;
   writeFileSync(output, bytes, { flag: 'wx', mode: 0o600 });
-  console.log(`c-r9 sample preparation ${JSON.stringify({ repo, base: from, examined, sha256: sha256(bytes) })}`);
+  console.log(`c-r9 sample preparation ${JSON.stringify({ repo, base: start, examined, sha256: sha256(bytes) })}`);
   checkComplete(edits);
 }

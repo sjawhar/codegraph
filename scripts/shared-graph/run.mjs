@@ -33,6 +33,7 @@ export async function runHarness(deps) {
     'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' },
     'sync-generation': { type: 'string' }, 'require-reuse': { type: 'boolean' },
     'edit-sample': { type: 'string' }, 'edit-sample-history': { type: 'string' }, 'prepare-edit-sample': { type: 'string' },
+    'old-edit-sample': { type: 'string' },
   } });
   if (options.help) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
@@ -41,9 +42,10 @@ export async function runHarness(deps) {
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
-      + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned] [--edit-sample PRIVATE_JSON]\n'
+      + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned] [--edit-sample PRIVATE_JSON] [--old-edit-sample PRIVATE_JSON]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance\n'
-      + '    --edit-sample-history MERGED_PRS_JSON --prepare-edit-sample OUTPUT --sealed-store DIR --sealed-release-sha SHA256\n'
+      + '    --edit-sample-history MERGED_PRS_JSON --prepare-edit-sample OUTPUT [--sync-generation old-pinned]\n'
+      + '    --sealed-store DIR --sealed-release-sha SHA256\n'
       + '  Full graph and timing checks can reuse the --from base with --sealed-store DIR --sealed-release-sha SHA256.\n'
       + '  Performance acceptance can reuse the 24-hour-old base with --sealed-old-store DIR.');
     return;
@@ -54,11 +56,11 @@ export async function runHarness(deps) {
   if (options.performance && !sampleOutput) assert(options['stock-cli'], 'UNKNOWN: performance requires --stock-cli');
   if (sampleOutput || sampleHistory) {
     assert(sampleOutput && sampleHistory && options.performance && options['sealed-store'] &&
-      !options['measure-first'] && !options['sync-generation'] && !options['edit-sample'],
+      !options['measure-first'] && !options['edit-sample'] && !options['old-edit-sample'],
     'sample preparation requires --performance, --edit-sample-history, --prepare-edit-sample and a sealed base');
   }
-  assert(!options['edit-sample'] || options.performance && !options['measure-first'],
-    '--edit-sample requires performance acceptance');
+  assert(!(options['edit-sample'] || options['old-edit-sample']) || options.performance && !options['measure-first'],
+    'edit sample options require performance acceptance');
   assert(!options['measure-first'] || options.performance, '--measure-first requires --performance');
   assert(!options['require-reuse'] || options['measure-first'], '--require-reuse requires --measure-first');
   const syncGeneration = options['sync-generation'];
@@ -66,6 +68,10 @@ export async function runHarness(deps) {
     assert(options.performance && !options['measure-first'], '--sync-generation requires --performance without --measure-first');
     assert(['newest', 'old-pinned'].includes(syncGeneration), '--sync-generation must be newest or old-pinned');
   }
+  assert(!options['old-edit-sample'] || syncGeneration !== 'newest',
+    '--old-edit-sample requires performance acceptance with the old generation');
+  assert(syncGeneration !== 'old-pinned' || !(options['edit-sample'] && options['old-edit-sample']),
+    'provide one edit sample when measuring only the old generation');
   if (options['sealed-old-store']) {
     assert(options.performance && !sampleOutput && !options['measure-first'] && syncGeneration !== 'newest',
       '--sealed-old-store requires performance acceptance with the old generation');
@@ -163,8 +169,11 @@ export async function runHarness(deps) {
     return base;
   };
   const measureFirst = Boolean(options['measure-first']);
-  const performanceCommits = options.performance && !sampleOutput ? performanceRevisions(git, from, measureFirst, syncGeneration) : null;
-  const restored = options['sealed-store'] ? loadSealedBase(options['sealed-store'], from) : null;
+  const prepareOld = sampleOutput && syncGeneration === 'old-pinned';
+  const performanceCommits = options.performance && (!sampleOutput || prepareOld)
+    ? performanceRevisions(git, from, measureFirst, syncGeneration) : null;
+  const restored = options['sealed-store']
+    ? loadSealedBase(options['sealed-store'], prepareOld ? performanceCommits.old : from) : null;
   const restoredOld = options['sealed-old-store'] ? loadSealedBase(options['sealed-old-store'], performanceCommits.old) : null;
   const buildBase = (commit, label) => {
     const store = join(scratch, `store-${label}`);
@@ -247,7 +256,14 @@ export async function runHarness(deps) {
       if (sampleOutput) {
         return prepareEditSample({ ...ctx, compareSnapshot }, restored, sampleHistory, sampleOutput);
       }
-      const selectedEdits = loadPerformanceSample(repo, from, git, options['edit-sample']);
+      const selectedEdits = {};
+      if (syncGeneration !== 'old-pinned') {
+        selectedEdits.newest = loadPerformanceSample(repo, from, git, options['edit-sample']);
+      }
+      if (syncGeneration !== 'newest') {
+        const oldSample = options['old-edit-sample'] ?? (syncGeneration === 'old-pinned' ? options['edit-sample'] : undefined);
+        selectedEdits['old-pinned'] = loadPerformanceSample(repo, performanceCommits.old, git, oldSample);
+      }
       return runPerformance({ ...ctx, compareSnapshot, selectedEdits, measureFirst, syncGeneration, scenario: performanceCommits });
     }
     return runPerformance({ ...ctx, measureFirst, requireReuse: Boolean(options['require-reuse']), syncGeneration,
