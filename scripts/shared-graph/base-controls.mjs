@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { expectParses } from './acceptance.mjs';
 import { database, faultEnvironment, runFault, same } from './controls.mjs';
@@ -157,7 +158,10 @@ async function checkCollector(ctx, reader, collector, oldest, recent, current, o
     if (bypassLease) {
       assert.notEqual(read.status, 0, 'lease-check-off collector left the paused base readable');
       assert.equal(read.stdout.length, 0, 'lease-check-off read returned graph output');
-      assert.match(read.stderr.toString(), /unable to open database file/i);
+      const stderr = read.stderr.toString();
+      const baseUri = `${pathToFileURL(oldest.database).href}?`;
+      assert(stderr.split('\n').some(line => line.includes(baseUri) && /\bSQLITE_CANTOPEN\b/.test(line)),
+        `lease-check-off read did not report a failed SQLite open of ${baseUri}\n${stderr}`);
       cpSync(backup, oldest.dir, { recursive: true, errorOnExist: true, force: false });
       console.log('c-r5 control: bypassing the oldest lease let the collector remove it and the first SQLite open failed');
     } else {
