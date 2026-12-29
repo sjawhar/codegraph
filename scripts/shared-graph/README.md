@@ -79,30 +79,34 @@ historical control uses upstream 1.6.4 to reproduce the 24 missing edges and
   stdout bytes, stderr bytes and exit status with no normalization. It checks
   mode-specific `status --json` fields separately from logical counts and
   freshness. Run the sealed search command against the same archive.
-- `c-r3` checks actual parser-entry paths and measures unchanged `init` wall
-  time and writes for the scratch block device. A delegated Linux control
-  group v2 directory must allow child creation and migration and have `io`
-  enabled. The harness retains before/after `io.stat`; a measured positive
-  arm on the same device must validate write accounting.
+- `c-r3` checks parser-entry paths, unchanged `init` wall time and writes. In
+  this combined command it uses the scratch device's `io.stat`. The delegated
+  Linux control group must allow child creation and migration and have the
+  `io` controller enabled.
 - `c-r6` alternates which arm runs first, times five pairs per case, and uses
   the nearest-rank 95th percentile of shared/fresh ratios per command. It
   explains SQL prepared by the released read methods against the attached
   base, including a forced-scan control. The p95 limit is `1.5`.
 
-A cluster job without a delegated controller can use `--part graph` and obtain
-`c-r3` separately from an isolated build-container measurement. For delegated
-host verification without a new full base build, transfer the same candidate's
-closed A generation and newest pointer into a private store. Then run:
+Use `--part graph` in a Job without a delegated control group. For the
+separate startup and write check, install the matching sealed generation and
+its newest pointer into a private store. You need Python 3 for the Linux
+process measurements.
 
 ```sh
 "$bundle/node" scripts/test-shared-graph.mjs \
   --cli "$bundle/bin/codegraph" --scratch "$scratch" \
   --fixture full --repo "$local_clone" --from "$a" \
-  --part init --sealed-store "$sealed_store" --cgroup-parent "$delegated_cgroup"
+  --part init --sealed-store "$sealed_store" --control
 ```
 
-The write measurement uses cgroup I/O. Missing populations or instrumentation
-are `UNKNOWN`. Use `--part parity` for only the pinned pair's graph and read
+The process meter records both `wchar` and `write_bytes` after reaping init
+and its descendants. A detached 96 MiB writer must be counted, and an init
+with an extra 65 MiB write must exceed the 64 MiB limit. Missing measurements
+are `UNKNOWN`. You can use `--cgroup-parent "$delegated_cgroup"` in place of
+`--control` to measure delegated cgroup I/O.
+
+Use `--part parity` for only the pinned pair's graph and read
 comparisons, with the same `c-r2` controls, including interruption before base
 and overlay publication and a blocked write-ahead log checkpoint.
 
