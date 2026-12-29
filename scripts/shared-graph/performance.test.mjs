@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { isCheckFailure } from './check-failure.mjs';
 import { run } from './command.mjs';
 import { pinned } from './fixtures.mjs';
 import { runPerformance } from './performance.mjs';
@@ -176,13 +177,15 @@ test('c-r9 times one new edit on an overlay with 100 indexed differences', t => 
   const logs = [];
   t.mock.method(console, 'log', line => logs.push(line));
   let timingFailures = [];
+  let timingDiagnostics = [];
   try {
     runPerformance({ ...context, run: observe });
   } catch (error) {
     // The full-tree speed threshold can fail on this sparse fixture with correct trial wiring.
-    const medianFailure = /^newest (?:1|10|30|1 file over 100 differences): c-r9: shared median [\d.e+-]+s exceeds stock [\d.e+-]+s$/;
-    timingFailures = error.message.split('\n');
-    if (error.code !== 'ERR_ASSERTION' || !timingFailures.every(line => medianFailure.test(line))) throw error;
+    if (!isCheckFailure(error, 'SYNC_BUDGET') || error.check !== 'performance.sync-budget' || !error.detail.subject) throw error;
+    timingFailures = error.detail.subject.split('\n');
+    assert(timingFailures.every(failed => /^newest (?:1|10|30|1 file over 100 differences)$/.test(failed)));
+    timingDiagnostics = error.message.split('\n');
   }
 
   assert.equal(trials.length, 20, 'c-r9 must time five ordinary and five delayed pairs on an established 100-difference overlay');
@@ -211,13 +214,14 @@ test('c-r9 times one new edit on an overlay with 100 indexed differences', t => 
   const reports = caseReports(`c-r9 ${label}: `);
   const stockMedian = median(times.stock);
   const sharedMedian = median(times.shared);
-  const failure = timingFailures.filter(line => line.startsWith(`${label}: `));
+  const failure = timingFailures.filter(failed => failed === label);
   if (sharedMedian <= stockMedian) {
     assert.deepEqual(reports, [times, { stockMedian, sharedMedian }]);
     assert.deepEqual(failure, []);
   } else {
     assert.deepEqual(reports, [times]);
-    assert.deepEqual(failure, [`${label}: c-r9: shared median ${sharedMedian}s exceeds stock ${stockMedian}s`]);
+    assert.deepEqual(failure, [label]);
+    assert(timingDiagnostics.includes(`${label}: c-r9: shared median ${sharedMedian}s exceeds stock ${stockMedian}s`));
   }
   for (const { name, delay, seconds } of delayed) {
     assert.equal(delay, name === 'shared' ? Number(stockMedian.toFixed(6)) : null);

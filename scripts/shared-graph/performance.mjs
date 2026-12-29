@@ -434,7 +434,8 @@ export function runPerformance(ctx) {
         const delaySeconds = median(times.stock);
         const control = timeTrials(delaySeconds);
         console.log(`c-r9 ${label} measured delay control: ${JSON.stringify({ delaySeconds, ...control })}`);
-        expectCheckFailure(() => syncBudget(control.stock, control.shared), 'SYNC_BUDGET', { check: 'performance.sync-budget' });
+        expectCheckFailure(() => syncBudget(control.stock, control.shared),
+          'SYNC_BUDGET', { check: 'performance.sync-budget' });
         console.log(`c-r9 ${label}: measured added-stock-median control rejected`);
         if (priorCount) reset();
         thresholds.push([label, times]);
@@ -451,9 +452,10 @@ export function runPerformance(ctx) {
     try {
       console.log(`c-r9 ${label}: ${JSON.stringify(syncBudget(times.stock, times.shared, count))}`);
     } catch (error) {
-      if (!isCheckFailure(error, 'SYNC_BUDGET')) throw error;
-      failures.push(`${label}: ${error.message}`);
+      if (!isCheckFailure(error, 'SYNC_BUDGET') || error.check !== syncTiming.check) throw error;
+      failures.push({ label, message: error.message });
     }
   }
-  syncTiming.assert(failures.length === 0, {}, failures.join('\n'));
+  syncTiming.assert(failures.length === 0, { subject: failures.map(({ label }) => label).join('\n') },
+    failures.map(({ label, message }) => `${label}: ${message}`).join('\n'));
 }
