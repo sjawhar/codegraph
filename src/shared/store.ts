@@ -9,7 +9,7 @@ import { resolveParseTimeoutMs } from '../extraction/parse-budget';
 import { CodeGraphPackageVersion } from '../mcp/version';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import type { SharedCheckout } from './config';
-import { ownedEntry, missing } from './files';
+import { holdLock, ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
@@ -108,6 +108,17 @@ export function overlayPath(checkout: SharedCheckout): string {
   return path.join(getCodeGraphDir(checkout.root), overlayName);
 }
 
+export function overlayLeasePath(overlay: string): string {
+  return `${overlay}.lease`;
+}
+
+export function overlaySidecars(overlay: string): string[] {
+  return ['-wal', '-shm', '-journal'].map(suffix => overlay + suffix).filter(filename => {
+    try { ownedEntry(filename); return true; }
+    catch (error) { if (missing(error)) return false; throw error; }
+  });
+}
+
 export function refusalMarkerPath(overlay: string): string {
   return `${overlay}.refusal`;
 }
@@ -144,14 +155,40 @@ export function openSharedIndex(
   checkout: SharedCheckout,
   purpose: 'read' | 'verify' = 'read',
 ): { status: SharedIndex; connection: DatabaseConnection | null } {
+  const overlay = overlayPath(checkout);
+  let release: (() => void) | undefined;
+  const checkOverlay = () => {
+    if (!release) {
+      try { release = holdLock(overlayLeasePath(overlay), 'shared'); }
+      catch (error) { if (!missing(error)) throw error; }
+    }
+    overlaySidecars(overlay);
+  };
+  const unlock = () => {
+    const held = release;
+    release = undefined;
+    held?.();
+  };
+  let open = false;
+  try {
+    const result = inspectSharedIndex(checkout, purpose, overlay, checkOverlay, unlock);
+    open = result.connection !== null;
+    return result;
+  } finally { if (!open) unlock(); }
+}
+
+function inspectSharedIndex(
+  checkout: SharedCheckout, purpose: 'read' | 'verify', overlay: string,
+  checkOverlay: () => void, unlock: () => void,
+): { status: SharedIndex; connection: DatabaseConnection | null } {
   const { repoDir, store, repository: { repo } } = checkout;
   const status: SharedIndex = { mode: 'shared', repo, store, generation: null, differences: null, state: 'base-missing' };
-  const overlay = overlayPath(checkout);
   let saved: Map<string, string>;
   let marker: RefusalMarker | null;
   try {
     ownedEntry(path.dirname(overlay), true);
     ownedEntry(overlay);
+    checkOverlay();
     marker = readRefusalMarker(overlay);
     if (purpose === 'read' && marker) {
       status.generation = marker.generation;
@@ -193,7 +230,10 @@ export function openSharedIndex(
     status.state = 'needs-rebase';
     return { status, connection: null };
   }
-  const connection = DatabaseConnection.openShared(overlay, base, purpose);
+  // A legacy overlay can be migrated between the two opens. A writer
+  // installs the lease before publishing a WAL database at this path.
+  checkOverlay();
+  const connection = DatabaseConnection.openShared(overlay, base, purpose, unlock);
   try {
     const donor = metadata(connection, 'base');
     // Read overlay metadata again on the attached handle: a writer may have

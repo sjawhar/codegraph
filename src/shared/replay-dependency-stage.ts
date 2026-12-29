@@ -1,0 +1,146 @@
+import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
+import type { DependencyFeedPlan } from './replay-dependency-feed';
+import { baseRawRows, columns } from './replay-facts';
+import { EXTRACTION_RECEIPT, seedReplayExtraction } from './replay-extraction';
+import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
+import type { SharedCheckpoint } from './phases';
+
+export interface DependencyStage {
+  select(previous: NonNullable<DependencyFeedPlan['previous']>): void;
+  linked(): void;
+}
+
+export const DEPENDENCY_STAGE_EDGES = 'dependency_stage_edges';
+
+/** The staged connection stores changed extraction and newly linked rows only. */
+export function installDependencyStage(db: SqliteDatabase, files: readonly string[]): DependencyStage {
+  db.pragma('foreign_keys = OFF');
+  seedReplayExtraction(db);
+  const basalRawEdges = baseRawRows(db, 'edges');
+  requirePatch(!db.prepare('SELECT 1 FROM main.raw_unresolved_refs LIMIT 1').get() &&
+    !db.prepare('SELECT 1 FROM main.raw_object_members LIMIT 1').get() &&
+    !db.prepare("SELECT 1 FROM main.raw_edges WHERE kind <> 'contains' LIMIT 1").get(), 'changed-raw-reference-or-member-slots');
+  db.exec(`CREATE TEMP TABLE dependency_touched_file (path TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE TEMP TABLE dependency_touched_node (id TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE TEMP TABLE dependency_selected_ref (id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE dependency_old_attempt_edge (raw_id INTEGER, attempt INTEGER, id INTEGER,
+      PRIMARY KEY (raw_id, attempt)) WITHOUT ROWID;
+    CREATE TEMP TABLE dependency_withdrawn_edge (id INTEGER PRIMARY KEY);
+    CREATE TABLE main.mask_path (path TEXT PRIMARY KEY) WITHOUT ROWID;`);
+  const put = db.prepare('INSERT INTO temp.dependency_touched_file VALUES (?)');
+  const hasReceipt = db.prepare(`SELECT 1 FROM main.${EXTRACTION_RECEIPT} WHERE path = ?`);
+  for (const file of files) {
+    requirePatch(hasReceipt.get(file), 'missing-touched-extraction-receipt');
+    put.run(file);
+  }
+  db.exec(`INSERT INTO main.mask_path SELECT path FROM temp.dependency_touched_file;
+    INSERT OR IGNORE INTO temp.dependency_touched_node
+      SELECT n.id FROM temp.dependency_touched_file p CROSS JOIN base.nodes n INDEXED BY idx_nodes_file_path ON n.file_path = p.path;
+    INSERT OR IGNORE INTO temp.dependency_touched_node
+      SELECT n.id FROM temp.dependency_touched_file p CROSS JOIN prior_overlay.nodes n INDEXED BY idx_nodes_file_path ON n.file_path = p.path;
+    INSERT INTO main.files SELECT * FROM extracted.files;
+    INSERT INTO main.nodes SELECT * FROM extracted.nodes ORDER BY rowid;
+    INSERT INTO main.edges SELECT * FROM extracted.edges ORDER BY id;`);
+  for (const schema of ['base', 'prior_overlay']) {
+    requirePatch(!db.prepare(`SELECT 1 FROM temp.dependency_touched_node n
+      CROSS JOIN ${schema}.object_members o ON o.owner = n.id LIMIT 1`).get(), 'touched-predecessor-object-members');
+  }
+  // New rows must not use addresses currently occupied by retained producers.
+  const floor = db.prepare(`SELECT max(coalesce((SELECT max(id) FROM base.edges), 0),
+    coalesce((SELECT max(id) FROM prior_overlay.edges), 0),
+    coalesce((SELECT max(id) FROM main.edges), 0)) AS id`).get().id as number;
+  db.prepare('UPDATE main.edges SET id = id + ?').run(floor);
+  db.prepare("UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT coalesce(max(id), ?) FROM main.edges)) WHERE name = 'edges'").run(floor);
+  db.exec(`ALTER TABLE main.edges RENAME TO ${DEPENDENCY_STAGE_EDGES}`);
+  let linked = false;
+  registerReplayFunction(db, 'dependency_linked', () => Number(linked));
+  db.exec(`CREATE TEMP VIEW files AS
+      SELECT * FROM main.files UNION ALL SELECT f.* FROM prior_overlay.files f
+        WHERE NOT EXISTS (SELECT 1 FROM dependency_touched_file p WHERE p.path = f.path)
+      UNION ALL SELECT f.* FROM base.files f
+        WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path p WHERE p.path = f.path)
+          AND NOT EXISTS (SELECT 1 FROM dependency_touched_file p WHERE p.path = f.path);
+    CREATE TEMP VIEW nodes AS
+      SELECT rowid, * FROM main.nodes UNION ALL SELECT -n.rowid, n.* FROM prior_overlay.nodes n
+        WHERE NOT EXISTS (SELECT 1 FROM dependency_touched_file p WHERE p.path = n.file_path)
+      UNION ALL SELECT -n.rowid, n.* FROM base.nodes n
+        WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = n.id)
+          AND NOT EXISTS (SELECT 1 FROM dependency_touched_file p WHERE p.path = n.file_path);
+    CREATE TEMP VIEW object_members AS
+      SELECT o.* FROM prior_overlay.object_members o
+        WHERE NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = o.owner)
+      UNION ALL SELECT -o.id, o.owner, o.lines, o.names FROM base.object_members o
+        WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node n WHERE n.node_id = o.owner)
+          AND NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = o.owner);
+    CREATE TEMP VIEW dependency_old_edges AS
+      SELECT * FROM prior_overlay.edges UNION ALL
+      SELECT -e.id, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance FROM base.edges e
+        WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_edge m WHERE m.base_id = e.id)
+          AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.source)
+          AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.target);
+    CREATE TEMP VIEW dependency_raw_edges AS
+      SELECT id, ${PATCH_EDGE_FIELDS} FROM main.raw_edges
+      UNION ALL SELECT -r.id, ${edgeFields('r')} FROM prior_overlay.raw_edges r
+        WHERE NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = r.source)
+      UNION ALL SELECT -r.id, ${edgeFields('r')} FROM (${basalRawEdges}) r
+        WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node n WHERE n.node_id = r.source)
+          AND NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = r.source);
+    CREATE TEMP VIEW edges AS
+      SELECT * FROM dependency_raw_edges WHERE NOT dependency_linked()
+      UNION ALL SELECT * FROM main.${DEPENDENCY_STAGE_EDGES} WHERE dependency_linked()
+      UNION ALL SELECT e.* FROM dependency_old_edges e WHERE dependency_linked()
+        AND NOT EXISTS (SELECT 1 FROM dependency_withdrawn_edge w WHERE w.id = e.id);
+    CREATE TEMP TRIGGER dependency_insert_edge INSTEAD OF INSERT ON edges BEGIN
+      INSERT OR IGNORE INTO ${DEPENDENCY_STAGE_EDGES} (${PATCH_EDGE_FIELDS}) VALUES (NEW.source, NEW.target, NEW.kind, NEW.metadata,
+        NEW.line, NEW.col, NEW.provenance);
+    END;
+    CREATE TEMP VIEW unresolved_refs AS
+      SELECT * FROM main.unresolved_refs UNION ALL SELECT r.* FROM prior_overlay.unresolved_refs r
+        WHERE NOT EXISTS (SELECT 1 FROM dependency_selected_ref s WHERE s.id = r.id)
+      UNION ALL SELECT -r.id, r.from_node_id, r.reference_name, r.reference_kind, r.line, r.col, r.candidates,
+        r.file_path, r.language, r.status, r.name_tail FROM base.unresolved_refs r
+        WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_ref m WHERE m.base_id = r.id)
+          AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = r.from_node_id)
+          AND NOT EXISTS (SELECT 1 FROM dependency_selected_ref s WHERE s.id = r.id);`);
+  // Raw extraction owns these edges. An incident link outside the file is
+  // removed separately only if the dependency feed selects its producer.
+  const withdraw = db.prepare('INSERT OR IGNORE INTO temp.dependency_withdrawn_edge VALUES (?)');
+  const rawEdges = db.prepare(`SELECT id, target FROM dependency_old_edges WHERE source = ? AND kind = 'contains'`);
+  const touched = db.prepare('SELECT 1 FROM temp.dependency_touched_node WHERE id = ?');
+  for (const { id } of db.prepare('SELECT id FROM temp.dependency_touched_node').iterate()) {
+    for (const edge of rawEdges.iterate(id)) if (touched.get(edge.target)) withdraw.run(edge.id);
+  }
+  return {
+    select(previous) {
+      const putRef = db.prepare('INSERT INTO temp.dependency_selected_ref VALUES (?)');
+      const effective = db.prepare(`SELECT id FROM dependency_old_edges WHERE source = ? AND target = ? AND kind = ?
+        AND ifnull(line, -1) = ? AND ifnull(col, -1) = ?`);
+      const record = db.prepare('INSERT INTO temp.dependency_old_attempt_edge VALUES (?, ?, ?)');
+      for (const [id, producer] of previous) {
+        putRef.run(id);
+        for (const row of producer.attempts) {
+          const oldEdge = effective.get(row.source, row.target, row.kind, row.line ?? -1, row.column ?? -1);
+          requirePatch(oldEdge, 'missing-predecessor-attempt-edge');
+          requirePatch(withdraw.run(oldEdge.id).changes === 1, 'competing-predecessor-attempt-edge');
+          record.run(id, row.attempt, oldEdge.id);
+        }
+      }
+    },
+    linked() { linked = true; },
+  };
+}
+
+function edgeFields(alias: string): string {
+  return PATCH_EDGE_FIELDS.split(', ').map(field => `${alias}.${field}`).join(', ');
+}
+
+export function writeDependencySnapshot(db: SqliteDatabase, filename: string, phase: SharedCheckpoint): void {
+  db.prepare('ATTACH DATABASE ? AS checkpoint').run(filename);
+  try {
+    for (const table of ['files', 'nodes', 'edges', 'unresolved_refs']) {
+      const fields = columns(db, table === 'edges' ? DEPENDENCY_STAGE_EDGES : table).join(', ');
+      const pending = table === 'unresolved_refs' && (phase === 'raw' || phase === 'post-extract');
+      db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields} FROM ${pending ? 'base.raw_unresolved_refs' : `temp.${table}`}`);
+    }
+  } finally { db.exec('DETACH DATABASE checkpoint'); }
+}

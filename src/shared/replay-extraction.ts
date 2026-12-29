@@ -16,9 +16,9 @@ function hasProof(db: SqliteDatabase, schema: 'prior_overlay' | 'extracted'): bo
   return db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`).get(EXTRACTION_RECEIPT) !== undefined;
 }
 
-export function attachImmutablePriorOverlay(db: SqliteDatabase, overlayPath: string): void {
+export function attachPriorOverlay(db: SqliteDatabase, overlayPath: string): void {
   const url = pathToFileURL(overlayPath);
-  url.search = '?mode=ro&immutable=1';
+  url.search = '?mode=ro';
   db.prepare('ATTACH DATABASE ? AS prior_overlay').run(url.href);
 }
 
@@ -45,7 +45,7 @@ export function replayExtractionSelection(
   };
   if (!previousOverlayPath) return { onFileStored };
 
-  attachImmutablePriorOverlay(db, previousOverlayPath);
+  attachPriorOverlay(db, previousOverlayPath);
   let lookup: SqliteStatement;
   let copyFile: SqliteStatement;
   let copyFacts: SqliteStatement[];

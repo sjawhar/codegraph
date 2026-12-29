@@ -3,6 +3,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 
 export const SHARED_DIFFERENCES_KEY = 'shared_differences';
 export const SHARED_HAS_DELTA_KEY = 'shared_has_delta';
+export const OVERLAY_EDGE_ORDINAL = 'overlay_edge_ordinal';
 
 export function initializeMasks(db: SqliteDatabase): void {
   db.exec(`
@@ -77,6 +78,11 @@ export function attachBase(db: SqliteDatabase, basePath: string): number | null 
     `);
     return differences;
   }
+  const ordered = db.prepare('SELECT 1 FROM main.sqlite_schema WHERE type = ? AND name = ?').get('table', OVERLAY_EDGE_ORDINAL);
+  const overlayEdges = ordered
+    ? `SELECT coalesce(o.visible_id, m.id) AS id, m.source, m.target, m.kind, m.metadata, m.line, m.col, m.provenance
+       FROM main.edges m LEFT JOIN main.${OVERLAY_EDGE_ORDINAL} o ON o.edge_id = m.id`
+    : 'SELECT * FROM main.edges';
   db.exec(`
     CREATE TEMP VIEW files AS
       SELECT * FROM main.files UNION ALL
@@ -85,7 +91,7 @@ export function attachBase(db: SqliteDatabase, basePath: string): number | null 
       SELECT m.rowid AS rowid, m.* FROM main.nodes m UNION ALL
       SELECT -n.rowid AS rowid, n.* FROM base.nodes n WHERE NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = n.id);
     CREATE TEMP VIEW edges AS
-      SELECT * FROM main.edges UNION ALL
+      ${overlayEdges} UNION ALL
       SELECT -e.id, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance FROM base.edges e
       WHERE NOT EXISTS (SELECT 1 FROM main.mask_edge m WHERE m.base_id = e.id)
         AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.source)

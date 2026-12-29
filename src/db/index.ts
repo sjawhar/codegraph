@@ -35,9 +35,10 @@ const MMAP_SIZE_BYTES = 268435456;
  * on a writer, so this timeout only governs cross-process write contention
  * (e.g. the git-hook `codegraph sync` running while the MCP server writes).
  */
-function configureConnection(db: SqliteDatabase, readOnly = false): void {
+function configureConnection(db: SqliteDatabase, readOnly = false, pageSize?: number): void {
   db.pragma('busy_timeout = 5000');      // MUST be first — see above
   db.pragma('foreign_keys = ON');
+  if (pageSize !== undefined) db.pragma(`page_size = ${pageSize}`);
   if (!readOnly) db.pragma('journal_mode = WAL');       // node:sqlite supports WAL on every platform
   db.pragma('synchronous = NORMAL');     // safe with WAL mode
   db.pragma('cache_size = -64000');      // 64 MB page cache
@@ -112,7 +113,7 @@ export class DatabaseConnection {
    * falls back to LIKE + fuzzy matching (#1532).
    */
   readonly fts5Available: boolean;
-  private baseLease?: () => void;
+  private releaseSharedLocks?: () => void;
   private differenceCount: number | null = null;
 
   get sharedDifferenceCount(): number | null {
@@ -130,7 +131,7 @@ export class DatabaseConnection {
   /**
    * Initialize a new database at the given path
    */
-  static initialize(dbPath: string): DatabaseConnection {
+  static initialize(dbPath: string, options: { pageSize?: number } = {}): DatabaseConnection {
     // Ensure parent directory exists
     const dir = path.dirname(dbPath);
     if (!fs.existsSync(dir)) {
@@ -138,12 +139,12 @@ export class DatabaseConnection {
     }
 
     const { db, backend } = createDatabase(dbPath);
-    return withOpenFailures(db, dbPath, () => DatabaseConnection.initializeOn(db, backend, dbPath));
+    return withOpenFailures(db, dbPath, () => DatabaseConnection.initializeOn(db, backend, dbPath, options.pageSize));
   }
 
   /** The rest of {@link initialize}: configure the connection and create the schema. */
-  private static initializeOn(db: SqliteDatabase, backend: SqliteBackend, dbPath: string): DatabaseConnection {
-    configureConnection(db);
+  private static initializeOn(db: SqliteDatabase, backend: SqliteBackend, dbPath: string, pageSize?: number): DatabaseConnection {
+    configureConnection(db, false, pageSize);
 
     // Run schema initialization, splitting FTS5 from the rest so
     // codegraph still works when Node.js was built without FTS5 (#1532).
@@ -211,7 +212,9 @@ export class DatabaseConnection {
     return withOpenFailures(db, dbPath, () => DatabaseConnection.openOn(db, backend, dbPath, options));
   }
 
-  static openShared(overlayPath: string, basePath: string, purpose: 'read' | 'verify' = 'read'): DatabaseConnection {
+  static openShared(
+    overlayPath: string, basePath: string, purpose: 'read' | 'verify' = 'read', releaseOverlay?: () => void,
+  ): DatabaseConnection {
     const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
     try {
       ownedEntry(basePath);
@@ -220,8 +223,16 @@ export class DatabaseConnection {
       const { db, backend } = createDatabase(overlayPath, options);
       return withOpenFailures(db, overlayPath, () => {
         const connection = DatabaseConnection.openOn(db, backend, overlayPath, options);
+        if (db.pragma('main.journal_mode', { simple: true }) === 'wal') {
+          // BEGIN is deferred. Read main before attachBase chooses the views
+          // so those views and all subsequent queries use the same snapshot.
+          db.exec('BEGIN');
+          db.prepare('SELECT 1 FROM main.sqlite_schema LIMIT 1').get();
+        }
         connection.differenceCount = attachBase(db, basePath);
-        connection.baseLease = release;
+        connection.releaseSharedLocks = () => {
+          try { release(); } finally { releaseOverlay?.(); }
+        };
         return connection;
       });
     } catch (error) {
@@ -1006,8 +1017,8 @@ export class DatabaseConnection {
     try {
       this.db.close();
     } finally {
-      const release = this.baseLease;
-      this.baseLease = undefined;
+      const release = this.releaseSharedLocks;
+      this.releaseSharedLocks = undefined;
       release?.();
     }
   }

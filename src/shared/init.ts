@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseConnection } from '../db';
-import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
+import { backupDatabase, canBackupDatabase, createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
 import { ReferenceResolver } from '../resolution';
 import { getCodeGraphDir, isCodeGraphDataDir, makeGitignoreLocalOnly } from '../directory';
@@ -9,14 +9,15 @@ import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY,
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
-import { prepareOverlayInputReceipt } from './overlay-input-receipt';
+import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { startSharedPhase } from './phases';
 import { replayOverlay, verifyReplayWitnesses } from './replay';
+import { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { engineId, generationDirectory, openSharedIndex, META, newest, overlayPath, readFailure, readManifest,
-  readRefusalMarker, refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
+import { engineId, generationDirectory, openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars,
+  readFailure, readManifest, readRefusalMarker, refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
 import type { InputWitness } from './witnesses';
 
 const STAGING_OWNER = '.shared-overlay-staging';
@@ -112,14 +113,71 @@ function prepareOverlay(checkout: SharedCheckout, generation: string, base: stri
   return { manifest, delta, differences, replay };
 }
 
+interface PriorOverlay {
+  db: SqliteDatabase;
+  hasDelta: boolean;
+  walPageSize?: number;
+}
+
+function writePublication(
+  db: SqliteDatabase, prepared: PreparedOverlay, receipt: OverlayInputReceipt | false, publication?: PatchPublication,
+): void {
+  const { manifest, differences } = prepared;
+  const identity = db.prepare('SELECT key, value FROM base.project_metadata WHERE key IN (?, ?, ?)')
+    .all(META.repo, META.generation, META.engine);
+  const meta = new Map(identity.map(({ key, value }) => [key, value]));
+  if (meta.get(META.repo) !== manifest.repo || meta.get(META.generation) !== manifest.generation ||
+      meta.get(META.engine) !== engineId) {
+    throw new SharedIndexError('incompatible', 'Base database does not match its manifest');
+  }
+  if (!receipt) {
+    db.prepare('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata WHERE key <> ?')
+      .run(GO_FUNC_FIELD_PROPOSALS_KEY);
+  }
+  const put = db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?,?,?)');
+  const now = Date.now();
+  let metadataWritten = 0;
+  for (const { key, value } of identity) metadataWritten += put.run(key, value, now).changes;
+  metadataWritten += put.run(META.differences, String(differences), now).changes;
+  metadataWritten += db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(META.refusal).changes;
+  if (receipt) {
+    if (!publication) verifyOverlayReferences(db);
+    metadataWritten += put.run(SHARED_HAS_DELTA_KEY, '1', now).changes;
+    const written = receipt.publish(db, publication !== undefined);
+    if (publication) {
+      const metadata = publication.work.tables.project_metadata ??= { read: 0, copied: 0, written: 0 };
+      metadata.read += identity.length;
+      metadata.written += metadataWritten + written.metadataWritten;
+      publication.work.tables.overlay_input_receipt = {
+        read: receipt.discovery?.priorRowsRead ?? 0, copied: 0, written: written.receiptWritten,
+      };
+    }
+  }
+}
+
+function verifyPublicationInputs(
+  root: string, delta: CheckoutDelta, replayPaths?: readonly string[],
+): void {
+  const stop = startSharedPhase('hashing');
+  const current = snapshot(root);
+  const changed = firstDifferentInput(delta.snapshot.inputs, current.inputs);
+  stop();
+  if (changed !== undefined) throw new Error(`Checkout changed during overlay build: ${changed}`);
+  if (replayPaths && (replayPaths.length !== current.sourcePaths.length ||
+      replayPaths.some((file, index) => file !== current.sourcePaths[index]))) {
+    throw new Error('Checkout changed during overlay build: source discovery order');
+  }
+}
+
 async function publishOverlay(
   checkout: SharedCheckout, overlay: string, base: string, prepared: PreparedOverlay,
-  prior?: { path: string; db: SqliteDatabase },
+  prior?: PriorOverlay,
   sparsePublicationFallback?: string,
 ): Promise<void> {
-  const { manifest, delta, differences, replay } = prepared;
+  const { manifest, delta, replay } = prepared;
   const stopDiscovery = startSharedPhase('overlay-input-discovery');
-  const receipt = replay && prepareOverlayInputReceipt(manifest.extractionInputs, delta.snapshot.inputs, prior?.db);
+  const donor = prior?.hasDelta && sparsePublicationFallback === undefined ? prior.db : undefined;
+  const receipt = replay && prepareOverlayInputReceipt(manifest.extractionInputs, delta.snapshot.inputs, donor);
   if (receipt) stopDiscovery(undefined, {
     baseInputs: manifest.extractionInputs.length,
     verifiedInputs: delta.snapshot.inputs.length,
@@ -143,7 +201,8 @@ async function publishOverlay(
         checkoutRoot: checkout.root, baseDbPath: base, added: delta.added, changed: delta.changed,
         deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
         reuseSourceScan: true,
-        previousOverlayPath: prior?.path,
+        previousOverlayPath: prior?.hasDelta ? overlay : undefined,
+        publicationPageSize: prior?.walPageSize,
         discovery: receipt.discovery,
         onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
         ...(sparsePublicationFallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback }),
@@ -154,63 +213,64 @@ async function publishOverlay(
       publication = result.publication;
     }
     const stop = startSharedPhase('publication');
-    const connection = replay ? null : DatabaseConnection.initialize(stagedDb);
+    const patch = publication;
+    if (patch?.apply) {
+      const apply = patch.apply.bind(patch);
+      if (prior?.walPageSize === undefined || !receipt || !receipt.discovery || !witnesses) {
+        throw new UnprovedOverlayPatch('missing-wal-transport');
+      }
+      // Release our own pinned read snapshot before writing. The connection
+      // still holds its base and overlay leases until syncLocked closes it.
+      prior.db.close();
+      overlaySidecars(overlay);
+      const { db } = createDatabase(overlay);
+      try {
+        db.pragma('busy_timeout = 5000');
+        db.pragma('synchronous = FULL');
+        // Overlay edges may refer to nodes in the attached base.
+        db.pragma('foreign_keys = OFF');
+        attachBase(db, base);
+        db.transaction(() => {
+          apply(db);
+          writePublication(db, prepared, receipt, patch);
+          stop();
+          verifyPublicationInputs(checkout.root, delta, replayPaths);
+          patch.validate(db);
+          verifyReplayWitnesses(checkout.root, db, witnesses, patch.queries?.(db));
+        }, { immediate: true })();
+      } finally { db.close(); }
+      clearRefusalMarker(overlay);
+      return;
+    }
+
+    let publishWal = false;
+    const connection = replay ? null : DatabaseConnection.initialize(stagedDb, { pageSize: prior?.walPageSize });
     const db = connection?.getDb() ?? createDatabase(stagedDb).db;
     try {
       if (!replay) initializeMasks(db);
       attachImmutableBase(db, base);
-      const identity = db.prepare('SELECT key, value FROM base.project_metadata WHERE key IN (?, ?, ?)')
-        .all(META.repo, META.generation, META.engine);
-      const meta = new Map(identity.map(({ key, value }) => [key, value]));
-      if (meta.get(META.repo) !== manifest.repo || meta.get(META.generation) !== manifest.generation ||
-          meta.get(META.engine) !== engineId) {
-        throw new SharedIndexError('incompatible', 'Base database does not match its manifest');
-      }
-      db.transaction(() => {
-        if (!replay) {
-          db.prepare('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata WHERE key <> ?')
-            .run(GO_FUNC_FIELD_PROPOSALS_KEY);
-        }
-        const put = db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?,?,?)');
-        const now = Date.now();
-        let metadataWritten = 0;
-        for (const { key, value } of identity) metadataWritten += put.run(key, value, now).changes;
-        metadataWritten += put.run(META.differences, String(differences), now).changes;
-        if (receipt) {
-          if (!publication) verifyOverlayReferences(db);
-          metadataWritten += put.run(SHARED_HAS_DELTA_KEY, '1', now).changes;
-          const written = receipt.publish(db, publication !== undefined);
-          if (publication) {
-            const metadata = publication.work.tables.project_metadata ??= { read: 0, copied: 0, written: 0 };
-            metadata.read += identity.length;
-            metadata.written += metadataWritten + written.metadataWritten;
-            publication.work.tables.overlay_input_receipt = {
-              read: receipt.discovery?.priorRowsRead ?? 0, copied: 0, written: written.receiptWritten,
-            };
-          }
-        }
-      })();
+      db.transaction(() => writePublication(db, prepared, receipt, publication))();
       db.exec('DETACH DATABASE base');
       const walBytes = fs.statSync(`${stagedDb}-wal`, { throwIfNoEntry: false })?.size ?? 0;
       const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
       if (checkpoint?.busy !== 0) throw new Error('Could not checkpoint the private overlay');
       const journal = db.prepare('PRAGMA journal_mode = DELETE').get();
       if (journal?.journal_mode !== 'delete') throw new Error('Could not seal the private overlay');
+      if (prior?.walPageSize !== undefined) {
+        if (db.pragma('main.page_size', { simple: true }) !== prior.walPageSize) {
+          throw new Error('The private overlay page size differs from the live WAL database');
+        }
+      } else if (canBackupDatabase()) {
+        publishWal = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?")
+          .get(DEPENDENCY_COVERAGE) !== undefined;
+      }
       stop({ peakStagingBytes: fs.statSync(stagedDb).size, peakWalBytes: walBytes });
     } finally {
       if (connection) connection.close();
       else db.close();
     }
 
-    const stopHash = startSharedPhase('hashing');
-    const current = snapshot(checkout.root);
-    const changed = firstDifferentInput(delta.snapshot.inputs, current.inputs);
-    stopHash();
-    if (changed !== undefined) throw new Error(`Checkout changed during overlay build: ${changed}`);
-    if (replayPaths && (replayPaths.length !== current.sourcePaths.length ||
-        replayPaths.some((file, index) => file !== current.sourcePaths[index]))) {
-      throw new Error('Checkout changed during overlay build: source discovery order');
-    }
+    verifyPublicationInputs(checkout.root, delta, replayPaths);
     if (witnesses) {
       const { db: candidate } = createDatabase(stagedDb, { readOnly: true });
       try {
@@ -221,13 +281,23 @@ async function publishOverlay(
     } else {
       verifyBaseWitnesses(checkout.root, base, manifest);
     }
-    fsyncPath(stagedDb);
-    if (!hasOverlay(overlay)) {
-      const orphan = overlayJournal(overlay);
-      if (orphan) fs.unlinkSync(orphan);
+    if (publishWal) {
+      const { db } = createDatabase(stagedDb);
+      try {
+        if (db.prepare('PRAGMA main.journal_mode = WAL').get()?.journal_mode !== 'wal') {
+          throw new Error('Could not enable WAL on the private overlay');
+        }
+      } finally { db.close(); }
     }
-    fs.renameSync(stagedDb, overlay);
-    fsyncPath(local);
+    fsyncPath(stagedDb);
+    if (prior?.walPageSize !== undefined) {
+      prior.db.close();
+      ownedEntry(overlay);
+      overlaySidecars(overlay);
+      await backupDatabase(stagedDb, overlay);
+    } else {
+      publishPrivateOverlay(stagedDb, overlay, publishWal);
+    }
     clearRefusalMarker(overlay);
     return;
   } catch (error) {
@@ -236,6 +306,30 @@ async function publishOverlay(
     failedPatch = error.message;
   } finally { fs.rmSync(staged, { recursive: true, force: true }); }
   return publishOverlay(checkout, overlay, base, prepared, prior, failedPatch);
+}
+
+function publishPrivateOverlay(stagedDb: string, overlay: string, wal: boolean): void {
+  if (overlaySidecars(stagedDb).length) throw new Error('Private overlay still has SQLite sidecars');
+  if (hasOverlay(overlay)) {
+    if (overlaySidecars(overlay).length) throw new Error('Cannot replace a sealed overlay with live SQLite sidecars');
+    if (wal) {
+      const lease = overlayLeasePath(overlay);
+      try { ownedEntry(lease); }
+      catch (error) { if (!missing(error)) throw error; holdLock(lease, 'exclusive')(); }
+    }
+    fs.renameSync(stagedDb, overlay);
+    fsyncPath(path.dirname(overlay));
+    return;
+  }
+
+  // A stopped refusal writer may have unlinked the old database while a
+  // reader still held it. Reuse the pathname after those readers close.
+  const release = holdLock(overlayLeasePath(overlay), 'try-exclusive');
+  try {
+    for (const sidecar of overlaySidecars(overlay)) fs.unlinkSync(sidecar);
+    fs.renameSync(stagedDb, overlay);
+    fsyncPath(path.dirname(overlay));
+  } finally { release(); }
 }
 
 export async function syncShared(checkout: SharedCheckout): Promise<string> {
@@ -280,26 +374,20 @@ function holdCheckoutLock(overlay: string): () => void {
   }
 }
 
-function overlayJournal(overlay: string): string | undefined {
-  const filename = `${overlay}-journal`;
-  try {
-    ownedEntry(filename);
-    return filename;
-  } catch (error) {
-    if (missing(error)) return undefined;
-    throw error;
-  }
-}
-
 function removeOverlay(overlay: string): void {
-  fs.unlinkSync(overlay);
-  const journal = overlayJournal(overlay);
-  if (journal) fs.unlinkSync(journal);
-  fsyncPath(path.dirname(overlay));
+  const release = holdLock(overlayLeasePath(overlay), 'try-exclusive');
+  try {
+    const sidecars = overlaySidecars(overlay);
+    fs.unlinkSync(overlay);
+    for (const sidecar of sidecars) {
+      try { fs.unlinkSync(sidecar); } catch (error) { if (!missing(error)) throw error; }
+    }
+    fsyncPath(path.dirname(overlay));
+  } finally { release(); }
 }
 
 async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<string> {
-  if (overlayJournal(overlay) && hasOverlay(overlay)) {
+  if (overlaySidecars(overlay).includes(`${overlay}-journal`) && hasOverlay(overlay)) {
     // A killed refusal transaction can leave SQLite needing a rollback.
     // Recover with the checkout writer lock before opening the pair read-only.
     const { db } = createDatabase(overlay);
@@ -319,10 +407,13 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
   try {
     try {
       const prepared = prepareOverlay(checkout, generation, base, connection);
-      const hasDelta = connection.getDb().prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
+      const db = connection.getDb();
+      const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
         .get(SHARED_HAS_DELTA_KEY) !== undefined;
       if (prepared.replay || hasDelta) {
-        await publishOverlay(checkout, overlay, base, prepared, hasDelta ? { path: overlay, db: connection.getDb() } : undefined);
+        const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'
+          ? db.pragma('main.page_size', { simple: true }) as number : undefined;
+        await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize });
         return generation;
       }
     } finally { connection.close(); }
@@ -354,7 +445,9 @@ function persistRefusal(checkout: SharedCheckout, overlay: string, generation: s
     atomicWrite(refusalMarkerPath(overlay), JSON.stringify({ generation, head, reason }));
   } catch (markerError) {
     try {
-      removeOverlay(overlay);
+      // Stop new readers. Leave SQLite sidecars for any held snapshot.
+      fs.unlinkSync(overlay);
+      fsyncPath(path.dirname(overlay));
     } catch (unlinkError) {
       const detail = sqliteError ? `${String(sqliteError)}; ` : '';
       throw new SharedIndexError('needs-rebase',

@@ -8,10 +8,10 @@ import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
 import type { Language } from '../types';
-import { attachImmutableBase } from './attachment';
+import { attachImmutableBase, OVERLAY_EDGE_ORDINAL } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
-import { attachImmutablePriorOverlay, replayExtractionSelection } from './replay-extraction';
+import { attachPriorOverlay, replayExtractionSelection } from './replay-extraction';
 import { sealReplay, seedReplay, snapshotReplay } from './replay-sparse';
 import { authorizedSourceScan, digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapshot';
 import { SharedIndexError } from './store';
@@ -31,6 +31,8 @@ import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } fro
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
+import { DEPENDENCY_BATCH_DELTA, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+import { tryDependencyPatch } from './replay-dependency-patch';
 
 class UnprovedDependencyReplay extends Error {}
 
@@ -45,6 +47,7 @@ export interface ReplayOverlayOptions {
   reuseSourceScan?: boolean;
   /** The published overlay on this base, under the checkout lock and base lease. */
   previousOverlayPath?: string;
+  publicationPageSize?: number;
   discovery?: PriorInputDiscovery;
   onlyAddedInputs?: boolean;
   onParse?: (file: string) => void;
@@ -102,6 +105,8 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   if (patch && 'replay' in patch) return patch.replay;
   const sparsePublicationFallback = patch?.fallback ?? options.sparsePublicationFallback;
   try {
+    const dependencyPatch = await tryDependencyPatch(options);
+    if (dependencyPatch) return dependencyPatch;
     return await buildReplayOverlay(options, { sparsePublicationFallback });
   } catch (error) {
     const dependencyFallback = error instanceof UnprovedDependencyReplay || error instanceof UnprovedDependencyFeed;
@@ -123,7 +128,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
   const directory = fs.mkdtempSync(path.join(workArea, '.replay-'));
   const stageDbPath = path.join(directory, 'stage.db');
   const extractedPath = path.join(directory, 'extracted.db');
-  const connection = DatabaseConnection.initialize(stageDbPath);
+  const connection = DatabaseConnection.initialize(stageDbPath, { pageSize: options.publicationPageSize });
   const db = connection.getDb();
   let verificationError: unknown;
   const snapshotsWritten: string[] = [];
@@ -226,7 +231,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     let dependencyFeed: DependencyFeedPlan | undefined;
     const admit = (group: Parameters<typeof admitReplayReferenceGroup>[1]) => admitReplayReferenceGroup(logicalDb, group);
     if (work.grouped && (options.discovery || hasPrior)) {
-      if (hasPrior) attachImmutablePriorOverlay(db, options.previousOverlayPath!);
+      if (hasPrior) attachPriorOverlay(db, options.previousOverlayPath!);
       try {
         const discovery = options.discovery;
         const priorCovered = hasPrior && db.prepare('SELECT 1 FROM prior_overlay.sqlite_schema WHERE name = ?')
@@ -415,9 +420,9 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
       const tables = ['resolution_reference_producers', 'resolution_edge_attempts', 'raw_files', 'raw_nodes',
         'raw_unresolved_refs', EXTRACTION_RECEIPT];
       if (covered) {
-        db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (version INTEGER PRIMARY KEY);
-          INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1);`);
-        tables.push(DEPENDENCY_COVERAGE);
+        sealInitialOverlayDependencySchedule(db, scanned);
+        tables.push(DEPENDENCY_COVERAGE, DEPENDENCY_BATCH_DELTA, OVERLAY_EDGE_ORDINAL, 'raw_edges', 'raw_object_members', 'edges',
+          'files', 'nodes', 'mask_node', 'mask_path', 'mask_edge', 'mask_ref', 'unresolved_refs');
       }
       if (dependencyFeed) tables.push(DEPENDENCY_COVERAGE);
       dependencyCapture.seal(tables);

@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { OVERLAY_EDGE_ORDINAL } from './attachment';
 import { PREREQUISITE_REFERENCES } from './replay-facts';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 
@@ -6,6 +8,47 @@ export const DEPENDENCY_SCHEDULE = 'resolution_dependency_schedule';
 export const DEPENDENCY_BATCHES = 'resolution_dependency_batches';
 export const DEPENDENCY_FILES = 'resolution_dependency_files';
 export const DEPENDENCY_COVERAGE = 'resolution_dependency_schedule_coverage';
+export const DEPENDENCY_BATCH_DELTA = 'resolution_dependency_batch_delta';
+
+export function dependencySourceOrder(paths: readonly string[]): string {
+  return createHash('sha256').update(JSON.stringify(paths)).digest('hex');
+}
+
+/** Summarize the first full overlay replay once, before any keyed updates. */
+export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: readonly string[]): void {
+  db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (
+      version INTEGER PRIMARY KEY, source_order TEXT NOT NULL, edge_closure INTEGER NOT NULL
+    );
+    CREATE TABLE main.${DEPENDENCY_BATCH_DELTA} (
+      batch INTEGER PRIMARY KEY, failed INTEGER NOT NULL
+    );
+    CREATE TABLE main.${OVERLAY_EDGE_ORDINAL} (
+      edge_id INTEGER PRIMARY KEY, visible_id INTEGER NOT NULL UNIQUE CHECK (visible_id < 0)
+    );
+    INSERT INTO main.${DEPENDENCY_BATCH_DELTA}
+      SELECT p.batch, sum((p.outcome = 'failed') - (b.outcome = 'failed'))
+      FROM main.resolution_reference_producers p
+      CROSS JOIN base.resolution_reference_producers b ON b.raw_id = p.raw_id
+      GROUP BY p.batch HAVING sum((p.outcome = 'failed') - (b.outcome = 'failed')) <> 0;
+    CREATE INDEX main.dependency_overlay_raw_edge_kind ON raw_edges(kind);
+    CREATE INDEX main.dependency_overlay_raw_edge_source ON raw_edges(source);
+    CREATE INDEX main.dependency_overlay_attempt_schedule ON resolution_edge_attempts(phase, batch, raw_id, attempt);
+    CREATE INDEX main.dependency_overlay_attempt_visibility ON resolution_edge_attempts(kind)
+      WHERE kind IN ('extends', 'implements');`);
+  const extraBaseEdges = db.prepare(`SELECT 1 FROM base.raw_edge_other_final f
+    WHERE NOT EXISTS (SELECT 1 FROM base.resolution_edge_admission a INDEXED BY resolution_admission_edge
+      WHERE a.edge_id = f.id AND a.uses_final_edge = 1) LIMIT 1`).get();
+  const same = (alias: string) => `e.source = ${alias}.source AND e.target = ${alias}.target
+    AND e.kind = ${alias}.kind AND ifnull(e.line, -1) = ifnull(${alias}.line, -1)
+    AND ifnull(e.col, -1) = ifnull(${alias}.col, -1)
+    AND e.metadata IS ${alias}.metadata AND e.provenance IS ${alias}.provenance`;
+  const extraOverlayEdges = db.prepare(`SELECT 1 FROM main.edges e
+    WHERE NOT EXISTS (SELECT 1 FROM main.raw_edges r WHERE ${same('r')})
+      AND NOT EXISTS (SELECT 1 FROM main.resolution_edge_attempts a WHERE ${same('a')})
+      AND NOT EXISTS (SELECT 1 FROM base.edges b WHERE ${same('b')}) LIMIT 1`).get();
+  db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1, ?, ?)`)
+    .run(dependencySourceOrder(paths), Number(!extraBaseEdges && !extraOverlayEdges));
+}
 
 /** A change to these edges can change what a later batch reads. */
 export function affectsResolutionVisibility(kind: string): boolean {

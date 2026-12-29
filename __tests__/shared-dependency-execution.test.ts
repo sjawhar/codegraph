@@ -10,7 +10,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
-import { generationDirectory, openSharedIndex, SharedIndexError } from '../src/shared/store';
+import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
 
 const repo = 'github.com/example/dependency-execution';
 const readerPath = 'reader.py';
@@ -38,7 +38,7 @@ function write(root: string, file: string, source: string): void {
   fs.writeFileSync(path.join(root, file), source);
 }
 
-async function fixture(background: number, mockless = false) {
+async function fixture(background: number, mockless = false, additional: Record<string, string> = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-dependency-execution-'));
   directories.push(directory);
   const root = path.join(directory, 'checkout');
@@ -64,6 +64,10 @@ async function fixture(background: number, mockless = false) {
   write(root, 'go.mod', 'module example.com/background\n\ngo 1.22\n');
   for (let i = 0; i < background; i++) {
     write(root, `background${i}.go`, `package background\nfunc background${i}() { unrelatedTarget${i}() }\n`);
+  }
+  for (const [file, source] of Object.entries(additional)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    write(root, file, source);
   }
   git(root, ['add', '.']);
   git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
@@ -181,6 +185,7 @@ async function observeSync(checkout: SharedCheckout) {
 
 async function runIntact(background: number) {
   const { checkout, generation, directory } = await fixture(background);
+  const previousFile = fs.statSync(overlayPath(checkout), { bigint: true });
   const prior = openPublished(checkout, generation);
   const held = CodeGraph.openSync(checkout.root, { readOnly: true });
   try {
@@ -216,6 +221,10 @@ async function runIntact(background: number) {
     const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
     if (measured.outcome.kind === 'refused') throw measured.outcome.error;
     expect(measured.outcome.generation).toBe(generation);
+    const publishedFile = fs.statSync(overlayPath(checkout), { bigint: true });
+    expect([publishedFile.dev, publishedFile.ino], 'the growing overlay stays in the same database').toEqual([
+      previousFile.dev, previousFile.ino,
+    ]);
     expect(workerCalls(held)).toEqual([]);
     expect(readerFailures(db)).toEqual([{ name: callName, status: 'failed' }]);
     const latest = openPublished(checkout, generation);
@@ -227,8 +236,11 @@ async function runIntact(background: number) {
     } finally { worker.close(); latest.close(); }
     expect(measured.runs).toHaveLength(1);
     const { result, inputs, discoveredChanges } = measured.runs[0]!;
+    expect(result.publication?.apply).toBeTypeOf('function');
+    expect(result.publication?.work).toMatchObject({ clone: 'in-place', donorBytes: 0 });
     return {
       baseReferences, overlayProducers, work: dependencyExecution(result), attempts: measured.attempts,
+      edgeWrites: result.publication?.work.tables.edges?.written,
       selection: result.replayWork.dependencySelection,
       baseline: { rawVisits: result.replayWork.rawReferencesVisited, exactAttempts: result.referenceReuse.resolved },
       paths: { inputs, enumerated: result.sourcePaths.length, discoveredChanges },
@@ -253,6 +265,52 @@ test.runIf(process.platform === 'linux')('Python dependency execution stays keye
     expect(attempts.some(attempt => attempt.path?.endsWith('.go'))).toBe(false);
   }
   expect(large.work, evidence).toEqual(small.work);
+  expect(small.edgeWrites).toBeGreaterThan(0);
+  expect(large.edgeWrites, evidence).toEqual(small.edgeWrites);
+});
+
+test.runIf(process.platform === 'linux')('does not publish a stage that could not retarget a parameter flow', async () => {
+  const { checkout, generation } = await fixture(4, false, {
+    'lib/reference.rb': `class Reference
+  def add_to(table)
+    table.column(:a)
+  end
+end
+`,
+    'lib/tables.rb': `class TableDefinition
+  def references(name)
+    Reference.new.add_to(self)
+  end
+
+  def column(name)
+    name
+  end
+end
+`,
+    'lib/guess.rb': `class Table
+  def column(name)
+    name
+  end
+end
+`,
+    'lib/mention.rb': "NOTE = 'add_to'\n",
+  });
+  const targets = (db: SqliteDatabase) => db.prepare(`SELECT target.qualified_name AS name FROM edges e
+    JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+    WHERE e.kind = 'calls' AND source.qualified_name = 'Reference::add_to'`).all();
+  const previous = openPublished(checkout, generation);
+  try {
+    expect(targets(previous.getDb())).toEqual([{ name: 'Table::column' }]);
+    write(checkout.root, 'lib/mention.rb', "NOTE = 'unrelated'\n");
+    const measured = await observeSync(checkout);
+    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    const latest = openPublished(checkout, generation);
+    try { expect(targets(latest.getDb())).toEqual([{ name: 'TableDefinition::column' }]); }
+    finally { latest.close(); }
+    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({
+      route: 'fallback', reason: 'unsupported-derived-reference-mutation',
+    });
+  } finally { previous.close(); }
 });
 
 function deleteEmptyPosting(base: string): void {

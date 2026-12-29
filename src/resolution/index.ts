@@ -632,6 +632,7 @@ export class ReferenceResolver {
     producer: (ref: UnresolvedRef) => number | undefined;
     outcomes: ReplayDependencyOutcomes;
     exact: () => boolean;
+    rejectDerivedReplay?: (phase: 'synthesis' | 'parameter-flow', error: unknown) => never;
   };
   private dependencyContext?: { capture: ResolutionDependencyCapture; context: ResolutionContext };
   private dependencyViews = new WeakMap<ResolutionContext, ResolutionContext>();
@@ -4127,7 +4128,8 @@ export class ReferenceResolver {
         buildDeferredIndexes,
         this.goFuncFieldSynthesis
       );
-    } catch {
+    } catch (error) {
+      this.referenceDependencies?.rejectDerivedReplay?.('synthesis', error);
       // synthesis is additive and optional; ignore failures
     }
     synthesis?.();
@@ -4170,6 +4172,9 @@ export class ReferenceResolver {
     try {
       const flows = this.queries.parameterFlows;
       for (const { retarget, drop, restore, stats, language, record } of await planParameterFlows(this.queries, this.context, change)) {
+        if (this.referenceDependencies?.rejectDerivedReplay && retarget.length + drop.length + restore.length > 0) {
+          throw new Error('Resolved parameter flow requires rewriting references');
+        }
         flows.retargetCalls(
           retarget.flatMap((r) => (r.edgeId === undefined ? [] : [r.edgeId])),
           retarget.flatMap((r) => (r.rowId === undefined ? [] : [r.rowId])),
@@ -4191,6 +4196,7 @@ export class ReferenceResolver {
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] parameter-flow: ${Date.now() - t0}ms ${JSON.stringify(stats)}`);
       }
     } catch (error) {
+      this.referenceDependencies?.rejectDerivedReplay?.('parameter-flow', error);
       logDebug('Parameter flows failed', { error: String(error) });
     }
     return changed;

@@ -5,7 +5,7 @@ import { EXTRACTION_RECEIPT } from './replay-extraction';
 
 export interface SparsePublicationWork {
   donorBytes: number;
-  clone: 'copy';
+  clone: 'copy' | 'in-place';
   source: { verifiedReads: number; verifiedBytes: number; predecessorInputs: number; filePathVisits: number; witnesses: number };
   tables: Record<string, { read: number; copied: number; written: number }>;
 }
@@ -16,8 +16,8 @@ export function requirePatch(proven: unknown, reason: string): asserts proven {
   if (!proven) throw new UnprovedOverlayPatch(reason);
 }
 
-export function patchWork(donorBytes: number): SparsePublicationWork {
-  return { donorBytes, clone: 'copy',
+export function patchWork(donorBytes: number, clone: SparsePublicationWork['clone'] = 'copy'): SparsePublicationWork {
+  return { donorBytes, clone,
     source: { verifiedReads: 0, verifiedBytes: 0, predecessorInputs: 0, filePathVisits: 0, witnesses: 0 }, tables: {} };
 }
 

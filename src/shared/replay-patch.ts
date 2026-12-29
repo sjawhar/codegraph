@@ -18,7 +18,7 @@ import { OverlayReferenceCapture } from './overlay-reference-dependencies';
 import { ReferenceWitnesses } from './reference-witnesses';
 import { admitSourceReads, type OverlayReplay, type ReplayOverlayOptions } from './replay';
 import { planAffectedExecution } from './replay-affected-references';
-import { attachImmutablePriorOverlay, EXTRACTION_RECEIPT, replayExtractionSelection } from './replay-extraction';
+import { attachPriorOverlay, EXTRACTION_RECEIPT, replayExtractionSelection } from './replay-extraction';
 import { createReplayWork } from './replay-facts';
 import { observePatchedPhases } from './replay-patch-phases';
 import {
@@ -34,6 +34,7 @@ export type { SparsePublicationWork } from './replay-patch-storage';
 
 export interface PatchPublication {
   kind: 'patched';
+  apply?(db: SqliteDatabase): void;
   validate(db: SqliteDatabase): void;
   discardSnapshots(): void;
   queries?(db: SqliteDatabase): QueryBuilder;
@@ -82,7 +83,7 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
     db = createDatabase(stageDbPath).db;
     db.pragma('foreign_keys = OFF');
     attachBase(db, baseDbPath);
-    attachImmutablePriorOverlay(db, previousOverlayPath);
+    attachPriorOverlay(db, previousOverlayPath);
     const publicationWork = patchWork(stat.size);
     const rows = new PatchRows(db, publicationWork);
     observation = observePatchedPhases(db, stageDbPath, extractedPath);
