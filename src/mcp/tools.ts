@@ -71,7 +71,7 @@ import {
 import { getUpdateNotice } from '../upgrade/update-check';
 import { measurePendingChanges } from './index-freshness';
 import { validateAnswerFiles, type AnswerFile } from './answer-freshness';
-import { ExploreDiagnostics } from './explore-diagnostics';
+import { ExploreDiagnostics, type ExploreDiagnosticWriter } from './explore-diagnostics';
 import {
   IndexVersionWarningState,
   formatIndexBuildVersion,
@@ -2332,7 +2332,7 @@ export class ToolHandler {
 
   constructor(
     private cg: CodeGraph | null,
-    private readonly options: { allowSharedIndex?: boolean } = {},
+    private readonly options: { allowSharedIndex?: boolean; writeExploreDiagnostic?: ExploreDiagnosticWriter } = {},
   ) {}
 
   /**
@@ -4766,7 +4766,7 @@ export class ToolHandler {
     // Per-file allocation diagnostic (CG-4). `null` unless CODEGRAPH_EXPLORE_DEBUG
     // is set — every `diag?.` below is then a no-op and the response is
     // byte-identical. It only OBSERVES: it must never feed back into rendering.
-    const diag = ExploreDiagnostics.start(query, projectRoot, budget, maxFiles, indexedFileCount);
+    const diag = ExploreDiagnostics.start(query, projectRoot, budget, maxFiles, indexedFileCount, this.options.writeExploreDiagnostic);
 
     // What this session has already been served for THIS project (CG-17), and
     // whether this call may act on it (CG-18). Dedup is off on the session's
@@ -8520,7 +8520,7 @@ export class ToolHandler {
       return null; // never fail an explore call: the general path answers instead
     }
     if (!answer) return null;
-    ExploreDiagnostics.start(query, projectRoot, budget, maxFiles, indexedFileCount)
+    ExploreDiagnostics.start(query, projectRoot, budget, maxFiles, indexedFileCount, this.options.writeExploreDiagnostic)
       ?.finishDirect('one-symbol answer (#3407)', answer.text, budget.maxOutputChars);
 
     const result = this.answerResult(cg, answer.text, answer.files);

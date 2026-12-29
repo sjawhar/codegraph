@@ -416,6 +416,7 @@ function warn(message: string): void {
 class GraphReply {
   private readonly output: string[] = [];
   private readonly diagnostics: string[] = [];
+  private readonly sidecars: Array<{ filename: string; text: string }> = [];
   private wroteBytes = false;
 
   get hasWritten(): boolean {
@@ -452,6 +453,11 @@ class GraphReply {
     this.log(chalk.green(getGlyphs().ok) + ' ' + message);
   }
 
+  captureExploreDiagnostic = (text: string, filename?: string): void => {
+    if (filename === undefined) this.diagnostics.push(text);
+    else this.sidecars.push({ filename, text });
+  };
+
   write(text: string): void {
     if (this.base) this.output.push(text);
     else process.stdout.write(text);
@@ -470,6 +476,24 @@ class GraphReply {
     if (!this.output.length && !this.diagnostics.length) check();
     if (this.output.length) await this.releaseTo(1, process.stdout.isTTY, this.output, check);
     if (this.diagnostics.length) await this.releaseTo(2, process.stderr.isTTY, this.diagnostics, check);
+    for (const { filename, text } of this.sidecars) this.releaseSidecar(filename, text, check);
+  }
+
+  private releaseSidecar(filename: string, text: string, check: () => void): void {
+    check();
+    let fd: number;
+    try {
+      fd = fs.openSync(filename, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NONBLOCK);
+    } catch {
+      return; // An unwritable sidecar is advisory.
+    }
+    try {
+      if (!fs.fstatSync(fd).isFile()) return;
+      check();
+      try { fs.writeFileSync(fd, text); } catch { /* diagnostic only */ }
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
   private async releaseTo(stdioFd: 1 | 2, isTTY: boolean | undefined, parts: string[], check: () => void): Promise<void> {
@@ -1941,7 +1965,9 @@ program
       cg = opened.cg;
       const { reply } = opened;
       const { ToolHandler } = await import('../mcp/tools');
-      const handler = new ToolHandler(cg);
+      const handler = new ToolHandler(cg, {
+        writeExploreDiagnostic: reply.isShared ? reply.captureExploreDiagnostic : undefined,
+      });
 
       const args: Record<string, unknown> = { query: queryParts.join(' ') };
       if (options.maxFiles) args.maxFiles = parseInt(options.maxFiles, 10);
@@ -2131,7 +2157,9 @@ program
           if (keyworded || tokenVerified) {
             const exploreHere = async (): Promise<string> => {
               const { ToolHandler } = await import('../mcp/tools');
-              const result = await new ToolHandler(cg).execute('codegraph_explore', { query: prompt });
+              const result = await new ToolHandler(cg, {
+                writeExploreDiagnostic: reply.isShared ? reply.captureExploreDiagnostic : undefined,
+              }).execute('codegraph_explore', { query: prompt });
               return result.isError ? '' : result.content[0]?.text ?? '';
             };
             // A daemon already running for this project answers from memory
@@ -2162,6 +2190,7 @@ program
               await reply.release();
               gate(keyworded ? 'high-keyword' : 'high-token');
             } else {
+              await reply.release();
               // A high-* outcome must mean context was actually delivered —
               // the funnel's noop-vs-high split is how gate recall is
               // measured (#1143). An explore error or empty result is a
