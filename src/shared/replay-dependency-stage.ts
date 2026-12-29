@@ -86,7 +86,6 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
       WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_edge m WHERE m.base_id = e.id)
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.source)
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.target);`);
-  replaceRawEdges(db, files, sourcePaths, basalRawEdges, visibleId('e.id'), order.localJoin('e.id'), floor, order.spacing);
   let linked = false;
   registerReplayFunction(db, 'dependency_linked', () => Number(linked));
   const schedule = readBaseDependencySchedule(db);
@@ -220,18 +219,6 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
     LEFT JOIN prior_overlay.${EXTRACTION_RECEIPT} r ON r.path = f.path
     LEFT JOIN prior_overlay.raw_unresolved_refs p ON p.id = r.unresolved_refs_after + b.rowid - f.first_raw + 1
       AND p.id <= r.unresolved_refs_through`);
-  const verifyRaw = startSharedPhase('raw-graph-closure');
-  requirePatch(!db.prepare(`SELECT 1 FROM main.raw_edges r WHERE
-    NOT EXISTS (SELECT 1 FROM temp.nodes n WHERE n.id = r.source)
-    OR NOT EXISTS (SELECT 1 FROM temp.nodes n WHERE n.id = r.target)
-    OR EXISTS (SELECT 1 FROM temp.dependency_old_edges e
-      WHERE e.source = r.source AND e.target = r.target AND e.kind = r.kind
-        AND ifnull(e.line, -1) = ifnull(r.line, -1) AND ifnull(e.col, -1) = ifnull(r.col, -1)
-        AND NOT EXISTS (SELECT 1 FROM temp.dependency_withdrawn_edge w WHERE w.id = e.id))
-    LIMIT 1`).get(), 'unproved-raw-edge-closure');
-  requirePatch(!db.prepare(`SELECT 1 FROM main.object_members o
-    WHERE NOT EXISTS (SELECT 1 FROM main.nodes n WHERE n.id = o.owner) LIMIT 1`).get(), 'unproved-object-member-owner');
-  verifyRaw();
   const withdraw = db.prepare('INSERT OR IGNORE INTO temp.dependency_withdrawn_edge VALUES (?)');
   const attemptPhases = ['prerequisite', 'dependent', 'conformance', 'this-member'] as const;
   type AttemptPhase = typeof attemptPhases[number];
@@ -351,6 +338,23 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
     }
     finish(undefined, { admittedAttempts: rows.length, addedAttemptOrderSlots: added, attemptOrderBoundSeeks: contacts });
   }
+  let firstNonRaw: number | undefined;
+  replaceRawEdges(db, files, sourcePaths, basalRawEdges, visibleId('e.id'), order.localJoin('e.id'), floor, spacing, () => {
+    derived ??= synthesisBounds();
+    return firstNonRaw ??= attemptBound({ phase: 'prerequisite', batch: -1, raw_id: 0 }, false);
+  });
+  const verifyRaw = startSharedPhase('raw-graph-closure');
+  requirePatch(!db.prepare(`SELECT 1 FROM main.raw_edges r WHERE
+    NOT EXISTS (SELECT 1 FROM temp.nodes n WHERE n.id = r.source)
+    OR NOT EXISTS (SELECT 1 FROM temp.nodes n WHERE n.id = r.target)
+    OR EXISTS (SELECT 1 FROM temp.dependency_old_edges e
+      WHERE e.source = r.source AND e.target = r.target AND e.kind = r.kind
+        AND ifnull(e.line, -1) = ifnull(r.line, -1) AND ifnull(e.col, -1) = ifnull(r.col, -1)
+        AND NOT EXISTS (SELECT 1 FROM temp.dependency_withdrawn_edge w WHERE w.id = e.id))
+    LIMIT 1`).get(), 'unproved-raw-edge-closure');
+  requirePatch(!db.prepare(`SELECT 1 FROM main.object_members o
+    WHERE NOT EXISTS (SELECT 1 FROM main.nodes n WHERE n.id = o.owner) LIMIT 1`).get(), 'unproved-object-member-owner');
+  verifyRaw();
   return {
     get spacedOrdinals() { return spacing > 1; },
     select(previous, slots) {

@@ -64,12 +64,13 @@ export function growsRawEdgePopulation(db: SqliteDatabase, files: readonly strin
 
 /** Project touched extraction rows into the predecessor's visible edge sequence. */
 export function replaceRawEdges(db: SqliteDatabase, files: readonly string[], sourcePaths: readonly string[],
-  basalRawEdges: string, previousVisibleId: string, localJoin: string, floor: number, spacing: number) {
+  basalRawEdges: string, previousVisibleId: string, localJoin: string, floor: number, spacing: number,
+  firstNonRawOrdinal: () => number) {
   if (files.length === 0) return;
   const finish = startSharedPhase('raw-edge-proof-and-order');
   const counts = {
     oldRawEdges: 0, freshRawEdges: 0, oldRawNodes: 0, freshRawNodes: 0, pairedDeclarations: 0,
-    rawPayloadChanges: 0, rawSemanticChanges: 0, addedOrderSlots: 0, anchorFileSeeks: 0,
+    rawPayloadChanges: 0, rawSemanticChanges: 0, addedOrderSlots: 0, anchorFileSeeks: 0, tailOrderSeeks: 0,
   };
   const withdraw = db.prepare('INSERT INTO temp.dependency_withdrawn_edge VALUES (?)');
   const project = db.prepare('INSERT INTO temp.dependency_linked_edge_ordinal VALUES (?, ?, ?)');
@@ -183,9 +184,12 @@ export function replaceRawEdges(db: SqliteDatabase, files: readonly string[], so
     if (added > 0) {
       const previous = oldSlots.at(-1)?.ordinal ?? neighboringOrdinal(file, -1) ?? 0;
       anchor = Math.max(previous, lastFreshOrdinal);
-      // The next inherited grid position is before any derived edge when
-      // there are no later extraction edges.
-      const next = neighboringOrdinal(file, 1) ?? (Math.floor(anchor / spacing) + 1) * spacing;
+      let next = neighboringOrdinal(file, 1);
+      if (next === undefined) {
+        // A reference added by an older overlay may already occupy this gap.
+        counts.tailOrderSeeks++;
+        next = Math.min((Math.floor(anchor / spacing) + 1) * spacing, firstNonRawOrdinal());
+      }
       step = Math.floor((next - anchor) / (added + 1));
       requirePatch(groups.length <= 1 && step >= 1, 'unproved-raw-edge-order');
       counts.addedOrderSlots += added;

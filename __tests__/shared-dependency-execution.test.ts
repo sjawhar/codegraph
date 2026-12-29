@@ -866,6 +866,47 @@ test.runIf(process.platform === 'linux')('seals the first deferred edge when two
   } finally { held.close(); }
 }, 120_000);
 
+test.runIf(process.platform === 'linux')('appends raw edges before the first previously published reference edge', async () => {
+  const tail = 'z.py';
+  const origin = 'def spare():\n    return 1\n';
+  const body = (name: string) => `def ${name}():\n    return 2\n\ndef read_provider():\n    return target_fn()\n`;
+  const { checkout, generation, directory } = await fixture(0, false, {
+    [readerPath]: body('placeholder_fn'),
+    [tail]: origin,
+  }, 'clean');
+  const base = openPublished(checkout, generation);
+  try {
+    expect(base.getDb().prepare("SELECT count(*) AS n FROM base.resolution_edge_admission WHERE outcome = 'inserted'").get())
+      .toEqual({ n: 0 });
+    write(checkout.root, readerPath, body('target_fn'));
+    const first = await observeSync(checkout);
+    if (first.outcome.kind === 'refused') throw first.outcome.error;
+    expect(dependencyExecution(first.runs[0]!.result)).toMatchObject({ route: 'keyed' });
+    const held = openPublished(checkout, generation);
+    try {
+      const ordinary = (db: SqliteDatabase) => edgeBetween(db, readerPath, 'read_provider', readerPath, 'target_fn', 'calls');
+      expect(ordinary(held.getDb())).toHaveLength(1);
+      write(checkout.root, tail, `${origin}\ndef added_one():\n    return 2\n\ndef added_two():\n    return 3\n`);
+      const actualPhases = fs.mkdtempSync(path.join(directory, 'tail-growth-'));
+      const second = await withPhaseSnapshots(actualPhases, () => observeSync(checkout));
+      if (second.outcome.kind === 'refused') throw second.outcome.error;
+      expect(dependencyExecution(second.runs[0]!.result)).toMatchObject({ route: 'keyed' });
+      const latest = openPublished(checkout, generation);
+      try {
+        const db = latest.getDb();
+        const edges = db.prepare(`SELECT e.kind, t.name FROM edges e JOIN nodes t ON t.id = e.target
+          WHERE t.name IN ('added_one', 'added_two') OR e.kind = 'calls' ORDER BY abs(e.id)`).all();
+        expect(edges).toEqual([
+          { kind: 'contains', name: 'added_one' }, { kind: 'contains', name: 'added_two' }, { kind: 'calls', name: 'target_fn' },
+        ]);
+        expect(ordinary(held.getDb())).toHaveLength(1);
+        expect(held.getDb().prepare("SELECT 1 FROM nodes WHERE name = 'added_one'").get()).toBeUndefined();
+        await expectFresh(checkout.root, directory, db, actualPhases, [{ path: readerPath, name: 'target_fn', kind: 'function' }]);
+      } finally { latest.close(); }
+    } finally { held.close(); }
+  } finally { base.close(); }
+}, 120_000);
+
 test.runIf(process.platform === 'linux').each(['base schedule version', 'predecessor edge order'] as const)(
   'falls back with fresh phase order when the %s is unproved', async damage => {
     const { checkout, generation, directory, base } = await fixture(4, false, {
