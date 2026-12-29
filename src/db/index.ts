@@ -32,7 +32,6 @@ interface DatabaseOpenOptions {
 interface LegacyFileIdentity {
   filename: string;
   identity: string;
-  changeTime: string;
 }
 
 /** Check the checkout's directory entry without assuming it is SQLite's descriptor. */
@@ -59,7 +58,6 @@ function legacyFileIdentity(filename: string): LegacyFileIdentity | null {
     return {
       filename: expected,
       identity: `${expected}:${parent.dev}:${parent.ino}:${stat.dev}:${stat.ino}`,
-      changeTime: `${parent.ctimeNs}:${stat.ctimeNs}`,
     };
   } catch {
     return null;
@@ -72,9 +70,14 @@ function requireLegacyFileIdentity(filename: string): LegacyFileIdentity {
   return legacy;
 }
 
-function verifyLegacyConnection(db: SqliteDatabase, filename: string, pathChangedDuringOpen = false): void {
+function unavailableLegacyIdentity(filename: string): Error {
+  return new Error(`Cannot verify the per-checkout CodeGraph database at ${filename}: native SQLite file identity check is unavailable. Use the bundled Linux release for shared-consumer reads.`);
+}
+
+function verifyLegacyConnection(db: SqliteDatabase, filename: string): void {
+  if (!db.hasMovedFromPath) throw unavailableLegacyIdentity(filename);
   const databases = db.pragma('database_list') as { name: string; file: string }[];
-  if ((db.hasMovedFromPath?.() ?? pathChangedDuringOpen) ||
+  if (db.hasMovedFromPath() ||
       databases.find(row => row.name === 'main')?.file !== filename ||
       databases.some(row => row.name !== 'main' && row.name !== 'temp')) {
     throw new Error(`Cannot verify the per-checkout CodeGraph database at ${filename}`);
@@ -276,8 +279,9 @@ export class DatabaseConnection {
   static open(dbPath: string, options: DatabaseOpenOptions = {}, validate?: () => void): DatabaseConnection {
     if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
     let legacy: LegacyFileIdentity | undefined;
-    if (process.platform === 'linux' && process.env.CODEGRAPH_SHARED_CONFIG &&
+    if (process.env.CODEGRAPH_SHARED_CONFIG &&
         path.basename(dbPath) === DATABASE_FILENAME && isCodeGraphDataDir(path.basename(path.dirname(dbPath)))) {
+      if (process.platform !== 'linux') throw unavailableLegacyIdentity(dbPath);
       legacy = requireLegacyFileIdentity(dbPath);
     }
     const openOptions = legacy ? { ...options, verifyLegacyFile: true } : options;
@@ -286,13 +290,11 @@ export class DatabaseConnection {
         if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
         validate?.();
         if (legacy) {
-          // The flock and initialization check can create files alongside the
-          // database. Take the change-time snapshot immediately before SQLite opens.
+          // Recheck the original directory entry after acquiring the legacy lock.
           const current = requireLegacyFileIdentity(dbPath);
           if (current.identity !== legacy.identity) {
             throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
           }
-          legacy = current;
         }
       });
     if (!options.readOnly) void connection.healOversizedWal();
@@ -371,9 +373,7 @@ export class DatabaseConnection {
       if (current.identity !== legacy.identity) {
         throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
       }
-      // Without the native VFS check, detect changes during open. In particular,
-      // two renames can restore the original inode after SQLite opened another.
-      verifyLegacyConnection(db, legacy.filename, current.changeTime !== legacy.changeTime);
+      verifyLegacyConnection(db, legacy.filename);
     }
     configureConnection(db, options.readOnly);
 

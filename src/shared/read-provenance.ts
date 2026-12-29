@@ -8,7 +8,7 @@ export function isPerCheckoutGraph(graph: CodeGraph, projectRoot: string): boole
   const connection = graph['db'];
   if (connection?.sharedDifferenceCount !== null) return false;
   const expected = join(getCodeGraphDir(resolve(projectRoot)), 'codegraph.db');
-  if (process.platform === 'linux' && process.env.CODEGRAPH_SHARED_CONFIG) {
+  if (process.env.CODEGRAPH_SHARED_CONFIG) {
     return connection.isVerifiedLegacyFile?.(expected) === true;
   }
   return connection.getPath?.() === expected;
