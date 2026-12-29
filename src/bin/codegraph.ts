@@ -1386,19 +1386,21 @@ program
   .option('--verify-content', 'Compare the shared overlay file list with the checkout in JSON output')
   .option('--strict', 'Exit 1 unless the index is finished, up to date, and every language that should yield symbols did')
   .action(async (pathArg: string | undefined, options: { json?: boolean; strict?: boolean; verifyContent?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg);
     // The directory the user actually ran from, before walking up to the index
     // root. Used to detect when the resolved index lives in a different git
     // working tree (e.g. a nested worktree borrowing the main checkout's index).
     const startPath = path.resolve(pathArg || process.cwd());
-    const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
     const verifyContent = options.json && options.verifyContent;
+    // The retirement caller holds the legacy database lock while verifying.
+    let shared = verifyContent ? sharedCheckout(startPath, 'always') : null;
+    const projectPath = verifyContent ? shared?.root ?? startPath : resolveProjectPath(pathArg);
+    const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
     const missingContent = verifyContent ? { contentCheck: 'mismatch', mismatched: [], unreadable: [] } : undefined;
 
     try {
-      let shared = sharedCheckout(projectPath, 'never');
-      const legacyIndex = !shared && isInitialized(projectPath);
-      if (!shared && !legacyIndex) shared = sharedCheckout(projectPath, 'always');
+      if (!verifyContent) shared = sharedCheckout(projectPath, 'never');
+      const legacyIndex = !verifyContent && !shared && isInitialized(projectPath);
+      if (!verifyContent && !shared && !legacyIndex) shared = sharedCheckout(projectPath, 'always');
       let sharedStatus: SharedIndex | undefined;
       let sharedGraph: CodeGraph | null = null;
       if (shared) {

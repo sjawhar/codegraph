@@ -232,6 +232,26 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     }
   });
 
+  test('content verification reports mismatch for an unlisted checkout under the retirement lock', async () => {
+    const fixture = checkout();
+    const { root, store, dbPath, lock } = fixture;
+    const env = stubSources(fixture);
+    fs.writeFileSync(env.FIXTURE_SOURCES!, JSON.stringify({ store, listRevision: 2, repositories: [] }));
+    const unlock = holdLock(lock, 'exclusive');
+    try {
+      const { code, stdout, stderr } = await spawnNode(root, env, [cli, 'status', '--json', '--verify-content']).done;
+      expect(code, stdout + stderr).toBe(0);
+      expect(JSON.parse(stdout)).toMatchObject({
+        indexPath: path.dirname(dbPath),
+        contentCheck: 'mismatch',
+      });
+      expect(lockProbe(lock, '-x')).toBe(1);
+      expect(fs.existsSync(dbPath)).toBe(true);
+    } finally {
+      unlock();
+    }
+  }, 20_000);
+
   test('a non-consumer Linux CLI also takes the legacy lock', () => {
     const { root, dbPath, lock, env } = checkout();
     const writer = openWalWriter(dbPath);
