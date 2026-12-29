@@ -9,6 +9,7 @@ import * as path from 'path';
 import { Language, Node, UnresolvedReference, Edge } from '../types';
 import { QueryBuilder } from '../db/queries';
 import { SynthesisStage } from '../db/synthesis-stage';
+import type { IndexProgress } from '../extraction';
 import {
   UnresolvedRef,
   ResolvedRef,
@@ -3102,6 +3103,48 @@ export class ReferenceResolver {
   appendDeferredFromWorkers(deferredChain: UnresolvedRef[], deferredThisMember: UnresolvedRef[]): void {
     for (const ref of deferredChain) this.deferReference(ref, this.deferredChainRefs);
     for (const ref of deferredThisMember) this.deferReference(ref, this.deferredThisMemberRefs);
+  }
+
+  /**
+   * Resolve the stored extraction after its writes have landed. Framework
+   * finalization and import resolution can still read project files.
+   */
+  async resolveFullIndex(
+    onProgress: ((progress: IndexProgress) => void) | undefined,
+    runBatches: (
+      onResolution: (current: number, total: number) => void,
+      onLinking: (current: number, total: number) => void
+    ) => Promise<ResolutionResult>,
+    afterBatchedResolution?: () => void
+  ): Promise<void> {
+    // Frameworks such as the Swift–Objective-C bridge detect themselves from
+    // indexed files that were absent when the resolver first opened.
+    const tReinit = Date.now();
+    this.initialize();
+    // Cross-file finalization (e.g. NestJS RouterModule prefixes) must finish
+    // before resolution so the updated names are visible to it.
+    this.runPostExtract();
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
+
+    const unresolvedCount = this.queries.getUnresolvedReferencesCount();
+    onProgress?.({ phase: 'resolving', current: 0, total: unresolvedCount });
+    const tResolve = Date.now();
+    await runBatches(
+      (current, total) => onProgress?.({ phase: 'resolving', current, total }),
+      (current, total) => onProgress?.({ phase: 'linking', current, total })
+    );
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
+    afterBatchedResolution?.();
+
+    // Deferred lookups need the conformance and inheritance edges written by
+    // the batched pass (#750, #808). Parameter flow also needs persisted calls.
+    const tChained = Date.now();
+    await this.resolveChainedCallsViaConformance();
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
+    const tDeferred = Date.now();
+    await this.resolveDeferredThisMemberRefs();
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
+    await this.resolveParameterFlows();
   }
 
   /**
