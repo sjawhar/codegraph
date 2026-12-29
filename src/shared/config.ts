@@ -1,21 +1,25 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { runConsumerCommand } from './consumer-command';
 import { engineHash } from './engine-id';
-import { missing } from './files';
+import { holdLock, missing } from './files';
+
+type BucketPair = Record<string, string>;
 
 export interface SharedRepository {
   repo: string;
   defaultBranch: string;
   sourceClone?: string;
+  repositoryId?: number;
 }
 
 export interface SharedConfig {
   store: string;
   repositories: SharedRepository[];
   listRevision?: number;
+  buckets?: BucketPair;
 }
 
 export interface SharedCheckout {
@@ -71,9 +75,10 @@ function readJson(filename: string): unknown {
   }
 }
 
-function readRepositories(input: unknown, filename: string): SharedRepository[] {
+function readRepositories(input: unknown, filename: string, managed = false): SharedRepository[] {
   if (!Array.isArray(input)) throw new Error(`Expected repository list in ${filename}`);
   const seen = new Set<string>();
+  const ids = new Set<number>();
   return input.map((entry: SharedRepository) => {
     if (!entry || typeof entry.repo !== 'string' || !validRepo(entry.repo) || seen.has(entry.repo) ||
       typeof entry.defaultBranch !== 'string' || !entry.defaultBranch || entry.defaultBranch.startsWith('-') ||
@@ -81,11 +86,49 @@ function readRepositories(input: unknown, filename: string): SharedRepository[] 
       throw new Error(`Invalid or repeated repository in ${filename}`);
     }
     seen.add(entry.repo);
-    const { repo, defaultBranch, sourceClone } = entry;
-    return sourceClone === undefined
-      ? { repo, defaultBranch }
-      : { repo, defaultBranch, sourceClone: absoluteSetting(sourceClone) };
+    const { repo, defaultBranch, sourceClone, repositoryId } = entry;
+    if (repositoryId === undefined ? managed
+      : !Number.isSafeInteger(repositoryId) || repositoryId <= 0 || ids.has(repositoryId)) {
+      throw new Error(`Invalid or repeated repository ID in ${filename}`);
+    }
+    if (repositoryId !== undefined) ids.add(repositoryId);
+    return {
+      repo, defaultBranch,
+      ...(repositoryId === undefined ? {} : { repositoryId }),
+      ...(sourceClone === undefined ? {} : { sourceClone: absoluteSetting(sourceClone) }),
+    };
   });
+}
+
+function readBuckets(input: unknown): BucketPair | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const entries = Object.entries(input);
+  const atom = /^[^\s/\\]+$/;
+  if (entries.length !== 2 || entries[0]![1] === entries[1]![1] ||
+    !entries.every(([region, bucket]) => atom.test(region) && typeof bucket === 'string' && atom.test(bucket))) {
+    return undefined;
+  }
+  return Object.fromEntries(entries);
+}
+
+function configuredBuckets(): BucketPair | undefined {
+  const text = process.env.CODEGRAPH_BASES_BUCKETS;
+  if (!text) return undefined;
+  const entries = text.split(',').map(part => /^([^=]+)=(.+)$/.exec(part)?.slice(1));
+  if (entries.every(entry => entry !== undefined)) {
+    const pair = readBuckets(Object.fromEntries(entries));
+    if (pair && entries.length === 2) return pair;
+  }
+  throw new Error('CODEGRAPH_BASES_BUCKETS must contain two distinct region=bucket entries');
+}
+
+function sameBuckets(a: BucketPair | undefined, b: BucketPair | undefined): boolean {
+  if (!a || !b) return a === b;
+  return Object.entries(a).every(([region, bucket]) => Object.hasOwn(b, region) && b[region] === bucket);
+}
+
+function validRevision(revision: unknown): revision is number {
+  return typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0;
 }
 
 export function consumerConfigPath(): string | undefined {
@@ -93,16 +136,23 @@ export function consumerConfigPath(): string | undefined {
   return filename ? path.resolve(filename) : undefined;
 }
 
-function readConfigFile(filename: string): SharedConfig | null {
+function readConfigFile(filename: string, pair?: BucketPair): SharedConfig | null {
   const input = readJson(filename) as Partial<SharedConfig> | null | undefined;
   if (input === undefined) return null;
+  const buckets = readBuckets(input?.buckets);
+  if (pair && !sameBuckets(pair, buckets)) return null;
   if (!input || !Array.isArray(input.repositories)) throw new Error(`Expected repositories array in ${filename}`);
+  if ((input.buckets !== undefined && !buckets) ||
+      ((buckets || input.listRevision !== undefined) && !validRevision(input.listRevision))) {
+    throw new Error(`Invalid bucket pair or list revision in ${filename}`);
+  }
   const store = process.env.CODEGRAPH_SHARED_DIR || input.store;
   if (typeof store !== 'string') throw new Error(`Expected store path in ${filename}`);
   return {
     store: absoluteSetting(store),
-    repositories: readRepositories(input.repositories, filename),
+    repositories: readRepositories(input.repositories, filename, buckets !== undefined),
     listRevision: input.listRevision,
+    buckets,
   };
 }
 
@@ -111,13 +161,21 @@ export function readSharedConfig(): SharedConfig | null {
   return filename === undefined ? null : readConfigFile(filename);
 }
 
-function imageRepositories(config: SharedConfig | null): SharedRepository[] {
-  const filename = process.env.CODEGRAPH_BASES_IMAGE_LIST || '/etc/codegraph-bases/sources.json';
-  const image = readJson(filename) as { revision?: number; sources?: unknown } | null;
-  if (image?.revision !== undefined && Number.isSafeInteger(image.revision) && image.revision > (config?.listRevision ?? -1)) {
-    return readRepositories(image.sources, filename);
+function newestHeldConfig(filename: string, installed: SharedConfig | null, pair = installed?.buckets): SharedConfig | null {
+  const imagePath = process.env.CODEGRAPH_BASES_IMAGE_LIST || '/etc/codegraph-bases/sources.json';
+  const image = readJson(imagePath) as { revision?: unknown; sources?: unknown; buckets?: unknown } | undefined;
+  if (!image || !validRevision(image.revision) || image.revision < (installed?.listRevision ?? -1)) return installed;
+  const buckets = readBuckets(image.buckets);
+  if ((image.buckets !== undefined && !buckets) || !sameBuckets(pair, buckets)) return installed;
+  const repositories = readRepositories(image.sources, imagePath, buckets !== undefined);
+  if (installed?.listRevision === image.revision) {
+    if (JSON.stringify(installed.repositories) !== JSON.stringify(repositories)) {
+      throw new Error(`Conflicting source lists at revision ${image.revision}`);
+    }
+    return installed;
   }
-  return config?.repositories ?? [];
+  const store = installed?.store ?? absoluteSetting(process.env.CODEGRAPH_SHARED_DIR || path.join(path.dirname(filename), engineHash));
+  return { store, repositories, listRevision: image.revision, buckets };
 }
 
 export function checkoutOrigin(root: string): string | null {
@@ -126,10 +184,12 @@ export function checkoutOrigin(root: string): string | null {
   return values.length === 2 && url ? normalizeOrigin(url) : null;
 }
 
-export function sharedCheckout(location: string, options: { refresh?: boolean } = {}): SharedCheckout | null {
+export function sharedCheckout(location: string, options: { refresh?: boolean; newestHeld?: boolean } = {}): SharedCheckout | null {
   const filename = consumerConfigPath();
   if (!filename) return null;
-  let config = readConfigFile(filename);
+  const pair = configuredBuckets();
+  let config = readConfigFile(filename, pair);
+  if (options.newestHeld) config = newestHeldConfig(filename, config, pair);
   if (!config?.repositories.length && !options.refresh) return null;
   let root: string;
   let origin: string | null;
@@ -143,13 +203,36 @@ export function sharedCheckout(location: string, options: { refresh?: boolean } 
   if (!origin) return null;
   let repository = config?.repositories.find((entry) => entry.repo === origin);
   if (!repository && options.refresh) {
-    const refreshed = runConsumerCommand('sources');
-    config = readConfigFile(filename);
-    const repositories = refreshed ? config?.repositories ?? [] : imageRepositories(config);
-    repository = repositories.find((entry) => entry.repo === origin);
+    runConsumerCommand('sources');
+    config = newestHeldConfig(filename, readConfigFile(filename, pair), pair);
+    repository = config?.repositories.find((entry) => entry.repo === origin);
   }
   if (!repository) return null;
   const consumerRoot = path.dirname(filename);
   const store = config?.store ?? absoluteSetting(process.env.CODEGRAPH_SHARED_DIR || path.join(consumerRoot, engineHash));
   return { root, store, repository, repoDir: path.join(store, repository.repo), consumerRoot };
+}
+
+/** An unlisted checkout is admitted while holding the list publisher's lock. */
+export function recheckBuildAdmission(location: string): SharedCheckout | null {
+  const filename = consumerConfigPath();
+  if (!filename) return null;
+  const fifo = process.platform === 'linux' ? process.env.CODEGRAPH_TEST_HOLD_BEFORE_ADMISSION : undefined;
+  if (fifo) {
+    const fd = openSync(fifo, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      if (!fstatSync(fd).isFIFO()) throw new Error(`Expected a FIFO at ${fifo}`);
+      if (readSync(fd, Buffer.alloc(1), 0, 1, null) !== 1) throw new Error(`FIFO closed before build admission: ${fifo}`);
+    } finally {
+      closeSync(fd);
+    }
+  }
+  const root = path.dirname(filename);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const unlock = holdLock(path.join(root, 'sources.lock'), 'wait-exclusive');
+  try {
+    return sharedCheckout(location, { newestHeld: true });
+  } finally {
+    unlock();
+  }
 }

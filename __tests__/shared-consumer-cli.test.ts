@@ -168,6 +168,7 @@ if (process.env.FIXTURE_LATE_SHARED_OPEN) {
     CODEGRAPH_SHARED_CONFIG: shared,
     CODEGRAPH_SHARED_DIR: '',
     CODEGRAPH_BASES_IMAGE_LIST: imageList,
+    CODEGRAPH_BASES_BUCKETS: undefined,
     CODEGRAPH_DIR: '.codegraph',
     CODEGRAPH_PARSE_TIMEOUT_MS: '',
     CODEGRAPH_VALUE_REFS: '',
@@ -265,12 +266,12 @@ function expectBaseMissing(f: Fixture, args: string[]) {
   expect(fs.existsSync(f.trace)).toBe(false);
 }
 
-function start(f: Fixture, cwd: string, lock: string, args: string[]) {
+function start(f: Fixture, cwd: string, lock: string, args: string[], vars: NodeJS.ProcessEnv = {}) {
   const event = path.join(f.root, `${path.basename(cwd)}-flock-event`);
   fs.writeFileSync(event, '');
   const child = spawn(process.execPath, cliArgs(f.preload, args), {
     cwd,
-    env: { ...f.env, FIXTURE_FLOCK_PATH: lock, FIXTURE_FLOCK_EVENT: event },
+    env: { ...f.env, ...vars, FIXTURE_FLOCK_PATH: lock, FIXTURE_FLOCK_EVENT: event },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   let stderr = '';
@@ -367,6 +368,113 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(true);
     expect(JSON.parse(f.success(['status', '--json']))).not.toHaveProperty('mode');
   }, 50_000);
+
+  const buckets = { 'us-west1': 'fixture-west', 'us-central1': 'fixture-central' };
+  const managedEnv = { CODEGRAPH_BASES_BUCKETS: 'us-west1=fixture-west,us-central1=fixture-central' };
+  const sourceRow = { repo, defaultBranch: 'main', repositoryId: 12345 };
+
+  test.each([
+    ['init', '--yes', '--local-only'], ['index', '--quiet'], ['sync', '--quiet'],
+  ])('rechecks the published list under its lock before %s admits standalone work', async (command, ...args) => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    const database = path.join(f.index, 'codegraph.db');
+    const fifo = path.join(f.root, 'before-admission');
+    const lock = path.join(f.consumer, 'sources.lock');
+    const replacement = path.join(f.consumer, 'shared.next');
+
+    if (command !== 'init') {
+      f.success(['init', '--yes', '--local-only'], { CODEGRAPH_SHARED_CONFIG: undefined });
+      fs.writeFileSync(path.join(f.source, 'main.ts'), 'export function shouldNeverParse() { return 2; }\n');
+    }
+    const before = fs.existsSync(database) ? fs.readFileSync(database) : null;
+    fs.writeFileSync(f.trace, '');
+    jsonFile(f.shared, { ...f.listed(store, 4, false), buckets });
+    jsonFile(f.latest, { ...f.listed(store, 4, false), buckets });
+    jsonFile(replacement, { store, buckets, listRevision: 5, repositories: [sourceRow] });
+    execFileSync('mkfifo', [fifo]);
+    fs.closeSync(fs.openSync(lock, 'a'));
+
+    const worker = start(f, f.source, lock, [command, ...args], {
+      ...managedEnv, CODEGRAPH_TEST_HOLD_BEFORE_ADMISSION: fifo, CODEGRAPH_TRACE_PARSE: f.trace,
+    });
+    let writer: number | undefined;
+    try {
+      await expect.poll(() => {
+        try {
+          writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+          return true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error;
+          return false;
+        }
+      }, { timeout: 8_000 }).toBe(true);
+      expect(f.log()).toEqual(['sources']);
+      expect(JSON.parse(fs.readFileSync(f.shared, 'utf8')).listRevision).toBe(4);
+
+      const unlock = holdLock(lock, 'wait-exclusive');
+      try {
+        fs.writeSync(writer!, '1');
+        await expectLockWait([worker]);
+        fs.renameSync(replacement, f.shared);
+        expect(JSON.parse(fs.readFileSync(f.shared, 'utf8')).listRevision).toBe(5);
+      } finally {
+        unlock();
+      }
+      const result = await worker.done;
+      expect(fs.readFileSync(worker.event, 'utf8')).toBe('acquired');
+      expect(result.code, result.stderr).toBe(1);
+      expect(result.stderr).toMatch(/base-missing:.*codegraph-bases prepare/);
+      expect(fs.readFileSync(f.trace, 'utf8')).toBe('');
+      if (before) expect(fs.readFileSync(database).equals(before)).toBe(true);
+      else expect(fs.existsSync(database)).toBe(false);
+    } finally {
+      if (writer !== undefined) fs.closeSync(writer);
+      if (worker.child.exitCode === null) worker.child.kill('SIGKILL');
+      await worker.done;
+    }
+  }, 30_000);
+
+  test.each(['invalid configuration', 'unsafe publication lock'])('reports %s even during quiet sync', (problem) => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, f.listed(store, 4, false));
+    jsonFile(f.latest, f.listed(store, 4, false));
+    if (problem === 'invalid configuration') {
+      jsonFile(f.shared, { store, repositories: null });
+    } else {
+      fs.symlinkSync(f.shared, path.join(f.consumer, 'sources.lock'));
+    }
+    const result = f.run(['sync', '--quiet'], { CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(problem === 'invalid configuration' ? 'Expected repositories array' : 'sources.lock');
+    expect(fs.existsSync(f.trace)).toBe(false);
+  });
+
+  test('uses a newer managed image list even when refresh succeeds with an older copy', () => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, { ...f.listed(store, 4, false), buckets });
+    jsonFile(f.latest, { ...f.listed(store, 4, false), buckets });
+    jsonFile(f.imageList, { buckets, revision: 5, sources: [sourceRow] });
+    const result = f.run(['init', '--yes'], { ...managedEnv, CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stderr).toContain('base-missing:');
+    expect(f.log()).toEqual(['sources']);
+    expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(false);
+    expect(fs.existsSync(f.trace)).toBe(false);
+  });
+
+  test('builds an unlisted checkout when a newer image belongs to another bucket pair', () => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, { ...f.listed(store, 4, false), buckets });
+    jsonFile(f.imageList, { buckets: { ...buckets, 'us-west1': 'other-west' }, revision: 5, sources: [sourceRow] });
+    f.success(['init', '--yes', '--local-only'], { ...managedEnv, CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(f.log()).toEqual(['sources']);
+    expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(true);
+    expect(fs.readFileSync(f.trace, 'utf8').trim().split('\n')).toContain('main.ts');
+  });
 
   test('refuses to build a base with consumer config and no source clone', () => {
     const f = fixture();
