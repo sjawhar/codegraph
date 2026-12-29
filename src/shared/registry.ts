@@ -8,9 +8,22 @@ export function checkoutHash(root: string): string {
   return createHash('sha256').update(root).digest('hex');
 }
 
-function checkoutIdentityPath(root: string): string {
-  // Each worktree keeps its own Git administration directory when it moves.
-  const gitDir = git(root, ['rev-parse', '--absolute-git-dir']).replace(/\r?\n$/, '');
+function checkoutIdentityPath(root: string): string | undefined {
+  const gitDir = fs.realpathSync.native(git(root, ['rev-parse', '--absolute-git-dir']).replace(/\r?\n$/, ''));
+  const localGit = path.join(fs.realpathSync.native(root), '.git');
+  if (gitDir !== localGit) {
+    // A copied gitfile still points at the original worktree's admin directory.
+    // Git updates the reverse link on a real move.
+    try {
+      const backlink = path.join(gitDir, 'gitdir');
+      ownedEntry(backlink);
+      const target = fs.readFileSync(backlink, 'utf8').replace(/\r?\n$/, '');
+      if (!target || fs.realpathSync.native(path.resolve(gitDir, target)) !== localGit) return undefined;
+    } catch (error) {
+      if (missing(error)) return undefined;
+      throw error;
+    }
+  }
   return path.join(gitDir, '.codegraph-shared-id');
 }
 
@@ -23,28 +36,30 @@ function readCheckoutIdentity(filename: string): string | undefined {
     throw error;
   }
   try {
-    const witness = fs.fstatSync(fd, { bigint: true });
-    if (!witness.isFile() || witness.nlink !== 1n ||
-        (process.getuid && witness.uid !== BigInt(process.getuid()))) {
+    const witness = fs.fstatSync(fd);
+    if (!witness.isFile() || witness.nlink !== 1 ||
+        (process.getuid && witness.uid !== process.getuid())) {
       throw new Error(`Unsafe checkout identity file ${filename}`);
     }
     const uuid = fs.readFileSync(fd, 'utf8');
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(uuid)) {
       throw new Error(`Invalid checkout identity in ${filename}`);
     }
-    // Copying a Git directory copies the UUID bytes but creates a different token file.
-    return `${uuid}:${witness.dev}:${witness.ino}`;
+    // A main checkout copy duplicates the UUID, but uses a different Git directory.
+    return `${uuid}:${checkoutHash(path.dirname(filename))}`;
   } finally {
     fs.closeSync(fd);
   }
 }
 
 export function checkoutIdentity(root: string): string | undefined {
-  return readCheckoutIdentity(checkoutIdentityPath(root));
+  const filename = checkoutIdentityPath(root);
+  return filename === undefined ? undefined : readCheckoutIdentity(filename);
 }
 
 export function ensureCheckoutIdentity(root: string): string {
   const filename = checkoutIdentityPath(root);
+  if (filename === undefined) throw new Error(`Git administrative directory does not identify checkout ${root}`);
   const existing = readCheckoutIdentity(filename);
   if (existing !== undefined) return existing;
   const unlock = holdLock(`${filename}.lock`, 'wait-exclusive');

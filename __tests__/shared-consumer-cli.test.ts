@@ -20,11 +20,11 @@ function hash(text: string): string {
 }
 
 function publicationRegistration(root: string, registration: string, generation: string): string {
-  const gitDir = execFileSync('git', ['-C', root, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).trimEnd();
+  const gitDir = fs.realpathSync.native(execFileSync('git', ['-C', root, 'rev-parse',
+    '--absolute-git-dir'], { encoding: 'utf8' }).trimEnd());
   const token = path.join(gitDir, '.codegraph-shared-id');
-  const { dev, ino } = fs.statSync(token, { bigint: true });
   const uuid = fs.readFileSync(token, 'utf8');
-  const key = hash(`publication\0${uuid}:${dev}:${ino}\0${generation}`);
+  const key = hash(`publication\0${uuid}:${hash(gitDir)}\0${generation}`);
   return path.join(path.dirname(registration), `${key}.json`);
 }
 
