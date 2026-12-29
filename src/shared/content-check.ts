@@ -1,6 +1,4 @@
-import { hashContent, scanDirectory } from '../extraction';
-import { hasMpegTsExtension, isMpegTransportStream, MPEG_TS_SNIFF_BYTES } from '../extraction/grammars';
-import { oversizeStamp, readBoundedSourceSync } from '../file-limits';
+import { hashContent, readSourceOrStamp, scanDirectory } from '../extraction';
 import type { CodeGraph } from '../index';
 import { isMissingPathError, validatePathWithinRoot } from '../utils';
 
@@ -8,12 +6,8 @@ function readHashInput(root: string, relativePath: string): string | null {
   const filename = validatePathWithinRoot(root, relativePath, { allowSymlinkEscape: true });
   if (filename === null) throw new Error('Cannot resolve source path');
 
-  const { bytes, stats } = readBoundedSourceSync(filename);
-  if (bytes === null) return oversizeStamp(stats.size);
-  if (hasMpegTsExtension(relativePath) && isMpegTransportStream(bytes.subarray(0, MPEG_TS_SNIFF_BYTES))) {
-    return null;
-  }
-  return bytes.toString('utf8');
+  // Debug logs can write to the same stdout stream as the status JSON.
+  return readSourceOrStamp(filename, { relativePath, quiet: true });
 }
 
 export function verifyOverlayContent(graph: CodeGraph): {

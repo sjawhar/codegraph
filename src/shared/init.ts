@@ -29,7 +29,7 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
   } else {
     ownedEntry(local, true);
   }
-  const unlock = holdLock(checkoutLockPath(overlay), 'exclusive');
+  const unlock = holdLock(checkoutLockPath(overlay), 'wait-exclusive');
   try {
     const replacing = existsOverlay(overlay);
     let previousGeneration: string | null = null;
@@ -46,11 +46,10 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
     }
     selected ??= newest(checkout.repoDir) ?? undefined;
     if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
-    const older = olderOverlayFiles(overlay);
-    const forced = options.force || replacing || older.length > 0;
-    const rebuild = forced ? holdLock(path.join(checkout.store, 'rebuild.lock'), 'exclusive') : undefined;
+    const forced = options.force || replacing || olderOverlayFiles(overlay).length > 0;
+    const rebuild = forced ? holdLock(path.join(checkout.store, 'rebuild.lock'), 'wait-exclusive') : undefined;
     try {
-      buildOverlay(checkout, overlay, { generation: selected, previousGeneration, explicit: options.base !== undefined, older });
+      buildOverlay(checkout, overlay, { generation: selected, previousGeneration, explicit: options.base !== undefined });
     } finally {
       rebuild?.();
     }
@@ -89,9 +88,8 @@ function buildOverlay(checkout: SharedCheckout, overlay: string, options: {
   generation: string;
   previousGeneration: string | null;
   explicit: boolean;
-  older: string[];
 }): void {
-  const { generation, previousGeneration, explicit, older } = options;
+  const { generation, previousGeneration, explicit } = options;
   const release = lockBase(checkout, generation);
   let releasePrevious: (() => void) | undefined;
   try {
@@ -140,12 +138,7 @@ function buildOverlay(checkout: SharedCheckout, overlay: string, options: {
         console.warn(`Could not remove overlay staging directory ${staged}: ${String(error)}`);
       }
     }
-    try {
-      cleanOtherOverlays(local, older);
-    } catch (error) {
-      console.warn(`Could not finish cleaning old overlays in ${local}: ${String(error)}`);
-    }
-    cleanAbandonedStages(local);
+    cleanReadyOverlay(overlay);
     if (explicit || publicationPin) consumePrepareRegistration(checkout, generation);
   } finally {
     try { releasePrevious?.(); } finally { release(); }
@@ -154,6 +147,10 @@ function buildOverlay(checkout: SharedCheckout, overlay: string, options: {
 
 const journalSuffixes = ['-wal', '-shm', '-journal'];
 const overlaySuffixes = ['', ...journalSuffixes, '.refusal'];
+const stageFilenames = new Set([
+  'overlay.db', ...journalSuffixes.map(suffix => `overlay.db${suffix}`),
+  'previous.db', 'previous.db.refusal',
+]);
 
 function publishOverlay(checkout: SharedCheckout, overlay: string, generation: string, staged: string, stagedDb: string): boolean {
   const local = path.dirname(overlay);
@@ -165,6 +162,7 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
   const previousRegistration = readOverlayRegistration(checkout);
   // A process that stops after the swap can leave the old checkout registration in place.
   const publicationPin = holdPublicationRegistration(checkout, generation, engineHash);
+  // Checkpoint the previous database so restoring one file also restores any journaled changes.
   sealPreviousOverlay(overlay, hadOverlay);
   if (hadOverlay) fs.copyFileSync(overlay, previousDb, fs.constants.COPYFILE_FICLONE);
   if (hadMarker) fs.copyFileSync(marker, previousMarker);
@@ -174,11 +172,20 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
     fsyncPath(local);
     registerOverlay(checkout, generation, engineHash);
   } catch (error) {
-    restoreOverlayRegistration(checkout, previousRegistration);
-    if (hadMarker) fs.renameSync(previousMarker, marker);
-    if (hadOverlay) fs.renameSync(previousDb, overlay);
-    else fs.unlinkSync(overlay);
-    fsyncPath(local);
+    const restore = (part: string, step: () => void): void => {
+      try {
+        step();
+      } catch (restoreError) {
+        console.warn(`Could not restore ${part} for ${overlay}: ${String(restoreError)}`);
+      }
+    };
+    restore('checkout registration', () => restoreOverlayRegistration(checkout, previousRegistration));
+    restore('overlay database', () => {
+      if (hadOverlay) fs.renameSync(previousDb, overlay);
+      else fs.unlinkSync(overlay);
+    });
+    if (hadMarker) restore('refusal marker', () => fs.renameSync(previousMarker, marker));
+    restore('overlay directory state', () => fsyncPath(local));
     throw error;
   }
   return publicationPin;
@@ -208,9 +215,17 @@ function cleanAbandonedStages(local: string): void {
     for (const name of fs.readdirSync(local)) {
       if (!/^\.overlay-[a-zA-Z0-9]{6}$/.test(name)) continue;
       const staged = path.join(local, name);
-      ownedEntry(staged, true);
-      if (!existsOverlay(path.join(staged, 'overlay.db')) && !existsOverlay(path.join(staged, 'previous.db'))) continue;
-      fs.rmSync(staged, { recursive: true });
+      try {
+        ownedEntry(staged, true);
+        const entries = fs.readdirSync(staged);
+        if (entries.some(entry => !stageFilenames.has(entry))) continue;
+        const files = entries.map(entry => path.join(staged, entry));
+        for (const file of files) ownedEntry(file);
+        for (const file of files) fs.unlinkSync(file);
+        fs.rmdirSync(staged);
+      } catch (error) {
+        console.warn(`Could not remove overlay staging directory ${staged}: ${String(error)}`);
+      }
     }
   } catch (error) {
     console.warn(`Could not finish cleaning overlay staging directories in ${local}: ${String(error)}`);
@@ -238,6 +253,16 @@ function cleanOtherOverlays(local: string, older: string[]): void {
     }
   }
   if (older.length > 0) fsyncPath(local);
+}
+
+function cleanReadyOverlay(overlay: string): void {
+  const local = path.dirname(overlay);
+  try {
+    cleanOtherOverlays(local, olderOverlayFiles(overlay));
+  } catch (error) {
+    console.warn(`Could not finish cleaning old overlays in ${local}: ${String(error)}`);
+  }
+  cleanAbandonedStages(local);
 }
 
 function verifyInputs(checkout: SharedCheckout, generation: string, leased?: DatabaseConnection): void {
@@ -272,7 +297,7 @@ export function syncShared(checkout: SharedCheckout): string {
     connection.close();
   }
   ownedEntry(local, true);
-  const unlock = holdLock(checkoutLockPath(overlay), 'exclusive');
+  const unlock = holdLock(checkoutLockPath(overlay), 'wait-exclusive');
   try { return syncOpened(checkout, overlay, openSharedIndex(checkout, 'verify')); } finally { unlock(); }
 }
 
@@ -291,10 +316,6 @@ function syncOpened(checkout: SharedCheckout, overlay: string, { status, connect
         clearRefusalMarker(overlay);
       }
       registerOverlay(checkout, generation, engineHash);
-      if (explicit) {
-        cleanAbandonedStages(path.dirname(overlay));
-        consumePrepareRegistration(checkout, generation);
-      }
     } finally {
       connection.close();
     }
@@ -304,6 +325,8 @@ function syncOpened(checkout: SharedCheckout, overlay: string, { status, connect
     }
     throw error;
   }
+  cleanReadyOverlay(overlay);
+  if (explicit) consumePrepareRegistration(checkout, generation);
   return generation;
 }
 
@@ -363,7 +386,7 @@ export function uninitShared(checkout: SharedCheckout): void {
   const overlay = overlayPath(checkout);
   try {
     ownedEntry(path.dirname(overlay), true);
-    const unlock = holdLock(checkoutLockPath(overlay), 'exclusive');
+    const unlock = holdLock(checkoutLockPath(overlay), 'wait-exclusive');
     try {
       for (const suffix of overlaySuffixes) {
         const filename = overlay + suffix;

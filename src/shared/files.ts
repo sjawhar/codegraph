@@ -21,19 +21,35 @@ export function ownedDirectory(directory: string): void {
   ownedEntry(directory, true);
 }
 
-export function holdLock(filename: string, mode: 'shared' | 'exclusive' | 'try-exclusive'): () => void {
-  const noFollow = fs.constants.O_NOFOLLOW;
-  const fd = fs.openSync(filename, noFollow | (mode === 'shared' ? fs.constants.O_RDONLY : fs.constants.O_CREAT | fs.constants.O_RDWR), 0o600);
+export function holdLock(
+  filename: string,
+  mode: 'shared' | 'exclusive' | 'wait-exclusive' | 'try-exclusive',
+  options: { legacy?: boolean } = {},
+): () => void {
+  const access = mode === 'shared' ? fs.constants.O_RDONLY : fs.constants.O_CREAT | fs.constants.O_RDWR;
+  // A FIFO at a legacy lock path must not block before fstat can reject it.
+  const nonblock = options.legacy ? fs.constants.O_NONBLOCK : 0;
+  const fd = fs.openSync(filename, fs.constants.O_NOFOLLOW | access | nonblock, 0o600);
   try {
     const info = fs.fstatSync(fd);
-    if (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid())) {
-      throw new Error(`Unsafe shared index lock: ${filename}`);
+    const unsafeOwnership = !options.legacy &&
+      (info.nlink !== 1 || (process.getuid && info.uid !== process.getuid()));
+    if (!info.isFile() || unsafeOwnership) {
+      throw new Error(`Unsafe ${options.legacy ? 'legacy' : 'shared'} index lock: ${filename}`);
     }
     // The child locks the inherited open file description. Closing this process's
     // last descriptor releases it, including on a crash; no PID file can go stale.
-    const args = mode === 'shared' ? ['-s', '3'] : mode === 'try-exclusive' ? ['-xn', '3'] : ['-x', '-w', '120', '3'];
+    const args = {
+      shared: ['-s', '3'],
+      exclusive: ['-x', '-w', '120', '3'],
+      'wait-exclusive': ['-x', '3'],
+      'try-exclusive': ['-xn', '3'],
+    }[mode];
     const lock = spawnSync('flock', args, { stdio: ['ignore', 'ignore', 'pipe', fd], windowsHide: true });
-    if (lock.error) throw new Error('Shared indexes require the flock command', { cause: lock.error });
+    if (lock.error) {
+      const indexes = options.legacy ? 'Legacy CodeGraph indexes on Linux' : 'Shared indexes';
+      throw new Error(`${indexes} require the flock command`, { cause: lock.error });
+    }
     if (lock.status !== 0) throw new Error(`Could not lock ${filename}: ${lock.stderr?.toString().trim() || 'another command holds the lock'}`);
   } catch (error) {
     fs.closeSync(fd);

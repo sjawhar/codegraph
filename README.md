@@ -551,7 +551,7 @@ codegraph help [command]          # Show help, optionally for one command
 
 ### Shared indexes for unchanged checkouts
 
-On Linux with `flock`, the release CLI can share one read-only index among exact copies of a repository. Opt in by writing `~/.config/codegraph/shared.json` (or `$XDG_CONFIG_HOME/codegraph/shared.json`):
+On Linux with `flock`, the release CLI can share one read-only index among exact copies of a repository. Set `CODEGRAPH_SHARED_CONFIG` to the path of a JSON configuration file with this structure.
 
 ```json
 {

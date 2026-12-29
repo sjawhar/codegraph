@@ -38,7 +38,7 @@ import { createYielder, type MaybeYield } from '../resolution/cooperative-yield'
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
 import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
-import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync, type BoundedSource } from '../file-limits';
 export { oversizeStamp };
 
 /**
@@ -207,18 +207,22 @@ export function hashContent(content: string): string {
 }
 
 
-/**
- * What change detection hashes for a file: its text when it is under the size
- * limit, the size stamp when it is over — an oversize file is never decoded.
- * `null` when the bytes show a `.ts` file is an MPEG transport stream, not
- * TypeScript (#1910): decided from the bytes already read, so it costs no I/O
- * and runs only for a file that is new or changed — never once per `.ts` file
- * at discovery, which on a slow disk is a random read per file per scan.
- */
-function readSourceOrStamp(fullPath: string): string | null {
-  const { stats, bytes } = readBoundedSourceSync(fullPath);
+/** Keep the checkout path for MPEG detection when the read follows a symlink. */
+export function readSourceOrStamp(
+  fullPath: string,
+  options?: { relativePath: string; quiet?: boolean }
+): string | null {
+  return sourceOrStamp(options?.relativePath ?? fullPath, readBoundedSourceSync(fullPath), options?.quiet);
+}
+
+/** Sniff the bytes already read so discovery need not open each `.ts` file. */
+function sourceOrStamp(filePath: string, { stats, bytes }: BoundedSource, quiet = false): string | null {
   if (bytes === null) return oversizeStamp(stats.size);
-  return isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8');
+  if (hasMpegTsExtension(filePath) && isMpegTransportStream(bytes.subarray(0, MPEG_TS_SNIFF_BYTES))) {
+    if (!quiet) logDebug('Skipping MPEG transport stream named .ts — not TypeScript', { filePath });
+    return null;
+  }
+  return bytes.toString('utf8');
 }
 
 /**
@@ -240,13 +244,6 @@ function diskSignature(fullPath: string, isFolder = false): string {
   } catch {
     return '-';
   }
-}
-
-/** Whether these bytes, read from `filePath`, are a `.ts` MPEG transport stream (#1910). */
-function isMpegTsBytes(filePath: string, bytes: Buffer): boolean {
-  if (!hasMpegTsExtension(filePath) || !isMpegTransportStream(bytes.subarray(0, MPEG_TS_SNIFF_BYTES))) return false;
-  logDebug('Skipping MPEG transport stream named .ts — not TypeScript', { filePath });
-  return true;
 }
 
 /**
@@ -3040,21 +3037,12 @@ export class ExtractionOrchestrator {
               logWarn('Path traversal blocked in batch reader', { filePath: fp });
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: new Error('Path traversal blocked') };
             }
-            // Stat first: a file over the size limit is stored as skipped
-            // without ever being read or decoded (#1910), so ten oversize
-            // fixtures in one I/O batch no longer cost their size in RSS.
-            const { stats, bytes } = await readBoundedSource(fullPath);
-            if (bytes === null) {
-              return { filePath: fp, content: oversizeStamp(stats.size), stats, error: null as Error | null };
-            }
-            // Read bytes, not text: a `.ts` that is really an MPEG transport
-            // stream (#1910) is recognised from its head here, at no extra I/O,
-            // and never decoded or parsed.
-            if (isMpegTsBytes(fp, bytes)) {
+            const read = await readBoundedSource(fullPath);
+            const content = sourceOrStamp(fp, read);
+            if (content === null) {
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: null as Error | null, skipped: true };
             }
-            const content = bytes.toString('utf-8');
-            return { filePath: fp, content, stats, error: null as Error | null };
+            return { filePath: fp, content, stats: read.stats, error: null as Error | null };
           } catch (err) {
             // Nothing at the path is not a file that could not be read (#2904):
             // git keeps listing a tracked file deleted from the working tree
@@ -3409,14 +3397,13 @@ export class ExtractionOrchestrator {
     let content: string;
     let stats: fs.Stats;
     try {
-      // An oversize file is stored as skipped; its bytes are never needed (#1910).
       const read = await readBoundedSource(fullPath);
-      stats = read.stats;
-      // An MPEG transport stream named `.ts` is not TypeScript (#1910).
-      if (read.bytes !== null && isMpegTsBytes(relativePath, read.bytes)) {
+      const input = sourceOrStamp(relativePath, read);
+      if (input === null) {
         return { nodes: [], edges: [], unresolvedReferences: [], errors: [], durationMs: 0 };
       }
-      content = read.bytes === null ? oversizeStamp(stats.size) : read.bytes.toString('utf8');
+      content = input;
+      stats = read.stats;
     } catch (error) {
       // Nothing at the path: nothing to index, and not a read failure (#2904).
       if (isMissingPathError(error)) {

@@ -93,9 +93,7 @@ function consumerConfigPath(): string | undefined {
   return filename ? path.resolve(filename) : undefined;
 }
 
-export function readSharedConfig(): SharedConfig | null {
-  const filename = consumerConfigPath() ??
-    path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'codegraph', 'shared.json');
+function readConfigFile(filename: string): SharedConfig | null {
   const input = readJson(filename) as Partial<SharedConfig> | null | undefined;
   if (input === undefined) return null;
   if (!input || !Array.isArray(input.repositories)) throw new Error(`Expected repositories array in ${filename}`);
@@ -106,6 +104,11 @@ export function readSharedConfig(): SharedConfig | null {
     repositories: readRepositories(input.repositories, filename),
     listRevision: input.listRevision,
   };
+}
+
+export function readSharedConfig(): SharedConfig | null {
+  const filename = consumerConfigPath();
+  return filename === undefined ? null : readConfigFile(filename);
 }
 
 function imageRepositories(config: SharedConfig | null): SharedRepository[] {
@@ -124,9 +127,10 @@ export function checkoutOrigin(root: string): string | null {
 }
 
 export function sharedCheckout(location: string, options: { refresh?: boolean } = {}): SharedCheckout | null {
-  let config = readSharedConfig();
   const filename = consumerConfigPath();
-  if (!config?.repositories.length && !(options.refresh && filename)) return null;
+  if (!filename) return null;
+  let config = readConfigFile(filename);
+  if (!config?.repositories.length && !options.refresh) return null;
   let root: string;
   let origin: string | null;
   try {
@@ -138,15 +142,14 @@ export function sharedCheckout(location: string, options: { refresh?: boolean } 
   }
   if (!origin) return null;
   let repository = config?.repositories.find((entry) => entry.repo === origin);
-  if (!repository && options.refresh && filename) {
+  if (!repository && options.refresh) {
     const refreshed = runConsumerCommand('sources');
-    config = readSharedConfig();
+    config = readConfigFile(filename);
     const repositories = refreshed ? config?.repositories ?? [] : imageRepositories(config);
     repository = repositories.find((entry) => entry.repo === origin);
   }
   if (!repository) return null;
-  const consumerRoot = filename ? path.dirname(filename) : undefined;
-  const store = config?.store ?? (consumerRoot && absoluteSetting(process.env.CODEGRAPH_SHARED_DIR || path.join(consumerRoot, engineHash)));
-  if (!store) return null;
+  const consumerRoot = path.dirname(filename);
+  const store = config?.store ?? absoluteSetting(process.env.CODEGRAPH_SHARED_DIR || path.join(consumerRoot, engineHash));
   return { root, store, repository, repoDir: path.join(store, repository.repo), consumerRoot };
 }

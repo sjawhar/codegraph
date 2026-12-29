@@ -8,6 +8,7 @@ import { importsBoundTo } from './import-lookup';
 import * as fs from 'fs';
 import * as path from 'path';
 import { readRegularFileSync } from '../file-limits';
+import { resolveAmbiguousNameCeiling } from '../index-settings';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
@@ -50,14 +51,7 @@ import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
  * codebase never reaches this; only bulk-vendored code does. Tune via
  * `CODEGRAPH_AMBIGUOUS_NAME_CEILING`.
  */
-const DEFAULT_AMBIGUOUS_NAME_CEILING = 500;
-function resolveAmbiguousNameCeiling(): number {
-  const raw = process.env.CODEGRAPH_AMBIGUOUS_NAME_CEILING;
-  if (!raw) return DEFAULT_AMBIGUOUS_NAME_CEILING;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_AMBIGUOUS_NAME_CEILING;
-}
-const AMBIGUOUS_NAME_CEILING = resolveAmbiguousNameCeiling();
+const AMBIGUOUS_NAME_CEILING = resolveAmbiguousNameCeiling(process.env.CODEGRAPH_AMBIGUOUS_NAME_CEILING);
 
 /**
  * Try to resolve a path-like reference (e.g., "snippets/drawer-menu.liquid")

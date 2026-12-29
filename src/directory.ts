@@ -132,17 +132,17 @@ export function holdLegacyDatabaseLock(dbPath: string): (() => void) | undefined
       !isCodeGraphDataDir(path.basename(path.dirname(path.resolve(dbPath))))) return;
   const lockPath = `${dbPath}.flock`;
   try {
-    return holdLock(lockPath, 'shared');
+    return holdLock(lockPath, 'shared', { legacy: true });
   } catch (error) {
     if (!missing(error)) throw error;
   }
 
   try {
-    fs.closeSync(fs.openSync(lockPath, 'wx', 0o600));
+    fs.closeSync(fs.openSync(lockPath, 'wx', 0o666));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }
-  return holdLock(lockPath, 'shared');
+  return holdLock(lockPath, 'shared', { legacy: true });
 }
 
 /**

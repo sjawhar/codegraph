@@ -51,11 +51,22 @@ if (!require('node:fs').existsSync(${JSON.stringify(path.join(scorer, 'codegraph
 }
 const killOnOverlay = process.env.FIXTURE_KILL_ON_OVERLAY_RENAME;
 const failRegistration = process.env.FIXTURE_FAIL_ON_REGISTRATION_RENAME;
-if (killOnOverlay || failRegistration) {
+const failRollback = process.env.FIXTURE_FAIL_ROLLBACK_REGISTRATION;
+if (killOnOverlay || failRegistration || failRollback) {
   const fs = require('node:fs');
   const rename = fs.renameSync;
+  let published = false;
   fs.renameSync = (from, to) => {
     if (to === failRegistration) throw new Error('fixture registration rename failed');
+    if (to === failRollback) {
+      if (published) throw new Error('fixture checkout record restore failed');
+      rename(from, to);
+      published = true;
+      throw new Error('fixture publication failed after registration rename');
+    }
+    if (failRollback && from.endsWith('/previous.db.refusal')) {
+      throw new Error('fixture refusal marker restore failed');
+    }
     rename(from, to);
     if (from === killOnOverlay || to === killOnOverlay) process.kill(process.pid, 'SIGKILL');
   };
@@ -71,6 +82,7 @@ if (process.env.FIXTURE_FLOCK_PATH) {
     if (command === 'flock' && args.includes('-x') && typeof fd === 'number') {
       const actual = fs.fstatSync(fd);
       if (actual.dev === target.dev && actual.ino === target.ino) {
+        fs.writeFileSync(event + '.args', JSON.stringify(args));
         fs.writeFileSync(event, 'waiting');
         const result = spawnSync(command, args, options);
         fs.writeFileSync(event, result.status === 0 ? 'acquired' : 'failed');
@@ -98,7 +110,7 @@ if (process.env.FIXTURE_FLOCK_PATH) {
     CODEGRAPH_DIR: '.codegraph',
     CODEGRAPH_PARSE_TIMEOUT_MS: '',
     CODEGRAPH_VALUE_REFS: '',
-    CODEGRAPH_AMBIGUOUS_NAME_CEILING: '',
+    CODEGRAPH_AMBIGUOUS_NAME_CEILING: undefined,
     CODEGRAPH_TELEMETRY: '0',
     NO_COLOR: '1',
     PATH: `${tools}:${process.env.PATH}`,
@@ -171,8 +183,8 @@ function prepared(f: Fixture, generationCount = 1, settings?: NodeJS.ProcessEnv)
   return { engine, store, repoDir, generations, newest, overlay, registration };
 }
 
-function prepareRegistration(f: Fixture, registration: string, generation: string, engine: string): string {
-  const checkout = fs.realpathSync(f.source);
+function prepareRegistration(checkoutRoot: string, registration: string, generation: string, engine: string): string {
+  const checkout = fs.realpathSync(checkoutRoot);
   const file = path.join(path.dirname(registration), `${hash(`prepare\0${checkout}\0${generation}`)}.json`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   jsonFile(file, { checkout, generation, engine, lastCommand: Date.now() });
@@ -218,13 +230,45 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const f = fixture();
     const identity = engineIdentity(f);
     expect(identity.hash).toBe(hash(JSON.stringify(identity.engine)));
-    expect(identity.engine).toMatchObject({ overlay: expect.any(Number), ambiguousNameCeiling: 500 });
+    expect(identity.engine).toMatchObject({ overlay: expect.any(Number) });
     expect(engineIdentity(f)).toEqual(identity);
     expect(engineIdentity(f, { CODEGRAPH_PARSE_TIMEOUT_MS: 'invalid' })).toEqual(identity);
     expect(engineIdentity(f, { CODEGRAPH_PARSE_TIMEOUT_MS: '10000', CODEGRAPH_VALUE_REFS: '1' })).toEqual(identity);
     expect(engineIdentity(f, { CODEGRAPH_PARSE_TIMEOUT_MS: '15000' }).hash).not.toBe(identity.hash);
     expect(engineIdentity(f, { CODEGRAPH_VALUE_REFS: '0' }).hash).not.toBe(identity.hash);
+    expect(engineIdentity(f, { CODEGRAPH_AMBIGUOUS_NAME_CEILING: '0' }).hash).toBe(identity.hash);
+    expect(engineIdentity(f, { CODEGRAPH_AMBIGUOUS_NAME_CEILING: 'abc' }).hash).toBe(identity.hash);
     expect(engineIdentity(f, { CODEGRAPH_AMBIGUOUS_NAME_CEILING: '499' }).hash).not.toBe(identity.hash);
+  });
+
+  test('requires an explicit shared config for query and sync', () => {
+    const f = fixture();
+    const xdg = path.join(f.root, 'xdg');
+    const implicitConfig = path.join(xdg, 'codegraph', 'shared.json');
+    const gitTrace = path.join(f.root, 'git-trace');
+    const standalone = {
+      CODEGRAPH_SHARED_CONFIG: undefined, XDG_CONFIG_HOME: xdg, GIT_TRACE2_EVENT: gitTrace,
+    };
+    f.success(['init', '--yes', '--local-only'], standalone);
+    fs.mkdirSync(path.dirname(implicitConfig), { recursive: true });
+    jsonFile(implicitConfig, f.listed(path.join(f.consumer, olderEngine), 4));
+    fs.writeFileSync(gitTrace, '');
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'], standalone)).toContain('sharedConsumerFixture');
+    fs.writeFileSync(path.join(f.source, 'main.ts'), 'export function standaloneEdited() { return 2; }\n');
+    f.success(['sync'], standalone);
+    expect(f.success(['query', 'standaloneEdited', '--json'], standalone)).toContain('standaloneEdited');
+
+    const sharedCalls = () => fs.readFileSync(gitTrace, 'utf8').split('\n').filter(line =>
+      line.includes('"event":"start"') && JSON.parse(line).argv?.includes('--no-optional-locks'));
+    expect(sharedCalls()).toEqual([]);
+    expect(f.log()).toEqual([]);
+
+    const explicit = f.run(['query', 'standaloneEdited', '--json'], {
+      ...standalone, CODEGRAPH_SHARED_CONFIG: implicitConfig,
+    });
+    expect(explicit.status).toBe(1);
+    expect(explicit.stderr).toContain('base-missing:');
+    expect(sharedCalls().length).toBeGreaterThan(0);
   });
 
   test.each([['init', '--yes'], ['index'], ['sync'], ['query', 'sharedConsumerFixture']])(
@@ -289,12 +333,17 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const { engine, store, generations: [first, second], newest, registration } = prepared(f, 2);
     f.success(['init', '--yes']);
     expect(JSON.parse(f.success(['status', '--json'])).generation).toBe(second);
-    const preparedFirst = prepareRegistration(f, registration, first!, engine);
-    const preparedSecond = prepareRegistration(f, registration, second!, engine);
+    const preparedFirst = prepareRegistration(f.source, registration, first!, engine);
+    const preparedSecond = prepareRegistration(f.source, registration, second!, engine);
+    const secondCheckout = path.join(f.root, 'second-checkout');
+    git(f.source, 'worktree', 'add', '--detach', secondCheckout);
+    const otherCheckoutPin = prepareRegistration(secondCheckout, registration, first!, engine);
+    const savedOtherPin = fs.readFileSync(otherCheckoutPin, 'utf8');
     fs.writeFileSync(newest, 'malformed pointer not used by explicit init');
     f.success(['init', '--yes', '--base', first!]);
     expect(fs.existsSync(preparedFirst)).toBe(false);
     expect(fs.existsSync(preparedSecond)).toBe(true);
+    expect(fs.readFileSync(otherCheckoutPin, 'utf8')).toBe(savedOtherPin);
     expect(JSON.parse(fs.readFileSync(registration, 'utf8')).generation).toBe(first);
     fs.unlinkSync(newest);
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({
@@ -311,7 +360,7 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const f = fixture();
     const { engine, generations: [generation], overlay, registration } = prepared(f);
     f.success(['init', '--yes']);
-    const reserved = prepareRegistration(f, registration, generation!, engine);
+    const reserved = prepareRegistration(f.source, registration, generation!, engine);
     expect(fs.existsSync(registration)).toBe(true);
     f.success(['uninit', '--force']);
     expect(fs.existsSync(overlay)).toBe(false);
@@ -326,7 +375,7 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const old = path.join(f.index, `overlay-${olderEngine}.db`);
     for (const suffix of ['', '-wal', '-shm', '.refusal']) fs.writeFileSync(old + suffix, 'old');
     const original = fs.statSync(overlay).ino;
-    const reserved = prepareRegistration(f, registration, absent, engine);
+    const reserved = prepareRegistration(f.source, registration, absent, engine);
     expectBaseMissing(f, ['init', '--yes', '--force', '--base', absent]);
     expect(fs.statSync(overlay).ino).toBe(original);
     expect(JSON.parse(fs.readFileSync(registration, 'utf8')).generation).toBe(first);
@@ -357,7 +406,7 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const { engine, generations: [first, second], overlay, registration } = prepared(f, 2);
     f.success(['init', '--yes', '--base', first!]);
     const original = fs.statSync(overlay).ino;
-    const reserved = prepareRegistration(f, registration, second!, engine);
+    const reserved = prepareRegistration(f.source, registration, second!, engine);
     const registry = path.dirname(registration);
     const saved = registry + '.saved';
     fs.renameSync(registry, saved);
@@ -378,6 +427,30 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: first });
   }, 60_000);
 
+  test('attempts each publication restore when the checkout record and marker restores fail', () => {
+    const f = fixture();
+    const { generations: [first, second], overlay, registration } = prepared(f, 2);
+    f.success(['init', '--yes', '--base', first!]);
+    const original = fs.readFileSync(overlay);
+    const marker = `${overlay}.refusal`;
+    const head = execFileSync('git', ['-C', f.source, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    jsonFile(marker, { generation: first, head, reason: 'fixture refusal' });
+    const originalMarker = fs.readFileSync(marker, 'utf8');
+
+    const result = f.run(['init', '--yes', '--base', second!], { FIXTURE_FAIL_ROLLBACK_REGISTRATION: registration });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('fixture publication failed after registration rename');
+    expect(result.stderr).toContain('fixture checkout record restore failed');
+    expect(result.stderr).toContain('fixture refusal marker restore failed');
+    expect(JSON.parse(fs.readFileSync(registration, 'utf8')).generation).toBe(second);
+    expect(fs.readFileSync(overlay).equals(original)).toBe(true);
+    expect(fs.existsSync(marker)).toBe(false);
+    const stages = fs.readdirSync(f.index).filter(name => name.startsWith('.overlay-'));
+    expect(stages).toHaveLength(1);
+    expect(fs.readFileSync(path.join(f.index, stages[0]!, 'previous.db.refusal'), 'utf8')).toBe(originalMarker);
+  }, 60_000);
+
   test('keeps the visible overlay and protects its generation if publication is killed', () => {
     const f = fixture();
     const { engine, generations: [first, second], overlay, registration } = prepared(f, 2);
@@ -394,6 +467,33 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.existsSync(pin)).toBe(false);
     expect(fs.readdirSync(f.index).filter(name => name.startsWith('.overlay-'))).toEqual([]);
   }, 60_000);
+
+  test('removes abandoned stages and older-engine files on ordinary sync of a ready overlay', () => {
+    const f = fixture();
+    const { generations: [generation], overlay } = prepared(f);
+    f.success(['init', '--yes']);
+    const original = fs.statSync(overlay).ino;
+    const old = path.join(f.index, `overlay-${olderEngine}.db`);
+    const oldFiles = ['', '-wal', '-shm', '-journal', '.refusal'].map(suffix => old + suffix);
+    for (const filename of oldFiles) fs.writeFileSync(filename, 'old');
+    const emptyStage = fs.mkdtempSync(path.join(f.index, '.overlay-'));
+    const abandonedStage = fs.mkdtempSync(path.join(f.index, '.overlay-'));
+    fs.copyFileSync(overlay, path.join(abandonedStage, 'previous.db'));
+    const mixedStage = fs.mkdtempSync(path.join(f.index, '.overlay-'));
+    fs.copyFileSync(overlay, path.join(mixedStage, 'overlay.db'));
+    const foreignFile = path.join(mixedStage, 'previous.db-wal');
+    fs.writeFileSync(foreignFile, 'foreign content');
+    const link = path.join(f.index, '.overlay-linked');
+    fs.symlinkSync(mixedStage, link);
+
+    f.success(['sync']);
+
+    expect(fs.statSync(overlay).ino).toBe(original);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation });
+    for (const filename of [...oldFiles, emptyStage, abandonedStage]) expect(fs.existsSync(filename), filename).toBe(false);
+    expect(fs.readFileSync(foreignFile, 'utf8')).toBe('foreign content');
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+  }, 50_000);
 
   test('reports disk-low while no local generation is usable', () => {
     const f = fixture();
@@ -445,7 +545,8 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     fs.renameSync(path.join(repoDir, 'bases', generation!), path.join(f.root, 'collected'));
     const query = f.run(['query', 'sharedConsumerFixture']);
     expect(query.status).toBe(1);
-    expect(query.stderr).toContain(`base-withdrawn: Base ${generation} has been withdrawn`);
+    expect(query.stderr).toContain('base-withdrawn:');
+    expect(query.stderr).toContain(generation!);
     expect(query.stdout).toBe('');
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'base-withdrawn', generation });
   }, 60_000);
@@ -460,6 +561,26 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     fs.writeFileSync(path.join(f.source, 'main.ts'), 'export function sharedConsumerFixture() { return 2; }\n');
     expect(JSON.parse(f.success(['status', '--json', '--verify-content']))).toMatchObject({ contentCheck: 'mismatch', mismatched: ['main.ts'], unreadable: [] });
   }, 50_000);
+
+  test('waits for checkout readers during init, sync, and uninit with no flock deadline', async () => {
+    const f = fixture();
+    const { overlay } = prepared(f);
+    f.success(['init', '--yes']);
+    const lock = path.join(f.index, 'shared-init.lock');
+    for (const args of [['init', '--yes'], ['sync'], ['uninit', '--force']]) {
+      const release = holdLock(lock, 'shared');
+      const worker = start(f, f.source, lock, args);
+      try {
+        await expectLockWait([worker]);
+        expect(fs.existsSync(overlay)).toBe(true);
+        expect(fs.readFileSync(worker.event + '.args', 'utf8')).not.toMatch(/"-w"|"--timeout[="]/);
+      } finally {
+        release();
+        expect(await worker.done).toEqual({ code: 0, stderr: expect.any(String) });
+      }
+    }
+    expect(fs.existsSync(overlay)).toBe(false);
+  }, 60_000);
 
   test('serializes forced overlay rebuilds of distinct checkouts on the store lock', async () => {
     const f = fixture();
@@ -477,6 +598,9 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     try {
       await expectLockWait(processes);
       expect(fs.statSync(overlay).ino).toBe(original);
+      for (const { event } of processes) {
+        expect(fs.readFileSync(event + '.args', 'utf8')).not.toMatch(/"-w"|"--timeout[="]/);
+      }
     } finally {
       release();
       const results = await Promise.all(processes.map(({ done }) => done));

@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { CodeGraph, DatabaseConnection } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
+import { holdLegacyDatabaseLock } from '../src/directory';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { holdLock } from '../src/shared/files';
 
@@ -252,19 +253,57 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     }
   }, 20_000);
 
-  test('a non-consumer Linux CLI also takes the legacy lock', () => {
+  test.each([
+    ['002', 0o664],
+    ['077', 0o600],
+  ] as const)('a non-consumer Linux CLI creates a legacy lock with umask %s', (umask, expectedMode) => {
     const { root, dbPath, lock, env } = checkout();
     const writer = openWalWriter(dbPath);
     try {
-      const result = spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, ...query], {
+      const args = ['-c', 'umask "$1" && shift && exec "$@"', 'sh', umask, process.execPath, ...WASM_RUNTIME_FLAGS, ...query];
+      const result = spawnSync('/bin/sh', args, {
         cwd: root, env: { ...env, CODEGRAPH_SHARED_CONFIG: '' }, encoding: 'utf8', timeout: 10_000,
       });
       expect(result.status, result.stdout + result.stderr).toBe(0);
       expect(result.stdout).toContain(symbol);
-      expect(fs.existsSync(lock)).toBe(true);
+      expect(fs.statSync(lock).mode & 0o777).toBe(expectedMode);
     } finally {
       writer.close();
     }
+  });
+
+  test('a legacy reader can hold a hard-linked lock that the shared store refuses', () => {
+    const { root, lock, env } = checkout();
+    const original = path.join(root, 'original-lock');
+    fs.writeFileSync(original, '', { mode: 0o444 });
+    fs.linkSync(original, lock);
+    expect(() => holdLock(lock, 'shared')()).toThrow(/Unsafe shared index lock/);
+    expect(lockProbe(original, '-x')).toBe(0);
+
+    vi.stubEnv('CODEGRAPH_SHARED_CONFIG', '');
+    vi.stubEnv('CODEGRAPH_DIR', env.CODEGRAPH_DIR);
+    const graph = CodeGraph.openSync(root, { readOnly: true });
+    try {
+      expect(lockProbe(original, '-x')).toBe(1);
+    } finally {
+      graph.close();
+    }
+    expect(lockProbe(original, '-x')).toBe(0);
+  });
+
+  test('a legacy reader refuses a symlink at the lock path', () => {
+    const { root, dbPath, lock } = checkout();
+    const target = path.join(root, 'target-lock');
+    fs.writeFileSync(target, '');
+    fs.symlinkSync(target, lock);
+    expect(() => holdLegacyDatabaseLock(dbPath)?.()).toThrow(/ELOOP/);
+  });
+
+  test('a legacy reader explains the dependency when flock is unavailable', () => {
+    const { root, dbPath, lock } = checkout();
+    fs.writeFileSync(lock, '');
+    vi.stubEnv('PATH', root);
+    expect(() => holdLegacyDatabaseLock(dbPath)?.()).toThrow(/\blegacy\b.*\bflock\b/i);
   });
 
   test.runIf(process.getuid?.() !== 0)('Linux CLI refuses a readable SQLite index if its lock cannot be created', async () => {
