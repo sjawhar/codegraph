@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { DatabaseConnection } from '../db';
 import { backupDatabase, canBackupDatabase, createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir, isCodeGraphDataDir, makeGitignoreLocalOnly } from '../directory';
+import { replayInput } from '../resolution/input-reader';
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
@@ -17,9 +18,10 @@ import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } fr
 import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
   overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
   SharedIndexError, type BaseManifest } from './store';
-import type { InputWitness } from './witnesses';
+import { inputOperationKey, isInputWitness, type InputWitness } from './witnesses';
 
 const STAGING_OWNER = '.shared-overlay-staging';
+const REPLAY_INPUT_WITNESSES = 'shared_replay_input_witnesses';
 
 function hasOverlay(overlay: string): boolean {
   try {
@@ -111,9 +113,31 @@ interface PriorOverlay {
   walPageSize?: number;
 }
 
+function readReplayInputWitnesses(db: SqliteDatabase): InputWitness[] | undefined {
+  const row = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(REPLAY_INPUT_WITNESSES);
+  if (!row) return undefined;
+  try {
+    const value: unknown = JSON.parse(row.value);
+    if (Array.isArray(value) && value.every(isInputWitness)) return value;
+  } catch {
+    // An unreadable receipt cannot prove that inherited resolution still holds.
+  }
+  return undefined;
+}
+
+function witnessKey({ op, digest }: InputWitness): string {
+  return `${inputOperationKey(op)}\0${digest}`;
+}
+
+function mergeReplayWitnesses(inherited: readonly InputWitness[], observed: readonly InputWitness[]): InputWitness[] {
+  // Keep both observations if the same operation changes during replay. Late
+  // verification must still check the answer used by the inherited graph.
+  return [...new Map([...inherited, ...observed].map(witness => [witnessKey(witness), witness])).values()];
+}
+
 function writePublication(
   db: SqliteDatabase, prepared: PreparedOverlay, receipt: OverlayInputReceipt | false,
-  publication?: PatchPublication, hasPriorReceipt = false,
+  witnesses: readonly InputWitness[] | undefined, publication?: PatchPublication, hasPriorReceipt = false,
 ): void {
   const { manifest, differences } = prepared;
   const identity = db.prepare('SELECT key, value FROM base.project_metadata WHERE key IN (?, ?, ?)')
@@ -134,8 +158,14 @@ function writePublication(
   metadataWritten += put.run(META.differences, String(differences), now).changes;
   metadataWritten += db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(META.refusal).changes;
   if (receipt) {
+    if (!witnesses) throw new Error('Missing resolver input witnesses for the overlay');
     if (!publication) verifyOverlayReferences(db);
     metadataWritten += put.run(SHARED_HAS_DELTA_KEY, '1', now).changes;
+    const baseWitnesses = new Set(manifest.resolutionInputs.map(witnessKey));
+    const localWitnesses = JSON.stringify(witnesses.filter(witness => !baseWitnesses.has(witnessKey(witness))));
+    metadataWritten += db.prepare(`INSERT INTO main.project_metadata VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      WHERE value <> excluded.value`).run(REPLAY_INPUT_WITNESSES, localWitnesses, now).changes;
     const written = receipt.publish(db, publication !== undefined && hasPriorReceipt);
     if (publication) {
       const metadata = publication.work.tables.project_metadata ??= { read: 0, copied: 0, written: 0 };
@@ -192,6 +222,11 @@ async function publishOverlay(
     let replayPaths: readonly string[] | undefined;
     if (receipt) {
       const added = new Set(delta.added);
+      const priorWitnesses = donor ? readReplayInputWitnesses(donor) : [];
+      const inherited = priorWitnesses && [...manifest.resolutionInputs, ...priorWitnesses];
+      const fallback = sparsePublicationFallback ?? (inherited === undefined
+        ? 'missing-replay-input-witnesses'
+        : inherited.every(witness => replayInput(checkout.root, witness)) ? undefined : 'changed-inherited-resolver-input');
       const result = await replayOverlay({
         checkoutRoot: checkout.root, baseDbPath: base, added: delta.added, changed: delta.changed,
         deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
@@ -201,10 +236,11 @@ async function publishOverlay(
         publicationPageSize: prior?.walPageSize,
         discovery: receipt.discovery,
         onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
-        ...(sparsePublicationFallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback }),
+        ...(fallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback: fallback }),
       });
       stagedDb = result.stageDbPath;
-      witnesses = result.witnesses;
+      witnesses = fallback === undefined && inherited
+        ? mergeReplayWitnesses(inherited, result.witnesses) : result.witnesses;
       replayPaths = result.sourcePaths;
       publication = result.publication;
     }
@@ -229,7 +265,7 @@ async function publishOverlay(
         attachBase(db, base);
         db.transaction(() => {
           apply(db);
-          writePublication(db, prepared, receipt, patch, true);
+          writePublication(db, prepared, receipt, witnesses, patch, true);
           stop();
           reportVerificationWindow('late-revalidation', 'wal', 'start', 'commit');
           verifyPublicationInputs(checkout.root, delta, replayPaths);
@@ -252,7 +288,7 @@ async function publishOverlay(
     try {
       if (!replay) initializeMasks(db);
       attachImmutableBase(db, base);
-      db.transaction(() => writePublication(db, prepared, receipt, publication, prior?.hasDelta))();
+      db.transaction(() => writePublication(db, prepared, receipt, witnesses, publication, prior?.hasDelta))();
       db.exec('DETACH DATABASE base');
       const walBytes = fs.statSync(`${stagedDb}-wal`, { throwIfNoEntry: false })?.size ?? 0;
       const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
