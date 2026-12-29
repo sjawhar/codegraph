@@ -337,6 +337,87 @@ with open(sys.argv[1], 'r+b') as f:
     });
 }
 
+test('c-r3 measures SQLite growth with the production mmap window', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  const state = join(scratch, '.codegraph');
+  mkdirSync(state);
+  const writer = `
+    const assert = require('node:assert/strict');
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA mmap_size = 268435456; CREATE TABLE samples (content)');
+    assert.equal(db.prepare('PRAGMA mmap_size').get().mmap_size, 268435456);
+    const insert = db.prepare('INSERT INTO samples VALUES (?)');
+    for (const rows of [1000, 2000]) {
+      db.exec('BEGIN');
+      for (let i = 0; i < 1000; i++) insert.run('x'.repeat(200));
+      db.exec('COMMIT; PRAGMA wal_checkpoint(TRUNCATE)');
+      assert.equal(db.prepare('SELECT count(*) AS rows FROM samples').get().rows, rows);
+    }
+    db.close();
+  `;
+  const result = meter.measure('sqlite-growth', process.execPath, ['-e', writer, join(state, 'codegraph.db')], target);
+  const trace = readFileSync(join(scratch, 'sqlite-growth.strace'), 'utf8');
+  const remapped = [...trace.matchAll(/mmap\(NULL, (\d+), PROT_READ, MAP_SHARED, \d+<[^>\n]+\/codegraph\.db>, 0\)\s+= (0x[\da-f]+)/g)]
+    .some(([, length, address]) => new RegExp(
+      `mremap\\(${address}, ${length}, (\\d+), MREMAP_MAYMOVE\\)\\s+= 0x[\\da-f]+`,
+    ).exec(trace)?.[1] > Number(length));
+  assert(remapped, 'SQLite must successfully grow its read-only database mapping');
+  assert.equal(result.writes, result.wchar + 32768n);
+});
+
+test('c-r3 refuses a writable upgrade at the new address of a read-only shared mapping',
+  { skip: process.platform !== 'linux' }, t => {
+    const { scratch, target, meter } = processIOFixture(t);
+    const mapped = join(scratch, 'unexpected.db');
+    writeFileSync(mapped, Buffer.alloc(4096));
+    const writer = `
+import ctypes, mmap, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = libc.mremap.restype = ctypes.c_void_p
+libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long)
+libc.mremap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p)
+libc.mprotect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+failed = ctypes.c_void_p(-1).value
+with open(sys.argv[1], 'r+b') as f:
+    addr = libc.mmap(None, 4096, mmap.PROT_READ, mmap.MAP_SHARED, f.fileno(), 0)
+    dest = libc.mmap(None, 4096, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
+    assert addr != failed and dest != failed and dest != addr
+    assert libc.mremap(addr, 4096, 4096, 3, dest) == dest
+    assert libc.mprotect(dest, 4096, mmap.PROT_READ | mmap.PROT_WRITE) == 0
+    ctypes.c_ubyte.from_address(dest).value = 42
+`;
+    assert.throws(() => meter.measure('remap-upgrade', 'python3', ['-I', '-c', writer, mapped], target),
+      /UNKNOWN: .*unclassified writable shared file mapping/);
+    assert.equal(readFileSync(mapped)[0], 42);
+  });
+
+test('c-r3 ignores a writable upgrade after a shared file range is unmapped and reused',
+  { skip: process.platform !== 'linux' }, t => {
+    const { scratch, target, meter } = processIOFixture(t);
+    const mapped = join(scratch, 'read-only.db');
+    writeFileSync(mapped, Buffer.alloc(4096));
+    const writer = `
+import ctypes, mmap, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long)
+libc.munmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+libc.mprotect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+with open(sys.argv[1], 'r+b') as f:
+    addr = libc.mmap(None, 4096, mmap.PROT_READ, mmap.MAP_SHARED, f.fileno(), 0)
+    assert addr != ctypes.c_void_p(-1).value
+    assert libc.munmap(addr, 4096) == 0
+    # MAP_FIXED reuses the range in this single-threaded fixture.
+    assert libc.mmap(addr, 4096, mmap.PROT_READ, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | 0x10, -1, 0) == addr
+    assert libc.mprotect(addr, 4096, mmap.PROT_READ | mmap.PROT_WRITE) == 0
+    ctypes.c_ubyte.from_address(addr).value = 42
+`;
+    const result = meter.measure('unmapped-reuse', 'python3', ['-I', '-c', writer, mapped], target);
+    assert.equal(result.writes, result.wchar);
+    assert.equal(readFileSync(mapped)[0], 0);
+  });
+
 test('c-r3 charges every SQLite WAL shared-memory mapping', { skip: process.platform !== 'linux' }, t => {
   const { scratch, target, meter } = processIOFixture(t);
   const state = join(scratch, '.codegraph', '.overlay-abc123');
