@@ -24,17 +24,17 @@ export function ownedDirectory(directory: string): void {
 export function holdLock(
   filename: string,
   mode: 'shared' | 'exclusive' | 'wait-exclusive' | 'try-exclusive',
-  options: { legacy?: boolean } = {},
+  options: { legacy?: boolean; directory?: boolean } = {},
 ): () => void {
-  const access = mode === 'shared' ? fs.constants.O_RDONLY : fs.constants.O_CREAT | fs.constants.O_RDWR;
+  const access = mode === 'shared' || options.directory ? fs.constants.O_RDONLY : fs.constants.O_CREAT | fs.constants.O_RDWR;
   // A FIFO at a legacy lock path must not block before fstat can reject it.
-  const nonblock = options.legacy ? fs.constants.O_NONBLOCK : 0;
-  const fd = fs.openSync(filename, fs.constants.O_NOFOLLOW | access | nonblock, 0o600);
+  const kind = options.directory ? fs.constants.O_DIRECTORY : options.legacy ? fs.constants.O_NONBLOCK : 0;
+  const fd = fs.openSync(filename, fs.constants.O_NOFOLLOW | access | kind, 0o600);
   try {
     const info = fs.fstatSync(fd);
-    const unsafeOwnership = !options.legacy &&
-      (info.nlink !== 1 || (process.getuid && info.uid !== process.getuid()));
-    if (!info.isFile() || unsafeOwnership) {
+    const unsafeFile = !info.isFile() || (!options.legacy &&
+      (info.nlink !== 1 || (process.getuid && info.uid !== process.getuid())));
+    if (options.directory ? !info.isDirectory() : unsafeFile) {
       throw new Error(`Unsafe ${options.legacy ? 'legacy' : 'shared'} index lock: ${filename}`);
     }
     // The child locks the inherited open file description. Closing this process's

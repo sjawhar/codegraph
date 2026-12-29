@@ -473,23 +473,44 @@ class GraphReply {
     if (!this.output.length && !this.diagnostics.length) check();
     if (this.output.length) await this.releaseTo(1, process.stdout.isTTY, this.output, check);
     if (this.diagnostics.length) await this.releaseTo(2, process.stderr.isTTY, this.diagnostics, check);
-    for (const { filename, text } of this.sidecars) this.releaseSidecar(filename, text, check);
+    for (const { filename, text } of this.sidecars) await this.releaseSidecar(filename, text, check);
   }
 
-  private releaseSidecar(filename: string, text: string, check: () => void): void {
+  private async releaseSidecar(filename: string, text: string, check: () => void): Promise<void> {
+    const { fsyncPath, holdLock, missing } = await import('../shared/files');
     check();
-    let fd: number;
+    let stagingDirectory: string | undefined;
+    let unlock: (() => void) | undefined;
     try {
-      fd = fs.openSync(filename, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NONBLOCK);
-    } catch {
-      return; // An unwritable sidecar is advisory.
-    }
-    try {
-      if (!fs.fstatSync(fd).isFile()) return;
+      let target: string;
+      let staged: string;
+      try {
+        try { target = fs.realpathSync.native(filename); }
+        catch (error) {
+          if (!missing(error)) throw error;
+          target = path.join(fs.realpathSync.native(path.dirname(filename)), path.basename(filename));
+        }
+        const directory = path.dirname(target);
+        // A directory lock stays on the same inode across replacement of the diagnostic file.
+        unlock = holdLock(directory, 'exclusive', { directory: true });
+        const prior = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (prior && (!prior.isFile() || prior.nlink !== 1)) return;
+        if (prior) fs.accessSync(target, fs.constants.W_OK);
+        stagingDirectory = fs.mkdtempSync(path.join(directory, '.codegraph-diagnostic-'));
+        staged = path.join(stagingDirectory, 'diagnostic');
+        if (prior) fs.copyFileSync(target, staged, fs.constants.COPYFILE_FICLONE);
+        fs.writeFileSync(staged, text, { flag: 'a' });
+        fsyncPath(staged);
+      } catch {
+        return; // Diagnostic I/O failures are advisory.
+      }
       check();
-      try { fs.writeFileSync(fd, text); } catch { /* diagnostic only */ }
+      try { fs.renameSync(staged, target); } catch { /* diagnostic only */ }
     } finally {
-      fs.closeSync(fd);
+      try {
+        if (stagingDirectory) fs.rmSync(stagingDirectory, { recursive: true, force: true });
+      } catch { /* diagnostic only */ }
+      try { unlock?.(); } catch { /* diagnostic only */ }
     }
   }
 
