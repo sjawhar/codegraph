@@ -12,6 +12,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- On Linux, CodeGraph requires the `flock` command to open per-checkout indexes.
+
 ### New Features
 
 - With `CODEGRAPH_SHARED_CONFIG` set, unchanged clones and worktrees can share one read-only CodeGraph index.
