@@ -1,12 +1,13 @@
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
-import { overlayBaseEdgeOrder } from './attachment';
+import { overlayBaseEdgeOrder, overlaySpacedEdgeOrder } from './attachment';
+import { growsRawEdgePopulation, replaceRawEdges } from './replay-dependency-edge-order';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
 import { DEPENDENCY_FILES, readBaseDependencySchedule, readBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import type { AlignedReferenceSlot } from './replay-dependency-selection';
 import { baseRawRows, columns } from './replay-facts';
 import { EXTRACTION_RECEIPT, seedReplayExtraction } from './replay-extraction';
 import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
-import type { SharedCheckpoint } from './phases';
+import { startSharedPhase, type SharedCheckpoint } from './phases';
 import { DEFERRED_PRODUCERS, type DeferredReferencePhase } from './resolution-producers';
 
 export interface DependencyStage {
@@ -15,17 +16,17 @@ export interface DependencyStage {
   linked(): void;
   afterDeferred(phase: DeferredReferencePhase): void;
   captureSynthesis(): () => void;
+  readonly spacedOrdinals: boolean;
+  unprojectedOrdinal(id: number): number;
 }
 
 export const DEPENDENCY_STAGE_EDGES = 'dependency_stage_edges';
 
 /** The staged connection stores changed extraction and newly linked rows only. */
-export function installDependencyStage(db: SqliteDatabase, files: readonly string[]): DependencyStage {
+export function installDependencyStage(db: SqliteDatabase, files: readonly string[], sourcePaths = files): DependencyStage {
   db.pragma('foreign_keys = OFF');
   seedReplayExtraction(db);
   const basalRawEdges = baseRawRows(db, 'edges');
-  requirePatch(!db.prepare('SELECT 1 FROM main.raw_object_members LIMIT 1').get() &&
-    !db.prepare("SELECT 1 FROM main.raw_edges WHERE kind <> 'contains' LIMIT 1").get(), 'changed-raw-edge-or-member-slots');
   db.exec(`CREATE TEMP TABLE dependency_touched_file (path TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TEMP TABLE dependency_touched_node (id TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TEMP TABLE dependency_selected_ref (id INTEGER PRIMARY KEY);
@@ -49,23 +50,35 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
       SELECT n.id FROM temp.dependency_touched_file p CROSS JOIN prior_overlay.nodes n INDEXED BY idx_nodes_file_path ON n.file_path = p.path;
     INSERT INTO main.files SELECT * FROM extracted.files;
     INSERT INTO main.nodes SELECT * FROM extracted.nodes ORDER BY rowid;
-    INSERT INTO main.edges SELECT * FROM extracted.edges ORDER BY id;`);
-  for (const schema of ['base', 'prior_overlay']) {
-    requirePatch(!db.prepare(`SELECT 1 FROM temp.dependency_touched_node n
-      CROSS JOIN ${schema}.object_members o ON o.owner = n.id LIMIT 1`).get(), 'touched-predecessor-object-members');
-  }
+    INSERT INTO main.edges SELECT * FROM extracted.edges ORDER BY id;
+    INSERT INTO main.object_members SELECT * FROM extracted.object_members ORDER BY id;`);
   const baseOrder = overlayBaseEdgeOrder(db, 'prior_overlay');
-  const visibleId = (id: string) =>
-    `coalesce(o.visible_id, CASE WHEN ${id} < 0 THEN ${baseOrder.visibleId(`-${id}`)} ELSE ${id} END)`;
-  // New rows need both a free physical ID and an order after inherited edges.
-  const floor = db.prepare(`SELECT max(coalesce((SELECT max(id) FROM base.edges), 0),
-    coalesce((SELECT max(id) FROM prior_overlay.edges), 0),
-    coalesce((SELECT max(id) FROM main.edges), 0), ${baseOrder.maxOrdinal}) AS id`).get().id as number;
+  const proofStart = startSharedPhase('raw-edge-capacity');
+  const order = overlaySpacedEdgeOrder(db, 'prior_overlay', growsRawEdgePopulation(db, files));
+  proofStart(undefined, { ordinalSpacing: order.spacing, touchedFiles: files.length });
+  const visibleId = (id: string) => `CASE WHEN ${id} < 0
+    THEN ${order.visibleId(baseOrder.visibleId(`-${id}`))} ELSE ${order.localId(id)} END`;
+  // A free physical row ID and a visible ordinal after inherited edges are
+  // independent. The visible ordinal reserves space between raw positions.
+  const limits = db.prepare(`SELECT max(coalesce((SELECT max(id) FROM base.edges), 0),
+    coalesce((SELECT max(id) FROM prior_overlay.edges), 0), coalesce((SELECT max(id) FROM main.edges), 0)) AS floor,
+    max(coalesce((SELECT -min(visible_id) FROM prior_overlay.overlay_edge_ordinal), 0), ${baseOrder.maxOrdinal}) AS retained,
+    ${order.maxLocalOrdinal} AS spaced`).get();
+  const floor = Number(limits.floor);
+  const orderFloor = Math.max(Math.max(floor, limits.retained) * order.spacing, limits.spaced);
+  requirePatch(Number.isSafeInteger(orderFloor), 'unproved-edge-ordinal-space');
   db.prepare('UPDATE main.edges SET id = id + ?').run(floor);
   db.prepare("UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT coalesce(max(id), ?) FROM main.edges)) WHERE name = 'edges'").run(floor);
   db.prepare(`INSERT INTO main.sqlite_sequence (name, seq)
     SELECT 'edges', ? WHERE NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = 'edges')`).run(floor);
   db.exec(`ALTER TABLE main.edges RENAME TO ${DEPENDENCY_STAGE_EDGES}`);
+  db.exec(`CREATE TEMP VIEW dependency_old_edges AS
+    SELECT * FROM prior_overlay.edges UNION ALL
+    SELECT -e.id, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance FROM base.edges e
+      WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_edge m WHERE m.base_id = e.id)
+        AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.source)
+        AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.target);`);
+  replaceRawEdges(db, files, sourcePaths, basalRawEdges, visibleId('e.id'), order.localJoin('e.id'), floor, order.spacing);
   let linked = false;
   registerReplayFunction(db, 'dependency_linked', () => Number(linked));
   const schedule = readBaseDependencySchedule(db);
@@ -123,36 +136,33 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
         WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = n.id)
           AND NOT EXISTS (SELECT 1 FROM dependency_touched_file p WHERE p.path = n.file_path);
     CREATE TEMP VIEW object_members AS
-      SELECT o.* FROM prior_overlay.object_members o
+      SELECT * FROM main.object_members
+      UNION ALL SELECT o.* FROM prior_overlay.object_members o
         WHERE NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = o.owner)
       UNION ALL SELECT -o.id, o.owner, o.lines, o.names FROM base.object_members o
         WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node n WHERE n.node_id = o.owner)
           AND NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = o.owner);
-    CREATE TEMP VIEW dependency_old_edges AS
-      SELECT * FROM prior_overlay.edges UNION ALL
-      SELECT -e.id, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance FROM base.edges e
-        WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_edge m WHERE m.base_id = e.id)
-          AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.source)
-          AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.target);
     CREATE TEMP VIEW dependency_raw_edges AS
       SELECT coalesce(o.visible_id, r.id) AS id, ${edgeFields('r')} FROM main.raw_edges r
         LEFT JOIN temp.dependency_linked_edge_ordinal o ON o.edge_id = r.id + ${floor}
-      UNION ALL SELECT ${outsideSynthesis ? 'coalesce(o.visible_id, e.id, -r.id)' : '-r.id'}, ${edgeFields('r')}
+      UNION ALL SELECT ${order.localId('coalesce(e.id, -r.id)')}, ${edgeFields('r')}
         FROM prior_overlay.raw_edges r
-        ${outsideSynthesis ? `LEFT JOIN prior_overlay.edges e ON e.source = r.source AND e.target = r.target AND e.kind = r.kind
+        LEFT JOIN prior_overlay.edges e ON e.source = r.source AND e.target = r.target AND e.kind = r.kind
           AND ifnull(e.line, -1) = ifnull(r.line, -1) AND ifnull(e.col, -1) = ifnull(r.col, -1)
-        LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id` : ''}
+        LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id
+        ${order.localJoin('e.id')}
         WHERE NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = r.source)
-      UNION ALL SELECT ${outsideSynthesis ? baseOrder.visibleId('r.id') : '-r.id'}, ${edgeFields('r')} FROM (${basalRawEdges}) r
+      UNION ALL SELECT ${order.visibleId(baseOrder.visibleId('r.id'))}, ${edgeFields('r')} FROM (${basalRawEdges}) r
         WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node n WHERE n.node_id = r.source)
           AND NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = r.source);
     CREATE TEMP VIEW edges AS
       SELECT * FROM dependency_raw_edges WHERE NOT dependency_linked()
-      UNION ALL SELECT coalesce(o.visible_id, e.id), ${edgeFields('e')}
+      UNION ALL SELECT coalesce(o.visible_id, -(${orderFloor} + e.id - ${floor})), ${edgeFields('e')}
       FROM main.${DEPENDENCY_STAGE_EDGES} e LEFT JOIN temp.dependency_linked_edge_ordinal o ON o.edge_id = e.id
       WHERE dependency_linked() ${newPrerequisites}
       UNION ALL SELECT ${visibleId('e.id')}, ${edgeFields('e')}
       FROM dependency_old_edges e LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id
+        ${order.localJoin('e.id')}
       WHERE (dependency_linked() ${priorPrerequisites})
         AND NOT EXISTS (SELECT 1 FROM dependency_withdrawn_edge w WHERE w.id = e.id)
         ${deferEdge} ${hideSynthesis};
@@ -188,45 +198,22 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
     LEFT JOIN prior_overlay.${EXTRACTION_RECEIPT} r ON r.path = f.path
     LEFT JOIN prior_overlay.raw_unresolved_refs p ON p.id = r.unresolved_refs_after + b.rowid - f.first_raw + 1
       AND p.id <= r.unresolved_refs_through`);
-  // Raw extraction owns these edges. An incident link outside the file is
-  // removed separately only if the dependency feed selects its producer.
+  const verifyRaw = startSharedPhase('raw-graph-closure');
+  requirePatch(!db.prepare(`SELECT 1 FROM main.raw_edges r WHERE
+    NOT EXISTS (SELECT 1 FROM temp.nodes n WHERE n.id = r.source)
+    OR NOT EXISTS (SELECT 1 FROM temp.nodes n WHERE n.id = r.target)
+    OR EXISTS (SELECT 1 FROM temp.dependency_old_edges e
+      WHERE e.source = r.source AND e.target = r.target AND e.kind = r.kind
+        AND ifnull(e.line, -1) = ifnull(r.line, -1) AND ifnull(e.col, -1) = ifnull(r.col, -1)
+        AND NOT EXISTS (SELECT 1 FROM temp.dependency_withdrawn_edge w WHERE w.id = e.id))
+    LIMIT 1`).get(), 'unproved-raw-edge-closure');
+  requirePatch(!db.prepare(`SELECT 1 FROM main.object_members o
+    WHERE NOT EXISTS (SELECT 1 FROM main.nodes n WHERE n.id = o.owner) LIMIT 1`).get(), 'unproved-object-member-owner');
+  verifyRaw();
   const withdraw = db.prepare('INSERT OR IGNORE INTO temp.dependency_withdrawn_edge VALUES (?)');
-  const rawEdges = db.prepare(`SELECT e.id, e.target, ${outsideSynthesis ? visibleId('e.id') : 'e.id'} AS visible_id
-    FROM dependency_old_edges e
-    ${outsideSynthesis ? 'LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id' : ''}
-    WHERE e.source = ? AND e.kind = 'contains' ${outsideSynthesis ? `AND ${outsideSynthesis}` : ''}`);
-  const touched = db.prepare('SELECT 1 FROM temp.dependency_touched_node WHERE id = ?');
-  const oldRawSlots = new Map<string, { id: number; visible_id: number }[]>();
-  const oldFile = outsideSynthesis ? db.prepare(`SELECT file_path FROM prior_overlay.nodes WHERE id = ?
-    UNION ALL SELECT file_path FROM base.nodes WHERE id = ? LIMIT 1`) : undefined;
-  for (const { id } of db.prepare('SELECT id FROM temp.dependency_touched_node').iterate()) {
-    for (const edge of rawEdges.iterate(id)) {
-      if (!touched.get(edge.target)) continue;
-      withdraw.run(edge.id);
-      if (!oldFile) continue;
-      const file = oldFile.get(id, id)?.file_path;
-      requirePatch(typeof file === 'string', 'unproved-raw-edge-order');
-      const slots = oldRawSlots.get(file) ?? [];
-      slots.push(edge);
-      oldRawSlots.set(file, slots);
-    }
-  }
-  if (outsideSynthesis) {
-    // Re-extraction preserves discovery order. A file may replace its raw
-    // payloads while keeping the same positions in the extraction sequence.
-    for (const slots of oldRawSlots.values()) slots.sort((a, b) => Math.abs(b.visible_id) - Math.abs(a.visible_id));
-    const project = db.prepare('INSERT INTO temp.dependency_linked_edge_ordinal VALUES (?, ?, ?)');
-    let lastOrdinal = 0;
-    for (const edge of db.prepare(`SELECT e.id, n.file_path FROM main.${DEPENDENCY_STAGE_EDGES} e
-      LEFT JOIN main.nodes n ON n.id = e.source ORDER BY e.id`).iterate()) {
-      const old = oldRawSlots.get(edge.file_path)?.pop();
-      requirePatch(old && Math.abs(old.visible_id) > lastOrdinal, 'unproved-raw-edge-order');
-      project.run(edge.id, old.id, old.visible_id);
-      lastOrdinal = Math.abs(old.visible_id);
-    }
-    requirePatch([...oldRawSlots.values()].every(slots => slots.length === 0), 'unproved-raw-edge-order');
-  }
   return {
+    spacedOrdinals: order.spacing > 1,
+    unprojectedOrdinal: id => orderFloor + id - floor,
     select(previous, slots) {
       const putSlot = db.prepare('INSERT INTO temp.dependency_aligned_ref VALUES (?, ?)');
       for (const slot of slots) putSlot.run(slot.rawId, slot.extractedId);
@@ -259,7 +246,7 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
         FROM current c JOIN predecessor p ON p.raw_id = c.raw_id AND p.rank = c.rank
         JOIN main.${DEPENDENCY_STAGE_EDGES} e ON e.source = c.source AND e.target = c.target
           AND e.kind = c.kind AND e.line IS c.line AND e.col IS c.col
-        LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = p.id`);
+        LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = p.id ${order.localJoin('p.id')}`);
       linked = true;
     },
     afterBatch(batch) {
@@ -272,6 +259,7 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
       const stagedBefore = db.prepare(`SELECT coalesce(max(id), 0) AS id FROM main.${DEPENDENCY_STAGE_EDGES}`).get().id;
       synthesizing = true;
       return () => {
+        const finish = startSharedPhase('synthesis-output-proof');
         const inherited = db.prepare(`SELECT ${edgeFields('e')} FROM base.edges e WHERE e.id > ? AND e.id <= ?
           AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_edge m WHERE m.base_id = e.id)
           AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = e.source)
@@ -280,11 +268,14 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
           ORDER BY e.id`)
           .iterate(synthesis?.after ?? 0, synthesis?.through ?? 0);
         try {
+          let comparedEdges = 0;
           for (const edge of db.prepare(`SELECT ${PATCH_EDGE_FIELDS} FROM main.${DEPENDENCY_STAGE_EDGES}
             WHERE id > ? ORDER BY id`).iterate(stagedBefore)) {
             requirePatch(JSON.stringify(edge) === JSON.stringify(inherited.next().value), 'changed-derived-edge-output');
+            comparedEdges++;
           }
           requirePatch(inherited.next().done, 'changed-derived-edge-output');
+          finish(undefined, { comparedSynthesisEdges: comparedEdges });
         } finally { inherited.return?.(); }
         // Keep the inherited IDs, including their effective overlay ordinals.
         db.prepare(`DELETE FROM main.${DEPENDENCY_STAGE_EDGES} WHERE id > ?`).run(stagedBefore);
@@ -302,7 +293,7 @@ function edgeFields(alias: string): string {
 export function writeDependencySnapshot(db: SqliteDatabase, filename: string, phase: SharedCheckpoint): void {
   db.prepare('ATTACH DATABASE ? AS checkpoint').run(filename);
   try {
-    for (const table of ['files', 'nodes', 'edges', 'unresolved_refs']) {
+    for (const table of ['files', 'nodes', 'edges', 'unresolved_refs', 'object_members']) {
       const fields = columns(db, table === 'edges' ? DEPENDENCY_STAGE_EDGES : table).join(', ');
       const pending = table === 'unresolved_refs' && (phase === 'raw' || phase === 'post-extract');
       db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields} FROM ${pending ? 'temp.dependency_raw_refs' : `temp.${table}`}`);

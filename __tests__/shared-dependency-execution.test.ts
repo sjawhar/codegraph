@@ -2,15 +2,22 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { expectCheckFailure } from '../scripts/shared-graph/check-failure.mjs';
+import { compareOrderedRows, compareRows } from '../scripts/shared-graph/rows.mjs';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
+import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
+import { attachBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import * as dependencyStage from '../src/shared/replay-dependency-stage';
+import { snapshot } from '../src/shared/snapshot';
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
+import type { Edge } from '../src/types';
 
 const repo = 'github.com/example/dependency-execution';
 const readerPath = 'reader.py';
@@ -169,10 +176,13 @@ function dependencyExecution(result: replay.OverlayReplay): DependencyExecution 
   return work.dependencyExecution;
 }
 
-async function observeSync(checkout: SharedCheckout) {
+async function observeSync(checkout: SharedCheckout, beforeReplay?: (
+  run: typeof replay.replayOverlay, options: replay.ReplayOverlayOptions,
+) => Promise<void>) {
   const runs: { result: replay.OverlayReplay; inputs: number; discoveredChanges: readonly string[] | undefined }[] = [];
   const replayOverlay = replay.replayOverlay;
   const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    await beforeReplay?.(replayOverlay, options);
     const result = await replayOverlay({ ...options, measureReplayWork: true });
     runs.push({ result, inputs: options.verificationInputs.length, discoveredChanges: options.discovery?.paths });
     return result;
@@ -187,6 +197,313 @@ async function observeSync(checkout: SharedCheckout) {
     return { outcome, runs, attempts };
   } finally { resolve.mockRestore(); observed.mockRestore(); }
 }
+
+const phaseTables = ['files', 'nodes', 'edges', 'unresolved_refs', 'object_members'];
+const publicationTables = [...phaseTables, 'synthesis_inputs'];
+
+async function withPhaseSnapshots<T>(directory: string, run: () => Promise<T>): Promise<T> {
+  const previous = process.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS;
+  vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', directory);
+  try { return await run(); }
+  finally { vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', previous); }
+}
+
+async function publishParitySubject(checkout: SharedCheckout, generation: string, directory: string) {
+  const actualPhases = fs.mkdtempSync(path.join(directory, 'subject-phases-'));
+  const exactPhases = fs.mkdtempSync(path.join(directory, 'exact-phases-'));
+  const exactWork = fs.mkdtempSync(path.join(directory, 'exact-work-'));
+  const exactRuns: replay.OverlayReplay[] = [];
+  const measured = await withPhaseSnapshots(actualPhases, () => observeSync(checkout, async (run, options) => {
+    // Keep the previous overlay and verification inputs that sync actually saw.
+    // Run this while the old overlay is still published, in a separate stage.
+    exactRuns.push(await withPhaseSnapshots(exactPhases, () =>
+      run({ ...options, workArea: exactWork, forceExactReplay: true })));
+  }));
+  if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+  expect(measured.outcome.generation).toBe(generation);
+  expect(measured.runs).toHaveLength(1);
+  expect(exactRuns).toHaveLength(1);
+  const exact = exactRuns[0]!;
+  expect(exact.publication).toBeUndefined();
+  expect(path.relative(exactWork, exact.stageDbPath)).toMatch(/^\.replay-/);
+  return { actualPhases, exactPhases, exactPath: exact.stageDbPath, work: measured.runs[0]!.result.replayWork };
+}
+
+async function indexParityOracle(root: string, directory: string): Promise<string> {
+  const freshPhases = fs.mkdtempSync(path.join(directory, 'standalone-phases-'));
+  await withPhaseSnapshots(freshPhases, async () => {
+    expect(fs.existsSync(getDatabasePath(root))).toBe(false);
+    const fresh = await CodeGraph.init(root);
+    try { expect(await fresh.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); }
+    finally { fresh.close(); }
+  });
+  return freshPhases;
+}
+
+function compareParity(expected: SqliteDatabase, actual: SqliteDatabase, namespace: 'main' | 'temp',
+  label: string, only = phaseTables, expectedSchema: 'main' | 'temp' = 'main'): void {
+  compareRows(expected, actual, namespace, label, { only, expectedSchema });
+  compareOrderedRows(expected, actual, namespace, label, { expectedSchema });
+}
+
+function rejectParity(expected: SqliteDatabase, actual: SqliteDatabase, namespace: 'main' | 'temp',
+  label: string, check = 'rows.payload', only = phaseTables, expectedSchema: 'main' | 'temp' = 'main'): void {
+  const failure = expectCheckFailure(() => compareParity(expected, actual, namespace, label, only, expectedSchema),
+    'ROW_MISMATCH', { check });
+  expect(failure.detail.table, label).toBe('edges');
+}
+
+function withFault(db: SqliteDatabase, run: () => void): void {
+  db.exec('BEGIN');
+  try { run(); }
+  finally { db.exec('ROLLBACK'); }
+}
+
+function edgeBetween(db: SqliteDatabase, sourcePath: string, source: string, targetPath: string, target: string, kind: string) {
+  return db.prepare(`SELECT e.* FROM edges e
+    JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+    WHERE s.file_path = ? AND s.name = ? AND t.file_path = ? AND t.name = ? AND e.kind = ?`)
+    .all(sourcePath, source, targetPath, target, kind);
+}
+
+function prerequisiteEdges(db: SqliteDatabase) {
+  return edgeBetween(db, 'listener.ts', 'Listener', 'base.ts', 'Base', 'extends');
+}
+
+function deferredEdges(db: SqliteDatabase, file = 'base.ts') {
+  return edgeBetween(db, 'listener.ts', 'run', file, 'inherited', 'references');
+}
+
+function deferredRefs(db: SqliteDatabase) {
+  return db.prepare(`SELECT status FROM unresolved_refs
+    WHERE file_path = 'listener.ts' AND reference_name = 'this.inherited' AND reference_kind = 'function_ref'`).all();
+}
+
+function compareParitySnapshots(actualDir: string, exactDir: string, freshDir: string, control?: (
+  phase: string, actual: SqliteDatabase, exact: SqliteDatabase, fresh: SqliteDatabase,
+) => void): void {
+  for (const dir of [actualDir, exactDir, freshDir]) {
+    expect(fs.readdirSync(dir).filter(file => file.endsWith('.db')).sort(), dir).toEqual(phases);
+  }
+  for (const phase of phases) {
+    const actual = createDatabase(path.join(actualDir, phase), { readOnly: !control }).db;
+    const exact = createDatabase(path.join(exactDir, phase), { readOnly: true }).db;
+    const fresh = createDatabase(path.join(freshDir, phase), { readOnly: true }).db;
+    try {
+      control?.(phase, actual, exact, fresh);
+      compareParity(exact, actual, 'main', `${phase} against exact replay`);
+      compareParity(fresh, actual, 'main', `${phase} against standalone`);
+    } finally { fresh.close(); exact.close(); actual.close(); }
+  }
+}
+
+function compareParityPublication(actual: SqliteDatabase, exact: SqliteDatabase, fresh: SqliteDatabase): void {
+  compareParity(exact, actual, 'temp', 'publication against exact replay', publicationTables, 'temp');
+  compareParity(fresh, actual, 'temp', 'publication against standalone', publicationTables);
+}
+
+const settings = `export const Options = {
+  cachePolicy: 'lru',
+  dumpTransitions: 'long value for the object member summary',
+  checkDependencies: 'long value for the object member summary',
+  ignoreUntracked: 'long value for the object member summary',
+};
+`;
+
+test.runIf(process.platform === 'linux')('parity instrument rejects a wrong deferred target, competing winner, and late prerequisite', async () => {
+  const { checkout, generation, directory, base } = await fixture(0, false, {
+    [providerPath]: `${provider}\ndef new_action():\n    return 2\n`,
+    [readerPath]: reader.replace(callName, 'changing_provider.existing_action'),
+    'base.ts': 'export class Base { inherited(): void {} }\n',
+    'listener.ts': "import { Base } from './base';\nfunction register(cb: () => void): void {}\n" +
+      'export class Listener extends Base { run(): void { register(this.inherited); register(this.missing); } }\n',
+    'noise.ts': 'export class Noise { inherited(): void {} }\n',
+    'send.ts': "import { socket } from './receive';\nexport function send() {\n  socket.emit('denomination');\n}\n",
+    'receive.ts': "export const socket = new Server();\nexport function receive() {}\nsocket.on('denomination', receive);\n",
+    'settings.ts': settings,
+  }, 'clean');
+  write(checkout.root, readerPath, reader);
+  const visibility: { barrier: number | string; before: unknown; after: unknown }[] = [];
+  const install = dependencyStage.installDependencyStage;
+  const stageSpy = vi.spyOn(dependencyStage, 'installDependencyStage').mockImplementation((...args) => {
+    const [db] = args;
+    const stage = install(...args);
+    const visible = () => ({
+      prerequisite: prerequisiteEdges(db).length, inherited: deferredEdges(db).length, pending: deferredRefs(db),
+    });
+    return {
+      ...stage,
+      afterBatch(batch) {
+        const before = visible();
+        stage.afterBatch(batch);
+        visibility.push({ barrier: batch, before, after: visible() });
+      },
+      afterDeferred(phase) {
+        const before = visible();
+        stage.afterDeferred(phase);
+        visibility.push({ barrier: phase, before, after: visible() });
+      },
+    };
+  });
+  const observed = await publishParitySubject(checkout, generation, directory).finally(() => stageSpy.mockRestore());
+  const pending = [{ status: 'pending' }];
+  const linked = { prerequisite: 1, inherited: 0, pending };
+  const trace = JSON.stringify({ execution: observed.work.dependencyExecution, visibility });
+  expect(visibility, trace).toEqual([
+    { barrier: 0, before: { ...linked, prerequisite: 0 }, after: linked },
+    { barrier: 1, before: linked, after: linked },
+    { barrier: 'conformance', before: linked, after: linked },
+    { barrier: 'this-member', before: linked, after: { prerequisite: 1, inherited: 1, pending: [] } },
+  ]);
+  const contenders = new Map<string, Edge[]>();
+  const passes = ['tierEdges', 'emitterEdges'].map(name => {
+    const pass = SYNTH_PASSES.find(candidate => candidate.name === name)!;
+    const run = pass.run;
+    return vi.spyOn(pass, 'run').mockImplementation(async (...args) => {
+      const edges = await run(...args);
+      contenders.set(name, edges);
+      return edges;
+    });
+  });
+  const freshPhases = await indexParityOracle(checkout.root, directory)
+    .finally(() => { for (const pass of passes) pass.mockRestore(); });
+
+  const collisionEdges = (db: SqliteDatabase) => edgeBetween(db, 'send.ts', 'send', 'receive.ts', 'receive', 'calls');
+  const published = openPublished(checkout, generation);
+  const exact = createDatabase(observed.exactPath, { readOnly: true }).db;
+  const fresh = createDatabase(getDatabasePath(checkout.root), { readOnly: true }).db;
+  try {
+    attachBase(exact, base);
+    expect(collisionEdges(published.getDb())).toHaveLength(1);
+    const winner = collisionEdges(published.getDb())[0]!;
+    const competing = [...contenders].map(([pass, edges]) => ({
+      pass, edges: edges.filter(edge => edge.source === winner.source && edge.target === winner.target && edge.kind === 'calls'),
+    }));
+    expect(competing).toEqual([
+      { pass: 'tierEdges', edges: [expect.objectContaining({ metadata: expect.objectContaining({ synthesizedBy: 'event-bus' }) })] },
+      { pass: 'emitterEdges', edges: [expect.objectContaining({ metadata: expect.objectContaining({ synthesizedBy: 'event-emitter' }) })] },
+    ]);
+    const [first, second] = competing.map(pass => pass.edges[0]!);
+    expect(JSON.parse(winner.metadata)).toEqual(first!.metadata);
+    expect(deferredEdges(published.getDb())).toHaveLength(1);
+    expect(edgeBetween(published.getDb(), readerPath, 'read_provider', providerPath, targetName, 'calls')).toHaveLength(1);
+    expect(published.getDb().prepare(`SELECT names FROM object_members WHERE names LIKE '%cache.Policy%'`).all()).toHaveLength(1);
+    expect(published.getDb().prepare(`SELECT file_path FROM synthesis_inputs WHERE file_path IN ('receive.ts', 'send.ts')
+      ORDER BY file_path`).all()).toEqual([{ file_path: 'receive.ts' }, { file_path: 'send.ts' }]);
+
+    compareParitySnapshots(observed.actualPhases, observed.exactPhases, freshPhases, (phase, actual, exact, fresh) => {
+      if (phase === '0-raw.db' || phase === '1-post-extract.db') {
+        expect(prerequisiteEdges(actual), phase).toEqual([]);
+        expect(deferredRefs(actual), phase).toEqual([{ status: 'pending' }]);
+        return;
+      }
+      const prerequisite = prerequisiteEdges(actual);
+      expect(prerequisite, phase).toHaveLength(1);
+      const checkFault = (label: string, check?: string) => {
+        rejectParity(exact, actual, 'main', `${phase}: ${label} against exact replay`, check);
+        rejectParity(fresh, actual, 'main', `${phase}: ${label} against standalone`, check);
+      };
+      if (phase === '2-resolve-and-link.db') {
+        expect(deferredRefs(actual)).toEqual([{ status: 'pending' }]);
+        expect(deferredEdges(actual)).toEqual([]);
+        withFault(actual, () => {
+          // Late admission leaves the edge absent at linking but visible in the final snapshot.
+          expect(actual.prepare('DELETE FROM edges WHERE id = ?').run(prerequisite[0]!.id).changes).toBe(1);
+          expect(prerequisiteEdges(actual)).toEqual([]);
+          checkFault('prerequisite delayed until the final phase');
+        });
+        return;
+      }
+
+      expect(deferredRefs(actual)).toEqual([]);
+      const deferred = deferredEdges(actual);
+      expect(deferred).toHaveLength(1);
+      expect(Math.abs(prerequisite[0]!.id)).toBeLessThan(Math.abs(deferred[0]!.id));
+      const wrong = actual.prepare(`SELECT id FROM nodes WHERE file_path = 'noise.ts' AND name = 'inherited'`).all();
+      expect(wrong).toHaveLength(1);
+      withFault(actual, () => {
+        expect(actual.prepare('UPDATE edges SET target = ? WHERE id = ?').run(wrong[0]!.id, deferred[0]!.id).changes).toBe(1);
+        expect(deferredEdges(actual)).toEqual([]);
+        expect(deferredEdges(actual, 'noise.ts')).toHaveLength(1);
+        checkFault('wrong inherited member');
+      });
+
+      const collisions = collisionEdges(actual);
+      expect(collisions).toHaveLength(1);
+      const collision = collisions[0]!;
+      expect(JSON.parse(collision.metadata)).toEqual(first!.metadata);
+      withFault(actual, () => {
+        expect(actual.prepare('UPDATE edges SET line = ?, col = ?, provenance = ?, metadata = ? WHERE id = ?')
+          .run(second!.line ?? null, second!.column ?? null, second!.provenance ?? null,
+            JSON.stringify(second!.metadata), collision.id).changes).toBe(1);
+        expect(JSON.parse(collisionEdges(actual)[0]!.metadata)).toEqual(second!.metadata);
+        checkFault('emitter contender wins the socket edge');
+      });
+      withFault(actual, () => {
+        expect(actual.prepare(`UPDATE edges SET id = -id WHERE id IN (?, ?)`).run(collision.id, deferred[0]!.id).changes)
+          .toBe(2);
+        expect(actual.prepare(`UPDATE edges SET id = CASE WHEN id = ? THEN ? ELSE ? END WHERE id IN (?, ?)`)
+          .run(-collision.id, deferred[0]!.id, collision.id, -collision.id, -deferred[0]!.id).changes).toBe(2);
+        expect(collisionEdges(actual)[0]!.id).toBe(deferred[0]!.id);
+        expect(deferredEdges(actual)[0]!.id).toBe(collision.id);
+        compareRows(fresh, actual, 'main', 'reordered contender retains the payload multiset');
+        checkFault('socket winner moves in the output sequence', 'rows.order');
+      });
+    });
+    compareParityPublication(published.getDb(), exact, fresh);
+  } finally { fresh.close(); exact.close(); published.close(); }
+}, 120_000);
+
+test.runIf(process.platform === 'linux')('parity instrument rejects a stale publication after an unindexed alias changes', async () => {
+  const { checkout, generation, directory, base } = await fixture(0, false, {
+    '.gitignore': '/tsconfig.json\n',
+    'entry.ts': 'import "@/pick";\n',
+    'alt/pick.ts': 'export function pick() { return 1; }\n',
+    'src/pick.ts': 'export function pick() { return 2; }\n',
+    'settings.ts': settings,
+    'quiet.ts': 'export class Quiet {}\n',
+  }, 'clean');
+  const imports = (db: SqliteDatabase) => db.prepare(`SELECT t.file_path AS path FROM edges e
+    JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+    WHERE s.file_path = 'entry.ts' AND e.kind = 'imports'`).all();
+  const root = checkout.root;
+  const alias = (target: string) => JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': [`${target}/*`] } } });
+  write(root, 'tsconfig.json', alias('src'));
+  write(root, 'quiet.ts', 'export class Quiet {}\n// edit\n');
+  const staleGeneration = await syncShared(checkout);
+  expect(staleGeneration).toBe(generation);
+  const stale = openPublished(checkout, generation);
+  try {
+    const before = snapshot(root);
+    expect(before.sourcePaths).toEqual(expect.arrayContaining(['entry.ts', 'src/pick.ts', 'alt/pick.ts']));
+    expect(before.sourcePaths).not.toContain('tsconfig.json');
+    expect(git(root, ['check-ignore', 'tsconfig.json']).trim()).toBe('tsconfig.json');
+    expect(before.inputs.some(([file]) => file === 'tsconfig.json')).toBe(false);
+    expect(stale.getDb().prepare('SELECT path FROM files WHERE path = ?').all('tsconfig.json')).toEqual([]);
+    expect(imports(stale.getDb())).toEqual([{ path: 'src/pick.ts' }]);
+    write(root, 'tsconfig.json', alias('alt'));
+    const after = snapshot(root);
+    expect(after.sourcePaths).toEqual(before.sourcePaths);
+    expect(after.inputs).toEqual(before.inputs);
+
+    const observed = await publishParitySubject(checkout, generation, directory);
+    const freshPhases = await indexParityOracle(root, directory);
+    const published = openPublished(checkout, generation);
+    const exact = createDatabase(observed.exactPath, { readOnly: true }).db;
+    const fresh = createDatabase(getDatabasePath(root), { readOnly: true }).db;
+    try {
+      attachBase(exact, base);
+      expect(imports(fresh)).toEqual([{ path: 'alt/pick.ts' }]);
+      expect(imports(exact)).toEqual([{ path: 'alt/pick.ts' }]);
+      expect(imports(published.getDb())).toEqual([{ path: 'alt/pick.ts' }]);
+      expect(imports(stale.getDb())).toEqual([{ path: 'src/pick.ts' }]);
+      rejectParity(exact, stale.getDb(), 'temp', 'stale alias against exact replay', 'rows.payload', publicationTables, 'temp');
+      rejectParity(fresh, stale.getDb(), 'temp', 'stale alias against standalone', 'rows.payload', publicationTables);
+      compareParitySnapshots(observed.actualPhases, observed.exactPhases, freshPhases);
+      compareParityPublication(published.getDb(), exact, fresh);
+    } finally { fresh.close(); exact.close(); published.close(); }
+  } finally { stale.close(); }
+}, 120_000);
 
 async function runIntact(background: number) {
   const { checkout, generation, directory } = await fixture(background);

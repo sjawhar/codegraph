@@ -1,13 +1,13 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { splitIdentifierSegments } from '../search/identifier-segments';
-import { OVERLAY_EDGE_ORDINAL } from './attachment';
+import { OVERLAY_EDGE_ORDINAL, OVERLAY_SPACED_EDGE_ORDINAL } from './attachment';
 import { GO_BATCH } from './go-overlay-patch-proof';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
-import { DEPENDENCY_BATCH_DELTA, readBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
-import { DEPENDENCY_STAGE_EDGES } from './replay-dependency-stage';
+import { DEPENDENCY_BATCH_DELTA, DEPENDENCY_COVERAGE, readBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
+import { DEPENDENCY_STAGE_EDGES, type DependencyStage } from './replay-dependency-stage';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
-import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
+import { DEPENDENCY_POSTINGS, dependencyReceipt, invalidateDependencySealOnWrite } from './resolution-dependencies';
 
 type Row = Record<string, string | number | null>;
 type Producer = { raw_id: number; phase: string; batch: number; outcome: string };
@@ -16,15 +16,17 @@ const key = (row: Row) => JSON.stringify([row.source, row.target, row.kind, row.
 /** Capture the changed rows and keys while the staging view is still open. */
 export function dependencyPublication(
   stage: SqliteDatabase, paths: readonly string[], previousProducers: NonNullable<DependencyFeedPlan['previous']>,
-  work: SparsePublicationWork,
+  work: SparsePublicationWork, order: Pick<DependencyStage, 'spacedOrdinals' | 'unprojectedOrdinal'>,
 ): (db: SqliteDatabase) => void {
   const local = (table: string): Row[] => stage.prepare(`SELECT * FROM main.${table}`).all();
   const files = local('files');
   const nodes = local('nodes');
+  const members = stage.prepare('SELECT owner, lines, names FROM main.object_members ORDER BY id').all();
   const rawFiles = local('raw_files');
   const rawNodes = local('raw_nodes');
   const rawEdges = local('raw_edges');
   const rawRefs = local('raw_unresolved_refs');
+  const rawMembers = local('raw_object_members');
   const failures = local('unresolved_refs');
   const metadata = local('project_metadata');
   const producers = local('resolution_reference_producers') as Producer[];
@@ -83,9 +85,12 @@ export function dependencyPublication(
   }
   for (const edge of freshEdges) {
     const rank = linkedOrdinal.get(edge.id);
-    if (!rank) continue;
-    if (rank.old_id > 0) edge.id = rank.old_id;
-    if (rank.visible_id < 0) projectedOrdinals.set(Number(edge.id), rank.visible_id);
+    const ordinal = Math.abs(rank?.visible_id ?? order.unprojectedOrdinal(Number(edge.id)));
+    requirePatch(Number.isSafeInteger(ordinal) && ordinal > 0, 'unproved-edge-ordinal-space');
+    if (rank && rank.old_id > 0) edge.id = rank.old_id;
+    if (order.spacedOrdinals || (rank && rank.visible_id < 0) || ordinal !== edge.id) {
+      projectedOrdinals.set(Number(edge.id), -ordinal);
+    }
   }
   const synthesis = stage.prepare(`SELECT file_path FROM main.synthesis_inputs
     WHERE EXISTS (SELECT 1 FROM temp.files WHERE path = file_path)`).all().map(row => row.file_path as string);
@@ -99,10 +104,20 @@ export function dependencyPublication(
   return db => {
     requirePatch(dependencyReceipt(db, 'main') === 'sealed', 'changed-publication-predecessor');
     const rows = new PatchRows(db, work);
+    if (order.spacedOrdinals) {
+      db.exec(`CREATE TABLE IF NOT EXISTS main.${OVERLAY_SPACED_EDGE_ORDINAL} (
+        edge_id INTEGER PRIMARY KEY, visible_id INTEGER NOT NULL UNIQUE CHECK (visible_id < 0)
+      );`);
+      invalidateDependencySealOnWrite(db, OVERLAY_SPACED_EDGE_ORDINAL);
+      rows.run(DEPENDENCY_COVERAGE, `UPDATE main.${DEPENDENCY_COVERAGE} SET edge_order = 3 WHERE version = 1 AND edge_order <> 3`);
+    }
     for (const id of withdrawn) {
       if (id < 0) rows.run('mask_edge', 'INSERT OR IGNORE INTO main.mask_edge VALUES (?)', -id);
       else {
         rows.run(OVERLAY_EDGE_ORDINAL, `DELETE FROM main.${OVERLAY_EDGE_ORDINAL} WHERE edge_id = ?`, id);
+        if (order.spacedOrdinals) {
+          rows.run(OVERLAY_SPACED_EDGE_ORDINAL, `DELETE FROM main.${OVERLAY_SPACED_EDGE_ORDINAL} WHERE edge_id = ?`, id);
+        }
         requirePatch(rows.run('edges', 'DELETE FROM main.edges WHERE id = ?', id) === 1, 'missing-previous-edge');
       }
     }
@@ -125,6 +140,8 @@ export function dependencyPublication(
         for (const fact of facts) rows.run(`raw_${fact}`, `DELETE FROM main.raw_${fact} WHERE rowid > ? AND rowid <= ?`,
           old[`${fact}_after`], old[`${fact}_through`]);
       }
+      rows.run('object_members', `DELETE FROM main.object_members WHERE owner IN
+        (SELECT id FROM main.nodes WHERE file_path = ?)`, path);
       rows.run('nodes', 'DELETE FROM main.nodes WHERE file_path = ?', path);
       rows.run('raw_files', 'DELETE FROM main.raw_files WHERE path = ?', path);
       rows.run(EXTRACTION_RECEIPT, `DELETE FROM main.${EXTRACTION_RECEIPT} WHERE path = ?`, path);
@@ -144,10 +161,12 @@ export function dependencyPublication(
         rows.run('name_segment_vocab', 'INSERT OR IGNORE INTO main.name_segment_vocab VALUES (?, ?)', segment, node.name);
       }
     }
+    for (const row of members) rows.insert('object_members', row);
     for (const row of rawFiles) rows.insert('raw_files', row);
     for (const row of rawNodes) rows.insert('raw_nodes', { ...row, raw_order: Number(row.raw_order) + nodeOffset });
     for (const row of rawEdges) rows.insert('raw_edges', { ...row, id: Number(row.id) + edgeOffset });
     for (const row of rawRefs) rows.insert('raw_unresolved_refs', { ...row, id: Number(row.id) + referenceOffset(String(row.file_path)) });
+    for (const row of rawMembers) rows.insert('raw_object_members', { ...row, id: Number(row.id) + memberOffset });
     for (const receipt of receipts) {
       const shifted = { ...receipt };
       for (const [i, fact] of facts.entries()) {
@@ -158,7 +177,9 @@ export function dependencyPublication(
       rows.insert(EXTRACTION_RECEIPT, shifted);
     }
     for (const edge of freshEdges) rows.insert('edges', edge);
-    for (const [edge_id, visible_id] of projectedOrdinals) rows.insert(OVERLAY_EDGE_ORDINAL, { edge_id, visible_id });
+    for (const [edge_id, visible_id] of projectedOrdinals) {
+      rows.insert(order.spacedOrdinals ? OVERLAY_SPACED_EDGE_ORDINAL : OVERLAY_EDGE_ORDINAL, { edge_id, visible_id });
+    }
     for (const producer of producers) {
       const id = producer.raw_id;
       rows.run('resolution_reference_producers', 'DELETE FROM main.resolution_reference_producers WHERE raw_id = ?', id);

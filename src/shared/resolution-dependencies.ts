@@ -7,6 +7,14 @@ const DEPENDENCY_SEAL = 'resolution_dependency_seal';
 
 type DependencySchema = 'main' | 'base' | 'prior_overlay';
 
+const dependencySealOperations = ['INSERT', 'UPDATE', 'DELETE'] as const;
+const triggerName = (table: string, operation: string) => `dependency_${table}_${operation.toLowerCase()}`;
+
+export function hasDependencySealTriggers(db: SqliteDatabase, schema: DependencySchema, table: string): boolean {
+  const trigger = db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'trigger' AND tbl_name = ? AND name = ?`);
+  return dependencySealOperations.every(operation => trigger.get(table, triggerName(table, operation)));
+}
+
 /** Distinguish an older index from a damaged receipt on a current index. */
 export function dependencyReceipt(db: SqliteDatabase, schema: DependencySchema): 'legacy' | 'damaged' | 'sealed' {
   const tables = db.prepare(`SELECT name FROM ${schema}.sqlite_schema
@@ -14,6 +22,14 @@ export function dependencyReceipt(db: SqliteDatabase, schema: DependencySchema):
   if (tables.length === 0) return 'legacy';
   if (tables.length !== 2) return 'damaged';
   return db.prepare(`SELECT 1 FROM ${schema}.${DEPENDENCY_SEAL} WHERE version = 1`).get() ? 'sealed' : 'damaged';
+}
+
+/** A modified receipt input can no longer prove a replay. */
+export function invalidateDependencySealOnWrite(db: SqliteDatabase, table: string): void {
+  for (const operation of dependencySealOperations) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS main.${triggerName(table, operation)}
+      AFTER ${operation} ON ${table} BEGIN DELETE FROM ${DEPENDENCY_SEAL}; END;`);
+  }
 }
 
 /** One occurrence's observations include empty answers and cached reads. */
@@ -107,10 +123,7 @@ export class ResolutionDependencyCapture {
       // A missing posting is otherwise indistinguishable from a lookup with
       // no consumers. Validate integrity without scanning unrelated postings.
       for (const table of [DEPENDENCY_POSTINGS, ...tables]) {
-        for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
-          this.db.exec(`CREATE TRIGGER main.dependency_${table}_${operation.toLowerCase()}
-            AFTER ${operation} ON ${table} BEGIN DELETE FROM ${DEPENDENCY_SEAL}; END;`);
-        }
+        invalidateDependencySealOnWrite(this.db, table);
       }
     })();
   }

@@ -8,7 +8,7 @@ import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
 import { replayInput } from '../resolution/input-reader';
-import { attachImmutableBase, initializeMasks, OVERLAY_BASE_EDGE_ORDER } from './attachment';
+import { attachImmutableBase, initializeMasks, OVERLAY_BASE_EDGE_ORDER, OVERLAY_SPACED_EDGE_ORDINAL } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed } from './replay-dependency-feed';
@@ -24,7 +24,7 @@ import { PatchRows, patchWork, requirePatch, UnprovedOverlayPatch } from './repl
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import type { ReplayReferenceWrites } from './replay-references';
 import { admitSourceReads, type OverlayReplay, type ReplayOverlayOptions } from './replay';
-import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
+import { dependencyReceipt, hasDependencySealTriggers, ResolutionDependencyCapture } from './resolution-dependencies';
 import { authorizedSourceScan } from './snapshot';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
 
@@ -85,8 +85,22 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   let verifiedPriorExtractionPath: string | undefined;
   try {
     attachImmutableBase(db, baseDbPath);
-    if (fromBase && (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?`).get(DEPENDENCY_SCHEDULE) ||
-        !stageBasePredecessor(predecessor, baseDbPath, scan.paths, options.publicationPageSize))) return undefined;
+    if (fromBase) {
+      if (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?`).get(DEPENDENCY_SCHEDULE)) return;
+      const finishOrder = startSharedPhase('predecessor-raw-edge-order');
+      const rawOrder = db.prepare('SELECT last_raw_id FROM base.raw_edge_group_meta WHERE version = 1').get();
+      let previousPosition = -1;
+      let groups = 0;
+      for (const row of db.prepare('SELECT file_path FROM base.raw_edge_groups ORDER BY first_id').iterate()) {
+        const position = offsets.get(row.file_path);
+        requirePatch(position !== undefined && position >= previousPosition, 'unproved-predecessor-raw-edge-order');
+        previousPosition = position;
+        groups++;
+      }
+      requirePatch(rawOrder && ((groups > 0) === (rawOrder.last_raw_id > 0)), 'unproved-predecessor-raw-edge-order');
+      finishOrder(undefined, { rawOrderGroups: groups });
+      if (!stageBasePredecessor(predecessor, baseDbPath, scan.paths, options.publicationPageSize)) return;
+    }
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
     if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) return undefined;
     attachPriorOverlay(db, predecessor);
@@ -96,6 +110,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requirePatch(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
     requirePatch(dependencyReceipt(db, 'prior_overlay') === 'sealed', 'damaged-prior-dependency-receipt');
     verifiedPriorExtractionPath = previousOverlayPath;
+    requirePatch(hasDependencySealTriggers(db, 'prior_overlay', 'object_members'), 'unproved-predecessor-object-members');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
@@ -108,8 +123,12 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requirePatch(graph?.edge_closure === 1 &&
       (graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
       (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'unproved-predecessor-derived-output');
-    const shifted = db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
-    requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
+    const hasTable = db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`);
+    const spacedOrder = hasTable.get(OVERLAY_SPACED_EDGE_ORDINAL);
+    requirePatch(!spacedOrder || hasDependencySealTriggers(db, 'prior_overlay', OVERLAY_SPACED_EDGE_ORDINAL),
+      'unproved-predecessor-spaced-edge-order');
+    requirePatch(graph.edge_order === (spacedOrder ? 3 : hasTable.get(OVERLAY_BASE_EDGE_ORDER) ? 2 : 1),
+      'unproved-predecessor-edge-order');
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
     const verify = admitSourceReads(checkoutRoot, verificationInputs);
@@ -146,18 +165,24 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     } finally { extracted.close(); }
     phases?.enter('seed-replay');
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
-    const stage = installDependencyStage(db, changed);
+    const stage = installDependencyStage(db, changed, scan.paths);
     db.exec('DETACH DATABASE extracted');
+    const finishSelection = startSharedPhase('dependency-contact-selection');
     const selection = seekChangedReferenceDependencies(db, changed, !fromBase, { alignTouchedSlots: true });
     requirePatch(selection, 'missing-touched-dependency-reads');
     requirePatch(selection.alignedSlots, 'changed-dependency-slot-shape');
+    finishSelection(undefined, { dependencyContactKeys: selection.keys,
+      dependencyPostingReads: selection.basePostings + selection.overlayPostings, selectedProducers: selection.producers.length });
     work.dependencySelection = selection;
     const writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
+    const finishClosure = startSharedPhase('dependency-window-closure');
     const plan = planDependencyFeed(db, selection, work, new ReplayGroupAdmission(work), writes, () => {
       throw new UnprovedDependencyFeed('in-place-dependency-carry');
     }, { hasPrior: true, batchSize: BATCH_SIZE, complete: selection.existingFiles,
       sourcePaths: scan.paths, changedPaths: changed, retainedInPlace: stage });
     requirePatch(plan && plan.previous, work.dependencyExecution?.reason ?? 'missing-in-place-dependency-proof');
+    finishClosure(undefined, { scheduledProducers: plan.stats.producerVisits, postingReads: plan.stats.postingReads,
+      touchedSlotSeeks: plan.stats.touchedSlotSeeks });
     stage.select(plan.previous, selection.alignedSlots);
     const goReceipts = stageGoReferenceReceipts(db, selection.producers, discovery, work, !fromBase);
     const queries = new QueryBuilder(db, false, true);
@@ -192,7 +217,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length);
-    const applyGraph = dependencyPublication(db, changed, plan.previous, publication);
+    const applyGraph = dependencyPublication(db, changed, plan.previous, publication, stage);
     const applyGoReceipts = goReceipts?.seal();
     const apply: typeof applyGraph = candidate => {
       applyGraph(candidate);

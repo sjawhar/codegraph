@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { defineCheck, expectCheckFailure } from './check-failure.mjs';
 
 const payload = defineCheck('rows.payload', 'ROW_MISMATCH');
+const order = defineCheck('rows.order', 'ROW_MISMATCH');
 const schema = defineCheck('rows.schema', 'ROW_MISMATCH');
 const physicalIds = defineCheck('rows.physical-ids', 'PHYSICAL_ID_MISMATCH');
 const physicalCorrespondence = defineCheck('rows.physical-correspondence', 'ROW_MISMATCH');
@@ -23,6 +24,12 @@ const tables = {
   edges: { exclude: ['id'], json: ['metadata'] },
   unresolved_refs: { exclude: ['id', 'rowid'], json: ['candidates'] },
 };
+const publicationTables = {
+  ...tables,
+  object_members: { exclude: ['id'], json: [] },
+  synthesis_inputs: { exclude: [], json: [] },
+};
+const orderedTables = ['edges', 'unresolved_refs'];
 
 const quote = (identifier) => `"${identifier.replaceAll('"', '""')}"`;
 
@@ -81,20 +88,22 @@ export function compareRows(expected, actual, schema, label, options) {
   return compareLogicalRows(expected, actual, schema, label, payload, options);
 }
 
-function compareLogicalRows(expected, actual, namespace, label, check, { only = Object.keys(tables), zero = [] } = {}) {
+function compareLogicalRows(expected, actual, namespace, label, check,
+  { only = Object.keys(tables), zero = [], expectedSchema = 'main' } = {}) {
   const counts = {};
   for (const table of only) {
-    const { exclude, json } = tables[table];
-    const names = columns(expected, 'main', table).filter((name) => !exclude.includes(name));
+    const { exclude, json } = publicationTables[table];
+    const names = columns(expected, expectedSchema, table).filter((name) => !exclude.includes(name));
     const other = columns(actual, namespace, table).filter((name) => !exclude.includes(name));
     schema.assert(other.sort().join('\0') === [...names].sort().join('\0'), { table }, `${label}: ${table} schema`);
-    counts[table] = compareTable(expected, actual, namespace, table, names, json, label, check, zero.includes(table));
+    counts[table] = compareTable(expected, actual, namespace, table, names, json, label, check, zero.includes(table), expectedSchema);
   }
   return counts;
 }
 
-function compareTable(expected, actual, namespace, table, names, json, label, check, mayBeEmpty = false) {
-  const a = stableRows(expected, 'main', table, names, json);
+function compareTable(expected, actual, namespace, table, names, json, label, check,
+  mayBeEmpty = false, expectedSchema = 'main') {
+  const a = stableRows(expected, expectedSchema, table, names, json);
   const b = stableRows(actual, namespace, table, names, json);
   let count = 0, expectedOnly = 0, actualOnly = 0;
   try {
@@ -115,6 +124,53 @@ function compareTable(expected, actual, namespace, table, names, json, label, ch
     `${label}: ${table} payload mismatch: ${expectedOnly} expected-only, ${actualOnly} actual-only`);
   assert(count > 0 || mayBeEmpty, `UNKNOWN: ${label} enumerated no ${table} rows`);
   return count;
+}
+
+function* orderedRows(db, namespace, table, names, json, label) {
+  const selected = names.map(quote).join(', ');
+  let last = 0;
+  for (const row of db.prepare(
+    `SELECT abs(id) AS ordinal, ${selected} FROM ${namespace}.${quote(table)} ORDER BY ordinal`,
+  ).iterate()) {
+    // Published base rows can carry negative IDs. Gaps are immaterial, but
+    // ties leave the relative order undefined and cannot provide evidence.
+    assert(Number.isSafeInteger(row.ordinal) && row.ordinal > last,
+      `UNKNOWN: ${label} ${namespace}.${table} has invalid or tied order at ${row.ordinal}`);
+    last = row.ordinal;
+    yield JSON.stringify(names.map(name => {
+      const value = row[name];
+      return value !== null && json.includes(name) ? [normalizeJson(JSON.parse(value))] : value;
+    }));
+  }
+}
+
+export function compareOrderedRows(expected, actual, namespace, label, { zero = [], expectedSchema = 'main' } = {}) {
+  const counts = {};
+  for (const table of orderedTables) {
+    const { exclude, json } = tables[table];
+    const names = columns(expected, expectedSchema, table).filter(name => !exclude.includes(name));
+    const other = columns(actual, namespace, table).filter(name => !exclude.includes(name));
+    schema.assert(other.sort().join('\0') === [...names].sort().join('\0'), { table }, `${label}: ${table} schema`);
+    const a = orderedRows(expected, expectedSchema, table, names, json, label);
+    const b = orderedRows(actual, namespace, table, names, json, label);
+    let count = 0;
+    try {
+      for (;;) {
+        const left = a.next();
+        const right = b.next();
+        order.assert(left.done === right.done && left.value === right.value, { table },
+          `${label}: ${table} order mismatch at row ${count + 1}: ${left.value} versus ${right.value}`);
+        if (left.done) break;
+        count++;
+      }
+    } finally {
+      a.return();
+      b.return();
+    }
+    assert(count > 0 || zero.includes(table), `UNKNOWN: ${label} enumerated no ordered ${table} rows`);
+    counts[table] = count;
+  }
+  return counts;
 }
 
 export function comparePhysicalIds(freshDb, baseDb, label = 'unchanged physical IDs') {

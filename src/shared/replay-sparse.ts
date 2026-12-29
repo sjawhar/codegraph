@@ -70,8 +70,8 @@ export function snapshotReplay(db: SqliteDatabase, filename: string, refs: 'raw'
   db.prepare('ATTACH DATABASE ? AS checkpoint').run(filename);
   try {
     db.transaction(() => {
-      for (const table of ['files', 'nodes', 'edges', 'unresolved_refs'] as const) {
-        const source = table === 'unresolved_refs' ? table : `replay_${table}`;
+      for (const table of ['files', 'nodes', 'edges', 'unresolved_refs', 'object_members'] as const) {
+        const source = table === 'unresolved_refs' ? table : table === 'object_members' ? 'replay_members' : `replay_${table}`;
         const fields = columns(db, source);
         if (table === 'unresolved_refs' && refs !== 'stored') {
           // The base and extracted bundles each have their own physical

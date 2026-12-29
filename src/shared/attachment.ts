@@ -5,6 +5,8 @@ export const SHARED_DIFFERENCES_KEY = 'shared_differences';
 export const SHARED_HAS_DELTA_KEY = 'shared_has_delta';
 export const OVERLAY_EDGE_ORDINAL = 'overlay_edge_ordinal';
 export const OVERLAY_BASE_EDGE_ORDER = 'overlay_base_edge_order';
+export const OVERLAY_SPACED_EDGE_ORDINAL = 'overlay_spaced_edge_ordinal';
+const EDGE_ORDINAL_SPACING = 65_536;
 
 export function overlayBaseEdgeOrder(db: SqliteDatabase, schema: 'main' | 'prior_overlay') {
   const present = db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`)
@@ -18,6 +20,27 @@ export function overlayBaseEdgeOrder(db: SqliteDatabase, schema: 'main' | 'prior
         WHERE first_id <= (${id}) ORDER BY first_id DESC LIMIT 1), 0)` : `-(${id})`;
     },
     maxOrdinal: present ? `coalesce((SELECT last_id + offset FROM ${ranges} ORDER BY last_id + offset DESC LIMIT 1), 0)` : '0',
+  };
+}
+
+/** Give extraction splices space between inherited ordinals without rewriting them. */
+export function overlaySpacedEdgeOrder(db: SqliteDatabase, schema: 'main' | 'prior_overlay', reserve = false) {
+  const table = `${schema}.${OVERLAY_SPACED_EDGE_ORDINAL}`;
+  const present = db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`)
+    .get(OVERLAY_SPACED_EDGE_ORDINAL) !== undefined;
+  const spacing = present || reserve ? EDGE_ORDINAL_SPACING : 1;
+  const visibleId = (id: string) => spacing === 1 ? id : `((${id}) * ${spacing})`;
+  return {
+    spacing,
+    maxLocalOrdinal: present ? `(SELECT coalesce(-min(visible_id), 0) FROM ${table})` : '0',
+    visibleId,
+    localJoin(id: string): string {
+      return present ? `LEFT JOIN ${table} q ON q.edge_id = ${id}` : '';
+    },
+    localId(id: string): string {
+      const previous = visibleId(`coalesce(o.visible_id, ${id})`);
+      return present ? `coalesce(q.visible_id, ${previous})` : previous;
+    },
   };
 }
 
@@ -95,11 +118,12 @@ export function attachBase(db: SqliteDatabase, basePath: string): number | null 
     return differences;
   }
   const ordered = db.prepare('SELECT 1 FROM main.sqlite_schema WHERE type = ? AND name = ?').get('table', OVERLAY_EDGE_ORDINAL);
+  const order = overlaySpacedEdgeOrder(db, 'main');
   const overlayEdges = ordered
-    ? `SELECT coalesce(o.visible_id, m.id) AS id, m.source, m.target, m.kind, m.metadata, m.line, m.col, m.provenance
-       FROM main.edges m LEFT JOIN main.${OVERLAY_EDGE_ORDINAL} o ON o.edge_id = m.id`
+    ? `SELECT ${order.localId('m.id')} AS id, m.source, m.target, m.kind, m.metadata, m.line, m.col, m.provenance
+       FROM main.edges m LEFT JOIN main.${OVERLAY_EDGE_ORDINAL} o ON o.edge_id = m.id ${order.localJoin('m.id')}`
     : 'SELECT * FROM main.edges';
-  const baseEdgeId = overlayBaseEdgeOrder(db, 'main').visibleId('e.id');
+  const baseEdgeId = order.visibleId(overlayBaseEdgeOrder(db, 'main').visibleId('e.id'));
   db.exec(`
     CREATE TEMP VIEW files AS
       SELECT * FROM main.files UNION ALL

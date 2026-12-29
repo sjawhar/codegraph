@@ -44,7 +44,7 @@ function writeBase(filename: string): void {
   } finally { base.close(); }
 }
 
-test.each([false, true])('exposes a borrowed prerequisite after its effective batch (winner changed: %s)', moved => {
+function prerequisiteWindows(moved: boolean) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-prerequisite-batch-'));
   const basePath = path.join(root, 'base.db');
   const priorPath = path.join(root, 'prior.db');
@@ -78,15 +78,33 @@ test.each([false, true])('exposes a borrowed prerequisite after its effective ba
     db.prepare('ATTACH DATABASE ? AS prior_overlay').run(priorPath);
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const dependencyStage = installDependencyStage(db, []);
-    const id = db.prepare("SELECT id FROM base.edges WHERE source = 'Child' AND kind = 'extends'").get().id;
     const visible = db.prepare("SELECT id, target FROM edges WHERE source = 'Child' AND kind = 'extends'");
-    expect(visible.all()).toEqual([]);
+    const before = visible.all();
     dependencyStage.afterBatch(0);
-    expect(visible.all()).toEqual(moved ? [] : [{ id: -id, target: 'Target' }]);
+    const first = visible.all();
     dependencyStage.afterBatch(1);
-    expect(visible.all()).toEqual([{ id: -id, target: 'Target' }]);
+    return { before, first, second: visible.all() };
   } finally {
     stage.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
+}
+
+test('the prerequisite window check detects a moved winner even when final edges agree', () => {
+  const reachesTarget = [{ id: -1, target: 'Target' }];
+  const original = prerequisiteWindows(false);
+  const moved = prerequisiteWindows(true);
+  const originalSchedule = { before: [], first: reachesTarget, second: reachesTarget };
+  const movedSchedule = { before: [], first: [], second: reachesTarget };
+  const compare = (actual: typeof original, expected: typeof original) => {
+    expect(actual.before, 'before prerequisite batches').toEqual(expected.before);
+    expect(actual.first, 'after prerequisite batch 0').toEqual(expected.first);
+    expect(actual.second, 'after prerequisite batch 1').toEqual(expected.second);
+  };
+
+  expect(original.second).toEqual(moved.second);
+  expect(() => compare(moved, originalSchedule)).toThrow('after prerequisite batch 0');
+  expect(() => compare(original, movedSchedule)).toThrow('after prerequisite batch 0');
+  compare(original, originalSchedule);
+  compare(moved, movedSchedule);
 });
