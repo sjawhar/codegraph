@@ -219,6 +219,50 @@ test('renders the same eight path-ordered dependents for direct and attached ind
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('graph stats describe one committed database state', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-stats-snapshot-'));
+  const database = path.join(dir, 'graph.db');
+  const writer = DatabaseConnection.initialize(database);
+  const reader = DatabaseConnection.open(database, { readOnly: true });
+  try {
+    writer.getDb().exec(`
+      INSERT INTO files (path, content_hash, language, size, modified_at, indexed_at)
+        VALUES ('core.go', 'hash', 'go', 20, 0, 0);
+      INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line,
+        end_line, start_column, end_column, updated_at)
+        VALUES ('core', 'function', 'core', 'core', 'core.go', 'go', 1, 1, 0, 1, 0);
+      INSERT INTO edges (source, target, kind) VALUES ('core', 'core', 'calls');
+    `);
+    const db = reader.getDb();
+    const prepare = db.prepare.bind(db);
+    let cleared = false;
+    db.prepare = (sql: string) => {
+      const stmt = prepare(sql);
+      return { ...stmt, all: (...params: unknown[]) => {
+        const rows = stmt.all(...params);
+        if (!cleared) {
+          writer.getDb().exec('BEGIN; DELETE FROM edges; DELETE FROM nodes; DELETE FROM files; COMMIT;');
+          cleared = true;
+        }
+        return rows;
+      } };
+    };
+    const queries = new QueryBuilder(db);
+    try {
+      expect(queries.getStats()).toMatchObject({
+        nodeCount: 1, edgeCount: 1, fileCount: 1, nodesByKind: { function: 1 },
+        edgesByKind: { calls: 1 }, filesByLanguage: { go: 1 },
+      });
+    } finally { db.prepare = prepare; }
+    expect(cleared).toBe(true);
+    expect(queries.getStats()).toMatchObject({ nodeCount: 0, edgeCount: 0, fileCount: 0 });
+  } finally {
+    reader.close();
+    writer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('shared explore ranking and stats apply masks without scanning compound graph views', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-dominant-'));
   const basePath = path.join(dir, 'base.db');
@@ -243,6 +287,7 @@ test('shared explore ranking and stats apply masks without scanning compound gra
         SELECT 'core', 'base-helper', 'calls', value FROM json_each('[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22]');
       INSERT INTO edges(source, target, kind, line) VALUES
         ('core', 'old-helper', 'calls', 25), ('old-helper', 'core', 'references', 26),
+        ('base-helper', 'old-helper', 'calls', 21),
         ('runner', 'runner', 'calls', 1), ('runner', 'runner', 'calls', 2),
         ('runner', 'core', 'calls', 3);
     `);
@@ -268,18 +313,21 @@ test('shared explore ranking and stats apply masks without scanning compound gra
     const prepare = db.prepare.bind(db);
     const plans: string[] = [];
     db.prepare = (sql: string) => {
-      if (/GROUP BY/.test(sql)) plans.push(...prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => row.detail));
+      if (/COUNT\(\*\)/.test(sql)) plans.push(...prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => row.detail));
       return prepare(sql);
     };
     try {
       expect(queries.getDominantFile()).toEqual({ filePath: 'core.go', edgeCount: 23, nextEdgeCount: 2 });
+      expect(plans.join('\n')).toMatch(/SEARCH n USING .+ \(id=\?\)/);
+      expect(plans.join('\n')).toMatch(/SEARCH m USING .+ \(id=\?\)/);
+      plans.length = 0;
       expect(queries.getStats()).toMatchObject({
         nodeCount: 4, edgeCount: 26, fileCount: 3, nodesByKind: { function: 4 },
         edgesByKind: { calls: 26 }, filesByLanguage: { go: 2, typescript: 1 },
       });
-      expect(queries.getStats().edgesByKind).not.toHaveProperty('references');
-      expect(plans.length).toBeGreaterThan(0);
-      expect(plans.join('\n')).not.toMatch(/(?:MATERIALIZE|CO-ROUTINE) (?:nodes|edges|files)\b|USING AUTOMATIC\b/);
+      expect(plans.join('\n')).toMatch(/SEARCH e USING (?:COVERING )?INDEX .+ \(source=\?\)/);
+      expect(plans.join('\n')).toMatch(/SEARCH e USING (?:COVERING )?INDEX .+ \(target=\?\)/);
+      expect(plans.join('\n')).not.toMatch(/(?:MATERIALIZE|CO-ROUTINE) (?:nodes|edges|files)\b|USING AUTOMATIC\b|SCAN e\b/);
     } finally {
       db.prepare = prepare;
     }

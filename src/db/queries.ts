@@ -525,15 +525,8 @@ const SHARED_DOMINANT_FILE_SQL = `
     FROM base.edges e
     CROSS JOIN base.nodes n ON n.id = e.source
     CROSS JOIN base.nodes m ON m.id = e.target
-    WHERE n.file_path = m.file_path
-    GROUP BY n.file_path
-    UNION ALL
-    SELECT n.file_path, -COUNT(*) AS edge_count
-    FROM (${MASKED_BASE_EDGE_IDS}) hidden
-    CROSS JOIN base.edges e ON e.id = hidden.id
-    CROSS JOIN base.nodes n ON n.id = e.source
-    CROSS JOIN base.nodes m ON m.id = e.target
-    WHERE n.file_path = m.file_path
+    WHERE e.id NOT IN (${MASKED_BASE_EDGE_IDS})
+      AND n.file_path = m.file_path
     GROUP BY n.file_path
     UNION ALL
     SELECT source_file, COUNT(*) FROM overlay_edge_paths
@@ -541,7 +534,7 @@ const SHARED_DOMINANT_FILE_SQL = `
     GROUP BY source_file
   )
   SELECT file_path, SUM(edge_count) AS edge_count FROM file_edges
-  GROUP BY file_path HAVING SUM(edge_count) > 0 ORDER BY edge_count DESC, file_path
+  GROUP BY file_path ORDER BY edge_count DESC, file_path
 `;
 
 /**
@@ -6494,31 +6487,37 @@ export class QueryBuilder {
    * Get graph statistics
    */
   getStats(): GraphStats {
-    const countBy = (table: 'nodes' | 'edges' | 'files', key: 'kind' | 'language', hidden: string) => {
+    type Table = 'nodes' | 'edges' | 'files';
+    const countBy = (table: Table, key: 'kind' | 'language', hidden: string) => {
       const grouped = (from: string) => `SELECT ${key} AS key, COUNT(*) AS count FROM ${from} GROUP BY ${key}`;
       // Read covering indexes on the physical tables and subtract each
       // masked base row once. The overlay can hide the same edge three ways.
-      const sql = this.shared ? `SELECT key, SUM(count) AS count FROM (
+      return this.shared ? `SELECT '${table}' AS table_name, key, SUM(count) AS count FROM (
         ${grouped(`base.${table}`)}
         UNION ALL ${grouped(`main.${table}`)}
         UNION ALL SELECT ${key}, -COUNT(*) FROM (${hidden}) GROUP BY ${key}
-      ) GROUP BY key HAVING SUM(count) > 0 ORDER BY key` : grouped(table);
-      const rows = this.db.prepare(sql).all() as Array<{ key: string; count: number }>;
-      return {
-        total: rows.reduce((sum, row) => sum + row.count, 0),
-        distribution: Object.fromEntries(rows.map(row => [row.key, row.count])),
-      };
+      ) GROUP BY key HAVING SUM(count) > 0` : `SELECT '${table}' AS table_name, key, count FROM (${grouped(table)})`;
     };
-    const nodes = countBy('nodes', 'kind', 'SELECT b.kind FROM main.mask_node m CROSS JOIN base.nodes b ON b.id = m.node_id');
-    const edges = countBy('edges', 'kind', `SELECT b.kind FROM (${MASKED_BASE_EDGE_IDS}) m CROSS JOIN base.edges b ON b.id = m.id`);
-    const files = countBy('files', 'language', 'SELECT b.language FROM main.mask_path m CROSS JOIN base.files b ON b.path = m.path');
+    // One statement keeps the totals and distributions on the same snapshot
+    // even when a separate connection commits during a standalone read.
+    const rows = this.db.prepare([
+      countBy('nodes', 'kind', 'SELECT b.kind FROM main.mask_node m CROSS JOIN base.nodes b ON b.id = m.node_id'),
+      countBy('edges', 'kind', `SELECT b.kind FROM (${MASKED_BASE_EDGE_IDS}) m CROSS JOIN base.edges b ON b.id = m.id`),
+      countBy('files', 'language', 'SELECT b.language FROM main.mask_path m CROSS JOIN base.files b ON b.path = m.path'),
+    ].join('\nUNION ALL\n')).all() as Array<{ table_name: Table; key: string; count: number }>;
+    const totals = { nodes: 0, edges: 0, files: 0 };
+    const counts: Record<Table, Record<string, number>> = { nodes: {}, edges: {}, files: {} };
+    for (const { table_name, key, count } of rows) {
+      totals[table_name] += count;
+      counts[table_name][key] = count;
+    }
     return {
-      nodeCount: nodes.total,
-      edgeCount: edges.total,
-      fileCount: files.total,
-      nodesByKind: nodes.distribution as GraphStats['nodesByKind'],
-      edgesByKind: edges.distribution as GraphStats['edgesByKind'],
-      filesByLanguage: files.distribution as GraphStats['filesByLanguage'],
+      nodeCount: totals.nodes,
+      edgeCount: totals.edges,
+      fileCount: totals.files,
+      nodesByKind: counts.nodes as GraphStats['nodesByKind'],
+      edgesByKind: counts.edges as GraphStats['edgesByKind'],
+      filesByLanguage: counts.files as GraphStats['filesByLanguage'],
       dbSizeBytes: 0, // Set by caller using DatabaseConnection.getSize()
       walSizeBytes: 0, // Set by caller using DatabaseConnection.getWalSizeBytes()
       lastUpdated: Date.now(),
