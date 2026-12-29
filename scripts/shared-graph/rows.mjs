@@ -89,7 +89,7 @@ export function compareRows(expected, actual, schema, label, options = {}) {
     compareOrdinals(expected, actual, schema, label, 'unresolved_refs', unresolvedOrder);
   }
   if (!options.published) return counts;
-  return { ...counts, ...compareSearchIndexes(expected, actual, schema, label, options.requireSearchPopulation) };
+  return { ...counts, ...compareSearchIndexes(expected, actual, schema, label, options) };
 }
 
 function compareOrdinals(expected, actual, schema, label, table, check) {
@@ -123,12 +123,29 @@ function compareOrdinals(expected, actual, schema, label, table, check) {
   }
 }
 
-function compareSearchIndexes(expected, actual, schema, label, requirePopulation) {
+function compareSearchIndexes(expected, actual, schema, label, { requireSearchPopulation, baseOnlySearch = false }) {
   assert(['main', 'temp'].includes(schema), `${label}: unsupported published graph namespace ${schema}`);
   const temporary = [];
   const counts = { searchRowsByShard: {} };
   const shards = schema === 'temp' ? ['main', 'base'] : ['main'];
   const membership = shards.map(shard => `in_${shard}`);
+  const visibleOwner = (shard, owner) => shard === 'base'
+    ? `WHERE NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = ${owner})` : '';
+  const visibleVocabulary = (source, nodes, flags) => `SELECT v.segment, v.name${flags ? `, ${flags}` : ''}
+    FROM ${source}.name_segment_vocab v
+    WHERE EXISTS (SELECT 1 FROM ${nodes}.nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))`;
+  const emptySources = {};
+  const sourceHasRows = (table, source) => {
+    const db = source === 'fresh' ? expected : actual;
+    const shard = source === 'fresh' ? 'main' : source;
+    if (table === 'name_segment_vocab') {
+      const nodes = source === 'fresh' ? 'main' : schema;
+      return db.prepare(`${visibleVocabulary(shard, nodes)} LIMIT 1`).get() !== undefined;
+    }
+    const relation = table === 'nodes_fts' ? 'nodes' : 'object_members';
+    return db.prepare(`SELECT 1 FROM ${shard}.${relation} AS backing
+      ${visibleOwner(shard, table === 'nodes_fts' ? 'backing.id' : 'backing.owner')} LIMIT 1`).get() !== undefined;
+  };
   const compare = (table, left, right, names, mayBeEmpty) => {
     const populations = { fresh: 0, ...Object.fromEntries(shards.map(shard => [shard, 0])) };
     const read = (db, source, side, extra) => stableRows(db, source, names, [], { extra, observe(row) {
@@ -147,17 +164,22 @@ function compareSearchIndexes(expected, actual, schema, label, requirePopulation
     const a = read(expected, left, 'fresh', []);
     const b = read(actual, right, 'published', table === 'name_segment_vocab' && schema === 'temp'
       ? [...membership, 'in_reader'] : membership);
-    counts[table] = compareRowStreams(a, b, table, label, searchIndex, mayBeEmpty);
+    counts[table] = compareRowStreams(a, b, table, label, searchIndex, mayBeEmpty, requireSearchPopulation
+      ? () => {
+          for (const [shard, count] of Object.entries(populations)) {
+            if (count > 0) continue;
+            assert(requireSearchPopulation === 'verify-empty' && !sourceHasRows(table, shard),
+              `UNKNOWN: ${label}: ${shard}.${table} enumerated zero visible rows`);
+            (emptySources[table] ??= []).push(shard);
+          }
+        } : undefined);
     counts.searchRowsByShard[table] = populations;
-    if (requirePopulation) {
-      for (const [shard, count] of Object.entries(populations)) {
-        assert(count > 0, `UNKNOWN: ${label}: ${shard}.${table} enumerated zero visible rows`);
-      }
+    if (baseOnlySearch) {
+      searchIndex.assert(populations.main === 0 && !sourceHasRows(table, 'main'), { table },
+        `${label}: base-only fixture has visible overlay rows for ${table}`);
     }
   };
   const sourceColumns = source => shards.map(shard => `${Number(shard === source)} AS in_${shard}`);
-  const visibleOwner = (shard, owner) => shard === 'base'
-    ? `WHERE NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = ${owner})` : '';
   // Reading an external-content FTS table without MATCH reads its backing
   // content, even when the inverted index is empty. Read the postings instead.
   const postings = (db, table, shard, prefix, relation, rowId, ownerId) => {
@@ -184,11 +206,8 @@ function compareSearchIndexes(expected, actual, schema, label, requirePopulation
       FROM ${shard}.object_members ${visibleOwner(shard, 'object_members.owner')}`;
     compare('object_members', `(${memberLists('main')})`, `(${shards.map(memberLists).join(' UNION ALL ')})`,
       ['owner', 'lines', 'names'], true);
-    const visibleVocabulary = (source, nodes, flags) => `SELECT v.segment, v.name, ${flags}
-      FROM ${source}.name_segment_vocab v
-      WHERE EXISTS (SELECT 1 FROM ${nodes}.nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))`;
     const freshVocabulary = visibleVocabulary('main', 'main', '1 AS in_main');
-    if (schema === 'temp') checkVocabularySources(actual, shards, label);
+    if (schema === 'temp') checkVocabularySources(actual, baseOnlySearch ? ['base'] : shards, label);
     // Enumerate both physical sources directly, then check the de-duplicated
     // reader view against their union. A matching row in another shard does
     // not stand in for reading that shard.
@@ -198,6 +217,7 @@ function compareSearchIndexes(expected, actual, schema, label, requirePopulation
       FROM (${[...union, visibleVocabulary('temp', 'temp', '0 AS in_main, 0 AS in_base, 1 AS in_reader')].join(' UNION ALL ')})
       GROUP BY segment, name`;
     compare('name_segment_vocab', `(${freshVocabulary})`, `(${publishedVocabulary})`, ['segment', 'name'], true);
+    if (Object.keys(emptySources).length > 0) counts.searchEmptyByShard = emptySources;
     return counts;
   } finally {
     for (const [db, vocabulary] of temporary) db.exec(`DROP TABLE temp.${vocabulary}`);
@@ -315,7 +335,7 @@ function compareTable(expected, actual, namespace, table, names, json, label, ch
   return compareRowStreams(a, b, table, label, check, mayBeEmpty);
 }
 
-function compareRowStreams(a, b, table, label, check, mayBeEmpty) {
+function compareRowStreams(a, b, table, label, check, mayBeEmpty, verifyPopulation) {
   let count = 0, expectedOnly = 0, actualOnly = 0;
   try {
     let left = a.next(), right = b.next();
@@ -331,6 +351,7 @@ function compareRowStreams(a, b, table, label, check, mayBeEmpty) {
     a.return();
     b.return();
   }
+  verifyPopulation?.();
   check.assert(!expectedOnly && !actualOnly, { table },
     `${label}: ${table} payload mismatch: ${expectedOnly} expected-only, ${actualOnly} actual-only`);
   assert(count > 0 || mayBeEmpty, `UNKNOWN: ${label} enumerated no ${table} rows`);
@@ -397,7 +418,7 @@ export function checkOrigins(db, schema, label) {
   }
 }
 
-export function comparePhaseSnapshots(expected, actual) {
+export function comparePhaseSnapshots(expected, actual, { requireSearchPopulation = true } = {}) {
   const phases = ['0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db'];
   for (const dir of [expected, actual]) {
     assert.deepEqual(readdirSync(dir).filter(file => file.endsWith('.db')).sort(), phases,
@@ -407,16 +428,30 @@ export function comparePhaseSnapshots(expected, actual) {
     const a = new DatabaseSync(join(expected, phase), { readOnly: true });
     const b = new DatabaseSync(join(actual, phase), { readOnly: phase !== phases[0] && phase !== phases.at(-1) });
     try {
+      const compare = () => compareRows(a, b, 'main', phase, { published: true, requireSearchPopulation });
       if (phase === phases[0]) checkMutation(a, b, 'unresolved_refs',
         "UPDATE unresolved_refs SET reference_name = reference_name || 'control' WHERE rowid = (SELECT min(rowid) FROM unresolved_refs)");
       if (phase === phases.at(-1)) checkParkedReference(a, b, join(actual, phases[0]));
-      const counts = compareRows(a, b, 'main', phase, { published: true, requireSearchPopulation: true });
-      console.log(`c-r2 phase ${phase}: ${JSON.stringify(counts)}`);
+      if (phase === phases[0] && requireSearchPopulation === true) {
+        checkPhaseSearchPosting(b, compare);
+      }
+      console.log(`c-r2 phase ${phase}: ${JSON.stringify(compare())}`);
     } finally {
       b.close();
       a.close();
     }
   }
+}
+
+function checkPhaseSearchPosting(checkpoint, compare) {
+  checkpoint.exec('BEGIN');
+  try {
+    const deleted = checkpoint.prepare(`INSERT INTO nodes_fts (nodes_fts, rowid, id, name, qualified_name, docstring, signature)
+      SELECT 'delete', rowid, id, name, qualified_name, docstring, signature FROM main.nodes ORDER BY rowid LIMIT 1`).run();
+    assert.equal(deleted.changes, 1, 'UNKNOWN: raw-phase posting control selected no document');
+    const error = expectCheckFailure(compare, 'ROW_MISMATCH', { check: 'rows.search-index' });
+    assert.equal(error.detail.table, 'nodes_fts');
+  } finally { checkpoint.exec('ROLLBACK'); }
 }
 
 function checkParkedReference(expected, control, rawPath) {

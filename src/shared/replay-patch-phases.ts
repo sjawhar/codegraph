@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { observeSharedPhases, type SharedCheckpoint } from './phases';
 import { baseRawRows, columns } from './replay-facts';
+import { materializeCheckpointSearch } from './replay-sparse';
 
 function writePatchedSnapshot(db: SqliteDatabase, filename: string, phase: SharedCheckpoint): void {
   const raw = phase === 'raw';
@@ -25,6 +26,10 @@ function writePatchedSnapshot(db: SqliteDatabase, filename: string, phase: Share
         }
         db.exec(`CREATE TABLE checkpoint.${table} AS ${source}`);
       }
+      const memberRows = raw ? `SELECT owner, lines, names FROM (${baseRawRows(db, 'object_members')})
+        UNION ALL SELECT owner, lines, names FROM main.raw_object_members`
+        : 'SELECT owner, lines, names FROM temp.object_members';
+      materializeCheckpointSearch(db, memberRows);
     })();
   } finally { db.exec('DETACH DATABASE checkpoint'); }
 }

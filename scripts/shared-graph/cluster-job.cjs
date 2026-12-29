@@ -1,7 +1,9 @@
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
+const { parseArgs } = require('node:util');
 
-const [target, mode, head, archiveSha256, scratchGiB] = process.argv.slice(2);
+const [target, mode, head, archiveSha256, scratchGiB, ...routeArgs] = process.argv.slice(2);
 const pins = {
   'agent-infra': ['3af40b0261f54a0ce197bf202792a33acae53064', 'ce31aaa01644e2c15b2efdc1be2bcc84689c35e3'],
   legion: ['629b2dfbb7c3309774e30eceecefb4d4df1e81eb', '854c264ee3aa8477c7c4077acd9e76796c06094d'],
@@ -11,12 +13,17 @@ assert(['graph', 'performance', 'measure-first'].includes(mode));
 assert.match(head, /^[a-f0-9]{40}$/);
 assert.match(archiveSha256, /^[a-f0-9]{64}$/);
 assert.match(scratchGiB, /^[1-9][0-9]*$/, 'size the private volume for source objects, phase snapshots, oracle indexes and peak staging');
+const { input, output, serviceAccount } = artifactRoute(target, mode, head, routeArgs);
 const job = JSON.parse(readFileSync(0, 'utf8'));
 assert.equal(job.kind, 'Job');
 assert.equal(job.metadata.namespace, 'builds');
 assert.equal(job.metadata.annotations['theorem.dev/head'], head);
 assert.match(job.metadata.labels['theorem.dev/omp-session'], /^[a-f0-9-]{36}$/);
 const pod = job.spec.template;
+if (serviceAccount) {
+  delete pod.spec.serviceAccount;
+  pod.spec.serviceAccountName = serviceAccount;
+}
 const volume = pod.spec.volumes.find(({ name }) => name === 'scratch');
 volume.ephemeral.volumeClaimTemplate.spec.resources.requests.storage = `${scratchGiB}Gi`;
 job.metadata.generateName = `infra-6812-t2b-${target}-${mode}-`;
@@ -24,9 +31,6 @@ pod.metadata.labels['theorem.dev/kind'] = `codegraph-t2b-${mode}`;
 pod.metadata.annotations['size.theorem.dev/source'] = 'predecessor full-tree job; volume sized for retained phase snapshots';
 const title = `CodeGraph overlay ${target} ${mode}`;
 for (const annotations of [job.metadata.annotations, pod.metadata.annotations]) annotations['theorem.dev/omp-session-title'] = title;
-const run = `6812-t2b-${head.slice(0, 8)}`;
-const input = `gs://theorem-build-io/in/infra/${run}`;
-const output = `gs://theorem-build-io/out/infra/${run}/${target}-${mode}`;
 const [a, b] = pins[target];
 const legacy = target === 'agent-infra' && mode === 'graph';
 const privateSample = target === 'agent-infra' && mode === 'performance';
@@ -62,3 +66,51 @@ ${mode === 'graph' ? `find /scratch/results -type f -path '*-phases/*.db' -print
 exit "$status"
 `];
 console.log(JSON.stringify(job));
+
+function artifactRoute(target, mode, head, args) {
+  if (target === 'legion') {
+    assert.equal(args.length, 0, '--service-account, --input and --output are only for agent-infra');
+    const run = `6812-t2b-${head.slice(0, 8)}`;
+    return {
+      input: `gs://theorem-build-io/in/infra/${run}`,
+      output: `gs://theorem-build-io/out/infra/${run}/${target}-${mode}`,
+    };
+  }
+
+  const { values, tokens } = parseArgs({
+    args,
+    options: {
+      'service-account': { type: 'string' },
+      input: { type: 'string' },
+      output: { type: 'string' },
+    },
+    tokens: true,
+  });
+  assert(tokens.length === 3 && values['service-account'] && values.input && values.output,
+    'agent-infra requires one each of --service-account, --input and --output');
+  const serviceAccount = 'codegraph-bases-acceptance';
+  assert(values['service-account'] === serviceAccount, `--service-account must be ${serviceAccount}`);
+  const inputMatch = /^gs:\/\/theorem-codegraph-source\/acceptance\/([a-z0-9][a-z0-9-]*)\/$/.exec(values.input);
+  assert(inputMatch, '--input must be gs://theorem-codegraph-source/acceptance/<run id>/ with a lowercase alphanumeric or hyphen run ID starting with a letter or digit');
+  const [, run] = inputMatch;
+  const repo = 'theorem-labs/agent-infra';
+  const repoId = privateRepositoryId(repo);
+  const output = `gs://theorem-codegraph-bases-test/harness/v1/github.com/${repo}/repositories/${repoId}/${run}`;
+  assert(values.output === `${output}/`, `--output must be ${output}/`);
+  return { input: values.input.slice(0, -1), output, serviceAccount };
+}
+
+function privateRepositoryId(repo) {
+  let metadata;
+  try {
+    metadata = JSON.parse(execFileSync('gh', [
+      'api', '--hostname', 'github.com', `repos/${repo}`, '--jq', '{id,full_name,private}',
+    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 }));
+  } catch {
+    throw new Error(`Could not read GitHub repository metadata for ${repo}`);
+  }
+  assert(metadata?.full_name === repo && metadata.private === true
+    && Number.isSafeInteger(metadata.id) && metadata.id > 0,
+  `GitHub metadata did not confirm the private repository ${repo} with a valid repository ID`);
+  return metadata.id;
+}

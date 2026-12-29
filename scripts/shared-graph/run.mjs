@@ -9,10 +9,11 @@ import { ioMeasurement } from './cgroup.mjs';
 import { checkOrigins, checkPhysicalIds, checkRowControls, comparePhaseSnapshots, comparePhysicalIds, compareRows,
   compareSealedReceipts } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
-import { fileDifferences, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
+import { effectiveFileDifferences, fileDifferences, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
 import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs';
 import { checkCliControls, runPublicControls } from './controls.mjs';
+import { assertSharedStatus, checkStatusControls } from './status.mjs';
 
 const require = createRequire(import.meta.url);
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -58,6 +59,7 @@ export async function runHarness(deps) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
       + '  --quick [--c-r6]\n'
       + '  --part physical-ids\n'
+      + '  --part status\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH\n'
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
@@ -103,13 +105,15 @@ export async function runHarness(deps) {
   assert(['sparse', 'full'].includes(options.fixture), '--fixture must be sparse or full');
   const full = options.fixture === 'full';
   assert(!full || !options.quick, '--quick cannot be combined with --fixture full');
-  assert(['all', 'graph', 'init', 'parity', 'physical-ids'].includes(options.part),
-    '--part must be all, graph, init, parity or physical-ids');
+  assert(['all', 'graph', 'init', 'parity', 'physical-ids', 'status'].includes(options.part),
+    '--part must be all, graph, init, parity, physical-ids or status');
   const physicalOnly = options.part === 'physical-ids';
   assert(!physicalOnly || !full && !options.performance && !options['c-r6'], '--part physical-ids uses the unchanged public fixture');
+  const statusOnly = options.part === 'status';
+  assert(!statusOnly || !full && !options.performance && !options['c-r6'], '--part status uses the public fixture');
   const initOnly = options.part === 'init';
   const graph = full && !initOnly && !options.performance;
-  assert(full || (!options.performance && ['all', 'parity', 'physical-ids'].includes(options.part)),
+  assert(full || (!options.performance && ['all', 'parity', 'physical-ids', 'status'].includes(options.part)),
     'split and performance modes require --fixture full');
   assert(!options.performance || options.part === 'all', '--part and --performance are separate modes');
   if (full) {
@@ -140,6 +144,7 @@ export async function runHarness(deps) {
   const { DatabaseConnection } = require(join(dist, 'db', 'index.js'));
   const { QueryBuilder } = require(join(dist, 'db', 'queries.js'));
   const { normalizeOrigin } = require(join(dist, 'shared', 'config.js'));
+  const { ExtractionOrchestrator } = require(join(dist, 'extraction', 'index.js'));
   assert.equal(typeof DatabaseConnection.openShared, 'function', 'bundle does not contain the shared database attachment');
 
   const scratch = mkdtempSync(join(realpathSync(options.scratch ?? tmpdir()), 'codegraph-shared-'));
@@ -299,31 +304,32 @@ export async function runHarness(deps) {
 
   const base = buildBase(from, physicalOnly ? 'physical-ids' : 'parity');
   if (physicalOnly) return checkUnchangedPhysicalIds(ctx, base);
-  const receiptOracle = buildBase(from, 'receipt-oracle', { cold: true });
-  assert.notEqual(receiptOracle.manifest.generation, base.manifest.generation, 'receipt oracle reused the base under test');
-  assert.notEqual(receiptOracle.database, base.database, 'receipt oracle reused the database under test');
-  const baseReceipts = new DatabaseSync(base.database, { readOnly: true });
-  try {
-    const oracleReceipts = new DatabaseSync(receiptOracle.database, { readOnly: true });
-    try {
-      const receipts = compareSealedReceipts(oracleReceipts, baseReceipts, [receiptOracle.manifest, base.manifest],
-        'independently built sealed bases');
-      for (const [table, count] of Object.entries(receipts)) {
-        assert(count > 0, `UNKNOWN: cold and selected sealed bases enumerated zero ${table} rows`);
-      }
-      console.log(`Sealed base receipt parity, rows in each base: ${JSON.stringify(receipts)}`);
-    } finally { oracleReceipts.close(); }
-  } finally { baseReceipts.close(); }
   const zero = arm('unchanged', base.store);
-  checkAllocationAndParsing(ctx, base, zero);
-  if (historical) historicalControl(ctx, to);
+  if (!statusOnly) {
+    const receiptOracle = buildBase(from, 'receipt-oracle', { cold: true });
+    assert.notEqual(receiptOracle.manifest.generation, base.manifest.generation, 'receipt oracle reused the base under test');
+    assert.notEqual(receiptOracle.database, base.database, 'receipt oracle reused the database under test');
+    const baseReceipts = new DatabaseSync(base.database, { readOnly: true });
+    try {
+      const oracleReceipts = new DatabaseSync(receiptOracle.database, { readOnly: true });
+      try {
+        const receipts = compareSealedReceipts(oracleReceipts, baseReceipts, [receiptOracle.manifest, base.manifest],
+          'independently built sealed bases');
+        for (const [table, count] of Object.entries(receipts)) {
+          assert(count > 0, `UNKNOWN: cold and selected sealed bases enumerated zero ${table} rows`);
+        }
+        console.log(`Sealed base receipt parity, rows in each base: ${JSON.stringify(receipts)}`);
+      } finally { oracleReceipts.close(); }
+    } finally { baseReceipts.close(); }
+    checkAllocationAndParsing(ctx, base, zero);
+    if (historical) historicalControl(ctx, to);
+  }
   setRevision(from);
   const sharedArm = arm('shared', base.store);
   init(sharedArm, 'shared-base');
-  const sharedBase = readShared(sharedArm);
-  assert.equal(sharedBase.generation, base.manifest.generation);
-  assert.equal(sharedBase.differences, 0);
-  assert(sharedBase.fileCount > 0, 'UNKNOWN: shared comparison arm did not open its base');
+  const sharedStatusExpected = { repo, store: base.store, generation: base.manifest.generation };
+  const sharedBase = readStatus(cli, sharedArm, checkout, 'shared-base');
+  assertSharedStatus(sharedBase.stdout, { ...sharedStatusExpected, differences: 0 });
   const stockArm = graph && arm('stock-diagnostic');
   if (stockArm) {
     assert.match(run(stockCli, ['--version'], stockArm).stdout.toString().trim(), /^(?:codegraph(?: version)?\s+)?v?1\.6\.7$/i,
@@ -336,11 +342,12 @@ export async function runHarness(deps) {
     writeFileSync(file, readFileSync(file, 'utf8').replace('return value + 1', 'return value + 2')
       .replace('fixtureOldMember', 'fixtureNewMember'));
     writeFileSync(join(checkout, 'src', 'untracked.ts'), 'export function fixtureUntracked() { return unresolvedFixtureAddition(); }\n');
+    writeFileSync(join(checkout, 'codegraph.json'), '{"extensions":{".mjs":"typescript"}}\n');
   }
   const inputs = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
   const arms = [arm('fresh-a'), arm('fresh-b'), sharedArm];
   const snapshots = ['fresh', 'overlay'].map(label => join(scratch, `${label}-phases`));
-  const sharedSync = index(['sync'], sharedArm, 'shared', false, snapshots[1]);
+  const sharedSync = index(['sync'], sharedArm, 'shared', false, statusOnly ? undefined : snapshots[1]);
   if (stockArm) {
     const diagnostic = run(stockCli, ['sync'], stockArm);
     console.log(`Stock A→B sync: ${diagnostic.seconds.toFixed(3)} s`);
@@ -348,12 +355,40 @@ export async function runHarness(deps) {
     writeFileSync(join(scratch, 'stock-diagnostic.stderr'), diagnostic.stderr);
   }
   const freshA = init(arms[0], 'fresh-a', false, snapshots[0]);
+  assert(freshA.paths.length, 'UNKNOWN: first fresh parser trace did not witness parsing');
+  const shared = readStatus(cli, sharedArm, checkout, 'shared');
+  const baseRaw = new DatabaseSync(base.database, { readOnly: true });
+  const freshRaw = new DatabaseSync(join(snapshots[0], '0-raw.db'), { readOnly: true });
+  try {
+    const signature = new ExtractionOrchestrator(checkout, new QueryBuilder(freshRaw));
+    const content = fileDifferences(base.manifest.files, freshRaw);
+    const effective = effectiveFileDifferences(content, baseRaw, freshRaw,
+      (path, language) => signature.extractionSignature(path, language));
+    assert(effective.size, 'UNKNOWN: parity fixture has no effective indexed differences');
+    if (!full) {
+      assert.deepEqual(content, new Map([['src/core.ts', 'M'], ['src/untracked.ts', 'A']]));
+      assert.deepEqual(effective, new Map([...content, ['src/context.mjs', 'M']]));
+      const before = base.manifest.files.find(({ path }) => path === 'src/context.mjs');
+      const after = freshRaw.prepare('SELECT content_hash, language FROM main.files WHERE path = ?').get('src/context.mjs');
+      assert.equal(after.content_hash, before.contentHash, 'status control changed held source bytes');
+      assert.equal(after.language, 'typescript', 'status control did not change the held parser');
+      expectParses(checkout, sharedSync.paths, [...effective.keys()], 'public divergent sync');
+      checkStatusControls(shared.stdout, { ...sharedStatusExpected, differences: effective.size }, content.size);
+    }
+    assertSharedStatus(shared.stdout, { ...sharedStatusExpected, differences: effective.size });
+  } finally {
+    freshRaw.close();
+    baseRaw.close();
+  }
+  if (statusOnly) {
+    assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, 'indexing changed the checkout inputs');
+    console.log('Shared status matched the first emitted JSON sample');
+    return;
+  }
   const freshB = init(arms[1], 'fresh-b');
-  assert(freshA.paths.length && freshB.paths.length, 'UNKNOWN: fresh parser trace did not witness parsing');
-  const [a, b, shared] = arms.map((target, i) => readStatus(cli, target, checkout, ['fresh-a', 'fresh-b', 'shared'][i]));
+  assert(freshB.paths.length, 'UNKNOWN: second fresh parser trace did not witness parsing');
+  const [a, b] = arms.slice(0, 2).map((target, i) => readStatus(cli, target, checkout, ['fresh-a', 'fresh-b'][i]));
   for (const { status } of [a, b]) assert.equal(status.mode, undefined, 'fresh oracle used shared mode');
-  assert.equal(readShared(arms[2]).store, base.store);
-  assert.equal(shared.status.generation, base.manifest.generation);
   for (const [other, label] of [[b, 'fresh oracles'], [shared, 'shared vs fresh']]) {
     assert.deepEqual(stableStatus(a.status), stableStatus(other.status), `${label}: status differs outside known exceptions`);
     assert(a.stderr.equals(other.stderr), `${label}: status stderr differs`);
@@ -374,12 +409,9 @@ export async function runHarness(deps) {
     assert.deepEqual(schema(expected, 'main'), schema(sharedDb, 'base'), 'base schema version mismatch');
     const differences = fileDifferences(base.manifest.files, expected);
     assert(differences.size, 'UNKNOWN: parity fixture has no indexed differences');
-    assert.equal(shared.status.differences, differences.size);
-    if (!full) assert.deepEqual(differences, new Map([['src/core.ts', 'M'], ['src/untracked.ts', 'A']]));
     writeFileSync(join(scratch, 'parity-differences.json'), JSON.stringify([...differences].sort()));
-    if (!full) expectParses(checkout, sharedSync.paths, ['src/core.ts', 'src/untracked.ts'], 'public divergent sync');
     checkRowControls(expected, second);
-    const published = { published: true, requireSearchPopulation: true };
+    const published = { published: true, requireSearchPopulation: full ? 'verify-empty' : true };
     const freshCounts = compareRows(expected, second, 'main', 'fresh oracles', published);
     console.log(`Fresh search rows by database: ${JSON.stringify(freshCounts.searchRowsByShard)}`);
     if (stockArm) {
@@ -402,7 +434,7 @@ export async function runHarness(deps) {
       }
     }
     checkOrigins(sharedDb, 'temp', 'shared graph');
-    comparePhaseSnapshots(...snapshots);
+    comparePhaseSnapshots(...snapshots, { requireSearchPopulation: published.requireSearchPopulation });
     for (const [field, table] of [['fileCount', 'files'], ['nodeCount', 'nodes'], ['edgeCount', 'edges']]) {
       assert.equal(shared.status[field], counts[table], `status ${field} differs from compared rows`);
     }

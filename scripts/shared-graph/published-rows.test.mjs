@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { isCheckFailure } from './check-failure.mjs';
-import { compareRows, compareSealedReceipts } from './rows.mjs';
+import { comparePhaseSnapshots, compareRows, compareSealedReceipts } from './rows.mjs';
 
 const schema = readFileSync(new URL('../../src/db/schema.sql', import.meta.url), 'utf8');
 
@@ -94,6 +96,23 @@ test('an indexed node document without a backing node cannot silently enter the 
   assert.throws(() => compare(fresh, changed, 'orphan posting'), mismatch('rows.search-index', 'nodes_fts'));
 });
 
+test('phase comparison detects the planted posting deletion and accepts restored checkpoints', t => {
+  const root = mkdtempSync(join(tmpdir(), 'codegraph-parity-phases-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const expected = join(root, 'fresh'), actual = join(root, 'replay');
+  for (const dir of [expected, actual]) {
+    mkdirSync(dir);
+    const db = openFixture(t);
+    const snapshot = phase => db.prepare('VACUUM INTO ?').run(join(dir, phase));
+    snapshot('0-raw.db');
+    snapshot('1-post-extract.db');
+    db.exec('UPDATE edges SET line = 2, col = 11; DELETE FROM unresolved_refs WHERE id = 1');
+    snapshot('2-resolve-and-link.db');
+    snapshot('3-final.db');
+  }
+  assert.doesNotThrow(() => comparePhaseSnapshots(expected, actual));
+});
+
 test('published node parity preserves nested JSON property order while ignoring JSON whitespace', t => {
   const fresh = openFixture(t), changed = openFixture(t);
   const write = (db, json) => db.prepare("UPDATE nodes SET type_parameters = ? WHERE id = 'a'").run(json);
@@ -167,6 +186,18 @@ for (const [table, change] of [
   });
 }
 
+test('sealed receipt parity rejects a changed extraction input digest while raw signatures agree', t => {
+  const fresh = sealedFixture(t), published = sealedFixture(t);
+  const compareReceipts = () => compareSealedReceipts(fresh.db, published.db,
+    [fresh.manifest, published.manifest], 'manifest extraction input parity');
+  assert.doesNotThrow(compareReceipts);
+  published.manifest.extractionInputs[0][1] = 'c'.repeat(64);
+  assert.equal(compareRows(fresh.db, published.db, 'main', 'manifest-only change').files, 2);
+  assert.throws(compareReceipts, mismatch('rows.sealed-receipts', 'extractionInputs'));
+  published.manifest.extractionInputs[0][1] = fresh.manifest.extractionInputs[0][1];
+  assert.equal(compareReceipts().extractionInputs, 2);
+});
+
 test('sealed receipt parity follows a producer across a change of physical reference IDs', t => {
   const fresh = sealedFixture(t), published = sealedFixture(t);
   published.db.exec(`
@@ -220,10 +251,39 @@ test('a missing shard population is unknown even when the union matches the fres
   assert.throws(() => compareShards({ requireSearchPopulation: true }), /UNKNOWN: .*base\.nodes_fts enumerated zero visible rows/);
 });
 
+test('the full fixture identifies a proven empty shard and refuses zero postings with backing rows', t => {
+  const { fresh, published } = openAttachedFixture(t);
+  const compareShards = () => compareRows(fresh, published, 'temp', 'empty base source',
+    { published: true, requireSearchPopulation: 'verify-empty' });
+  assert.deepEqual(compareShards().searchEmptyByShard, {
+    nodes_fts: ['base'], object_members_fts: ['base'], object_members: ['base'], name_segment_vocab: ['base'],
+  });
+  published.exec("INSERT INTO base.nodes SELECT rowid, * FROM main.nodes WHERE id = 'b'");
+  assert.throws(compareShards, /UNKNOWN: .*base\.nodes_fts enumerated zero visible rows/);
+});
+
 test('a duplicated vocabulary row does not excuse a reader view that drops its base source', t => {
   const { fresh, published } = openAttachedFixture(t);
-  const compareShards = () => compareRows(fresh, published, 'temp', 'duplicated vocabulary', { published: true });
-  published.exec("INSERT INTO base.name_segment_vocab VALUES ('held', 'held')");
+  for (const db of [fresh, published]) {
+    db.exec("INSERT INTO main.object_members (id, owner, lines, names) VALUES (7, 'a', '1', 'other')");
+  }
+  const nodeColumns = published.prepare('PRAGMA main.table_info(nodes)').all().map(({ name }) => `"${name}"`);
+  published.exec(`
+    PRAGMA foreign_keys = OFF;
+    INSERT INTO base.nodes SELECT rowid, * FROM main.nodes WHERE id = 'b';
+    INSERT INTO base.nodes_fts(rowid, id, name, qualified_name, docstring, signature)
+      SELECT rowid, id, name, qualified_name, docstring, signature FROM base.nodes;
+    INSERT INTO base.object_members SELECT * FROM main.object_members WHERE owner = 'b';
+    INSERT INTO base.object_members_fts(rowid, names) SELECT id, names FROM base.object_members;
+    DELETE FROM main.object_members WHERE owner = 'b';
+    DELETE FROM main.nodes WHERE id = 'b';
+    PRAGMA foreign_keys = ON;
+    DROP VIEW temp.nodes;
+    CREATE TEMP VIEW nodes AS SELECT * FROM main.nodes UNION ALL SELECT ${nodeColumns.join(', ')} FROM base.nodes;
+    INSERT INTO base.name_segment_vocab VALUES ('held', 'held');
+  `);
+  const compareShards = () => compareRows(fresh, published, 'temp', 'duplicated vocabulary',
+    { published: true, requireSearchPopulation: true });
   assert.equal(compareShards().name_segment_vocab, 2);
   published.exec('DROP VIEW temp.name_segment_vocab; CREATE TEMP VIEW name_segment_vocab AS SELECT * FROM main.name_segment_vocab');
   assert.throws(compareShards, mismatch('rows.search-index', 'name_segment_vocab'));

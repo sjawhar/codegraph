@@ -136,10 +136,9 @@ function mergeReplayWitnesses(inherited: readonly InputWitness[], observed: read
 }
 
 function writePublication(
-  db: SqliteDatabase, prepared: PreparedOverlay, receipt: OverlayInputReceipt | false,
+  db: SqliteDatabase, manifest: BaseManifest, differences: number, receipt: OverlayInputReceipt | false,
   witnesses: readonly InputWitness[] | undefined, publication?: PatchPublication, hasPriorReceipt = false,
 ): void {
-  const { manifest, differences } = prepared;
   const identity = db.prepare('SELECT key, value FROM base.project_metadata WHERE key IN (?, ?, ?)')
     .all(META.repo, META.generation, META.engine);
   const meta = new Map(identity.map(({ key, value }) => [key, value]));
@@ -220,6 +219,7 @@ async function publishOverlay(
     let stagedDb = path.join(staged, 'overlay.db');
     let witnesses: InputWitness[] | undefined;
     let replayPaths: readonly string[] | undefined;
+    let differences = prepared.differences;
     if (receipt) {
       const added = new Set(delta.added);
       const priorWitnesses = donor ? readReplayInputWitnesses(donor) : [];
@@ -239,6 +239,9 @@ async function publishOverlay(
         ...(fallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback: fallback }),
       });
       stagedDb = result.stageDbPath;
+      // Patch paths can be relative to the predecessor. Keep the prepared
+      // base-relative count unless full replay supplies its expanded count.
+      differences = result.effectiveDifferences ?? differences;
       witnesses = fallback === undefined && inherited
         ? mergeReplayWitnesses(inherited, result.witnesses) : result.witnesses;
       replayPaths = result.sourcePaths;
@@ -265,7 +268,7 @@ async function publishOverlay(
         attachBase(db, base);
         db.transaction(() => {
           apply(db);
-          writePublication(db, prepared, receipt, witnesses, patch, true);
+          writePublication(db, manifest, differences, receipt, witnesses, patch, true);
           stop();
           reportVerificationWindow('late-revalidation', 'wal', 'start', 'commit');
           verifyPublicationInputs(checkout.root, delta, replayPaths);
@@ -288,7 +291,7 @@ async function publishOverlay(
     try {
       if (!replay) initializeMasks(db);
       attachImmutableBase(db, base);
-      db.transaction(() => writePublication(db, prepared, receipt, witnesses, publication, prior?.hasDelta))();
+      db.transaction(() => writePublication(db, manifest, differences, receipt, witnesses, publication, prior?.hasDelta))();
       db.exec('DETACH DATABASE base');
       const walBytes = fs.statSync(`${stagedDb}-wal`, { throwIfNoEntry: false })?.size ?? 0;
       const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();

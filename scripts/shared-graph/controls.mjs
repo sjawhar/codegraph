@@ -222,11 +222,13 @@ export async function runPublicControls(ctx) {
   const oracleTrace = trace && join(scratch, 'registration-fresh-phases');
   ctx.init(fresh, 'public-control-fresh', false, oracleTrace);
   if (trace) comparePhaseSnapshots(oracleTrace, trace);
-  function parity(label, oracleDb = database(fresh), overlayArm = shared) {
+  function parity(label, oracleDb = database(fresh), overlayArm = shared, baseOnlySearch = false) {
     const a = new DatabaseSync(oracleDb, { readOnly: true });
     const b = DatabaseConnection.openShared(database(overlayArm), baseDb);
     try {
-      const rows = compareRows(a, b.getDb(), 'temp', label, { published: true, requireSearchPopulation: true });
+      const rows = compareRows(a, b.getDb(), 'temp', label, {
+        published: true, requireSearchPopulation: baseOnlySearch ? 'verify-empty' : true, baseOnlySearch,
+      });
       console.log(`c-r2 ${label}: ${JSON.stringify(rows)}`);
     } finally { b.close(); a.close(); }
   }
@@ -327,7 +329,7 @@ export async function runPublicControls(ctx) {
     const rebuiltBase = await runLifecycleControls(ctx, builder, store, repo);
     assert(rebuiltBase, 'UNKNOWN: lifecycle controls produced no independent base');
     // The lifecycle retry built the original tree again in a separate store.
-    parity('installed resolver input refusal recovery', rebuiltBase, refusal);
+    parity('installed resolver input refusal recovery', rebuiltBase, refusal, true);
     console.log('c-r2 installed resolver input: persisted refusal cleared on a clean sync and rows matched fresh');
   }
 }

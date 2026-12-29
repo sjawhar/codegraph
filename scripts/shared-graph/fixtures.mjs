@@ -87,6 +87,22 @@ export function fileDifferences(baseFiles, checkoutDb, schema = 'main') {
   return result;
 }
 
+export function effectiveFileDifferences(content, baseDb, freshDb, signature) {
+  const baseSignatures = new Map(baseDb.prepare('SELECT path, signature FROM raw_extraction_context').all()
+    .map(({ path, signature }) => [path, signature]));
+  assert(baseSignatures.size, 'UNKNOWN: base has no extraction signatures');
+  const effective = new Map(content);
+  for (const { path, language } of freshDb.prepare('SELECT path, language FROM main.files ORDER BY path').iterate()) {
+    if (content.has(path)) continue;
+    const before = baseSignatures.get(path);
+    assert(typeof before === 'string' && before, `UNKNOWN: missing base extraction signature for ${path}`);
+    const after = signature(path, language);
+    assert(typeof after === 'string' && after, `UNKNOWN: missing fresh extraction signature for ${path}`);
+    if (before !== after) effective.set(path, 'M');
+  }
+  return effective;
+}
+
 export function editableFiles(manifest, checkout, branchFiles = null) {
   const paths = manifest.files.flatMap(({ path }) => {
     if (!/\.(?:js|jsx|ts|tsx|go|rs|java|c|h|cpp|cs|swift|kt|py|rb)$/.test(path) ||

@@ -186,22 +186,34 @@ store after the trial overlay has opened on the old generation.
 ## Build-cluster recipe
 
 Reuse the predecessor `make-cluster-job.cjs` template and pipe its JSON through
-`cluster-job.cjs`. Stage `codegraph-linux-x64.tar.gz`, exact-head `harness.tgz`
-(the two harness script paths), and `TARGET.git.tgz` (a private bare clone
-named `TARGET.git` inside) into the private build bucket under
-`in/infra/6812-t2b-HEAD8`. The clone needs the pinned trees, merge history
-and first-parent blobs for the sample edits. A blobless clone alone cannot
-materialize the edits offline. Upload the verified stock archives as
-`stock-1.6.7.tgz` and, for Agent Infrastructure graph mode, `stock-1.6.4.tgz`.
-Their top-level folders must be `stock-1.6.7` and `stock-1.6.4`. Stage
-`TARGET.scenario.json` for `graph` and both `agent-infra.edits-v1.json` and
-`agent-infra.old-edits-v1.json` for Agent Infrastructure `performance`.
-Verify each upstream archive against its release checksum before staging.
-Keep credentials out of archives, manifests and job arguments.
+`cluster-job.cjs`. Each input prefix holds `codegraph-linux-x64.tar.gz`, the
+exact-head `harness.tgz` (both harness script paths), `TARGET.git.tgz` (a bare
+clone named `TARGET.git`), and `stock-1.6.7.tgz`. Include the pinned trees,
+merge history and first-parent blobs so the harness can materialize edits
+offline. Verify stock archives against their release checksums before staging.
+Use `TARGET.scenario.json` for `graph`. Agent Infrastructure also needs
+`stock-1.6.4.tgz` for `graph` and `agent-infra.edits-v1.json` plus
+`agent-infra.old-edits-v1.json` for `performance`. Stock archives must contain
+the matching `stock-1.6.7` or `stock-1.6.4` directory.
+
+Stage public Legion inputs at `gs://theorem-build-io/in/infra/6812-t2b-HEAD8/`.
+For Agent Infrastructure, use a unique lowercase run ID and stage all inputs
+under `gs://theorem-codegraph-source/acceptance/RUN_ID/`. Set `route` to an
+empty shell array for Legion. For Agent Infrastructure, set it using the
+repository ID returned by GitHub and the same run ID used for staging.
+
+```sh
+repo_id=$(gh api repos/theorem-labs/agent-infra --jq '.id')
+route=(
+  --service-account codegraph-bases-acceptance
+  --input "gs://theorem-codegraph-source/acceptance/$run_id/"
+  --output "gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/repositories/$repo_id/$run_id/"
+)
+```
 
 ```sh
 node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" \
-  | node scripts/shared-graph/cluster-job.cjs "$target" "$mode" "$head" "$sha256" "$scratch_gib" \
+  | node scripts/shared-graph/cluster-job.cjs "$target" "$mode" "$head" "$sha256" "$scratch_gib" "${route[@]}" \
   > "$job_file"
 kubectl -n builds create --dry-run=server -f "$job_file" -o jsonpath='{.spec.managedBy}'
 ```
@@ -213,8 +225,9 @@ one pinned revision is not a sizing result for this job. Submit only if the
 server dry run returns `kueue.x-k8s.io/multikueue` and the selected build class
 can finish the mode within its admitted deadline. `kubectl -n builds create
 -f "$job_file"` starts the run; it is not part of harness preparation. The job
-writes the log, observations and any phase databases to the private output
-prefix. Keep those artifacts private.
+writes the log, observations and any phase databases to the selected output
+prefix. Read Agent Infrastructure results from an acceptance Job using
+`codegraph-bases-acceptance` and each exact object key.
 
 ## Class checks (t7b root fixes)
 

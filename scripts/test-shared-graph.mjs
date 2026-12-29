@@ -91,6 +91,7 @@ function fixture(scratch, options, env, normalizeOrigin) {
       'export function fixtureTest() { return fixtureCaller() === 3; }',
       '',
     ].join('\n'));
+    writeFileSync(join(source, 'src', 'context.mjs'), 'export function fixtureContext() { return 1; }\n');
     git(source, 'add', '--all');
     git(source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Public shared graph fixture');
     origin = publicOrigin;

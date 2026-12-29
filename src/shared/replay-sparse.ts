@@ -97,7 +97,7 @@ export function snapshotReplay(db: SqliteDatabase, filename: string, refs: 'raw'
           db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields.join(', ')} FROM ${rows}`);
         }
       }
-      materializeCheckpointSearch(db, 'SELECT id, owner, lines, names FROM temp.object_members');
+      materializeCheckpointSearch(db, 'SELECT owner, lines, names FROM temp.object_members');
     })();
   } finally {
     db.exec('DETACH DATABASE checkpoint');
@@ -111,7 +111,7 @@ export function materializeCheckpointSearch(db: SqliteDatabase, memberRows: stri
     CREATE TABLE checkpoint.object_members (
       id INTEGER PRIMARY KEY, owner TEXT NOT NULL UNIQUE, lines TEXT NOT NULL, names TEXT NOT NULL
     );
-    INSERT INTO checkpoint.object_members (id, owner, lines, names) ${memberRows};
+    INSERT INTO checkpoint.object_members (owner, lines, names) ${memberRows};
     CREATE TABLE checkpoint.name_segment_vocab (
       segment TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (segment, name)
     ) WITHOUT ROWID;
@@ -119,6 +119,7 @@ export function materializeCheckpointSearch(db: SqliteDatabase, memberRows: stri
       SELECT segment, name FROM main.name_segment_vocab
       UNION SELECT segment, name FROM base.name_segment_vocab
       ${inheritedOverlay ? 'UNION SELECT segment, name FROM prior_overlay.name_segment_vocab' : ''};
+    CREATE INDEX checkpoint.checkpoint_node_name ON nodes (name, kind);
 
     CREATE VIRTUAL TABLE checkpoint.nodes_fts USING fts5(
       id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid'

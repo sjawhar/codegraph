@@ -308,8 +308,19 @@ export function writeDependencySnapshot(db: SqliteDatabase, filename: string, ph
       const pending = table === 'unresolved_refs' && (phase === 'raw' || phase === 'post-extract');
       db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields} FROM ${pending ? 'temp.dependency_raw_refs' : `temp.${table}`}`);
     }
-    // Admission refuses touched owners with member lists, so retained lists
-    // are the member population for the patched phase graph.
-    materializeCheckpointSearch(db, 'SELECT id, owner, lines, names FROM temp.object_members', true);
+    // A dependency patch admits no new or withdrawn member owner among
+    // touched files. The raw checkpoint still has to undo any differences
+    // between the preceding generation's extraction and its published rows.
+    const memberRows = phase === 'raw' ? `
+      SELECT m.owner, m.lines, m.names
+      FROM (${baseRawRows(db, 'object_members')}) m JOIN checkpoint.nodes n ON n.id = m.owner
+      WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path p WHERE p.path = n.file_path)
+        AND NOT EXISTS (SELECT 1 FROM temp.dependency_touched_file p WHERE p.path = n.file_path)
+      UNION ALL
+      SELECT m.owner, m.lines, m.names
+      FROM prior_overlay.raw_object_members m JOIN prior_overlay.raw_nodes n ON n.id = m.owner
+      WHERE NOT EXISTS (SELECT 1 FROM temp.dependency_touched_file p WHERE p.path = n.file_path)`
+      : 'SELECT owner, lines, names FROM temp.object_members';
+    materializeCheckpointSearch(db, memberRows, true);
   } finally { db.exec('DETACH DATABASE checkpoint'); }
 }

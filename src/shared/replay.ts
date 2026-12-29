@@ -62,6 +62,8 @@ export interface ReplayOverlayOptions {
 export interface OverlayReplay {
   stageDbPath: string;
   changedPaths: string[];
+  /** Base-relative count from full replay, including re-extracted and deleted paths. */
+  effectiveDifferences?: number;
   sourcePaths: readonly string[];
   witnesses: InputWitness[];
   referenceReuse: ReferenceReuseStats;
@@ -440,8 +442,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
       throw new Error('Could not seal replay database in rollback-journal mode');
     }
     phases?.finish();
-    return { stageDbPath, changedPaths: [...changed].sort(), sourcePaths: scanned, witnesses,
-      referenceReuse: referenceWitnesses.stats, referenceWrites: references.writes, replayWork: work };
+    return { stageDbPath, changedPaths: [...changed].sort(), effectiveDifferences: changed.size + deleted.size,
+      sourcePaths: scanned, witnesses, referenceReuse: referenceWitnesses.stats, referenceWrites: references.writes, replayWork: work };
   } catch (error) {
     connection.close();
     fs.rmSync(directory, { recursive: true, force: true });
