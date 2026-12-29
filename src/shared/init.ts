@@ -172,11 +172,13 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
     fsyncPath(local);
     registerOverlay(checkout, generation, engineHash);
   } catch (error) {
-    const restore = (part: string, step: () => void): void => {
+    const restore = (part: string, step: () => void): boolean => {
       try {
         step();
+        return true;
       } catch (restoreError) {
         console.warn(`Could not restore ${part} for ${overlay}: ${String(restoreError)}`);
+        return false;
       }
     };
     restore('checkout registration', () => restoreOverlayRegistration(checkout, previousRegistration));
@@ -184,7 +186,11 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
       if (hadOverlay) fs.renameSync(previousDb, overlay);
       else fs.unlinkSync(overlay);
     });
-    if (hadMarker) restore('refusal marker', () => fs.renameSync(previousMarker, marker));
+    if (hadMarker && !restore('refusal marker', () => fs.renameSync(previousMarker, marker))) {
+      const refused = restore('overlay refusal', () =>
+        writeRefusal(overlay, 'The previous overlay refusal marker could not be restored'));
+      if (!refused) restore('overlay removal', () => fs.unlinkSync(overlay));
+    }
     restore('overlay directory state', () => fsyncPath(local));
     throw error;
   }

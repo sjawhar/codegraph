@@ -32,6 +32,7 @@ unless it matches the SHA-256 listed in that release's `SHASUMS256.txt`.
 Linux bundles build the scorer and release kernel with a checksum-verified Zig
 compiler targeting glibc 2.28. The packager uses GNU `objdump` to check the
 glibc versions required by each native library against the bundled Node.
+Running the Linux bundle requires the `flock` command for shared and per-checkout indexes.
 For a local Linux build with the native kernel, set up the same compiler
 before building and packaging it.
 

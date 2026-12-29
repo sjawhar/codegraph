@@ -58,6 +58,11 @@ for (const override of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'COPILOT_HOME', 'HERM
   delete process.env[override];
 }
 
+// Shared-index tests must opt in with their own config and store.
+delete process.env.CODEGRAPH_SHARED_CONFIG;
+delete process.env.CODEGRAPH_SHARED_DIR;
+delete process.env.CODEGRAPH_BASES_IMAGE_LIST;
+
 // Both spellings: GIT_CONFIG_GLOBAL for git >= 2.32, and `$HOME/.gitconfig`
 // (the same file) for older ones.
 const gitConfig = path.join(home, '.gitconfig');

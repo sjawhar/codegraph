@@ -431,7 +431,6 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const f = fixture();
     const { generations: [first, second], overlay, registration } = prepared(f, 2);
     f.success(['init', '--yes', '--base', first!]);
-    const original = fs.readFileSync(overlay);
     const marker = `${overlay}.refusal`;
     const head = execFileSync('git', ['-C', f.source, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     jsonFile(marker, { generation: first, head, reason: 'fixture refusal' });
@@ -444,7 +443,10 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(result.stderr).toContain('fixture checkout record restore failed');
     expect(result.stderr).toContain('fixture refusal marker restore failed');
     expect(JSON.parse(fs.readFileSync(registration, 'utf8')).generation).toBe(second);
-    expect(fs.readFileSync(overlay).equals(original)).toBe(true);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'needs-rebase', generation: first });
+    const refused = f.run(['query', 'sharedConsumerFixture', '--json']);
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain('needs-rebase:');
     expect(fs.existsSync(marker)).toBe(false);
     const stages = fs.readdirSync(f.index).filter(name => name.startsWith('.overlay-'));
     expect(stages).toHaveLength(1);

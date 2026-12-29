@@ -69,6 +69,7 @@ describe.runIf(process.platform === 'linux')('MCP shared checkout guidance', () 
     fs.writeFileSync(path.join(config, 'shared.json'), JSON.stringify({
       store: path.join(tmp, 'store'), repositories: [{ repo, sourceClone: legacy, defaultBranch: 'main' }],
     }));
+    vi.stubEnv('CODEGRAPH_SHARED_CONFIG', path.join(config, 'shared.json'));
     run(legacy, 'base', 'build', '--repo', repo);
     run(legacy, 'init', '--yes');
     run(noLegacy, 'init', '--yes');
