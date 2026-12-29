@@ -42,8 +42,8 @@ export function holdLock(
 ): () => void {
   const access = mode === 'shared' || options.directory ? fs.constants.O_RDONLY :
     fs.constants.O_RDWR | (options.existing ? 0 : fs.constants.O_CREAT);
-  // A FIFO at a legacy lock path must not block before fstat can reject it.
-  const kind = options.directory ? fs.constants.O_DIRECTORY : options.legacy ? fs.constants.O_NONBLOCK : 0;
+  // A FIFO at a lock path must not block before fstat can reject it.
+  const kind = options.directory ? fs.constants.O_DIRECTORY : fs.constants.O_NONBLOCK;
   const fd = fs.openSync(filename, fs.constants.O_NOFOLLOW | access | kind, 0o600);
   try {
     const info = fs.fstatSync(fd);

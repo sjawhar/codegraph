@@ -11,7 +11,8 @@ import { readRegularFileSync } from '../file-limits';
 import { checkoutOrigin, consumerConfigPath, git, readSharedConfig, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
-import { type BaseManifest, checkBaseForRelease, checkLocalBase, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
+import { type BaseManifest, checkBaseForRelease, checkLocalBase, checkStoredBaseMetadata, engine, engineId,
+  generationDirectory, META, newest, readManifest } from './store';
 import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
@@ -67,9 +68,15 @@ function restoreNewest(checkout: SharedCheckout, { generation, previous }: Pendi
     if (previous) {
       try {
         checkLocalBase(checkout, previous);
-        release = holdLock(path.join(generationDirectory(repoDir, previous), 'lease'), 'shared');
+        release = holdLock(path.join(generationDirectory(repoDir, previous), 'lease'), 'shared', { verifyEntry: true });
         checkBaseForRelease(checkout, previous);
         if (readManifest(repoDir, previous).repo !== checkout.repository.repo) fallback = null;
+        if (fallback) {
+          const filename = path.join(generationDirectory(repoDir, previous), 'codegraph.db');
+          const { db } = createDatabase(filename, { readOnly: true });
+          try { checkStoredBaseMetadata(db, checkout.repository.repo, previous); } finally { db.close(); }
+          checkLocalBase(checkout, previous);
+        }
       } catch {
         // An unverified predecessor cannot become newest.
         fallback = null;
@@ -103,12 +110,13 @@ async function reportBuiltBase(
       atomicWrite(newestPath, `${generation}\n`);
     }
     checkBaseForRelease(checkout, generation);
-    release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared');
+    release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared', { verifyEntry: true });
     checkLocalBase(checkout, generation);
     const manifest = readManifest(checkout.repoDir, generation);
     if (manifest.repo !== checkout.repository.repo) throw new Error('Published base belongs to another repository');
     checkBaseForRelease(checkout, generation);
     if (report) await report(manifest, checkout);
+    checkBaseForRelease(checkout, generation);
     if (pending) {
       try {
         clearPendingNewest(repoDir);

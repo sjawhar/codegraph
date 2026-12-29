@@ -425,7 +425,7 @@ class GraphReply {
     return this.wroteBytes;
   }
 
-  constructor(private readonly base?: { checkout: SharedCheckout; generation: string | null }) {}
+  constructor(private readonly base?: { checkout: SharedCheckout; generation: string | null; status?: SharedIndex }) {}
 
   get isShared(): boolean {
     return this.base !== undefined;
@@ -467,15 +467,18 @@ class GraphReply {
 
   async release(): Promise<void> {
     if (!this.base) return;
-    const { checkout, generation } = this.base;
+    const { checkout, generation, status } = this.base;
     if (!generation) throw new Error('Shared reply has no base generation');
     // The store loads the SQLite reader. Leave it lazy for commands that need no graph.
-    const { checkBaseForRelease } = await import('../shared/store');
-    const check = () => checkBaseForRelease(checkout, generation);
+    const { checkBaseForRelease, isDegradedSharedRead } = await import('../shared/store');
+    const degraded = status !== undefined && isDegradedSharedRead(status);
+    const check = () => checkBaseForRelease(checkout, generation, degraded);
     if (!this.output.length && !this.diagnostics.length) check();
     if (this.output.length) await this.releaseTo(1, process.stdout.isTTY, this.output, check);
     if (this.diagnostics.length) await this.releaseTo(2, process.stderr.isTTY, this.diagnostics, check);
-    for (const { filename, text } of this.sidecars) this.releaseSidecar(filename, text, check);
+    if (!degraded) {
+      for (const { filename, text } of this.sidecars) this.releaseSidecar(filename, text, check);
+    }
   }
 
   private releaseSidecar(filename: string, text: string, check: () => void): void {
@@ -552,7 +555,7 @@ async function releaseSharedMessage(checkout: SharedCheckout, generation: string
   const { checkLocalBase, generationDirectory } = await import('../shared/store');
   const { holdLock } = await import('../shared/files');
   checkLocalBase(checkout, generation);
-  const release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared');
+  const release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared', { verifyEntry: true });
   try {
     const reply = new GraphReply({ checkout, generation });
     reply.success(message);
@@ -596,7 +599,7 @@ async function openIndexToRead(projectPath: string): Promise<{ cg: CodeGraph; re
   const shared = sharedCheckout(projectPath);
   if (shared) {
     const { graph, status } = CodeGraph.openShared(shared);
-    if (graph) return { cg: graph, reply: new GraphReply({ checkout: shared, generation: status.generation }) };
+    if (graph) return { cg: graph, reply: new GraphReply({ checkout: shared, generation: status.generation, status }) };
     const { readFailure } = await import('../shared/store');
     throw readFailure(status, shared);
   }
@@ -1621,7 +1624,7 @@ program
       // maintenance to the writer.
       cg = sharedGraph ?? await openLegacyIndexToRead(CodeGraph, projectPath);
       reply = new GraphReply(shared && sharedStatus
-        ? { checkout: shared, generation: sharedStatus.generation }
+        ? { checkout: shared, generation: sharedStatus.generation, status: sharedStatus }
         : undefined);
       const { isRebuildInProgress } = await import('../mcp/writer-lock');
       // A `codegraph index` in another process owns the database: the

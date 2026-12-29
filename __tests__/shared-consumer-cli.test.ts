@@ -504,26 +504,62 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.existsSync(overlay)).toBe(false);
   }, 60_000);
 
-  test.each([false, true])('keeps a moved worktree’s overlay available with an external index set to %s', (relocated) => {
+  test.each([false, true])('reads and removes the original overlay after a worktree move (relocated=%s)', (relocated) => {
     const f = fixture();
-    const { generations: [generation] } = prepared(f);
+    const { engine, repoDir, generations: [generation], overlay } = prepared(f);
     const original = path.join(f.root, 'original-checkout');
     const moved = path.join(f.root, 'moved-checkout');
+    const originalIndex = path.join(original, '.codegraph');
+    const movedIndex = path.join(moved, '.codegraph');
+    const overlayName = path.basename(overlay);
     git(f.source, 'worktree', 'add', '--detach', original);
     const initialized = f.run(['init', '--yes', '--base', generation!], {}, original);
     expect(initialized.status, initialized.stderr).toBe(0);
-    if (relocated) {
-      const index = path.join(original, '.codegraph');
-      const target = path.join(f.root, 'worktree-index');
-      fs.renameSync(index, target);
-      fs.symlinkSync(target, index, 'dir');
+
+    const owner = ownerOf(originalIndex);
+    const registration = readyRegistration(originalIndex, repoDir);
+    const originalOverlay = path.join(originalIndex, overlayName);
+    const { db } = createDatabase(originalOverlay, { readOnly: true });
+    try {
+      const metadata = db.prepare(`SELECT key, value FROM main.project_metadata
+        WHERE key IN ('shared_repo', 'shared_generation', 'shared_overlay_owner')`).all();
+      expect(Object.fromEntries(metadata.map(({ key, value }) => [key, value]))).toEqual({
+        shared_repo: repo, shared_generation: generation, shared_overlay_owner: owner,
+      });
+    } finally { db.close(); }
+
+    const fd = fs.openSync(originalOverlay, 'r');
+    try {
+      const { dev, ino, nlink } = fs.fstatSync(fd, { bigint: true });
+      expect(nlink).toBe(1n);
+      expect(JSON.parse(fs.readFileSync(registration, 'utf8'))).toMatchObject({ checkout: original, generation, engine });
+
+      const target = relocated ? path.join(f.root, 'worktree-index') : movedIndex;
+      if (relocated) {
+        fs.renameSync(originalIndex, target);
+        fs.symlinkSync(target, originalIndex, 'dir');
+      }
+      git(f.source, 'worktree', 'move', original, moved);
+      expect(fs.realpathSync.native(movedIndex)).toBe(target);
+      expect(ownerOf(movedIndex)).toBe(owner);
+
+      const read = f.run(['query', 'sharedConsumerFixture', '--json'], {}, moved);
+      expect(read.status, read.stderr).toBe(0);
+      expect(JSON.parse(read.stdout)).toContainEqual(expect.objectContaining({
+        node: expect.objectContaining({ name: 'sharedConsumerFixture', filePath: 'main.ts' }),
+      }));
+      const movedOverlay = path.join(target, overlayName);
+      expect(fs.lstatSync(movedOverlay, { bigint: true })).toMatchObject({ dev, ino, nlink: 1n });
+      expect(JSON.parse(fs.readFileSync(registration, 'utf8'))).toMatchObject({ checkout: moved, generation, engine });
+
+      const removed = f.run(['uninit', '--force'], {}, moved);
+      expect(removed.status, removed.stderr).toBe(0);
+      expect(fs.lstatSync(movedOverlay, { throwIfNoEntry: false })).toBeUndefined();
+      expect(fs.fstatSync(fd, { bigint: true }).nlink).toBe(0n);
+      expect(fs.lstatSync(registration, { throwIfNoEntry: false })).toBeUndefined();
+    } finally {
+      fs.closeSync(fd);
     }
-    git(f.source, 'worktree', 'move', original, moved);
-    const read = f.run(['query', 'sharedConsumerFixture', '--json'], {}, moved);
-    expect(read.status, read.stderr).toBe(0);
-    expect(read.stdout).toContain('sharedConsumerFixture');
-    const removed = f.run(['uninit', '--force'], {}, moved);
-    expect(removed.status, removed.stderr).toBe(0);
   }, 60_000);
 
   test('requires reinitialization inside the checkout before using an external overlay with unknown ownership', () => {
@@ -742,14 +778,33 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.existsSync(pin)).toBe(false);
   }, 60_000);
 
-  test('removes abandoned stages and older-engine files on ordinary sync of a ready overlay', () => {
+  test('removes abandoned stages and owned older-engine files on ordinary sync of a ready overlay', () => {
     const f = fixture();
     const { generations: [generation], overlay } = prepared(f);
     f.success(['init', '--yes']);
     const original = fs.statSync(overlay).ino;
     const old = path.join(f.index, `overlay-${olderEngine}.db`);
-    const oldFiles = ['', '-wal', '-shm', '-journal', '.refusal'].map(suffix => old + suffix);
-    for (const filename of oldFiles) fs.writeFileSync(filename, 'old');
+    fs.copyFileSync(overlay, old);
+    const { db: previous } = createDatabase(old);
+    try {
+      previous.prepare("UPDATE project_metadata SET value = ? WHERE key = 'shared_engine'").run(olderEngine);
+    } finally { previous.close(); }
+    const journals = ['-wal', '-shm', '-journal', '.refusal'].map(suffix => old + suffix);
+    for (const filename of journals) fs.writeFileSync(filename, '');
+    const { db: checked } = createDatabase(old, { readOnly: true });
+    try {
+      expect(checked.prepare("SELECT value FROM project_metadata WHERE key = 'shared_overlay_owner'").get()?.value)
+        .toBe(ownerOf(f.index));
+      expect(checked.prepare("SELECT value FROM project_metadata WHERE key = 'shared_engine'").get()?.value)
+        .toBe(olderEngine);
+    } finally { checked.close(); }
+    const foreign = path.join(f.index, `overlay-${'b'.repeat(64)}.db`);
+    fs.copyFileSync(overlay, foreign);
+    const { db: other } = createDatabase(foreign);
+    try {
+      other.prepare("UPDATE project_metadata SET value = 'foreign' WHERE key = 'shared_overlay_owner'").run();
+    } finally { other.close(); }
+    const foreignBytes = fs.readFileSync(foreign);
     const emptyStage = fs.mkdtempSync(path.join(f.index, '.overlay-'));
     const abandonedStage = fs.mkdtempSync(path.join(f.index, '.overlay-'));
     fs.copyFileSync(overlay, path.join(abandonedStage, 'previous.db'));
@@ -760,11 +815,15 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const link = path.join(f.index, '.overlay-linked');
     fs.symlinkSync(mixedStage, link);
 
-    f.success(['sync']);
+    const synced = f.run(['sync']);
+    expect(synced.status, synced.stderr).toBe(0);
 
     expect(fs.statSync(overlay).ino).toBe(original);
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation });
-    for (const filename of [...oldFiles, emptyStage, abandonedStage]) expect(fs.existsSync(filename), filename).toBe(false);
+    for (const filename of [old, ...journals, emptyStage, abandonedStage]) {
+      expect(fs.existsSync(filename), `${filename}\n${synced.stderr}`).toBe(false);
+    }
+    expect(fs.readFileSync(foreign)).toEqual(foreignBytes);
     expect(fs.readFileSync(foreignFile, 'utf8')).toBe('foreign content');
     expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
   }, 50_000);

@@ -24,10 +24,11 @@ export function hasLegacyFileExtension(): boolean {
   return process.platform === 'linux' && existsSync(linuxExtensionPath);
 }
 
-export function loadLegacyFileExtension(db: ExtensionConnection): void {
+export function loadLegacyFileExtension(db: ExtensionConnection, requireSealedOverlay = false): void {
   try {
     db.enableLoadExtension(true);
-    db.loadExtension(linuxExtensionPath, 'sqlite3_codegraph_provenance_init');
+    db.loadExtension(linuxExtensionPath, requireSealedOverlay
+      ? 'sqlite3_codegraph_sealed_overlay_init' : 'sqlite3_codegraph_provenance_init');
   } finally {
     db.enableLoadExtension(false);
   }

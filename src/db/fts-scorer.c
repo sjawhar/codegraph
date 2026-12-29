@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/vfs.h>
 #ifndef AT_HANDLE_FID
 #define AT_HANDLE_FID 0x200
@@ -221,7 +222,7 @@ static void directory_handle(sqlite3_context *ctx, int argc, sqlite3_value **arg
     if (result == -1 && errno == EINVAL) errno = EOPNOTSUPP;
   }
   if (result == -1) {
-    if (errno == EOPNOTSUPP || errno == ENOSYS) {
+    if (errno == EOPNOTSUPP) {
       sqlite3_result_text(ctx, "Filesystem does not supply a persistent file handle", -1, SQLITE_STATIC);
     } else {
       sqlite3_result_error(ctx, strerror(errno), -1);
@@ -250,5 +251,35 @@ int sqlite3_codegraph_provenance_init(sqlite3 *db, char **error, const sqlite3_a
   if (rc != SQLITE_OK) return rc;
   return sqlite3_create_function(db, "codegraph_directory_handle", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY,
                                  NULL, directory_handle, NULL, NULL);
+}
+
+/* Checking in the extension initializer avoids opening SQLite's pager before
+ * verifying that the VFS-opened overlay has no journal to recover or create. */
+__attribute__((visibility("default")))
+int sqlite3_codegraph_sealed_overlay_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
+  sqlite3_api = api;
+  sqlite3_file *file = NULL;
+  unsigned char header[20];
+  int rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &file);
+  if (rc != SQLITE_OK || !file || !file->pMethods ||
+      file->pMethods->xRead(file, header, sizeof(header), 0) != SQLITE_OK ||
+      memcmp(header, "SQLite format 3", 16) != 0 || header[18] != 1 || header[19] != 1) {
+    *error = sqlite3_mprintf("Degraded shared read requires a sealed overlay database");
+    return SQLITE_ERROR;
+  }
+  const char *filename = sqlite3_db_filename(db, "main");
+  const char *suffixes[] = {"-journal", "-wal", "-shm"};
+  for (size_t i = 0; i < sizeof(suffixes) / sizeof(*suffixes); i++) {
+    char *journal = sqlite3_mprintf("%s%s", filename, suffixes[i]);
+    if (!journal) return SQLITE_NOMEM;
+    struct stat entry;
+    const int absent = lstat(journal, &entry) == -1 && errno == ENOENT;
+    sqlite3_free(journal);
+    if (!absent) {
+      *error = sqlite3_mprintf("Degraded shared read requires a sealed overlay database without journals");
+      return SQLITE_ERROR;
+    }
+  }
+  return sqlite3_codegraph_provenance_init(db, error, api);
 }
 #endif

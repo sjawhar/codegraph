@@ -52,6 +52,13 @@ function build(part: BuildPart, root: string): void {
     const compiler = require.resolve(path.join(root, 'node_modules/typescript/bin/tsc'));
     execFileSync(process.execPath, [compiler], { cwd: root, stdio: 'inherit' });
     execSync('npm run copy-assets', { cwd: root, stdio: 'inherit' });
+    if (process.platform === 'linux' && (process.arch === 'x64' || process.arch === 'arm64')) {
+      execFileSync('bash', ['scripts/build-fts-scorer.sh', `linux-${process.arch}`, 'dist/db'], {
+        cwd: root,
+        env: { ...process.env, CODEGRAPH_LINUX_BUNDLE_CC: process.env.CODEGRAPH_LINUX_BUNDLE_CC || 'cc' },
+        stdio: 'inherit',
+      });
+    }
   } else {
     execSync('npm run build:ui', { cwd: root, stdio: 'inherit' });
   }

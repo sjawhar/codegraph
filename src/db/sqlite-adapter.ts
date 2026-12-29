@@ -10,6 +10,7 @@
  * wasm fallback. When run from source instead, it requires Node >= 22.5.
  */
 
+import { pathToFileURL } from 'node:url';
 import { loadNodeSqlite } from './node-sqlite';
 import { hasLegacyFileExtension, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
 import { toDatabaseOpenError } from './open-error';
@@ -69,6 +70,8 @@ interface DatabaseOptions {
   readOnly?: boolean;
   trustedFtsScorer?: boolean;
   verifyLegacyFile?: boolean;
+  requireSealedOverlay?: boolean;
+  mustExist?: boolean;
 }
 
 /**
@@ -89,21 +92,24 @@ class NodeSqliteAdapter implements SqliteDatabase {
   constructor(dbPath: string, opts?: DatabaseOptions) {
     const { DatabaseSync } = loadNodeSqlite();
     const checkLegacyFile = opts?.verifyLegacyFile && hasLegacyFileExtension();
+    if (opts?.requireSealedOverlay && !checkLegacyFile) throw new Error('Cannot verify the sealed overlay database');
     this._dbPath = dbPath;
-    this._db = new DatabaseSync(dbPath, {
+    const uri = opts?.mustExist ? pathToFileURL(dbPath) : undefined;
+    uri?.searchParams.set('mode', 'rw');
+    this._db = new DatabaseSync(uri?.href ?? dbPath, {
       readOnly: opts?.readOnly ?? false,
       allowExtension: Boolean(opts?.trustedFtsScorer || checkLegacyFile),
     });
     try {
+      if (checkLegacyFile) {
+        loadLegacyFileExtension(this._db, opts?.requireSealedOverlay);
+        const check = this.prepare('SELECT codegraph_legacy_file_has_moved() AS moved');
+        this.hasMovedFromPath = () => check.get().moved !== 0;
+      }
       if (opts?.trustedFtsScorer) {
         const available = this._db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS available").get().available;
         if (available) loadFtsScorer(this._db);
         else this._db.enableLoadExtension(false);
-      }
-      if (checkLegacyFile) {
-        loadLegacyFileExtension(this._db);
-        const check = this.prepare('SELECT codegraph_legacy_file_has_moved() AS moved');
-        this.hasMovedFromPath = () => check.get().moved !== 0;
       }
     } catch (error) {
       this._db.close();

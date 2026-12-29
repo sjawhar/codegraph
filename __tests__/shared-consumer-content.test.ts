@@ -16,8 +16,7 @@ import { initShared } from '../src/shared/init';
 vi.mock('../src/db/fts-scorer', () => {
   const native = require('../dist/db/fts-scorer');
   return {
-    directoryHandle: native.directoryHandle,
-    DirectoryHandleUnavailableError: native.DirectoryHandleUnavailableError,
+    ...native,
     loadFtsScorer: (db: { enableLoadExtension(enabled: boolean): void }) => db.enableLoadExtension(false),
   };
 });
