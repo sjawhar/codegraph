@@ -80,6 +80,57 @@ test('full acceptance refuses to report success without a private scenario', () 
   assert.match(run.stderr, /UNKNOWN: full acceptance requires --scenario/);
 });
 
+test('update chain requires fixed samples before opening a bundle or checkout', () => {
+  const run = spawnSync(process.execPath, [harness, '--fixture', 'full', '--part', 'update-chain', '--cli', '/not-opened'],
+    { encoding: 'utf8' });
+  assert.ifError(run.error);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /UNKNOWN: update-chain requires --scenario/);
+});
+
+test('cluster jobs stage the inputs used by each base-update check', () => {
+  const renderer = fileURLToPath(new URL('./cluster-job.cjs', import.meta.url));
+  const head = '1'.repeat(40);
+  const annotation = { 'theorem.dev/head': head };
+  const label = { 'theorem.dev/omp-session': '00000000-0000-0000-0000-000000000000' };
+  const template = {
+    kind: 'Job', metadata: { namespace: 'builds', annotations: annotation, labels: label },
+    spec: { template: { metadata: { annotations: {}, labels: {} }, spec: {
+      volumes: [{ name: 'scratch', ephemeral: { volumeClaimTemplate: { spec: { resources: { requests: {} } } } } }],
+      containers: [{ name: 'build', command: ['/bin/bash', '-c'] }],
+    } } },
+  };
+  for (const mode of ['update-controls', 'update-chain', 'parity']) {
+    const rendered = spawnSync(process.execPath, [renderer, 'agent-infra', mode, head, '2'.repeat(64), '10'],
+      { input: JSON.stringify(template), encoding: 'utf8' });
+    assert.ifError(rendered.error);
+    assert.equal(rendered.status, 0, rendered.stderr);
+    const job = JSON.parse(rendered.stdout);
+    assert.equal(job.metadata.namespace, 'builds');
+    const [script] = job.spec.template.spec.containers[0].args;
+    assert.match(script, new RegExp(`--part ${mode}(?=\\s)`));
+    const repo = script.match(/--repo '([^']+)'/)?.[1];
+    const stock = script.match(/--stock-cli \.\/([^/]+)\//)?.[1];
+    const historical = script.match(/--legacy-cli \.\/([^/]+)\//)?.[1];
+    const [line] = script.split('\n').filter(line => line.startsWith('archives='));
+    const staged = new Set([...line.matchAll(/'([^']+)'/g)].map(match => match[1]));
+    assert.equal(Boolean(repo), mode !== 'update-controls');
+    assert.equal(Boolean(stock), mode === 'parity');
+    assert.equal(Boolean(historical), mode === 'parity');
+    assert.equal(script.includes(' --scenario ./scenario.json'), Boolean(repo));
+    assert.equal(script.includes(' --fixture full '), Boolean(repo));
+    const release = script.match(/--cli \.\/([^/]+)\//)?.[1];
+    assert(release && staged.has(`${release}.tar.gz`), 'job must stage the archive of the CLI it runs');
+    for (const input of [repo, stock, historical].filter(Boolean)) {
+      assert(staged.has(`${input}.tgz`), `job uses ${input} without staging its archive`);
+    }
+    assert.equal([...staged].filter(file => file.endsWith('.git.tgz')).length, repo ? 1 : 0);
+    const syntax = spawnSync('bash', ['-n'], { input: script, encoding: 'utf8' });
+    assert.ifError(syntax.error);
+    assert.equal(syntax.status, 0, syntax.stderr);
+  }
+});
+
 test('performance mode refuses to substitute the candidate binary for stock', () => {
   const run = spawnSync(process.execPath, [harness, '--performance', '--cli', '/not-opened'], { encoding: 'utf8' });
   assert.ifError(run.error);

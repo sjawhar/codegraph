@@ -102,9 +102,46 @@ closed A generation and newest pointer into a private store. Then run:
 ```
 
 The write measurement uses cgroup I/O. Missing populations or instrumentation
-are `UNKNOWN`. The lifecycle check exercises interruption before base and
-overlay publication and a blocked WAL checkpoint. It records the later-slice
-garbage collection and shared watcher controls in `deferred-controls.json`.
+are `UNKNOWN`. Use `--part parity` for only the pinned pair's graph and read
+comparisons, with the same `c-r2` controls, including interruption before base
+and overlay publication and a blocked write-ahead log checkpoint.
+
+## Base update and garbage collection
+
+```sh
+"$bundle/node" scripts/test-shared-graph.mjs \
+  --cli "$bundle/bin/codegraph" --scratch "$scratch" --part lease-probe
+"$bundle/node" scripts/test-shared-graph.mjs \
+  --cli "$bundle/bin/codegraph" --scratch "$scratch" --part update-smoke
+"$bundle/node" scripts/test-shared-graph.mjs \
+  --cli "$bundle/bin/codegraph" --scratch "$scratch" --part update-controls
+```
+
+`lease-probe` checks that the release reader holds the exact base lease before
+SQLite attaches the base. `update-smoke` updates a single file from an installed
+parent whose Git commit and newest pointer are absent. `update-controls` runs
+`base gc` with three public fixture generations. It checks that a paused first
+open keeps its base and that the collector deletes it after the read closes
+and its registration is removed. The collector also keeps the newest and a
+recently registered generation, then deletes the registered one after expiry.
+In the negative control, a preload bypasses the exclusive lock attempt for the
+paused reader's lease. The collector deletes the older base and the read fails.
+The same job kills an update as the database moves to staging, at the checkpoint,
+and during publication. It checks which generations are visible and retries
+from the same parent.
+
+```sh
+"$bundle/node" scripts/test-shared-graph.mjs \
+  --cli "$bundle/bin/codegraph" --scratch "$scratch" --part update-chain \
+  --fixture full --repo "$local_clone" --from "$a" --to "$b" --scenario "$scenario"
+```
+
+`update-chain` takes eight chronological first-parent targets spaced across
+the pinned pair and ends at B. It compares every installed generation to a
+fresh index at the same commit, checks the parser trace, and compares raw read
+stdout, stderr and exits. Reuse the pinned-pair scenario's `samples` array.
+The run also reads a symbol from a changed file when the fresh index has a
+candidate and saves the per-generation result to `base-update-chain.json`.
 
 ## Sync timing
 
@@ -151,14 +188,19 @@ store after the trial overlay has opened on the old generation.
 ## Build-cluster recipe
 
 Reuse the predecessor `make-cluster-job.cjs` template and pipe its JSON through
-`cluster-job.cjs`. Stage `codegraph-linux-x64.tar.gz`, exact-head `harness.tgz`
-(the two harness script paths), and `TARGET.git.tgz` (a private bare clone with
-required history, named `TARGET.git` inside) into the private build bucket under
-`in/infra/6812-t2b-HEAD8`. Upload the verified stock archives as `stock-1.6.7.tgz`
-and, for Agent Infrastructure graph mode, `stock-1.6.4.tgz`; their top-level
-folders must be `stock-1.6.7` and `stock-1.6.4`. Stage `TARGET.scenario.json` for
-`graph` only. Verify each upstream archive against its release checksum before
-staging. Put no credentials in an archive, manifest or job argument.
+`cluster-job.cjs`. Stage `codegraph-linux-x64.tar.gz` and exact-head
+`harness.tgz` (the two harness script paths). Use the private build bucket
+prefix `in/infra/6812-t3-HEAD8` for `parity`, `update-chain`, `update-controls`,
+`update-smoke` and `lease-probe`. The `graph`, `measure-first` and `performance`
+modes use `in/infra/6812-t2b-HEAD8`.
+
+For full-tree jobs, stage `TARGET.git.tgz` with the required history in a
+private bare clone named `TARGET.git`. Stage `TARGET.scenario.json` for `graph`,
+`parity` and `update-chain`. Use the verified `stock-1.6.7.tgz` for `graph`,
+`parity` and the timing modes. Agent Infrastructure `graph` and `parity` also
+use `stock-1.6.4.tgz`. The stock archives' top-level folders must match their
+filenames without `.tgz`. Verify each upstream archive against its release
+checksum before staging.
 
 ```sh
 node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" \
@@ -167,12 +209,10 @@ node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" 
 kubectl -n builds create --dry-run=server -f "$job_file" -o jsonpath='{.spec.managedBy}'
 ```
 
-Use an identified `builds` manager context. Modes are `measure-first`, `graph`
-and `performance`. Size the volume for both worktrees, multiple full indexes,
-phase snapshots and temporary write-ahead logs; the predecessor's capacity for
-one pinned revision is not a sizing result for this job. Submit only if the
-server dry run returns `kueue.x-k8s.io/multikueue` and the selected build class
-can finish the mode within its admitted deadline. `kubectl -n builds create
--f "$job_file"` starts the run; it is not part of harness preparation. The job
-writes the log, observations and any phase databases to the private output
-prefix. Keep those artifacts private.
+Use an identified `builds` manager context. Size full-tree volumes for source
+objects, installed generations, fresh indexes, phase snapshots and temporary
+write-ahead logs. Submit if the server dry run returns
+`kueue.x-k8s.io/multikueue` and the selected build class can finish the mode
+within its admitted deadline. `kubectl -n builds create -f "$job_file"` starts
+the run. The job writes the log, observations and any phase databases to the
+private output prefix.

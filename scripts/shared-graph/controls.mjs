@@ -9,7 +9,7 @@ import { comparePhaseSnapshots, compareRows } from './rows.mjs';
 
 const faultPreload = fileURLToPath(new URL('./faults.cjs', import.meta.url));
 const initArgs = ['init', '--yes', '--local-only'];
-const same = (a, b) => a.status === b.status && a.stdout.equals(b.stdout) && a.stderr.equals(b.stderr);
+export const same = (a, b) => a.status === b.status && a.stdout.equals(b.stdout) && a.stderr.equals(b.stderr);
 const queries = symbol => ['query', symbol, '--json'];
 const hit = (result, symbol, path) => result.status === 0 && JSON.parse(result.stdout).some(({ node }) => node.name === symbol && (!path || node.filePath === path));
 
@@ -30,6 +30,8 @@ export function checkCliControls(ctx, oracle, second, arms, zero, differences, s
     WHERE target IN (SELECT id FROM nodes WHERE name=? AND file_path=?) AND kind='calls'`).run(symbol, path);
   try {
     assert(second.prepare('DELETE FROM edges WHERE id IN (SELECT id FROM excluded_edges)').run().changes > 0);
+    assert.throws(() => compareRows(oracle, second, 'main', 'dropped caller edges', { only: ['edges'] }),
+      { message: /^dropped caller edges: edges payload mismatch/ });
     const missing = run(cli, args, arms[1], { permitFailure: true });
     assert.equal(missing.status, 0, 'caller control did not execute a read');
     assert(!same(correct, missing), 'c-r2 removed caller did not fail raw-byte comparison');
@@ -61,7 +63,7 @@ export function checkCliControls(ctx, oracle, second, arms, zero, differences, s
   console.log('c-r2 raw CLI controls: unmasked A and missing caller rejected; reordered calls preserved bytes');
 }
 
-function database(arm) {
+export function database(arm) {
   const dir = join(arm.cwd, arm.env.CODEGRAPH_DIR);
   const files = readdirSync(dir).filter(file => file.endsWith('.db'));
   assert.equal(files.length, 1, `UNKNOWN: no unique database in ${dir}`);
@@ -408,26 +410,43 @@ async function interruptDirtyOverlay(ctx, target, baseDb) {
   }
 }
 
-async function checkPublication(ctx, target, kind, args, { label = kind, whilePaused } = {}) {
+export function faultEnvironment(kind, ready, release, parameters) {
+  return {
+    NODE_OPTIONS: `--require ${JSON.stringify(faultPreload)}`,
+    CODEGRAPH_HARNESS_FAULT: JSON.stringify({ kind, ready, release, ...parameters }),
+  };
+}
+
+export async function runFault(ctx, target, kind, args, { label = kind, whilePaused, resume = false, parameters } = {}) {
   const ready = join(ctx.scratch, `${label}.ready`);
   const release = join(ctx.scratch, `${label}.release`);
-  const child = spawnCase(ctx, args, target, {
-    NODE_OPTIONS: `--require ${JSON.stringify(faultPreload)}`,
-    CODEGRAPH_HARNESS_FAULT: JSON.stringify({ kind, ready, release }),
-  }, label);
+  const child = spawnCase(ctx, args, target, faultEnvironment(kind, ready, release, parameters), label);
   try {
     await reached(child, ready, label);
-    if (whilePaused) whilePaused();
+    const receipt = JSON.parse(readFileSync(ready, 'utf8'));
+    if (kind === 'checkpoint') {
+      const result = await child.result;
+      assert.equal(receipt.busy, 1);
+      assert.notEqual(result.status, 0, 'busy WAL checkpoint published a base');
+      return result;
+    }
+    assert.equal(receipt.pid, child.p.pid, `UNKNOWN: ${label} paused a process other than the release CLI`);
+    assert(!child.closed(), `UNKNOWN: ${label} CLI exited before the pause could be checked`);
+    whilePaused?.(receipt);
+    if (resume) writeFileSync(release, '', { flag: 'wx' });
+    else child.p.kill('SIGKILL');
+    const result = await child.result;
+    if (!resume) assert.equal(result.signal, 'SIGKILL', `${label} did not kill the paused CLI`);
+    return result;
   } finally {
-    if (!child.closed() && kind !== 'checkpoint') child.p.kill('SIGKILL');
+    if (!child.closed()) child.p.kill('SIGKILL');
+    await child.result;
   }
-  const result = await child.result;
-  if (kind === 'checkpoint') {
-    assert.equal(JSON.parse(readFileSync(ready, 'utf8')).busy, 1);
-    assert.notEqual(result.status, 0, 'busy WAL checkpoint published a base');
-  } else {
-    assert.equal(result.signal, 'SIGKILL', `${label} did not kill the writer before rename`);
-  }
+}
+
+async function checkPublication(ctx, target, kind, args, options) {
+  await runFault(ctx, target, kind, args, options);
+  const label = options?.label ?? kind;
   console.log(`c-r2 ${label}: ${kind === 'checkpoint' ? 'busy checkpoint refused' : 'writer stopped before publication'}`);
 }
 
@@ -477,7 +496,6 @@ async function runLifecycleControls(ctx, builder, store, repo) {
     rebuiltBase = join(repoDir, 'bases', generation, 'codegraph.db');
   }
   const deferred = [
-    { control: 'first open during garbage collection and registration expiry', slice: 'T3' },
     { control: 'shared watcher overflow', slice: 'T4b' },
   ];
   writeFileSync(join(ctx.scratch, 'deferred-controls.json'), JSON.stringify(deferred, null, 2) + '\n');
