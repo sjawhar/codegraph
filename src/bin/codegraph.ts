@@ -43,8 +43,10 @@ import { requestedViewerCommand, viewerEnabled } from './viewer-gate';
   }
 }
 
-// A configured consumer can enable the cache after classifying the checkout.
-if (!process.env.CODEGRAPH_SHARED_CONFIG) require('../compile-cache');
+// Persist V8 compile artifacts across runs. Every invocation — and every worker
+// thread, which re-requires the whole extraction module graph — skips
+// recompiling unchanged sources.
+import '../compile-cache';
 
 import { Command } from 'commander';
 import * as path from 'path';
@@ -263,7 +265,6 @@ const NON_PROJECT_COMMANDS: Record<string, true> = {
 let enableCommandTelemetry: (() => void) | undefined;
 
 function allowCommandPersistence(): void {
-  require('../compile-cache');
   const enable = enableCommandTelemetry;
   enableCommandTelemetry = undefined;
   enable?.();
@@ -282,8 +283,6 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
         allow();
         if (TELEMETRY_FLUSH_COMMANDS.has(name)) telemetry.maybeFlush();
       };
-    } else {
-      require('../compile-cache');
     }
     telemetry.recordUsage('cli_command', name, true);
     if (!enableCommandTelemetry && TELEMETRY_FLUSH_COMMANDS.has(name)) telemetry.maybeFlush();
