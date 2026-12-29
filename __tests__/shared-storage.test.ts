@@ -218,3 +218,62 @@ test('renders the same eight path-ordered dependents for direct and attached ind
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('shared explore ranking seeks dominant-file endpoints by their physical indexes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-dominant-'));
+  const basePath = path.join(dir, 'base.db');
+  const base = DatabaseConnection.initialize(basePath);
+  const overlay = DatabaseConnection.initialize(path.join(dir, 'overlay.db'));
+  try {
+    const insertNode = `INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line,
+      start_column, end_column, updated_at) VALUES (?, 'function', ?, ?, ?, 'go', 1, 1, 0, 1, 0)`;
+    const donor = base.getDb();
+    for (const [id, file] of [
+      ['core', 'core.go'], ['base-helper', 'core.go'], ['old-helper', 'core.go'], ['runner', 'runner.go'],
+    ] as const) {
+      donor.prepare(insertNode).run(id, id, id, file);
+    }
+    donor.exec(`
+      INSERT INTO edges(source, target, kind, line)
+        SELECT 'core', 'base-helper', 'calls', value FROM json_each('[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22]');
+      INSERT INTO edges(source, target, kind, line) VALUES
+        ('core', 'old-helper', 'calls', 25), ('old-helper', 'core', 'calls', 26),
+        ('runner', 'runner', 'calls', 1), ('runner', 'runner', 'calls', 2),
+        ('runner', 'core', 'calls', 3);
+    `);
+    donor.pragma('journal_mode = DELETE');
+
+    const db = overlay.getDb();
+    initializeMasks(db);
+    new QueryBuilder(db).setMetadata('shared_differences', '3');
+    db.prepare(insertNode).run('new-helper', 'new-helper', 'new-helper', 'core.go');
+    attachBase(db, basePath);
+    db.exec(`PRAGMA foreign_keys = OFF;
+      INSERT INTO main.mask_node VALUES ('old-helper');
+      INSERT INTO main.mask_edge SELECT id FROM base.edges WHERE source = 'core' AND line = 22;
+      INSERT INTO main.edges(source, target, kind, line) VALUES
+        ('new-helper', 'core', 'calls', 27), ('core', 'new-helper', 'calls', 28);`);
+    const queries = new QueryBuilder(db, true);
+    expect(queries.getIncomingEdges('core').map(edge => edge.source).sort()).toEqual(['new-helper', 'runner']);
+    expect(queries.getOutgoingEdges('core').filter(edge => (edge.line ?? 0) >= 22).map(edge => edge.target))
+      .toEqual(['new-helper']);
+
+    const prepare = db.prepare.bind(db);
+    const plans: string[] = [];
+    db.prepare = (sql: string) => {
+      if (/GROUP BY/.test(sql)) plans.push(...prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => row.detail));
+      return prepare(sql);
+    };
+    try {
+      expect(queries.getDominantFile()).toEqual({ filePath: 'core.go', edgeCount: 23, nextEdgeCount: 2 });
+      expect(plans.length).toBeGreaterThan(0);
+      expect(plans.join('\n')).not.toMatch(/MATERIALIZE nodes\b|USING AUTOMATIC\b/);
+    } finally {
+      db.prepare = prepare;
+    }
+  } finally {
+    overlay.close();
+    base.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

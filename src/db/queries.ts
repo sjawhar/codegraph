@@ -474,6 +474,39 @@ export const DOMINANT_FILE_SQL = `
   ORDER BY edge_count DESC, n.file_path
 `;
 
+// Base edges have two base endpoints. Joining the combined node view instead
+// materializes it twice and builds transient indexes over the whole graph.
+// Overlay edges resolve endpoints through point lookups on each physical shard.
+const SHARED_DOMINANT_FILE_SQL = `
+  WITH overlay_edge_paths AS MATERIALIZED (
+    SELECT coalesce(
+             (SELECT file_path FROM main.nodes WHERE id = e.source),
+             (SELECT file_path FROM base.nodes WHERE id = e.source AND id NOT IN (SELECT node_id FROM main.mask_node))
+           ) AS source_file,
+           coalesce(
+             (SELECT file_path FROM main.nodes WHERE id = e.target),
+             (SELECT file_path FROM base.nodes WHERE id = e.target AND id NOT IN (SELECT node_id FROM main.mask_node))
+           ) AS target_file
+    FROM main.edges e
+  ), file_edges AS (
+    SELECT n.file_path, COUNT(*) AS edge_count
+    FROM base.edges e
+    CROSS JOIN base.nodes n ON n.id = e.source
+    CROSS JOIN base.nodes m ON m.id = e.target
+    WHERE n.file_path = m.file_path
+      AND e.id NOT IN (SELECT base_id FROM main.mask_edge)
+      AND e.source NOT IN (SELECT node_id FROM main.mask_node)
+      AND e.target NOT IN (SELECT node_id FROM main.mask_node)
+    GROUP BY n.file_path
+    UNION ALL
+    SELECT source_file, COUNT(*) FROM overlay_edge_paths
+    WHERE source_file = target_file
+    GROUP BY source_file
+  )
+  SELECT file_path, SUM(edge_count) AS edge_count FROM file_edges
+  GROUP BY file_path ORDER BY edge_count DESC, file_path
+`;
+
 /**
  * Ranked candidates the low-value filter is asked about at a time, in
  * `computeDominantFile`: the generated flag is a database lookup, so it is
@@ -1590,7 +1623,7 @@ export class QueryBuilder {
       // (470 edges) by 4×, and the boost would push the agent toward
       // generated code.
       // Edges-first and tie-broken by path on purpose: see DOMINANT_FILE_SQL (#2571).
-      this.stmts.getDominantFile = this.db.prepare(DOMINANT_FILE_SQL);
+      this.stmts.getDominantFile = this.db.prepare(this.shared ? SHARED_DOMINANT_FILE_SQL : DOMINANT_FILE_SQL);
     }
     const rows = this.stmts.getDominantFile.all() as Array<{ file_path: string; edge_count: number }>;
     // The first two files the filter keeps, in rank order: the dominant file
