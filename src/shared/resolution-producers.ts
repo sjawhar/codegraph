@@ -2,13 +2,13 @@ import type { EdgeInsertionOutcome, QueryBuilder } from '../db/queries';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { Edge } from '../types';
 import { ResolutionDependencyCapture } from './resolution-dependencies';
-import { sealBaseDependencySchedule } from './replay-dependency-schedule';
+import { DEFERRED_PRODUCERS, sealBaseDependencySchedule } from './replay-dependency-schedule';
 
 export type ReferencePhase = 'prerequisite' | 'dependent';
 export type DeferredReferencePhase = 'conformance' | 'this-member';
 type AdmissionPhase = ReferencePhase | DeferredReferencePhase;
 
-export const DEFERRED_PRODUCERS = 'resolution_deferred_producers';
+export { DEFERRED_PRODUCERS } from './replay-dependency-schedule';
 
 type EdgeIdentity = Pick<Edge, 'source' | 'target' | 'kind' | 'line' | 'column'>;
 

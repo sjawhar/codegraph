@@ -2,18 +2,15 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { GO_EDGE_RECEIPT } from './go-affected-edge-receipts';
 import { GO_BATCH, GO_PATCH_PROOF } from './go-overlay-patch-proof';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
+import { requirePatch } from './replay-patch-error';
+
+export { requirePatch, UnprovedOverlayPatch } from './replay-patch-error';
 
 export interface SparsePublicationWork {
   donorBytes: number;
   clone: 'copy' | 'in-place' | 'new';
   source: { verifiedReads: number; verifiedBytes: number; predecessorInputs: number; filePathVisits: number; witnesses: number };
   tables: Record<string, { read: number; copied: number; written: number }>;
-}
-
-export class UnprovedOverlayPatch extends Error {}
-
-export function requirePatch(proven: unknown, reason: string): asserts proven {
-  if (!proven) throw new UnprovedOverlayPatch(reason);
 }
 
 export function patchWork(donorBytes: number, clone: SparsePublicationWork['clone'] = 'copy'): SparsePublicationWork {

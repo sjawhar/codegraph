@@ -2744,6 +2744,7 @@ export class ReferenceResolver {
     const outcomes = phase === undefined ? undefined : this.referenceDependencies?.outcomes;
     const ordinals: (number | undefined)[] | undefined = producers || outcomes?.observesDeferred() ? [] : undefined;
     const edges = this.createEdges(result.resolved, ordinals);
+    if (phase && ordinals && outcomes?.settleDeferred(phase, result, edges, ordinals)) return edges.length;
     if (phase && ordinals) outcomes?.verifyDeferred(phase, result, edges, ordinals);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
       const stop = i + PERSIST_CHUNK;

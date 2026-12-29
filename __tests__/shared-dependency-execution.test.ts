@@ -9,12 +9,14 @@ import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
+import type { ResolvedRef, UnresolvedRef } from '../src/resolution/types';
 import { attachBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as dependencyStage from '../src/shared/replay-dependency-stage';
+import type { DeferredReferencePhase } from '../src/shared/resolution-producers';
 import { snapshot } from '../src/shared/snapshot';
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
 import type { Edge } from '../src/types';
@@ -208,7 +210,9 @@ async function withPhaseSnapshots<T>(directory: string, run: () => Promise<T>): 
   finally { vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', previous); }
 }
 
-async function publishParitySubject(checkout: SharedCheckout, generation: string, directory: string) {
+async function publishParitySubject(checkout: SharedCheckout, generation: string, directory: string, control?: (
+  run: typeof replay.replayOverlay, options: replay.ReplayOverlayOptions,
+) => Promise<void>) {
   const actualPhases = fs.mkdtempSync(path.join(directory, 'subject-phases-'));
   const exactPhases = fs.mkdtempSync(path.join(directory, 'exact-phases-'));
   const exactWork = fs.mkdtempSync(path.join(directory, 'exact-work-'));
@@ -218,6 +222,7 @@ async function publishParitySubject(checkout: SharedCheckout, generation: string
     // Run this while the old overlay is still published, in a separate stage.
     exactRuns.push(await withPhaseSnapshots(exactPhases, () =>
       run({ ...options, workArea: exactWork, forceExactReplay: true })));
+    await control?.(run, options);
   }));
   if (measured.outcome.kind === 'refused') throw measured.outcome.error;
   expect(measured.outcome.generation).toBe(generation);
@@ -659,6 +664,208 @@ test.runIf(process.platform === 'linux')('seals deferred settlement, reads, and 
   } finally { db.close(); }
 }, 60_000);
 
+test.runIf(process.platform === 'linux')('conformance parity rejects a wrong target persisted by the deferred pass', async () => {
+  const alpha = 'src/main/java/a/Foo.java';
+  const beta = 'src/main/java/b/Foo.java';
+  const caller = 'src/main/java/use/Caller.java';
+  const source = (packageName: string) =>
+    `package use;\nimport ${packageName}.Foo;\npublic class Caller { int run() { return new Foo().bar(); } }\n`;
+  const { base, checkout, directory, generation } = await fixture(0, false, {
+    [alpha]: 'package a;\npublic class Foo { public int bar() { return 1; } }\n',
+    [beta]: 'package b;\npublic class Foo { public int bar() { return 2; } }\n',
+    [caller]: source('a'),
+    'settings.ts': settings,
+  }, 'clean');
+  const between = (db: SqliteDatabase, callee: string) => edgeBetween(db, caller, 'run', callee, 'bar', 'calls');
+  const held = openPublished(checkout, generation);
+  try {
+    const inherited = held.getDb();
+    expect(inherited.prepare(`SELECT r.reference_name AS name, p.outcome AS linked, d.phase, d.outcome AS settled,
+      a.outcome AS admission, a.attempt
+      FROM base.raw_unresolved_refs r
+      JOIN base.resolution_reference_producers p ON p.raw_id = r.id
+      JOIN base.resolution_deferred_producers d ON d.raw_id = r.id
+      JOIN base.resolution_edge_admission a ON a.raw_id = r.id AND a.phase = d.phase
+      WHERE r.file_path = ? ORDER BY d.ordinal, a.attempt`).all(caller)).toEqual([
+      { name: 'new Foo().bar', linked: 'deferred', phase: 'conformance', settled: 'resolved', admission: 'inserted', attempt: 0 },
+    ]);
+    const previous = between(inherited, alpha);
+    expect(previous).toHaveLength(1);
+    expect(between(inherited, beta)).toEqual([]);
+    const wrongTarget = previous[0]!.target as string;
+    write(checkout.root, caller, source('b'));
+
+    const faultPhases = fs.mkdtempSync(path.join(directory, 'wrong-conformance-phases-'));
+    const faultWork = fs.mkdtempSync(path.join(directory, 'wrong-conformance-work-'));
+    let faultPath: string | undefined;
+    let changed = 0;
+    const observed = await publishParitySubject(checkout, generation, directory, async (run, options) => {
+      const resolver = ReferenceResolver.prototype as unknown as {
+        persistDeferredReferences(phase: DeferredReferencePhase, deferred: UnresolvedRef[], resolved: ResolvedRef[]): Promise<number>;
+      };
+      const persist = resolver.persistDeferredReferences;
+      const fault = vi.spyOn(resolver, 'persistDeferredReferences').mockImplementation(function (phase, deferred, resolved) {
+        const attempts = phase === 'conformance' ? resolved.map(match => {
+          if (match.original.filePath !== caller) return match;
+          expect(match.targetNodeId).not.toBe(wrongTarget);
+          changed++;
+          return { ...match, targetNodeId: wrongTarget };
+        }) : resolved;
+        return persist.call(this, phase, deferred, attempts);
+      });
+      try {
+        const faulty = await withPhaseSnapshots(faultPhases, () => run({ ...options, workArea: faultWork, forceExactReplay: true }));
+        faultPath = faulty.stageDbPath;
+      } finally { fault.mockRestore(); }
+    });
+    expect(changed).toBe(1);
+    if (!faultPath) throw new Error('The conformance fault replay did not produce a graph');
+
+    const freshPhases = await indexParityOracle(checkout.root, directory);
+    const published = openPublished(checkout, generation);
+    const exact = createDatabase(observed.exactPath, { readOnly: true }).db;
+    const fresh = createDatabase(getDatabasePath(checkout.root), { readOnly: true }).db;
+    const fault = createDatabase(faultPath, { readOnly: true }).db;
+    try {
+      attachBase(exact, base);
+      attachBase(fault, base);
+      expect(between(published.getDb(), alpha)).toEqual([]);
+      expect(between(published.getDb(), beta)).toHaveLength(1);
+      expect(published.getDb().prepare(`SELECT p.key FROM main.resolution_dependency_posting p
+        JOIN main.resolution_deferred_producers d ON d.raw_id = p.producer
+        WHERE d.phase = 'conformance' AND p.kind = 'scope'`).all()).toContainEqual({ key: 'project' });
+      expect(between(fault, beta)).toEqual([]);
+      expect(between(fault, alpha)).toHaveLength(1);
+      expect(between(inherited, alpha)).toEqual(previous);
+      compareParityPublication(published.getDb(), exact, fresh);
+      rejectParity(exact, fault, 'temp', 'wrong conformance target in completed replay', 'rows.payload', publicationTables, 'temp');
+
+      compareParitySnapshots(observed.actualPhases, observed.exactPhases, freshPhases, (phase, actual, oracle, freshPhase) => {
+        const faulty = createDatabase(path.join(faultPhases, phase), { readOnly: true }).db;
+        try {
+          if (phase === '3-final.db') {
+            rejectParity(oracle, faulty, 'main', 'wrong conformance target in final phase');
+            rejectParity(freshPhase, faulty, 'main', 'wrong conformance target against fresh final phase');
+          } else {
+            compareParity(oracle, faulty, 'main', `${phase} before the injected settlement`);
+          }
+          if (phase === '2-resolve-and-link.db') {
+            expect(between(actual, beta)).toEqual([]);
+            expect(actual.prepare(`SELECT status FROM unresolved_refs
+              WHERE file_path = ? AND reference_name = 'new Foo().bar'`).all(caller)).toEqual([{ status: 'pending' }]);
+          }
+        } finally { faulty.close(); }
+      });
+      expect(observed.work.dependencyExecution, JSON.stringify(observed.work.dependencyExecution)).toMatchObject({ route: 'keyed' });
+      expect(observed.work.dependencyExecution?.producerVisits).toBeGreaterThan(0);
+    } finally { fault.close(); fresh.close(); exact.close(); published.close(); }
+  } finally { held.close(); }
+}, 120_000);
+
+test.runIf(process.platform === 'linux')('parks and restores a this-member call across two publications', async () => {
+  const listener = 'listener.ts';
+  const parent = 'parent.ts';
+  const program = (method: string) => `import { Parent } from './parent';
+export class Listener extends Parent {
+  ${method}(): void {}
+  run(): void { register(this.pick); register(this.other); }
+}
+`;
+  const { checkout, base, directory, generation } = await fixture(0, false, {
+    [listener]: program('pick'),
+    [parent]: 'export class Parent { other(): void {} }\n',
+    'unrelated.ts': 'export class Noise { pick(): void {} }\n',
+    'settings.ts': settings,
+  }, 'clean');
+  const held = openPublished(checkout, generation);
+  const targets = (db: SqliteDatabase) => edgeBetween(db, listener, 'run', listener, 'pick', 'references');
+  let previous = held;
+  try {
+    expect(targets(held.getDb())).toHaveLength(1);
+    for (const deferred of [true, false]) {
+      write(checkout.root, listener, deferred ? program('unused') : `${program('pick')}// Reinstated.\n`);
+      const observed = await publishParitySubject(checkout, generation, directory);
+      const oraclePhases = await indexParityOracle(checkout.root, directory);
+      const next = openPublished(checkout, generation);
+      const exact = createDatabase(observed.exactPath, { readOnly: true }).db;
+      const fresh = createDatabase(getDatabasePath(checkout.root), { readOnly: true }).db;
+      try {
+        attachBase(exact, base);
+        expect(targets(next.getDb())).toHaveLength(deferred ? 0 : 1);
+        expect(targets(previous.getDb())).toHaveLength(deferred ? 1 : 0);
+        expect(next.getDb().prepare(`SELECT status FROM unresolved_refs
+          WHERE file_path = ? AND reference_name = 'this.pick'`).all(listener))
+          .toEqual(deferred ? [{ status: 'failed' }] : []);
+        compareParityPublication(next.getDb(), exact, fresh);
+        compareParitySnapshots(observed.actualPhases, observed.exactPhases, oraclePhases, (phase, actual) => {
+          if (phase !== '2-resolve-and-link.db') return;
+          expect(actual.prepare(`SELECT status FROM unresolved_refs
+            WHERE file_path = ? AND reference_name = 'this.pick'`).all(listener))
+            .toEqual(deferred ? [{ status: 'pending' }] : []);
+        });
+        expect(observed.work.dependencyExecution, JSON.stringify(observed.work.dependencyExecution)).toMatchObject({ route: 'keyed' });
+      } finally {
+        exact.close();
+        fresh.close();
+        fs.unlinkSync(getDatabasePath(checkout.root));
+        if (previous !== held) previous.close();
+        previous = next;
+      }
+    }
+  } finally {
+    if (previous !== held) previous.close();
+    held.close();
+  }
+}, 120_000);
+
+test.runIf(process.platform === 'linux')('seals the first deferred edge when two attempts share its identity', async () => {
+  const caller = 'src/use/Caller.java';
+  const alpha = 'src/a/Foo.java';
+  const beta = 'src/b/Foo.java';
+  const source = (packageName: string) =>
+    `package use;\nimport ${packageName}.Foo;\npublic class Caller { int run() { return new Foo().bar(); } }\n`;
+  const create = ReferenceResolver.prototype.createEdges;
+  vi.spyOn(ReferenceResolver.prototype, 'createEdges').mockImplementation(function (this: ReferenceResolver, resolved, ordinals) {
+    const edges = create.call(this, resolved, ordinals);
+    const occurrence = resolved.find(({ original }) => original.filePath === caller && original.referenceName === 'new Foo().bar');
+    if (occurrence) {
+      const first = edges.find(edge => edge.kind === 'calls' && edge.target === occurrence.targetNodeId);
+      if (!first) throw new Error('The competing deferred attempt has no first edge');
+      edges.push({ ...first, metadata: { ...first.metadata, confidence: 0.01 } });
+      ordinals?.push(occurrence.original.rowId);
+    }
+    return edges;
+  });
+  const { checkout, base, directory, generation } = await fixture(0, false, {
+    [alpha]: 'package a;\npublic class Foo { public int bar() { return 1; } }\n',
+    [beta]: 'package b;\npublic class Foo { public int bar() { return 2; } }\n',
+    [caller]: source('a'),
+    'settings.ts': settings,
+  }, 'clean');
+  const held = openPublished(checkout, generation);
+  try {
+    expect(held.getDb().prepare(`SELECT outcome FROM base.resolution_edge_admission
+      WHERE phase = 'conformance' ORDER BY attempt`).all()).toEqual([{ outcome: 'inserted' }, { outcome: 'duplicate' }]);
+    write(checkout.root, caller, source('b'));
+    const observed = await publishParitySubject(checkout, generation, directory);
+    const freshPhases = await indexParityOracle(checkout.root, directory);
+    const next = openPublished(checkout, generation);
+    const exact = createDatabase(observed.exactPath, { readOnly: true }).db;
+    const fresh = createDatabase(getDatabasePath(checkout.root), { readOnly: true }).db;
+    try {
+      attachBase(exact, base);
+      const admitted = next.getDb().prepare(`SELECT inserted, json_extract(metadata, '$.confidence') AS confidence
+        FROM main.resolution_edge_attempts WHERE phase = 'conformance' ORDER BY attempt`).all();
+      expect(admitted).toEqual([{ inserted: 1, confidence: expect.any(Number) }, { inserted: 0, confidence: 0.01 }]);
+      expect(admitted[0]!.confidence).not.toBe(0.01);
+      expect(edgeBetween(next.getDb(), caller, 'run', beta, 'bar', 'calls')).toHaveLength(1);
+      compareParitySnapshots(observed.actualPhases, observed.exactPhases, freshPhases);
+      compareParityPublication(next.getDb(), exact, fresh);
+      expect(observed.work.dependencyExecution, JSON.stringify(observed.work.dependencyExecution)).toMatchObject({ route: 'keyed' });
+    } finally { fresh.close(); exact.close(); next.close(); }
+  } finally { held.close(); }
+}, 120_000);
+
 test.runIf(process.platform === 'linux').each(['base schedule version', 'predecessor edge order'] as const)(
   'falls back with fresh phase order when the %s is unproved', async damage => {
     const { checkout, generation, directory, base } = await fixture(4, false, {
@@ -743,7 +950,7 @@ test.runIf(process.platform === 'linux').each([
     mutation: 'INSERT INTO synthesis_edge_span VALUES (2, 0, 9007199254740992, 0)' },
   { scenario: 'substituted receipt', reason: 'unproved-predecessor-derived-output', mutation: null },
   { scenario: 'changed output', reason: 'changed-derived-edge-output', mutation: null },
-  { scenario: 'appended reference edge', reason: 'unproved-appended-edge-order', mutation: null },
+  { scenario: 'appended reference edge', reason: null, mutation: null },
 ] as const)('keeps unchanged synthesis edges at the canonical barrier and order ($scenario)', async ({ scenario, reason, mutation }) => {
   const appendsReferenceEdge = scenario === 'appended reference edge' || scenario === 'substituted receipt';
   const { checkout, generation, directory, base } = await fixture(0, false, {

@@ -1,6 +1,7 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { ResolutionResult, UnresolvedRef } from '../resolution/types';
 import type { Edge } from '../types';
+import { requirePatch } from './replay-patch-error';
 import { DEFERRED_PRODUCERS, type DeferredReferencePhase, type ReferencePhase } from './resolution-producers';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 
@@ -15,27 +16,34 @@ function edgePayload(edge: Edge) {
 export class ReplayDependencyOutcomes {
   private readonly writeReference?: SqliteStatement;
   private readonly writeEdge?: SqliteStatement;
+  private readonly writeDeferred?: SqliteStatement;
   private readonly postTarget: SqliteStatement;
 
   stable = true;
   private deferredObserved = 0;
 
   constructor(private readonly db: SqliteDatabase, private readonly producer: (ref: UnresolvedRef) => number | undefined,
-    private readonly compareBase: () => boolean, retainOutcomes = true) {
+    private readonly compareBase: () => boolean, retainOutcomes = true,
+    private readonly settleKeyedDeferred?: (phase: DeferredReferencePhase, result: ResolutionResult) => void) {
     if (retainOutcomes) {
       db.exec(`CREATE TABLE main.resolution_reference_producers (
       raw_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, batch INTEGER NOT NULL, outcome TEXT NOT NULL
     );
+    CREATE TABLE main.${DEFERRED_PRODUCERS} (
+      raw_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, outcome TEXT NOT NULL
+    );
+    CREATE INDEX main.dependency_overlay_deferred_phase ON ${DEFERRED_PRODUCERS}(phase, raw_id);
     CREATE TABLE main.resolution_edge_attempts (
       phase TEXT NOT NULL, batch INTEGER NOT NULL, attempt INTEGER NOT NULL, raw_id INTEGER NOT NULL,
       source TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, metadata TEXT,
-      line INTEGER, col INTEGER, provenance TEXT,
+      line INTEGER, col INTEGER, provenance TEXT, inserted INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY (phase, batch, attempt)
     ) WITHOUT ROWID;
     CREATE INDEX main.resolution_attempts_producer ON resolution_edge_attempts(raw_id, phase, batch, attempt);
     CREATE INDEX main.resolution_attempts_identity
       ON resolution_edge_attempts(source, target, kind, ifnull(line, -1), ifnull(col, -1));`);
       this.writeReference = db.prepare('INSERT INTO main.resolution_reference_producers VALUES (?, ?, ?, ?)');
+      this.writeDeferred = db.prepare(`INSERT INTO main.${DEFERRED_PRODUCERS} VALUES (?, ?, ?)`);
       const attemptFields = ['phase', 'batch', 'attempt', 'raw_id', ...edgeFields];
       this.writeEdge = db.prepare(`INSERT INTO main.resolution_edge_attempts (${attemptFields.join(', ')})
         VALUES (${attemptFields.map(() => '?').join(', ')})`);
@@ -95,7 +103,35 @@ export class ReplayDependencyOutcomes {
   }
 
   observesDeferred(): boolean {
-    return this.compareBase() && this.stable;
+    return !!this.settleKeyedDeferred || this.compareBase() && this.stable;
+  }
+
+  settleDeferred(phase: DeferredReferencePhase, result: ResolutionResult, edges: readonly Edge[],
+    ordinals: readonly (number | undefined)[]): boolean {
+    const settle = this.settleKeyedDeferred;
+    if (!settle) return false;
+    const writeDeferred = this.writeDeferred;
+    const writeEdge = this.writeEdge;
+    requirePatch(writeDeferred && writeEdge && edges.length === ordinals.length, 'missing-deferred-outcome-capture');
+    const resolved = new Set<number>();
+    const record = (ref: UnresolvedRef, outcome: 'resolved' | 'failed') => {
+      const id = this.producer(ref);
+      requirePatch(id !== undefined && id === ref.rowId, 'missing-deferred-producer');
+      writeDeferred.run(id, phase, outcome);
+      if (outcome === 'resolved') resolved.add(id);
+    };
+    this.db.transaction(() => {
+      for (const { original } of result.resolved) record(original, 'resolved');
+      for (const ref of result.unresolved) record(ref, 'failed');
+      for (const [attempt, edge] of edges.entries()) {
+        const id = ordinals[attempt];
+        requirePatch(id !== undefined && resolved.has(id), 'unowned-deferred-edge-attempt');
+        writeEdge.run(phase, 0, attempt, id, ...edgePayload(edge));
+        this.postTarget.run(edge.target, id);
+      }
+      settle(phase, result);
+    })();
+    return true;
   }
 
   verifyDeferred(phase: DeferredReferencePhase, result: ResolutionResult, edges: readonly Edge[],

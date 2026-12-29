@@ -182,6 +182,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       sourcePaths: scan.paths, changedPaths: changed, retainedInPlace: stage });
     requirePatch(plan && plan.previous, work.dependencyExecution?.reason ?? 'missing-in-place-dependency-proof');
     finishClosure(undefined, { scheduledProducers: plan.stats.producerVisits, postingReads: plan.stats.postingReads,
+      selectedRegular: plan.stats.producerVisits - plan.stats.selectedDeferred, selectedDeferred: plan.stats.selectedDeferred,
       touchedSlotSeeks: plan.stats.touchedSlotSeeks });
     stage.select(plan.previous, selection.alignedSlots);
     const goReceipts = stageGoReferenceReceipts(db, selection.producers, discovery, work, !fromBase);
@@ -191,7 +192,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
     resolver.referenceDependencies = { capture, producer, exact: () => true,
-      outcomes: new ReplayDependencyOutcomes(db, producer, () => false),
+      outcomes: new ReplayDependencyOutcomes(db, producer, () => false, true, plan.settleDeferred),
       rejectDerivedReplay: (phase, cause) => {
         if (cause instanceof UnprovedOverlayPatch) throw cause;
         throw new UnprovedDependencyFeed(phase === 'parameter-flow'
@@ -211,9 +212,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
       return plan.prepare();
     });
+    capture.flush();
     plan.seal();
     finish(undefined, { dependencyProducerVisits: plan.stats.producerVisits, dependencyPostingReads: plan.stats.postingReads,
       dependencyExactAttempts: plan.stats.exactAttempts, dependencyDonorBytes: plan.stats.donorBytes,
+      dependencyDeferredAttempts: plan.stats.deferredAttempts,
       ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length);

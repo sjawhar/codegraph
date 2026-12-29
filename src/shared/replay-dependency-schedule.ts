@@ -4,7 +4,6 @@ import { OVERLAY_BASE_EDGE_ORDER, OVERLAY_EDGE_ORDINAL } from './attachment';
 import { columns, PREREQUISITE_REFERENCES } from './replay-facts';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
-import { DEFERRED_PRODUCERS } from './resolution-producers';
 import { readSynthesisEdgeSpan, SYNTHESIS_EDGE_SPAN, type SynthesisEdgeSpan } from './synthesis-edge-span';
 
 export const DEPENDENCY_SCHEDULE = 'resolution_dependency_schedule';
@@ -12,9 +11,10 @@ export const DEPENDENCY_BATCHES = 'resolution_dependency_batches';
 export const DEPENDENCY_FILES = 'resolution_dependency_files';
 export const DEPENDENCY_COVERAGE = 'resolution_dependency_schedule_coverage';
 export const DEPENDENCY_BATCH_DELTA = 'resolution_dependency_batch_delta';
+export const DEFERRED_PRODUCERS = 'resolution_deferred_producers';
 
 export const DEPENDENCY_OVERLAY_EXTRACTION = ['raw_files', 'raw_nodes', 'raw_unresolved_refs', EXTRACTION_RECEIPT] as const;
-export const DEPENDENCY_OVERLAY_OUTCOMES = ['resolution_reference_producers', 'resolution_edge_attempts'] as const;
+export const DEPENDENCY_OVERLAY_OUTCOMES = ['resolution_reference_producers', 'resolution_edge_attempts', DEFERRED_PRODUCERS] as const;
 export const DEPENDENCY_OVERLAY_INPUTS = [...DEPENDENCY_OVERLAY_OUTCOMES, ...DEPENDENCY_OVERLAY_EXTRACTION] as const;
 export const DEPENDENCY_OVERLAY_GRAPH = [
   DEPENDENCY_COVERAGE, DEPENDENCY_BATCH_DELTA, OVERLAY_EDGE_ORDINAL, 'raw_edges', 'raw_object_members', 'edges',
@@ -86,16 +86,18 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
       synthesis_after INTEGER, synthesis_through INTEGER, raw_node_closure INTEGER NOT NULL
     );
     CREATE TABLE main.${DEPENDENCY_BATCH_DELTA} (
-      batch INTEGER PRIMARY KEY, failed INTEGER NOT NULL
+      batch INTEGER PRIMARY KEY, failed INTEGER NOT NULL, deferred INTEGER NOT NULL
     );
     CREATE TABLE main.${OVERLAY_EDGE_ORDINAL} (
       edge_id INTEGER PRIMARY KEY, visible_id INTEGER NOT NULL UNIQUE CHECK (visible_id < 0)
     );
     INSERT INTO main.${DEPENDENCY_BATCH_DELTA}
-      SELECT p.batch, sum((p.outcome = 'failed') - (b.outcome = 'failed'))
+      SELECT p.batch, sum((p.outcome = 'failed') - (b.outcome = 'failed')),
+        sum((p.outcome = 'deferred') - (b.outcome = 'deferred'))
       FROM main.resolution_reference_producers p
       CROSS JOIN base.resolution_reference_producers b ON b.raw_id = p.raw_id
-      GROUP BY p.batch HAVING sum((p.outcome = 'failed') - (b.outcome = 'failed')) <> 0;
+      GROUP BY p.batch HAVING sum((p.outcome = 'failed') - (b.outcome = 'failed')) <> 0
+        OR sum((p.outcome = 'deferred') - (b.outcome = 'deferred')) <> 0;
     CREATE INDEX main.dependency_overlay_raw_edge_kind ON raw_edges(kind);
     CREATE INDEX main.dependency_overlay_raw_edge_source ON raw_edges(source);
     CREATE INDEX main.dependency_overlay_attempt_schedule ON resolution_edge_attempts(phase, batch, raw_id, attempt);
