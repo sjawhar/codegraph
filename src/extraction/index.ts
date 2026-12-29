@@ -802,7 +802,8 @@ function collectIncludedFiles(
   const visited = new Set<string>();
   const includedFile = (rel: string): boolean =>
     !defaults.ignores(rel) && include.ignores(rel) && !exclude?.ignores(rel) && isSourceFile(rel, overrides, rootDir);
-  const excludedDirectory = (rel: string): boolean => defaults.ignores(rel) || !!exclude?.ignores(rel);
+  const excludedDirectory = (rel: string): boolean =>
+    rel.split('/').some(isCodeGraphDataDir) || defaults.ignores(rel) || !!exclude?.ignores(rel);
 
   const consider = (abs: string, rel: string, isDir: boolean): void => {
     if (isDir) {
