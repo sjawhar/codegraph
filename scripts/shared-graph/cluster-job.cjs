@@ -34,6 +34,9 @@ for (const annotations of [job.metadata.annotations, pod.metadata.annotations]) 
 const [a, b] = pins[target];
 const legacy = target === 'agent-infra' && mode === 'graph';
 const privateSample = target === 'agent-infra' && mode === 'performance';
+const harnessOutput = target === 'agent-infra'
+  ? '> /scratch/results/run.log 2>&1'
+  : '2>&1 | tee /scratch/results/run.log';
 const build = pod.spec.containers.find(({ name }) => name === 'build');
 assert.deepEqual(build.command, ['/bin/bash', '-c']);
 build.args = [`set -euo pipefail
@@ -56,7 +59,7 @@ status=0
   --fixture full --repo '${target}.git' --from '${a}' --to '${b}' \\
   --stock-cli ./stock-1.6.7/bin/codegraph \\
   ${mode === 'graph' ? `--part graph --scenario ./scenario.json${legacy ? ' --legacy-cli ./stock-1.6.4/bin/codegraph' : ''}` : `--performance${mode === 'measure-first' ? ' --measure-first' : ''}${privateSample ? ' --edit-sample ./agent-infra.edits-v1.json --old-edit-sample ./agent-infra.old-edits-v1.json' : ''}`} \\
-  2>&1 | tee /scratch/results/run.log || status=$?
+  ${harnessOutput} || status=$?
 printf 'Harness exit: %s\\n' "$status"
 gcloud storage cp /scratch/results/run.log '${output}/run.log'
 find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' \\) -print0 \\

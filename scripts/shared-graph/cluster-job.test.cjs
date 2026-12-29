@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { after, before, test } = require('node:test');
@@ -40,6 +40,23 @@ before(() => {
   [ "$4" = repos/theorem-labs/agent-infra ] && [ "$5" = --jq ] && [ "$6" = '{id,full_name,private}' ] &&
   [ -n "$FIXTURE_REPOSITORY" ] || exit 1
 printf '%s\\n' "$FIXTURE_REPOSITORY"
+`, { mode: 0o700 });
+  for (const tool of ['find', 'gzip', 'tar', 'tee']) {
+    symlinkSync(`/bin/${tool}`, join(fakeBin, tool));
+  }
+  writeFileSync(join(fakeBin, 'gcloud'), `#!/bin/sh
+[ "$#" -eq 4 ] && [ "$1" = storage ] && [ "$2" = cp ] || exit 91
+case "$3" in
+  ./results/run.log)
+    printf '%s\\n' "$4" > log-object
+    /bin/cp "$3" uploaded.log
+    ;;
+  -)
+    printf '%s\\n' "$4" >> archive-objects
+    /bin/cat > /dev/null
+    ;;
+  *) exit 92 ;;
+esac
 `, { mode: 0o700 });
 });
 after(() => rmSync(fakeBin, { recursive: true, force: true }));
@@ -137,3 +154,40 @@ test('private route refuses an unavailable or mismatched GitHub identity', () =>
   reject('graph', route, /GitHub/, { ...repository, private: false });
   reject('graph', route, /GitHub/, { ...repository, id: '123456789' });
 });
+
+for (const [target, args, prefix] of [
+  ['agent-infra', route, output],
+  ['legion', [], 'gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-graph/'],
+]) {
+  test(`harness stream confinement for ${target}`, t => {
+    const work = mkdtempSync(join(tmpdir(), 'codegraph-harness-streams-'));
+    t.after(() => rmSync(work, { recursive: true, force: true }));
+    mkdirSync(join(work, 'results'));
+    mkdirSync(join(work, 'codegraph-linux-x64'));
+    writeFileSync(join(work, 'codegraph-linux-x64', 'node'), `#!/bin/sh
+printf '%s\\n' 'synthetic harness stdout'
+printf '%s\\n' 'synthetic harness stderr' >&2
+exit 73
+`, { mode: 0o700 });
+
+    const build = manifest(target, 'graph', args, repository).containers[0];
+    const script = build.args[0];
+    const harness = script.indexOf('\nstatus=0\n');
+    assert.notEqual(harness, -1, 'missing harness and receipt commands in generated job');
+    // Run the emitted harness and receipts with local fixtures in place of the archive setup.
+    const command = script.slice(0, script.indexOf('\n') + 1)
+      + script.slice(harness + 1).replaceAll('/scratch/results', './results');
+    const result = spawnSync(build.command[0], [...build.command.slice(1), command], {
+      cwd: work, env: { PATH: fakeBin }, encoding: 'utf8',
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 73, result.stderr);
+    const log = 'synthetic harness stdout\nsynthetic harness stderr\n';
+    assert.equal(readFileSync(join(work, 'uploaded.log'), 'utf8'), log);
+    assert.equal(readFileSync(join(work, 'log-object'), 'utf8'), `${prefix}run.log\n`);
+    assert.equal(readFileSync(join(work, 'archive-objects'), 'utf8'),
+      `${prefix}observations.tgz\n${prefix}phase-snapshots.tgz\n`);
+    assert.equal(result.stderr, '');
+    assert.equal(result.stdout, `${target === 'legion' ? log : ''}Harness exit: 73\n`);
+  });
+}
