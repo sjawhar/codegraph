@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -30,6 +31,20 @@ export interface Snapshot {
   paths: string[];
 }
 
+function untrackedInputs(root: string): string[] {
+  // Git may return a partial listing with exit zero. Source exclusions do not
+  // apply here because even files skipped by the index can affect extraction.
+  const listing = spawnSync('git', ['--no-optional-locks', '-C', root,
+    'ls-files', '--others', '--exclude-standard', '-z'], {
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  if (listing.error || listing.status !== 0 || listing.stderr) {
+    const detail = listing.error?.message || listing.stderr?.trim() || `Git exit ${listing.status}`;
+    throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs: ${detail}`);
+  }
+  return listing.stdout.split('\0');
+}
+
 // Unindexed Git inputs can change framework detection or resolution (e.g.
 // package manifests). A source-only hash would miss those edits.
 export function snapshot(root: string): Snapshot {
@@ -52,7 +67,7 @@ export function snapshot(root: string): Snapshot {
       blobs.set(file, oid);
     }
   }
-  for (const file of git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0')) {
+  for (const file of untrackedInputs(root)) {
     if (file && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
   }
   let unreadable: string | undefined;

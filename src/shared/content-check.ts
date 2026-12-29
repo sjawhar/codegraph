@@ -1,4 +1,4 @@
-import { detectLanguage, hashContent, scanDirectory, sourceOrStamp } from '../extraction';
+import { detectLanguage, hashContent, loadExcludeMatcher, scanDirectory, sourceOrStamp } from '../extraction';
 import { readBoundedSourceSync } from '../file-limits';
 import type { CodeGraph } from '../index';
 import { loadExtensionOverrides } from '../project-config';
@@ -21,6 +21,7 @@ export function verifyOverlayContent(graph: CodeGraph): {
 } {
   const root = graph.getProjectRoot();
   const overrides = loadExtensionOverrides(root);
+  const exclude = loadExcludeMatcher(root);
   const mismatched: string[] = [];
   const unreadable = new Set<string>();
   const incomplete = new Set<string>();
@@ -32,7 +33,7 @@ export function verifyOverlayContent(graph: CodeGraph): {
     try {
       const source = readIndexedSource(root, path);
       if (
-        (!inScope && !incomplete.size) ||
+        (!inScope && (!incomplete.size || exclude?.ignores(path))) ||
         source === null ||
         source.size !== size ||
         hashContent(source.content) !== contentHash ||
