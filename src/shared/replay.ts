@@ -30,7 +30,8 @@ import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dep
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
-import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
+  sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 
 class UnprovedDependencyReplay extends Error {}
@@ -306,6 +307,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
       JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks;
     const dependencyCapture = work.grouped && baseDependencyReceipt === 'sealed'
       ? new ResolutionDependencyCapture(logicalDb, () => captureBaseSlots) : undefined;
+    const mightProveOutcomes = basePopulation !== undefined || dependencyFeed !== undefined;
     if (dependencyCapture) {
       const exact = () => captureBaseSlots || dependencyFeed !== undefined;
       const producer = (ref: Parameters<ReplayReferences['overlayInput']>[0]) => {
@@ -315,7 +317,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
         return input && (input.local ? -input.rawId : input.rawId);
       };
       resolver.referenceDependencies = {
-        capture: dependencyCapture, producer, outcomes: new ReplayDependencyOutcomes(logicalDb, producer, () => captureBaseSlots), exact,
+        capture: dependencyCapture, producer, exact,
+        outcomes: new ReplayDependencyOutcomes(logicalDb, producer, () => captureBaseSlots, mightProveOutcomes),
       };
     }
     if (!options.forceExactReplay) {
@@ -437,7 +440,12 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     sealReplay(logicalDb, work, groups);
     if (dependencyCapture) {
       const covered = captureBaseSlots && referenceBatchPopulation === basePopulation && resolver.referenceDependencies?.outcomes.stable;
-      const tables: string[] = [...DEPENDENCY_OVERLAY_INPUTS];
+      const tables: string[] = [...DEPENDENCY_OVERLAY_EXTRACTION];
+      if (covered || dependencyFeed) {
+        tables.push(...DEPENDENCY_OVERLAY_OUTCOMES);
+      } else if (mightProveOutcomes) {
+        for (const table of DEPENDENCY_OVERLAY_OUTCOMES) db.exec(`DROP TABLE main.${table}`);
+      }
       if (covered) {
         sealInitialOverlayDependencySchedule(db, scanned);
         tables.push(...DEPENDENCY_OVERLAY_GRAPH);

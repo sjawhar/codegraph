@@ -11,10 +11,9 @@ export const DEPENDENCY_FILES = 'resolution_dependency_files';
 export const DEPENDENCY_COVERAGE = 'resolution_dependency_schedule_coverage';
 export const DEPENDENCY_BATCH_DELTA = 'resolution_dependency_batch_delta';
 
-export const DEPENDENCY_OVERLAY_INPUTS = [
-  'resolution_reference_producers', 'resolution_edge_attempts', 'raw_files', 'raw_nodes',
-  'raw_unresolved_refs', EXTRACTION_RECEIPT,
-] as const;
+export const DEPENDENCY_OVERLAY_EXTRACTION = ['raw_files', 'raw_nodes', 'raw_unresolved_refs', EXTRACTION_RECEIPT] as const;
+export const DEPENDENCY_OVERLAY_OUTCOMES = ['resolution_reference_producers', 'resolution_edge_attempts'] as const;
+export const DEPENDENCY_OVERLAY_INPUTS = [...DEPENDENCY_OVERLAY_OUTCOMES, ...DEPENDENCY_OVERLAY_EXTRACTION] as const;
 export const DEPENDENCY_OVERLAY_GRAPH = [
   DEPENDENCY_COVERAGE, DEPENDENCY_BATCH_DELTA, OVERLAY_EDGE_ORDINAL, 'raw_edges', 'raw_object_members', 'edges',
   'files', 'nodes', 'mask_node', 'mask_path', 'mask_edge', 'mask_ref', 'unresolved_refs',

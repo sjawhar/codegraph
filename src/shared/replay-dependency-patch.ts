@@ -12,13 +12,14 @@ import { observeSharedPhases, startSharedPhase } from './phases';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed } from './replay-dependency-feed';
 import { dependencyPublication } from './replay-dependency-publication';
+import { stageGoReferenceReceipts } from './replay-dependency-go-receipts';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, DEPENDENCY_SCHEDULE,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { installDependencyStage, writeDependencySnapshot } from './replay-dependency-stage';
 import { attachPriorOverlay, replayExtractionSelection, seedReplayExtraction } from './replay-extraction';
 import { createReplayWork } from './replay-facts';
-import { patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
+import { PatchRows, patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import type { ReplayReferenceWrites } from './replay-references';
 import { admitSourceReads, type OverlayReplay, type ReplayOverlayOptions } from './replay';
@@ -154,8 +155,10 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       sourcePaths: scan.paths, changedPaths: changed, retainedInPlace: stage });
     requirePatch(plan && plan.previous, work.dependencyExecution?.reason ?? 'missing-in-place-dependency-proof');
     stage.select(plan.previous, selection.alignedSlots);
+    const goReceipts = stageGoReferenceReceipts(db, selection.producers, discovery, work, !fromBase);
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
+    if (goReceipts) resolver.referenceWitnesses = goReceipts.witnesses;
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
     resolver.referenceDependencies = { capture, producer, exact: () => true,
@@ -177,9 +180,16 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     });
     plan.seal();
     finish(undefined, { dependencyProducerVisits: plan.stats.producerVisits, dependencyPostingReads: plan.stats.postingReads,
-      dependencyExactAttempts: plan.stats.exactAttempts, dependencyDonorBytes: plan.stats.donorBytes });
+      dependencyExactAttempts: plan.stats.exactAttempts, dependencyDonorBytes: plan.stats.donorBytes,
+      ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
+        overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length);
-    const apply = dependencyPublication(db, changed, plan.previous, publication);
+    const applyGraph = dependencyPublication(db, changed, plan.previous, publication);
+    const applyGoReceipts = goReceipts?.seal();
+    const apply: typeof applyGraph = candidate => {
+      applyGraph(candidate);
+      applyGoReceipts?.(new PatchRows(candidate, publication));
+    };
     const witnesses = [...inheritedInputs, ...checks.observed()];
     publication.source.witnesses = witnesses.length;
     publication.source.filePathVisits = scan.paths.length;
@@ -194,7 +204,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       } finally { candidate.close(); }
     }
     return { stageDbPath: fromBase ? predecessor : stageDbPath, changedPaths: changed, sourcePaths: scan.paths, witnesses,
-      referenceReuse: { reused: 0, invalidated: 0, resolved: plan.stats.exactAttempts, lineInputsDigested: 0 },
+      referenceReuse: { reused: 0, invalidated: 0, resolved: plan.stats.exactAttempts,
+        lineInputsDigested: goReceipts?.witnesses.stats.lineInputsDigested ?? 0 },
       referenceWrites: writes, replayWork: work,
       publication: { kind: 'patched', ...(fromBase ? {} : { apply }), validate(candidate) {
         requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');

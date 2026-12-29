@@ -8,6 +8,7 @@ export interface OverlayReferenceInput {
   readonly path: string;
   readonly rawId: number;
   readonly local: boolean;
+  readonly localOrdinal?: number;
   readonly captureCarryProof?: boolean;
 }
 
@@ -33,6 +34,21 @@ interface OverlayReferenceSeek extends Omit<OverlayReferenceSeekWork, 'producers
   producers: OverlayReferenceProducer[];
 }
 
+export function createOverlayReferenceTables(db: SqliteDatabase): void {
+  db.exec(`CREATE TABLE overlay_reference_proof (version INTEGER PRIMARY KEY);
+    INSERT INTO overlay_reference_proof VALUES (1);
+    CREATE TABLE overlay_reference_producers (
+      id INTEGER PRIMARY KEY, path TEXT NOT NULL, base_raw_id INTEGER UNIQUE,
+      extraction_ordinal INTEGER, target_node_id TEXT, carry_checks TEXT,
+      UNIQUE (path, extraction_ordinal), CHECK ((base_raw_id IS NULL) != (extraction_ordinal IS NULL))
+    );
+    CREATE TABLE overlay_reference_posting (
+      kind TEXT NOT NULL, key TEXT NOT NULL, producer_id INTEGER NOT NULL,
+      PRIMARY KEY (kind, key, producer_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX overlay_reference_posting_by_producer ON overlay_reference_posting(producer_id);`);
+}
+
 type ProducerWrite = {
   input: OverlayReferenceInput;
   ordinal: number | null;
@@ -52,18 +68,7 @@ export class OverlayReferenceCapture implements ReplayWitnessCapture {
 
   constructor(private readonly db: SqliteDatabase, private readonly input: (ref: UnresolvedRef) => OverlayReferenceInput | undefined,
     private readonly append?: (table: 'overlay_reference_producers' | 'overlay_reference_posting', changes: number) => void) {
-    if (!append) db.exec(`
-      CREATE TABLE overlay_reference_proof (version INTEGER PRIMARY KEY);
-      INSERT INTO overlay_reference_proof VALUES (1);
-      CREATE TABLE overlay_reference_producers (
-        id INTEGER PRIMARY KEY, path TEXT NOT NULL, base_raw_id INTEGER UNIQUE,
-        extraction_ordinal INTEGER, target_node_id TEXT, carry_checks TEXT,
-        UNIQUE (path, extraction_ordinal), CHECK ((base_raw_id IS NULL) != (extraction_ordinal IS NULL))
-      );
-      CREATE TABLE overlay_reference_posting (
-        kind TEXT NOT NULL, key TEXT NOT NULL, producer_id INTEGER NOT NULL,
-        PRIMARY KEY (kind, key, producer_id)
-      ) WITHOUT ROWID;`);
+    if (!append) createOverlayReferenceTables(db);
     if (db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(EXTRACTION_RECEIPT)) {
       this.receipt = db.prepare(`SELECT unresolved_refs_after AS first, unresolved_refs_through AS last
         FROM main.${EXTRACTION_RECEIPT} WHERE path = ?`);
@@ -87,7 +92,9 @@ export class OverlayReferenceCapture implements ReplayWitnessCapture {
     const contacts = witnessedGroupContacts(probes, 'go', target !== null);
     if (!contacts) return;
     let ordinal: number | null = null;
-    if (input.local) {
+    if (input.localOrdinal !== undefined) {
+      ordinal = input.localOrdinal;
+    } else if (input.local) {
       const bounds = this.receipt?.get(input.path);
       if (!bounds || input.rawId <= bounds.first || input.rawId > bounds.last) return;
       ordinal = input.rawId - bounds.first;

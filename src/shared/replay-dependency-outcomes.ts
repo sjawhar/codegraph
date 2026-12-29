@@ -13,15 +13,16 @@ function edgePayload(edge: Edge) {
 
 /** Overlay replacements use the same producer identity as their read postings. */
 export class ReplayDependencyOutcomes {
-  private readonly writeReference: SqliteStatement;
-  private readonly writeEdge: SqliteStatement;
+  private readonly writeReference?: SqliteStatement;
+  private readonly writeEdge?: SqliteStatement;
   private readonly postTarget: SqliteStatement;
 
   stable = true;
 
   constructor(private readonly db: SqliteDatabase, private readonly producer: (ref: UnresolvedRef) => number | undefined,
-    private readonly compareBase: () => boolean) {
-    db.exec(`CREATE TABLE main.resolution_reference_producers (
+    private readonly compareBase: () => boolean, retainOutcomes = true) {
+    if (retainOutcomes) {
+      db.exec(`CREATE TABLE main.resolution_reference_producers (
       raw_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, batch INTEGER NOT NULL, outcome TEXT NOT NULL
     );
     CREATE TABLE main.resolution_edge_attempts (
@@ -33,8 +34,11 @@ export class ReplayDependencyOutcomes {
     CREATE INDEX main.resolution_attempts_producer ON resolution_edge_attempts(raw_id, phase, batch, attempt);
     CREATE INDEX main.resolution_attempts_identity
       ON resolution_edge_attempts(source, target, kind, ifnull(line, -1), ifnull(col, -1));`);
-    this.writeReference = db.prepare('INSERT INTO main.resolution_reference_producers VALUES (?, ?, ?, ?)');
-    this.writeEdge = db.prepare('INSERT INTO main.resolution_edge_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      this.writeReference = db.prepare('INSERT INTO main.resolution_reference_producers VALUES (?, ?, ?, ?)');
+      const attemptFields = ['phase', 'batch', 'attempt', 'raw_id', ...edgeFields];
+      this.writeEdge = db.prepare(`INSERT INTO main.resolution_edge_attempts (${attemptFields.join(', ')})
+        VALUES (${attemptFields.map(() => '?').join(', ')})`);
+    }
     this.postTarget = db.prepare(`INSERT OR IGNORE INTO main.${DEPENDENCY_POSTINGS} VALUES ('node', ?, ?, 0)`);
   }
 
@@ -76,9 +80,9 @@ export class ReplayDependencyOutcomes {
             edgeFields.every((field, n) => edge[field] === candidates[i]!.payload[n]))) return;
         }
       }
-      this.writeReference.run(producer, phase, batch, outcome);
+      this.writeReference?.run(producer, phase, batch, outcome);
       for (const { rank, payload } of candidates) {
-        this.writeEdge.run(phase, batch, rank, producer, ...payload);
+        this.writeEdge?.run(phase, batch, rank, producer, ...payload);
         this.postTarget.run(payload[1], producer);
       }
     };

@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { splitIdentifierSegments } from '../search/identifier-segments';
 import { OVERLAY_EDGE_ORDINAL } from './attachment';
+import { GO_BATCH } from './go-overlay-patch-proof';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
 import { DEPENDENCY_BATCH_DELTA } from './replay-dependency-schedule';
 import { DEPENDENCY_STAGE_EDGES } from './replay-dependency-stage';
@@ -184,6 +185,9 @@ export function dependencyPublication(
     }
     for (const row of metadata) rows.run('project_metadata', 'INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)',
       row.key, row.value, row.updated_at);
+    if (db.prepare('SELECT 1 FROM main.sqlite_schema WHERE name = ?').get(GO_BATCH)) {
+      rows.run(GO_BATCH, `DELETE FROM main.${GO_BATCH}`);
+    }
     rows.run('resolution_dependency_seal', 'INSERT OR REPLACE INTO main.resolution_dependency_seal VALUES (1)');
   };
 }
