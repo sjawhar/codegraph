@@ -4,7 +4,7 @@ import { DatabaseConnection } from '../db';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
 import type { SharedCheckout } from './config';
-import { holdLock, ownedEntry, missing } from './files';
+import { atomicWrite, holdLock, ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY, SHARED_GENERATION_KEY } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
@@ -93,13 +93,68 @@ export function readManifest(repoDir: string, generation: string): BaseManifest 
   return value;
 }
 
-export function overlayPath(checkout: SharedCheckout): string {
-  const directory = getCodeGraphDir(checkout.root);
+const overlayOwnerName = '.shared-overlay-owner';
+
+function unsafeOverlayDirectory(directory: string, reason: string): never {
+  throw new SharedIndexError('incompatible', `Unsafe shared index path: ${directory} (${reason})`);
+}
+
+function hasOverlayOwner(directory: string, root: string): boolean {
+  const filename = path.join(directory, overlayOwnerName);
   try {
-    return path.join(fs.realpathSync.native(directory), overlayName);
+    ownedEntry(filename);
   } catch (error) {
-    if (!missing(error)) throw error;
-    return path.join(directory, overlayName);
+    if (missing(error)) return false;
+    throw error;
+  }
+  if (fs.readFileSync(filename, 'utf8') !== root) {
+    unsafeOverlayDirectory(directory, 'overlay directory belongs to another checkout');
+  }
+  return true;
+}
+
+function isInCheckout(directory: string, root: string): boolean {
+  for (let ancestor = directory; ancestor !== root; ancestor = path.dirname(ancestor)) {
+    if (path.basename(ancestor) === '.git' ||
+        fs.lstatSync(path.join(ancestor, '.git'), { throwIfNoEntry: false })) {
+      unsafeOverlayDirectory(directory, 'symlink target crosses a Git checkout boundary');
+    }
+    if (path.dirname(ancestor) === ancestor) return false;
+  }
+  return true;
+}
+
+export function overlayPath(checkout: SharedCheckout): string {
+  const local = getCodeGraphDir(checkout.root);
+  const entry = fs.lstatSync(local, { throwIfNoEntry: false });
+  if (!entry) return path.join(local, overlayName);
+
+  let directory = local;
+  let insideCheckout = true;
+  if (entry.isSymbolicLink()) {
+    try {
+      directory = fs.realpathSync.native(local);
+    } catch (error) {
+      if (missing(error)) unsafeOverlayDirectory(local, 'symlink target is missing');
+      throw error;
+    }
+    if (directory === checkout.root) unsafeOverlayDirectory(local, 'symlink target is the checkout root');
+    insideCheckout = isInCheckout(directory, checkout.root);
+  }
+  ownedEntry(directory, true);
+  // A relocated directory outside Git has no checkout ancestry. Its owner record
+  // travels with it and distinguishes the owner from another checkout's link.
+  if (!hasOverlayOwner(directory, checkout.root) && !insideCheckout) {
+    unsafeOverlayDirectory(local, 'symlink target has no checkout owner');
+  }
+  return path.join(directory, overlayName);
+}
+
+// The caller holds the exclusive checkout lock in this directory.
+export function recordOverlayOwner(checkout: SharedCheckout, overlay: string): void {
+  const directory = path.dirname(overlay);
+  if (!hasOverlayOwner(directory, checkout.root)) {
+    atomicWrite(path.join(directory, overlayOwnerName), checkout.root);
   }
 }
 

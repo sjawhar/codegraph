@@ -591,7 +591,7 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.existsSync(marker)).toBe(false);
   }, 60_000);
 
-  test('restores an existing prepare reservation when its directory fsync fails after rename', () => {
+  test('preserves a prepare reservation when publication reservation fsync fails after rename', () => {
     const f = fixture();
     const { engine, generations: [first, second], overlay, registration } = prepared(f, 2);
     f.success(['init', '--yes', '--base', first!]);
@@ -599,15 +599,18 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const prepare = prepareRegistration(f.source, registration, second!, engine);
     const saved = { ...JSON.parse(fs.readFileSync(prepare, 'utf8')), lastCommand: 1 };
     jsonFile(prepare, saved);
+    const publication = path.join(path.dirname(registration), `${hash(`publication\0${f.source}\0${second}`)}.json`);
 
-    const failed = f.run(['init', '--yes', '--base', second!], { FIXTURE_FAIL_FSYNC_AFTER_RECORD_RENAME: prepare });
+    const failed = f.run(['init', '--yes', '--base', second!], { FIXTURE_FAIL_FSYNC_AFTER_RECORD_RENAME: publication });
     expect(failed.status, failed.stdout + failed.stderr).toBe(1);
     expect(failed.stderr).toContain('fixture record directory fsync failed after rename');
     expect.soft(JSON.parse(fs.readFileSync(prepare, 'utf8'))).toEqual(saved);
+    expect(fs.existsSync(publication)).toBe(false);
     expect(fs.statSync(overlay).ino).toBe(original);
     expect(JSON.parse(fs.readFileSync(registration, 'utf8')).generation).toBe(first);
     f.success(['init', '--yes', '--base', second!]);
     expect(fs.existsSync(prepare)).toBe(false);
+    expect(fs.existsSync(publication)).toBe(false);
     expect(JSON.parse(fs.readFileSync(registration, 'utf8')).generation).toBe(second);
   }, 60_000);
 
@@ -641,7 +644,7 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const f = fixture();
     const { engine, generations: [first, second], overlay, registration } = prepared(f, 2);
     f.success(['init', '--yes', '--base', first!]);
-    const pin = path.join(path.dirname(registration), `${hash(`prepare\0${f.source}\0${second}`)}.json`);
+    const pin = path.join(path.dirname(registration), `${hash(`publication\0${f.source}\0${second}`)}.json`);
     expect(fs.existsSync(pin)).toBe(false);
     const stopped = f.run(['init', '--yes', '--base', second!], { FIXTURE_KILL_ON_OVERLAY_RENAME: overlay });
     expect(stopped.signal, stopped.stderr + stopped.stdout).toBe('SIGKILL');

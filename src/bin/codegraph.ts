@@ -82,6 +82,8 @@ import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
 import { sharedCheckout as findSharedCheckout, type SharedCheckout } from '../shared/config';
 import { engine, engineHash } from '../shared/engine-id';
+import { lockExploreSidecar } from '../shared/explore-sidecar';
+import { fsyncPath } from '../shared/files';
 import { isPerCheckoutGraph } from '../shared/read-provenance';
 import type { SharedIndex } from '../shared/store';
 import type { CodeGraph } from '../index';
@@ -473,11 +475,10 @@ class GraphReply {
     if (!this.output.length && !this.diagnostics.length) check();
     if (this.output.length) await this.releaseTo(1, process.stdout.isTTY, this.output, check);
     if (this.diagnostics.length) await this.releaseTo(2, process.stderr.isTTY, this.diagnostics, check);
-    for (const { filename, text } of this.sidecars) await this.releaseSidecar(filename, text, check);
+    for (const { filename, text } of this.sidecars) this.releaseSidecar(filename, text, check);
   }
 
-  private async releaseSidecar(filename: string, text: string, check: () => void): Promise<void> {
-    const { fsyncPath, holdLock, missing } = await import('../shared/files');
+  private releaseSidecar(filename: string, text: string, check: () => void): void {
     check();
     let stagingDirectory: string | undefined;
     let unlock: (() => void) | undefined;
@@ -485,14 +486,8 @@ class GraphReply {
       let target: string;
       let staged: string;
       try {
-        try { target = fs.realpathSync.native(filename); }
-        catch (error) {
-          if (!missing(error)) throw error;
-          target = path.join(fs.realpathSync.native(path.dirname(filename)), path.basename(filename));
-        }
+        ({ target, unlock } = lockExploreSidecar(filename));
         const directory = path.dirname(target);
-        // A directory lock stays on the same inode across replacement of the diagnostic file.
-        unlock = holdLock(directory, 'exclusive', { directory: true });
         const prior = fs.lstatSync(target, { throwIfNoEntry: false });
         if (prior && (!prior.isFile() || prior.nlink !== 1)) return;
         if (prior) fs.accessSync(target, fs.constants.W_OK);
