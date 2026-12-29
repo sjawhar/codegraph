@@ -125,7 +125,12 @@ export async function runPublicControls(ctx) {
   git('remote', 'add', 'origin', `https://${repo}.git`);
   setFile(root, '.gitignore', '.codegraph-*/\nforced/\nnode_modules/\n');
   setFile(root, 'codegraph.json', '{"include":["forced/"]}\n');
-  setFile(root, 'src/marker.ts', 'export function oldMarker() { return unknownFixtureRef(); }\n');
+  const memberList = (owner, member) => `\nexport const ${owner} = {
+    fixtureFiller: "This fixture literal exceeds the initializer signature budget and is indexed by member name.",
+    ${member}: 1,
+  };\n`;
+  setFile(root, 'src/marker.ts', 'export function oldMarker() { return unknownFixtureRef(); }\n' +
+    memberList('markerSettings', 'markerMember'));
   setFile(root, 'src/removed.ts', 'export function removedMarker() { return 1; }\n');
   setFile(root, 'src/gone.ts', 'export function goneMarker() { return 2; }\n');
   setFile(root, 'spare/excluded.ts', 'export function sparseMarker() { return 3; }\n');
@@ -134,7 +139,8 @@ export async function runPublicControls(ctx) {
   setFile(root, 'src/wiring.ts', "import { bus } from './bus';\nimport { onSaved } from './handler';\nbus.on('saved', onSaved);\n");
   setFile(root, 'src/service.ts', "import { bus } from './bus';\nexport function save(doc: unknown) { bus.emit('saved', doc); return doc; }\n");
   setFile(root, 'src/one.ts', 'export function aliasTarget() { return 1; }\n');
-  setFile(root, 'src/two.ts', 'export function aliasTarget() { return 2; }\n');
+  setFile(root, 'src/two.ts', 'export function aliasTarget() { return 2; }\n' +
+    memberList('retainedSettings', 'retainedMember'));
   setFile(root, 'src/uses.ts', 'import { aliasTarget } from "@target";\nexport function callAlias() { return aliasTarget(); }\n');
   const alias = (target) => JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@target': [target] } } });
   setFile(root, 'tsconfig.json', alias('src/one'));
@@ -219,7 +225,10 @@ export async function runPublicControls(ctx) {
   function parity(label, oracleDb = database(fresh), overlayArm = shared) {
     const a = new DatabaseSync(oracleDb, { readOnly: true });
     const b = DatabaseConnection.openShared(database(overlayArm), baseDb);
-    try { compareRows(a, b.getDb(), 'temp', label); } finally { b.close(); a.close(); }
+    try {
+      const rows = compareRows(a, b.getDb(), 'temp', label, { published: true, requireSearchPopulation: true });
+      console.log(`c-r2 ${label}: ${JSON.stringify(rows)}`);
+    } finally { b.close(); a.close(); }
   }
   parity('public visibility and same-stat edit');
   git('branch', '-m', 'renamed-public-control');

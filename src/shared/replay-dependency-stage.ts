@@ -6,6 +6,7 @@ import type { AlignedReferenceSlot } from './replay-dependency-selection';
 import { baseRawRows, columns } from './replay-facts';
 import { EXTRACTION_RECEIPT, seedReplayExtraction } from './replay-extraction';
 import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
+import { materializeCheckpointSearch } from './replay-sparse';
 import type { SharedCheckpoint } from './phases';
 import { DEFERRED_PRODUCERS, type DeferredReferencePhase } from './resolution-producers';
 
@@ -307,5 +308,8 @@ export function writeDependencySnapshot(db: SqliteDatabase, filename: string, ph
       const pending = table === 'unresolved_refs' && (phase === 'raw' || phase === 'post-extract');
       db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields} FROM ${pending ? 'temp.dependency_raw_refs' : `temp.${table}`}`);
     }
+    // Admission refuses touched owners with member lists, so retained lists
+    // are the member population for the patched phase graph.
+    materializeCheckpointSearch(db, 'SELECT id, owner, lines, names FROM temp.object_members', true);
   } finally { db.exec('DETACH DATABASE checkpoint'); }
 }

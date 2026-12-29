@@ -390,12 +390,17 @@ function timeReads(cli, arms, cases) {
   assertReadBudget(results);
 }
 
-function compareCli(cli, scratch, arms, samples) {
+function compareCli(cli, scratch, arms, samples, members = []) {
   const cases = [
     [['files', '--format', 'flat'], (stdout) => {
       assert(stdout.includes(samples[0].file), `UNKNOWN: files did not list ${samples[0].file}`);
     }],
     [['cycles', '--json']],
+    ...members.map(({ name, file, line }) => [['query', name, '--json'], stdout => {
+      const hits = JSON.parse(stdout.toString());
+      assert(hits.some(({ node }) => node.name === name && node.filePath === file && node.startLine === line &&
+        node.id.startsWith(`field:listed:${line}:${name}@`)), `UNKNOWN: query did not return listed member ${name} at ${file}:${line}`);
+    }]),
     ...samples.flatMap(({ symbol, file, affected, locations }) => [
       [['query', symbol]],
       [['query', symbol, '--json'], (stdout) => {

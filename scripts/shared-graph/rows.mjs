@@ -8,6 +8,7 @@ import { defineCheck, expectCheckFailure } from './check-failure.mjs';
 const payload = defineCheck('rows.payload', 'ROW_MISMATCH');
 const schema = defineCheck('rows.schema', 'ROW_MISMATCH');
 const unresolvedOrder = defineCheck('rows.unresolved-order', 'ROW_MISMATCH');
+const edgeOrder = defineCheck('rows.edge-order', 'ROW_MISMATCH');
 const searchIndex = defineCheck('rows.search-index', 'ROW_MISMATCH');
 const sealedReceipts = defineCheck('rows.sealed-receipts', 'ROW_MISMATCH');
 const physicalIds = defineCheck('rows.physical-ids', 'PHYSICAL_ID_MISMATCH');
@@ -43,9 +44,9 @@ function normalizeJson(value) {
   return value;
 }
 
-// Stream rows sorted by every non-JSON field. Buffer only ties so object key
-// order inside JSON cannot change the comparison or hide repeated references.
-function* stableRows(db, source, names, json, observe, extra = []) {
+// Sort scalar fields in SQLite. Compare parsed JSON within scalar ties so
+// whitespace is ignored and duplicate payloads still count.
+function* stableRows(db, source, names, json, { observe, extra = [], jsonValue = normalizeJson } = {}) {
   const scalars = names.filter((name) => !json.includes(name));
   const order = scalars.map((name) => `${quote(name)} COLLATE BINARY`).join(', ');
   const selected = [...scalars, ...json, ...extra].map(quote).join(', ');
@@ -59,7 +60,7 @@ function* stableRows(db, source, names, json, observe, extra = []) {
       key = next;
       payloads = [];
     }
-    payloads.push(JSON.stringify(json.map((name) => row[name] === null ? null : [normalizeJson(JSON.parse(row[name]))])));
+    payloads.push(JSON.stringify(json.map(name => row[name] === null ? null : [jsonValue(JSON.parse(row[name]))])));
   }
   for (const payload of payloads.sort()) yield [key, payload];
 }
@@ -83,35 +84,39 @@ function rowOrder([aKey, aPayload], [bKey, bPayload]) {
 
 export function compareRows(expected, actual, schema, label, options = {}) {
   const counts = compareLogicalRows(expected, actual, schema, label, payload, options);
+  if (options.published || options.ordered) {
+    compareOrdinals(expected, actual, schema, label, 'edges', edgeOrder);
+    compareOrdinals(expected, actual, schema, label, 'unresolved_refs', unresolvedOrder);
+  }
   if (!options.published) return counts;
-  compareUnresolvedOrder(expected, actual, schema, label);
   return { ...counts, ...compareSearchIndexes(expected, actual, schema, label, options.requireSearchPopulation) };
 }
 
-function compareUnresolvedOrder(expected, actual, schema, label) {
-  const table = 'unresolved_refs';
+function compareOrdinals(expected, actual, schema, label, table, check) {
   const names = columns(expected, 'main', table).filter(name => name !== 'id' && name !== 'rowid');
   const query = namespace => `SELECT id, ${names.map(quote).join(', ')}
-    FROM ${namespace}.unresolved_refs ORDER BY abs(id), id DESC`;
+    FROM ${namespace}.${table} ORDER BY abs(id), id DESC`;
   const a = expected.prepare(query('main')).iterate();
   const b = actual.prepare(query(schema)).iterate();
+  const json = tables[table].json;
   const value = row => names.map(name =>
-    name === 'candidates' && row[name] !== null ? normalizeJson(JSON.parse(row[name])) : row[name]);
+    json.includes(name) && row[name] !== null ? JSON.parse(row[name]) : row[name]);
   let previous = 0;
   try {
     for (const row of a) {
       const next = b.next();
-      unresolvedOrder.assert(!next.done, { table }, `${label}: missing reference after ordinal ${previous}`);
+      check.assert(!next.done, { table }, `${label}: ${table} missing row after ordinal ${previous}`);
       const wanted = Math.abs(row.id), observed = Math.abs(next.value.id);
-      unresolvedOrder.assert(Number.isSafeInteger(wanted) && wanted > previous, { table },
-        `${label}: invalid or repeated fresh reference ordinal ${wanted}`);
-      unresolvedOrder.assert(Number.isSafeInteger(observed) && observed > previous, { table },
-        `${label}: invalid or repeated published reference ordinal ${observed}`);
-      unresolvedOrder.assert(wanted === observed && JSON.stringify(value(row)) === JSON.stringify(value(next.value)),
-        { table }, `${label}: reference at ordinal ${wanted} in ${row.file_path} differs from ordinal ${observed} in ${next.value.file_path}`);
+      const subject = table === 'edges' ? 'edge' : 'reference';
+      check.assert(Number.isSafeInteger(wanted) && wanted > previous, { table },
+        `${label}: invalid or repeated fresh ${subject} ordinal ${wanted}`);
+      check.assert(Number.isSafeInteger(observed) && observed > previous, { table },
+        `${label}: invalid or repeated published ${subject} ordinal ${observed}`);
+      check.assert(wanted === observed && JSON.stringify(value(row)) === JSON.stringify(value(next.value)),
+        { table }, `${label}: ${subject} at ordinal ${wanted} (${row.file_path ?? row.source}) differs from ordinal ${observed} (${next.value.file_path ?? next.value.source})`);
       previous = wanted;
     }
-    unresolvedOrder.assert(b.next().done, { table }, `${label}: unexpected reference after ordinal ${previous}`);
+    check.assert(b.next().done, { table }, `${label}: ${table} unexpected row after ordinal ${previous}`);
   } finally {
     a.return();
     b.return();
@@ -126,10 +131,22 @@ function compareSearchIndexes(expected, actual, schema, label, requirePopulation
   const membership = shards.map(shard => `in_${shard}`);
   const compare = (table, left, right, names, mayBeEmpty) => {
     const populations = { fresh: 0, ...Object.fromEntries(shards.map(shard => [shard, 0])) };
-    const a = stableRows(expected, left, names, [], () => { populations.fresh++; });
-    const b = stableRows(actual, right, names, [], row => {
-      for (const shard of shards) populations[shard] += row[`in_${shard}`];
-    }, membership);
+    const read = (db, source, side, extra) => stableRows(db, source, names, [], { extra, observe(row) {
+      if (table === 'nodes_fts' || table === 'object_members_fts') {
+        searchIndex.assert(row.owner !== null, { table }, `${label}: ${side} ${table} has a posting without its backing row`);
+      }
+      if (side === 'fresh') populations.fresh++;
+      else {
+        if (table === 'name_segment_vocab' && schema === 'temp') {
+          searchIndex.assert(row.in_reader === 1 && membership.some(key => row[key] === 1), { table },
+            `${label}: the reader vocabulary differs from the union of its visible shards`);
+        }
+        for (const shard of shards) populations[shard] += row[`in_${shard}`];
+      }
+    } });
+    const a = read(expected, left, 'fresh', []);
+    const b = read(actual, right, 'published', table === 'name_segment_vocab' && schema === 'temp'
+      ? [...membership, 'in_reader'] : membership);
     counts[table] = compareRowStreams(a, b, table, label, searchIndex, mayBeEmpty);
     counts.searchRowsByShard[table] = populations;
     if (requirePopulation) {
@@ -138,16 +155,18 @@ function compareSearchIndexes(expected, actual, schema, label, requirePopulation
       }
     }
   };
+  const sourceColumns = source => shards.map(shard => `${Number(shard === source)} AS in_${shard}`);
+  const visibleOwner = (shard, owner) => shard === 'base'
+    ? `WHERE NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = ${owner})` : '';
   // Reading an external-content FTS table without MATCH reads its backing
   // content, even when the inverted index is empty. Read the postings instead.
   const postings = (db, table, shard, prefix, relation, rowId, ownerId) => {
     const vocabulary = quote(`parity_${prefix}_${shard}_${table}`);
     db.exec(`CREATE VIRTUAL TABLE temp.${vocabulary} USING fts5vocab('${shard}', '${table}', 'instance')`);
     temporary.push([db, vocabulary]);
-    const source = shards.map(name => `${Number(name === shard)} AS in_${name}`);
-    return `SELECT r.${ownerId} AS owner, v.term, v.col, v.offset, ${source.join(', ')} FROM temp.${vocabulary} v
-      JOIN ${shard}.${relation} r ON r.${rowId} = v.doc
-      ${shard === 'base' ? `WHERE NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = r.${ownerId})` : ''}`;
+    return `SELECT r.${ownerId} AS owner, v.term, v.col, v.offset, ${sourceColumns(shard).join(', ')}
+      FROM temp.${vocabulary} v LEFT JOIN ${shard}.${relation} r ON r.${rowId} = v.doc
+      ${visibleOwner(shard, `r.${ownerId}`)}`;
   };
   try {
     for (const [table, relation, rowId, ownerId] of [
@@ -159,17 +178,42 @@ function compareSearchIndexes(expected, actual, schema, label, requirePopulation
       compare(table, `(${left})`, `(${right.join(' UNION ALL ')})`, ['owner', 'term', 'col', 'offset'],
         table === 'object_members_fts');
     }
-    const visibleVocabulary = (ns, source = []) => `(SELECT ${['v.segment', 'v.name', ...source].join(', ')}
-      FROM ${ns}.name_segment_vocab v
-      WHERE EXISTS (SELECT 1 FROM ${ns}.nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import')))`;
-    // Count which shard supplied each visible proposal without changing the
-    // de-duplicated rows supplied by the reader's vocabulary view.
-    const sources = shards.map(shard => schema === 'main' ? '1 AS in_main' :
-      `EXISTS (SELECT 1 FROM ${shard}.name_segment_vocab p WHERE p.segment = v.segment AND p.name = v.name) AS in_${shard}`);
-    compare('name_segment_vocab', visibleVocabulary('main'), visibleVocabulary(schema, sources), ['segment', 'name'], true);
+    // The member reader derives IDs and locations from these ordered strings.
+    // The detail=none inverted index only retains which words occur in a list.
+    const memberLists = shard => `SELECT owner, lines, names, ${sourceColumns(shard).join(', ')}
+      FROM ${shard}.object_members ${visibleOwner(shard, 'object_members.owner')}`;
+    compare('object_members', `(${memberLists('main')})`, `(${shards.map(memberLists).join(' UNION ALL ')})`,
+      ['owner', 'lines', 'names'], true);
+    const visibleVocabulary = (source, nodes, flags) => `SELECT v.segment, v.name, ${flags}
+      FROM ${source}.name_segment_vocab v
+      WHERE EXISTS (SELECT 1 FROM ${nodes}.nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))`;
+    const freshVocabulary = visibleVocabulary('main', 'main', '1 AS in_main');
+    if (schema === 'temp') checkVocabularySources(actual, shards, label);
+    // Enumerate both physical sources directly, then check the de-duplicated
+    // reader view against their union. A matching row in another shard does
+    // not stand in for reading that shard.
+    const union = shards.map(shard => visibleVocabulary(shard, schema, [...sourceColumns(shard), '0 AS in_reader'].join(', ')));
+    const publishedVocabulary = schema === 'main' ? freshVocabulary : `SELECT segment, name,
+      MAX(in_main) AS in_main, MAX(in_base) AS in_base, MAX(in_reader) AS in_reader
+      FROM (${[...union, visibleVocabulary('temp', 'temp', '0 AS in_main, 0 AS in_base, 1 AS in_reader')].join(' UNION ALL ')})
+      GROUP BY segment, name`;
+    compare('name_segment_vocab', `(${freshVocabulary})`, `(${publishedVocabulary})`, ['segment', 'name'], true);
     return counts;
   } finally {
     for (const [db, vocabulary] of temporary) db.exec(`DROP TABLE temp.${vocabulary}`);
+  }
+}
+
+function checkVocabularySources(db, shards, label) {
+  const table = 'name_segment_vocab';
+  const databases = new Map(db.prepare('PRAGMA database_list').all().map(({ name, seq }) => [name, seq]));
+  const reads = db.prepare('EXPLAIN SELECT segment, name FROM temp.name_segment_vocab').all()
+    .filter(({ opcode }) => opcode === 'OpenRead');
+  for (const shard of shards) {
+    const pages = new Set(db.prepare(`SELECT rootpage FROM ${shard}.sqlite_schema WHERE tbl_name = ? AND rootpage > 0`)
+      .all(table).map(({ rootpage }) => rootpage));
+    searchIndex.assert(reads.some(({ p2, p3 }) => p3 === databases.get(shard) && pages.has(p2)), { table },
+      `${label}: reader vocabulary does not read ${shard}.${table}`);
   }
 }
 
@@ -244,28 +288,30 @@ export function compareSealedReceipts(expected, actual, manifests, label) {
   counts[context] = compareTable(expected, actual, 'main', context, ['path', 'signature'], [], label, sealedReceipts);
   const postings = db => stableRows(db, dependencyPostingRows,
     ['file_path', 'occurrence', 'from_node_id', 'reference_name', 'reference_kind', 'line', 'col',
-      'language', 'kind', 'key', 'empty', 'candidates'], ['candidates'], row => {
+      'language', 'kind', 'key', 'empty', 'candidates'], ['candidates'], { observe(row) {
       sealedReceipts.assert(row.file_path !== null, { table: posting }, `${label}: posting has no input occurrence`);
-    });
+    } });
   counts[posting] = compareRowStreams(postings(expected), postings(actual), posting, label, sealedReceipts, mayBeEmpty);
   return counts;
 }
 
-function compareLogicalRows(expected, actual, namespace, label, check, { only = Object.keys(tables), zero = [] } = {}) {
+function compareLogicalRows(expected, actual, namespace, label, check,
+  { only = Object.keys(tables), zero = [], published = false, ordered = false } = {}) {
   const counts = {};
   for (const table of only) {
     const { exclude, json } = tables[table];
     const names = columns(expected, 'main', table).filter((name) => !exclude.includes(name));
     const other = columns(actual, namespace, table).filter((name) => !exclude.includes(name));
     schema.assert(other.sort().join('\0') === [...names].sort().join('\0'), { table }, `${label}: ${table} schema`);
-    counts[table] = compareTable(expected, actual, namespace, table, names, json, label, check, zero.includes(table));
+    const jsonValue = published || ordered ? value => value : normalizeJson;
+    counts[table] = compareTable(expected, actual, namespace, table, names, json, label, check, zero.includes(table), jsonValue);
   }
   return counts;
 }
 
-function compareTable(expected, actual, namespace, table, names, json, label, check, mayBeEmpty = false) {
-  const a = stableRows(expected, `main.${quote(table)}`, names, json);
-  const b = stableRows(actual, `${namespace}.${quote(table)}`, names, json);
+function compareTable(expected, actual, namespace, table, names, json, label, check, mayBeEmpty = false, jsonValue) {
+  const a = stableRows(expected, `main.${quote(table)}`, names, json, { jsonValue });
+  const b = stableRows(actual, `${namespace}.${quote(table)}`, names, json, { jsonValue });
   return compareRowStreams(a, b, table, label, check, mayBeEmpty);
 }
 
@@ -364,7 +410,8 @@ export function comparePhaseSnapshots(expected, actual) {
       if (phase === phases[0]) checkMutation(a, b, 'unresolved_refs',
         "UPDATE unresolved_refs SET reference_name = reference_name || 'control' WHERE rowid = (SELECT min(rowid) FROM unresolved_refs)");
       if (phase === phases.at(-1)) checkParkedReference(a, b, join(actual, phases[0]));
-      console.log(`c-r2 phase ${phase}: ${JSON.stringify(compareRows(a, b, 'main', phase))}`);
+      const counts = compareRows(a, b, 'main', phase, { published: true, requireSearchPopulation: true });
+      console.log(`c-r2 phase ${phase}: ${JSON.stringify(counts)}`);
     } finally {
       b.close();
       a.close();

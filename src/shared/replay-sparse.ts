@@ -97,10 +97,38 @@ export function snapshotReplay(db: SqliteDatabase, filename: string, refs: 'raw'
           db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields.join(', ')} FROM ${rows}`);
         }
       }
+      materializeCheckpointSearch(db, 'SELECT id, owner, lines, names FROM temp.object_members');
     })();
   } finally {
     db.exec('DETACH DATABASE checkpoint');
   }
+}
+
+export function materializeCheckpointSearch(db: SqliteDatabase, memberRows: string, inheritedOverlay = false): void {
+  // Replay stages can hold unfinished production indexes. Build checkpoint
+  // postings from the captured phase rows so comparison can query that graph.
+  db.exec(`
+    CREATE TABLE checkpoint.object_members (
+      id INTEGER PRIMARY KEY, owner TEXT NOT NULL UNIQUE, lines TEXT NOT NULL, names TEXT NOT NULL
+    );
+    INSERT INTO checkpoint.object_members (id, owner, lines, names) ${memberRows};
+    CREATE TABLE checkpoint.name_segment_vocab (
+      segment TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (segment, name)
+    ) WITHOUT ROWID;
+    INSERT INTO checkpoint.name_segment_vocab (segment, name)
+      SELECT segment, name FROM main.name_segment_vocab
+      UNION SELECT segment, name FROM base.name_segment_vocab
+      ${inheritedOverlay ? 'UNION SELECT segment, name FROM prior_overlay.name_segment_vocab' : ''};
+
+    CREATE VIRTUAL TABLE checkpoint.nodes_fts USING fts5(
+      id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid'
+    );
+    INSERT INTO checkpoint.nodes_fts (nodes_fts) VALUES ('rebuild');
+    CREATE VIRTUAL TABLE checkpoint.object_members_fts USING fts5(
+      names, content='object_members', content_rowid='id', detail=none, columnsize=0
+    );
+    INSERT INTO checkpoint.object_members_fts (object_members_fts) VALUES ('rebuild');
+  `);
 }
 
 export function sealReplayReferences(db: SqliteDatabase, work?: ReplayWork, groups?: ReplayGroupAdmission): void {

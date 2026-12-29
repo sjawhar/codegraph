@@ -411,7 +411,11 @@ export async function runHarness(deps) {
     const point = full ? scenario.samples.find(sample => sample.role === 'unchanged') : samples[0];
     checkPointPlans(sharedDb, QueryBuilder, point, base.database);
     checkCliControls(ctx, expected, second, arms, zero, differences, samples);
-    readCases = compareCli(cli, scratch, arms, samples);
+    const members = full ? [] : [
+      { name: 'fixtureHeldMember', file: 'src/caller.ts', line: 6 },
+      { name: 'fixtureNewMember', file: 'src/core.ts', line: 7 },
+    ];
+    readCases = compareCli(cli, scratch, arms, samples, members);
   } finally {
     attached.close();
     second.close();

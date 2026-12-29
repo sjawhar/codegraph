@@ -53,6 +53,18 @@ test('published rows reject a changed reference sequence without a tie', t => {
   assert.throws(() => compare(fresh, changed, 'references reversed'), mismatch('rows.unresolved-order', 'unresolved_refs'));
 });
 
+test('published edge ordinals distinguish a signed equivalent, a gap and a reversed sequence', t => {
+  const fresh = openFixture(t), published = openFixture(t);
+  for (const db of [fresh, published]) db.exec("INSERT INTO edges (source, target, kind) VALUES ('b', 'a', 'calls')");
+  published.exec('UPDATE edges SET id = -id');
+  assert.equal(compare(fresh, published, 'equivalent signed edge IDs').edges, 2);
+  published.exec("UPDATE edges SET id = -3 WHERE source = 'b'");
+  assert.equal(compareRows(fresh, published, 'main', 'same edge payloads').edges, 2);
+  assert.throws(() => compare(fresh, published, 'changed edge ordinal'), mismatch('rows.edge-order', 'edges'));
+  published.exec("UPDATE edges SET id = -2 WHERE source = 'a'; UPDATE edges SET id = -1 WHERE source = 'b'");
+  assert.throws(() => compare(fresh, published, 'reversed edge order'), mismatch('rows.edge-order', 'edges'));
+});
+
 for (const [table, edit, match] of [
   ['nodes_fts', `INSERT INTO nodes_fts(nodes_fts, rowid, id, name, qualified_name, docstring, signature)
     SELECT 'delete', rowid, id, name, qualified_name, docstring, signature FROM nodes WHERE id = 'a'`,
@@ -69,6 +81,45 @@ for (const [table, edit, match] of [
     changed.exec(edit);
     assert.equal(changed.prepare(match).get(), undefined);
     assert.throws(() => compare(fresh, changed, `${table} entry removed`), mismatch('rows.search-index', table));
+  });
+}
+
+test('an indexed node document without a backing node cannot silently enter the scoring corpus', t => {
+  const fresh = openFixture(t), changed = openFixture(t);
+  assert.equal(compare(fresh, changed, 'same scores').nodes_fts, 6);
+  changed.exec("INSERT INTO nodes_fts (rowid, id, name, qualified_name) VALUES (99, 'ghost', 'held', 'held')");
+  const hits = "SELECT count(*) AS n FROM nodes_fts WHERE nodes_fts MATCH 'held'";
+  assert.equal(fresh.prepare(hits).get().n, 1);
+  assert.equal(changed.prepare(hits).get().n, 2);
+  assert.throws(() => compare(fresh, changed, 'orphan posting'), mismatch('rows.search-index', 'nodes_fts'));
+});
+
+test('published node parity preserves nested JSON property order while ignoring JSON whitespace', t => {
+  const fresh = openFixture(t), changed = openFixture(t);
+  const write = (db, json) => db.prepare("UPDATE nodes SET type_parameters = ? WHERE id = 'a'").run(json);
+  write(fresh, '[{"name":"Item","constraint":{"first":1,"second":2}}]');
+  write(changed, '[ { "name": "Item", "constraint": { "first": 1, "second": 2 } } ]');
+  assert.equal(compare(fresh, changed, 'same parsed JSON bytes').nodes, 2);
+  write(changed, '[{"name":"Item","constraint":{"second":2,"first":1}}]');
+  assert.throws(() => compare(fresh, changed, 'different nested JSON bytes'), mismatch('rows.payload', 'nodes'));
+});
+
+for (const [label, lines, names] of [
+  ['member line changed', '1 b 1 1', 'first { needle.Member } second { other }'],
+  ['member holder changed', '1 9 1 1', 'first { other } second { needle.Member }'],
+]) {
+  test(`published rows reject a ${label} with the same indexed terms`, t => {
+    const fresh = openFixture(t), changed = openFixture(t);
+    for (const db of [fresh, changed]) {
+      db.exec(`DELETE FROM object_members;
+        INSERT INTO object_members VALUES (6, 'b', '1 9 1 1', 'first { needle.Member } second { other }')`);
+    }
+    const matches = "SELECT rowid FROM object_members_fts WHERE object_members_fts MATCH 'needle AND member'";
+    assert(fresh.prepare(matches).get());
+    assert.equal(compare(fresh, changed, 'identical member list').unresolved_refs, 2);
+    changed.prepare('UPDATE object_members SET lines = ?, names = ? WHERE owner = ?').run(lines, names, 'b');
+    assert.deepEqual(changed.prepare(matches).all(), fresh.prepare(matches).all());
+    assert.throws(() => compare(fresh, changed, label), mismatch('rows.search-index', 'object_members'));
   });
 }
 
@@ -143,7 +194,7 @@ test('sealed receipt parity distinguishes empty from unread dependency evidence'
   assert.throws(compare, /UNKNOWN: main\.resolution_dependency_posting has no schema/);
 });
 
-test('a missing shard population is unknown even when the union matches the fresh index', t => {
+function openAttachedFixture(t) {
   const fresh = openFixture(t), published = openFixture(t);
   published.exec(`
     ATTACH DATABASE ':memory:' AS base;
@@ -159,7 +210,21 @@ test('a missing shard population is unknown even when the union matches the fres
     CREATE TEMP VIEW unresolved_refs AS SELECT * FROM main.unresolved_refs;
     CREATE TEMP VIEW name_segment_vocab AS SELECT * FROM main.name_segment_vocab UNION SELECT * FROM base.name_segment_vocab;
   `);
+  return { fresh, published };
+}
+
+test('a missing shard population is unknown even when the union matches the fresh index', t => {
+  const { fresh, published } = openAttachedFixture(t);
   const compareShards = options => compareRows(fresh, published, 'temp', 'empty base source', { published: true, ...options });
   assert(compareShards().nodes_fts > 0);
   assert.throws(() => compareShards({ requireSearchPopulation: true }), /UNKNOWN: .*base\.nodes_fts enumerated zero visible rows/);
+});
+
+test('a duplicated vocabulary row does not excuse a reader view that drops its base source', t => {
+  const { fresh, published } = openAttachedFixture(t);
+  const compareShards = () => compareRows(fresh, published, 'temp', 'duplicated vocabulary', { published: true });
+  published.exec("INSERT INTO base.name_segment_vocab VALUES ('held', 'held')");
+  assert.equal(compareShards().name_segment_vocab, 2);
+  published.exec('DROP VIEW temp.name_segment_vocab; CREATE TEMP VIEW name_segment_vocab AS SELECT * FROM main.name_segment_vocab');
+  assert.throws(compareShards, mismatch('rows.search-index', 'name_segment_vocab'));
 });
