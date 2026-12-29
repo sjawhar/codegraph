@@ -53,7 +53,8 @@ function legacyFileIdentity(filename: string): LegacyFileIdentity | null {
     const mountedEntries = new Set([dataDirectory, expected].map(entry =>
       entry.replace(/[ \t\n\\]/g, char => `\\${char.charCodeAt(0).toString(8).padStart(3, '0')}`)));
     const mountInfo = fs.readFileSync('/proc/self/mountinfo', 'utf8');
-    if (mountInfo.split('\n').some(line => mountedEntries.has(line.split(' ', 5)[4]))) return null;
+    const mountPoints = mountInfo.trimEnd().split('\n').map(line => line.split(' ', 5)[4]);
+    if (mountPoints.some(point => !point || mountedEntries.has(point))) return null;
 
     return {
       filename: expected,
