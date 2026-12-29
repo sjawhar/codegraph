@@ -22,11 +22,11 @@
 //            in the same pull request, where the reviewer sees which projects changed.
 //   SPEED    no project takes longer than its budget, and none takes longer than the build
 //            given with --against by more than a third.
-//   GROWTH   a generated file four times the size takes about four times as long. A pass that
-//            takes sixteen times as long has work in it that grows with the square of the file.
+//   GROWTH   a generated file four times the size exceeds its growth limit on both
+//            the first run and a rerun of that case alone.
 //   ANSWERS  codegraph_explore still shows every definition it showed for each kept question,
 //            answers none of them "No relevant code found", and no answer is much longer.
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -34,6 +34,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { checkGrowth } from './growth.mjs';
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
@@ -92,15 +93,9 @@ const BUDGET_FLOOR_SECONDS = 5;
 /** An index is stopped at this many times its budget (a minute at least): a hang is a failure, not a wait. */
 const STOPPED_AT_BUDGETS = 6;
 const STOPPED_FLOOR_SECONDS = 60;
-/** A generated case that prints nothing for this long has hung: it is stopped, named, and the rest go on. */
-const CASE_LIMIT_SECONDS = 240;
 /** Against another build on the same machine: a third longer, and half a second, is a regression. */
 const AGAINST_TIMES = 1.33;
 const AGAINST_SLACK_SECONDS = 0.5;
-/** Four times the size may take eight times as long before it is called growth, past three seconds. */
-const GROWTH_SIZES = ['0.3', '1.2'];
-const GROWTH_TIMES = 8;
-const GROWTH_FLOOR_SECONDS = 3;
 /** An answer may grow by a quarter and 400 characters before it is called longer. */
 const ANSWER_TIMES = 1.25;
 const ANSWER_SLACK_CHARS = 400;
@@ -302,70 +297,6 @@ async function answersTo(dir, questions) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Growth
-// ---------------------------------------------------------------------------------------------
-
-/** Run a harness on `cases`. What each finished case took, and the case it hung on, if it hung. */
-function watched(script, size, extra, cases, read) {
-  return new Promise((done, failed) => {
-    const child = spawn(node, [...indexRuntimeFlags, script, dist, size, ...extra], { env: { ...env, BENCH_CASES: cases.join(',') }, stdio: ['ignore', 'pipe', 'pipe'] });
-    const finished = new Map();
-    let out = '';
-    let err = '';
-    let hung = false;
-    let timer;
-    const wait = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        hung = true;
-        child.kill('SIGKILL');
-      }, CASE_LIMIT_SECONDS * 1000);
-    };
-    wait();
-    child.stdout.on('data', (chunk) => {
-      out += chunk;
-      for (const [name, took] of read(out)) if (!finished.has(name)) finished.set(name, took);
-      wait();
-    });
-    child.stderr.on('data', (chunk) => (err += chunk));
-    child.on('error', failed);
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (hung) done({ finished, hung: cases.find((name) => !finished.has(name)) ?? null });
-      else if (code !== 0) failed(new Error(`${script} failed at ${size} MB:\n${err.slice(0, 2000)}`));
-      else done({ finished, hung: null });
-    });
-  });
-}
-
-/** Each generated case's seconds at each size, from the two benchmark harnesses. */
-async function growth() {
-  const large = join(repo, 'scripts', 'benchmarks', 'large-files');
-  const seconds = {};
-  const harnesses = [
-    ['kernel-languages.mjs', ['', `${KERNEL_SHAPES},minified`], (out) => [...out.matchAll(/^(\S+)\s+(\S+)\s+([\d.]+) s\s+\d+ symbols/gm)].map(([, language, shape, took]) => [`${language}/${shape}`, Number(took)])],
-    ['other-languages.mjs', [], (out) => [...out.matchAll(/^(\S+)\s+([\d.]+) s\s+[\d.]+ MB/gm)].map(([, name, took]) => [name, Number(took)])],
-  ];
-  for (const [name, extra, read] of harnesses) {
-    const script = join(large, name);
-    const listed = run(node, [...indexRuntimeFlags, script, dist, GROWTH_SIZES[0], ...extra], { env: { BENCH_LIST: '1' } });
-    if (listed.status !== 0) throw new Error(`${name} could not list its cases:\n${listed.stderr}`);
-    const cases = listed.stdout.split('\n').filter(Boolean);
-    for (const size of GROWTH_SIZES) {
-      // What is left after a case that hung is run again, so one hang hides nothing after it.
-      for (let left = cases; left.length > 0; ) {
-        const { finished, hung } = await watched(script, size, extra, left, read);
-        for (const [each, took] of finished) (seconds[each] ??= {})[size] = took;
-        if (hung === null) break;
-        fail('GROWTH', hung, `printed nothing for ${CASE_LIMIT_SECONDS} s at ${size} MB and was stopped`);
-        left = left.slice(left.indexOf(hung) + 1);
-      }
-    }
-  }
-  return seconds;
-}
-
-// ---------------------------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------------------------
 
@@ -451,17 +382,10 @@ try {
   console.log('');
 
   if (!flag('--no-growth') && !only) {
-    const seconds = await growth();
-    const [small, big] = GROWTH_SIZES;
-    for (const [name, took] of Object.entries(seconds).sort()) {
-      // A case stopped at one size has failed already; one never timed is seen below.
-      if (took[small] === undefined && took[big] === undefined) continue;
-      result.growth[name] = true;
-      if (took[small] === undefined || took[big] === undefined) continue;
-      if (took[big] > GROWTH_FLOOR_SECONDS && took[big] > GROWTH_TIMES * Math.max(took[small], 0.2)) {
-        fail('GROWTH', name, `${took[small].toFixed(1)} s at ${small} MB and ${took[big].toFixed(1)} s at ${big} MB: ${(took[big] / Math.max(took[small], 0.1)).toFixed(0)} times as long for four times the size`);
-      }
-    }
+    result.growth = await checkGrowth({
+      benchmarkDir: join(repo, 'scripts', 'benchmarks', 'large-files'),
+      dist, indexRuntimeFlags, kernelShapes: KERNEL_SHAPES, env, fail,
+    });
     // A case stopped at every size has said so already.
     const stopped = new Set(failures.filter((failure) => failure.check === 'GROWTH').map((failure) => failure.project));
     for (const name of Object.keys(expected.growth ?? {})) {

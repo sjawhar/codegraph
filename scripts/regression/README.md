@@ -53,7 +53,7 @@ and compares what it gets with `expected.json`, the results of the last build th
 |---|---|---|
 | **GRAPH** | The nodes, edges or unresolved references of a project are not exactly what is kept (a hash of `scripts/dump-graph.mjs`). | Any change to what is indexed or linked that nobody declared. |
 | **SPEED** | A project takes longer than its budget (five times what it took when its results were kept, never under 5 seconds). With `--against <dist>`: a third longer than that build on the same machine. | The minified bundle: 1.2 seconds kept, 37 measured. |
-| **GROWTH** | A generated file four times the size takes more than eight times as long, past 3 seconds. | Work that grows with the square of a file, in a pass no real file here reaches. |
+| **GROWTH** | A generated case takes more than eight times as long when its size quadruples, past 3 seconds, on both the first run and a serial recheck of that case. | Work that grows with the square of a file, in a pass no real file here reaches. |
 | **ANSWERS** | `codegraph_explore` no longer shows a definition it showed for a kept question, answers one with nothing, or an answer grows by more than a quarter. | The 173 lost definitions and the 92 empty answers. |
 | **SETUP** | A project could not be fetched or built, or has nothing kept. | A check that did not run is not a check that passed. |
 
@@ -73,8 +73,9 @@ and compares what it gets with `expected.json`, the results of the last build th
 (`docs/design/large-file-performance.md`, "Finding the cause"). To compare with another build
 on your machine, which is tighter than a budget: `npm run gate -- --against ../baseline/dist`.
 
-**GROWTH.** Something in the pass does work for each symbol, reference or match that reads the
-whole file. `docs/design/large-file-performance.md` lists the shapes.
+**GROWTH.** The gate rechecks both sizes for each case that exceeded the limit. It reports
+both measurements, including cases that pass the recheck. For a confirmed failure,
+`docs/design/large-file-performance.md` lists the passes that can cause it.
 
 **ANSWERS.** For the whole picture across two builds, run the sweep in
 `scripts/benchmarks/explore-answers/`. A gain (more of what a question names is shown) is
