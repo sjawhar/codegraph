@@ -190,7 +190,9 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     vi.stubEnv('CODEGRAPH_SHARED_CONFIG', env.CODEGRAPH_SHARED_CONFIG);
     vi.stubEnv('CODEGRAPH_DIR', env.CODEGRAPH_DIR);
     expect(lockProbe(lock, '-x')).toBe(0);
-    const graph = CodeGraph.openSync(root, { readOnly: true });
+    // Exercise the synchronous API with the native file check the consumer requires.
+    const { CodeGraph: BundledCodeGraph } = require(path.join(dist, 'index.js')) as typeof import('../src');
+    const graph = BundledCodeGraph.openSync(root, { readOnly: true });
     try {
       expect(lockProbe(lock, '-x')).toBe(1);
     } finally {
