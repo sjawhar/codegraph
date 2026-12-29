@@ -1,4 +1,5 @@
 import ctypes
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -299,7 +300,14 @@ def audit_sigchld(args):
 
 
 def overlaps(left, right):
-    return left[0] < right[1] and right[0] < left[1]
+    return max(left[0], right[0]) < min(left[1], right[1])
+
+
+@dataclass(frozen=True)
+class FileRange:
+    span: tuple[int, int]
+    mapping: dict
+    writable: bool
 
 
 class AddressSpace:
@@ -309,16 +317,19 @@ class AddressSpace:
 
     def remove(self, span):
         lo, hi = span
-        remaining = []
-        for start, end, mapping in self.ranges:
-            if not overlaps((start, end), span):
-                remaining.append((start, end, mapping))
+        remaining, removed = [], []
+        for entry in self.ranges:
+            start, end = entry.span
+            if not overlaps(entry.span, span):
+                remaining.append(entry)
                 continue
+            removed.append(replace(entry, span=(max(start, lo), min(end, hi))))
             if start < lo:
-                remaining.append((start, lo, mapping))
+                remaining.append(replace(entry, span=(start, lo)))
             if hi < end:
-                remaining.append((hi, end, mapping))
+                remaining.append(replace(entry, span=(hi, end)))
         self.ranges = remaining
+        return removed
 
     def check_order(self, began, ended, spans, touches_shared, copies_space=False):
         self.pending = [entry for entry in self.pending if entry[0] > began]
@@ -368,14 +379,14 @@ def audit_mappings(timeline, state, meter):
             _, length, _, flags, _ = args.split(', ', 4)
             span = address_range(result, length)
             mapping = shared_mapping(args, span)
-            replaces = any(overlaps(span, entry[:2]) for entry in space.ranges)
+            replaces = any(overlaps(span, entry.span) for entry in space.ranges)
             space.check_order(began, ended, (span,), replaces or mapping is not None)
             if replaces and 'MAP_FIXED' not in flags.split('|'):
                 raise UnknownMeasurement('strace saw a new mapping over a live shared file range')
             if replaces:
                 space.remove(span)
             if mapping is not None:
-                space.ranges.append((*span, mapping))
+                space.ranges.append(FileRange(span, mapping, mapping['writable_at_mmap']))
                 if mapping['writable_at_mmap']:
                     if (not sqlite_shm(mapping['path'], state) or mapping['length'] != SHM_BYTES
                             or span[1] - span[0] != SHM_BYTES or mapping['offset'] % SHM_BYTES != 0):
@@ -387,35 +398,40 @@ def audit_mappings(timeline, state, meter):
         span = address_range(address, length)
         if call == 'mremap' and span[0] == span[1]:
             span = span[0], span[0] + 1  # Linux can duplicate a shared mapping with old_size == 0.
-        live = [entry for entry in space.ranges if overlaps(span, entry[:2])]
+        live = [entry for entry in space.ranges if overlaps(span, entry.span)]
         if call == 'munmap':
             space.check_order(began, ended, (span,), bool(live))
             space.remove(span)
         elif call in ('mprotect', 'pkey_mprotect'):
             space.check_order(began, ended, (span,), bool(live))
-            # Linux can apply an upgrade to part of the range even on error.
-            if protection_writes(extra[0]) and any(not entry[2]['writable_at_mmap'] for entry in live):
-                raise UnknownMeasurement('unclassified writable shared file mapping in strace (see private trace)')
+            # Linux can change part of the range even on error. Keep the
+            # original write charge and treat a possible downgrade as live.
+            if protection_writes(extra[0]):
+                if any(not entry.writable for entry in live):
+                    raise UnknownMeasurement('unclassified writable shared file mapping in strace (see private trace)')
+            elif any(entry.writable for entry in live):
+                affected = space.remove(span)
+                space.ranges.extend(replace(entry, writable=False) for entry in affected)
         elif call == 'mremap':
             new_length, flags, *fixed = extra
             failed = result.startswith('-1 ')
             if failed and flags == '0':
                 continue
             dest = address_range(fixed[0] if failed else result, new_length) if not failed or fixed else None
-            replaces = dest and any(overlaps(dest, entry[:2]) and entry not in live for entry in space.ranges)
+            replaces = dest and any(overlaps(dest, entry.span) and entry not in live for entry in space.ranges)
             spans = (span, dest) if dest else (span,)
             space.check_order(began, ended, spans, bool(live or replaces))
             if replaces:
                 raise UnknownMeasurement('strace saw mremap replacing a live shared file mapping')
             if not live:
                 continue
-            if any(entry[2]['writable_at_mmap'] for entry in live):
+            if any(entry.mapping['writable_at_mmap'] for entry in live):
                 raise UnknownMeasurement('strace saw mremap overlapping a shared file mapping')
-            if (failed or int(length) == 0 or len(live) != 1 or live[0][:2] != span
+            if (failed or int(length) == 0 or len(live) != 1 or live[0].span != span
                     or set(flags.split('|')) not in ({'0'}, {'MREMAP_MAYMOVE'}, {'MREMAP_MAYMOVE', 'MREMAP_FIXED'})):
                 raise UnknownMeasurement('strace could not follow a shared file mremap')
             space.remove(span)
-            space.ranges.append((*dest, live[0][2]))
+            space.ranges.append(replace(live[0], span=dest))
     return dict(mapping_allowance=len(charged) * SHM_BYTES, writable_shared_mappings=charged)
 
 

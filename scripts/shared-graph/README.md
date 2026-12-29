@@ -91,9 +91,9 @@ historical control uses upstream 1.6.4 to reproduce the 24 missing edges and
 
 Use `--part graph` in a Job without a delegated control group. For the
 separate startup and write check, install the matching sealed generation and
-its newest pointer into a private store. The Linux process meter needs Python 3
-and `strace` with `--kill-on-exit` support. The runner must permit tracing child
-processes and let the meter read `/proc/self/io`.
+its newest pointer into a private store. The Linux process meter needs
+Python 3.9 or later and `strace` with `--kill-on-exit` support. The runner must
+permit tracing child processes and let the meter read `/proc/self/io`.
 
 ```sh
 "$bundle/node" scripts/test-shared-graph.mjs \

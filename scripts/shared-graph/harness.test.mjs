@@ -433,6 +433,43 @@ with open(sys.argv[1], 'r+b') as f:
   });
 }
 
+for (const [restore, behavior] of [
+  [false, 'accepts write access that remained enabled on an adjacent page'],
+  [true, 'refuses restoring write access to a downgraded page'],
+]) {
+  test(`c-r3 ${behavior}`, { skip: process.platform !== 'linux' }, t => {
+    const { scratch, target, meter } = processIOFixture(t);
+    const state = join(scratch, '.codegraph');
+    mkdirSync(state);
+    const shm = join(state, 'codegraph.db-shm');
+    writeFileSync(shm, Buffer.alloc(32768));
+    const writer = `
+import ctypes, mmap, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mprotect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+with open(sys.argv[1], 'r+b') as f:
+    with mmap.mmap(f.fileno(), 32768, flags=mmap.MAP_SHARED) as mapping:
+        start = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping))
+        assert libc.mprotect(start, mmap.PAGESIZE, mmap.PROT_READ) == 0
+        offset = 0 if sys.argv[2] == 'true' else mmap.PAGESIZE
+        assert libc.mprotect(start + offset, mmap.PAGESIZE, mmap.PROT_READ | mmap.PROT_WRITE) == 0
+        mapping[offset] = 42
+        print(offset)
+`;
+    const measure = () => meter.measure('partial-downgrade', 'python3', ['-I', '-c', writer, shm, String(restore)], target);
+    if (restore) {
+      assert.throws(measure, /UNKNOWN: .*unclassified writable shared file mapping/);
+      assert.equal(readFileSync(shm)[0], 42);
+    } else {
+      const result = measure();
+      assert.equal(result.writes, result.wchar + 32768n);
+      const offset = Number(result.stdout.toString().trim());
+      assert(offset > 0 && offset < 32768);
+      assert.equal(readFileSync(shm)[offset], 42);
+    }
+  });
+}
+
 test('c-r3 ignores a writable upgrade after a shared file range is unmapped and reused',
   { skip: process.platform !== 'linux' }, t => {
     const { scratch, target, meter } = processIOFixture(t);
@@ -449,8 +486,9 @@ with open(sys.argv[1], 'r+b') as f:
     addr = libc.mmap(None, 4096, mmap.PROT_READ, mmap.MAP_SHARED, f.fileno(), 0)
     assert addr != ctypes.c_void_p(-1).value
     assert libc.munmap(addr, 4096) == 0
-    # MAP_FIXED reuses the range in this single-threaded fixture.
-    assert libc.mmap(addr, 4096, mmap.PROT_READ, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | 0x10, -1, 0) == addr
+    # MAP_FIXED_NOREPLACE can succeed here only after the old range is unmapped.
+    flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | 0x100000
+    assert libc.mmap(addr, 4096, mmap.PROT_READ, flags, -1, 0) == addr
     assert libc.mprotect(addr, 4096, mmap.PROT_READ | mmap.PROT_WRITE) == 0
     ctypes.c_ubyte.from_address(addr).value = 42
 `;
