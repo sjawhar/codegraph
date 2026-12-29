@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const childProcess = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const { syncBuiltinESMExports } = require('node:module');
 const { basename, dirname, join, resolve } = require('node:path');
@@ -40,6 +41,10 @@ async function seedStage(root, stage) {
     assert.equal(stage.snapshot, join(stage.fixture, 'snapshot.json'));
     const { writeSnapshot } = await import('./audit-reads.mjs');
     writeSnapshot(root, stage.snapshot);
+    const captured = JSON.parse(fs.readFileSync(stage.snapshot, 'utf8'));
+    captured.gitInfoExcludeSha256 = createHash('sha256')
+      .update(fs.readFileSync(join(root, '.git', 'info', 'exclude'))).digest('hex');
+    fs.writeFileSync(stage.snapshot, `${JSON.stringify(captured, null, 2)}\n`);
   }
 }
 

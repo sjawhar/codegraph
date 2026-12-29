@@ -706,16 +706,26 @@ function auditBuild(scratch, cli, name, seeded = false) {
   const tracked = [...Object.keys(csharpFiles), '.gitignore'].sort();
   fixture.see(captured?.root === stage.root && isDeepStrictEqual(Object.keys(captured.files ?? {}).sort(), tracked),
     'the audit snapshot did not cover the exact tracked fixture in the private source');
+  fixture.see(/^[a-f0-9]{64}$/.test(captured.gitInfoExcludeSha256 ?? ''),
+    'the audit snapshot did not capture the private fixture exclude bytes');
   const files = readdirSync(inventory).filter((name) => /^faults\.\d+\.jsonl$/.test(name)).sort();
   const inventoryFiles = files.map((file) => join(inventory, file));
   fixture.evidence.audit.inventoryFiles = inventoryFiles;
   const records = inventoryFiles.flatMap((file) => jsonLines(fixture, file));
+  const sparseInput = join(stage.root, '.git', 'info', 'sparse-checkout');
+  const sparseReads = records.filter(row => row.kind === 'call' && row.path === sparseInput);
+  fixture.see(sparseReads.length > 0, 'the audit inventory did not observe the private sparse-checkout metadata probe');
+  if (!sparseReads.every(row => row.pid === stage.pid && row.thread === 0 &&
+    row.op === 'openSync' && row.threw === true && row.errorCode === 'ENOENT')) {
+    fixture.fail('UNRECORDED_READ', 'private-sparse-input', '.git/info/sparse-checkout',
+      'the private fixture unexpectedly read sparse-checkout metadata');
+  }
   fixture.see(records.some((row) => row.kind === 'call' && row.pid === stage.pid && row.thread > 0 && row.path === workerRead &&
     row.op === 'readFileSync' && row.threw === false), 'the inventory did not see the identified read in an archive worker');
   return {
     fixture,
     root: stage.root,
-    snapshot: captured,
+    snapshot: { ...captured, files: { ...captured.files, '.git/info/exclude': captured.gitInfoExcludeSha256 } },
     inventory: records,
     trace: jsonLines(fixture, trace),
     manifest: fixture.manifestWitnesses(),
@@ -768,12 +778,20 @@ async function readAudit(scratch, cli) {
   const seededReads = seeded.inventory.filter((row) => row.path === join(seeded.root, auditSeed) && row.thread > 0);
   requireRejected('seeded-worker', { ...seeded, inventory: seededReads }, auditSeed);
 
+  const exclude = '.git/info/exclude';
+  requireRejected('changed-exclude-bytes', {
+    ...clean,
+    inventory: clean.inventory.filter((row) => row.path === join(clean.root, exclude)),
+    snapshot: { ...clean.snapshot, files: { ...clean.snapshot.files, [exclude]: '0'.repeat(64) } },
+  }, exclude);
+
   const allow = [
     { path: '.', op: 'realpath', reason: 'Validate the canonical checkout root' },
     ...['lstat', 'stat', 'readFile', 'exists'].map((op) => ({
       path: '.git', op, reason: 'Inspect Git worktree metadata outside the indexed graph',
     })),
     { path: '.gitmodules', op: 'exists', reason: 'Check Git submodule metadata for the fixture’s tracked-source snapshot' },
+    { path: '.git/info/sparse-checkout', op: 'open', reason: 'Verify the missing sparse-checkout metadata of the full private fixture' },
   ];
   fixture.evidence.audit.allow = allow;
   fixture.evidence.audit.exclude = clean.exclude;
