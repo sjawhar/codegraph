@@ -33,7 +33,8 @@ tar -xJf "$archive" -C "$DEST"
 # Node's Linux releases require glibc 2.28. Keep the native libraries on that ABI.
 cat > "$DEST/cc" <<WRAPPER
 #!/usr/bin/env bash
-exec "\$(dirname -- "\$0")/$zig_dist/zig" cc -target "$arch-linux-gnu.2.28" "\$@"
+# Cargo's cc crate can supply --target. Keep the glibc target last.
+exec "\$(dirname -- "\$0")/$zig_dist/zig" cc "\$@" -target "$arch-linux-gnu.2.28"
 WRAPPER
 chmod +x "$DEST/cc"
 printf '%s\n' "$DEST/cc"
