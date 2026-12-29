@@ -1,0 +1,396 @@
+#!/usr/bin/env node
+// Standalone parity: two CLIs build fresh standalone indexes of the same
+// checkout (CODEGRAPH_SHARED_CONFIG unset, private HOME) and must agree on
+// every graph row and every read's stdout, stderr and exit status. Extends
+// t7a's scripts/benchmarks/large-files/compare-fresh-index.mjs (read at t7a
+// 8d5bc9c2): parser attestation on both arms, distinct subjects, the
+// removed-call negative controls, and the same 8 reads plus `query --json`.
+//
+//   node standalone-parity.mjs --before <CLI> --after <CLI> [--wasm]
+//     [--updated-at raw|project|fork] [--project <dir>]... [--fork-rows <rows.json>] [--scratch <dir>]
+// --updated-at: raw compares query --json bytes as printed (c-r2's rule);
+// project removes node.updatedAt on both arms (both print it); fork requires
+// --after to omit it and match --before without it (fork against 305cf0f4).
+// --fork-rows: named fork-only rows (decisions 61 and 65), each
+//   {name, case, command:[...], before:{stdoutSha256}, after:{stdoutSha256}}.
+// A row explains one read only: that exact command on that case ('fixture' or
+// '<n>-<project basename>'), with each arm's stdout bytes pinned and stderr and
+// exit status equal. Nothing else is ever explained: no reorder or reparse
+// exemption. Graph rows are always strict and keep their multiplicity.
+// Prints the row accounting as JSON. Exit 0 all rows strict or explained,
+// 1 STANDALONE_DIFF, 2 UNKNOWN (no parser evidence, subjects not distinct,
+// or a project with nothing to read).
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { CheckFailure, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
+import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
+
+const UPDATED_AT = new Set(['raw', 'project', 'fork']);
+
+const isQueryJson = (args) => args[0] === 'query' && args.includes('--json');
+
+/**
+ * Compares one read of two arms: stdout (with the chosen node.updatedAt
+ * rule for `query --json`), stderr bytes and exit status.
+ * @param {{stdout: Buffer, stderr: Buffer, status: number|null}} a the baseline arm
+ * @param {{stdout: Buffer, stderr: Buffer, status: number|null}} b the candidate arm
+ * @param {{label: string, updatedAt?: 'raw'|'project'|'fork'}} options
+ */
+export function compareReadStreams(a, b, { label, updatedAt = 'raw' }) {
+  if (!UPDATED_AT.has(updatedAt)) throw new TypeError(`Unknown updatedAt rule: ${updatedAt}`);
+  const subject = label;
+  if (a.status !== b.status) throw new CheckFailure('BYTE_MISMATCH', { subject }, `${label}: exit ${a.status} against ${b.status}`);
+  if (!Buffer.from(a.stderr).equals(Buffer.from(b.stderr))) throw new CheckFailure('BYTE_MISMATCH', { subject }, `${label}: stderr differs`);
+  const [left, right] = [Buffer.from(a.stdout), Buffer.from(b.stdout)];
+  if (updatedAt === 'fork') {
+    try {
+      compareForkPatchedQueryJson(right, left);
+    } catch (error) {
+      if (isCheckFailure(error, 'BYTE_MISMATCH')) throw new CheckFailure('BYTE_MISMATCH', { subject }, `${label}: ${error.message}`);
+      throw error;
+    }
+    return;
+  }
+  const projected = updatedAt === 'project' ? [removeNodeUpdatedAt(left), removeNodeUpdatedAt(right)] : [left, right];
+  if (!projected[0].equals(projected[1])) throw new CheckFailure('BYTE_MISMATCH', { subject }, `${label}: stdout differs`);
+}
+
+// ---------------------------------------------------------------------------
+
+const FIXTURE_CALLER = [
+  'import { fixtureAnchor } from "./core";',
+  'export function fixtureCaller() { return fixtureAnchor(); }',
+  'export function fixtureAmbiguous() { return fixtureCaller(); }',
+  '',
+].join('\n');
+const FIXTURE = {
+  'src/caller.ts': FIXTURE_CALLER,
+  'src/core.ts': [
+    'export function fixtureLeaf(value: number) { return value + 1; }',
+    'export function fixtureAnchor() { return fixtureLeaf(2); }',
+    'export function fixtureUnresolved() { return unknownFixtureTarget(); }',
+    'export function fixtureAmbiguous() { return fixtureAnchor(); }',
+    '',
+  ].join('\n'),
+  'src/caller.test.ts': [
+    'import { fixtureCaller } from "./caller";',
+    'export function fixtureTest() { return fixtureCaller() === 3; }',
+    '',
+  ].join('\n'),
+};
+const FIXTURE_READS = [
+  ['files', '--format', 'flat'],
+  ['query', 'fixtureAnchor'],
+  ['query', 'fixtureAnchor', '--json'],
+  ['explore', 'fixtureCaller fixtureAnchor'],
+  ['node', 'fixtureAnchor', '--file', 'src/core.ts'],
+  ['callers', 'fixtureAnchor', '--file', 'src/core.ts'],
+  ['callees', 'fixtureCaller', '--file', 'src/caller.ts'],
+  ['impact', 'fixtureAmbiguous', '--json'],
+  ['affected', 'src/caller.ts', '--json'],
+];
+
+const dumpGraph = fileURLToPath(new URL('../dump-graph.mjs', import.meta.url));
+const TABLES = ['nodes', 'edges', 'refs', 'files'];
+
+class Unknown extends Error {}
+
+function sameFile(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function subject(cliPath) {
+  const cli = realpathSync(cliPath);
+  const identity = statSync(cli, { bigint: true });
+  if (!identity.isFile()) throw new Unknown(`not a CLI file: ${cliPath}`);
+  const entry = cli.endsWith('.js') ? cli : join(dirname(cli), '..', 'lib', 'dist', 'bin', 'codegraph.js');
+  const entryIdentity = statSync(entry, { bigint: true, throwIfNoEntry: false });
+  return { cli, identity, entry: entryIdentity ? realpathSync(entry) : entry, entryIdentity };
+}
+
+function distinctSubjects(before, after) {
+  if (sameFile(before.identity, after.identity)) throw new Unknown('before and after are the same launcher file');
+  if (before.entry === after.entry) throw new Unknown('before and after share one bundle entry point');
+  if (before.entryIdentity && after.entryIdentity && sameFile(before.entryIdentity, after.entryIdentity)) {
+    throw new Unknown('before and after share one bundle entry point file');
+  }
+}
+
+function runner({ scratch, wasm }) {
+  const home = join(scratch, 'home');
+  mkdirSync(join(home, '.config'), { recursive: true });
+  const env = {
+    PATH: process.env.PATH,
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
+    CODEGRAPH_KERNEL: wasm ? '0' : '1',
+    CODEGRAPH_NO_DAEMON: '1',
+    CODEGRAPH_TELEMETRY: '0',
+    DO_NOT_TRACK: '1',
+    NO_COLOR: '1',
+  };
+  const run = (command, args, cwd, extra = {}) => {
+    const result = spawnSync(command, args, { cwd, env: { ...env, ...extra }, maxBuffer: 1 << 30 });
+    if (result.error) throw result.error;
+    return result;
+  };
+  const cli = (subjectCli, args, cwd, extra) => (subjectCli.endsWith('.js')
+    ? run(process.execPath, ['--liftoff-only', '--disable-warning=ExperimentalWarning', subjectCli, ...args], cwd, extra)
+    : run(subjectCli, args, cwd, extra));
+  return { run, cli, env };
+}
+
+function graphRows(text) {
+  const tables = {};
+  let table = null;
+  for (const line of text.split('\n')) {
+    const header = /^== (\w+) \((\d+)\)$/.exec(line);
+    if (header) { table = header[1]; tables[table] = []; continue; }
+    if (line && table) tables[table].push(line);
+  }
+  return tables;
+}
+
+function capture({ cli, run }, arm, checkout, out, { wasm, reads, expectFiles }) {
+  const init = cli(arm.cli, ['init', '--yes', '--local-only'], checkout, { CODEGRAPH_SYNTH_TIMINGS: '1' });
+  writeFileSync(join(out, `${arm.name}.init.stdout`), init.stdout);
+  writeFileSync(join(out, `${arm.name}.init.stderr`), init.stderr);
+  if (init.status !== 0) throw new Unknown(`${arm.name} init exited ${init.status}`);
+  const evidence = /^\[store-timing\] bundles=(\d+) \(kernel=(\d+)\)(?: |$)/m.exec(init.stderr.toString());
+  if (!evidence) throw new Unknown(`${arm.name} init printed no parser evidence`);
+  const [bundles, kernel] = [Number(evidence[1]), Number(evidence[2])];
+  if (bundles === 0 || (expectFiles !== undefined && bundles !== expectFiles)) {
+    throw new Unknown(`${arm.name} init stored ${bundles} bundles${expectFiles === undefined ? '' : `, expected ${expectFiles}`}`);
+  }
+  if (kernel !== (wasm ? 0 : bundles)) throw new Unknown(`${arm.name} init used ${kernel} native bundles of ${bundles}`);
+  const dump = run(process.execPath, [dumpGraph, join(checkout, '.codegraph', 'codegraph.db')], checkout);
+  if (dump.status !== 0) throw new Unknown(`${arm.name} graph dump exited ${dump.status}: ${dump.stderr}`);
+  writeFileSync(join(out, `${arm.name}.graph`), dump.stdout);
+  const graph = graphRows(dump.stdout.toString());
+  for (const table of TABLES) if (!graph[table]?.length) throw new Unknown(`${arm.name} graph has no ${table} rows`);
+  const answers = (typeof reads === 'function' ? reads(graph) : reads).map((args, index) => {
+    const result = cli(arm.cli, args, checkout);
+    writeFileSync(join(out, `${arm.name}-${index}.stdout`), result.stdout);
+    writeFileSync(join(out, `${arm.name}-${index}.stderr`), result.stderr);
+    return { args, stdout: result.stdout, stderr: result.stderr, status: result.status };
+  });
+  renameSync(join(checkout, '.codegraph'), join(out, `${arm.name}.index`));
+  return { bundles, kernel, graph, graphText: dump.stdout, answers };
+}
+
+// Picks reads from the baseline's own graph for a project with no fixed reads.
+function projectReads(graph) {
+  const nodes = graph.nodes.map((line) => JSON.parse(line))
+    .filter((row) => ['function', 'method'].includes(row.kind) && /^[A-Za-z_$][\w$]*$/.test(row.name))
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  const named = [];
+  for (const row of nodes) if (!named.some((other) => other.name === row.name)) named.push(row);
+  const picked = named.slice(0, 3);
+  if (picked.length === 0) throw new Unknown('the project graph holds no named function or method to read');
+  const reads = [['files', '--format', 'flat']];
+  for (const row of picked) {
+    reads.push(['query', row.name, '--json'], ['node', row.name, '--file', row.file_path],
+      ['callers', row.name, '--file', row.file_path], ['callees', row.name, '--file', row.file_path],
+      ['impact', row.name, '--json']);
+  }
+  reads.push(['explore', picked.map((row) => row.name).join(' ')], ['affected', picked[0].file_path, '--json']);
+  return reads;
+}
+
+// Counts each distinct row on each arm, so a duplicated or dropped copy of a
+// row is a difference too.
+function rowCounts(lines) {
+  const counts = new Map();
+  for (const line of lines) counts.set(line, (counts.get(line) ?? 0) + 1);
+  return counts;
+}
+
+function graphRow(table, left, right) {
+  if (left.length === right.length && left.every((line, index) => line === right[index])) {
+    return { kind: 'graph', label: table, status: 'strict', rows: left.length };
+  }
+  const [a, b] = [rowCounts(left), rowCounts(right)];
+  const missing = [];
+  const extra = [];
+  for (const [line, count] of a) if (count > (b.get(line) ?? 0)) missing.push({ line, count: count - (b.get(line) ?? 0) });
+  for (const [line, count] of b) if (count > (a.get(line) ?? 0)) extra.push({ line, count: count - (a.get(line) ?? 0) });
+  const total = (list) => list.reduce((sum, { count }) => sum + count, 0);
+  return { kind: 'graph', label: table, status: 'unexplained', rows: { before: left.length, after: right.length },
+    counts: { missing: total(missing), extra: total(extra) }, missing: missing.slice(0, 20), extra: extra.slice(0, 20),
+    ...(missing.length === 0 && extra.length === 0 ? { reason: 'same rows in another order' } : {}) };
+}
+
+const digestOf = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+// A named fork row explains one read only: the exact command on the named
+// case, with each arm's stdout equal to the bytes its row file pins. Stderr
+// and exit status stay strict.
+function forkRowFor(forkRows, caseName, answer, other) {
+  return forkRows.find((row) => row.case === caseName && JSON.stringify(row.command) === JSON.stringify(answer.args) &&
+    answer.status === other.status && Buffer.from(answer.stderr).equals(Buffer.from(other.stderr)) &&
+    digestOf(answer.stdout) === row.before.stdoutSha256 && digestOf(other.stdout) === row.after.stdoutSha256);
+}
+
+function account(base, candidate, { updatedAt, forkRows, caseName }) {
+  const rows = TABLES.map((table) => graphRow(table, base.graph[table], candidate.graph[table]));
+  base.answers.forEach((answer, index) => {
+    const other = candidate.answers[index];
+    const label = answer.args.join(' ');
+    const rule = isQueryJson(answer.args) ? updatedAt : 'raw';
+    try {
+      compareReadStreams(answer, other, { label, updatedAt: rule });
+      rows.push({ kind: 'read', label, status: 'strict', updatedAt: rule });
+    } catch (error) {
+      if (!isCheckFailure(error)) throw error;
+      const named = forkRowFor(forkRows, caseName, answer, other);
+      rows.push(named
+        ? { kind: 'read', label, status: 'explained', row: named.name, updatedAt: rule }
+        : { kind: 'read', label, status: 'unexplained', code: error.code, reason: error.message, updatedAt: rule,
+          stdoutSha256: { before: digestOf(answer.stdout), after: digestOf(other.stdout) } });
+    }
+  });
+  return rows;
+}
+
+function gitFixture(run, checkout, files) {
+  mkdirSync(checkout, { recursive: true });
+  for (const [path, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(checkout, path)), { recursive: true });
+    writeFileSync(join(checkout, path), body);
+  }
+  for (const args of [['init', '-q'], ['add', '.']]) {
+    const result = run('git', args, checkout);
+    if (result.status !== 0) throw new Unknown(`git ${args.join(' ')}: ${result.stderr}`);
+  }
+}
+
+function callEdgeOf(capture) {
+  const nodes = capture.graph.nodes.map((line) => JSON.parse(line));
+  const id = (name, path) => {
+    const matches = nodes.filter((row) => row.kind === 'function' && row.name === name && row.file_path === path);
+    if (matches.length !== 1) throw new Unknown(`graph holds ${matches.length} ${name} functions in ${path}`);
+    return matches[0].id;
+  };
+  const [source, target] = [id('fixtureCaller', 'src/caller.ts'), id('fixtureAnchor', 'src/core.ts')];
+  return capture.graph.edges.find((line) => {
+    const row = JSON.parse(line);
+    return row.kind === 'calls' && row.source === source && row.target === target;
+  });
+}
+
+// The negative controls from compare-fresh-index.mjs: both arms must lose the
+// call edge and the caller when the call is removed, and the comparison must
+// report one removed edge row and one changed read byte.
+function negativeControls(tools, arms, checkout, out, options, base, candidate) {
+  const controls = [];
+  for (const capture of [base, candidate]) {
+    if (!callEdgeOf(capture)) throw new Unknown('the fixture call edge fixtureCaller -> fixtureAnchor is missing');
+  }
+  writeFileSync(join(checkout, 'src/caller.ts'), FIXTURE_CALLER.replace('return fixtureAnchor();', 'return 3;'));
+  for (const arm of arms) {
+    const missing = capture(tools, { ...arm, name: `${arm.name}-missing-call` }, checkout, out, options);
+    const callers = missing.answers.find(({ args }) => args[0] === 'callers');
+    if (callEdgeOf(missing) || callers.stdout.includes('fixtureCaller')) {
+      throw new Unknown(`${arm.name} kept the removed call; the graph and callers checks cannot fail`);
+    }
+    controls.push(`${arm.name}: removed call left no edge and no caller`);
+  }
+  writeFileSync(join(checkout, 'src/caller.ts'), FIXTURE_CALLER);
+  const edge = callEdgeOf(candidate);
+  const trimmed = { ...candidate, graph: { ...candidate.graph, edges: candidate.graph.edges.filter((line) => line !== edge) } };
+  const rows = account(base, trimmed, { ...options, caseName: 'fixture' });
+  if (!rows.some((row) => row.kind === 'graph' && row.label === 'edges' && row.status === 'unexplained')) {
+    throw new Unknown('the graph comparison accepted a removed call edge');
+  }
+  controls.push('graph comparison reported one removed call edge');
+  const callers = base.answers.find(({ args }) => args[0] === 'callers');
+  const changed = { ...callers, stdout: Buffer.from(callers.stdout.toString().replace('fixtureCaller', 'fixtureCallex')) };
+  expectCheckFailure(() => compareReadStreams(callers, changed, { label: 'control', updatedAt: 'raw' }), 'BYTE_MISMATCH');
+  controls.push('read comparison reported one changed byte');
+  return controls;
+}
+
+function main(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      before: { type: 'string' }, after: { type: 'string' }, wasm: { type: 'boolean' },
+      'updated-at': { type: 'string', default: 'raw' }, project: { type: 'string', multiple: true },
+      'fork-rows': { type: 'string' }, scratch: { type: 'string' },
+    },
+  });
+  const forkRows = values['fork-rows'] ? JSON.parse(readFileSync(values['fork-rows'], 'utf8')) : [];
+  const validRow = (row) => typeof row?.name === 'string' && typeof row.case === 'string' && Array.isArray(row.command) &&
+    /^[0-9a-f]{64}$/.test(row.before?.stdoutSha256 ?? '') && /^[0-9a-f]{64}$/.test(row.after?.stdoutSha256 ?? '');
+  if (!values.before || !values.after || !UPDATED_AT.has(values['updated-at']) || !Array.isArray(forkRows) || !forkRows.every(validRow)) {
+    console.error('usage: standalone-parity.mjs --before <CLI> --after <CLI> [--wasm] [--updated-at raw|project|fork] ' +
+      '[--project <dir>]... [--fork-rows <rows.json>] [--scratch <dir>]');
+    return 2;
+  }
+  const scratch = values.scratch ? resolve(values.scratch) : mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'standalone-parity-'));
+  mkdirSync(scratch, { recursive: true });
+  const report = { scratch, wasm: Boolean(values.wasm), updatedAt: values['updated-at'], forkRows: forkRows.map(({ name }) => name), subjects: [] };
+  const print = (result) => {
+    const rows = report.subjects.flatMap((entry) => entry.rows ?? []);
+    report.totals = ['strict', 'explained', 'unexplained'].reduce((totals, status) =>
+      ({ ...totals, [status]: rows.filter((row) => row.status === status).length }), {});
+    report.result = result;
+    writeFileSync(join(scratch, 'accounting.json'), `${JSON.stringify(report, null, 2)}\n`);
+    console.log(JSON.stringify(report, null, 2));
+  };
+  try {
+    const before = subject(values.before);
+    const after = subject(values.after);
+    distinctSubjects(before, after);
+    const arms = [{ name: 'before', cli: before.cli }, { name: 'after', cli: after.cli }];
+    report.arms = { before: before.entry, after: after.entry };
+    const tools = runner({ scratch, wasm: values.wasm });
+    const options = { wasm: values.wasm, updatedAt: values['updated-at'], forkRows };
+    const cases = values.project?.length
+      ? values.project.map((dir, index) => ({ name: `${index}-${basename(resolve(dir))}`, project: resolve(dir) }))
+      : [{ name: 'fixture' }];
+    for (const entry of cases) {
+      const out = join(scratch, entry.name);
+      const checkout = join(out, 'checkout');
+      mkdirSync(out, { recursive: true });
+      if (entry.project) {
+        cpSync(entry.project, checkout, { recursive: true, verbatimSymlinks: true,
+          filter: (path) => path === entry.project || resolve(path) !== join(entry.project, '.codegraph') });
+      } else {
+        gitFixture(tools.run, checkout, FIXTURE);
+      }
+      const captureOptions = { wasm: values.wasm, reads: FIXTURE_READS, expectFiles: entry.project ? undefined : 3 };
+      const base = capture(tools, arms[0], checkout, out, entry.project ? { ...captureOptions, reads: projectReads } : captureOptions);
+      const reads = base.answers.map(({ args }) => args);
+      const candidate = capture(tools, arms[1], checkout, out, { ...captureOptions, reads });
+      const result = { name: entry.name, project: entry.project ?? null,
+        arms: { before: { bundles: base.bundles, kernel: base.kernel }, after: { bundles: candidate.bundles, kernel: candidate.kernel } },
+        rows: account(base, candidate, { ...options, caseName: entry.name }) };
+      if (!entry.project) result.controls = negativeControls(tools, arms, checkout, out, { ...options, ...captureOptions }, base, candidate);
+      report.subjects.push(result);
+    }
+    const unexplained = report.subjects.flatMap(({ rows }) => rows).filter((row) => row.status === 'unexplained');
+    if (unexplained.length) {
+      const failure = new CheckFailure('STANDALONE_DIFF', { subject: unexplained[0].label },
+        `${unexplained.length} unexplained standalone row(s); first ${unexplained[0].kind} ${unexplained[0].label}`);
+      print({ code: failure.code, detail: failure.detail, message: failure.message });
+      return 1;
+    }
+    print('pass');
+    return 0;
+  } catch (error) {
+    if (!(error instanceof Unknown)) throw error;
+    print({ unknown: error.message });
+    return 2;
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exitCode = main(process.argv.slice(2));

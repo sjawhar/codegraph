@@ -1,0 +1,606 @@
+// Self-checks of the class-check instruments. Each case breaks the instrument's
+// subject on purpose and requires the instrument to report it, so a clean result
+// elsewhere means the instrument could have failed.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { auditReads } from './audit-reads.mjs';
+import {
+  CHECK_CODES, CheckFailure, defineCheck, expectCheckFailure, expectCheckFailureAsync, isCheckFailure,
+} from './check-failure.mjs';
+import { windowPopulation } from './check-repair.mjs';
+import { compareForkPatchedQueryJson, removeNodeUpdatedAt } from './project-query-json.mjs';
+import { compareReadStreams } from './standalone-parity.mjs';
+
+const here = fileURLToPath(new URL('.', import.meta.url));
+const faults = join(here, 'faults.cjs');
+const scrambler = join(here, 'scramble-check-message.cjs');
+const cells = [];
+const cell = () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'check-tools-'));
+  cells.push(dir);
+  return dir;
+};
+// Set CHECK_TOOLS_KEEP=1 to keep the cells for reading after a failure.
+after(() => {
+  if (process.env.CHECK_TOOLS_KEEP !== '1') for (const dir of cells) rmSync(dir, { recursive: true, force: true });
+});
+const lines = (file) => existsSync(file)
+  ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+
+test('CheckFailure accepts only the planned codes and detail keys', () => {
+  assert.deepEqual([...CHECK_CODES].sort(), [
+    'ALLOCATION_BUDGET', 'BYTE_MISMATCH', 'CONFIG_ACCESS', 'FALSE_REFUSAL', 'FORK_PATCH_MISSING', 'MISSING_DEFINITION',
+    'NOT_INDEXED', 'PARSED_FILES', 'PHYSICAL_ID_MISMATCH', 'READ_BUDGET', 'ROW_MISMATCH', 'STALE_READ',
+    'STANDALONE_DIFF', 'SYNC_BUDGET', 'UNRECORDED_READ', 'WRONG_DATABASE',
+  ]);
+  const failure = new CheckFailure('ROW_MISMATCH', { table: 'nodes' }, 'rows differ');
+  assert(failure instanceof Error && failure instanceof CheckFailure);
+  assert.equal(failure.code, 'ROW_MISMATCH');
+  assert.deepEqual(failure.detail, { table: 'nodes' });
+  assert(Object.isFrozen(failure.detail));
+  assert.throws(() => new CheckFailure('ROWS_DIFFER'), TypeError);
+  assert.throws(() => new CheckFailure('ROW_MISMATCH', { file: 'x' }), TypeError);
+  assert.throws(() => new CheckFailure('ROW_MISMATCH', { table: 3 }), TypeError);
+  assert(isCheckFailure(failure, 'ROW_MISMATCH'));
+  assert(!isCheckFailure(failure, 'BYTE_MISMATCH'));
+  assert(!isCheckFailure(Object.assign(new Error('x'), { code: 'ROW_MISMATCH' })));
+});
+
+test('defineCheck names one check with one code', () => {
+  const check = defineCheck('tools.self-test', 'PARSED_FILES');
+  assert.equal(defineCheck('tools.self-test', 'PARSED_FILES').code, 'PARSED_FILES');
+  assert.throws(() => defineCheck('tools.self-test', 'BYTE_MISMATCH'), TypeError);
+  assert.throws(() => defineCheck('NoDots', 'PARSED_FILES'), TypeError);
+  assert.throws(() => defineCheck('tools.Self', 'PARSED_FILES'), TypeError);
+  const failure = check.fail({ path: 'src/a.ts' });
+  assert.equal(failure.check, 'tools.self-test');
+  assert.equal(failure.code, 'PARSED_FILES');
+  assert.doesNotThrow(() => check.assert(true));
+  assert.throws(() => check.assert(false, { path: 'src/b.ts' }), (error) => isCheckFailure(error, 'PARSED_FILES'));
+});
+
+test('expectCheckFailure matches the code and rejects decoys, wrong codes and silence', async () => {
+  const check = defineCheck('tools.expect', 'STALE_READ');
+  assert.equal(expectCheckFailure(() => { throw check.fail(); }, 'STALE_READ', { check: 'tools.expect' }).code, 'STALE_READ');
+  assert.throws(() => expectCheckFailure(() => {}, 'STALE_READ'), { name: 'AssertionError' });
+  assert.throws(() => expectCheckFailure(() => { throw new Error('STALE_READ'); }, 'STALE_READ'), { name: 'AssertionError' });
+  assert.throws(() => expectCheckFailure(() => { throw check.fail(); }, 'BYTE_MISMATCH'), { name: 'AssertionError' });
+  assert.throws(() => expectCheckFailure(() => { throw check.fail(); }, 'STALE_READ', { check: 'tools.other' }),
+    { name: 'AssertionError' });
+  assert.equal((await expectCheckFailureAsync(async () => { throw check.fail(); }, 'STALE_READ')).code, 'STALE_READ');
+  await assert.rejects(expectCheckFailureAsync(async () => {}, 'STALE_READ'), { name: 'AssertionError' });
+});
+
+const pretty = (results) => Buffer.from(`${JSON.stringify(results, null, 2)}\n`);
+const result = (updatedAt, score = 1.5, extra = {}) => ({
+  node: { id: 'function:a', name: 'fixtureAnchor', ...(updatedAt === undefined ? {} : { updatedAt }), filePath: 'src/core.ts', ...extra },
+  score,
+});
+
+test('removeNodeUpdatedAt removes only the per-result write time', () => {
+  const a = pretty([result(1700000000001), result(1700000000002, 0.5)]);
+  const b = pretty([result(1800000000009), result(1800000000003, 0.5)]);
+  assert(!a.equals(b), 'control: two builds print different write times');
+  assert.deepEqual(removeNodeUpdatedAt(a), removeNodeUpdatedAt(b));
+  assert.deepEqual(removeNodeUpdatedAt(a), pretty([result(), result(undefined, 0.5)]));
+  const compact = Buffer.from(JSON.stringify([result(5)]));
+  assert.deepEqual(removeNodeUpdatedAt(compact), Buffer.from(JSON.stringify([result()])));
+  const last = Buffer.from(JSON.stringify([{ node: { id: 'x', updatedAt: 3 }, score: 1 }], null, 2));
+  assert.deepEqual(removeNodeUpdatedAt(last), Buffer.from(JSON.stringify([{ node: { id: 'x' }, score: 1 }], null, 2)));
+  assert.deepEqual(removeNodeUpdatedAt(Buffer.from('[]\n')), Buffer.from('[]\n'));
+  const byteMismatch = (error) => isCheckFailure(error, 'BYTE_MISMATCH');
+  assert.throws(() => removeNodeUpdatedAt(pretty([result(undefined)])), byteMismatch);
+  assert.throws(() => removeNodeUpdatedAt(pretty([result('1700')])), byteMismatch);
+  assert.throws(() => removeNodeUpdatedAt(pretty([result(null)])), byteMismatch);
+  assert.throws(() => removeNodeUpdatedAt(Buffer.from('not json')), byteMismatch);
+  assert.throws(() => removeNodeUpdatedAt(Buffer.from('{"node":{"updatedAt":1}}')), byteMismatch);
+});
+
+test('the projected comparison still fails on every other byte, stderr and status', () => {
+  const run = (stdout, stderr = '', status = 0) => ({ stdout, stderr: Buffer.from(stderr), status });
+  const base = pretty([result(1), result(2, 0.5)]);
+  const project = (label, other) => compareReadStreams(run(base), other, { label, updatedAt: 'project' });
+  assert.doesNotThrow(() => project('timestamp only', run(pretty([result(7), result(9, 0.5)]))));
+  const byteMismatch = (error) => isCheckFailure(error, 'BYTE_MISMATCH');
+  assert.throws(() => project('score', run(pretty([result(1, 1.25), result(2, 0.5)]))), byteMismatch);
+  assert.throws(() => project('order', run(pretty([result(2, 0.5), result(1)]))), byteMismatch);
+  assert.throws(() => project('other updatedAt', run(pretty([{ ...result(1), updatedAt: 4 }, result(2, 0.5)]))), byteMismatch);
+  assert.throws(() => project('nested updatedAt', run(pretty([result(1, 1.5, { meta: { updatedAt: 2 } }), result(2, 0.5)]))),
+    byteMismatch);
+  assert.throws(() => project('whitespace', run(Buffer.from(JSON.stringify([result(1), result(2, 0.5)])))), byteMismatch);
+  assert.throws(() => project('stderr', run(base, 'warning\n')), byteMismatch);
+  assert.throws(() => project('status', run(base, '', 1)), byteMismatch);
+  assert.throws(() => compareReadStreams(run(base), run(pretty([result(7), result(9, 0.5)])), { label: 'raw', updatedAt: 'raw' }),
+    byteMismatch);
+});
+
+test('compareForkPatchedQueryJson requires the fork to omit only node.updatedAt', () => {
+  const pristine = pretty([result(1700000000001), result(1700000000002, 0.5)]);
+  const fork = pretty([result(), result(undefined, 0.5)]);
+  assert.doesNotThrow(() => compareForkPatchedQueryJson(fork, pristine));
+  assert.throws(() => compareForkPatchedQueryJson(pristine, pristine), (error) => isCheckFailure(error, 'FORK_PATCH_MISSING'));
+  const changed = Buffer.from(fork);
+  changed[fork.indexOf('fixtureAnchor')] = 'F'.charCodeAt(0);
+  assert.throws(() => compareForkPatchedQueryJson(changed, pristine), (error) => isCheckFailure(error, 'BYTE_MISMATCH'));
+});
+
+function runScrambled(dir, body, only) {
+  const script = join(dir, `case-${Math.random().toString(16).slice(2)}.mjs`);
+  writeFileSync(script, body);
+  const log = join(dir, `scramble-${Math.random().toString(16).slice(2)}.jsonl`);
+  const result = spawnSync(process.execPath, ['--require', scrambler, script], {
+    env: { ...process.env, CODEGRAPH_SCRAMBLE_CHECK_MESSAGE: JSON.stringify({ log, ...(only ? { only } : {}) }) },
+    encoding: 'utf8',
+  });
+  return { ...result, log: lines(log) };
+}
+
+test('the scrambler breaks message-pinned controls and keeps code-matched controls', () => {
+  const dir = cell();
+  const checkFailure = JSON.stringify(new URL('./check-failure.mjs', import.meta.url).href);
+  const pinned = runScrambled(dir, `
+    import assert from 'node:assert/strict';
+    assert.throws(() => { throw new Error('parse trace recorded 3 files'); }, { message: /parse trace recorded/ });
+  `);
+  assert.equal(pinned.status, 1, pinned.stderr);
+  assert.match(pinned.stderr, /did not match the regular expression|AssertionError/);
+  assert.equal(pinned.log.length, 1);
+  assert.equal(pinned.log[0].via, 'assert.throws');
+  assert.equal(pinned.log[0].original, 'parse trace recorded 3 files');
+  assert.notEqual(pinned.log[0].scrambled, pinned.log[0].original);
+  const named = runScrambled(dir, `
+    import { throws } from 'node:assert';
+    throws(() => { throw new Error('impact did not show both definitions'); }, /impact did not show both definitions/);
+  `);
+  assert.equal(named.status, 1, named.stderr);
+  assert.equal(named.log.length, 1);
+  const coded = runScrambled(dir, `
+    import { CheckFailure, expectCheckFailure, defineCheck } from ${checkFailure};
+    const check = defineCheck('tools.scramble', 'BYTE_MISMATCH');
+    const error = expectCheckFailure(() => { throw check.fail({ subject: 'query' }, 'CLI byte mismatch'); }, 'BYTE_MISMATCH');
+    if (error.message === 'CLI byte mismatch' || !(error instanceof CheckFailure)) process.exit(3);
+    if (error.detail.subject !== 'query' || error.check !== 'tools.scramble') process.exit(4);
+  `);
+  assert.equal(coded.status, 0, coded.stderr);
+  assert.deepEqual(coded.log.map(({ via, check, code }) => ({ via, check, code })),
+    [{ via: 'check-failure', check: 'tools.scramble', code: 'BYTE_MISMATCH' }]);
+  const selected = runScrambled(dir, `
+    import assert from 'node:assert/strict';
+    assert.throws(() => { throw new Error('first pinned control'); }, { message: /first pinned control/ });
+    assert.throws(() => { throw new Error('second pinned control'); }, { message: /second pinned control/ });
+  `, { matcher: 'second pinned' });
+  assert.equal(selected.status, 1, selected.stderr);
+  assert.deepEqual(selected.log.map(({ original }) => original), ['second pinned control']);
+  const silent = runScrambled(dir, `
+    import assert from 'node:assert/strict';
+    assert.throws(() => {}, /never thrown/);
+  `);
+  assert.equal(silent.status, 1);
+  assert.equal(silent.log.length, 0, 'the scrambler must not invent a thrown error');
+});
+
+// A synthetic writer that reports verification windows the way
+// src/shared/phases.ts does and performs real fs and git calls in each window.
+const syntheticProduct = `
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { execFileSync } = require('node:child_process');
+  const { appendFileSync } = require('node:fs');
+  const root = process.argv[2];
+  function report(window, route, edge, publish) {
+    const harness = process.env.CODEGRAPH_HARNESS_FAULT;
+    if (!harness) return;
+    const receipt = { pid: process.pid, window, route, edge, ...(publish ? { publish } : {}) };
+    const { receipts } = JSON.parse(harness);
+    if (typeof receipts === 'string') appendFileSync(receipts, JSON.stringify(receipt) + '\\n');
+    const hook = globalThis[Symbol.for('codegraph.harness.verification-window')];
+    if (typeof hook === 'function') hook(receipt);
+  }
+  fs.readFileSync(path.join(root, 'outside.txt'));
+  report('initial-verification', null, 'start');
+  fs.statSync(path.join(root, 'a.txt'));
+  fs.readFileSync(path.join(root, 'a.txt'), 'utf8');
+  execFileSync('git', ['--version']);
+  report('initial-verification', null, 'end');
+  report('late-revalidation', 'wal', 'start', 'commit');
+  fs.readdirSync(root);
+  report('late-revalidation', 'wal', 'end', 'commit');
+  report('publication', 'wal', 'start', 'commit');
+  fs.writeFileSync(path.join(root, 'published.txt'), 'x');
+  report('publication', 'wal', 'end', 'commit');
+  fs.readFile(path.join(root, 'a.txt'), (error) => { if (error) { console.error(error.code); process.exitCode = 9; } });
+`;
+
+function product(dir, plan, harness = {}) {
+  const root = join(dir, 'root');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'a.txt'), 'a');
+  writeFileSync(join(root, 'outside.txt'), 'o');
+  const script = join(dir, 'product.cjs');
+  writeFileSync(script, syntheticProduct);
+  const receipts = join(dir, 'windows.jsonl');
+  const env = {
+    ...process.env,
+    NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
+    CODEGRAPH_HARNESS_FAULT: JSON.stringify({ receipts, ...harness }),
+    CODEGRAPH_FAULT_PLAN: JSON.stringify(plan),
+  };
+  return { root, script, env, receipts };
+}
+
+test('inventory counts real calls per reported window and UNKNOWN covers an empty window', () => {
+  const dir = cell();
+  const { root, script, env, receipts } = product(dir, { mode: 'inventory', dir });
+  const result = spawnSync(process.execPath, [script, root], { env, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const files = readdirSync(dir).filter((name) => /^faults\.\d+\.jsonl$/.test(name));
+  assert.equal(files.length, 1);
+  const records = lines(join(dir, files[0]));
+  assert.equal(new Set(records.map(({ pid }) => pid)).size, 1);
+  const population = windowPopulation(records);
+  assert.equal(population['initial-verification'].calls, 3);
+  assert.deepEqual(population['initial-verification'].ops, ['statSync', 'readFileSync', 'child_process.execFileSync']);
+  assert.equal(population['late-revalidation/wal'].calls, 1);
+  assert.equal(population['publication/wal'].calls, 1);
+  assert.equal(records.some((record) => record.path?.endsWith('windows.jsonl')), false, 'receipt writes are not product calls');
+  assert(records.some((record) => record.kind === 'call' && record.window === null && record.op === 'readFile'),
+    'callback calls after the windows are recorded');
+  assert.deepEqual(lines(receipts).map(({ window, edge }) => `${window}:${edge}`), [
+    'initial-verification:start', 'initial-verification:end', 'late-revalidation:start', 'late-revalidation:end',
+    'publication:start', 'publication:end',
+  ]);
+  const empty = windowPopulation(records.filter((record) => !(record.kind === 'call' && record.window === 'late-revalidation')));
+  assert.equal(empty['late-revalidation/wal'].unknown, 'window reported but no call reached it');
+  assert.equal(windowPopulation([])['initial-verification'].unknown, 'window never reported');
+});
+
+for (const error of ['EACCES', 'ELOOP', 'EIO', 'EMFILE', 'Error']) {
+  test(`throw at ordinal 1 of each window injects ${error} from the child PID`, () => {
+    for (const [window, route] of [['initial-verification'], ['late-revalidation', 'wal'], ['publication', 'wal']]) {
+      const dir = cell();
+      const { root, script, env } = product(dir, { mode: 'throw', window, ...(route ? { route } : {}), at: 1, error, dir });
+      const result = spawnSync(process.execPath, [script, root], { env, encoding: 'utf8' });
+      assert.notEqual(result.status, 0, `${window} ${error} was not injected`);
+      if (error !== 'Error') assert.match(result.stderr, new RegExp(error));
+      const [file] = readdirSync(dir).filter((name) => /^faults\.\d+\.jsonl$/.test(name));
+      const injected = lines(join(dir, file)).filter((record) => record.injected);
+      assert.equal(injected.length, 1);
+      assert.equal(injected[0].threw, true);
+      assert.equal(injected[0].window, window);
+      assert.equal(injected[0].ordinal, 1);
+      assert.equal(injected[0].pid, result.pid);
+    }
+  });
+}
+
+test('a git call fails the way execFileSync fails', () => {
+  const dir = cell();
+  const { root, script, env } = product(dir, { mode: 'throw', window: 'initial-verification', at: 3, error: 'EMFILE', dir });
+  const result = spawnSync(process.execPath, [script, root], { env, encoding: 'utf8' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /EMFILE/);
+  const [file] = readdirSync(dir).filter((name) => /^faults\.\d+\.jsonl$/.test(name));
+  const [injected] = lines(join(dir, file)).filter((record) => record.injected);
+  assert.equal(injected.op, 'child_process.execFileSync');
+  assert.deepEqual(injected.argv, ['git', '--version']);
+});
+
+async function paused(dir, plan) {
+  const ready = join(dir, 'ready');
+  const release = join(dir, 'release');
+  const { root, script, env } = product(dir, { ...plan, ready, release });
+  const child = spawn(process.execPath, [script, root], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+  for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert(existsSync(ready), `pause never became ready: ${stderr}`);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(child.exitCode, null, 'the paused child did not wait for release');
+  const state = JSON.parse(readFileSync(ready, 'utf8'));
+  writeFileSync(release, '');
+  const { code } = await exited;
+  assert.equal(code, 0, stderr);
+  return { state, pid: child.pid };
+}
+
+test('pause blocks at a call ordinal and at a window edge until release exists', async () => {
+  const atCall = await paused(cell(), { mode: 'pause', window: 'late-revalidation', at: 1 });
+  assert.equal(atCall.state.pid, atCall.pid);
+  assert.equal(atCall.state.op, 'readdirSync');
+  const atEdge = await paused(cell(), { mode: 'pause', window: 'publication', at: 'start' });
+  assert.deepEqual([atEdge.state.window, atEdge.state.route, atEdge.state.at], ['publication', 'wal', 'start']);
+});
+
+test('pause at a backup progress step leaves pages remaining', async () => {
+  const dir = cell();
+  const ready = join(dir, 'ready');
+  const release = join(dir, 'release');
+  const script = join(dir, 'backup.mjs');
+  writeFileSync(script, `
+    import { DatabaseSync, backup } from 'node:sqlite';
+    const [source, destination] = process.argv.slice(2);
+    const db = new DatabaseSync(source);
+    db.exec('CREATE TABLE t(x BLOB)');
+    const insert = db.prepare('INSERT INTO t VALUES (zeroblob(4096))');
+    for (let i = 0; i < 40; i++) insert.run();
+    const hook = globalThis[Symbol.for('codegraph.harness.verification-window')];
+    hook({ pid: process.pid, window: 'publication', route: 'private-swap', edge: 'start', publish: 'backup' });
+    await backup(db, destination);
+    hook({ pid: process.pid, window: 'publication', route: 'private-swap', edge: 'end', publish: 'backup' });
+  `);
+  const child = spawn(process.execPath, [script, join(dir, 'a.db'), join(dir, 'b.db')], {
+    env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
+      CODEGRAPH_FAULT_PLAN: JSON.stringify({ mode: 'pause', window: 'publication', at: 'backup', ready, release }) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+  for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert(existsSync(ready), stderr);
+  const state = JSON.parse(readFileSync(ready, 'utf8'));
+  assert(state.remainingPages > 0 && state.totalPages > state.remainingPages, JSON.stringify(state));
+  assert.equal(state.publish, 'backup');
+  writeFileSync(release, '');
+  assert.equal(await exited, 0, stderr);
+});
+
+test('the existing publication hooks keep their shape', async () => {
+  const dir = cell();
+  const ready = join(dir, 'ready');
+  const release = join(dir, 'release');
+  const script = join(dir, 'rename.cjs');
+  writeFileSync(script, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    fs.writeFileSync(path.join(process.argv[2], 'staged.db'), '');
+    fs.renameSync(path.join(process.argv[2], 'staged.db'), path.join(process.argv[2], 'overlay-x.db'));
+  `);
+  const child = spawn(process.execPath, [script, dir], {
+    env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
+      CODEGRAPH_HARNESS_FAULT: JSON.stringify({ kind: 'overlay', ready, release }) },
+  });
+  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+  for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(readFileSync(ready, 'utf8'), String(child.pid));
+  assert(!existsSync(join(dir, 'overlay-x.db')), 'rename ran before release');
+  writeFileSync(release, '');
+  assert.equal(await exited, 0);
+  assert(existsSync(join(dir, 'overlay-x.db')));
+});
+
+test('the preload refuses to load with no plan, so a blind run cannot pass', () => {
+  const result = spawnSync(process.execPath, ['--require', faults, '-e', '0'], {
+    env: { ...process.env, CODEGRAPH_HARNESS_FAULT: '', CODEGRAPH_FAULT_PLAN: '' }, encoding: 'utf8',
+  });
+  assert.notEqual(result.status, 0);
+});
+
+test('the forced fallback throws the product class once at the WAL late-revalidation start', () => {
+  const dir = cell();
+  const patchModule = join(dir, 'replay-patch-storage.cjs');
+  writeFileSync(patchModule, 'class UnprovedOverlayPatch extends Error {}\nmodule.exports = { UnprovedOverlayPatch };\n');
+  const receipts = join(dir, 'windows.jsonl');
+  const script = join(dir, 'fallback.cjs');
+  writeFileSync(script, `
+    const { UnprovedOverlayPatch } = require(${JSON.stringify(patchModule)});
+    const hook = globalThis[Symbol.for('codegraph.harness.verification-window')];
+    const report = (window, route, edge, publish) => hook({ pid: process.pid, window, route, edge, publish });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        report('late-revalidation', 'wal', 'start', 'commit');
+        report('late-revalidation', 'wal', 'end', 'commit');
+        console.log('wal');
+      } catch (error) {
+        console.log(error instanceof UnprovedOverlayPatch ? 'fallback:' + error.message : 'other');
+      }
+    }
+  `);
+  const result = spawnSync(process.execPath, [script], { encoding: 'utf8', env: { ...process.env,
+    NODE_OPTIONS: `--require ${JSON.stringify(faults)}`, CODEGRAPH_HARNESS_FAULT: JSON.stringify({ receipts }),
+    CODEGRAPH_FAULT_PLAN: JSON.stringify({ mode: 'inventory', dir, transition: 'unproved-patch', patchModule }) } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), ['fallback:harness-forced-fallback', 'wal']);
+  const [file] = readdirSync(dir).filter((name) => /^faults\.\d+\.jsonl$/.test(name));
+  assert.equal(lines(join(dir, file)).filter(({ kind }) => kind === 'transition').length, 1);
+});
+
+test('the read audit maps a read only to a trace line of the same pid and thread', () => {
+  const fixture = auditFixture();
+  fixture.trace[0] = { ...fixture.trace[0], thread: 5 };
+  assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'package.json');
+  const otherProcess = auditFixture();
+  otherProcess.trace[0].pid = 2;
+  assert.throws(() => auditReads(otherProcess), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'package.json');
+  const noThread = auditFixture();
+  delete noThread.trace[0].thread;
+  assert.throws(() => auditReads(noThread), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'package.json');
+  const same = auditFixture();
+  same.trace[0] = { ...same.trace[0], thread: undefined, threadId: 2 };
+  assert.equal(auditReads(same).result, 'pass');
+  const bytes = auditFixture();
+  bytes.trace[0] = { ...bytes.trace[0], bytesDigest: 'other' };
+  bytes.inventory[2] = { ...bytes.inventory[2], sha256: 'read' };
+  assert.throws(() => auditReads(bytes), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'package.json');
+});
+
+test('worker threads are inventoried for the read audit', () => {
+  const dir = cell();
+  const script = join(dir, 'worker.cjs');
+  writeFileSync(join(dir, 'seed.txt'), 'seed');
+  writeFileSync(script, `
+    const { Worker } = require('node:worker_threads');
+    new Worker('require("node:fs").readFileSync(' + JSON.stringify(${JSON.stringify(join(dir, 'seed.txt'))}) + ')', { eval: true });
+  `);
+  const result = spawnSync(process.execPath, [script], {
+    env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
+      CODEGRAPH_FAULT_PLAN: JSON.stringify({ mode: 'inventory', dir }) }, encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const [file] = readdirSync(dir).filter((name) => /^faults\.\d+\.jsonl$/.test(name));
+  const seeded = lines(join(dir, file)).filter((record) => record.path === join(dir, 'seed.txt'));
+  assert.equal(seeded.length, 1);
+  assert(seeded[0].thread > 0);
+  assert.equal(seeded[0].sha256, '19b25856e1c150ca834cffc8b59b23adbd0ec0389e58eb22b3b64768098d002b');
+});
+
+test('preload records bytes from a descriptor only after a complete read', () => {
+  const dir = cell();
+  const file = join(dir, 'seed.txt');
+  writeFileSync(file, 'seed');
+  const program = `
+    const fs = require('node:fs');
+    const file = process.argv[1];
+    const buffer = Buffer.alloc(2);
+    let fd = fs.openSync(file, 'r');
+    fs.readSync(fd, buffer, 0, 2, 0);
+    fs.closeSync(fd);
+    fd = fs.openSync(file, 'r');
+    fs.readSync(fd, buffer, 0, 2, 0);
+    fs.readSync(fd, buffer, 0, 2, 2);
+    fs.readSync(fd, buffer, 0, 2, 4);
+    fs.closeSync(fd);
+    fd = fs.openSync(file, 'r');
+    fs.readFileSync(fd);
+    fs.closeSync(fd);
+  `;
+  const result = spawnSync(process.execPath, ['-e', program, file], {
+    env: { ...process.env, NODE_OPTIONS: `--require ${JSON.stringify(faults)}`,
+      CODEGRAPH_FAULT_PLAN: JSON.stringify({ mode: 'inventory', dir }) }, encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const records = lines(join(dir, `faults.${result.pid}.jsonl`)).filter((record) => record.path === file);
+  const opens = records.filter(({ op }) => op === 'openSync');
+  assert.equal(opens.length, 3);
+  assert.equal(new Set(opens.map(({ fileId }) => fileId)).size, 3);
+  const receipts = records.filter(({ kind }) => kind === 'content');
+  assert.equal(receipts.length, 1);
+  const sha256 = '19b25856e1c150ca834cffc8b59b23adbd0ec0389e58eb22b3b64768098d002b';
+  assert.equal(receipts[0].fileId, opens[1].fileId);
+  assert.equal(receipts[0].throughReadIndex, 3);
+  assert.equal(receipts[0].sha256, sha256);
+  const prefix = records.filter(({ op, fileId }) => op === 'readSync' && fileId === opens[0].fileId);
+  assert.equal(prefix.length, 1);
+  assert.equal(prefix[0].bytesRead, 2);
+  assert.equal(prefix[0].sha256, undefined);
+  assert.equal(records.find(({ op, fileId }) => op === 'readFileSync' && fileId === opens[2].fileId)?.sha256, sha256);
+});
+
+function auditFixture() {
+  const root = '/checkout';
+  const snapshot = { files: { 'src/a.ts': 'aa', 'Cargo.toml': 'cc' } };
+  const call = (op, path, extra = {}) => ({ kind: 'call', pid: 1, thread: 0, op, path, threw: false, ...extra });
+  const inventory = [
+    call('readFileSync', '/checkout/src/a.ts', { sha256: 'aa' }),
+    call('statSync', '/checkout/src/a.ts'),
+    call('readFileSync', '/checkout/package.json', { thread: 2, sha256: 'pkg-bytes' }),
+    call('readdirSync', '/checkout/members'),
+    call('readFileSync', '/checkout/members/x/Cargo.toml', { sha256: 'cargo-bytes' }),
+    call('readFileSync', '/outside/lib.js'),
+    call('writeFileSync', '/checkout/.codegraph/x'),
+  ];
+  const trace = [
+    { pid: 1, thread: 2, seq: 1, op: 'readText', path: 'package.json', profile: 'resolver', digest: 'p1', bytesDigest: 'pkg-bytes', parent: null, recorded: true },
+    { pid: 1, thread: 0, seq: 2, op: 'derived', name: 'workspace-fingerprint', path: '.', profile: 'resolver', digest: 'd1', parent: null, recorded: true },
+    { pid: 1, thread: 0, seq: 3, op: 'list', path: 'members', profile: 'resolver', digest: 'l1', parent: 2, recorded: false },
+    { pid: 1, thread: 0, seq: 4, op: 'readText', path: 'members/x/Cargo.toml', profile: 'resolver', digest: 'c1', bytesDigest: 'cargo-bytes', parent: 2, recorded: false },
+  ];
+  const manifest = [
+    { op: { op: 'readText', path: 'package.json', profile: 'resolver' }, digest: 'p1' },
+    { op: { op: 'derived', name: 'workspace-fingerprint', path: '.', profile: 'resolver' }, digest: 'd1' },
+  ];
+  return { root, snapshot, inventory, trace, manifest };
+}
+
+test('the read audit maps reads to the snapshot, top-level witnesses and derived parents', () => {
+  const fixture = auditFixture();
+  const report = auditReads(fixture);
+  assert.equal(report.result, 'pass', JSON.stringify(report.unrecorded));
+  assert.deepEqual(report.categories, { tracked: 2, traced: 1, nested: 2, allowed: 0 });
+});
+
+test('the read audit fails a seeded unwitnessed read and a deleted derived witness', () => {
+  const seeded = auditFixture();
+  seeded.inventory.push({ kind: 'call', pid: 1, thread: 3, op: 'readFileSync', path: '/checkout/.env.seed', threw: false });
+  assert.throws(() => auditReads(seeded), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === '.env.seed');
+  const deleted = auditFixture();
+  deleted.manifest = deleted.manifest.filter(({ op }) => op.op !== 'derived');
+  assert.throws(() => auditReads(deleted), (error) => isCheckFailure(error, 'UNRECORDED_READ') &&
+    ['members', 'members/x/Cargo.toml'].includes(error.detail.path));
+  const changed = auditFixture();
+  changed.inventory[0].sha256 = 'zz';
+  assert.throws(() => auditReads(changed), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'src/a.ts');
+});
+
+test('the read audit keeps paths beginning with two dots inside the checkout', () => {
+  const fixture = auditFixture();
+  fixture.inventory.push({ ...fixture.inventory[0], path: '/checkout/..kit/hidden.ts' });
+  assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === '..kit/hidden.ts');
+});
+
+test('the read audit requires raw bytes to match a tracked content read', () => {
+  const fixture = auditFixture();
+  delete fixture.inventory[0].sha256;
+  assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'src/a.ts');
+});
+
+test('the read audit requires an independent observation for a child kind or realpath probe', () => {
+  for (const op of ['statSync', 'realpathSync']) {
+    const fixture = auditFixture();
+    fixture.inventory.push({ ...fixture.inventory[3], op, path: '/checkout/members/x' });
+    assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'members/x');
+  }
+  const fixture = auditFixture();
+  fixture.inventory.push({ ...fixture.inventory[3], op: 'realpathSync', path: '/checkout/members/x' });
+  fixture.trace.push({ ...fixture.trace[3], seq: 5, op: 'realpath', path: 'members/x', digest: 'loc', bytesDigest: undefined });
+  assert.equal(auditReads(fixture).categories.nested, 3);
+});
+
+test('a same-digest witness for another derivation or package cannot cover a nested read', () => {
+  const fixture = auditFixture();
+  fixture.trace[1] = { ...fixture.trace[1], name: 'package-location', packageName: '@scope/one' };
+  fixture.manifest[1].op = { ...fixture.manifest[1].op, name: 'package-location', packageName: '@scope/two' };
+  assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'members');
+  delete fixture.manifest[1].op.packageName;
+  fixture.manifest[1].op.name = 'cargo-aliases';
+  assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'members');
+  fixture.manifest[1].op = { packageName: '@scope/one', op: 'derived', path: '.', profile: 'resolver', name: 'package-location' };
+  assert.equal(auditReads(fixture).result, 'pass');
+});
+
+test('the read audit ties bounded bytes to the same open and through the recorded EOF', () => {
+  const fixture = auditFixture();
+  const open = { ...fixture.inventory[0], op: 'openSync', fileId: 1, fd: 12, sha256: undefined };
+  const read = { ...open, op: 'readSync', readIndex: 1, bytesRead: 4 };
+  const eof = { ...read, readIndex: 2, bytesRead: 0, position: 4 };
+  const observed = { ...eof, kind: 'content', throughReadIndex: 2, sha256: 'aa' };
+  fixture.inventory.splice(0, 1, open, read, eof, observed);
+  assert.equal(auditReads(fixture).result, 'pass');
+  for (const unrelated of [
+    { ...observed, pid: 9 }, { ...observed, thread: 1 }, { ...observed, fileId: 2 },
+    { ...observed, path: '/checkout/src/b.ts' },
+  ]) {
+    fixture.inventory[3] = unrelated;
+    assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'src/a.ts');
+  }
+  fixture.inventory[3] = observed;
+  fixture.inventory.push({ ...read, readIndex: 3 });
+  assert.throws(() => auditReads(fixture), (error) => isCheckFailure(error, 'UNRECORDED_READ') && error.detail.path === 'src/a.ts');
+});
+
+test('the read audit reports UNKNOWN for an empty inventory or trace', () => {
+  const noInventory = auditFixture();
+  noInventory.inventory = [];
+  assert.equal(auditReads(noInventory).result, 'unknown');
+  const noTrace = auditFixture();
+  noTrace.trace = [];
+  assert.equal(auditReads(noTrace).result, 'unknown');
+  noTrace.subjectWithoutTrace = true;
+  assert.throws(() => auditReads(noTrace), (error) => isCheckFailure(error, 'UNRECORDED_READ'));
+});

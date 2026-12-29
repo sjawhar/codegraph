@@ -20,6 +20,28 @@ export function startSharedPhase(phase: string): (sizes?: PhaseSizes, counters?:
   };
 }
 
+export type VerificationWindow = 'initial-verification' | 'late-revalidation' | 'publication';
+export type VerificationRoute = 'wal' | 'private-swap';
+export type PublicationStep = 'commit' | 'backup' | 'rename';
+
+// Test-only receipts of the verification windows, for the fault harness
+// (scripts/shared-graph/faults.cjs). A no-op unless CODEGRAPH_HARNESS_FAULT is
+// set. The route is null while initial verification has not chosen it.
+export function reportVerificationWindow(
+  window: VerificationWindow,
+  route: VerificationRoute | null,
+  edge: 'start' | 'end',
+  publish?: PublicationStep,
+): void {
+  const harness = process.env.CODEGRAPH_HARNESS_FAULT;
+  if (!harness) return;
+  const receipt = { pid: process.pid, window, route, edge, ...(publish === undefined ? {} : { publish }) };
+  const { receipts } = JSON.parse(harness) as { receipts?: unknown };
+  if (typeof receipts === 'string') appendFileSync(receipts, JSON.stringify(receipt) + '\n');
+  const hook: unknown = (globalThis as Record<symbol, unknown>)[Symbol.for('codegraph.harness.verification-window')];
+  if (typeof hook === 'function') hook(receipt);
+}
+
 const CHECKPOINTS = ['raw', 'post-extract', 'resolve-and-link', 'final'] as const;
 export type SharedCheckpoint = (typeof CHECKPOINTS)[number];
 

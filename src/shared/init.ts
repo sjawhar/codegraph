@@ -10,7 +10,7 @@ import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
-import { startSharedPhase } from './phases';
+import { reportVerificationWindow, startSharedPhase } from './phases';
 import { replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
@@ -46,7 +46,10 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
   // A refused first init must not create a checkout index directory.
   const release = holdLock(lease, 'shared');
   let prepared: PreparedOverlay;
-  try { prepared = prepareOverlay(checkout, generation, base); } finally { release(); }
+  try {
+    reportVerificationWindow('initial-verification', null, 'start');
+    prepared = prepareOverlay(checkout, generation, base);
+  } finally { release(); }
 
   const local = getCodeGraphDir(checkout.root);
   ownedDirectory(local);
@@ -176,6 +179,8 @@ async function publishOverlay(
   sparsePublicationFallback?: string,
 ): Promise<void> {
   const { manifest, delta, replay } = prepared;
+  // A re-entry after an unproved patch verifies again before it publishes.
+  if (sparsePublicationFallback !== undefined) reportVerificationWindow('initial-verification', null, 'start');
   const stopDiscovery = startSharedPhase('overlay-input-discovery');
   const donor = prior?.hasDelta && sparsePublicationFallback === undefined ? prior.db : undefined;
   const receipt = replay && prepareOverlayInputReceipt(manifest.extractionInputs, delta.snapshot.inputs, donor);
@@ -214,6 +219,7 @@ async function publishOverlay(
       replayPaths = result.sourcePaths;
       publication = result.publication;
     }
+    reportVerificationWindow('initial-verification', null, 'end');
     const stop = startSharedPhase('publication');
     const patch = publication;
     if (patch?.apply) {
@@ -236,10 +242,14 @@ async function publishOverlay(
           apply(db);
           writePublication(db, prepared, receipt, patch, true);
           stop();
+          reportVerificationWindow('late-revalidation', 'wal', 'start', 'commit');
           verifyPublicationInputs(checkout.root, delta, replayPaths);
           patch.validate(db);
           verifyReplayWitnesses(checkout.root, db, witnesses, patch.queries?.(db));
+          reportVerificationWindow('late-revalidation', 'wal', 'end', 'commit');
+          reportVerificationWindow('publication', 'wal', 'start', 'commit');
         }, { immediate: true })();
+        reportVerificationWindow('publication', 'wal', 'end', 'commit');
       } finally { db.close(); }
       clearRefusalMarker(overlay);
       return;
@@ -272,6 +282,8 @@ async function publishOverlay(
       else db.close();
     }
 
+    const publishStep = prior?.walPageSize !== undefined ? 'backup' : 'rename';
+    reportVerificationWindow('late-revalidation', 'private-swap', 'start', publishStep);
     verifyPublicationInputs(checkout.root, delta, replayPaths);
     if (witnesses) {
       const { db: candidate } = createDatabase(stagedDb, { readOnly: true });
@@ -283,6 +295,7 @@ async function publishOverlay(
     } else {
       verifyBaseWitnesses(checkout.root, base, manifest);
     }
+    reportVerificationWindow('late-revalidation', 'private-swap', 'end', publishStep);
     if (publishWal) {
       const { db } = createDatabase(stagedDb);
       try {
@@ -293,13 +306,16 @@ async function publishOverlay(
     }
     fsyncPath(stagedDb);
     if (prior?.walPageSize !== undefined) {
+      reportVerificationWindow('publication', 'private-swap', 'start', 'backup');
       prior.db.close();
       ownedEntry(overlay);
       overlaySidecars(overlay);
       await backupDatabase(stagedDb, overlay);
     } else {
+      reportVerificationWindow('publication', 'private-swap', 'start', 'rename');
       publishPrivateOverlay(stagedDb, overlay, publishWal);
     }
+    reportVerificationWindow('publication', 'private-swap', 'end', publishStep);
     clearRefusalMarker(overlay);
     return;
   } catch (error) {
@@ -408,6 +424,7 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
   const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
   try {
     try {
+      reportVerificationWindow('initial-verification', null, 'start');
       const prepared = prepareOverlay(checkout, generation, base, connection);
       const db = connection.getDb();
       const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
@@ -425,6 +442,7 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
     }
     throw error;
   }
+  reportVerificationWindow('initial-verification', null, 'end');
   if (status.refusal !== undefined) {
     writeRefusal(overlay, null);
     clearRefusalMarker(overlay);
