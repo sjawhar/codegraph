@@ -94,6 +94,7 @@ export function readManifest(repoDir: string, generation: string): BaseManifest 
 }
 
 const overlayOwnerName = '.shared-overlay-owner';
+const unknownOverlayOwner = 'checkout ownership is unknown because the index ownership record does not match this checkout. Put the index directory inside this checkout and run "codegraph init --force"';
 
 function unsafeOverlayDirectory(directory: string, reason: string): never {
   throw new SharedIndexError('incompatible', `Unsafe shared index path: ${directory} (${reason})`);
@@ -144,7 +145,7 @@ export function overlayPath(checkout: SharedCheckout, reinitialize = false): str
   ownedEntry(directory, true);
   const owner = overlayOwner(directory, checkout.root);
   if (owner !== 'owned' && (!insideCheckout || (owner === 'unknown' && !reinitialize))) {
-    unsafeOverlayDirectory(local, 'checkout ownership is unknown; reinitialize inside the checkout before relocating the index');
+    unsafeOverlayDirectory(local, unknownOverlayOwner);
   }
   return path.join(directory, overlayName);
 }
@@ -154,7 +155,7 @@ export function recordOverlayOwner(checkout: SharedCheckout, overlay: string): v
   const directory = path.dirname(overlay);
   const owner = overlayOwner(directory, checkout.root);
   if (owner === 'owned') return;
-  if (!isInCheckout(directory, checkout.root)) unsafeOverlayDirectory(directory, 'checkout ownership is unknown');
+  if (!isInCheckout(directory, checkout.root)) unsafeOverlayDirectory(directory, unknownOverlayOwner);
   atomicWrite(path.join(directory, overlayOwnerName), `v2 ${ensureCheckoutIdentity(checkout.root)}\n`);
 }
 

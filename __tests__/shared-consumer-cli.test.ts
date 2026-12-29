@@ -530,6 +530,8 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
       const result = f.run(command);
       expect(result.status).toBe(1);
       expect(result.stderr).toContain('checkout ownership is unknown');
+      expect(result.stderr).toContain('the index ownership record does not match this checkout');
+      expect(result.stderr).toContain('run "codegraph init --force"');
     }
     expect(fs.readFileSync(owner, 'utf8')).toBe(f.source);
     fs.unlinkSync(f.index);

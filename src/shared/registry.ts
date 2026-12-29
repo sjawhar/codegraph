@@ -59,7 +59,10 @@ export function checkoutIdentity(root: string): string | undefined {
 
 export function ensureCheckoutIdentity(root: string): string {
   const filename = checkoutIdentityPath(root);
-  if (filename === undefined) throw new Error(`Git administrative directory does not identify checkout ${root}`);
+  if (filename === undefined) {
+    throw new Error(`The Git administrative directory does not identify checkout ${root}. ` +
+      'Use a checkout with its own .git directory or repair the linked worktree with "git worktree repair". Then reinitialize CodeGraph inside that checkout.');
+  }
   const existing = readCheckoutIdentity(filename);
   if (existing !== undefined) return existing;
   const unlock = holdLock(`${filename}.lock`, 'wait-exclusive');
