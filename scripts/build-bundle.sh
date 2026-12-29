@@ -125,11 +125,10 @@ exec "$DIR/node" --liftoff-only --disable-warning=ExperimentalWarning --max-semi
 LAUNCH
 chmod +x "$STAGE/bin/codegraph"
 
+# 5. Archive.
 if [[ "$TARGET" == linux-* ]]; then
   node "$ROOT/scripts/check-bundle-glibc.mjs" "$STAGE"
 fi
-
-# 5. Archive.
 mkdir -p "$OUT"
 ARCHIVE="$OUT/codegraph-${TARGET}.tar.gz"
 # --no-xattrs: don't embed macOS xattrs that make GNU tar warn on Linux.
