@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -108,13 +108,46 @@ function processIOFixture(t) {
   return { scratch, tmp, target, meter: processIOMeasurement(scratch, run) };
 }
 
-test('c-r3 counts a detached 96 MiB writer after reaping it', { skip: process.platform !== 'linux' }, t => {
-  const { scratch, target, meter } = processIOFixture(t);
-  meter.qualify(target);
-  const receipt = JSON.parse(readFileSync(join(scratch, 'known-write.process-io.json'), 'utf8'));
-  assert.equal(receipt.reaped, 1);
-  assert(receipt.wchar >= 100663296);
-});
+function wrapStrace(scratch, target, source) {
+  const tracer = execFileSync('sh', ['-c', 'command -v strace'], { encoding: 'utf8' }).trim();
+  const bin = join(scratch, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'strace'), `#!/usr/bin/env python3
+from pathlib import Path
+import subprocess, sys
+args = sys.argv[1:]
+result = subprocess.run([${JSON.stringify(tracer)}, *args])
+if result.returncode == 0:
+    log = Path(args[args.index('-o') + 1])
+${source}
+sys.exit(result.returncode)
+`, { mode: 0o700 });
+  return { ...target, env: { ...target.env, PATH: `${bin}:${target.env.PATH}` } };
+}
+
+test('c-r3 qualifies direct and double-fork writers and refuses the orphan without a subreaper',
+  { skip: process.platform !== 'linux' }, t => {
+    const { scratch, target, meter } = processIOFixture(t);
+    meter.qualify(target);
+    const receipt = name => JSON.parse(readFileSync(join(scratch, `${name}.process-io.json`), 'utf8'));
+    const direct = receipt('known-direct');
+    assert.equal(direct.reaped, 0);
+    assert(direct.seconds > 0 && direct.wchar >= 100663296);
+    const detached = receipt('known-write');
+    assert.equal(detached.reaped, 1);
+    assert(detached.wchar >= 100663296);
+    assert.equal(detached.writer.parent, detached.meter_pid);
+    assert(detached.original_group_gone);
+    assert.notEqual(detached.writer.session, detached.child_pid);
+
+    const orphan = receipt('known-orphan');
+    assert.equal(orphan.measurement, 'UNKNOWN');
+    assert(orphan.original_group_gone);
+    assert.equal(orphan.reaped, 0);
+    assert.notEqual(orphan.writer.parent, orphan.meter_pid);
+    assert(orphan.writer.wchar >= 100663296);
+    assert(orphan.wchar < 100663296);
+  });
 
 test('c-r3 reports UNKNOWN when a detached descendant fails', { skip: process.platform !== 'linux' }, t => {
   const { scratch, target, meter } = processIOFixture(t);
@@ -141,6 +174,83 @@ with open('survivor.pid', 'w') as receipt:
   assert.throws(() => process.kill(survivor, 0), { code: 'ESRCH' });
 });
 
+for (const disposition of ['SIG_IGN', 'SA_NOCLDWAIT']) {
+  test(`c-r3 refuses ${disposition} after a surviving parent auto-reaps its 65 MiB writer`,
+    { skip: process.platform !== 'linux' }, t => {
+      const { scratch, target, meter } = processIOFixture(t);
+      const writer = `
+import ctypes, os, signal, sys, time
+from pathlib import Path
+disposition, label = sys.argv[1:]
+if disposition == 'SIG_IGN':
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+elif disposition == 'SA_NOCLDWAIT':
+    class Sigaction(ctypes.Structure):
+        _fields_ = [('handler', ctypes.c_void_p), ('mask', ctypes.c_ulong * (128 // ctypes.sizeof(ctypes.c_ulong))),
+                    ('flags', ctypes.c_int), ('restorer', ctypes.c_void_p)]
+    action = Sigaction(flags=2)  # Linux SA_NOCLDWAIT with the default handler.
+    assert ctypes.CDLL(None).sigaction(signal.SIGCHLD, ctypes.byref(action), None) == 0
+signal.alarm(10)
+pid = os.fork()
+if pid == 0:
+    block = b'w' * (1024 * 1024)
+    with open(f'{label}.bin', 'xb', buffering=0) as out:
+        for _ in range(65):
+            assert out.write(block) == len(block)
+    os._exit(0)
+if disposition == 'wait':
+    assert os.waitpid(pid, 0) == (pid, 0)
+else:
+    child = Path(f'/proc/{pid}')
+    while child.exists():
+        time.sleep(0.01)
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    else:
+        raise AssertionError('the writer was still waitable')
+Path(f'{label}.reaped').write_text(f'{os.getpid():010d} {pid:010d}\\n')
+`;
+      const args = ['-I', '-c', writer];
+      const waited = meter.measure('parent-waits', 'python3', [...args, 'wait', 'waited'], target);
+      let failure;
+      try {
+        meter.measure('auto-reaped', 'python3', [...args, disposition, 'skipped'], target);
+      } catch (error) {
+        failure = error;
+      }
+      const receipt = JSON.parse(readFileSync(join(scratch, 'auto-reaped.process-io.json'), 'utf8'));
+      const [parent, child] = readFileSync(join(scratch, 'skipped.reaped'), 'utf8').trim().split(' ').map(Number);
+      assert.equal(parent, receipt.child_pid);
+      assert.notEqual(parent, child);
+      assert.equal(receipt.status, 0);
+      assert.equal(receipt.reaped, 0);
+      assert.equal(statSync(join(scratch, 'skipped.bin')).size, 68_157_440);
+      assert.match(readFileSync(join(scratch, 'auto-reaped.strace'), 'utf8'),
+        new RegExp(`^\\s*${child}\\s+\\+\\+\\+ exited with 0 \\+\\+\\+$`, 'm'));
+      assert.equal(waited.wchar - BigInt(receipt.wchar), 68_157_440n);
+      assert.match(failure?.message ?? 'measurement succeeded', /UNKNOWN: .*auto-reaping SIGCHLD/);
+      assert.equal(receipt.measurement, 'UNKNOWN');
+    });
+}
+
+test('c-r3 meter restores default SIGCHLD inherited from its launcher', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target } = processIOFixture(t);
+  const helper = fileURLToPath(new URL('./process-io.py', import.meta.url));
+  const receipt = join(scratch, 'inherited-ignore.json');
+  const launcher = `
+import os, signal, sys
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+os.execv(sys.executable, [sys.executable, '-I', *sys.argv[1:]])
+`;
+  run('python3', ['-I', '-c', launcher, helper, 'meter', receipt, 'python3', '-I', '-c',
+    'import os; os.write(1, b"still measured\\n"); os._exit(7)'], target);
+  const report = JSON.parse(readFileSync(receipt, 'utf8'));
+  assert.equal(report.status, 7);
+  assert.equal(report.wchar, 15);
+});
+
 test('c-r3 rejects a measured 65 MiB extra-write fault and accepts the clean init', { skip: process.platform !== 'linux' }, t => {
   const { scratch, tmp, target, meter } = processIOFixture(t);
   const entry = join(scratch, 'codegraph.cjs');
@@ -155,6 +265,233 @@ test('c-r3 rejects a measured 65 MiB extra-write fault and accepts the clean ini
   assert(receipt.wchar >= 68157440);
   assert.throws(() => requireWriteLimit(BigInt(receipt.wchar)), { name: 'WriteLimitExceeded' });
   requireWriteLimit(init(target, 'clean-init').writes);
+});
+
+for (const upgrade of [false, true]) {
+  test(`c-r3 refuses an extra writable file mapping ${upgrade ? 'after mprotect' : 'at mmap'}`,
+    { skip: process.platform !== 'linux' }, t => {
+      const { scratch, target, meter } = processIOFixture(t);
+      const mapped = join(scratch, 'unexpected.db');
+      writeFileSync(mapped, Buffer.alloc(4096));
+      const writer = `
+import ctypes, mmap, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long)
+libc.mprotect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+with open(sys.argv[1], 'r+b') as f:
+    upgrade = sys.argv[2] == 'true'
+    prot = mmap.PROT_READ | mmap.PROT_WRITE
+    addr = libc.mmap(None, 4096, mmap.PROT_READ if upgrade else prot, mmap.MAP_SHARED, f.fileno(), 0)
+    assert addr != ctypes.c_void_p(-1).value
+    if upgrade:
+        assert libc.mprotect(addr, 4096, prot) == 0
+    ctypes.c_ubyte.from_address(addr).value = 42
+    os.fsync(f.fileno())
+`;
+      assert.throws(() => meter.measure('unexpected-map', 'python3', ['-I', '-c', writer, mapped, String(upgrade)], target),
+        /UNKNOWN: .*unclassified writable shared file mapping/);
+      assert.equal(readFileSync(mapped)[0], 42);
+    });
+}
+
+for (const moved of [false, true]) {
+  test(`c-r3 ${moved ? 'refuses a moved writable mapping' : 'accepts a failed mremap of a read-only mapping'}`,
+    { skip: process.platform !== 'linux' }, t => {
+      const { scratch, target, meter } = processIOFixture(t);
+      const state = join(scratch, '.codegraph');
+      mkdirSync(state);
+      const shm = join(state, 'codegraph.db-shm');
+      writeFileSync(shm, Buffer.alloc(32768));
+      const writer = `
+import ctypes, errno, mmap, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = libc.mremap.restype = ctypes.c_void_p
+libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long)
+libc.mremap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int)
+failed = ctypes.c_void_p(-1).value
+moved = sys.argv[2] == 'true'
+with open(sys.argv[1], 'r+b') as f:
+    prot = mmap.PROT_READ | (mmap.PROT_WRITE if moved else 0)
+    addr = libc.mmap(None, 32768, prot, mmap.MAP_SHARED, f.fileno(), 0)
+    assert addr != failed
+    if moved:
+        dest = libc.mmap(None, 32768, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
+        assert dest != failed and dest != addr
+        # MREMAP_MAYMOVE | MREMAP_FIXED replaces only our own reserved range.
+        assert libc.mremap(addr, 32768, 32768, 3, ctypes.c_void_p(dest)) == dest
+        ctypes.c_ubyte.from_address(dest).value = 42
+    else:
+        assert libc.mremap(addr, 32768, 0, 0) == failed
+        assert ctypes.get_errno() == errno.EINVAL
+`;
+      const measure = () => meter.measure('remap', 'python3', ['-I', '-c', writer, shm, String(moved)], target);
+      if (moved) {
+        assert.throws(measure, /UNKNOWN: .*mremap overlapping a shared file mapping/);
+        assert.equal(readFileSync(shm)[0], 42);
+      } else {
+        const result = measure();
+        assert.match(readFileSync(join(scratch, 'remap.strace'), 'utf8'), /mremap\(.*\)\s+= -1 EINVAL/);
+        assert.equal(result.writes, result.wchar);
+      }
+    });
+}
+
+test('c-r3 charges every SQLite WAL shared-memory mapping', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  const state = join(scratch, '.codegraph', '.overlay-abc123');
+  mkdirSync(state, { recursive: true });
+  const writer = `
+    const { DatabaseSync } = require('node:sqlite');
+    const path = process.argv[1];
+    for (let i = 0; i < 2; i++) {
+      const db = new DatabaseSync(path);
+      db.exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS samples (n); INSERT INTO samples VALUES (1)');
+      db.close();
+    }
+  `;
+  const result = meter.measure('sqlite-maps', process.execPath, ['-e', writer, join(state, 'overlay.db')], target);
+  const receipt = JSON.parse(readFileSync(join(scratch, 'sqlite-maps.process-io.json'), 'utf8'));
+  assert.equal(receipt.mapping_allowance, 65536);
+  assert.equal(result.writes, BigInt(receipt.wchar) + 65536n);
+  assert(Number.isSafeInteger(receipt.write_bytes));
+  assert.equal(statSync(join(scratch, 'sqlite-maps.strace')).mode & 0o777, 0o600);
+});
+
+test('c-r3 refuses when only the mapping allowance puts the write total over 64 MiB', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  const state = join(scratch, '.codegraph');
+  mkdirSync(state);
+  const shm = join(state, 'codegraph.db-shm');
+  writeFileSync(shm, Buffer.alloc(32768));
+  const writer = `
+import mmap, sys
+with open(sys.argv[1], 'r+b') as f:
+    m = mmap.mmap(f.fileno(), 32768, flags=mmap.MAP_SHARED)
+    m[0] = 42
+    m.flush()
+    m.close()
+with open('/dev/null', 'wb', buffering=0) as sink:
+    for _ in range(63):
+        sink.write(bytes(1024 * 1024))
+    sink.write(bytes(1024 * 1024 - 16384))
+`;
+  const result = meter.measure('shm-bound', 'python3', ['-I', '-c', writer, shm], target);
+  requireWriteLimit(result.wchar);
+  assert.throws(() => requireWriteLimit(result.writes), { name: 'WriteLimitExceeded' });
+});
+
+test('c-r3 allows writable anonymous shared mappings', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  const writer = 'import mmap; m = mmap.mmap(-1, 4096, flags=mmap.MAP_SHARED); m[0] = 42; m.close()';
+  const result = meter.measure('anonymous-map', 'python3', ['-I', '-c', writer], target);
+  const receipt = JSON.parse(readFileSync(join(scratch, 'anonymous-map.process-io.json'), 'utf8'));
+  assert.equal(receipt.mapping_allowance, 0);
+  assert.equal(result.writes, BigInt(receipt.wchar));
+});
+
+test('c-r3 requires strace before running the measured command', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  const python = execFileSync('python3', ['-I', '-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();
+  const bin = join(scratch, 'bin');
+  mkdirSync(bin);
+  symlinkSync(python, join(bin, 'python3'));
+  const marker = join(scratch, 'measured');
+  assert.throws(() => meter.measure('missing-tracer', python, ['-I', '-c', `open(${JSON.stringify(marker)}, 'x')`],
+    { ...target, env: { ...target.env, PATH: bin } }), /UNKNOWN: .*strace/);
+  assert.equal(statSync(marker, { throwIfNoEntry: false }), undefined);
+});
+
+test('c-r3 refuses a syscall trace missing the meter exit record', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  const wrapped = wrapStrace(scratch, target, `
+    lines = log.read_text().splitlines(keepends=True)
+    assert lines[-1].endswith('+++ exited with 0 +++\\n')
+    log.write_text(''.join(lines[:-1]))
+`);
+  assert.throws(() => meter.measure('missing-exit', 'python3', ['-I', '-c', 'print("measured")'], wrapped),
+    /UNKNOWN: .*strace did not cover the meter/);
+  const receipt = JSON.parse(readFileSync(join(scratch, 'missing-exit.process-io.json'), 'utf8'));
+  assert.equal(receipt.measurement, 'UNKNOWN');
+  assert(receipt.wchar >= 9);
+});
+
+test('c-r3 refuses a tracer output error when a writable mmap record is missing', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target, meter } = processIOFixture(t);
+  const mapped = join(scratch, 'unexpected.db');
+  writeFileSync(mapped, Buffer.alloc(4096));
+  const wrapped = wrapStrace(scratch, target, `
+    lines = log.read_text().splitlines(keepends=True)
+    lost = [line for line in lines if 'mmap(' in line and 'PROT_WRITE' in line
+            and 'MAP_SHARED' in line and 'unexpected.db>' in line]
+    assert len(lost) == 1 and lines[-1].endswith('+++ exited with 0 +++\\n')
+    log.write_text(''.join(line for line in lines if line != lost[0]))
+    print(f'strace: {log}: No space left on device', file=sys.stderr)
+`);
+  const writer = `
+import mmap, sys
+with open(sys.argv[1], 'r+b') as f:
+    with mmap.mmap(f.fileno(), 4096, flags=mmap.MAP_SHARED) as mapping:
+        mapping[0] = 42
+sys.stderr.write('real CLI warning\\n')
+`;
+  assert.throws(() => meter.measure('lost-mapping', 'python3', ['-I', '-c', writer, mapped], wrapped),
+    /UNKNOWN: .*strace emitted diagnostics/);
+  assert.equal(readFileSync(mapped)[0], 42);
+  const receipt = JSON.parse(readFileSync(join(scratch, 'lost-mapping.process-io.json'), 'utf8'));
+  assert.equal(receipt.status, 0);
+  assert.equal(receipt.measurement, 'UNKNOWN');
+  assert.match(readFileSync(join(scratch, 'lost-mapping.strace.stderr'), 'utf8'), /No space left on device/);
+  assert.equal(readFileSync(join(scratch, 'lost-mapping.cli.stderr'), 'utf8'), 'real CLI warning\n');
+  for (const log of ['lost-mapping.strace.stderr', 'lost-mapping.cli.stderr']) {
+    assert.equal(statSync(join(scratch, log)).mode & 0o777, 0o600);
+  }
+});
+
+test('c-r3 returns CLI stderr and stdout after a successful trace', { skip: process.platform !== 'linux' }, t => {
+  const { target, meter } = processIOFixture(t);
+  const stderr = 'strace: ordinary CLI text: No space left on device\n';
+  const writer = `import sys; sys.stderr.write(${JSON.stringify(stderr)}); print("CLI stdout")`;
+  const result = meter.measure('cli-output', 'python3', ['-I', '-c', writer], target);
+  assert.equal(result.stderr.toString(), stderr);
+  assert.equal(result.stdout.toString(), 'CLI stdout\n');
+});
+
+test('c-r3 times out a stuck tracer and reaps its owned process tree', { skip: process.platform !== 'linux' }, t => {
+  const { scratch, target } = processIOFixture(t);
+  const helper = fileURLToPath(new URL('./process-io.py', import.meta.url));
+  const wrapped = wrapStrace(scratch, target, `
+    import os, time
+    sleepers = [subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(16)'],
+                                start_new_session=detached) for detached in (False, True)]
+    Path('tracer-pids').write_text(' '.join(str(pid) for pid in [os.getpid(), *(p.pid for p in sleepers)]))
+    time.sleep(16)
+`);
+  const launcher = `
+from pathlib import Path
+import runpy, sys
+helper = runpy.run_path(sys.argv[1])
+try:
+    sys.exit(helper['trace_measurement'](Path('stuck.json'), Path('stuck.strace'),
+             [sys.executable, '-I', '-c', 'print("completed")'], timeout=1))
+except helper['UnknownMeasurement'] as exc:
+    sys.exit(f'UNKNOWN: {exc}')
+`;
+  const result = spawnSync('python3', ['-I', '-c', launcher, helper], {
+    ...wrapped, encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL',
+  });
+  assert.ifError(result.error);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /UNKNOWN: .*strace exceeded the measurement deadline/);
+  const receipt = JSON.parse(readFileSync(join(scratch, 'stuck.json'), 'utf8'));
+  assert.equal(receipt.status, 0);
+  assert.equal(receipt.measurement, 'UNKNOWN');
+  const pids = readFileSync(join(scratch, 'tracer-pids'), 'utf8').split(' ').map(Number);
+  assert.equal(pids.length, 3);
+  for (const pid of pids) {
+    assert(Number.isSafeInteger(pid) && pid > 1);
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  }
 });
 
 test('the file census detects crossing the parse limit with an identical content hash', () => {

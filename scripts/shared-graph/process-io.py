@@ -2,14 +2,31 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
 COUNTERS = ('wchar', 'write_bytes')
 PR_SET_CHILD_SUBREAPER = 36
+WRITER_BYTES = 96 * 1024 * 1024
+CONTROL_TIMEOUT = 10
+INIT_TIMEOUT = 1800
+DESCENDANT_TIMEOUT = 60
+CLEANUP_TIMEOUT = 5
+TRACER_GRACE = 5
+SHM_BYTES = 32 * 1024
+HELPER = str(Path(__file__).resolve())
+FORK_CALLS = ('clone', 'clone3', 'fork', 'vfork')
+TRACE_CALLS = (
+    *FORK_CALLS, 'execve', 'execveat', 'mmap', 'mprotect', 'pkey_mprotect', 'munmap',
+    'mremap', 'remap_file_pages', 'shmat', 'write', 'writev', 'pwrite64', 'pwritev',
+    'pwritev2', 'fsync', 'fdatasync', 'ftruncate', 'rt_sigaction',
+)
 
 
 class UnknownMeasurement(Exception):
@@ -21,7 +38,8 @@ def snapshot():
     return {counter: int(fields[counter]) for counter in COUNTERS}
 
 
-def reap_descendants(deadline):
+def reap_descendants(timeout):
+    deadline = time.monotonic() + timeout
     reaped = 0
     while True:
         try:
@@ -29,7 +47,7 @@ def reap_descendants(deadline):
         except ChildProcessError:
             return reaped
         if time.monotonic() >= deadline:
-            raise UnknownMeasurement('an init descendant remained alive 60 seconds after init exited')
+            raise UnknownMeasurement(f'an init descendant remained alive {timeout} seconds after init exited')
         if pid:
             if os.waitstatus_to_exitcode(status) != 0:
                 raise UnknownMeasurement('an adopted init descendant failed')
@@ -39,9 +57,9 @@ def reap_descendants(deadline):
 
 
 def stop_descendants():
-    # An adopted child keeps its PID until this single-threaded meter reaps it.
+    # With default SIGCHLD, an adopted child keeps its PID until we reap it.
     parent = str(os.getpid()).encode()
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + CLEANUP_TIMEOUT
     while time.monotonic() < deadline:
         try:
             pid, _ = os.waitpid(-1, os.WNOHANG)
@@ -58,43 +76,378 @@ def stop_descendants():
                 except (FileNotFoundError, PermissionError, ProcessLookupError):
                     continue
             time.sleep(0.02)
-    raise UnknownMeasurement('could not reap the stopped init process tree')
+    raise UnknownMeasurement('could not reap the stopped process tree')
 
 
-def measure(command):
-    # Scanning a process group cannot account for an orphan that was reparented elsewhere.
+def set_subreaper(enabled):
+    # SIG_IGN survives exec and can cause wait to miss a child's I/O.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
-        raise UnknownMeasurement(f'cannot become an init subreaper: {os.strerror(ctypes.get_errno())}')
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, int(enabled), 0, 0, 0) != 0:
+        raise UnknownMeasurement(f'cannot set child subreaping: {os.strerror(ctypes.get_errno())}')
+
+
+def measure(command, *, subreaper=True, after_exit=None, timeout=INIT_TIMEOUT):
+    set_subreaper(subreaper)
 
     before = snapshot()
     start = time.monotonic()
-    with subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True) as child:
-        try:
-            status = child.wait(timeout=1800)
-            reaped = reap_descendants(time.monotonic() + 60)
-        except subprocess.TimeoutExpired as exc:
-            child.kill()
-            child.wait()
-            stop_descendants()
-            raise UnknownMeasurement('init exceeded the measurement deadline') from exc
-        except BaseException:
-            stop_descendants()
-            raise
+    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        status = child.wait(timeout=timeout)
+        if after_exit is not None:
+            after_exit(child.pid, status)
+        reaped = reap_descendants(min(DESCENDANT_TIMEOUT, timeout))
+    except subprocess.TimeoutExpired as exc:
+        stop_descendants()
+        raise UnknownMeasurement('init exceeded the measurement deadline') from exc
+    except BaseException:
+        stop_descendants()
+        raise
     seconds = time.monotonic() - start
     after = snapshot()
     delta = {key: after[key] - before[key] for key in COUNTERS}
     if any(value < 0 for value in delta.values()):
         raise UnknownMeasurement('a process I/O counter moved backwards')
-    return dict(status=status, seconds=seconds, reaped=reaped, before=before, after=after, **delta)
+    return dict(status=status, seconds=seconds, reaped=reaped, before=before, after=after,
+                meter_pid=os.getpid(), child_pid=child.pid, **delta)
+
+
+def write_report(path, report):
+    with open(path, 'x', opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+        json.dump(report, stream)
+
+
+def run_known_writer(marker, gate, detached):
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.alarm(CONTROL_TIMEOUT)
+    if detached:
+        first = os.fork()
+        if first:
+            _, status = os.waitpid(first, 0)
+            os._exit(os.waitstatus_to_exitcode(status))
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        # An alarm armed by the original writer does not survive fork.
+        signal.alarm(CONTROL_TIMEOUT)
+        # The supervising meter opens the gate only after reaping the original leader.
+        while not gate.exists():
+            time.sleep(0.01)
+
+    before = snapshot()
+    block = bytes(1024 * 1024)
+    with open('/dev/null', 'wb', buffering=0) as sink:
+        for _ in range(WRITER_BYTES // len(block)):
+            if sink.write(block) != len(block):
+                raise UnknownMeasurement('short qualification write')
+    witness = dict(pid=os.getpid(), parent=os.getppid(), session=os.getsid(0),
+                   wchar=snapshot()['wchar'] - before['wchar'])
+    pending = marker.with_suffix('.pending')
+    write_report(pending, witness)
+    pending.rename(marker)
+    os._exit(0)
+
+
+def qualify_writer(scratch, label, detached=False, orphan=False):
+    marker = scratch / f'{label}.writer.json'
+    gate = scratch / f'{label}.release'
+
+    def after_exit(pid, status):
+        if status != 0:
+            raise UnknownMeasurement(f'{label} qualification writer exited {status}')
+        if detached:
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                gate.touch(mode=0o600, exist_ok=False)
+            else:
+                raise UnknownMeasurement(f'{label} original process group persisted')
+            deadline = time.monotonic() + CONTROL_TIMEOUT
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+        if not marker.exists():
+            raise UnknownMeasurement(f'{label} writer did not witness its write')
+
+    report = measure([sys.executable, '-I', HELPER, 'known-writer', str(marker), str(gate),
+                      'detached' if detached else 'direct'],
+                     subreaper=not orphan, after_exit=after_exit, timeout=CONTROL_TIMEOUT)
+    writer = json.loads(marker.read_text())
+    if writer['wchar'] < WRITER_BYTES or report['seconds'] <= 0:
+        raise UnknownMeasurement(f'{label} fixture did not prove a timed 96 MiB write')
+    parent_is_meter = writer['parent'] == report['meter_pid']
+    if detached:
+        if writer['pid'] == report['child_pid'] or writer['session'] == report['child_pid']:
+            raise UnknownMeasurement(f'{label} fixture did not detach')
+    elif writer['pid'] != report['child_pid'] or writer['session'] != report['child_pid']:
+        raise UnknownMeasurement(f'{label} fixture did not write directly')
+    if orphan:
+        if report['reaped'] != 0 or report['wchar'] >= WRITER_BYTES or parent_is_meter:
+            raise UnknownMeasurement('orphan control did not demonstrate the escaped write')
+        report['measurement'] = 'UNKNOWN'
+    elif report['reaped'] != int(detached) or report['wchar'] < WRITER_BYTES or not parent_is_meter:
+        raise UnknownMeasurement(f'{label} meter missed the known 96 MiB write')
+    report.update(writer=writer, original_group_gone=detached)
+    write_report(scratch / f'{label}.process-io.json', report)
+
+
+def qualify(scratch):
+    qualify_writer(scratch, 'known-direct')
+    qualify_writer(scratch, 'known-write', detached=True)
+    # The supervisor owns the orphan after the control meter releases it.
+    # Normal measurements always enable subreaping in the measured meter.
+    set_subreaper(True)
+    try:
+        result = subprocess.run([sys.executable, '-I', HELPER, 'orphan-control', str(scratch)])
+        reap_descendants(CONTROL_TIMEOUT)
+        control = scratch / 'known-orphan.process-io.json'
+        if result.returncode != 2 or not control.exists() or json.loads(control.read_text())['measurement'] != 'UNKNOWN':
+            raise UnknownMeasurement('subreaper-disabled control did not refuse an observed orphan write')
+    finally:
+        stop_descendants()
+
+
+def trace_calls(trace):
+    pending = {}
+    with trace.open(encoding='utf-8') as lines:
+        for number, line in enumerate(lines, 1):
+            match = re.fullmatch(r'\s*(\d+)\s+(.+)\n', line)
+            if not match:
+                raise UnknownMeasurement(f'unreadable strace record at line {number}')
+            pid, event = int(match[1]), match[2]
+            finished = re.fullmatch(r'\+\+\+ (exited with \d+|killed by SIG[A-Z0-9]+(?: \(core dumped\))?) \+\+\+', event)
+            if finished:
+                if pid in pending:
+                    raise UnknownMeasurement(f'incomplete strace syscall for PID {pid}')
+                yield pid, 'exit', '', finished[1]
+                continue
+            if event.startswith('--- ') and event.endswith(' ---'):
+                continue
+            resumed = re.fullmatch(r'<\.\.\. (\w+) resumed>(.*)', event)
+            if resumed:
+                start = pending.pop(pid, '')
+                if not start.startswith(f'{resumed[1]}('):
+                    raise UnknownMeasurement(f'unmatched resumed strace syscall for PID {pid}')
+                event = start + resumed[2]
+            if event.endswith(' <unfinished ...>') and pid not in pending:
+                pending[pid] = event.removesuffix(' <unfinished ...>')
+                continue
+            call = re.fullmatch(r'(\w+)\((.*)\)\s+= (.+)', event)
+            if not call or pid in pending or call[1] not in TRACE_CALLS:
+                raise UnknownMeasurement(f'unreadable strace syscall at line {number}')
+            yield pid, call[1], call[2], call[3]
+    if pending:
+        raise UnknownMeasurement('strace ended with unfinished syscalls')
+
+
+def sqlite_shm(path, state):
+    try:
+        parts = Path(path).relative_to(state).parts
+    except ValueError:
+        return False
+    if len(parts) == 1:
+        return re.fullmatch(r'(?:codegraph|overlay-[0-9a-f]{64})\.db-shm', parts[0]) is not None
+    if len(parts) == 2:
+        return re.fullmatch(r'\.overlay-[A-Za-z0-9]{6}', parts[0]) is not None and parts[1] == 'overlay.db-shm'
+    if len(parts) == 3:
+        return (re.fullmatch(r'\.overlay-[A-Za-z0-9]{6}', parts[0]) is not None
+                and re.fullmatch(r'\.(?:replay|patch|dependency)-[A-Za-z0-9]{6}', parts[1]) is not None
+                and parts[2] in ('stage.db-shm', 'extracted.db-shm', 'first-overlay.db-shm'))
+    return False
+
+
+def protection_writes(protection):
+    flags = set(protection.split('|'))
+    if not flags <= {'PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'PROT_SEM'}:
+        raise UnknownMeasurement('unclassified mapping protection flags in strace')
+    return 'PROT_WRITE' in flags
+
+
+def shared_mapping(args, result, page_size):
+    _, length, protection, flags, fd_and_offset = args.split(', ', 4)
+    writable = protection_writes(protection)
+    flags = set(flags.split('|'))
+    if 'MAP_ANONYMOUS' in flags or 'MAP_PRIVATE' in flags:
+        return None
+    if not flags & {'MAP_SHARED', 'MAP_SHARED_VALIDATE'} or flags & {'MAP_GROWSDOWN', 'MAP_HUGETLB'}:
+        raise UnknownMeasurement('unclassified file mapping flags in strace')
+    descriptor, _, offset = fd_and_offset.rpartition(', ')
+    decoded = re.fullmatch(r'\d+<(.+)>', descriptor)
+    if not decoded:
+        raise UnknownMeasurement('strace did not identify a shared mapping backing file')
+    path = decoded[1]
+    if path == 'anon_inode:[io_uring]':
+        return None  # A kernel ring has no backing file to dirty.
+    if not path.startswith('/'):
+        raise UnknownMeasurement('strace did not identify a shared mapping backing file')
+    start, length = int(result, 16), int(length)
+    end = start + ((length + page_size - 1) // page_size) * page_size
+    return dict(start=start, end=end, path=path, length=length, offset=int(offset, 0), writable_at_mmap=writable)
+
+
+def audit_sigchld(args):
+    if not args.startswith('SIGCHLD, ') or args.startswith('SIGCHLD, NULL, '):
+        return
+    action = re.match(r'SIGCHLD, \{sa_handler=([^,]+), sa_mask=[^,]+, '
+                      r'sa_flags=([^,}]+)(?:, sa_restorer=[^}]+)?\}, ', args)
+    if not action:
+        raise UnknownMeasurement('strace could not decode an installed SIGCHLD action')
+    handler, flags = action.groups()
+    if handler in ('SIG_IGN', '0x1') or 'SA_NOCLDWAIT' in flags.split('|'):
+        raise UnknownMeasurement('strace saw an auto-reaping SIGCHLD disposition')
+    if not re.fullmatch(r'0|SA_\w+(?:\|SA_\w+)*', flags):
+        raise UnknownMeasurement('strace could not classify installed SIGCHLD flags')
+
+
+def mapping_allowance(trace, report, state):
+    starts, exits = {}, {}
+    seen, executed, mapped = set(), set(), set()
+    mappings, upgrades, remaps = [], [], []
+    page_size = os.sysconf('SC_PAGE_SIZE')
+    for pid, call, args, result in trace_calls(trace):
+        seen.add(pid)
+        if call == 'exit':
+            if pid in exits:
+                raise UnknownMeasurement('strace reported a reused PID')
+            exits[pid] = result
+        elif call in FORK_CALLS and result.isdecimal():
+            if int(result) in starts:
+                raise UnknownMeasurement('strace reported a reused PID')
+            starts[int(result)] = pid
+        elif call in ('execve', 'execveat') and result == '0':
+            executed.add(pid)
+        elif call == 'rt_sigaction' and result == '0':
+            audit_sigchld(args)
+        elif call == 'mmap' and not result.startswith('-1 '):
+            mapped.add(pid)
+            mapping = shared_mapping(args, result, page_size)
+            if mapping is not None:
+                mappings.append(dict(pid=pid, **mapping))
+        elif call in ('mprotect', 'pkey_mprotect'):
+            # Linux can change some VMAs before returning an error for the rest.
+            address, length, prot, *_ = args.split(', ')
+            if protection_writes(prot):
+                upgrades.append((int(address, 16) if address != 'NULL' else 0, int(length)))
+        elif call == 'mremap':
+            address, length, _, flags, *_ = args.split(', ')
+            # Failed fixed moves can partially move multiple ranges on Linux.
+            if flags == '0' and result.startswith('-1 '):
+                continue
+            remaps.append((int(address, 16), max(1, int(length))))
+        elif call in ('remap_file_pages', 'shmat') and not result.startswith('-1 '):
+            raise UnknownMeasurement(f'unclassified {call} in strace')
+
+    meter, child = report['meter_pid'], report['child_pid']
+    if (starts.get(child) != meter or not {meter, child} <= executed or child not in mapped
+            or set(exits) != seen or seen != {meter, *starts} or not set(starts.values()) <= seen
+            or len(starts) <= report['reaped']
+            or exits[meter] != 'exited with 0' or exits[child] != f"exited with {report['status']}"):
+        raise UnknownMeasurement('strace did not cover the meter, measured command and all traced descendants')
+
+    # Retain shared ranges across the entire trace. Forks inherit them and threads
+    # share them. An ambiguous reuse of an address can cause a refusal, never an
+    # uncharged upgrade. No descendant can move such a range outside the audit.
+    charged = []
+    for mapping in mappings:
+        start, end = mapping['start'], mapping['end']
+        if any(addr < end and start < addr + length for addr, length in remaps):
+            raise UnknownMeasurement('strace saw mremap overlapping a shared file mapping')
+        writable = mapping['writable_at_mmap']
+        if not writable and not any(addr < end and start < addr + length for addr, length in upgrades):
+            continue
+        if (not sqlite_shm(mapping['path'], state) or mapping['length'] != SHM_BYTES
+                or end - start != SHM_BYTES or mapping['offset'] % SHM_BYTES != 0):
+            raise UnknownMeasurement('unclassified writable shared file mapping in strace (see private trace)')
+        charged.append(dict(mapping, write_source='mmap' if writable else 'protection upgrade'))
+    return dict(mapping_allowance=len(charged) * SHM_BYTES, writable_shared_mappings=charged)
+
+
+def trace_measurement(receipt, trace, command, *, timeout=INIT_TIMEOUT):
+    trace.touch(mode=0o600, exist_ok=False)
+    diagnostics = trace.with_suffix('.strace.stderr')
+    cli_stderr = trace.with_suffix('.cli.stderr')
+    set_subreaper(True)
+    syscalls = ','.join(TRACE_CALLS)
+    outer_timeout = timeout + min(DESCENDANT_TIMEOUT, timeout) + CLEANUP_TIMEOUT + TRACER_GRACE
+    # Regular files keep a stuck tracee from holding the caller's output pipes open.
+    with tempfile.TemporaryFile(dir=trace.parent) as stdout, open(
+            diagnostics, 'xb', opener=lambda name, flags: os.open(name, flags, 0o600)) as tracer_stderr:
+        try:
+            tracer = subprocess.Popen(['strace', '-f', '-q', '--kill-on-exit', '-yy', '-s', '0',
+                                       '-e', f'trace={syscalls}', '-o', str(trace), '--',
+                                       sys.executable, '-I', HELPER, 'traced-meter',
+                                       str(receipt), str(cli_stderr), str(timeout), *command],
+                                      stdin=subprocess.DEVNULL, stdout=stdout, stderr=tracer_stderr,
+                                      start_new_session=True)
+        except FileNotFoundError as exc:
+            raise UnknownMeasurement('strace is required to account for writable file mappings') from exc
+        try:
+            status = tracer.wait(timeout=outer_timeout)
+        except subprocess.TimeoutExpired as exc:
+            # The tracer remains unreaped, so its new process group ID is still owned.
+            try:
+                os.killpg(tracer.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            # An uninterruptible task can keep SIGKILL pending beyond this reap deadline.
+            stop_descendants()
+            raise UnknownMeasurement('strace exceeded the measurement deadline') from exc
+        try:
+            os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            pass
+        else:
+            stop_descendants()
+            raise UnknownMeasurement('strace exited with descendants outside the completed trace')
+        if os.fstat(tracer_stderr.fileno()).st_size:
+            raise UnknownMeasurement('strace emitted diagnostics (see private tracer log)')
+        stdout.seek(0)
+        shutil.copyfileobj(stdout, sys.stdout.buffer)
+    with cli_stderr.open('rb') as stream:
+        shutil.copyfileobj(stream, sys.stderr.buffer)
+    if status != 0:
+        return status
+    report = json.loads(receipt.read_text())
+    state = (Path.cwd() / os.environ.get('CODEGRAPH_DIR', '.codegraph')).resolve()
+    report.update(mapping_allowance(trace, report, state))
+    report['measurement'] = 'measured'
+    updated = receipt.with_suffix('.pending')
+    write_report(updated, report)
+    updated.replace(receipt)
+    return 0
+
+
+def main(mode, *args):
+    if mode == 'qualify':
+        qualify(Path(args[0]))
+    elif mode == 'orphan-control':
+        qualify_writer(Path(args[0]), 'known-orphan', detached=True, orphan=True)
+        print('UNKNOWN: c-r3 orphan wrote 96 MiB outside the meter after the original group exited', file=sys.stderr)
+        return 2
+    elif mode == 'known-writer':
+        marker, gate, kind = args
+        run_known_writer(Path(marker), Path(gate), kind == 'detached')
+    elif mode == 'trace':
+        receipt, trace, *command = args
+        return trace_measurement(Path(receipt), Path(trace), command)
+    elif mode in ('meter', 'traced-meter'):
+        receipt, *command = args
+        timeout = INIT_TIMEOUT
+        if mode == 'traced-meter':
+            cli_stderr, timeout, *command = command
+            with open(cli_stderr, 'xb', opener=lambda name, flags: os.open(name, flags, 0o600)) as log:
+                os.dup2(log.fileno(), sys.stderr.fileno())
+            timeout = float(timeout)
+        report = measure(command, timeout=timeout)
+        write_report(Path(receipt), dict(report, measurement='UNKNOWN'))
+    else:
+        raise UnknownMeasurement('unknown process I/O measurement mode')
+    return 0
 
 
 if __name__ == '__main__':
     try:
-        receipt, *argv = sys.argv[1:]
-        report = measure(argv)
-        with open(receipt, 'x') as stream:
-            json.dump(report, stream)
+        sys.exit(main(*sys.argv[1:]))
     except (UnknownMeasurement, KeyError, OSError, ValueError) as exc:
         print(f'UNKNOWN: c-r3 process I/O measurement: {exc}', file=sys.stderr)
         sys.exit(2)
