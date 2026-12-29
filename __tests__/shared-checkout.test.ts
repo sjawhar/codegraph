@@ -335,10 +335,10 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
       "export function useIt() { return parseToken('x') + generated(); }",
     ].join('\n'));
     fs.writeFileSync(path.join(source, 'definition.ts'), 'export function parseToken(s: string) { return s; }\n');
-    const external = path.join(tmp, 'external.ts');
-    fs.writeFileSync(external, 'export function beforeLink() { return 1; }\n');
-    fs.symlinkSync(external, path.join(source, 'linked.ts'));
-    git('add', '.gitignore', 'tsconfig.json', 'package.json', 'caller.ts', 'definition.ts', 'linked.ts');
+    const linkTarget = 'z-link-target.txt';
+    fs.writeFileSync(path.join(source, linkTarget), 'export function beforeLink() { return 1; }\n');
+    fs.symlinkSync(linkTarget, path.join(source, 'linked.ts'));
+    git('add', '.gitignore', 'tsconfig.json', 'package.json', 'caller.ts', 'definition.ts', 'linked.ts', linkTarget);
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Fixture');
     fs.writeFileSync(path.join(config, 'shared.json'), JSON.stringify({
       store, repositories: [{ repo, defaultBranch: 'main', sourceClone: source }],
@@ -470,11 +470,18 @@ fs.renameSync = (from, to) => {
     expect(refusedInit.stdout + refusedInit.stderr).toContain(reason);
     const linked = path.join(tmp, 'linked');
     git('worktree', 'add', '--detach', linked, 'HEAD');
+    const external = path.join(tmp, 'external.ts');
     fs.writeFileSync(external, 'export function afterLink() { return 2; }\n');
+    fs.unlinkSync(path.join(linked, linkTarget));
+    fs.symlinkSync(external, path.join(linked, linkTarget));
+    git('-C', linked, 'add', linkTarget);
+    git('-C', linked, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+      'commit', '-m', 'Redirect the linked source outside the checkout');
+    expect(git('-C', linked, 'diff', '--name-only', 'HEAD^', 'HEAD').trim()).toBe(linkTarget);
     expect(git('-C', linked, 'status', '--porcelain')).toBe('');
     const changedTarget = run(linked, 'init', '--yes');
     expect(changedTarget.status, changedTarget.stdout + changedTarget.stderr).toBe(1);
-    expect(changedTarget.stdout + changedTarget.stderr).toContain('needs-rebase');
+    expect(changedTarget.stdout + changedTarget.stderr).toContain('needs-rebase: Checkout input differs from the base: linked.ts');
     expect(fs.existsSync(path.join(linked, '.codegraph'))).toBe(false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
