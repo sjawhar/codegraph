@@ -13,7 +13,7 @@ import { terminateOnceStarted, workerStarted } from '../worker-teardown';
 import { finalizeFileFacts, type FileExtractionFacts } from './file-facts';
 
 /** One file's complete store payload (pre-filtered — see storeFileBundle). */
-export type StoreBundle = FileExtractionFacts;
+export interface StoreBundle extends FileExtractionFacts {}
 
 /**
  * A kernel deferred-decode payload: the file's raw table buffers plus the

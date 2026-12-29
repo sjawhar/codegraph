@@ -4,18 +4,18 @@
 // Extract each release/codegraph-linux-x64.tar.gz into a different directory.
 // Set before and after to their respective extracted codegraph-linux-x64 roots.
 // From the candidate checkout:
-//   "$after/node" scripts/benchmarks/large-files/compare-fresh-index.mjs "$before/bin/codegraph" "$after/bin/codegraph"
-// Add --wasm to exercise WebAssembly extraction. Built dist/bin/codegraph.js paths also work.
+//   "$after/node" scripts/benchmarks/large-files/compare-fresh-index.mjs "$before" "$after"
+// Add --wasm to exercise WebAssembly extraction.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const [beforePath, afterPath, mode, extra] = process.argv.slice(2);
 if (!beforePath || !afterPath || (mode !== undefined && mode !== '--wasm') || extra !== undefined) {
-  console.error('usage: compare-fresh-index.mjs <baseline CLI> <candidate CLI> [--wasm]');
+  console.error('usage: compare-fresh-index.mjs <baseline bundle dir> <candidate bundle dir> [--wasm]');
   process.exit(2);
 }
 
@@ -23,34 +23,22 @@ function sameFile(a, b) {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
-const before = realpathSync(beforePath);
-const after = realpathSync(afterPath);
-const beforeStat = statSync(before, { bigint: true });
-const afterStat = statSync(after, { bigint: true });
-assert(beforeStat.isFile() && afterStat.isFile(), 'pass two launcher files');
-assert(!sameFile(beforeStat, afterStat), 'baseline and candidate refer to the same launcher file');
-function cliEntryPoint(cli) {
-  return cli.endsWith('.js') ? cli : join(dirname(cli), '..', 'lib', 'dist', 'bin', 'codegraph.js');
-}
-const beforeEntry = cliEntryPoint(before);
-const afterEntry = cliEntryPoint(after);
-assert.notEqual(beforeEntry, afterEntry, 'baseline and candidate share the same bundle directory');
-
-function resolveEntryPoint(path) {
-  const identity = statSync(path, { bigint: true, throwIfNoEntry: false });
-  if (!identity) return undefined;
-  assert(identity.isFile(), `bundle entry point is not a file: ${path}`);
-  return { path: realpathSync(path), identity };
+function resolveBundle(path) {
+  const root = realpathSync(path);
+  assert(statSync(root).isDirectory(), `expected an extracted Linux x64 bundle directory: ${path}`);
+  const node = realpathSync(join(root, 'node'));
+  const entry = realpathSync(join(root, 'lib', 'dist', 'bin', 'codegraph.js'));
+  const identity = statSync(entry, { bigint: true });
+  assert(statSync(node).isFile() && identity.isFile(), `bundle runtime and CLI entry must be files: ${root}`);
+  return { node, entry, identity };
 }
 
-const beforeResolved = resolveEntryPoint(beforeEntry);
-const afterResolved = resolveEntryPoint(afterEntry);
-if (beforeResolved && afterResolved) {
-  assert(
-    beforeResolved.path !== afterResolved.path && !sameFile(beforeResolved.identity, afterResolved.identity),
-    'baseline and candidate share the same bundle entry point'
-  );
-}
+const before = resolveBundle(beforePath);
+const after = resolveBundle(afterPath);
+assert(
+  before.entry !== after.entry && !sameFile(before.identity, after.identity),
+  'baseline and candidate share the same bundle entry point'
+);
 const wasm = mode === '--wasm';
 
 const scratch = mkdtempSync(join(tmpdir(), 'codegraph-fresh-index-'));
@@ -134,12 +122,15 @@ function fixtureCallEdge(graphText) {
   return calls[0];
 }
 
-function capture(cli, name, expectCall) {
+function capture(bundle, name, expectCall) {
   function invoke(args, childEnv = env) {
     const label = `${name} ${args.join(' ')}`;
-    return cli.endsWith('.js')
-      ? run(process.execPath, ['--liftoff-only', '--disable-warning=ExperimentalWarning', cli, ...args], label, childEnv)
-      : run(cli, args, label, childEnv);
+    return run(
+      bundle.node,
+      ['--liftoff-only', '--disable-warning=ExperimentalWarning', '--max-semi-space-size=16', bundle.entry, ...args],
+      label,
+      childEnv
+    );
   }
   const init = invoke(['init', '--yes', '--local-only'], { ...env, CODEGRAPH_SYNTH_TIMINGS: '1' });
   writeFileSync(join(scratch, `${name}.init.stderr`), init.stderr);
@@ -151,7 +142,7 @@ function capture(cli, name, expectCall) {
   const expectedNative = wasm ? 0 : bundles;
   assert.equal(nativeBundles, expectedNative, `${name} init expected ${expectedNative} native bundles, observed ${nativeBundles}`);
   console.log(`${name} init: ${bundles} bundles, ${nativeBundles} native`);
-  const graph = run(process.execPath, [dumpGraph, join(indexDir, 'codegraph.db')], name).stdout;
+  const graph = run(process.execPath, [dumpGraph, join(indexDir, 'codegraph.db'), '--stable-files'], name).stdout;
   const graphText = graph.toString();
   for (const table of ['files', 'nodes', 'edges', 'refs']) {
     assert.match(graphText, new RegExp(`^== ${table} \\([1-9][0-9]*\\)$`, 'm'), `${name} returned no ${table}`);
@@ -180,8 +171,8 @@ function capture(cli, name, expectCall) {
   return { graph, graphText, callEdge, answers };
 }
 
-function assertSameGraph(a, b) {
-  assert(a.equals(b), 'fresh graphs differ');
+function sameGraph(a, b) {
+  return a.equals(b);
 }
 
 function checkEdgeOnlyControl(baseline, candidate) {
@@ -196,10 +187,7 @@ function checkEdgeOnlyControl(baseline, candidate) {
 
   const control = Buffer.from(lines.join('\n'));
   writeFileSync(join(scratch, 'edge-only-control.graph'), control);
-  assert.throws(() => assertSameGraph(baseline.graph, control), {
-    code: 'ERR_ASSERTION',
-    message: 'fresh graphs differ',
-  }, 'whole-graph comparison accepted the edge-only control');
+  assert(!sameGraph(baseline.graph, control), 'whole-graph comparison accepted the edge-only control');
   console.log('Negative control: whole-graph comparison detected one removed call edge');
 }
 
@@ -215,7 +203,7 @@ capture(before, 'missing-call', false);
 capture(after, 'after-missing-call', false);
 writeFileSync(callerPath, caller);
 console.log('Negative control: both the graph and callers detected the removed call');
-assertSameGraph(baseline.graph, candidate.graph);
+assert(sameGraph(baseline.graph, candidate.graph), 'fresh graphs differ');
 checkEdgeOnlyControl(baseline, candidate);
 for (const [i, args] of reads.entries()) {
   assert(sameAnswer(baseline.answers[i], candidate.answers[i]), `read output differs: ${args.join(' ')}`);

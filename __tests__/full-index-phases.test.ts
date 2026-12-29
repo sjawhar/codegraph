@@ -6,9 +6,10 @@ import { CodeGraph, type IndexOptions } from '../src';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { ExtractionOrchestrator } from '../src/extraction';
+import { KERNEL_ABI_VERSION, META, META_SIZE, NODE, NODE_ROW_SIZE, NONE, REF, REF_ROW_SIZE } from '../src/extraction/kernel/layout';
 import type * as StoreWriterModule from '../src/extraction/store-writer';
 import { ReferenceResolver } from '../src/resolution';
-import type { FileRecord, Node, UnresolvedReference } from '../src/types';
+import { EDGE_KINDS, NODE_KINDS, type FileRecord, type Node, type UnresolvedReference } from '../src/types';
 
 function writeProject(root: string): void {
   writeFileSync(join(root, 'callee.ts'), 'export function greet() { return 42; }\n');
@@ -129,4 +130,61 @@ it('keeps the compiled store bundle helper and its explicit reference defaults',
 
   expect(bundle.file).toBe(file);
   expect(bundle.refs).toEqual([{ ...reference, filePath: 'input.js', language: 'javascript' }]);
+});
+
+it('stores native references with the worker message path and language', async () => {
+  const { StoreWriter } = require('../dist/extraction/store-writer.js') as typeof StoreWriterModule;
+  const root = mkdtempSync(join(tmpdir(), 'codegraph-native-store-'));
+  const filePath = getDatabasePath(root);
+  let db: DatabaseConnection | undefined;
+  let writer: InstanceType<typeof StoreWriter> | undefined;
+  try {
+    db = DatabaseConnection.initialize(filePath);
+    writer = new StoreWriter(require.resolve('../dist/extraction/store-worker.js'), filePath, false);
+    await writer.ready();
+
+    const arena = Buffer.from('callergreet');
+    const meta = Buffer.alloc(META_SIZE);
+    meta.writeUInt8(KERNEL_ABI_VERSION, META.version);
+    meta.writeUInt32LE(1, META.nodeCount);
+    meta.writeUInt32LE(1, META.refCount);
+    meta.writeUInt32LE(arena.length, META.arenaLen);
+    meta.writeUInt32LE(NONE, META.errorsOff);
+    const nodes = Buffer.alloc(NODE_ROW_SIZE);
+    nodes.writeUInt8(NODE_KINDS.indexOf('function'), NODE.kind);
+    for (const name of [NODE.name, NODE.qualifiedName, NODE.id]) nodes.writeUInt32LE(6, name + 4);
+    for (const field of [NODE.docstring, NODE.signature, NODE.decorators, NODE.typeParameters, NODE.returnType, NODE.extraJson]) {
+      nodes.writeUInt32LE(NONE, field);
+    }
+    const refs = Buffer.alloc(REF_ROW_SIZE);
+    refs.writeUInt8(EDGE_KINDS.indexOf('calls'), REF.kind);
+    refs.writeUInt32LE(6, REF.referenceName);
+    refs.writeUInt32LE(5, REF.referenceName + 4);
+    refs.writeUInt32LE(NONE, REF.candidates);
+
+    writer.send({
+      kernel: true,
+      filePath: 'input.js',
+      language: 'javascript',
+      buffers: { meta, nodes, edges: Buffer.alloc(0), refs, arena },
+      file: {
+        path: 'stored.ts',
+        language: 'typescript',
+        contentHash: 'fixture-hash',
+        size: 24,
+        modifiedAt: 0,
+        indexedAt: 0,
+        nodeCount: 1,
+      },
+    });
+    await writer.drain();
+
+    expect(db.getDb().prepare('SELECT reference_name, file_path, language FROM unresolved_refs').all()).toEqual([
+      { reference_name: 'greet', file_path: 'input.js', language: 'javascript' },
+    ]);
+  } finally {
+    await writer?.close();
+    db?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
