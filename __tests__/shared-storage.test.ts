@@ -277,3 +277,68 @@ test('shared explore ranking seeks dominant-file endpoints by their physical ind
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('shared ambient declaration checks seek incident edges without materializing graph views', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-ambient-'));
+  const basePath = path.join(dir, 'base.db');
+  const base = DatabaseConnection.initialize(basePath);
+  const overlay = DatabaseConnection.initialize(path.join(dir, 'overlay.db'));
+  try {
+    const insertNode = `INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line,
+      end_line, start_column, end_column, updated_at) VALUES (?, ?, ?, ?, ?, 'typescript', 1, 1, 0, 1, 0)`;
+    const donor = base.getDb();
+    const basal = donor.prepare(insertNode);
+    for (const [id, kind, file] of [
+      ['ambient', 'interface', 'ambient.ts'], ['signature', 'method', 'ambient.ts'],
+      ['masked', 'type_alias', 'masked.ts'], ['used', 'type_alias', 'used.ts'],
+      ['exterior', 'type_alias', 'exterior.ts'], ['owner', 'interface', 'owner.ts'],
+      ['unowned', 'method', 'owner.ts'], ['caller', 'function', 'caller.ts'],
+      ['masked-source', 'function', 'masked-source.ts'], ['node-mask', 'type_alias', 'node-mask.ts'],
+      ['behaviour', 'interface', 'behaviour.ts'],
+    ] as const) basal.run(id, kind, id, id, file);
+    donor.exec(`INSERT INTO edges(source, target, kind) VALUES
+      ('ambient', 'signature', 'contains'), ('owner', 'unowned', 'contains'),
+      ('caller', 'signature', 'calls'), ('caller', 'masked', 'references'),
+      ('caller', 'used', 'references'), ('behaviour', 'behaviour', 'calls'),
+      ('masked-source', 'node-mask', 'references')`);
+    donor.pragma('journal_mode = DELETE');
+
+    const db = overlay.getDb();
+    initializeMasks(db);
+    new QueryBuilder(db).setMetadata('shared_differences', '3');
+    const local = db.prepare(insertNode);
+    local.run('local-caller', 'function', 'local-caller', 'local-caller', 'local-caller.ts');
+    local.run('local-owner', 'interface', 'local-owner', 'local-owner', 'local.ts');
+    local.run('local-signature', 'property', 'local-signature', 'local-signature', 'local.ts');
+    attachBase(db, basePath);
+    db.exec(`PRAGMA foreign_keys = OFF;
+      INSERT INTO main.mask_node VALUES ('masked-source');
+      INSERT INTO main.mask_edge SELECT id FROM base.edges WHERE target IN ('masked', 'unowned');
+      INSERT INTO main.edges(source, target, kind) VALUES
+        ('local-owner', 'local-signature', 'contains'), ('local-caller', 'exterior', 'references'),
+        ('caller', 'local-signature', 'references');`);
+
+    const plans: string[] = [];
+    const prepare = db.prepare.bind(db);
+    db.prepare = (sql: string) => {
+      const statement = prepare(sql);
+      return { ...statement, all: (...params: unknown[]) => {
+        plans.push(...prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row => row.detail));
+        return statement.all(...params);
+      } };
+    };
+    try {
+      const queries = new QueryBuilder(db, true);
+      expect([...queries.getAmbientDeclarationPathsAmong([
+        'ambient.ts', 'masked.ts', 'used.ts', 'exterior.ts', 'owner.ts', 'behaviour.ts', 'local.ts', 'node-mask.ts', 'missing.ts',
+      ])].sort()).toEqual(['ambient.ts', 'local.ts', 'masked.ts', 'node-mask.ts']);
+      expect(plans.join('\n')).toMatch(/SEARCH .+idx_edges_target_kind/);
+      expect(plans.join('\n')).toMatch(/SEARCH .+idx_edges_(?:source_kind|identity)/);
+      expect(plans.join('\n')).not.toMatch(/MATERIALIZE (?:ce|e|n|owner|s|t|edges|nodes)\b|USING AUTOMATIC\b|SCAN (?:e|s|main\.edges)\b/);
+    } finally { db.prepare = prepare; }
+  } finally {
+    overlay.close();
+    base.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

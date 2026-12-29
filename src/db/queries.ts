@@ -76,6 +76,31 @@ const FOLDER_SPECIFIERS: readonly string[] = (() => {
 /** A name a member reference's receiver can be: not a file's name, nor a `module:` key. */
 const RECEIVER_NAME = /^[A-Za-z_$][\w$]*$/;
 
+/** Test an incident edge without joining two compound graph views. */
+function ambientEdgeExists(
+  shared: boolean, endpoint: 'source' | 'target', nodeId: string, edgeFilter: string, sourceFilter?: string,
+): string {
+  const source = (table: string, visible = '') =>
+    `EXISTS (SELECT 1 FROM ${table} s WHERE s.id = e.source AND ${sourceFilter}${visible})`;
+  const seek = (table: string, filters: string[]) =>
+    `EXISTS (SELECT 1 FROM ${table} e WHERE e.${endpoint} = ${nodeId}${filters.map(filter => ` AND ${filter}`).join('')})`;
+  const filters = edgeFilter ? [edgeFilter] : [];
+  if (!shared) return seek('edges', sourceFilter ? [...filters, source('nodes')] : filters);
+
+  // A correlated endpoint predicate can stay outside the UNION view.
+  // Constrain it on the tables that hold each adjacency index.
+  const local = seek('main.edges', sourceFilter ? [...filters, `(${source('main.nodes')} OR
+    ${source('base.nodes', ' AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = s.id)')})`] : filters);
+  const base = seek('base.edges', [
+    ...filters,
+    'NOT EXISTS (SELECT 1 FROM main.mask_edge m WHERE m.base_id = e.id)',
+    'NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.source)',
+    'NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.target)',
+    ...(sourceFilter ? [source('base.nodes')] : []),
+  ]);
+  return `(${local} OR ${base})`;
+}
+
 /**
  * A SQL predicate: is the node aliased `alias` a member an INTERFACE declares?
  *
@@ -89,10 +114,8 @@ const RECEIVER_NAME = /^[A-Za-z_$][\w$]*$/;
  * Seeks `idx_edges_target_kind`, so it costs a key lookup per row rather than a
  * join over the whole edge table.
  */
-const IS_INTERFACE_MEMBER = (alias: string): string => `EXISTS (
-  SELECT 1 FROM edges ce JOIN nodes owner ON owner.id = ce.source
-   WHERE ce.target = ${alias}.id AND ce.kind = 'contains' AND owner.kind = 'interface'
-)`;
+const isInterfaceMember = (shared: boolean, alias: string): string =>
+  ambientEdgeExists(shared, 'target', `${alias}.id`, "e.kind = 'contains'", "s.kind = 'interface'");
 
 /**
  * A SQL predicate: is the reference name in `column` written through one of
@@ -4786,7 +4809,7 @@ export class QueryBuilder {
         .prepare(`
           SELECT n.file_path AS file_path,
                  SUM(CASE WHEN n.kind NOT IN ('file','import','export','parameter')
-                           AND NOT ${IS_INTERFACE_MEMBER('n')}
+                           AND NOT ${isInterfaceMember(this.shared, 'n')}
                           THEN 1 ELSE 0 END) AS declared,
                  SUM(CASE WHEN n.kind IN ('interface','type_alias','enum','enum_member','namespace')
                           THEN 1 ELSE 0 END) AS typeDeclared
@@ -4813,18 +4836,18 @@ export class QueryBuilder {
       // so an edge attributed to one is not evidence about this file.
       disqualify(`
         SELECT DISTINCT n.file_path AS file_path
-        FROM edges e JOIN nodes n ON n.id = e.source
-        WHERE e.kind IN ('calls','instantiates') AND n.file_path IN ($IN$)
-          AND NOT ${IS_INTERFACE_MEMBER('n')}
+        FROM nodes n
+        WHERE n.file_path IN ($IN$) AND NOT ${isInterfaceMember(this.shared, 'n')}
+          AND ${ambientEdgeExists(this.shared, 'source', 'n.id', "e.kind IN ('calls','instantiates')")}
       `);
       // (4) something outside the file depends on it — but a call that lands on
       // an interface's own signature is a use of the API, not a dependency on
       // this file's structure. The edges aimed at the interface still count.
       disqualify(`
         SELECT DISTINCT t.file_path AS file_path
-        FROM edges e JOIN nodes t ON t.id = e.target JOIN nodes s ON s.id = e.source
-        WHERE t.file_path IN ($IN$) AND s.file_path <> t.file_path
-          AND NOT ${IS_INTERFACE_MEMBER('t')}
+        FROM nodes t
+        WHERE t.file_path IN ($IN$) AND NOT ${isInterfaceMember(this.shared, 't')}
+          AND ${ambientEdgeExists(this.shared, 'target', 't.id', '', 's.file_path <> t.file_path')}
       `);
       for (const path of candidates) found.add(path);
     }
