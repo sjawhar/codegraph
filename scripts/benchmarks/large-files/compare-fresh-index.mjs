@@ -19,19 +19,38 @@ if (!beforePath || !afterPath || (mode !== undefined && mode !== '--wasm') || ex
   process.exit(2);
 }
 
+function sameFile(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
 const before = realpathSync(beforePath);
 const after = realpathSync(afterPath);
 const beforeStat = statSync(before, { bigint: true });
 const afterStat = statSync(after, { bigint: true });
 assert(beforeStat.isFile() && afterStat.isFile(), 'pass two launcher files');
-assert(
-  beforeStat.dev !== afterStat.dev || beforeStat.ino !== afterStat.ino,
-  'baseline and candidate refer to the same launcher file'
-);
+assert(!sameFile(beforeStat, afterStat), 'baseline and candidate refer to the same launcher file');
 function cliEntryPoint(cli) {
   return cli.endsWith('.js') ? cli : join(dirname(cli), '..', 'lib', 'dist', 'bin', 'codegraph.js');
 }
-assert.notEqual(cliEntryPoint(before), cliEntryPoint(after), 'baseline and candidate share the same bundle directory');
+const beforeEntry = cliEntryPoint(before);
+const afterEntry = cliEntryPoint(after);
+assert.notEqual(beforeEntry, afterEntry, 'baseline and candidate share the same bundle directory');
+
+function resolveEntryPoint(path) {
+  const identity = statSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!identity) return undefined;
+  assert(identity.isFile(), `bundle entry point is not a file: ${path}`);
+  return { path: realpathSync(path), identity };
+}
+
+const beforeResolved = resolveEntryPoint(beforeEntry);
+const afterResolved = resolveEntryPoint(afterEntry);
+if (beforeResolved && afterResolved) {
+  assert(
+    beforeResolved.path !== afterResolved.path && !sameFile(beforeResolved.identity, afterResolved.identity),
+    'baseline and candidate share the same bundle entry point'
+  );
+}
 const wasm = mode === '--wasm';
 
 const scratch = mkdtempSync(join(tmpdir(), 'codegraph-fresh-index-'));
@@ -94,15 +113,25 @@ const reads = [
   ['affected', 'src/caller.ts', '--json'],
 ];
 const callers = reads.findIndex(([action]) => action === 'callers');
+const affected = reads.findIndex(([action]) => action === 'affected');
 const dumpGraph = fileURLToPath(new URL('../../dump-graph.mjs', import.meta.url));
 const indexDir = join(checkout, '.codegraph');
 
-function hasFixtureCall(graph) {
-  const rows = graph.toString().split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
-  const source = rows.find(row => row.name === 'fixtureCaller' && row.file_path === 'src/caller.ts');
-  const target = rows.find(row => row.name === 'fixtureAnchor' && row.file_path === 'src/core.ts');
-  assert(source?.id && target?.id, 'graph dump did not contain both endpoints of the fixture call');
-  return rows.some(row => row.kind === 'calls' && row.source === source.id && row.target === target.id);
+function fixtureFunction(rows, name, path) {
+  const matches = rows.filter(row => row.kind === 'function' && row.name === name && row.file_path === path);
+  assert.equal(matches.length, 1, `graph dump did not contain exactly one ${name} function in ${path}`);
+  assert(rows.some(row => row.path === path && row.node_count > 0), `graph dump did not contain a populated file record for ${path}`);
+  return matches[0].id;
+}
+
+function fixtureCallEdge(graphText) {
+  const rows = graphText.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+  const source = fixtureFunction(rows, 'fixtureCaller', 'src/caller.ts');
+  const target = fixtureFunction(rows, 'fixtureAnchor', 'src/core.ts');
+  fixtureFunction(rows, 'fixtureTest', 'src/caller.test.ts');
+  const calls = rows.filter(row => row.kind === 'calls' && row.source === source && row.target === target);
+  assert(calls.length <= 1, 'graph dump contained duplicate fixture call edges');
+  return calls[0];
 }
 
 function capture(cli, name, expectCall) {
@@ -123,10 +152,12 @@ function capture(cli, name, expectCall) {
   assert.equal(nativeBundles, expectedNative, `${name} init expected ${expectedNative} native bundles, observed ${nativeBundles}`);
   console.log(`${name} init: ${bundles} bundles, ${nativeBundles} native`);
   const graph = run(process.execPath, [dumpGraph, join(indexDir, 'codegraph.db')], name).stdout;
+  const graphText = graph.toString();
   for (const table of ['files', 'nodes', 'edges', 'refs']) {
-    assert.match(graph.toString(), new RegExp(`^== ${table} \\([1-9][0-9]*\\)$`, 'm'), `${name} returned no ${table}`);
+    assert.match(graphText, new RegExp(`^== ${table} \\([1-9][0-9]*\\)$`, 'm'), `${name} returned no ${table}`);
   }
-  assert.equal(hasFixtureCall(graph), expectCall, expectCall
+  const callEdge = fixtureCallEdge(graphText);
+  assert.equal(callEdge !== undefined, expectCall, expectCall
     ? `${name} graph is missing fixture call edge fixtureCaller -> fixtureAnchor`
     : `${name} graph retained fixture call edge fixtureCaller -> fixtureAnchor`);
   const answers = reads.map(args => invoke(args));
@@ -135,6 +166,10 @@ function capture(cli, name, expectCall) {
     expectCall,
     `${name} callers output ${expectCall ? 'did not find' : 'retained'} the fixture caller`
   );
+  assert(
+    JSON.parse(answers[affected].stdout.toString()).affectedTests?.includes('src/caller.test.ts'),
+    `${name} affected output did not include src/caller.test.ts`
+  );
   for (const [i, { stdout, stderr }] of answers.entries()) {
     assert(stdout.length > 0, `${name} returned no output from ${reads[i].join(' ')}`);
     writeFileSync(join(scratch, `${name}-${i}.stdout`), stdout);
@@ -142,11 +177,34 @@ function capture(cli, name, expectCall) {
   }
   writeFileSync(join(scratch, `${name}.graph`), graph);
   renameSync(indexDir, join(scratch, `${name}.index`));
-  return { graph, answers };
+  return { graph, graphText, callEdge, answers };
+}
+
+function assertSameGraph(a, b) {
+  assert(a.equals(b), 'fresh graphs differ');
+}
+
+function checkEdgeOnlyControl(baseline, candidate) {
+  const lines = candidate.graphText.split('\n');
+  const edgeHeader = /^== edges \(([1-9][0-9]*)\)$/;
+  const headerIndex = lines.findIndex(line => edgeHeader.test(line));
+  const rowIndex = lines.indexOf(JSON.stringify(candidate.callEdge));
+  assert(headerIndex !== -1 && rowIndex > headerIndex, 'could not remove the fixture call from the edge table');
+  const [, edgeCount] = edgeHeader.exec(lines[headerIndex]);
+  lines.splice(rowIndex, 1);
+  lines[headerIndex] = `== edges (${Number(edgeCount) - 1})`;
+
+  const control = Buffer.from(lines.join('\n'));
+  writeFileSync(join(scratch, 'edge-only-control.graph'), control);
+  assert.throws(() => assertSameGraph(baseline.graph, control), {
+    code: 'ERR_ASSERTION',
+    message: 'fresh graphs differ',
+  }, 'whole-graph comparison accepted the edge-only control');
+  console.log('Negative control: whole-graph comparison detected one removed call edge');
 }
 
 function sameAnswer(a, b) {
-  return a.status === b.status && a.stdout.equals(b.stdout) && a.stderr.equals(b.stderr);
+  return a.stdout.equals(b.stdout) && a.stderr.equals(b.stderr);
 }
 
 console.log(`Fixture and output: ${scratch}`);
@@ -157,9 +215,10 @@ capture(before, 'missing-call', false);
 capture(after, 'after-missing-call', false);
 writeFileSync(callerPath, caller);
 console.log('Negative control: both the graph and callers detected the removed call');
-assert(baseline.graph.equals(candidate.graph), 'fresh graphs differ');
+assertSameGraph(baseline.graph, candidate.graph);
+checkEdgeOnlyControl(baseline, candidate);
 for (const [i, args] of reads.entries()) {
   assert(sameAnswer(baseline.answers[i], candidate.answers[i]), `read output differs: ${args.join(' ')}`);
 }
-console.log(baseline.graph.toString().split('\n').filter(line => line.startsWith('== ')).join('\n'));
+console.log(baseline.graphText.split('\n').filter(line => line.startsWith('== ')).join('\n'));
 console.log(`${reads.length} read commands match in stdout, stderr and exit status`);

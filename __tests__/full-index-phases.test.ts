@@ -6,7 +6,9 @@ import { CodeGraph, type IndexOptions } from '../src';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { ExtractionOrchestrator } from '../src/extraction';
+import type * as StoreWriterModule from '../src/extraction/store-writer';
 import { ReferenceResolver } from '../src/resolution';
+import type { FileRecord, Node, UnresolvedReference } from '../src/types';
 
 function writeProject(root: string): void {
   writeFileSync(join(root, 'callee.ts'), 'export function greet() { return 42; }\n');
@@ -82,4 +84,49 @@ it('looks up the progress handler again for each resolution event', async () => 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it('keeps the compiled store bundle helper and its explicit reference defaults', () => {
+  const { finalizeStoreBundle } = require('../dist/extraction/store-writer.js') as typeof StoreWriterModule;
+  const file: FileRecord = {
+    path: 'stored.ts',
+    contentHash: 'fixture',
+    language: 'typescript',
+    size: 24,
+    modifiedAt: 0,
+    indexedAt: 0,
+    nodeCount: 1,
+    get generated(): boolean {
+      throw new Error('finalizeStoreBundle accessed an unrelated file property');
+    },
+  };
+  const node: Node = {
+    id: 'caller',
+    kind: 'function',
+    name: 'caller',
+    qualifiedName: 'caller',
+    filePath: 'input.js',
+    language: 'javascript',
+    startLine: 1,
+    endLine: 1,
+    startColumn: 0,
+    endColumn: 24,
+  };
+  const reference: UnresolvedReference = {
+    fromNodeId: 'caller',
+    referenceName: 'greet',
+    referenceKind: 'calls',
+    line: 1,
+    column: 14,
+  };
+
+  const bundle = finalizeStoreBundle(
+    { nodes: [node], edges: [], unresolvedReferences: [reference] },
+    'input.js',
+    'javascript',
+    file
+  );
+
+  expect(bundle.file).toBe(file);
+  expect(bundle.refs).toEqual([{ ...reference, filePath: 'input.js', language: 'javascript' }]);
 });

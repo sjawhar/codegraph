@@ -794,7 +794,7 @@ export class CodeGraph {
           // block the writer; a run that never starts one stays in the fast
           // mode until the finally — sequential resolution has no readers.
           let walForPool = false;
-          const beforePool = fastInit ? (): void => {
+          const enableWalBeforeResolverPool = fastInit ? (): void => {
             if (walForPool) return;
             walForPool = true;
             try {
@@ -823,15 +823,19 @@ export class CodeGraph {
 
           await this.resolver.resolveFullIndex(
             (progress) => options.onProgress?.(progress),
-            (onResolution, onLinking) => this.resolveReferencesBatched(
-              onResolution,
-              onLinking,
-              // Looked up on each call: on a fresh index the valve only comes up with the pool.
-              walValve || beforePool ? () => walValve?.backpressure() ?? null : undefined,
-              true,
-              true,
-              beforePool
-            ),
+            (onResolution, onLinking) => {
+              const waitForActiveWalCheckpoint = walValve || enableWalBeforeResolverPool
+                ? () => walValve?.backpressure() ?? null
+                : undefined;
+              return this.resolveReferencesBatched(
+                onResolution,
+                onLinking,
+                waitForActiveWalCheckpoint,
+                true,
+                true,
+                enableWalBeforeResolverPool
+              );
+            },
             () => { this.lastSynthesisAt = Date.now(); }
           );
         }

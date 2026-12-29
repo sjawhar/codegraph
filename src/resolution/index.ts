@@ -3106,7 +3106,7 @@ export class ReferenceResolver {
   }
 
   /**
-   * Resolve the stored extraction after its writes have landed. Framework
+   * Resolve the stored extraction after its writes commit. Framework
    * finalization and import resolution can still read project files.
    */
   async resolveFullIndex(
@@ -3117,8 +3117,6 @@ export class ReferenceResolver {
     ) => Promise<ResolutionResult>,
     afterBatchedResolution?: () => void
   ): Promise<void> {
-    // Frameworks such as the Swift–Objective-C bridge detect themselves from
-    // indexed files that were absent when the resolver first opened.
     const tReinit = Date.now();
     this.initialize();
     // Cross-file finalization (e.g. NestJS RouterModule prefixes) must finish
@@ -3136,8 +3134,6 @@ export class ReferenceResolver {
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
     afterBatchedResolution?.();
 
-    // Deferred lookups need the conformance and inheritance edges written by
-    // the batched pass (#750, #808). Parameter flow also needs persisted calls.
     const tChained = Date.now();
     await this.resolveChainedCallsViaConformance();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);

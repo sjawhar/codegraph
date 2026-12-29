@@ -38,8 +38,7 @@ export function finalizeStoreBundle(
   language: Language,
   file: FileRecord
 ): StoreBundle {
-  const facts = finalizeFileFacts(result, { ...file, path: filePath, language });
-  return { ...facts, file };
+  return finalizeFileFacts(result, file, { path: filePath, language });
 }
 
 export class StoreWriter {
