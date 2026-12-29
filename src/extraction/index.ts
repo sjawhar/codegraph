@@ -801,6 +801,7 @@ function collectIncludedFiles(
   exclude: Ignore | null,
   roots: string[],
   overrides: Record<string, Language>,
+  mayIncludeDirectory: (relativeDirectory: string) => boolean,
   onIncomplete?: IncompleteScan,
 ): Set<string> {
   const out = new Set<string>();
@@ -809,7 +810,7 @@ function collectIncludedFiles(
   const includedFile = (rel: string): boolean =>
     !defaults.ignores(rel) && include.ignores(rel) && !exclude?.ignores(rel) && isSourceFile(rel, overrides, rootDir);
   const excludedDirectory = (rel: string): boolean =>
-    inCodeGraphDataDirectory(rel) || defaults.ignores(rel) || !!exclude?.ignores(rel);
+    !mayIncludeDirectory(rel) || inCodeGraphDataDirectory(rel) || defaults.ignores(rel) || !!exclude?.ignores(rel);
 
   const consider = (abs: string, rel: string, isDir: boolean): void => {
     if (isDir) {
@@ -883,14 +884,17 @@ function collectIncludedFilesForRoot(
   const patterns = loadIncludePatterns(rootDir);
   if (patterns.length === 0) return new Set();
   const roots = includeStaticRoots(patterns);
-  const searchRoots = onIncomplete ? includeSearchRoots(patterns, null) : [];
+  const searchRoots = includeSearchRoots(patterns, null);
+  const mayIncludeDirectory = (rel: string): boolean => {
+    const directory = rel.toUpperCase();
+    return searchRoots.some((root) => directory.startsWith(root) || root.startsWith(directory));
+  };
   const report = onIncomplete && ((rel: string) => {
-    // The walker starts above exact file includes. An unreadable sibling need
-    // not make that scan incomplete, while an unreadable ancestor still can.
-    const directory = rel === '.' ? '' : rel.toUpperCase() + '/';
-    if (searchRoots.some((root) => directory.startsWith(root) || root.startsWith(directory))) onIncomplete(rel);
+    if (mayIncludeDirectory(rel === '.' ? '' : rel + '/')) onIncomplete(rel);
   });
-  return collectIncludedFiles(rootDir, ignore().add(patterns), exclude, roots, loadExtensionOverrides(rootDir), report);
+  return collectIncludedFiles(
+    rootDir, ignore().add(patterns), exclude, roots, loadExtensionOverrides(rootDir), mayIncludeDirectory, report,
+  );
 }
 
 /**
