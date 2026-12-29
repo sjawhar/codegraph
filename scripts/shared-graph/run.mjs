@@ -232,7 +232,7 @@ export async function runHarness(deps) {
   const index = (args, target, label, io, snapshotDir) => {
     const trace = join(scratch, `${label}.parse`);
     writeFileSync(trace, '', { flag: 'wx' });
-    const opts = { ...target, env: { ...target.env, CODEGRAPH_TRACE_PARSE: trace } };
+    const opts = { ...target, env: { ...target.env, CODEGRAPH_TRACE_PARSE: trace, CODEGRAPH_TRACE_PARSE_COMPLETE: '1' } };
     if (snapshotDir) {
       mkdirSync(snapshotDir);
       opts.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS = snapshotDir;

@@ -112,6 +112,67 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     expect(runCodegraph(['files'], tempDir).stdout).toContain('view.twig');
   });
 
+  it('attests the final parser trace for both parsed and unchanged runs', () => {
+    const first = path.join(tempDir, 'initial.parse');
+    const next = path.join(tempDir, 'unchanged.parse');
+    const initial = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
+      CODEGRAPH_TRACE_PARSE: first,
+      CODEGRAPH_TRACE_PARSE_COMPLETE: '1',
+    });
+    expect(initial.status, initial.stdout + initial.stderr).toBe(0);
+    expect(fs.readFileSync(first, 'utf8')).toBe('a.ts\n\0codegraph-parse-complete 5\n');
+
+    const unchanged = runCodegraph(['sync', '--quiet'], tempDir, {
+      CODEGRAPH_TRACE_PARSE: next,
+      CODEGRAPH_TRACE_PARSE_COMPLETE: '1',
+    });
+    expect(unchanged.status, unchanged.stdout + unchanged.stderr).toBe(0);
+    expect(fs.readFileSync(next, 'utf8')).toBe('\0codegraph-parse-complete 0\n');
+  });
+
+  it('leaves the trace unattested when a worker record is lost before completion', () => {
+    const checkout = path.join(tempDir, 'checkout');
+    fs.mkdirSync(checkout);
+    fs.renameSync(path.join(tempDir, 'a.ts'), path.join(checkout, 'a.ts'));
+    const trace = path.join(tempDir, 'init.parse');
+    const worker = path.join(tempDir, 'worker-id');
+    const lost = path.join(tempDir, 'lost-record');
+    const preload = path.join(tempDir, 'prefooter.cjs');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const { threadId } = require('node:worker_threads');
+const { ATTEST_TEST_WORKER, ATTEST_TEST_LOST, CODEGRAPH_TRACE_PARSE } = process.env;
+const append = fs.appendFileSync;
+fs.appendFileSync = function (file, data, ...args) {
+  if (file === CODEGRAPH_TRACE_PARSE && data === 'a.ts\\n') {
+    fs.writeFileSync(ATTEST_TEST_WORKER, String(threadId), { flag: 'wx' });
+  }
+  return append.call(this, file, data, ...args);
+};
+const stat = fs.statSync;
+fs.statSync = function (file, ...args) {
+  if (file === CODEGRAPH_TRACE_PARSE && fs.existsSync(ATTEST_TEST_WORKER)) {
+    fs.writeFileSync(ATTEST_TEST_LOST, fs.readFileSync(file), { flag: 'wx' });
+    fs.truncateSync(file, 0);
+  }
+  return stat.call(this, file, ...args);
+};
+`);
+    const result = runCodegraph(['init', '--yes', '--local-only'], checkout, {
+      CODEGRAPH_TRACE_PARSE: trace,
+      CODEGRAPH_TRACE_PARSE_COMPLETE: '1',
+      CODEGRAPH_PARSE_WORKERS: '1',
+      ATTEST_TEST_WORKER: worker,
+      ATTEST_TEST_LOST: lost,
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(Number(fs.readFileSync(worker, 'utf8'))).toBeGreaterThan(0);
+    expect(fs.readFileSync(lost, 'utf8')).toBe('a.ts\n');
+    expect(result.stderr).toContain('CODEGRAPH_TRACE_PARSE is incomplete: Expected 5 parser trace bytes, found 0');
+    expect(fs.readFileSync(trace, 'utf8')).toBe('');
+  });
+
   it('traces framework-only inputs but not tracked files that no framework parses', () => {
     fs.writeFileSync(path.join(tempDir, 'composer.json'), '{"name":"drupal/fixture"}');
     fs.writeFileSync(path.join(tempDir, 'pom.xml'), '<project><artifactId>spring-boot</artifactId></project>');

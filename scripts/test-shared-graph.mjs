@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import { run } from './shared-graph/command.mjs';
+import { parsePaths } from './shared-graph/parse-trace.mjs';
 import { runHarness } from './shared-graph/run.mjs';
 import { runWithDelay } from './shared-graph/timed-control.mjs';
 
@@ -100,17 +101,6 @@ function allocated(path, options) {
   const bytes = /^([1-9]\d*)\s/.exec(output)?.[1];
   assert(bytes, `UNKNOWN: du did not report positive allocated bytes for ${path}`);
   return Number(bytes);
-}
-
-function parsePaths(file, checkout) {
-  const contents = readFileSync(file, 'utf8');
-  assert(!contents || contents.endsWith('\n'), `UNKNOWN: incomplete parser trace ${file}`);
-  if (!contents) return [];
-  return contents.slice(0, -1).split('\n').map((record) => {
-    const path = decodeURIComponent(record);
-    assert(path && existsSync(resolve(checkout, path)), `UNKNOWN: parser trace did not name a checkout file: ${record}`);
-    return resolve(checkout, path);
-  });
 }
 
 function readStatus(cli, opts, checkout, label) {

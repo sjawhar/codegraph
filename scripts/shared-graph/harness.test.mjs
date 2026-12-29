@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { run } from './command.mjs';
 import { fileDifferences, fullScenario } from './fixtures.mjs';
+import { parsePaths } from './parse-trace.mjs';
 import * as performanceChecks from './performance.mjs';
 import { checkExtraWrite, processIOMeasurement, requireWriteLimit } from './process-io.mjs';
 import { checkOrigins } from './rows.mjs';
@@ -97,6 +98,45 @@ test('full combined acceptance without delegated I/O points to the two runnable 
   assert.ifError(result.error);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /combined full acceptance requires --cgroup-parent.*--part graph.*--part init --control/);
+});
+
+for (const prefix of ['', 'expected.ts\n']) {
+  test(`c-r3 rejects ${prefix ? 'a whole-record prefix' : 'an unqualified empty parser trace'}`, t => {
+    const scratch = mkdtempSync(join(tmpdir(), 'codegraph-parse-trace-'));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    writeFileSync(join(scratch, 'expected.ts'), 'export const expected = true;\n');
+    const trace = join(scratch, 'init.parse');
+    writeFileSync(trace, prefix);
+    assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: incomplete parser trace/);
+  });
+}
+
+test('c-r3 checks the parser footer byte count and accepts an attested empty trace', t => {
+  const scratch = mkdtempSync(join(tmpdir(), 'codegraph-parse-footer-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const trace = join(scratch, 'init.parse');
+  const expected = 'café.ts';
+  const unexpected = 'other.ts';
+  writeFileSync(join(scratch, expected), '');
+  writeFileSync(join(scratch, unexpected), '');
+  writeFileSync(trace, '\0codegraph-parse-complete 0\n');
+  assert.deepEqual(parsePaths(trace, scratch), []);
+
+  const records = `${expected}\n${unexpected}\n`;
+  const footer = `\0codegraph-parse-complete ${Buffer.byteLength(records)}\n`;
+  writeFileSync(trace, records + footer);
+  assert.deepEqual(parsePaths(trace, scratch), [join(scratch, expected), join(scratch, unexpected)]);
+  writeFileSync(trace, `${expected}\n` + footer);
+  assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: incomplete parser trace/);
+  writeFileSync(trace, records + footer.slice(0, -1));
+  assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: incomplete parser trace/);
+  writeFileSync(trace, records + footer + `${unexpected}\n`);
+  assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: incomplete parser trace/);
+
+  writeFileSync(join(scratch, '\ufffd.ts'), '');
+  const malformed = Buffer.from([0xf0, 0x90, 0x80, 0x2e, 0x74, 0x73, 0x0a]);
+  writeFileSync(trace, Buffer.concat([malformed, Buffer.from(`\0codegraph-parse-complete ${malformed.length}\n`)]));
+  assert.throws(() => parsePaths(trace, scratch), /UNKNOWN: invalid parser trace text/);
 });
 
 function processIOFixture(t) {
@@ -336,6 +376,103 @@ with open(sys.argv[1], 'r+b') as f:
       }
     });
 }
+
+test('c-r3 refuses a writable mmap2 replacement before a fixed remap',
+  { skip: process.platform !== 'linux' || process.arch !== 'x64' }, t => {
+    const { scratch, target, meter } = processIOFixture(t);
+    const mapped = join(scratch, 'unexpected.db');
+    writeFileSync(mapped, Buffer.alloc(4096));
+    const writer = `
+import ctypes, mmap, sys
+libc = ctypes.CDLL(None)
+libc.mmap.restype = libc.mremap.restype = ctypes.c_void_p
+libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long)
+libc.mremap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p)
+
+# x86-64 function (address, fd) calling i386 mmap2 through int 0x80.
+# Keep the mapping below 2 GiB so the compatibility address fits in ebx.
+code = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+code.write(bytes.fromhex(
+    '53 55 89fb 89f7 '  # save rbx/rbp; ebx = address; edi = fd
+    'b900100000 ba03000000 be11000000 31ed '  # length, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, offset
+    'b8c0000000 cd80 5d 5b c3'  # mmap2, restore registers, return
+))
+compat_mmap = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int)(ctypes.addressof(ctypes.c_char.from_buffer(code)))
+failed = ctypes.c_void_p(-1).value
+with open(sys.argv[1], 'r+b') as f:
+    addr = libc.mmap(None, 4096, mmap.PROT_READ, mmap.MAP_SHARED | 0x40, f.fileno(), 0)  # MAP_32BIT
+    assert addr != failed and 0 < addr < 2**31
+    if sys.argv[2] == 'compat':
+        assert compat_mmap(addr, f.fileno()) == addr
+    dest = libc.mmap(None, 4096, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
+    assert dest != failed and dest != addr
+    assert libc.mremap(addr, 4096, 4096, 3, dest) == dest  # MREMAP_MAYMOVE | MREMAP_FIXED
+`;
+    const measure = mode => meter.measure(mode, 'python3', ['-I', '-c', writer, mapped, mode], target);
+    const native = measure('native');
+    assert.equal(native.writes, native.wchar);
+    let failure;
+    try {
+      measure('compat');
+    } catch (error) {
+      failure = error;
+    }
+    const receipt = JSON.parse(readFileSync(join(scratch, 'compat.process-io.json'), 'utf8'));
+    assert.equal(receipt.status, 0, 'compatibility mmap2 and fixed remap must both succeed in the tracee');
+    const trace = readFileSync(join(scratch, 'compat.strace'), 'utf8');
+    assert.match(trace, /mremap\(.*MREMAP_FIXED.*\)\s+= 0x/);
+    assert.match(failure?.message ?? `measurement succeeded with ${receipt.mapping_allowance} mapping bytes`,
+      /UNKNOWN: .*strace saw a syscall personality change; compatibility calls are not accounted for/);
+    assert.match(trace, /\[ Process PID=\d+ runs in 32 bit mode\. \]/);
+    assert.equal(receipt.measurement, 'UNKNOWN');
+  });
+
+test('c-r3 refuses a trace with no syscall personality evidence',
+  { skip: process.platform !== 'linux' || process.arch !== 'x64' }, t => {
+    const { scratch, target, meter } = processIOFixture(t);
+    const withoutPersonality = wrapStrace(scratch, target, `
+    log.write_text(''.join(line for line in log.read_text().splitlines(keepends=True) if ' runs in ' not in line))
+`);
+    const args = ['-I', '-c', 'pass'];
+    assert.equal(meter.measure('personality-control', 'python3', args, target).status, 0);
+    assert.throws(() => meter.measure('missing-personality', 'python3', args, withoutPersonality),
+      /UNKNOWN: .*strace did not prove syscall personality coverage/);
+    const receipt = JSON.parse(readFileSync(join(scratch, 'missing-personality.process-io.json'), 'utf8'));
+    assert.equal(receipt.status, 0);
+    assert.equal(receipt.measurement, 'UNKNOWN');
+  });
+
+test('c-r3 refuses a personality qualification recorded after the fork began',
+  { skip: process.platform !== 'linux' || process.arch !== 'x64' }, t => {
+    const { scratch, target, meter } = processIOFixture(t);
+    const latePersonality = wrapStrace(scratch, target, `
+    lines = log.read_text().splitlines(keepends=True)
+    notices = [line for line in lines if ' runs in ' in line]
+    assert len(notices) == 2
+    lines = [line for line in lines if line not in notices]
+    parent = notices[0].split()[0]
+    calls = ('vfork(', 'clone(', 'clone3(', 'fork(')
+    start = next(i for i, line in enumerate(lines) if line.split(maxsplit=1)[0] == parent
+                 and line.split(maxsplit=1)[1].startswith(calls)
+                 and ('<unfinished ...>' in line or line.split()[-1].isdecimal()))
+    call = lines[start].split(maxsplit=1)[1].split('(')[0]
+    if '<unfinished ...>' in lines[start]:
+        end = next(i for i in range(start + 1, len(lines)) if lines[i].split(maxsplit=1)[0] == parent
+                   and f'<... {call} resumed>' in lines[i])
+        lines[end:end] = notices
+    else:
+        # Preserve the same entry and successful result if strace printed them together.
+        entry, _, result = lines[start].rpartition(')')
+        lines[start:start+1] = [entry + ' <unfinished ...>\\n', *notices,
+                               f'{parent} <... {call} resumed>) {result.lstrip()}']
+    log.write_text(''.join(lines))
+`);
+    assert.throws(() => meter.measure('late-personality', 'python3', ['-I', '-c', 'pass'], latePersonality),
+      /UNKNOWN: .*strace did not prove syscall personality coverage before the first fork/);
+    const receipt = JSON.parse(readFileSync(join(scratch, 'late-personality.process-io.json'), 'utf8'));
+    assert.equal(receipt.status, 0);
+    assert.equal(receipt.measurement, 'UNKNOWN');
+  });
 
 test('c-r3 measures SQLite growth with the production mmap window', { skip: process.platform !== 'linux' }, t => {
   const { scratch, target, meter } = processIOFixture(t);

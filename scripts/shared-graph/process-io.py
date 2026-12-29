@@ -1,6 +1,7 @@
 import ctypes
 from dataclasses import dataclass, replace
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -26,6 +27,7 @@ FORK_CALLS = ('clone', 'clone3', 'fork', 'vfork')
 MAPPING_CALLS = ('mmap', 'mprotect', 'pkey_mprotect', 'munmap', 'mremap')
 TRACE_CALLS = (*FORK_CALLS, 'execve', 'execveat', *MAPPING_CALLS,
                'remap_file_pages', 'shmat', 'rt_sigaction')
+PERSONALITY_PROBE = ('32 bit', '64 bit')
 
 
 class UnknownMeasurement(Exception):
@@ -206,6 +208,17 @@ def qualify(scratch):
         stop_descendants()
 
 
+def exercise_syscall_personality():
+    if os.uname().machine != 'x86_64' or ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise UnknownMeasurement('no syscall personality control for this runtime')
+    with mmap.mmap(-1, mmap.PAGESIZE, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC) as code:
+        # i386 getpid via int 0x80, followed by a native syscall from os.getpid.
+        code.write(bytes.fromhex('b814000000 cd80 c3'))
+        address = ctypes.addressof(ctypes.c_char.from_buffer(code))
+        if ctypes.CFUNCTYPE(ctypes.c_int)(address)() != os.getpid():
+            raise UnknownMeasurement('could not exercise the compatibility syscall personality')
+
+
 def trace_calls(trace):
     pending = {}
     with trace.open(encoding='utf-8') as lines:
@@ -214,6 +227,10 @@ def trace_calls(trace):
             if not match:
                 raise UnknownMeasurement(f'unreadable strace record at line {number}')
             pid, event = int(match[1]), match[2]
+            personality = re.fullmatch(rf'\[ Process PID={pid} runs in (.+) mode\. \]', event)
+            if personality:
+                yield number, number, pid, 'personality', '', personality[1]
+                continue
             began = number
             finished = re.fullmatch(r'\+\+\+ (exited with \d+|killed by SIG[A-Z0-9]+(?: \(core dumped\))?) \+\+\+', event)
             if finished:
@@ -450,16 +467,26 @@ def audit_mappings(timeline, state, meter):
 
 
 def mapping_allowance(trace, report, state):
+    meter, child = report['meter_pid'], report['child_pid']
+    personalities = []
+    last_personality = 0
     starts, exits = {}, {}
     seen, executed, mapped = set(), set(), set()
     timeline = []
     for began, ended, pid, call, args, result in trace_calls(trace):
         seen.add(pid)
-        if call == 'exit':
+        if call == 'personality':
+            if pid != meter or starts or len(personalities) >= len(PERSONALITY_PROBE):
+                raise UnknownMeasurement('strace saw a syscall personality change; compatibility calls are not accounted for')
+            personalities.append(result)
+            last_personality = ended
+        elif call == 'exit':
             if pid in exits:
                 raise UnknownMeasurement('strace reported a reused PID')
             exits[pid] = result
         elif call in FORK_CALLS and result.isdecimal():
+            if last_personality >= began:
+                raise UnknownMeasurement('strace did not prove syscall personality coverage before the first fork')
             if int(result) in starts:
                 raise UnknownMeasurement('strace reported a reused PID')
             starts[int(result)] = pid
@@ -480,7 +507,8 @@ def mapping_allowance(trace, report, state):
         elif call in ('remap_file_pages', 'shmat') and not result.startswith('-1 '):
             raise UnknownMeasurement(f'unclassified {call} in strace')
 
-    meter, child = report['meter_pid'], report['child_pid']
+    if tuple(personalities) != PERSONALITY_PROBE:
+        raise UnknownMeasurement('strace did not prove syscall personality coverage')
     if (starts.get(child) != meter or not {meter, child} <= executed or child not in mapped
             or set(exits) != seen or seen != {meter, *starts} or not set(starts.values()) <= seen
             or len(starts) <= report['reaped']
@@ -501,7 +529,9 @@ def trace_measurement(receipt, trace, command, *, timeout=INIT_TIMEOUT):
     with tempfile.TemporaryFile(dir=trace.parent) as stdout, open(
             diagnostics, 'xb', opener=lambda name, flags: os.open(name, flags, 0o600)) as tracer_stderr:
         try:
-            tracer = subprocess.Popen(['strace', '-f', '-q', '--kill-on-exit', '-yy', '-s', '0',
+            # Keep personality notices: the syscall selector covers native calls.
+            # A tracee changing ABI makes the measurement unknown.
+            tracer = subprocess.Popen(['strace', '-f', '--quiet=attach', '--kill-on-exit', '-yy', '-s', '0',
                                        '-e', f'trace={syscalls}', '-o', str(trace), '--',
                                        sys.executable, '-I', HELPER, 'traced-meter',
                                        str(receipt), str(cli_stderr), str(timeout), *command],
@@ -566,6 +596,7 @@ def main(mode, *args):
             with open(cli_stderr, 'xb', opener=lambda name, flags: os.open(name, flags, 0o600)) as log:
                 os.dup2(log.fileno(), sys.stderr.fileno())
             timeout = float(timeout)
+            exercise_syscall_personality()
         report = measure(command, timeout=timeout)
         write_report(Path(receipt), dict(report, measurement='UNKNOWN'))
     else:

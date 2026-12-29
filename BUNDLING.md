@@ -51,3 +51,10 @@ Percent signs and line breaks in a path are percent-encoded. Clear the file
 before a new measurement if you only want that run's entries.
 If a trace write fails, CodeGraph reports the incomplete trace on standard
 error and continues indexing. Do not use that trace to count parses.
+
+For a single CLI measurement, start with an empty file and also set
+`CODEGRAPH_TRACE_PARSE_COMPLETE=1`. After an indexing action returns, CodeGraph
+compares the trace size with the bytes the parser threads recorded and appends
+a final record only when they agree. The record starts with a NUL byte, followed
+by `codegraph-parse-complete <bytes>` and a newline. Require the record and verify
+the byte count before reading the paths. A complete trace can have zero parser entries.

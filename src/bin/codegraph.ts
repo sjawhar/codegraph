@@ -61,6 +61,7 @@ import { ansiColorsEnabled } from '../ui/color';
 
 import { buildNode25BlockBanner, buildNodeTooOldBanner, MIN_NODE_MAJOR } from './node-version-check';
 import { installFatalHandlers } from './fatal-handler';
+import { completeParseTrace, startParseTrace } from '../extraction/parse-trace';
 import { relaunchWithWasmRuntimeFlagsIfNeeded } from '../extraction/wasm-runtime-flags';
 import { installCommandSupervision, watchParent } from './command-supervision';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
@@ -261,6 +262,10 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
     /* telemetry must never break the CLI */
   }
 });
+if (process.env.CODEGRAPH_TRACE_PARSE_COMPLETE === '1') {
+  program.hook('preAction', startParseTrace);
+  program.hook('postAction', completeParseTrace);
+}
 
 // =============================================================================
 // Helper Functions

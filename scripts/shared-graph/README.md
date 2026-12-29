@@ -91,7 +91,7 @@ historical control uses upstream 1.6.4 to reproduce the 24 missing edges and
 
 Use `--part graph` in a Job without a delegated control group. For the
 separate startup and write check, install the matching sealed generation and
-its newest pointer into a private store. The Linux process meter needs
+its newest pointer into a private store. The Linux x86-64 process meter needs
 Python 3.9 or later and `strace` with `--kill-on-exit` support. The runner must
 permit tracing child processes and let the meter read `/proc/self/io`.
 
@@ -109,6 +109,11 @@ Compare only a receipt with `measurement` set to `measured`. The 64 MiB limit
 uses the increase in `wchar` plus `mapping_allowance`, which adds 32 KiB for each
 accepted writable SQLite write-ahead log shared-memory mapping. The receipt
 lists those mappings in `writable_shared_mappings`.
+
+The meter runs a harmless compatibility syscall before launching the command.
+Each trace must record the meter switching to 32-bit mode and back to 64-bit
+mode. Missing qualification or any other syscall personality change makes the
+measurement `UNKNOWN`.
 
 The detached 96 MiB writer must be counted. An init with an extra 65 MiB write
 must exceed the limit. If the meter returns `UNKNOWN`, inspect the private
