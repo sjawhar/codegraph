@@ -126,9 +126,9 @@ and its registration is removed. The collector also keeps the newest and a
 recently registered generation, then deletes the registered one after expiry.
 In the negative control, a preload bypasses the exclusive lock attempt for the
 paused reader's lease. The collector deletes the older base and the read fails.
-The same job kills an update as the database moves to staging, at the checkpoint,
-and during publication. It checks which generations are visible and retries
-from the same parent.
+The same check kills and retries during snapshot, extraction reuse, resolution,
+database staging, checkpoint, and publication. A separate update with a busy
+checkpoint must leave only the parent installed.
 
 ```sh
 "$bundle/node" scripts/test-shared-graph.mjs \
@@ -189,13 +189,41 @@ store after the trial overlay has opened on the old generation.
 
 Reuse the predecessor `make-cluster-job.cjs` template and pipe its JSON through
 `cluster-job.cjs`. Stage `codegraph-linux-x64.tar.gz` and exact-head
-`harness.tgz` (the two harness script paths). Use the private build bucket
-prefix `in/infra/6812-t3-HEAD8` for `parity`, `update-chain`, `update-controls`,
-`update-smoke` and `lease-probe`. The `graph`, `measure-first` and `performance`
-modes use `in/infra/6812-t2b-HEAD8`.
+`harness.tgz` (the two harness script paths) under the input prefix for the run.
 
-For full-tree jobs, stage `TARGET.git.tgz` with the required history in a
-private bare clone named `TARGET.git`. Stage `TARGET.scenario.json` for `graph`,
+For full Agent Infrastructure jobs (`update-chain`, `parity`, `graph`,
+`performance` and `measure-first`), get the numeric GitHub repository ID from
+an authenticated `gh api repos/theorem-labs/agent-infra --jq '.id'` lookup.
+Record that lookup for the archived repository and pass its ID as `repository_id`.
+Choose a distinct `run_id` per job so each job has its own result keys. Use a
+letter or digit first, followed by letters, digits, hyphens or underscores.
+The renderer checks both exact prefixes, with the same run ID and a trailing
+slash on each, and sets the pod's service account to `codegraph-bases-acceptance`.
+The worker uses that ID in the builder configuration and checks it in the
+sealed manifest.
+
+```sh
+node "$predecessor_job_generator" agent-infra "$session" parity "$head" "$sha256" \
+  | node scripts/shared-graph/cluster-job.cjs agent-infra "$mode" "$head" "$sha256" "$scratch_gib" \
+    --service-account codegraph-bases-acceptance \
+    --repository-id "$repository_id" \
+    --input "gs://theorem-codegraph-source/acceptance/$run_id/" \
+    --output "gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/repositories/$repository_id/$run_id/" \
+  > "$job_file"
+```
+
+Legion jobs and the synthetic modes (`lease-probe`, `update-smoke` and
+`update-controls` for either target) use the account from the template and the
+positional command below. They use `gs://theorem-build-io/in/infra/6812-t3-HEAD8/`
+for `parity`, `update-chain` and the synthetic modes, and
+`gs://theorem-build-io/in/infra/6812-t2b-HEAD8/` for `graph`, `measure-first` and
+`performance`. Their results go under the corresponding `out/infra/` run prefix
+in the same bucket, followed by `TARGET-MODE/`. Synthetic modes stage only the
+release and harness archives. Full Legion modes stage Legion repository
+inputs.
+
+For full-tree jobs, pack the bare clone named `TARGET.git` as `TARGET.git.tgz`,
+including the required history. Stage `TARGET.scenario.json` for `graph`,
 `parity` and `update-chain`. Use the verified `stock-1.6.7.tgz` for `graph`,
 `parity` and the timing modes. Agent Infrastructure `graph` and `parity` also
 use `stock-1.6.4.tgz`. The stock archives' top-level folders must match their
@@ -206,13 +234,25 @@ checksum before staging.
 node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" \
   | node scripts/shared-graph/cluster-job.cjs "$target" "$mode" "$head" "$sha256" "$scratch_gib" \
   > "$job_file"
-kubectl -n builds create --dry-run=server -f "$job_file" -o jsonpath='{.spec.managedBy}'
 ```
 
-Use an identified `builds` manager context. Size full-tree volumes for source
-objects, installed generations, fresh indexes, phase snapshots and temporary
-write-ahead logs. Submit if the server dry run returns
-`kueue.x-k8s.io/multikueue` and the selected build class can finish the mode
-within its admitted deadline. `kubectl -n builds create -f "$job_file"` starts
-the run. The job writes the log, observations and any phase databases to the
-private output prefix.
+Satisfy the acceptance deadline receipt requirement before live cluster use.
+For full Agent Infrastructure runs, use the protected prefixes after their
+bucket and service-account grants are deployed. Read results by exact object
+key with `gcloud storage cat` from a build job running as
+`codegraph-bases-acceptance`.
+
+Size full-tree volumes for source objects, installed generations, fresh
+indexes, phase snapshots and temporary write-ahead logs. With `manager_context`
+set to the build manager, check server admission.
+
+```sh
+kubectl --context "$manager_context" -n builds create --dry-run=server \
+  -f "$job_file" -o jsonpath='{.spec.managedBy}'
+```
+
+If the dry run returns `kueue.x-k8s.io/multikueue` and the build class can finish
+within the admitted deadline, submit with
+`kubectl --context "$manager_context" -n builds create -f "$job_file"`.
+The job writes `run.log`, `observations.tgz` and, for
+`graph` and `parity`, `phase-snapshots.tgz` under its output prefix.

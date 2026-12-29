@@ -11,9 +11,16 @@ import { engineId, META, type BaseManifest } from './store';
 
 type ExtractionSignature = (file: string, language: Language) => string;
 
+export interface BaseExtractionReuse {
+  selection: ExtractionSelection;
+  markChangedExtraction: (signature: ExtractionSignature) => void;
+  readonly reparsedRetainedFiles: number;
+  close: () => void;
+}
+
 export function reuseBaseExtraction(
   db: SqliteDatabase, queries: QueryBuilder, filename: string, parent: BaseManifest, delta: CheckoutDelta,
-): { selection: ExtractionSelection; verifyContext: (signature: ExtractionSignature) => void; close: () => void } {
+): BaseExtractionReuse {
   attachImmutableBase(db, filename);
   const close = () => db.exec('DETACH DATABASE base');
   try {
@@ -24,6 +31,8 @@ export function reuseBaseExtraction(
 
     const changed = new Set(delta.changed);
     const retained = new Map(parent.files.map(file => [file.path, file]));
+    const changedExtraction = new Set<string>();
+    let reparsedRetainedFiles = 0;
     const before = baseRawRows(db, 'nodes', 'n.file_path = ?');
     const nodeIds = `SELECT id FROM (${before})`;
     const copy = (table: string, rows: string, order: string) => {
@@ -42,15 +51,16 @@ export function reuseBaseExtraction(
     const lastNode = db.prepare('SELECT coalesce(max(rowid), 0) AS last FROM main.nodes');
     const names = db.prepare("SELECT DISTINCT name FROM main.nodes WHERE rowid > ? AND kind NOT IN ('file', 'import')");
 
-    const verifyContext = (signature: ExtractionSignature): void => {
+    const markChangedExtraction = (signature: ExtractionSignature): void => {
       for (const prior of parent.files) {
         const size = delta.indexedSizes.get(prior.path);
         if (size === undefined || size > MAX_SOURCE_FILE_SIZE_BYTES || prior.size > MAX_SOURCE_FILE_SIZE_BYTES) continue;
         const saved = original.get(prior.path);
         // The parent's language holds content-driven choices such as C versus C++ fixed.
-        if (!saved || saved.signature !== signature(prior.path, saved.language)) {
-          throw new BaseInvariantError('extraction_context', `Extraction context differs from the parent base for ${prior.path}`);
+        if (typeof saved?.signature !== 'string') {
+          throw new BaseInvariantError('extraction_context', `Parent base has no extraction signature for ${prior.path}`);
         }
+        if (saved.signature !== signature(prior.path, saved.language)) changedExtraction.add(prior.path);
       }
     };
 
@@ -59,6 +69,10 @@ export function reuseBaseExtraction(
         const prior = retained.get(file);
         if (!prior || (prior.size > MAX_SOURCE_FILE_SIZE_BYTES) !== (stats.size > MAX_SOURCE_FILE_SIZE_BYTES) ||
             (changed.has(file) && hashContent(content) !== prior.contentHash)) return undefined;
+        if (changedExtraction.has(file)) {
+          reparsedRetainedFiles++;
+          return undefined;
+        }
         return db.transaction(() => {
           const saved = original.get(file);
           if (!saved || saved.size !== prior.size || saved.language !== language || saved.content_hash !== prior.contentHash) {
@@ -75,6 +89,6 @@ export function reuseBaseExtraction(
         });
       },
     };
-    return { selection, verifyContext, close };
+    return { selection, markChangedExtraction, get reparsedRetainedFiles() { return reparsedRetainedFiles; }, close };
   } catch (error) { close(); throw error; }
 }

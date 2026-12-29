@@ -5,6 +5,7 @@ import * as path from 'node:path';
 
 export interface SharedRepository {
   repo: string;
+  repositoryId?: number;
   defaultBranch: string;
   sourceClone: string;
 }
@@ -52,6 +53,10 @@ export function validRepo(repo: string): boolean {
     repo.split('/').every((segment) => segment !== '.' && segment !== '..');
 }
 
+export function validRepositoryId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 export function absoluteSetting(value: string): string {
   const resolved = value.startsWith('~/') ? path.join(homedir(), value.slice(2)) : value;
   if (!path.isAbsolute(resolved)) throw new Error('CodeGraph shared paths must be absolute');
@@ -76,8 +81,14 @@ export function readSharedConfig(): SharedConfig | null {
       typeof entry.sourceClone !== 'string') {
       throw new Error(`Invalid or repeated repository in ${configPath}`);
     }
+    if (entry.repositoryId !== undefined && !validRepositoryId(entry.repositoryId)) {
+      throw new Error(`Invalid GitHub repository ID for ${entry.repo} in ${configPath}`);
+    }
     seen.add(entry.repo);
-    return { repo: entry.repo, defaultBranch: entry.defaultBranch, sourceClone: absoluteSetting(entry.sourceClone) };
+    return {
+      repo: entry.repo, repositoryId: entry.repositoryId,
+      defaultBranch: entry.defaultBranch, sourceClone: absoluteSetting(entry.sourceClone),
+    };
   });
   return { store: absoluteSetting(store), repositories };
 }

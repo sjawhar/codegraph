@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { absoluteSetting, readSharedConfig, validRepo } from './config';
-import { fsyncPath, missing, ownedEntry, tryHoldExistingLease } from './files';
-import { generationDirectory, generationName, newest } from './store';
+import { atomicWrite, fsyncPath, holdRepositoryFetchLock, missing, ownedDirectory, ownedEntry, tryHoldExistingLease } from './files';
+import { generationDirectory, generationName, hasWithdrawalTombstone, newest } from './store';
 
 const RECENT_MS = 7 * 24 * 60 * 60 * 1000;
 const REMOVED_GENERATION = /^\.deleting-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -54,6 +54,12 @@ export function gcBases(repo: string): void {
   }
   const bases = path.join(repoDir, 'bases');
   if (!isOwnedEntry(bases, true)) return;
+  const releaseFetch = holdRepositoryFetchLock(absoluteSetting(store), repo, process.env.CODEGRAPH_FETCH_LOCK_FD);
+  try { collectUnusedBases(repoDir, bases); } finally { releaseFetch(); }
+}
+
+function collectUnusedBases(repoDir: string, bases: string): void {
+  if (!isOwnedEntry(bases, true)) return;
   for (const name of fs.readdirSync(bases)) {
     const directory = path.join(bases, name);
     if (REMOVED_GENERATION.test(name) && isOwnedEntry(directory, true)) {
@@ -66,10 +72,22 @@ export function gcBases(repo: string): void {
     catch (error) { if (missing(error)) continue; throw error; }
     if (!release) continue;
     try {
-      const withdrawn = isOwnedEntry(path.join(directory, 'withdrawn'));
-      // Publish and register under shared leases. Recheck after locking so that
-      // a writer which just released its lease can still keep this generation.
-      if (!withdrawn && (newest(repoDir) === name || hasRecentRegistration(repoDir, name))) continue;
+      const tombstoned = hasWithdrawalTombstone(repoDir, name);
+      const withdrawn = tombstoned || isOwnedEntry(path.join(directory, 'withdrawn'));
+      const current = newest(repoDir) === name;
+      // Registration writers share the generation lease, so check again
+      // after taking it exclusively.
+      if (!withdrawn && (current || hasRecentRegistration(repoDir, name))) continue;
+      if (withdrawn && !tombstoned) {
+        const tombstones = path.join(repoDir, 'withdrawn');
+        ownedDirectory(tombstones);
+        atomicWrite(path.join(tombstones, name), '');
+        fsyncPath(repoDir);
+      }
+      if (current) {
+        fs.unlinkSync(path.join(repoDir, 'newest'));
+        fsyncPath(repoDir);
+      }
       const removed = path.join(bases, `.deleting-${randomUUID()}`);
       fs.renameSync(directory, removed);
       fsyncPath(bases);

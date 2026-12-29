@@ -68,6 +68,11 @@ export function performanceRevisions(git, from, measureFirst, syncGeneration) {
   };
 }
 
+export function hasObservedManifestFiles(manifest) {
+  return Array.isArray(manifest?.files) &&
+    (manifest.files.length === 0 ? manifest.emptyScope === true : manifest.emptyScope === undefined);
+}
+
 export function* indexedFiles(db, schema = 'main') {
   assert(['main', 'temp'].includes(schema));
   try {

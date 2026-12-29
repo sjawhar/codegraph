@@ -17,8 +17,8 @@ import type { PatchPublication } from './replay-patch';
 import { registerOverlay } from './registry';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { engineHash, engineId, generationDirectory, openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars,
-  readFailure, readManifest, readRefusalMarker, refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
+import { engineHash, engineId, generationDirectory, hasWithdrawalTombstone, openSharedIndex, META, newest, overlayLeasePath,
+  overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
 import type { InputWitness } from './witnesses';
 
 const STAGING_OWNER = '.shared-overlay-staging';
@@ -41,6 +41,7 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
   if (!generation) {
     throw new SharedIndexError('base-missing', `Run "codegraph base build --repo ${checkout.repository.repo}" on the host`);
   }
+  if (hasWithdrawalTombstone(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
   const baseDir = generationDirectory(checkout.repoDir, generation);
   const base = path.join(baseDir, 'codegraph.db');
   const lease = path.join(baseDir, 'lease');
@@ -56,6 +57,7 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
     if (hasOverlay(overlay)) return await syncLocked(checkout, overlay);
     const finish = holdLock(lease, 'shared');
     try {
+      if (hasWithdrawalTombstone(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
       makeGitignoreLocalOnly(checkout.root);
       await publishOverlay(checkout, overlay, base, prepared);
       registerOverlay(checkout, generation, engineHash);
@@ -88,6 +90,9 @@ function verifyBaseWitnesses(root: string, base: string, manifest: BaseManifest,
 function prepareOverlay(checkout: SharedCheckout, generation: string, base: string, leased?: DatabaseConnection): PreparedOverlay {
   const manifest = readManifest(checkout.repoDir, generation);
   if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
+  if (manifest.repositoryId !== checkout.repository.repositoryId) {
+    throw new SharedIndexError('incompatible', 'Base has a different GitHub repository ID');
+  }
   ownedEntry(base);
   const stop = startSharedPhase('hashing');
   const delta = compareSnapshot(checkout.root, {

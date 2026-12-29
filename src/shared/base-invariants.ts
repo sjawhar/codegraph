@@ -9,7 +9,7 @@ export class BaseInvariantError extends Error {
 
 export const BASE_FILE_ROWS = 'SELECT path, size, content_hash AS contentHash, language FROM main.files ORDER BY path';
 
-export function verifyBaseInvariants(db: SqliteDatabase, files: BaseManifest['files']): void {
+export function verifyBaseInvariants(db: SqliteDatabase, { files, emptyScope }: BaseManifest): void {
   let quickCheck;
   try { quickCheck = db.pragma('main.quick_check', { simple: true }); }
   catch (cause) { throw new BaseInvariantError('quick_check', 'SQLite could not check the new base', { cause }); }
@@ -48,5 +48,7 @@ export function verifyBaseInvariants(db: SqliteDatabase, files: BaseManifest['fi
     if (cause instanceof BaseInvariantError) throw cause;
     throw new BaseInvariantError('manifest_files', 'SQLite could not check base files against the manifest', { cause });
   }
-  if (!index || index !== files.length) throw new BaseInvariantError('manifest_files', 'Base files differ from the manifest');
+  if (index !== files.length || (index === 0 && emptyScope !== true)) {
+    throw new BaseInvariantError('manifest_files', 'Base files differ from the manifest');
+  }
 }

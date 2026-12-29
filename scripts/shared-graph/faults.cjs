@@ -4,7 +4,7 @@ const sqlite = require('node:sqlite');
 const { DatabaseSync } = sqlite;
 const { fileURLToPath } = require('node:url');
 
-const { kind, ready, release, base, overlay, lease, repoDir } = JSON.parse(process.env.CODEGRAPH_HARNESS_FAULT);
+const { kind, ready, release, base, overlay, lease, repoDir, dist } = JSON.parse(process.env.CODEGRAPH_HARNESS_FAULT);
 const sleepWord = new Int32Array(new SharedArrayBuffer(4));
 
 function markReady(details) {
@@ -52,6 +52,55 @@ if (kind === 'lease-before-open') {
       return { status: 0, signal: null, stdout: null, stderr: Buffer.alloc(0) };
     }
     return spawn.call(this, command, args, options);
+  };
+} else if (kind === 'update-snapshot') {
+  const snapshot = require(path.join(dist, 'shared', 'snapshot.js'));
+  const compareSnapshot = snapshot.compareSnapshot;
+  snapshot.compareSnapshot = function (root, parent, source) {
+    const result = compareSnapshot.call(this, root, parent, source);
+    const stage = stageForSource(root);
+    const file = 'src/publication.ts';
+    const bytes = result.indexedSizes.get(file);
+    if (stage && source === 'commit' && result.added.includes(file) && bytes > 0) {
+      pause({ phase: kind, stage, file, bytes });
+    }
+    return result;
+  };
+} else if (kind === 'update-extraction-reuse') {
+  const reuse = require(path.join(dist, 'shared', 'base-reuse.js'));
+  const reuseBaseExtraction = reuse.reuseBaseExtraction;
+  reuse.reuseBaseExtraction = function (db, queries, parent, ...args) {
+    const result = reuseBaseExtraction.call(this, db, queries, parent, ...args);
+    const database = db.prepare('PRAGMA database_list').all().find(({ name }) => name === 'main')?.file;
+    const stage = database && stageForSource(path.dirname(path.dirname(database)));
+    if (stage) {
+      const reuseFile = result.selection.reuseFile;
+      result.selection.reuseFile = function (file, ...inputs) {
+        const copy = reuseFile.call(this, file, ...inputs);
+        if (file !== 'src/core.ts' || typeof copy !== 'function') return copy;
+        // The orchestrator invokes the copy transaction when it flushes this file in order.
+        return function (...args) {
+          const saved = copy.apply(this, args);
+          if (saved.nodes > 0) pause({ phase: kind, stage, file, nodes: saved.nodes, parent });
+          return saved;
+        };
+      };
+    }
+    return result;
+  };
+} else if (kind === 'update-resolution') {
+  const { ReferenceResolver } = require(path.join(dist, 'resolution', 'index.js'));
+  const resolver = ReferenceResolver.prototype;
+  const resolveBatchYielding = resolver.resolveBatchYielding;
+  resolver.resolveBatchYielding = async function (...args) {
+    const result = await resolveBatchYielding.apply(this, args);
+    const stage = stageForSource(this.projectRoot);
+    const file = 'src/core.ts';
+    const reference = 'fixtureLeaf';
+    const resolved = result.resolved.find(({ original }) =>
+      original.filePath === file && original.referenceName === reference && original.referenceKind === 'calls');
+    if (stage && resolved?.targetNodeId) pause({ phase: kind, stage, file, reference, target: resolved.targetNodeId });
+    return result;
   };
 } else if (kind === 'update-checkpoint') {
   const prepare = DatabaseSync.prototype.prepare;
@@ -103,13 +152,15 @@ if (kind === 'lease-before-open') {
     const get = stmt.get;
     const db = this;
     stmt.get = function (...args) {
-      const file = db.location();
-      if (!file || /(?:^|\/)codegraph\.db$/.test(file) === false) return get.apply(this, args);
-      const reader = new DatabaseSync(file.startsWith('file:') ? fileURLToPath(file) : file);
+      const location = db.location();
+      const file = location?.startsWith('file:') ? fileURLToPath(location) : location;
+      if (!file || path.basename(file) !== 'codegraph.db' ||
+          (repoDir && !isStagedFile(file, 'codegraph.db'))) return get.apply(this, args);
+      const reader = new DatabaseSync(file);
       try {
         reader.exec('BEGIN IMMEDIATE');
         const result = get.apply(this, args);
-        if (result.busy === 1) markReady(result);
+        if (result.busy === 1) markReady({ ...result, file });
         return result;
       } finally { reader.close(); }
     };
@@ -121,4 +172,10 @@ function isStagedFile(filename, basename) {
   const dir = path.dirname(filename);
   return path.basename(filename) === basename && path.basename(dir).startsWith('.building-') &&
     path.dirname(dir) === path.join(repoDir, 'bases');
+}
+
+function stageForSource(source) {
+  const stage = path.dirname(source);
+  if (path.basename(source) === 'source' && /^\.building-[a-zA-Z0-9]{6}$/.test(path.basename(stage)) &&
+      path.dirname(stage) === path.join(repoDir, 'bases')) return stage;
 }

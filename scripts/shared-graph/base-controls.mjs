@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { expectParses } from './acceptance.mjs';
 import { database, faultEnvironment, runFault, same } from './controls.mjs';
+import { hasObservedManifestFiles } from './fixtures.mjs';
 
 const day = 24 * 60 * 60 * 1000;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -34,7 +35,7 @@ function installedBase(repoDir, generation) {
   const file = join(dir, 'codegraph.db');
   const manifest = json(join(dir, 'manifest.json'));
   assert.equal(manifest.generation, generation);
-  assert(Array.isArray(manifest.files) && manifest.files.length > 0, 'UNKNOWN: installed base has no files');
+  assert(hasObservedManifestFiles(manifest), 'UNKNOWN: installed base has no verified file population');
   assert.deepEqual(readdirSync(dir).sort(), ['codegraph.db', 'lease', 'manifest.json'], 'published base has incomplete contents or journal sidecars');
   assert.equal(statSync(file).mode & 0o777, 0o400);
   const lease = statSync(join(dir, 'lease'));
@@ -190,10 +191,72 @@ function checkPublishedSymbol(file, label) {
   } finally { db.close(); }
 }
 
-async function checkInterruptedUpdates(ctx, parent, targetCommit) {
-  const { cli, run, scratch, repo, source } = ctx;
+function prepareUpdateArm(ctx, parent, label) {
   const parentId = parent.manifest.generation;
-  for (const [kind, generationVisible, pointerVisible] of [
+  const store = join(ctx.scratch, `${label}-store`);
+  const repoDir = join(store, ctx.repo);
+  const bases = join(repoDir, 'bases');
+  const copiedParent = join(bases, parentId);
+  const target = { ...ctx.arm(label, store), cwd: ctx.source };
+  mkdirSync(bases, { recursive: true });
+  cpSync(parent.dir, copiedParent, { recursive: true, errorOnExist: true, force: false });
+  writeFileSync(join(repoDir, 'newest'), `${parentId}\n`, { flag: 'wx' });
+  return { store, repoDir, parentDb: join(copiedParent, 'codegraph.db'), target, attempt: randomUUID() };
+}
+
+function readParentGraph(file) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(db.prepare('PRAGMA quick_check').get().quick_check, 'ok');
+    const witness = db.prepare(`SELECT n.id AS leaf, f.node_count AS nodes
+      FROM nodes n JOIN files f ON f.path = n.file_path
+      WHERE n.name = 'fixtureLeaf' AND f.path = 'src/core.ts'`).get();
+    assert(witness?.leaf && witness.nodes > 0, 'UNKNOWN: parent is missing the retained fixture graph');
+    return witness;
+  } finally { db.close(); }
+}
+
+function checkEarlyReach(kind, repoDir, source, parentDb, parentGraph, { pid, stage, ...reached }) {
+  const bases = join(repoDir, 'bases');
+  const stages = readdirSync(bases).filter(name => /^\.building-[a-zA-Z0-9]{6}$/.test(name));
+  assert.equal(stages.length, 1, `UNKNOWN: ${kind} has no unique private stage`);
+  assert.equal(stage, join(bases, stages[0]), `UNKNOWN: ${kind} reached a different stage`);
+  const expected = {
+    'update-snapshot': { file: 'src/publication.ts', bytes: statSync(join(source, 'src/publication.ts')).size },
+    'update-extraction-reuse': { file: 'src/core.ts', nodes: parentGraph.nodes, parent: parentDb },
+    'update-resolution': { file: 'src/core.ts', reference: 'fixtureLeaf', target: parentGraph.leaf },
+  };
+  assert.deepEqual(reached, { phase: kind, ...expected[kind] }, `UNKNOWN: ${kind} receipt did not show the fixture work`);
+  console.log(`c-r2 reached ${kind}: ${JSON.stringify({ pid, stage, ...reached })}`);
+}
+
+async function checkBusyUpdate(ctx, parent) {
+  const label = 'update-checkpoint-busy';
+  const parentId = parent.manifest.generation;
+  const { repoDir, parentDb, target, attempt } = prepareUpdateArm(ctx, parent, label);
+  const before = readParentGraph(parentDb);
+  const args = [...updateArgs(ctx.repo, parentId), '--generation', attempt];
+  const result = await runFault(ctx, target, 'checkpoint', args, { label, parameters: { repoDir } });
+  assert.equal(result.status, 1, 'busy checkpoint did not return the update failure status');
+  assert.equal(result.stdout.length, 0, 'busy checkpoint returned a published manifest');
+  assert.match(result.stderr.toString(), /Base update failed: Could not seal base in rollback-journal mode/);
+  const receipt = json(join(ctx.scratch, `${label}.ready`));
+  assert.equal(receipt.busy, 1);
+  const stage = dirname(receipt.file);
+  assert.match(basename(stage), /^\.building-[a-zA-Z0-9]{6}$/);
+  assert.equal(receipt.file, join(repoDir, 'bases', basename(stage), 'codegraph.db'));
+  checkGenerations(repoDir, parentId);
+  assert.deepEqual(readParentGraph(parentDb), before);
+  console.log(`c-r2 ${label}: ${JSON.stringify(receipt)}; refused update; ${attempt} was not published; parent ${parentId} remained readable`);
+}
+
+async function checkInterruptedUpdates(ctx, parent, targetCommit) {
+  const { cli, run, repo, source, dist } = ctx;
+  const parentId = parent.manifest.generation;
+  for (const [kind, generationVisible, pointerVisible, early] of [
+    ['update-snapshot', false, false, true],
+    ['update-extraction-reuse', false, false, true],
+    ['update-resolution', false, false, true],
     ['update-stage-db', false, false],
     ['update-checkpoint', false, false],
     ['update-db-fsync', false, false],
@@ -204,21 +267,15 @@ async function checkInterruptedUpdates(ctx, parent, targetCommit) {
     ['update-pointer', true, false],
     ['update-pointer-installed', true, true],
   ]) {
-    const store = join(scratch, `${kind}-store`);
-    const repoDir = join(store, repo);
-    const bases = join(repoDir, 'bases');
-    const copiedParent = join(bases, parentId);
-    const target = { ...ctx.arm(kind, store), cwd: source };
-    mkdirSync(bases, { recursive: true });
-    cpSync(parent.dir, copiedParent, { recursive: true, errorOnExist: true, force: false });
-    writeFileSync(join(repoDir, 'newest'), `${parentId}\n`, { flag: 'wx' });
-    const attempt = randomUUID();
+    const { store, repoDir, parentDb, target, attempt } = prepareUpdateArm(ctx, parent, kind);
+    const before = early && readParentGraph(parentDb);
     const args = updateArgs(repo, parentId);
     const checkStore = () => {
       const pointer = pointerVisible ? attempt : parentId;
       const others = generationVisible ? [pointerVisible ? parentId : attempt] : [];
       checkGenerations(repoDir, pointer, ...others);
       assert.equal(installedBase(repoDir, parentId).manifest.commit, parent.manifest.commit);
+      if (early) assert.deepEqual(readParentGraph(parentDb), before);
       if (generationVisible) {
         const { manifest, database: file } = installedBase(repoDir, attempt);
         assert.equal(manifest.commit, targetCommit);
@@ -226,14 +283,20 @@ async function checkInterruptedUpdates(ctx, parent, targetCommit) {
         checkPublishedSymbol(file, 'visible generation');
       }
     };
-    await runFault(ctx, target, kind, [...args, '--generation', attempt], { parameters: { repoDir }, whilePaused: checkStore });
+    await runFault(ctx, target, kind, [...args, '--generation', attempt], {
+      parameters: { repoDir, dist },
+      whilePaused(receipt) {
+        checkStore();
+        if (early) checkEarlyReach(kind, repoDir, source, parentDb, before, receipt);
+      },
+    });
     checkStore();
     const result = run(cli, args, target);
     const bytes = updateWriteBytes(result);
     const retry = publishedBase(result, repoDir, targetCommit, parentId);
     assert.notEqual(retry.manifest.generation, attempt, 'retry reused the killed builder’s generation');
     const control = `${kind} parent control`;
-    assert.throws(() => checkPublishedSymbol(join(copiedParent, 'codegraph.db'), control),
+    assert.throws(() => checkPublishedSymbol(parentDb, control),
       { code: 'ERR_ASSERTION', message: `${control}: missing fixturePublished in src/publication.ts` });
     checkPublishedSymbol(retry.database, `${kind} retry base`);
     const reader = { ...ctx.arm(`${kind}-read`, store), cwd: source };
@@ -282,4 +345,5 @@ export async function runBaseControls(ctx) {
   await checkCollector(ctx, reader, collector, oldest, recent, current, oracle);
   const tip = addSource('src/publication.ts', 'export function fixturePublished() { return 3; }');
   await checkInterruptedUpdates(ctx, current, tip);
+  await checkBusyUpdate(ctx, current);
 }

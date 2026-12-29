@@ -21,6 +21,27 @@ export function ownedDirectory(directory: string): void {
   ownedEntry(directory, true);
 }
 
+// Consumer stores put the engine hash under the store root. The fetch lock
+// covers the repository across all of those engine directories.
+export function holdRepositoryFetchLock(store: string, repo: string, inherited?: string): () => void {
+  const root = /^[a-f0-9]{64}$/.test(path.basename(store)) ? path.dirname(store) : store;
+  const filename = path.join(root, repo, 'fetch.lock');
+  if (inherited === undefined) {
+    ownedDirectory(path.dirname(filename));
+    return holdLock(filename, 'exclusive');
+  }
+  if (inherited !== '3') throw new Error('Invalid inherited repository fetch lock descriptor');
+  const current = ownedEntry(filename);
+  const descriptor = fs.fstatSync(3);
+  if (descriptor.dev !== current.dev || descriptor.ino !== current.ino) {
+    throw new Error(`Inherited descriptor is not the repository fetch lock: ${filename}`);
+  }
+  const lock = spawnSync('flock', ['-xn', '3'], { stdio: ['ignore', 'ignore', 'pipe', 3], windowsHide: true });
+  if (lock.status !== 0) throw new Error(`Could not use the inherited repository fetch lock: ${filename}`, { cause: lock.error });
+  // Closing the inherited descriptor leaves the caller's lock held.
+  return () => fs.closeSync(3);
+}
+
 export function holdLock(filename: string, mode: 'shared' | 'exclusive' | 'try-exclusive'): () => void {
   const release = acquireLock(filename, mode, mode !== 'shared');
   if (!release) throw new Error(`Could not lock ${filename}: another command holds the lock`);

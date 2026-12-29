@@ -105,7 +105,21 @@ test('the file census detects crossing the parse limit with an identical content
   }
 });
 
-test('cluster jobs stage the inputs used by each base-update check', () => {
+const acceptanceInput = 'gs://theorem-codegraph-source/acceptance/t3-fixture-01/';
+const acceptanceOutput = 'gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/repositories/123456789/t3-fixture-01/';
+const acceptanceFlags = {
+  '--service-account': 'codegraph-bases-acceptance',
+  '--repository-id': '123456789',
+  '--input': acceptanceInput,
+  '--output': acceptanceOutput,
+};
+
+function routeArgs(overrides = {}) {
+  return Object.entries({ ...acceptanceFlags, ...overrides })
+    .filter(([, value]) => value !== undefined).flat();
+}
+
+function renderClusterJob(target, mode, flags = []) {
   const renderer = fileURLToPath(new URL('./cluster-job.cjs', import.meta.url));
   const head = '1'.repeat(40);
   const annotation = { 'theorem.dev/head': head };
@@ -113,18 +127,79 @@ test('cluster jobs stage the inputs used by each base-update check', () => {
   const template = {
     kind: 'Job', metadata: { namespace: 'builds', annotations: annotation, labels: label },
     spec: { template: { metadata: { annotations: {}, labels: {} }, spec: {
+      serviceAccountName: 'fixture-builder',
+      serviceAccount: 'fixture-builder',
       volumes: [{ name: 'scratch', ephemeral: { volumeClaimTemplate: { spec: { resources: { requests: {} } } } } }],
       containers: [{ name: 'build', command: ['/bin/bash', '-c'] }],
     } } },
   };
+  const rendered = spawnSync(process.execPath, [renderer, target, mode, head, '2'.repeat(64), '10', ...flags],
+    { input: JSON.stringify(template), encoding: 'utf8' });
+  assert.ifError(rendered.error);
+  return rendered;
+}
+
+test('Agent Infrastructure archive modes require explicit private routing', () => {
+  for (const mode of ['update-chain', 'parity', 'graph', 'measure-first', 'performance']) {
+    const rendered = renderClusterJob('agent-infra', mode);
+    assert.equal(rendered.status, 1, mode);
+    assert.equal(rendered.stdout, '', mode);
+  }
+});
+
+test('Agent Infrastructure base-update modes reject invalid routes before emitting a Job', () => {
+  const cases = [
+    ...Object.keys(acceptanceFlags).map(flag => [`missing ${flag}`, { [flag]: undefined }]),
+    ['wrong account', { '--service-account': 'fixture-builder' }],
+    ['wrong input bucket', { '--input': acceptanceInput.replace('theorem-codegraph-source', 'theorem-build-io') }],
+    ['wrong output bucket', { '--output': acceptanceOutput.replace('theorem-codegraph-bases-test', 'theorem-build-io') }],
+    ['wrong repository name', { '--output': acceptanceOutput.replace('/agent-infra/', '/other-repo/') }],
+    ['wrong repository ID in output', { '--output': acceptanceOutput.replace('/123456789/', '/123456780/') }],
+    ['nonnumeric repository ID', { '--repository-id': 'fixture-repo' }],
+    ['unsafe repository ID', {
+      '--repository-id': '9007199254740992',
+      '--output': acceptanceOutput.replace('/123456789/', '/9007199254740992/'),
+    }],
+    ['different run IDs', { '--output': acceptanceOutput.replace('/t3-fixture-01/', '/t3-fixture-02/') }],
+    ['legacy output key', { '--output': 'gs://theorem-codegraph-bases-test/harness/t3-fixture-01/' }],
+    ['extra path component', { '--input': `${acceptanceInput}child/` }],
+    ['space in run ID', { '--input': acceptanceInput.replace('t3-fixture-01', 't3 fixture-01') }],
+    ['shell text in run ID', { '--input': acceptanceInput.replace('t3-fixture-01', "t3-fixture'; echo render-only; #'") }],
+    ['whitespace after output', { '--output': `${acceptanceOutput}\n` }],
+    ['shell suffix on output', { '--output': `${acceptanceOutput}'; echo render-only; #'` }],
+  ];
+  for (const mode of ['update-chain', 'parity']) {
+    for (const [name, overrides] of cases) {
+      const rendered = renderClusterJob('agent-infra', mode, routeArgs(overrides));
+      assert.equal(rendered.status, 1, `${mode}: ${name}`);
+      assert.equal(rendered.stdout, '', `${mode}: ${name}`);
+    }
+    const duplicate = renderClusterJob('agent-infra', mode, ['--service-account', 'fixture-builder', ...routeArgs()]);
+    assert.equal(duplicate.status, 1, `${mode}: duplicate flag`);
+    assert.equal(duplicate.stdout, '', `${mode}: duplicate flag`);
+  }
+});
+
+test('cluster jobs stage the inputs used by each base-update check', () => {
   for (const mode of ['update-controls', 'update-chain', 'parity']) {
-    const rendered = spawnSync(process.execPath, [renderer, 'agent-infra', mode, head, '2'.repeat(64), '10'],
-      { input: JSON.stringify(template), encoding: 'utf8' });
-    assert.ifError(rendered.error);
+    const privateFixture = mode !== 'update-controls';
+    const rendered = renderClusterJob('agent-infra', mode, privateFixture ? routeArgs() : []);
     assert.equal(rendered.status, 0, rendered.stderr);
     const job = JSON.parse(rendered.stdout);
     assert.equal(job.metadata.namespace, 'builds');
-    const [script] = job.spec.template.spec.containers[0].args;
+    const pod = job.spec.template.spec;
+    const [script] = pod.containers[0].args;
+    if (privateFixture) {
+      assert.equal(pod.serviceAccountName, 'codegraph-bases-acceptance');
+      assert.equal(pod.serviceAccount, undefined);
+      assert(script.includes(`gcloud storage cp '${acceptanceInput}'"$archive" .`));
+      assert(script.includes(`'${acceptanceInput}agent-infra.scenario.json'`));
+      for (const file of ['run.log', 'observations.tgz', ...(mode === 'parity' ? ['phase-snapshots.tgz'] : [])]) {
+        assert(script.includes(`'${acceptanceOutput}${file}'`), `missing protected result key for ${file}`);
+      }
+      assert.doesNotMatch(script, /gs:\/\/theorem-build-io\//);
+    }
+    assert.equal(script.includes('--repository-id 123456789 '), privateFixture);
     assert.match(script, new RegExp(`--part ${mode}(?=\\s)`));
     const repo = script.match(/--repo '([^']+)'/)?.[1];
     const stock = script.match(/--stock-cli \.\/([^/]+)\//)?.[1];
@@ -145,6 +220,31 @@ test('cluster jobs stage the inputs used by each base-update check', () => {
     const syntax = spawnSync('bash', ['-n'], { input: script, encoding: 'utf8' });
     assert.ifError(syntax.error);
     assert.equal(syntax.status, 0, syntax.stderr);
+  }
+});
+
+test('synthetic and Legion jobs keep shared routing without staging Agent Infrastructure inputs', () => {
+  for (const [target, mode] of [
+    ['agent-infra', 'lease-probe'],
+    ['agent-infra', 'update-smoke'],
+    ['agent-infra', 'update-controls'],
+    ['legion', 'update-chain'],
+    ['legion', 'parity'],
+  ]) {
+    const rendered = renderClusterJob(target, mode);
+    assert.equal(rendered.status, 0, rendered.stderr);
+    const pod = JSON.parse(rendered.stdout).spec.template.spec;
+    assert.equal(pod.serviceAccountName, 'fixture-builder');
+    const [script] = pod.containers[0].args;
+    assert(script.includes(`gcloud storage cp 'gs://theorem-build-io/in/infra/6812-t3-11111111/'"$archive" .`));
+    assert(script.includes(`'gs://theorem-build-io/out/infra/6812-t3-11111111/${target}-${mode}/run.log'`));
+    assert.doesNotMatch(script, /agent-infra\.(?:git|scenario\.json)|gs:\/\/theorem-codegraph-/);
+    if (target === 'legion') {
+      assert.match(script, /legion\.git\.tgz/);
+    } else {
+      assert.match(script, /^archives=\('codegraph-linux-x64.tar.gz' 'harness.tgz'\)$/m);
+      assert.doesNotMatch(script, /--fixture full|--repo |--scenario /);
+    }
   }
 });
 
