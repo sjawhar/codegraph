@@ -342,6 +342,44 @@ test.runIf(process.platform === 'linux')('seals deferred settlement, reads, and 
   } finally { db.close(); }
 }, 60_000);
 
+test.runIf(process.platform === 'linux').each(['base schedule version', 'predecessor edge order'] as const)(
+  'falls back with fresh phase order when the %s is unproved', async damage => {
+    const { checkout, generation, directory, base } = await fixture(4, false, {
+      'listener.ts': 'function register(cb: () => void): void {}\n' +
+        'export class Listener { run(): void { register(this.missing); } }\n',
+      'unrelated.ts': 'export class Noise { missing(): void {} }\n',
+    });
+    const baseChanged = damage === 'base schedule version';
+    const filename = baseChanged ? base : overlayPath(checkout);
+    const mode = fs.statSync(filename).mode & 0o777;
+    fs.chmodSync(filename, mode | 0o200);
+    try {
+      const db = createDatabase(filename).db;
+      try {
+        if (baseChanged) {
+          expect(db.prepare('UPDATE resolution_dependency_schedule SET version = 1 WHERE version = 2').run().changes).toBe(1);
+          db.pragma('journal_mode = DELETE');
+        } else {
+          expect(db.prepare('SELECT count(*) AS n FROM overlay_base_edge_order').get()?.n).toBeGreaterThan(0);
+          db.exec('DROP TABLE overlay_base_edge_order');
+          if (db.prepare('PRAGMA table_info(resolution_dependency_schedule_coverage)').all().some(row => row.name === 'edge_order')) {
+            db.exec('ALTER TABLE resolution_dependency_schedule_coverage DROP COLUMN edge_order');
+          }
+        }
+      } finally { db.close(); }
+    } finally { fs.chmodSync(filename, mode); }
+
+    write(checkout.root, providerPath, `${provider}\ndef new_action():\n    return 2\n`);
+    const actualPhases = fs.mkdtempSync(path.join(directory, 'unproved-phases-'));
+    vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
+    const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    const latest = openPublished(checkout, generation);
+    try { await expectFresh(checkout.root, directory, latest.getDb(), actualPhases); }
+    finally { latest.close(); }
+    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({ route: 'fallback' });
+  }, 60_000);
+
 test.runIf(process.platform === 'linux')('replays the first edit using the base as predecessor', async () => {
   const { checkout, generation, directory } = await fixture(4, false, {}, 'clean');
   const { connection: held, status } = openSharedIndex(checkout);

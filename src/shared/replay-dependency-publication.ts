@@ -50,15 +50,15 @@ export function dependencyPublication(
   const projectedOrdinals = new Map<number, number>();
   const linkedOrdinal = stage.prepare(`SELECT old_id, visible_id FROM temp.dependency_linked_edge_ordinal WHERE edge_id = ?`);
   const laterBase = stage.prepare(`SELECT 1 FROM base.resolution_edge_admission INDEXED BY resolution_admission_dependency_input
-    WHERE phase = ? AND batch = ? AND raw_id > ? LIMIT 1`);
+    WHERE outcome = 'inserted' AND phase = ? AND batch = ? AND raw_id > ? LIMIT 1`);
   const laterPrior = stage.prepare(`SELECT 1 FROM prior_overlay.resolution_edge_attempts INDEXED BY dependency_overlay_attempt_schedule
     WHERE phase = ? AND batch = ? AND raw_id > ? LIMIT 1`);
   const laterBaseBatch = stage.prepare(`SELECT 1 FROM base.resolution_edge_admission INDEXED BY resolution_admission_dependency_input
-    WHERE phase IN ('dependent', 'prerequisite') AND batch > ? LIMIT 1`);
+    WHERE outcome = 'inserted' AND phase IN ('dependent', 'prerequisite') AND batch > ? LIMIT 1`);
   const laterPriorBatch = stage.prepare(`SELECT 1 FROM prior_overlay.resolution_edge_attempts INDEXED BY dependency_overlay_attempt_schedule
     WHERE phase IN ('dependent', 'prerequisite') AND batch > ? LIMIT 1`);
   const laterDeferred = stage.prepare(`SELECT 1 FROM base.resolution_edge_admission INDEXED BY resolution_admission_dependency_input
-    WHERE phase IN ('conformance', 'this-member') LIMIT 1`).get();
+    WHERE phase IN ('conformance', 'this-member') AND outcome = 'inserted' LIMIT 1`).get();
   const failureDelta = new Map<number, number>();
   for (const producer of producers) {
     const old = oldAttempt.all(producer.raw_id);

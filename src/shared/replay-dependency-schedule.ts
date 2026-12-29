@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { OVERLAY_EDGE_ORDINAL } from './attachment';
+import { OVERLAY_BASE_EDGE_ORDER, OVERLAY_EDGE_ORDINAL } from './attachment';
 import { PREREQUISITE_REFERENCES } from './replay-facts';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
@@ -27,7 +27,7 @@ export function dependencySourceOrder(paths: readonly string[]): string {
 /** Certify the source order and edge closure before the first keyed update. */
 export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: readonly string[]): void {
   db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (
-      version INTEGER PRIMARY KEY, source_order TEXT NOT NULL, edge_closure INTEGER NOT NULL
+      version INTEGER PRIMARY KEY, source_order TEXT NOT NULL, edge_closure INTEGER NOT NULL, edge_order INTEGER NOT NULL
     );
     CREATE TABLE main.${DEPENDENCY_BATCH_DELTA} (
       batch INTEGER PRIMARY KEY, failed INTEGER NOT NULL
@@ -47,7 +47,7 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
       WHERE kind IN ('extends', 'implements');`);
   const extraBaseEdges = db.prepare(`SELECT 1 FROM base.raw_edge_other_final f
     WHERE NOT EXISTS (SELECT 1 FROM base.resolution_edge_admission a INDEXED BY resolution_admission_edge
-      WHERE a.edge_id = f.id AND a.uses_final_edge = 1) LIMIT 1`).get();
+      WHERE a.edge_id = f.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted') LIMIT 1`).get();
   const same = (alias: string) => `e.source = ${alias}.source AND e.target = ${alias}.target
     AND e.kind = ${alias}.kind AND ifnull(e.line, -1) = ifnull(${alias}.line, -1)
     AND ifnull(e.col, -1) = ifnull(${alias}.col, -1)
@@ -65,8 +65,9 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
     UNION ALL SELECT 1 FROM main.mask_edge m
       CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_edge ON a.edge_id = m.base_id
       WHERE a.uses_final_edge = 1 AND a.phase IN ('conformance', 'this-member') LIMIT 1`).get();
-  db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1, ?, ?)`)
-    .run(dependencySourceOrder(paths), Number(!extraBaseEdges && !extraOverlayEdges && !hiddenDeferred));
+  const shifted = db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
+  db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1, ?, ?, ?)`)
+    .run(dependencySourceOrder(paths), Number(!extraBaseEdges && !extraOverlayEdges && !hiddenDeferred), shifted ? 2 : 1);
 }
 
 /** A change to these edges can change what a later batch reads. */
@@ -116,23 +117,38 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
       SELECT 1 FROM main.resolution_edge_admission a INDEXED BY resolution_admission_reference
       WHERE a.raw_id = d.raw_id AND a.phase = d.phase) LIMIT 1`).get()) return;
 
-  // Intervals can only stand in for original writes when they contain exactly
-  // the inserted attempts and preserve their order. Any loser, missing endpoint,
-  // post-pass replacement or gap goes through ordinary exact admission.
+  // Losing attempts remain discoverable by their original identity. Only
+  // insertions contribute edge rows to an inherited batch interval.
   if (db.prepare(`SELECT 1 FROM (
-    SELECT a.*, lag(a.raw_id) OVER in_batch AS previous_raw, lag(a.edge_id) OVER in_batch AS previous_edge,
+    SELECT a.*, lag(a.raw_id) OVER in_batch AS previous_raw,
       row_number() OVER in_batch AS position
     FROM main.resolution_edge_admission a
     WINDOW in_batch AS (PARTITION BY a.phase, a.batch ORDER BY a.attempt)
   ) a LEFT JOIN main.resolution_reference_producers p ON p.raw_id = a.raw_id
     LEFT JOIN main.${DEFERRED_PRODUCERS} d ON d.raw_id = a.raw_id
     LEFT JOIN main.edges e ON e.id = a.edge_id
+    LEFT JOIN main.resolution_edge_exceptions x ON x.phase = a.phase AND x.batch = a.batch AND x.attempt = a.attempt
     WHERE NOT coalesce(
       (p.phase = a.phase AND p.batch = a.batch AND p.outcome = 'resolved')
       OR (d.phase = a.phase AND a.batch = 0 AND d.outcome = 'resolved'), 0)
-      OR a.outcome <> 'inserted' OR a.uses_final_edge <> 1 OR e.id IS NULL
-      OR e.kind IN ('extends', 'implements') OR a.attempt <> a.position - 1
-      OR a.previous_raw > a.raw_id OR a.previous_edge + 1 <> a.edge_id LIMIT 1`).get()) return;
+      OR CASE a.outcome
+        WHEN 'inserted' THEN a.uses_final_edge <> 1 OR e.id IS NULL OR x.phase IS NOT NULL
+        WHEN 'duplicate' THEN e.id IS NULL OR a.uses_final_edge <> (x.phase IS NULL)
+          OR x.phase IS NOT NULL AND (x.source IS NOT e.source OR x.target IS NOT e.target OR x.kind IS NOT e.kind
+            OR ifnull(x.line, -1) <> ifnull(e.line, -1) OR ifnull(x.col, -1) <> ifnull(e.col, -1))
+        WHEN 'missing-endpoint' THEN a.edge_id IS NOT NULL OR a.uses_final_edge <> 0 OR x.phase IS NULL
+        ELSE 1 END
+      OR coalesce(x.kind, e.kind) IN ('extends', 'implements') OR a.attempt <> a.position - 1
+      OR a.previous_raw > a.raw_id LIMIT 1`).get()) return;
+
+  // SQLite assigns IDs to ignored inserts too. A range is safe when the
+  // admitted IDs rise and each skipped interval contains no live edge.
+  if (db.prepare(`SELECT 1 FROM (
+    SELECT edge_id, lag(edge_id) OVER (PARTITION BY phase, batch ORDER BY attempt) AS previous_edge
+    FROM main.resolution_edge_admission WHERE outcome = 'inserted'
+  ) r WHERE r.previous_edge >= r.edge_id OR r.previous_edge + 1 < r.edge_id AND EXISTS (
+    SELECT 1 FROM main.edges e WHERE e.id > r.previous_edge AND e.id < r.edge_id
+  ) LIMIT 1`).get()) return;
 
   // Verify that each source path occupies one contiguous run of raw IDs.
   if (db.prepare(`SELECT 1 FROM main.raw_unresolved_refs GROUP BY file_path
@@ -150,10 +166,19 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
       FROM main.resolution_reference_producers GROUP BY batch, phase;
     CREATE TABLE main.${DEPENDENCY_FILES} (first_raw INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
     INSERT INTO main.${DEPENDENCY_FILES} SELECT min(id), file_path FROM main.raw_unresolved_refs GROUP BY file_path;
-    CREATE INDEX main.resolution_admission_dependency_input ON resolution_edge_admission(phase, batch, raw_id, attempt);
+    CREATE INDEX main.resolution_admission_dependency_input ON resolution_edge_admission(phase, batch, raw_id, attempt)
+      WHERE outcome = 'inserted';
     INSERT OR IGNORE INTO main.${DEPENDENCY_POSTINGS}
       SELECT 'node', e.target, a.raw_id, 0 FROM main.resolution_edge_admission a
-      CROSS JOIN main.edges e ON e.id = a.edge_id;
+      CROSS JOIN main.edges e ON e.id = a.edge_id WHERE a.uses_final_edge = 1
+      UNION ALL SELECT 'node', e.source, a.raw_id, 0 FROM main.resolution_edge_admission a
+      CROSS JOIN main.edges e ON e.id = a.edge_id WHERE a.uses_final_edge = 1
+      UNION ALL SELECT 'node', x.target, a.raw_id, n.id IS NULL FROM main.resolution_edge_exceptions x
+      CROSS JOIN main.resolution_edge_admission a ON a.phase = x.phase AND a.batch = x.batch AND a.attempt = x.attempt
+      LEFT JOIN main.nodes n ON n.id = x.target
+      UNION ALL SELECT 'node', x.source, a.raw_id, n.id IS NULL FROM main.resolution_edge_exceptions x
+      CROSS JOIN main.resolution_edge_admission a ON a.phase = x.phase AND a.batch = x.batch AND a.attempt = x.attempt
+      LEFT JOIN main.nodes n ON n.id = x.source;
   `);
   // Keep schedule integrity separate from posting integrity. Other replay
   // plans may still use their own proof or restart when these rows change.

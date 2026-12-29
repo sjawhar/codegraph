@@ -91,12 +91,15 @@ function proved(condition: unknown, reason: string): asserts condition {
 }
 
 function readSchedule(db: SqliteDatabase, stats: DependencyFeedWork, options: DependencyFeedOptions) {
-  const receipt = db.prepare(`SELECT version, population FROM base.${DEPENDENCY_SCHEDULE} WHERE version IN (1, 2)`).get();
-  proved(receipt && Number.isSafeInteger(receipt.population) && receipt.population >= 0, 'missing-base-dependency-schedule');
+  const schedules = db.prepare(`SELECT version, population FROM base.${DEPENDENCY_SCHEDULE} LIMIT 2`).all();
+  const receipt = schedules[0];
+  proved(schedules.length === 1 && receipt && (receipt.version === 1 || receipt.version === 2) &&
+    Number.isSafeInteger(receipt.population) && receipt.population >= 0, 'missing-base-dependency-schedule');
   proved(receipt.version === 1 || options.retainedInPlace, 'unproved-copy-of-deferred-output');
   const batches = db.prepare(`SELECT * FROM base.${DEPENDENCY_BATCHES} ORDER BY batch`).all() as Batch[];
   stats.scheduleBatchesRead = batches.length;
   let scheduled = 0;
+  let deferred = 0;
   for (const [i, batch] of batches.entries()) {
     const previous = batches[i - 1];
     proved(batch.batch === i && (batch.phase === 'prerequisite' || batch.phase === 'dependent') &&
@@ -104,14 +107,16 @@ function readSchedule(db: SqliteDatabase, stats: DependencyFeedWork, options: De
       batch.first_raw > 0 && batch.last_raw >= batch.first_raw && batch.last_raw <= receipt.population &&
       batch.population > 0 && batch.population <= options.batchSize && batch.population <= batch.last_raw - batch.first_raw + 1 &&
       batch.failed >= 0 && batch.failed <= batch.population &&
-      (receipt.version === 1 || Number.isSafeInteger(batch.deferred) && batch.deferred! >= 0 &&
-        batch.deferred! + batch.failed <= batch.population && (batch.phase === 'dependent' || batch.deferred === 0)) &&
+      (receipt.version === 1 ? (batch.deferred ?? 0) === 0 :
+        batch.deferred !== undefined && Number.isSafeInteger(batch.deferred) && batch.deferred >= 0 &&
+        batch.deferred + batch.failed <= batch.population && (batch.phase === 'dependent' || batch.deferred === 0)) &&
       !(previous?.phase === 'dependent' && batch.phase === 'prerequisite') &&
       (previous?.phase !== batch.phase || previous.last_raw < batch.first_raw && previous.population === options.batchSize),
     'changed-dependency-batches');
     scheduled += batch.population;
+    deferred += batch.deferred ?? 0;
   }
-  proved(scheduled === receipt.population, 'changed-dependency-population');
+  proved(scheduled === receipt.population && (receipt.version === 2) === (deferred > 0), 'changed-dependency-population');
 
   if (!options.retainedInPlace) {
     // The existing stage order comes from the verified source scan. Files with
@@ -294,16 +299,21 @@ function plan(
     }
   }
 
-  const oldBaseAttempts = db.prepare(`SELECT a.raw_id, a.phase, a.batch, a.attempt, ${attemptFields('e')}
+  const oldBaseAttempts = db.prepare(`SELECT a.raw_id, a.phase, a.batch, a.attempt,
+      a.outcome AS admission, a.uses_final_edge AS finalPayload, ${attemptFields('e')}
     FROM base.resolution_edge_admission a INDEXED BY resolution_admission_reference
-    CROSS JOIN base.edges e ON e.id = a.edge_id WHERE a.raw_id = ? ORDER BY a.phase, a.batch, a.attempt`);
+    LEFT JOIN base.edges e ON e.id = a.edge_id WHERE a.raw_id = ? ORDER BY a.phase, a.batch, a.attempt`);
   const oldAttempts = (row: Producer): Attempt[] => {
     const fromPrior = prior.has(row.raw_id);
     const statement = fromPrior ? allPriorAttempts : oldBaseAttempts;
     proved(statement, 'missing-prior-edge-attempts');
-    const attempts = statement.all(row.raw_id) as Attempt[];
+    const attempts = statement.all(row.raw_id) as (Attempt & { admission?: string; finalPayload?: number })[];
     if (fromPrior) stats.priorAttemptRowsRead += attempts.length;
-    else stats.baseEdgeRowsRead += attempts.length;
+    else {
+      stats.baseEdgeRowsRead += attempts.length;
+      proved(attempts.every(edge => edge.admission === 'inserted' && edge.finalPayload === 1),
+        'selected-base-edge-admission-exception');
+    }
     const previous = prior.get(row.raw_id) ?? row;
     proved((previous.outcome === 'resolved' || !attempts.length) && attempts.every(edge =>
       edge.phase === row.phase && edge.batch === row.batch && !affectsResolutionVisibility(edge.kind)), 'unsupported-prior-edge-attempt');
@@ -326,7 +336,8 @@ function plan(
   const readPriorDelta = retainedInPlace && db.prepare(`SELECT failed FROM prior_overlay.${DEPENDENCY_BATCH_DELTA} WHERE batch = ?`);
   const baseBound = (order: 'ASC' | 'DESC') => db.prepare(`SELECT raw_id, edge_id
     FROM base.resolution_edge_admission INDEXED BY resolution_admission_dependency_input
-    WHERE phase = ? AND batch = ? AND raw_id >= ? AND raw_id <= ? ORDER BY raw_id ${order}, attempt ${order} LIMIT 1`);
+    WHERE outcome = 'inserted' AND phase = ? AND batch = ? AND raw_id BETWEEN ? AND ?
+    ORDER BY raw_id ${order}, attempt ${order} LIMIT 1`);
   const firstBaseEdge = baseBound('ASC');
   const lastBaseEdge = baseBound('DESC');
   const hasName = db.prepare('SELECT 1 FROM nodes WHERE name = ? LIMIT 1');

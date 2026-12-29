@@ -73,7 +73,7 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
     > dependency_deferred_step()`;
   const deferEdge = retainsDeferred ? `AND (e.id > 0 OR dependency_deferred_step() = 2 OR NOT EXISTS (
     SELECT 1 FROM base.resolution_edge_admission a INDEXED BY resolution_admission_edge
-    WHERE a.edge_id = -e.id AND a.uses_final_edge = 1 AND ${pending('a.phase')}))` : '';
+    WHERE a.edge_id = -e.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted' AND ${pending('a.phase')}))` : '';
   const deferFailure = retainsDeferred ? `AND (dependency_deferred_step() = 2 OR NOT EXISTS (
     SELECT 1 FROM base.${DEFERRED_PRODUCERS} d WHERE d.raw_id = r.id AND ${pending('d.phase')}))` : '';
   const pendingRefs = retainsDeferred ? `UNION ALL SELECT -r.rowid, r.from_node_id,

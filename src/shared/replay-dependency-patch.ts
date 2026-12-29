@@ -7,7 +7,7 @@ import { QueryBuilder } from '../db/queries';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
-import { attachImmutableBase, initializeMasks } from './attachment';
+import { attachImmutableBase, initializeMasks, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed } from './replay-dependency-feed';
@@ -103,9 +103,13 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
     if (changed.some(file => !alreadyIndexed.get({ path: file }))) return undefined;
-    requirePatch(db.prepare(`PRAGMA prior_overlay.table_info(${DEPENDENCY_COVERAGE})`).all().some(row => row.name === 'edge_closure') &&
-      db.prepare(`SELECT edge_closure FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get()?.edge_closure === 1,
-    'unproved-predecessor-derived-output');
+    const columns = new Set(db.prepare(`PRAGMA prior_overlay.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
+    requirePatch(columns.has('edge_closure'), 'unproved-predecessor-derived-output');
+    requirePatch(columns.has('edge_order'), 'unproved-predecessor-edge-order');
+    const graph = db.prepare(`SELECT edge_closure, edge_order FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
+    requirePatch(graph?.edge_closure === 1, 'unproved-predecessor-derived-output');
+    const shifted = db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
+    requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
     const verify = admitSourceReads(checkoutRoot, verificationInputs);
