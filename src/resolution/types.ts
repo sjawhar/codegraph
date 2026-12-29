@@ -7,6 +7,14 @@
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
 import type { PythonModuleLayout } from './import-resolver';
 
+/** A VB.NET project's settings as resolution reads them, lowercased. */
+export interface VbProjectInfo {
+  /** The root namespace every file of the project declares its namespaces inside, as segments. */
+  root: string[];
+  /** The namespaces the project imports into every file (`<Import Include="…" />`). */
+  imports: string[];
+}
+
 const PYTHON_LOOKUP_PROBES = {
   pythonSearchRoots: true,
   pythonModuleFile: true,
@@ -328,6 +336,10 @@ export interface ResolutionContext {
   listDirectories?(relativePath: string): string[];
   listCsharpProjectFiles?(relativePath: string): string[];
   readDiskFile?(relativePath: string): string | null;
+  /** The `.csproj` and `.props` files directly in `directory` that read as text, as `[name, text]` in directory order. */
+  readCSharpProjectFiles?(directory: string): Array<[name: string, text: string]>;
+  /** The settings of the first `.vbproj` directly in `directory`, in directory order, or null when it has none. */
+  readVbProjectInfo?(directory: string): VbProjectInfo | null;
   /**
    * C/C++ include search directories (relative to project root),
    * extracted from compile_commands.json or discovered by heuristic.
