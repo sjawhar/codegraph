@@ -8,6 +8,7 @@ import { createDatabase } from '../src/db/sqlite-adapter';
 import { buildBase } from '../src/shared/build';
 import { git, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
+import * as snapshotOps from '../src/shared/snapshot';
 import { openSharedIndex } from '../src/shared/store';
 
 vi.mock('fs', async importOriginal => ({ ...await importOriginal<typeof fs>() }));
@@ -318,6 +319,31 @@ it('gives each nested read the parent sequence and thread in the input trace', (
     expect.objectContaining({ pid: parent.pid, threadId: parent.threadId, op: 'readText', path: 'App.csproj', recorded: false }),
   ]);
 });
+
+it.runIf(process.platform !== 'win32').each(['{"exclude":["hidden/"],"webRoot":"public"}', null])(
+  'rejects captured project config %s when both source snapshots see different bytes', async original => {
+    const changed = '{"exclude":["other/"],"webRoot":"other"}';
+    const { shared } = sharedFixture({
+      ...(original === null ? {} : { 'codegraph.json': original }),
+      'main.ts': 'export function visible() { return 1; }\n',
+    });
+    const configFile = path.join(shared.repoDir, 'source', 'codegraph.json');
+    const snapshot = snapshotOps.snapshot;
+    let captures = 0;
+    vi.spyOn(snapshotOps, 'snapshot').mockImplementation((root, priorTextRead) => {
+      captures++;
+      if (captures === 1) fs.writeFileSync(configFile, changed);
+      const captured = snapshot(root, priorTextRead);
+      if (captures === 2) {
+        if (original === null) fs.unlinkSync(configFile);
+        else fs.writeFileSync(configFile, original);
+      }
+      return captured;
+    });
+    await expect(buildBase(shared.repository.repo)).rejects.toThrow('Source input changed before parsing or resolution: codegraph.json');
+    expect(captures).toBe(1);
+    expect(fs.existsSync(path.join(shared.repoDir, 'newest'))).toBe(false);
+  });
 
 it.runIf(process.platform !== 'win32')('refuses attachment when a literal PHP include only resolves inside the base root', async () => {
   const { fresh, shared } = sharedFixture(baseSource => ({

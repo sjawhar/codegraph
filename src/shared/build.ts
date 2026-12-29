@@ -98,9 +98,12 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       ownsBuildState = true;
       // The indexer and both snapshots must consume the same witnessed configuration.
       const configInputs: InputWitness[] = [];
-      const configText = createInputReader(source, witness => { configInputs.push(witness); }).readText(PROJECT_CONFIG_FILENAME);
+      let configBytes: Buffer | null = null;
+      const configText = createInputReader(source, witness => { configInputs.push(witness); }, {
+        observe: (_operation, answer) => { configBytes = Buffer.isBuffer(answer) ? answer : null; },
+      }).readText(PROJECT_CONFIG_FILENAME);
       releaseConfig = useSealedProjectConfig(source, configText);
-      const before = snapshot(source);
+      const before = snapshot(source, { path: PROJECT_CONFIG_FILENAME, bytes: configBytes });
       prepareInputRecording(buildState, before.inputs);
       process.env[RECORD_SHARED_INPUTS] = '1';
       const recording = openInputRecording(source, admitSourceReads)!;
