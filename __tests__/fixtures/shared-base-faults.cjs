@@ -11,6 +11,7 @@ const {
   BASE_TEST_REGISTRATION: registration,
   BASE_TEST_IO_REPORT: ioReport, BASE_TEST_IO_UNAVAILABLE: unavailable,
   BASE_TEST_SOURCE_EDIT: sourceEdit,
+  BASE_TEST_WITHDRAWAL: withdrawalJson,
   CODEGRAPH_TRACE_SHARED_PHASES: phases,
 } = process.env;
 
@@ -22,6 +23,44 @@ if (isMainThread && sourceEdit) {
     }
     return mkdtemp.call(this, prefix, ...args);
   };
+}
+
+if (isMainThread && withdrawalJson) {
+  const withdrawal = JSON.parse(withdrawalJson);
+  const lease = path.join(withdrawal.baseDir, 'lease');
+  function withdraw() {
+    fs.mkdirSync(path.dirname(withdrawal.tombstone));
+    fs.writeFileSync(withdrawal.tombstone, '', { flag: 'wx' });
+    const collected = spawnSync(process.execPath, [...process.execArgv, process.argv[1], 'base', 'gc', '--repo', withdrawal.repo], {
+      env: { ...process.env, NODE_OPTIONS: '' }, encoding: 'utf8',
+    });
+    assert.equal(collected.status, 0, collected.stderr);
+    fs.writeFileSync(withdrawal.receipt, JSON.stringify({ retained: fs.existsSync(withdrawal.baseDir) }), { flag: 'wx' });
+  }
+  if (withdrawal.boundary === 'path') {
+    const lstat = fs.lstatSync;
+    fs.lstatSync = function (filename, ...args) {
+      if (filename === withdrawal.baseDir) withdraw();
+      return lstat.call(this, filename, ...args);
+    };
+  } else if (withdrawal.boundary === 'lease') {
+    const open = fs.openSync;
+    fs.openSync = function (filename, ...args) {
+      if (filename === lease) withdraw();
+      return open.call(this, filename, ...args);
+    };
+  } else {
+    const childProcess = require('node:child_process');
+    childProcess.spawnSync = function (command, args, options) {
+      const result = spawnSync(command, args, options);
+      if (command === 'flock' && args[0] === '-s' &&
+        fs.readlinkSync(`/proc/self/fd/${options.stdio[3]}`) === lease) {
+        assert.equal(result.status, 0);
+        withdraw();
+      }
+      return result;
+    };
+  }
 }
 
 function recordLease() {

@@ -269,17 +269,22 @@ function inspectSharedIndex(
     ownedEntry(path.join(baseDir, 'manifest.json'));
   } catch (error) {
     if (!missing(error)) throw error;
-    status.state = 'needs-rebase';
+    status.state = hasWithdrawalTombstone(repoDir, generation) ? 'base-withdrawn' : 'needs-rebase';
     return { status, connection: null };
   }
   // A legacy overlay can be migrated between the two opens. A writer
   // installs the lease before publishing a WAL database at this path.
   checkOverlay();
   let connection: DatabaseConnection;
-  try { connection = DatabaseConnection.openShared(overlay, base, purpose, unlock); }
-  catch (error) {
-    if (!missing(error)) throw error;
-    status.state = 'needs-rebase';
+  try {
+    connection = DatabaseConnection.openShared(overlay, base, purpose, unlock, () => {
+      // The lease excludes collection while we check the tombstone and attach.
+      if (hasWithdrawalTombstone(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+    });
+  } catch (error) {
+    const withdrawn = error instanceof SharedIndexError && error.state === 'base-withdrawn';
+    if (!withdrawn && !missing(error)) throw error;
+    status.state = withdrawn || hasWithdrawalTombstone(repoDir, generation) ? 'base-withdrawn' : 'needs-rebase';
     return { status, connection: null };
   }
   try {

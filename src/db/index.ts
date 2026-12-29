@@ -214,6 +214,7 @@ export class DatabaseConnection {
 
   static openShared(
     overlayPath: string, basePath: string, purpose: 'read' | 'verify' = 'read', releaseOverlay?: () => void,
+    beforeAttach?: () => void,
   ): DatabaseConnection {
     const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
     try {
@@ -229,6 +230,7 @@ export class DatabaseConnection {
           db.exec('BEGIN');
           db.prepare('SELECT 1 FROM main.sqlite_schema LIMIT 1').get();
         }
+        beforeAttach?.();
         connection.differenceCount = attachBase(db, basePath);
         connection.releaseSharedLocks = () => {
           try { release(); } finally { releaseOverlay?.(); }

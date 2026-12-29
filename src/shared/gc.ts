@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { absoluteSetting, readSharedConfig, validRepo } from './config';
+import { resolveSharedStore, validRepo } from './config';
 import { atomicWrite, fsyncPath, holdRepositoryFetchLock, missing, ownedDirectory, ownedEntry, tryHoldExistingLease } from './files';
 import { generationDirectory, generationName, hasWithdrawalTombstone, newest } from './store';
 
@@ -44,21 +44,30 @@ function hasRecentRegistration(repoDir: string, generation: string): boolean {
 
 export function gcBases(repo: string): void {
   if (!validRepo(repo)) throw new Error(`Invalid configured repository: ${repo}`);
-  const store = process.env.CODEGRAPH_SHARED_DIR || readSharedConfig()?.store;
-  if (!store) throw new Error('No CodeGraph shared store is configured');
-  let repoDir = absoluteSetting(store);
+  const inherited = process.env.CODEGRAPH_FETCH_LOCK_FD;
+  const { store, fetchLockRoot } = resolveSharedStore();
+  if (inherited !== undefined && !process.env.CODEGRAPH_SHARED_CONFIG) {
+    throw new Error(`Cannot resolve the managed fetch lock for ${store} without CODEGRAPH_SHARED_CONFIG`);
+  }
+  let repoDir = store;
   if (!isOwnedEntry(repoDir, true)) return;
   for (const segment of repo.split('/')) {
     repoDir = path.join(repoDir, segment);
     if (!isOwnedEntry(repoDir, true)) return;
   }
   const bases = path.join(repoDir, 'bases');
-  if (!isOwnedEntry(bases, true)) return;
-  const releaseFetch = holdRepositoryFetchLock(absoluteSetting(store), repo, process.env.CODEGRAPH_FETCH_LOCK_FD);
+  const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, repo, inherited);
   try { collectUnusedBases(repoDir, bases); } finally { releaseFetch(); }
 }
 
+function clearNewest(repoDir: string): void {
+  fs.unlinkSync(path.join(repoDir, 'newest'));
+  fsyncPath(repoDir);
+}
+
 function collectUnusedBases(repoDir: string, bases: string): void {
+  const pointed = newest(repoDir);
+  if (pointed && !isOwnedEntry(generationDirectory(repoDir, pointed), true)) clearNewest(repoDir);
   if (!isOwnedEntry(bases, true)) return;
   for (const name of fs.readdirSync(bases)) {
     const directory = path.join(bases, name);
@@ -84,10 +93,7 @@ function collectUnusedBases(repoDir: string, bases: string): void {
         atomicWrite(path.join(tombstones, name), '');
         fsyncPath(repoDir);
       }
-      if (current) {
-        fs.unlinkSync(path.join(repoDir, 'newest'));
-        fsyncPath(repoDir);
-      }
+      if (current) clearNewest(repoDir);
       const removed = path.join(bases, `.deleting-${randomUUID()}`);
       fs.renameSync(directory, removed);
       fsyncPath(bases);

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { appendFileSync, chmodSync, mkdirSync, lstatSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 export const pinned = {
   'github.com/theorem-labs/agent-infra': ['3af40b0261f54a0ce197bf202792a33acae53064', 'ce31aaa01644e2c15b2efdc1be2bcc84689c35e3'],
@@ -68,9 +69,19 @@ export function performanceRevisions(git, from, measureFirst, syncGeneration) {
   };
 }
 
-export function hasObservedManifestFiles(manifest) {
-  return Array.isArray(manifest?.files) &&
-    (manifest.files.length === 0 ? manifest.emptyScope === true : manifest.emptyScope === undefined);
+export function hasObservedManifestFiles(manifest, database) {
+  if (!Array.isArray(manifest?.files)) return false;
+  if (manifest.files.length > 0) return manifest.emptyScope === undefined;
+  if (manifest.emptyScope !== true) return false;
+  let db;
+  try {
+    db = new DatabaseSync(database, { readOnly: true });
+    return db.prepare('SELECT 1 FROM main.files LIMIT 1').get() === undefined;
+  } catch (cause) {
+    throw new Error(`UNKNOWN: could not verify the empty file table in ${database}: ${cause.message}`, { cause });
+  } finally {
+    db?.close();
+  }
 }
 
 export function* indexedFiles(db, schema = 'main') {

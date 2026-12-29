@@ -92,7 +92,7 @@ function fixture(): Fixture {
     cwd, encoding: 'utf8', timeout: 25_000,
     stdio: fd === undefined ? 'pipe' : ['ignore', 'pipe', 'pipe', fd],
     env: {
-      ...process.env, XDG_CONFIG_HOME: xdg, CODEGRAPH_SHARED_CONFIG: config, CODEGRAPH_SHARED_DIR: '',
+      ...process.env, XDG_CONFIG_HOME: xdg, CODEGRAPH_SHARED_CONFIG: '', CODEGRAPH_SHARED_DIR: '',
       CODEGRAPH_FETCH_LOCK_FD: undefined, CODEGRAPH_DIR: '.codegraph', CODEGRAPH_TRACE_PARSE: '', CODEGRAPH_TRACE_SHARED_PHASES: '',
       CODEGRAPH_SHARED_PHASE_SNAPSHOTS: '', CODEGRAPH_TELEMETRY: '0', NODE_OPTIONS: '', NO_COLOR: '1', ...env,
     },
@@ -528,9 +528,12 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     fs.mkdirSync(path.join(f.source, 'app'));
     fs.writeFileSync(path.join(f.source, 'app/page.tsx'),
       'function title() { return "Example"; }\nexport default function Page() { return <main>{title()}</main>; }\n');
+    fs.mkdirSync(path.join(f.source, 'lib'));
+    fs.writeFileSync(path.join(f.source, 'lib/helper.tsx'),
+      'export function helper() { return <aside>Help</aside>; }\n');
     fs.writeFileSync(path.join(f.source, 'next.config.ts'), 'export default {};\n');
     fs.writeFileSync(path.join(f.source, 'stable.go'), 'package example\nfunc Stable() {}\n');
-    commit(f.source, 'Add a Next.js project and an unrelated Go file');
+    commit(f.source, 'Add a Next.js project, a TSX helper and an unrelated Go file');
     const parent = legacyBuild(f);
     expect(readValue(f.database(parent.generation), db =>
       db.prepare("SELECT 1 FROM nodes WHERE file_path = 'app/page.tsx' AND kind = 'route'").get())).toBeDefined();
@@ -546,7 +549,7 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     const reparsed = retainPage ? ['app/page.tsx'] : [];
     expect(fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean)).toEqual(reparsed);
     expect(updated.reparsedRetainedFiles).toBe(reparsed.length);
-    expect(updated.files.map(file => file.path)).toEqual([...reparsed, 'stable.go']);
+    expect(updated.files.map(file => file.path)).toEqual([...reparsed, 'lib/helper.tsx', 'stable.go']);
     expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(updated.generation);
     expect(readValue(f.database(updated.generation), db =>
       db.prepare("SELECT 1 FROM nodes WHERE file_path = 'app/page.tsx' AND kind = 'route'").get())).toBeUndefined();
@@ -889,9 +892,69 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(after.stderr).toContain('base-withdrawn');
   });
 
+  test.each(['path', 'lease', 'attachment'])('reader refuses a withdrawal at the %s boundary', boundary => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    succeeded(f.run(['init', '--yes'], {}, f.source));
+    succeeded(f.run(['query', 'caller', '--json'], {}, f.source));
+    const baseDir = path.dirname(f.database(generation));
+    const tombstone = path.join(f.repoDir, 'withdrawn', generation);
+    const receipt = path.join(f.tmp, 'withdrawal-receipt.json');
+    const raced = f.run(['query', 'caller', '--json'], {
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      BASE_TEST_WITHDRAWAL: JSON.stringify({ baseDir, tombstone, receipt, boundary, repo }),
+    }, f.source);
+    expect(JSON.parse(fs.readFileSync(receipt, 'utf8'))).toEqual({ retained: boundary === 'attachment' });
+    expect(fs.existsSync(tombstone)).toBe(true);
+    expect(raced.status, raced.stdout + raced.stderr).toBe(1);
+    expect(raced.stdout).toBe('');
+    expect(raced.stderr).toContain('base-withdrawn');
+  });
+
+  test('garbage collection clears an already dangling newest pointer', () => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    succeeded(f.run(['init', '--yes'], {}, f.source));
+    fs.writeFileSync(f.newest, `${generationId}\n`);
+    expect(fs.existsSync(path.join(f.bases, generationId))).toBe(false);
+    succeeded(f.run(['base', 'gc', '--repo', repo]));
+    expect(fs.existsSync(f.newest)).toBe(false);
+    const status = f.run(['status', '--json'], {}, f.source);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'ready', generation });
+  });
+
+  test.each(['standalone', 'a'.repeat(64)])('standalone store %s uses its repository fetch lock', name => {
+    const f = fixture();
+    const store = path.join(f.tmp, name);
+    const { generation } = legacyBuild(f, store);
+    const baseDir = path.join(store, repo, 'bases', generation);
+    const fetchLock = path.join(store, repo, 'fetch.lock');
+    expect(fs.statSync(fetchLock).isFile()).toBe(true);
+    expect(fs.existsSync(path.join(f.tmp, repo, 'fetch.lock'))).toBe(false);
+    const lock = fs.statSync(fetchLock);
+    fs.writeFileSync(path.join(baseDir, 'withdrawn'), '');
+    succeeded(f.run(['base', 'gc', '--repo', repo], { CODEGRAPH_SHARED_DIR: store }));
+    expect(fs.statSync(fetchLock)).toMatchObject({ dev: lock.dev, ino: lock.ino });
+    expect(fs.existsSync(path.join(f.tmp, repo, 'fetch.lock'))).toBe(false);
+    expect(fs.existsSync(baseDir)).toBe(false);
+  });
+
   test('collects unused bases from the store override while the consumer holds fetch.lock', () => {
     const f = fixture();
-    const newest = legacyBuild(f).generation;
+    const config = path.join(f.storeRoot, 'shared.json');
+    const currentStore = path.join(f.storeRoot, 'f'.repeat(64));
+    fs.mkdirSync(path.join(currentStore, repo), { recursive: true });
+    fs.writeFileSync(config, JSON.stringify({ store: currentStore }));
+    succeeded(f.run(['base', 'gc', '--repo', repo], { CODEGRAPH_SHARED_CONFIG: config }));
+    const fetchLock = path.join(f.storeRoot, repo, 'fetch.lock');
+    const lock = fs.statSync(fetchLock);
+    const managed = { CODEGRAPH_SHARED_CONFIG: config, CODEGRAPH_SHARED_DIR: f.store };
+    const newest = manifestLine(f.run(['base', 'build', '--repo', repo, '--commit', f.initial], managed)).generation;
+    expect(fs.statSync(fetchLock)).toMatchObject({ dev: lock.dev, ino: lock.ino });
+    succeeded(f.run(['base', 'gc', '--repo', repo], managed));
+    expect(fs.statSync(fetchLock)).toMatchObject({ dev: lock.dev, ino: lock.ino });
+    expect(fs.existsSync(path.join(f.repoDir, 'fetch.lock'))).toBe(false);
     const held = install(f, 'held').generation;
     const recent = install(f, 'recent').generation;
     const expired = install(f, 'expired').generation;
@@ -909,14 +972,12 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
       checkout: expiredCheckout, generation: prepared, engine: engineHash, lastCommand: now,
     }));
     const gc = (fd: number, env: NodeJS.ProcessEnv = {}) => f.run(['base', 'gc', '--repo', repo], {
-      CODEGRAPH_SHARED_CONFIG: '', CODEGRAPH_SHARED_DIR: f.store, CODEGRAPH_FETCH_LOCK_FD: '3',
+      ...managed, CODEGRAPH_FETCH_LOCK_FD: '3',
       XDG_CONFIG_HOME: path.join(f.tmp, 'empty-xdg'), ...env,
     }, f.tmp, fd);
     const installed = () => fs.readdirSync(f.bases).sort();
     const lease = path.join(f.bases, held, 'lease');
     const withdrawnLease = path.join(f.bases, withdrawn, 'lease');
-    const fetchLock = path.join(f.storeRoot, repo, 'fetch.lock');
-    fs.mkdirSync(path.dirname(fetchLock), { recursive: true });
     fs.writeFileSync(path.join(f.bases, withdrawn, 'withdrawn'), '');
     const tombstone = path.join(f.repoDir, 'withdrawn', withdrawn);
     fs.mkdirSync(path.dirname(tombstone));
@@ -925,6 +986,18 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     try {
       expect(spawnSync('flock', ['-xn', '3'], { stdio: ['ignore', 'pipe', 'pipe', fetchFd] }).status).toBe(0);
       expect(spawnSync('flock', ['-xn', fetchLock, 'true']).status).toBe(1);
+      const missingConfig = path.join(f.storeRoot, 'missing.json');
+      const missing = gc(fetchFd, { CODEGRAPH_SHARED_CONFIG: missingConfig });
+      expect(missing.status, missing.stdout + missing.stderr).toBe(1);
+      expect(missing.stderr).toContain(missingConfig);
+      const missingVariable = gc(fetchFd, { CODEGRAPH_SHARED_CONFIG: '' });
+      expect(missingVariable.status, missingVariable.stdout + missingVariable.stderr).toBe(1);
+      expect(missingVariable.stderr).toContain(f.store);
+      const otherRoot = path.join(f.tmp, 'other-root', engineHash);
+      const mismatched = gc(fetchFd, { CODEGRAPH_SHARED_DIR: otherRoot });
+      expect(mismatched.status, mismatched.stdout + mismatched.stderr).toBe(1);
+      expect(mismatched.stderr).toContain(otherRoot);
+      expect(installed()).toEqual([expired, held, newest, prepared, recent, withdrawn].sort());
       const wrongFd = fs.openSync(f.newest, 'r');
       try {
         const rejected = gc(wrongFd);
