@@ -152,6 +152,16 @@ const stageFilenames = new Set([
   'previous.db', 'previous.db.refusal',
 ]);
 
+function restoreOverlayPart(overlay: string, part: string, step: () => void): boolean {
+  try {
+    step();
+    return true;
+  } catch (error) {
+    console.warn(`Could not restore ${part} for ${overlay}: ${String(error)}`);
+    return false;
+  }
+}
+
 function publishOverlay(checkout: SharedCheckout, overlay: string, generation: string, staged: string, stagedDb: string): boolean {
   const local = path.dirname(overlay);
   const marker = refusalMarkerPath(overlay);
@@ -171,7 +181,7 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
     checkBaseForRelease(checkout, generation);
     fs.renameSync(stagedDb, overlay);
   } catch (error) {
-    if (publicationPin) consumePrepareRegistration(checkout, generation);
+    restoreOverlayPart(overlay, 'prepare reservation', publicationPin.restore);
     throw error;
   }
   try {
@@ -181,16 +191,8 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
     registerOverlay(checkout, generation, engineHash);
     checkBaseForRelease(checkout, generation);
   } catch (error) {
-    const restore = (part: string, step: () => void): boolean => {
-      try {
-        step();
-        return true;
-      } catch (restoreError) {
-        console.warn(`Could not restore ${part} for ${overlay}: ${String(restoreError)}`);
-        return false;
-      }
-    };
-    restore('checkout registration', () => restoreOverlayRegistration(checkout, previousRegistration));
+    const restore = (part: string, step: () => void) => restoreOverlayPart(overlay, part, step);
+    const restoredRegistration = restore('checkout registration', () => restoreOverlayRegistration(checkout, previousRegistration));
     const restoredOverlay = restore('overlay database', () => {
       if (hadOverlay) fs.renameSync(previousDb, overlay);
       else fs.unlinkSync(overlay);
@@ -200,11 +202,13 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
         writeRefusal(overlay, 'The previous overlay refusal marker could not be restored'));
       if (!refused) restore('overlay removal', () => fs.unlinkSync(overlay));
     }
-    restore('overlay directory state', () => fsyncPath(local));
-    if (publicationPin && restoredOverlay) consumePrepareRegistration(checkout, generation);
+    const syncedDirectory = restore('overlay directory state', () => fsyncPath(local));
+    if (restoredOverlay && restoredRegistration && syncedDirectory) {
+      restore('prepare reservation', publicationPin.restore);
+    }
     throw error;
   }
-  return publicationPin;
+  return publicationPin.created;
 }
 
 function sealPreviousOverlay(overlay: string, hadOverlay: boolean): void {
@@ -328,18 +332,30 @@ function syncOpened(checkout: SharedCheckout, overlay: string, { status, connect
     try {
       verifyInputs(checkout, generation, connection);
       checkBaseForRelease(checkout, generation);
-      if (status.refusal !== undefined) {
-        writeRefusal(overlay, null);
-        clearRefusalMarker(overlay);
-      }
       const previous = readOverlayRegistration(checkout);
+      const refusal = status.refusal === undefined ? undefined : snapshotRefusal(overlay, connection);
       checkBaseForRelease(checkout, generation);
-      registerOverlay(checkout, generation, engineHash);
       try {
+        if (refusal) {
+          writeRefusal(overlay, null);
+          clearRefusalMarker(overlay);
+        }
+        checkBaseForRelease(checkout, generation);
+        registerOverlay(checkout, generation, engineHash);
         checkBaseForRelease(checkout, generation);
       } catch (error) {
-        try { restoreOverlayRegistration(checkout, previous); } catch (restoreError) {
-          console.warn(`Could not restore checkout registration for ${overlay}: ${String(restoreError)}`);
+        restoreOverlayPart(overlay, 'checkout registration', () => restoreOverlayRegistration(checkout, previous));
+        if (refusal && status.refusal !== undefined) {
+          const restoredValue = restoreOverlayPart(overlay, 'refusal metadata', () =>
+            writeRefusal(overlay, refusal.metadata?.value ?? null, refusal.metadata?.updated_at));
+          const restoredMarker = restoreOverlayPart(overlay, 'refusal marker', () => {
+            if (refusal.marker === undefined) clearRefusalMarker(overlay);
+            else atomicWrite(refusalMarkerPath(overlay), refusal.marker);
+          });
+          if (!restoredValue || !restoredMarker) {
+            const reason = status.refusal;
+            restoreOverlayPart(overlay, 'overlay refusal', () => persistRefusal(checkout, overlay, generation, reason));
+          }
         }
         throw error;
       }
@@ -383,6 +399,18 @@ function persistRefusal(checkout: SharedCheckout, overlay: string, generation: s
   }
 }
 
+function snapshotRefusal(overlay: string, connection: DatabaseConnection): {
+  marker?: string;
+  metadata?: { value: string; updated_at: number };
+} {
+  const filename = refusalMarkerPath(overlay);
+  const marker = existsOverlay(filename) ? fs.readFileSync(filename, 'utf8') : undefined;
+  const metadata = connection.getDb()
+    .prepare('SELECT value, updated_at FROM main.project_metadata WHERE key = ?')
+    .get(META.refusal) as { value: string; updated_at: number } | undefined;
+  return { marker, metadata };
+}
+
 function clearRefusalMarker(overlay: string): void {
   const filename = refusalMarkerPath(overlay);
   try {
@@ -394,7 +422,7 @@ function clearRefusalMarker(overlay: string): void {
   }
 }
 
-function writeRefusal(overlay: string, detail: string | null): void {
+function writeRefusal(overlay: string, detail: string | null, updatedAt = Date.now()): void {
   ownedEntry(overlay);
   const { db } = createDatabase(overlay);
   try {
@@ -404,7 +432,7 @@ function writeRefusal(overlay: string, detail: string | null): void {
     } else {
       db.prepare(`INSERT INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
-        .run(META.refusal, detail, Date.now());
+        .run(META.refusal, detail, updatedAt);
     }
   } finally { db.close(); }
 }

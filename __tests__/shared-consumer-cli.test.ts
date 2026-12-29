@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, test } from 'vitest';
+import { createDatabase } from '../src/db/sqlite-adapter';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { holdLock } from '../src/shared/files';
 
@@ -56,9 +57,25 @@ if (!require('node:fs').existsSync(${JSON.stringify(path.join(scorer, 'codegraph
 const killOnOverlay = process.env.FIXTURE_KILL_ON_OVERLAY_RENAME;
 const failRegistration = process.env.FIXTURE_FAIL_ON_REGISTRATION_RENAME;
 const failRollback = process.env.FIXTURE_FAIL_ROLLBACK_REGISTRATION;
-if (killOnOverlay || failRegistration || failRollback) {
+const failFsync = process.env.FIXTURE_FAIL_FSYNC_AFTER_RECORD_RENAME;
+if (killOnOverlay || failRegistration || failRollback || failFsync) {
   const fs = require('node:fs');
   const rename = fs.renameSync;
+  const fsync = fs.fsyncSync;
+  let fsyncPending = false;
+  let fsyncFailed = false;
+  fs.fsyncSync = fd => {
+    if (fsyncPending) {
+      fsyncPending = false;
+      fsyncFailed = true;
+      expectDirectory(fd);
+      throw new Error('fixture record directory fsync failed after rename');
+    }
+    return fsync(fd);
+  };
+  function expectDirectory(fd) {
+    if (!fs.fstatSync(fd).isDirectory()) throw new Error('fixture did not reach the record directory fsync');
+  }
   let published = false;
   fs.renameSync = (from, to) => {
     if (to === failRegistration) throw new Error('fixture registration rename failed');
@@ -72,6 +89,7 @@ if (killOnOverlay || failRegistration || failRollback) {
       throw new Error('fixture refusal marker restore failed');
     }
     rename(from, to);
+    if (to === failFsync && !fsyncFailed) fsyncPending = true;
     if (from === killOnOverlay || to === killOnOverlay) process.kill(process.pid, 'SIGKILL');
   };
 }
@@ -491,6 +509,60 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(lateFailure.stderr + lateFailure.stdout).toContain('fixture registration rename failed');
     expect(JSON.parse(fs.readFileSync(reserved, 'utf8')).generation).toBe(second);
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: first });
+  }, 60_000);
+
+  test('restores the registration and refusal when sync loses the directory fsync after rename', () => {
+    const f = fixture();
+    const { generations: [generation], overlay, registration } = prepared(f);
+    f.success(['init', '--yes']);
+    const savedRegistration = { ...JSON.parse(fs.readFileSync(registration, 'utf8')), lastCommand: 1 };
+    jsonFile(registration, savedRegistration);
+    const marker = `${overlay}.refusal`;
+    const head = execFileSync('git', ['-C', f.source, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const savedMarker = { generation, head, reason: 'previous marker refusal' };
+    jsonFile(marker, savedMarker);
+
+    const savedRefusal = { value: 'previous database refusal', updated_at: 1 };
+    const { db } = createDatabase(overlay);
+    try {
+      db.prepare('INSERT INTO project_metadata (key,value,updated_at) VALUES (?,?,?)')
+        .run('shared_refusal', savedRefusal.value, savedRefusal.updated_at);
+    } finally { db.close(); }
+
+    const failed = f.run(['sync'], { FIXTURE_FAIL_FSYNC_AFTER_RECORD_RENAME: registration });
+    expect(failed.status, failed.stdout + failed.stderr).toBe(1);
+    expect(failed.stdout).toBe('');
+    expect(failed.stderr).toContain('fixture record directory fsync failed after rename');
+    expect.soft(JSON.parse(fs.readFileSync(registration, 'utf8'))).toEqual(savedRegistration);
+    expect.soft(fs.existsSync(marker)).toBe(true);
+    if (fs.existsSync(marker)) expect(JSON.parse(fs.readFileSync(marker, 'utf8'))).toEqual(savedMarker);
+    const { db: after } = createDatabase(overlay, { readOnly: true });
+    try {
+      expect.soft(after.prepare('SELECT value, updated_at FROM project_metadata WHERE key = ?')
+        .get('shared_refusal')).toEqual(savedRefusal);
+    } finally { after.close(); }
+    expect(f.success(['sync'])).toContain(`Up to date on shared base ${generation}`);
+    expect(fs.existsSync(marker)).toBe(false);
+  }, 60_000);
+
+  test('restores an existing prepare reservation when its directory fsync fails after rename', () => {
+    const f = fixture();
+    const { engine, generations: [first, second], overlay, registration } = prepared(f, 2);
+    f.success(['init', '--yes', '--base', first!]);
+    const original = fs.statSync(overlay).ino;
+    const prepare = prepareRegistration(f.source, registration, second!, engine);
+    const saved = { ...JSON.parse(fs.readFileSync(prepare, 'utf8')), lastCommand: 1 };
+    jsonFile(prepare, saved);
+
+    const failed = f.run(['init', '--yes', '--base', second!], { FIXTURE_FAIL_FSYNC_AFTER_RECORD_RENAME: prepare });
+    expect(failed.status, failed.stdout + failed.stderr).toBe(1);
+    expect(failed.stderr).toContain('fixture record directory fsync failed after rename');
+    expect.soft(JSON.parse(fs.readFileSync(prepare, 'utf8'))).toEqual(saved);
+    expect(fs.statSync(overlay).ino).toBe(original);
+    expect(JSON.parse(fs.readFileSync(registration, 'utf8')).generation).toBe(first);
+    f.success(['init', '--yes', '--base', second!]);
+    expect(fs.existsSync(prepare)).toBe(false);
+    expect(JSON.parse(fs.readFileSync(registration, 'utf8')).generation).toBe(second);
   }, 60_000);
 
   test('attempts each publication restore when the checkout record and marker restores fail', () => {

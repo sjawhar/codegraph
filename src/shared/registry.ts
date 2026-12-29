@@ -27,11 +27,22 @@ function writeRegistration(checkout: Pick<SharedCheckout, 'repoDir' | 'root'>, f
   atomicWrite(filename, JSON.stringify({ checkout: checkout.root, generation, engine, lastCommand: Date.now() }));
 }
 
-export function holdPublicationRegistration(checkout: SharedCheckout, generation: string, engineHash: string): boolean {
+export function holdPublicationRegistration(checkout: SharedCheckout, generation: string, engineHash: string): {
+  created: boolean;
+  restore: () => void;
+} {
   const filename = prepareRegistrationPath(checkout, generation);
-  const created = readRegistration(filename) === undefined;
-  writeRegistration(checkout, filename, generation, engineHash);
-  return created;
+  const previous = readRegistration(filename);
+  const restore = () => restoreRegistration(filename, previous);
+  try {
+    writeRegistration(checkout, filename, generation, engineHash);
+  } catch (error) {
+    try { restore(); } catch (restoreError) {
+      console.warn(`Could not restore prepare reservation ${filename}: ${String(restoreError)}`);
+    }
+    throw error;
+  }
+  return { created: previous === undefined, restore };
 }
 
 export function readOverlayRegistration(checkout: SharedCheckout): string | undefined {
@@ -49,7 +60,10 @@ function readRegistration(filename: string): string | undefined {
 }
 
 export function restoreOverlayRegistration(checkout: SharedCheckout, previous: string | undefined): void {
-  const filename = overlayRegistrationPath(checkout);
+  restoreRegistration(overlayRegistrationPath(checkout), previous);
+}
+
+function restoreRegistration(filename: string, previous: string | undefined): void {
   if (readRegistration(filename) === previous) return;
   if (previous === undefined) removeRegistration(filename);
   else atomicWrite(filename, previous);
