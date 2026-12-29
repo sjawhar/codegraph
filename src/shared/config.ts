@@ -2,16 +2,20 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
+import { runConsumerCommand } from './consumer-command';
+import { engineHash } from './engine-id';
+import { missing } from './files';
 
 export interface SharedRepository {
   repo: string;
   defaultBranch: string;
-  sourceClone: string;
+  sourceClone?: string;
 }
 
 export interface SharedConfig {
   store: string;
   repositories: SharedRepository[];
+  listRevision?: number;
 }
 
 export interface SharedCheckout {
@@ -19,6 +23,7 @@ export interface SharedCheckout {
   store: string;
   repository: SharedRepository;
   repoDir: string;
+  consumerRoot?: string;
 }
 
 export function git(root: string, args: string[]): string {
@@ -57,28 +62,59 @@ function absoluteSetting(value: string): string {
   return path.normalize(resolved);
 }
 
-export function readSharedConfig(): SharedConfig | null {
-  const configPath = path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'codegraph', 'shared.json');
-  let json: string;
-  try { json = readFileSync(configPath, 'utf8'); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+function readJson(filename: string): unknown {
+  try {
+    return JSON.parse(readFileSync(filename, 'utf8'));
+  } catch (error) {
+    if (missing(error)) return undefined;
     throw error;
   }
-  const input = JSON.parse(json);
-  if (!input || !Array.isArray(input.repositories)) throw new Error(`Expected repositories array in ${configPath}`);
-  const store = process.env.CODEGRAPH_SHARED_DIR || input.store;
-  if (typeof store !== 'string') throw new Error(`Expected store path in ${configPath}`);
+}
+
+function readRepositories(input: unknown, filename: string): SharedRepository[] {
+  if (!Array.isArray(input)) throw new Error(`Expected repository list in ${filename}`);
   const seen = new Set<string>();
-  const repositories = input.repositories.map((entry: SharedRepository) => {
+  return input.map((entry: SharedRepository) => {
     if (!entry || typeof entry.repo !== 'string' || !validRepo(entry.repo) || seen.has(entry.repo) ||
       typeof entry.defaultBranch !== 'string' || !entry.defaultBranch || entry.defaultBranch.startsWith('-') ||
-      typeof entry.sourceClone !== 'string') {
-      throw new Error(`Invalid or repeated repository in ${configPath}`);
+      (entry.sourceClone !== undefined && typeof entry.sourceClone !== 'string')) {
+      throw new Error(`Invalid or repeated repository in ${filename}`);
     }
     seen.add(entry.repo);
-    return { repo: entry.repo, defaultBranch: entry.defaultBranch, sourceClone: absoluteSetting(entry.sourceClone) };
+    const { repo, defaultBranch, sourceClone } = entry;
+    return sourceClone === undefined
+      ? { repo, defaultBranch }
+      : { repo, defaultBranch, sourceClone: absoluteSetting(sourceClone) };
   });
-  return { store: absoluteSetting(store), repositories };
+}
+
+function consumerConfigPath(): string | undefined {
+  const filename = process.env.CODEGRAPH_SHARED_CONFIG;
+  return filename ? path.resolve(filename) : undefined;
+}
+
+export function readSharedConfig(): SharedConfig | null {
+  const filename = consumerConfigPath() ??
+    path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'codegraph', 'shared.json');
+  const input = readJson(filename) as Partial<SharedConfig> | null | undefined;
+  if (input === undefined) return null;
+  if (!input || !Array.isArray(input.repositories)) throw new Error(`Expected repositories array in ${filename}`);
+  const store = process.env.CODEGRAPH_SHARED_DIR || input.store;
+  if (typeof store !== 'string') throw new Error(`Expected store path in ${filename}`);
+  return {
+    store: absoluteSetting(store),
+    repositories: readRepositories(input.repositories, filename),
+    listRevision: input.listRevision,
+  };
+}
+
+function imageRepositories(config: SharedConfig | null): SharedRepository[] {
+  const filename = process.env.CODEGRAPH_BASES_IMAGE_LIST || '/etc/codegraph-bases/sources.json';
+  const image = readJson(filename) as { revision?: number; sources?: unknown } | null;
+  if (image?.revision !== undefined && Number.isSafeInteger(image.revision) && image.revision > (config?.listRevision ?? -1)) {
+    return readRepositories(image.sources, filename);
+  }
+  return config?.repositories ?? [];
 }
 
 export function checkoutOrigin(root: string): string | null {
@@ -87,9 +123,10 @@ export function checkoutOrigin(root: string): string | null {
   return values.length === 2 && url ? normalizeOrigin(url) : null;
 }
 
-export function sharedCheckout(location: string): SharedCheckout | null {
-  const config = readSharedConfig();
-  if (!config?.repositories.length) return null;
+export function sharedCheckout(location: string, options: { refresh?: boolean } = {}): SharedCheckout | null {
+  let config = readSharedConfig();
+  const filename = consumerConfigPath();
+  if (!config?.repositories.length && !(options.refresh && filename)) return null;
   let root: string;
   let origin: string | null;
   try {
@@ -99,6 +136,17 @@ export function sharedCheckout(location: string): SharedCheckout | null {
     if (error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128)) return null;
     throw error;
   }
-  const repository = config.repositories.find((entry) => entry.repo === origin);
-  return repository ? { root, store: config.store, repository, repoDir: path.join(config.store, repository.repo) } : null;
+  if (!origin) return null;
+  let repository = config?.repositories.find((entry) => entry.repo === origin);
+  if (!repository && options.refresh && filename) {
+    const refreshed = runConsumerCommand('sources');
+    config = readSharedConfig();
+    const repositories = refreshed ? config?.repositories ?? [] : imageRepositories(config);
+    repository = repositories.find((entry) => entry.repo === origin);
+  }
+  if (!repository) return null;
+  const consumerRoot = filename ? path.dirname(filename) : undefined;
+  const store = config?.store ?? (consumerRoot && absoluteSetting(process.env.CODEGRAPH_SHARED_DIR || path.join(consumerRoot, engineHash)));
+  if (!store) return null;
+  return { root, store, repository, repoDir: path.join(store, repository.repo), consumerRoot };
 }

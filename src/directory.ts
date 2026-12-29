@@ -12,6 +12,7 @@ import { isWslWindowsDrive } from './sync/watch-policy';
 import { loadNodeSqlite } from './db/node-sqlite';
 import { sensitiveDirectoryRefusal } from './utils';
 import { readRegularFileSync, writeRegularFileSync } from './file-limits';
+import { holdLock, missing } from './shared/files';
 
 /** The default per-project data directory name. */
 export const DEFAULT_CODEGRAPH_DIR = '.codegraph';
@@ -125,6 +126,25 @@ export function getCodeGraphDir(projectRoot: string): string {
   return path.join(projectRoot, codeGraphDirNameFor(projectRoot));
 }
 
+/** Hold the same inode the consumer collector locks before removing the database and its WAL. */
+export function holdLegacyDatabaseLock(dbPath: string): (() => void) | undefined {
+  if (process.platform !== 'linux' || path.basename(dbPath) !== 'codegraph.db' ||
+      !isCodeGraphDataDir(path.basename(path.dirname(path.resolve(dbPath))))) return;
+  const lockPath = `${dbPath}.flock`;
+  try {
+    return holdLock(lockPath, 'shared');
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+
+  try {
+    fs.closeSync(fs.openSync(lockPath, 'wx', 0o600));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  return holdLock(lockPath, 'shared');
+}
+
 /**
  * Check if a project has been initialized with CodeGraph.
  *
@@ -143,19 +163,17 @@ export function getCodeGraphDir(projectRoot: string): string {
  * schema, or a file SQLite refuses as not a database, says no.
  */
 export function isInitialized(projectRoot: string): boolean {
-  const codegraphDir = getCodeGraphDir(projectRoot);
-  if (!fs.existsSync(codegraphDir) || !fs.statSync(codegraphDir).isDirectory()) {
-    return false;
-  }
-  // Must have codegraph.db, not just .codegraph folder
-  const dbPath = path.join(codegraphDir, 'codegraph.db');
+  return isLegacyDatabaseInitialized(path.join(getCodeGraphDir(projectRoot), 'codegraph.db'));
+}
+
+export function isLegacyDatabaseInitialized(dbPath: string, leaseHeld = false): boolean {
   let st: fs.Stats;
   try {
     st = fs.statSync(dbPath);
   } catch {
     return false;
   }
-  return hasCodeGraphSchema(dbPath, st);
+  return hasCodeGraphSchema(dbPath, st, leaseHeld);
 }
 
 /**
@@ -191,11 +209,12 @@ const SQLITE_HEADER_SIZE = 100;
 const SQLITE_NOTADB = 26;
 const schemaProbeCache = new Map<string, { mtimeMs: number; size: number; ok: boolean }>();
 
-function hasCodeGraphSchema(dbPath: string, st: fs.Stats): boolean {
+function hasCodeGraphSchema(dbPath: string, st: fs.Stats, leaseHeld: boolean): boolean {
   if (!st.isFile() || st.size < SQLITE_HEADER_SIZE) return false;
   const cached = schemaProbeCache.get(dbPath);
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.ok;
-  const probe = probeSchema(dbPath);
+  const probe = probeSchema(dbPath, leaseHeld);
+  if (probe === 'missing') return false;
   const ok = probe === 'schema' || probe === 'unknown';
   schemaProbeCache.set(dbPath, { mtimeMs: st.mtimeMs, size: st.size, ok });
   return ok;
@@ -217,9 +236,19 @@ function hasCodeGraphSchema(dbPath: string, st: fs.Stats): boolean {
  * its writer. SQLite's own connections share one lock table per file, so a
  * second connection opened and closed here leaves the first one's locks alone.
  */
-function probeSchema(dbPath: string): 'schema' | 'no-schema' | 'not-sqlite' | 'unknown' {
+function probeSchema(dbPath: string, leaseHeld = false): 'schema' | 'no-schema' | 'not-sqlite' | 'unknown' | 'missing' {
+  let release: (() => void) | undefined;
+  if (!leaseHeld) {
+    try { release = holdLegacyDatabaseLock(dbPath); } catch (error) {
+      if (missing(error)) return 'missing';
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === 'EACCES' || code === 'EROFS') return 'unknown';
+      throw error;
+    }
+  }
   let db: any = null;
   try {
+    if (!fs.existsSync(dbPath)) return 'missing';
     // A runtime without node:sqlite can't inspect the file: `unknown`, so the
     // command goes on to open it and reports why that is impossible.
     const { DatabaseSync } = loadNodeSqlite();
@@ -231,6 +260,7 @@ function probeSchema(dbPath: string): 'schema' | 'no-schema' | 'not-sqlite' | 'u
   } finally {
     // Never hold the handle: Windows file locking would block the owner.
     try { db?.close(); } catch { /* already closed */ }
+    release?.();
   }
 }
 

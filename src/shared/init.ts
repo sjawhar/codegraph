@@ -4,66 +4,240 @@ import { DatabaseConnection } from '../db';
 import { createDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
 import { ReferenceResolver } from '../resolution';
-import { getCodeGraphDir, makeGitignoreLocalOnly } from '../directory';
+import { makeGitignoreLocalOnly } from '../directory';
 import { attachImmutableBase, initializeMasks } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
-import { generationDirectory, openSharedIndex, META, newest, overlayPath, readFailure, readManifest,
-  readRefusalMarker, refusalMarkerPath, SharedIndexError } from './store';
+import { checkDonorMetadata, checkLocalBase, checkoutLockPath, engineHash, generationDirectory, missingBaseState, openSharedIndex,
+  META, newest, overlayPath, readFailure, readManifest, readRefusalMarker, refusalMarkerPath, refreshBaseMarks, SharedIndexError } from './store';
+import { consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
+  restoreOverlayRegistration, unregisterOverlay } from './registry';
 
-export function initShared(checkout: SharedCheckout): string {
-  const repo = checkout.repository.repo;
+export function initShared(checkout: SharedCheckout, options: { base?: string; force?: boolean } = {}): string {
   const overlay = overlayPath(checkout);
-  try {
-    ownedEntry(overlay);
-    return syncShared(checkout);
-  } catch (error) {
-    if (!missing(error)) throw error;
+  const local = path.dirname(overlay);
+  const repo = checkout.repository.repo;
+  let selected = options.base;
+  // An unusable base must not leave a new index directory in the checkout.
+  if (!fs.existsSync(local)) {
+    selected ??= newest(checkout.repoDir) ?? undefined;
+    if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
+    const release = lockBase(checkout, selected);
+    try { verifyInputs(checkout, selected); } finally { release(); }
+    ownedDirectory(local);
+  } else {
+    ownedEntry(local, true);
   }
-  const generation = newest(checkout.repoDir);
-  if (!generation) throw new SharedIndexError('base-missing', `Run "codegraph base build --repo ${repo}" on the host`);
-  const baseDir = generationDirectory(checkout.repoDir, generation);
-  const lease = path.join(baseDir, 'lease');
-  // Refuse a differing checkout before creating its local index directory.
-  // Release the lease before waiting for the checkout lock; writers acquire
-  // the checkout lock before the lease when they hold both.
-  const release = holdLock(lease, 'shared');
-  try { verifyInputs(checkout, generation); } finally { release(); }
-  const local = getCodeGraphDir(checkout.root);
-  ownedDirectory(local);
-  const unlock = holdCheckoutLock(overlay);
+  const unlock = holdLock(checkoutLockPath(overlay), 'exclusive');
   try {
-    if (fs.existsSync(overlay)) return syncLocked(checkout, overlay);
-    clearRefusalMarker(overlay);
-    makeGitignoreLocalOnly(checkout.root);
-    const finish = holdLock(lease, 'shared');
+    const replacing = existsOverlay(overlay);
+    let previousGeneration: string | null = null;
+    if (replacing) {
+      const opened = openSharedIndex(checkout, 'verify');
+      const { status, connection } = opened;
+      previousGeneration = status.generation;
+      if (connection && !options.force && (!options.base || options.base === status.generation)) {
+        return syncOpened(checkout, overlay, opened, options.base !== undefined);
+      }
+      connection?.close();
+      if (!options.force && !options.base) throw readFailure(status, checkout);
+      if (connection) selected ??= status.generation ?? undefined;
+    }
+    selected ??= newest(checkout.repoDir) ?? undefined;
+    if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
+    const older = olderOverlayFiles(overlay);
+    const forced = options.force || replacing || older.length > 0;
+    const rebuild = forced ? holdLock(path.join(checkout.store, 'rebuild.lock'), 'exclusive') : undefined;
     try {
-      const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
+      buildOverlay(checkout, overlay, { generation: selected, previousGeneration, explicit: options.base !== undefined, older });
+    } finally {
+      rebuild?.();
+    }
+    return selected;
+  } finally {
+    unlock();
+  }
+}
+
+function existsOverlay(overlay: string): boolean {
+  try { ownedEntry(overlay); return true; } catch (error) {
+    if (missing(error)) return false;
+    throw error;
+  }
+}
+
+function lockBase(checkout: SharedCheckout, generation: string): () => void {
+  const baseDir = generationDirectory(checkout.repoDir, generation);
+  let release: (() => void) | undefined;
+  try {
+    refreshBaseMarks(checkout, generation);
+    checkLocalBase(checkout, generation);
+    release = holdLock(path.join(baseDir, 'lease'), 'shared');
+    checkLocalBase(checkout, generation);
+    return release;
+  } catch (error) {
+    release?.();
+    if (missing(error)) throw readFailure({
+      state: missingBaseState(checkout), repo: checkout.repository.repo, generation,
+    }, checkout);
+    throw error;
+  }
+}
+
+function buildOverlay(checkout: SharedCheckout, overlay: string, options: {
+  generation: string;
+  previousGeneration: string | null;
+  explicit: boolean;
+  older: string[];
+}): void {
+  const { generation, previousGeneration, explicit, older } = options;
+  const release = lockBase(checkout, generation);
+  let releasePrevious: (() => void) | undefined;
+  try {
+    if (previousGeneration && previousGeneration !== generation) {
+      const lease = path.join(generationDirectory(checkout.repoDir, previousGeneration), 'lease');
+      try { releasePrevious = holdLock(lease, 'shared'); } catch (error) {
+        if (!missing(error)) throw error;
+      }
+    }
+    verifyInputs(checkout, generation);
+    const local = path.dirname(overlay);
+    makeGitignoreLocalOnly(checkout.root);
+    const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
+    let publicationPin = false;
+    let committed = false;
+    try {
       const stagedDb = path.join(staged, 'overlay.db');
+      const conn = DatabaseConnection.initialize(stagedDb);
       try {
-        const conn = DatabaseConnection.initialize(stagedDb);
-        try {
-          const db = conn.getDb();
-          initializeMasks(db);
-          const base = path.join(baseDir, 'codegraph.db');
-          ownedEntry(base);
-          attachImmutableBase(db, base);
-          db.transaction(() => {
-            db.exec(`INSERT INTO main.project_metadata SELECT * FROM base.project_metadata`);
-            db.prepare('INSERT INTO main.project_metadata VALUES (?,?,?)').run(META.differences, '0', Date.now());
-          })();
-          db.exec('DETACH DATABASE base');
-          db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-          db.exec('PRAGMA journal_mode = DELETE');
-        } finally { conn.close(); }
-        fsyncPath(stagedDb);
-        fs.renameSync(stagedDb, overlay);
-        fsyncPath(local);
-      } finally { fs.rmSync(staged, { recursive: true, force: true }); }
-    } finally { finish(); }
-  } finally { unlock(); }
-  return generation;
+        const db = conn.getDb();
+        initializeMasks(db);
+        const baseDir = generationDirectory(checkout.repoDir, generation);
+        attachImmutableBase(db, path.join(baseDir, 'codegraph.db'));
+        checkDonorMetadata(db, checkout.repository.repo, generation);
+        db.transaction(() => {
+          db.exec('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata');
+          db.prepare('INSERT INTO main.project_metadata VALUES (?,?,?)').run(META.differences, '0', Date.now());
+        })();
+        db.exec('DETACH DATABASE base');
+        const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+        if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
+          throw new Error('Could not seal the overlay in rollback-journal mode');
+        }
+        checkLocalBase(checkout, generation);
+      } finally { conn.close(); }
+      fsyncPath(stagedDb);
+      publicationPin = publishOverlay(checkout, overlay, generation, staged, stagedDb);
+      committed = true;
+    } finally {
+      try {
+        // Keep the previous files if the filesystem prevented rollback.
+        if (committed || !fs.readdirSync(staged).some(name => name.startsWith('previous.db'))) {
+          fs.rmSync(staged, { recursive: true, force: true });
+        }
+      } catch (error) {
+        console.warn(`Could not remove overlay staging directory ${staged}: ${String(error)}`);
+      }
+    }
+    try {
+      cleanOtherOverlays(local, older);
+    } catch (error) {
+      console.warn(`Could not finish cleaning old overlays in ${local}: ${String(error)}`);
+    }
+    cleanAbandonedStages(local);
+    if (explicit || publicationPin) consumePrepareRegistration(checkout, generation);
+  } finally {
+    try { releasePrevious?.(); } finally { release(); }
+  }
+}
+
+const journalSuffixes = ['-wal', '-shm', '-journal'];
+const overlaySuffixes = ['', ...journalSuffixes, '.refusal'];
+
+function publishOverlay(checkout: SharedCheckout, overlay: string, generation: string, staged: string, stagedDb: string): boolean {
+  const local = path.dirname(overlay);
+  const marker = refusalMarkerPath(overlay);
+  const previousDb = path.join(staged, 'previous.db');
+  const previousMarker = refusalMarkerPath(previousDb);
+  const hadOverlay = existsOverlay(overlay);
+  const hadMarker = existsOverlay(marker);
+  const previousRegistration = readOverlayRegistration(checkout);
+  // A process that stops after the swap can leave the old checkout registration in place.
+  const publicationPin = holdPublicationRegistration(checkout, generation, engineHash);
+  sealPreviousOverlay(overlay, hadOverlay);
+  if (hadOverlay) fs.copyFileSync(overlay, previousDb, fs.constants.COPYFILE_FICLONE);
+  if (hadMarker) fs.copyFileSync(marker, previousMarker);
+  fs.renameSync(stagedDb, overlay);
+  try {
+    if (hadMarker) fs.unlinkSync(marker);
+    fsyncPath(local);
+    registerOverlay(checkout, generation, engineHash);
+  } catch (error) {
+    restoreOverlayRegistration(checkout, previousRegistration);
+    if (hadMarker) fs.renameSync(previousMarker, marker);
+    if (hadOverlay) fs.renameSync(previousDb, overlay);
+    else fs.unlinkSync(overlay);
+    fsyncPath(local);
+    throw error;
+  }
+  return publicationPin;
+}
+
+function sealPreviousOverlay(overlay: string, hadOverlay: boolean): void {
+  const journals = journalSuffixes.map(suffix => overlay + suffix).filter(existsOverlay);
+  if (!journals.length) return;
+  if (hadOverlay) {
+    const { db } = createDatabase(overlay);
+    try {
+      db.pragma('busy_timeout = 5000');
+      if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
+        throw new Error(`Could not close SQLite journals for ${overlay}`);
+      }
+    } finally { db.close(); }
+  }
+  for (const journal of journals) {
+    if (!existsOverlay(journal)) continue;
+    if (hadOverlay) throw new Error(`Could not close SQLite journal ${journal}`);
+    fs.unlinkSync(journal);
+  }
+}
+
+function cleanAbandonedStages(local: string): void {
+  try {
+    for (const name of fs.readdirSync(local)) {
+      if (!/^\.overlay-[a-zA-Z0-9]{6}$/.test(name)) continue;
+      const staged = path.join(local, name);
+      ownedEntry(staged, true);
+      if (!existsOverlay(path.join(staged, 'overlay.db')) && !existsOverlay(path.join(staged, 'previous.db'))) continue;
+      fs.rmSync(staged, { recursive: true });
+    }
+  } catch (error) {
+    console.warn(`Could not finish cleaning overlay staging directories in ${local}: ${String(error)}`);
+  }
+}
+
+function olderOverlayFiles(overlay: string): string[] {
+  const local = path.dirname(overlay);
+  const current = path.basename(overlay);
+  const older: string[] = [];
+  for (const name of fs.readdirSync(local)) {
+    const match = /^(overlay-[a-f0-9]{64}\.db)(?:-wal|-shm|-journal|\.refusal)?$/.exec(name);
+    if (match && match[1] !== current) older.push(path.join(local, name));
+  }
+  return older;
+}
+
+function cleanOtherOverlays(local: string, older: string[]): void {
+  // Readers use the same checkout lock, including readers with another engine.
+  for (const filename of older) {
+    try {
+      if (existsOverlay(filename)) fs.unlinkSync(filename);
+    } catch (error) {
+      console.warn(`Could not remove old CodeGraph overlay file ${filename}: ${String(error)}`);
+    }
+  }
+  if (older.length > 0) fsyncPath(local);
 }
 
 function verifyInputs(checkout: SharedCheckout, generation: string, leased?: DatabaseConnection): void {
@@ -91,34 +265,36 @@ function verifyInputs(checkout: SharedCheckout, generation: string, leased?: Dat
 
 export function syncShared(checkout: SharedCheckout): string {
   const overlay = overlayPath(checkout);
-  try {
-    ownedEntry(path.dirname(overlay), true);
-    ownedEntry(overlay);
-  } catch (error) {
-    if (!missing(error)) throw error;
-    const { status, connection } = openSharedIndex(checkout, 'verify');
-    if (!connection) throw readFailure(status);
+  const local = path.dirname(overlay);
+  if (!fs.existsSync(local)) {
+    const { status, connection } = openSharedIndex(checkout);
+    if (!connection) throw readFailure(status, checkout);
     connection.close();
   }
-  const unlock = holdCheckoutLock(overlay);
-  try { return syncLocked(checkout, overlay); } finally { unlock(); }
+  ownedEntry(local, true);
+  const unlock = holdLock(checkoutLockPath(overlay), 'exclusive');
+  try { return syncOpened(checkout, overlay, openSharedIndex(checkout, 'verify')); } finally { unlock(); }
 }
 
-function holdCheckoutLock(overlay: string): () => void {
-  return holdLock(path.join(path.dirname(overlay), 'shared-init.lock'), 'exclusive');
-}
-
-function syncLocked(checkout: SharedCheckout, overlay: string): string {
-  const { status, connection } = openSharedIndex(checkout, 'verify');
-  if (!connection) throw readFailure(status);
+function syncOpened(checkout: SharedCheckout, overlay: string, { status, connection }: ReturnType<typeof openSharedIndex>, explicit = false): string {
+  if (!connection) throw readFailure(status, checkout);
   const { generation } = status;
-  if (generation === null) {
+  if (!generation) {
     connection.close();
-    throw readFailure(status);
+    throw readFailure(status, checkout);
   }
   try {
     try {
       verifyInputs(checkout, generation, connection);
+      if (status.refusal !== undefined) {
+        writeRefusal(overlay, null);
+        clearRefusalMarker(overlay);
+      }
+      registerOverlay(checkout, generation, engineHash);
+      if (explicit) {
+        cleanAbandonedStages(path.dirname(overlay));
+        consumePrepareRegistration(checkout, generation);
+      }
     } finally {
       connection.close();
     }
@@ -127,10 +303,6 @@ function syncLocked(checkout: SharedCheckout, overlay: string): string {
       persistRefusal(checkout, overlay, generation, error.detail);
     }
     throw error;
-  }
-  if (status.refusal !== undefined) {
-    writeRefusal(overlay, null);
-    clearRefusalMarker(overlay);
   }
   return generation;
 }
@@ -191,11 +363,14 @@ export function uninitShared(checkout: SharedCheckout): void {
   const overlay = overlayPath(checkout);
   try {
     ownedEntry(path.dirname(overlay), true);
-    ownedEntry(overlay);
-    const unlock = holdCheckoutLock(overlay);
+    const unlock = holdLock(checkoutLockPath(overlay), 'exclusive');
     try {
-      fs.unlinkSync(overlay);
-      clearRefusalMarker(overlay);
+      for (const suffix of overlaySuffixes) {
+        const filename = overlay + suffix;
+        if (existsOverlay(filename)) fs.unlinkSync(filename);
+      }
+      fsyncPath(path.dirname(overlay));
+      unregisterOverlay(checkout);
     } finally { unlock(); }
   } catch (error) {
     if (!missing(error)) throw error;

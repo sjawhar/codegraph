@@ -80,6 +80,7 @@ import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
 import { sharedCheckout as findSharedCheckout, type SharedCheckout } from '../shared/config';
+import { engine, engineHash } from '../shared/engine-id';
 import type { SharedIndex } from '../shared/store';
 import type { CodeGraph } from '../index';
 
@@ -265,16 +266,22 @@ program.hook('preAction', (_thisCommand, actionCommand) => {
 // Helper Functions
 // =============================================================================
 
-const sharedCheckouts = new Map<string, SharedCheckout | null>();
+const sharedCheckouts = new Map<string, { checkout: SharedCheckout | null; refreshed: boolean }>();
 
-function sharedCheckout(location: string): SharedCheckout | null {
+function sharedCheckout(location: string, refresh: 'never' | 'missing' | 'always' = 'missing'): SharedCheckout | null {
   const key = path.resolve(location);
-  const cached = sharedCheckouts.get(key);
-  if (cached !== undefined) return cached;
-  const checkout = findSharedCheckout(key);
-  sharedCheckouts.set(key, checkout);
-  if (checkout) sharedCheckouts.set(checkout.root, checkout);
-  return checkout;
+  let cached = sharedCheckouts.get(key);
+  if (!cached) {
+    cached = { checkout: findSharedCheckout(key), refreshed: false };
+    sharedCheckouts.set(key, cached);
+  }
+  if (!cached.checkout && !cached.refreshed && process.env.CODEGRAPH_SHARED_CONFIG &&
+    (refresh === 'always' || (refresh === 'missing' && !isInitialized(key)))) {
+    cached.checkout = findSharedCheckout(key, { refresh: true });
+    cached.refreshed = true;
+  }
+  if (cached.checkout) sharedCheckouts.set(cached.checkout.root, cached);
+  return cached.checkout;
 }
 
 /**
@@ -282,15 +289,17 @@ function sharedCheckout(location: string): SharedCheckout | null {
  * Walks up parent directories to find nearest initialized CodeGraph project
  * (must have .codegraph/codegraph.db, not just .codegraph/lessons.db)
  */
-function resolveProjectPath(pathArg?: string): string {
+function resolveProjectPath(pathArg?: string, beforeWrite = false): string {
   const absolutePath = path.resolve(pathArg || process.cwd());
-  const shared = sharedCheckout(absolutePath);
+  const shared = sharedCheckout(absolutePath, beforeWrite ? 'always' : 'never');
   if (shared) return shared.root;
 
   // If exact path is initialized (has codegraph.db), use it
   if (isInitialized(absolutePath)) {
     return absolutePath;
   }
+  const refreshed = sharedCheckout(absolutePath, 'always');
+  if (refreshed) return refreshed.root;
 
   // Walk up to find nearest parent with CodeGraph initialized
   // Note: findNearestCodeGraphRoot finds any .codegraph folder, but we need one with codegraph.db
@@ -302,10 +311,8 @@ function resolveProjectPath(pathArg?: string): string {
     if (parent === current) break;
     current = parent;
 
-    if (isInitialized(current)) {
-      if (sharedCheckout(current)) break;
-      return current;
-    }
+    if (sharedCheckout(current, 'never')) break;
+    if (isInitialized(current)) return current;
   }
 
   // Not found - return original path (will fail later with helpful error)
@@ -313,7 +320,7 @@ function resolveProjectPath(pathArg?: string): string {
 }
 
 function missingReadIndex(projectPath: string): boolean {
-  return !sharedCheckout(projectPath) && !isInitialized(projectPath);
+  return !sharedCheckout(projectPath, 'never') && !isInitialized(projectPath) && !sharedCheckout(projectPath, 'always');
 }
 
 /**
@@ -427,7 +434,7 @@ async function openIndexToRead(projectPath: string): Promise<CodeGraph> {
     const { graph, status } = CodeGraph.openShared(shared);
     if (graph) return graph;
     const { readFailure } = await import('../shared/store');
-    throw readFailure(status);
+    throw readFailure(status, shared);
   }
   const cg = await CodeGraph.open(projectPath, { readOnly: true });
   const { isRebuildInProgress } = await import('../mcp/writer-lock');
@@ -835,11 +842,12 @@ async function readLastIndexRun(projectPath: string): Promise<{ unfinished: stri
  */
 async function runInit(
   projectPath: string,
-  options: { index?: boolean; force?: boolean; verbose?: boolean; yes?: boolean; localOnly?: boolean },
+  options: { index?: boolean; force?: boolean; base?: string; verbose?: boolean; yes?: boolean; localOnly?: boolean },
 ): Promise<void> {
   const clack = await importESM('@clack/prompts');
 
   clack.intro('Initializing CodeGraph');
+  let shared: SharedCheckout | null = null;
 
   try {
     // Refuse to index your home directory / a filesystem root — it pulls in
@@ -854,12 +862,17 @@ async function runInit(
       return;
     }
 
-    const shared = sharedCheckout(projectPath);
+    shared = sharedCheckout(projectPath, 'always');
     if (shared) {
       const { initShared } = await import('../shared/init');
-      const generation = initShared(shared);
+      const generation = initShared(shared, options);
       clack.log.success(`Ready on shared base ${generation}`);
       clack.outro('');
+      return;
+    }
+    if (options.base !== undefined) {
+      error('base-missing: Run "codegraph-bases prepare" for this checkout. Its repository is absent from the shared list.');
+      process.exitCode = 1;
       return;
     }
 
@@ -957,7 +970,9 @@ async function runInit(
     clack.outro('Done');
     cg.destroy();
   } catch (err) {
-    clack.log.error(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    const detail = `Failed: ${err instanceof Error ? err.message : String(err)}`;
+    if (shared) error(detail);
+    else clack.log.error(detail);
     process.exit(1);
   }
 }
@@ -969,15 +984,22 @@ program
   .command('init [path]')
   .description('Initialize CodeGraph in a project directory and build the initial index')
   .option('-i, --index', 'Deprecated: indexing now runs by default; flag accepted for backward compatibility')
-  .option('-f, --force', 'Initialize even if the path looks like your home directory or a filesystem root')
+  .option('-f, --force', 'Rebuild a shared overlay, or override the unsafe-path check')
   .option('-v, --verbose', 'Show detailed worker lifecycle and memory info')
   .option('-y, --yes', 'Non-interactive: skip every prompt and take the defaults (for scripts / CI / container bootstraps)')
   .option('--local-only', 'Keep .codegraph/ out of git entirely: its .gitignore ignores itself too. Also converts an initialized project')
-  .action(async (pathArg: string | undefined, options: { index?: boolean; force?: boolean; verbose?: boolean; yes?: boolean; localOnly?: boolean }) => {
+  .option('--base <generation>', 'Initialize the shared checkout on this exact generation')
+  .action(async (pathArg: string | undefined, options: Parameters<typeof runInit>[1]) => {
     await runInit(path.resolve(pathArg || process.cwd()), options);
   });
 
-program.command('base').description('Manage shared repository bases')
+const baseCommand = program.command('base').description('Manage shared repository bases');
+baseCommand
+  .command('engine-id').description('Print the engine identity for the current settings')
+  .action(() => {
+    console.log(JSON.stringify({ engine, hash: engineHash }));
+  });
+baseCommand
   .command('build').description('Build the first immutable index for a configured repository')
   .requiredOption('--repo <repo>', 'Configured forge host/owner/name')
   .action(async ({ repo }: { repo: string }) => {
@@ -999,10 +1021,10 @@ program
   .description('Remove CodeGraph from a project (deletes .codegraph/ directory)')
   .option('-f, --force', 'Skip confirmation prompt')
   .action(async (pathArg: string | undefined, options: { force?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg);
+    const projectPath = resolveProjectPath(pathArg, true);
 
     try {
-      const shared = sharedCheckout(projectPath);
+      const shared = sharedCheckout(projectPath, 'always');
       if (shared) {
         if (!options.force) {
           error('Pass --force to remove this checkout’s shared overlay. The base is kept.');
@@ -1070,7 +1092,7 @@ program
 program
   .command('index [path]')
   .description('Rebuild the full index from scratch (same result as a fresh init)')
-  .option('-f, --force', 'Index even if the path looks like your home directory or a filesystem root')
+  .option('-f, --force', 'Rebuild a shared overlay, or override the unsafe-path check')
   .option('-q, --quiet', 'Suppress progress output')
   .option('-v, --verbose', 'Show detailed worker lifecycle and memory info')
   .action(async (pathArg: string | undefined, options: { force?: boolean; quiet?: boolean; verbose?: boolean }) => {
@@ -1080,7 +1102,7 @@ program
     // but for a full re-index it silently rebuilt the parent's graph under a
     // normal "Done" when <path> had no index of its own (#1524). Only a bare
     // `codegraph index` (cwd) may resolve upward.
-    const projectPath = pathArg ? path.resolve(pathArg) : resolveProjectPath();
+    const projectPath = pathArg ? path.resolve(pathArg) : resolveProjectPath(undefined, true);
 
     try {
       // Don't (re)index your home directory / a filesystem root (#845). --force
@@ -1091,10 +1113,10 @@ program
         process.exit(1);
       }
 
-      const shared = sharedCheckout(projectPath);
+      const shared = sharedCheckout(projectPath, 'always');
       if (shared) {
         const { initShared } = await import('../shared/init');
-        const generation = initShared(shared);
+        const generation = initShared(shared, options);
         if (!options.quiet) success(`Ready on shared base ${generation}`);
         return;
       }
@@ -1218,10 +1240,10 @@ program
   .description('Sync changes since last index')
   .option('-q, --quiet', 'Suppress output (for git hooks)')
   .action(async (pathArg: string | undefined, options: { quiet?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg);
+    const projectPath = resolveProjectPath(pathArg, true);
+    const shared = sharedCheckout(projectPath, 'always');
 
     try {
-      const shared = sharedCheckout(projectPath);
       if (shared) {
         const { syncShared } = await import('../shared/init');
         const generation = syncShared(shared);
@@ -1292,7 +1314,7 @@ program
         cg.destroy();
       }
     } catch (err) {
-      if (!options.quiet) {
+      if (shared || !options.quiet) {
         error(`Failed to sync: ${err instanceof Error ? err.message : String(err)}`);
       }
       process.exit(1);
@@ -1361,17 +1383,22 @@ program
   .command('status [path]')
   .description('Show index status and statistics')
   .option('-j, --json', 'Output as JSON')
+  .option('--verify-content', 'Compare the shared overlay file list with the checkout in JSON output')
   .option('--strict', 'Exit 1 unless the index is finished, up to date, and every language that should yield symbols did')
-  .action(async (pathArg: string | undefined, options: { json?: boolean; strict?: boolean }) => {
+  .action(async (pathArg: string | undefined, options: { json?: boolean; strict?: boolean; verifyContent?: boolean }) => {
     const projectPath = resolveProjectPath(pathArg);
     // The directory the user actually ran from, before walking up to the index
     // root. Used to detect when the resolved index lives in a different git
     // working tree (e.g. a nested worktree borrowing the main checkout's index).
     const startPath = path.resolve(pathArg || process.cwd());
     const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
+    const verifyContent = options.json && options.verifyContent;
+    const missingContent = verifyContent ? { contentCheck: 'mismatch', mismatched: [], unreadable: [] } : undefined;
 
     try {
-      const shared = sharedCheckout(projectPath);
+      let shared = sharedCheckout(projectPath, 'never');
+      const legacyIndex = !shared && isInitialized(projectPath);
+      if (!shared && !legacyIndex) shared = sharedCheckout(projectPath, 'always');
       let sharedStatus: SharedIndex | undefined;
       let sharedGraph: CodeGraph | null = null;
       if (shared) {
@@ -1389,15 +1416,16 @@ program
               indexPath: getCodeGraphDir(projectPath),
               lastIndexed: null,
               ...status,
+              ...missingContent,
             }));
           } else {
             const { readFailure } = await import('../shared/store');
-            warn(readFailure(status).message);
+            warn(readFailure(status, shared).message);
           }
           return;
         }
       }
-      if (!shared && !isInitialized(projectPath)) {
+      if (!shared && !legacyIndex) {
         // A gate with no index to read has proved nothing.
         if (options.strict) process.exitCode = 1;
         if (options.json) {
@@ -1407,6 +1435,7 @@ program
             projectPath,
             indexPath: getCodeGraphDir(projectPath),
             lastIndexed: null,
+            ...missingContent,
           }));
           return;
         }
@@ -1469,6 +1498,9 @@ program
       // JSON output mode
       if (options.json) {
         const lastIndexedMs = cg.getLastIndexedAt();
+        const content = verifyContent && sharedGraph
+          ? (await import('../shared/content-check')).verifyOverlayContent(sharedGraph)
+          : missingContent;
         console.log(JSON.stringify({
           initialized: true,
           version: packageJson.version,
@@ -1476,6 +1508,7 @@ program
           indexPath: getCodeGraphDir(projectPath),
           lastIndexed: lastIndexedMs != null ? new Date(lastIndexedMs).toISOString() : null,
           ...sharedStatus,
+          ...content,
           fileCount: stats.fileCount,
           nodeCount: stats.nodeCount,
           edgeCount: stats.edgeCount,
@@ -2722,10 +2755,10 @@ program
   .command('unlock [path]')
   .description('Remove a stale lock file that is blocking indexing')
   .action(async (pathArg: string | undefined) => {
-    const projectPath = resolveProjectPath(pathArg);
+    const projectPath = resolveProjectPath(pathArg, true);
 
     try {
-      if (sharedCheckout(projectPath)) {
+      if (sharedCheckout(projectPath, 'always')) {
         error('Shared index locks are released automatically when the holder exits.');
         process.exitCode = 1;
         return;

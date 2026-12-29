@@ -1,26 +1,18 @@
-import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseConnection } from '../db';
-import { CURRENT_SCHEMA_VERSION } from '../db/migrations';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
-import { EXTRACTION_VERSION } from '../extraction/extraction-version';
-import { CodeGraphPackageVersion } from '../mcp/version';
 import type { SharedCheckout } from './config';
-import { ownedEntry, missing } from './files';
+import { holdLock, ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
+import { runConsumerCommand } from './consumer-command';
+import { engine, engineHash, engineId } from './engine-id';
+import { checkoutHash, registerOverlay } from './registry';
 
-export const engine = {
-  cli: CodeGraphPackageVersion,
-  extraction: EXTRACTION_VERSION,
-  schema: CURRENT_SCHEMA_VERSION,
-  search: 1,
-  resolutionInputs: 2,
-};
-export const engineId = JSON.stringify(engine);
-const engineHash = createHash('sha256').update(engineId).digest('hex');
+export { engine, engineHash, engineId };
 export const overlayName = `overlay-${engineHash}.db`;
 
 export interface BaseManifest {
@@ -35,12 +27,13 @@ export interface BaseManifest {
   files: Array<{ path: string; size: number; contentHash: string; blob: string | null; language: string }>;
 }
 
-export type SharedState = 'ready' | 'not-initialized' | 'base-missing' | 'needs-rebase' | 'incompatible';
+export type SharedState = 'ready' | 'not-initialized' | 'base-missing' | 'base-withdrawn' | 'disk-low' | 'needs-rebase' | 'incompatible';
 
 export interface SharedIndex {
   mode: 'shared';
   repo: string;
   store: string;
+  engine: string;
   generation: string | null;
   differences: number | null;
   state: SharedState;
@@ -101,6 +94,56 @@ export function overlayPath(checkout: SharedCheckout): string {
   return path.join(getCodeGraphDir(checkout.root), overlayName);
 }
 
+export function checkoutLockPath(overlay: string): string {
+  return path.join(path.dirname(overlay), 'shared-init.lock');
+}
+
+export function missingBaseState(checkout: SharedCheckout): 'base-missing' | 'disk-low' {
+  const marker = path.join(checkout.repoDir, 'disk-low', checkoutHash(checkout.root));
+  return fs.existsSync(marker) ? 'disk-low' : 'base-missing';
+}
+
+function checkWithdrawalMarker(filename: string, generation: string): void {
+  if (fs.lstatSync(filename, { throwIfNoEntry: false })) {
+    throw new SharedIndexError('base-withdrawn', `Base ${generation} has been withdrawn`);
+  }
+}
+
+export function refreshBaseMarks(checkout: SharedCheckout, generation: string): void {
+  const baseDir = generationDirectory(checkout.repoDir, generation);
+  checkWithdrawalMarker(path.join(checkout.repoDir, 'withdrawn', generation), generation);
+  if (!checkout.consumerRoot) return;
+  let bucket: string;
+  try {
+    const filename = path.join(baseDir, 'source-bucket');
+    ownedEntry(filename);
+    bucket = fs.readFileSync(filename, 'utf8').trimEnd();
+  } catch (error) {
+    if (missing(error)) return;
+    throw error;
+  }
+  let marks: Record<string, number> = {};
+  const filename = path.join(checkout.store, 'marks-read');
+  try {
+    ownedEntry(filename);
+    marks = JSON.parse(fs.readFileSync(filename, 'utf8'));
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+  const lastRead = marks?.[bucket];
+  if (typeof lastRead !== 'number' || Date.now() - lastRead >= 60 * 60 * 1_000) {
+    runConsumerCommand('marks', '--store', checkout.consumerRoot);
+  }
+}
+
+export function checkLocalBase(checkout: SharedCheckout, generation: string): void {
+  const baseDir = generationDirectory(checkout.repoDir, generation);
+  checkWithdrawalMarker(path.join(checkout.repoDir, 'withdrawn', generation), generation);
+  ownedEntry(baseDir, true);
+  checkWithdrawalMarker(path.join(baseDir, 'withdrawn'), generation);
+  for (const file of ['codegraph.db', 'manifest.json', 'lease']) ownedEntry(path.join(baseDir, file));
+}
+
 export function refusalMarkerPath(overlay: string): string {
   return `${overlay}.refusal`;
 }
@@ -128,9 +171,36 @@ export function readRefusalMarker(overlay: string): RefusalMarker | null {
   }
 }
 
-function metadata(connection: DatabaseConnection, schema: 'main' | 'base'): Map<string, string> {
-  return new Map(connection.getDb().prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key IN (?, ?, ?, ?)`)
+function metadata(db: SqliteDatabase, schema: 'main' | 'base'): Map<string, string> {
+  return new Map(db.prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key IN (?, ?, ?, ?)`)
     .all(META.repo, META.generation, META.engine, META.refusal).map((row) => [row.key, row.value]));
+}
+
+function matchesBase(values: Map<string, string>, repo: string, generation: string): boolean {
+  return values.get(META.repo) === repo && values.get(META.engine) === engineId && values.get(META.generation) === generation;
+}
+
+export function checkDonorMetadata(db: SqliteDatabase, repo: string, generation: string): void {
+  if (!matchesBase(metadata(db, 'base'), repo, generation)) {
+    throw new SharedIndexError('incompatible', `Invalid base metadata for ${generation}`);
+  }
+}
+
+function withoutOverlay(checkout: SharedCheckout, status: SharedIndex): { status: SharedIndex; connection: null } {
+  const generation = newest(checkout.repoDir);
+  if (generation) {
+    try {
+      refreshBaseMarks(checkout, generation);
+      checkLocalBase(checkout, generation);
+      status.generation = generation;
+      status.state = 'not-initialized';
+      return { status, connection: null };
+    } catch (error) {
+      if (!missing(error) && !(error instanceof SharedIndexError && error.state === 'base-withdrawn')) throw error;
+    }
+  }
+  status.state = missingBaseState(checkout);
+  return { status, connection: null };
 }
 
 export function openSharedIndex(
@@ -138,89 +208,82 @@ export function openSharedIndex(
   purpose: 'read' | 'verify' = 'read',
 ): { status: SharedIndex; connection: DatabaseConnection | null } {
   const { repoDir, store, repository: { repo } } = checkout;
-  const status: SharedIndex = { mode: 'shared', repo, store, generation: null, differences: null, state: 'base-missing' };
+  const status: SharedIndex = { mode: 'shared', repo, store, engine: engineHash, generation: null, differences: null, state: 'base-missing' };
   const overlay = overlayPath(checkout);
-  let saved: Map<string, string>;
-  let marker: RefusalMarker | null;
+  let unlock: (() => void) | undefined;
+  let connection: DatabaseConnection | undefined;
   try {
-    ownedEntry(path.dirname(overlay), true);
-    ownedEntry(overlay);
-    marker = readRefusalMarker(overlay);
-    if (purpose === 'read' && marker) {
-      status.generation = marker.generation;
-      status.state = 'needs-rebase';
-      status.refusal = marker.reason;
-      return { status, connection: null };
+    try {
+      ownedEntry(path.dirname(overlay), true);
+      if (purpose === 'read') unlock = holdLock(checkoutLockPath(overlay), 'shared');
+      ownedEntry(overlay);
+    } catch (error) {
+      if (missing(error)) return withoutOverlay(checkout, status);
+      throw error;
     }
-    status.generation = newest(repoDir);
-    if (!status.generation) return { status, connection: null };
     const db = DatabaseConnection.open(overlay, { readOnly: true });
-    try { saved = metadata(db, 'main'); } finally { db.close(); }
-  } catch (error) {
-    if (!missing(error)) throw error;
-    status.generation ??= newest(repoDir);
-    if (status.generation) status.state = 'not-initialized';
-    return { status, connection: null };
-  }
-  const generation = saved.get(META.generation);
-  if (saved.get(META.repo) !== repo || saved.get(META.engine) !== engineId || !generationName(generation) ||
-      (marker && marker.generation !== generation)) {
-    status.state = 'incompatible';
-    return { status, connection: null };
-  }
-  status.generation = generation;
-  const knownRefusal = saved.get(META.refusal);
-  if (purpose === 'read' && knownRefusal !== undefined) {
-    status.state = 'needs-rebase';
-    status.refusal = knownRefusal;
-    return { status, connection: null };
-  }
-  const baseDir = generationDirectory(repoDir, generation);
-  const base = path.join(baseDir, 'codegraph.db');
-  try {
-    ownedEntry(baseDir, true);
-    ownedEntry(base);
-    ownedEntry(path.join(baseDir, 'manifest.json'));
-  } catch (error) {
-    if (!missing(error)) throw error;
-    status.state = 'needs-rebase';
-    return { status, connection: null };
-  }
-  const connection = DatabaseConnection.openShared(overlay, base, purpose);
-  try {
-    const donor = metadata(connection, 'base');
-    // Read overlay metadata again on the attached handle: a writer may have
-    // published a different overlay while we were acquiring the base lease.
-    const actual = metadata(connection, 'main');
-    if (donor.get(META.repo) !== repo || donor.get(META.engine) !== engineId || donor.get(META.generation) !== generation ||
-      actual.get(META.repo) !== repo || actual.get(META.engine) !== engineId || actual.get(META.generation) !== generation) {
-      connection.close();
+    let saved: Map<string, string>;
+    try { saved = metadata(db.getDb(), 'main'); } finally { db.close(); }
+    const generation = saved.get(META.generation);
+    if (!generationName(generation) || !matchesBase(saved, repo, generation)) {
       status.state = 'incompatible';
       return { status, connection: null };
     }
-    const refusal = (purpose === 'read' ? readRefusalMarker(overlay) : marker)?.reason ?? actual.get(META.refusal);
+    status.generation = generation;
+    const baseDir = generationDirectory(repoDir, generation);
+    refreshBaseMarks(checkout, generation);
+    checkLocalBase(checkout, generation);
+    const marker = readRefusalMarker(overlay);
+    if (marker && marker.generation !== generation) {
+      status.state = 'incompatible';
+      return { status, connection: null };
+    }
+    const refusal = marker?.reason ?? saved.get(META.refusal);
     if (purpose === 'read' && refusal !== undefined) {
-      connection.close();
       status.state = 'needs-rebase';
       status.refusal = refusal;
       return { status, connection: null };
     }
-    const differences = connection.sharedDifferenceCount;
-    if (differences === null) {
-      throw new SharedIndexError('incompatible', 'Invalid overlay difference count');
+    connection = DatabaseConnection.openShared(overlay, path.join(baseDir, 'codegraph.db'), purpose, unlock,
+      () => checkLocalBase(checkout, generation));
+    unlock = undefined;
+    if (!matchesBase(metadata(connection.getDb(), 'base'), repo, generation)) {
+      status.state = 'incompatible';
+      return { status, connection: null };
     }
+    const differences = connection.sharedDifferenceCount;
+    if (differences === null) throw new SharedIndexError('incompatible', 'Invalid overlay difference count');
+    if (purpose === 'read') registerOverlay(checkout, generation, engineHash);
     status.differences = differences;
     if (refusal !== undefined) status.refusal = refusal;
     status.state = 'ready';
-    return { status, connection };
+    const ready = connection;
+    connection = undefined;
+    return { status, connection: ready };
   } catch (error) {
-    connection.close();
+    if (missing(error) && status.generation) {
+      status.state = missingBaseState(checkout);
+      return { status, connection: null };
+    }
+    if (error instanceof SharedIndexError && error.state === 'base-withdrawn') {
+      status.state = error.state;
+      return { status, connection: null };
+    }
     throw error;
+  } finally {
+    try { connection?.close(); } finally { unlock?.(); }
   }
 }
 
-export function readFailure(status: SharedIndex): SharedIndexError {
-  if (status.state === 'base-missing') return new SharedIndexError(status.state, `Run "codegraph base build --repo ${status.repo}" on the host`);
+export function readFailure(status: Pick<SharedIndex, 'state' | 'repo' | 'generation' | 'refusal'>, checkout?: SharedCheckout): SharedIndexError {
+  if (status.state === 'base-missing' || status.state === 'base-withdrawn') {
+    const command = checkout && !checkout.repository.sourceClone
+      ? 'Run "codegraph-bases prepare" for this checkout'
+      : `Run "codegraph base build --repo ${status.repo}" on the host`;
+    const base = status.generation ? `Base ${status.generation} ${status.state === 'base-withdrawn' ? 'has been withdrawn' : 'is missing'}. ` : '';
+    return new SharedIndexError(status.state, base + command);
+  }
+  if (status.state === 'disk-low') return new SharedIndexError(status.state, 'There is not enough free space to download a base');
   if (status.state === 'not-initialized') return new SharedIndexError(status.state, 'Run "codegraph init" in this checkout');
   if (status.refusal !== undefined) return new SharedIndexError(status.state, status.refusal);
   return new SharedIndexError(status.state, `The shared checkout cannot use base ${status.generation}`);

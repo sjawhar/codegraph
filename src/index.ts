@@ -30,13 +30,15 @@ import {
   ImpactOptions,
   Language,
 } from './types';
-import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from './db';
+import { DatabaseConnection, DatabaseNotFoundError, getDatabasePath, removeDatabaseFiles } from './db';
 import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
 import { logWarn } from './errors';
 import { QueryBuilder, type DeprioritizedPathMatcher, type ObjectMemberScanBudget } from './db/queries';
 import { importPathKeys, moduleReferenceKeys } from './db/reference-tail';
 import {
   isInitialized,
+  isLegacyDatabaseInitialized,
+  holdLegacyDatabaseLock,
   createDirectory,
   removeDirectory,
   validateDirectory,
@@ -483,33 +485,22 @@ export class CodeGraph {
     if (shared) return CodeGraph.requireShared(shared, options.readOnly && !options.sync);
     await initGrammars();
 
-    // Check if initialized
-    if (!isInitialized(resolvedRoot)) {
-      throw new Error(`CodeGraph not initialized in ${resolvedRoot}. Run init() first.`);
-    }
-
-    // Validate directory structure
-    const validation = validateDirectory(resolvedRoot);
-    if (!validation.valid) {
-      throw new Error(`Invalid CodeGraph directory: ${validation.errors.join(', ')}`);
-    }
+    const db = CodeGraph.openLegacyDatabase(resolvedRoot, { readOnly: options.readOnly, deferIndexRecovery: true });
+    if (!db) return CodeGraph.requireSharedAfterMissingIndex(resolvedRoot, options.readOnly && !options.sync);
 
     // Open database. The secondary indexes an interrupted bulk load dropped are
     // rebuilt off this thread, and finished before the instance is returned
     // (#1887): rebuilt in line on a large index, they blocked the thread longer
     // than the liveness watchdog allows, and every restart was killed the same
     // way.
-    const dbPath = getDatabasePath(resolvedRoot);
-    const db = DatabaseConnection.open(dbPath, { readOnly: options.readOnly, deferIndexRecovery: true });
+    let instance: CodeGraph;
     try {
       await db.recoverIndexesOffThread();
+      instance = new CodeGraph(db, new QueryBuilder(db.getDb()), resolvedRoot);
     } catch (err) {
       db.close();
       throw err;
     }
-    const queries = new QueryBuilder(db.getDb());
-
-    const instance = new CodeGraph(db, queries, resolvedRoot);
 
     // Sync if requested
     if (options.sync && !options.readOnly) {
@@ -562,7 +553,12 @@ export class CodeGraph {
       throw new LockUnavailableError('Could not acquire file lock - another process may be indexing');
     }
 
+    let releaseLegacy: (() => void) | undefined;
     try {
+      releaseLegacy = holdLegacyDatabaseLock(dbPath);
+      if (!isLegacyDatabaseInitialized(dbPath, true)) {
+        throw new Error(`CodeGraph not initialized in ${resolvedRoot}. Run init() first.`);
+      }
       try {
         removeDatabaseFiles(dbPath);
       } catch (err) {
@@ -585,6 +581,8 @@ export class CodeGraph {
     } catch (err) {
       lock.release();
       throw err;
+    } finally {
+      releaseLegacy?.();
     }
   }
 
@@ -601,23 +599,43 @@ export class CodeGraph {
     const shared = sharedCheckout(resolvedRoot);
     if (shared) return CodeGraph.requireShared(shared, options.readOnly);
 
-    // Check if initialized
-    if (!isInitialized(resolvedRoot)) {
-      throw new Error(`CodeGraph not initialized in ${resolvedRoot}. Run init() first.`);
+    const db = CodeGraph.openLegacyDatabase(resolvedRoot, options);
+    if (!db) return CodeGraph.requireSharedAfterMissingIndex(resolvedRoot, options.readOnly);
+    try {
+      return new CodeGraph(db, new QueryBuilder(db.getDb()), resolvedRoot);
+    } catch (error) {
+      db.close();
+      throw error;
     }
+  }
 
-    // Validate directory structure
-    const validation = validateDirectory(resolvedRoot);
-    if (!validation.valid) {
-      throw new Error(`Invalid CodeGraph directory: ${validation.errors.join(', ')}`);
+  private static openLegacyDatabase(
+    root: string,
+    options: Pick<OpenOptions, 'readOnly'> & { deferIndexRecovery?: boolean },
+  ): DatabaseConnection | null {
+    const dbPath = getDatabasePath(root);
+    try {
+      return DatabaseConnection.open(dbPath, options, () => {
+        if (!isLegacyDatabaseInitialized(dbPath, true)) {
+          throw new Error(`CodeGraph not initialized in ${root}. Run init() first.`);
+        }
+        const validation = validateDirectory(root);
+        if (!validation.valid) {
+          throw new Error(`Invalid CodeGraph directory: ${validation.errors.join(', ')}`);
+        }
+      });
+    } catch (error) {
+      if (error instanceof DatabaseNotFoundError) return null;
+      throw error;
     }
+  }
 
-    // Open database
-    const dbPath = getDatabasePath(resolvedRoot);
-    const db = DatabaseConnection.open(dbPath, { readOnly: options.readOnly, deferIndexRecovery: options.deferIndexRecovery });
-    const queries = new QueryBuilder(db.getDb());
-
-    return new CodeGraph(db, queries, resolvedRoot);
+  private static requireSharedAfterMissingIndex(root: string, readOnly?: boolean): CodeGraph {
+    if (process.env.CODEGRAPH_SHARED_CONFIG) {
+      const shared = sharedCheckout(root, { refresh: true });
+      if (shared) return CodeGraph.requireShared(shared, readOnly);
+    }
+    throw new Error(`CodeGraph not initialized in ${root}. Run init() first.`);
   }
 
   static openShared(checkout: SharedCheckout): { status: SharedIndex; graph: CodeGraph | null } {
@@ -634,7 +652,7 @@ export class CodeGraph {
   private static requireShared(checkout: SharedCheckout, readOnly?: boolean): CodeGraph {
     if (!readOnly) throw new SharedIndexError('incompatible', 'Use CodeGraph CLI read commands for this shared checkout');
     const { status, graph } = CodeGraph.openShared(checkout);
-    if (!graph) throw readFailure(status);
+    if (!graph) throw readFailure(status, checkout);
     return graph;
   }
 

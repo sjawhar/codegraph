@@ -31,6 +31,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
   const entry = config?.repositories.find((repository) => repository.repo === repo);
   if (!config || !entry) throw new Error(`Repository is not configured for shared CodeGraph: ${repo}`);
   const { sourceClone, defaultBranch } = entry;
+  if (!sourceClone) throw new Error(`A configured sourceClone is required to build a base for ${repo}`);
   if (checkoutOrigin(sourceClone) !== repo) throw new Error(`Configured source does not have origin ${repo}`);
   git(sourceClone, ['check-ref-format', `refs/heads/${defaultBranch}`]);
   ownedDirectory(config.store);

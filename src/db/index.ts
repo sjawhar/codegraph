@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { SchemaVersion } from '../types';
 import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
-import { getCodeGraphDir, statInode } from '../directory';
+import { getCodeGraphDir, holdLegacyDatabaseLock, statInode } from '../directory';
 import { toDatabaseOpenError } from './open-error';
 import { attachBase } from '../shared/attachment';
 import { holdLock, ownedEntry } from '../shared/files';
@@ -17,6 +17,17 @@ import { holdLock, ownedEntry } from '../shared/files';
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
 export { DatabaseOpenError } from './open-error';
 export { NodeSqliteUnavailableError } from './node-sqlite';
+
+export class DatabaseNotFoundError extends Error {
+  constructor(dbPath: string) {
+    super(`Database not found: ${dbPath}`);
+  }
+}
+
+interface DatabaseOpenOptions {
+  readOnly?: boolean;
+  deferIndexRecovery?: boolean;
+}
 
 /** SQLite's memory-mapped window on the database file: 256 MB. */
 const MMAP_SIZE_BYTES = 268435456;
@@ -113,6 +124,8 @@ export class DatabaseConnection {
    */
   readonly fts5Available: boolean;
   private baseLease?: () => void;
+  private legacyLease?: () => void;
+  private offThreadOpens = 0;
   private differenceCount: number | null = null;
 
   get sharedDifferenceCount(): number | null {
@@ -137,8 +150,8 @@ export class DatabaseConnection {
       fs.mkdirSync(dir, { recursive: true });
     }
 
-    const { db, backend } = createDatabase(dbPath);
-    return withOpenFailures(db, dbPath, () => DatabaseConnection.initializeOn(db, backend, dbPath));
+    return DatabaseConnection.connectWithLegacyLease(dbPath, {}, (db, backend) =>
+      DatabaseConnection.initializeOn(db, backend, dbPath));
   }
 
   /** The rest of {@link initialize}: configure the connection and create the schema. */
@@ -202,18 +215,46 @@ export class DatabaseConnection {
    * liveness watchdog kills the process before the index commits, every time
    * it starts (#1887). Reads stay correct meanwhile, only slower.
    */
-  static open(dbPath: string, options: { readOnly?: boolean; deferIndexRecovery?: boolean } = {}): DatabaseConnection {
-    if (!fs.existsSync(dbPath)) {
-      throw new Error(`Database not found: ${dbPath}`);
-    }
-
-    const { db, backend } = createDatabase(dbPath, options);
-    return withOpenFailures(db, dbPath, () => DatabaseConnection.openOn(db, backend, dbPath, options));
+  static open(dbPath: string, options: DatabaseOpenOptions = {}, validate?: () => void): DatabaseConnection {
+    if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
+    const connection = DatabaseConnection.connectWithLegacyLease(dbPath, options, (db, backend) =>
+      DatabaseConnection.openOn(db, backend, dbPath, options), () => {
+        if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
+        validate?.();
+      });
+    if (!options.readOnly) void connection.healOversizedWal();
+    return connection;
   }
 
-  static openShared(overlayPath: string, basePath: string, purpose: 'read' | 'verify' = 'read'): DatabaseConnection {
+  private static connectWithLegacyLease(
+    dbPath: string,
+    options: DatabaseOpenOptions,
+    finish: (db: SqliteDatabase, backend: SqliteBackend) => DatabaseConnection,
+    validate?: () => void,
+  ): DatabaseConnection {
+    const release = holdLegacyDatabaseLock(dbPath);
+    try {
+      validate?.();
+      const { db, backend } = createDatabase(dbPath, options);
+      const connection = withOpenFailures(db, dbPath, () => finish(db, backend));
+      connection.legacyLease = release;
+      return connection;
+    } catch (error) {
+      release?.();
+      throw error;
+    }
+  }
+
+  static openShared(
+    overlayPath: string,
+    basePath: string,
+    purpose: 'read' | 'verify' = 'read',
+    releaseOverlay?: () => void,
+    checkBase?: () => void,
+  ): DatabaseConnection {
     const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
     try {
+      checkBase?.();
       ownedEntry(basePath);
       ownedEntry(overlayPath);
       const options = { readOnly: true, trustedFtsScorer: purpose === 'read' };
@@ -221,7 +262,9 @@ export class DatabaseConnection {
       return withOpenFailures(db, overlayPath, () => {
         const connection = DatabaseConnection.openOn(db, backend, overlayPath, options);
         connection.differenceCount = attachBase(db, basePath);
-        connection.baseLease = release;
+        connection.baseLease = () => {
+          try { release(); } finally { releaseOverlay?.(); }
+        };
         return connection;
       });
     } catch (error) {
@@ -235,8 +278,20 @@ export class DatabaseConnection {
     db: SqliteDatabase,
     backend: SqliteBackend,
     dbPath: string,
-    options: { readOnly?: boolean; deferIndexRecovery?: boolean },
+    options: DatabaseOpenOptions,
   ): DatabaseConnection {
+    const fifo = process.platform === 'linux' ? process.env.CODEGRAPH_TEST_HOLD_AFTER_OPEN : undefined;
+    if (fifo && path.basename(dbPath) === 'codegraph.db') {
+      const fd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try {
+        if (!fs.fstatSync(fd).isFIFO()) throw new Error(`Expected a FIFO at ${fifo}`);
+        if (fs.readSync(fd, Buffer.alloc(1), 0, 1, null) !== 1) {
+          throw new Error(`FIFO closed before releasing the open database: ${fifo}`);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
     configureConnection(db, options.readOnly);
 
     // Detect FTS5 availability for search fallback (#1532)
@@ -264,10 +319,6 @@ export class DatabaseConnection {
     conn.healBulkNodeLoad();
     if (options.deferIndexRecovery) conn.deferredIndexDdls = conn.missingBulkSecondaryIndexDdls();
     else conn.healBulkSecondaryIndexes();
-
-    // Self-heal a killed session's leftover oversized WAL (#1431) — one
-    // statSync when healthy, off-thread checkpoint+truncate when not.
-    void conn.healOversizedWal();
 
     return conn;
   }
@@ -552,8 +603,8 @@ export class DatabaseConnection {
    * at once when nothing was deferred.
    */
   recoverIndexesOffThread(): Promise<void> {
-    if (this.deferredIndexDdls.length === 0) return Promise.resolve();
-    this.indexRecovery ??= this.runRecoveryOffThread(this.deferredIndexDdls)
+    if (!this.db.open || this.deferredIndexDdls.length === 0) return Promise.resolve();
+    this.indexRecovery ??= this.withOffThreadOpen(() => this.runRecoveryOffThread(this.deferredIndexDdls))
       .then(() => { this.deferredIndexDdls = []; })
       .finally(() => { this.indexRecovery = null; });
     return this.indexRecovery;
@@ -840,6 +891,7 @@ export class DatabaseConnection {
   }
 
   private async checkpointWal(mode: 'PASSIVE' | 'TRUNCATE'): Promise<{ busy: number; log: number; checkpointed: number } | null> {
+    if (!this.db.open) return null;
     if (!this.dbPath || this.dbPath === ':memory:') {
       try {
         const row = this.db.prepare(`PRAGMA wal_checkpoint(${mode})`).get() as Record<string, number> | undefined;
@@ -848,6 +900,10 @@ export class DatabaseConnection {
         return null;
       }
     }
+    return this.withOffThreadOpen(() => this.runCheckpointOffThread(mode));
+  }
+
+  private async runCheckpointOffThread(mode: 'PASSIVE' | 'TRUNCATE'): Promise<{ busy: number; log: number; checkpointed: number } | null> {
     try {
       const { Worker } = await import('node:worker_threads');
       const workerSource = `
@@ -931,17 +987,17 @@ export class DatabaseConnection {
    * CLI has already disarmed its watchdog).
    */
   async runMaintenance(): Promise<void> {
+    if (!this.db.open) return;
     // In-memory / test databases: nothing worth a worker round-trip.
     if (!this.dbPath || this.dbPath === ':memory:') {
       try { this.db.exec('PRAGMA optimize'); } catch { /* ignore */ }
       try { this.db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch { /* ignore */ }
       return;
     }
-    await this.runPragmasOffThread(
+    await this.withOffThreadOpen(() => this.runPragmasOffThread(
       ['PRAGMA analysis_limit=1000', 'PRAGMA optimize', 'PRAGMA wal_checkpoint(PASSIVE)'],
-      // Worker threads unavailable — bounded in-line fallback, no checkpoint.
       ['PRAGMA analysis_limit=1000', 'PRAGMA optimize']
-    );
+    ));
   }
 
   /**
@@ -999,6 +1055,25 @@ export class DatabaseConnection {
     this.db.pragma(`mmap_size = ${MMAP_SIZE_BYTES}`);
   }
 
+  /** A worker can still have SQLite open after the main connection closes. */
+  private async withOffThreadOpen<T>(run: () => Promise<T>): Promise<T> {
+    if (!this.legacyLease) return run();
+    this.offThreadOpens++;
+    try {
+      return await run();
+    } finally {
+      this.offThreadOpens--;
+      this.releaseClosedLegacyLease();
+    }
+  }
+
+  private releaseClosedLegacyLease(): void {
+    if (this.offThreadOpens !== 0 || this.db.open) return;
+    const release = this.legacyLease;
+    this.legacyLease = undefined;
+    release?.();
+  }
+
   /**
    * Close the database connection
    */
@@ -1008,7 +1083,7 @@ export class DatabaseConnection {
     } finally {
       const release = this.baseLease;
       this.baseLease = undefined;
-      release?.();
+      try { release?.(); } finally { this.releaseClosedLegacyLease(); }
     }
   }
 

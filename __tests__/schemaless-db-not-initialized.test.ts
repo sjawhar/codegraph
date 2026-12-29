@@ -109,7 +109,8 @@ describe('a schema-less codegraph.db is not an initialized project (#1895)', () 
     // process holds on it, including an open connection's (the MCP server
     // resolves projects through isInitialized on every call, as the writer).
     await indexProject(parent);
-    const live = await CodeGraph.open(parent);
+    const dbPath = path.join(parent, '.codegraph', 'codegraph.db');
+    const sqliteFiles = new Set([dbPath, `${dbPath}-wal`, `${dbPath}-shm`]);
     const opened: string[] = [];
     const real = fs.openSync;
     const spy = vi.spyOn(fs, 'openSync').mockImplementation(((file: fs.PathLike, ...rest: unknown[]) => {
@@ -117,15 +118,23 @@ describe('a schema-less codegraph.db is not an initialized project (#1895)', () 
       return (real as (...args: unknown[]) => number)(file, ...rest);
     }) as typeof fs.openSync);
     try {
-      expect(isInitialized(parent)).toBe(true);
-      expect(hasSchemalessDb(parent)).toBe(false);
-      expect(hasForeignDbFile(parent)).toBe(false);
-      expect(live.getNodesByKind('function').map((n) => n.name).sort()).toEqual(['alpha', 'beta']);
+      fs.closeSync(fs.openSync(dbPath, 'r'));
+      expect(opened.filter(file => sqliteFiles.has(file))).toEqual([dbPath]);
+      opened.length = 0;
+
+      const live = await CodeGraph.open(parent);
+      try {
+        expect(isInitialized(parent)).toBe(true);
+        expect(hasSchemalessDb(parent)).toBe(false);
+        expect(hasForeignDbFile(parent)).toBe(false);
+        expect(live.getNodesByKind('function').map((n) => n.name).sort()).toEqual(['alpha', 'beta']);
+      } finally {
+        live.close();
+      }
+      expect(opened.filter(file => sqliteFiles.has(file))).toEqual([]);
     } finally {
       spy.mockRestore();
-      live.close();
     }
-    expect(opened.filter((f) => path.basename(f).startsWith('codegraph.db'))).toEqual([]);
   });
 
   it('a real index still resolves upward from a subdirectory', async () => {
