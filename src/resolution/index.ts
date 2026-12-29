@@ -726,7 +726,8 @@ export class ReferenceResolver {
    * Caches are cleared before/after so the post-extract pass sees fresh DB
    * state and downstream queries see the updated names.
    */
-  runPostExtract(beforeReferenceMutation?: () => void, appendReferences?: (refs: UnresolvedReference[]) => void): number {
+  runPostExtract(beforeReferenceMutation?: () => void, appendReferences?: (refs: UnresolvedReference[]) => void,
+    onHookFailure?: () => void): number {
     let updated = 0;
     this.clearCaches();
     for (const fw of this.frameworks) {
@@ -738,6 +739,7 @@ export class ReferenceResolver {
           updated++;
         }
       } catch (err) {
+        onHookFailure?.();
         logDebug(`Framework '${fw.name}' postExtract failed`, {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -748,6 +750,7 @@ export class ReferenceResolver {
       try {
         updated += this.reconcileCrossFileNodes(fw.crossFileNodes(this.context), beforeReferenceMutation, appendReferences);
       } catch (err) {
+        onHookFailure?.();
         logDebug(`Framework '${fw.name}' crossFileNodes failed`, {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -3495,7 +3498,8 @@ export class ReferenceResolver {
     ) => Promise<ResolutionResult>,
     afterBatchedResolution?: () => void,
     phases?: SharedPhaseObserver,
-    prepareReferences?: (canStream: boolean, appended: readonly UnresolvedReference[]) => ReplayReferenceFeed | undefined,
+    prepareReferences?: (canStream: boolean, appended: readonly UnresolvedReference[],
+      postExtractUnchanged: boolean) => ReplayReferenceFeed | undefined,
   ): Promise<void> {
     phases?.enter('post-extract');
     // Some framework detectors need the indexed files (for example the Swift
@@ -3508,20 +3512,21 @@ export class ReferenceResolver {
       (framework.crossFileNodes && framework !== reactResolver) ||
       (framework.postExtract && framework !== reactResolver && framework !== expressResolver));
     const appended: UnresolvedReference[] = [];
-    if (!canStream) prepareReferences?.(false, appended);
+    if (!canStream) prepareReferences?.(false, appended, false);
     const fallback: { failure?: { error: unknown } } = {};
     const spillBeforeDelete = () => {
       if (!canStream) return;
       canStream = false;
-      try { prepareReferences?.(false, appended); }
+      try { prepareReferences?.(false, appended, false); }
       catch (error) { fallback.failure = { error }; throw error; }
     };
-    this.runPostExtract(canStream ? spillBeforeDelete : undefined, canStream ? (refs) => {
+    let hookFailed = false;
+    const updates = this.runPostExtract(canStream ? spillBeforeDelete : undefined, canStream ? (refs) => {
       if (canStream) for (const ref of refs) appended.push(ref);
       else this.queries.insertUnresolvedRefsBatch(refs);
-    } : undefined);
+    } : undefined, () => { hookFailed = true; });
     if (fallback.failure) throw fallback.failure.error;
-    const feed = canStream ? prepareReferences?.(true, appended) : undefined;
+    const feed = canStream ? prepareReferences?.(true, appended, updates === 0 && !hookFailed) : undefined;
     phases?.checkpoint('post-extract');
     phases?.enter('resolve-and-link');
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);

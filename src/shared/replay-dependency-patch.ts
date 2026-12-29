@@ -181,8 +181,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const finish = startSharedPhase('reference-replay');
     await resolver.resolveFullIndex(undefined, (resolve, link, feed) =>
       resolver.resolveAndPersistBatched(resolve, BATCH_SIZE, link, undefined, true, feed, writes), undefined, phases,
-    (canStream, appended) => {
-      requirePatch(canStream && !appended.length && !resolver.hasPostExtractFrameworkHooks() &&
+    (canStream, appended, postExtractUnchanged) => {
+      if (resolver.hasPostExtractFrameworkHooks()) {
+        requirePatch(graph.raw_node_closure === 1, 'unproved-predecessor-post-extract-graph');
+      }
+      requirePatch(canStream && !appended.length && postExtractUnchanged &&
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
       return plan.prepare();
     });

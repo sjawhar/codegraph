@@ -558,6 +558,60 @@ test.runIf(process.platform === 'linux')('does not withdraw synthesis as raw whe
   } finally { held.close(); }
 }, 120_000);
 
+test.runIf(process.platform === 'linux').each(['unchanged', 'changed mount', 'already mounted'] as const)(
+  'checks active Express and React hooks before keyed replay (%s)', async scenario => {
+    const mount = (prefix: string) => `import express from 'express';
+import routes from './routes';
+const app = express();
+app.use('${prefix}', routes);
+`;
+    const { checkout, generation, directory } = await fixture(0, false, {
+      [providerPath]: `${provider}\ndef alternate_action():\n    return 2\n`,
+      [readerPath]: reader.replace(callName, 'changing_provider.existing_action'),
+      'package.json': JSON.stringify({ dependencies: { express: '^5.0.0', react: '^19.0.0' } }),
+      'app.ts': mount(scenario === 'already mounted' ? '/old' : '/'),
+      'routes.ts': `import { Router } from 'express';
+const routes = Router();
+function item(req, res) { res.send('item'); }
+routes.get('/item', item);
+export default routes;
+`,
+      'Screen.tsx': 'export function Screen() { return <main>Screen</main>; }\n',
+    }, 'clean');
+    const routeNames = (db: SqliteDatabase) =>
+      db.prepare("SELECT name FROM nodes WHERE kind = 'route' AND file_path = 'routes.ts'").all();
+    const held = openPublished(checkout, generation);
+    try {
+      const frameworks = held.getDb().prepare(`SELECT value FROM base.project_metadata
+        WHERE key = 'resolver_frameworks_at_index'`).get();
+      expect(JSON.parse(frameworks?.value)).toEqual(expect.arrayContaining(['express', 'react']));
+      const inheritedRoute = scenario === 'already mounted' ? 'GET /old/item' : 'GET /item';
+      expect(routeNames(held.getDb())).toEqual([{ name: inheritedRoute }]);
+      write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.alternate_action'));
+      if (scenario === 'changed mount') write(checkout.root, 'app.ts', mount('/new'));
+      const actualPhases = fs.mkdtempSync(path.join(directory, 'framework-barrier-'));
+      vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
+      const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+      if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+      expect(measured.runs).toHaveLength(1);
+      const latest = openPublished(checkout, generation);
+      try {
+        expect(routeNames(latest.getDb())).toEqual([{
+          name: scenario === 'changed mount' ? 'GET /new/item' : inheritedRoute,
+        }]);
+        await expectFresh(checkout.root, directory, latest.getDb(), actualPhases, [
+          { name: 'alternate_action', path: providerPath, kind: 'function' },
+        ]);
+      } finally { latest.close(); }
+      expect(routeNames(held.getDb())).toEqual([{ name: inheritedRoute }]);
+      const execution = dependencyExecution(measured.runs[0]!.result);
+      expect(execution, execution?.reason).toMatchObject(scenario === 'unchanged'
+        ? { route: 'keyed', donorBytes: 0 }
+        : { route: 'fallback', reason: scenario === 'changed mount'
+          ? 'changed-post-extract-scope' : 'unproved-predecessor-post-extract-graph' });
+    } finally { held.close(); }
+  }, 120_000);
+
 test.runIf(process.platform === 'linux')('keeps a first-edit retarget ahead of a later retained call in every phase', async () => {
   const { checkout, generation, directory } = await fixture(0, false, {
     [providerPath]: `${provider}\ndef alternate_action():\n    return 2\n`,

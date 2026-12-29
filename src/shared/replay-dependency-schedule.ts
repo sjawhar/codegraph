@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { OVERLAY_BASE_EDGE_ORDER, OVERLAY_EDGE_ORDINAL } from './attachment';
-import { PREREQUISITE_REFERENCES } from './replay-facts';
+import { columns, PREREQUISITE_REFERENCES } from './replay-facts';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 import { DEFERRED_PRODUCERS } from './resolution-producers';
@@ -66,11 +66,24 @@ export function readBaseSynthesisEdgeSpan(db: SqliteDatabase): SynthesisEdgeSpan
   }
 }
 
+function inheritsRawNodes(db: SqliteDatabase): boolean {
+  if (db.prepare(`SELECT 1 FROM base.raw_nodes UNION ALL SELECT 1 FROM base.raw_nodes_mask
+    UNION ALL SELECT 1 FROM base.nodes WHERE rowid > (SELECT max_order FROM base.raw_nodes_scope) LIMIT 1`).get()) {
+    return false;
+  }
+  const fields = columns(db, 'nodes').filter(field => field !== 'updated_at').join(', ');
+  return !db.prepare(`SELECT 1 FROM (
+    SELECT ${fields} FROM main.nodes EXCEPT SELECT ${fields} FROM main.raw_nodes
+  ) UNION ALL SELECT 1 FROM (
+    SELECT ${fields} FROM main.raw_nodes EXCEPT SELECT ${fields} FROM main.nodes
+  ) LIMIT 1`).get();
+}
+
 /** Certify the source order and edge closure before the first keyed update. */
 export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: readonly string[]): void {
   db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (
       version INTEGER PRIMARY KEY, source_order TEXT NOT NULL, edge_closure INTEGER NOT NULL, edge_order INTEGER NOT NULL,
-      synthesis_after INTEGER, synthesis_through INTEGER
+      synthesis_after INTEGER, synthesis_through INTEGER, raw_node_closure INTEGER NOT NULL
     );
     CREATE TABLE main.${DEPENDENCY_BATCH_DELTA} (
       batch INTEGER PRIMARY KEY, failed INTEGER NOT NULL
@@ -122,9 +135,9 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
       CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_edge ON a.edge_id = m.base_id
       WHERE a.uses_final_edge = 1 AND a.phase IN ('conformance', 'this-member') LIMIT 1`).get();
   const shifted = db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
-  db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1, ?, ?, ?, ?, ?)`)
+  db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1, ?, ?, ?, ?, ?, ?)`)
     .run(dependencySourceOrder(paths), Number(!extraBaseEdges && !extraOverlayEdges && !hiddenDeferred), shifted ? 2 : 1,
-      synthesis?.after ?? null, synthesis?.through ?? null);
+      synthesis?.after ?? null, synthesis?.through ?? null, Number(inheritsRawNodes(db)));
 }
 
 /** A change to these edges can change what a later batch reads. */
