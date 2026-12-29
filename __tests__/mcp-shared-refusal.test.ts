@@ -156,6 +156,101 @@ describe.runIf(process.platform === 'linux')('MCP shared checkout guidance', () 
     }
   });
 
+  it.each(['database symlink', 'database hard link', 'symlinked database parent'])(
+    'refuses a withdrawn generation through a legacy %s', async (alias) => {
+      const root = path.join(tmp, alias.replaceAll(' ', '-'));
+      const index = path.join(root, '.codegraph');
+      const repository = path.join(tmp, 'store', repo);
+      const generation = fs.readFileSync(path.join(repository, 'newest'), 'utf8').trim();
+      const base = path.join(repository, 'bases', generation);
+      const baseDb = path.join(base, 'codegraph.db');
+      const aliasDb = path.join(index, 'codegraph.db');
+      fs.mkdirSync(root);
+      fs.copyFileSync(path.join(legacy, 'main.ts'), path.join(root, 'main.ts'));
+
+      const read = (cwd: string, symbol: string) => spawnSync(process.execPath, [
+        ...WASM_RUNTIME_FLAGS, '--disable-warning=ExperimentalWarning', cli, 'query', symbol, '--json',
+      ], { cwd, encoding: 'utf8', timeout: 30_000 });
+      const liveBase = read(legacy, query.query);
+      expect(liveBase.status, liveBase.stderr).toBe(0);
+      expect(JSON.parse(liveBase.stdout)).toContainEqual(expect.objectContaining({
+        node: expect.objectContaining({ name: query.query, filePath: 'main.ts' }),
+      }));
+
+      const withdrawn = path.join(repository, 'withdrawn');
+      fs.mkdirSync(withdrawn, { recursive: true });
+      const marker = path.join(withdrawn, generation);
+      const aliased = new MCPEngine({ readOnly: true, watch: false });
+      const local = new MCPEngine({ readOnly: true, watch: false });
+      fs.writeFileSync(marker, '', { flag: 'wx' });
+      try {
+        const withdrawnBase = read(legacy, query.query);
+        expect(withdrawnBase.status, withdrawnBase.stderr).toBe(1);
+        expect(withdrawnBase.stderr).toContain('base-withdrawn');
+        expect(withdrawnBase.stdout).toBe('');
+        if (alias === 'symlinked database parent') {
+          fs.symlinkSync(base, index, 'dir');
+        } else {
+          fs.mkdirSync(index);
+          if (alias === 'database hard link') fs.linkSync(baseDb, aliasDb);
+          else fs.symlinkSync(baseDb, aliasDb, 'file');
+        }
+        const { dev, ino } = fs.statSync(baseDb);
+        expect(fs.statSync(aliasDb)).toMatchObject({ dev, ino });
+
+        const localRead = read(standalone, 'standaloneFixture');
+        expect(localRead.status, localRead.stderr).toBe(0);
+        expect(JSON.parse(localRead.stdout)).toContainEqual(expect.objectContaining({
+          node: expect.objectContaining({ name: 'standaloneFixture', filePath: 'local.ts' }),
+        }));
+        const aliasedRead = read(root, query.query);
+        expect(aliasedRead.error).toBeUndefined();
+        expect.soft(aliasedRead.status, 'CLI exit status for the aliased database').toBe(1);
+        expect.soft(aliasedRead.stdout, 'CLI response for the aliased database').toBe('');
+
+        const toolName = 'codegraph_explore';
+        const fileCount = /\bfiles indexed\b/;
+        await local.ensureInitialized(standalone);
+        const localHandler = local.getToolHandler();
+        const localReply = await localHandler.execute(toolName, { query: 'standaloneFixture' });
+        expect(localReply.isError).toBeFalsy();
+        expect(localReply.content[0].text).toContain('export function standaloneFixture');
+        expect(localHandler.getTools().find(tool => tool.name === toolName)?.description).toMatch(fileCount);
+
+        await aliased.ensureInitialized(root);
+        const aliasHandler = aliased.getToolHandler();
+        expect.soft(aliased.hasDefaultCodeGraph(), 'MCP default cache').toBe(false);
+        // tools/list publishes these descriptions, including the file count of a loaded default graph.
+        expect.soft(aliasHandler.getTools(), 'MCP tools/list').toContainEqual(expect.objectContaining({
+          name: toolName,
+          description: expect.not.stringMatching(fileCount),
+        }));
+        const defaultReply = await aliasHandler.execute(toolName, query);
+        expect.soft(defaultReply.content.map(({ text }) => text).join('\n'), 'MCP default query')
+          .not.toMatch(/\bmain\.ts\b|export function sharedFixture/);
+
+        const explicitReply = await localHandler.execute(toolName, { ...query, projectPath: root });
+        expect.soft(explicitReply.content.map(({ text }) => text).join('\n'), 'MCP explicit query')
+          .not.toMatch(/\bmain\.ts\b|export function sharedFixture/);
+        expect.soft(localHandler['projectCache'].size, 'MCP explicit cache').toBe(0);
+
+        const explicitLocal = await aliasHandler.execute(toolName, {
+          query: 'standaloneFixture', projectPath: standalone,
+        });
+        expect(explicitLocal.isError).toBeFalsy();
+        expect(explicitLocal.content[0].text).toContain('export function standaloneFixture');
+        expect(aliasHandler['projectCache'].size).toBe(1);
+      } finally {
+        try {
+          await Promise.all([aliased.stop(), local.stop()]);
+        } finally {
+          fs.unlinkSync(marker);
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      }
+    },
+  );
+
   it('gives CLI guidance from a query worker with a configured default or explicit checkout', async () => {
     const worker = new Worker(workerPath, { workerData: { root: legacy } });
     try {

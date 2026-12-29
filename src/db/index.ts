@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { SchemaVersion } from '../types';
 import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
-import { getCodeGraphDir, holdLegacyDatabaseLock, statInode } from '../directory';
+import { getCodeGraphDir, holdLegacyDatabaseLock, isCodeGraphDataDir, statInode } from '../directory';
 import { toDatabaseOpenError } from './open-error';
 import { attachBase } from '../shared/attachment';
 import { holdLock, ownedEntry } from '../shared/files';
@@ -27,6 +27,21 @@ export class DatabaseNotFoundError extends Error {
 interface DatabaseOpenOptions {
   readOnly?: boolean;
   deferIndexRecovery?: boolean;
+}
+
+/** An index must be a file owned by this checkout's directory entry, with no aliases. */
+function legacyFileIdentity(filename: string): string | null {
+  try {
+    const directory = path.dirname(filename);
+    const checkout = fs.realpathSync.native(path.dirname(directory));
+    const expected = path.join(checkout, path.basename(directory), path.basename(filename));
+    if (fs.realpathSync.native(filename) !== expected) return null;
+    const stat = fs.lstatSync(expected, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n) return null;
+    return `${expected}:${stat.dev}:${stat.ino}`;
+  } catch {
+    return null;
+  }
 }
 
 /** SQLite's memory-mapped window on the database file: 256 MB. */
@@ -117,6 +132,7 @@ export class DatabaseConnection {
    * dead inode forever (#925). See `isReplacedOnDisk`.
    */
   private openedInode: string | null;
+  private verifiedLegacyIdentity?: string;
 
   /**
    * Whether FTS5 is available in this Node.js build. When false, search
@@ -217,8 +233,14 @@ export class DatabaseConnection {
    */
   static open(dbPath: string, options: DatabaseOpenOptions = {}, validate?: () => void): DatabaseConnection {
     if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
+    let legacyIdentity: string | undefined;
+    if (process.platform === 'linux' && process.env.CODEGRAPH_SHARED_CONFIG &&
+        path.basename(dbPath) === DATABASE_FILENAME && isCodeGraphDataDir(path.basename(path.dirname(dbPath)))) {
+      legacyIdentity = legacyFileIdentity(dbPath) ?? undefined;
+      if (!legacyIdentity) throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+    }
     const connection = DatabaseConnection.connectWithLegacyLease(dbPath, options, (db, backend) =>
-      DatabaseConnection.openOn(db, backend, dbPath, options), () => {
+      DatabaseConnection.openOn(db, backend, dbPath, options, legacyIdentity), () => {
         if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
         validate?.();
       });
@@ -279,6 +301,7 @@ export class DatabaseConnection {
     backend: SqliteBackend,
     dbPath: string,
     options: DatabaseOpenOptions,
+    legacyIdentity?: string,
   ): DatabaseConnection {
     const fifo = process.platform === 'linux' ? process.env.CODEGRAPH_TEST_HOLD_AFTER_OPEN : undefined;
     if (fifo && path.basename(dbPath) === 'codegraph.db') {
@@ -290,6 +313,14 @@ export class DatabaseConnection {
         }
       } finally {
         fs.closeSync(fd);
+      }
+    }
+    if (legacyIdentity !== undefined) {
+      // SQLite reports the file it opened even if the supplied name was a symlink.
+      const opened = db.prepare('SELECT file FROM pragma_database_list WHERE name = ?').get('main')?.file;
+      if (typeof opened !== 'string' || legacyFileIdentity(opened) !== legacyIdentity ||
+          legacyFileIdentity(dbPath) !== legacyIdentity) {
+        throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
       }
     }
     configureConnection(db, options.readOnly);
@@ -304,6 +335,7 @@ export class DatabaseConnection {
 
     // Check and run migrations if needed
     const conn = new DatabaseConnection(db, dbPath, backend, fts5Available, options.readOnly);
+    conn.verifiedLegacyIdentity = legacyIdentity;
     // A concurrent reader must leave migrations, bulk-load repair, and WAL
     // maintenance to the writer, including when versions differ (#1963).
     if (options.readOnly) return conn;
@@ -711,6 +743,11 @@ export class DatabaseConnection {
    */
   getPath(): string {
     return this.dbPath;
+  }
+
+  isVerifiedLegacyFile(filename: string): boolean {
+    return this.verifiedLegacyIdentity !== undefined &&
+      legacyFileIdentity(filename) === this.verifiedLegacyIdentity;
   }
 
   /**
