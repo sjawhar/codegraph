@@ -88,7 +88,7 @@ function readRepositories(input: unknown, filename: string): SharedRepository[] 
   });
 }
 
-function consumerConfigPath(): string | undefined {
+export function consumerConfigPath(): string | undefined {
   const filename = process.env.CODEGRAPH_SHARED_CONFIG;
   return filename ? path.resolve(filename) : undefined;
 }

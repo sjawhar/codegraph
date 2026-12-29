@@ -468,11 +468,8 @@ class GraphReply {
     const { checkout, generation } = this.base;
     if (!generation) throw new Error('Shared reply has no base generation');
     // The store loads the SQLite reader. Leave it lazy for commands that need no graph.
-    const { refreshBaseMarks, checkLocalBase } = await import('../shared/store');
-    const check = () => {
-      refreshBaseMarks(checkout, generation);
-      checkLocalBase(checkout, generation);
-    };
+    const { checkBaseForRelease } = await import('../shared/store');
+    const check = () => checkBaseForRelease(checkout, generation);
     if (!this.output.length && !this.diagnostics.length) check();
     if (this.output.length) await this.releaseTo(1, process.stdout.isTTY, this.output, check);
     if (this.diagnostics.length) await this.releaseTo(2, process.stderr.isTTY, this.diagnostics, check);
@@ -521,6 +518,20 @@ class GraphReply {
     } finally {
       if (fd !== stdioFd) fs.closeSync(fd);
     }
+  }
+}
+
+async function releaseSharedMessage(checkout: SharedCheckout, generation: string, message: string): Promise<void> {
+  const { checkLocalBase, generationDirectory } = await import('../shared/store');
+  const { holdLock } = await import('../shared/files');
+  checkLocalBase(checkout, generation);
+  const release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared');
+  try {
+    const reply = new GraphReply({ checkout, generation });
+    reply.success(message);
+    await reply.release();
+  } finally {
+    release();
   }
 }
 
@@ -991,7 +1002,7 @@ async function runInit(
     if (shared) {
       const { initShared } = await import('../shared/init');
       const generation = initShared(shared, options);
-      clack.log.success(`Ready on shared base ${generation}`);
+      await releaseSharedMessage(shared, generation, `Ready on shared base ${generation}`);
       clack.outro('');
       return;
     }
@@ -1130,8 +1141,11 @@ baseCommand
   .action(async ({ repo }: { repo: string }) => {
     try {
       const { buildBase } = await import('../shared/build');
-      const manifest = await buildBase(repo);
-      success(`Shared base ${manifest.generation} for ${manifest.repo} at ${manifest.commit}`);
+      await buildBase(repo, async (manifest, checkout) => {
+        const reply = new GraphReply({ checkout, generation: manifest.generation });
+        reply.success(`Shared base ${manifest.generation} for ${manifest.repo} at ${manifest.commit}`);
+        await reply.release();
+      });
     } catch (err) {
       error(`Base build failed: ${err instanceof Error ? err.message : String(err)}`);
       process.exitCode = 1;
@@ -1242,7 +1256,7 @@ program
       if (shared) {
         const { initShared } = await import('../shared/init');
         const generation = initShared(shared, options);
-        if (!options.quiet) success(`Ready on shared base ${generation}`);
+        if (!options.quiet) await releaseSharedMessage(shared, generation, `Ready on shared base ${generation}`);
         return;
       }
 
@@ -1372,7 +1386,7 @@ program
       if (shared) {
         const { syncShared } = await import('../shared/init');
         const generation = syncShared(shared);
-        if (!options.quiet) success(`Up to date on shared base ${generation}`);
+        if (!options.quiet) await releaseSharedMessage(shared, generation, `Up to date on shared base ${generation}`);
         return;
       }
       if (!isInitialized(projectPath)) {

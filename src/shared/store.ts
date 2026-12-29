@@ -144,6 +144,11 @@ export function checkLocalBase(checkout: SharedCheckout, generation: string): vo
   for (const file of ['codegraph.db', 'manifest.json', 'lease']) ownedEntry(path.join(baseDir, file));
 }
 
+export function checkBaseForRelease(checkout: SharedCheckout, generation: string): void {
+  refreshBaseMarks(checkout, generation);
+  checkLocalBase(checkout, generation);
+}
+
 export function refusalMarkerPath(overlay: string): string {
   return `${overlay}.refusal`;
 }

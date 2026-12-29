@@ -8,10 +8,10 @@ import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME } from '../project-config';
 import { readRegularFileSync } from '../file-limits';
-import { checkoutOrigin, git, readSharedConfig } from './config';
+import { checkoutOrigin, consumerConfigPath, git, readSharedConfig, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
-import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
+import { type BaseManifest, checkBaseForRelease, checkLocalBase, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
 import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
@@ -26,10 +26,28 @@ function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
 const BUILD_STATE_NAME = /^\.codegraph-build-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
 
-export async function buildBase(repo: string): Promise<BaseManifest> {
+type ReportBase = (manifest: BaseManifest, checkout: SharedCheckout) => Promise<void>;
+
+async function reportBuiltBase(checkout: SharedCheckout, generation: string, report?: ReportBase): Promise<BaseManifest> {
+  checkBaseForRelease(checkout, generation);
+  const release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared');
+  try {
+    checkLocalBase(checkout, generation);
+    const manifest = readManifest(checkout.repoDir, generation);
+    if (manifest.repo !== checkout.repository.repo) throw new Error('Published base belongs to another repository');
+    checkBaseForRelease(checkout, generation);
+    if (report) await report(manifest, checkout);
+    return manifest;
+  } finally {
+    release();
+  }
+}
+
+export async function buildBase(repo: string, report?: ReportBase): Promise<BaseManifest> {
   const config = readSharedConfig();
+  const filename = consumerConfigPath();
   const entry = config?.repositories.find((repository) => repository.repo === repo);
-  if (!config || !entry) throw new Error(`Repository is not configured for shared CodeGraph: ${repo}`);
+  if (!config || !filename || !entry) throw new Error(`Repository is not configured for shared CodeGraph: ${repo}`);
   const { sourceClone, defaultBranch } = entry;
   if (!sourceClone) throw new Error(`A configured sourceClone is required to build a base for ${repo}`);
   if (checkoutOrigin(sourceClone) !== repo) throw new Error(`Configured source does not have origin ${repo}`);
@@ -43,12 +61,10 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
     const ownerDir = path.join(hostDir, owner);
     const repoDir = path.join(ownerDir, name);
     for (const dir of [hostDir, ownerDir, repoDir]) ownedDirectory(dir);
+    const checkout: SharedCheckout = { root: sourceClone, store: config.store, repository: entry, repoDir,
+      consumerRoot: path.dirname(filename) };
     const published = newest(repoDir);
-    if (published) {
-      const manifest = readManifest(repoDir, published);
-      if (manifest.repo !== repo) throw new Error('Published base belongs to another repository');
-      return manifest;
-    }
+    if (published) return await reportBuiltBase(checkout, published, report);
 
     const source = path.join(repoDir, 'source');
     const bases = path.join(repoDir, 'bases');
@@ -146,8 +162,9 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       ownedDirectory(path.join(repoDir, 'overlays'));
       fs.renameSync(staged, generationDirectory(repoDir, generation));
       fsyncPath(bases);
+      checkBaseForRelease(checkout, generation);
       atomicWrite(path.join(repoDir, 'newest'), `${generation}\n`);
-      return manifest;
+      return await reportBuiltBase(checkout, generation, report);
     } finally {
       if (dirSetting === undefined) delete process.env.CODEGRAPH_DIR;
       else process.env.CODEGRAPH_DIR = dirSetting;

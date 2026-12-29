@@ -9,8 +9,9 @@ import { attachImmutableBase, initializeMasks } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
-import { checkDonorMetadata, checkLocalBase, checkoutLockPath, engineHash, generationDirectory, missingBaseState, openSharedIndex,
-  META, newest, overlayPath, readFailure, readManifest, readRefusalMarker, refusalMarkerPath, refreshBaseMarks, SharedIndexError } from './store';
+import { checkBaseForRelease, checkDonorMetadata, checkLocalBase, checkoutLockPath, engineHash, generationDirectory,
+  missingBaseState, openSharedIndex, META, newest, overlayPath, readFailure, readManifest, readRefusalMarker,
+  refusalMarkerPath, refreshBaseMarks, SharedIndexError } from './store';
 import { consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
   restoreOverlayRegistration, unregisterOverlay } from './registry';
 
@@ -123,7 +124,6 @@ function buildOverlay(checkout: SharedCheckout, overlay: string, options: {
         if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
           throw new Error('Could not seal the overlay in rollback-journal mode');
         }
-        checkLocalBase(checkout, generation);
       } finally { conn.close(); }
       fsyncPath(stagedDb);
       publicationPin = publishOverlay(checkout, overlay, generation, staged, stagedDb);
@@ -160,17 +160,26 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
   const hadOverlay = existsOverlay(overlay);
   const hadMarker = existsOverlay(marker);
   const previousRegistration = readOverlayRegistration(checkout);
-  // A process that stops after the swap can leave the old checkout registration in place.
-  const publicationPin = holdPublicationRegistration(checkout, generation, engineHash);
   // Checkpoint the previous database so restoring one file also restores any journaled changes.
   sealPreviousOverlay(overlay, hadOverlay);
   if (hadOverlay) fs.copyFileSync(overlay, previousDb, fs.constants.COPYFILE_FICLONE);
   if (hadMarker) fs.copyFileSync(marker, previousMarker);
-  fs.renameSync(stagedDb, overlay);
+  checkBaseForRelease(checkout, generation);
+  // A process that stops after the swap can leave the old checkout registration in place.
+  const publicationPin = holdPublicationRegistration(checkout, generation, engineHash);
+  try {
+    checkBaseForRelease(checkout, generation);
+    fs.renameSync(stagedDb, overlay);
+  } catch (error) {
+    if (publicationPin) consumePrepareRegistration(checkout, generation);
+    throw error;
+  }
   try {
     if (hadMarker) fs.unlinkSync(marker);
     fsyncPath(local);
+    checkBaseForRelease(checkout, generation);
     registerOverlay(checkout, generation, engineHash);
+    checkBaseForRelease(checkout, generation);
   } catch (error) {
     const restore = (part: string, step: () => void): boolean => {
       try {
@@ -182,7 +191,7 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
       }
     };
     restore('checkout registration', () => restoreOverlayRegistration(checkout, previousRegistration));
-    restore('overlay database', () => {
+    const restoredOverlay = restore('overlay database', () => {
       if (hadOverlay) fs.renameSync(previousDb, overlay);
       else fs.unlinkSync(overlay);
     });
@@ -192,6 +201,7 @@ function publishOverlay(checkout: SharedCheckout, overlay: string, generation: s
       if (!refused) restore('overlay removal', () => fs.unlinkSync(overlay));
     }
     restore('overlay directory state', () => fsyncPath(local));
+    if (publicationPin && restoredOverlay) consumePrepareRegistration(checkout, generation);
     throw error;
   }
   return publicationPin;
@@ -317,11 +327,22 @@ function syncOpened(checkout: SharedCheckout, overlay: string, { status, connect
   try {
     try {
       verifyInputs(checkout, generation, connection);
+      checkBaseForRelease(checkout, generation);
       if (status.refusal !== undefined) {
         writeRefusal(overlay, null);
         clearRefusalMarker(overlay);
       }
+      const previous = readOverlayRegistration(checkout);
+      checkBaseForRelease(checkout, generation);
       registerOverlay(checkout, generation, engineHash);
+      try {
+        checkBaseForRelease(checkout, generation);
+      } catch (error) {
+        try { restoreOverlayRegistration(checkout, previous); } catch (restoreError) {
+          console.warn(`Could not restore checkout registration for ${overlay}: ${String(restoreError)}`);
+        }
+        throw error;
+      }
     } finally {
       connection.close();
     }
