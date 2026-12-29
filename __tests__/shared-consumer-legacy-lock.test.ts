@@ -235,7 +235,7 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     }
   });
 
-  test('content verification reports mismatch for an unlisted checkout under the retirement lock', async () => {
+  test('content verification stays UNKNOWN for an unlisted checkout under the retirement lock', async () => {
     const fixture = checkout();
     const { root, store, dbPath, lock } = fixture;
     const env = stubSources(fixture);
@@ -246,7 +246,7 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
       expect(code, stdout + stderr).toBe(0);
       expect(JSON.parse(stdout)).toMatchObject({
         indexPath: path.dirname(dbPath),
-        contentCheck: 'mismatch',
+        contentCheck: 'unknown',
       });
       expect(lockProbe(lock, '-x')).toBe(1);
       expect(fs.existsSync(dbPath)).toBe(true);

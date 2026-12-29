@@ -163,6 +163,44 @@ describe.runIf(process.platform === 'linux')('shared overlay content verificatio
     }
   });
 
+  it('reports UNKNOWN when no indexed or checkout files can be read', async () => {
+    expect(process.getuid!()).not.toBe(0);
+    const checkout = path.join(temp, 'empty-census');
+    const hidden = path.join(checkout, 'hidden');
+    fs.mkdirSync(hidden, { recursive: true });
+    fs.writeFileSync(path.join(hidden, 'source.ts'), source);
+    const empty = await CodeGraph.init(checkout);
+    fs.chmodSync(hidden, 0o000);
+    try {
+      expect(() => fs.readdirSync(hidden)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+      expect(empty.getFiles()).toEqual([]);
+      expect(verifyOverlayContent(empty)).toEqual({ contentCheck: 'unknown', mismatched: [], unreadable: ['hidden'] });
+      expect(verifyOverlayContent(graph)).toEqual(match);
+    } finally {
+      empty.close();
+      fs.chmodSync(hidden, 0o700);
+    }
+  });
+
+  it('reports UNKNOWN when Git skips an unreadable directory beside matched files', () => {
+    expect(process.getuid!()).not.toBe(0);
+    const hidden = path.join(root, 'hidden');
+    const hiddenFile = path.join(hidden, 'source.ts');
+    fs.mkdirSync(hidden);
+    fs.writeFileSync(hiddenFile, source);
+    fs.chmodSync(hidden, 0o000);
+    try {
+      expect(() => fs.readdirSync(hidden)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+      expect(verifyOverlayContent(graph)).toEqual({ contentCheck: 'unknown', mismatched: [], unreadable: ['.'] });
+      fs.chmodSync(hidden, 0o700);
+      expect(verifyOverlayContent(graph)).toEqual({ contentCheck: 'mismatch', mismatched: ['hidden/source.ts'], unreadable: [] });
+    } finally {
+      fs.chmodSync(hidden, 0o700);
+      fs.rmSync(hidden, { recursive: true });
+    }
+    expect(verifyOverlayContent(graph)).toEqual(match);
+  });
+
   it('matches the fresh index stamp for a mode-000 oversized file under a non-root user', async () => {
     expect(process.getuid!()).not.toBe(0);
     const relative = 'huge.ts';

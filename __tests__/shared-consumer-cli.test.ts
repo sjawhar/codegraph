@@ -975,7 +975,7 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
   test('checks overlay contents only when explicitly requested in JSON status', () => {
     const f = fixture();
     prepared(f);
-    expect(JSON.parse(f.success(['status', '--json', '--verify-content']))).toMatchObject({ contentCheck: 'mismatch', mismatched: [], unreadable: [] });
+    expect(JSON.parse(f.success(['status', '--json', '--verify-content']))).toMatchObject({ contentCheck: 'unknown', mismatched: [], unreadable: ['.'] });
     f.success(['init', '--yes']);
     expect(JSON.parse(f.success(['status', '--json']))).not.toHaveProperty('contentCheck');
     expect(JSON.parse(f.success(['status', '--json', '--verify-content']))).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [] });

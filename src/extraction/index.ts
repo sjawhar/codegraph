@@ -9,7 +9,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import {
   Language,
   FileRecord,
@@ -775,6 +775,8 @@ function walkRealpath(dir: string): string {
   }
 }
 
+type IncompleteScan = (relativePath: string) => void;
+
 /**
  * Actively discover the source files an `include` whitelist forces in. `git
  * ls-files` never lists gitignored files, so a filtered filesystem walk of just
@@ -793,6 +795,7 @@ function collectIncludedFiles(
   exclude: Ignore | null,
   roots: string[],
   overrides: Record<string, Language>,
+  onIncomplete?: IncompleteScan,
 ): Set<string> {
   const out = new Set<string>();
   const defaults = defaultsOnlyIgnore();
@@ -820,7 +823,8 @@ function collectIncludedFiles(
     let realDir: string;
     try {
       realDir = walkRealpath(absDir);
-    } catch {
+    } catch (error) {
+      if (!isMissingPathError(error)) onIncomplete?.(normalizePath(path.relative(rootDir, absDir)) || '.');
       return;
     }
     if (visited.has(realDir)) return; // symlink-cycle guard
@@ -829,7 +833,8 @@ function collectIncludedFiles(
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(absDir, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (!isMissingPathError(error)) onIncomplete?.(normalizePath(path.relative(rootDir, absDir)) || '.');
       return;
     }
     for (const entry of entries) {
@@ -841,8 +846,8 @@ function collectIncludedFiles(
         try {
           const st = fs.statSync(fs.realpathSync(abs));
           consider(abs, rel, st.isDirectory());
-        } catch {
-          // broken symlink — skip
+        } catch (error) {
+          if (!isMissingPathError(error)) onIncomplete?.(rel);
         }
         continue;
       }
@@ -862,11 +867,11 @@ function collectIncludedFiles(
  * roots, exclude, and overrides so both enumeration paths (git and filesystem
  * walk) add the same files.
  */
-function collectIncludedFilesForRoot(rootDir: string): Set<string> {
+function collectIncludedFilesForRoot(rootDir: string, onIncomplete?: IncompleteScan): Set<string> {
   const include = loadIncludeMatcher(rootDir);
   if (!include) return new Set();
   const roots = includeStaticRoots(loadIncludePatterns(rootDir));
-  return collectIncludedFiles(rootDir, include, loadExcludeMatcher(rootDir), roots, loadExtensionOverrides(rootDir));
+  return collectIncludedFiles(rootDir, include, loadExcludeMatcher(rootDir), roots, loadExtensionOverrides(rootDir), onIncomplete);
 }
 
 /**
@@ -1504,7 +1509,10 @@ function isGitlinkEntry(entry: string): boolean {
  * found) is recorded in `embeddedRoots` so callers can exempt its files from the
  * parent's own gitignore rules.
  */
-function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, embeddedRoots?: Set<string>, includeIgnored: Ignore | null = null, gitlinks?: string[]): void {
+function collectGitFiles(
+  repoDir: string, prefix: string, files: Set<string>, embeddedRoots?: Set<string>,
+  includeIgnored: Ignore | null = null, gitlinks?: string[], onIncomplete?: IncompleteScan,
+): void {
   const gitOpts = { cwd: repoDir, encoding: 'utf-8' as const, timeout: 30000, maxBuffer: 50 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'], windowsHide: true };
 
   // Tracked files. --recurse-submodules pulls in files from active submodules,
@@ -1556,7 +1564,18 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
   // Untracked files (submodules manage their own untracked state). Embedded git
   // repos surface here as a single "subdir/" entry that git refuses to descend
   // into — recurse into those as their own repos so their source gets indexed.
-  const untracked = execFileSync('git', ['ls-files', '-z', '-o', '--exclude-standard'], gitOpts);
+  const args = ['ls-files', '-z', '-o', '--exclude-standard'];
+  let untracked: string;
+  if (onIncomplete) {
+    const listing = spawnSync('git', args, gitOpts);
+    if (listing.error) throw listing.error;
+    if (listing.status !== 0) throw new Error(listing.stderr);
+    // Git can skip unreadable directories and still exit successfully.
+    if (listing.stderr) onIncomplete(prefix.replace(/\/$/, '') || '.');
+    untracked = listing.stdout;
+  } else {
+    untracked = execFileSync('git', args, gitOpts);
+  }
   for (const rel of untracked.split('\0')) {
     if (!rel) continue;
     if (rel.endsWith('/')) {
@@ -1570,7 +1589,7 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
       // it's a duplicate working view of an already-indexed repo (#848).
       if (classifyGitDir(childDir) === 'embedded' && !defaultsOnlyIgnore().ignores(rel)) {
         embeddedRoots?.add(normalizePath(prefix + rel));
-        collectGitFiles(childDir, prefix + rel, files, embeddedRoots, includeIgnored);
+        collectGitFiles(childDir, prefix + rel, files, embeddedRoots, includeIgnored, undefined, onIncomplete);
       }
       continue;
     }
@@ -1598,7 +1617,7 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
       // 'embedded' = a real .git checkout on disk; 'worktree' and 'none' are skipped.
       if (classifyGitDir(childDir) !== 'embedded') continue;
       embeddedRoots?.add(normalizePath(prefix + relDir));
-      collectGitFiles(childDir, prefix + relDir, files, embeddedRoots, includeIgnored);
+      collectGitFiles(childDir, prefix + relDir, files, embeddedRoots, includeIgnored, undefined, onIncomplete);
     }
   }
 
@@ -1609,7 +1628,7 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
   // `includeIgnored` (#622, #699), which `findIgnoredEmbeddedRepos` enforces.
   for (const rel of findIgnoredEmbeddedRepos(repoDir, includeIgnored, prefix)) {
     embeddedRoots?.add(normalizePath(prefix + rel));
-    collectGitFiles(path.join(repoDir, rel), prefix + rel, files, embeddedRoots, includeIgnored);
+    collectGitFiles(path.join(repoDir, rel), prefix + rel, files, embeddedRoots, includeIgnored, undefined, onIncomplete);
   }
 }
 
@@ -1666,12 +1685,15 @@ function gitRepoPrefix(dir: string): string {
  * embedded (nested, non-submodule) git repos. Returns null on failure
  * (non-git project) so callers can fall back to a filesystem walk.
  */
-function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: ManifestEvidence) => void): Set<string> | null {
+function getGitVisibleFiles(
+  rootDir: string, onManifestEvidence?: (evidence: ManifestEvidence) => void, onIncomplete?: IncompleteScan,
+): Set<string> | null {
+  let gitRoot: string | undefined;
   try {
     // Check if the project directory is gitignored by a parent repo.
     // When rootDir lives inside a parent git repo that ignores it,
     // `git ls-files` returns nothing — fall back to filesystem walk.
-    const gitRoot = execFileSync(
+    gitRoot = execFileSync(
       'git',
       ['rev-parse', '--show-toplevel'],
       { cwd: rootDir, encoding: 'utf-8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
@@ -1689,7 +1711,7 @@ function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: Man
     const files = new Set<string>();
     const embeddedRoots = new Set<string>();
     const gitlinks: string[] = [];
-    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), gitlinks);
+    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), gitlinks, onIncomplete);
     // Apply built-in default ignores uniformly — to tracked files too, since
     // committing a dependency/build dir doesn't make it project code. A
     // `.gitignore` negation (e.g. `!vendor/`) is the explicit opt-in. (issue #407)
@@ -1712,9 +1734,10 @@ function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: Man
     // listed them above — discover them directly off disk and add them. (The
     // common SVN+Git dual-VCS case: source committed to SVN, gitignored out of
     // Git, but still wanted in the graph.)
-    for (const f of collectIncludedFilesForRoot(rootDir)) visible.add(f);
+    for (const f of collectIncludedFilesForRoot(rootDir, onIncomplete)) visible.add(f);
     return visible;
   } catch (error) {
+    if (onIncomplete && (gitRoot || fs.existsSync(path.join(rootDir, '.git')))) onIncomplete('.');
     // Any failure here (git missing, a `git rev-parse`/`ls-files` timeout or
     // buffer overrun under load, an unreadable repo, unsupported flag combo on
     // older git, etc.) silently sent every caller to `scanDirectoryWalk` with
@@ -2005,13 +2028,14 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
  */
 export function scanDirectory(
   rootDir: string,
-  onProgress?: (current: number, file: string) => void
+  onProgress?: (current: number, file: string) => void,
+  onIncomplete?: IncompleteScan,
 ): string[] {
   // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
 
   // Fast path: use git to get all visible files (respects .gitignore everywhere)
-  const gitFiles = getGitVisibleFiles(rootDir);
+  const gitFiles = getGitVisibleFiles(rootDir, undefined, onIncomplete);
   if (gitFiles) {
     const files: string[] = [];
     let count = 0;
@@ -2026,7 +2050,7 @@ export function scanDirectory(
   }
 
   // Fallback: walk filesystem for non-git projects
-  return scanDirectoryWalk(rootDir, onProgress);
+  return scanDirectoryWalk(rootDir, onProgress, undefined, onIncomplete);
 }
 
 /**
@@ -2093,7 +2117,8 @@ export async function scanDirectoryAsync(
 function scanDirectoryWalk(
   rootDir: string,
   onProgress?: (current: number, file: string) => void,
-  stats?: ScanSkipStats
+  stats?: ScanSkipStats,
+  onIncomplete?: IncompleteScan,
 ): string[] {
   const files: string[] = [];
   let count = 0;
@@ -2135,6 +2160,7 @@ function scanDirectoryWalk(
     try {
       realDir = fs.realpathSync(dir);
     } catch {
+      onIncomplete?.(normalizePath(path.relative(rootDir, dir)) || '.');
       logDebug('Skipping unresolvable directory', { dir });
       return;
     }
@@ -2155,6 +2181,7 @@ function scanDirectoryWalk(
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (error) {
+      onIncomplete?.(normalizePath(path.relative(rootDir, dir)) || '.');
       logDebug('Skipping unreadable directory', { dir, error: String(error) });
       return;
     }
@@ -2202,7 +2229,8 @@ function scanDirectoryWalk(
               }
             }
           }
-        } catch {
+        } catch (error) {
+          if (!isMissingPathError(error)) onIncomplete?.(relativePath);
           logDebug('Skipping broken symlink', { path: fullPath });
         }
         continue;
@@ -2239,7 +2267,7 @@ function scanDirectoryWalk(
   // Force-include first-party source whitelisted in `codegraph.json` `include`
   // — the walk above honours `.gitignore`, so anything gitignored was dropped;
   // add it back here (deduped). Mirrors the git path's union.
-  const included = collectIncludedFilesForRoot(rootDir);
+  const included = collectIncludedFilesForRoot(rootDir, onIncomplete);
   if (included.size > 0) {
     const seen = new Set(files);
     for (const f of included) {

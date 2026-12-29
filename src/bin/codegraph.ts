@@ -1566,7 +1566,7 @@ program
     let shared = verifyContent ? sharedCheckout(startPath, 'always') : null;
     const projectPath = verifyContent ? shared?.root ?? startPath : resolveProjectPath(pathArg);
     const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
-    const missingContent = verifyContent ? { contentCheck: 'mismatch', mismatched: [], unreadable: [] } : undefined;
+    const missingContent = verifyContent ? { contentCheck: 'unknown', mismatched: [], unreadable: ['.'] } : undefined;
     const reportUninitialized = (status?: SharedIndex): void => {
       console.log(JSON.stringify({
         initialized: false,
