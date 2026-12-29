@@ -19,6 +19,12 @@ function hash(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
+function publicationRegistration(root: string, registration: string, generation: string): string {
+  const { dev, ino } = fs.statSync(root, { bigint: true });
+  const key = hash(`publication\0${dev}:${ino}\0${generation}`);
+  return path.join(path.dirname(registration), `${key}.json`);
+}
+
 function jsonFile(file: string, value: unknown): void {
   fs.writeFileSync(file, JSON.stringify(value));
 }
@@ -525,6 +531,10 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.readFileSync(owner, 'utf8')).toBe(f.source);
     fs.unlinkSync(f.index);
     fs.renameSync(relocated, f.index);
+    const failed = f.run(['init', '--yes', '--force', '--base', absent]);
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain('base-missing:');
+    expect(fs.readFileSync(path.join(f.index, '.shared-overlay-owner'), 'utf8')).toBe(f.source);
     f.success(['init', '--yes', '--force']);
     expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
   }, 60_000);
@@ -642,7 +652,7 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const prepare = prepareRegistration(f.source, registration, second!, engine);
     const saved = { ...JSON.parse(fs.readFileSync(prepare, 'utf8')), lastCommand: 1 };
     jsonFile(prepare, saved);
-    const publication = path.join(path.dirname(registration), `${hash(`publication\0${f.source}\0${second}`)}.json`);
+    const publication = publicationRegistration(f.source, registration, second!);
 
     const failed = f.run(['init', '--yes', '--base', second!], { FIXTURE_FAIL_FSYNC_AFTER_RECORD_RENAME: publication });
     expect(failed.status, failed.stdout + failed.stderr).toBe(1);
@@ -690,7 +700,7 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     fs.writeFileSync(newest, `${first}\n`);
     const prepare = prepareRegistration(f.source, registration, second!, engine);
     const savedPrepare = fs.readFileSync(prepare, 'utf8');
-    const pin = path.join(path.dirname(registration), `${hash(`publication\0${f.source}\0${second}`)}.json`);
+    const pin = publicationRegistration(f.source, registration, second!);
     expect(fs.existsSync(pin)).toBe(false);
     const stopped = f.run(['init', '--yes', '--base', second!], { FIXTURE_KILL_ON_OVERLAY_RENAME: overlay });
     expect(stopped.signal, stopped.stderr + stopped.stdout).toBe('SIGKILL');

@@ -32,7 +32,6 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
   }
   const unlock = holdLock(checkoutLockPath(overlay), 'wait-exclusive');
   try {
-    recordOverlayOwner(checkout, overlay);
     const replacing = existsOverlay(overlay);
     let previousGeneration: string | null = null;
     if (replacing) {
@@ -40,7 +39,9 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
       const { status, connection } = opened;
       previousGeneration = status.generation;
       if (connection && !options.force && (!options.base || options.base === status.generation)) {
-        return syncOpened(checkout, overlay, opened, options.base !== undefined);
+        const generation = syncOpened(checkout, overlay, opened, options.base !== undefined);
+        recordOverlayOwner(checkout, overlay);
+        return generation;
       }
       connection?.close();
       if (!options.force && !options.base) throw readFailure(status, checkout);
@@ -128,6 +129,7 @@ function buildOverlay(checkout: SharedCheckout, overlay: string, options: {
       fsyncPath(stagedDb);
       publishOverlay(checkout, overlay, generation, staged, stagedDb);
       committed = true;
+      recordOverlayOwner(checkout, overlay);
     } finally {
       try {
         // Keep the previous files if the filesystem prevented rollback.

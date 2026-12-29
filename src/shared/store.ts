@@ -10,7 +10,7 @@ import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
 import { runConsumerCommand } from './consumer-command';
 import { engine, engineHash, engineId } from './engine-id';
-import { checkoutHash, registerOverlay } from './registry';
+import { checkoutHash, checkoutIdentity, registerOverlay } from './registry';
 
 export { engine, engineHash, engineId };
 export const overlayName = `overlay-${engineHash}.db`;
@@ -100,9 +100,7 @@ function unsafeOverlayDirectory(directory: string, reason: string): never {
 }
 
 function checkoutOwner(root: string): string {
-  // A move and another mount of the same checkout preserve its directory identity.
-  const { dev, ino } = fs.statSync(root, { bigint: true });
-  return `v1 ${dev}:${ino}\n`;
+  return `v1 ${checkoutIdentity(root)}\n`;
 }
 
 function overlayOwner(directory: string, expected: string): 'unmarked' | 'unknown' | 'owned' | 'foreign' {

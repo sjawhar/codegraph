@@ -8,6 +8,12 @@ export function checkoutHash(root: string): string {
   return createHash('sha256').update(root).digest('hex');
 }
 
+// A move and another mount of the same checkout preserve its directory identity.
+export function checkoutIdentity(root: string): string {
+  const { dev, ino } = fs.statSync(root, { bigint: true });
+  return `${dev}:${ino}`;
+}
+
 export function registerOverlay(checkout: Pick<SharedCheckout, 'repoDir' | 'root'>, generation: string, engineHash: string): void {
   writeRegistration(checkout, overlayRegistrationPath(checkout), generation, engineHash);
 }
@@ -16,8 +22,11 @@ function overlayRegistrationPath(checkout: Pick<SharedCheckout, 'repoDir' | 'roo
   return path.join(checkout.repoDir, 'overlays', `${checkoutHash(checkout.root)}.json`);
 }
 
-function reservationPath(checkout: SharedCheckout, generation: string, kind: 'prepare' | 'publication'): string {
-  const key = checkoutHash(`${kind}\0${checkout.root}\0${generation}`);
+function reservationPath(
+  checkout: SharedCheckout, generation: string, kind: 'prepare' | 'publication',
+  identity = kind === 'publication' ? checkoutIdentity(checkout.root) : checkout.root,
+): string {
+  const key = checkoutHash(`${kind}\0${identity}\0${generation}`);
   return path.join(checkout.repoDir, 'overlays', `${key}.json`);
 }
 
@@ -90,6 +99,7 @@ export function releaseCheckoutPublications(checkout: SharedCheckout, engine: st
     if (missing(error)) return;
     throw error;
   }
+  const identity = checkoutIdentity(checkout.root);
   for (const entry of entries) {
     if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
     const filename = path.join(directory, entry.name);
@@ -100,9 +110,9 @@ export function releaseCheckoutPublications(checkout: SharedCheckout, engine: st
       if (!(error instanceof SyntaxError)) console.warn(`Could not read registration ${filename}: ${String(error)}`);
       continue;
     }
-    if (record?.checkout === checkout.root && record.engine === engine &&
+    if (typeof record?.checkout === 'string' && record.engine === engine &&
         typeof record.generation === 'string' &&
-        filename === reservationPath(checkout, record.generation, 'publication')) {
+        filename === reservationPath(checkout, record.generation, 'publication', identity)) {
       removeRegistration(filename);
     }
   }
