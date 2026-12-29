@@ -8,11 +8,12 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, test } from 'vitest';
 import { NODE_RUNTIME_FLAGS, WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { holdLock } from '../src/shared/files';
-import { engine, openSharedIndex, type BaseManifest } from '../src/shared/store';
+import { engine, openSharedIndex, readManifest, type BaseManifest } from '../src/shared/store';
 
 const cli = path.resolve('dist/bin/codegraph.js');
 const preload = path.resolve('__tests__/fixtures/shared-base-faults.cjs');
 const repo = 'github.com/example/shared-base-fixture';
+const repositoryId = 123456789;
 const generationId = '19dc80e3-bbb8-41df-8ba5-1ad3d04df039';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const engineHash = sha256(JSON.stringify(engine));
@@ -53,8 +54,8 @@ interface Fixture {
   bases: string;
   newest: string;
   initial: string;
-  configure(sourceClone: string): void;
-  run(args: string[], env?: NodeJS.ProcessEnv, cwd?: string): SpawnSyncReturns<string>;
+  configure(sourceClone: string, id?: unknown): void;
+  run(args: string[], env?: NodeJS.ProcessEnv, cwd?: string, fd?: number): SpawnSyncReturns<string>;
   database(generation: string): string;
 }
 
@@ -80,18 +81,22 @@ function fixture(): Fixture {
   fs.writeFileSync(path.join(source, 'obsolete.ts'), 'export function obsolete() {}\n');
   route(source, 'first');
   const initial = commit(source, 'Add caller and two implementations');
-  const configure = (sourceClone: string) => fs.writeFileSync(config, JSON.stringify({
-    store, repositories: [{ repo, defaultBranch: 'main', sourceClone }],
+  const configure = (sourceClone: string, id?: unknown) => fs.writeFileSync(config, JSON.stringify({
+    store, repositories: [{ repo, repositoryId: id, defaultBranch: 'main', sourceClone }],
   }));
   configure(source);
 
-  const run = (args: string[], env: NodeJS.ProcessEnv = {}, cwd = tmp) => spawnSync(process.execPath, [
+  const run = (args: string[], env: NodeJS.ProcessEnv = {}, cwd = tmp, fd?: number) => spawnSync(process.execPath, [
     ...NODE_RUNTIME_FLAGS, ...WASM_RUNTIME_FLAGS, cli, ...args,
-  ], { cwd, encoding: 'utf8', timeout: 25_000, env: {
-    ...process.env, XDG_CONFIG_HOME: xdg, CODEGRAPH_SHARED_CONFIG: config, CODEGRAPH_SHARED_DIR: '',
-    CODEGRAPH_DIR: '.codegraph', CODEGRAPH_TRACE_PARSE: '', CODEGRAPH_TRACE_SHARED_PHASES: '',
-    CODEGRAPH_SHARED_PHASE_SNAPSHOTS: '', CODEGRAPH_TELEMETRY: '0', NODE_OPTIONS: '', NO_COLOR: '1', ...env,
-  } });
+  ], {
+    cwd, encoding: 'utf8', timeout: 25_000,
+    stdio: fd === undefined ? 'pipe' : ['ignore', 'pipe', 'pipe', fd],
+    env: {
+      ...process.env, XDG_CONFIG_HOME: xdg, CODEGRAPH_SHARED_CONFIG: config, CODEGRAPH_SHARED_DIR: '',
+      CODEGRAPH_FETCH_LOCK_FD: undefined, CODEGRAPH_DIR: '.codegraph', CODEGRAPH_TRACE_PARSE: '', CODEGRAPH_TRACE_SHARED_PHASES: '',
+      CODEGRAPH_SHARED_PHASE_SNAPSHOTS: '', CODEGRAPH_TELEMETRY: '0', NODE_OPTIONS: '', NO_COLOR: '1', ...env,
+    },
+  });
   const database = (generation: string) => path.join(bases, generation, 'codegraph.db');
   return { tmp, source, storeRoot, store, repoDir, bases, newest, initial, configure, run, database };
 }
@@ -264,10 +269,17 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     const target = advance(f.source);
     const lock = path.join(f.store, 'build.lock');
     fs.unlinkSync(lock);
-    const repeat = f.run([...args, '--commit', target]);
-    expect(repeat.status, repeat.stdout + repeat.stderr).toBe(1);
-    expect(repeat.stderr).toMatch(/generation.*already exists/i);
-    expect(fs.existsSync(lock)).toBe(false);
+    const home = path.join(f.tmp, 'telemetry-home');
+    fs.mkdirSync(home);
+    const env = { HOME: home, CODEGRAPH_TELEMETRY: '1', DO_NOT_TRACK: '0' };
+    for (const command of [[...args, '--commit', target],
+      ['base', 'update', '--repo', repo, '--parent', generationId, '--generation', generationId]]) {
+      const repeat = f.run(command, env);
+      expect(repeat.status, repeat.stdout + repeat.stderr).toBe(1);
+      expect(repeat.stderr).toMatch(/generation.*already exists/i);
+      expect(fs.existsSync(lock)).toBe(false);
+      expect(fs.readdirSync(home)).toEqual([]);
+    }
     expect(fs.readdirSync(f.bases)).toEqual([generationId]);
     expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(generationId);
     expect(fs.readFileSync(manifestPath)).toEqual(savedManifest);
@@ -277,11 +289,20 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
 
   test.each(['../outside', generationId.toUpperCase()])('rejects a noncanonical generation name %s without publishing', generation => {
     const f = fixture();
-    const rejected = f.run(['base', 'build', '--repo', repo, '--generation', generation]);
-    expect(rejected.status, rejected.stdout + rejected.stderr).toBe(1);
-    expect(rejected.stderr).toMatch(/invalid.*generation|generation.*canonical/i);
+    const home = path.join(f.tmp, 'telemetry-home');
+    fs.mkdirSync(home);
+    const env = { HOME: home, CODEGRAPH_TELEMETRY: '1', DO_NOT_TRACK: '0' };
+    for (const command of [['base', 'build', '--repo', repo, '--generation', generation],
+      ['base', 'update', '--repo', repo, '--parent', generationId, '--generation', generation]]) {
+      const rejected = f.run(command, env);
+      expect(rejected.status, rejected.stdout + rejected.stderr).toBe(1);
+      expect(rejected.stderr).toMatch(/invalid.*generation|generation.*canonical/i);
+      expect(fs.readdirSync(home)).toEqual([]);
+    }
     expect(fs.existsSync(f.newest)).toBe(false);
     expect(fs.existsSync(f.store)).toBe(false);
+    manifestLine(f.run(['base', 'build', '--repo', repo, '--generation', generationId], env));
+    expect(fs.readFileSync(path.join(home, '.codegraph', 'telemetry-queue.jsonl'), 'utf8')).toContain('build');
   });
 
   test('rejects an absent explicit commit while preserving the published generation', () => {
@@ -294,6 +315,56 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(fs.readdirSync(f.bases)).toEqual([parent.generation]);
     expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
     expectSealed(f, parent);
+  });
+
+  test('seals the configured repository ID and refuses to reuse a parent under a different ID', () => {
+    const f = fixture();
+    f.configure(f.source, repositoryId);
+    const parent = manifestLine(f.run(['base', 'build', '--repo', repo, '--commit', f.initial]));
+    expect(parent).toMatchObject({ repo, repositoryId });
+    const sealed = path.join(path.dirname(f.database(parent.generation)), 'manifest.json');
+    expect(JSON.parse(fs.readFileSync(sealed, 'utf8'))).toEqual(parent);
+    advance(f.source);
+    const args = ['base', 'update', '--repo', repo, '--parent', parent.generation];
+    for (const id of [repositoryId + 1, undefined]) {
+      f.configure(f.source, id);
+      const rejected = f.run(args);
+      expect(rejected.status, rejected.stdout + rejected.stderr).toBe(1);
+      expect(rejected.stderr).toMatch(/repository ID/i);
+      expect(fs.readdirSync(f.bases)).toEqual([parent.generation]);
+      expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
+    }
+    f.configure(f.source, repositoryId);
+    expect(manifestLine(f.run(args))).toMatchObject({ repo, repositoryId, parent: parent.generation });
+  });
+
+  test.each([0, -1, '123456789', 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    'refuses an invalid configured repository ID %s before publication', id => {
+      const f = fixture();
+      f.configure(f.source, id);
+      const rejected = f.run(['base', 'build', '--repo', repo, '--commit', f.initial]);
+      expect(rejected.status, rejected.stdout + rejected.stderr).toBe(1);
+      expect(rejected.stderr).toMatch(/repository ID/i);
+      expect(fs.existsSync(f.store)).toBe(false);
+    },
+  );
+
+  test('refuses a clean attached non-default branch but accepts its exact detached commit', () => {
+    const f = fixture();
+    const parent = legacyBuild(f);
+    git(f.source, 'switch', '-qc', 'topic');
+    const target = advance(f.source);
+    expect(git(f.source, 'status', '--porcelain')).toBe('');
+    const args = ['base', 'update', '--repo', repo, '--parent', parent.generation];
+    const rejected = f.run(args);
+    expect(rejected.status, rejected.stdout + rejected.stderr).toBe(1);
+    expect(rejected.stderr).toMatch(/topic.*main/);
+    expect(fs.readdirSync(f.bases)).toEqual([parent.generation]);
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
+    git(f.source, 'switch', '-q', '--detach', target);
+    expect(manifestLine(f.run(args))).toMatchObject({ commit: target, parent: parent.generation });
+    git(f.source, 'switch', '-q', 'main');
+    expect(manifestLine(f.run(args))).toMatchObject({ commit: f.initial, parent: parent.generation });
   });
 
   test('updates a shallow target by parsing only added and changed files', () => {
@@ -387,10 +458,76 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(readValue(f.database(updated.generation), graphRows)).toEqual(readValue(oracle.database, graphRows));
   });
 
-  test.each([false, true])('checks framework settings only for surviving source, retained route=%s', retainRoute => {
+  test('publishes an empty base when a scope change excludes the last source file', () => {
+    const f = fixture();
+    git(f.source, 'rm', '--', 'barrel.ts', 'caller.ts', 'obsolete.ts', 'second.ts');
+    commit(f.source, 'Keep one source file');
+    const parent = legacyBuild(f);
+    expect(parent.files.map(file => file.path)).toEqual(['first.ts']);
+
+    const rules = path.join(f.source, '.gitignore');
+    fs.writeFileSync(rules, '/first.ts\n');
+    const target = commit(f.source, 'Exclude the last source file');
+    expect(git(f.source, 'diff', '--name-only', parent.commit, target)).toBe('.gitignore');
+    const trace = path.join(f.tmp, 'parse.log');
+    fs.writeFileSync(trace, '');
+    const updated = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], {
+      CODEGRAPH_TRACE_PARSE: trace,
+    }));
+    const oracle = freshTarget(f, target);
+    expect(updated).toMatchObject({ parent: parent.generation, commit: target, files: [] });
+    expect(oracle.manifest.files).toEqual([]);
+    expect(fs.readFileSync(trace, 'utf8')).toBe('');
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(updated.generation);
+    expect(fs.readdirSync(path.dirname(f.database(updated.generation))).sort()).toEqual(['codegraph.db', 'lease', 'manifest.json']);
+    expect(fs.statSync(f.database(updated.generation)).mode & 0o777).toBe(0o400);
+    readValue(f.database(updated.generation), db => {
+      expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'delete' });
+      expect(db.prepare('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' });
+      expect(graphRows(db)).toEqual({ files: [], nodes: [], edges: [], unresolved_refs: [] });
+      expect(graphRows(db)).toEqual(readValue(oracle.database, graphRows));
+    });
+
+    succeeded(f.run(['init', '--yes'], {}, f.source));
+    const { connection, status } = openSharedIndex({
+      root: f.source, store: f.store, repoDir: f.repoDir,
+      repository: { repo, defaultBranch: 'main', sourceClone: f.source },
+    }, 'verify');
+    try {
+      expect(status).toMatchObject({ state: 'ready', generation: updated.generation, differences: 0 });
+      expect(connection).not.toBeNull();
+      expect(graphRows(connection!.getDb())).toEqual({ files: [], nodes: [], edges: [], unresolved_refs: [] });
+    } finally { connection?.close(); }
+
+    fs.writeFileSync(rules, '');
+    const restored = commit(f.source, 'Admit the source again');
+    const next = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', updated.generation], {
+      CODEGRAPH_TRACE_PARSE: trace,
+    }));
+    expect(next).toMatchObject({ parent: updated.generation, commit: restored });
+    expect(next.files.map(file => file.path)).toEqual(['first.ts']);
+    expect(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual(['first.ts']);
+  });
+
+  test.each(['missing', 'truncated', 'empty'])('refuses a %s manifest without verified scope', kind => {
+    const f = fixture();
+    const parent = legacyBuild(f);
+    expect(parent.files.length).toBeGreaterThan(0);
+    const filename = path.join(path.dirname(f.database(parent.generation)), 'manifest.json');
+    if (kind === 'missing') fs.unlinkSync(filename);
+    else fs.writeFileSync(filename, kind === 'truncated' ? '{"files":[' : JSON.stringify({ ...parent, files: [] }));
+
+    expect(() => readManifest(f.repoDir, parent.generation)).toThrow();
+    const init = f.run(['init', '--yes'], {}, f.source);
+    expect(init.status, init.stdout + init.stderr).toBe(1);
+    expect(fs.existsSync(path.join(f.source, '.codegraph'))).toBe(false);
+  });
+
+  test.each([false, true])('reparses only surviving files whose framework extraction changed, retained page=%s', retainPage => {
     const f = fixture();
     fs.mkdirSync(path.join(f.source, 'app'));
-    fs.writeFileSync(path.join(f.source, 'app/page.tsx'), 'export default function Page() { return <main>Example</main>; }\n');
+    fs.writeFileSync(path.join(f.source, 'app/page.tsx'),
+      'function title() { return "Example"; }\nexport default function Page() { return <main>{title()}</main>; }\n');
     fs.writeFileSync(path.join(f.source, 'next.config.ts'), 'export default {};\n');
     fs.writeFileSync(path.join(f.source, 'stable.go'), 'package example\nfunc Stable() {}\n');
     commit(f.source, 'Add a Next.js project and an unrelated Go file');
@@ -398,22 +535,23 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(readValue(f.database(parent.generation), db =>
       db.prepare("SELECT 1 FROM nodes WHERE file_path = 'app/page.tsx' AND kind = 'route'").get())).toBeDefined();
 
-    fs.writeFileSync(path.join(f.source, '.gitignore'), `*.ts\n${retainRoute ? '' : '/app/\n'}`);
+    fs.writeFileSync(path.join(f.source, '.gitignore'), `*.ts\n${retainPage ? '' : '/app/\n'}`);
     const target = commit(f.source, 'Change only the scope of the Next.js files');
+    expect(git(f.source, 'diff', '--name-only', parent.commit, target)).toBe('.gitignore');
     const trace = path.join(f.tmp, 'parse.log');
     fs.writeFileSync(trace, '');
-    const result = f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], { CODEGRAPH_TRACE_PARSE: trace });
-    expect(fs.readFileSync(trace, 'utf8')).toBe('');
-    if (retainRoute) {
-      expect(result.status, result.stdout + result.stderr).toBe(4);
-      expect(JSON.parse(result.stdout)).toEqual({ invariant: 'extraction_context' });
-      expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
-    } else {
-      const updated = manifestLine(result);
-      const oracle = freshTarget(f, target);
-      expect(updated.files.map(file => file.path)).toEqual(['stable.go']);
-      expect(readValue(f.database(updated.generation), graphRows)).toEqual(readValue(oracle.database, graphRows));
-    }
+    const updated = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], {
+      CODEGRAPH_TRACE_PARSE: trace,
+    }));
+    const reparsed = retainPage ? ['app/page.tsx'] : [];
+    expect(fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean)).toEqual(reparsed);
+    expect(updated.reparsedRetainedFiles).toBe(reparsed.length);
+    expect(updated.files.map(file => file.path)).toEqual([...reparsed, 'stable.go']);
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(updated.generation);
+    expect(readValue(f.database(updated.generation), db =>
+      db.prepare("SELECT 1 FROM nodes WHERE file_path = 'app/page.tsx' AND kind = 'route'").get())).toBeUndefined();
+    const oracle = freshTarget(f, target);
+    expect(readValue(f.database(updated.generation), graphRows)).toEqual(readValue(oracle.database, graphRows));
   });
 
   test('indexes the committed scope despite an ignored local config on the source clone', () => {
@@ -490,6 +628,26 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
       expect(fs.readdirSync(f.bases)).toEqual([parent.generation]);
       expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
     }
+  });
+
+  test.each([
+    { name: 'value references', variable: 'CODEGRAPH_VALUE_REFS', before: '1', after: '0' },
+    { name: 'parse timeout', variable: 'CODEGRAPH_PARSE_TIMEOUT_MS', before: '10000', after: '12000' },
+  ])('refuses an altered parser option before parsing ($name)', ({ variable, before, after }) => {
+    const f = fixture();
+    const parent = manifestLine(f.run(['base', 'build', '--repo', repo, '--commit', f.initial], { [variable]: before }));
+    advance(f.source);
+    const trace = path.join(f.tmp, 'parse.log');
+    fs.writeFileSync(trace, '');
+    const result = f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], {
+      [variable]: after, CODEGRAPH_TRACE_PARSE: trace,
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(4);
+    expect(result.stdout.trim().split('\n')).toHaveLength(1);
+    expect(JSON.parse(result.stdout)).toEqual({ invariant: 'extraction_context' });
+    expect(fs.readFileSync(trace, 'utf8')).toBe('');
+    expect(fs.readdirSync(f.bases)).toEqual([parent.generation]);
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
   });
 
   test.each(['../outside', generationId.toUpperCase(), 'installed'])('update rejects an invalid or existing generation (%s)', requested => {
@@ -702,6 +860,35 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(fs.readdirSync(f.bases).sort()).toEqual([old, newest].sort());
   });
 
+  test('reports a withdrawn base after its pointer and generation are gone', () => {
+    const f = fixture();
+    const healthy = legacyBuild(f).generation;
+    succeeded(f.run(['init', '--yes'], {}, f.source));
+    const withdrawn = legacyBuild(f).generation;
+    const otherCheckout = path.join(f.tmp, 'withdrawn-checkout');
+    git(f.source, 'worktree', 'add', '-q', '--detach', otherCheckout, f.initial);
+    succeeded(f.run(['init', '--yes'], {}, otherCheckout));
+    const query = () => f.run(['query', 'caller', '--json'], {}, otherCheckout);
+    const before = query();
+    succeeded(before);
+    expect(before.stdout).toContain('caller');
+
+    const tombstone = path.join(f.repoDir, 'withdrawn', withdrawn);
+    fs.mkdirSync(path.dirname(tombstone));
+    fs.writeFileSync(tombstone, '');
+    succeeded(f.run(['base', 'gc', '--repo', repo]));
+    expect(fs.existsSync(path.dirname(f.database(withdrawn)))).toBe(false);
+    expect(fs.existsSync(f.newest)).toBe(false);
+    expect(fs.existsSync(tombstone)).toBe(true);
+    const stillReady = f.run(['status', '--json'], {}, f.source);
+    succeeded(stillReady);
+    expect(JSON.parse(stillReady.stdout)).toMatchObject({ state: 'ready', generation: healthy });
+    const after = query();
+    expect(after.status, after.stdout + after.stderr).toBe(1);
+    expect(after.stdout).toBe('');
+    expect(after.stderr).toContain('base-withdrawn');
+  });
+
   test('collects unused bases from the store override while the consumer holds fetch.lock', () => {
     const f = fixture();
     const newest = legacyBuild(f).generation;
@@ -721,10 +908,10 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     fs.writeFileSync(prepareRegistration, JSON.stringify({
       checkout: expiredCheckout, generation: prepared, engine: engineHash, lastCommand: now,
     }));
-    const gc = (env: NodeJS.ProcessEnv = {}) => succeeded(f.run(['base', 'gc', '--repo', repo], {
-      CODEGRAPH_SHARED_CONFIG: '', CODEGRAPH_SHARED_DIR: f.store,
+    const gc = (fd: number, env: NodeJS.ProcessEnv = {}) => f.run(['base', 'gc', '--repo', repo], {
+      CODEGRAPH_SHARED_CONFIG: '', CODEGRAPH_SHARED_DIR: f.store, CODEGRAPH_FETCH_LOCK_FD: '3',
       XDG_CONFIG_HOME: path.join(f.tmp, 'empty-xdg'), ...env,
-    }));
+    }, f.tmp, fd);
     const installed = () => fs.readdirSync(f.bases).sort();
     const lease = path.join(f.bases, held, 'lease');
     const withdrawnLease = path.join(f.bases, withdrawn, 'lease');
@@ -734,16 +921,25 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     const tombstone = path.join(f.repoDir, 'withdrawn', withdrawn);
     fs.mkdirSync(path.dirname(tombstone));
     fs.writeFileSync(tombstone, '', { flag: 'wx' });
-    const releaseFetch = holdLock(fetchLock, 'exclusive');
+    const fetchFd = fs.openSync(fetchLock, 'r+');
     try {
+      expect(spawnSync('flock', ['-xn', '3'], { stdio: ['ignore', 'pipe', 'pipe', fetchFd] }).status).toBe(0);
+      expect(spawnSync('flock', ['-xn', fetchLock, 'true']).status).toBe(1);
+      const wrongFd = fs.openSync(f.newest, 'r');
+      try {
+        const rejected = gc(wrongFd);
+        expect(rejected.status, rejected.stdout + rejected.stderr).toBe(1);
+        expect(rejected.stderr).toMatch(/inherited descriptor.*fetch lock/i);
+        expect(installed()).toEqual([expired, held, newest, prepared, recent, withdrawn].sort());
+      } finally { fs.closeSync(wrongFd); }
       const release = holdLock(lease, 'shared');
       const releaseWithdrawn = holdLock(withdrawnLease, 'shared');
       try {
         expect(spawnSync('flock', ['-xn', lease, 'true']).status).toBe(1);
-        gc();
+        succeeded(gc(fetchFd));
         expect(installed()).toEqual([held, newest, prepared, recent, withdrawn].sort());
         expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(newest);
-        gc({ CODEGRAPH_VALUE_REFS: engine.valueReferences ? '0' : '1' });
+        succeeded(gc(fetchFd, { CODEGRAPH_VALUE_REFS: engine.valueReferences ? '0' : '1' }));
         expect(installed()).toEqual([held, newest, prepared, recent, withdrawn].sort());
       } finally {
         releaseWithdrawn();
@@ -751,14 +947,15 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
       }
       fs.writeFileSync(f.newest, `${withdrawn}\n`);
       register(f, f.source, withdrawn, now);
-      gc();
+      succeeded(gc(fetchFd));
       expect(installed()).toEqual([prepared, recent].sort());
-      expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(withdrawn);
+      expect(fs.existsSync(f.newest)).toBe(false);
       expect(fs.statSync(tombstone).size).toBe(0);
       register(f, recentCheckout, recent, now - 8 * dayMs);
       fs.unlinkSync(prepareRegistration);
-      gc();
+      succeeded(gc(fetchFd));
       expect(installed()).toEqual([]);
-    } finally { releaseFetch(); }
+      expect(spawnSync('flock', ['-xn', fetchLock, 'true']).status).toBe(1);
+    } finally { fs.closeSync(fetchFd); }
   });
 });

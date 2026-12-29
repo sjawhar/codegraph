@@ -42,6 +42,13 @@ export function resolveParseTimeoutMs(envVal: string | undefined): number {
   return DEFAULT_PARSE_TIMEOUT_MS;
 }
 
+export function extractionParseOptions() {
+  return {
+    parseTimeoutMs: resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),
+    valueReferences: process.env.CODEGRAPH_VALUE_REFS !== '0',
+  };
+}
+
 /**
  * Per-file soft timeout. Size scaling helps legitimate large sources, but an
  * uncapped linear budget gave data-only headers near the 1 MiB file limit a

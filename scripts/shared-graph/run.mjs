@@ -10,7 +10,7 @@ import { ioMeasurement } from './cgroup.mjs';
 import { checkOrigins, checkPhysicalIds, checkRowControls, comparePhaseSnapshots, comparePhysicalIds, compareRows,
   compareSealedReceipts } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
-import { fileDifferences, freshFileDifferenceCensus, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
+import { fileDifferences, freshFileDifferenceCensus, fullScenario, hasObservedManifestFiles, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
 import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs';
 import { checkCliControls, runPublicControls } from './controls.mjs';
@@ -57,6 +57,7 @@ export async function runHarness(deps) {
     'edit-sample': { type: 'string' }, 'edit-sample-history': { type: 'string' }, 'prepare-edit-sample': { type: 'string' },
     'edit-sample-history-sha': { type: 'string' },
     'old-edit-sample': { type: 'string' },
+    'repository-id': { type: 'string' },
   } });
   if (options.help) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
@@ -74,6 +75,7 @@ export async function runHarness(deps) {
       + '    --edit-sample-history MERGED_PRS_JSON --prepare-edit-sample OUTPUT [--sync-generation old-pinned]\n'
       + '    --edit-sample-history-sha SHA256\n'
       + '    --sealed-store DIR --sealed-release-sha SHA256\n'
+      + '  --repository-id ID seals and checks a verified numeric repository ID for a full fixture.\n'
       + '  Full graph and timing checks can reuse the --from base with --sealed-store DIR --sealed-release-sha SHA256.\n'
       + '  Performance acceptance can reuse the 24-hour-old base with --sealed-old-store DIR.');
     return;
@@ -109,6 +111,12 @@ export async function runHarness(deps) {
   }
   assert(['sparse', 'full'].includes(options.fixture), '--fixture must be sparse or full');
   const full = options.fixture === 'full';
+  const suppliedRepositoryId = options['repository-id'];
+  const repositoryId = suppliedRepositoryId === undefined ? undefined : Number(suppliedRepositoryId);
+  if (suppliedRepositoryId !== undefined) {
+    assert(full && /^[1-9][0-9]*$/.test(suppliedRepositoryId) && Number.isSafeInteger(repositoryId),
+      '--repository-id requires a positive safe integer and --fixture full');
+  }
   assert(!full || !options.quick, '--quick cannot be combined with --fixture full');
   const publicParts = ['physical-ids', 'status', 'lease-probe', 'update-smoke', 'update-controls'];
   assert(['all', 'graph', 'init', 'parity', 'update-chain', ...publicParts].includes(options.part), 'unknown --part');
@@ -184,11 +192,11 @@ export async function runHarness(deps) {
   const arm = (label, store) => {
     const environment = isolatedEnv(scratch, label);
     environment.SQLITE_TMPDIR = scratch;
-    if (store) configure(environment, store, repo, source);
+    if (store) configure(environment, store, repo, source, repositoryId);
     return { cwd: checkout, env: environment };
   };
   const decoy = join(scratch, 'config-store-decoy');
-  configure(env, decoy, repo, source);
+  configure(env, decoy, repo, source, repositoryId);
   const loadBase = (store, commit) => {
     const repoDir = join(store, repo);
     const generation = readFileSync(join(repoDir, 'newest'), 'utf8').trim();
@@ -197,10 +205,11 @@ export async function runHarness(deps) {
     let manifest;
     try { manifest = json(join(dir, 'manifest.json')); }
     catch (cause) { throw new Error(`UNKNOWN: could not read base manifest for ${generation}: ${cause.message}`, { cause }); }
-    assert(Array.isArray(manifest?.files) && manifest.files.length > 0, 'UNKNOWN: base enumerated no files');
+    assert(hasObservedManifestFiles(manifest), 'UNKNOWN: base manifest has no verified file population');
     assert.equal(manifest.commit, commit, 'base built from the wrong commit');
     assert.equal(manifest.generation, generation, 'base manifest did not match the published generation');
     assert.equal(manifest.repo, repo, 'base manifest belongs to the wrong repository');
+    assert.equal(manifest.repositoryId, repositoryId, 'base manifest has a different GitHub repository ID');
     const database = join(dir, 'codegraph.db');
     assert(!existsSync(`${database}-wal`) && !existsSync(`${database}-shm`), 'published base has WAL sidecars');
     return { store, repoDir, dir, database, manifest };
@@ -295,7 +304,7 @@ export async function runHarness(deps) {
     renameSync(join(old.repoDir, 'newest.next'), join(old.repoDir, 'newest'));
   };
   const ctx = {
-    arm, checkout, scratch, source, from, to, repo, git, blob, env, scenario, init, allocated, measure, setRevision,
+    arm, checkout, scratch, source, from, to, repo, repositoryId, git, blob, env, scenario, init, allocated, measure, setRevision,
     buildBase, readShared, publishNewest, run, cli, dist, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
   };
   if (options.performance) {

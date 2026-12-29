@@ -249,17 +249,23 @@ program
 // end, AFTER its consent prompt — a flush here would fire the first-run
 // notice before the user ever sees the toggle.
 const TELEMETRY_FLUSH_COMMANDS = new Set(['init', 'uninit', 'index', 'sync', 'upgrade']);
-program.hook('preAction', (_thisCommand, actionCommand) => {
+function recordCliUsage(name: string): void {
+  // The detached daemon re-invokes `serve --mcp` internally.
+  if (process.env.CODEGRAPH_DAEMON_INTERNAL) return;
   try {
-    // The detached daemon re-invokes `serve --mcp` internally — not a user action.
-    if (process.env.CODEGRAPH_DAEMON_INTERNAL) return;
-    const name = actionCommand.name();
-    if (name === 'telemetry') return; // managing telemetry is not usage
     getTelemetry().recordUsage('cli_command', name, true);
     if (TELEMETRY_FLUSH_COMMANDS.has(name)) getTelemetry().maybeFlush();
   } catch {
     /* telemetry must never break the CLI */
   }
+}
+
+program.hook('preAction', (_thisCommand, actionCommand) => {
+  const name = actionCommand.name();
+  if (name === 'telemetry') return;
+  // Builder validation needs to reject invalid generation IDs before any write.
+  if (actionCommand.parent?.name() === 'base' && (name === 'build' || name === 'update')) return;
+  recordCliUsage(name);
 });
 
 // =============================================================================
@@ -1002,6 +1008,7 @@ base.command('build').description('Build an immutable index for a configured rep
       const manifest = await buildBase(repo, { commit, generation });
       if (commit !== undefined || generation !== undefined) console.log(JSON.stringify(manifest));
       else success(`Shared base ${manifest.generation} for ${manifest.repo} at ${manifest.commit}`);
+      recordCliUsage('build');
     } catch (failure) { reportBaseFailure('build', failure); }
   });
 
@@ -1020,6 +1027,7 @@ base.command('update').description('Build a new base using a locally installed p
         const writeBytes = before !== null && after !== null && after >= before ? after - before : null;
         console.error(JSON.stringify({ write_bytes: writeBytes }));
       }
+      recordCliUsage('update');
     } catch (failure) { reportBaseFailure('update', failure); }
   });
 
