@@ -14,6 +14,14 @@ function readIndexedSource(root: string, relativePath: string): { content: strin
   return content === null ? null : { content, size: source.stats.size };
 }
 
+function mayHideSource(incomplete: ReadonlySet<string>, file: string): boolean {
+  if (incomplete.has('.') || incomplete.has(file)) return true;
+  for (let slash = file.indexOf('/'); slash !== -1; slash = file.indexOf('/', slash + 1)) {
+    if (incomplete.has(file.slice(0, slash))) return true;
+  }
+  return false;
+}
+
 export function verifyOverlayContent(graph: CodeGraph): {
   contentCheck: 'match' | 'mismatch' | 'unknown';
   mismatched: string[];
@@ -33,7 +41,7 @@ export function verifyOverlayContent(graph: CodeGraph): {
     try {
       const source = readIndexedSource(root, path);
       if (
-        (!inScope && (!incomplete.size || exclude?.ignores(path))) ||
+        (!inScope && (!mayHideSource(incomplete, path) || exclude?.ignores(path))) ||
         source === null ||
         source.size !== size ||
         hashContent(source.content) !== contentHash ||

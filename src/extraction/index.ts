@@ -839,7 +839,7 @@ function collectIncludedFiles(
       const rel = normalizePath(path.relative(rootDir, abs));
       if (!rel || escapesRoot(rel)) continue;
       if (entry.isSymbolicLink()) {
-        if (exclude?.ignores(rel)) continue;
+        if (exclude?.ignores(rel) && exclude.ignores(rel + '/')) continue;
         try {
           const st = fs.statSync(fs.realpathSync(abs));
           consider(abs, rel, st.isDirectory());
@@ -1231,6 +1231,7 @@ export class ScopeIgnore {
   }
 
   ignores(rel: string): boolean {
+    if (rel.split('/').some(isCodeGraphDataDir)) return true;
     // User `exclude` (#999) is checked first and against the full root-relative
     // path: it must drop git-TRACKED paths (which `.gitignore` can't) and apply
     // everywhere, including ancestors of embedded repos.
