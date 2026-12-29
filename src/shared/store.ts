@@ -1,16 +1,18 @@
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseConnection } from '../db';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
 import type { SharedCheckout } from './config';
-import { atomicWrite, holdLock, ownedEntry, missing } from './files';
+import { holdLock, openOwnedDirectory, ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY, SHARED_GENERATION_KEY } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
 import { runConsumerCommand } from './consumer-command';
 import { engine, engineHash, engineId } from './engine-id';
-import { checkoutHash, checkoutIdentity, ensureCheckoutIdentity, registerOverlay } from './registry';
+import { checkoutHash, checkoutIdentity, checkoutWitness, directoryIdentity, DirectoryIdentityUnavailableError,
+  ensureCheckoutIdentity, registerOverlay } from './registry';
 
 export { engine, engineHash, engineId };
 export const overlayName = `overlay-${engineHash}.db`;
@@ -47,6 +49,7 @@ export const META = {
   engine: 'shared_engine',
   differences: SHARED_DIFFERENCES_KEY,
   refusal: 'shared_refusal',
+  overlayOwner: 'shared_overlay_owner',
 };
 
 export class SharedIndexError extends Error {
@@ -101,18 +104,19 @@ function unsafeOverlayDirectory(directory: string, reason: string): never {
   throw new SharedIndexError('incompatible', `Unsafe shared index path: ${directory} (${reason})`);
 }
 
-function overlayOwner(directory: string, root: string): 'unmarked' | 'unknown' | 'owned' {
-  const filename = path.join(directory, overlayOwnerName);
+export function overlayOwnerPath(filename: string): string {
+  return path.join(path.dirname(filename), overlayOwnerName);
+}
+
+export function readOverlayOwnerRecord(filename: string): string | undefined {
+  const marker = overlayOwnerPath(filename);
   try {
-    ownedEntry(filename);
+    ownedEntry(marker);
+    return fs.readFileSync(marker, 'utf8');
   } catch (error) {
-    if (missing(error)) return 'unmarked';
+    if (missing(error)) return undefined;
     throw error;
   }
-  const owner = fs.readFileSync(filename, 'utf8');
-  if (!owner.startsWith('v2 ')) return 'unknown';
-  const identity = checkoutIdentity(root);
-  return identity !== undefined && owner === `v2 ${identity}\n` ? 'owned' : 'unknown';
 }
 
 function isInCheckout(directory: string, root: string): boolean {
@@ -126,10 +130,15 @@ function isInCheckout(directory: string, root: string): boolean {
   return true;
 }
 
-export function overlayPath(checkout: SharedCheckout, reinitialize = false): string {
+export interface OverlayLocation {
+  directory: string;
+  insideCheckout: boolean;
+}
+
+export function overlayLocation(checkout: SharedCheckout): OverlayLocation {
   const local = getCodeGraphDir(checkout.root);
   const entry = fs.lstatSync(local, { throwIfNoEntry: false });
-  if (!entry) return path.join(local, overlayName);
+  if (!entry) return { directory: local, insideCheckout: true };
 
   let directory = local;
   let insideCheckout = true;
@@ -144,24 +153,108 @@ export function overlayPath(checkout: SharedCheckout, reinitialize = false): str
     insideCheckout = isInCheckout(directory, checkout.root);
   }
   ownedEntry(directory, true);
-  const owner = overlayOwner(directory, checkout.root);
-  if (owner !== 'owned' && (!insideCheckout || (owner === 'unknown' && !reinitialize))) {
-    unsafeOverlayDirectory(local, unknownOverlayOwner);
+  return { directory, insideCheckout };
+}
+
+export interface LockedOverlay {
+  filename: string;
+  location: OverlayLocation;
+  directoryIdentity: () => string;
+  release: () => void;
+}
+
+export function lockOverlay(location: OverlayLocation, mode: 'shared' | 'wait-exclusive', create = false): LockedOverlay | undefined {
+  const { directory, insideCheckout } = location;
+  let fd: number;
+  try {
+    fd = openOwnedDirectory(directory);
+  } catch (error) {
+    if (missing(error) && insideCheckout) return undefined;
+    throw error;
   }
-  return path.join(directory, overlayName);
+  let unlock: (() => void) | undefined;
+  const release = () => {
+    if (fd < 0) return;
+    try { unlock?.(); } finally { fs.closeSync(fd); fd = -1; }
+  };
+  try {
+    if (process.platform !== 'linux') {
+      unsafeOverlayDirectory(directory, 'shared overlay ownership requires the bundled Linux release');
+    }
+    const anchor = `/proc/self/fd/${fd}`;
+    const filename = path.join(anchor, overlayName);
+    try {
+      unlock = holdLock(path.join(anchor, 'shared-init.lock'), mode, { existing: !create, verifyEntry: true });
+    } catch (error) {
+      if (!missing(error)) throw error;
+      if (!insideCheckout || fs.lstatSync(filename, { throwIfNoEntry: false })) {
+        unsafeOverlayDirectory(directory, unknownOverlayOwner);
+      }
+      release();
+      return undefined;
+    }
+    const held = fs.fstatSync(fd, { bigint: true });
+    const current = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+    if (held.dev !== current?.dev || held.ino !== current.ino || !current.isDirectory()) {
+      unsafeOverlayDirectory(directory, 'the resolved data directory changed while acquiring the lock');
+    }
+    return { filename, location, directoryIdentity: () => directoryIdentity(fd, directory), release };
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
-// The caller holds the exclusive checkout lock in this directory.
-export function recordOverlayOwner(checkout: SharedCheckout, overlay: string): void {
-  const directory = path.dirname(overlay);
-  const owner = overlayOwner(directory, checkout.root);
-  if (owner === 'owned') return;
-  if (!isInCheckout(directory, checkout.root)) unsafeOverlayDirectory(directory, unknownOverlayOwner);
-  atomicWrite(path.join(directory, overlayOwnerName), `v2 ${ensureCheckoutIdentity(checkout.root)}\n`);
+export function readOverlayOwner(
+  checkout: SharedCheckout,
+  overlay: LockedOverlay,
+  { record = readOverlayOwnerRecord(overlay.filename), purpose = 'verify' }: { record?: string; purpose?: 'read' | 'verify' } = {},
+): string | undefined {
+  const saved = record && /^v3 ([a-f0-9]{64}) ([a-f0-9]{64}) ([a-f0-9]{64}) [a-f0-9-]{36}\n$/.exec(record);
+  if (!saved) return undefined;
+  const identity = checkoutIdentity(checkout.root);
+  if (!identity || saved[1] !== checkoutHash(identity)) return undefined;
+  const unavailable: DirectoryIdentityUnavailableError[] = [];
+  function matches(expected: string, witness: () => string): boolean {
+    try { return checkoutHash(witness()) === expected; } catch (error) {
+      if (purpose !== 'read' || !(error instanceof DirectoryIdentityUnavailableError)) throw error;
+      unavailable.push(error);
+      return true;
+    }
+  }
+  if (!matches(saved[2]!, () => checkoutWitness(checkout.root)) ||
+      !matches(saved[3]!, overlay.directoryIdentity)) return undefined;
+  for (const error of unavailable) {
+    console.warn(`CodeGraph shared overlay ownership is degraded. ${error.message}`);
+  }
+  return checkoutHash(record);
 }
 
-export function checkoutLockPath(overlay: string): string {
-  return path.join(path.dirname(overlay), 'shared-init.lock');
+export function newOverlayOwner(checkout: SharedCheckout, overlay: LockedOverlay): { id: string; record: string } {
+  if (!overlay.location.insideCheckout) refuseOverlayOwnership(overlay);
+  const identity = ensureCheckoutIdentity(checkout.root);
+  const record = `v3 ${checkoutHash(identity)} ${checkoutHash(checkoutWitness(checkout.root))} ` +
+    `${checkoutHash(overlay.directoryIdentity())} ${randomUUID()}\n`;
+  return { id: checkoutHash(record), record };
+}
+
+export class OverlayOwnershipError extends SharedIndexError {}
+
+export function refuseOverlayOwnership(overlay: LockedOverlay): never {
+  throw new OverlayOwnershipError('incompatible', `Unsafe shared index path: ${overlay.location.directory} (${unknownOverlayOwner})`);
+}
+
+export function readOverlayMetadata(overlay: LockedOverlay, owner: string | undefined): Map<string, string> {
+  if (!owner) refuseOverlayOwnership(overlay);
+  ownedEntry(overlay.filename);
+  const db = DatabaseConnection.open(overlay.filename, { readOnly: true });
+  try { return checkOverlayOwner(db.getDb(), overlay, owner); } finally { db.close(); }
+}
+
+export function checkOverlayOwner(db: SqliteDatabase, overlay: LockedOverlay, owner: string): Map<string, string> {
+  const saved = metadata(db, 'main');
+  if (saved.get(META.overlayOwner) !== owner) refuseOverlayOwnership(overlay);
+  return saved;
 }
 
 export function missingBaseState(checkout: SharedCheckout): 'base-missing' | 'disk-low' {
@@ -272,8 +365,8 @@ export function readRefusalMarker(overlay: string): RefusalMarker | null {
 }
 
 function metadata(db: SqliteDatabase, schema: 'main' | 'base'): Map<string, string> {
-  return new Map(db.prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key IN (?, ?, ?, ?)`)
-    .all(META.repo, META.generation, META.engine, META.refusal).map((row) => [row.key, row.value]));
+  return new Map(db.prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key IN (?, ?, ?, ?, ?)`)
+    .all(META.repo, META.generation, META.engine, META.refusal, META.overlayOwner).map(row => [row.key, row.value]));
 }
 
 function matchesBase(values: Map<string, string>, repo: string, generation: string): boolean {
@@ -308,27 +401,48 @@ function withoutOverlay(checkout: SharedCheckout, status: SharedIndex): { status
   return { status, connection: null };
 }
 
-export function openSharedIndex(
-  checkout: SharedCheckout,
-  purpose: 'read' | 'verify' = 'read',
-  overlay = overlayPath(checkout),
-): { status: SharedIndex; connection: DatabaseConnection | null } {
-  const { repoDir, store, repository: { repo } } = checkout;
-  const status: SharedIndex = { mode: 'shared', repo, store, engine: engineHash, generation: null, differences: null, state: 'base-missing' };
-  let unlock: (() => void) | undefined;
+export interface OpenSharedIndex {
+  status: SharedIndex;
+  connection: DatabaseConnection | null;
+}
+
+export function openSharedIndex(checkout: SharedCheckout): OpenSharedIndex {
+  const location = overlayLocation(checkout);
+  const overlay = lockOverlay(location, 'shared');
+  if (!overlay) return withoutOverlay(checkout, sharedStatus(checkout));
+  try {
+    const opened = openLockedSharedIndex(checkout, overlay, 'read');
+    if (opened.connection) return opened;
+    overlay.release();
+    return opened;
+  } catch (error) {
+    overlay.release();
+    throw error;
+  }
+}
+
+function sharedStatus({ store, repository: { repo } }: SharedCheckout): SharedIndex {
+  return { mode: 'shared', repo, store, engine: engineHash, generation: null, differences: null, state: 'base-missing' };
+}
+
+export function openLockedSharedIndex(
+  checkout: SharedCheckout, overlay: LockedOverlay, purpose: 'read' | 'verify', owner?: string,
+): OpenSharedIndex {
+  const status = sharedStatus(checkout);
+  const { repo } = status;
+  const { repoDir } = checkout;
+  const filename = overlay.filename;
   let connection: DatabaseConnection | undefined;
   try {
     try {
-      ownedEntry(path.dirname(overlay), true);
-      if (purpose === 'read') unlock = holdLock(checkoutLockPath(overlay), 'shared');
-      ownedEntry(overlay);
+      ownedEntry(filename);
     } catch (error) {
       if (missing(error)) return withoutOverlay(checkout, status);
       throw error;
     }
-    const db = DatabaseConnection.open(overlay, { readOnly: true });
-    let saved: Map<string, string>;
-    try { saved = metadata(db.getDb(), 'main'); } finally { db.close(); }
+    const verifiedOwner = owner ?? readOverlayOwner(checkout, overlay, { purpose });
+    if (!verifiedOwner) refuseOverlayOwnership(overlay);
+    const saved = readOverlayMetadata(overlay, verifiedOwner);
     const generation = saved.get(META.generation);
     if (!generationName(generation) || !matchesBase(saved, repo, generation)) {
       status.state = 'incompatible';
@@ -338,7 +452,7 @@ export function openSharedIndex(
     const baseDir = generationDirectory(repoDir, generation);
     refreshBaseMarks(checkout, generation);
     checkLocalBase(checkout, generation);
-    const marker = readRefusalMarker(overlay);
+    const marker = readRefusalMarker(filename);
     if (marker && marker.generation !== generation) {
       status.state = 'incompatible';
       return { status, connection: null };
@@ -349,16 +463,20 @@ export function openSharedIndex(
       status.refusal = refusal;
       return { status, connection: null };
     }
-    connection = DatabaseConnection.openShared(overlay, path.join(baseDir, 'codegraph.db'), purpose, unlock,
-      () => checkLocalBase(checkout, generation));
-    unlock = undefined;
+    connection = DatabaseConnection.openShared(filename, path.join(baseDir, 'codegraph.db'), purpose,
+      purpose === 'read' ? overlay.release : undefined, () => checkLocalBase(checkout, generation), db => {
+        const reopened = checkOverlayOwner(db, overlay, verifiedOwner);
+        if (!matchesBase(reopened, repo, generation) || reopened.get(META.refusal) !== saved.get(META.refusal)) {
+          unsafeOverlayDirectory(overlay.location.directory, 'the overlay changed while acquiring the base lease');
+        }
+      });
     if (!matchesBase(metadata(connection.getDb(), 'base'), repo, generation)) {
       status.state = 'incompatible';
       return { status, connection: null };
     }
     const differences = connection.sharedDifferenceCount;
     if (differences === null) throw new SharedIndexError('incompatible', 'Invalid overlay difference count');
-    if (purpose === 'read') registerOverlay(checkout, generation, engineHash);
+    if (purpose === 'read') registerOverlay(checkout, verifiedOwner, generation, engineHash);
     status.differences = differences;
     if (refusal !== undefined) status.refusal = refusal;
     status.state = 'ready';
@@ -376,7 +494,7 @@ export function openSharedIndex(
     }
     throw error;
   } finally {
-    try { connection?.close(); } finally { unlock?.(); }
+    connection?.close();
   }
 }
 

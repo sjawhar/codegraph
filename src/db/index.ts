@@ -326,6 +326,7 @@ export class DatabaseConnection {
     purpose: 'read' | 'verify' = 'read',
     releaseOverlay?: () => void,
     checkBase?: () => void,
+    checkOverlay?: (db: SqliteDatabase) => void,
   ): DatabaseConnection {
     const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
     try {
@@ -335,6 +336,7 @@ export class DatabaseConnection {
       const options = { readOnly: true, trustedFtsScorer: purpose === 'read' };
       const { db, backend } = createDatabase(overlayPath, options);
       return withOpenFailures(db, overlayPath, () => {
+        checkOverlay?.(db);
         const connection = DatabaseConnection.openOn(db, backend, overlayPath, options);
         connection.differenceCount = attachBase(db, basePath);
         connection.baseLease = () => {

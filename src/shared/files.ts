@@ -21,12 +21,27 @@ export function ownedDirectory(directory: string): void {
   ownedEntry(directory, true);
 }
 
+export function openOwnedDirectory(directory: string): number {
+  const fd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const info = fs.fstatSync(fd);
+    if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid())) {
+      throw new Error(`Unsafe shared index path: ${directory}`);
+    }
+    return fd;
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+}
+
 export function holdLock(
   filename: string,
   mode: 'shared' | 'exclusive' | 'wait-exclusive' | 'try-exclusive',
-  options: { legacy?: boolean; directory?: boolean } = {},
+  options: { legacy?: boolean; directory?: boolean; existing?: boolean; verifyEntry?: boolean } = {},
 ): () => void {
-  const access = mode === 'shared' || options.directory ? fs.constants.O_RDONLY : fs.constants.O_CREAT | fs.constants.O_RDWR;
+  const access = mode === 'shared' || options.directory ? fs.constants.O_RDONLY :
+    fs.constants.O_RDWR | (options.existing ? 0 : fs.constants.O_CREAT);
   // A FIFO at a legacy lock path must not block before fstat can reject it.
   const kind = options.directory ? fs.constants.O_DIRECTORY : options.legacy ? fs.constants.O_NONBLOCK : 0;
   const fd = fs.openSync(filename, fs.constants.O_NOFOLLOW | access | kind, 0o600);
@@ -51,6 +66,13 @@ export function holdLock(
       throw new Error(`${indexes} require the flock command`, { cause: lock.error });
     }
     if (lock.status !== 0) throw new Error(`Could not lock ${filename}: ${lock.stderr?.toString().trim() || 'another command holds the lock'}`);
+    if (options.verifyEntry) {
+      const held = fs.fstatSync(fd, { bigint: true });
+      const entry = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+      if (held.dev !== entry?.dev || held.ino !== entry.ino || !entry.isFile() || entry.nlink !== 1n) {
+        throw new Error(`Unsafe shared index lock: ${filename} changed while acquiring the lock`);
+      }
+    }
   } catch (error) {
     fs.closeSync(fd);
     throw error;

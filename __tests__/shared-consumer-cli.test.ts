@@ -19,12 +19,16 @@ function hash(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-function publicationRegistration(root: string, registration: string, generation: string): string {
-  const gitDir = fs.realpathSync.native(execFileSync('git', ['-C', root, 'rev-parse',
-    '--absolute-git-dir'], { encoding: 'utf8' }).trimEnd());
-  const token = path.join(gitDir, '.codegraph-shared-id');
-  const uuid = fs.readFileSync(token, 'utf8');
-  const key = hash(`publication\0${uuid}:${hash(gitDir)}\0${generation}`);
+function ownerOf(index: string): string {
+  return hash(fs.readFileSync(path.join(index, '.shared-overlay-owner'), 'utf8'));
+}
+
+function readyRegistration(index: string, repoDir: string): string {
+  return path.join(repoDir, 'overlays', `${hash(`overlay\0${ownerOf(index)}`)}.json`);
+}
+
+function publicationRegistration(index: string, registration: string, generation: string): string {
+  const key = hash(`publication\0${ownerOf(index)}\0${generation}`);
   return path.join(path.dirname(registration), `${key}.json`);
 }
 
@@ -99,7 +103,11 @@ if (killOnOverlay || failRegistration || failRollback || failFsync) {
     }
     rename(from, to);
     if (to === failFsync && !fsyncFailed) fsyncPending = true;
-    if (from === killOnOverlay || to === killOnOverlay) process.kill(process.pid, 'SIGKILL');
+    if (killOnOverlay) {
+      const path = require('node:path');
+      const canonical = file => path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file));
+      if (canonical(from) === killOnOverlay || canonical(to) === killOnOverlay) process.kill(process.pid, 'SIGKILL');
+    }
   };
 }
 const sidecarFault = process.env.FIXTURE_SIDECAR_PARTIAL_WRITE;
@@ -290,8 +298,7 @@ function prepared(f: Fixture, generationCount = 1, settings?: NodeJS.ProcessEnv)
   const newest = path.join(repoDir, 'newest');
   fs.writeFileSync(newest, `${generations.at(-1)}\n`);
   const overlay = path.join(f.index, `overlay-${engine}.db`);
-  const registration = path.join(repoDir, 'overlays', `${hash(fs.realpathSync(f.source))}.json`);
-  return { engine, store, repoDir, generations, newest, overlay, registration };
+  return { engine, store, repoDir, generations, newest, overlay };
 }
 
 function prepareRegistration(checkoutRoot: string, registration: string, generation: string, engine: string): string {
@@ -441,8 +448,9 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
 
   test('binds the exact requested generation, registers it durably, and refreshes usage on read', () => {
     const f = fixture();
-    const { engine, store, generations: [first, second], newest, registration } = prepared(f, 2);
+    const { engine, store, repoDir, generations: [first, second], newest } = prepared(f, 2);
     f.success(['init', '--yes']);
+    const registration = readyRegistration(f.index, repoDir);
     expect(JSON.parse(f.success(['status', '--json'])).generation).toBe(second);
     const preparedFirst = prepareRegistration(f.source, registration, first!, engine);
     const preparedSecond = prepareRegistration(f.source, registration, second!, engine);
@@ -469,8 +477,9 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
 
   test('reads and maintains an overlay through a symlinked checkout data directory', () => {
     const f = fixture();
-    const { repoDir, generations: [generation], overlay, registration } = prepared(f);
+    const { repoDir, generations: [generation], overlay } = prepared(f);
     f.success(['init', '--yes', '--base', generation!]);
+    const registration = readyRegistration(f.index, repoDir);
     const args = ['query', 'sharedConsumerFixture', '--json'];
     const ordinary = f.success(args);
     expect(ordinary).toContain('sharedConsumerFixture');
@@ -546,8 +555,9 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
 
   test('removes the checkout registration on uninit without consuming a prepare reservation', () => {
     const f = fixture();
-    const { engine, generations: [generation], overlay, registration } = prepared(f);
+    const { engine, repoDir, generations: [generation], overlay } = prepared(f);
     f.success(['init', '--yes']);
+    const registration = readyRegistration(f.index, repoDir);
     const reserved = prepareRegistration(f.source, registration, generation!, engine);
     expect(fs.existsSync(registration)).toBe(true);
     f.success(['uninit', '--force']);
@@ -558,10 +568,12 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
 
   test('leaves the prior generation and older engine files on a failed explicit rebuild', () => {
     const f = fixture();
-    const { engine, generations: [first], overlay, registration } = prepared(f);
+    const { engine, repoDir, generations: [first], overlay } = prepared(f);
     f.success(['init', '--yes']);
+    const registration = readyRegistration(f.index, repoDir);
     const old = path.join(f.index, `overlay-${olderEngine}.db`);
-    for (const suffix of ['', '-wal', '-shm', '.refusal']) fs.writeFileSync(old + suffix, 'old');
+    fs.copyFileSync(overlay, old);
+    for (const suffix of ['-wal', '-shm', '.refusal']) fs.writeFileSync(old + suffix, 'old');
     const original = fs.statSync(overlay).ino;
     const reserved = prepareRegistration(f.source, registration, absent, engine);
     expectBaseMissing(f, ['init', '--yes', '--force', '--base', absent]);
@@ -591,8 +603,9 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
 
   test('keeps the previous database when writing its replacement registration fails', () => {
     const f = fixture();
-    const { engine, generations: [first, second], overlay, registration } = prepared(f, 2);
+    const { engine, repoDir, generations: [first, second], overlay } = prepared(f, 2);
     f.success(['init', '--yes', '--base', first!]);
+    const registration = readyRegistration(f.index, repoDir);
     const original = fs.statSync(overlay).ino;
     const reserved = prepareRegistration(f.source, registration, second!, engine);
     const registry = path.dirname(registration);
@@ -617,8 +630,9 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
 
   test('restores the registration and refusal when sync loses the directory fsync after rename', () => {
     const f = fixture();
-    const { generations: [generation], overlay, registration } = prepared(f);
+    const { repoDir, generations: [generation], overlay } = prepared(f);
     f.success(['init', '--yes']);
+    const registration = readyRegistration(f.index, repoDir);
     const savedRegistration = { ...JSON.parse(fs.readFileSync(registration, 'utf8')), lastCommand: 1 };
     jsonFile(registration, savedRegistration);
     const marker = `${overlay}.refusal`;
@@ -651,13 +665,14 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
 
   test('preserves a prepare reservation when publication reservation fsync fails after rename', () => {
     const f = fixture();
-    const { engine, generations: [first, second], overlay, registration } = prepared(f, 2);
+    const { engine, repoDir, generations: [first, second], overlay } = prepared(f, 2);
     f.success(['init', '--yes', '--base', first!]);
+    const registration = readyRegistration(f.index, repoDir);
     const original = fs.statSync(overlay).ino;
     const prepare = prepareRegistration(f.source, registration, second!, engine);
     const saved = { ...JSON.parse(fs.readFileSync(prepare, 'utf8')), lastCommand: 1 };
     jsonFile(prepare, saved);
-    const publication = publicationRegistration(f.source, registration, second!);
+    const publication = publicationRegistration(f.index, registration, second!);
 
     const failed = f.run(['init', '--yes', '--base', second!], { FIXTURE_FAIL_FSYNC_AFTER_RECORD_RENAME: publication });
     expect(failed.status, failed.stdout + failed.stderr).toBe(1);
@@ -674,8 +689,9 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
 
   test('attempts each publication restore when the checkout record and marker restores fail', () => {
     const f = fixture();
-    const { generations: [first, second], overlay, registration } = prepared(f, 2);
+    const { repoDir, generations: [first, second], overlay } = prepared(f, 2);
     f.success(['init', '--yes', '--base', first!]);
+    const registration = readyRegistration(f.index, repoDir);
     const marker = `${overlay}.refusal`;
     const head = execFileSync('git', ['-C', f.source, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     jsonFile(marker, { generation: first, head, reason: 'fixture refusal' });
@@ -700,12 +716,13 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
 
   test.each(['init', 'uninit'])('protects the generation after a publication crash and clears the pin on %s', (recovery) => {
     const f = fixture();
-    const { engine, generations: [first, second], overlay, registration, newest } = prepared(f, 2);
+    const { engine, repoDir, generations: [first, second], overlay, newest } = prepared(f, 2);
     f.success(['init', '--yes', '--base', first!]);
+    const registration = readyRegistration(f.index, repoDir);
     fs.writeFileSync(newest, `${first}\n`);
     const prepare = prepareRegistration(f.source, registration, second!, engine);
     const savedPrepare = fs.readFileSync(prepare, 'utf8');
-    const pin = publicationRegistration(f.source, registration, second!);
+    const pin = publicationRegistration(f.index, registration, second!);
     expect(fs.existsSync(pin)).toBe(false);
     const stopped = f.run(['init', '--yes', '--base', second!], { FIXTURE_KILL_ON_OVERLAY_RENAME: overlay });
     expect(stopped.signal, stopped.stderr + stopped.stdout).toBe('SIGKILL');

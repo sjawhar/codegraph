@@ -1,10 +1,19 @@
+#if defined(__linux__)
+#define _GNU_SOURCE
+#endif
 #include <math.h>
 #include <stddef.h>
 #include <sqlite3ext.h>
 
 #if defined(__linux__)
 #include <errno.h>
+#include <fcntl.h>
+#include <string.h>
 #include <sys/socket.h>
+#include <sys/vfs.h>
+#ifndef AT_HANDLE_FID
+#define AT_HANDLE_FID 0x200
+#endif
 static __thread const sqlite3_api_routines *sqlite3_api;
 #endif
 
@@ -183,11 +192,63 @@ static void legacy_file_has_moved(sqlite3_context *ctx, int argc, sqlite3_value 
   }
 }
 
+/* A reused inode number is not the same filesystem object. */
+static void directory_handle(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  (void)argc;
+  int mount_id;
+  struct statfs fs;
+  if (fstatfs(sqlite3_value_int(argv[0]), &fs) == -1) {
+    sqlite3_result_error(ctx, strerror(errno), -1);
+    return;
+  }
+  const unsigned char empty_id[sizeof(fs.f_fsid)] = {0};
+  if (memcmp(&fs.f_fsid, empty_id, sizeof(fs.f_fsid)) == 0) {
+    sqlite3_result_text(ctx, "Filesystem has no stable identifier", -1, SQLITE_STATIC);
+    return;
+  }
+  struct file_handle *handle = sqlite3_malloc(sizeof(*handle) + MAX_HANDLE_SZ);
+  if (!handle) {
+    sqlite3_result_error_nomem(ctx);
+    return;
+  }
+  handle->handle_bytes = MAX_HANDLE_SZ;
+  const int fd = sqlite3_value_int(argv[0]);
+  int result = name_to_handle_at(fd, "", handle, &mount_id, AT_EMPTY_PATH);
+  if (result == -1 && errno == EOPNOTSUPP) {
+    // We compare identities and never reopen by handle.
+    handle->handle_bytes = MAX_HANDLE_SZ;
+    result = name_to_handle_at(fd, "", handle, &mount_id, AT_EMPTY_PATH | AT_HANDLE_FID);
+    if (result == -1 && errno == EINVAL) errno = EOPNOTSUPP;
+  }
+  if (result == -1) {
+    if (errno == EOPNOTSUPP || errno == ENOSYS) {
+      sqlite3_result_text(ctx, "Filesystem does not supply a persistent file handle", -1, SQLITE_STATIC);
+    } else {
+      sqlite3_result_error(ctx, strerror(errno), -1);
+    }
+  } else {
+    unsigned char identity[sizeof(fs.f_type) + sizeof(fs.f_fsid) + sizeof(handle->handle_type) + MAX_HANDLE_SZ];
+    size_t offset = 0;
+    memcpy(identity + offset, &fs.f_type, sizeof(fs.f_type));
+    offset += sizeof(fs.f_type);
+    memcpy(identity + offset, &fs.f_fsid, sizeof(fs.f_fsid));
+    offset += sizeof(fs.f_fsid);
+    memcpy(identity + offset, &handle->handle_type, sizeof(handle->handle_type));
+    offset += sizeof(handle->handle_type);
+    memcpy(identity + offset, handle->f_handle, handle->handle_bytes);
+    sqlite3_result_blob(ctx, identity, offset + handle->handle_bytes, SQLITE_TRANSIENT);
+  }
+  sqlite3_free(handle);
+}
+
 __attribute__((visibility("default")))
 int sqlite3_codegraph_provenance_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
   (void)error;
   sqlite3_api = api;
-  return sqlite3_create_function(db, "codegraph_legacy_file_has_moved", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY,
-                                 NULL, legacy_file_has_moved, NULL, NULL);
+  int rc = sqlite3_create_function(db, "codegraph_legacy_file_has_moved", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+                                   NULL, legacy_file_has_moved, NULL, NULL);
+  if (rc != SQLITE_OK) return rc;
+  return sqlite3_create_function(db, "codegraph_directory_handle", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+                                 NULL, directory_handle, NULL, NULL);
 }
 #endif

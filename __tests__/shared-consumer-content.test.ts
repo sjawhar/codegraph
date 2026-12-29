@@ -11,10 +11,16 @@ import { git, sharedCheckout } from '../src/shared/config';
 import { verifyOverlayContent } from '../src/shared/content-check';
 import { initShared } from '../src/shared/init';
 
-// File records do not use ranking, and the source test build has no native scorer.
-vi.mock('../src/db/fts-scorer', () => ({
-  loadFtsScorer: (db: { enableLoadExtension(enabled: boolean): void }) => db.enableLoadExtension(false),
-}));
+// File records do not use ranking. Use the packaged native directory witness
+// so this test exercises the same ownership checks as the shared CLI.
+vi.mock('../src/db/fts-scorer', () => {
+  const native = require('../dist/db/fts-scorer');
+  return {
+    directoryHandle: native.directoryHandle,
+    DirectoryHandleUnavailableError: native.DirectoryHandleUnavailableError,
+    loadFtsScorer: (db: { enableLoadExtension(enabled: boolean): void }) => db.enableLoadExtension(false),
+  };
+});
 
 const repo = 'github.com/example/content-check';
 const source = 'export const major = 1;\n';

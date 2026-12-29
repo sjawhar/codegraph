@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { loadNodeSqlite } from './node-sqlite';
 
 interface ExtensionConnection {
   enableLoadExtension(allow: boolean): void;
@@ -29,5 +30,20 @@ export function loadLegacyFileExtension(db: ExtensionConnection): void {
     db.loadExtension(linuxExtensionPath, 'sqlite3_codegraph_provenance_init');
   } finally {
     db.enableLoadExtension(false);
+  }
+}
+
+export class DirectoryHandleUnavailableError extends Error {}
+
+export function directoryHandle(fd: number): string {
+  const { DatabaseSync } = loadNodeSqlite();
+  const db = new DatabaseSync(':memory:', { allowExtension: true });
+  try {
+    loadLegacyFileExtension(db);
+    const { handle } = db.prepare('SELECT codegraph_directory_handle(?) AS handle').get(fd);
+    if (typeof handle === 'string') throw new DirectoryHandleUnavailableError(handle);
+    return Buffer.from(handle).toString('hex');
+  } finally {
+    db.close();
   }
 }
