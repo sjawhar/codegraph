@@ -18,7 +18,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { loadExcludePatterns, loadExtensionOverrides, loadIncludeIgnoredPatterns, clearProjectConfigCache } from '../src/project-config';
+import { loadExcludePatterns, loadExtensionOverrides, loadIncludeIgnoredPatterns, clearProjectConfigCache, useSealedProjectConfig } from '../src/project-config';
 import { scanDirectory } from '../src/extraction';
 
 describe('exclude loader (codegraph.json)', () => {
@@ -76,6 +76,17 @@ describe('exclude loader (codegraph.json)', () => {
     const future = new Date(Date.now() + 2000);
     fs.utimesSync(path.join(dir, 'codegraph.json'), future, future);
 
+    expect(loadExcludePatterns(dir)).toEqual(['assets/']);
+  });
+
+  it('keeps using the captured config during a build and restores normal reads afterward', () => {
+    const release = useSealedProjectConfig(dir, '{"exclude":["static/"]}');
+    try {
+      writeConfig({ exclude: ['assets/'] });
+      expect(loadExcludePatterns(dir)).toEqual(['static/']);
+    } finally {
+      release();
+    }
     expect(loadExcludePatterns(dir)).toEqual(['assets/']);
   });
 

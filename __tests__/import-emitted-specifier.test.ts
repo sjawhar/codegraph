@@ -13,6 +13,7 @@ import * as os from 'os';
 import { CodeGraph } from '../src';
 import { resolveImportPath } from '../src/resolution/import-resolver';
 import type { ResolutionContext } from '../src/resolution';
+import { testContextReads } from './resolution-context-input';
 
 function contextWithFiles(files: string[]): ResolutionContext {
   const set = new Set(files);
@@ -21,8 +22,7 @@ function contextWithFiles(files: string[]): ResolutionContext {
     getNodesByName: () => [],
     getNodesByQualifiedName: () => [],
     getNodesByKind: () => [],
-    fileExists: (p: string) => set.has(p),
-    readFile: () => null,
+    ...testContextReads({ fileExists: (p: string) => set.has(p) }),
     getProjectRoot: () => '/test',
     getAllFiles: () => files,
     getNodesByLowerName: () => [],

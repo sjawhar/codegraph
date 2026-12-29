@@ -28,8 +28,7 @@ function makeContext(nodes: Node[], fileContents: Record<string, string> = {}): 
     getNodesByQualifiedName: () => { throw new Error('not used'); },
     getNodesByKind: (kind) => nodes.filter((n) => n.kind === kind),
     getNodesByLowerName: () => { throw new Error('not used'); },
-    fileExists: (fp) => allFiles.has(fp),
-    readFile: (fp) => fileContents[fp] ?? null,
+    ...testContextReads({ fileExists: (fp) => allFiles.has(fp), readFile: (fp) => fileContents[fp] ?? null }),
     getProjectRoot: () => '/test',
     getAllFiles: () => Array.from(allFiles),
     getImportMappings: () => [],
@@ -349,6 +348,7 @@ describe('React Native cross-platform pairing — end to end', () => {
 // =============================================================================
 
 import { parseObjcRNExterns, collectNativeModuleAliases } from '../src/resolution/frameworks/react-native';
+import { testContextReads } from './resolution-context-input';
 
 function swiftMethod(name: string, owner: string, filePath: string, startLine: number): Node {
   return {

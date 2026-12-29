@@ -65,11 +65,13 @@ function editSources(root: string): void {
   write(root, 'added.ts', addedSource);
 }
 
-function inspectOverlay<T>(checkout: SharedCheckout, generation: string, differences: number, read: (db: SqliteDatabase) => T): T {
+function inspectOverlay<T>(
+  checkout: SharedCheckout, generation: string, differences: number, read: (db: SqliteDatabase) => T, refusal?: string,
+): T {
   const { status, connection } = openSharedIndex(checkout, 'verify');
   try {
     expect(status).toMatchObject({ state: 'ready', generation, differences });
-    expect(status.refusal).toBeUndefined();
+    expect(status.refusal).toBe(refusal);
     if (!connection) throw new Error('Ready overlay did not open');
     return read(connection.getDb());
   } finally { connection?.close(); }
@@ -185,7 +187,8 @@ test.runIf(process.platform === 'linux')('shared sync rejects a source order cha
   expect(settled).toEqual([{ status: 'rejected', reason: expect.objectContaining({
     message: expect.stringMatching(/Checkout changed during overlay build/),
   }) }]);
-  expect(inspectOverlay(checkout, generation, 0, callerTargets)).toEqual([{ path: 'first.ts' }]);
+  expect(inspectOverlay(checkout, generation, 0, callerTargets, 'Checkout changed during overlay build: source discovery order'))
+    .toEqual([{ path: 'first.ts' }]);
 
   expect(await syncShared(checkout)).toBe(generation);
   const rows = inspectOverlay(checkout, generation, 2, db => {
