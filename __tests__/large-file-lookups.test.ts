@@ -35,6 +35,7 @@ import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extrac
 import { maxOf, minOf, pushAll } from '../src/utils';
 import type { ImportMapping, ResolutionContext } from '../src/resolution/types';
 import type { Node } from '../src/types';
+import { testContextReads } from './resolution-context-input';
 
 /** A small repeatable generator, so a failure names inputs that can be run again. */
 function random(seed: number): () => number {
@@ -140,7 +141,7 @@ describe('the imports of a file a name reads', () => {
 describe('the nodes of a file that hold a line', () => {
   const node = (id: number, startLine: number, endLine: number, kind = 'function'): Node =>
     ({ id: `n${id}`, kind, name: `n${id}`, startLine, endLine } as unknown as Node);
-  const contextOf = (nodes: Node[]): ResolutionContext => ({ getNodesInFile: () => nodes } as unknown as ResolutionContext);
+  const contextOf = (nodes: Node[]): ResolutionContext => ({ ...testContextReads(), getNodesInFile: () => nodes } as unknown as ResolutionContext);
 
   /** A file's nodes as a parser leaves them: one around all, types around methods, some on one line, some ending where the next starts. */
   function fileNodes(count: number, seed: number): Node[] {
@@ -245,7 +246,7 @@ describe('the function, and the value, a line is in', () => {
 });
 
 describe('the nodes of a file by name', () => {
-  const contextOf = (nodes: Node[]): ResolutionContext => ({ getNodesInFile: () => nodes } as unknown as ResolutionContext);
+  const contextOf = (nodes: Node[]): ResolutionContext => ({ ...testContextReads(), getNodesInFile: () => nodes } as unknown as ResolutionContext);
 
   /** A file's nodes: names shared across kinds and owners, some differing only in case, members under types under namespaces. */
   function fileNodes(count: number, seed: number): Node[] {

@@ -33,9 +33,7 @@
  * VB.NET's keywords and names are matched without regard to case. Nothing
  * here runs for another language.
  */
-import * as fs from 'fs';
 import * as path from 'path';
-import { readRegularFileSync } from '../file-limits';
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef, VbProjectInfo } from './types';
 
@@ -610,14 +608,6 @@ function hierarchy(type: Node, context: ResolutionContext): Node[] {
 const VB_PROJECTS = new WeakMap<ResolutionContext, Map<string, string | null>>();
 const VB_PROJECT_INFO = new WeakMap<ResolutionContext, Map<string, VbProjectInfo | null>>();
 
-/** The first `.vbproj` in `directory` (absolute), in directory order, or null when it has none or can't be listed. */
-export function firstVbProjectFile(directory: string): string | null {
-  try {
-    return fs.readdirSync(directory).find((e) => /\.vbproj$/i.test(e)) ?? null;
-  } catch {
-    return null;
-  }
-}
 
 /** What VB.NET resolution reads from a project file named `name`: its `<RootNamespace>`, else the project's name, and its `<Import Include>`s, lowercased. */
 export function vbProjectSettings(text: string, name: string): VbProjectInfo {
@@ -628,24 +618,6 @@ export function vbProjectSettings(text: string, name: string): VbProjectInfo {
   };
 }
 
-/**
- * The project project-relative `directory` holds: the settings of its first
- * `.vbproj` (see firstVbProjectFile), or null when it has none. A project
- * file that can't be read as text is still the directory's project, with no
- * root namespace and no imports.
- */
-export function readVbProjectInfo(root: string, directory: string): VbProjectInfo | null {
-  const abs = path.join(root, directory);
-  const project = firstVbProjectFile(abs);
-  if (project === null) return null;
-  let text: string;
-  try {
-    text = readRegularFileSync(path.join(abs, project), 'utf8');
-  } catch {
-    return { root: [], imports: [] };
-  }
-  return vbProjectSettings(text, project);
-}
 
 /** The project `dir` holds (see readVbProjectInfo), read once a resolution pass. */
 function projectAt(dir: string, context: ResolutionContext): VbProjectInfo | null {
@@ -653,7 +625,7 @@ function projectAt(dir: string, context: ResolutionContext): VbProjectInfo | nul
   if (!memo) VB_PROJECT_INFO.set(context, (memo = new Map()));
   let info = memo.get(dir);
   if (info === undefined) {
-    info = context.readVbProjectInfo ? context.readVbProjectInfo(dir) : readVbProjectInfo(context.getProjectRoot(), dir);
+    info = context.readVbProjectInfo(dir);
     memo.set(dir, info);
   }
   return info;

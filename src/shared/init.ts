@@ -2,8 +2,6 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseConnection } from '../db';
 import { backupDatabase, canBackupDatabase, createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
-import { QueryBuilder } from '../db/queries';
-import { ReferenceResolver } from '../resolution';
 import { getCodeGraphDir, isCodeGraphDataDir, makeGitignoreLocalOnly } from '../directory';
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
@@ -69,21 +67,11 @@ interface PreparedOverlay {
   replay: boolean;
 }
 
-function verifyBaseWitnesses(root: string, base: string, manifest: BaseManifest, leased?: DatabaseConnection): void {
-  if (!manifest.resolutionInputs.length) return;
-  const connection = leased ?? DatabaseConnection.open(base, { readOnly: true });
-  try {
-    const resolver = new ReferenceResolver(root, new QueryBuilder(connection.getDb()));
-    for (const witness of manifest.resolutionInputs) {
-      if (resolver.replayInput(witness) !== witness.answer) {
-        const detail = witness.detail && witness.kind === 'package' ? ` (${witness.detail})` : '';
-        throw new SharedIndexError('needs-rebase', `Resolver input differs from the base: ${witness.input || '.'}${detail}`);
-      }
-    }
-  } finally { if (!leased) connection.close(); }
+function verifyInputs(root: string, manifest: BaseManifest): void {
+  verifyReplayWitnesses(root, manifest.resolutionInputs);
 }
 
-function prepareOverlay(checkout: SharedCheckout, generation: string, base: string, leased?: DatabaseConnection): PreparedOverlay {
+function prepareOverlay(checkout: SharedCheckout, generation: string, base: string): PreparedOverlay {
   const manifest = readManifest(checkout.repoDir, generation);
   if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
   ownedEntry(base);
@@ -95,7 +83,7 @@ function prepareOverlay(checkout: SharedCheckout, generation: string, base: stri
   const differences = delta.added.length + delta.changed.length + delta.deleted.length;
   const replay = differences > 0 || delta.nonIndexed.length > 0;
   if (!replay) {
-    verifyBaseWitnesses(checkout.root, base, manifest, leased);
+    verifyInputs(checkout.root, manifest);
   } else {
     // A changed file link can import bytes from Git internals or a host path
     // that an independent checkout cannot validate as part of its source tree.
@@ -238,7 +226,7 @@ async function publishOverlay(
           stop();
           verifyPublicationInputs(checkout.root, delta, replayPaths);
           patch.validate(db);
-          verifyReplayWitnesses(checkout.root, db, witnesses, patch.queries?.(db));
+          verifyReplayWitnesses(checkout.root, witnesses);
         }, { immediate: true })();
       } finally { db.close(); }
       clearRefusalMarker(overlay);
@@ -278,10 +266,10 @@ async function publishOverlay(
       try {
         attachBase(candidate, base);
         publication?.validate(candidate);
-        verifyReplayWitnesses(checkout.root, candidate, witnesses, publication?.queries?.(candidate));
+        verifyReplayWitnesses(checkout.root, witnesses);
       } finally { candidate.close(); }
     } else {
-      verifyBaseWitnesses(checkout.root, base, manifest);
+      verifyInputs(checkout.root, manifest);
     }
     if (publishWal) {
       const { db } = createDatabase(stagedDb);
@@ -408,7 +396,7 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
   const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
   try {
     try {
-      const prepared = prepareOverlay(checkout, generation, base, connection);
+      const prepared = prepareOverlay(checkout, generation, base);
       const db = connection.getDb();
       const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
         .get(SHARED_HAS_DELTA_KEY) !== undefined;

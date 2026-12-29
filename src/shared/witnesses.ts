@@ -2,81 +2,92 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getCodeGraphDir } from '../directory';
-import { readRegularFileSync, MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
+import type { DerivedInput, InputOperation, InputRecorder, InputWitness } from '../resolution/input-reader';
+import type { InputFile, admitSourceReads } from './snapshot';
 
+export type { InputWitness } from '../resolution/input-reader';
 export const RECORD_SHARED_INPUTS = 'CODEGRAPH_RECORD_SHARED_INPUTS';
-const SNAPSHOT_PATHS = 'sealed-input-paths.json';
+const SNAPSHOT_INPUTS = 'sealed-inputs.json';
 const OBSERVATIONS = 'resolution-inputs.jsonl';
+const DERIVED_NAMES = {
+  'csharp-project-usings': true,
+  'vb-project-info': true,
+  'workspace-fingerprint': true,
+  'cargo-aliases': true,
+  'package-location': true,
+  'cpp-include-dirs': true,
+} satisfies Record<DerivedInput, true>;
 
-const SELECTORS = {
-  exists: [''],
-  text: ['utf8', 'latin1', 'disk'],
-  contains: null,
-  directories: [''],
-  'csharp-project-files': [''],
-  package: null,
-  aliases: ['', 'nearest'],
-  'alias-path': ['entry', 'file'],
-  bytes: [''],
-  'cpp-includes': [''],
-  'php-include': null,
-  'go-module': [''],
-  workspace: [''],
-} as const;
-type ProbeKind = keyof typeof SELECTORS;
-type Detail<K extends ProbeKind> = (typeof SELECTORS)[K] extends readonly (infer Mode)[] ? Mode : string;
-type Answer = string | (() => string);
-export type InputWitness = {
-  [K in ProbeKind]: { kind: K; input: string; detail: Detail<K>; answer: string };
-}[ProbeKind];
-export type InputRecorder = (...args: {
-  [K in ProbeKind]: [kind: K, input: string, detail: Detail<K>, answer: Answer];
-}[ProbeKind]) => void;
-export type AliasMode = Detail<'aliases'>;
-
+/** Existing reference receipts use their own encoding and are independent of the input witness format. */
 export function digestText(text: string | null): string {
   return text === null ? 'absent' : createHash('sha256').update(text).digest('hex');
 }
 
-export function prepareInputRecording(directory: string, paths: string[]): void {
-  fs.writeFileSync(path.join(directory, SNAPSHOT_PATHS), JSON.stringify(paths), { flag: 'wx', mode: 0o600 });
+export function prepareInputRecording(directory: string, inputs: readonly InputFile[]): void {
+  fs.writeFileSync(path.join(directory, SNAPSHOT_INPUTS), JSON.stringify(inputs), { flag: 'wx', mode: 0o600 });
   fs.writeFileSync(path.join(directory, OBSERVATIONS), '', { flag: 'wx', mode: 0o600 });
 }
 
-export function openInputRecorder(root: string): InputRecorder | undefined {
+export function inputOperationKey(op: InputOperation): string {
+  const identity = [op.op, op.path, op.profile];
+  switch (op.op) {
+    case 'readText': return JSON.stringify([...identity, op.maxBytes]);
+    case 'kind': return JSON.stringify(identity);
+    case 'list': return JSON.stringify([...identity, op.entries, op.skip, op.dot]);
+    case 'derived': return JSON.stringify([...identity, op.name, 'packageName' in op ? op.packageName : undefined]);
+  }
+}
+
+export function openInputRecording(root: string, admit: typeof admitSourceReads) {
   if (process.env[RECORD_SHARED_INPUTS] !== '1') return undefined;
   const directory = getCodeGraphDir(root);
   if (!path.basename(directory).startsWith('.codegraph-build-')) throw new Error('Resolver input recording requires a private base build');
-  const sealed = new Set<string>(JSON.parse(fs.readFileSync(path.join(directory, SNAPSHOT_PATHS), 'utf8')));
+  const inputs: InputFile[] = JSON.parse(fs.readFileSync(path.join(directory, SNAPSHOT_INPUTS), 'utf8'));
+  const verify = admit(root, inputs);
   const log = path.join(directory, OBSERVATIONS);
   const seen = new Map<string, string>();
-  return (kind, input, detail, answer) => {
-    if ((kind === 'exists' || kind === 'text' || kind === 'contains') &&
-      sealed.has(path.relative(root, kind === 'exists' ? path.resolve(root, input) : path.join(root, input)))) return;
-    const key = JSON.stringify([kind, input, detail]);
-    const result = typeof answer === 'function' ? answer() : answer;
-    if (seen.get(key) === result) return;
-    seen.set(key, result);
-    // Workers inherit the recording mode. Each observation is one append to
-    // a file that only this build owns, not an overlay or a published base.
+  function append(record: unknown): void {
+    // Each worker has its own recorder. A single append keeps each observation together.
     const fd = fs.openSync(log, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW);
-    try { fs.writeFileSync(fd, JSON.stringify({ kind, input, detail, answer: result }) + '\n'); }
+    try { fs.writeFileSync(fd, JSON.stringify(record) + '\n'); }
     finally { fs.closeSync(fd); }
+  }
+  const record: InputRecorder = witness => {
+    const key = inputOperationKey(witness.op);
+    if (seen.get(key) === witness.digest) return;
+    seen.set(key, witness.digest);
+    append(witness);
   };
+  const verifyText = (file: string, bytes: Buffer | null): boolean => {
+    if (bytes === null) return false;
+    try { return verify(file, bytes); }
+    catch (error) {
+      // Some resolver consumers intentionally ignore errors. Keep the verification failure.
+      append({ changed: file });
+      throw error;
+    }
+  };
+  return { record, verifyText };
 }
 
 export function isInputWitness(value: unknown): value is InputWitness {
-  if (value === null || typeof value !== 'object' ||
-    !('kind' in value) || !isProbeKind(value.kind) ||
-    !('input' in value) || typeof value.input !== 'string' ||
-    !('detail' in value) || typeof value.detail !== 'string' ||
-    !('answer' in value) || typeof value.answer !== 'string') return false;
-  const allowed: readonly string[] | null = SELECTORS[value.kind];
-  return allowed === null || allowed.includes(value.detail);
-}
-
-function isProbeKind(value: unknown): value is ProbeKind {
-  return typeof value === 'string' && Object.hasOwn(SELECTORS, value);
+  if (value === null || typeof value !== 'object' || !('op' in value) || !('digest' in value) ||
+      typeof value.digest !== 'string' || !/^[0-9a-f]{64}$/.test(value.digest)) return false;
+  const op = value.op;
+  if (op === null || typeof op !== 'object' || !('path' in op) || typeof op.path !== 'string' ||
+      !('profile' in op) || (op.profile !== 'resolver' && op.profile !== 'detection') || !('op' in op)) return false;
+  switch (op.op) {
+    case 'readText': return !('maxBytes' in op) || (Number.isSafeInteger(op.maxBytes) && (op.maxBytes as number) >= 0);
+    case 'kind': return true;
+    case 'list': return 'entries' in op && (op.entries === 'directory' || op.entries === 'file' || op.entries === 'any') &&
+      (!('dot' in op) || typeof op.dot === 'boolean') &&
+      (!('skip' in op) || (Array.isArray(op.skip) && op.skip.every(name => typeof name === 'string')));
+    case 'derived': return 'name' in op && typeof op.name === 'string' && Object.hasOwn(DERIVED_NAMES, op.name) &&
+      (op.name === 'package-location'
+        ? 'packageName' in op && typeof op.packageName === 'string' && /^(?:@[A-Za-z0-9][\w.~-]*\/)?[A-Za-z0-9][\w.~-]*$/.test(op.packageName)
+        : !('packageName' in op));
+    default: return false;
+  }
 }
 
 export function readInputRecording(directory: string): InputWitness[] {
@@ -85,15 +96,20 @@ export function readInputRecording(directory: string): InputWitness[] {
   for (const line of text.split('\n')) {
     if (!line) continue;
     const record: unknown = JSON.parse(line);
-    if (!isInputWitness(record)) throw new Error('Malformed resolver input observation');
-    const key = JSON.stringify([record.kind, record.input, record.detail]);
+    if (!isInputWitness(record)) {
+      if (record && typeof record === 'object' && 'changed' in record) {
+        throw new Error(`Resolver input changed during the base build: ${record.changed}`);
+      }
+      throw new Error('Malformed resolver input observation');
+    }
+    const key = inputOperationKey(record.op);
     const previous = inputs.get(key);
-    if (previous && previous.answer !== record.answer) {
-      throw new Error(`Resolver input changed during the base build: ${record.input}`);
+    if (previous && previous.digest !== record.digest) {
+      throw new Error(`Resolver input changed during the base build: ${record.op.path}`);
     }
     inputs.set(key, record);
   }
-  return [...inputs.keys()].sort().map((key) => inputs.get(key)!);
+  return [...inputs.keys()].sort().map(key => inputs.get(key)!);
 }
 
 type ReadKind = 'text' | 'directory' | 'exists';
@@ -120,26 +136,25 @@ export class ReplayInputChecks {
     if (config) {
       const barrier = JSON.parse(config) as ReadBarrier;
       if (!['text', 'directory', 'exists'].includes(barrier.kind) || typeof barrier.path !== 'string' ||
-          ![barrier.before, barrier.resume, barrier.after, barrier.finish].every((file) => typeof file === 'string' && path.isAbsolute(file))) {
+          ![barrier.before, barrier.resume, barrier.after, barrier.finish].every(file => typeof file === 'string' && path.isAbsolute(file))) {
         throw new Error('Invalid CODEGRAPH_SHARED_READ_BARRIER');
       }
       this.barrier = barrier;
     }
   }
 
-  record: InputRecorder = (kind, input, detail, answer) => {
-    if ((kind === 'text' || kind === 'contains') && this.verifiedSizes.has(input)) return;
-    const key = JSON.stringify([kind, input, detail]);
-    const result = typeof answer === 'function' ? answer() : answer;
+  record: InputRecorder = witness => {
+    const key = inputOperationKey(witness.op);
     const previous = this.observations.get(key);
-    if (previous?.answer === result) return;
-    if (previous) this.changed ??= input;
-    this.observations.set(key, { kind, input, detail, answer: result } as InputWitness);
+    if (previous?.digest === witness.digest) return;
+    if (previous) this.changed ??= witness.op.path;
+    this.observations.set(key, witness);
   };
 
-  probe<T>(kind: ReadKind, input: string, read: () => T): T {
+  probe = <T>(op: InputOperation, read: () => T): T => {
+    const kind = op.op === 'readText' ? 'text' : op.op === 'list' ? 'directory' : op.op === 'kind' ? 'exists' : undefined;
     const barrier = this.barrier;
-    if (!barrier || barrier.kind !== kind || barrier.path !== input) return read();
+    if (!barrier || barrier.kind !== kind || path.resolve(this.root, barrier.path) !== path.resolve(this.root, op.path)) return read();
     this.barrier = undefined;
     const wait = (gate: string) => {
       const until = performance.now() + 30_000;
@@ -151,51 +166,30 @@ export class ReplayInputChecks {
     };
     fs.writeFileSync(barrier.before, '', { flag: 'wx' });
     wait(barrier.resume);
-    try {
-      return read();
-    } finally {
+    try { return read(); }
+    finally {
       fs.writeFileSync(barrier.after, '', { flag: 'wx' });
       wait(barrier.finish);
     }
-  }
+  };
 
-  readText(file: string, mode: 'utf8' | 'latin1' | 'disk'): string | null {
-    const absolute = path.join(this.root, file);
-    let bytes: Buffer | null = null;
-    let skippedVerifiedSize = false;
-    try {
-      bytes = this.probe('text', file, () => {
-        if (mode === 'disk') return readRegularFileSync(absolute);
-        const fd = fs.openSync(absolute, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-        try {
-          const stats = fs.fstatSync(fd);
-          if (!stats.isFile()) return null;
-          if (stats.size > MAX_SOURCE_FILE_SIZE_BYTES) {
-            // The Go method witness can verify a file beyond the ordinary
-            // source limit. A bounded read can skip the same regular file.
-            skippedVerifiedSize = this.verifiedSizes.get(file) === stats.size;
-            return null;
-          }
-          return fs.readFileSync(fd);
-        } finally {
-          fs.closeSync(fd);
-        }
-      });
-    } finally {
-      if (bytes === null && !skippedVerifiedSize && this.verifiedSizes.has(file)) this.changed ??= file;
-    }
-    if (bytes !== null) this.check(file, bytes);
-    return bytes?.toString(mode === 'latin1' ? 'latin1' : 'utf8') ?? null;
-  }
+  verifyText = (file: string, bytes: Buffer | null, size?: number): boolean => {
+    if (bytes !== null) return this.check(file, bytes);
+    const verifiedSize = this.verifiedSizes.get(file);
+    if (verifiedSize === undefined) return false;
+    if (size !== verifiedSize) this.changed ??= file;
+    return true;
+  };
 
-  check(file: string, bytes: Buffer): void {
+  check(file: string, bytes: Buffer): boolean {
     try {
-      if (this.verifyBytes(file, bytes)) this.verifiedSizes.set(file, bytes.length);
-      else this.record('bytes', file, '', () => createHash('sha256').update(bytes).digest('hex'));
+      if (!this.verifyBytes(file, bytes)) return false;
+      this.verifiedSizes.set(file, bytes.length);
+      return true;
     } catch {
-      // Framework and synthesis passes may catch read failures and move on.
-      // Remember the violation even if the pass considers the input optional.
+      // The caller may treat the read as optional. Verification may not.
       this.changed ??= file;
+      return false;
     }
   }
 

@@ -5,9 +5,7 @@
  */
 
 import { importsBoundTo } from './import-lookup';
-import * as fs from 'fs';
 import * as path from 'path';
-import { readRegularFileSync } from '../file-limits';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
@@ -9066,32 +9064,6 @@ function csharpStaticUsings(file: string, context: ResolutionContext): Set<strin
   return owners;
 }
 
-export function csharpProjectFileNames(directory: string): string[] {
-  try { return fs.readdirSync(directory).filter(entry => /\.(?:csproj|props)$/i.test(entry)); }
-  catch { return []; }
-}
-
-/**
- * The `.csproj` and `.props` files directly in project-relative `directory`
- * that read as text, as `[name, text]` in directory order. `list` names them
- * and `read` reads one by its project-relative path; both are the disk's
- * unless given.
- */
-export function readCSharpProjectFiles(
-  root: string,
-  directory: string,
-  list: (directory: string) => string[] = (dir) => csharpProjectFileNames(path.join(root, dir)),
-  read: (relative: string) => string | null = (relative) => {
-    try { return readRegularFileSync(path.join(root, relative), 'utf8'); } catch { return null; }
-  },
-): Array<[name: string, text: string]> {
-  const files: Array<[name: string, text: string]> = [];
-  for (const entry of list(directory)) {
-    const text = read(path.join(directory, entry));
-    if (text !== null) files.push([entry, text]);
-  }
-  return files;
-}
 
 /**
  * What C# resolution reads from one project or props file: the types of its
@@ -9107,9 +9079,6 @@ export function csharpProjectSettings(text: string): { staticUsings: string[]; u
   };
 }
 
-function csharpProjectFiles(directory: string, context: ResolutionContext): Array<[name: string, text: string]> {
-  return context.readCSharpProjectFiles?.(directory) ?? readCSharpProjectFiles(context.getProjectRoot(), directory);
-}
 
 /** Static usings that apply to every file under `dir`: project files on the way up, and every `global using static`. */
 function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo: Map<string, Set<string>>): Set<string> {
@@ -9128,9 +9097,7 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
   } else {
     owners = new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
   }
-  for (const [, text] of csharpProjectFiles(dir, context)) {
-    for (const owner of csharpProjectSettings(text).staticUsings) owners.add(owner);
-  }
+  for (const owner of context.readCSharpProjectFiles(dir).staticUsings) owners.add(owner);
   memo.set(key, owners);
   return owners;
 }
@@ -9181,17 +9148,15 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
   const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
   const usings = new Set<string>(parent?.usings ?? []);
   let project = parent?.project ?? false;
-  for (const [entry, text] of csharpProjectFiles(dir, context)) {
-    if (/\.csproj$/i.test(entry) && !project) {
-      project = true;
-      for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
-    }
-    const settings = csharpProjectSettings(text);
-    for (const u of settings.usings) usings.add(u);
-    // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
-    if (settings.implicitUsings) {
-      for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
-    }
+  const settings = context.readCSharpProjectFiles(dir);
+  if (settings.project && !project) {
+    project = true;
+    for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
+  }
+  for (const u of settings.usings) usings.add(u);
+  // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
+  if (settings.implicitUsings) {
+    for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
   }
   const result = { usings, project };
   memo.set(key, result);
@@ -32461,15 +32426,8 @@ function goUnreadFileMethods(filePath: string, context: ResolutionContext): Set<
   if (!memo) GO_UNREAD_METHODS.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
   if (hit !== undefined) return hit;
-  let methods: Set<string> | null = null;
-  try {
-    const abs = path.join(context.getProjectRoot(), filePath);
-    if (fs.statSync(abs).size <= GO_UNREAD_SCAN_BYTES) {
-      methods = goUnreadDeclarations(fs.readFileSync(abs, 'utf8'));
-    }
-  } catch {
-    methods = null;
-  }
+  const text = context.input.readText(filePath, { maxBytes: GO_UNREAD_SCAN_BYTES });
+  const methods = text === null ? null : goUnreadDeclarations(text);
   memo.set(filePath, methods);
   return methods;
 }

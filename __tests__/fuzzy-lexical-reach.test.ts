@@ -13,6 +13,7 @@ import { CodeGraph } from '../src';
 import { matchFuzzy } from '../src/resolution/name-matcher';
 import type { Node } from '../src/types';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 describe('fuzzy matching respects lexical reachability of nested functions', () => {
   let tempDir: string;
@@ -108,8 +109,7 @@ describe('fuzzy reachability rejects a unique guess but never manufactures one',
       getNodesByLowerName: (name: string) => nodes.filter((n) => n.name.toLowerCase() === name),
       getNodesByQualifiedName: (qn: string) => [container].filter((n) => n.qualifiedName === qn),
       getNodesByKind: () => [],
-      fileExists: () => false,
-      readFile: () => null,
+      ...testContextReads(),
       getFileLines: () => [],
       getProjectRoot: () => '',
       getAllFiles: () => [],

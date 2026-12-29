@@ -450,6 +450,14 @@ export function loadWebRoot(rootDir: string): string | null {
   return loadParsedConfig(rootDir).webRoot;
 }
 
+/** Read the PHP setting from the same text the resolver recorded. */
+export function webRootFromText(text: string | null, file: string): string | null {
+  if (text === null) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { return null; }
+  return parsed && typeof parsed === 'object' ? extractWebRoot(parsed, file) : null;
+}
+
 /** Test/maintenance hook: forget cached config (e.g. after rewriting it in a test). */
 export function clearProjectConfigCache(): void {
   cache.clear();

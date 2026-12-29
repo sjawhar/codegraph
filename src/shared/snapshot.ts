@@ -162,6 +162,27 @@ export function snapshotFileDigest(root: string, file: string, indexed: boolean,
   return hashEntry(root, file, 'file', indexed, Buffer.allocUnsafe(SNAPSHOT_READ_SIZE), undefined, expectedSize);
 }
 
+export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
+  return verifySourceReads(root, new Map(inputs));
+}
+
+export function verifySourceReads(root: string, admitted: ReadonlyMap<string, string>) {
+  return (file: string, bytes: Buffer | null, indexed?: boolean, expectedSize?: number): boolean => {
+    const expected = admitted.get(file);
+    if (expected === undefined && indexed === undefined) return false;
+    const absolute = path.join(root, file);
+    const stat = fs.lstatSync(absolute);
+    const target = stat.isSymbolicLink() ? fs.readlinkSync(absolute, { encoding: 'buffer' }) : undefined;
+    const flags = indexed === undefined ? [true, false] : [indexed];
+    if (!flags.some((inScope) => expected === (bytes === null
+      ? snapshotFileDigest(root, file, inScope, expectedSize)
+      : digestSnapshotFile(bytes, inScope, target)))) {
+      throw new Error(`Source input changed before parsing or resolution: ${file}`);
+    }
+    return true;
+  };
+}
+
 function fileDigest(indexed: boolean, link?: Uint8Array): Hash {
   const digest = createHash('sha256').update(indexed ? 'indexed\0' : 'not-indexed\0');
   if (link !== undefined) digest.update('link\0').update(link).update('\0');

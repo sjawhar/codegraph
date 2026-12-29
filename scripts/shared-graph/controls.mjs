@@ -240,7 +240,7 @@ export async function runPublicControls(ctx) {
     });
     await resolverRace(ctx, shared, 'directory', 'crates', () => {
       const temp = join(root, 'crates', 'temporary-probe');
-      mkdirSync(temp);
+      setFile(root, 'crates/temporary-probe/Cargo.toml', '[package]\nname = "temporary_probe"\nversion = "0.1.0"\n');
       return () => rmSync(temp, { recursive: true });
     });
   }
@@ -322,7 +322,7 @@ export async function runPublicControls(ctx) {
 function checkInstalledInputRefusal(ctx, target, git, generation, commit) {
   const { cli, run } = ctx;
   const installed = 'node_modules/fixture-tokenlib';
-  const reason = 'Resolver input differs from the base: src/installed-import.ts (fixture-tokenlib)';
+  const reason = 'input derived src/installed-import.ts';
   run(cli, initArgs, target);
   const query = queries('oldMarker');
   assert(hit(run(cli, query, target), 'oldMarker', 'src/marker.ts'), 'UNKNOWN: refusal control could not read the initial overlay');
@@ -455,8 +455,12 @@ async function resolverRace(ctx, target, kind, path, mutate) {
     throw error;
   }
   const result = await child.result;
-  assert(result.status !== 0 && `${result.stdout}${result.stderr}`.includes('Resolver input changed during replay'),
-    `c-r2 resolver ${kind} did not report rejection of the changed observation`);
+  const detail = kind === 'directory' ? 'derived .' : `${kind === 'exists' ? 'kind' : 'readText'} ${path}`;
+  const changedPath = kind === 'directory' ? '.' : path;
+  const output = `${result.stdout}${result.stderr}`;
+  assert(result.status !== 0 && (output.includes(`Resolver input changed during replay: ${changedPath}`) ||
+    output.includes(`needs-rebase: input ${detail}`)),
+    `c-r2 resolver ${kind} did not report rejection of the changed observation: ${output}`);
   rmSync(trigger);
   ctx.run(ctx.cli, ['sync'], target);
 }

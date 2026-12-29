@@ -5,7 +5,7 @@
  */
 
 import * as crypto from 'crypto';
-import * as fs from 'fs';
+import { createInputReader, readAbsoluteInputKind, type InputReader } from './input-reader';
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
@@ -21,7 +21,7 @@ import { ambientModuleDeclares, declaringFileAnswers, findAmbientModuleExport, f
 import { isTestFile } from '../search/query-utils';
 import { moduleReferenceKeys, moduleTail } from '../db/reference-tail';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
-import { loadWebRoot } from '../project-config';
+import { PROJECT_CONFIG_FILENAME, webRootFromText } from '../project-config';
 import { underWebRoot } from './php-web-root';
 import {
   resolveMethodOnType,
@@ -2151,18 +2151,19 @@ export const CPP_COMPILE_DB_FILES = [
  * Returns null if no compilation database is found (so the heuristic
  * fallback can run). Returns an array (possibly empty) otherwise.
  */
-export function loadCppIncludeDirsFromCompileDB(projectRoot: string): string[] | null {
+export function loadCppIncludeDirsFromCompileDB(projectRoot: string, input = createInputReader(projectRoot)): string[] | null {
   for (const file of CPP_COMPILE_DB_FILES) {
     const dbPath = path.join(projectRoot, file);
-    if (fs.statSync(dbPath, { throwIfNoEntry: false })?.isFile()) return readCompileDbIncludeDirs(dbPath, projectRoot);
+    if (input.kind(dbPath) === 'file') return readCompileDbIncludeDirs(dbPath, projectRoot, input);
   }
   return null;
 }
 
 /** The include directories the compilation database at `dbPath` names; null when it can't be read. */
-export function readCompileDbIncludeDirs(dbPath: string, projectRoot: string): string[] | null {
+export function readCompileDbIncludeDirs(dbPath: string, projectRoot: string, input: InputReader = createInputReader(projectRoot)): string[] | null {
   try {
-    const content = fs.readFileSync(dbPath, 'utf-8');
+    const content = input.readText(dbPath);
+    if (content === null) return null;
     const entries = JSON.parse(content) as Array<{
       directory: string;
       command?: string;
@@ -2248,32 +2249,16 @@ function shlexSplit(cmd: string): string[] {
  * Heuristic include directory discovery when no compile_commands.json exists.
  * Checks common convention directories and scans top-level dirs for headers.
  */
-export function loadCppIncludeDirsHeuristic(projectRoot: string): string[] {
+export function loadCppIncludeDirsHeuristic(projectRoot: string, input = createInputReader(projectRoot)): string[] {
   const dirs: string[] = [];
   const conventionDirs = ['include', 'src', 'lib', 'api', 'inc'];
 
-  try {
-    const entries = fs.readdirSync(projectRoot, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const name = entry.name;
-      // Convention directories
-      if (conventionDirs.includes(name.toLowerCase())) {
-        dirs.push(name);
-        continue;
-      }
-      // Any top-level directory containing .h or .hpp files
-      try {
-        const subFiles = fs.readdirSync(path.join(projectRoot, name));
-        if (subFiles.some(f => /\.(h|hpp|hxx|hh)$/i.test(f))) {
-          dirs.push(name);
-        }
-      } catch {
-        // ignore permission errors
-      }
+  for (const name of input.list(projectRoot, { entries: 'directory' })) {
+    // Convention directories, or any top-level directory containing a header.
+    if (conventionDirs.includes(name.toLowerCase()) ||
+        input.list(path.join(projectRoot, name), { entries: 'any' }).some(f => /\.(h|hpp|hxx|hh)$/i.test(f))) {
+      dirs.push(name);
     }
-  } catch {
-    // ignore
   }
 
   return dirs;
@@ -2392,7 +2377,8 @@ export function resolvePhpIncludePath(
   // not the public/config.php PHP loads, so with neither it links nothing.
   // Loaded exactly as written, like `./x`, and never outside the project.
   if (includePath.startsWith(`${PHP_DOCUMENT_ROOT}/`)) {
-    const webRoot = context.getPhpWebRoot ? context.getPhpWebRoot(fromFile) : loadWebRoot(projectRoot);
+    const webRoot = context.getPhpWebRoot ? context.getPhpWebRoot(fromFile)
+      : webRootFromText(context.input.readText(PROJECT_CONFIG_FILENAME), path.join(projectRoot, PROJECT_CONFIG_FILENAME));
     if (webRoot === null) return null;
     const target = underWebRoot(webRoot, includePath.slice(PHP_DOCUMENT_ROOT.length + 1));
     return target !== null && context.fileExists(target) ? target : null;
@@ -2400,14 +2386,20 @@ export function resolvePhpIncludePath(
   const fromDir = path.dirname(path.join(projectRoot, fromFile));
   const basePath = path.resolve(fromDir, includePath);
   const relativePath = path.relative(projectRoot, basePath).replace(/\\/g, '/');
-  if (context.fileExists(relativePath)) return relativePath;
+  const absolute = path.isAbsolute(includePath);
+  const exists = (extension: string) => {
+    // The literal can enter or leave the checkout when replayed at a different root.
+    if (absolute) readAbsoluteInputKind(context.input, basePath + extension);
+    return context.fileExists(relativePath + extension);
+  };
+  if (exists('')) return relativePath;
   // A path anchored to the file's own directory (`./x`, `../x`, as the
   // extractor writes `__DIR__ . '/x'`) is loaded exactly as written: PHP adds
   // no extension, so `__DIR__ . '/settings.local'` is never settings.local.php.
   if (includePath.startsWith('./') || includePath.startsWith('../')) return null;
   // The literal may omit the .php extension (e.g. include "config").
   for (const ext of EXTENSION_RESOLUTION.php ?? []) {
-    if (context.fileExists(relativePath + ext)) return relativePath + ext;
+    if (exists(ext)) return relativePath + ext;
   }
   return null;
 }
@@ -3771,9 +3763,6 @@ export function resolveViaImport(
   // includes; symbol references fall through to the namespace resolution.
   if (isPhpIncludePathRef(ref)) {
     const resolvedPath = resolvePhpIncludePath(ref.referenceName, ref.filePath, context);
-    if (path.isAbsolute(ref.referenceName)) {
-      context.observeAbsolutePhpInclude?.(ref.filePath, ref.referenceName, resolvedPath);
-    }
     if (resolvedPath) {
       const basename = resolvedPath.split('/').pop()!;
       const fileNode = context

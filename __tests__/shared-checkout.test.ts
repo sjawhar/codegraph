@@ -308,7 +308,7 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     const overlayName = fs.readdirSync(indexDir).find(name => /^overlay-.*\.db$/.test(name));
     expect(overlayName).toBeDefined();
     const overlay = path.join(indexDir, overlayName!);
-    const reason = 'needs-rebase: Resolver input differs from the base: caller.ts (tokenlib)';
+    const reason = 'needs-rebase: input derived caller.ts';
     const { db: reader } = createDatabase(overlay, { readOnly: true });
     try {
       reader.exec('BEGIN');

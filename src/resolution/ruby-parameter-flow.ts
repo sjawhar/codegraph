@@ -6,10 +6,9 @@
  * of value that say their class exactly.
  */
 
-import * as path from 'path';
 import type { Node } from '../types';
 import type { Abstention, FlowMethod, FlowParameter, FlowSignature, FlowSite, FlowValue, FollowParameter, ParameterFlowAdapter, ParameterFlowLanguage } from './parameter-flow';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { rubyAncestry, rubyClassMethodOf, rubyConstantQn, rubyMethodsOf } from './name-matcher';
 import { ivarClass } from './ruby-constant-paths';
 import { createYielder } from './cooperative-yield';
@@ -432,7 +431,6 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
   language: 'ruby',
 
   adapter(context, methods): ParameterFlowAdapter<RubySignature> {
-    const root = context.getProjectRoot();
     const texts = new Map<string, string>();
     const sources = new Map<string, SourceLines>();
     const signatures = new Map<string, RubySignature | null>();
@@ -441,20 +439,13 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
     const selfMemo = new Map<string, boolean>();
     const usedElsewhere = new Map<string, RegExp>();
 
-    /** A file's text; nothing for one extraction wouldn't take, or that can't be read. */
-    const readText = (file: string): string => {
-      try {
-        const text = readSourceText(path.join(root, file)) ?? '';
-        // It can have grown since the check.
-        return text.length > MAX_SOURCE_FILE_SIZE_BYTES ? '' : text;
-      } catch {
-        return '';
-      }
-    };
     /** Each file is read once in a pass, whoever asks: on Windows an open costs more than what follows it. */
     const textOf = (file: string): string => {
       let text = texts.get(file);
-      if (text === undefined) texts.set(file, (text = readText(file)));
+      if (text === undefined) {
+        text = context.input.readText(file, { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES }) ?? '';
+        texts.set(file, text);
+      }
       return text;
     };
     const linesOf = (file: string): SourceLines => {
