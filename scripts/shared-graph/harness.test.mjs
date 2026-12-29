@@ -470,6 +470,42 @@ with open(sys.argv[1], 'r+b') as f:
   });
 }
 
+test('c-r3 allows a read-only remap after downgrading its writable neighbor',
+  { skip: process.platform !== 'linux' }, t => {
+    const { scratch, target, meter } = processIOFixture(t);
+    const state = join(scratch, '.codegraph');
+    mkdirSync(state);
+    const shm = join(state, 'codegraph.db-shm');
+    const database = join(state, 'codegraph.db');
+    writeFileSync(shm, Buffer.alloc(32768));
+    writeFileSync(database, Buffer.alloc(3 * 32768, 42));
+    const writer = `
+import ctypes, mmap, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = libc.mremap.restype = ctypes.c_void_p
+libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long)
+libc.munmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+libc.mprotect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+libc.mremap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int)
+failed = ctypes.c_void_p(-1).value
+page, shm_size = mmap.PAGESIZE, 32768
+shared_fixed = mmap.MAP_SHARED | 0x10
+with open(sys.argv[1], 'r+b') as shm, open(sys.argv[2], 'rb') as db:
+    start = libc.mmap(None, shm_size + 3 * page, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
+    assert start != failed
+    addr = start + shm_size
+    assert libc.mmap(start, shm_size, mmap.PROT_READ | mmap.PROT_WRITE, shared_fixed, shm.fileno(), 0) == start
+    assert libc.mmap(addr, 2 * page, mmap.PROT_READ, shared_fixed, db.fileno(), 0) == addr
+    assert libc.mprotect(addr - page, 2 * page, mmap.PROT_READ) == 0
+    assert libc.munmap(addr + 2 * page, page) == 0
+    grown = libc.mremap(addr, 2 * page, 3 * page, 1)
+    assert grown != failed
+    assert ctypes.c_ubyte.from_address(grown + 2 * page).value == 42
+`;
+    const result = meter.measure('neighbor-downgrade', 'python3', ['-I', '-c', writer, shm, database], target);
+    assert.equal(result.writes, result.wchar + 32768n);
+  });
+
 test('c-r3 ignores a writable upgrade after a shared file range is unmapped and reused',
   { skip: process.platform !== 'linux' }, t => {
     const { scratch, target, meter } = processIOFixture(t);

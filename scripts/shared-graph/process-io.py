@@ -315,12 +315,12 @@ class AddressSpace:
         self.ranges = list(ranges)
         self.pending = []
 
-    def remove(self, span):
+    def remove(self, span, *, writable_only=False):
         lo, hi = span
         remaining, removed = [], []
         for entry in self.ranges:
             start, end = entry.span
-            if not overlaps(entry.span, span):
+            if (writable_only and not entry.writable) or not overlaps(entry.span, span):
                 remaining.append(entry)
                 continue
             removed.append(replace(entry, span=(max(start, lo), min(end, hi))))
@@ -410,7 +410,7 @@ def audit_mappings(timeline, state, meter):
                 if any(not entry.writable for entry in live):
                     raise UnknownMeasurement('unclassified writable shared file mapping in strace (see private trace)')
             elif any(entry.writable for entry in live):
-                affected = space.remove(span)
+                affected = space.remove(span, writable_only=True)
                 space.ranges.extend(replace(entry, writable=False) for entry in affected)
         elif call == 'mremap':
             new_length, flags, *fixed = extra
