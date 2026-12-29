@@ -29,6 +29,7 @@ const input = `gs://theorem-build-io/in/infra/${run}`;
 const output = `gs://theorem-build-io/out/infra/${run}/${target}-${mode}`;
 const [a, b] = pins[target];
 const legacy = target === 'agent-infra' && mode === 'graph';
+const privateSample = target === 'agent-infra' && mode === 'performance';
 const build = pod.spec.containers.find(({ name }) => name === 'build');
 assert.deepEqual(build.command, ['/bin/bash', '-c']);
 build.args = [`set -euo pipefail
@@ -42,12 +43,13 @@ for archive in "\${archives[@]}"; do gcloud storage cp '${input}/'"$archive" .; 
 printf '%s  %s\\n' '${archiveSha256}' codegraph-linux-x64.tar.gz | sha256sum -c -
 for archive in "\${archives[@]}"; do tar -xzf "$archive"; done
 ${mode === 'graph' ? `gcloud storage cp '${input}/${target}.scenario.json' ./scenario.json` : ''}
+${privateSample ? `umask 077\n gcloud storage cp '${input}/agent-infra.edits-v1.json' ./agent-infra.edits-v1.json` : ''}
 status=0
 ./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\
   --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results \\
   --fixture full --repo '${target}.git' --from '${a}' --to '${b}' \\
   --stock-cli ./stock-1.6.7/bin/codegraph \\
-  ${mode === 'graph' ? `--part graph --scenario ./scenario.json${legacy ? ' --legacy-cli ./stock-1.6.4/bin/codegraph' : ''}` : `--performance${mode === 'measure-first' ? ' --measure-first' : ''}`} \\
+  ${mode === 'graph' ? `--part graph --scenario ./scenario.json${legacy ? ' --legacy-cli ./stock-1.6.4/bin/codegraph' : ''}` : `--performance${mode === 'measure-first' ? ' --measure-first' : ''}${privateSample ? ' --edit-sample ./agent-infra.edits-v1.json' : ''}`} \\
   2>&1 | tee /scratch/results/run.log || status=$?
 printf 'Harness exit: %s\\n' "$status"
 gcloud storage cp /scratch/results/run.log '${output}/run.log'

@@ -1,7 +1,7 @@
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
 import { overlayBaseEdgeOrder } from './attachment';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
-import { DEPENDENCY_FILES, DEPENDENCY_SCHEDULE } from './replay-dependency-schedule';
+import { DEPENDENCY_FILES, readBaseDependencySchedule } from './replay-dependency-schedule';
 import type { AlignedReferenceSlot } from './replay-dependency-selection';
 import { baseRawRows, columns } from './replay-facts';
 import { EXTRACTION_RECEIPT, seedReplayExtraction } from './replay-extraction';
@@ -11,6 +11,7 @@ import { DEFERRED_PRODUCERS, type DeferredReferencePhase } from './resolution-pr
 
 export interface DependencyStage {
   select(previous: NonNullable<DependencyFeedPlan['previous']>, slots: readonly AlignedReferenceSlot[]): void;
+  afterBatch(batch: number): void;
   linked(): void;
   afterDeferred(phase: DeferredReferencePhase): void;
 }
@@ -66,7 +67,22 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
   db.exec(`ALTER TABLE main.edges RENAME TO ${DEPENDENCY_STAGE_EDGES}`);
   let linked = false;
   registerReplayFunction(db, 'dependency_linked', () => Number(linked));
-  const retainsDeferred = !!db.prepare(`SELECT 1 FROM base.${DEPENDENCY_SCHEDULE} WHERE version = 2`).get();
+  const schedule = readBaseDependencySchedule(db);
+  const retainsDeferred = schedule?.version === 2;
+  let completedBatches = 0;
+  if (schedule?.visibility) registerReplayFunction(db, 'dependency_completed_batches', () => completedBatches);
+  const newPrerequisites = schedule?.visibility ? `OR e.kind IN ('extends', 'implements')` : '';
+  // Only committed prerequisite batches are visible to the next exact window.
+  const priorPrerequisites = schedule?.visibility ? `OR e.kind IN ('extends', 'implements') AND CASE WHEN e.id < 0 THEN EXISTS (
+    SELECT 1 FROM base.resolution_edge_admission a INDEXED BY resolution_admission_edge
+    WHERE a.edge_id = -e.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted' AND a.phase = 'prerequisite'
+      AND a.batch < dependency_completed_batches()
+  ) ELSE EXISTS (
+    SELECT 1 FROM prior_overlay.resolution_edge_attempts a INDEXED BY resolution_attempts_identity
+    WHERE a.source = e.source AND a.target = e.target AND a.kind = e.kind
+      AND ifnull(a.line, -1) = ifnull(e.line, -1) AND ifnull(a.col, -1) = ifnull(e.col, -1)
+      AND a.phase = 'prerequisite' AND a.batch < dependency_completed_batches()
+  ) END` : '';
   let deferredStep = 0;
   if (retainsDeferred) registerReplayFunction(db, 'dependency_deferred_step', () => deferredStep);
   const pending = (phase: string) => `CASE ${phase} WHEN 'conformance' THEN 1 WHEN 'this-member' THEN 2 END
@@ -115,10 +131,10 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
       SELECT * FROM dependency_raw_edges WHERE NOT dependency_linked()
       UNION ALL SELECT coalesce(o.visible_id, e.id), ${edgeFields('e')}
       FROM main.${DEPENDENCY_STAGE_EDGES} e LEFT JOIN temp.dependency_linked_edge_ordinal o ON o.edge_id = e.id
-      WHERE dependency_linked()
+      WHERE dependency_linked() ${newPrerequisites}
       UNION ALL SELECT ${visibleId('e.id')}, ${edgeFields('e')}
       FROM dependency_old_edges e LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id
-      WHERE dependency_linked()
+      WHERE (dependency_linked() ${priorPrerequisites})
         AND NOT EXISTS (SELECT 1 FROM dependency_withdrawn_edge w WHERE w.id = e.id)
         ${deferEdge};
     CREATE TEMP TRIGGER dependency_insert_edge INSTEAD OF INSERT ON edges BEGIN
@@ -190,6 +206,9 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
           AND e.kind = c.kind AND e.line IS c.line AND e.col IS c.col
         LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = p.id`);
       linked = true;
+    },
+    afterBatch(batch) {
+      completedBatches = batch + 1;
     },
     afterDeferred(phase) {
       deferredStep = phase === 'conformance' ? 1 : 2;

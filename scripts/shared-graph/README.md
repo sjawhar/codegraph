@@ -126,20 +126,50 @@ Compare the two `main-15m` shared times in the two private
 the jobs may run on separate workers, so sum the measured durations rather
 than subtract their timestamps. Measure-first is not a c-r9 verdict.
 
-Remove `--measure-first` for `c-r9`. It runs five interleaved shared/stock
-pairs for 1, 10 and 30 edits, first against the current generation and then
-against a generation at the first-parent tip of 24 hours earlier. The chosen
-edits do not overlap changes between the two generations. Each old-generation
-trial checks that the checkout stays on its original generation despite having
-a newer base available. A separate current-generation case times one new edit
-after both indexes already hold the same 100 differences. The harness checks
-the indexed paths and content hashes after each pair. The shared median must
-be no higher than stock. In five separate pairs, the harness adds the measured
-stock median to each shared `sync`.
-The same median gate must reject those control runs. Add `--sync-generation newest`
-or `--sync-generation old-pinned` to split the two generations between jobs
-without changing the trials. Use the same worker and volume for both arms of
-each pair.
+Remove `--measure-first` for `c-r9`. The harness checks the fixed sample
+against the SHA-256 pinned in `samples/manifest.json`. Legion uses
+`samples/legion-edits-v1.json`. Stage the private Agent Infrastructure sample
+separately and pass `--edit-sample "$private_sample"`.
+
+The harness reverses each sampled pull request onto the pinned tree using its
+first parent's file bytes. It times five interleaved pairs per edit, resetting
+both indexes before each pair. Each timed graph is compared with a fresh
+full index of the edited tree. It reports both arms' medians over 150 runs
+and separately over the 50 runs in each size. The overall shared median must
+be at most the stock median. A second pass adds the observed stock median
+as a delay to each shared sync and requires the median check to reject it.
+
+The same sample runs on the 24-hour-old generation. The harness checks that
+the newest generation would give at least one of those edited trees more
+indexed differences and that the old checkout remains pinned to its original
+generation. The newest-generation job also times one edit after both indexes
+already hold 100 differences. Add `--sync-generation newest` or
+`--sync-generation old-pinned` to run the generations in separate jobs.
+Keep both arms of each pair on the same worker and volume.
+
+To prepare the sample from the fixed pull-request corpus, collect complete
+GitHub metadata and changed path lists for all merges ancestral to the pinned
+base. The preparation input is JSON with `repo`, `base`, `complete: true`
+and `pullRequests`. Each pull request has `number`, `mergedAt`,
+`changedFiles`, `merge` and `pullRequestPaths`. If GitHub truncates a large
+pull request's file list, use `pathsComplete: false` and include 31 or more
+paths that differ by content on the pinned base. Run preparation on the
+candidate's verified newest store in a build job.
+
+```sh
+"$bundle/node" scripts/test-shared-graph.mjs \
+  --cli "$bundle/bin/codegraph" --scratch "$scratch" \
+  --fixture full --repo "$local_clone" --from "$a" --to "$b" --performance \
+  --sealed-store "$sealed_store" --sealed-release-sha "$archive_sha256" \
+  --edit-sample-history "$history" --prepare-edit-sample "$selected_output"
+```
+
+Preparation reports selected counts and the output digest. It exits nonzero
+if any size has fewer than ten qualifying edits. The manifest has `version: 1`
+and `repositories`, keyed by normalized repository name. Each entry holds the
+repository's `base` and selected file's `sha256`. Include the manifest and
+Legion sample in the harness archive. Keep the Agent Infrastructure selection
+and all private preparation inputs in private staging.
 
 To keep base builds out of the timing container, restore the verified archives
 into separate private stores. Pass the pinned `--from` store as `--sealed-store`
@@ -152,13 +182,17 @@ store after the trial overlay has opened on the old generation.
 
 Reuse the predecessor `make-cluster-job.cjs` template and pipe its JSON through
 `cluster-job.cjs`. Stage `codegraph-linux-x64.tar.gz`, exact-head `harness.tgz`
-(the two harness script paths), and `TARGET.git.tgz` (a private bare clone with
-required history, named `TARGET.git` inside) into the private build bucket under
-`in/infra/6812-t2b-HEAD8`. Upload the verified stock archives as `stock-1.6.7.tgz`
-and, for Agent Infrastructure graph mode, `stock-1.6.4.tgz`; their top-level
-folders must be `stock-1.6.7` and `stock-1.6.4`. Stage `TARGET.scenario.json` for
-`graph` only. Verify each upstream archive against its release checksum before
-staging. Put no credentials in an archive, manifest or job argument.
+(the two harness script paths), and `TARGET.git.tgz` (a private bare clone
+named `TARGET.git` inside) into the private build bucket under
+`in/infra/6812-t2b-HEAD8`. The clone needs the pinned trees, merge history
+and first-parent blobs for the sample edits. A blobless clone alone cannot
+materialize the edits offline. Upload the verified stock archives as
+`stock-1.6.7.tgz` and, for Agent Infrastructure graph mode, `stock-1.6.4.tgz`.
+Their top-level folders must be `stock-1.6.7` and `stock-1.6.4`. Stage
+`TARGET.scenario.json` for `graph` only and `agent-infra.edits-v1.json` for
+Agent Infrastructure `performance` only. Verify each upstream archive against
+its release checksum before staging. Put no credentials in an archive,
+manifest or job argument.
 
 ```sh
 node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" \

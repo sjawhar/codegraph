@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { ioMeasurement } from './cgroup.mjs';
 import { checkOrigins, checkRowControls, comparePhaseSnapshots, compareRows } from './rows.mjs';
+import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
 import { fileDifferences, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
 import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs';
@@ -22,6 +23,7 @@ const stableStatus = status => Object.fromEntries(Object.entries(status).filter(
 export async function runHarness(deps) {
   const { run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples,
     checkPointPlans, compareCli, timeReads, branch } = deps;
+  const loadPerformanceSample = deps.loadPerformanceSample ?? loadEditSample;
   const { values: options } = parseArgs({ options: {
     cli: { type: 'string' }, dist: { type: 'string' }, scratch: { type: 'string' },
     fixture: { type: 'string', default: 'sparse' }, repo: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' },
@@ -30,6 +32,7 @@ export async function runHarness(deps) {
     part: { type: 'string', default: 'all' }, 'sealed-store': { type: 'string' }, 'measure-first': { type: 'boolean' },
     'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' },
     'sync-generation': { type: 'string' }, 'require-reuse': { type: 'boolean' },
+    'edit-sample': { type: 'string' }, 'edit-sample-history': { type: 'string' }, 'prepare-edit-sample': { type: 'string' },
   } });
   if (options.help) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
@@ -38,13 +41,24 @@ export async function runHarness(deps) {
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
-      + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned]\n'
+      + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned] [--edit-sample PRIVATE_JSON]\n'
+      + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance\n'
+      + '    --edit-sample-history MERGED_PRS_JSON --prepare-edit-sample OUTPUT --sealed-store DIR --sealed-release-sha SHA256\n'
       + '  Full graph and timing checks can reuse the --from base with --sealed-store DIR --sealed-release-sha SHA256.\n'
       + '  Performance acceptance can reuse the 24-hour-old base with --sealed-old-store DIR.');
     return;
   }
   assert(options.cli, '--cli must name the executable from the extracted release archive');
-  if (options.performance) assert(options['stock-cli'], 'UNKNOWN: performance requires --stock-cli');
+  const sampleOutput = options['prepare-edit-sample'];
+  const sampleHistory = options['edit-sample-history'];
+  if (options.performance && !sampleOutput) assert(options['stock-cli'], 'UNKNOWN: performance requires --stock-cli');
+  if (sampleOutput || sampleHistory) {
+    assert(sampleOutput && sampleHistory && options.performance && options['sealed-store'] &&
+      !options['measure-first'] && !options['sync-generation'] && !options['edit-sample'],
+    'sample preparation requires --performance, --edit-sample-history, --prepare-edit-sample and a sealed base');
+  }
+  assert(!options['edit-sample'] || options.performance && !options['measure-first'],
+    '--edit-sample requires performance acceptance');
   assert(!options['measure-first'] || options.performance, '--measure-first requires --performance');
   assert(!options['require-reuse'] || options['measure-first'], '--require-reuse requires --measure-first');
   const syncGeneration = options['sync-generation'];
@@ -53,7 +67,7 @@ export async function runHarness(deps) {
     assert(['newest', 'old-pinned'].includes(syncGeneration), '--sync-generation must be newest or old-pinned');
   }
   if (options['sealed-old-store']) {
-    assert(options.performance && !options['measure-first'] && syncGeneration !== 'newest',
+    assert(options.performance && !sampleOutput && !options['measure-first'] && syncGeneration !== 'newest',
       '--sealed-old-store requires performance acceptance with the old generation');
     assert(options['sealed-store'] && /^[0-9a-f]{64}$/.test(options['sealed-release-sha'] ?? ''),
       'UNKNOWN: old sealed generation requires a verified newest generation');
@@ -149,7 +163,7 @@ export async function runHarness(deps) {
     return base;
   };
   const measureFirst = Boolean(options['measure-first']);
-  const performanceCommits = options.performance ? performanceRevisions(git, from, measureFirst, syncGeneration) : null;
+  const performanceCommits = options.performance && !sampleOutput ? performanceRevisions(git, from, measureFirst, syncGeneration) : null;
   const restored = options['sealed-store'] ? loadSealedBase(options['sealed-store'], from) : null;
   const restoredOld = options['sealed-old-store'] ? loadSealedBase(options['sealed-old-store'], performanceCommits.old) : null;
   const buildBase = (commit, label) => {
@@ -228,6 +242,14 @@ export async function runHarness(deps) {
     buildBase, readShared, publishNewest, run, cli, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
   };
   if (options.performance) {
+    if (sampleOutput || !measureFirst) {
+      const { compareSnapshot } = require(join(dist, 'shared', 'snapshot.js'));
+      if (sampleOutput) {
+        return prepareEditSample({ ...ctx, compareSnapshot }, restored, sampleHistory, sampleOutput);
+      }
+      const selectedEdits = loadPerformanceSample(repo, from, git, options['edit-sample']);
+      return runPerformance({ ...ctx, compareSnapshot, selectedEdits, measureFirst, syncGeneration, scenario: performanceCommits });
+    }
     return runPerformance({ ...ctx, measureFirst, requireReuse: Boolean(options['require-reuse']), syncGeneration,
       scenario: performanceCommits });
   }

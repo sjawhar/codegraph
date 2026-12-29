@@ -299,7 +299,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false, overlayCapture);
     let captureBaseSlots = false;
-    const basePopulation = !affected && !transitive && !hasPrior && work.grouped && options.onlyAddedInputs &&
+    const basePopulation = !hasPrior && work.grouped && options.onlyAddedInputs &&
       options.changed.length === 0 && options.deleted.length === 0 && !extractionChangedOutsideDiscovery &&
       changed.size === differing.size ? matchingBaseReferencePopulation(logicalDb, scanned) : undefined;
     const baseFrameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
@@ -345,7 +345,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
           postExtractReferencesStreamed = true;
           return feed;
         }
-        if (transitive) {
+        captureBaseSlots = basePopulation !== undefined && canStream && appended.length === 0 && referenceScopeHeld();
+        if (!captureBaseSlots && transitive) {
           if (canStream && appended.length === 0 && resolver.canExecuteTransitiveReferences()) {
             const feed = transitive.prepare((probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected));
             if (feed) {
@@ -356,7 +357,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
             work.transitiveExecution = { result: 'fallback', reason: 'post-extract-or-resolver-scope' };
           }
         }
-        if (affected) {
+        if (!captureBaseSlots && affected) {
           if (canStream && appended.length === 0 && resolver.canExecuteAffectedReferences()) {
             const feed = references.prepareAffected(affected, admit, (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected));
             if (feed) {
@@ -367,7 +368,6 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
             work.affectedExecution = { result: 'fallback', reason: 'post-extract-or-resolver-scope' };
           }
         }
-        captureBaseSlots = basePopulation !== undefined && canStream && appended.length === 0 && referenceScopeHeld();
         // Keep the exact control physical when a hook mutates the pending set.
         const stream = canStream && !(options.forceExactReplay && appended.length > 0);
         const feed = references.prepare(stream, stream && groups && resolver.canAdmitReferenceGroups() ? {

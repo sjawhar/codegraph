@@ -3,7 +3,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { Edge } from '../types';
 import {
   affectsResolutionVisibility, DEPENDENCY_BATCH_DELTA, DEPENDENCY_BATCHES, DEPENDENCY_COVERAGE, DEPENDENCY_FILES,
-  DEPENDENCY_SCHEDULE, dependencySourceOrder,
+  dependencySourceOrder, readBaseDependencySchedule,
 } from './replay-dependency-schedule';
 import type { DependencySelection } from './replay-dependency-selection';
 import type { DependencyExecutionWork, ReplayWork } from './replay-facts';
@@ -24,8 +24,8 @@ export interface DependencyFeedOptions {
   complete: boolean;
   sourcePaths: readonly string[];
   changedPaths: readonly string[];
-  /** The stage exposes only raw edges while linking. This hook adds the retained graph before synthesis. */
-  retainedInPlace?: { linked(): void; afterDeferred(phase: DeferredReferencePhase): void };
+  /** Expose completed prerequisite admissions before the next exact batch. */
+  retainedInPlace?: { afterBatch(batch: number): void; linked(): void; afterDeferred(phase: DeferredReferencePhase): void };
 }
 
 interface DependencyFeedWork extends DependencyExecutionWork {
@@ -91,11 +91,9 @@ function proved(condition: unknown, reason: string): asserts condition {
 }
 
 function readSchedule(db: SqliteDatabase, stats: DependencyFeedWork, options: DependencyFeedOptions) {
-  const schedules = db.prepare(`SELECT version, population FROM base.${DEPENDENCY_SCHEDULE} LIMIT 2`).all();
-  const receipt = schedules[0];
-  proved(schedules.length === 1 && receipt && (receipt.version === 1 || receipt.version === 2) &&
-    Number.isSafeInteger(receipt.population) && receipt.population >= 0, 'missing-base-dependency-schedule');
-  proved(receipt.version === 1 || options.retainedInPlace, 'unproved-copy-of-deferred-output');
+  const receipt = readBaseDependencySchedule(db);
+  proved(receipt, 'missing-base-dependency-schedule');
+  proved(receipt.version === 1 && !receipt.visibility || options.retainedInPlace, 'unproved-copy-of-staged-output');
   const batches = db.prepare(`SELECT * FROM base.${DEPENDENCY_BATCHES} ORDER BY batch`).all() as Batch[];
   stats.scheduleBatchesRead = batches.length;
   let scheduled = 0;
@@ -132,7 +130,35 @@ function readSchedule(db: SqliteDatabase, stats: DependencyFeedWork, options: De
     }
     proved(!db.prepare('SELECT 1 FROM main.raw_unresolved_refs LIMIT 1').get(), 'local-dependency-slots');
   }
-  return { total: scheduled, batches };
+  return { total: scheduled, batches, visibility: receipt.visibility };
+}
+
+function hierarchyReaders(db: SqliteDatabase, selected: Set<number>, sources: Set<string>, stats: DependencyFeedWork) {
+  const base = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
+  const prior = db.prepare(`SELECT producer FROM prior_overlay.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
+  const names = db.prepare(`SELECT name FROM base.nodes WHERE id = ?
+    UNION SELECT name FROM prior_overlay.nodes WHERE id = ?
+    UNION SELECT name FROM main.nodes WHERE id = ?`);
+  const contacts = new Set<string>();
+  const seek = (kind: string, key: string) => {
+    const contact = `${kind}\0${key}`;
+    if (contacts.has(contact)) return;
+    contacts.add(contact);
+    for (const source of [base, prior]) {
+      for (const row of source.iterate(kind, key)) {
+        stats.postingReads++;
+        selected.add(row.producer);
+      }
+    }
+  };
+  return (id: string) => {
+    if (sources.has(id)) return;
+    sources.add(id);
+    seek('extends', id);
+    seek('supertype', id);
+    seek('hierarchy', id);
+    for (const { name } of names.iterate(id, id, id)) seek('supertype-name', name);
+  };
 }
 
 /** Build the original batch windows with only selected raw inputs in `rows`. */
@@ -169,7 +195,7 @@ function plan(
     (retainedInPlace ? hasPrior && selection.existingFiles && selection.alignedSlots : selection.changedOccurrences === 0) &&
     Number.isSafeInteger(batchSize) && batchSize > 0, 'unproved-dependency-inputs');
   proved(dependencyReceipt(db, 'base') === 'sealed', 'missing-base-dependency-receipt');
-  const { total, batches } = readSchedule(db, stats, options);
+  const { total, batches, visibility } = readSchedule(db, stats, options);
   const findBaseCompetitors = prepareResolutionEdgeCandidateLookup(db);
   proved(findBaseCompetitors, 'missing-base-edge-competitors');
 
@@ -187,7 +213,8 @@ function plan(
       if (rawVisibility) stats.priorRawEdgeRowsRead++;
       proved(!rawVisibility, 'prior-raw-dependency-visibility');
       const attemptVisibility = db.prepare(`SELECT 1 FROM prior_overlay.resolution_edge_attempts
-        INDEXED BY dependency_overlay_attempt_visibility WHERE kind IN ('extends', 'implements') LIMIT 1`).get();
+        INDEXED BY dependency_overlay_attempt_visibility WHERE kind IN ('extends', 'implements')
+        ${visibility ? "AND phase <> 'prerequisite'" : ''} LIMIT 1`).get();
       if (attemptVisibility) stats.priorAttemptRowsRead++;
       proved(!attemptVisibility, 'prior-linked-dependency-visibility');
     } else {
@@ -210,7 +237,28 @@ function plan(
   const slotsByBatch = batches.map(() => new Map<number, Producer>());
   const readPriorProducer = retainedInPlace && db.prepare(`SELECT raw_id, phase, batch, outcome
     FROM prior_overlay.resolution_reference_producers WHERE raw_id = ?`);
-  for (const id of selection.producers) {
+  const selected = new Set(selection.producers);
+  const visibilitySources = new Set<string>();
+  const seekReaders = visibility && hierarchyReaders(db, selected, visibilitySources, stats);
+  if (seekReaders) {
+    for (const schema of ['base', 'prior_overlay']) {
+      const incoming = db.prepare(`SELECT source FROM ${schema}.edges INDEXED BY idx_edges_target_kind
+        WHERE target = ? AND kind IN ('extends', 'implements')`);
+      for (const node of selection.changedNodes) {
+        for (const edge of incoming.iterate(node)) {
+          if (schema === 'base') stats.baseEdgeRowsRead++;
+          else stats.priorAttemptRowsRead++;
+          seekReaders(edge.source);
+        }
+      }
+    }
+  }
+  const basalWiring = visibility && db.prepare(`SELECT e.source FROM base.resolution_edge_admission a INDEXED BY resolution_admission_reference
+    CROSS JOIN base.edges e ON e.id = a.edge_id
+    WHERE a.raw_id = ? AND a.phase = 'prerequisite' AND e.kind IN ('extends', 'implements')`);
+  const priorWiring = visibility && db.prepare(`SELECT source FROM prior_overlay.resolution_edge_attempts INDEXED BY resolution_attempts_producer
+    WHERE raw_id = ? AND phase = 'prerequisite' AND kind IN ('extends', 'implements')`);
+  for (const id of selected) {
     proved(Number.isSafeInteger(id) && id > 0 && !exact.has(id), 'unsupported-dependency-producer');
     const row = readBaseProducer.get(id) as Producer | undefined;
     if (row) stats.producerVisits++;
@@ -224,6 +272,15 @@ function plan(
       proved(validProducer(previous) && previous.phase === row.phase && previous.batch === row.batch,
         'changed-prior-dependency-slots');
       prior.set(id, previous);
+    }
+    if (seekReaders && row.phase === 'prerequisite') {
+      const wiring = previous ? priorWiring : basalWiring;
+      proved(wiring, 'missing-prerequisite-admissions');
+      for (const edge of wiring.iterate(id)) {
+        if (previous) stats.priorAttemptRowsRead++;
+        else stats.baseEdgeRowsRead++;
+        seekReaders(edge.source);
+      }
     }
   }
   if (hasPrior && !retainedInPlace) {
@@ -316,7 +373,8 @@ function plan(
     }
     const previous = prior.get(row.raw_id) ?? row;
     proved((previous.outcome === 'resolved' || !attempts.length) && attempts.every(edge =>
-      edge.phase === row.phase && edge.batch === row.batch && !affectsResolutionVisibility(edge.kind)), 'unsupported-prior-edge-attempt');
+      edge.phase === row.phase && edge.batch === row.batch &&
+        (!affectsResolutionVisibility(edge.kind) || visibility && row.phase === 'prerequisite')), 'unsupported-prior-edge-attempt');
     return attempts;
   };
   const previous = retainedInPlace ? new Map<number, Producer & { readonly attempts: readonly Attempt[] }>() : undefined;
@@ -516,7 +574,8 @@ function plan(
       'missing-exact-dependency-attempts');
     if (!retainedInPlace) exactEdgeCounts.set(batch.batch, captured.length);
     for (const edge of edges) {
-      proved(!affectsResolutionVisibility(edge.kind), 'linked-dependency-visibility');
+      proved(!affectsResolutionVisibility(edge.kind) ||
+        visibility && phase === 'prerequisite' && visibilitySources.has(edge.source), 'linked-dependency-visibility');
       proved(!hasRetainedBaseCompetitor(edge) && !hasRetainedPriorCompetitor(edge), 'unselected-edge-competitor');
     }
     if (retainedInPlace) {
@@ -550,7 +609,10 @@ function plan(
       const attempts = old?.attempts ?? oldAttempts(row);
       const current = currentByProducer.get(row.raw_id) ?? [];
       proved(attempts.length === current.length && attempts.every((edge, i) => {
-        const candidate = payload(current[i]!);
+        const replacement = current[i]!;
+        if (affectsResolutionVisibility(edge.kind) && edge.kind === replacement.kind &&
+            edge.source === replacement.source && visibilitySources.has(edge.source)) return true;
+        const candidate = payload(replacement);
         return payload(edge).every((value, field) => value === candidate[field]);
       }), 'changed-prerequisite-edge');
     }
@@ -596,6 +658,7 @@ function plan(
             proved(active?.phase === phase, 'unexpected-dependency-barrier');
             for (const id of retainedPriorFailures) persistPriorFailure(id);
             linked++;
+            retainedInPlace?.afterBatch(linked - 1);
             active = undefined;
             finishLinking();
           },

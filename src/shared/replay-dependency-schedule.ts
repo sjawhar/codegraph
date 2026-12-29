@@ -24,6 +24,18 @@ export function dependencySourceOrder(paths: readonly string[]): string {
   return createHash('sha256').update(JSON.stringify(paths)).digest('hex');
 }
 
+export function readBaseDependencySchedule(db: SqliteDatabase) {
+  if (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?`).get(DEPENDENCY_SCHEDULE)) return undefined;
+  const schedules = db.prepare(`SELECT * FROM base.${DEPENDENCY_SCHEDULE} LIMIT 2`).all();
+  const row = schedules[0];
+  if (schedules.length !== 1 || !row || (row.version !== 1 && row.version !== 2) ||
+      !Number.isSafeInteger(row.population) || row.population < 0 ||
+      row.prerequisite_visibility !== undefined && row.prerequisite_visibility !== 0 && row.prerequisite_visibility !== 1) {
+    return undefined;
+  }
+  return { version: row.version, population: row.population as number, visibility: row.prerequisite_visibility === 1 };
+}
+
 /** Certify the source order and edge closure before the first keyed update. */
 export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: readonly string[]): void {
   db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (
@@ -138,7 +150,9 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
             OR ifnull(x.line, -1) <> ifnull(e.line, -1) OR ifnull(x.col, -1) <> ifnull(e.col, -1))
         WHEN 'missing-endpoint' THEN a.edge_id IS NOT NULL OR a.uses_final_edge <> 0 OR x.phase IS NULL
         ELSE 1 END
-      OR coalesce(x.kind, e.kind) IN ('extends', 'implements') OR a.attempt <> a.position - 1
+      OR (coalesce(x.kind, e.kind) IN ('extends', 'implements')
+        AND (a.phase <> 'prerequisite' OR a.outcome <> 'inserted'))
+      OR a.attempt <> a.position - 1
       OR a.previous_raw > a.raw_id LIMIT 1`).get()) return;
 
   // SQLite assigns IDs to ignored inserts too. A range is safe when the
@@ -153,10 +167,15 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
   // Verify that each source path occupies one contiguous run of raw IDs.
   if (db.prepare(`SELECT 1 FROM main.raw_unresolved_refs GROUP BY file_path
     HAVING max(id) - min(id) + 1 <> count(*) LIMIT 1`).get()) return;
+  const visibility = db.prepare(`SELECT 1 FROM main.resolution_edge_admission a INDEXED BY resolution_admission_rank
+    CROSS JOIN main.edges e ON e.id = a.edge_id
+    WHERE a.phase = 'prerequisite' AND e.kind IN ('extends', 'implements') LIMIT 1`).get();
 
   db.exec(`
-    CREATE TABLE main.${DEPENDENCY_SCHEDULE} (version INTEGER PRIMARY KEY, population INTEGER NOT NULL);
-    INSERT INTO main.${DEPENDENCY_SCHEDULE} VALUES (${checked.deferred ? 2 : 1}, ${producers});
+    CREATE TABLE main.${DEPENDENCY_SCHEDULE} (
+      version INTEGER PRIMARY KEY, population INTEGER NOT NULL, prerequisite_visibility INTEGER NOT NULL
+    );
+    INSERT INTO main.${DEPENDENCY_SCHEDULE} VALUES (${checked.deferred ? 2 : 1}, ${producers}, ${Number(!!visibility)});
     CREATE TABLE main.${DEPENDENCY_BATCHES} (
       batch INTEGER PRIMARY KEY, phase TEXT NOT NULL, first_raw INTEGER NOT NULL, last_raw INTEGER NOT NULL,
       population INTEGER NOT NULL, failed INTEGER NOT NULL, deferred INTEGER NOT NULL

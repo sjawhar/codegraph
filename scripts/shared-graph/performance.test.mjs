@@ -284,6 +284,7 @@ function oldPinnedFixture(t) {
       '--sealed-store', store, '--sealed-old-store', old.store, '--sealed-release-sha', releaseSha];
     try {
       await assert.rejects(runHarness({
+        loadPerformanceSample: () => undefined,
         fixture(runScratch) {
           checkout = join(runScratch, 'checkout');
           git('worktree', 'add', '--detach', checkout, newCommit);
