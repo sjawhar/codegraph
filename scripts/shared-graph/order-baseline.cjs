@@ -129,8 +129,8 @@ function cliQuery(root, args, env = {}) {
     const { openSharedIndex } = require(path.join(dist, 'shared', 'store.js'));
     const repo = 'github.com/example/fork-read-order';
     const root = path.join(work, 'checkout');
-    const store = path.join(work, 'store');
     const config = path.join(work, 'config');
+    const store = path.join(config, 'codegraph', 'a'.repeat(64));
     fs.mkdirSync(root);
     fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
     const sharedConfig = path.join(config, 'codegraph', 'shared.json');
