@@ -52,7 +52,7 @@ and compares what it gets with `expected.json`, the results of the last build th
 | Check | Fails when | It caught |
 |---|---|---|
 | **GRAPH** | The nodes, edges or unresolved references of a project are not exactly what is kept (a hash of `scripts/dump-graph.mjs`). | Any change to what is indexed or linked that nobody declared. |
-| **SPEED** | A project takes longer than its budget (five times what it took when its results were kept, never under 5 seconds). With `--against <dist>`: a third longer than that build on the same machine. | The minified bundle: 1.2 seconds kept, 37 measured. |
+| **SPEED** | A project exceeds its budget on both the first index and its recheck. The budget is five times the accepted run's time, with a 5-second minimum. With `--against <dist>`, the comparison limit is 1.33 times that build's time plus 0.5 seconds. | The minified bundle that went from 1.2 seconds to 37. |
 | **GROWTH** | A generated case takes more than eight times as long when its size quadruples, past 3 seconds, on both the first run and a serial recheck of that case. | Work that grows with the square of a file, in a pass no real file here reaches. |
 | **ANSWERS** | `codegraph_explore` no longer shows a definition it showed for a kept question, answers one with nothing, or an answer grows by more than a quarter. | The 173 lost definitions and the 92 empty answers. |
 | **SETUP** | A project could not be fetched or built, or has nothing kept. | A check that did not run is not a check that passed. |
@@ -69,9 +69,13 @@ and compares what it gets with `expected.json`, the results of the last build th
 - *You did not* (a speed fix, a refactor, a change somewhere else): that is the regression.
   A change meant to make something faster changes no graph.
 
-**SPEED.** Run it again with nothing else running. Still over: profile it
-(`docs/design/large-file-performance.md`, "Finding the cause"). To compare with another build
-on your machine, which is tighter than a budget: `npm run gate -- --against ../baseline/dist`.
+**SPEED.** After the other gate checks finish, the gate indexes each over-budget project
+again in a fresh copy and a separate process. It runs one recheck at a time and prints
+both measurements, including recoveries. A stopped index attempt fails a normal check.
+A stopped recheck also stops `--update` before it saves a baseline.
+Use `npm run gate -- --against ../baseline/dist` to compare builds on one machine.
+Profile a confirmed overrun with the instructions in
+[`large-file-performance.md`](../../docs/design/large-file-performance.md).
 
 **GROWTH.** The gate rechecks both sizes for each case that exceeded the limit. It reports
 both measurements, including cases that pass the recheck. For a confirmed failure,

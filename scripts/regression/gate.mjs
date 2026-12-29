@@ -302,6 +302,7 @@ async function answersTo(dir, questions) {
 
 const started = Date.now();
 const result = { projects: {}, growth: {} };
+const speedRechecks = [];
 try {
   const projects = [...generatedProjects(), engineProject() ?? { id: `real/engine-${ENGINE_TAG}`, missing: `the tag ${ENGINE_TAG} is not in this clone (git fetch --tags)` }, ...(await realFileProjects())]
     .filter((project) => project.id.includes(only));
@@ -326,6 +327,7 @@ try {
     }
     const graph = graphOf(mine.dir);
     const entry = { graph, budget: budgetFor(mine.seconds, kept?.budget) };
+    const speedLimits = [];
 
     // A project with nothing kept is checked against nothing: it fails until its results are kept.
     if (!kept && !update) fail('SETUP', project.id, 'nothing is kept for it: run with --update and commit expected.json');
@@ -334,10 +336,7 @@ try {
         const moved = Object.keys({ ...kept.graph, ...graph }).filter((key) => key !== 'hash' && kept.graph[key] !== graph[key]).map((key) => `${key} ${kept.graph[key] ?? 0} -> ${graph[key] ?? 0}`);
         fail('GRAPH', project.id, moved.length ? moved.join(', ') : 'the same counts, different nodes or edges');
       }
-      // A slow time is measured again before it is believed: a machine has bad seconds.
-      let seconds = mine.seconds;
-      if (seconds > kept.budget) seconds = Math.min(seconds, indexed(dist, project, false).seconds);
-      if (seconds > kept.budget) fail('SPEED', project.id, `${seconds.toFixed(1)} s, over its budget of ${kept.budget} s`);
+      if (mine.seconds > kept.budget) speedLimits.push({ limit: kept.budget, label: `budget ${kept.budget} s` });
     }
     if (against) {
       // The other build is the measure, not what is measured. One that does not finish a project
@@ -352,12 +351,13 @@ try {
         notes.push(`${project.id}: the other build ${why}; this build took ${mine.seconds.toFixed(1)} s`);
       }
       if (theirs !== null) {
-        let seconds = mine.seconds;
         const limit = theirs * AGAINST_TIMES + AGAINST_SLACK_SECONDS;
-        if (seconds > limit) seconds = Math.min(seconds, indexed(dist, project, false).seconds);
-        if (seconds > limit) fail('SPEED', project.id, `${seconds.toFixed(1)} s against ${theirs.toFixed(1)} s for the other build`);
+        if (mine.seconds > limit) {
+          speedLimits.push({ limit, label: `limit ${limit.toFixed(3)} s against ${theirs.toFixed(3)} s for the other build` });
+        }
       }
     }
+    if (speedLimits.length) speedRechecks.push({ project, first: mine.seconds, limits: speedLimits });
 
     if (!project.noQuestions) {
       const questions = update || !kept?.answers ? chooseQuestions(mine.dir, project.real ? REAL_QUESTION_SETS : 1) : Object.fromEntries(Object.entries(kept.answers).map(([kind, a]) => [kind, { query: a.query, names: a.names }]));
@@ -392,6 +392,25 @@ try {
       if (!(name in result.growth) && !stopped.has(name)) fail('GROWTH', name, 'no longer measured: the harness has no such case, or it printed no time');
     }
   } else result.growth = expected.growth ?? {};
+
+  // Wait for the first-pass project and growth work to finish before rechecking one project at a time.
+  for (const { project, first, limits } of speedRechecks) {
+    let seconds;
+    try {
+      seconds = indexed(dist, project, false).seconds;
+    } catch (error) {
+      if (update) throw error;
+      const check = error instanceof Stopped ? 'SPEED' : 'SETUP';
+      const why = String(error?.message ?? error).replace(/\s+/g, ' ').trim();
+      fail(check, project.id, `first ${first.toFixed(3)} s; recheck failed: ${why}`);
+      continue;
+    }
+    for (const { limit, label } of limits) {
+      const timing = `first ${first.toFixed(3)} s; recheck ${seconds.toFixed(3)} s (${label})`;
+      if (seconds > limit) fail('SPEED', project.id, timing);
+      else console.log(`SPEED ${project.id} recovered: ${timing}`);
+    }
+  }
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
@@ -414,7 +433,9 @@ if (update) {
   for (const failure of setup) console.log(`  ${failure.project}: ${failure.what}`);
   // Growth is a fact about the build, not about what was kept: it fails an update too.
   const growing = failures.filter((failure) => failure.check === 'GROWTH');
-  for (const failure of growing) console.log(`  GROWTH ${failure.project}: ${failure.what}`);
+  for (const { check, project, what } of failures) {
+    if (check === 'SPEED' || check === 'GROWTH') console.log(`  ${check} ${project}: ${what}`);
+  }
   process.exit(setup.length || growing.length ? 1 : 0);
 }
 for (const note of notes.slice(0, 20)) console.log(`note: ${note}`);
@@ -428,8 +449,9 @@ const byCheck = new Map();
 for (const failure of failures) byCheck.set(failure.check, [...(byCheck.get(failure.check) ?? []), failure]);
 for (const [check, list] of byCheck) {
   console.log(`\n${check}: ${list.length}`);
-  for (const failure of list.slice(0, 25)) console.log(`  ${failure.project}: ${failure.what}`);
-  if (list.length > 25) console.log(`  and ${list.length - 25} more`);
+  const shown = check === 'SPEED' ? list : list.slice(0, 25);
+  for (const failure of shown) console.log(`  ${failure.project}: ${failure.what}`);
+  if (shown.length < list.length) console.log(`  and ${list.length - shown.length} more`);
 }
 console.log(`\nFAIL: ${failures.length} in ${minutes} minutes. See scripts/regression/README.md for what each means.`);
 process.exit(1);
