@@ -7,6 +7,7 @@ import { QueryBuilder } from '../db/queries';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
+import { replayInput } from '../resolution/input-reader';
 import { attachImmutableBase, initializeMasks, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
@@ -33,12 +34,8 @@ export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
   constructor(reason: string, readonly verifiedExtractionPath?: string, readonly verifiedPriorExtractionPath?: string) { super(reason); }
 }
 
-function baseInputsMatch(root: string, base: string, inputs: readonly InputWitness[]): boolean {
-  const connection = DatabaseConnection.open(base, { readOnly: true });
-  try {
-    const resolver = new ReferenceResolver(root, new QueryBuilder(connection.getDb()));
-    return inputs.every(witness => resolver.replayInput(witness) === witness.answer);
-  } finally { connection.close(); }
+function baseInputsMatch(root: string, inputs: readonly InputWitness[]): boolean {
+  return inputs.every(witness => replayInput(root, witness));
 }
 
 /** An empty checkout's predecessor contains only metadata and inherits all graph rows. */
@@ -91,7 +88,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     if (fromBase && (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?`).get(DEPENDENCY_SCHEDULE) ||
         !stageBasePredecessor(predecessor, baseDbPath, scan.paths, options.publicationPageSize))) return undefined;
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
-    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, baseDbPath, inheritedInputs)) return undefined;
+    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) return undefined;
     attachPriorOverlay(db, predecessor);
     const coverage = db.prepare('SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = ? AND name = ?')
       .get('table', DEPENDENCY_COVERAGE);

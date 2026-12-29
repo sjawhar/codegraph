@@ -2,22 +2,21 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseConnection } from '../db';
 import { backupDatabase, canBackupDatabase, createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
-import { QueryBuilder } from '../db/queries';
-import { ReferenceResolver } from '../resolution';
 import { getCodeGraphDir, isCodeGraphDataDir, makeGitignoreLocalOnly } from '../directory';
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
-import { startSharedPhase } from './phases';
+import { reportVerificationWindow, startSharedPhase } from './phases';
 import { replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { engineId, generationDirectory, openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars,
-  readFailure, readManifest, readRefusalMarker, refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
+import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
+  overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
+  SharedIndexError, type BaseManifest } from './store';
 import type { InputWitness } from './witnesses';
 
 const STAGING_OWNER = '.shared-overlay-staging';
@@ -46,7 +45,10 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
   // A refused first init must not create a checkout index directory.
   const release = holdLock(lease, 'shared');
   let prepared: PreparedOverlay;
-  try { prepared = prepareOverlay(checkout, generation, base); } finally { release(); }
+  try {
+    reportVerificationWindow('initial-verification', null, 'start');
+    prepared = prepareOverlay(checkout, generation, base);
+  } finally { release(); }
 
   const local = getCodeGraphDir(checkout.root);
   ownedDirectory(local);
@@ -69,21 +71,11 @@ interface PreparedOverlay {
   replay: boolean;
 }
 
-function verifyBaseWitnesses(root: string, base: string, manifest: BaseManifest, leased?: DatabaseConnection): void {
-  if (!manifest.resolutionInputs.length) return;
-  const connection = leased ?? DatabaseConnection.open(base, { readOnly: true });
-  try {
-    const resolver = new ReferenceResolver(root, new QueryBuilder(connection.getDb()));
-    for (const witness of manifest.resolutionInputs) {
-      if (resolver.replayInput(witness) !== witness.answer) {
-        const detail = witness.detail && witness.kind === 'package' ? ` (${witness.detail})` : '';
-        throw new SharedIndexError('needs-rebase', `Resolver input differs from the base: ${witness.input || '.'}${detail}`);
-      }
-    }
-  } finally { if (!leased) connection.close(); }
+function verifyInputs(root: string, manifest: BaseManifest): void {
+  verifyReplayWitnesses(root, manifest.resolutionInputs);
 }
 
-function prepareOverlay(checkout: SharedCheckout, generation: string, base: string, leased?: DatabaseConnection): PreparedOverlay {
+function prepareOverlay(checkout: SharedCheckout, generation: string, base: string): PreparedOverlay {
   const manifest = readManifest(checkout.repoDir, generation);
   if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
   ownedEntry(base);
@@ -95,7 +87,7 @@ function prepareOverlay(checkout: SharedCheckout, generation: string, base: stri
   const differences = delta.added.length + delta.changed.length + delta.deleted.length;
   const replay = differences > 0 || delta.nonIndexed.length > 0;
   if (!replay) {
-    verifyBaseWitnesses(checkout.root, base, manifest, leased);
+    verifyInputs(checkout.root, manifest);
   } else {
     // A changed file link can import bytes from Git internals or a host path
     // that an independent checkout cannot validate as part of its source tree.
@@ -163,10 +155,10 @@ function verifyPublicationInputs(
   const current = snapshot(root);
   const changed = firstDifferentInput(delta.snapshot.inputs, current.inputs);
   stop();
-  if (changed !== undefined) throw new Error(`Checkout changed during overlay build: ${changed}`);
+  if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout changed during overlay build: ${changed}`);
   if (replayPaths && (replayPaths.length !== current.sourcePaths.length ||
       replayPaths.some((file, index) => file !== current.sourcePaths[index]))) {
-    throw new Error('Checkout changed during overlay build: source discovery order');
+    throw new SharedIndexError('needs-rebase', 'Checkout changed during overlay build: source discovery order');
   }
 }
 
@@ -176,6 +168,8 @@ async function publishOverlay(
   sparsePublicationFallback?: string,
 ): Promise<void> {
   const { manifest, delta, replay } = prepared;
+  // A re-entry after an unproved patch verifies again before it publishes.
+  if (sparsePublicationFallback !== undefined) reportVerificationWindow('initial-verification', null, 'start');
   const stopDiscovery = startSharedPhase('overlay-input-discovery');
   const donor = prior?.hasDelta && sparsePublicationFallback === undefined ? prior.db : undefined;
   const receipt = replay && prepareOverlayInputReceipt(manifest.extractionInputs, delta.snapshot.inputs, donor);
@@ -214,6 +208,7 @@ async function publishOverlay(
       replayPaths = result.sourcePaths;
       publication = result.publication;
     }
+    reportVerificationWindow('initial-verification', null, 'end');
     const stop = startSharedPhase('publication');
     const patch = publication;
     if (patch?.apply) {
@@ -236,12 +231,18 @@ async function publishOverlay(
           apply(db);
           writePublication(db, prepared, receipt, patch, true);
           stop();
+          reportVerificationWindow('late-revalidation', 'wal', 'start', 'commit');
           verifyPublicationInputs(checkout.root, delta, replayPaths);
           patch.validate(db);
-          verifyReplayWitnesses(checkout.root, db, witnesses, patch.queries?.(db));
+          verifyReplayWitnesses(checkout.root, witnesses);
+          reportVerificationWindow('late-revalidation', 'wal', 'end', 'commit');
+          // Every input check has passed. A kill from here to COMMIT rolls the
+          // private writes back, and fresh readers get the previous generation.
+          endVerification(overlay);
+          reportVerificationWindow('publication', 'wal', 'start', 'commit');
         }, { immediate: true })();
+        reportVerificationWindow('publication', 'wal', 'end', 'commit');
       } finally { db.close(); }
-      clearRefusalMarker(overlay);
       return;
     }
 
@@ -272,17 +273,24 @@ async function publishOverlay(
       else db.close();
     }
 
+    const publishStep = prior?.walPageSize !== undefined ? 'backup' : 'rename';
+    reportVerificationWindow('late-revalidation', 'private-swap', 'start', publishStep);
     verifyPublicationInputs(checkout.root, delta, replayPaths);
     if (witnesses) {
       const { db: candidate } = createDatabase(stagedDb, { readOnly: true });
       try {
         attachBase(candidate, base);
         publication?.validate(candidate);
-        verifyReplayWitnesses(checkout.root, candidate, witnesses, publication?.queries?.(candidate));
+        verifyReplayWitnesses(checkout.root, witnesses);
       } finally { candidate.close(); }
     } else {
-      verifyBaseWitnesses(checkout.root, base, manifest);
+      verifyInputs(checkout.root, manifest);
     }
+    reportVerificationWindow('late-revalidation', 'private-swap', 'end', publishStep);
+    // Every input check has passed: fresh readers may read the previous
+    // generation until the verified staged database is published. On a first
+    // init this removes a record left beside an overlay that no longer exists.
+    endVerification(overlay);
     if (publishWal) {
       const { db } = createDatabase(stagedDb);
       try {
@@ -293,20 +301,25 @@ async function publishOverlay(
     }
     fsyncPath(stagedDb);
     if (prior?.walPageSize !== undefined) {
+      reportVerificationWindow('publication', 'private-swap', 'start', 'backup');
       prior.db.close();
       ownedEntry(overlay);
       overlaySidecars(overlay);
       await backupDatabase(stagedDb, overlay);
     } else {
+      reportVerificationWindow('publication', 'private-swap', 'start', 'rename');
       publishPrivateOverlay(stagedDb, overlay, publishWal);
     }
-    clearRefusalMarker(overlay);
+    reportVerificationWindow('publication', 'private-swap', 'end', publishStep);
     return;
   } catch (error) {
     publication?.discardSnapshots();
     if (!publication || !(error instanceof UnprovedOverlayPatch) || sparsePublicationFallback !== undefined) throw error;
     failedPatch = error.message;
   } finally { fs.rmSync(staged, { recursive: true, force: true }); }
+  // The private-swap route verifies its inputs again: refuse fresh reads first.
+  // A first init has no published overlay for a reader to see.
+  if (prior) beginVerification(overlay, prepared.manifest.generation);
   return publishOverlay(checkout, overlay, base, prepared, prior, failedPatch);
 }
 
@@ -406,9 +419,14 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
     throw readFailure(status);
   }
   const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  let storedRefusal = false;
   try {
     try {
-      const prepared = prepareOverlay(checkout, generation, base, connection);
+      // Fresh readers refuse from here until every input check has passed.
+      // The generation is the attached pair's, already validated above.
+      beginVerification(overlay, generation);
+      reportVerificationWindow('initial-verification', null, 'start');
+      const prepared = prepareOverlay(checkout, generation, base);
       const db = connection.getDb();
       const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
         .get(SHARED_HAS_DELTA_KEY) !== undefined;
@@ -418,25 +436,31 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
         await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize });
         return generation;
       }
+      storedRefusal = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) !== undefined;
     } finally { connection.close(); }
   } catch (error) {
+    // The pending record replaced any earlier sidecar, so store the concrete
+    // reason even when it matches the one the checkout already had.
     if (error instanceof SharedIndexError && error.state === 'needs-rebase') {
-      if (status.refusal !== error.detail) persistRefusal(checkout, overlay, generation, error.detail);
+      persistRefusal(checkout, overlay, generation, error.detail);
     }
     throw error;
   }
-  if (status.refusal !== undefined) {
-    writeRefusal(overlay, null);
-    clearRefusalMarker(overlay);
-  }
+  reportVerificationWindow('initial-verification', null, 'end');
+  if (storedRefusal) writeRefusal(overlay, null);
+  endVerification(overlay);
   return generation;
 }
 
 function persistRefusal(checkout: SharedCheckout, overlay: string, generation: string, reason: string): void {
   let sqliteError: unknown;
-  if (!readRefusalMarker(overlay)) {
+  const marker = readRefusalMarker(overlay);
+  // The pending record is not a refusal of its own: the chain starts at
+  // SQLite, then removes the record that would shadow the stored reason.
+  if (!marker || marker.pending) {
     try {
       writeRefusal(overlay, reason);
+      clearRefusalMarker(overlay);
       return;
     } catch (error) {
       sqliteError = error;
@@ -456,17 +480,6 @@ function persistRefusal(checkout: SharedCheckout, overlay: string, generation: s
         `${reason}; could not persist refusal: ${detail}${String(markerError)}; could not safely remove overlay: ${String(unlinkError)}`);
     }
     throw new SharedIndexError('needs-rebase', `${reason}; removed the overlay because the refusal could not be stored`);
-  }
-}
-
-function clearRefusalMarker(overlay: string): void {
-  const filename = refusalMarkerPath(overlay);
-  try {
-    ownedEntry(filename);
-    fs.unlinkSync(filename);
-    fsyncPath(path.dirname(filename));
-  } catch (error) {
-    if (!missing(error)) throw error;
   }
 }
 

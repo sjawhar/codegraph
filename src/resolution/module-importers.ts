@@ -17,8 +17,7 @@
  * too, as deep as the resolver chases a name through such modules.
  */
 
-import * as fs from 'fs';
-import * as path from 'path';
+import { createInputReader } from './input-reader';
 import type { QueryBuilder } from '../db/queries';
 import type { Edge, Language, Node, UnresolvedReference } from '../types';
 import type { ImportMapping, ReExport } from './types';
@@ -93,16 +92,12 @@ export interface ImportReader {
 }
 
 export function createImportReader(rootDir: string): ImportReader {
+  const input = createInputReader(rootDir);
   const memo = new Map<string, { content: string; mappings: ImportMapping[]; reExports: ReExport[]; starImports: string[]; exported?: Map<string, string[]> }>();
   const read = (file: string, language: Language) => {
     let entry = memo.get(file);
     if (!entry) {
-      let content = '';
-      try {
-        content = fs.readFileSync(path.join(rootDir, file), 'utf8');
-      } catch {
-        // Gone or unreadable: it imports nothing.
-      }
+      const content = input.readText(file) ?? '';
       entry = {
         content,
         mappings: content ? extractImportMappings(file, content, language) : [],
@@ -216,16 +211,12 @@ export function reopenReferencesThroughDeclaredPackages(
   changed: readonly string[],
   resolvedUpToEdgeId: number,
 ): number {
+  const input = createInputReader(rootDir);
   const specifiers = new Set<string>();
   for (const file of changed) {
     if (!isDeclarationFile(file)) continue;
-    let content = '';
-    try {
-      content = fs.readFileSync(path.join(rootDir, file), 'utf8');
-    } catch {
-      continue;
-    }
-    if (!content.includes('declare')) continue;
+    const content = input.readText(file);
+    if (!content?.includes('declare')) continue;
     for (const block of scanAmbientModules(content).blocks) if (!block.pattern) specifiers.add(block.specifier);
   }
   if (specifiers.size === 0) return 0;

@@ -2,22 +2,27 @@ import assert from 'node:assert/strict';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { defineCheck, expectCheckFailure } from './check-failure.mjs';
 import { applyEdits, editableFiles, fileDifferences, transplantPullRequest } from './fixtures.mjs';
 import { compareRows } from './rows.mjs';
 
 const MiB = 1024 * 1024;
+const allocation = defineCheck('acceptance.allocation-budget', 'ALLOCATION_BUDGET');
+const parseTrace = defineCheck('acceptance.parse-trace', 'PARSED_FILES');
 
 export function allocationBudget(bytes, base, differences) {
   assert(Number.isSafeInteger(differences) && differences >= 0 && differences <= 100, 'UNKNOWN: c-r1 invalid difference population');
   assert(Number.isSafeInteger(bytes) && bytes > 0 && Number.isSafeInteger(base) && base > 0, 'UNKNOWN: c-r1 missing allocation');
   const limit = differences ? base / 20 : 8 * MiB;
-  assert(bytes <= limit, `c-r1: ${bytes} allocated bytes exceed ${limit} at ${differences} differences`);
+  allocation.assert(bytes <= limit, {}, `c-r1: ${bytes} allocated bytes exceed ${limit} at ${differences} differences`);
 }
 
 export function expectParses(checkout, actual, expected, label) {
   const paths = [...expected].sort();
-  assert.deepEqual(actual.map(path => path.slice(checkout.length + 1)).sort(), paths, `${label}: unexpected parser-entry paths`);
-  assert(actual.every(path => path.startsWith(`${checkout}/`)), `${label}: parser-entry path outside checkout`);
+  const parsed = actual.map(path => path.slice(checkout.length + 1)).sort();
+  parseTrace.assert(parsed.length === paths.length && parsed.every((path, i) => path === paths[i]),
+    {}, `${label}: expected parser entries ${JSON.stringify(paths)}; got ${JSON.stringify(parsed)}`);
+  parseTrace.assert(actual.every(path => path.startsWith(`${checkout}/`)), {}, `${label}: parser-entry path outside checkout`);
 }
 
 function editThirty(manifest, checkout) {
@@ -41,7 +46,8 @@ export function checkInitWithSealedBase(ctx, base) {
   assert(changed.writes > 0n && changed.device === zero.device, 'UNKNOWN: the exercised 30-difference arm did not validate I/O accounting');
   assert.equal(readShared(target).differences, 30);
   const paths = [...differences].filter(([, type]) => type !== 'D').map(([path]) => path);
-  assert.throws(() => expectParses(checkout, changed.paths, [], 'changed trace control'), { message: /^changed trace control:/ });
+  expectCheckFailure(() => expectParses(checkout, changed.paths, [], 'changed trace control'),
+    'PARSED_FILES', { check: 'acceptance.parse-trace' });
   expectParses(checkout, changed.paths, paths, '30 differences');
   expectParses(checkout, zero.paths, [], 'unchanged');
   assert(zero.seconds <= 60, 'c-r3: unchanged init exceeded 60 seconds');
@@ -67,13 +73,14 @@ export function checkAllocationAndParsing(ctx, base, zero) {
   const planted = arm('allocation-control');
   const full = init(planted, 'allocation-control', Boolean(measure));
   assert(full.paths.length > 0, 'UNKNOWN: standalone parser control parsed no files');
-  assert.throws(() => expectParses(checkout, full.paths, [], 'full-parse control'), { message: /^full-parse control:/ });
+  expectCheckFailure(() => expectParses(checkout, full.paths, [], 'full-parse control'),
+    'PARSED_FILES', { check: 'acceptance.parse-trace' });
   expectParses(checkout, zeroInit.paths, [], 'unchanged');
   assert(zeroInit.seconds <= 60, 'c-r3: unchanged init exceeded 60 seconds');
   if (fixture === 'full') {
     const controlBytes = allocated(join(checkout, planted.env.CODEGRAPH_DIR), planted);
-    assert.throws(() => allocationBudget(controlBytes, size, 0), { message: /^c-r1: / });
-    assert.throws(() => allocationBudget(size, size, 100), { message: /^c-r1: / });
+    expectCheckFailure(() => allocationBudget(controlBytes, size, 0), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
+    expectCheckFailure(() => allocationBudget(size, size, 100), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
     if (measure) assert(full.writes > 0n && full.device === zeroInit.device, 'UNKNOWN: fresh control did not validate writeback accounting');
     else console.log('UNKNOWN: c-r3 write bytes not measured in graph mode; run the sealed init check');
   }
@@ -122,8 +129,8 @@ export function checkAllocationAndParsing(ctx, base, zero) {
       if (expected) assert.deepEqual(independentlyMeasured, expected);
       if (label === 'thirty') {
         const parseable = [...independentlyMeasured].filter(([, kind]) => kind !== 'D').map(([file]) => file);
-        assert.throws(() => expectParses(checkout, control.paths, parseable, 'parse-all-on-delta control'),
-          { message: /^parse-all-on-delta control:/ });
+        expectCheckFailure(() => expectParses(checkout, control.paths, parseable, 'parse-all-on-delta control'),
+          'PARSED_FILES', { check: 'acceptance.parse-trace' });
         expectParses(checkout, changed.paths, parseable, '30 differences');
       }
       rmSync(join(checkout, oracle.env.CODEGRAPH_DIR), { recursive: true });
@@ -166,7 +173,9 @@ export function historicalControl(ctx, expectedTo) {
     assert.equal(missing.length, 24, 'historical fixture must reproduce 24 fresh-only edges');
     assert.equal(diff('copied', 'main').length, 0);
     assert.equal(db.prepare('SELECT (SELECT count(*) FROM copied.unresolved_refs)-(SELECT count(*) FROM main.unresolved_refs) AS n').get().n, 24);
-    assert.throws(() => compareRows(db, db, 'copied', 'historical control', { only: ['edges'] }), { message: /^historical control: edges payload mismatch/ });
+    const failure = expectCheckFailure(() => compareRows(db, db, 'copied', 'historical control', { only: ['edges'] }),
+      'ROW_MISMATCH', { check: 'rows.payload' });
+    assert.equal(failure.detail.table, 'edges');
     writeFileSync(join(scratch, 'historical-24-edges.json'), JSON.stringify(missing));
     console.log('c-r2 historical 1.6.4 control: 24 missing edges and 24 extra unresolved references rejected');
   } finally { db.close(); }

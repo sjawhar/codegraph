@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { ioMeasurement } from './cgroup.mjs';
-import { checkOrigins, checkRowControls, comparePhaseSnapshots, compareRows } from './rows.mjs';
+import { checkOrigins, checkPhysicalIds, checkRowControls, comparePhaseSnapshots, comparePhysicalIds, compareRows } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
 import { fileDifferences, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
@@ -39,6 +39,7 @@ export async function runHarness(deps) {
   if (options.help) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
       + '  --quick [--c-r6]\n'
+      + '  --part physical-ids\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH\n'
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
@@ -84,10 +85,14 @@ export async function runHarness(deps) {
   assert(['sparse', 'full'].includes(options.fixture), '--fixture must be sparse or full');
   const full = options.fixture === 'full';
   assert(!full || !options.quick, '--quick cannot be combined with --fixture full');
-  assert(['all', 'graph', 'init'].includes(options.part), '--part must be all, graph or init');
+  assert(['all', 'graph', 'init', 'parity', 'physical-ids'].includes(options.part),
+    '--part must be all, graph, init, parity or physical-ids');
+  const physicalOnly = options.part === 'physical-ids';
+  assert(!physicalOnly || !full && !options.performance && !options['c-r6'], '--part physical-ids uses the unchanged public fixture');
   const initOnly = options.part === 'init';
   const graph = full && !initOnly && !options.performance;
-  assert(full || (!options.performance && options.part === 'all'), 'split and performance modes require --fixture full');
+  assert(full || (!options.performance && ['all', 'parity', 'physical-ids'].includes(options.part)),
+    'split and performance modes require --fixture full');
   assert(!options.performance || options.part === 'all', '--part and --performance are separate modes');
   if (full) {
     if (graph) {
@@ -274,7 +279,8 @@ export async function runHarness(deps) {
   }
   if (initOnly) return checkInitWithSealedBase(ctx, restored);
 
-  const base = buildBase(from, 'parity');
+  const base = buildBase(from, physicalOnly ? 'physical-ids' : 'parity');
+  if (physicalOnly) return checkUnchangedPhysicalIds(ctx, base);
   const zero = arm('unchanged', base.store);
   checkAllocationAndParsing(ctx, base, zero);
   if (historical) historicalControl(ctx, to);
@@ -372,4 +378,24 @@ export async function runHarness(deps) {
   await runPublicControls(ctx);
   if (full || options['c-r6']) timeReads(cli, arms, readCases);
   assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, 'indexing changed the checkout inputs');
+}
+
+function checkUnchangedPhysicalIds({ arm, checkout, git, init, scratch }, base) {
+  const compare = (label, check) => {
+    const fresh = arm(label);
+    const result = init(fresh, label);
+    assert(result.paths.length > 0, `UNKNOWN: ${label} did not build a fresh index`);
+    const db = new DatabaseSync(join(checkout, fresh.env.CODEGRAPH_DIR, 'codegraph.db'), { readOnly: true });
+    try {
+      assert.equal(fileDifferences(base.manifest.files, db).size, 0, `${label} differs from the base inputs`);
+      return check(db);
+    } finally {
+      db.close();
+    }
+  };
+  const freshB = compare('physical-fresh-b', db => comparePhysicalIds(db, base.database));
+  const { mutants, ...freshA } = compare('physical-fresh-a',
+    db => checkPhysicalIds(db, base.database, scratch, 'fixtureAmbiguous'));
+  assert.equal(git('status', '--porcelain=v1', '--untracked-files=all'), '', 'physical ID check changed the public fixture');
+  console.log(`Physical ID parity: ${JSON.stringify({ freshA, freshB, mutants })}`);
 }

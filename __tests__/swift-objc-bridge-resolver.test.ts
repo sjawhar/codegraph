@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { Node } from '../src/types';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
 import { swiftObjcBridgeResolver } from '../src/resolution/frameworks/swift-objc';
+import { testContextReads } from './resolution-context-input';
 
 /**
  * Lightweight ResolutionContext mock — implements only the methods the
@@ -22,8 +23,7 @@ function makeContext(nodes: Node[], fileContents: Record<string, string> = {}): 
     getNodesByQualifiedName: () => { throw new Error('not used'); },
     getNodesByKind: (kind) => nodes.filter((n) => n.kind === kind),
     getNodesByLowerName: () => { throw new Error('not used'); },
-    fileExists: (fp) => allFiles.has(fp),
-    readFile: (fp) => fileContents[fp] ?? null,
+    ...testContextReads({ fileExists: (fp) => allFiles.has(fp), readFile: (fp) => fileContents[fp] ?? null }),
     getProjectRoot: () => '/test',
     getAllFiles: () => Array.from(allFiles),
     getImportMappings: () => [],

@@ -7,6 +7,7 @@ import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { readBoundedSourceSync } from '../file-limits';
 import { ReferenceResolver } from '../resolution';
+import { replayInput } from '../resolution/input-reader';
 import type { Edge } from '../types';
 import { safeJsonParse } from '../utils';
 import { attachBase } from './attachment';
@@ -27,7 +28,7 @@ import {
 } from './replay-patch-storage';
 import { REFERENCE_FIELDS, referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
 import { authorizedSourceScan, type InputFile } from './snapshot';
-import { ReplayInputChecks } from './witnesses';
+import { inputOperationKey, ReplayInputChecks } from './witnesses';
 
 export { sealGoOverlayPatchProof } from './go-overlay-patch-proof';
 export type { SparsePublicationWork } from './replay-patch-storage';
@@ -37,7 +38,6 @@ export interface PatchPublication {
   apply?(db: SqliteDatabase): void;
   validate(db: SqliteDatabase): void;
   discardSnapshots(): void;
-  queries?(db: SqliteDatabase): QueryBuilder;
   work: SparsePublicationWork;
 }
 
@@ -263,11 +263,11 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
     (canStream, appended) => {
       requirePatch(canStream && !appended.length && resolver.canExecuteAffectedReferences() &&
         proof.checks.every(([probe, expected]) => resolver.verifyReferenceGroupProbe(probe, expected)), 'changed-phase-input');
-      requirePatch(proof.witnesses.every(witness => resolver.replayInput(witness) === witness.answer), 'changed-donor-witness');
+      requirePatch(proof.witnesses.every(witness => replayInput(checkoutRoot, witness)), 'changed-donor-witness');
       return feed;
     });
-    const witnessed = new Map(proof.witnesses.map(w => [JSON.stringify([w.kind, w.input, w.detail]), w]));
-    for (const witness of checks.observed()) witnessed.set(JSON.stringify([witness.kind, witness.input, witness.detail]), witness);
+    const witnessed = new Map(proof.witnesses.map(w => [inputOperationKey(w.op), w]));
+    for (const witness of checks.observed()) witnessed.set(inputOperationKey(witness.op), witness);
     const witnesses = [...witnessed.values()];
     publicationWork.source.witnesses = witnesses.length;
     requirePatch(admitted === 1 && linked && refWitnesses.stats.resolved === 1, 'unproved-call-attempt');
@@ -302,7 +302,7 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
     accepted = true;
     return { replay: { stageDbPath, changedPaths: [newPath], sourcePaths: scan.paths, witnesses,
       referenceReuse: refWitnesses.stats, referenceWrites: writes, replayWork: work,
-      publication: { kind: 'patched', validate, discardSnapshots: observation.discard, queries: patchQueries, work: publicationWork } } };
+      publication: { kind: 'patched', validate, discardSnapshots: observation.discard, work: publicationWork } } };
   } catch (error) {
     if (error instanceof UnprovedOverlayPatch) return { fallback: error.message };
     throw error;

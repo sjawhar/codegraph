@@ -28,10 +28,9 @@
  * commas, which JSON.parse rejects. We strip those before parsing.
  */
 
-import * as fs from 'fs';
+import { createInputReader } from './input-reader';
 import * as path from 'path';
 import { logDebug } from '../errors';
-import { readRegularFileSync } from '../file-limits';
 import { escapesRoot } from '../utils';
 
 /** A single alias pattern from `compilerOptions.paths`. */
@@ -146,12 +145,9 @@ export interface AliasConfigReader {
   exists(file: string, type: 'entry' | 'file'): boolean;
 }
 
-export function aliasConfigExists(file: string, type: 'entry' | 'file'): boolean {
-  try {
-    return type === 'entry' ? fs.existsSync(file) : fs.statSync(file).isFile();
-  } catch {
-    return false;
-  }
+function aliasConfigExists(file: string, type: 'entry' | 'file'): boolean {
+  const kind = createInputReader(path.dirname(file), undefined, { trace: false }).kind(path.basename(file));
+  return type === 'entry' ? kind !== 'absent' : kind === 'file';
 }
 
 /**
@@ -243,7 +239,7 @@ function loadEffectiveOptions(
 
 function readTsconfigLike(filePath: string, reader?: AliasConfigReader): RawTsconfig | null {
   try {
-    const raw = reader ? reader.read(filePath) : readRegularFileSync(filePath, 'utf-8');
+    const raw = reader ? reader.read(filePath) : createInputReader(path.dirname(filePath), undefined, { trace: false }).readText(path.basename(filePath));
     if (raw === null) return null;
     const parsed = JSON.parse(stripJsonc(raw)) as RawTsconfig;
     return parsed && typeof parsed === 'object' ? parsed : null;

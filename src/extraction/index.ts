@@ -40,7 +40,9 @@ import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
 import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
-import { digestText, type ReplayInputChecks } from '../shared/witnesses';
+import { admitSourceReads } from '../shared/snapshot';
+import { openInputRecording, RECORD_SHARED_INPUTS, type ReplayInputChecks } from '../shared/witnesses';
+import { contextReads, createInputReader, type InputReader } from '../resolution/input-reader';
 export { oversizeStamp };
 
 /**
@@ -2364,7 +2366,8 @@ export class ExtractionOrchestrator {
    * hundred files some detectors sample (react-native-bridge reads up to 200).
    * The contents are kept only while {@link keepDetectionContents} says so.
    */
-  private detectionReads = new Map<string, { full: string; signature: string; content?: string | null }>();
+  private detectionReads = new Map<string, { signature: string; content?: string | null }>();
+  private detectionInput?: InputReader;
   /**
    * Whether detection keeps what it read for the next detection: in a graph
    * that watches the project, which detects again as files change. A one-off
@@ -2436,28 +2439,51 @@ export class ExtractionOrchestrator {
    * the DB hasn't been populated yet, but detect() only uses readFile,
    * fileExists, and getAllFiles, so that's fine.
    *
-   * With `inputs`, every path a detector reads or probes is recorded there,
-   * and answered from {@link detectionReads} when it was read before.
+   * Standalone sync keeps the stamps for the paths the reader observed.
    */
-  private buildDetectionContext(files: string[], inputs?: NonNullable<ExtractionOrchestrator['detectionInputs']>): ResolutionContext {
+  private buildDetectionContext(files: string[], inputs: NonNullable<ExtractionOrchestrator['detectionInputs']>): ResolutionContext {
     const rootDir = this.rootDir;
-    const listed = inputs ? new Set(files) : null;
-    const reads = inputs ? this.detectionReads : null;
-    // What is at a path, once per path until a sync says it changed.
-    const probe = (relativePath: string): { full: string; signature: string; content?: string | null } | null => {
-      const rel = normalizePath(relativePath);
-      let known = reads?.get(rel);
-      if (!known) {
-        const full = validatePathWithinRoot(rootDir, relativePath, { readOnly: true });
-        if (!full) return null;
-        known = { full, signature: diskSignature(full) };
-        reads?.set(rel, known);
+    const listed = new Set(files);
+    const recording = this.inputChecks ? undefined : openInputRecording(rootDir, admitSourceReads);
+    const observeFile = (relative: string) => {
+      const rel = normalizePath(relative);
+      const previous = this.detectionReads.get(rel);
+      if (listed.has(rel)) inputs.sourceFiles.add(rel);
+      else if (!inputs.diskPaths.has(rel)) {
+        const signature = previous?.signature ?? diskSignature(path.join(rootDir, rel));
+        inputs.diskPaths.set(rel, signature);
+        if (!previous) this.detectionReads.set(rel, { signature });
       }
-      if (inputs) {
-        if (listed!.has(rel)) inputs.sourceFiles.add(rel);
-        else if (!inputs.diskPaths.has(rel)) inputs.diskPaths.set(rel, known.signature);
-      }
-      return known;
+    };
+    const input = createInputReader(rootDir, this.inputChecks?.record ?? recording?.record, {
+      profile: 'detection',
+      probe: this.inputChecks?.probe,
+      verifyText: this.inputChecks?.verifyText ?? recording?.verifyText,
+      observe: (op, answer) => {
+        if (recording || this.inputChecks) return;
+        if (op.op === 'list') {
+          const relative = normalizePath(path.relative(rootDir, path.resolve(rootDir, op.path))) + '/';
+          const entries = answer as string[];
+          if (!inputs.diskPaths.has(relative)) {
+            inputs.diskPaths.set(relative, entries.length ? [...entries].sort().join('/') : diskSignature(path.join(rootDir, relative), true));
+          }
+        } else if (op.op === 'readText' || op.op === 'kind') observeFile(op.path);
+      },
+    });
+    this.detectionInput = input;
+    const content = recording || this.inputChecks ? new Map<string, string | null>() : {
+      has: (file: string) => {
+        const known = this.detectionReads.get(normalizePath(file));
+        if (known?.content === undefined) return false;
+        observeFile(file);
+        return true;
+      },
+      get: (file: string) => this.detectionReads.get(normalizePath(file))?.content,
+      set: (file: string, value: string | null) => {
+        const relative = normalizePath(file);
+        const signature = inputs.diskPaths.get(relative) ?? '';
+        this.detectionReads.set(relative, { signature, content: value });
+      },
     };
     return {
       getNodesInFile: () => [],
@@ -2468,54 +2494,8 @@ export class ExtractionOrchestrator {
       getImportMappings: () => [],
       getAllFiles: () => files,
       getProjectRoot: () => rootDir,
-      fileExists: (relativePath: string) => {
-        const known = probe(relativePath);
-        const exists = known !== null && known.signature !== '-';
-        this.inputChecks?.record('exists', relativePath, '', String(exists));
-        return exists;
-      },
-      readFile: (relativePath: string) => {
-        const known = probe(relativePath);
-        if (!known) return null;
-        if (known.content === undefined) {
-          try {
-            // Framework detectors scan source by name; a file over the size
-            // limit was never indexed and must not be decoded here either (#1910).
-            const { bytes } = readBoundedSourceSync(known.full);
-            if (bytes !== null) this.inputChecks?.check(normalizePath(relativePath), bytes);
-            known.content = bytes?.toString('utf8') ?? null;
-          } catch {
-            known.content = null;
-          }
-          if (known.content === null) this.inputChecks?.record('text', relativePath, 'utf8', 'absent');
-        }
-        return known.content;
-      },
-      // Monorepo support — needed by framework detect()s that probe
-      // subpackage manifests (e.g. fabric-view looking at
-      // packages/<sub>/package.json when the root manifest is just a
-      // workspace declaration). Matches the resolver-context shape.
-      listDirectories: (relativePath: string) => {
-        const target =
-          relativePath === '.' || relativePath === ''
-            ? rootDir
-            : path.join(rootDir, relativePath);
-        // A folder appearing or going changes what a monorepo probe sees.
-        if (inputs) {
-          const key = normalizePath(path.relative(rootDir, target)) + '/';
-          if (!inputs.diskPaths.has(key)) inputs.diskPaths.set(key, diskSignature(target, true));
-        }
-        try {
-          const directories = fs.readdirSync(target, { withFileTypes: true })
-            .filter((entry) => entry.isDirectory())
-            .map((entry) => entry.name);
-          this.inputChecks?.record('directories', relativePath, '', () => JSON.stringify(directories));
-          return directories;
-        } catch {
-          this.inputChecks?.record('directories', relativePath, '', '[]');
-          return [];
-        }
-      },
+      input,
+      ...contextReads(input, { profile: 'detection', content, existence: new Map() }),
     };
   }
 
@@ -2612,11 +2592,17 @@ export class ExtractionOrchestrator {
     const manifest = path.join(this.rootDir, dir, 'package.json');
     // Kept until the next detection, so an edit of this manifest must bring one about.
     const rel = dir ? `${dir}/package.json` : 'package.json';
-    if (this.detectionInputs && !this.detectionInputs.diskPaths.has(rel)) this.detectionInputs.diskPaths.set(rel, diskSignature(manifest));
+    if (!this.inputChecks && process.env[RECORD_SHARED_INPUTS] !== '1' &&
+        this.detectionInputs && !this.detectionInputs.diskPaths.has(rel)) {
+      this.detectionInputs.diskPaths.set(rel, diskSignature(manifest));
+    }
     try {
-      const source = this.inputChecks ? this.inputChecks.readText(rel, 'disk') : readRegularFileSync(manifest, 'utf8');
-      this.inputChecks?.record('text', rel, 'disk', () => digestText(source));
-      const pkg = JSON.parse(source!) as Record<string, unknown>;
+      const source = this.detectionInput!.readText(rel);
+      if (source === null) {
+        this.manifestDependencies.set(dir, null);
+        return null;
+      }
+      const pkg = JSON.parse(source) as Record<string, unknown>;
       declared = new Set();
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies']) {
         const group = pkg[field];

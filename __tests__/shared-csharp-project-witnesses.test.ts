@@ -2,13 +2,12 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { expect, it, vi } from 'vitest';
-import CodeGraph, { getDatabasePath } from '../src';
-import { DatabaseConnection } from '../src/db';
-import { QueryBuilder } from '../src/db/queries';
-import { ReferenceResolver } from '../src/resolution';
+import CodeGraph from '../src';
+import { replayInput } from '../src/resolution/input-reader';
+import { digestSnapshotFile } from '../src/shared/snapshot';
 import { prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from '../src/shared/witnesses';
 
-it('witnesses the directory and bytes of off-manifest C# static using inputs', async () => {
+it('witnesses the effective off-manifest C# static using settings', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-csharp-witness-'));
   const privateState = path.join(root, '.codegraph-build-csharp');
   const project = 'src/App.csproj';
@@ -24,7 +23,8 @@ it('witnesses the directory and bytes of off-manifest C# static using inputs', a
     write('src/Primary.cs', 'namespace App; public static class Primary { public static void Build() {} }');
     write('src/Alternate.cs', 'namespace App; public static class Alternate { public static void Build() {} }');
     write('src/sub/Caller.cs', 'namespace App; public class Caller { public void Run() { Build(); } }');
-    prepareInputRecording(privateState, ['src/Primary.cs', 'src/Alternate.cs', 'src/sub/Caller.cs']);
+    const tracked = ['src/Primary.cs', 'src/Alternate.cs', 'src/sub/Caller.cs'];
+    prepareInputRecording(privateState, tracked.map(file => [file, digestSnapshotFile(fs.readFileSync(path.join(root, file)), true)]));
     vi.stubEnv('CODEGRAPH_DIR', path.basename(privateState));
     vi.stubEnv(RECORD_SHARED_INPUTS, '1');
     const graph = await CodeGraph.init(root);
@@ -37,24 +37,17 @@ it('witnesses the directory and bytes of off-manifest C# static using inputs', a
     } finally { graph.close(); }
 
     const witnesses = readInputRecording(privateState);
-    const config = witnesses.find(witness => witness.kind === 'text' && witness.input === project);
-    const listing = witnesses.find(witness => witness.kind === 'csharp-project-files' && witness.input === 'src');
+    const config = witnesses.find(({ op }) => op.op === 'derived' && op.name === 'csharp-project-usings' && op.path === 'src');
     expect(config).toBeDefined();
-    expect(listing).toBeDefined();
-    if (!config || !listing) throw new Error('Missing project input witnesses');
-    vi.stubEnv(RECORD_SHARED_INPUTS, '0');
-    const connection = DatabaseConnection.open(getDatabasePath(root), { readOnly: true });
-    try {
-      const resolver = new ReferenceResolver(root, new QueryBuilder(connection.getDb()));
-      expect(resolver.replayInput(config)).toBe(config.answer);
-      expect(resolver.replayInput(listing)).toBe(listing.answer);
-      write('src/unrelated.txt', 'not project configuration');
-      expect(resolver.replayInput(listing)).toBe(listing.answer);
-      write(project, props('Alternate'));
-      expect(resolver.replayInput(config)).not.toBe(config.answer);
-      fs.renameSync(path.join(root, project), path.join(root, 'src/Directory.Build.props'));
-      expect(resolver.replayInput(listing)).not.toBe(listing.answer);
-    } finally { connection.close(); }
+    expect(witnesses.some(({ op }) => op.op === 'readText' && op.path === project)).toBe(false);
+    expect(replayInput(root, config!)).toBe(true);
+    write('src/unrelated.txt', 'not project configuration');
+    expect(replayInput(root, config!)).toBe(true);
+    write(project, props('Alternate'));
+    expect(replayInput(root, config!)).toBe(false);
+    write(project, props('Primary'));
+    fs.renameSync(path.join(root, project), path.join(root, 'src/Directory.Build.props'));
+    expect(replayInput(root, config!)).toBe(false);
   } finally {
     vi.unstubAllEnvs();
     fs.rmSync(root, { recursive: true, force: true });

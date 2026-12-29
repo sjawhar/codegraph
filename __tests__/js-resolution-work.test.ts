@@ -6,6 +6,7 @@ import { CodeGraph } from '../src';
 import { matchCollapsedObjectCall } from '../src/resolution/name-matcher';
 import { stripCommentsForRegex } from '../src/resolution/strip-comments';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 // Pass-through, so a test can count how often text is stripped.
 vi.mock('../src/resolution/strip-comments', async (importOriginal) => {
@@ -126,8 +127,7 @@ describe('a receiver read back from a minified line', () => {
       getNodesByQualifiedName: () => [],
       getNodesByKind: () => [],
       getNodesByLowerName: () => [],
-      fileExists: () => false,
-      readFile: () => source,
+      ...testContextReads({ readFile: () => source }),
       getFileLines: () => lines,
       getProjectRoot: () => '',
       getAllFiles: () => [],

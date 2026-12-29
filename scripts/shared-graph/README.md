@@ -215,3 +215,138 @@ can finish the mode within its admitted deadline. `kubectl -n builds create
 -f "$job_file"` starts the run; it is not part of harness preparation. The job
 writes the log, observations and any phase databases to the private output
 prefix. Keep those artifacts private.
+
+## Class checks (t7b root fixes)
+
+These tools are test-only. They live in this directory and in no product
+path. Run their self-checks with Node.js 22.12 or newer:
+
+```sh
+node --test scripts/shared-graph/check-tools.test.mjs
+```
+
+Each self-check breaks the subject of its instrument and requires the
+instrument to report it. A tool that has nothing to read reports UNKNOWN, not
+a pass.
+
+### Failure codes: `check-failure.mjs`
+
+Every check throws `CheckFailure(code, detail, message, {check})`. `code` is
+one of `CHECK_CODES`. `detail` takes only the string keys `subject`, `table`
+and `path`. `defineCheck('<area>.<check>', code)` names one check and binds it
+to one code. Self-controls use `expectCheckFailure(fn, code, {check})` or
+`expectCheckFailureAsync`. These match the code and the check name, and never
+the message.
+
+### Message scrambler: `scramble-check-message.cjs`
+
+```sh
+CODEGRAPH_SCRAMBLE_CHECK_MESSAGE='{"log":"<cell>/scramble.jsonl","only":{"matcher":"<text>"}}' \
+  NODE_OPTIONS="--require scripts/shared-graph/scramble-check-message.cjs" <harness command>
+```
+
+The preload replaces the message of each error thrown inside `assert.throws`,
+`assert.rejects` and every `CheckFailure`, before a matcher sees it. It keeps
+the object, its class and its `code`. It logs `{pid, via, check, code, site,
+scrambled, original}`. `only` limits it to one control, by `code` or by text in
+the expectation. If a callback does not throw, the preload does not make an
+error. A log with no line for the intended control proves nothing.
+
+### Verification window receipts and faults: `faults.cjs`
+
+The product reports each verification window only while `CODEGRAPH_HARNESS_FAULT`
+is set (`reportVerificationWindow` in `src/shared/phases.ts`):
+`initial-verification` (route `null`), `late-revalidation` and `publication` on
+route `wal` (publish `commit`) or `private-swap` (publish `backup` or `rename`).
+`{"receipts":"<file>"}` in that variable appends one JSON line per edge. These
+are product receipts. They are not harness records.
+
+The preload keeps the c-r2 publication pauses (`{kind, ready, release}`) as
+they were. `CODEGRAPH_FAULT_PLAN` adds:
+
+- `{mode:'inventory', dir}`: one line per call to `<dir>/faults.<pid>.jsonl`,
+  `{kind:'call', pid, thread, window, route, publish, op, path|fd|argv, ordinal,
+  threw, sha256?}`, plus `{kind:'window'}` lines at window edges. Calls are
+  every `fs` method (sync, callback and promises) and every Git child process.
+  Ordinals count the main thread's top-level calls in each window. Worker calls
+  carry the window but no ordinal. A call that Node makes inside another
+  wrapped call is not recorded.
+- `{mode:'throw', window, route?, at:N, error}`: the N-th call fails the way
+  that API fails, with `EACCES`, `ELOOP`, `EIO`, `EMFILE` or a plain `Error`.
+- `{mode:'pause', window, route?, at:N|'start'|'end'|'backup', ready, release,
+  timeoutMs?}`: writes `ready` (JSON) and blocks until `release` exists.
+  `at:'backup'` stops inside SQLite's online backup at a progress step that
+  still has pages left.
+- `transition:'unproved-patch'` (any mode): at the first WAL late-revalidation
+  start, the preload throws the product's own `UnprovedOverlayPatch`, so the
+  writer takes the private-swap fallback. A `{kind:'transition'}` line marks
+  this.
+
+The preload stops at load if it has neither a `kind` nor a plan.
+
+### Driver: `check-repair.mjs`
+
+```sh
+"$runtime" --disable-warning=ExperimentalWarning scripts/shared-graph/check-repair.mjs \
+  --class {A|B|C|D|E} --cli "$pkg/bin/codegraph" --source "$code" \
+  --baseline "$stock/bin/codegraph" --scratch "$cell" [--case <name>]
+```
+
+Exit 0 is a pass. Exit 1 is a named-class failure, and the JSON names the
+case, the fixture and the stream files. Exit 2 is UNKNOWN. Cases:
+
+- Class A checks Cargo, project files, workspace export order, supported
+  untracked additions and package location, and audits recorded inputs.
+  `cargo-target-empty` checks that an empty `target/` leaves the answer readable.
+- Class B `symlink-loop` and `mode-000` exercise unreadable sources.
+  `sync-controls` exercises writer interruption and recovery. `inventory`
+  inventories verification calls for the sweep. Use
+  `fault-sweep-<route>-<error>` for an entire error and route, or append
+  `-<first>-<last>` for an inclusive ordinal range. Routes are `initial`,
+  `late-wal`, `late-private-swap` and `late-backup`. Errors are `EACCES`,
+  `ELOOP`, `EIO`, `EMFILE` and `Error`. Use `fault-sweep-<route>-census`
+  to obtain the expected population for each route.
+- C `order`: runs `order-baseline.cjs` (Task 3's fixture and reads) on
+  `--cli` and `--baseline`, and compares both with `decision-65-pinned.json`.
+  The subject must give one answer on its fresh, synced and shared arms, equal
+  to the pinned `fork` answer. The baseline must equal the pinned `offer`
+  answer and must fail the arm check. `--order-driver` and `--order-pinned`
+  override the two files. `optin` (`xdg-mode-000`): with
+  `CODEGRAPH_SHARED_CONFIG` unset, a mode-000 XDG `shared.json` must not change
+  a standalone read (`CONFIG_ACCESS`).
+
+### Read audit: `audit-reads.mjs`
+
+```sh
+node scripts/shared-graph/audit-reads.mjs --write-snapshot "$checkout" "$cell/snapshot.json"
+node scripts/shared-graph/audit-reads.mjs --root "$checkout" --snapshot "$cell/snapshot.json" \
+  --inventory "$cell" --trace "$trace" --manifest "$manifest" [--allow allow.json] [--subject-without-trace]
+```
+
+Each filesystem read, stat or listing under the root, on any thread, needs
+snapshot evidence, a matching manifest witness, or an explicit allowance.
+Tracked content reads must match the bytes in the snapshot. Traced reads
+match the process, thread and operation and require a witness with the same
+descriptor and digest. Nested reads use the witnessed derived ancestor.
+The audit only accepts a bounded file read's hash after the preload observes
+all bytes through end of file. A missing read fails `UNRECORDED_READ`; an
+empty inventory or trace is UNKNOWN.
+
+### Standalone parity: `standalone-parity.mjs` and `project-query-json.mjs`
+
+```sh
+node scripts/shared-graph/standalone-parity.mjs --before "$a/bin/codegraph" --after "$b/bin/codegraph" \
+  [--wasm] [--updated-at raw|project|fork] [--project <dir>]... [--fork-rows rows.json]
+```
+
+The tool builds fresh standalone indexes with a private HOME and
+`CODEGRAPH_SHARED_CONFIG` unset. It attests the parser on both arms and
+compares the four graph tables row for row, keeping repeated rows. It also
+compares each read's stdout, stderr and exit status. It runs t7a's
+removed-call controls on the built-in fixture. `--updated-at project` removes
+`node.updatedAt` from `query --json` on both arms (`removeNodeUpdatedAt`).
+`fork` requires the fork to omit it and to equal pristine without it
+(`compareForkPatchedQueryJson`). A difference is explained only by a
+`--fork-rows` entry `{name, case, command, before:{stdoutSha256},
+after:{stdoutSha256}}` for that exact read. c-r2's `--part parity` uses neither
+projection. It compares raw streams.

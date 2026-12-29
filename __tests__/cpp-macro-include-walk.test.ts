@@ -18,6 +18,7 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { isVisibleCppMacro } from '../src/resolution/cpp-macro-visibility';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 type Guard = 'value' | 'bare' | 'unknown-flag';
 
@@ -45,8 +46,7 @@ function contextOver(files: Record<string, string>): ResolutionContext {
       { kind: 'constant', signature: `#define ${name}(v) (v)` },
       { kind: 'function' },
     ],
-    readFile: (f: string) => files[f] ?? null,
-    fileExists: (f: string) => f in files,
+    ...testContextReads({ readFile: (f: string) => files[f] ?? null, fileExists: (f: string) => f in files }),
     getAllFiles: () => Object.keys(files),
   } as unknown as ResolutionContext;
 }

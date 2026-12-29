@@ -7,13 +7,14 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
+import { replayInput } from '../resolution/input-reader';
 import type { Language } from '../types';
 import { attachImmutableBase, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
 import { attachPriorOverlay, replayExtractionSelection } from './replay-extraction';
 import { sealReplay, seedReplay, snapshotReplay } from './replay-sparse';
-import { authorizedSourceScan, digestSnapshotFile, snapshotFileDigest, type InputFile } from './snapshot';
+import { authorizedSourceScan, verifySourceReads, type InputFile } from './snapshot';
 import { SharedIndexError } from './store';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
 import { ReferenceWitnesses, type ReferenceReuseStats } from './reference-witnesses';
@@ -69,35 +70,12 @@ export interface OverlayReplay {
   publication?: PatchPublication;
 }
 
-export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
-  return verifySourceReads(root, new Map(inputs));
-}
+export { admitSourceReads } from './snapshot';
 
-function verifySourceReads(root: string, admitted: ReadonlyMap<string, string>) {
-  return (file: string, bytes: Buffer | null, indexed?: boolean, expectedSize?: number): boolean => {
-    const expected = admitted.get(file);
-    if (expected === undefined && indexed === undefined) return false;
-    const absolute = path.join(root, file);
-    const stat = fs.lstatSync(absolute);
-    const target = stat.isSymbolicLink() ? fs.readlinkSync(absolute, { encoding: 'buffer' }) : undefined;
-    const flags = indexed === undefined ? [true, false] : [indexed];
-    if (!flags.some((inScope) => expected === (bytes === null
-      ? snapshotFileDigest(root, file, inScope, expectedSize)
-      : digestSnapshotFile(bytes, inScope, target)))) {
-      throw new Error(`Source input changed before parsing or resolution: ${file}`);
-    }
-    return true;
-  };
-}
-
-export function verifyReplayWitnesses(
-  checkoutRoot: string, db: SqliteDatabase, witnesses: readonly InputWitness[], queries = new QueryBuilder(db),
-): void {
-  const resolver = new ReferenceResolver(checkoutRoot, queries);
-  resolver.initialize();
+export function verifyReplayWitnesses(checkoutRoot: string, witnesses: readonly InputWitness[]): void {
   for (const witness of witnesses) {
-    if (resolver.replayInput(witness) !== witness.answer) {
-      throw new Error(`Resolver input changed during replay: ${witness.input}`);
+    if (!replayInput(checkoutRoot, witness)) {
+      throw new SharedIndexError('needs-rebase', `input ${witness.op.op} ${witness.op.path}`);
     }
   }
 }
@@ -435,7 +413,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length);
     phases?.enter('verify-replay-inputs');
     const witnesses = checks.observed();
-    verifyReplayWitnesses(checkoutRoot, logicalDb, witnesses);
+    verifyReplayWitnesses(checkoutRoot, witnesses);
     phases?.enter('seal-replay');
     sealReplay(logicalDb, work, groups);
     if (dependencyCapture) {
