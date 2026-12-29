@@ -73,12 +73,13 @@ export function snapshotReplay(db: SqliteDatabase, filename: string, refs: 'raw'
       for (const table of ['files', 'nodes', 'edges', 'unresolved_refs'] as const) {
         const source = table === 'unresolved_refs' ? table : `replay_${table}`;
         const fields = columns(db, source);
-        if (table === 'unresolved_refs' && refs === 'streamed') {
-          // Snapshots include untouched pending inputs as well as the appends,
-          // with the same dense ordinals the physical spill would assign.
+        if (table === 'unresolved_refs' && refs !== 'stored') {
+          // The base and extracted bundles each have their own physical
+          // ordinals. Both checkpoints expose the dense fresh source order.
           const payload = fields.filter(name => name !== 'id').join(', ');
           const selected = fields.map(name => `r.${name}`).join(', ');
-          const hasAppends = db.prepare(`SELECT 1 FROM temp.sqlite_schema WHERE name = 'replay_post_extract_refs'`).get();
+          const hasAppends = refs === 'streamed' &&
+            db.prepare(`SELECT 1 FROM temp.sqlite_schema WHERE name = 'replay_post_extract_refs'`).get();
           db.exec(`CREATE TABLE checkpoint.unresolved_refs AS
             SELECT row_number() OVER (ORDER BY position, id) AS id, ${payload} FROM (
               SELECT p.position, ${selected} FROM base.raw_unresolved_refs r
@@ -87,11 +88,6 @@ export function snapshotReplay(db: SqliteDatabase, filename: string, refs: 'raw'
                 JOIN temp.replay_path p ON p.path = r.file_path
             ) ${hasAppends ? `UNION ALL SELECT id, ${payload} FROM temp.replay_post_extract_refs` : ''}
             ORDER BY id`);
-        } else if (table === 'unresolved_refs' && refs === 'raw') {
-          const selected = fields.map(name => `r.${name}`).join(', ');
-          db.exec(`CREATE TABLE checkpoint.unresolved_refs AS
-            SELECT ${selected} FROM base.raw_unresolved_refs r JOIN temp.replay_path p ON p.path = r.file_path WHERE p.changed = 0
-            UNION ALL SELECT ${selected} FROM main.raw_unresolved_refs r JOIN temp.replay_path p ON p.path = r.file_path`);
         } else {
           const rows = table === 'unresolved_refs' ? 'temp.replay_visible_refs' : table;
           db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields.join(', ')} FROM ${rows}`);

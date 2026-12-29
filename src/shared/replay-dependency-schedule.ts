@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { OVERLAY_EDGE_ORDINAL } from './attachment';
 import { PREREQUISITE_REFERENCES } from './replay-facts';
+import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 
 export const DEPENDENCY_SCHEDULE = 'resolution_dependency_schedule';
@@ -10,11 +11,20 @@ export const DEPENDENCY_FILES = 'resolution_dependency_files';
 export const DEPENDENCY_COVERAGE = 'resolution_dependency_schedule_coverage';
 export const DEPENDENCY_BATCH_DELTA = 'resolution_dependency_batch_delta';
 
+export const DEPENDENCY_OVERLAY_INPUTS = [
+  'resolution_reference_producers', 'resolution_edge_attempts', 'raw_files', 'raw_nodes',
+  'raw_unresolved_refs', EXTRACTION_RECEIPT,
+] as const;
+export const DEPENDENCY_OVERLAY_GRAPH = [
+  DEPENDENCY_COVERAGE, DEPENDENCY_BATCH_DELTA, OVERLAY_EDGE_ORDINAL, 'raw_edges', 'raw_object_members', 'edges',
+  'files', 'nodes', 'mask_node', 'mask_path', 'mask_edge', 'mask_ref', 'unresolved_refs',
+] as const;
+
 export function dependencySourceOrder(paths: readonly string[]): string {
   return createHash('sha256').update(JSON.stringify(paths)).digest('hex');
 }
 
-/** Summarize the first full overlay replay once, before any keyed updates. */
+/** Certify the source order and edge closure before the first keyed update. */
 export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: readonly string[]): void {
   db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (
       version INTEGER PRIMARY KEY, source_order TEXT NOT NULL, edge_closure INTEGER NOT NULL

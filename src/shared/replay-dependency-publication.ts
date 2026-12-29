@@ -47,7 +47,7 @@ export function dependencyPublication(
   const oldAttempt = stage.prepare('SELECT id FROM temp.dependency_old_attempt_edge WHERE raw_id = ? ORDER BY attempt');
   const assigned = new Map(freshEdges.map(edge => [key(edge), edge]));
   const projectedOrdinals = new Map<number, number>();
-  const priorOrdinal = stage.prepare(`SELECT visible_id FROM prior_overlay.${OVERLAY_EDGE_ORDINAL} WHERE edge_id = ?`);
+  const linkedOrdinal = stage.prepare(`SELECT old_id, visible_id FROM temp.dependency_linked_edge_ordinal WHERE edge_id = ?`);
   const laterBase = stage.prepare(`SELECT 1 FROM base.resolution_edge_admission INDEXED BY resolution_admission_dependency_input
     WHERE phase = ? AND batch = ? AND raw_id > ? LIMIT 1`);
   const laterPrior = stage.prepare(`SELECT 1 FROM prior_overlay.resolution_edge_attempts INDEXED BY dependency_overlay_attempt_schedule
@@ -68,14 +68,11 @@ export function dependencyPublication(
     for (const [index, attempt] of fresh.entries()) {
       const edge = assigned.get(key(attempt));
       requirePatch(edge, 'missing-new-edge-attempt');
-      const oldId = old[index]?.id;
-      if (oldId !== undefined) {
-        if (oldId < 0) projectedOrdinals.set(Number(edge.id), oldId);
-        else {
-          edge.id = oldId;
-          const ordinal = priorOrdinal.get(oldId);
-          if (ordinal) projectedOrdinals.set(oldId, ordinal.visible_id);
-        }
+      const rank = linkedOrdinal.get(edge.id);
+      requirePatch(rank?.old_id === old[index]?.id, 'missing-staged-edge-ordinal');
+      if (rank) {
+        if (rank.old_id > 0) edge.id = rank.old_id;
+        if (rank.visible_id < 0) projectedOrdinals.set(Number(edge.id), rank.visible_id);
       }
     }
     const previous = previousProducers.get(producer.raw_id);
@@ -107,10 +104,17 @@ export function dependencyPublication(
     const refOffset = db.prepare('SELECT coalesce(max(id), 0) AS id FROM main.raw_unresolved_refs').get().id as number;
     const memberOffset = db.prepare('SELECT coalesce(max(id), 0) AS id FROM main.raw_object_members').get().id as number;
     const offset = [nodeOffset, edgeOffset, refOffset, memberOffset];
+    const referenceOffsets = new Map<string, number>();
+    const receiptByPath = new Map(receipts.map(receipt => [receipt.path, receipt]));
+    const referenceOffset = (path: string) => referenceOffsets.get(path) ?? refOffset;
     const facts = ['nodes', 'edges', 'unresolved_refs', 'object_members'] as const;
     for (const path of paths) {
       const old = db.prepare(`SELECT * FROM main.${EXTRACTION_RECEIPT} WHERE path = ?`).get(path) as PatchExtractionReceipt | undefined;
       if (old) {
+        const next = receiptByPath.get(path);
+        requirePatch(next && next.unresolved_refs_through - next.unresolved_refs_after ===
+          old.unresolved_refs_through - old.unresolved_refs_after, 'changed-stored-reference-slots');
+        referenceOffsets.set(path, old.unresolved_refs_after - next.unresolved_refs_after);
         for (const fact of facts) rows.run(`raw_${fact}`, `DELETE FROM main.raw_${fact} WHERE rowid > ? AND rowid <= ?`,
           old[`${fact}_after`], old[`${fact}_through`]);
       }
@@ -136,12 +140,13 @@ export function dependencyPublication(
     for (const row of rawFiles) rows.insert('raw_files', row);
     for (const row of rawNodes) rows.insert('raw_nodes', { ...row, raw_order: Number(row.raw_order) + nodeOffset });
     for (const row of rawEdges) rows.insert('raw_edges', { ...row, id: Number(row.id) + edgeOffset });
-    for (const row of rawRefs) rows.insert('raw_unresolved_refs', { ...row, id: Number(row.id) + refOffset });
+    for (const row of rawRefs) rows.insert('raw_unresolved_refs', { ...row, id: Number(row.id) + referenceOffset(String(row.file_path)) });
     for (const receipt of receipts) {
       const shifted = { ...receipt };
       for (const [i, fact] of facts.entries()) {
-        shifted[`${fact}_after`] += offset[i]!;
-        shifted[`${fact}_through`] += offset[i]!;
+        const shift = fact === 'unresolved_refs' ? referenceOffset(receipt.path) : offset[i]!;
+        shifted[`${fact}_after`] += shift;
+        shifted[`${fact}_through`] += shift;
       }
       rows.insert(EXTRACTION_RECEIPT, shifted);
     }

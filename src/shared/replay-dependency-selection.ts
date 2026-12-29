@@ -53,6 +53,7 @@ type Bundle = {
 export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: readonly string[],
   hasPrior: boolean, { alignTouchedSlots = false } = {}): DependencySelection | undefined {
   if (dependencyReceipt(db, 'base') !== 'sealed' || hasPrior && dependencyReceipt(db, 'prior_overlay') !== 'sealed') return undefined;
+  if (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'index' AND name = 'raw_unresolved_refs_file'`).get()) return undefined;
   const fields = columns(db, 'raw_nodes').filter(field => field !== 'raw_order' && field !== 'updated_at');
   const nodes = fields.join(', ');
   const baseNodes = db.prepare(`SELECT ${nodes} FROM (

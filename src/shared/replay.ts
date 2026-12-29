@@ -8,7 +8,7 @@ import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
 import type { Language } from '../types';
-import { attachImmutableBase, OVERLAY_EDGE_ORDINAL } from './attachment';
+import { attachImmutableBase } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
 import { attachPriorOverlay, replayExtractionSelection } from './replay-extraction';
@@ -30,9 +30,8 @@ import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dep
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
-import { EXTRACTION_RECEIPT } from './replay-extraction';
-import { DEPENDENCY_BATCH_DELTA, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
-import { tryDependencyPatch } from './replay-dependency-patch';
+import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 
 class UnprovedDependencyReplay extends Error {}
 
@@ -47,6 +46,8 @@ export interface ReplayOverlayOptions {
   reuseSourceScan?: boolean;
   /** The published overlay on this base, under the checkout lock and base lease. */
   previousOverlayPath?: string;
+  /** External resolver inputs of a clean predecessor whose graph is entirely inherited. */
+  basePredecessor?: readonly InputWitness[];
   publicationPageSize?: number;
   discovery?: PriorInputDiscovery;
   onlyAddedInputs?: boolean;
@@ -104,16 +105,31 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   const patch = await tryPatchOverlay(options);
   if (patch && 'replay' in patch) return patch.replay;
   const sparsePublicationFallback = patch?.fallback ?? options.sparsePublicationFallback;
+  let verifiedExtractionPath: string | undefined;
+  let verifiedPriorExtractionPath: string | undefined;
+  let firstEditFallback: string | undefined;
   try {
-    const dependencyPatch = await tryDependencyPatch(options);
-    if (dependencyPatch) return dependencyPatch;
-    return await buildReplayOverlay(options, { sparsePublicationFallback });
+    try {
+      const dependencyPatch = await tryDependencyPatch(options);
+      if (dependencyPatch) return dependencyPatch;
+    } catch (error) {
+      if (!(error instanceof UnprovedDependencyPatch)) throw error;
+      verifiedExtractionPath = error.verifiedExtractionPath;
+      verifiedPriorExtractionPath = error.verifiedPriorExtractionPath;
+      if (!options.basePredecessor) throw error;
+      // The old builder can still prove group and witness reuse. It will see
+      // only the verified extraction, never the sparse candidate's outputs.
+      firstEditFallback = error.message;
+    }
+    return await buildReplayOverlay(options, { sparsePublicationFallback, verifiedExtractionPath, firstEditFallback });
   } catch (error) {
     const dependencyFallback = error instanceof UnprovedDependencyReplay || error instanceof UnprovedDependencyFeed;
     if (!(dependencyFallback || error instanceof UnprovedPhaseReplay)) throw error;
     // Discard any staged writes before using the exact-capable driver.
     return buildReplayOverlay({ ...options, forceExactReplay: true }, {
       sparsePublicationFallback,
+      verifiedExtractionPath,
+      verifiedPriorExtractionPath,
       ...(dependencyFallback ? { dependencyFallback: error.message } : { transitiveFallback: error.message }),
     });
   }
@@ -123,6 +139,9 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
   sparsePublicationFallback?: string;
   transitiveFallback?: string;
   dependencyFallback?: string;
+  firstEditFallback?: string;
+  verifiedExtractionPath?: string;
+  verifiedPriorExtractionPath?: string;
 }): Promise<OverlayReplay> {
   const { checkoutRoot, baseDbPath, workArea } = options;
   const directory = fs.mkdtempSync(path.join(workArea, '.replay-'));
@@ -157,8 +176,9 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const work = createReplayWork(!options.forceExactReplay, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     if (fallbacks.sparsePublicationFallback !== undefined) work.sparsePublicationFallback = fallbacks.sparsePublicationFallback;
     if (fallbacks.transitiveFallback !== undefined) work.transitiveExecution = { result: 'fallback', reason: fallbacks.transitiveFallback };
-    if (fallbacks.dependencyFallback !== undefined) {
-      work.dependencyExecution = { route: 'fallback', reason: fallbacks.dependencyFallback,
+    const dependencyFallback = fallbacks.dependencyFallback ?? fallbacks.firstEditFallback;
+    if (dependencyFallback !== undefined) {
+      work.dependencyExecution = { route: 'fallback', reason: dependencyFallback,
         producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
     }
     const groups = work.grouped ? new ReplayGroupAdmission(work) : undefined;
@@ -176,7 +196,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
       const extraction = replayExtractionSelection(extractedDb, differing, digests, (file, language) =>
         JSON.stringify([language, orchestrator.extractionSignature(file, language), kernelRoutes(language),
           process.env.CODEGRAPH_KERNEL_PATH ?? null]),
-      options.forceExactReplay ? undefined : options.previousOverlayPath);
+      options.forceExactReplay ? fallbacks.verifiedPriorExtractionPath : options.previousOverlayPath, fallbacks.verifiedExtractionPath);
       const result = await orchestrator.indexAll(undefined, undefined, undefined, undefined, undefined, {
         ...extraction,
         sourceScan: options.reuseSourceScan ? authorizedSourceScan(checkoutRoot, options.verificationInputs) : undefined,
@@ -310,7 +330,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
         referenceBatchPopulation = pendingPopulation;
         const result = await resolver.resolveAndPersistBatched(resolve, undefined, link, undefined, true, feed, references.writes);
         if (options.forceExactReplay) referenceWitnesses.stats.resolved = result.stats.total;
-        if (work.dependencyExecution?.route === 'fallback') work.dependencyExecution.exactAttempts = result.stats.total;
+        if (work.dependencyExecution?.route === 'fallback') work.dependencyExecution.exactAttempts = referenceWitnesses.stats.resolved;
         return result;
       },
       undefined,
@@ -417,12 +437,10 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     sealReplay(logicalDb, work, groups);
     if (dependencyCapture) {
       const covered = captureBaseSlots && referenceBatchPopulation === basePopulation && resolver.referenceDependencies?.outcomes.stable;
-      const tables = ['resolution_reference_producers', 'resolution_edge_attempts', 'raw_files', 'raw_nodes',
-        'raw_unresolved_refs', EXTRACTION_RECEIPT];
+      const tables: string[] = [...DEPENDENCY_OVERLAY_INPUTS];
       if (covered) {
         sealInitialOverlayDependencySchedule(db, scanned);
-        tables.push(DEPENDENCY_COVERAGE, DEPENDENCY_BATCH_DELTA, OVERLAY_EDGE_ORDINAL, 'raw_edges', 'raw_object_members', 'edges',
-          'files', 'nodes', 'mask_node', 'mask_path', 'mask_edge', 'mask_ref', 'unresolved_refs');
+        tables.push(...DEPENDENCY_OVERLAY_GRAPH);
       }
       if (dependencyFeed) tables.push(DEPENDENCY_COVERAGE);
       dependencyCapture.seal(tables);

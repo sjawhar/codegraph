@@ -5,7 +5,7 @@ import { EXTRACTION_RECEIPT } from './replay-extraction';
 
 export interface SparsePublicationWork {
   donorBytes: number;
-  clone: 'copy' | 'in-place';
+  clone: 'copy' | 'in-place' | 'new';
   source: { verifiedReads: number; verifiedBytes: number; predecessorInputs: number; filePathVisits: number; witnesses: number };
   tables: Record<string, { read: number; copied: number; written: number }>;
 }

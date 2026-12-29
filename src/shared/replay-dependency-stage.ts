@@ -27,6 +27,8 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
     CREATE TEMP TABLE dependency_aligned_ref (base_id INTEGER PRIMARY KEY, extracted_id INTEGER NOT NULL UNIQUE);
     CREATE TEMP TABLE dependency_old_attempt_edge (raw_id INTEGER, attempt INTEGER, id INTEGER,
       PRIMARY KEY (raw_id, attempt)) WITHOUT ROWID;
+    CREATE TEMP TABLE dependency_linked_edge_ordinal (
+      edge_id INTEGER PRIMARY KEY, old_id INTEGER NOT NULL, visible_id INTEGER NOT NULL);
     CREATE TEMP TABLE dependency_withdrawn_edge (id INTEGER PRIMARY KEY);
     CREATE TABLE main.mask_path (path TEXT PRIMARY KEY) WITHOUT ROWID;`);
   const put = db.prepare('INSERT INTO temp.dependency_touched_file VALUES (?)');
@@ -89,8 +91,12 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
           AND NOT EXISTS (SELECT 1 FROM dependency_touched_node n WHERE n.id = r.source);
     CREATE TEMP VIEW edges AS
       SELECT * FROM dependency_raw_edges WHERE NOT dependency_linked()
-      UNION ALL SELECT * FROM main.${DEPENDENCY_STAGE_EDGES} WHERE dependency_linked()
-      UNION ALL SELECT e.* FROM dependency_old_edges e WHERE dependency_linked()
+      UNION ALL SELECT coalesce(o.visible_id, e.id), ${edgeFields('e')}
+      FROM main.${DEPENDENCY_STAGE_EDGES} e LEFT JOIN temp.dependency_linked_edge_ordinal o ON o.edge_id = e.id
+      WHERE dependency_linked()
+      UNION ALL SELECT coalesce(o.visible_id, e.id), ${edgeFields('e')}
+      FROM dependency_old_edges e LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id
+      WHERE dependency_linked()
         AND NOT EXISTS (SELECT 1 FROM dependency_withdrawn_edge w WHERE w.id = e.id);
     CREATE TEMP TRIGGER dependency_insert_edge INSTEAD OF INSERT ON edges BEGIN
       INSERT OR IGNORE INTO ${DEPENDENCY_STAGE_EDGES} (${PATCH_EDGE_FIELDS}) VALUES (NEW.source, NEW.target, NEW.kind, NEW.metadata,
@@ -142,7 +148,24 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
         }
       }
     },
-    linked() { linked = true; },
+    linked() {
+      // The resolver and snapshots see the same inherited positions that the
+      // publisher uses. Physical staging IDs remain separate from visible IDs.
+      db.exec(`INSERT INTO temp.dependency_linked_edge_ordinal
+        WITH current AS (
+          SELECT a.*, row_number() OVER (PARTITION BY raw_id ORDER BY attempt) AS rank
+          FROM main.resolution_edge_attempts a
+        ), predecessor AS (
+          SELECT a.*, row_number() OVER (PARTITION BY raw_id ORDER BY attempt) AS rank
+          FROM temp.dependency_old_attempt_edge a
+        )
+        SELECT e.id, p.id, coalesce(o.visible_id, p.id)
+        FROM current c JOIN predecessor p ON p.raw_id = c.raw_id AND p.rank = c.rank
+        JOIN main.${DEPENDENCY_STAGE_EDGES} e ON e.source = c.source AND e.target = c.target
+          AND e.kind = c.kind AND e.line IS c.line AND e.col IS c.col
+        LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = p.id`);
+      linked = true;
+    },
   };
 }
 

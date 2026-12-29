@@ -120,7 +120,8 @@ interface PriorOverlay {
 }
 
 function writePublication(
-  db: SqliteDatabase, prepared: PreparedOverlay, receipt: OverlayInputReceipt | false, publication?: PatchPublication,
+  db: SqliteDatabase, prepared: PreparedOverlay, receipt: OverlayInputReceipt | false,
+  publication?: PatchPublication, hasPriorReceipt = false,
 ): void {
   const { manifest, differences } = prepared;
   const identity = db.prepare('SELECT key, value FROM base.project_metadata WHERE key IN (?, ?, ?)')
@@ -143,7 +144,7 @@ function writePublication(
   if (receipt) {
     if (!publication) verifyOverlayReferences(db);
     metadataWritten += put.run(SHARED_HAS_DELTA_KEY, '1', now).changes;
-    const written = receipt.publish(db, publication !== undefined);
+    const written = receipt.publish(db, publication !== undefined && hasPriorReceipt);
     if (publication) {
       const metadata = publication.work.tables.project_metadata ??= { read: 0, copied: 0, written: 0 };
       metadata.read += identity.length;
@@ -202,6 +203,7 @@ async function publishOverlay(
         deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
         reuseSourceScan: true,
         previousOverlayPath: prior?.hasDelta ? overlay : undefined,
+        basePredecessor: prior?.hasDelta === false ? manifest.resolutionInputs : undefined,
         publicationPageSize: prior?.walPageSize,
         discovery: receipt.discovery,
         onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
@@ -232,7 +234,7 @@ async function publishOverlay(
         attachBase(db, base);
         db.transaction(() => {
           apply(db);
-          writePublication(db, prepared, receipt, patch);
+          writePublication(db, prepared, receipt, patch, true);
           stop();
           verifyPublicationInputs(checkout.root, delta, replayPaths);
           patch.validate(db);
@@ -249,7 +251,7 @@ async function publishOverlay(
     try {
       if (!replay) initializeMasks(db);
       attachImmutableBase(db, base);
-      db.transaction(() => writePublication(db, prepared, receipt, publication))();
+      db.transaction(() => writePublication(db, prepared, receipt, publication, prior?.hasDelta))();
       db.exec('DETACH DATABASE base');
       const walBytes = fs.statSync(`${stagedDb}-wal`, { throwIfNoEntry: false })?.size ?? 0;
       const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
