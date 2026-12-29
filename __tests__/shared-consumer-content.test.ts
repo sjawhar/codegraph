@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CodeGraph } from '../src';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
-import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp } from '../src/file-limits';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
 import { verifyOverlayContent } from '../src/shared/content-check';
@@ -191,7 +191,18 @@ describe.runIf(process.platform === 'linux')('shared overlay content verificatio
     fs.chmodSync(hidden, 0o000);
     try {
       expect(() => fs.readdirSync(hidden)).toThrow(expect.objectContaining({ code: 'EACCES' }));
-      expect(verifyOverlayContent(graph)).toEqual({ contentCheck: 'unknown', mismatched: [], unreadable: ['.'] });
+      expect(verifyOverlayContent(graph)).toEqual({ contentCheck: 'unknown', mismatched: [], unreadable: ['hidden'] });
+      const indexed = path.join(root, 'app.ts');
+      const { mode } = fs.statSync(indexed);
+      fs.chmodSync(indexed, 0o000);
+      try {
+        expect(() => fs.readFileSync(indexed)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+        expect(verifyOverlayContent(graph)).toEqual({
+          contentCheck: 'mismatch', mismatched: [], unreadable: ['app.ts', 'hidden'],
+        });
+      } finally {
+        fs.chmodSync(indexed, mode);
+      }
       fs.chmodSync(hidden, 0o700);
       expect(verifyOverlayContent(graph)).toEqual({ contentCheck: 'mismatch', mismatched: ['hidden/source.ts'], unreadable: [] });
     } finally {
@@ -199,6 +210,16 @@ describe.runIf(process.platform === 'linux')('shared overlay content verificatio
       fs.rmSync(hidden, { recursive: true });
     }
     expect(verifyOverlayContent(graph)).toEqual(match);
+  });
+
+  it('reports an oversized file replaced by its former stamp text', () => {
+    const file = path.join(root, 'huge.ts');
+    fs.writeFileSync(file, oversizeStamp(oversize));
+    try {
+      expect(verifyOverlayContent(graph)).toEqual({ contentCheck: 'mismatch', mismatched: ['huge.ts'], unreadable: [] });
+    } finally {
+      fs.truncateSync(file, oversize);
+    }
   });
 
   it('matches the fresh index stamp for a mode-000 oversized file under a non-root user', async () => {
