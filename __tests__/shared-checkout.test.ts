@@ -354,10 +354,14 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     fs.mkdirSync(installed);
     fs.writeFileSync(path.join(installed, 'package.json'), '{"name":"tokenlib"}\n');
     const failRename = path.join(tmp, 'fail-marker.cjs');
+    // Sync first stores its pending record through the same rename; fail only
+    // the concrete refusal, so the chain still reaches the removal case.
     fs.writeFileSync(failRename, `const fs = require('node:fs');
 const rename = fs.renameSync;
 fs.renameSync = (from, to) => {
-  if (to.endsWith('.db.refusal')) throw Object.assign(new Error('injected marker rename failure'), { code: 'EIO' });
+  if (to.endsWith('.db.refusal') && JSON.parse(fs.readFileSync(from, 'utf8')).pending !== true) {
+    throw Object.assign(new Error('injected marker rename failure'), { code: 'EIO' });
+  }
   return rename(from, to);
 };
 `);
