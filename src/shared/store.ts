@@ -160,6 +160,7 @@ export interface LockedOverlay {
   filename: string;
   location: OverlayLocation;
   directoryIdentity: () => string;
+  verifyDirectory: () => void;
   release: () => void;
 }
 
@@ -190,7 +191,7 @@ export function lockOverlay(
       const held = fs.fstatSync(fd, { bigint: true });
       const current = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
       if (held.dev !== current?.dev || held.ino !== current.ino || !current.isDirectory()) {
-        unsafeOverlayDirectory(directory, 'the resolved data directory changed while acquiring the lock');
+        unsafeOverlayDirectory(directory, 'the resolved data directory changed while opening the overlay');
       }
     };
     try {
@@ -211,7 +212,7 @@ export function lockOverlay(
       }
     }
     verifyDirectory();
-    return { filename, location, directoryIdentity: () => directoryIdentity(fd, directory), release };
+    return { filename, location, directoryIdentity: () => directoryIdentity(fd, directory), verifyDirectory, release };
   } catch (error) {
     release();
     throw error;
@@ -317,12 +318,8 @@ export function checkOverlayOwner(
   db: SqliteDatabase, overlay: LockedOverlay, owner: string, expected: string,
 ): Map<string, string> {
   const opened = db.prepare('PRAGMA database_list').all().find((entry: { name: string }) => entry.name === 'main')?.file;
-  // SQLite can resolve the descriptor-relative path before its VFS opens the file.
-  // Compare the VFS pathname to the anchored entry on both sides of the VFS's own inode check.
-  if (typeof opened !== 'string' || overlayFileIdentity(opened) !== expected ||
-      db.hasMovedFromPath?.() !== false || overlayFileIdentity(opened) !== expected) {
-    refuseOverlayOwnership(overlay);
-  }
+  overlay.verifyDirectory();
+  if (opened !== overlay.filename || db.hasMovedFromPath?.() !== false) refuseOverlayOwnership(overlay);
   checkOverlayEntry(overlay, expected);
   const saved = metadata(db, 'main');
   if (saved.get(META.overlayOwner) !== owner) refuseOverlayOwnership(overlay);

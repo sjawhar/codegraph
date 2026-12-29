@@ -282,4 +282,50 @@ int sqlite3_codegraph_sealed_overlay_init(sqlite3 *db, char **error, const sqlit
   }
   return sqlite3_codegraph_provenance_init(db, error, api);
 }
+
+static sqlite3_vfs anchored_overlay_vfs;
+static sqlite3_vfs *overlay_unix_vfs;
+
+static int anchored_overlay_path(sqlite3_vfs *vfs, const char *filename, int length, char *result) {
+  (void)vfs;
+  static const char prefix[] = "/proc/self/fd/";
+  if (strncmp(filename, prefix, sizeof(prefix) - 1) != 0) {
+    return overlay_unix_vfs->xFullPathname(overlay_unix_vfs, filename, length, result);
+  }
+  const char *descriptor = filename + sizeof(prefix) - 1;
+  const char *relative = descriptor + strspn(descriptor, "0123456789");
+  const size_t bytes = strlen(filename) + 1;
+  if (relative == descriptor || relative[0] != '/' || relative[1] == '\0' ||
+      strstr(relative, "/../") || bytes > (size_t)length) return SQLITE_CANTOPEN;
+
+  // Unix SQLite derives the WAL, SHM and journal names from this pathname.
+  // Keep the descriptor component instead of resolving it to a moving path.
+  memcpy(result, filename, bytes);
+  return SQLITE_OK;
+}
+
+__attribute__((visibility("default")))
+int sqlite3_codegraph_anchored_overlay_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
+  (void)db;
+  (void)error;
+  sqlite3_api = api;
+  sqlite3_mutex *mutex = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
+  sqlite3_mutex_enter(mutex);
+  int rc = SQLITE_OK;
+  if (!sqlite3_vfs_find("codegraph-anchored-overlay")) {
+    overlay_unix_vfs = sqlite3_vfs_find("unix");
+    if (!overlay_unix_vfs) {
+      rc = SQLITE_ERROR;
+    } else {
+      anchored_overlay_vfs = *overlay_unix_vfs;
+      anchored_overlay_vfs.pNext = NULL;
+      anchored_overlay_vfs.zName = "codegraph-anchored-overlay";
+      anchored_overlay_vfs.xFullPathname = anchored_overlay_path;
+      rc = sqlite3_vfs_register(&anchored_overlay_vfs, 0);
+      if (rc == SQLITE_OK) rc = SQLITE_OK_LOAD_PERMANENTLY;
+    }
+  }
+  sqlite3_mutex_leave(mutex);
+  return rc;
+}
 #endif

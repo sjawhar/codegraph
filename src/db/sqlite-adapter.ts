@@ -12,7 +12,7 @@
 
 import { pathToFileURL } from 'node:url';
 import { loadNodeSqlite } from './node-sqlite';
-import { hasLegacyFileExtension, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
+import { hasLegacyFileExtension, loadAnchoredOverlayVfs, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
 import { toDatabaseOpenError } from './open-error';
 import { toWslSharedIndexError } from './wsl-shared-index';
 
@@ -95,8 +95,13 @@ class NodeSqliteAdapter implements SqliteDatabase {
     const checkLegacyFile = opts?.verifyLegacyFile && hasLegacyFileExtension();
     if (opts?.requireSealedOverlay && !checkLegacyFile) throw new Error('Cannot verify the sealed overlay database');
     this._dbPath = dbPath;
-    const uri = opts?.mustExist || opts?.immutable ? pathToFileURL(dbPath) : undefined;
-    if (uri) uri.search = opts?.immutable ? '?mode=ro&immutable=1' : '?mode=rw';
+    const anchored = /^\/proc\/self\/fd\/\d+\//.test(dbPath);
+    if (anchored) loadAnchoredOverlayVfs();
+    const uri = opts?.mustExist || opts?.immutable || anchored ? pathToFileURL(dbPath) : undefined;
+    if (opts?.immutable) uri?.searchParams.set('immutable', '1');
+    if (opts?.readOnly) uri?.searchParams.set('mode', 'ro');
+    else if (opts?.mustExist) uri?.searchParams.set('mode', 'rw');
+    if (anchored) uri?.searchParams.set('vfs', 'codegraph-anchored-overlay');
     this._db = new DatabaseSync(uri?.href ?? dbPath, {
       readOnly: opts?.readOnly ?? false,
       allowExtension: Boolean(opts?.trustedFtsScorer || checkLegacyFile),

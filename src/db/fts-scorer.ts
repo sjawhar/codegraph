@@ -24,6 +24,20 @@ export function hasLegacyFileExtension(): boolean {
   return process.platform === 'linux' && existsSync(linuxExtensionPath);
 }
 
+let anchoredOverlayVfsLoaded = false;
+
+export function loadAnchoredOverlayVfs(): void {
+  if (anchoredOverlayVfsLoaded) return;
+  const { DatabaseSync } = loadNodeSqlite();
+  const bootstrap = new DatabaseSync(':memory:', { allowExtension: true });
+  try {
+    bootstrap.loadExtension(linuxExtensionPath, 'sqlite3_codegraph_anchored_overlay_init');
+    anchoredOverlayVfsLoaded = true;
+  } finally {
+    bootstrap.close();
+  }
+}
+
 export function loadLegacyFileExtension(db: ExtensionConnection, requireSealedOverlay = false): void {
   try {
     db.enableLoadExtension(true);
