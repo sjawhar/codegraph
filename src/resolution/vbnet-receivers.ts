@@ -33,7 +33,6 @@
  * VB.NET's keywords and names are matched without regard to case. Nothing
  * here runs for another language.
  */
-import * as path from 'path';
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef, VbProjectInfo } from './types';
 

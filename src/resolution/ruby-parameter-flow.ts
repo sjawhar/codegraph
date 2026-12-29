@@ -439,11 +439,13 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
     const selfMemo = new Map<string, boolean>();
     const usedElsewhere = new Map<string, RegExp>();
 
+    const readText = (file: string): string => context.input.readText(file, { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES }) ?? '';
+
     /** Each file is read once in a pass, whoever asks: on Windows an open costs more than what follows it. */
     const textOf = (file: string): string => {
       let text = texts.get(file);
       if (text === undefined) {
-        text = context.input.readText(file, { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES }) ?? '';
+        text = readText(file);
         texts.set(file, text);
       }
       return text;
