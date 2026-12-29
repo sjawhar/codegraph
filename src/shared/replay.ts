@@ -7,7 +7,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
-import type { Edge, Language } from '../types';
+import type { Language } from '../types';
 import { attachImmutableBase } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { createReplayWork, EXTRACTION_CONTEXT, type ReplayWork } from './replay-facts';
@@ -21,7 +21,7 @@ import { admitReplayReferenceGroup } from './replay-edges';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import { registerSourceReceiptCheck } from './reference-source-receipts';
 import { ReplayReferences, type ReplayReferenceWrites } from './replay-references';
-import { replayGoFuncFieldSynthesis, type GoFuncFieldAffectedReplay } from './go-func-field-replay';
+import { replayGoFuncFieldSynthesis } from './go-func-field-replay';
 import { OverlayReferenceCapture } from './overlay-reference-dependencies';
 import { planAffectedExecution, sealAffectedExecution, type AffectedExecution, type PriorInputDiscovery } from './replay-affected-references';
 import { planTransitiveExecution, UnprovedPhaseReplay, type TransitiveReplayPlan } from './replay-transitive-references';
@@ -234,10 +234,9 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     phases?.checkpoint('raw');
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false, overlayCapture);
-    let synthesisScope: GoFuncFieldAffectedReplay | undefined;
     if (!options.forceExactReplay) {
       resolver.referenceWitnesses = referenceWitnesses;
-      resolver.goFuncFieldSynthesis = replayGoFuncFieldSynthesis(logicalDb, work.goFuncField, () => synthesisScope);
+      resolver.goFuncFieldSynthesis = replayGoFuncFieldSynthesis(logicalDb, work.goFuncField);
     }
     const finishReferences = startSharedPhase('reference-replay');
     let referenceBatchPopulation: number | undefined;
@@ -267,19 +266,6 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
           if (canStream && appended.length === 0 && resolver.canExecuteAffectedReferences()) {
             const feed = references.prepareAffected(affected, admit, (probe, expected) => resolver.verifyReferenceGroupProbe(probe, expected));
             if (feed) {
-              const barrier = feed.phaseBarrier;
-              if (barrier && !affected.carried && options.reuseSourceScan &&
-                  authorizedSourceScan(checkoutRoot, options.verificationInputs)) {
-                const edges: Edge[] = [];
-                synthesisScope = { added: options.added, edges };
-                feed.phaseBarrier = {
-                  beforeLink(phase, next) {
-                    barrier.beforeLink(phase, next);
-                    for (const edge of next) edges.push(edge);
-                  },
-                  afterLink: phase => barrier.afterLink(phase),
-                };
-              }
               postExtractReferencesStreamed = true;
               return feed;
             }
