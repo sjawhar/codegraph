@@ -76,14 +76,14 @@ const harness = fileURLToPath(new URL('../test-shared-graph.mjs', import.meta.ur
 test('full acceptance refuses to report success without a private scenario', () => {
   const run = spawnSync(process.execPath, [harness, '--fixture', 'full', '--cli', '/not-opened'], { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2, run.stderr);
   assert.match(run.stderr, /UNKNOWN: full acceptance requires --scenario/);
 });
 
 test('performance mode refuses to substitute the candidate binary for stock', () => {
   const run = spawnSync(process.execPath, [harness, '--performance', '--cli', '/not-opened'], { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2, run.stderr);
   assert.match(run.stderr, /UNKNOWN: performance requires --stock-cli/);
 });
 
@@ -118,7 +118,7 @@ test('generation filtering is restricted to c-r9 acceptance and accepts only nam
   ]) {
     const run = spawnSync(process.execPath, [harness, '--cli', '/not-opened', ...args], { encoding: 'utf8' });
     assert.ifError(run.error);
-    assert.equal(run.status, 1);
+    assert.equal(run.status, 2, run.stderr);
     assert.match(run.stderr, expected);
   }
 });
@@ -183,7 +183,7 @@ test('sealed full sync requires the exact release archive identity before openin
     '--from', '1'.repeat(40), '--to', '2'.repeat(40), '--sealed-store', '/not-opened-store'];
   const missing = spawnSync(process.execPath, args, { encoding: 'utf8' });
   assert.ifError(missing.error);
-  assert.equal(missing.status, 1);
+  assert.equal(missing.status, 2, missing.stderr);
   assert.match(missing.stderr, /UNKNOWN: full sealed store requires --sealed-release-sha/);
 });
 
@@ -193,6 +193,6 @@ test('refuses an old sealed generation without a verified newest generation to c
     '--repo', '/not-opened-repo', '--from', '1'.repeat(40), '--to', '2'.repeat(40),
     '--sealed-old-store', '/not-opened-old', '--sealed-release-sha', '3'.repeat(64)], { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2, run.stderr);
   assert.match(run.stderr, /UNKNOWN: old sealed generation requires a verified newest generation/);
 });
