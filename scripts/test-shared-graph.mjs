@@ -460,7 +460,8 @@ function compareCli(cli, scratch, arms, samples, members = []) {
     }
     equalBytes(first, run(cli, args, arms.at(-1), { permitFailure: true }), `shared differs from fresh: ${label}`, i);
   }
-  console.log(`Read parity: ${cases.length} cases; stdout, stderr and exit matched fresh`);
+  const oracles = arms.length === 3 ? 'both fresh oracles' : 'the fresh full index';
+  console.log(`Read parity: ${cases.length} cases; stdout, stderr and exit matched ${oracles}`);
   return [['status', '--json'], ...cases.map(([args]) => args)];
 }
 
