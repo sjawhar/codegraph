@@ -123,7 +123,8 @@ function compareGraphs(actual: SqliteDatabase, expected: SqliteDatabase, label: 
   expect(failureOrder(actual), `${label} reference order`).toEqual(failureOrder(expected));
 }
 
-async function expectFresh(root: string, directory: string, published: SqliteDatabase, actualPhases?: string): Promise<void> {
+async function expectFresh(root: string, directory: string, published: SqliteDatabase, actualPhases?: string,
+  targets = expectedCall): Promise<void> {
   const freshPhases = fs.mkdtempSync(path.join(directory, 'fresh-phases-'));
   vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', freshPhases);
   try {
@@ -131,7 +132,7 @@ async function expectFresh(root: string, directory: string, published: SqliteDat
     const fresh = await CodeGraph.init(root);
     try {
       expect(await fresh.indexAll()).toMatchObject({ success: true, filesErrored: 0 });
-      expect(workerCalls(fresh)).toEqual(expectedCall);
+      expect(workerCalls(fresh)).toEqual(targets);
     } finally { fresh.close(); }
   } finally { vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined); }
 
@@ -267,6 +268,40 @@ test.runIf(process.platform === 'linux')('Python dependency execution stays keye
   expect(large.work, evidence).toEqual(small.work);
   expect(small.edgeWrites).toBeGreaterThan(0);
   expect(large.edgeWrites, evidence).toEqual(small.edgeWrites);
+});
+
+test.runIf(process.platform === 'linux')('replaces the raw payload in an existing occurrence slot across two publications', async () => {
+  const { checkout, generation, directory } = await fixture(4, false, {
+    [providerPath]: `${provider}\ndef alternate_action():\n    return 2\n`,
+  });
+  const held = openPublished(checkout, generation);
+  try {
+    const raw = held.getDb().prepare(`SELECT id, reference_name FROM base.raw_unresolved_refs
+      WHERE file_path = ? AND reference_kind = 'calls'`).get(readerPath);
+    expect(raw?.reference_name).toBe(callName);
+    for (const name of ['existing_action', 'alternate_action']) {
+      write(checkout.root, readerPath, reader.replace(callName, `changing_provider.${name}`));
+      const actualPhases = fs.mkdtempSync(path.join(directory, 'changed-slot-phases-'));
+      vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', actualPhases);
+      const measured = await observeSync(checkout).finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
+      if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+      const latest = openPublished(checkout, generation);
+      try {
+        await expectFresh(checkout.root, directory, latest.getDb(), actualPhases, [
+          { name, path: providerPath, kind: 'function' },
+        ]);
+        const result = measured.runs.at(-1)!.result;
+        expect(dependencyExecution(result)).toMatchObject({ route: 'keyed', donorBytes: 0 });
+        expect(result.publication?.work.clone).toBe('in-place');
+        expect(latest.getDb().prepare('SELECT outcome FROM main.resolution_reference_producers WHERE raw_id = ?')
+          .get(raw.id)?.outcome).toBe('resolved');
+      } finally {
+        latest.close();
+        fs.unlinkSync(getDatabasePath(checkout.root));
+      }
+      expect(readerFailures(held.getDb())).toEqual([{ name: callName, status: 'failed' }]);
+    }
+  } finally { held.close(); }
 });
 
 test.runIf(process.platform === 'linux')('does not publish a stage that could not retarget a parameter flow', async () => {

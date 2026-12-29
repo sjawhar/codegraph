@@ -1,12 +1,14 @@
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
+import { DEPENDENCY_FILES } from './replay-dependency-schedule';
+import type { AlignedReferenceSlot } from './replay-dependency-selection';
 import { baseRawRows, columns } from './replay-facts';
 import { EXTRACTION_RECEIPT, seedReplayExtraction } from './replay-extraction';
 import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
 import type { SharedCheckpoint } from './phases';
 
 export interface DependencyStage {
-  select(previous: NonNullable<DependencyFeedPlan['previous']>): void;
+  select(previous: NonNullable<DependencyFeedPlan['previous']>, slots: readonly AlignedReferenceSlot[]): void;
   linked(): void;
 }
 
@@ -17,12 +19,12 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
   db.pragma('foreign_keys = OFF');
   seedReplayExtraction(db);
   const basalRawEdges = baseRawRows(db, 'edges');
-  requirePatch(!db.prepare('SELECT 1 FROM main.raw_unresolved_refs LIMIT 1').get() &&
-    !db.prepare('SELECT 1 FROM main.raw_object_members LIMIT 1').get() &&
-    !db.prepare("SELECT 1 FROM main.raw_edges WHERE kind <> 'contains' LIMIT 1").get(), 'changed-raw-reference-or-member-slots');
+  requirePatch(!db.prepare('SELECT 1 FROM main.raw_object_members LIMIT 1').get() &&
+    !db.prepare("SELECT 1 FROM main.raw_edges WHERE kind <> 'contains' LIMIT 1").get(), 'changed-raw-edge-or-member-slots');
   db.exec(`CREATE TEMP TABLE dependency_touched_file (path TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TEMP TABLE dependency_touched_node (id TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TEMP TABLE dependency_selected_ref (id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE dependency_aligned_ref (base_id INTEGER PRIMARY KEY, extracted_id INTEGER NOT NULL UNIQUE);
     CREATE TEMP TABLE dependency_old_attempt_edge (raw_id INTEGER, attempt INTEGER, id INTEGER,
       PRIMARY KEY (raw_id, attempt)) WITHOUT ROWID;
     CREATE TEMP TABLE dependency_withdrawn_edge (id INTEGER PRIMARY KEY);
@@ -102,6 +104,18 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
         WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_ref m WHERE m.base_id = r.id)
           AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = r.from_node_id)
           AND NOT EXISTS (SELECT 1 FROM dependency_selected_ref s WHERE s.id = r.id);`);
+  // The sealed source order fixes the original positions. An aligned bundle
+  // may replace a slot's payload without assigning it a new producer ID.
+  const rawFields = columns(db, 'raw_unresolved_refs').filter(field => field !== 'id').map(field =>
+    `CASE WHEN c.id IS NOT NULL THEN c.${field} WHEN p.id IS NOT NULL THEN p.${field} ELSE b.${field} END AS ${field}`);
+  db.exec(`CREATE TEMP VIEW dependency_raw_refs AS
+    SELECT b.rowid AS id, ${rawFields.join(', ')} FROM base.raw_unresolved_refs b
+    LEFT JOIN dependency_aligned_ref s ON s.base_id = b.rowid
+    LEFT JOIN main.raw_unresolved_refs c ON c.id = s.extracted_id
+    LEFT JOIN base.${DEPENDENCY_FILES} f ON f.path = b.file_path AND s.base_id IS NULL
+    LEFT JOIN prior_overlay.${EXTRACTION_RECEIPT} r ON r.path = f.path
+    LEFT JOIN prior_overlay.raw_unresolved_refs p ON p.id = r.unresolved_refs_after + b.rowid - f.first_raw + 1
+      AND p.id <= r.unresolved_refs_through`);
   // Raw extraction owns these edges. An incident link outside the file is
   // removed separately only if the dependency feed selects its producer.
   const withdraw = db.prepare('INSERT OR IGNORE INTO temp.dependency_withdrawn_edge VALUES (?)');
@@ -111,7 +125,9 @@ export function installDependencyStage(db: SqliteDatabase, files: readonly strin
     for (const edge of rawEdges.iterate(id)) if (touched.get(edge.target)) withdraw.run(edge.id);
   }
   return {
-    select(previous) {
+    select(previous, slots) {
+      const putSlot = db.prepare('INSERT INTO temp.dependency_aligned_ref VALUES (?, ?)');
+      for (const slot of slots) putSlot.run(slot.rawId, slot.extractedId);
       const putRef = db.prepare('INSERT INTO temp.dependency_selected_ref VALUES (?)');
       const effective = db.prepare(`SELECT id FROM dependency_old_edges WHERE source = ? AND target = ? AND kind = ?
         AND ifnull(line, -1) = ? AND ifnull(col, -1) = ?`);
@@ -140,7 +156,7 @@ export function writeDependencySnapshot(db: SqliteDatabase, filename: string, ph
     for (const table of ['files', 'nodes', 'edges', 'unresolved_refs']) {
       const fields = columns(db, table === 'edges' ? DEPENDENCY_STAGE_EDGES : table).join(', ');
       const pending = table === 'unresolved_refs' && (phase === 'raw' || phase === 'post-extract');
-      db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields} FROM ${pending ? 'base.raw_unresolved_refs' : `temp.${table}`}`);
+      db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields} FROM ${pending ? 'temp.dependency_raw_refs' : `temp.${table}`}`);
     }
   } finally { db.exec('DETACH DATABASE checkpoint'); }
 }

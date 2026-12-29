@@ -13,6 +13,17 @@ export interface DependencySelection {
   producers: readonly number[];
   changedOccurrences: number;
   existingFiles: boolean;
+  alignedSlots?: readonly AlignedReferenceSlot[];
+}
+
+export interface AlignedReferenceSlot {
+  rawId: number;
+  extractedId: number;
+}
+
+function phaseOf(ref: Record<string, unknown>): 'prerequisite' | 'dependent' {
+  return ref.reference_kind === 'imports' || ref.reference_kind === 'extends' || ref.reference_kind === 'implements'
+    ? 'prerequisite' : 'dependent';
 }
 
 /** Check stable raw occurrence positions for an overlay with no local reference rows. */
@@ -32,6 +43,7 @@ type Bundle = {
   exists: boolean;
   nodes: Record<string, unknown>[];
   refs: Record<string, unknown>[];
+  firstRef?: number;
 };
 
 /**
@@ -39,7 +51,7 @@ type Bundle = {
  * predecessor can inherit a base bundle or have its own raw receipt.
  */
 export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: readonly string[],
-  hasPrior: boolean): DependencySelection | undefined {
+  hasPrior: boolean, { alignTouchedSlots = false } = {}): DependencySelection | undefined {
   if (dependencyReceipt(db, 'base') !== 'sealed' || hasPrior && dependencyReceipt(db, 'prior_overlay') !== 'sealed') return undefined;
   const fields = columns(db, 'raw_nodes').filter(field => field !== 'raw_order' && field !== 'updated_at');
   const nodes = fields.join(', ');
@@ -53,9 +65,10 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   const baseRefs = db.prepare(`SELECT id, ${REFERENCE_FIELDS} FROM base.raw_unresolved_refs
     INDEXED BY raw_unresolved_refs_file WHERE file_path = ? ORDER BY id`);
   const baseFile = db.prepare('SELECT 1 FROM base.files WHERE path = ?');
-  const fromBase = (file: string): Bundle => ({
-    exists: baseFile.get(file) !== undefined, nodes: baseNodes.all({ file }), refs: baseRefs.all(file),
-  });
+  const fromBase = (file: string): Bundle => {
+    const refs = baseRefs.all(file);
+    return { exists: baseFile.get(file) !== undefined, nodes: baseNodes.all({ file }), refs, firstRef: refs[0]?.id };
+  };
   const overlayBundle = (schema: 'main' | 'prior_overlay') => {
     const receipt = db.prepare(`SELECT nodes_after, nodes_through, unresolved_refs_after, unresolved_refs_through
       FROM ${schema}.${EXTRACTION_RECEIPT} WHERE path = ?`);
@@ -75,6 +88,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
         exists: true,
         nodes: source.all(range.nodes_after, range.nodes_through),
         refs: references.all(range.unresolved_refs_after, range.unresolved_refs_through),
+        firstRef: range.unresolved_refs_after + 1,
       };
     };
   };
@@ -97,6 +111,8 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     add('language-kind', JSON.stringify([language, kind]));
   };
   const producers = new Set<number>();
+  const alignedSlots: AlignedReferenceSlot[] = [];
+  let aligned = alignTouchedSlots;
   let changedOccurrences = 0;
   let existingFiles = true;
   for (const file of paths) {
@@ -121,6 +137,22 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       if (next) putNode(next);
     }
     for (const node of nextNodes.values()) putNode(node);
+    if (aligned) {
+      const basal = baseRefs.all(file);
+      aligned = old.refs.length === basal.length && current.refs.length === basal.length;
+      for (const [i, ref] of basal.entries()) {
+        const next = current.refs[i];
+        const previous = old.refs[i];
+        if (!next || !previous || phaseOf(ref) !== phaseOf(previous) || phaseOf(ref) !== phaseOf(next) ||
+            next.file_path !== file || previous.file_path !== file || next.id !== Number(current.firstRef) + i ||
+            previous.id !== Number(old.firstRef) + i || !Number.isSafeInteger(next.id) || !Number.isSafeInteger(ref.id)) {
+          aligned = false;
+          break;
+        }
+        alignedSlots.push({ rawId: ref.id, extractedId: next.id as number });
+        producers.add(ref.id);
+      }
+    }
     const count = Math.max(old.refs.length, current.refs.length);
     for (let i = 0; i < count; i++) {
       const previous = old.refs[i];
@@ -144,5 +176,5 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   const basePostings = seek('base');
   const overlayPostings = hasPrior ? seek('prior_overlay') : 0;
   return { keys: contacts.size, basePostings, overlayPostings, producers: [...producers].sort((a, b) => a - b),
-    changedOccurrences, existingFiles };
+    changedOccurrences, existingFiles, ...(aligned ? { alignedSlots } : {}) };
 }

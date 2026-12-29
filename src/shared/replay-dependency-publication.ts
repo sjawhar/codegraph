@@ -5,10 +5,9 @@ import type { DependencyFeedPlan } from './replay-dependency-feed';
 import { DEPENDENCY_BATCH_DELTA } from './replay-dependency-schedule';
 import { DEPENDENCY_STAGE_EDGES } from './replay-dependency-stage';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
-import { PATCH_EDGE_FIELDS, PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
+import { PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 
-const edgeFields = PATCH_EDGE_FIELDS.split(', ');
 type Row = Record<string, string | number | null>;
 type Producer = { raw_id: number; phase: string; batch: number; outcome: string };
 const key = (row: Row) => JSON.stringify([row.source, row.target, row.kind, row.line, row.col]);
@@ -24,6 +23,7 @@ export function dependencyPublication(
   const rawFiles = local('raw_files');
   const rawNodes = local('raw_nodes');
   const rawEdges = local('raw_edges');
+  const rawRefs = local('raw_unresolved_refs');
   const failures = local('unresolved_refs');
   const metadata = local('project_metadata');
   const producers = local('resolution_reference_producers') as Producer[];
@@ -32,7 +32,6 @@ export function dependencyPublication(
   const receipts = local(EXTRACTION_RECEIPT) as PatchExtractionReceipt[];
   const withdrawn = stage.prepare('SELECT id FROM temp.dependency_withdrawn_edge').all().map(row => row.id as number);
   const oldNodes = stage.prepare('SELECT id FROM temp.dependency_touched_node').all().map(row => row.id as string);
-  const existing = stage.prepare('SELECT * FROM temp.dependency_old_edges WHERE id = ?');
   const freshEdges = local(DEPENDENCY_STAGE_EDGES);
   const owned = new Set([...rawEdges, ...attempts].map(key));
   requirePatch(freshEdges.length === owned.size && freshEdges.every(e => owned.has(key(e))), 'changed-derived-edge-output');
@@ -71,8 +70,6 @@ export function dependencyPublication(
       requirePatch(edge, 'missing-new-edge-attempt');
       const oldId = old[index]?.id;
       if (oldId !== undefined) {
-        const previous = existing.get(oldId);
-        requirePatch(previous && edgeFields.every(field => previous[field] === edge[field]), 'unproved-replacement-edge-order');
         if (oldId < 0) projectedOrdinals.set(Number(edge.id), oldId);
         else {
           edge.id = oldId;
@@ -139,6 +136,7 @@ export function dependencyPublication(
     for (const row of rawFiles) rows.insert('raw_files', row);
     for (const row of rawNodes) rows.insert('raw_nodes', { ...row, raw_order: Number(row.raw_order) + nodeOffset });
     for (const row of rawEdges) rows.insert('raw_edges', { ...row, id: Number(row.id) + edgeOffset });
+    for (const row of rawRefs) rows.insert('raw_unresolved_refs', { ...row, id: Number(row.id) + refOffset });
     for (const receipt of receipts) {
       const shifted = { ...receipt };
       for (const [i, fact] of facts.entries()) {

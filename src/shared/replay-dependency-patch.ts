@@ -94,8 +94,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const stage = installDependencyStage(db, changed);
     db.exec('DETACH DATABASE extracted');
-    const selection = seekChangedReferenceDependencies(db, changed, true);
+    const selection = seekChangedReferenceDependencies(db, changed, true, { alignTouchedSlots: true });
     requirePatch(selection, 'missing-touched-dependency-reads');
+    requirePatch(selection.alignedSlots, 'changed-dependency-slot-shape');
     work.dependencySelection = selection;
     const writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
     const plan = planDependencyFeed(db, selection, work, new ReplayGroupAdmission(work), writes, () => {
@@ -103,7 +104,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }, { hasPrior: true, batchSize: BATCH_SIZE, complete: selection.existingFiles,
       sourcePaths: scan.paths, changedPaths: changed, retainedInPlace: stage });
     requirePatch(plan && plan.previous, work.dependencyExecution?.reason ?? 'missing-in-place-dependency-proof');
-    stage.select(plan.previous);
+    stage.select(plan.previous, selection.alignedSlots);
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const capture = new ResolutionDependencyCapture(db);

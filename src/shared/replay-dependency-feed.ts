@@ -121,8 +121,8 @@ function readSchedule(db: SqliteDatabase, stats: DependencyFeedWork, options: De
         'changed-dependency-slot-order');
       previousPosition = row.position;
     }
+    proved(!db.prepare('SELECT 1 FROM main.raw_unresolved_refs LIMIT 1').get(), 'local-dependency-slots');
   }
-  proved(!db.prepare('SELECT 1 FROM main.raw_unresolved_refs LIMIT 1').get(), 'local-dependency-slots');
   return { total: scheduled, batches };
 }
 
@@ -156,9 +156,9 @@ function plan(
   stats: DependencyFeedWork,
 ): DependencyFeedPlan {
   const { hasPrior, batchSize, retainedInPlace } = options;
-  proved(options.complete && options.changedPaths.length && selection.changedOccurrences === 0 &&
+  proved(options.complete && options.changedPaths.length &&
+    (retainedInPlace ? hasPrior && selection.existingFiles && selection.alignedSlots : selection.changedOccurrences === 0) &&
     Number.isSafeInteger(batchSize) && batchSize > 0, 'unproved-dependency-inputs');
-  proved(!retainedInPlace || hasPrior && selection.existingFiles, 'unproved-in-place-dependency-inputs');
   proved(dependencyReceipt(db, 'base') === 'sealed', 'missing-base-dependency-receipt');
   const { total, batches } = readSchedule(db, stats, options);
   const findBaseCompetitors = prepareResolutionEdgeCandidateLookup(db);
@@ -168,16 +168,11 @@ function plan(
     proved(dependencyReceipt(db, 'prior_overlay') === 'sealed', 'missing-prior-dependency-receipt');
     const hasCoverage = db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?").get(DEPENDENCY_COVERAGE);
     proved(hasCoverage && db.prepare(`SELECT 1 FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get() &&
-      !db.prepare('SELECT 1 FROM prior_overlay.raw_unresolved_refs LIMIT 1').get(), 'missing-prior-dependency-coverage');
+      (retainedInPlace || !db.prepare('SELECT 1 FROM prior_overlay.raw_unresolved_refs LIMIT 1').get()), 'missing-prior-dependency-coverage');
     if (retainedInPlace) {
       const order = db.prepare(`SELECT source_order FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
       proved(order?.source_order === dependencySourceOrder(options.sourcePaths), 'changed-dependency-slot-order');
-      const slotsInFile = db.prepare(`SELECT 1 FROM base.raw_unresolved_refs INDEXED BY raw_unresolved_refs_file
-        WHERE file_path = ? LIMIT 1`);
-      for (const path of options.changedPaths) {
-        stats.touchedSlotSeeks++;
-        proved(!slotsInFile.get(path), 'touched-base-dependency-slots');
-      }
+      stats.touchedSlotSeeks = options.changedPaths.length;
       const rawVisibility = db.prepare(`SELECT 1 FROM prior_overlay.raw_edges INDEXED BY dependency_overlay_raw_edge_kind
         WHERE kind IN ('extends', 'implements') LIMIT 1`).get();
       if (rawVisibility) stats.priorRawEdgeRowsRead++;
@@ -334,7 +329,9 @@ function plan(
   const findVisibleEdge = db.prepare(`SELECT id FROM edges WHERE source = ? AND target = ? AND kind = ?
     AND ifnull(line, -1) = ? AND ifnull(col, -1) = ?`);
   const putEdge = db.prepare('INSERT INTO edges (source, target, kind, metadata, line, col, provenance) VALUES (?, ?, ?, ?, ?, ?, ?)');
-  const getRaw = db.prepare(`SELECT id, ${REFERENCE_FIELDS} FROM base.raw_unresolved_refs WHERE rowid = ?`);
+  const getRaw = db.prepare(retainedInPlace
+    ? `SELECT id, ${REFERENCE_FIELDS} FROM temp.dependency_raw_refs WHERE id = ?`
+    : `SELECT id, ${REFERENCE_FIELDS} FROM base.raw_unresolved_refs WHERE rowid = ?`);
   const baseFailure = db.prepare("SELECT name_tail FROM base.unresolved_refs WHERE id = ? AND status = 'failed'");
   const priorFailure = hasPrior && !retainedInPlace && db.prepare(`SELECT ${FAILURE_FIELDS} FROM prior_overlay.unresolved_refs WHERE id = ?`);
   const priorMasksFailure = hasPrior && !retainedInPlace && db.prepare('SELECT 1 FROM prior_overlay.mask_ref WHERE base_id = ?');
