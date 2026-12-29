@@ -15,11 +15,16 @@ export function verifyBaseInvariants(db: SqliteDatabase, files: BaseManifest['fi
   catch (cause) { throw new BaseInvariantError('quick_check', 'SQLite could not check the new base', { cause }); }
   if (quickCheck !== 'ok') throw new BaseInvariantError('quick_check', String(quickCheck));
 
-  if (db.prepare(`SELECT 1 FROM main.edges e
-    WHERE NOT EXISTS (SELECT 1 FROM main.nodes n WHERE n.id = e.source)
-       OR NOT EXISTS (SELECT 1 FROM main.nodes n WHERE n.id = e.target)
-    LIMIT 1`).get()) {
-    throw new BaseInvariantError('edge_endpoints', 'A base edge names a missing node');
+  try {
+    if (db.prepare(`SELECT 1 FROM main.edges e
+      WHERE NOT EXISTS (SELECT 1 FROM main.nodes n WHERE n.id = e.source)
+         OR NOT EXISTS (SELECT 1 FROM main.nodes n WHERE n.id = e.target)
+      LIMIT 1`).get()) {
+      throw new BaseInvariantError('edge_endpoints', 'A base edge names a missing node');
+    }
+  } catch (cause) {
+    if (cause instanceof BaseInvariantError) throw cause;
+    throw new BaseInvariantError('edge_endpoints', 'SQLite could not check base edge endpoints', { cause });
   }
 
   try {
@@ -31,12 +36,17 @@ export function verifyBaseInvariants(db: SqliteDatabase, files: BaseManifest['fi
   }
 
   let index = 0;
-  for (const row of db.prepare(BASE_FILE_ROWS).iterate()) {
-    const file = files[index++];
-    if (!file || row.path !== file.path || row.size !== file.size ||
-        row.contentHash !== file.contentHash || row.language !== file.language) {
-      throw new BaseInvariantError('manifest_files', 'Base files differ from the manifest');
+  try {
+    for (const row of db.prepare(BASE_FILE_ROWS).iterate()) {
+      const file = files[index++];
+      if (!file || row.path !== file.path || row.size !== file.size ||
+          row.contentHash !== file.contentHash || row.language !== file.language) {
+        throw new BaseInvariantError('manifest_files', 'Base files differ from the manifest');
+      }
     }
+  } catch (cause) {
+    if (cause instanceof BaseInvariantError) throw cause;
+    throw new BaseInvariantError('manifest_files', 'SQLite could not check base files against the manifest', { cause });
   }
   if (!index || index !== files.length) throw new BaseInvariantError('manifest_files', 'Base files differ from the manifest');
 }

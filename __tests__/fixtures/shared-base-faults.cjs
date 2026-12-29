@@ -119,6 +119,10 @@ function corrupt(db) {
     case 'files':
       assert.equal(db.prepare("UPDATE files SET content_hash = 'incorrect' WHERE path = 'caller.ts'").run().changes, 1);
       break;
+    case 'files-schema':
+      db.exec('ALTER TABLE main.files RENAME TO fixture_renamed_files');
+      assert.throws(() => db.prepare('SELECT 1 FROM main.files'), /no such table: main\.files/);
+      break;
     default:
       assert.fail(`unknown fault ${fault}`);
   }

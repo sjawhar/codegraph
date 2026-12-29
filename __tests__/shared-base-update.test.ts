@@ -259,12 +259,18 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     const built = manifestLine(f.run(args));
     expect(built).toMatchObject({ generation: generationId, commit: f.initial, parent: null });
     const bytes = fs.readFileSync(f.database(generationId));
+    const manifestPath = path.join(path.dirname(f.database(generationId)), 'manifest.json');
+    const savedManifest = fs.readFileSync(manifestPath);
     const target = advance(f.source);
+    const lock = path.join(f.store, 'build.lock');
+    fs.unlinkSync(lock);
     const repeat = f.run([...args, '--commit', target]);
     expect(repeat.status, repeat.stdout + repeat.stderr).toBe(1);
     expect(repeat.stderr).toMatch(/generation.*already exists/i);
+    expect(fs.existsSync(lock)).toBe(false);
     expect(fs.readdirSync(f.bases)).toEqual([generationId]);
     expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(generationId);
+    expect(fs.readFileSync(manifestPath)).toEqual(savedManifest);
     expect(fs.readFileSync(f.database(generationId))).toEqual(bytes);
     expectSealed(f, built);
   });
@@ -381,6 +387,73 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(readValue(f.database(updated.generation), graphRows)).toEqual(readValue(oracle.database, graphRows));
   });
 
+  test.each([false, true])('checks framework settings only for surviving source, retained route=%s', retainRoute => {
+    const f = fixture();
+    fs.mkdirSync(path.join(f.source, 'app'));
+    fs.writeFileSync(path.join(f.source, 'app/page.tsx'), 'export default function Page() { return <main>Example</main>; }\n');
+    fs.writeFileSync(path.join(f.source, 'next.config.ts'), 'export default {};\n');
+    fs.writeFileSync(path.join(f.source, 'stable.go'), 'package example\nfunc Stable() {}\n');
+    commit(f.source, 'Add a Next.js project and an unrelated Go file');
+    const parent = legacyBuild(f);
+    expect(readValue(f.database(parent.generation), db =>
+      db.prepare("SELECT 1 FROM nodes WHERE file_path = 'app/page.tsx' AND kind = 'route'").get())).toBeDefined();
+
+    fs.writeFileSync(path.join(f.source, '.gitignore'), `*.ts\n${retainRoute ? '' : '/app/\n'}`);
+    const target = commit(f.source, 'Change only the scope of the Next.js files');
+    const trace = path.join(f.tmp, 'parse.log');
+    fs.writeFileSync(trace, '');
+    const result = f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], { CODEGRAPH_TRACE_PARSE: trace });
+    expect(fs.readFileSync(trace, 'utf8')).toBe('');
+    if (retainRoute) {
+      expect(result.status, result.stdout + result.stderr).toBe(4);
+      expect(JSON.parse(result.stdout)).toEqual({ invariant: 'extraction_context' });
+      expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
+    } else {
+      const updated = manifestLine(result);
+      const oracle = freshTarget(f, target);
+      expect(updated.files.map(file => file.path)).toEqual(['stable.go']);
+      expect(readValue(f.database(updated.generation), graphRows)).toEqual(readValue(oracle.database, graphRows));
+    }
+  });
+
+  test('indexes the committed scope despite an ignored local config on the source clone', () => {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.source, '.gitignore'), '/codegraph.json\n');
+    commit(f.source, 'Ignore a clone-local config');
+    const parent = legacyBuild(f);
+    const target = advance(f.source);
+    fs.writeFileSync(path.join(f.source, 'codegraph.json'), JSON.stringify({ exclude: ['/second.ts'] }));
+    expect(git(f.source, 'check-ignore', 'codegraph.json')).toBe('codegraph.json');
+    const updated = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', parent.generation]));
+    const oracle = freshTarget(f, target);
+    expect(oracle.manifest.files.some(file => file.path === 'second.ts')).toBe(true);
+    expect(updated.files).toEqual(oracle.manifest.files);
+    expect(readValue(f.database(updated.generation), graphRows)).toEqual(readValue(oracle.database, graphRows));
+  });
+
+  test('parses small source text that equals the old oversize marker', () => {
+    const f = fixture();
+    const size = 4 * 1024 * 1024 + 1;
+    const file = path.join(f.source, 'entry.ts');
+    fs.writeFileSync(file, Buffer.alloc(size, 'a'));
+    commit(f.source, 'Add a TypeScript file above the parse limit');
+    const parent = legacyBuild(f);
+    const source = `codegraph:oversize:${size}`;
+    fs.writeFileSync(file, source);
+    const target = commit(f.source, 'Replace the oversized file with short source text');
+    const trace = path.join(f.tmp, 'parse.log');
+    fs.writeFileSync(trace, '');
+    const updated = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], {
+      CODEGRAPH_TRACE_PARSE: trace,
+    }));
+    const oracle = freshTarget(f, target);
+    expect(parent.files.find(file => file.path === 'entry.ts')).toMatchObject({ size, contentHash: sha256(source) });
+    expect(oracle.manifest.files.find(file => file.path === 'entry.ts')).toMatchObject({ size: source.length, contentHash: sha256(source) });
+    expect(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual(['entry.ts']);
+    expect(updated.files).toEqual(oracle.manifest.files);
+    expect(readValue(f.database(updated.generation), graphRows)).toEqual(readValue(oracle.database, graphRows));
+  });
+
   test.each(['changed', 'missing', 'unchanged'])('handles %s extraction context before parsing', context => {
     const f = fixture();
     const config = path.join(f.source, 'codegraph.json');
@@ -424,13 +497,19 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     const parent = legacyBuild(f);
     advance(f.source);
     const installed = fs.readFileSync(f.database(parent.generation));
+    const manifestPath = path.join(path.dirname(f.database(parent.generation)), 'manifest.json');
+    const savedManifest = fs.readFileSync(manifestPath);
     const generation = requested === 'installed' ? parent.generation : requested;
+    const lock = path.join(f.store, 'build.lock');
+    fs.unlinkSync(lock);
     const result = f.run(['base', 'update', '--repo', repo, '--parent', parent.generation, '--generation', generation]);
     expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(fs.existsSync(lock)).toBe(false);
     expect(result.stderr).toMatch(requested === 'installed'
       ? /generation.*already exists/i : /invalid.*generation|generation.*canonical/i);
     expect(fs.readdirSync(f.bases)).toEqual([parent.generation]);
     expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
+    expect(fs.readFileSync(manifestPath)).toEqual(savedManifest);
     expect(fs.readFileSync(f.database(parent.generation))).toEqual(installed);
   });
 
@@ -517,6 +596,7 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
 
   test.each([
     ['quick_check', 'quick_check'], ['edge', 'edge_endpoints'], ['fts', 'nodes_fts'], ['files', 'manifest_files'],
+    ['files-schema', 'manifest_files'],
   ])('reports a %s fault before sealing or publishing', (fault, invariant) => {
     const f = fixture();
     const parent = legacyBuild(f);
@@ -589,6 +669,37 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(saved).toMatchObject({ checkout: f.source, generation, engine: engineHash });
     expect(saved.lastCommand).toBeGreaterThanOrEqual(before);
     expect(saved.lastCommand).toBeLessThanOrEqual(Date.now());
+  });
+
+  test('reading the old overlay does not replace its separate prepare pin', () => {
+    const f = fixture();
+    const old = legacyBuild(f).generation;
+    succeeded(f.run(['init', '--yes'], {}, f.source));
+    const prepared = install(f, 'prepared').generation;
+    const newest = legacyBuild(f).generation;
+    const before = Date.now();
+    const prepare = path.join(f.repoDir, 'overlays', `${sha256(`prepare\0${f.source}\0${prepared}`)}.json`);
+    const pin = JSON.stringify({ checkout: f.source, generation: prepared, engine: engineHash, lastCommand: before });
+    fs.writeFileSync(prepare, pin, { flag: 'wx' });
+    register(f, f.source, old, before - 8 * dayMs);
+
+    const result = f.run(['status', '--json'], {
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      BASE_TEST_PARENT: path.dirname(f.database(old)),
+      BASE_TEST_REGISTRATION: registrationFilename(f, f.source),
+      BASE_TEST_LEASE_REPORT: path.join(f.tmp, 'status-lease.json'),
+    }, f.source);
+    succeeded(result);
+    expect(JSON.parse(result.stdout)).toMatchObject({ state: 'ready', generation: old });
+    expect(JSON.parse(fs.readFileSync(registrationFilename(f, f.source), 'utf8')).lastCommand).toBeGreaterThanOrEqual(before);
+    expect(fs.readFileSync(prepare, 'utf8')).toBe(pin);
+    const lease = path.join(path.dirname(f.database(prepared)), 'lease');
+    expect(spawnSync('flock', ['-xn', lease, 'true']).status).toBe(0);
+    succeeded(f.run(['base', 'gc', '--repo', repo]));
+    expect(fs.readdirSync(f.bases).sort()).toEqual([old, prepared, newest].sort());
+    fs.unlinkSync(prepare);
+    succeeded(f.run(['base', 'gc', '--repo', repo]));
+    expect(fs.readdirSync(f.bases).sort()).toEqual([old, newest].sort());
   });
 
   test('collects unused bases from the store override while the consumer holds fetch.lock', () => {
