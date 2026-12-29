@@ -1,12 +1,12 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { createOverlayReferenceTables, hasOverlayReferenceProof, OverlayReferenceCapture, overlayReferenceContacts,
+import { createOverlayReferenceTables, hasOverlayReferenceProof, overlayReferenceContacts,
   seekOverlayReferenceProducers } from './overlay-reference-dependencies';
-import { ReferenceWitnesses } from './reference-witnesses';
 import type { PriorInputDiscovery } from './replay-affected-references';
 import { DEPENDENCY_FILES } from './replay-dependency-schedule';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import type { ReplayWork } from './replay-facts';
 import { type PatchRows, requirePatch } from './replay-patch-storage';
+import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 
 interface GoSlot {
   path: string;
@@ -16,7 +16,7 @@ interface GoSlot {
 
 /** Keep the older Go lookup in sync with the same slots the dependency feed settles. */
 export function stageGoReferenceReceipts(db: SqliteDatabase, selected: readonly number[], discovery: PriorInputDiscovery,
-  work: ReplayWork, hasPrior: boolean): { witnesses: ReferenceWitnesses; seal(): (rows: PatchRows) => void } | undefined {
+  work: ReplayWork, hasPrior: boolean): { seal(): (rows: PatchRows) => void } | undefined {
   const readSlot = db.prepare(`SELECT b.file_path AS path, b.id - f.first_raw + 1 AS ordinal,
       coalesce(c.unresolved_refs_through - c.unresolved_refs_after,
         p.unresolved_refs_through - p.unresolved_refs_after) AS local_population
@@ -35,17 +35,10 @@ export function stageGoReferenceReceipts(db: SqliteDatabase, selected: readonly 
 
   const priorProof = hasPrior && hasOverlayReferenceProof(db, 'prior_overlay');
   if (priorProof) {
+    // This lookup describes legacy work. The keyed feed decides which slots can change.
     const affected = seekOverlayReferenceProducers(db, overlayReferenceContacts(db, discovery.paths, true), 'prior_overlay');
     work.overlayAffectedReferences = { postingsVisited: affected.postingsVisited, producers: affected.producers.length,
       pathsCompared: discovery.comparisons, pathsVisited: discovery.paths.length, fallback: affected.fallback };
-    if (affected.producers.length) {
-      const start = db.prepare(`SELECT first_raw FROM base.${DEPENDENCY_FILES} WHERE path = ?`);
-      for (const { identity } of affected.producers) {
-        const rawId = identity.origin === 'base' ? identity.rawId :
-          Number(start.get(identity.path)?.first_raw) + identity.ordinal - 1;
-        requirePatch(slots.has(rawId), 'unproved-go-receipt-selection');
-      }
-    }
   }
   if (slots.size === 0) return undefined;
   if (hasPrior) {
@@ -53,19 +46,33 @@ export function stageGoReferenceReceipts(db: SqliteDatabase, selected: readonly 
       WHERE type = 'table' AND name IN ('overlay_reference_proof', 'overlay_reference_producers', 'overlay_reference_posting')`).get();
     requirePatch(count === 0 || priorProof, 'unproved-go-receipt-storage');
   }
-  const capture = new OverlayReferenceCapture(db, ref => {
-    if (ref.rowId === undefined) return undefined;
-    const slot = slots.get(ref.rowId);
-    return slot && { path: slot.path, rawId: ref.rowId, local: slot.local,
-      ...(slot.local ? { localOrdinal: slot.ordinal } : {}) };
-  });
-  const witnesses = new ReferenceWitnesses(db, 'reuse', undefined, false, capture);
   return {
-    witnesses,
     seal() {
-      const postings = db.prepare('SELECT kind, key FROM main.overlay_reference_posting WHERE producer_id = ?');
-      const captured = db.prepare('SELECT * FROM main.overlay_reference_producers ORDER BY id').all()
-        .map(({ id, ...producer }) => ({ producer, postings: postings.all(id) }));
+      // Project the selected outcomes and reads already observed by the exact feed.
+      const calls = db.prepare(`SELECT p.raw_id, p.outcome FROM main.resolution_reference_producers p
+        CROSS JOIN temp.dependency_raw_refs r ON r.id = p.raw_id
+        WHERE r.language = 'go' AND r.reference_kind = 'calls' AND p.outcome IN ('resolved', 'failed')`);
+      const attempts = db.prepare('SELECT kind, target FROM main.resolution_edge_attempts WHERE raw_id = ?');
+      const results = new Map<number, string | null>();
+      for (const { raw_id, outcome } of calls.iterate()) {
+        if (!slots.has(raw_id)) continue;
+        if (outcome === 'failed') results.set(raw_id, null);
+        else {
+          const edges = attempts.all(raw_id);
+          if (edges.length === 1 && edges[0]!.kind === 'calls') results.set(raw_id, edges[0]!.target);
+        }
+      }
+      const postings = new Map<number, { kind: string; key: string }[]>();
+      for (const { producer, kind, key } of db.prepare(`SELECT DISTINCT producer,
+        CASE WHEN kind = 'file-name' THEN 'graph-file' ELSE kind END AS kind,
+        CASE WHEN kind = 'file-name' THEN json_extract(key, '$[0]') ELSE key END AS key
+        FROM main.${DEPENDENCY_POSTINGS}
+        WHERE kind IN ('node', 'name', 'lower-name', 'qualified', 'graph-file', 'file-name', 'source', 'ambient')`).iterate()) {
+        if (!results.has(producer)) continue;
+        const contacts = postings.get(producer);
+        if (contacts) contacts.push({ kind, key });
+        else postings.set(producer, [{ kind, key }]);
+      }
       return rows => {
         if (!priorProof) createOverlayReferenceTables(rows.db);
         const stale = [...slots].flatMap(([rawId, slot]) => rows.all<{ id: number }>('overlay_reference_producers',
@@ -82,11 +89,16 @@ export function stageGoReferenceReceipts(db: SqliteDatabase, selected: readonly 
             INDEXED BY overlay_reference_posting_by_producer WHERE producer_id = ?`, id);
           rows.run('overlay_reference_producers', 'DELETE FROM main.overlay_reference_producers WHERE id = ?', id);
         }
-        for (const { producer, postings: contacts } of captured) {
-          const { lastInsertRowid, changes } = rows.db.prepare(`INSERT INTO main.overlay_reference_producers
-            (path, base_raw_id, extraction_ordinal, target_node_id, carry_checks) VALUES (?, ?, ?, ?, ?)`).run(
-            producer.path, producer.base_raw_id, producer.extraction_ordinal, producer.target_node_id, producer.carry_checks);
+        const put = rows.db.prepare(`INSERT INTO main.overlay_reference_producers
+          (path, base_raw_id, extraction_ordinal, target_node_id, carry_checks) VALUES (?, ?, ?, ?, NULL)`);
+        for (const [rawId, target] of results) {
+          const slot = slots.get(rawId)!;
+          const { lastInsertRowid, changes } = put.run(slot.path, slot.local ? null : rawId, slot.local ? slot.ordinal : null, target);
           rows.count('overlay_reference_producers', 'written', changes);
+          const contacts = postings.get(rawId) ?? [];
+          if (!contacts.some(({ kind, key }) => kind === 'source' && key === slot.path)) {
+            contacts.push({ kind: 'source', key: slot.path });
+          }
           for (const { kind, key } of contacts) rows.insert('overlay_reference_posting', { kind, key, producer_id: lastInsertRowid });
         }
       };

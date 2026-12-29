@@ -158,7 +158,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const goReceipts = stageGoReferenceReceipts(db, selection.producers, discovery, work, !fromBase);
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
-    if (goReceipts) resolver.referenceWitnesses = goReceipts.witnesses;
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
     resolver.referenceDependencies = { capture, producer, exact: () => true,
@@ -204,8 +203,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       } finally { candidate.close(); }
     }
     return { stageDbPath: fromBase ? predecessor : stageDbPath, changedPaths: changed, sourcePaths: scan.paths, witnesses,
-      referenceReuse: { reused: 0, invalidated: 0, resolved: plan.stats.exactAttempts,
-        lineInputsDigested: goReceipts?.witnesses.stats.lineInputsDigested ?? 0 },
+      referenceReuse: { reused: 0, invalidated: 0, resolved: plan.stats.exactAttempts, lineInputsDigested: 0 },
       referenceWrites: writes, replayWork: work,
       publication: { kind: 'patched', ...(fromBase ? {} : { apply }), validate(candidate) {
         requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');

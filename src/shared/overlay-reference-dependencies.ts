@@ -8,7 +8,6 @@ export interface OverlayReferenceInput {
   readonly path: string;
   readonly rawId: number;
   readonly local: boolean;
-  readonly localOrdinal?: number;
   readonly captureCarryProof?: boolean;
 }
 
@@ -92,9 +91,7 @@ export class OverlayReferenceCapture implements ReplayWitnessCapture {
     const contacts = witnessedGroupContacts(probes, 'go', target !== null);
     if (!contacts) return;
     let ordinal: number | null = null;
-    if (input.localOrdinal !== undefined) {
-      ordinal = input.localOrdinal;
-    } else if (input.local) {
+    if (input.local) {
       const bounds = this.receipt?.get(input.path);
       if (!bounds || input.rawId <= bounds.first || input.rawId > bounds.last) return;
       ordinal = input.rawId - bounds.first;
