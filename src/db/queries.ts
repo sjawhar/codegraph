@@ -32,6 +32,10 @@ import { matchingNodes, NATIVE_NODE_BM25, NODE_SEARCH_ORDER, SHARED_SEARCH_SCHEM
 
 // A vocabulary row proposes a name; a mask can remove its last definition.
 const VISIBLE_VOCAB_NAME = "AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import'))";
+const SHARED_VISIBLE_VOCAB_NAME = `AND (${SHARED_SEARCH_SCHEMAS.map(schema =>
+  `EXISTS (SELECT 1 FROM ${schema}.nodes n
+    WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import')${visibleOwner(schema, 'n.id')})`
+).join(' OR ')})`;
 
 /**
  * Files that should not be candidates for "dominant file" detection: tests,
@@ -1293,7 +1297,7 @@ export class QueryBuilder {
         `SELECT name, COUNT(DISTINCT CASE segment ${whens} END) AS matches
          FROM name_segment_vocab
          WHERE segment IN (${placeholders})
-         ${this.shared ? VISIBLE_VOCAB_NAME : ''}
+         ${this.shared ? SHARED_VISIBLE_VOCAB_NAME : ''}
          GROUP BY name
          HAVING matches >= ?
          ORDER BY matches DESC, length(name) ASC, name
@@ -1317,7 +1321,7 @@ export class QueryBuilder {
       .prepare(
         `SELECT segment, COUNT(*) AS n FROM name_segment_vocab
          WHERE segment IN (${placeholders})
-         ${this.shared ? VISIBLE_VOCAB_NAME : ''}
+         ${this.shared ? SHARED_VISIBLE_VOCAB_NAME : ''}
          GROUP BY segment`,
       )
       .all(...segments) as Array<{ segment: string; n: number }>;
@@ -1329,7 +1333,7 @@ export class QueryBuilder {
     if (!this.hasSchema('name_segment_vocab')) return [];
     const rows = this.db
       .prepare(`SELECT name FROM name_segment_vocab WHERE segment = ?
-        ${this.shared ? VISIBLE_VOCAB_NAME : ''}
+        ${this.shared ? SHARED_VISIBLE_VOCAB_NAME : ''}
         ORDER BY length(name) ASC, name LIMIT ?`)
       .all(segment, limit) as Array<{ name: string }>;
     return rows.map((r) => r.name);
@@ -2394,12 +2398,13 @@ export class QueryBuilder {
     // Vocab rows can outlive deleted definitions, so verify them against nodes.
     // An index from before schema v7 has no vocab: FTS alone answers (#2913).
     const vocab = this.hasSchema('name_segment_vocab');
+    const visibleName = this.shared ? SHARED_VISIBLE_VOCAB_NAME : VISIBLE_VOCAB_NAME;
     const rows = this.db.prepare(`
       WITH words(word, pattern) AS (VALUES ${checked.map(() => '(?, ?)').join(', ')})
       SELECT word, (
         ${this.nodeMatchesExist('pattern')}${vocab ? `
         OR EXISTS (
-          SELECT 1 FROM name_segment_vocab WHERE segment = word ${VISIBLE_VOCAB_NAME}
+          SELECT 1 FROM name_segment_vocab WHERE segment = word ${visibleName}
         )` : ''}
       ) AS matched FROM words
     `).all(...checked.flatMap(w => [w, `{name qualified_name signature docstring} : "${w}"*`])) as
@@ -2413,7 +2418,7 @@ export class QueryBuilder {
         ${checked.map(() => `
           SELECT name FROM (
             SELECT name FROM name_segment_vocab WHERE segment = ?
-            ${VISIBLE_VOCAB_NAME} ORDER BY name LIMIT ${candidateLimit}
+            ${visibleName} ORDER BY name LIMIT ${candidateLimit}
           )
         `).join(' UNION ALL ')}
       ) ORDER BY name LIMIT ${candidateLimit}

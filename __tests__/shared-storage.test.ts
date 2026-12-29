@@ -402,3 +402,60 @@ test('shared ambient declaration checks seek incident edges without materializin
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('shared segment vocabulary seeks visible definitions on each physical shard', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-vocab-'));
+  const basePath = path.join(dir, 'base.db');
+  const base = DatabaseConnection.initialize(basePath);
+  const overlay = DatabaseConnection.initialize(path.join(dir, 'overlay.db'));
+  try {
+    const donor = base.getDb();
+    donor.exec(`
+      INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line,
+        end_line, start_column, end_column, updated_at) VALUES
+        ('base', 'function', 'baseThing', 'baseThing', 'base.ts', 'typescript', 1, 1, 0, 1, 0),
+        ('gone', 'function', 'goneThing', 'goneThing', 'gone.ts', 'typescript', 1, 1, 0, 1, 0);
+      INSERT INTO name_segment_vocab VALUES
+        ('thing', 'baseThing'), ('base', 'baseThing'), ('thing', 'goneThing'), ('base', 'goneThing');
+    `);
+    donor.pragma('journal_mode = DELETE');
+
+    const db = overlay.getDb();
+    initializeMasks(db);
+    new QueryBuilder(db).setMetadata('shared_differences', '1');
+    db.exec(`
+      INSERT INTO main.nodes (id, kind, name, qualified_name, file_path, language, start_line,
+        end_line, start_column, end_column, updated_at) VALUES
+        ('local', 'function', 'localThing', 'localThing', 'local.ts', 'typescript', 1, 1, 0, 1, 0),
+        ('file', 'file', 'goneThing', 'goneThing', 'file.ts', 'typescript', 1, 1, 0, 1, 0);
+      INSERT INTO main.name_segment_vocab VALUES
+        ('thing', 'localThing'), ('local', 'localThing'), ('thing', 'baseThing');
+      INSERT INTO main.mask_node VALUES ('gone');
+    `);
+    attachBase(db, basePath);
+    const queries = new QueryBuilder(db, true);
+    const prepare = db.prepare.bind(db);
+    const plans: string[] = [];
+    db.prepare = (sql: string) => {
+      const stmt = prepare(sql);
+      return { ...stmt, all: (...params: unknown[]) => {
+        plans.push(...prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row => row.detail));
+        return stmt.all(...params);
+      } };
+    };
+    try {
+      const variants = [{ segment: 'thing', word: 'thing' }, { segment: 'base', word: 'place' }, { segment: 'local', word: 'place' }];
+      expect(queries.getSegmentCoOccurrence(variants, 2, 10)).toEqual([
+        { name: 'baseThing', matches: 2 }, { name: 'localThing', matches: 2 },
+      ]);
+      expect(queries.getSegmentNameCounts(['thing'])).toEqual(new Map([['thing', 2]]));
+      expect(queries.getNamesForSegment('thing', 10)).toEqual(['baseThing', 'localThing']);
+      expect(plans.filter(row => /SEARCH .+idx_nodes_name \(name=\?\)/.test(row))).toHaveLength(6);
+      expect(plans.join('\n')).not.toMatch(/CO-ROUTINE nodes\b|MATERIALIZE nodes\b|USING AUTOMATIC\b/);
+    } finally { db.prepare = prepare; }
+  } finally {
+    overlay.close();
+    base.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
