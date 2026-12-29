@@ -2,6 +2,12 @@
 #include <stddef.h>
 #include <sqlite3ext.h>
 
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/socket.h>
+static __thread const sqlite3_api_routines *sqlite3_api;
+#endif
+
 /* codegraph_bm25(table, document_count, token_count, phrase_df..., column_weight...)
  * Counts describe the visible corpus, not the FTS5 table providing the postings. */
 typedef struct {
@@ -133,3 +139,34 @@ int sqlite3_extension_init(sqlite3 *db, char **error, const sqlite3_api_routines
   }
   return fts->xCreateFunction(fts, "codegraph_bm25", (void *)api, score, NULL);
 }
+
+#if defined(__linux__)
+/* A separate entry point for a private in-memory connection. The graph's
+ * SQLite connection only loads the ranking entry point above. */
+static void try_send(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  (void)argc;
+  const int fd = sqlite3_value_int(argv[0]);
+  const void *bytes = sqlite3_value_blob(argv[1]);
+  const int size = sqlite3_value_bytes(argv[1]);
+  if ((fd != 1 && fd != 2) || !bytes || size <= 0) {
+    sqlite3_result_error(ctx, "Expected an output descriptor and a nonempty buffer", -1);
+    return;
+  }
+  const ssize_t sent = send(fd, bytes, (size_t)size, MSG_DONTWAIT | MSG_NOSIGNAL);
+  if (sent >= 0) {
+    sqlite3_result_int64(ctx, sent);
+  } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+    sqlite3_result_int(ctx, 0);
+  } else {
+    sqlite3_result_error(ctx, "Could not send the CodeGraph reply to its output socket", -1);
+  }
+}
+
+__attribute__((visibility("default")))
+int sqlite3_codegraph_stdio_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
+  (void)error;
+  sqlite3_api = api;
+  return sqlite3_create_function(db, "codegraph_try_send", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+                                 NULL, try_send, NULL, NULL);
+}
+#endif

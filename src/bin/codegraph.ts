@@ -495,9 +495,13 @@ class GraphReply {
 
   private async releaseTo(stdioFd: 1 | 2, isTTY: boolean | undefined, parts: string[], check: () => void): Promise<void> {
     const bytes = Buffer.from(parts.join(''));
-    // Node can reset inherited stdio flags on exit, including in a sibling
-    // process using the same pipe. Use our own nonblocking pipe or terminal.
-    const reopen = process.platform === 'linux' && (isTTY || fs.fstatSync(stdioFd).isFIFO());
+    // A sibling can reset the inherited descriptor's flags. Reopen pipes and
+    // terminals, and use per-send flags for sockets, which cannot be reopened.
+    const target = process.platform === 'linux' ? fs.fstatSync(stdioFd) : undefined;
+    const socket = target?.isSocket()
+      ? (await import('../db/linux-socket-stdio')).openNonblockingSocketWriter(stdioFd)
+      : undefined;
+    const reopen = target && (isTTY || target.isFIFO());
     const fd = reopen
       ? fs.openSync(`/proc/self/fd/${stdioFd}`, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOCTTY)
       : stdioFd;
@@ -508,14 +512,21 @@ class GraphReply {
         // receiver could not take them all.
         check();
         try {
-          offset += fs.writeSync(fd, bytes, offset, bytes.length - offset);
-          this.wroteBytes ||= offset > 0;
+          const written = socket
+            ? socket.write(bytes.subarray(offset))
+            : fs.writeSync(fd, bytes, offset, bytes.length - offset);
+          if (written > 0) {
+            offset += written;
+            this.wroteBytes = true;
+            continue;
+          }
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== 'EAGAIN') throw err;
-          await delay(50);
         }
+        await delay(50);
       }
     } finally {
+      socket?.close();
       if (fd !== stdioFd) fs.closeSync(fd);
     }
   }
