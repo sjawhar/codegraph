@@ -22,6 +22,7 @@
 import type { Node } from '../types';
 import type { ResolutionContext } from './types';
 import { resolveObjectLiteralBinding } from './name-matcher';
+import { LRUCache } from './lru-cache';
 
 /** Kinds that can be a pure alias for another symbol. */
 const ALIAS_BINDING_KINDS = new Set<string>(['constant', 'variable', 'property']);
@@ -101,6 +102,18 @@ export function resolveAliasBinding(
   return candidates.length === 1 ? candidates[0]! : null;
 }
 
+interface LocalExportAlias {
+  readonly exportedName: string;
+  readonly localName: string;
+}
+
+// Callers still read the source through their resolution context. Keep the
+// pure parse by exact text so a new witness context can reuse the scan.
+const LOCAL_EXPORT_ALIASES = new LRUCache<string, { aliases: readonly LocalExportAlias[]; weight: number }>(512, {
+  max: 8 * 1024 * 1024,
+  measure: entry => entry.weight,
+});
+
 /**
  * Local export clauses: `export { realImpl as alias }` / `export { realImpl }`
  * with no `from` source.
@@ -112,8 +125,10 @@ export function resolveAliasBinding(
  *
  * Type-only specifiers are skipped: they carry no runtime call.
  */
-export function extractLocalExportAliases(content: string): Array<{ exportedName: string; localName: string }> {
-  const out: Array<{ exportedName: string; localName: string }> = [];
+export function extractLocalExportAliases(content: string): readonly LocalExportAlias[] {
+  const cached = LOCAL_EXPORT_ALIASES.get(content);
+  if (cached !== undefined) return cached.aliases;
+  const out: LocalExportAlias[] = [];
   // `export { … }` NOT followed by `from` — the `from` form is a re-export.
   const clauseRe = /export\s*\{([^}]*)\}\s*(?!\s*from)[;\n]/g;
   let clause: RegExpExecArray | null;
@@ -147,6 +162,9 @@ export function extractLocalExportAliases(content: string): Array<{ exportedName
       if (entry) out.push({ exportedName: entry[1]!, localName: entry[2] ?? entry[1]! });
     }
   }
+  const weight = out.reduce((size, { exportedName, localName }) => size + 64 + 2 * (exportedName.length + localName.length),
+    2 * content.length);
+  LOCAL_EXPORT_ALIASES.set(content, { aliases: out, weight });
   return out;
 }
 

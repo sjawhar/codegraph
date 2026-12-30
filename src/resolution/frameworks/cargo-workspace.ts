@@ -10,10 +10,11 @@
 import * as path from 'path';
 import picomatch from 'picomatch';
 import { ResolutionContext } from '../types';
+import type { InputReader } from '../input-reader';
 import { escapesRoot } from '../../utils';
 
 const GLOB_CHARS = /[*?[\]{}!]/;
-const SKIP_DIRS = new Set(['target', 'node_modules', '.git', 'dist', 'build']);
+const CARGO_SKIP_DIRS = ['target', 'node_modules', '.git', 'dist', 'build'] as const;
 const MAX_GLOB_WALK_DEPTH = 5;
 
 function getSection(content: string, sectionName: string): string | null {
@@ -194,9 +195,7 @@ function cleanPath(memberPath: string): string {
   return memberPath.replace(/\\/g, '/').replace(/\/$/, '');
 }
 
-function expandGlobMember(member: string, context: ResolutionContext): string[] {
-  if (!context.listDirectories) return [];
-
+function expandGlobMember(member: string, input: InputReader, directory: string): string[] {
   const firstGlobIdx = member.search(GLOB_CHARS);
   const staticPrefix = member
     .slice(0, firstGlobIdx)
@@ -209,9 +208,8 @@ function expandGlobMember(member: string, context: ResolutionContext): string[] 
 
   function walk(dir: string, depth: number): void {
     if (depth > MAX_GLOB_WALK_DEPTH) return;
-    const children = context.listDirectories!(dir);
+    const children = input.list(path.posix.join(directory, dir), { entries: 'directory', skip: CARGO_SKIP_DIRS, dot: false });
     for (const child of children) {
-      if (SKIP_DIRS.has(child) || child.startsWith('.')) continue;
       const rel = dir === '.' ? child : `${dir}/${child}`;
       if (matcher(rel) && !seen.has(rel)) {
         seen.add(rel);
@@ -225,14 +223,14 @@ function expandGlobMember(member: string, context: ResolutionContext): string[] 
   return matches;
 }
 
-function expandMembers(members: string[], context: ResolutionContext): string[] {
+function expandMembers(members: string[], input: InputReader, directory: string): string[] {
   const expanded: string[] = [];
   const seen = new Set<string>();
   for (const member of members) {
     // A member outside the project (`../shared`, an absolute path) is neither read nor listed.
     if (escapesRoot(path.posix.normalize(member.replace(/\\/g, '/')))) continue;
     const candidates = GLOB_CHARS.test(member)
-      ? expandGlobMember(member, context)
+      ? expandGlobMember(member, input, directory)
       : [member];
     for (const candidate of candidates) {
       const cleaned = cleanPath(candidate);
@@ -246,27 +244,25 @@ function expandMembers(members: string[], context: ResolutionContext): string[] 
 
 /** The workspace's crates (readCargoWorkspaceCrateMap), as the resolver keeps them. */
 export function getCargoWorkspaceCrateMap(context: ResolutionContext): Map<string, string> {
-  return context.getCargoCrates?.() ?? readCargoWorkspaceCrateMap(context);
+  return context.getCargoCrates?.() ?? context.input.derived('cargo-aliases', '.');
 }
 
 /**
  * Build a map from crate-name aliases to workspace member directory paths.
  * Example: "mytool-core" and "mytool_core" -> "crates/mytool-core"
  *
- * Supports glob members (e.g. `members = ["crates/*"]`) via picomatch
- * when the context exposes `listDirectories`.
+ * Supports glob members (e.g. `members = ["crates/*"]`) via picomatch.
  */
-export function readCargoWorkspaceCrateMap(context: ResolutionContext): Map<string, string> {
+export function readCargoWorkspaceCrateMap(input: InputReader, directory: string): Map<string, string> {
   const result = new Map<string, string>();
-  const rootCargoToml = context.readFile('Cargo.toml');
+  const rootCargoToml = input.readText(path.posix.join(directory, 'Cargo.toml'));
   if (!rootCargoToml) return result;
 
   const rawMembers = parseWorkspaceMembers(rootCargoToml);
-  const members = expandMembers(rawMembers, context);
+  const members = expandMembers(rawMembers, input, directory);
 
   for (const memberPath of members) {
-    const memberCargoPath = `${memberPath}/Cargo.toml`;
-    const memberCargoToml = context.readFile(memberCargoPath);
+    const memberCargoToml = input.readText(path.posix.join(directory, memberPath, 'Cargo.toml'));
     if (!memberCargoToml) continue;
 
     const packageName = parsePackageName(memberCargoToml);

@@ -47,9 +47,15 @@ export function preferPythonImplementation(
   if (!memo) RUNS_INSTEAD.set(context, (memo = new Map()));
   let runs = memo.get(resolved.targetNodeId);
   if (runs === undefined) {
-    const target = context.getNodeById?.(resolved.targetNodeId) ?? null;
-    runs = target ? implementationOf(target, context) : null;
+    const lookup = () => {
+      const target = context.getNodeById?.(resolved.targetNodeId) ?? null;
+      return target ? implementationOf(target, context) : null;
+    };
+    runs = context.captureDependencyMemo
+      ? context.captureDependencyMemo(memo, resolved.targetNodeId, lookup) : lookup();
     memo.set(resolved.targetNodeId, runs);
+  } else {
+    context.replayDependencyMemo?.(memo, resolved.targetNodeId);
   }
   return runs === null ? resolved : { ...resolved, targetNodeId: runs };
 }

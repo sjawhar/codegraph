@@ -19,8 +19,14 @@
 interface LRUEntry<K, V> {
   key: K;
   value: V;
+  weight: number;
   older: LRUEntry<K, V> | null;
   newer: LRUEntry<K, V> | null;
+}
+
+interface CacheBudget<V> {
+  max: number;
+  measure: (value: V) => number;
 }
 
 export class LRUCache<K, V> {
@@ -28,10 +34,14 @@ export class LRUCache<K, V> {
   private readonly store = new Map<K, LRUEntry<K, V>>();
   private oldest: LRUEntry<K, V> | null = null;
   private newest: LRUEntry<K, V> | null = null;
+  private weight = 0;
 
-  constructor(max: number) {
+  constructor(max: number, private readonly budget?: CacheBudget<V>) {
     if (!Number.isFinite(max) || max <= 0) {
       throw new Error(`LRUCache max must be a positive finite number, got ${max}`);
+    }
+    if (budget && (!Number.isFinite(budget.max) || budget.max <= 0)) {
+      throw new Error(`LRUCache weight budget must be a positive finite number, got ${budget.max}`);
     }
     this.max = Math.floor(max);
   }
@@ -52,27 +62,41 @@ export class LRUCache<K, V> {
   }
 
   set(key: K, value: V): void {
+    const weight = this.budget?.measure(value) ?? 0;
     const entry = this.store.get(key);
-    if (entry !== undefined) {
-      entry.value = value;
-      this.touch(entry);
+    if (this.budget && weight > this.budget.max) {
+      if (entry) this.remove(entry);
       return;
     }
-    if (this.store.size >= this.max && this.oldest !== null) {
-      this.store.delete(this.oldest.key);
-      this.unlink(this.oldest);
+    if (entry !== undefined) {
+      this.weight -= entry.weight;
+      entry.value = value;
+      entry.weight = weight;
+      this.touch(entry);
+    } else {
+      const added: LRUEntry<K, V> = { key, value, weight, older: this.newest, newer: null };
+      if (this.newest !== null) this.newest.newer = added;
+      else this.oldest = added;
+      this.newest = added;
+      this.store.set(key, added);
     }
-    const added: LRUEntry<K, V> = { key, value, older: this.newest, newer: null };
-    if (this.newest !== null) this.newest.newer = added;
-    else this.oldest = added;
-    this.newest = added;
-    this.store.set(key, added);
+    this.weight += weight;
+    while (this.oldest && (this.store.size > this.max || (this.budget && this.weight > this.budget.max))) {
+      this.remove(this.oldest);
+    }
   }
 
   clear(): void {
     this.store.clear();
+    this.weight = 0;
     this.oldest = null;
     this.newest = null;
+  }
+
+  private remove(entry: LRUEntry<K, V>): void {
+    this.store.delete(entry.key);
+    this.weight -= entry.weight;
+    this.unlink(entry);
   }
 
   /** Make an entry the most recently used. */

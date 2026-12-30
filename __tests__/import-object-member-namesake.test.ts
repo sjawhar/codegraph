@@ -6,11 +6,12 @@
  * f`, or instead of what the module's export clause, re-export or default
  * export names (#2945).
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import { extractLocalExportAliases } from '../src/resolution/alias-binding';
 
 const roots: string[] = [];
 const graphs: CodeGraph[] = [];
@@ -87,6 +88,29 @@ export function walk() { f(); g(); }
 `,
     });
     expect(callsFrom(cg, 'walk.ts', 'walk')).toEqual(['m.ts:f:2', 'm.ts:impl:3']);
+  });
+
+  it('reuses local export aliases for the same source and reads an edited alias', () => {
+    const first = 'export { one as named };\nmodule.exports.direct = one;\n';
+    const edited = 'export { two as named };\nmodule.exports.direct = two;\n';
+    const originalExec = RegExp.prototype.exec;
+    let scans = 0;
+    const scan = vi.spyOn(RegExp.prototype, 'exec').mockImplementation(function (this: RegExp, source: string) {
+      if ((source === first || source === edited) && this.source.startsWith('^[ \\t]*(?:module\\.)?exports\\.')) scans++;
+      return originalExec.call(this, source);
+    });
+    let parsed;
+    try {
+      parsed = [first, first, edited].map(extractLocalExportAliases);
+    } finally {
+      scan.mockRestore();
+    }
+    expect(parsed).toEqual([
+      [{ exportedName: 'named', localName: 'one' }, { exportedName: 'direct', localName: 'one' }],
+      [{ exportedName: 'named', localName: 'one' }, { exportedName: 'direct', localName: 'one' }],
+      [{ exportedName: 'named', localName: 'two' }, { exportedName: 'direct', localName: 'two' }],
+    ]);
+    expect(scans).toBeLessThanOrEqual(4);
   });
 
   it('follows a re-export past an exported object with that method', async () => {

@@ -16,9 +16,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - On Linux, CodeGraph requires the `flock` command to open per-checkout indexes.
 
+- This fork's `codegraph query --json` leaves out each symbol's index write time (`updatedAt`) in shared and standalone checkouts, so two indexes of the same code print the same results.
+
 ### New Features
 
-- With `CODEGRAPH_SHARED_CONFIG` set, unchanged clones and worktrees can share one read-only CodeGraph index.
+- With `CODEGRAPH_SHARED_CONFIG` set, clones and worktrees can share a read-only CodeGraph index and store their own graph changes.
 - Fork releases include an `ENGINE` file so you can inspect the default settings and format versions for shared indexes.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
@@ -29,6 +31,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- This fork returns equally ranked search matches in file and line order in shared and standalone checkouts, so the same code answers the same query the same way however it was indexed.
+- This fork's `codegraph_explore` lists the names it suggests after a miss in name order, and adds names that only start with a query word when too few names contain that word, in shared and standalone checkouts.
+- Reordering equally specific `exports` entries in a workspace package now updates resolution on the next `codegraph sync`.
+- Editing a C# or VB.NET project or props file now updates resolution on the next `codegraph sync`.
 - `codegraph query --json` omits each symbol's index write time so rebuilding the same tree does not change its search results.
 - Linux release libraries use the same glibc baseline as the bundled Node runtime so they can load on older supported distributions.
 

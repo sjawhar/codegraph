@@ -1058,7 +1058,7 @@ async function runInit(
   const initOnSharedBase = async (checkout: SharedCheckout): Promise<void> => {
     shared = checkout;
     const { initShared } = await import('../shared/init');
-    const generation = initShared(checkout, { ...options, rebuildLegacy: options.force });
+    const generation = await initShared(checkout, { ...options, rebuildLegacy: options.force });
     await releaseSharedMessage(checkout, generation, `Ready on shared base ${generation}`);
   };
 
@@ -1348,7 +1348,7 @@ program
 
       const initOnSharedBase = async (checkout: SharedCheckout): Promise<void> => {
         const { initShared } = await import('../shared/init');
-        const generation = initShared(checkout, options);
+        const generation = await initShared(checkout, options);
         allowCommandPersistence();
         if (!options.quiet) await releaseSharedMessage(checkout, generation, `Ready on shared base ${generation}`);
       };
@@ -1490,7 +1490,7 @@ program
     try {
       if (shared) {
         const { syncShared } = await import('../shared/init');
-        const generation = syncShared(shared);
+        const generation = await syncShared(shared);
         allowCommandPersistence();
         if (!options.quiet) await releaseSharedMessage(shared, generation, `Up to date on shared base ${generation}`);
         return;

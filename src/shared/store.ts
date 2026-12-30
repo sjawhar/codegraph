@@ -6,7 +6,7 @@ import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { DIRECTORY_TOKEN_NAME, readDirectoryToken } from '../db/fts-scorer';
 import { getCodeGraphDir } from '../directory';
 import type { SharedCheckout } from './config';
-import { atomicWrite, fileIdentity, holdLock, openOwnedDirectory, ownedEntry, missing, type HeldFileLock } from './files';
+import { atomicWrite, fileIdentity, fsyncPath, holdLock, openOwnedDirectory, ownedEntry, missing, type HeldFileLock } from './files';
 import { SHARED_DIFFERENCES_KEY, SHARED_GENERATION_KEY } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
@@ -736,30 +736,86 @@ export function checkBaseForRelease(
   checkLocalBase(checkout, generation);
 }
 
+export function overlayLeasePath(overlay: string): string {
+  return `${overlay}.lease`;
+}
+
+export function overlaySidecars(overlay: string): string[] {
+  return ['-wal', '-shm', '-journal'].map(suffix => overlay + suffix).filter(filename => {
+    try { ownedEntry(filename); return true; }
+    catch (error) { if (missing(error)) return false; throw error; }
+  });
+}
+
 export function refusalMarkerPath(overlay: string): string {
   return `${overlay}.refusal`;
 }
 
+/** The refusal a sync stores before it reads any input, until every input check has passed. */
+export const VERIFICATION_PENDING = 'verification did not finish';
+
 interface RefusalMarker {
   generation: string;
-  head: string;
   reason: string;
+  /** The checkout HEAD a concrete refusal was found at. The pending record has none. */
+  head?: string;
+  pending: boolean;
 }
 
+/**
+ * A sidecar holds either a concrete refusal, `{generation, head, reason}`, or
+ * the pending record, `{generation, pending: true, reason: VERIFICATION_PENDING}`.
+ * The pending record has no `head`: it is written before the sync reads Git or
+ * any other input. A reader that predates it rejects it as invalid, so it still
+ * refuses to read.
+ */
 export function readRefusalMarker(overlay: string): RefusalMarker | null {
   const filename = refusalMarkerPath(overlay);
   try {
     ownedEntry(filename);
-    const marker = JSON.parse(fs.readFileSync(filename, 'utf8')) as Partial<RefusalMarker> | null;
-    if (!marker || !generationName(marker.generation) ||
-        typeof marker.head !== 'string' || !/^(?:[\da-f]{40}|[\da-f]{64})$/.test(marker.head) ||
-        typeof marker.reason !== 'string' || !marker.reason) {
+    const marker = JSON.parse(fs.readFileSync(filename, 'utf8')) as Partial<Record<keyof RefusalMarker, unknown>> | null;
+    const pending = marker?.pending === true && marker.head === undefined && marker.reason === VERIFICATION_PENDING;
+    const concrete = marker?.pending === undefined &&
+      typeof marker?.head === 'string' && /^(?:[\da-f]{40}|[\da-f]{64})$/.test(marker.head) &&
+      typeof marker.reason === 'string' && marker.reason !== '';
+    const generation = marker?.generation;
+    if (!marker || !generationName(generation) || !(pending || concrete)) {
       throw new SharedIndexError('incompatible', 'Invalid shared refusal marker');
     }
-    return { generation: marker.generation, head: marker.head, reason: marker.reason };
+    const reason = marker.reason as string;
+    return pending
+      ? { generation, reason, pending: true }
+      : { generation, head: marker.head as string, reason, pending: false };
   } catch (error) {
     if (missing(error)) return null;
     throw error;
+  }
+}
+
+/**
+ * Stores the pending record before a sync reads any checkout input, so every
+ * fresh reader refuses until `endVerification`. The record is a plain file
+ * that a reader sees at once. A record in SQLite would be hidden inside the
+ * writer's transaction and lost when a kill rolls it back. Throws when the
+ * record cannot be stored durably, before any verification read.
+ */
+export function beginVerification(overlay: string, generation: string): void {
+  atomicWrite(refusalMarkerPath(overlay), JSON.stringify({ generation, pending: true, reason: VERIFICATION_PENDING }));
+}
+
+/** Call only when every input check on the current route has passed, including late revalidation. */
+export function endVerification(overlay: string): void {
+  clearRefusalMarker(overlay);
+}
+
+export function clearRefusalMarker(overlay: string): void {
+  const filename = refusalMarkerPath(overlay);
+  try {
+    ownedEntry(filename);
+    fs.unlinkSync(filename);
+    fsyncPath(path.dirname(filename));
+  } catch (error) {
+    if (!missing(error)) throw error;
   }
 }
 

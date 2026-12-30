@@ -17,6 +17,7 @@ import type { UnresolvedRef } from '../src/resolution/types';
 import { detectFrameworks, getAllFrameworkResolvers } from '../src/resolution/frameworks';
 import { QueryBuilder } from '../src/db/queries';
 import { DatabaseConnection } from '../src/db';
+import { testContextReads } from './resolution-context-input';
 
 describe('Resolution Module', () => {
   let tempDir: string;
@@ -104,8 +105,7 @@ describe('Resolution Module', () => {
         getNodesByName: (name) => mockNodes.filter((n) => n.name === name),
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => true,
-        readFile: () => null,
+        ...testContextReads({ fileExists: () => true }),
         getProjectRoot: () => '/test',
         getAllFiles: () => ['test.ts'],
       };
@@ -163,8 +163,7 @@ describe('Resolution Module', () => {
         getNodesByName: (name) => nodes.filter((n) => n.name === name),
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => false,
-        readFile: () => null,
+        ...testContextReads(),
         getProjectRoot: () => '/test',
         getAllFiles: () => [],
         getNodesByLowerName: () => [],
@@ -252,8 +251,7 @@ describe('Resolution Module', () => {
         getNodesByName: (name) => name === 'navigate' ? [candidateA, candidateB] : [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => true,
-        readFile: () => null,
+        ...testContextReads({ fileExists: () => true }),
         getProjectRoot: () => '/test',
         getAllFiles: () => [],
         getNodesByLowerName: () => [],
@@ -314,8 +312,7 @@ describe('Resolution Module', () => {
         getNodesByName: (name) => name === 'navigate' ? candidates : [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => true,
-        readFile: () => null,
+        ...testContextReads({ fileExists: () => true }),
         getProjectRoot: () => '/test',
         getAllFiles: () => [],
         getNodesByLowerName: () => [],
@@ -381,8 +378,7 @@ describe('Resolution Module', () => {
           return [];
         },
         getNodesByKind: () => [],
-        fileExists: () => true,
-        readFile: () => null,
+        ...testContextReads({ fileExists: () => true }),
         getProjectRoot: () => '/test',
         getAllFiles: () => ['user.ts'],
       };
@@ -442,8 +438,7 @@ describe('Resolution Module', () => {
         },
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => true,
-        readFile: () => null,
+        ...testContextReads({ fileExists: () => true }),
         getProjectRoot: () => '/test',
         getAllFiles: () => [],
         getNodesByLowerName: () => [],
@@ -508,8 +503,7 @@ describe('Resolution Module', () => {
         getNodesByName: (name) => all.filter((n) => n.name === name),
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => true,
-        readFile: () => null,
+        ...testContextReads({ fileExists: () => true }),
         getProjectRoot: () => '/test',
         getAllFiles: () => [],
         getNodesByLowerName: () => [],
@@ -545,8 +539,7 @@ describe('Resolution Module', () => {
         getNodesByName: (name) => nodes.filter((n) => n.name === name),
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => true,
-        readFile: () => null,
+        ...testContextReads({ fileExists: () => true }),
         getProjectRoot: () => '/test',
         getAllFiles: () => [],
         getNodesByLowerName: () => [],
@@ -573,8 +566,9 @@ describe('Resolution Module', () => {
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: (p) => p === 'src/components/utils.ts' || p === 'src/components/utils/index.ts',
-        readFile: () => null,
+        ...testContextReads({
+          fileExists: (p) => p === 'src/components/utils.ts' || p === 'src/components/utils/index.ts',
+        }),
         getProjectRoot: () => '',
         getAllFiles: () => ['src/components/utils.ts', 'src/components/utils/index.ts'],
       };
@@ -595,8 +589,7 @@ describe('Resolution Module', () => {
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: (p) => p === 'src/helpers.ts' || p === 'src/helpers/index.ts',
-        readFile: () => null,
+        ...testContextReads({ fileExists: (p) => p === 'src/helpers.ts' || p === 'src/helpers/index.ts' }),
         getProjectRoot: () => '',
         getAllFiles: () => ['src/helpers.ts', 'src/helpers/index.ts'],
       };
@@ -680,8 +673,7 @@ from store.rows import (Row, Col)
       getNodesByName: () => [],
       getNodesByQualifiedName: (q) => byQName[q] ?? [],
       getNodesByKind: () => [],
-      fileExists: () => false,
-      readFile: () => null,
+      ...testContextReads(),
       getProjectRoot: () => '',
       getAllFiles: () => [],
     });
@@ -789,15 +781,16 @@ from store.rows import (Row, Col)
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => false,
-        readFile: (p) => {
-          if (p === 'package.json') {
-            return JSON.stringify({
-              dependencies: { react: '^18.0.0' },
-            });
-          }
-          return null;
-        },
+        ...testContextReads({
+          readFile: (p) => {
+            if (p === 'package.json') {
+              return JSON.stringify({
+                dependencies: { react: '^18.0.0' },
+              });
+            }
+            return null;
+          },
+        }),
         getProjectRoot: () => '/test',
         getAllFiles: () => ['package.json', 'src/App.tsx'],
       };
@@ -812,15 +805,16 @@ from store.rows import (Row, Col)
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => false,
-        readFile: (p) => {
-          if (p === 'package.json') {
-            return JSON.stringify({
-              dependencies: { express: '^4.18.0' },
-            });
-          }
-          return null;
-        },
+        ...testContextReads({
+          readFile: (p) => {
+            if (p === 'package.json') {
+              return JSON.stringify({
+                dependencies: { express: '^4.18.0' },
+              });
+            }
+            return null;
+          },
+        }),
         getProjectRoot: () => '/test',
         getAllFiles: () => ['package.json', 'src/app.js'],
       };
@@ -835,8 +829,7 @@ from store.rows import (Row, Col)
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: (p) => p === 'artisan',
-        readFile: () => null,
+        ...testContextReads({ fileExists: (p) => p === 'artisan' }),
         getProjectRoot: () => '/test',
         getAllFiles: () => ['artisan', 'app/Http/Kernel.php'],
       };
@@ -877,13 +870,14 @@ from store.rows import (Row, Col)
         getNodesByName: () => mockNodes,
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => false,
-        readFile: (p) => {
-          if (p === 'package.json') {
-            return JSON.stringify({ dependencies: { react: '^18.0.0' } });
-          }
-          return null;
-        },
+        ...testContextReads({
+          readFile: (p) => {
+            if (p === 'package.json') {
+              return JSON.stringify({ dependencies: { react: '^18.0.0' } });
+            }
+            return null;
+          },
+        }),
         getProjectRoot: () => '/test',
         getAllFiles: () => ['package.json', 'src/Button.tsx', 'src/App.tsx'],
       };
@@ -940,13 +934,14 @@ from store.rows import (Row, Col)
         getNodesByName: () => mockNodes,
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => false,
-        readFile: (p) => {
-          if (p === 'package.json') {
-            return JSON.stringify({ dependencies: { react: '^18.0.0' } });
-          }
-          return null;
-        },
+        ...testContextReads({
+          readFile: (p) => {
+            if (p === 'package.json') {
+              return JSON.stringify({ dependencies: { react: '^18.0.0' } });
+            }
+            return null;
+          },
+        }),
         getProjectRoot: () => '/test',
         getAllFiles: () => ['package.json', 'src/hooks/useAuth.ts'],
       };
@@ -2124,8 +2119,7 @@ func main() {
       getNodesByName: (name) => candidates.filter((c) => c.name === name),
       getNodesByQualifiedName: () => [],
       getNodesByKind: () => [],
-      fileExists: () => false,
-      readFile: () => null,
+      ...testContextReads(),
       getProjectRoot: () => '',
       getAllFiles: () => [],
     });
@@ -2223,8 +2217,7 @@ func main() {
         getNodesByName: (name) => [a, b].filter((n) => n.name === name),
         getNodesByQualifiedName: (q) => (q === 'Logger::log' ? [a, b] : []),
         getNodesByKind: () => [],
-        fileExists: () => false,
-        readFile: () => null,
+        ...testContextReads(),
         getProjectRoot: () => '',
         getAllFiles: () => [],
       };
@@ -2364,8 +2357,7 @@ func main() {
         getMethodMatches: () => { memoCalls++; return shared; },
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => false,
-        readFile: () => null,
+        ...testContextReads(),
         getProjectRoot: () => '',
         getAllFiles: () => [],
       };
@@ -2457,9 +2449,10 @@ func main() {
         getNodesByName: (name) => byName[name] ?? [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => false,
+        ...testContextReads({
+          readFile: () => { throw new Error('readFile must not be called when getFileLines exists'); },
+        }),
         // Reading the raw source must not be needed when lines are provided.
-        readFile: () => { throw new Error('readFile must not be called when getFileLines exists'); },
         getFileLines: () => lines,
         getProjectRoot: () => '',
         getAllFiles: () => [],
@@ -2484,8 +2477,7 @@ func main() {
         getNodesByName: (name) => byName[name] ?? [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => false,
-        readFile: () => null,
+        ...testContextReads(),
         getFileLines: () => lines,
         getProjectRoot: () => '',
         getAllFiles: () => [],
@@ -2890,8 +2882,7 @@ export function annotated(values: ${type}<string>) {
       getNodesByName: (name) => candidates.filter((c) => c.name === name),
       getNodesByQualifiedName: () => [],
       getNodesByKind: () => [],
-      fileExists: () => true,
-      readFile: () => null,
+      ...testContextReads({ fileExists: () => true }),
       getProjectRoot: () => '/test',
       getAllFiles: () => [],
       getNodesByLowerName: () => [],
@@ -3880,8 +3871,7 @@ int run() {
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: (p) => p === 'utils.h',
-        readFile: () => null,
+        ...testContextReads({ fileExists: (p) => p === 'utils.h' }),
         getProjectRoot: () => '',
         getAllFiles: () => ['utils.h', 'main.c'],
       };
@@ -3902,8 +3892,7 @@ int run() {
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: (p) => p === 'include/myclass.hpp',
-        readFile: () => null,
+        ...testContextReads({ fileExists: (p) => p === 'include/myclass.hpp' }),
         getProjectRoot: () => '',
         getAllFiles: () => ['include/myclass.hpp', 'src/main.cpp'],
         getCppIncludeDirs: () => ['include'],
@@ -3925,8 +3914,7 @@ int run() {
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: (p) => p === 'utils/helpers.h',
-        readFile: () => null,
+        ...testContextReads({ fileExists: (p) => p === 'utils/helpers.h' }),
         getProjectRoot: () => '',
         getAllFiles: () => ['utils/helpers.h', 'main.c'],
       };
@@ -3947,8 +3935,7 @@ int run() {
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: (p) => p === 'include/myheader.h',
-        readFile: () => null,
+        ...testContextReads({ fileExists: (p) => p === 'include/myheader.h' }),
         getProjectRoot: () => '',
         getAllFiles: () => ['include/myheader.h', 'src/main.cpp'],
         getCppIncludeDirs: () => ['include'],
@@ -3971,8 +3958,7 @@ int run() {
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
         // myclass.h does not exist, but myclass.hpp does
-        fileExists: (p) => p === 'include/myclass.hpp',
-        readFile: () => null,
+        ...testContextReads({ fileExists: (p) => p === 'include/myclass.hpp' }),
         getProjectRoot: () => '',
         getAllFiles: () => ['include/myclass.hpp', 'src/main.cpp'],
         getCppIncludeDirs: () => ['include'],
@@ -3994,8 +3980,7 @@ int run() {
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => true,
-        readFile: () => null,
+        ...testContextReads({ fileExists: () => true }),
         getProjectRoot: () => '',
         getAllFiles: () => [],
       };
@@ -4014,8 +3999,7 @@ int run() {
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: () => false,
-        readFile: () => null,
+        ...testContextReads(),
         getProjectRoot: () => '',
         getAllFiles: () => [],
         getCppIncludeDirs: () => [],
@@ -4038,8 +4022,7 @@ int run() {
         getNodesByName: () => [],
         getNodesByQualifiedName: () => [],
         getNodesByKind: () => [],
-        fileExists: (p) => p === 'mylib/utils.h',
-        readFile: () => null,
+        ...testContextReads({ fileExists: (p) => p === 'mylib/utils.h' }),
         getProjectRoot: () => '',
         getAllFiles: () => ['mylib/utils.h'],
       };
@@ -6265,7 +6248,7 @@ in
       const context = {
         getNodesByName: () => [heading], getNodesInFile: () => [],
         getNodesByQualifiedName: () => [], getNodesByKind: () => [],
-        fileExists: () => false, readFile: () => null,
+        ...testContextReads(),
         getProjectRoot: () => tempDir, getAllFiles: () => [],
       } as ResolutionContext;
       const ref: UnresolvedRef = {

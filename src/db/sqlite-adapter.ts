@@ -11,7 +11,7 @@
  */
 
 import { pathToFileURL } from 'node:url';
-import { loadNodeSqlite } from './node-sqlite';
+import { loadNodeSqlite, type NodeSqliteModule } from './node-sqlite';
 import { hasLegacyFileExtension, legacyDatabaseUri, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
 import { toDatabaseOpenError } from './open-error';
 import { toWslSharedIndexError } from './wsl-shared-index';
@@ -59,7 +59,11 @@ export interface SqliteDatabase {
   readonly open: boolean;
   /** Undefined on a runtime without `isTransaction`; callers must then not memoize. */
   readonly inTransaction?: boolean;
+  readonly replayStorage?: boolean;
 }
+
+type ReplayFunction<Args extends (number | string | null)[]> = (...args: Args) => number;
+type NativeBackup = (source: unknown, destination: string) => Promise<number>;
 
 /**
  * The active SQLite backend. Only one now (`node:sqlite`); kept as a named type
@@ -236,6 +240,10 @@ class NodeSqliteAdapter implements SqliteDatabase {
     return row;
   }
 
+  registerReplayFunction<Args extends (number | string | null)[]>(name: string, fn: ReplayFunction<Args>): void {
+    this._db.function(name, fn);
+  }
+
   transaction<T>(fn: (...args: any[]) => T, options?: TransactionOptions): (...args: any[]) => T {
     return (...args: any[]) => {
       // Nested call (a transaction()-wrapped helper invoked from inside another
@@ -256,14 +264,23 @@ class NodeSqliteAdapter implements SqliteDatabase {
       try {
         const result = fn(...args);
         this._db.exec('COMMIT');
-        this._txDepth = 0;
         return result;
       } catch (error) {
-        this._db.exec('ROLLBACK');
-        this._txDepth = 0;
+        // SQLITE_FULL and I/O failures may already have rolled back the
+        // transaction. Keep the original failure for the caller in that case.
+        if (this._db.isTransaction !== false) {
+          try { this._db.exec('ROLLBACK'); }
+          catch (rollbackError) { throw new AggregateError([error, rollbackError], 'SQLite transaction rollback failed'); }
+        }
         throw error;
+      } finally {
+        this._txDepth = 0;
       }
     };
+  }
+
+  async backupTo(backup: NativeBackup, destination: string): Promise<void> {
+    await backup(this._db, destination);
   }
 
   close(): void {
@@ -274,6 +291,29 @@ class NodeSqliteAdapter implements SqliteDatabase {
     this.releaseLegacySidecar = undefined;
     release?.();
   }
+}
+
+export function registerReplayFunction<Args extends (number | string | null)[]>(
+  db: SqliteDatabase, name: string, fn: ReplayFunction<Args>,
+): void {
+  if (!(db instanceof NodeSqliteAdapter)) throw new Error('Replay functions require a physical SQLite connection');
+  db.registerReplayFunction(name, fn);
+}
+
+function nativeBackup(): NativeBackup | undefined {
+  const sqlite: NodeSqliteModule & { backup?: NativeBackup } = loadNodeSqlite();
+  return sqlite.backup;
+}
+
+export function canBackupDatabase(): boolean {
+  return typeof nativeBackup() === 'function';
+}
+
+export async function backupDatabase(source: string, destination: string): Promise<void> {
+  const backup = nativeBackup();
+  if (!backup) throw new Error('This SQLite runtime cannot replace a WAL overlay. Use a bundled CodeGraph release.');
+  const db = new NodeSqliteAdapter(source, { readOnly: true });
+  try { await db.backupTo(backup, destination); } finally { db.close(); }
 }
 
 /**

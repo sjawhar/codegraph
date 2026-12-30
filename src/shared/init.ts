@@ -1,27 +1,32 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DatabaseConnection } from '../db';
-import { createDatabase } from '../db/sqlite-adapter';
-import { QueryBuilder } from '../db/queries';
-import { ReferenceResolver } from '../resolution';
-import { makeGitignoreLocalOnly } from '../directory';
-import { attachImmutableBase, initializeMasks } from './attachment';
+import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
+import { replayInput } from '../resolution/input-reader';
+import { isCodeGraphDataDir, makeGitignoreLocalOnly } from '../directory';
+import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
+import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
+import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
+import { reportVerificationWindow, startSharedPhase } from './phases';
+import { replayOverlay, verifyReplayWitnesses } from './replay';
+import type { PatchPublication } from './replay-patch';
+import { inputOperationKey, isInputWitness, type InputWitness } from './witnesses';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, openOwnedDirectory, ownedDirectory, ownedEntry, type HeldFileLock } from './files';
-import { firstDifferentInput, snapshot } from './snapshot';
-import { checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration, checkLocalBase, checkOverlayEntry, checkOverlayOwner, engineHash,
+import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
+import { beginVerification, checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration, checkLocalBase, checkOverlayEntry, checkOverlayOwner, engineHash,
   generationDirectory, legacyOverlayOwnerForRebuild, lockOverlay, missingBaseState, newOverlayOwner,
   newest, openLockedSharedIndex, openSharedIndex, META, overlayFileIdentity, overlayLocation,
   OverlayOwnershipError, overlayOwnerPath, readFailure, readManifest, readOverlayBinding, readOverlayMetadata, readOverlayOwner,
   readOverlayOwnerRecord, readRefusalMarker, refusalMarkerPath, refuseOverlayOwnership, refreshBaseMarks, requireLocalOverlayForRebuild,
-  SharedIndexError, updateOverlayBinding, type LockedOverlay, type OpenSharedIndex, type OverlayOwner } from './store';
+  SharedIndexError, updateOverlayBinding, type BaseManifest, type LockedOverlay, type OpenSharedIndex, type OverlayOwner } from './store';
 import { consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
   releaseOverlayPublications, releasePublicationRegistration, restoreOverlayRegistration, unregisterOverlay,
   withOverlayRegistrationLock } from './registry';
 
-export function initShared(checkout: SharedCheckout, options: {
+export async function initShared(checkout: SharedCheckout, options: {
   base?: string; force?: boolean; rebuildLegacy?: boolean;
-} = {}): string {
+} = {}): Promise<string> {
   const location = overlayLocation(checkout);
   const local = location.directory;
   const repo = checkout.repository.repo;
@@ -33,7 +38,7 @@ export function initShared(checkout: SharedCheckout, options: {
     selected ??= newest(checkout.repoDir) ?? undefined;
     if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
     const release = lockBase(checkout, selected);
-    try { verifyInputs(checkout, selected); } finally { release(); }
+    try { prepareOverlay(checkout, selected, baseDatabase(checkout, selected)); } finally { release(); }
     ownedDirectory(local);
   }
   const locked = lockOverlay(location, 'wait-exclusive', { create: true });
@@ -72,7 +77,7 @@ export function initShared(checkout: SharedCheckout, options: {
         previousOwner = owner;
         previousGeneration = status.generation;
         if (connection && !options.force && (!options.base || options.base === status.generation)) {
-          return syncOpened(checkout, locked, owner, opened, options.base !== undefined);
+          return await syncOpened(checkout, locked, owner, opened, options.base !== undefined);
         }
         if (connection) {
           try {
@@ -102,7 +107,7 @@ export function initShared(checkout: SharedCheckout, options: {
     const forced = options.force || replacing || olderOverlayFiles(overlay).length > 0;
     const rebuild = forced ? holdLock(path.join(checkout.store, 'rebuild.lock'), 'wait-exclusive') : undefined;
     try {
-      buildOverlay(checkout, locked, {
+      await buildOverlay(checkout, locked, {
         generation: selected, previousGeneration, explicit: options.base !== undefined,
         owner: nextOwner,
         previousOwner, previousOwnerRecord, legacyOwner,
@@ -145,7 +150,7 @@ function lockBase(checkout: SharedCheckout, generation: string): () => void {
   }
 }
 
-function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: {
+async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: {
   generation: string;
   previousGeneration: string | null;
   explicit: boolean;
@@ -153,42 +158,25 @@ function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: 
   previousOwner?: string;
   previousOwnerRecord?: string;
   legacyOwner?: string;
-}): void {
+}, prior?: DatabaseConnection): Promise<void> {
   const { generation, previousGeneration, explicit, owner, previousOwner, previousOwnerRecord, legacyOwner } = options;
   const overlay = locked.filename;
   const release = lockBase(checkout, generation);
   try {
-    verifyInputs(checkout, generation);
+    const base = baseDatabase(checkout, generation);
+    const prepared = prepareOverlay(checkout, generation, base);
     const local = path.dirname(overlay);
     makeGitignoreLocalOnly(checkout.root, local);
     const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
     let committed = false;
     try {
-      const stagedDb = path.join(staged, 'overlay.db');
-      const conn = DatabaseConnection.initialize(stagedDb);
-      try {
-        const db = conn.getDb();
-        initializeMasks(db);
-        const baseDir = generationDirectory(checkout.repoDir, generation);
-        attachImmutableBase(db, path.join(baseDir, 'codegraph.db'));
-        checkDonorMetadata(db, checkout.repository.repo, generation);
-        db.transaction(() => {
-          db.exec('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata');
-          db.prepare('INSERT INTO main.project_metadata VALUES (?,?,?)').run(META.differences, '0', Date.now());
-          db.prepare('INSERT INTO main.project_metadata VALUES (?,?,?)').run(META.overlayOwner, owner.id, Date.now());
-        })();
-        db.exec('DETACH DATABASE base');
-        const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-        if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
-          throw new Error('Could not seal the overlay in rollback-journal mode');
-        }
-      } finally { conn.close(); }
-      fsyncPath(stagedDb);
+      const preparedDb = await stageOverlay(checkout, locked, staged, base, prepared, owner, prior);
+      prior?.close();
       withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
-        // Another copy can publish its registration while this overlay is being staged.
         if (readOverlayBinding(checkout, locked, owner.record)?.id !== owner.id) refuseOverlayOwnership(locked);
         owner.verify?.();
-        publishOverlay(checkout, locked, generation, staged, stagedDb, owner, previousOwner, previousOwnerRecord, legacyOwner);
+        verifyStagedInputs(checkout.root, prepared, base, preparedDb);
+        publishOverlay(checkout, locked, generation, staged, preparedDb.filename, owner, previousOwner, previousOwnerRecord, legacyOwner);
       });
       committed = true;
     } finally {
@@ -428,30 +416,194 @@ function cleanReadyOverlay(checkout: SharedCheckout, locked: LockedOverlay, owne
   }
 }
 
-function verifyInputs(checkout: SharedCheckout, generation: string, leased?: DatabaseConnection): void {
+function baseDatabase(checkout: SharedCheckout, generation: string): string {
+  return path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+}
+
+const REPLAY_INPUT_WITNESSES = 'shared_replay_input_witnesses';
+
+interface PreparedOverlay {
+  manifest: BaseManifest;
+  delta: CheckoutDelta;
+  differences: number;
+  replay: boolean;
+}
+
+function verifyInputs(root: string, manifest: BaseManifest): void {
+  verifyReplayWitnesses(root, manifest.resolutionInputs);
+}
+
+function prepareOverlay(checkout: SharedCheckout, generation: string, base: string): PreparedOverlay {
   const manifest = readManifest(checkout.repoDir, generation);
   if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
-  const changed = firstDifferentInput(manifest.extractionInputs, snapshot(checkout.root).inputs);
-  if (changed !== undefined) {
-    throw new SharedIndexError('needs-rebase', `Checkout input differs from the base: ${changed}`);
-  }
-  if (manifest.resolutionInputs.length) {
-    const database = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
-    if (!leased) ownedEntry(database);
-    const connection = leased ?? DatabaseConnection.open(database, { readOnly: true });
-    try {
-      const resolver = new ReferenceResolver(checkout.root, new QueryBuilder(connection.getDb()));
-      for (const witness of manifest.resolutionInputs) {
-        if (resolver.replayInput(witness) !== witness.answer) {
-          const detail = witness.detail && witness.kind === 'package' ? ` (${witness.detail})` : '';
-          throw new SharedIndexError('needs-rebase', `Resolver input differs from the base: ${witness.input || '.'}${detail}`);
-        }
+  ownedEntry(base);
+  const stop = startSharedPhase('hashing');
+  const delta = compareSnapshot(checkout.root, {
+    commit: manifest.commit, inputs: manifest.extractionInputs, blobs: {}, files: manifest.files,
+  });
+  stop();
+  const differences = delta.added.length + delta.changed.length + delta.deleted.length;
+  const replay = differences > 0 || delta.nonIndexed.length > 0;
+  if (!replay) {
+    verifyInputs(checkout.root, manifest);
+  } else {
+    // A changed file link can import bytes from Git internals or a host path
+    // that an independent checkout cannot validate as part of its source tree.
+    for (const file of [...delta.added, ...delta.changed, ...delta.nonIndexed]) {
+      let destination: string;
+      try { destination = fs.realpathSync(path.join(checkout.root, file)); }
+      catch (error) { if (missing(error)) continue; throw error; }
+      const relative = path.relative(checkout.root, destination);
+      if (relative === '..' || relative.startsWith(`..${path.sep}`) ||
+          relative.split(path.sep).some((part) => part === '.git' || isCodeGraphDataDir(part))) {
+        throw new SharedIndexError('needs-rebase', `Checkout input differs from the base: ${file}`);
       }
-    } finally { if (!leased) connection.close(); }
+    }
+  }
+  return { manifest, delta, differences, replay };
+}
+
+function readReplayInputWitnesses(db: SqliteDatabase): InputWitness[] | undefined {
+  const row = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(REPLAY_INPUT_WITNESSES);
+  if (!row) return undefined;
+  try {
+    const value: unknown = JSON.parse(row.value);
+    if (Array.isArray(value) && value.every(isInputWitness)) return value;
+  } catch {
+    // An unreadable receipt cannot prove that inherited resolution still holds.
+  }
+  return undefined;
+}
+
+function witnessKey({ op, digest }: InputWitness): string {
+  return `${inputOperationKey(op)}\0${digest}`;
+}
+
+function mergeReplayWitnesses(inherited: readonly InputWitness[], observed: readonly InputWitness[]): InputWitness[] {
+  // Keep both observations if the same operation changes during replay. Late
+  // verification must still check the answer used by the inherited graph.
+  return [...new Map([...inherited, ...observed].map(witness => [witnessKey(witness), witness])).values()];
+}
+
+function writePublication(
+  db: SqliteDatabase, manifest: BaseManifest, differences: number, receipt: OverlayInputReceipt | false,
+  witnesses: readonly InputWitness[] | undefined, owner: string, publication?: PatchPublication,
+): void {
+  checkDonorMetadata(db, manifest.repo, manifest.generation);
+  if (!receipt) {
+    db.prepare('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata WHERE key <> ?')
+      .run(GO_FUNC_FIELD_PROPOSALS_KEY);
+  }
+  const put = db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?,?,?)');
+  const now = Date.now();
+  for (const key of [META.repo, META.generation, META.engine]) {
+    const { value } = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get(key);
+    put.run(key, value, now);
+  }
+  put.run(META.differences, String(differences), now);
+  put.run(META.overlayOwner, owner, now);
+  db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(META.refusal);
+  if (receipt) {
+    if (!witnesses) throw new Error('Missing resolver input witnesses for the overlay');
+    if (!publication) verifyOverlayReferences(db);
+    put.run(SHARED_HAS_DELTA_KEY, '1', now);
+    const baseWitnesses = new Set(manifest.resolutionInputs.map(witnessKey));
+    const localWitnesses = JSON.stringify(witnesses.filter(witness => !baseWitnesses.has(witnessKey(witness))));
+    db.prepare(`INSERT INTO main.project_metadata VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      WHERE value <> excluded.value`).run(REPLAY_INPUT_WITNESSES, localWitnesses, now);
+    receipt.publish(db, false);
   }
 }
 
-export function syncShared(checkout: SharedCheckout): string {
+function verifyPublicationInputs(
+  root: string, delta: CheckoutDelta, replayPaths?: readonly string[],
+): void {
+  const stop = startSharedPhase('hashing');
+  const current = snapshot(root);
+  const changed = firstDifferentInput(delta.snapshot.inputs, current.inputs);
+  stop();
+  if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout changed during overlay build: ${changed}`);
+  if (replayPaths && (replayPaths.length !== current.sourcePaths.length ||
+      replayPaths.some((file, index) => file !== current.sourcePaths[index]))) {
+    throw new SharedIndexError('needs-rebase', 'Checkout changed during overlay build: source discovery order');
+  }
+}
+
+interface StagedOverlay {
+  filename: string;
+  paths?: readonly string[];
+  witnesses?: readonly InputWitness[];
+  publication?: PatchPublication;
+}
+
+async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, staged: string, base: string,
+  prepared: PreparedOverlay, owner: OverlayOwner, prior?: DatabaseConnection): Promise<StagedOverlay> {
+  const { manifest, delta } = prepared;
+  const previous = prior?.getDb();
+  const donor = previous?.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(SHARED_HAS_DELTA_KEY)
+    ? previous : undefined;
+  const receipt = prepared.replay && prepareOverlayInputReceipt(manifest.extractionInputs, delta.snapshot.inputs, donor);
+  const stagedOverlay: StagedOverlay = { filename: path.join(staged, 'overlay.db') };
+  let differences = prepared.differences;
+  if (receipt) {
+    const added = new Set(delta.added);
+    const priorWitnesses = donor ? readReplayInputWitnesses(donor) : [];
+    const inherited = priorWitnesses && [...manifest.resolutionInputs, ...priorWitnesses];
+    const fallback = inherited === undefined ? 'missing-replay-input-witnesses'
+      : inherited.every(witness => replayInput(checkout.root, witness)) ? undefined : 'changed-inherited-resolver-input';
+    const result = await replayOverlay({
+      checkoutRoot: checkout.root, baseDbPath: base, added: delta.added, changed: delta.changed,
+      deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs, reuseSourceScan: true,
+      previousOverlayPath: donor ? locked.filename : undefined,
+      basePredecessor: previous && !donor ? manifest.resolutionInputs : undefined,
+      discovery: receipt.discovery, onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
+      ...(fallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback: fallback }),
+    });
+    stagedOverlay.filename = result.stageDbPath;
+    stagedOverlay.paths = result.sourcePaths;
+    stagedOverlay.witnesses = fallback === undefined && inherited
+      ? mergeReplayWitnesses(inherited, result.witnesses) : result.witnesses;
+    stagedOverlay.publication = result.publication;
+    differences = result.effectiveDifferences ?? differences;
+  }
+  const initialized = prepared.replay ? null : DatabaseConnection.initialize(stagedOverlay.filename);
+  const db = initialized?.getDb() ?? createDatabase(stagedOverlay.filename).db;
+  try {
+    if (!prepared.replay) initializeMasks(db);
+    attachImmutableBase(db, base);
+    db.transaction(() => writePublication(db, manifest, differences, receipt, stagedOverlay.witnesses,
+      owner.id, stagedOverlay.publication))();
+    db.exec('DETACH DATABASE base');
+    const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    if (checkpoint?.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get()?.journal_mode !== 'delete') {
+      throw new Error('Could not seal the private overlay in rollback-journal mode');
+    }
+  } finally {
+    if (initialized) initialized.close();
+    else db.close();
+  }
+  fsyncPath(stagedOverlay.filename);
+  return stagedOverlay;
+}
+
+function verifyStagedInputs(root: string, prepared: PreparedOverlay, base: string, staged: StagedOverlay): void {
+  reportVerificationWindow('late-revalidation', 'private-swap', 'start', 'rename');
+  verifyPublicationInputs(root, prepared.delta, staged.paths);
+  if (staged.witnesses) {
+    const { db } = createDatabase(staged.filename, { readOnly: true });
+    try {
+      attachBase(db, base);
+      staged.publication?.validate(db);
+      verifyReplayWitnesses(root, staged.witnesses);
+    } finally { db.close(); }
+  } else {
+    verifyInputs(root, prepared.manifest);
+  }
+  reportVerificationWindow('late-revalidation', 'private-swap', 'end', 'rename');
+}
+
+export async function syncShared(checkout: SharedCheckout): Promise<string> {
   const locked = lockOverlay(overlayLocation(checkout), 'wait-exclusive');
   if (!locked) {
     const { status, connection } = openSharedIndex(checkout);
@@ -465,12 +617,12 @@ export function syncShared(checkout: SharedCheckout): string {
       opened.connection?.close();
       throw readFailure(opened.status, checkout);
     }
-    return syncOpened(checkout, locked, owner, opened);
+    return await syncOpened(checkout, locked, owner, opened);
   } finally { locked.release(); }
 }
 
-function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner: string,
-  { status, connection }: OpenSharedIndex, explicit = false): string {
+async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner: string,
+  { status, connection }: OpenSharedIndex, explicit = false): Promise<string> {
   const overlay = locked.filename;
   if (!connection) throw readFailure(status, checkout);
   const { generation } = status;
@@ -480,7 +632,18 @@ function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner: stri
   }
   try {
     try {
-      verifyInputs(checkout, generation, connection);
+      beginVerification(overlay, generation);
+      reportVerificationWindow('initial-verification', null, 'start');
+      const prepared = prepareOverlay(checkout, generation, baseDatabase(checkout, generation));
+      const hasDelta = connection.getDb().prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
+        .get(SHARED_HAS_DELTA_KEY) !== undefined;
+      if (prepared.replay || hasDelta) {
+        const previousOwnerRecord = readOverlayOwnerRecord(overlay);
+        await buildOverlay(checkout, locked, { generation, previousGeneration: generation, explicit,
+          owner: { id: owner }, previousOwner: owner, previousOwnerRecord }, connection);
+        return generation;
+      }
+      reportVerificationWindow('initial-verification', null, 'end');
       checkBaseForRelease(checkout, generation);
       withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
         if (readOverlayOwner(checkout, locked) !== owner) refuseOverlayOwnership(locked);
@@ -490,8 +653,8 @@ function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner: stri
         try {
           if (refusal) {
             writeRefusal(locked, owner, null);
-            clearRefusalMarker(overlay);
           }
+          clearRefusalMarker(overlay);
           checkBaseForRelease(checkout, generation);
           locked.verifyDirectory();
           registerOverlay(checkout, owner, generation, engineHash, locked.location.directory);
@@ -514,7 +677,7 @@ function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner: stri
         }
       });
     } finally {
-      connection.close();
+      if (connection.isOpen()) connection.close();
     }
   } catch (error) {
     if (error instanceof SharedIndexError && error.state === 'needs-rebase' && status.refusal !== error.detail) {

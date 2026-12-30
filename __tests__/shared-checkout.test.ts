@@ -4,7 +4,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { test, expect } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
+import { AMBIGUOUS_NAME_CEILING } from '../src/resolution/semantic-settings';
 import { holdLock } from '../src/shared/files';
+import { openSharedIndex, refusalMarkerPath } from '../src/shared/store';
 
 const cli = path.resolve('dist/bin/codegraph.js');
 const repo = 'github.com/example/shared-checkout';
@@ -80,7 +82,7 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Fixture');
     const environment = (shared: boolean) => ({ ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
       CODEGRAPH_SHARED_CONFIG: shared ? path.join(config, 'shared.json') : undefined,
-      CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' });
+      CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0', CODEGRAPH_AMBIGUOUS_NAME_CEILING: String(AMBIGUOUS_NAME_CEILING), NO_COLOR: '1' });
     const run = (shared: boolean, ...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
       cwd: root, encoding: 'utf8', timeout: 45_000, env: environment(shared),
     });
@@ -108,6 +110,12 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
       expect(initialized.status, initialized.stderr).toBe(0);
     }
     await runContending(root, path.join(tmp, 'sync-tools'), environment(true), ['sync']);
+    const otherPolicy = spawnSync(process.execPath, [cli, 'init', '--yes'], {
+      cwd: root, encoding: 'utf8', timeout: 45_000,
+      env: { ...environment(true), CODEGRAPH_AMBIGUOUS_NAME_CEILING: AMBIGUOUS_NAME_CEILING === 1 ? '2' : '1' },
+    });
+    expect(otherPolicy.status, otherPolicy.stdout + otherPolicy.stderr).toBe(1);
+    expect(otherPolicy.stdout + otherPolicy.stderr).toContain('incompatible');
     expect(fs.statSync(path.join(root, '.codegraph', 'codegraph.db')).mtimeMs).toBe(before.mtimeMs);
     const repoDir = path.join(store, repo);
     const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
@@ -129,11 +137,180 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     const st = fs.statSync(src);
     fs.writeFileSync(src, 'export function sharedFixture() { return 2; }\n');
     fs.utimesSync(src, st.atime, st.mtime);
-    const refused = run(true, 'init', '--yes');
-    expect(refused.status).toBe(1);
-    expect(refused.stdout + refused.stderr).toContain('needs-rebase');
+    const changed = run(true, 'init', '--yes');
+    expect(changed.status, changed.stdout + changed.stderr).toBe(0);
+    // Source builds do not bundle the native scorer. Open the same pair the CLI
+    // verified and test the logical graph; the release harness also runs search.
+    const descriptor = { root, repoDir, store, repository: { repo, defaultBranch: 'main', sourceClone: root } };
+    const readOverlay = (differences: number, present: boolean, refusal?: string) => {
+      const { connection, status } = openSharedIndex(descriptor, 'verify');
+      try {
+        expect(status).toMatchObject({ state: 'ready', differences });
+        expect(status.refusal).toBe(refusal);
+        expect(connection).not.toBeNull();
+        const found = connection!.getDb().prepare('SELECT file_path FROM nodes WHERE name = ?').all('localOnlySymbol');
+        expect(found).toEqual(present ? [{ file_path: 'added.ts' }] : []);
+      } finally { connection?.close(); }
+    };
+    readOverlay(1, false);
+    const overlayFile = path.join(root, '.codegraph', overlays[0]!);
+    const journal = `${overlayFile}-journal`;
+    const journalWriter = spawnSync(process.execPath, ['-e', `
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[1]);
+db.exec('PRAGMA journal_mode=DELETE; PRAGMA cache_size=1; PRAGMA cache_spill=1; BEGIN IMMEDIATE');
+const write = db.prepare('INSERT INTO project_metadata VALUES (?, ?, 0)');
+for (let i = 0; i < 300; i++) write.run('interrupted-' + i, 'x'.repeat(4096));
+process.kill(process.pid, 'SIGKILL');
+`, overlayFile], { encoding: 'utf8', timeout: 45_000, env: environment(true) });
+    expect(journalWriter.signal, journalWriter.stderr).toBe('SIGKILL');
+    expect(fs.statSync(journal).size).toBeGreaterThan(512);
+    const healed = run(true, 'sync');
+    expect(healed.status, healed.stdout + healed.stderr).toBe(0);
+    expect(fs.existsSync(journal)).toBe(false);
+    readOverlay(1, false);
+    const added = path.join(root, 'added.ts');
+    fs.writeFileSync(added, 'export function localOnlySymbol() { return 0; }\n');
+    const editBeforePublication = path.join(tmp, 'edit-before-publication.cjs');
+    fs.writeFileSync(editBeforePublication, `
+const fs = require('node:fs');
+globalThis[Symbol.for('codegraph.harness.verification-window')] = ({ window, edge }) => {
+  if (window === 'late-revalidation' && edge === 'start') {
+    fs.writeFileSync('racing.ts', 'export function racing() { return 3; }');
+  }
+};
+`);
+    const raced = spawnSync(process.execPath, [cli, 'sync'], {
+      cwd: root, encoding: 'utf8', timeout: 45_000, env: {
+        ...environment(true), NODE_OPTIONS: `--require=${editBeforePublication}`,
+        CODEGRAPH_HARNESS_FAULT: '{}',
+      },
+    });
+    expect(raced.status).toBe(1);
+    const raceReason = 'Checkout changed during overlay build: racing.ts';
+    expect(raced.stdout + raced.stderr).toContain(`needs-rebase: ${raceReason}`);
+    expect(fs.existsSync(refusalMarkerPath(overlayFile))).toBe(false);
+    readOverlay(1, false, raceReason);
+    const refused = run(true, 'query', 'sharedFixture', '--json');
+    expect(refused.status, refused.stderr).toBe(1);
+    expect(refused.stdout).toBe('');
+    expect(refused.stderr).toContain(raceReason);
+    fs.unlinkSync(path.join(root, 'racing.ts'));
+    const heldAddition = path.join(tmp, 'added.ts');
+    fs.renameSync(added, heldAddition);
+    const recovered = run(true, 'sync');
+    expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0);
+    readOverlay(1, false);
+    fs.renameSync(heldAddition, added);
+    const killBeforePublish = path.join(tmp, 'kill-before-publish.cjs');
+    fs.writeFileSync(killBeforePublish, `
+const fs = require('node:fs');
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (/[/\\\\]overlay-[a-f0-9]+\\.db$/.test(to)) process.kill(process.pid, 'SIGKILL');
+  return rename(from, to);
+};
+`);
+    const interrupted = spawnSync(process.execPath, [cli, 'sync'], {
+      cwd: root, encoding: 'utf8', timeout: 45_000,
+      env: { ...environment(true), NODE_OPTIONS: `--require=${killBeforePublish}` },
+    });
+    expect(interrupted.status).not.toBe(0);
+    readOverlay(1, false);
+    const local = path.join(root, '.codegraph');
+    const abandoned = fs.readdirSync(local).filter(name => name.startsWith('.overlay-'));
+    expect(abandoned).toHaveLength(1);
+    const unrelated = path.join(local, '.overlay-keepMe');
+    fs.mkdirSync(unrelated);
+    fs.writeFileSync(path.join(unrelated, 'note'), 'keep');
+    const synced = run(true, 'sync');
+    expect(synced.status, synced.stdout + synced.stderr).toBe(0);
+    readOverlay(2, true);
+    expect(fs.existsSync(path.join(local, abandoned[0]!))).toBe(false);
+    expect(fs.readFileSync(path.join(unrelated, 'note'), 'utf8')).toBe('keep');
+    fs.unlinkSync(added);
+    fs.writeFileSync(src, 'export function sharedFixture() { return 1; }\n');
+    const reverted = run(true, 'sync');
+    expect(reverted.status, reverted.stdout + reverted.stderr).toBe(0);
+    readOverlay(0, false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}, 85_000);
+
+test.runIf(process.platform === 'linux')('shared sync publishes an unrelated edit with an oversized generated Go file', () => {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-go-oversize-'));
+  try {
+    const root = path.join(temporary, 'checkout');
+    const config = path.join(temporary, 'config');
+    const store = path.join(temporary, 'store');
+    const write = (file: string, content: string) => {
+      const full = path.join(root, file);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    write('go.mod', 'module example.com/app\n\ngo 1.22\n');
+    write('api/types.go', 'package api\ntype Meta struct{}\nfunc (*Meta) String() string { return "" }\ntype Pod struct { Meta }\n');
+    const generated = 'api/generated.pb.go';
+    write(generated, `package api\nfunc (*Pod) String() string { return "" }\n/*${' '.repeat(4 * 1024 * 1024)}*/\n`);
+    expect(fs.statSync(path.join(root, generated)).size).toBe(4_194_363);
+    write('client/caller.go', 'package client\nimport "example.com/app/api"\nfunc caller(pod *api.Pod) string { return pod.String() }\n');
+    const environment = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, env: environment, stdio: 'pipe' });
+    git('init', '-q', '--initial-branch=main');
+    git('remote', 'add', 'origin', `https://${repo}.git`);
+    git('add', '.');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture');
+    fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+    fs.writeFileSync(path.join(config, 'codegraph', 'shared.json'), JSON.stringify({
+      store, repositories: [{ repo, defaultBranch: 'main', sourceClone: root }],
+    }));
+
+    const run = (shared: boolean, ...args: string[]) => {
+      const result = spawnSync(process.execPath, [cli, ...args], {
+        cwd: root, encoding: 'utf8', timeout: 45_000,
+        env: { ...environment, XDG_CONFIG_HOME: shared ? config : path.join(temporary, 'fresh-config'),
+          CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' },
+      });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      return result.stdout;
+    };
+    run(true, 'base', 'build', '--repo', repo);
+    run(true, 'init', '--yes');
+    // Source builds lack the bundled search extension needed by shared CLI
+    // reads. Inspect the published pair through the same verifier as sync.
+    const checkout = { root, repoDir: path.join(store, repo), store,
+      repository: { repo, defaultBranch: 'main', sourceClone: root } };
+    const before = openSharedIndex(checkout, 'verify');
+    before.connection?.close();
+    expect(before.status).toMatchObject({ mode: 'shared', state: 'ready', differences: 0 });
+    expect(before.status.generation).toEqual(expect.any(String));
+
+    const added = 'other/irrelevant.go';
+    write(added, 'package other\nfunc Irrelevant() {}\n');
+    run(true, 'sync');
+    const published = openSharedIndex(checkout, 'verify');
+    const callerEdges = `SELECT t.name AS name, t.file_path AS file, e.kind, e.line, e.col
+      FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE s.file_path = 'client/caller.go' AND s.name = 'caller' ORDER BY e.kind, e.line, e.col, t.id`;
+    try {
+      expect(published.status).toMatchObject({
+        mode: 'shared', state: 'ready', generation: before.status.generation, differences: 1,
+      });
+      expect(published.status.refusal).toBeUndefined();
+      if (!published.connection) throw new Error('Published overlay did not open');
+      const db = published.connection.getDb();
+      expect(db.prepare('SELECT path FROM files WHERE path = ?').get(added)).toEqual({ path: added });
+      const sharedEdges = db.prepare(callerEdges).all();
+      expect(sharedEdges).toEqual([
+        expect.objectContaining({ name: 'Pod', file: 'api/types.go', kind: 'references' }),
+      ]);
+      expect(run(false, 'init', '--yes', '--local-only')).toMatch(/over the .*size limit.*api\/generated\.pb\.go/);
+      const fresh = createDatabase(path.join(root, '.codegraph', 'codegraph.db'), { readOnly: true }).db;
+      try { expect(fresh.prepare(callerEdges).all()).toEqual(sharedEdges); } finally { fresh.close(); }
+    } finally { published.connection?.close(); }
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
   }
 }, 85_000);
 
@@ -218,7 +395,7 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     const overlayName = fs.readdirSync(indexDir).find(name => /^overlay-.*\.db$/.test(name));
     expect(overlayName).toBeDefined();
     const overlay = path.join(indexDir, overlayName!);
-    const reason = 'needs-rebase: Resolver input differs from the base: caller.ts (tokenlib)';
+    const reason = 'needs-rebase: input derived caller.ts';
     const { db: reader } = createDatabase(overlay, { readOnly: true });
     try {
       reader.exec('BEGIN');
@@ -264,10 +441,14 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     fs.mkdirSync(installed);
     fs.writeFileSync(path.join(installed, 'package.json'), '{"name":"tokenlib"}\n');
     const failRename = path.join(tmp, 'fail-marker.cjs');
+    // Sync first stores its pending record through the same rename; fail only
+    // the concrete refusal, so the chain still reaches the removal case.
     fs.writeFileSync(failRename, `const fs = require('node:fs');
 const rename = fs.renameSync;
 fs.renameSync = (from, to) => {
-  if (to.endsWith('.db.refusal')) throw Object.assign(new Error('injected marker rename failure'), { code: 'EIO' });
+  if (to.endsWith('.db.refusal') && JSON.parse(fs.readFileSync(from, 'utf8')).pending !== true) {
+    throw Object.assign(new Error('injected marker rename failure'), { code: 'EIO' });
+  }
   return rename(from, to);
 };
 `);

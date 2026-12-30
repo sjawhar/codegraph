@@ -347,6 +347,13 @@ function routeReceivers(safe: string, content: string): ReadonlySet<string> {
   return receivers;
 }
 
+const CONTROLLER_REFERENCE = /^(\w+)Controller\.(\w+)$/;
+const SERVICE_REFERENCE = /^(\w+)(Service|Helper|Utils?)\.(\w+)$/;
+
+export function expressResolveIsNoop(name: string): boolean {
+  return !isMiddlewareName(name) && !CONTROLLER_REFERENCE.test(name) && !SERVICE_REFERENCE.test(name);
+}
+
 export const expressResolver: FrameworkResolver = {
   name: 'express',
   languages: ['javascript', 'typescript'],
@@ -395,7 +402,7 @@ export const expressResolver: FrameworkResolver = {
     }
 
     // Pattern 2: Controller method references
-    const controllerMatch = ref.referenceName.match(/^(\w+)Controller\.(\w+)$/);
+    const controllerMatch = CONTROLLER_REFERENCE.exec(ref.referenceName);
     if (controllerMatch) {
       const [, controller, method] = controllerMatch;
       const result = sameFile(resolveControllerMethod(controller!, method!, context));
@@ -410,7 +417,7 @@ export const expressResolver: FrameworkResolver = {
     }
 
     // Pattern 3: Service/helper references
-    const serviceMatch = ref.referenceName.match(/^(\w+)(Service|Helper|Utils?)\.(\w+)$/);
+    const serviceMatch = SERVICE_REFERENCE.exec(ref.referenceName);
     if (serviceMatch) {
       const [, name, suffix, method] = serviceMatch;
       const result = sameFile(resolveServiceMethod(name! + suffix!, method!, context));

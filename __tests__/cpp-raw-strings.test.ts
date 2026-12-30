@@ -8,9 +8,10 @@
 import { describe, expect, it } from 'vitest';
 import { cppLiteralsBlanked, cppNonCodeLines } from '../src/resolution/cpp-raw-strings';
 import type { ResolutionContext } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 const nonCode = (text: string): Array<[number, Array<[number, number]>]> =>
-  [...cppNonCodeLines('f.cc', { readFile: () => text } as unknown as ResolutionContext)].sort((a, b) => a[0] - b[0]);
+  [...cppNonCodeLines('f.cc', { ...testContextReads({ readFile: () => text }) } as unknown as ResolutionContext)].sort((a, b) => a[0] - b[0]);
 
 describe('cppNonCodeLines', () => {
   it("a file with neither", () => {

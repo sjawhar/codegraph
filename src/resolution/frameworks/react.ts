@@ -21,6 +21,23 @@ import { nodesNamed } from '../nodes-around';
 /** The languages React components, hooks and contexts are written and used in. */
 const REACT_SCRIPT_LANGUAGES: ReadonlySet<string> = new Set(['typescript', 'javascript', 'tsx', 'jsx']);
 
+function isReactHookName(name: string): boolean {
+  return name.startsWith('use') && name.length > 3;
+}
+
+function isReactContextName(name: string): boolean {
+  return name.endsWith('Context') || name.endsWith('Provider');
+}
+
+function ordinaryTypeScriptName(ref: UnresolvedRef): boolean {
+  return ref.language === 'typescript' && /^[$A-Z_a-z][$\w]*$/.test(ref.referenceName) &&
+    !isReactHookName(ref.referenceName) && !isReactContextName(ref.referenceName);
+}
+
+export function reactResolveIsNoop(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  return ordinaryTypeScriptName(ref) && context.getImportMappings(ref.filePath, ref.language).length === 0;
+}
+
 export const reactResolver: FrameworkResolver = {
   name: 'react',
   // Includes 'tsx'/'jsx' so route extraction runs on JSX files (where
@@ -70,7 +87,8 @@ export const reactResolver: FrameworkResolver = {
     // kit), or the module the import names, which import resolution finds.
     // Framework resolution runs first, and a name lookup here bound trpc's
     // tests' `useQuery` to a hook nested in one of trpc's own factories.
-    if (context.getImportMappings?.(ref.filePath, ref.language)?.some((m) => m.localName === ref.referenceName)) {
+    const imports = context.getImportMappings?.(ref.filePath, ref.language);
+    if (ordinaryTypeScriptName(ref) || imports?.some(m => m.localName === ref.referenceName)) {
       return null;
     }
 
@@ -132,7 +150,7 @@ export const reactResolver: FrameworkResolver = {
     }
 
     // Pattern 2: Hook references (use*)
-    if (ref.referenceName.startsWith('use') && ref.referenceName.length > 3) {
+    if (isReactHookName(ref.referenceName)) {
       const result = resolveHook(ref.referenceName, ref.filePath, context, ref.language);
       if (result) {
         return {
@@ -145,7 +163,7 @@ export const reactResolver: FrameworkResolver = {
     }
 
     // Pattern 3: Context references
-    if (ref.referenceName.endsWith('Context') || ref.referenceName.endsWith('Provider')) {
+    if (isReactContextName(ref.referenceName)) {
       const result = resolveContext(ref.referenceName, ref, context);
       if (result) {
         return {

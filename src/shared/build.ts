@@ -6,14 +6,17 @@ import CodeGraph from '../index';
 import { createDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
-import { PROJECT_CONFIG_FILENAME } from '../project-config';
-import { readRegularFileSync } from '../file-limits';
+import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
 import { checkoutOrigin, consumerConfigPath, git, readSharedConfig, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
-import { firstDifferentInput, snapshot } from './snapshot';
+import { admitSourceReads, firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, checkBaseForRelease, checkLocalBase, checkStoredBaseMetadata, engine, engineId,
   generationDirectory, META, newest, readManifest } from './store';
-import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
+import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
+import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
+import { sealReferenceSourceReceipts } from './reference-source-receipts';
+import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
+import { openBaseBuildMemory } from './base-build-progress';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
   for (const name of fs.readdirSync(parent)) {
@@ -152,6 +155,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
   git(sourceClone, ['check-ref-format', `refs/heads/${defaultBranch}`]);
   ownedDirectory(config.store);
   const release = holdLock(path.join(config.store, 'build.lock'), 'try-exclusive');
+  const memory = openBaseBuildMemory();
   try {
     const [host, owner, name] = repo.split('/');
     if (!host || !owner || !name) throw new Error(`Invalid configured repository: ${repo}`);
@@ -212,34 +216,53 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
     const buildState = getCodeGraphDir(source);
     const workingDb = getDatabasePath(source);
     let ownsBuildState = false;
+    let releaseConfig: (() => void) | undefined;
     try {
       fs.mkdirSync(buildState, { mode: 0o700 });
       ownsBuildState = true;
-      const before = snapshot(source);
-      prepareInputRecording(buildState, before.paths);
+      // The indexer and both snapshots must consume the same witnessed configuration.
+      const configInputs: InputWitness[] = [];
+      let configBytes: Buffer | null = null;
+      const configText = createInputReader(source, witness => { configInputs.push(witness); }, {
+        observe: (_operation, answer) => { configBytes = Buffer.isBuffer(answer) ? answer : null; },
+      }).readText(PROJECT_CONFIG_FILENAME);
+      releaseConfig = useSealedProjectConfig(source, configText);
+      const before = snapshot(source, { path: PROJECT_CONFIG_FILENAME, bytes: configBytes });
+      prepareInputRecording(buildState, before.inputs);
       process.env[RECORD_SHARED_INPUTS] = '1';
-      let configText: string | null = null;
-      try { configText = readRegularFileSync(path.join(source, PROJECT_CONFIG_FILENAME), 'utf8'); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-      openInputRecorder(source)?.('text', PROJECT_CONFIG_FILENAME, 'disk', () => digestText(configText));
+      const recording = openInputRecording(source, admitSourceReads)!;
+      for (const witness of configInputs) recording.record(witness);
       const supervision = installCommandSupervision('init', { progressPaths: [workingDb, `${workingDb}-wal`] });
       try {
         const graph = await CodeGraph.init(source);
         try {
-          const result = await graph.indexAll();
+          const verifySource = admitSourceReads(source, before.inputs);
+          const result = await graph.indexAll({
+            captureRawFacts: true,
+            captureReferenceWitnesses: true,
+            verifySource: (file, bytes, stats) => verifySource(file, bytes, true, stats.size),
+            onProgress: memory?.sample,
+          });
           if (!result.success || result.filesErrored || graph.getIndexState() !== 'complete' || !result.filesIndexed) {
             throw new Error(`Base build is incomplete: indexed ${result.filesIndexed}, errors ${result.filesErrored}, state ${graph.getIndexState()}`);
           }
         } finally { graph.close(); }
       } finally { supervision.stop(); }
+      memory?.sample();
       delete process.env[RECORD_SHARED_INPUTS];
       const resolutionInputs = readInputRecording(buildState);
-      const after = snapshot(source);
-      const changed = firstDifferentInput(before.inputs, after.inputs);
-      if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
       const { db } = createDatabase(workingDb);
+      let after: ReturnType<typeof snapshot>;
       let files: BaseManifest['files'];
       try {
+        sealBaseSynthesisEdgeSpan(db);
+        await sealReferenceSourceReceipts(db, source, new Map(before.inputs), admitSourceReads(source, before.inputs));
+        after = snapshot(source);
+        const changed = firstDifferentInput(before.inputs, after.inputs);
+        if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
+        for (const witness of resolutionInputs) {
+          if (!replayInput(source, witness)) throw new Error(`Resolver input changed during the base build: ${witness.op.path}`);
+        }
         const put = db.prepare('INSERT INTO project_metadata(key,value,updated_at) VALUES (?,?,?)');
         db.transaction(() => {
           put.run(META.repo, repo, Date.now());
@@ -250,6 +273,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
         if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
           throw new Error('Could not seal base in rollback-journal mode');
         }
+        memory?.sample();
         files = db.prepare('SELECT path, size, content_hash AS contentHash, language FROM files ORDER BY path').all()
           .map((file) => ({ ...file, blob: after.blobs.get(file.path) ?? null }));
         if (!files.length || db.pragma('quick_check', { simple: true }) !== 'ok') throw new Error('Base validation failed');
@@ -270,6 +294,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
       checkBaseForRelease(checkout, generation);
       return await reportBuiltBase(checkout, generation, report, { previous: newest(repoDir), install: true });
     } finally {
+      releaseConfig?.();
       if (dirSetting === undefined) delete process.env.CODEGRAPH_DIR;
       else process.env.CODEGRAPH_DIR = dirSetting;
       if (recordingSetting === undefined) delete process.env[RECORD_SHARED_INPUTS];
@@ -277,5 +302,8 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
       fs.rmSync(staged, { recursive: true, force: true });
       if (ownsBuildState) fs.rmSync(buildState, { recursive: true, force: true });
     }
-  } finally { release(); }
+  } finally {
+    release();
+    memory?.finish();
+  }
 }

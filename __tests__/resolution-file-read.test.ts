@@ -9,6 +9,7 @@ import type { ResolutionContext } from '../src/resolution/types';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 import { cppNamespaceAliases, cppNamespaceAliasWalk } from '../src/resolution/cpp-namespaces';
 import { cppTemplateArgumentEdges } from '../src/resolution/cpp-template-instantiations';
+import type { Node } from '../src/types';
 
 vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
 
@@ -50,9 +51,62 @@ describe('resolution file reads', () => {
     expect(context.readFile('small.ts')).toBe('export const answer = 42;\n');
   });
 
+  it('keeps oversized node lists on the indexed path for repeated named reads', () => {
+    const filePath = 'generated.ts';
+    fs.writeFileSync(path.join(root, filePath), '');
+    const nodes: Node[] = Array.from({ length: 65_537 }, (_, i) => ({
+      id: `n${i}`, kind: 'constant', name: `n${i}`, qualifiedName: `n${i}`, filePath,
+      language: 'typescript', startLine: i + 1, endLine: i + 1,
+      startColumn: 0, endColumn: 10, updatedAt: 0,
+    }));
+    cg.queries.insertNodes(nodes);
+    const wholeFile = vi.spyOn(cg.queries, 'getNodesByFile');
+    for (let i = 0; i < 40; i++) {
+      expect(context.getNodesInFileNamed!(filePath, `n${i}`).map(node => node.id)).toEqual([`n${i}`]);
+    }
+    expect(wholeFile).toHaveBeenCalledTimes(1);
+    expect(context.getNodesInFile(filePath)).toHaveLength(nodes.length);
+  });
+
+  it('reuses the complete node array of a wide file for subsequent lookups', () => {
+    const filePath = 'wide.ts';
+    const width = 48_000;
+    cg.queries.insertNodes(Array.from({ length: width }, (_, i): Node => ({
+      id: `wide${i}`, kind: 'constant', name: `wide${i}`, qualifiedName: `wide${i}`, filePath,
+      language: 'typescript', startLine: i + 1, endLine: i + 1,
+      startColumn: 0, endColumn: 10, updatedAt: 0,
+    })));
+    const wholeFile = vi.spyOn(cg.queries, 'getNodesByFile');
+    const first = context.getNodesInFile(filePath);
+    expect(first).toHaveLength(width);
+    expect(context.getNodesInFileNamed!(filePath, 'wide480')).toEqual([first[480]]);
+    expect(context.getNodesInFile(filePath)).toBe(first);
+    expect(wholeFile).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['getNodesByName', 'getNodesByLowerName'] as const)(
+    'retains alternating large answer lists for %s', lookup => {
+      const filePath = 'bindings.ts';
+      const width = 20_000;
+      const names = ['left', 'right'];
+      cg.queries.insertNodes(names.flatMap(name => Array.from({ length: width }, (_, i): Node => ({
+        id: `${name}${i}`, kind: 'constant', name, qualifiedName: name, filePath,
+        language: 'typescript', startLine: i + 1, endLine: i + 1,
+        startColumn: 0, endColumn: 10, updatedAt: 0,
+      }))));
+      const read = vi.spyOn(cg.queries, lookup);
+      const original = names.map(name => context[lookup](name).map(node => node.id));
+      expect(original.map(rows => rows.length)).toEqual([width, width]);
+      for (const [index, name] of names.entries()) {
+        expect(context[lookup](name).map(node => node.id)).toEqual(original[index]);
+      }
+      expect(read).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it('rejects an oversized package archive before decoding and caches the rejection', () => {
     const relative = sparseArchive();
-    const read = vi.spyOn(fs, 'readFileSync');
+    const read = vi.spyOn(fs, 'readSync');
     const open = vi.spyOn(fs, 'openSync');
     expect(context.readFile(relative)).toBeNull();
     expect(context.readFile(relative)).toBeNull();
@@ -71,7 +125,7 @@ describe('resolution file reads', () => {
     expect(context.readFile('boundary.ts')).toBe(content);
     fs.appendFileSync(path.join(root, 'boundary.ts'), 'a');
     resolver.clearCaches();
-    const read = vi.spyOn(fs, 'readFileSync');
+    const read = vi.spyOn(fs, 'readSync');
     expect(context.readFile('boundary.ts')).toBeNull();
     expect(read).not.toHaveBeenCalled();
   });
@@ -91,14 +145,16 @@ describe('resolution file reads', () => {
     it('reads a file past the content cache, byte for byte', () => {
       fs.writeFileSync(path.join(root, 'small.h'), 'int caf\u00e9;\n');
       expect(context.scanFile!('small.h')).toBe(Buffer.from('int caf\u00e9;\n').toString('latin1'));
-      const read = vi.spyOn(fs, 'readFileSync');
+      const open = vi.spyOn(fs, 'openSync');
+      const read = vi.spyOn(fs, 'readSync');
       context.scanFile!('small.h');
-      expect(read).toHaveBeenCalledTimes(1);
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalled();
     });
 
     it('leaves an oversize header that names a template unread', () => {
       const header = oversizeHeader();
-      const read = vi.spyOn(fs, 'readFileSync');
+      const read = vi.spyOn(fs, 'readSync');
       expect(context.scanFile!(header)).toBeNull();
       expect(read).not.toHaveBeenCalled();
     });
@@ -116,7 +172,7 @@ describe('resolution file reads', () => {
       const walk = cppNamespaceAliasWalk(context)!;
       for (const file of ['a.h', 'b.txt']) walk.add(file, context.scanFile!(file)!);
       walk.finish();
-      const read = vi.spyOn(fs, 'readFileSync');
+      const read = vi.spyOn(fs, 'readSync');
       expect([...cppNamespaceAliases(context)]).toEqual([['al', 'one::two']]);
       expect(read).not.toHaveBeenCalled();
       expect(cppNamespaceAliasWalk(context)).toBeNull();
@@ -140,16 +196,22 @@ describe('resolution file reads', () => {
       await cg.indexAll();
       expect(context.getAllFiles()).toContain('generated.h');
       resolver.clearCaches();
-      const read = vi.spyOn(fs, 'readFileSync');
+      const read = fs.readSync.bind(fs);
+      const sizes: number[] = [];
+      vi.spyOn(fs, 'readSync').mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
+        sizes.push(fs.fstatSync(args[0]).size);
+        return read(...args);
+      }) as typeof fs.readSync);
       const edges = await cppTemplateArgumentEdges(cg.queries, context, () => undefined);
       expect(edges.length).toBeGreaterThan(0);
-      expect(read.mock.results.some((r) => typeof r.value === 'string' && r.value.length > MAX_SOURCE_FILE_SIZE_BYTES)).toBe(false);
+      expect(sizes).not.toEqual([]);
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(MAX_SOURCE_FILE_SIZE_BYTES);
     });
   });
 
   it('rejects directories before reading and caches missing files', () => {
     fs.mkdirSync(path.join(root, 'directory'));
-    const read = vi.spyOn(fs, 'readFileSync');
+    const read = vi.spyOn(fs, 'readSync');
     const open = vi.spyOn(fs, 'openSync');
     for (const name of ['directory', 'missing.ts']) {
       expect(context.readFile(name)).toBeNull();
@@ -170,12 +232,28 @@ describe('resolution file reads', () => {
     fs.writeFileSync(path.join(root, 'MainAbility.ets'),
       "import { RNAbility } from 'archive';\nimport { Repository } from 'data';\n" +
       'export class MainAbility extends RNAbility {}\nexport class Local extends Repository {}\n');
-    const read = vi.spyOn(fs, 'readFileSync');
+    const archive = path.join(root, relative);
+    const { dev, ino } = fs.statSync(archive);
+    const archiveReads: string[] = [];
+    const isArchiveFd = (fd: number) => {
+      const stat = fs.fstatSync(fd);
+      return stat.dev === dev && stat.ino === ino;
+    };
+    const read = fs.readSync.bind(fs);
+    vi.spyOn(fs, 'readSync').mockImplementation(((...args: Parameters<typeof fs.readSync>) => {
+      if (isArchiveFd(args[0])) archiveReads.push('readSync');
+      return read(...args);
+    }) as typeof fs.readSync);
+    const readFile = fs.readFileSync.bind(fs);
+    vi.spyOn(fs, 'readFileSync').mockImplementation(((...args: Parameters<typeof fs.readFileSync>) => {
+      const file = args[0];
+      if (typeof file === 'number' ? isArchiveFd(file) : String(file) === archive) archiveReads.push('readFileSync');
+      return readFile(...args);
+    }) as typeof fs.readFileSync);
     const open = vi.spyOn(fs, 'openSync');
     await cg.indexAll();
-    const archive = path.join(root, relative);
     expect(open.mock.calls.some(([file]) => String(file) === archive)).toBe(true);
-    expect(read.mock.calls.some(([file]) => String(file) === archive)).toBe(false);
+    expect(archiveReads).toEqual([]);
     const repository = cg.getNodesByKind('class').find(n => n.name === 'Repository');
     const local = cg.getNodesByKind('class').find(n => n.name === 'Local');
     expect(repository).toBeDefined();

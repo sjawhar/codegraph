@@ -1,0 +1,97 @@
+import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
+import { getPythonModuleLayout } from './import-resolver';
+import { observeInputText } from './input-reader';
+import { observeResolutionView, type ResolutionContext } from './types';
+
+/** Observe capability answers after the capability's cache, not just its SQL. */
+export function observeResolutionContext(context: ResolutionContext, capture: ResolutionDependencyCapture): ResolutionContext {
+  const reads = new Map<keyof ResolutionContext, (...args: never[]) => unknown>();
+  const observeDependency = capture.read.bind(capture);
+  const captureMemo = capture.captureMemo.bind(capture);
+  const replayMemo = capture.replayMemo.bind(capture);
+  const pythonLayout = () => getPythonModuleLayout(context);
+  const input = observeInputText(context.input, (file, answer) => capture.read('source', file, answer === null));
+  return observeResolutionView(context, {
+    get(target, property) {
+      if (property === 'input') return input;
+      if (property === 'observeDependency') return observeDependency;
+      if (property === 'captureDependencyMemo') return captureMemo;
+      if (property === 'replayDependencyMemo') return replayMemo;
+      if (property === 'getPythonModuleLayout') return pythonLayout;
+      if (property === 'observePythonLookup') return observePythonLookup;
+      const method = property as keyof ResolutionContext;
+      const original = target[method];
+      if (typeof original !== 'function') return original;
+      let wrapped = reads.get(method);
+      if (!wrapped) {
+        wrapped = (...args: never[]) => {
+          const answer = (original as (...args: never[]) => unknown)(...args);
+          observe(method, args, answer);
+          return answer;
+        };
+        reads.set(method, wrapped);
+      }
+      return wrapped;
+    },
+  }, 'dependencies');
+
+  function observePythonLookup(method: string, args: unknown[], answer: unknown) {
+    const key = typeof args[0] === 'string' ? args[0] : '';
+    switch (method) {
+      case 'pythonModuleFile':
+      case 'pythonPackageInit': capture.read('python-module-file', key, answer === false); break;
+      case 'pythonModuleDirectory': capture.read('python-module-dir', key, answer === false); break;
+      case 'pythonFolderSuffix': capture.read('python-folder-suffix', key, answer === false); break;
+      case 'pythonRootHeads': capture.read('python-root-head', key); break;
+      case 'pythonSearchRoots': capture.read('python-root-set', ''); break;
+    }
+  }
+
+  function observe(method: keyof ResolutionContext, args: unknown[], answer: unknown) {
+    const first = typeof args[0] === 'string' ? args[0] : '';
+    const empty = answer == null || answer === false || Array.isArray(answer) && answer.length === 0;
+    switch (method) {
+      // These callbacks forward to observed capabilities or change a cache.
+      case 'rememberNode':
+      case 'resolveImport':
+      case 'resolveModuleFile':
+      case 'noteModuleConfigFile': break;
+      case 'getNodesByName': capture.read('name', first, empty); break;
+      case 'isAbsentName': capture.read('name', first, answer === true); break;
+      case 'getNodesByLowerName': capture.read('lower-name', first.replace(/[A-Z]/g, letter => letter.toLowerCase()), empty); break;
+      case 'getNodesByQualifiedName': capture.read('qualified', first, empty); break;
+      case 'getNodeById': capture.read('node', first, empty); break;
+      case 'getMethodMatches': capture.read('name', String(args[1]), empty); break;
+      case 'getNodesInFileNamed': capture.read('file-name', JSON.stringify([first, args[1]]), empty); break;
+      case 'getNodesInFile':
+      case 'getExportedNodesInFile':
+      case 'isIndexedFile':
+      case 'fileHasExportedNode': capture.read('graph-file', first, empty); break;
+      case 'readFile':
+      case 'scanFile':
+      case 'getFileLines':
+      case 'fileContains':
+      case 'getImportMappings':
+      case 'getReExports': capture.read('source', first, empty); break;
+      case 'fileExists': capture.read('path-exists', first, empty); break;
+      case 'getNodesByKind':
+      case 'iterateNodesByKind': capture.read('node-kind', first, empty); break;
+      case 'getNodeNamesOfKinds': {
+        for (const kind of args[1] as readonly string[]) capture.read('language-kind', JSON.stringify([first, kind]), empty);
+        break;
+      }
+      case 'getAllFiles': capture.read('source-order', ''); break;
+      case 'getProjectRoot': break;
+      case 'getSuperclassNodes': capture.read('extends', first, empty); break;
+      case 'getSupertypeNodes': capture.read('supertype', first, empty); break;
+      case 'getSupertypes': capture.read('supertype-name', first, empty); break;
+      case 'getAmbientDeclaration': capture.read('ambient', 'declaration-files', empty); break;
+      case 'getGoPackageDir': capture.read('go-module-layout', '', empty); break;
+      case 'getWorkspacePackages': capture.read('workspace-set', '', empty); break;
+      case 'getProjectAliases':
+      case 'getNearestAliases': capture.read('alias-config', '', empty); break;
+      case 'isDeclaredPackage': capture.read('declared-package', '', empty); break;
+      default: capture.read('scope', 'project'); break;
+    }
+  }
+}

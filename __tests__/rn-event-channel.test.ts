@@ -1,8 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { CodeGraph } from '../src';
+import { CodeGraph, getDatabasePath } from '../src';
+import { DatabaseConnection } from '../src/db';
+import { QueryBuilder } from '../src/db/queries';
+import { ReferenceResolver } from '../src/resolution';
+import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
 
 /**
  * End-to-end synthesizer test: write a fixture project with a native ObjC
@@ -68,6 +72,37 @@ emitter.addListener('locationUpdate', onLocation);
     expect(edge.sl).toBe('objc');
     expect(edge.tl).toBe('javascript');
     expect(edge.target_name).toBe('onLocation');
+  });
+
+  it('skips direct reads of unrelated source files during native event synthesis', async () => {
+    fs.writeFileSync(path.join(dir, 'Emitter.mm'), `@implementation Emitter
+- (void)reportLocation {
+  [self sendEventWithName:@"locationUpdate" body:@{}];
+}
+@end
+`);
+    fs.writeFileSync(path.join(dir, 'App.cjs'), `function receiveLocation(payload) {
+  console.log(payload);
+}
+emitter.addListener('locationUpdate', receiveLocation);
+`);
+    fs.writeFileSync(path.join(dir, 'unrelated.py'), 'def unrelated():\n    return 0\n');
+    const graph = await CodeGraph.init(dir, { silent: true });
+    try { expect((await graph.indexAll()).success).toBe(true); } finally { graph.close(); }
+
+    const db = DatabaseConnection.open(getDatabasePath(dir), { readOnly: true });
+    try {
+      const queries = new QueryBuilder(db.getDb());
+      const context = new ReferenceResolver(dir, queries).getResolutionContext();
+      expect(context.getAllFiles()).toEqual(expect.arrayContaining(['App.cjs', 'Emitter.mm', 'unrelated.py']));
+      const sourceReads = vi.spyOn(context, 'readFile');
+      const pass = SYNTH_PASSES.find(({ name }) => name === 'rnEventEdgesList')!;
+      const edges = await pass.run(queries, context, () => undefined);
+      expect(edges.map(({ source, target, metadata }) => [
+        queries.getNodeById(source)?.name, queries.getNodeById(target)?.name, metadata?.event,
+      ])).toEqual([['reportLocation', 'receiveLocation', 'locationUpdate']]);
+      expect(sourceReads.mock.calls.map(([file]) => file).sort()).toEqual(['App.cjs', 'Emitter.mm']);
+    } finally { db.close(); }
   });
 
   it('falls back to enclosing JS function when addListener handler is a parameter (wrapper-API pattern)', async () => {

@@ -54,6 +54,7 @@ import type { MaybeYield } from './cooperative-yield';
 import { enclosingFn } from './synth-utils';
 import { escapeRegExp } from '../utils';
 import { blankGoCode, goLocalDeclarationAt, GO_TYPE_KINDS } from './name-matcher';
+import { GoFuncFieldInputs, type GoFuncFieldCapture } from './go-func-field-inputs';
 
 /** One field of a Go struct, in declaration order. */
 interface GoField {
@@ -272,13 +273,15 @@ export async function goFuncFieldEdges(
   ctx: ResolutionContext,
   onYield: MaybeYield,
   maxPerChannel: number,
+  capture?: GoFuncFieldCapture,
 ): Promise<Edge[]> {
+  const inputs = new GoFuncFieldInputs(queries, ctx, capture);
   // ---- Source -----------------------------------------------------------------
   const maskedMemo = new Map<string, MaskedFile | null>();
   const maskedFile = (file: string, raw?: string | null): MaskedFile | null => {
     const hit = maskedMemo.get(file);
     if (hit !== undefined) return hit;
-    const content = raw === undefined ? ctx.readFile(file) : raw;
+    const content = raw === undefined ? inputs.source(file) : raw;
     let m: MaskedFile | null = null;
     if (content !== null) {
       const text = blankGoCode(content);
@@ -292,15 +295,15 @@ export async function goFuncFieldEdges(
   // ---- Types, by package ------------------------------------------------------
   const byNameMemo = new Map<string, Node[]>();
   const nodesNamed = (name: string): Node[] =>
-    byNameMemo.get(name) ?? remember(byNameMemo, 8192, name, ctx.getNodesByName(name).filter((n) => n.language === 'go'));
+    byNameMemo.get(name) ?? remember(byNameMemo, 8192, name, inputs.named(name));
   const importDirMemo = new Map<string, string | null>();
   const importDir = (qualifier: string, file: string): string | null => {
     const key = `${file}\0${qualifier}`;
     const hit = importDirMemo.get(key);
     if (hit !== undefined) return hit;
-    const imp = ctx.getImportMappings(file, 'go').find((i) => i.localName === qualifier);
+    const imp = inputs.imports(file).find((i) => i.localName === qualifier);
     // Room for every qualifier the type scan below reads, so none is looked up twice.
-    return remember(importDirMemo, 65536, key, imp ? ctx.getGoPackageDir?.(imp.source, file) ?? null : null);
+    return remember(importDirMemo, 65536, key, imp ? inputs.packageDir(imp.source, file) : null);
   };
   const typeNodes = (name: string, dir: string): Node[] =>
     PREDECLARED_TYPES.has(name) ? [] : nodesNamed(name).filter((n) => GO_TYPE_KINDS.has(n.kind) && pkgDir(n.filePath) === dir);
@@ -378,8 +381,8 @@ export async function goFuncFieldEdges(
 
   // Generated code — protobuf messages, deep copies, clientsets, mocks (`// Code
   // generated … DO NOT EDIT.`) — is left out: it is no flow a reader follows.
-  const goFiles = ctx.getAllFiles().filter((file) => file.endsWith('.go'));
-  const isGenerated = queries.generatedPredicateFor(goFiles);
+  const goFiles = inputs.files();
+  const isGenerated = inputs.generated(goFiles);
 
   // Each file declaring a struct or another type is read once: its structs'
   // fields, its specs' types, and the names it uses as `.F(` / `.F =`, so the
@@ -387,7 +390,7 @@ export async function goFuncFieldEdges(
   const declsByFile = new Map<string, Node[]>();
   let scanned = 0;
   for (const kind of ['struct', 'type_alias'] as const) {
-    for (const n of queries.iterateNodesByKindIn(kind, ['go'])) {
+    for (const n of inputs.declarations(kind)) {
       if ((++scanned & 255) === 0) await onYield();
       if (isGenerated(n.filePath)) continue;
       const list = declsByFile.get(n.filePath);
@@ -485,7 +488,7 @@ export async function goFuncFieldEdges(
   const staticCallsMemo = new Map<string, Edge[]>();
   const staticCalls = (fn: Node): Edge[] =>
     staticCallsMemo.get(fn.id) ??
-    remember(staticCallsMemo, 256, fn.id, queries.getOutgoingEdges(fn.id, ['calls']).filter((e) => e.provenance !== 'heuristic'));
+    remember(staticCallsMemo, 256, fn.id, inputs.calls(fn.id));
 
   /**
    * What the right side of a declaration gives its `index`th name (of
@@ -524,7 +527,7 @@ export async function goFuncFieldEdges(
     const line = lineAt(f, rhsStart + lead);
     const callees = [...new Set(staticCalls(fn).filter((e) => e.line === line && e.metadata?.refName === name).map((e) => e.target))];
     if (callees.length !== 1) return undefined;
-    const callee = queries.getNodeById(callees[0]!);
+    const callee = inputs.node(callees[0]!);
     if (!callee || (callee.kind !== 'function' && callee.kind !== 'method')) return undefined;
     const type = goResultTypes(callee.signature)?.[result];
     return type ? { type, file: callee.filePath } : undefined;
@@ -539,7 +542,7 @@ export async function goFuncFieldEdges(
    */
   const lookupName = (fn: Node, f: MaskedFile, name: string, at: number): TypeText | null | undefined => {
     const line = lineAt(f, at);
-    const decl = goLocalDeclarationAt(name, { filePath: fn.filePath, line, column: at - f.lineStarts[line - 1]! }, ctx);
+    const decl = goLocalDeclarationAt(name, { filePath: fn.filePath, line, column: at - f.lineStarts[line - 1]! }, inputs.scopeContext);
     if (!decl) return undefined;
     if (decl.type !== undefined) return decl.type.startsWith('...') ? null : { type: decl.type, file: fn.filePath };
     // `r, err := newRefresher(…)`, `var x = f()`, `v, ok := y.(*T)`: the name's place in its declaration.
@@ -583,11 +586,11 @@ export async function goFuncFieldEdges(
   const fnRefsMemo = new Map<string, Edge[]>();
   const fnRefs = (owner: Node): Edge[] =>
     fnRefsMemo.get(owner.id) ??
-    remember(fnRefsMemo, 256, owner.id, queries.getOutgoingEdges(owner.id, ['references']).filter((e) => e.metadata?.fnRef === true));
+    remember(fnRefsMemo, 256, owner.id, inputs.functionValues(owner.id));
   /** The one method named `member` a type declares (an interface's, or a struct's own). */
   const methodOf = (typeNode: Node, member: string): Node | null => {
-    const hits = queries.getOutgoingEdges(typeNode.id, ['contains'])
-      .map((e) => queries.getNodeById(e.target))
+    const hits = inputs.members(typeNode.id)
+      .map((e) => inputs.node(e.target))
       .filter((n): n is Node => !!n && n.kind === 'method' && n.name === member);
     return hits.length === 1 ? hits[0]! : null;
   };
@@ -611,7 +614,7 @@ export async function goFuncFieldEdges(
     const local = fn ? lookupName(fn, f, base, at) : undefined;
     // The resolver's own reading of this function value.
     const refs = [...new Set(fnRefs(owner).filter((e) => e.line === line && e.metadata?.refName === name).map((e) => e.target))];
-    const ref = refs.length === 1 ? queries.getNodeById(refs[0]!) : null;
+    const ref = refs.length === 1 ? inputs.node(refs[0]!) : null;
     const refFn = ref && (ref.kind === 'function' || ref.kind === 'method') ? ref : null;
     if (dot < 0) {
       // A bare name is a package-level function: Go names no method bare, and a local holds some other function.
@@ -673,8 +676,8 @@ export async function goFuncFieldEdges(
     if (s.funcFields.size === 0) continue;
     for (const decl of typeNodes(s.name, s.dir)) {
       if (decl.kind !== 'struct') continue;
-      for (const e of queries.getIncomingEdges(decl.id, ['instantiates'])) {
-        const owner = e.line ? queries.getNodeById(e.source) : null;
+      for (const e of inputs.instances(decl.id)) {
+        const owner = e.line ? inputs.node(e.source) : null;
         if (!owner || owner.language !== 'go') continue;
         const list = literalsByFile.get(owner.filePath) ?? [];
         list.push({ s, owner, line: e.line!, column: e.column ?? 0 });
@@ -735,7 +738,7 @@ export async function goFuncFieldEdges(
     if (used !== undefined) {
       mentions = used.split(' ').some((name) => funcFieldNames.has(name));
     } else {
-      raw = ctx.readFile(file);
+      raw = inputs.source(file);
       if (!raw) continue;
       SELECTOR_USE_RE.lastIndex = 0;
       for (let m = SELECTOR_USE_RE.exec(raw); m && !mentions; m = SELECTOR_USE_RE.exec(raw)) mentions = funcFieldNames.has(m[1]!);
@@ -745,7 +748,7 @@ export async function goFuncFieldEdges(
     if (!f) continue;
     for (const lit of literals ?? []) readLiteral(f, lit);
     if (!mentions) continue;
-    const nodes = ctx.getNodesInFile(file);
+    const nodes = inputs.fileNodes(file);
     SELECTOR_CALL_RE.lastIndex = 0;
     for (let m = SELECTOR_CALL_RE.exec(f.text); m; m = SELECTOR_CALL_RE.exec(f.text)) {
       const field = m[2]!;
