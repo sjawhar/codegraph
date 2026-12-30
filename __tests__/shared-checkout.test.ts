@@ -176,7 +176,8 @@ process.kill(process.pid, 'SIGKILL');
 const fs = require('node:fs');
 const append = fs.appendFileSync;
 fs.appendFileSync = (name, content, ...args) => {
-  if (name === process.env.CODEGRAPH_TRACE_SHARED_PHASES && String(content).includes('"phase":"publication"')) {
+  if (name === process.env.CODEGRAPH_TRACE_SHARED_PHASES && String(content).includes('"phase":"publication"') &&
+    String(content).includes('"event":"complete"')) {
     fs.writeFileSync('racing.ts', 'export function racing() { return 3; }');
   }
   return append(name, content, ...args);

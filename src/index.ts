@@ -70,6 +70,7 @@ import { ReferenceWitnesses } from './shared/reference-witnesses';
 import { ResolutionProducers } from './shared/resolution-producers';
 import { sealReferenceGroups } from './shared/reference-groups';
 import { openBaseBuildProgress } from './shared/base-build-progress';
+import { startResolutionTrace } from './shared/resolve-trace';
 import { captureGoFuncFieldSynthesis } from './shared/go-func-field-replay';
 
 // Re-export types for consumers
@@ -763,6 +764,7 @@ export class CodeGraph {
         );
         walValve.start();
       }
+      let resolutionTrace: ReturnType<typeof startResolutionTrace>;
       try {
         const phases = observeSharedPhases(this.db.getDb(), [this.db.getPath()]);
         const baseProgress = options.captureRawFacts ? openBaseBuildProgress() : undefined;
@@ -838,6 +840,7 @@ export class CodeGraph {
           captureExtractionContext(db, (file, language) => this.orchestrator.extractionSignature(file, language));
           finish?.();
         }
+        resolutionTrace = options.captureReferenceWitnesses && result.success ? startResolutionTrace() : undefined;
 
         if (result.success && result.filesIndexed > 0) {
           // Fast-init leaves the DB in memory-journal (rollback) mode, where
@@ -879,6 +882,7 @@ export class CodeGraph {
             this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
             this.resolver.resolutionProducers = new ResolutionProducers(this.db.getDb());
             this.resolver.goFuncFieldSynthesis = captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
+            this.resolver.recordResolutionFile = resolutionTrace?.visit;
           }
           if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
           await this.resolver.resolveFullIndex(
@@ -909,6 +913,7 @@ export class CodeGraph {
             finish?.();
           }
         }
+        resolutionTrace?.finish();
         if (options.captureRawFacts && result.success) {
           const finish = baseProgress?.('raw-facts-seal');
           sealBaseFacts(this.db.getDb());
@@ -999,11 +1004,13 @@ export class CodeGraph {
         result.durationMs = Date.now() - startedAt;
         return result;
       } finally {
+        resolutionTrace?.close();
         if (options.captureRawFacts && this.builtResolver) this.builtResolver.baseBuildProgress = undefined;
         if (options.captureReferenceWitnesses && this.builtResolver) {
           this.builtResolver.referenceWitnesses = undefined;
           this.builtResolver.resolutionProducers = undefined;
           this.builtResolver.goFuncFieldSynthesis = undefined;
+          this.builtResolver.recordResolutionFile = undefined;
         }
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
         // next ordinary write doesn't inherit a giant inline checkpoint. On

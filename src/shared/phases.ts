@@ -10,12 +10,13 @@ interface PhaseSizes {
 export function startSharedPhase(phase: string): (sizes?: PhaseSizes, counters?: Readonly<Record<string, number>>) => void {
   const trace = process.env.CODEGRAPH_TRACE_SHARED_PHASES;
   if (!trace) return () => {};
+  appendFileSync(trace, JSON.stringify({ phase, event: 'start', wallMs: 0, cpuMicros: 0 }) + '\n');
   const start = performance.now();
   const cpu = process.cpuUsage();
   return (sizes = { peakStagingBytes: 0, peakWalBytes: 0 }, counters) => {
     const elapsed = process.cpuUsage(cpu);
     appendFileSync(trace, JSON.stringify({
-      phase, wallMs: performance.now() - start, cpuMicros: elapsed.user + elapsed.system, ...sizes, ...counters,
+      phase, event: 'complete', wallMs: performance.now() - start, cpuMicros: elapsed.user + elapsed.system, ...sizes, ...counters,
     }) + '\n');
   };
 }

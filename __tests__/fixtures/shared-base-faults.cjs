@@ -72,7 +72,8 @@ if (isMainThread && (parent || ioReport)) {
 if (isMainThread && fault) {
   const append = fs.appendFileSync;
   fs.appendFileSync = function (filename, data, ...args) {
-    if (filename === phases && JSON.parse(String(data)).phase === 'base-materialize') {
+    const record = filename === phases ? JSON.parse(String(data)) : undefined;
+    if (record?.phase === 'base-materialize' && record.event === 'complete') {
       const stages = fs.readdirSync(bases).filter(name => name.startsWith('.building-'));
       assert.equal(stages.length, 1);
       const candidate = path.join(bases, stages[0], 'codegraph.db');
