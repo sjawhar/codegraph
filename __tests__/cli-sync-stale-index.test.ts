@@ -4,10 +4,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import { createDatabase } from '../src/db/sqlite-adapter';
 import { EXTRACTION_VERSION } from '../src/extraction/extraction-version';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
-const { DatabaseSync } = require('node:sqlite');
 const WARNING = 'Run "codegraph index" for a full rebuild';
 let root: string;
 
@@ -21,7 +21,7 @@ function run(...args: string[]) {
 }
 
 function setStamp(stamp: number | null) {
-  const db = new DatabaseSync(path.join(root, '.codegraph', 'codegraph.db'));
+  const { db } = createDatabase(path.join(root, '.codegraph', 'codegraph.db'));
   try {
     if (stamp === null) {
       db.prepare('DELETE FROM project_metadata WHERE key = ?').run('indexed_with_extraction_version');

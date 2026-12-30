@@ -31,7 +31,8 @@
  *                                            per line appended (JSONL sidecar)
  */
 
-import { appendFileSync } from 'fs';
+import { appendFileSync, statSync } from 'fs';
+import { lockExploreSidecar } from '../shared/explore-sidecar';
 import type { ExploreProjectState } from './explore-session-state';
 
 /** How a file's source was rendered into the response. */
@@ -268,6 +269,24 @@ type Sink =
   | { kind: 'stderr'; json: boolean }
   | { kind: 'file'; path: string };
 
+export type ExploreDiagnosticWriter = (text: string, filename?: string) => void;
+
+const writeDiagnostic: ExploreDiagnosticWriter = (text, filename) => {
+  if (filename === undefined) {
+    process.stderr.write(text);
+    return;
+  }
+  // The shared consumer stages regular files on Linux. Other sinks use direct append.
+  const lock = process.platform === 'linux' && statSync(filename, { throwIfNoEntry: false })?.isFile() !== false
+    ? lockExploreSidecar(filename)
+    : undefined;
+  try {
+    appendFileSync(lock?.target ?? filename, text, 'utf-8');
+  } finally {
+    lock?.unlock();
+  }
+};
+
 const OFF = new Set(['', '0', 'false', 'off', 'no']);
 const STDERR_TABLE = new Set(['1', 'true', 'on', 'yes', 'stderr']);
 
@@ -311,6 +330,7 @@ export class ExploreDiagnostics {
     private readonly budget: BudgetShape,
     private readonly maxFiles: number,
     private readonly indexedFileCount: number,
+    private readonly write: ExploreDiagnosticWriter,
   ) {}
 
   /**
@@ -323,11 +343,12 @@ export class ExploreDiagnostics {
     budget: BudgetShape,
     maxFiles: number,
     indexedFileCount: number,
+    write = writeDiagnostic,
   ): ExploreDiagnostics | null {
     try {
       const sink = resolveSink();
       if (!sink) return null;
-      return new ExploreDiagnostics(sink, query, projectRoot, budget, maxFiles, indexedFileCount);
+      return new ExploreDiagnostics(sink, query, projectRoot, budget, maxFiles, indexedFileCount, write);
     } catch {
       return null;
     }
@@ -624,14 +645,10 @@ export class ExploreDiagnostics {
   private emit(report: ExploreDiagnosticReport): void {
     try {
       if (this.sink.kind === 'file') {
-        appendFileSync(this.sink.path, JSON.stringify(report) + '\n', 'utf-8');
-        return;
+        this.write(JSON.stringify(report) + '\n', this.sink.path);
+      } else {
+        this.write((this.sink.json ? JSON.stringify(report, null, 2) : renderTable(report)) + '\n');
       }
-      if (this.sink.json) {
-        process.stderr.write(JSON.stringify(report, null, 2) + '\n');
-        return;
-      }
-      process.stderr.write(renderTable(report) + '\n');
     } catch {
       // Unwritable sidecar / closed stderr must not fail the explore call.
     }

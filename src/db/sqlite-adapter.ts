@@ -10,10 +10,12 @@
  * wasm fallback. When run from source instead, it requires Node >= 22.5.
  */
 
+import { pathToFileURL } from 'node:url';
 import { loadNodeSqlite, type NodeSqliteModule } from './node-sqlite';
-import { loadFtsScorer } from './fts-scorer';
+import { hasLegacyFileExtension, legacyDatabaseUri, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
 import { toDatabaseOpenError } from './open-error';
 import { toWslSharedIndexError } from './wsl-shared-index';
+import { acquireLegacyDatabaseLease, type LegacyDatabaseLease } from '../directory';
 
 export interface SqliteStatement {
   run(...params: any[]): { changes: number; lastInsertRowid: number | bigint };
@@ -52,6 +54,8 @@ export interface SqliteDatabase {
   pragma(str: string, options?: { simple?: boolean }): any;
   transaction<T>(fn: (...args: any[]) => T, options?: TransactionOptions): (...args: any[]) => T;
   close(): void;
+  /** Undefined without the native Linux check or when this connection did not request it. */
+  hasMovedFromPath?(): boolean;
   readonly open: boolean;
   /** Undefined on a runtime without `isTransaction`; callers must then not memoize. */
   readonly inTransaction?: boolean;
@@ -67,6 +71,17 @@ type NativeBackup = (source: unknown, destination: string) => Promise<number>;
  */
 export type SqliteBackend = 'node-sqlite';
 
+interface DatabaseOptions {
+  readOnly?: boolean;
+  trustedFtsScorer?: boolean;
+  verifyLegacyFile?: boolean;
+  mustExist?: boolean;
+  immutable?: boolean;
+  legacyLease?: LegacyDatabaseLease;
+  /** Runs after native open and lease validation, before preparing any SQL. */
+  afterOpen?: () => void;
+}
+
 /**
  * Wraps Node's built-in `node:sqlite` (`DatabaseSync`) to match the
  * better-sqlite3 interface the rest of the code expects.
@@ -80,23 +95,54 @@ class NodeSqliteAdapter implements SqliteDatabase {
   private _db: any;
   private _txDepth = 0;
   private readonly _dbPath: string;
+  private releaseLegacySidecar?: () => void;
+  readonly hasMovedFromPath?: () => boolean;
 
-  constructor(dbPath: string, opts?: { readOnly?: boolean; trustedFtsScorer?: boolean }) {
-    const { DatabaseSync } = loadNodeSqlite();
+  constructor(dbPath: string, opts?: DatabaseOptions) {
     this._dbPath = dbPath;
-    this._db = new DatabaseSync(dbPath, {
-      readOnly: opts?.readOnly ?? false,
-      allowExtension: opts?.trustedFtsScorer ?? false,
-    });
-    if (opts?.trustedFtsScorer) {
-      try {
+    const owned = opts?.legacyLease ? undefined : acquireLegacyDatabaseLease(dbPath, !opts?.readOnly);
+    const lease = opts?.legacyLease ?? owned;
+    this.releaseLegacySidecar = owned?.release;
+    try {
+      const anchored = /^\/proc\/self\/fd\/\d+\//.test(dbPath);
+      const hasExtension = hasLegacyFileExtension();
+      if (lease && !hasExtension) {
+        throw new Error(`Cannot verify the SQLite retirement lock for ${dbPath}. Use the bundled Linux CodeGraph release.`);
+      }
+      if (anchored && !hasExtension) throw new Error('Cannot anchor SQLite to the locked overlay directory');
+      const checkLegacyFile = Boolean(lease || opts?.verifyLegacyFile) && hasExtension;
+      const { DatabaseSync } = loadNodeSqlite();
+      lease?.revalidate();
+      const uri = opts?.mustExist || opts?.immutable || anchored ? pathToFileURL(dbPath) : undefined;
+      if (opts?.immutable) uri?.searchParams.set('immutable', '1');
+      if (opts?.readOnly) uri?.searchParams.set('mode', 'ro');
+      else if (opts?.mustExist) uri?.searchParams.set('mode', 'rw');
+      if (anchored) uri?.searchParams.set('vfs', 'codegraph-guarded');
+      const filename = lease
+        ? legacyDatabaseUri(lease.filename, lease.identity, opts?.readOnly, opts?.immutable)
+        : uri?.href ?? dbPath;
+      this._db = new DatabaseSync(filename, {
+        readOnly: opts?.readOnly ?? false,
+        allowExtension: Boolean(opts?.trustedFtsScorer || checkLegacyFile),
+      });
+      lease?.revalidate();
+      if (opts?.afterOpen) {
+        opts.afterOpen();
+        lease?.revalidate();
+      }
+      if (checkLegacyFile) {
+        loadLegacyFileExtension(this._db);
+        const check = this.prepare('SELECT codegraph_legacy_file_has_moved() AS moved');
+        this.hasMovedFromPath = () => check.get().moved !== 0;
+      }
+      if (opts?.trustedFtsScorer) {
         const available = this._db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS available").get().available;
         if (available) loadFtsScorer(this._db);
         else this._db.enableLoadExtension(false);
-      } catch (error) {
-        this._db.close();
-        throw error;
       }
+    } catch (error) {
+      this.close();
+      throw error;
     }
   }
 
@@ -240,7 +286,10 @@ class NodeSqliteAdapter implements SqliteDatabase {
   close(): void {
     // node:sqlite's DatabaseSync.close() throws if already closed; make it
     // idempotent to match better-sqlite3 (callers may close more than once).
-    if (this._db.isOpen) this._db.close();
+    if (this._db?.isOpen) this._db.close();
+    const release = this.releaseLegacySidecar;
+    this.releaseLegacySidecar = undefined;
+    release?.();
   }
 }
 
@@ -274,7 +323,7 @@ export async function backupDatabase(source: string, destination: string): Promi
  * report it per-instance — MCP can open multiple project DBs in one process, so
  * a process-global would race.
  */
-export function createDatabase(dbPath: string, opts?: { readOnly?: boolean; trustedFtsScorer?: boolean }): { db: SqliteDatabase; backend: SqliteBackend } {
+export function createDatabase(dbPath: string, opts?: DatabaseOptions): { db: SqliteDatabase; backend: SqliteBackend } {
   try {
     return { db: new NodeSqliteAdapter(dbPath, opts), backend: 'node-sqlite' };
   } catch (error) {

@@ -7,6 +7,10 @@ export function missing(error: unknown): boolean {
   return error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT';
 }
 
+export function fileIdentity(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}`;
+}
+
 export function ownedEntry(filename: string, directory = false): fs.Stats {
   const info = fs.lstatSync(filename);
   if (!(directory ? info.isDirectory() : info.isFile() && info.nlink === 1) ||
@@ -19,6 +23,20 @@ export function ownedEntry(filename: string, directory = false): fs.Stats {
 export function ownedDirectory(directory: string): void {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   ownedEntry(directory, true);
+}
+
+export function openOwnedDirectory(directory: string): number {
+  const fd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const info = fs.fstatSync(fd);
+    if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid())) {
+      throw new Error(`Unsafe shared index path: ${directory}`);
+    }
+    return fd;
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
 }
 
 export function holdRepositoryFetchLock(root: string, repo: string, inherited?: string): () => void {
@@ -39,49 +57,71 @@ export function holdRepositoryFetchLock(root: string, repo: string, inherited?: 
   return () => fs.closeSync(3);
 }
 
-export function holdLock(filename: string, mode: 'shared' | 'exclusive' | 'try-exclusive'): () => void {
-  const release = acquireLock(filename, mode, mode !== 'shared');
-  if (!release) throw new Error(`Could not lock ${filename}: another command holds the lock`);
-  return release;
+export interface HeldFileLock {
+  (): void;
+  readonly fd: number;
+  revalidate: () => void;
 }
 
-export function tryHoldExistingLease(filename: string): (() => void) | undefined {
-  return acquireLock(filename, 'try-exclusive', false);
-}
-
-function acquireLock(filename: string, mode: 'shared' | 'exclusive' | 'try-exclusive', create: boolean): (() => void) | undefined {
-  const noFollow = fs.constants.O_NOFOLLOW;
-  const access = mode === 'shared' ? fs.constants.O_RDONLY : fs.constants.O_RDWR;
-  const fd = fs.openSync(filename, noFollow | access | (create ? fs.constants.O_CREAT : 0), 0o600);
+export function holdLock(
+  filename: string,
+  mode: 'shared' | 'try-shared' | 'exclusive' | 'wait-exclusive' | 'try-exclusive',
+  options: { legacy?: boolean; directory?: boolean; existing?: boolean; verifyEntry?: boolean } = {},
+): HeldFileLock {
+  const readOnly = mode === 'shared' || mode === 'try-shared' || options.directory;
+  const access = readOnly ? fs.constants.O_RDONLY : fs.constants.O_RDWR | (options.existing ? 0 : fs.constants.O_CREAT);
+  // A FIFO at a lock path must not block before fstat can reject it.
+  const kind = options.directory ? fs.constants.O_DIRECTORY : fs.constants.O_NONBLOCK;
+  const fd = fs.openSync(filename, fs.constants.O_NOFOLLOW | access | kind, 0o600);
   try {
-    const info = fs.fstatSync(fd);
-    if (!create && info.nlink === 0) {
-      throw Object.assign(new Error(`Shared index lease was removed: ${filename}`), { code: 'ENOENT' });
-    }
-    if (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid())) {
-      throw new Error(`Unsafe shared index lock: ${filename}`);
+    const info = fs.fstatSync(fd, { bigint: true });
+    const unsafeFile = !info.isFile() || (!options.legacy &&
+      (info.nlink !== 1n || (process.getuid && info.uid !== BigInt(process.getuid()))));
+    if (options.directory ? !info.isDirectory() : unsafeFile) {
+      throw new Error(`Unsafe ${options.legacy ? 'legacy' : 'shared'} index lock: ${filename}`);
     }
     // The child locks the inherited open file description. Closing this process's
     // last descriptor releases it, including on a crash; no PID file can go stale.
-    const args = mode === 'shared' ? ['-s', '3'] : mode === 'try-exclusive' ? ['-xn', '3'] : ['-x', '-w', '120', '3'];
+    const args = {
+      shared: ['-s', '3'],
+      'try-shared': ['-sn', '3'],
+      exclusive: ['-x', '-w', '120', '3'],
+      'wait-exclusive': ['-x', '3'],
+      'try-exclusive': ['-xn', '3'],
+    }[mode];
     const lock = spawnSync('flock', args, { stdio: ['ignore', 'ignore', 'pipe', fd], windowsHide: true });
-    if (lock.error) throw new Error('Shared indexes require the flock command', { cause: lock.error });
-    if (mode === 'try-exclusive' && lock.status === 1 && !lock.stderr?.length) {
-      fs.closeSync(fd);
-      return undefined;
+    if (lock.error) {
+      const indexes = options.legacy ? 'Legacy CodeGraph indexes on Linux' : 'Shared indexes';
+      throw new Error(`${indexes} require the flock command`, { cause: lock.error });
     }
-    if (lock.status !== 0) throw new Error(`Could not lock ${filename}: ${lock.stderr?.toString().trim() || 'another command holds the lock'}`);
-    if (!create) {
-      const current = fs.lstatSync(filename);
-      if (current.dev !== info.dev || current.ino !== info.ino) {
-        throw Object.assign(new Error(`Shared index lease was replaced: ${filename}`), { code: 'ENOENT' });
+    if (lock.status !== 0) {
+      const error = new Error(`Could not lock ${filename}: ${lock.stderr?.toString().trim() || 'another command holds the lock'}`);
+      if (mode === 'try-exclusive' && lock.status === 1 && !lock.stderr?.length) {
+        throw Object.assign(error, { code: 'EWOULDBLOCK' });
       }
+      throw error;
     }
+    const revalidate = (): void => {
+      const entry = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+      if (!entry || fileIdentity(info) !== fileIdentity(entry) ||
+          (options.directory ? !entry.isDirectory() : !entry.isFile() || (!options.legacy && entry.nlink !== 1n))) {
+        throw new Error(`Unsafe ${options.legacy ? 'legacy' : 'shared'} index lock: ${filename} changed while held`);
+      }
+    };
+    if (options.legacy || options.verifyEntry) revalidate();
+    return Object.assign(() => fs.closeSync(fd), { fd, revalidate });
   } catch (error) {
     fs.closeSync(fd);
     throw error;
   }
-  return () => fs.closeSync(fd);
+}
+
+export function tryHoldExistingLease(filename: string): HeldFileLock | undefined {
+  try { return holdLock(filename, 'try-exclusive', { existing: true, verifyEntry: true }); }
+  catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'EWOULDBLOCK') return undefined;
+    throw error;
+  }
 }
 
 export function fsyncPath(filename: string): void {

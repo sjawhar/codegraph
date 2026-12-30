@@ -11,14 +11,15 @@ import { createInputReader, replayInput, type InputWitness } from '../resolution
 import { openBaseBuildMemory } from './base-build-progress';
 import { BaseInvariantError, BASE_FILE_ROWS, verifyBaseInvariants } from './base-invariants';
 import { reuseBaseExtraction, type BaseExtractionReuse } from './base-reuse';
-import { checkoutOrigin, git, readSharedConfig, resolveSharedStore, type SharedRepository } from './config';
+import { checkoutOrigin, consumerConfigPath, git, readSharedConfig, resolveSharedStore, type SharedCheckout, type SharedRepository } from './config';
 import { extractionContextDigest } from './extraction-context';
-import { atomicWrite, fsyncPath, holdLock, holdRepositoryFetchLock, missing, ownedDirectory, ownedEntry } from './files';
+import { atomicWrite, fsyncPath, holdLock, holdRepositoryFetchLock, missing, ownedDirectory, ownedEntry, type HeldFileLock } from './files';
 import { startSharedPhase } from './phases';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
-import { engine, engineId, generationDirectory, generationName, hasWithdrawalTombstone, META, readManifest, SharedIndexError, type BaseManifest } from './store';
+import { checkBaseForRelease, checkLocalBase, checkStoredBaseMetadata, engine, engineId, generationDirectory,
+  generationName, hasWithdrawalTombstone, META, newest, readManifest, SharedIndexError, type BaseManifest } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
@@ -27,6 +28,137 @@ const STATUS_ARGS = ['status', '--porcelain=v1', '--untracked-files=normal', '-z
 interface BuildOptions {
   commit?: string;
   generation?: string;
+}
+
+type ReportBase = (manifest: BaseManifest, checkout: SharedCheckout) => Promise<void>;
+
+const NEWEST_PENDING = 'newest.pending';
+
+interface PendingNewest {
+  generation: string;
+  previous: string | null;
+}
+
+function readPendingNewest(repoDir: string): PendingNewest | null {
+  const filename = path.join(repoDir, NEWEST_PENDING);
+  let text: string;
+  try {
+    if (ownedEntry(filename).size > 128) throw new Error(`Invalid base publication record: ${filename}`);
+    text = fs.readFileSync(filename, 'utf8');
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
+  const record: Partial<PendingNewest> | null = JSON.parse(text);
+  if (typeof record?.generation !== 'string' || (record.previous !== null && typeof record.previous !== 'string') ||
+      record.previous === record.generation) throw new Error(`Invalid base publication record: ${filename}`);
+  generationDirectory(repoDir, record.generation);
+  if (record.previous !== null) generationDirectory(repoDir, record.previous);
+  return { generation: record.generation, previous: record.previous };
+}
+
+function clearPendingNewest(repoDir: string): void {
+  fs.rmSync(path.join(repoDir, NEWEST_PENDING), { force: true });
+  fsyncPath(repoDir);
+}
+
+interface PublicationRecovery {
+  pending: PendingNewest;
+  fetchLockRoot: string;
+  previousLease?: HeldFileLock;
+}
+
+function holdRollbackBase(checkout: SharedCheckout, generation: string | null): HeldFileLock | undefined {
+  if (!generation) return undefined;
+  try {
+    checkLocalBase(checkout, generation);
+    // Collection takes fetch.lock first. Never wait on a generation lock
+    // while we hold fetch.lock during installation.
+    return holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'try-shared', { verifyEntry: true });
+  } catch (error) {
+    if (missing(error) || (error instanceof SharedIndexError && error.state === 'base-withdrawn')) return undefined;
+    throw error;
+  }
+}
+
+function restoreNewest(checkout: SharedCheckout, recovery: PublicationRecovery): void {
+  const { repoDir } = checkout;
+  const { pending: { generation, previous }, fetchLockRoot, previousLease } = recovery;
+  if (newest(repoDir) !== generation) return;
+  let fallback: string | null = null;
+  if (previous && previousLease) {
+    try {
+      checkBaseForRelease(checkout, previous);
+      if (readManifest(repoDir, previous).repo === checkout.repository.repo) {
+        const filename = path.join(generationDirectory(repoDir, previous), 'codegraph.db');
+        const { db } = createDatabase(filename, { readOnly: true });
+        try { checkStoredBaseMetadata(db, checkout.repository.repo, previous); } finally { db.close(); }
+        fallback = previous;
+      }
+    } catch {
+      // An unverified predecessor cannot become newest.
+    }
+  }
+  const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, checkout.repository.repo);
+  try {
+    if (newest(repoDir) !== generation) return;
+    if (fallback) {
+      try {
+        previousLease?.revalidate();
+        checkLocalBase(checkout, fallback);
+      } catch {
+        fallback = null;
+      }
+    }
+    const filename = path.join(repoDir, 'newest');
+    if (fallback) {
+      atomicWrite(filename, `${fallback}\n`);
+    } else {
+      fs.unlinkSync(filename);
+      fsyncPath(repoDir);
+    }
+  } finally { releaseFetch(); }
+}
+
+async function reportBuiltBase(
+  checkout: SharedCheckout, generation: string, report?: ReportBase,
+  recovery?: PublicationRecovery,
+): Promise<BaseManifest> {
+  const { repoDir } = checkout;
+  const newestPath = path.join(repoDir, 'newest');
+  let release: (() => void) | undefined;
+  try {
+    checkBaseForRelease(checkout, generation);
+    release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared', { verifyEntry: true });
+    checkLocalBase(checkout, generation);
+    const manifest = readManifest(checkout.repoDir, generation);
+    if (manifest.repo !== checkout.repository.repo) throw new Error('Published base belongs to another repository');
+    checkBaseForRelease(checkout, generation);
+    if (report) await report(manifest, checkout);
+    else checkBaseForRelease(checkout, generation);
+    if (recovery) {
+      try {
+        clearPendingNewest(repoDir);
+      } catch (error) {
+        console.warn(`Could not clear pending publication for ${newestPath}: ${String(error)}`);
+      }
+    }
+    return manifest;
+  } catch (error) {
+    if (recovery) rollbackNewest(checkout, recovery);
+    throw error;
+  } finally {
+    release?.();
+  }
+}
+
+function rollbackNewest(checkout: SharedCheckout, recovery: PublicationRecovery): void {
+  try {
+    restoreNewest(checkout, recovery);
+    clearPendingNewest(checkout.repoDir);
+  } catch (error) {
+    console.warn(`Could not restore newest generation at ${checkout.repoDir}: ${String(error)}`);
+  }
 }
 
 function removeAbandonedBuildDirs(bases: string): void {
@@ -114,21 +246,23 @@ function requireDefaultBranchOrDetached(source: string, defaultBranch: string): 
   }
 }
 
-export function buildBase(repo: string, options: BuildOptions = {}): Promise<BaseManifest> {
-  return buildGeneration(repo, options);
+export function buildBase(repo: string, options: BuildOptions = {}, report?: ReportBase): Promise<BaseManifest> {
+  return buildGeneration(repo, options, undefined, report);
 }
 
-export function updateBase(repo: string, parent: string, generation?: string): Promise<BaseManifest> {
-  return buildGeneration(repo, { generation }, parent);
+export function updateBase(repo: string, parent: string, generation?: string, report?: ReportBase): Promise<BaseManifest> {
+  return buildGeneration(repo, { generation }, parent, report);
 }
 
-async function buildGeneration(repo: string, options: BuildOptions, parentId?: string): Promise<BaseManifest> {
+async function buildGeneration(repo: string, options: BuildOptions, parentId?: string, report?: ReportBase): Promise<BaseManifest> {
   const generation = options.generation ?? randomUUID();
   if (!generationName(generation)) throw new Error(`Invalid base generation identifier: ${generation}`);
   if (parentId !== undefined && !generationName(parentId)) throw new Error(`Invalid parent generation identifier: ${parentId}`);
   const config = readSharedConfig();
+  const filename = consumerConfigPath();
   const entry = config?.repositories.find(repository => repository.repo === repo);
-  if (!config || !entry?.sourceClone) throw new Error(`No source clone is configured for shared CodeGraph repository ${repo}`);
+  if (!config || !filename || !entry) throw new Error(`Repository is not configured for shared CodeGraph: ${repo}`);
+  if (!entry.sourceClone) throw new Error(`A configured sourceClone is required to build a base for ${repo}`);
   const { fetchLockRoot } = resolveSharedStore(config.store);
 
   const directories = [config.store];
@@ -140,9 +274,12 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
   requireUnusedGeneration(directories, destination, generation);
 
   const sourceClone = fs.realpathSync(entry.sourceClone);
-  if (checkoutOrigin(sourceClone) !== repo || fs.realpathSync(git(sourceClone, ['rev-parse', '--show-toplevel']).trimEnd()) !== sourceClone) {
+  if (checkoutOrigin(sourceClone) !== repo) throw new Error(`Configured source does not have origin ${repo}`);
+  if (fs.realpathSync(git(sourceClone, ['rev-parse', '--show-toplevel']).trimEnd()) !== sourceClone) {
     throw new Error(`Configured source is not a Git checkout root with origin ${repo}`);
   }
+  const checkout: SharedCheckout = { root: sourceClone, store: config.store, repository: entry, repoDir,
+    consumerRoot: path.dirname(filename) };
 
   ownedDirectory(config.store);
   const releaseStore = holdLock(path.join(config.store, 'build.lock'), 'try-exclusive');
@@ -151,6 +288,14 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
   try {
     requireUnusedGeneration(directories, destination, generation);
     for (const directory of directories.slice(1)) ownedDirectory(directory);
+    const pending = readPendingNewest(repoDir);
+    if (pending) {
+      if (newest(repoDir) === pending.generation) {
+        const previousLease = holdRollbackBase(checkout, pending.previous);
+        try { await reportBuiltBase(checkout, pending.generation, undefined, { pending, fetchLockRoot, previousLease }); }
+        finally { previousLease?.(); }
+      } else clearPendingNewest(repoDir);
+    }
     removeAbandonedBuildDirs(bases);
 
     const commit = withoutGitFetch(() => {
@@ -165,7 +310,7 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       if (hasWithdrawalTombstone(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
       const parentDir = generationDirectory(repoDir, parentId);
       ownedEntry(parentDir, true);
-      releaseParent = holdLock(path.join(parentDir, 'lease'), 'shared');
+      releaseParent = holdLock(path.join(parentDir, 'lease'), 'shared', { verifyEntry: true });
       const manifest = readManifest(repoDir, parentId, 'update-parent');
       if (manifest.repo !== repo) throw new Error('Parent base belongs to another repository');
       if (manifest.repositoryId !== entry.repositoryId) throw new Error('Parent base has a different GitHub repository ID');
@@ -208,7 +353,8 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       atomicWrite(lease, '');
       ownedDirectory(path.join(repoDir, 'overlays'));
       // GC can enumerate the new generation as soon as the directory is renamed.
-      const release = holdLock(lease, 'shared');
+      const release = holdLock(lease, 'shared', { verifyEntry: true });
+      let recovery: PublicationRecovery | undefined;
       try {
         const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, repo);
         try {
@@ -218,10 +364,22 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
           }
           fs.renameSync(staged, destination);
           fsyncPath(bases);
+          const pending = { generation, previous: newest(repoDir) };
+          recovery = { pending, fetchLockRoot, previousLease: holdRollbackBase(checkout, pending.previous) };
+          atomicWrite(path.join(repoDir, NEWEST_PENDING), JSON.stringify(pending));
           atomicWrite(path.join(repoDir, 'newest'), `${generation}\n`);
         } finally { releaseFetch(); }
-      } finally { release(); }
-      return manifest;
+      } catch (error) {
+        try { if (recovery) rollbackNewest(checkout, recovery); }
+        finally {
+          try { recovery?.previousLease?.(); } finally { release(); }
+        }
+        throw error;
+      }
+      try { return await reportBuiltBase(checkout, generation, report, recovery); }
+      finally {
+        try { recovery?.previousLease?.(); } finally { release(); }
+      }
     } finally { fs.rmSync(staged, { recursive: true, force: true }); }
   } finally {
     releaseParent?.();

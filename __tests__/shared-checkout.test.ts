@@ -81,8 +81,8 @@ test.runIf(process.platform === 'linux')('a configured checkout cannot use or cr
     git('add', 'main.ts');
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Fixture');
     const environment = (shared: boolean) => ({ ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
-      CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0',
-      CODEGRAPH_AMBIGUOUS_NAME_CEILING: String(AMBIGUOUS_NAME_CEILING), NO_COLOR: '1' });
+      CODEGRAPH_SHARED_CONFIG: shared ? path.join(config, 'shared.json') : undefined,
+      CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0', CODEGRAPH_AMBIGUOUS_NAME_CEILING: String(AMBIGUOUS_NAME_CEILING), NO_COLOR: '1' });
     const run = (shared: boolean, ...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
       cwd: root, encoding: 'utf8', timeout: 45_000, env: environment(shared),
     });
@@ -346,6 +346,7 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
     const runWithEnv = (cwd: string, args: string[], extra: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, [cli, ...args], {
       cwd, encoding: 'utf8', timeout: 45_000,
       env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
+        CODEGRAPH_SHARED_CONFIG: path.join(config, 'shared.json'),
         CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: store, CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1', ...extra },
     });
     const run = (cwd: string, ...args: string[]) => runWithEnv(cwd, args);
@@ -523,6 +524,7 @@ test.runIf(process.platform === 'linux')('base build retries in its own staging 
     const build = () => spawnSync(process.execPath, [cli, 'base', 'build', '--repo', repo], {
       cwd: source, encoding: 'utf8', timeout: 45_000,
       env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
+        CODEGRAPH_SHARED_CONFIG: path.join(config, 'shared.json'),
         CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: store, CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' },
     });
     const unknown = path.join(worktree, 'not-owned-by-build.txt');

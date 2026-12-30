@@ -225,8 +225,17 @@ describe('projectPath inside a nested git repository the ancestor index excludes
   it('fails open to the ancestor index when git cannot be run', async () => {
     handler = new ToolHandler(cg);
     const savedPath = process.env.PATH;
-    process.env.PATH = '';
+    if (process.platform === 'linux') {
+      const bin = path.join(root, 'no-git-bin');
+      fs.mkdirSync(bin);
+      const flock = execFileSync('sh', ['-c', 'command -v flock'], { encoding: 'utf8' }).trim();
+      fs.symlinkSync(flock, path.join(bin, 'flock'));
+      process.env.PATH = bin;
+    } else {
+      process.env.PATH = '';
+    }
     try {
+      expect(() => execFileSync('git', ['--version'])).toThrow(expect.objectContaining({ code: 'ENOENT' }));
       const res = await handler.execute('codegraph_search', { query: 'parentOnly', projectPath: nested });
       expect(res.isError).toBeUndefined();
       expect(text(res)).not.toMatch(/isn't indexed/);
