@@ -19,7 +19,8 @@ import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
 import { checkBaseForRelease, checkLocalBase, checkStoredBaseMetadata, engine, engineId, generationDirectory,
-  generationName, hasWithdrawalTombstone, META, newest, readManifest, SharedIndexError, type BaseManifest } from './store';
+  generationName, hasWithdrawalTombstone, META, newest, NEWEST_PENDING, readManifest, readPendingNewest, SharedIndexError,
+  type BaseManifest, type PendingNewest } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
@@ -31,31 +32,6 @@ interface BuildOptions {
 }
 
 type ReportBase = (manifest: BaseManifest, checkout: SharedCheckout) => Promise<void>;
-
-const NEWEST_PENDING = 'newest.pending';
-
-interface PendingNewest {
-  generation: string;
-  previous: string | null;
-}
-
-function readPendingNewest(repoDir: string): PendingNewest | null {
-  const filename = path.join(repoDir, NEWEST_PENDING);
-  let text: string;
-  try {
-    if (ownedEntry(filename).size > 128) throw new Error(`Invalid base publication record: ${filename}`);
-    text = fs.readFileSync(filename, 'utf8');
-  } catch (error) {
-    if (missing(error)) return null;
-    throw error;
-  }
-  const record: Partial<PendingNewest> | null = JSON.parse(text);
-  if (typeof record?.generation !== 'string' || (record.previous !== null && typeof record.previous !== 'string') ||
-      record.previous === record.generation) throw new Error(`Invalid base publication record: ${filename}`);
-  generationDirectory(repoDir, record.generation);
-  if (record.previous !== null) generationDirectory(repoDir, record.previous);
-  return { generation: record.generation, previous: record.previous };
-}
 
 function clearPendingNewest(repoDir: string): void {
   fs.rmSync(path.join(repoDir, NEWEST_PENDING), { force: true });
