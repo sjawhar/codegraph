@@ -4006,8 +4006,8 @@ program
         } catch (err) {
           if (!(err instanceof RetirementSourcesChanged) || reply.hasWritten) throw err;
           const refused = new GraphReply(replyBase);
-          refused.log(JSON.stringify({ ...result, contentCheck: 'unknown', unreadable: err.unreadable,
-            verificationStats: { finalPathStats: err.pathStats },
+          refused.log(JSON.stringify({ ...result, contentCheck: err.unreadable.length ? 'unknown' : 'mismatch',
+            mismatched: err.mismatched, unreadable: err.unreadable, verificationStats: { finalPathStats: err.pathStats },
           }));
           await refused.release(false);
         }

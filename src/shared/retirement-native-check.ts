@@ -1,22 +1,17 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { detectLanguage, scanDirectory } from '../extraction';
-import { hasMpegTsExtension, languageNeedsSource } from '../extraction/grammars';
+import { detectLanguage, hasMpegTsExtension, languageNeedsSource } from '../extraction/grammars';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp } from '../file-limits';
 import { loadExtensionOverrides } from '../project-config';
 import type { Language } from '../types';
 import { isMissingPathError } from '../utils';
 import type { RetirementRecord, RetirementSnapshot } from './retirement-content';
+import { readNativeGitScope, type NativeGitScope, type NativeRetirementView } from './retirement-native-git';
+import { scanNativeRetirementScope } from './retirement-native-scope';
 import { readSparseRetirementContent } from './retirement-sparse-source';
 import {
   O_PATH, openSourceAt, readWithSourceWitness, retirementReadWasStable, sourceVersion, type SourceVersion,
 } from './source-witness-linux';
-
-export interface NativeRetirementView {
-  rootFd: number;
-  discoveryRoot: string;
-  mountId: string;
-}
 
 interface SourcePath {
   name: string;
@@ -40,23 +35,29 @@ function pathVersion(view: NativeRetirementView, filename: string): SourceVersio
 }
 
 function readGroup(group: SourceGroup, view: NativeRetirementView) {
-  const fd = openSourceAt(view.rootFd, group.sources[0].name, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  const pin = openSourceAt(view.rootFd, group.sources[0].name, O_PATH);
   try {
-    const sniff = group.sources.some(({ name }) => hasMpegTsExtension(name));
-    const needsText = group.sources.some(source => source.needsText);
-    const observed = readWithSourceWitness(fd, () => {
-      const version = sourceVersion(fd);
-      if (!version || version.key !== group.version.key) {
-        throw new Error('Cannot identify the source descriptor before reading');
-      }
-      const result = readSparseRetirementContent(fd, Number(version.size), sniff, needsText);
-      if (sourceVersion(fd)?.key !== version.key) throw new Error('Source descriptor changed during retirement verification');
-      return { ...result, version };
-    });
-    return { ...observed.value, stable: retirementReadWasStable(observed.value.version, observed.witness) };
-  } finally {
-    fs.closeSync(fd);
-  }
+    if (sourceVersion(pin)?.key !== group.version.key) throw new Error('Source entry changed before opening its payload');
+    // Reopen only the kernel reference we just checked. Following the procfs
+    // descriptor here avoids resolving the checkout name a second time.
+    const fd = fs.openSync(`/proc/self/fd/${pin}`, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || opened.size > MAX_SOURCE_FILE_SIZE_BYTES) throw new Error('Unsupported opened retirement source');
+      const sniff = group.sources.some(({ name }) => hasMpegTsExtension(name));
+      const needsText = group.sources.some(source => source.needsText);
+      const observed = readWithSourceWitness(fd, () => {
+        const version = sourceVersion(fd);
+        if (!version || version.key !== group.version.key) {
+          throw new Error('Cannot identify the source descriptor before reading');
+        }
+        const result = readSparseRetirementContent(fd, Number(version.size), sniff, needsText);
+        if (sourceVersion(fd)?.key !== version.key) throw new Error('Source descriptor changed during retirement verification');
+        return { ...result, version };
+      });
+      return { ...observed.value, stable: retirementReadWasStable(observed.value.version, observed.witness) };
+    } finally { fs.closeSync(fd); }
+  } finally { fs.closeSync(pin); }
 }
 
 function recordUnindexedPaths(view: NativeRetirementView, paths: Iterable<string>, present: Set<string>, unreadable: Set<string>): void {
@@ -79,23 +80,25 @@ export interface NativeRetirementResult {
 }
 
 export function verifyNativeRetirementContent(
-  expected: RetirementSnapshot, view: NativeRetirementView, cursor?: string, timeExpired?: () => boolean,
-): NativeRetirementResult & { validate?: () => { unreadable: string[]; pathStats: number } } {
-  const root = view.discoveryRoot;
-  const overrides = loadExtensionOverrides(root);
+  expected: RetirementSnapshot, view: NativeRetirementView, gitScope: NativeGitScope, cursor?: string, timeExpired?: () => boolean,
+): NativeRetirementResult & { validate?: () => { unreadable: string[]; mismatched?: string[]; pathStats: number } } {
+  const overrides = loadExtensionOverrides(view.root);
   const mismatched = new Set<string>();
-  const unreadable = new Set<string>();
-  const candidates = new Set(scanDirectory(root, undefined, file => unreadable.add(file)));
+  const { candidates, exists, unreadable } = scanNativeRetirementScope(view, gitScope, overrides, timeExpired);
+  if (unreadable.size) {
+    return { contentCheck: 'unknown', mismatched: [], unreadable: [...unreadable].sort() };
+  }
   const groups = new Map<bigint, SourceGroup>();
   for (const row of expected.records) {
     const name = row.path;
-    if (!candidates.delete(name)) {
+    const language = candidates.get(name);
+    if (language === undefined) {
       mismatched.add(name);
       continue;
     }
+    candidates.delete(name);
     try {
       const version = pathVersion(view, name);
-      const language = detectLanguage(name, undefined, overrides, root);
       const entry = { name, language, needsText: row.kind === 'text' && languageNeedsSource(name, language, overrides), expected: row };
       const group = groups.get(version.inode);
       if (group) {
@@ -108,7 +111,7 @@ export function verifyNativeRetirementContent(
       (isMissingPathError(error) ? mismatched : unreadable).add(name);
     }
   }
-  recordUnindexedPaths(view, candidates, mismatched, unreadable);
+  recordUnindexedPaths(view, candidates.keys(), mismatched, unreadable);
   if (mismatched.size || unreadable.size) {
     return { contentCheck: mismatched.size ? 'mismatch' : 'unknown', mismatched: [...mismatched].sort(), unreadable: [...unreadable].sort() };
   }
@@ -131,9 +134,9 @@ export function verifyNativeRetirementContent(
       const size = Number(group.version.size);
       if (group.version.size > MAX_SOURCE_FILE_SIZE_BYTES) {
         const stamp = oversizeStamp(size);
-        for (const { name, expected: row } of group.sources) {
+        for (const { name, expected: row, language } of group.sources) {
           if (row.kind !== 'oversize' || row.size !== size || row.value !== stamp ||
-              row.language !== detectLanguage(name, stamp, overrides, root)) mismatched.add(name);
+              row.language !== language) mismatched.add(name);
         }
       } else {
         const read = readGroup(group, view);
@@ -147,7 +150,7 @@ export function verifyNativeRetirementContent(
           } else if (!read.stable || (!excluded && needsText && read.sourceText === undefined)) {
             unreadable.add(name);
           } else if (!excluded) {
-            const detected = needsText ? detectLanguage(name, read.sourceText, overrides, root) : language;
+            const detected = needsText ? detectLanguage(name, read.sourceText, overrides, exists) : language;
             if (row.language !== detected) mismatched.add(name);
           }
         }
@@ -167,26 +170,36 @@ export function verifyNativeRetirementContent(
     verificationStats: { finalPathStats: checkedFiles },
     validate: () => {
       const changed = new Set<string>();
+      const changedLanguages: string[] = [];
       let pathStats = 0;
       if (timeExpired?.()) return { unreadable: ['.'], pathStats };
       // A path added since discovery has no recorded descriptor version to recheck.
-      const currentPaths = new Set(scanDirectory(root, undefined, file => changed.add(file)));
-      for (const { path: name } of expected.records) {
-        if (!currentPaths.delete(name)) changed.add(name);
+      let currentPaths: Map<string, Language>;
+      try {
+        const currentGit = readNativeGitScope(view);
+        if (JSON.stringify(currentGit.receipt) !== JSON.stringify(gitScope.receipt)) return { unreadable: ['.'], pathStats };
+        const current = scanNativeRetirementScope(view, currentGit, overrides, timeExpired);
+        currentPaths = current.candidates;
+        for (const name of current.unreadable) changed.add(name);
+      } catch {
+        return { unreadable: ['.'], pathStats };
       }
-      recordUnindexedPaths(view, currentPaths, changed, changed);
       for (const { sources, version } of ordered) {
-        for (const { name } of sources) {
+        for (const { name, language } of sources) {
           if (timeExpired?.()) return { unreadable: [...changed.add('.')].sort(), pathStats };
+          const currentLanguage = currentPaths.get(name);
+          currentPaths.delete(name);
           pathStats++;
           try {
-            if (pathVersion(view, name).key !== version.key) changed.add(name);
+            if (currentLanguage === undefined || pathVersion(view, name).key !== version.key) changed.add(name);
+            else if (currentLanguage !== language) changedLanguages.push(name);
           } catch {
             changed.add(name);
           }
         }
       }
-      return { unreadable: [...changed].sort(), pathStats };
+      recordUnindexedPaths(view, currentPaths.keys(), changed, changed);
+      return { unreadable: [...changed].sort(), mismatched: changedLanguages.sort(), pathStats };
     },
   };
 }

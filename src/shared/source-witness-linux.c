@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/magic.h>
 #include <linux/stat.h>
 #include <node_api.h>
 #include <pthread.h>
@@ -14,6 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -234,7 +236,7 @@ static napi_value read_with_source_witness(napi_env env, napi_callback_info info
     return result;
 }
 
-static napi_value open_source_at(napi_env env, napi_callback_info info) {
+static napi_value open_read_only_at(napi_env env, napi_callback_info info, bool no_symlinks, bool same_mount) {
     size_t argc = 3;
     napi_value args[3], result;
     if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok) return NULL;
@@ -248,25 +250,55 @@ static napi_value open_source_at(napi_env env, napi_callback_info info) {
         length == 0 || length >= sizeof(filename) ||
         napi_get_value_string_utf8(env, args[1], filename, sizeof(filename), &length) != napi_ok ||
         filename[0] == '/' || memchr(filename, '\0', length) != NULL) {
-        napi_throw_type_error(env, NULL, "Expected a checkout descriptor, relative path and read-only flags");
+        napi_throw_type_error(env, NULL, "Expected a directory descriptor, relative path and read-only flags");
         return NULL;
     }
     int opened;
 #if defined(SYS_openat2)
     const struct open_how how = {
         .flags = flags | O_CLOEXEC,
-        .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV,
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS |
+            (same_mount ? RESOLVE_NO_XDEV : 0) | (no_symlinks ? RESOLVE_NO_SYMLINKS : 0),
     };
     do {
         opened = syscall(SYS_openat2, root, filename, &how, sizeof(how));
     } while (opened < 0 && errno == EINTR);
     if (opened < 0) opened = -errno;
 #else
+    (void)no_symlinks;
+    (void)same_mount;
     opened = -ENOSYS;
 #endif
     if (napi_create_int32(env, opened, &result) == napi_ok) return result;
     if (opened >= 0) close(opened);
     return NULL;
+}
+
+static napi_value open_source_at(napi_env env, napi_callback_info info) {
+    return open_read_only_at(env, info, false, true);
+}
+
+static napi_value open_scope_at(napi_env env, napi_callback_info info) {
+    return open_read_only_at(env, info, true, true);
+}
+
+static napi_value open_pod_policy_at(napi_env env, napi_callback_info info) {
+    return open_read_only_at(env, info, true, false);
+}
+
+static napi_value read_pod_policy_link(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value subject, result;
+    if (napi_get_cb_info(env, info, &argc, &subject, NULL, NULL) != napi_ok) return NULL;
+    int fd = argc == 1 ? source_fd(env, subject) : -1;
+    struct statfs filesystem;
+    if (fd >= 0 && fstatfs(fd, &filesystem) == 0 && filesystem.f_type != PROC_SUPER_MAGIC) {
+        char target[PATH_MAX];
+        ssize_t size = readlinkat(fd, "", target, sizeof(target));
+        if (size > 0 && (size_t)size < sizeof(target) &&
+            napi_create_string_utf8(env, target, (size_t)size, &result) == napi_ok) return result;
+    }
+    return napi_get_null(env, &result) == napi_ok ? result : NULL;
 }
 
 static napi_value source_version(napi_env env, napi_callback_info info) {
@@ -316,6 +348,9 @@ NAPI_MODULE_INIT() {
         { .utf8name = "seekSourceExtent", .method = seek_source_extent },
         { .utf8name = "sourceVersion", .method = source_version },
         { .utf8name = "openSourceAt", .method = open_source_at },
+        { .utf8name = "openScopeAt", .method = open_scope_at },
+        { .utf8name = "openPodPolicyAt", .method = open_pod_policy_at },
+        { .utf8name = "readPodPolicyLink", .method = read_pod_policy_link },
     };
     if (napi_define_properties(env, exports, sizeof(properties) / sizeof(properties[0]), properties) != napi_ok) return NULL;
     return exports;
