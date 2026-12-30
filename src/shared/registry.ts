@@ -228,10 +228,19 @@ export function ensureCheckoutIdentity(root: string): string {
 export function withOverlayRegistrationLock<T>(checkout: SharedCheckout, verify: () => void, run: () => T): T {
   const release = holdLock(path.join(checkout.repoDir, 'overlay-registration.lock'), 'wait-exclusive', { verifyEntry: true });
   try {
-    verify();
-    return run();
+    requireSynchronous(verify());
+    const result = run();
+    requireSynchronous(result);
+    return result;
   } finally {
     release();
+  }
+}
+
+export function requireSynchronous(result: unknown): void {
+  if (result !== null && (typeof result === 'object' || typeof result === 'function') &&
+      typeof Reflect.get(result, 'then') === 'function') {
+    throw new Error('Overlay publication callbacks must be synchronous');
   }
 }
 

@@ -137,16 +137,17 @@ export function consumerConfigPath(): string | undefined {
   return filename ? path.resolve(filename) : undefined;
 }
 
-function readConfigFile(filename: string, pair?: BucketPair): SharedConfig | null {
+function readConfigFile(filename: string, pair?: BucketPair, keepUntagged = false): SharedConfig | null {
   const input = readJson(filename) as Partial<SharedConfig> | null | undefined;
   if (input === undefined) return null;
   const buckets = readBuckets(input?.buckets);
-  if (pair && !sameBuckets(pair, buckets)) return null;
+  if (pair && buckets && !sameBuckets(pair, buckets)) return null;
   if (!input || !Array.isArray(input.repositories)) throw new Error(`Expected repositories array in ${filename}`);
   if ((input.buckets !== undefined && !buckets) ||
       ((buckets || input.listRevision !== undefined) && !validRevision(input.listRevision))) {
     throw new Error(`Invalid bucket pair or list revision in ${filename}`);
   }
+  if (pair && !buckets && !keepUntagged) return null;
   const store = process.env.CODEGRAPH_SHARED_DIR || input.store;
   if (typeof store !== 'string') throw new Error(`Expected store path in ${filename}`);
   return {
@@ -199,9 +200,13 @@ export function sharedCheckout(location: string, options: {
   const filename = consumerConfigPath();
   if (!filename) return null;
   const pair = configuredBuckets();
-  let config = readConfigFile(filename, pair);
+  const installed = readConfigFile(filename, pair, options.newestHeld);
+  let config = pair && !installed?.buckets ? null : installed;
   if (options.newestHeld) config = newestHeldConfig(filename, config, pair);
-  if (!config?.repositories.length && !options.refresh && !options.checkUnlistedOverlay) return null;
+  // An untagged installed list can still show that a checkout was listed.
+  // A verified list for the configured pair supersedes that evidence, at any revision.
+  const unverified = options.newestHeld && !config ? installed?.repositories : undefined;
+  if (!config?.repositories.length && !unverified?.length && !options.refresh && !options.checkUnlistedOverlay) return null;
   let root: string;
   try {
     root = realpathSync(git(location, ['rev-parse', '--show-toplevel']).trimEnd());
@@ -229,7 +234,12 @@ export function sharedCheckout(location: string, options: {
       return config?.repositories.find(entry => entry.repo === origin);
     }, options.rebuildLegacy);
   }
-  if (!repository) return null;
+  if (!repository) {
+    if (unverified?.some(entry => entry.repo === origin)) {
+      throw new Error('base-missing: Cannot verify source list bucket provenance. Run "codegraph-bases prepare" for this checkout.');
+    }
+    return null;
+  }
   const store = currentStore();
   return { root, store, repository, repoDir: path.join(store, repository.repo), consumerRoot };
 }
