@@ -17,6 +17,8 @@ const razorClasses = {
 };
 const razorChange = { 'Pages/_Imports.razor': '@using App.Data\n' };
 const luaChange = { 'helper.lua': 'local H = {}\nreturn H\n' };
+const ambientBefore = "declare module 'x' {\n  export {};\n  class Other {}\n  class Helper {}\n}\n";
+const ambientChange = { 'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  class Other {}\n} class Helper {}\n\n" };
 
 const cases: Record<string, Case> = {
   // ReferenceResolver.razorUsingsCache (getRazorUsings): `CatalogBrand` reads the
@@ -54,28 +56,26 @@ const cases: Record<string, Case> = {
       change: luaChange,
     },
   },
-  // ambient-modules memo `declarationIds` (ambientModuleDeclarations): `other()`
-  // fills it from pkg/types.d.ts; `helper()` asks it whether its candidate is a
-  // member of another package's `declare module` block. The change ends the
-  // block before `helper`. Its node row stays the same (line, column,
-  // signature; `export {}` keeps the body from exporting it), so no node
+  // ambient-modules memo `declarationIds` (ambientModuleDeclarations), keyed by
+  // the context handed in. `new Other()` fills it from pkg/types.d.ts; `new
+  // Helper()` asks it whether its candidate is a member of another package's
+  // `declare module` block. A `new` is no witnessed reference kind, so both
+  // read through the one shared observed context and share the memo. The
+  // change ends the block before `Helper`, whose node row stays the same
+  // (line, column; `export {}` keeps the body from exporting it), so no node
   // change selects the reader: only the memo's read of the block does.
   'ambient-modules declarationIds': {
     spec: {
       before: {
         'pkg/package.json': '{ "name": "pkg" }\n',
-        'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  function other(): void;\n  function helper(): void;\n}\n",
-        'main.ts': 'other();\nhelper();\n',
+        'pkg/types.d.ts': ambientBefore,
+        'main.ts': 'new Other();\nnew Helper();\n',
       },
-      change: { 'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  function other(): void;\n} function helper(): void;\n\n" },
+      change: ambientChange,
     },
     control: {
-      before: {
-        'pkg/package.json': '{ "name": "pkg" }\n',
-        'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  function other(): void;\n  function helper(): void;\n}\n",
-        'main.ts': 'helper();\n',
-      },
-      change: { 'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  function other(): void;\n} function helper(): void;\n\n" },
+      before: { 'pkg/package.json': '{ "name": "pkg" }\n', 'pkg/types.d.ts': ambientBefore, 'main.ts': 'new Helper();\n' },
+      change: ambientChange,
     },
   },
 };
@@ -84,6 +84,21 @@ describe.runIf(process.platform === 'linux')('group B memo reads reach every rea
   test.each(Object.keys(cases))('a later reader of %s sees the change through the keyed patch', async name => {
     const { spec, options } = cases[name]!;
     expectKeyedTargetParity(await runMemoCase(spec, options));
+  }, 120_000);
+
+  // The same memo read by calls, which the witness resolves through a view of
+  // their own: each call fills its own memo and posts the read, so this holds
+  // today. It fails if the memo is keyed by the view's owner without the
+  // ruling 190 route.
+  test('a later witnessed call reader of ambient-modules declarationIds sees the change through the keyed patch', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'pkg/package.json': '{ "name": "pkg" }\n',
+        'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  function other(): void;\n  function helper(): void;\n}\n",
+        'main.ts': 'other();\nhelper();\n',
+      },
+      change: { 'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  function other(): void;\n} function helper(): void;\n\n" },
+    }));
   }, 120_000);
 
   test.each(Object.keys(cases))('control: the only reader of %s sees the change through the keyed patch', async name => {
