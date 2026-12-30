@@ -4,8 +4,21 @@ import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoCaseOptio
 // Ruling 190, group B: a memo in src/resolution posts its dependencies for
 // every reader that uses it. In each case two readers sit in one file, the
 // first in source order fills the memo and keeps its outcome, the change edits
-// only the input the memo read, and the later reader's outcome changes.
-const cases: Record<string, { spec: MemoCase; options?: MemoCaseOptions }> = {
+// only the input the memo read, and the later reader's outcome changes. Each
+// control has the changing reader alone, so it fills the memo itself: it shows
+// the fill posts the read, and that a failing case fails on the memo hit.
+interface Case { spec: MemoCase; control: MemoCase; options?: MemoCaseOptions }
+
+const razorClasses = {
+  'Models/CatalogBrand.cs': 'namespace App.Models { public class CatalogBrand { } }\n',
+  'Entities/Kind.cs': 'namespace App.Entities { public class Kind { } }\n',
+  'Data/Kind.cs': 'namespace App.Data { public class Kind { } }\n',
+  'Pages/_Imports.razor': '@using App.Entities\n',
+};
+const razorChange = { 'Pages/_Imports.razor': '@using App.Data\n' };
+const luaChange = { 'helper.lua': 'local H = {}\nreturn H\n' };
+
+const cases: Record<string, Case> = {
   // ReferenceResolver.razorUsingsCache (getRazorUsings): `CatalogBrand` reads the
   // folder `_Imports.razor` and fills the cache; `Kind` takes the cached usings.
   // The C# fixture turns on the mediatrEdges gate, whose reads are not scoped
@@ -13,16 +26,33 @@ const cases: Record<string, { spec: MemoCase; options?: MemoCaseOptions }> = {
   'ReferenceResolver.razorUsingsCache': {
     spec: {
       before: {
-        'Models/CatalogBrand.cs': 'namespace App.Models { public class CatalogBrand { } }\n',
-        'Entities/Kind.cs': 'namespace App.Entities { public class Kind { } }\n',
-        'Data/Kind.cs': 'namespace App.Data { public class Kind { } }\n',
-        'Pages/_Imports.razor': '@using App.Entities\n',
+        ...razorClasses,
         'Pages/List.razor': '@using App.Models\n<h1>List</h1>\n@code {\n' +
           '  private CatalogBrand _b = new CatalogBrand();\n  private Kind _k = new Kind();\n}\n',
       },
-      change: { 'Pages/_Imports.razor': '@using App.Data\n' },
+      change: razorChange,
+    },
+    control: {
+      before: { ...razorClasses, 'Pages/List.razor': '@using App.Models\n<h1>List</h1>\n@code {\n  private Kind _k = new Kind();\n}\n' },
+      change: razorChange,
     },
     options: { disabledPasses: ['mediatrEdges'] },
+  },
+  // import-resolver luaFileBasenameIndexes (luaBasenameIndex): `require("util")`
+  // fills the basename index from the file list; `require("helper")` takes it
+  // and finds no helper.lua. The change adds helper.lua.
+  'import-resolver luaFileBasenameIndexes': {
+    spec: {
+      before: {
+        'util.lua': 'local U = {}\nreturn U\n',
+        'main.lua': 'local u = require("util")\nlocal h = require("helper")\nreturn { u, h }\n',
+      },
+      change: luaChange,
+    },
+    control: {
+      before: { 'util.lua': 'local U = {}\nreturn U\n', 'main.lua': 'local h = require("helper")\nreturn h\n' },
+      change: luaChange,
+    },
   },
   // ambient-modules memo `declarationIds` (ambientModuleDeclarations): `other()`
   // fills it from pkg/types.d.ts; `helper()` asks it whether its candidate is a
@@ -39,6 +69,14 @@ const cases: Record<string, { spec: MemoCase; options?: MemoCaseOptions }> = {
       },
       change: { 'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  function other(): void;\n} function helper(): void;\n\n" },
     },
+    control: {
+      before: {
+        'pkg/package.json': '{ "name": "pkg" }\n',
+        'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  function other(): void;\n  function helper(): void;\n}\n",
+        'main.ts': 'helper();\n',
+      },
+      change: { 'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  function other(): void;\n} function helper(): void;\n\n" },
+    },
   },
 };
 
@@ -46,5 +84,10 @@ describe.runIf(process.platform === 'linux')('group B memo reads reach every rea
   test.each(Object.keys(cases))('a later reader of %s sees the change through the keyed patch', async name => {
     const { spec, options } = cases[name]!;
     expectKeyedTargetParity(await runMemoCase(spec, options));
+  }, 120_000);
+
+  test.each(Object.keys(cases))('control: the only reader of %s sees the change through the keyed patch', async name => {
+    const { control, options } = cases[name]!;
+    expectKeyedTargetParity(await runMemoCase(control, options));
   }, 120_000);
 });
