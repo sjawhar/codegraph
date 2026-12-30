@@ -85,12 +85,42 @@ export function newest(repoDir: string): string | null {
   return generation;
 }
 
+export const NEWEST_PENDING = 'newest.pending';
+
+export interface PendingNewest {
+  generation: string;
+  previous: string | null;
+}
+
+export function readPendingNewest(repoDir: string): PendingNewest | null {
+  const filename = path.join(repoDir, NEWEST_PENDING);
+  let text: string;
+  try {
+    if (ownedEntry(filename).size > 128) throw new Error(`Invalid base publication record: ${filename}`);
+    text = fs.readFileSync(filename, 'utf8');
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
+  const record: Partial<PendingNewest> | null = JSON.parse(text);
+  if (typeof record?.generation !== 'string' || (record.previous !== null && typeof record.previous !== 'string') ||
+      record.previous === record.generation) throw new Error(`Invalid base publication record: ${filename}`);
+  generationDirectory(repoDir, record.generation);
+  if (record.previous !== null) generationDirectory(repoDir, record.previous);
+  return { generation: record.generation, previous: record.previous };
+}
+
 export function hasWithdrawalTombstone(repoDir: string, generation: string): boolean {
   if (!generationName(generation)) throw new SharedIndexError('incompatible', 'Invalid base generation identifier');
   try {
     ownedEntry(path.join(repoDir, 'withdrawn', generation));
     return true;
   } catch (error) { if (missing(error)) return false; throw error; }
+}
+
+export function canRecoverPendingNewest(repoDir: string, pending: PendingNewest, pointed: string | null): boolean {
+  // Collection can remove the withdrawn candidate and durably clear newest before recovery.
+  return pointed === pending.generation || (pointed === null && hasWithdrawalTombstone(repoDir, pending.generation));
 }
 
 export function readManifest(repoDir: string, generation: string, purpose: 'read' | 'update-parent' = 'read'): BaseManifest {
