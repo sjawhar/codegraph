@@ -1,4 +1,6 @@
-import * as fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -14,7 +16,7 @@ import { DEPENDENCY_COVERAGE } from '../src/shared/replay-dependency-schedule';
 import { createReplayWork } from '../src/shared/replay-facts';
 import { patchWork, UnprovedOverlayPatch } from '../src/shared/replay-patch-storage';
 import { authorizedSourceScan } from '../src/shared/snapshot';
-import { META, openSharedIndex, overlayPath } from '../src/shared/store';
+import { generationDirectory, META, overlayPath, refusalMarkerPath } from '../src/shared/store';
 
 const repository = 'github.com/example/wal-transport';
 const provider = 'provider.go';
@@ -40,22 +42,30 @@ function receipt(db: SqliteDatabase): string {
   return value;
 }
 
-function readPublication(checkout: SharedCheckout) {
-  const { connection, status } = openSharedIndex(checkout, 'verify');
-  if (!connection) throw new Error(`Could not verify the fixture: ${status.state}`);
+function openSnapshot(checkout: SharedCheckout, generation: string) {
+  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  return DatabaseConnection.openShared(overlayPath(checkout), base);
+}
+
+function snapshotProviderNames(db: SqliteDatabase): string[] {
+  return db.prepare("SELECT name FROM main.nodes WHERE file_path = ? AND kind = 'function'").all(provider)
+    .map(row => row.name);
+}
+
+function readPublication(checkout: SharedCheckout, generation: string) {
+  const connection = openSnapshot(checkout, generation);
   try {
     const db = connection.getDb();
     const match = db.prepare('SELECT rowid FROM main.nodes_fts WHERE nodes_fts MATCH ?');
     return {
       journal: db.pragma('journal_mode', { simple: true }),
       pageSize: db.pragma('main.page_size', { simple: true }),
-      differences: status.differences,
+      differences: connection.sharedDifferenceCount,
       searchable: ['oldProvider', 'newProvider', 'provisionalProvider', 'exactProvider']
         .filter(name => match.get(`name:${name}`) !== undefined),
       receipt: receipt(db),
       sentinel: db.prepare("SELECT value FROM main.project_metadata WHERE key = 'transport_probe'").get()?.value,
-      names: db.prepare("SELECT name FROM main.nodes WHERE file_path = ? AND kind = 'function'").all(provider)
-        .map(row => row.name),
+      names: snapshotProviderNames(db),
     };
   } finally { connection.close(); }
 }
@@ -70,6 +80,7 @@ async function fixture() {
   fs.mkdirSync(root);
   fs.mkdirSync(repoConfig, { recursive: true });
   vi.stubEnv('XDG_CONFIG_HOME', config);
+  vi.stubEnv('CODEGRAPH_SHARED_CONFIG', path.join(repoConfig, 'shared.json'));
   vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
   vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
   // This fixture checks graph and SQLite FTS data without needing the bundled scorer.
@@ -102,7 +113,7 @@ async function fixture() {
   putSource('oldProvider');
   expect(await syncShared(checkout)).toBe(generation);
   const overlay = overlayPath(checkout);
-  const before = readPublication(checkout);
+  const before = readPublication(checkout, generation);
   expect(before).toMatchObject({
     journal: 'wal', pageSize: 8192, differences: 1, names: ['oldProvider'], searchable: ['oldProvider'],
   });
@@ -140,28 +151,24 @@ afterEach(() => {
 
 test.runIf(process.platform === 'linux')('publishes a patch without a stage database and pins readers before their first query', async () => {
   const { checkout, generation, overlay, before, patch, putSource } = await fixture();
+  const lock = path.join(path.dirname(overlay), 'shared-init.lock');
+  expect(fs.statSync(lock).isFile()).toBe(true);
   const inode = fs.statSync(overlay).ino;
-  const { graph: held } = openGraph(checkout);
-  const openShared = DatabaseConnection.openShared;
-  const removeSnapshot = vi.spyOn(DatabaseConnection, 'openShared').mockImplementationOnce((...args) => {
-    const connection = openShared(...args);
-    // Keep the temporary views and release the snapshot before the writer runs.
-    connection.getDb().exec('COMMIT');
-    return connection;
-  });
-  const { graph: unpinned } = openGraph(checkout);
-  removeSnapshot.mockRestore();
+  // These SQLite snapshots observe transaction visibility while the writer owns the checkout.
+  const held = openSnapshot(checkout, generation);
+  const unpinned = openSnapshot(checkout, generation);
+  unpinned.getDb().exec('COMMIT');
   try {
     putSource('newProvider');
     patch(db => {
       updateProvider(db, 'newProvider');
-      expect(readPublication(checkout)).toEqual(before);
+      expect(readPublication(checkout, generation)).toEqual(before);
     });
     expect(await syncShared(checkout)).toBe(generation);
     expect(fs.statSync(overlay).ino).toBe(inode);
-    expect(providerNames(unpinned)).toEqual(['newProvider']);
-    expect(providerNames(held)).toEqual(['oldProvider']);
-    const committed = readPublication(checkout);
+    expect(snapshotProviderNames(unpinned.getDb())).toEqual(['newProvider']);
+    expect(snapshotProviderNames(held.getDb())).toEqual(['oldProvider']);
+    const committed = readPublication(checkout, generation);
     expect(committed).toMatchObject({ journal: 'wal', differences: 1, names: ['newProvider'],
       searchable: ['newProvider'], sentinel: 'newProvider' });
     expect(committed.receipt).not.toBe(before.receipt);
@@ -169,9 +176,11 @@ test.runIf(process.platform === 'linux')('publishes a patch without a stage data
     try {
       expect(providerNames(fresh)).toEqual(['newProvider']);
       expect(status).toMatchObject({ generation, differences: 1 });
+      expect(spawnSync('flock', ['-xn', lock, 'true']).status).toBe(1);
     } finally { fresh.close(); }
-    expect(() => uninitShared(checkout)).toThrow('Could not lock');
   } finally { unpinned.close(); held.close(); }
+  expect(spawnSync('flock', ['-xn', lock, 'true']).status).toBe(0);
+  expect(fs.existsSync(refusalMarkerPath(overlay))).toBe(false);
   uninitShared(checkout);
   expect(fs.existsSync(overlay)).toBe(false);
   expect(fs.existsSync(`${overlay}-wal`)).toBe(false);
@@ -181,10 +190,10 @@ test.runIf(process.platform === 'linux')('publishes a patch without a stage data
   try { expect(providerNames(reopened)).toEqual(['newProvider']); } finally { reopened.close(); }
 });
 
-test.runIf(process.platform === 'linux')('rolls back the rows and receipt before exact replay on the same WAL database', async () => {
+test.runIf(process.platform === 'linux')('rolls back the rows and receipt before publishing the exact replay by rename', async () => {
   const { checkout, generation, overlay, before, patch, putSource, stage } = await fixture();
   const inode = fs.statSync(overlay).ino;
-  const { graph: held } = openGraph(checkout);
+  const held = openSnapshot(checkout, generation);
   try {
     putSource('exactProvider');
     fs.writeFileSync(path.join(checkout.root, 'additional.go'), 'package fixture\nfunc additional() {}\n');
@@ -199,15 +208,16 @@ test.runIf(process.platform === 'linux')('rolls back the rows and receipt before
     stage.mockImplementationOnce(async options => {
       expect(options.forceExactReplay).toBe(true);
       expect(options.publicationPageSize).toBe(8192);
-      expect(readPublication(checkout)).toEqual(before);
+      expect(readPublication(checkout, generation)).toEqual(before);
+      expect(snapshotProviderNames(held.getDb())).toEqual(['oldProvider']);
+      held.close();
       restarted = true;
       return replayOverlay(options);
     });
     expect(await syncShared(checkout)).toBe(generation);
     expect(restarted).toBe(true);
-    expect(fs.statSync(overlay).ino).toBe(inode);
-    expect(providerNames(held)).toEqual(['oldProvider']);
-    expect(readPublication(checkout)).toMatchObject({ journal: 'wal', pageSize: 8192, differences: 2,
+    expect(fs.statSync(overlay).ino).not.toBe(inode);
+    expect(readPublication(checkout, generation)).toMatchObject({ journal: 'wal', pageSize: 8192, differences: 2,
       names: ['exactProvider'], searchable: ['exactProvider'], sentinel: undefined });
     const { graph: fresh } = openGraph(checkout);
     try {
@@ -215,4 +225,45 @@ test.runIf(process.platform === 'linux')('rolls back the rows and receipt before
       expect(fresh.getNodesInFile('additional.go').some(node => node.name === 'additional')).toBe(true);
     } finally { fresh.close(); }
   } finally { held.close(); }
+});
+
+test.runIf(process.platform === 'linux')('a committed WAL receipt survives marker cleanup failure and authenticates its attempt', async () => {
+  const { checkout, generation, overlay, patch, putSource } = await fixture();
+  const marker = refusalMarkerPath(overlay);
+  const unlink = fs.unlinkSync;
+  putSource('newProvider');
+  patch(db => updateProvider(db, 'newProvider'));
+  let cleanupFailures = 0;
+  fs.unlinkSync = (filename) => {
+    if (path.basename(String(filename)) === path.basename(marker)) {
+      cleanupFailures++;
+      throw new Error('injected marker cleanup failure');
+    }
+    return unlink(filename);
+  };
+  syncBuiltinESMExports();
+  try {
+    expect(await syncShared(checkout)).toBe(generation);
+  } finally {
+    fs.unlinkSync = unlink;
+    syncBuiltinESMExports();
+  }
+  expect(cleanupFailures).toBe(1);
+  const saved = fs.readFileSync(marker, 'utf8');
+  const { graph } = openGraph(checkout);
+  try { expect(providerNames(graph)).toEqual(['newProvider']); } finally { graph.close(); }
+
+  const changed = JSON.parse(saved);
+  changed.attempt = '01234567-89ab-cdef-0123-456789abcdef';
+  fs.writeFileSync(marker, JSON.stringify(changed));
+  const refused = CodeGraph.openShared(checkout);
+  try {
+    expect(refused.graph).toBeNull();
+    expect(refused.status.state).toBe('needs-rebase');
+  } finally {
+    refused.graph?.close();
+    fs.writeFileSync(marker, saved);
+  }
+  expect(await syncShared(checkout)).toBe(generation);
+  expect(fs.existsSync(marker)).toBe(false);
 });

@@ -206,26 +206,27 @@ export function readBoundedSourceSync(file: string): BoundedSource {
   assertRegularFile(initial);
   if (initial.size > MAX_SOURCE_FILE_SIZE_BYTES) return { stats: initial, bytes: null };
   const fd = fs.openSync(file, 'r');
-  try {
-    let stats = fs.fstatSync(fd);
-    assertRegularFile(stats);
-    if (stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return { stats, bytes: null };
-    const chunks: Buffer[] = [];
-    let size = 0;
-    while (size <= MAX_SOURCE_FILE_SIZE_BYTES) {
-      const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, MAX_SOURCE_FILE_SIZE_BYTES + 1 - size));
-      const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, size);
-      if (!bytesRead) break;
-      chunks.push(chunk.subarray(0, bytesRead));
-      size += bytesRead;
-    }
-    stats = fs.fstatSync(fd);
-    if (size > MAX_SOURCE_FILE_SIZE_BYTES || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) {
-      stats.size = Math.max(size, stats.size);
-      return { stats, bytes: null };
-    }
-    return { stats, bytes: Buffer.concat(chunks, size) };
-  } finally {
-    fs.closeSync(fd);
+  try { return readBoundedSourceFdSync(fd); } finally { fs.closeSync(fd); }
+}
+
+/** Read through EOF or the extraction limit on an already open source descriptor. */
+export function readBoundedSourceFdSync(fd: number): BoundedSource {
+  let stats = fs.fstatSync(fd);
+  assertRegularFile(stats);
+  if (stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return { stats, bytes: null };
+  const chunks: Buffer[] = [];
+  let size = 0;
+  while (size <= MAX_SOURCE_FILE_SIZE_BYTES) {
+    const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, MAX_SOURCE_FILE_SIZE_BYTES + 1 - size));
+    const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, size);
+    if (!bytesRead) break;
+    chunks.push(chunk.subarray(0, bytesRead));
+    size += bytesRead;
   }
+  stats = fs.fstatSync(fd);
+  if (size > MAX_SOURCE_FILE_SIZE_BYTES || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) {
+    stats.size = Math.max(size, stats.size);
+    return { stats, bytes: null };
+  }
+  return { stats, bytes: Buffer.concat(chunks, size) };
 }

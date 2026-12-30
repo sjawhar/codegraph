@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { gitDirectoryWarnings, sameGitListingWithoutDirectories, scanDirectory, tryGitFileListings, type OrderedSourceScan, type ScanSkipStats } from '../extraction';
 import { isCodeGraphDataDir } from '../directory';
 import { hasMpegTsExtension, isMpegTransportStream, MPEG_TS_SNIFF_BYTES } from '../extraction/grammars';
-import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, readBoundedSourceFdSync, type BoundedSource } from '../file-limits';
 import type { ManifestEvidence } from '../resolution/workspace-packages';
 import { escapesRoot, isMissingPathError } from '../utils';
 import { git } from './config';
@@ -221,11 +221,15 @@ const SNAPSHOT_READ_SIZE = 128 * 1024;
 /** A read required by discovery before the snapshot knows which files it owns. */
 type PriorTextRead = { path: string; bytes: Buffer | null };
 
-export function snapshot(root: string, priorTextRead?: PriorTextRead): Snapshot {
-  return readSnapshot(root, undefined, priorTextRead);
+type RecordSource = (file: string, source: BoundedSource) => void;
+
+export function snapshot(root: string, priorTextRead?: PriorTextRead, recordSource?: RecordSource): Snapshot {
+  return readSnapshot(root, undefined, priorTextRead, recordSource);
 }
 
-function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead?: PriorTextRead): Snapshot {
+function readSnapshot(
+  root: string, indexed?: Map<string, number>, priorTextRead?: PriorTextRead, recordSource?: RecordSource,
+): Snapshot {
   const entries = new Map<string, string>();
   const blobs = new Map<string, string>();
   // When discovery cannot use the combined list, read each snapshot list
@@ -275,7 +279,7 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
   for (const file of [...entries.keys()].sort()) {
     const kind = entries.get(file)!;
     const priorBytes = priorTextRead?.path === file ? priorTextRead.bytes : undefined;
-    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, priorBytes)]);
+    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, priorBytes, recordSource)]);
     if (kind === 'file') paths.push(file);
   }
   // A filesystem fallback has no Git evidence. Replay can still scan normally.
@@ -299,7 +303,7 @@ function confirmSnapshotText(
 
 function hashEntry(
   root: string, file: string, kind: string, indexed: boolean, buffer: Buffer, indexedFiles?: Map<string, number>,
-  expectedSize?: number, priorBytes?: Buffer | null,
+  expectedSize?: number, priorBytes?: Buffer | null, recordSource?: RecordSource,
 ): string {
   if (kind !== 'file') {
     return confirmSnapshotText(file, fileDigest(indexed).update(`${kind}\0`).digest('hex'), priorBytes, indexed);
@@ -337,6 +341,24 @@ function hashEntry(
         (expectedSize !== undefined && before.size !== expectedSize)) {
       throw new Error(`File changed during shared snapshot: ${file}`);
     }
+    if (indexed && before.size <= MAX_SOURCE_FILE_SIZE_BYTES && (recordSource || before.size === 0)) {
+      // The extractor reads through EOF even when a generated file reports zero bytes.
+      const source = readBoundedSourceFdSync(fd);
+      const after = fs.fstatSync(fd);
+      if (after.ctimeMs !== before.ctimeMs || after.size !== before.size) {
+        throw new Error(`File changed during shared snapshot: ${file}`);
+      }
+      if (source.bytes === null) {
+        digest.update(`file:${before.size}\0oversize-content:${source.stats.size}\0`);
+      } else {
+        digest.update(`file:${source.bytes.length}\0`).update(source.bytes);
+      }
+      if (!source.bytes || !hasMpegTsExtension(file) || !isMpegTransportStream(source.bytes.subarray(0, MPEG_TS_SNIFF_BYTES))) {
+        indexedFiles?.set(file, source.stats.size);
+      }
+      recordSource?.(file, source);
+      return confirmSnapshotText(file, digest.digest('hex'), priorBytes, indexed, link, true);
+    }
     digest.update(`file:${before.size}\0`);
     let cursor = 0;
     let skipped = false;
@@ -357,6 +379,7 @@ function hashEntry(
     const after = fs.fstatSync(fd);
     if (after.ctimeMs !== before.ctimeMs || after.size !== before.size) throw new Error(`File changed during shared snapshot: ${file}`);
     if (indexed && !skipped) indexedFiles?.set(file, before.size);
+    if (indexed) recordSource?.(file, { stats: before, bytes: null });
     return confirmSnapshotText(file, digest.digest('hex'), priorBytes, indexed, link, true);
   } finally {
     fs.closeSync(fd);

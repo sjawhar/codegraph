@@ -1,0 +1,767 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { CodeGraph } from '../src';
+import { createDatabase } from '../src/db/sqlite-adapter';
+import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
+import { buildBase } from '../src/shared/build';
+import { git, sharedCheckout } from '../src/shared/config';
+import { verifyOverlayContent } from '../src/shared/content-check';
+import { initShared } from '../src/shared/init';
+
+// Only the source test's ranking loader differs from the packaged CLI.
+vi.mock('../src/db/fts-scorer', () => ({
+  ...require('../dist/db/fts-scorer'),
+  loadFtsScorer: (db: { enableLoadExtension(enabled: boolean): void }) => db.enableLoadExtension(false),
+}));
+
+const repo = 'github.com/example/retirement-publication';
+const stamp = 'codegraph:oversize:5000000';
+const revisionKey = 'shared_overlay_publication_revision';
+const prefix = 'codegraph:retirement-text:v1\0';
+const match = { contentCheck: 'match', mismatched: [], unreadable: [] };
+const mpeg = Buffer.alloc(3008, 1);
+for (let i = 0; i < mpeg.length; i += 188) mpeg[i] = 0x47;
+const sparseTail = Buffer.from('*/\nexport const sparseWitness = 1;\n');
+const splitPrefix = Buffer.from(`\ufeff/*${' '.repeat(128 * 1024 - 7)}`);
+const splitTail = Buffer.from('\0*/\nexport const splitWitness = 1;\n');
+const editWithRestoredMtime = `
+import json, os, sys
+filename, previous, replacement = sys.argv[1:]
+before = os.stat(filename)
+with open(filename, 'rb') as stream:
+    original = stream.read()
+updated = original.replace(previous.encode(), replacement.encode(), 1)
+assert updated != original and len(updated) == len(original)
+fd = os.open(filename, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+try:
+    assert os.pwrite(fd, updated, 0) == len(updated)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+os.utime(filename, ns=(before.st_atime_ns, before.st_mtime_ns))
+after = os.stat(filename)
+print(json.dumps({'sameFile': (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                             == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns),
+                  'ctimeChanged': before.st_ctime_ns != after.st_ctime_ns}))
+`;
+
+function digest(encoded: Buffer): string {
+  return createHash('sha256').update(prefix).update(encoded).digest('hex');
+}
+
+function withDatabase<T>(file: string, read: (db: ReturnType<typeof createDatabase>['db']) => T): T {
+  const { db } = createDatabase(file, { readOnly: true, mustExist: true });
+  try { return read(db); } finally { db.close(); }
+}
+
+function graphRows(db: ReturnType<typeof createDatabase>['db']) {
+  return ['files', 'nodes', 'edges', 'unresolved_refs'].map(table => {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name)
+      .filter(column => !['modified_at', 'indexed_at', 'updated_at'].includes(column) &&
+        (column !== 'id' || table === 'nodes'));
+    return db.prepare(`SELECT ${columns.join(', ')} FROM ${table}`).all().map(row => JSON.stringify(row)).sort();
+  });
+}
+
+describe.runIf(process.platform === 'linux')('shared retirement publication', () => {
+  let temp = '';
+  let root: string;
+  let base: string;
+  let checkout: NonNullable<ReturnType<typeof sharedCheckout>>;
+
+  beforeAll(async () => {
+    temp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-retirement-publication-'));
+    root = path.join(temp, 'checkout');
+    const store = path.join(temp, 'store');
+    const config = path.join(temp, 'shared.json');
+    fs.mkdirSync(root);
+    vi.stubEnv('CODEGRAPH_SHARED_CONFIG', config);
+    vi.stubEnv('CODEGRAPH_SHARED_DIR', undefined);
+    vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+    fs.writeFileSync(config, JSON.stringify({ store, repositories: [{ repo, defaultBranch: 'main', sourceClone: root }] }));
+    fs.writeFileSync(path.join(root, 'stamp.ts'), stamp);
+    fs.writeFileSync(path.join(root, 'oversize.ts'), '');
+    fs.truncateSync(path.join(root, 'oversize.ts'), 5_000_000);
+    fs.writeFileSync(path.join(root, 'video.ts'), mpeg);
+    fs.writeFileSync(path.join(root, 'zeros.ts'), '/* first\0\0second */\nexport function zeroWitness() {}\n');
+    fs.writeFileSync(path.join(root, 'invalid.ts'), Buffer.concat([
+      Buffer.from('\ufeff/*'), Buffer.from([0x80]), Buffer.from('*/\nexport function invalidWitness() {}\n'),
+    ]));
+    fs.writeFileSync(path.join(root, 'split.ts'), Buffer.concat([splitPrefix, Buffer.from([0xf0, 0x9f]), splitTail]));
+    const sparse = fs.openSync(path.join(root, 'sparse.ts'), 'w');
+    try {
+      fs.writeSync(sparse, '/*');
+      fs.writeSync(sparse, sparseTail, 0, sparseTail.length, 8194);
+    } finally { fs.closeSync(sparse); }
+    fs.writeFileSync(path.join(root, 'utf16.ts'), Buffer.from('\ufeff/* UTF-16 */\n', 'utf16le'));
+    fs.writeFileSync(path.join(root, 'target.h'), 'class HeaderWitness { public: int method(); };\n');
+    fs.writeFileSync(path.join(root, 'flow.js'), '// @flow\nexport function flowWitness(x: number): number { return x; }\n');
+    fs.writeFileSync(path.join(root, 'pascal.inc'), '{$DEFINE RETIREMENT_WITNESS}\n');
+    fs.writeFileSync(path.join(root, 'codegraph.json'), '{"extensions":{".custom":"typescript"}}');
+    fs.writeFileSync(path.join(root, 'override.custom'), 'export const overrideWitness = "escaped\\0";\n');
+    fs.writeFileSync(path.join(root, 'target.ts'), 'export function retireTarget() { return 1; }\n');
+    fs.writeFileSync(path.join(root, 'target.test.ts'), 'import { retireTarget } from "./target";\nexport function retireTest() { return retireTarget(); }\n');
+    fs.writeFileSync(path.join(root, 'duplicate-a.ts'), 'export function retireDuplicate() { return 1; }\n');
+    fs.writeFileSync(path.join(root, 'duplicate-b.ts'), '\nexport function retireDuplicate() { return 2; }\n');
+    fs.symlinkSync('target.ts', path.join(root, 'alias.ts'));
+    git(root, ['init', '-q', '--initial-branch=main']);
+    git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
+    git(root, ['add', '.']);
+    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+    const { generation } = await buildBase(repo);
+    base = path.join(store, repo, 'bases', generation, 'codegraph.db');
+    const configured = sharedCheckout(root);
+    if (!configured) throw new Error('Missing shared retirement test fixture');
+    checkout = configured;
+  });
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+    if (temp) fs.rmSync(temp, { recursive: true, force: true });
+  });
+
+  function status() {
+    const opened = CodeGraph.openShared(checkout);
+    expect(opened.status.state).toBe('ready');
+    if (!opened.graph) throw new Error('Missing shared graph');
+    return opened;
+  }
+
+  function nativeStatus(authorized: string, preload?: string) {
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const request = JSON.stringify({ checkout: root, directory: '.codegraph', budgetMS: 30_000 });
+    const fd = fs.openSync(authorized, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      const result = spawnSync(process.execPath, [
+        ...WASM_RUNTIME_FLAGS, ...(preload ? ['--require', preload] : []), cli, 'retirement-verifier', '--native-root-fd', '3',
+      ], {
+        cwd: root, encoding: 'utf8', input: `${request}\n`, stdio: ['pipe', 'pipe', 'pipe', fd], timeout: 40_000,
+        env: { ...process.env, CODEGRAPH_TELEMETRY: '0' },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      return JSON.parse(result.stdout);
+    } finally { fs.closeSync(fd); }
+  }
+
+  it('serves the owner’s native retirement command using its inherited checkout directory', async () => {
+    await initShared(checkout);
+    expect(nativeStatus(temp)).toMatchObject({ contentCheck: 'unknown', mode: 'unknown' });
+    if (fs.statfsSync(root).type !== 0xef53) {
+      expect(nativeStatus(root)).toMatchObject({ contentCheck: 'unknown', mode: 'unknown' });
+      return;
+    }
+    const old = nativeStatus(root);
+    expect(old).toMatchObject({
+      ...match, mode: 'shared', state: 'ready', publicationRevision: expect.any(Number),
+    });
+    const { count } = withDatabase(base, db => db.prepare('SELECT COUNT(*) AS count FROM retirement_content').get());
+    expect(count).toBeGreaterThan(0);
+    expect(old.verificationStats).toEqual({ finalPathStats: count });
+    const target = path.join(root, 'target.ts');
+    const original = fs.readFileSync(target);
+    try {
+      fs.writeFileSync(target, original.toString().replace('return 1', 'return 2'));
+      expect(nativeStatus(root)).toMatchObject({
+        contentCheck: 'mismatch', mismatched: ['alias.ts', 'target.ts'], unreadable: [],
+        publicationRevision: old.publicationRevision,
+      });
+    } finally { fs.writeFileSync(target, original); }
+  }, 120_000);
+
+  it('refuses an oversized alias outside the checkout without opening its payload', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    expect(nativeStatus(root).contentCheck).toBe('match');
+    const local = path.join(root, 'oversize.ts');
+    const outside = path.join(temp, 'outside-oversize.ts');
+    const preload = path.join(temp, 'outside-oversize.cjs');
+    const attempts = path.join(temp, 'outside-oversize-opens.log');
+    fs.writeFileSync(outside, '');
+    fs.truncateSync(outside, fs.statSync(local).size);
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const open = fs.openSync;
+fs.openSync = (file, ...args) => {
+  if (file === ${JSON.stringify(outside)} || file === ${JSON.stringify(local)}) {
+    fs.appendFileSync(${JSON.stringify(attempts)}, 'opened\\n');
+    throw new Error('The oversized payload was opened');
+  }
+  return open(file, ...args);
+};
+`);
+    fs.renameSync(local, `${local}.held`);
+    try {
+      fs.symlinkSync(outside, local);
+      expect(nativeStatus(root, preload)).toMatchObject({ contentCheck: 'unknown', unreadable: ['oversize.ts'] });
+      expect(fs.existsSync(attempts)).toBe(false);
+    } finally {
+      fs.unlinkSync(local);
+      fs.renameSync(`${local}.held`, local);
+    }
+  }, 60_000);
+
+  it('rejects a same-size source edited after its lease closed and before a later read', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    const original = nativeStatus(root);
+    expect(original.contentCheck).toBe('match');
+    const subject = path.join(root, 'stamp.ts');
+    const later = path.join(root, 'zeros.ts');
+    const preload = path.join(temp, 'late-source-edit.cjs');
+    const receipt = path.join(temp, 'late-source-edit.json');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const subject = ${JSON.stringify(subject)};
+const later = ${JSON.stringify(later)};
+const close = fs.closeSync;
+let edit;
+let laterObserved = false;
+fs.closeSync = fd => {
+  let filename;
+  try { filename = fs.readlinkSync('/proc/self/fd/' + fd); } catch {}
+  close(fd);
+  if (filename === subject && !edit) {
+    edit = JSON.parse(execFileSync('python3', ['-c', ${JSON.stringify(editWithRestoredMtime)}, subject, '5000000', '5000001'],
+      { encoding: 'utf8', timeout: 5000 }));
+  } else if (edit && filename === later) {
+    laterObserved = true;
+  }
+};
+require('node:module').syncBuiltinESMExports();
+process.once('exit', () => fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ edit, laterObserved })));
+`);
+    try {
+      const result = nativeStatus(root, preload);
+      expect(JSON.parse(fs.readFileSync(receipt, 'utf8'))).toEqual({
+        edit: { sameFile: true, ctimeChanged: true }, laterObserved: true,
+      });
+      expect(nativeStatus(root)).toMatchObject({ contentCheck: 'mismatch', mismatched: ['stamp.ts'] });
+      expect(result).toMatchObject({
+        contentCheck: 'unknown', unreadable: ['stamp.ts'], verificationStats: original.verificationStats,
+      });
+    } finally {
+      fs.writeFileSync(subject, stamp);
+    }
+  }, 120_000);
+
+  it('returns unknown for a source whose ctime falls in the read timestamp tick', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    expect(nativeStatus(root).contentCheck).toBe('match');
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const sourceWitness = path.resolve(path.dirname(cli), '../shared/source-witness-linux.js');
+    const subject = path.join(root, 'stamp.ts');
+    const preload = path.join(temp, 'racy-source.cjs');
+    const receipt = path.join(temp, 'racy-source.log');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const native = require(${JSON.stringify(sourceWitness)});
+const observe = native.readWithSourceWitness;
+native.readWithSourceWitness = (fd, read) => {
+  const result = observe(fd, read);
+  if (result.witness && fs.readlinkSync('/proc/self/fd/' + fd) === ${JSON.stringify(subject)}) {
+    result.witness.startRealtimeNs = fs.fstatSync(fd, { bigint: true }).ctimeNs + 1n;
+    fs.appendFileSync(${JSON.stringify(receipt)}, 'qualified racy read\\n');
+  }
+  return result;
+};
+`);
+    const result = nativeStatus(root, preload);
+    expect(fs.readFileSync(receipt, 'utf8')).toBe('qualified racy read\n');
+    expect(result).toMatchObject({ contentCheck: 'unknown', unreadable: ['stamp.ts'] });
+    expect(nativeStatus(root).contentCheck).toBe('match');
+  }, 60_000);
+
+  it('sync detects a same-size source edit with its original mtime after the legacy index is absent', async () => {
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const run = (args: string[]) => spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, cli, ...args], {
+      cwd: root, encoding: 'utf8', timeout: 20_000, env: { ...process.env, CODEGRAPH_TELEMETRY: '0' },
+    });
+    await initShared(checkout);
+    expect(fs.existsSync(path.join(root, '.codegraph', 'codegraph.db'))).toBe(false);
+    const target = path.join(root, 'target.ts');
+    const original = fs.readFileSync(target);
+    const before = run(['query', 'retireTarget', '--json']);
+    expect(before.status, before.stderr).toBe(0);
+    expect(before.stdout).toContain('"name": "retireTarget"');
+    try {
+      const edited = execFileSync('python3', ['-c', editWithRestoredMtime, target, 'retireTarget', 'retireEdited'], { encoding: 'utf8' });
+      expect(JSON.parse(edited)).toEqual({ sameFile: true, ctimeChanged: true });
+      const synced = run(['sync']);
+      const current = run(['query', 'retireEdited', '--json']);
+      if (synced.status === 0) {
+        expect(current.status, current.stderr).toBe(0);
+        expect(current.stdout).toContain('"name": "retireEdited"');
+        const obsolete = run(['query', 'retireTarget', '--json']);
+        expect(obsolete.status, obsolete.stderr).toBe(0);
+        expect(obsolete.stdout).not.toContain('"name": "retireTarget"');
+        if (fs.statfsSync(root).type === 0xef53) {
+          const retired = nativeStatus(root);
+          expect(retired).toMatchObject({ contentCheck: 'unknown' });
+          expect(retired.differences).toBeGreaterThan(0);
+        }
+      } else {
+        expect(synced.status, synced.stderr + synced.stdout).toBe(1);
+        expect(run(['query', 'retireTarget', '--json'])).toMatchObject({ status: 1, stdout: '' });
+      }
+    } finally {
+      fs.writeFileSync(target, original);
+      await initShared(checkout, { force: true });
+    }
+  }, 90_000);
+
+  it.each([
+    ['target.h', 'cpp', 'c'],
+    ['flow.js', 'tsx', 'javascript'],
+    ['pascal.inc', 'pascal', 'php'],
+  ])('rejects the wrong language in %s with the captured config unchanged', async (file, correct, wrong) => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    expect(nativeStatus(root).contentCheck).toBe('match');
+    fs.chmodSync(base, 0o600);
+    const setLanguage = (language: string) => {
+      const { db } = createDatabase(base, { mustExist: true });
+      try { db.prepare('UPDATE files SET language = ? WHERE path = ?').run(language, file); }
+      finally { db.close(); }
+    };
+    try {
+      withDatabase(base, db => expect(db.prepare('SELECT language FROM files WHERE path = ?').get(file)).toEqual({ language: correct }));
+      setLanguage(wrong);
+      expect(nativeStatus(root).contentCheck).not.toBe('match');
+    } finally {
+      setLanguage(correct);
+      fs.chmodSync(base, 0o400);
+    }
+  }, 60_000);
+
+  it('extracts with the witnessed policy even when ignored codegraph.json changes mid-build', () => {
+    const source = path.join(temp, 'config-race-checkout');
+    const store = path.join(temp, 'config-race-store');
+    const donor = path.join(store, repo, 'source');
+    const configFile = path.join(donor, 'codegraph.json');
+    const sharedConfig = path.join(temp, 'config-race-shared.json');
+    const c = '{"extensions":{".h":"c"}}';
+    const cpp = '{"extensions":{".h":"cpp"}}';
+    fs.mkdirSync(source);
+    fs.writeFileSync(path.join(source, '.gitignore'), 'codegraph.json\n');
+    fs.writeFileSync(path.join(source, 'witness.h'), 'int witness(void);\n');
+    git(source, ['init', '-q', '--initial-branch=main']);
+    git(source, ['remote', 'add', 'origin', `https://${repo}.git`]);
+    git(source, ['add', '.']);
+    git(source, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Witness']);
+    fs.mkdirSync(path.dirname(donor), { recursive: true });
+    git(source, ['worktree', 'add', '--detach', donor, 'HEAD']);
+    fs.writeFileSync(configFile, c);
+    expect(git(donor, ['status', '--porcelain'])).toBe('');
+    fs.writeFileSync(sharedConfig, JSON.stringify({
+      store, repositories: [{ repo, defaultBranch: 'main', sourceClone: source }],
+    }));
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const preload = path.join(temp, 'config-race.cjs');
+    const reads = path.join(temp, 'config-race-reads');
+    const witnesses = path.resolve(path.dirname(cli), '../shared/witnesses.js');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const read = fs.readFileSync;
+fs.readFileSync = (input, ...args) => {
+  if (typeof input === 'number' && fs.readlinkSync('/proc/self/fd/' + input) === ${JSON.stringify(configFile)}) {
+    fs.appendFileSync(${JSON.stringify(reads)}, 'read\\n');
+  }
+  return read(input, ...args);
+};
+const witnesses = require(${JSON.stringify(witnesses)});
+const open = witnesses.openInputRecording;
+witnesses.openInputRecording = (...args) => {
+  const recording = open(...args);
+  if (!recording) return recording;
+  const record = recording.record;
+  recording.record = witness => {
+    record(witness);
+    if (witness.op.op === 'readText' && witness.op.path === 'codegraph.json' && witness.op.profile === 'detection') {
+      const file = ${JSON.stringify(configFile)};
+      const before = fs.statSync(file);
+      fs.writeFileSync(file, ${JSON.stringify(cpp)});
+      fs.utimesSync(file, before.atimeMs / 1000, before.mtimeMs / 1000 - 1);
+    }
+  };
+  return recording;
+};
+`);
+    const built = spawnSync(process.execPath, [
+      ...WASM_RUNTIME_FLAGS, '--require', preload, cli, 'base', 'build', '--repo', repo,
+    ], {
+      cwd: source, encoding: 'utf8', timeout: 60_000,
+      env: { ...process.env, CODEGRAPH_SHARED_CONFIG: sharedConfig, CODEGRAPH_TELEMETRY: '0' },
+    });
+    expect(built.status, built.stderr).toBe(0);
+    expect(fs.readFileSync(configFile, 'utf8')).toBe(cpp);
+    expect(fs.readFileSync(reads, 'utf8')).toBe('read\n');
+    const generation = fs.readFileSync(path.join(store, repo, 'newest'), 'utf8').trim();
+    const sealed = path.join(store, repo, 'bases', generation);
+    const manifest = JSON.parse(fs.readFileSync(path.join(sealed, 'manifest.json'), 'utf8'));
+    expect(manifest.resolutionInputs).toContainEqual({
+      op: { op: 'readText', path: 'codegraph.json', profile: 'detection' },
+      digest: createHash('sha256').update('text\0').update(c).digest('hex'),
+    });
+    withDatabase(path.join(sealed, 'codegraph.db'), db => {
+      expect(db.prepare("SELECT language FROM files WHERE path = 'witness.h'").get()).toEqual({ language: 'c' });
+    });
+  }, 120_000);
+
+  it('advances the sealed revision on publication and preserves the prior snapshot when stopped before rename', async () => {
+    const preload = path.join(temp, 'revision-witness.cjs');
+    const witness = path.join(temp, 'revisions.jsonl');
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (from.endsWith('/overlay.db') && /\\/overlay-[a-f0-9]{64}\\.db$/.test(to)) {
+    const db = new DatabaseSync(fs.realpathSync(from), { readOnly: true });
+    try {
+      const mode = db.prepare('PRAGMA journal_mode').get().journal_mode;
+      if (mode !== 'delete') throw new Error('The staging database was not sealed');
+      const row = db.prepare('SELECT value FROM project_metadata WHERE key = ?').get(${JSON.stringify(revisionKey)});
+      const owner = fs.readFileSync(path.join(path.dirname(to), '.shared-overlay-owner'), 'utf8');
+      const floor = JSON.parse(owner.slice(3)).publicationRevisionFloor;
+      fs.appendFileSync(${JSON.stringify(witness)}, JSON.stringify({ revision: Number(row?.value ?? 0), floor }) + '\\n');
+    } finally { db.close(); }
+    if (process.env.FIXTURE_STOP_BEFORE_RENAME === '1') process.kill(process.pid, 'SIGKILL');
+  }
+  rename(from, to);
+};`);
+    const run = (...args: string[]) => execFileSync(process.execPath, [...WASM_RUNTIME_FLAGS, '--require', preload, cli, ...args], {
+      cwd: root, encoding: 'utf8', timeout: 20_000, env: { ...process.env, CODEGRAPH_TELEMETRY: '0' },
+    });
+    run('index', root, '--force');
+    run('index', root, '--force');
+    const readPublication = () => {
+      const opened = status();
+      try {
+        return { generation: opened.status.generation, snapshot: opened.graph!.getRetirementSnapshot() };
+      } finally { opened.graph?.close(); }
+    };
+    const prior = readPublication();
+    const initialGeneration = path.basename(path.dirname(base));
+    const record = (publication: ReturnType<typeof readPublication>) =>
+      publication.snapshot?.records.find(row => row.path === 'target.ts');
+    const nextText = 'export function retirementSuccessor() { return 2; }\n';
+    const initialText = fs.readFileSync(path.join(root, 'target.ts'), 'utf8');
+    git(root, ['checkout', '-qb', 'replacement']);
+    try {
+      fs.writeFileSync(path.join(root, 'target.ts'), nextText);
+      git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qam', 'Replacement']);
+      const sharedConfig = process.env.CODEGRAPH_SHARED_CONFIG!;
+      const nextConfig = path.join(temp, 'replacement.json');
+      const nextStore = path.join(temp, 'replacement-store');
+      fs.writeFileSync(nextConfig, JSON.stringify({
+        store: nextStore, repositories: [{ repo, defaultBranch: 'replacement', sourceClone: root }],
+      }));
+      process.env.CODEGRAPH_SHARED_CONFIG = nextConfig;
+      let successor: string;
+      try { successor = (await buildBase(repo)).generation; }
+      finally { process.env.CODEGRAPH_SHARED_CONFIG = sharedConfig; }
+      const relative = path.join(repo, 'bases', successor);
+      fs.cpSync(path.join(nextStore, relative), path.join(checkout.store, relative), { recursive: true });
+
+      const args = ['init', '--yes', '--force', '--base', successor];
+      const stopped = spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, '--require', preload, cli, ...args], {
+        cwd: root, encoding: 'utf8', timeout: 20_000, env: {
+          ...process.env, CODEGRAPH_TELEMETRY: '0', FIXTURE_STOP_BEFORE_RENAME: '1',
+        },
+      });
+      expect(stopped.signal, stopped.stderr + stopped.stdout).toBe('SIGKILL');
+      expect(readPublication()).toEqual(prior);
+
+      run(...args);
+      const next = readPublication();
+      expect(next.generation).toBe(successor);
+      expect(record(next)).toMatchObject({ kind: 'text', value: digest(Buffer.from(`${nextText}\0\0`)) });
+      expect(prior.generation).toBe(initialGeneration);
+      expect(record(prior)).toMatchObject({ kind: 'text', value: digest(Buffer.from(`${initialText}\0\0`)) });
+      expect(next.snapshot?.publicationRevision).toBeGreaterThan(prior.snapshot!.publicationRevision);
+    } finally { git(root, ['checkout', '-q', 'main']); }
+    run('uninit', '--force');
+    run('init', '--yes', '--base', initialGeneration);
+    const publications: Array<{ revision: number; floor?: number }> =
+      fs.readFileSync(witness, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+    const staged = publications.map(({ revision }) => revision);
+    expect(staged).toHaveLength(5);
+    expect(staged[0]).toBeGreaterThan(0);
+    expect(staged[1]).toBe(prior.snapshot?.publicationRevision);
+    for (let i = 1; i < staged.length; i++) expect(staged[i]).toBeGreaterThan(staged[i - 1]!);
+    expect(publications.map(({ floor }) => floor)).toEqual(staged);
+    expect(readPublication()).toMatchObject({
+      generation: initialGeneration,
+      snapshot: { publicationRevision: staged[4], records: prior.snapshot!.records },
+    });
+  }, 120_000);
+
+  it('publishes distinct kinds for the stamp text, real oversize file, and MPEG exclusion', () => {
+    expect(Buffer.byteLength(stamp)).toBe(26);
+    withDatabase(base, db => {
+      const hash = db.prepare('SELECT content_hash FROM files WHERE path = ?');
+      expect(hash.get('stamp.ts')).toEqual(hash.get('oversize.ts'));
+      expect(hash.get('video.ts')).toBeUndefined();
+      const evidence = db.prepare('SELECT kind, value FROM retirement_content WHERE path = ?');
+      expect(evidence.get('stamp.ts')).toEqual({ kind: 'text', value: digest(Buffer.from(`${stamp}\0\0`)) });
+      expect(evidence.get('oversize.ts')).toEqual({ kind: 'oversize', value: stamp });
+      expect(evidence.get('video.ts')).toEqual({ kind: 'excluded', value: 'mpeg-ts' });
+      expect(evidence.get('zeros.ts')).toEqual({ kind: 'text', value: digest(Buffer.concat([
+        Buffer.from('/* first'), Buffer.from([0, 2]), Buffer.from('second */\nexport function zeroWitness() {}\n\0\0'),
+      ])) });
+      expect(evidence.get('invalid.ts')).toEqual({ kind: 'text', value: digest(Buffer.from(
+        '\ufeff/*\ufffd*/\nexport function invalidWitness() {}\n\0\0',
+      )) });
+      expect(evidence.get('sparse.ts')).toEqual({ kind: 'text', value: digest(Buffer.concat([
+        Buffer.from('/*'), Buffer.from([0, 128, 64]), sparseTail, Buffer.from([0, 0]),
+      ])) });
+      expect(evidence.get('split.ts')).toEqual({ kind: 'text', value: digest(Buffer.concat([
+        splitPrefix, Buffer.from('\ufffd'), Buffer.from([0, 1]), splitTail.subarray(1), Buffer.from([0, 0]),
+      ])) });
+    });
+  });
+
+  it('preserves matching decoded content and detects changed NUL position or raw MPEG class', async () => {
+    await initShared(checkout);
+    const opened = status();
+    const invalid = path.join(root, 'invalid.ts');
+    const zeros = path.join(root, 'zeros.ts');
+    const video = path.join(root, 'video.ts');
+    const originalInvalid = fs.readFileSync(invalid);
+    const originalZeros = fs.readFileSync(zeros);
+    try {
+      expect(verifyOverlayContent(opened.graph!)).toEqual(match);
+      const changedInvalid = Buffer.from(originalInvalid);
+      changedInvalid[changedInvalid.indexOf(0x80)] = 0x81;
+      fs.writeFileSync(invalid, changedInvalid);
+      expect(verifyOverlayContent(opened.graph!)).toEqual(match);
+      expect(fs.statSync(path.join(root, 'sparse.ts')).blocks * 512)
+        .toBeLessThan(fs.statSync(path.join(root, 'sparse.ts')).size);
+      fs.writeFileSync(path.join(root, 'sparse.ts'), Buffer.concat([Buffer.from('/*'), Buffer.alloc(8192), sparseTail]));
+      expect(fs.statSync(path.join(root, 'sparse.ts')).blocks * 512)
+        .toBeGreaterThanOrEqual(fs.statSync(path.join(root, 'sparse.ts')).size);
+      fs.writeFileSync(path.join(root, 'split.ts'), Buffer.concat([splitPrefix, Buffer.from([0xf1, 0x9f]), splitTail]));
+      expect(verifyOverlayContent(opened.graph!)).toEqual(match);
+      fs.unlinkSync(video);
+      expect(verifyOverlayContent(opened.graph!)).toEqual({ contentCheck: 'mismatch', mismatched: ['video.ts'], unreadable: [] });
+      fs.writeFileSync(zeros, '/* firsts\0\0econd */\nexport function zeroWitness() {}\n');
+      const changedMpeg = Buffer.from(mpeg);
+      changedMpeg[188] = 0x46;
+      fs.writeFileSync(video, changedMpeg);
+      expect(verifyOverlayContent(opened.graph!)).toEqual({
+        contentCheck: 'mismatch', mismatched: ['video.ts', 'zeros.ts'], unreadable: [],
+      });
+    } finally {
+      opened.graph?.close();
+      fs.writeFileSync(invalid, originalInvalid);
+      fs.writeFileSync(zeros, originalZeros);
+      fs.writeFileSync(path.join(root, 'split.ts'), Buffer.concat([splitPrefix, Buffer.from([0xf0, 0x9f]), splitTail]));
+      fs.writeFileSync(video, mpeg);
+    }
+  });
+
+  it('matches the graph and R2 CLI reads from an independent fresh index', async () => {
+    await initShared(checkout);
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const run = (standalone: boolean, args: string[]) => spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, cli, ...args], {
+      cwd: root, timeout: 20_000, env: {
+        ...process.env, CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1',
+        CODEGRAPH_SHARED_CONFIG: standalone ? '' : process.env.CODEGRAPH_SHARED_CONFIG,
+        CODEGRAPH_DIR: standalone ? '.codegraph-fresh' : '.codegraph',
+      },
+    });
+    const initialized = run(true, ['init', '--yes', '--local-only']);
+    expect(initialized.status, initialized.stderr.toString()).toBe(0);
+    const fresh = path.join(root, '.codegraph-fresh', 'codegraph.db');
+    const freshRows = withDatabase(fresh, graphRows);
+    expect(freshRows.map(rows => rows.length).slice(0, 3).every(n => n > 0)).toBe(true);
+    expect(withDatabase(base, graphRows)).toEqual(freshRows);
+    function compare(args: string[]) {
+      const label = args.join(' ');
+      const fresh = run(true, args);
+      const shared = run(false, args);
+      expect(fresh.status, label).toBe(0);
+      expect(fresh.stdout.length, label).toBeGreaterThan(0);
+      expect(shared.status, label).toBe(fresh.status);
+      expect(shared.stderr, label).toEqual(fresh.stderr);
+      expect(shared.stdout, label).toEqual(fresh.stdout);
+      return fresh.stdout.toString('utf8');
+    }
+    for (const args of [
+      ['files', '--format', 'flat'], ['files', '--json'], ['cycles', '--json'],
+      ['explore', 'retireTarget'], ['context', 'retireTarget'], ['context', 'retireTarget', '--format', 'json'],
+      ['node', 'retireTarget'], ['node', 'retireTarget', '--file', 'target.ts'],
+      ['node', '--file', 'target.ts', '--limit', '20'],
+      ['query', 'retireTarget'], ['callers', 'retireTarget'], ['callees', 'retireTest'], ['impact', 'retireTarget'],
+      ['callers', 'retireTarget', '--file', 'target.ts'], ['callees', 'retireTest', '--file', 'target.test.ts'],
+      ['impact', 'retireTarget', '--file', 'target.ts'], ['implementations', 'HeaderWitness', '--file', 'target.h'],
+    ]) compare(args);
+    expect(JSON.parse(compare(['query', 'retireTarget', '--json']))).toContainEqual(expect.objectContaining({
+      node: expect.objectContaining({ name: 'retireTarget', filePath: 'target.ts' }),
+    }));
+    expect(compare(['callers', 'retireTarget', '--file', 'target.ts', '--json'])).toContain('retireTest');
+    expect(compare(['callees', 'retireTest', '--file', 'target.test.ts', '--json'])).toContain('retireTarget');
+    expect(JSON.parse(compare(['impact', 'retireDuplicate', '--json']))).toMatchObject({
+      ambiguous: true,
+      targets: expect.arrayContaining([
+        expect.objectContaining({ filePath: 'duplicate-a.ts', startLine: 1 }),
+        expect.objectContaining({ filePath: 'duplicate-b.ts', startLine: 2 }),
+      ]),
+    });
+    expect(JSON.parse(compare(['affected', 'target.ts', '--json'])).affectedTests).toContain('target.test.ts');
+
+    const statusArgs = ['status', '--json'];
+    const freshStatus = run(true, statusArgs);
+    const sharedStatus = run(false, statusArgs);
+    expect(freshStatus.status, freshStatus.stderr.toString()).toBe(0);
+    expect(sharedStatus.status, sharedStatus.stderr.toString()).toBe(freshStatus.status);
+    expect(sharedStatus.stderr).toEqual(freshStatus.stderr);
+    const stableStatus = (value: Record<string, unknown>) => Object.fromEntries(Object.entries(value).filter(([key]) => ![
+      'projectPath', 'indexPath', 'lastIndexed', 'dbSizeBytes', 'walSizeBytes', 'journalMode',
+      'mode', 'repo', 'store', 'engine', 'generation', 'differences', 'state', 'publicationRevision',
+    ].includes(key)));
+    const sharedStatusJson = JSON.parse(sharedStatus.stdout.toString('utf8'));
+    expect(sharedStatusJson).toMatchObject({
+      mode: 'shared', repo, store: checkout.store, generation: path.basename(path.dirname(base)),
+      differences: 0, state: 'ready', publicationRevision: expect.any(Number),
+    });
+    expect(stableStatus(sharedStatusJson)).toEqual(stableStatus(JSON.parse(freshStatus.stdout.toString('utf8'))));
+  }, 120_000);
+
+  it('removes a stale overlay without writing its revision floor when refusal storage is full', async () => {
+    await initShared(checkout, { force: true });
+    const before = status();
+    const revision = before.status.publicationRevision!;
+    before.graph?.close();
+    const preload = path.join(temp, 'refusal-full.cjs');
+    const witness = path.join(temp, 'refusal-full.log');
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const adapterPath = path.resolve(path.dirname(cli), '../db/sqlite-adapter.js');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const witness = ${JSON.stringify(witness)};
+function full(step) {
+  fs.appendFileSync(witness, step + '\\n');
+  throw Object.assign(new Error('fixture ENOSPC: ' + step), { code: 'ENOSPC' });
+}
+const write = fs.writeFileSync;
+fs.writeFileSync = (file, ...args) => {
+  if (typeof file === 'string' && file.endsWith('.tmp')) {
+    if (file.includes('.db.refusal.')) full('marker');
+    if (file.includes('.shared-overlay-owner.')) full('owner');
+  }
+  return write(file, ...args);
+};
+const adapter = require(${JSON.stringify(adapterPath)});
+const create = adapter.createDatabase;
+adapter.createDatabase = (file, options) => {
+  const open = create(file, options);
+  if (options?.mustExist && !options.readOnly && file.includes('/overlay-')) {
+    const prepare = open.db.prepare.bind(open.db);
+    open.db.prepare = sql => sql.includes('ON CONFLICT(key) DO UPDATE SET value') ? full('sqlite') : prepare(sql);
+  }
+  return open;
+};
+`);
+    const source = path.join(root, 'zeros.ts');
+    const content = fs.readFileSync(source);
+    fs.appendFileSync(source, '// stale\n');
+    const run = (...args: string[]) => spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, ...args], {
+      cwd: root, encoding: 'utf8', timeout: 20_000, env: { ...process.env, CODEGRAPH_TELEMETRY: '0' },
+    });
+    try {
+      const refusal = run('--require', preload, cli, 'sync');
+      expect(refusal.status, refusal.stderr).toBe(1);
+      const failures = fs.readFileSync(witness, 'utf8').trimEnd().split('\n');
+      expect(failures).toContain('sqlite');
+      expect(failures).toContain('marker');
+      const query = run(cli, 'query', 'retireTarget', '--json');
+      expect({ status: query.status, stdout: query.stdout }, refusal.stderr).toEqual({ status: 1, stdout: '' });
+      expect(refusal.stderr).toContain('removed the overlay because the refusal could not be stored');
+      expect(failures).not.toContain('owner');
+    } finally {
+      fs.writeFileSync(source, content);
+    }
+    await initShared(checkout);
+    const rebuilt = status();
+    try { expect(rebuilt.status.publicationRevision).toBeGreaterThan(revision); }
+    finally { rebuilt.graph?.close(); }
+  });
+
+  it.each([false, true])('keeps an omitted excluded row unknown (changed base census=%s)', async changeCount => {
+    await initShared(checkout);
+    fs.chmodSync(base, 0o600);
+    const { db } = createDatabase(base, { mustExist: true });
+    const row = db.prepare('SELECT * FROM retirement_content WHERE path = ?').get('video.ts');
+    expect(row).toMatchObject({ kind: 'excluded' });
+    db.prepare('DELETE FROM retirement_content WHERE path = ?').run('video.ts');
+    const countKey = 'shared_retirement_content_count';
+    const count = db.prepare('SELECT value FROM project_metadata WHERE key = ?').get(countKey).value as string;
+    if (changeCount) db.prepare('UPDATE project_metadata SET value = ? WHERE key = ?').run(String(Number(count) - 1), countKey);
+    db.close();
+    fs.chmodSync(base, 0o400);
+    fs.unlinkSync(path.join(root, 'video.ts'));
+    const opened = status();
+    try {
+      expect(verifyOverlayContent(opened.graph!).contentCheck).toBe('unknown');
+    } finally {
+      opened.graph?.close();
+      fs.writeFileSync(path.join(root, 'video.ts'), mpeg);
+      fs.chmodSync(base, 0o600);
+      const { db } = createDatabase(base, { mustExist: true });
+      try {
+        db.prepare('INSERT INTO retirement_content VALUES (?, ?, ?, ?, ?)').run(row.path, row.kind, row.size, row.value, row.language);
+        db.prepare('UPDATE project_metadata SET value = ? WHERE key = ?').run(count, countKey);
+      } finally { db.close(); fs.chmodSync(base, 0o400); }
+    }
+  });
+
+  it('publishes the extracted text of a generated regular file with stat size zero', async () => {
+    const generated = '/proc/sys/kernel/ostype';
+    expect(fs.statSync(generated)).toMatchObject({ size: 0 });
+    expect(fs.readFileSync(generated, 'utf8')).toBe('Linux\n');
+    const source = path.join(temp, 'generated-checkout');
+    const config = path.join(temp, 'generated-shared.json');
+    const store = path.join(temp, 'generated-store');
+    fs.mkdirSync(source);
+    fs.symlinkSync(generated, path.join(source, 'generated.ts'));
+    git(source, ['init', '-q', '--initial-branch=main']);
+    git(source, ['remote', 'add', 'origin', `https://${repo}.git`]);
+    git(source, ['add', 'generated.ts']);
+    git(source, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Generated source']);
+    fs.writeFileSync(config, JSON.stringify({
+      store, repositories: [{ repo, defaultBranch: 'main', sourceClone: source }],
+    }));
+    const originalConfig = process.env.CODEGRAPH_SHARED_CONFIG!;
+    process.env.CODEGRAPH_SHARED_CONFIG = config;
+    try {
+      const { generation } = await buildBase(repo);
+      const built = path.join(store, repo, 'bases', generation, 'codegraph.db');
+      withDatabase(built, db => {
+        const row = db.prepare("SELECT kind, size, value FROM retirement_content WHERE path='generated.ts'").get();
+        expect(row).toEqual({ kind: 'text', size: 0, value: digest(Buffer.from('Linux\n\0\0')) });
+      });
+    } finally { process.env.CODEGRAPH_SHARED_CONFIG = originalConfig; }
+  }, 60_000);
+
+  it('keeps retirement proof unknown when a prior engine supplies no typed evidence', async () => {
+    await initShared(checkout);
+    fs.chmodSync(base, 0o600);
+    const { db } = createDatabase(base, { mustExist: true });
+    try { db.exec('DROP TABLE IF EXISTS retirement_content'); }
+    finally { db.close(); fs.chmodSync(base, 0o400); }
+    const opened = status();
+    try {
+      expect(opened.graph?.getFiles().some(file => file.path === 'zeros.ts')).toBe(true);
+      expect(verifyOverlayContent(opened.graph!).contentCheck).toBe('unknown');
+    } finally { opened.graph?.close(); }
+  });
+});

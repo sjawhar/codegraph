@@ -22,6 +22,7 @@
  * individual entries are warned-and-skipped (never fatal): an unparseable
  * project file must not break indexing.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Language } from './types';
@@ -121,6 +122,7 @@ interface CacheEntry {
  */
 const cache = new Map<string, CacheEntry>();
 const sealedConfigs = new Map<string, ParsedConfig>();
+const observedConfig = new AsyncLocalStorage<ReadonlyMap<string, ParsedConfig>>();
 
 /** Shared frozen empties so the no-config path allocates nothing. */
 const EMPTY_EXTENSIONS: Record<string, Language> = Object.freeze({});
@@ -376,6 +378,8 @@ function extractInclude(parsed: object, file: string): string[] {
  * read/parse) while a single config file is in force, shared across every field.
  */
 function loadParsedConfig(rootDir: string): ParsedConfig {
+  const observed = observedConfig.getStore()?.get(path.resolve(rootDir));
+  if (observed) return observed;
   if (sealedConfigs.size > 0) {
     const sealed = sealedConfigs.get(path.resolve(rootDir));
     if (sealed) return sealed;
@@ -397,6 +401,14 @@ function loadParsedConfig(rootDir: string): ParsedConfig {
   const config = parseConfig(file);
   cache.set(rootDir, { mtimeMs, config });
   return config;
+}
+
+/** Run with one captured project policy, including asynchronous extraction and resolution. */
+export function withObservedProjectConfig<T>(rootDir: string, raw: string | null, run: () => T): T {
+  const configs = new Map(observedConfig.getStore());
+  const root = path.resolve(rootDir);
+  configs.set(root, raw === null ? EMPTY_CONFIG : parseConfigText(raw, path.join(root, PROJECT_CONFIG_FILENAME)));
+  return observedConfig.run(configs, run);
 }
 
 /**

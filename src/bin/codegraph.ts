@@ -146,7 +146,9 @@ if (nodeMajor < MIN_NODE_MAJOR) {
 // memory: Zone`) on Node >= 22. No-op under the bundled launcher, which already
 // passes the flag. Must run before any grammar (in the parse worker, which
 // inherits this process's flags) is compiled. See ../extraction/wasm-runtime-flags.
-relaunchWithWasmRuntimeFlagsIfNeeded(__filename);
+// The native retirement command does not start extraction workers and must
+// preserve the launcher’s inherited authorization descriptor.
+if (process.argv[2] !== 'retirement-verifier') relaunchWithWasmRuntimeFlagsIfNeeded(__filename);
 
 // Last-resort fatal handlers: log a bounded line and exit non-zero. A fault
 // that reaches here escaped every boundary, so the process is in an undefined
@@ -462,7 +464,10 @@ class GraphReply {
     return this.wroteBytes;
   }
 
-  constructor(private readonly base?: { checkout: SharedCheckout; generation: string | null; status?: SharedIndex }) {}
+  constructor(
+    private readonly base?: { checkout: SharedCheckout; generation: string | null; status?: SharedIndex },
+    private readonly verifyView?: () => void,
+  ) {}
 
   get isShared(): boolean {
     return this.base !== undefined;
@@ -502,19 +507,21 @@ class GraphReply {
     else process.stdout.write(text);
   }
 
-  async release(): Promise<void> {
+  async release(persist = true): Promise<void> {
     if (!this.base) return;
     const { checkout, generation, status } = this.base;
     if (!generation) throw new Error('Shared reply has no base generation');
     // The store loads the SQLite reader. Leave it lazy for commands that need no graph.
     const { checkBaseForRelease, checkSharedReadForRelease } = await import('../shared/store');
-    const check = status
-      ? () => checkSharedReadForRelease(checkout, status)
-      : () => checkBaseForRelease(checkout, generation);
+    const check = () => {
+      if (status) checkSharedReadForRelease(checkout, status);
+      else checkBaseForRelease(checkout, generation);
+      this.verifyView?.();
+    };
     if (!this.output.length && !this.diagnostics.length) check();
     if (this.output.length) await this.releaseTo(1, process.stdout.isTTY, this.output, check);
     if (this.diagnostics.length) await this.releaseTo(2, process.stderr.isTTY, this.diagnostics, check);
-    allowCommandPersistence();
+    if (persist) allowCommandPersistence();
     for (const { filename, text } of this.sidecars) this.releaseSidecar(filename, text, check);
   }
 
@@ -3980,6 +3987,35 @@ program
   .description('Print the installed CodeGraph version (also: -v, --version)')
   .action(() => {
     console.log(packageJson.version);
+  });
+
+program
+  .command('retirement-verifier', { hidden: true })
+  .description('Verify shared index content on a launcher-authorized native mount')
+  .option('--native-root-fd <fd>', 'Open directory descriptor for the authorized checkout')
+  .action(async ({ nativeRootFd }: { nativeRootFd?: string }) => {
+    try {
+      const { RetirementSourcesChanged, runNativeRetirementVerifier } = await import('../shared/retirement-verifier');
+      const fd = nativeRootFd === undefined ? undefined : Number(nativeRootFd);
+      await runNativeRetirementVerifier(fd, async (result, base) => {
+        const replyBase = base && { checkout: base.checkout, status: base.status, generation: base.status.generation };
+        const reply = new GraphReply(replyBase, base?.verifyView);
+        reply.log(JSON.stringify(result));
+        try {
+          await reply.release(false);
+        } catch (err) {
+          if (!(err instanceof RetirementSourcesChanged) || reply.hasWritten) throw err;
+          const refused = new GraphReply(replyBase);
+          refused.log(JSON.stringify({ ...result, contentCheck: 'unknown', unreadable: err.unreadable,
+            verificationStats: { finalPathStats: err.pathStats },
+          }));
+          await refused.release(false);
+        }
+      });
+    } catch (err) {
+      console.error(`CodeGraph retirement verification: ${String(err)}`);
+      process.exitCode = 1;
+    }
   });
 
 // Parse and run

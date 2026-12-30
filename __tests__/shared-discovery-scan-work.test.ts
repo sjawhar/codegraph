@@ -34,6 +34,7 @@ async function fixture() {
   fs.mkdirSync(source);
   fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
   vi.stubEnv('XDG_CONFIG_HOME', config);
+  vi.stubEnv('CODEGRAPH_SHARED_CONFIG', path.join(config, 'codegraph', 'shared.json'));
   vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
   vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
   write(path.join(config, 'codegraph'), 'shared.json', JSON.stringify({
