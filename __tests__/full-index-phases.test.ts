@@ -1,12 +1,78 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { CodeGraph, type IndexOptions } from '../src';
 import { DatabaseConnection, getDatabasePath } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { ExtractionOrchestrator } from '../src/extraction';
 import { ReferenceResolver } from '../src/resolution';
+import { startSharedPhase } from '../src/shared/phases';
+import { startResolutionTrace } from '../src/shared/resolve-trace';
+
+it('records the phase start before completion is available', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codegraph-phase-start-'));
+  const trace = join(root, 'phases.jsonl');
+  vi.stubEnv('CODEGRAPH_TRACE_SHARED_PHASES', trace);
+  try {
+    const finish = startSharedPhase('resolve-and-link');
+    expect(existsSync(trace)).toBe(true);
+    const read = () => readFileSync(trace, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+    expect(read()).toEqual([{ phase: 'resolve-and-link', event: 'start', wallMs: 0, cpuMicros: 0 }]);
+    finish();
+    const [start, complete] = read();
+    expect(start.event).toBe('start');
+    expect(complete).toMatchObject({ phase: 'resolve-and-link', event: 'complete' });
+    expect(complete.wallMs).toBeGreaterThanOrEqual(0);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('leaves a partial resolver trace after a failed append even if later writes resume', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codegraph-resolve-append-'));
+  const trace = join(root, 'resolved-files');
+  const saved = join(root, 'partial');
+  vi.stubEnv('CODEGRAPH_TRACE_RESOLVE', trace);
+  const recorder = startResolutionTrace()!;
+  try {
+    recorder.visit('first.ts');
+    renameSync(trace, saved);
+    mkdirSync(trace);
+    recorder.visit('write-failed.ts');
+    rmSync(trace, { recursive: true });
+    renameSync(saved, trace);
+    recorder.visit('last.ts');
+    recorder.finish();
+    expect(readFileSync(trace, 'utf8')).toBe('first.ts\nlast.ts\n');
+  } finally {
+    recorder.close();
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('does not replace an active resolver trace with a second recorder', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codegraph-resolve-owner-'));
+  const trace = join(root, 'resolved-files');
+  vi.stubEnv('CODEGRAPH_TRACE_RESOLVE', trace);
+  const first = startResolutionTrace()!;
+  let second: ReturnType<typeof startResolutionTrace>;
+  try {
+    first.visit('named.ts');
+    second = startResolutionTrace();
+    second?.visit('other.ts');
+    first.finish();
+    expect(readFileSync(trace, 'utf8')).toBe('named.ts\n#complete 1\n');
+    expect(second).toBeUndefined();
+  } finally {
+    first.close();
+    second?.close();
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it('resolves previously extracted files without extracting them again', async () => {
   const root = mkdtempSync(join(tmpdir(), 'codegraph-full-phases-'));
