@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
+import { types } from 'node:util';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { ambientDeclarationFileIndex } from '../resolution/ambient-modules';
+import { LRUCache } from '../resolution/lru-cache';
 import { isPythonLookupProbe, observeResolutionView, type ObservePythonLookup, type ResolutionContext, type ResolvedRef, type UnresolvedRef } from '../resolution/types';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
@@ -11,6 +13,12 @@ const VERSION = 7;
 export const FRAMEWORK_NOOP_VERSION = 1;
 const MAX_REF_PROBES = 256;
 const MAX_MEMO = 65_536;
+const MAX_PRIMITIVE_DIGESTS = 256;
+const MAX_PRIMITIVE_TEXT_LENGTH = 512;
+const MAX_GRAPH_DIGEST_BUCKETS = 4096;
+const MAX_GRAPH_DIGEST_BYTES = 64 * 1024 * 1024;
+const MAX_GRAPH_SNAPSHOT_DEPTH = 32;
+const SNAPSHOT_VALUE_BYTES = 32;
 
 const CONTEXT_PROBES: Readonly<Record<string, true>> = {
   getNodesInFile: true, getNodesInFileNamed: true, getNodesByName: true, getNodesByLowerName: true,
@@ -57,12 +65,142 @@ function refKey(ref: UnresolvedRef, candidates: readonly string[] | undefined): 
   return JSON.stringify([ref.filePath, ref.language, ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column, candidates ?? null]);
 }
 
+function normalizeProbeEntry(key: string, entry: unknown): unknown {
+  return key === 'updatedAt' ? undefined : entry;
+}
+
 function fingerprint(value: unknown): string {
-  const text = JSON.stringify(value, (key, entry) => key === 'updatedAt' ? undefined : entry);
+  const text = JSON.stringify(value, normalizeProbeEntry);
   return createHash('sha256').update(text ?? 'undefined').digest('hex');
 }
 
 export { fingerprint as fingerprintReferenceProbe };
+
+type PlainScalar = null | undefined | boolean | number | string;
+type GraphSnapshot = PlainScalar
+  | GraphSnapshot[]
+  | { readonly keys: readonly string[]; readonly values: readonly GraphSnapshot[] };
+interface GraphDigest {
+  snapshot: GraphSnapshot;
+  digest: string;
+  estimatedBytes: number;
+}
+type GraphDigestBucket = readonly [GraphDigest, GraphDigest?];
+interface SnapshotBudget {
+  remainingBytes: number;
+}
+const NOT_PLAIN = Symbol('not a plain graph answer');
+
+function graphProbe(method: string): boolean {
+  if (method.startsWith('base:')) method = method.slice(5);
+  // nodesAroundLine first reads the ordered getNodesInFile answer.
+  return method === 'getNodesInFile' || method === 'getNodesByQualifiedName' ||
+    method === 'getNodeById' || method === 'nodeById';
+}
+
+function plainGraphObject(value: object): boolean {
+  if (types.isProxy(value) || types.isBoxedPrimitive(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return (Array.isArray(value) ? prototype === Array.prototype : prototype === Object.prototype || prototype === null)
+    && !('toJSON' in value);
+}
+
+function dataProperty(value: object, key: string | number): unknown {
+  const property = Object.getOwnPropertyDescriptor(value, key);
+  return property && Object.hasOwn(property, 'value') ? property.value : NOT_PLAIN;
+}
+
+function plainScalar(value: unknown): value is PlainScalar {
+  return value === null || value === undefined || typeof value === 'boolean' ||
+    typeof value === 'number' || typeof value === 'string';
+}
+
+function graphProperty(value: object, key: string): unknown {
+  const entry = dataProperty(value, key);
+  const normalized = normalizeProbeEntry(key, entry);
+  // JSON can call toJSON on an updatedAt value before the replacer drops it.
+  if (normalized === undefined && !plainScalar(entry)) return NOT_PLAIN;
+  return normalized;
+}
+
+function graphNodeHint(value: unknown): string {
+  if (value === null || typeof value !== 'object' || types.isProxy(value)) return '';
+  const id = dataProperty(value, 'id');
+  return typeof id === 'string' ? id.slice(0, 256) : '';
+}
+
+function graphAnswerHint(value: object): string {
+  if (!Array.isArray(value)) return `node:${graphNodeHint(value)}`;
+  if (value.length === 0) return 'list:0';
+  return `list:${value.length}:${graphNodeHint(dataProperty(value, 0))}:${graphNodeHint(dataProperty(value, value.length - 1))}`;
+}
+
+// Copy the ordered data without invoking accessors or serialization hooks.
+// Charge estimated storage for the copied structure and retained strings.
+function snapshotGraphAnswer(value: unknown, budget: SnapshotBudget, depth = 0): GraphSnapshot | typeof NOT_PLAIN {
+  budget.remainingBytes -= SNAPSHOT_VALUE_BYTES + (typeof value === 'string' ? 2 * value.length : 0);
+  if (budget.remainingBytes < 0) return NOT_PLAIN;
+  if (value === null || typeof value !== 'object') return plainScalar(value) ? value : NOT_PLAIN;
+  if (depth >= MAX_GRAPH_SNAPSHOT_DEPTH || !plainGraphObject(value)) return NOT_PLAIN;
+  const keys = Array.isArray(value) ? undefined : Object.keys(value);
+  const length = keys?.length ?? (value as unknown[]).length;
+  const values: GraphSnapshot[] = [];
+  for (let i = 0; i < length; i++) {
+    const key = keys?.[i];
+    const entry = key === undefined ? dataProperty(value, i) ?? null : graphProperty(value, key);
+    if (key !== undefined) {
+      if (entry === undefined) continue;
+      budget.remainingBytes -= 2 * key.length;
+      keys![values.length] = key;
+    }
+    const snapshot = snapshotGraphAnswer(entry, budget, depth + 1);
+    if (snapshot === NOT_PLAIN) return NOT_PLAIN;
+    values.push(snapshot);
+  }
+  if (!keys) return values;
+  keys.length = values.length;
+  return { keys, values };
+}
+
+function matchesGraphSnapshot(value: unknown, snapshot: GraphSnapshot): boolean {
+  if (Object.is(value, snapshot)) return true;
+  if (value === null || snapshot === null || typeof value !== 'object' || typeof snapshot !== 'object' ||
+      !plainGraphObject(value)) return false;
+  if (Array.isArray(snapshot)) {
+    if (!Array.isArray(value) || value.length !== snapshot.length) return false;
+    for (let i = 0; i < value.length; i++) {
+      if (!matchesGraphSnapshot(dataProperty(value, i) ?? null, snapshot[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(value)) return false;
+  let at = 0;
+  for (const key of Object.keys(value)) {
+    const entry = graphProperty(value, key);
+    if (entry === undefined) continue;
+    if (key !== snapshot.keys[at] || !matchesGraphSnapshot(entry, snapshot.values[at])) return false;
+    at++;
+  }
+  return at === snapshot.keys.length;
+}
+
+function frozenProbeArray(value: readonly unknown[]): boolean {
+  if (!plainGraphObject(value) || !Object.isFrozen(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    const entry = dataProperty(value, i);
+    if (entry === null || typeof entry !== 'object') {
+      if (!plainScalar(entry)) return false;
+      continue;
+    }
+    if (!plainGraphObject(entry) || Array.isArray(entry) || !Object.isFrozen(entry)) {
+      return false;
+    }
+    for (const key of Object.keys(entry)) {
+      if (!plainScalar(dataProperty(entry, key))) return false;
+    }
+  }
+  return true;
+}
 
 export class ReferenceWitnesses {
   readonly stats: ReferenceReuseStats = { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 };
@@ -71,6 +209,12 @@ export class ReferenceWitnesses {
   private readonly memo = new Map<string, string>();
   private readonly textDigests = new Map<string, { answer: string; digest: string }>();
   private readonly immutableDigests = new WeakMap<readonly unknown[], string>();
+  private readonly primitiveDigests = new Map<PlainScalar, string>();
+  private readonly uncacheableGraphAnswers = new WeakSet<object>();
+  private readonly graphDigests = new LRUCache<string, GraphDigestBucket>(MAX_GRAPH_DIGEST_BUCKETS, {
+    max: MAX_GRAPH_DIGEST_BYTES,
+    measure: ([recent, older]) => recent.estimatedBytes + (older?.estimatedBytes ?? 0),
+  });
   private readonly rows: Array<[key: string, outcome: string, probes: string, groupOrdinal?: number]> = [];
   private readonly put?: SqliteStatement;
   private readonly putGroupOccurrence?: SqliteStatement;
@@ -139,14 +283,52 @@ export class ReferenceWitnesses {
   }
 
   private digestAnswer(method: string, answer: unknown): string {
+    if (plainScalar(answer) && (typeof answer !== 'string' || answer.length <= MAX_PRIMITIVE_TEXT_LENGTH)) {
+      const saved = this.primitiveDigests.get(answer);
+      if (saved !== undefined) return saved;
+      const digest = fingerprint(answer);
+      if (this.primitiveDigests.size >= MAX_PRIMITIVE_DIGESTS) this.primitiveDigests.clear();
+      this.primitiveDigests.set(answer, digest);
+      return digest;
+    }
+    if (answer !== null && typeof answer === 'object' && graphProbe(method) && !types.isProxy(answer)) {
+      return this.digestGraphAnswer(answer);
+    }
     if ((method !== 'getFileLines' && method !== 'getImportMappings' && method !== 'getReExports') ||
       !Array.isArray(answer)) return fingerprint(answer);
-    const immutable = Object.isFrozen(answer);
-    const saved = immutable ? this.immutableDigests.get(answer) : undefined;
+    const standardPrototypes = !('toJSON' in Object.prototype) && !('toJSON' in Array.prototype);
+    const saved = standardPrototypes ? this.immutableDigests.get(answer) : undefined;
     if (saved !== undefined) return saved;
+    const immutable = standardPrototypes && frozenProbeArray(answer);
     const digest = fingerprint(answer);
     if (method === 'getFileLines') this.stats.lineInputsDigested++;
     if (immutable) this.immutableDigests.set(answer, digest);
+    return digest;
+  }
+
+  private digestGraphAnswer(answer: object): string {
+    if (this.uncacheableGraphAnswers.has(answer)) return fingerprint(answer);
+    const key = graphAnswerHint(answer);
+    // The hint only selects candidates. Sharing a key never proves equality.
+    const candidates = this.graphDigests.get(key);
+    const recent = candidates?.[0];
+    if (recent && matchesGraphSnapshot(answer, recent.snapshot)) return recent.digest;
+    const older = candidates?.[1];
+    if (older && matchesGraphSnapshot(answer, older.snapshot)) {
+      this.graphDigests.set(key, [older, recent]);
+      return older.digest;
+    }
+    const budget = { remainingBytes: MAX_GRAPH_DIGEST_BYTES };
+    const snapshot = snapshotGraphAnswer(answer, budget);
+    const digest = fingerprint(answer);
+    if (snapshot === NOT_PLAIN) {
+      this.uncacheableGraphAnswers.add(answer);
+    } else {
+      const estimatedBytes = MAX_GRAPH_DIGEST_BYTES - budget.remainingBytes;
+      const saved = { snapshot, digest, estimatedBytes };
+      this.graphDigests.set(key, recent && estimatedBytes + recent.estimatedBytes <= MAX_GRAPH_DIGEST_BYTES
+        ? [saved, recent] : [saved]);
+    }
     return digest;
   }
 
@@ -160,7 +342,7 @@ export class ReferenceWitnesses {
     if (!current?.complete) return;
     const key = JSON.stringify([method, args]);
     let digest: string;
-    if (typeof answer === 'string') {
+    if (typeof answer === 'string' && answer.length > MAX_PRIMITIVE_TEXT_LENGTH) {
       const prior = this.textDigests.get(key);
       if (prior?.answer === answer) {
         digest = prior.digest;

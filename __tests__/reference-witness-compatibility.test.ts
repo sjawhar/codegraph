@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { DatabaseConnection } from '../src/db';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
@@ -10,8 +11,9 @@ import { ReferenceResolver } from '../src/resolution';
 import { isInModuleBlock } from '../src/resolution/ambient-modules';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
 import { isGoLocallyBound } from '../src/resolution/name-matcher';
+import { nodesAroundLine } from '../src/resolution/nodes-around';
 import type { ResolutionResult, UnresolvedRef } from '../src/resolution/types';
-import type { UnresolvedReference } from '../src/types';
+import type { Node, UnresolvedReference } from '../src/types';
 import { attachImmutableBase } from '../src/shared/attachment';
 import { ReplayDependencyOutcomes } from '../src/shared/replay-dependency-outcomes';
 import { seekChangedReferenceDependencies } from '../src/shared/replay-dependency-selection';
@@ -19,7 +21,7 @@ import { replayExtractionSelection } from '../src/shared/replay-extraction';
 import { createReplayWork } from '../src/shared/replay-facts';
 import { ReplayGroupAdmission } from '../src/shared/replay-reference-groups';
 import { seedReplay } from '../src/shared/replay-sparse';
-import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
+import { fingerprintReferenceProbe, ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 
 const ref: UnresolvedRef = { fromNodeId: 'caller', referenceName: 'target', referenceKind: 'calls',
@@ -84,6 +86,173 @@ it('digests a file-lines snapshot once and digests the next snapshot after sourc
   resolver.clearCaches();
   useLines({ ...ref, column: 4 }, 'target(1);');
   expect(recorder.stats.lineInputsDigested).toBe(2);
+});
+
+function witnessNode(id: string) {
+  const objectMembers = { names: 'member', lines: '2', updatedAt: 2 };
+  return {
+    id, kind: 'function', name: 'witnessTarget', qualifiedName: 'Scope::witnessTarget',
+    filePath: ref.filePath, language: 'typescript', startLine: 1, endLine: 3,
+    startColumn: 0, endColumn: 15, updatedAt: 1, docstring: undefined,
+    objectMembers,
+  } satisfies Node;
+}
+
+function countWitnessAnswerSerializations(run: () => void): { graph: number; primitive: number } {
+  const stringify = vi.spyOn(JSON, 'stringify');
+  try {
+    run();
+    return {
+      graph: stringify.mock.results.filter(({ value }) =>
+        typeof value === 'string' && value.includes('"name":"witnessTarget"')).length,
+      primitive: stringify.mock.calls.filter(([value, replacer]) =>
+        value === false && typeof replacer === 'function').length,
+    };
+  } finally {
+    stringify.mockRestore();
+  }
+}
+
+it('serializes interleaved equal witness answers once across probe keys in capture and reuse', () => {
+  const recorder = new ReferenceWitnesses(base, 'capture', 2);
+  const context = new ReferenceResolver(root, new QueryBuilder(base)).getResolutionContext();
+  const first = witnessNode('alpha');
+  const last = witnessNode('beta');
+  const nodes = [first, witnessNode('middle'), last];
+  const alternative = [first, witnessNode('differentMiddle'), last];
+  context.getNodeById = () => first;
+  context.getNodesInFile = () => nodes;
+  context.getNodesByQualifiedName = (name) => (name === 'Other::witnessTarget' ? alternative : nodes).map(node => {
+    const objectMembers = { ...node.objectMembers, updatedAt: 99 };
+    const copy: Node = { ...node, updatedAt: 99, objectMembers };
+    delete copy.docstring;
+    return copy;
+  });
+
+  const captureCount = countWitnessAnswerSerializations(() => {
+    for (const at of [ref, { ...ref, column: 2 }]) {
+      recorder.capture(at, undefined, context, () => undefined, (view, unfiltered) => {
+        view.getNodeById?.(first.id);
+        unfiltered.getNodeById?.(first.id);
+        view.getNodesByQualifiedName(first.qualifiedName);
+        view.getNodesByQualifiedName('Other::witnessTarget');
+        view.getNodesByQualifiedName('Alias::witnessTarget');
+        nodesAroundLine(view, at.filePath, at.line);
+        recorder.observe('knownName', ['absent'], false);
+        recorder.observe('knownName', ['alsoAbsent'], false);
+        return { result: null };
+      }, undefined, context);
+    }
+  });
+  recorder.flush();
+  expect(base.prepare('SELECT count(*) AS n FROM reference_witness').get()?.n).toBe(2);
+  base.close();
+  attachImmutableBase(stage, path.join(root, 'base.db'));
+
+  const reuser = new ReferenceWitnesses(stage, 'reuse', 2);
+  const reads: Array<[string, unknown]> = [];
+  const reuseCount = countWitnessAnswerSerializations(() => {
+    expect(reuser.reuse(ref, undefined, (method, [arg]) => {
+      reads.push([method, arg]);
+      switch (method) {
+        case 'getNodeById':
+        case 'base:getNodeById': return context.getNodeById?.(String(arg));
+        case 'getNodesByQualifiedName': return context.getNodesByQualifiedName(String(arg));
+        case 'getNodesInFile': return context.getNodesInFile(String(arg));
+        case 'knownName': return false;
+        default: throw new Error(`Unexpected witness method: ${method}`);
+      }
+    })).toEqual({ result: null, nameTail: undefined });
+  });
+  expect(reads).toEqual([
+    ['getNodeById', 'alpha'],
+    ['base:getNodeById', 'alpha'],
+    ['getNodesByQualifiedName', 'Scope::witnessTarget'],
+    ['getNodesByQualifiedName', 'Other::witnessTarget'],
+    ['getNodesByQualifiedName', 'Alias::witnessTarget'],
+    ['getNodesInFile', ref.filePath],
+    ['knownName', 'absent'],
+    ['knownName', 'alsoAbsent'],
+  ]);
+  expect(captureCount).toEqual({ graph: 3, primitive: 1 });
+  expect(reuseCount).toEqual({ graph: 3, primitive: 1 });
+});
+
+it('records the exact graph witness digest after nested mutation or reordering', () => {
+  const recorder = new ReferenceWitnesses(base, 'capture', 2);
+  const context = new ReferenceResolver(root, new QueryBuilder(base)).getResolutionContext();
+  const alpha = witnessNode('alpha');
+  const nodes = [alpha, { ...alpha, id: 'beta', objectMembers: { ...alpha.objectMembers } }];
+  context.getNodesByQualifiedName = () => nodes;
+  const expected: Array<[string, string][]> = [];
+  const capture = () => {
+    recorder.capture({ ...ref, column: expected.length }, undefined, context, () => undefined, (view) => {
+      view.getNodesByQualifiedName(alpha.qualifiedName);
+      return { result: null };
+    });
+    expected.push([['["getNodesByQualifiedName",["Scope::witnessTarget"]]', fingerprintReferenceProbe(nodes)]]);
+  };
+
+  capture();
+  alpha.objectMembers.updatedAt++;
+  capture();
+  alpha.objectMembers.names = 'newMember';
+  capture();
+  alpha.objectMembers = { lines: '2', names: 'newMember', updatedAt: 3 };
+  capture();
+  nodes.reverse();
+  capture();
+  recorder.flush();
+
+  expect(expected[1]).toEqual(expected[0]);
+  expect(new Set(expected.map(row => row[0]![1])).size).toBe(4);
+  const stored = base.prepare("SELECT probes FROM reference_witness ORDER BY json_extract(key, '$[6]')").all();
+  expect(stored.map(row => JSON.parse(String(row.probes)))).toEqual(expected);
+
+  base.close();
+  attachImmutableBase(stage, path.join(root, 'base.db'));
+  const reuser = new ReferenceWitnesses(stage, 'reuse', 2);
+  expect(reuser.reuse({ ...ref, column: 4 }, undefined, () => nodes)?.result).toBeNull();
+  nodes.reverse();
+  reuser.beginBatch();
+  expect(reuser.reuse({ ...ref, column: 4 }, undefined, () => nodes)).toBeUndefined();
+  expect(reuser.reuse({ ...ref, column: 3 }, undefined, () => nodes)?.result).toBeNull();
+});
+
+it('uses the original witness serializer for accessors, boxed values and mutations inside frozen lists', () => {
+  const recorder = new ReferenceWitnesses(base, 'capture', 2);
+  const context = new ReferenceResolver(root, new QueryBuilder(base)).getResolutionContext();
+  const expected: Array<[string, string][]> = [];
+  const capture = (method: string, answer: unknown, text: string) => {
+    const args = ['alpha'];
+    recorder.capture({ ...ref, column: expected.length }, undefined, context, () => undefined, () => {
+      recorder.observe(method, args, answer);
+      return { result: null };
+    });
+    expected.push([[JSON.stringify([method, args]), createHash('sha256').update(text).digest('hex')]]);
+  };
+
+  let reads = 0;
+  let timestampReads = 0;
+  const getter = { get id() { return `alpha${++reads}`; } };
+  const boxed = Object.assign(Object.setPrototypeOf(Object(true), Object.prototype), { id: 'alpha' });
+  capture('getNodeById', { id: 'alpha' }, '{"id":"alpha"}');
+  capture('getNodeById', boxed, 'true');
+  capture('getNodeById', getter, '{"id":"alpha1"}');
+  capture('getNodeById', getter, '{"id":"alpha2"}');
+  const updatedAt = { toJSON() { return ++timestampReads; } };
+  capture('getNodeById', { id: 'alpha', updatedAt }, '{"id":"alpha"}');
+  const mapping = { source: { path: 'old' } };
+  const mappings = Object.freeze([Object.freeze(mapping)]);
+  capture('getImportMappings', mappings, '[{"source":{"path":"old"}}]');
+  mapping.source.path = 'new';
+  capture('getImportMappings', mappings, '[{"source":{"path":"new"}}]');
+  recorder.flush();
+
+  expect(reads).toBe(2);
+  expect(timestampReads).toBe(1);
+  const stored = base.prepare("SELECT probes FROM reference_witness ORDER BY json_extract(key, '$[6]')").all();
+  expect(stored.map(row => JSON.parse(String(row.probes)))).toEqual(expected);
 });
 
 it('scans ambient declarations once while preserving each occurrence’s dependencies', () => {

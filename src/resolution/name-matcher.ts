@@ -16222,6 +16222,53 @@ const LOCAL_BINDING_SITES_KEEP = 16;
 const VAR_DECL_SITE = /\b(?:const|let|var)\s/g;
 const FN_DECL_SITE = /\b(?:function|class)\s/g;
 
+interface WitnessedJsSource {
+  text: string | null;
+  localBindings?: LocalBindingSites;
+  localNames?: Map<string, boolean>;
+  awaited?: AwaitedFile | null;
+  scope?: JsScopeFile | null;
+  objectSyntax?: JsFileSyntax;
+  selectors?: Set<string>;
+}
+
+interface WitnessedJsFile {
+  source?: WitnessedJsSource;
+  reader?: JsReaderScan;
+  lines?: readonly string[] | null;
+}
+
+const WITNESSED_JS_FILES = new WeakMap<ResolutionContext, Map<string, WitnessedJsFile>>();
+
+// The observer still performs every read. A separate, bounded cache behind it
+// shares only computations on the returned source, outside the exact working set.
+function witnessedJsFile(filePath: string, context: ResolutionContext): WitnessedJsFile | undefined {
+  const owner = witnessedResolutionViewOwner(context);
+  if (!owner) return undefined;
+  let files = WITNESSED_JS_FILES.get(owner);
+  if (!files) WITNESSED_JS_FILES.set(owner, (files = new Map()));
+  let file = files.get(filePath);
+  if (!file) {
+    if (files.size >= 16) files.delete(files.keys().next().value!);
+    files.set(filePath, (file = {}));
+  }
+  return file;
+}
+
+function witnessedJsSource(filePath: string, context: ResolutionContext, text: string | null): WitnessedJsSource | undefined {
+  const file = witnessedJsFile(filePath, context);
+  if (!file) return undefined;
+  if (file.source?.text !== text) file.source = { text };
+  return file.source;
+}
+
+function readLocalBindingSites(source: string): LocalBindingSites {
+  const offsets = (re: RegExp): number[] => Array.from(source.matchAll(re), (m) => m.index!);
+  const arrows: number[] = [];
+  for (let a = source.indexOf('=>'); a !== -1; a = source.indexOf('=>', a + 2)) arrows.push(a);
+  return { varDecls: offsets(VAR_DECL_SITE), fnDecls: offsets(FN_DECL_SITE), arrows };
+}
+
 function localBindingSites(filePath: string, source: string, context: ResolutionContext): LocalBindingSites {
   let cache = LOCAL_BINDING_SITES.get(context);
   if (!cache) {
@@ -16230,10 +16277,7 @@ function localBindingSites(filePath: string, source: string, context: Resolution
   }
   let sites = cache.get(filePath);
   if (!sites) {
-    const offsets = (re: RegExp): number[] => Array.from(source.matchAll(re), (m) => m.index!);
-    const arrows: number[] = [];
-    for (let a = source.indexOf('=>'); a !== -1; a = source.indexOf('=>', a + 2)) arrows.push(a);
-    sites = { varDecls: offsets(VAR_DECL_SITE), fnDecls: offsets(FN_DECL_SITE), arrows };
+    sites = readLocalBindingSites(source);
     if (cache.size >= LOCAL_BINDING_SITES_KEEP) cache.delete(cache.keys().next().value!);
     cache.set(filePath, sites);
   }
@@ -16324,10 +16368,19 @@ function isLocallyBoundJsName(name: string, filePath: string, context: Resolutio
   const key = filePath + '\0' + name;
   const hit = memo.get(key);
   if (hit !== undefined) return hit;
-  const source = context.readFile(filePath) ?? '';
-  const bound = JS_BINDING_NAME.test(name)
-    ? bindsAtSites(source, name, localBindingSites(filePath, source, context))
-    : bindsAnywhere(source, name);
+  const input = context.readFile(filePath);
+  const source = input ?? '';
+  const shared = witnessedJsSource(filePath, context, input);
+  const names = shared && (shared.localNames ??= new Map());
+  let bound = names?.get(name);
+  if (bound === undefined) {
+    bound = JS_BINDING_NAME.test(name)
+      ? bindsAtSites(source, name, shared
+        ? shared.localBindings ??= readLocalBindingSites(source)
+        : localBindingSites(filePath, source, context))
+      : bindsAnywhere(source, name);
+    names?.set(name, bound);
+  }
   memo.set(key, bound);
   return bound;
 }
@@ -18286,12 +18339,16 @@ function positionWithin(line: number, column: number, n: Node): boolean {
  * the last few files' are kept: no file is read twice in a row, and a large
  * project's files are never all held at once (#2334).
  */
-interface JsFileScan {
+interface JsFileSyntax {
   source: string | null;
   code?: string | null;
   blocks?: JsBlockIndex | null;
   bindings?: Map<string, Array<[number, number]>>;
   destructured?: Map<string, Set<string>>;
+}
+
+interface JsFileScan {
+  syntax: JsFileSyntax;
   /** Per object-literal holder, the `{…}` blocks of its own text (see blockBelowLiteral). */
   holderBlocks?: Map<string, JsBlockIndex | null>;
 }
@@ -18306,15 +18363,17 @@ function jsFileScan(filePath: string, context: ResolutionContext): JsFileScan {
   if (scan) {
     files.delete(filePath); // re-added below: the most recently read goes last
   } else {
-    const source = context.readFile(filePath);
-    scan = { source: typeof source === 'string' ? source : null };
+    const input = context.readFile(filePath);
+    const source = typeof input === 'string' ? input : null;
+    const shared = witnessedJsSource(filePath, context, source);
+    scan = { syntax: shared ? shared.objectSyntax ??= { source } : { source } };
     if (files.size >= JS_FILE_SCANS_KEEP) files.delete(files.keys().next().value!);
   }
   files.set(filePath, scan);
   return scan;
 }
 
-function scannedCode(scan: JsFileScan): string | null {
+function scannedCode(scan: JsFileSyntax): string | null {
   if (scan.code === undefined) {
     scan.code = scan.source === null ? null : blankStringContents(stripCommentsForRegex(scan.source, 'typescript'));
   }
@@ -18323,7 +18382,7 @@ function scannedCode(scan: JsFileScan): string | null {
 
 /** A JS/TS file's source with comments and string contents blanked, offsets kept. */
 function maskedJsSource(filePath: string, context: ResolutionContext): string | null {
-  return scannedCode(jsFileScan(filePath, context));
+  return scannedCode(jsFileScan(filePath, context).syntax);
 }
 
 /**
@@ -18369,7 +18428,7 @@ const CLOSE_THEN_ASSIGN = /\}(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/|\/\/[^\n]*\n)*=(?!
  * binds `load` to `App.x`. The file's patterns are read once, on first use.
  */
 function destructuresMember(filePath: string, path: string, member: string, context: ResolutionContext): boolean {
-  const scan = jsFileScan(filePath, context);
+  const scan = jsFileScan(filePath, context).syntax;
   if (!scan.destructured) {
     const paths = new Map<string, Set<string>>();
     const code = scan.source !== null && CLOSE_THEN_ASSIGN.test(scan.source) ? scannedCode(scan) : null;
@@ -18398,7 +18457,7 @@ interface JsBlockIndex {
 }
 
 function jsBlockIndex(filePath: string, context: ResolutionContext): JsBlockIndex | null {
-  const scan = jsFileScan(filePath, context);
+  const scan = jsFileScan(filePath, context).syntax;
   if (scan.blocks === undefined) {
     const code = scannedCode(scan);
     scan.blocks = code === null ? null : readJsBlocks(code);
@@ -18452,7 +18511,7 @@ function jsBlockAt(index: JsBlockIndex, offset: number): [number, number] | null
  * added, so one function's parameter does not shadow a global in another.
  */
 function bindingScopes(name: string, filePath: string, context: ResolutionContext): Array<[number, number]> {
-  const scan = jsFileScan(filePath, context);
+  const scan = jsFileScan(filePath, context).syntax;
   const memo = (scan.bindings ??= new Map());
   const hit = memo.get(name);
   if (hit) return hit;
@@ -25077,6 +25136,8 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   lastRustNameRead = null;
   lastJavaNameRead = null;
   INFER_SCAN_STATES.delete(context);
+  WITNESSED_JS_FILES.delete(resolutionViewOwner(context));
+  JS_SCOPE_READS.delete(context);
   PYTHON_MEMBER_LINES.delete(context);
   PYTHON_STATEMENT_STARTS.delete(context);
   PYTHON_GLOBAL_CLASSES.delete(context);
@@ -26403,6 +26464,13 @@ export function inferLocalReceiverType(
   return null;
 }
 
+function readAwaitedFile(source: string): AwaitedFile | null {
+  // Comments cannot donate a binding. The first lookup on an eligible name
+  // checks these names again after sanitizing.
+  const names = new Set(Array.from(source.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g), m => m[1]!));
+  return names.size ? { code: source, ready: false, names, offsets: [], scopes: [], declarations: new Map() } : null;
+}
+
 /** Infer only a visible awaited binding and its actual local/imported callee.
  * The signature already carries the return annotation in both extractors, so
  * multiline declarations and neighboring declarations cannot donate a type.
@@ -26418,13 +26486,13 @@ function inferEsmAwaitedCallType(
   if (!files) { files = new Map(); AWAITED_FILES.set(context, files); }
   let file = files.get(ref.filePath);
   if (file === undefined) {
-    const source = context.readFile(ref.filePath) ?? '';
-    file = null;
-    // Raw eligibility is cheap; sanitize and index scopes only when a ref
-    // actually uses one of these names. Comments cannot donate a binding:
-    // the names are checked again after sanitizing on the first real lookup.
-    const names = new Set([...source.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g)].map(m => m[1]!));
-    if (names.size) file = { code: source, ready: false, names, offsets: [], scopes: [], declarations: new Map() };
+    const source = context.readFile(ref.filePath);
+    const shared = witnessedJsSource(ref.filePath, context, source);
+    if (shared?.awaited !== undefined) file = shared.awaited;
+    else {
+      file = readAwaitedFile(source ?? '');
+      if (shared) shared.awaited = file;
+    }
     if (files.size >= 256) files.delete(files.keys().next().value!);
     files.set(ref.filePath, file);
   }
@@ -26582,8 +26650,6 @@ interface JsScopeFile {
   guards?: Map<string, JsGuard[]>;
   /** Where the body of the arrow at an offset ends (jsFunctionHolds), read when first asked. */
   arrowEnds?: Map<number, number>;
-  /** Per callback's parameter list offset, its callee and argument position (jsCallbackCall + jsCalledFunction). */
-  callees?: Map<number, { callee: Node; index: number } | null>;
   /** Per name, what every `const`/`let`/`var` of the file declares (jsDeclaredNames), read when first asked. */
   declared?: Map<string, JsDeclaredName[]>;
 }
@@ -26612,17 +26678,8 @@ interface JsBindingSite {
   /** A later declarator's declaration keyword (jsDeclaredNames), whose `at` is the declarator's own name. */
   decl?: number;
   reading?: JsBindingReading | null;
-  /** What jsReceiverReadElsewhere reads for the binding, and where an assignment would start to matter. */
-  elsewhere?: { read: JsReadElsewhere; from: number } | null;
   /** Where the binding's name is assigned within its extent (jsAssignedBetween), read once. */
   assigns?: number[];
-  /**
-   * Whether the declaration's value is one from outside the project
-   * (jsOutsideCallValue), read once for the locals a value is followed
-   * through: where the value starts, and the other file the reading
-   * consulted, when it read one.
-   */
-  outside?: { is: boolean; valueAt: number; from?: string };
 }
 
 /**
@@ -26636,6 +26693,25 @@ type JsBindingReading = { type: string; raw: string; line: number };
 const JS_SCOPE_FILES = new WeakMap<ResolutionContext, Map<string, JsScopeFile | null>>();
 const JS_SCOPE_FILES_KEEP = 16;
 
+// These answers consult the graph. Their scope matches the original
+// per-context parse even when the source analysis is shared across witnesses.
+interface JsScopeReads {
+  callees?: Map<number, { callee: Node; index: number } | null>;
+  elsewhere?: WeakMap<JsBindingSite, { read: JsReadElsewhere; from: number } | null>;
+  outside?: WeakMap<JsBindingSite, { is: boolean; valueAt: number; from?: string }>;
+  narrowed?: WeakMap<JsGuard, Map<string, JsReadElsewhere | null>>;
+}
+
+const JS_SCOPE_READS = new WeakMap<ResolutionContext, WeakMap<JsScopeFile, JsScopeReads>>();
+
+function jsScopeReads(context: ResolutionContext, file: JsScopeFile): JsScopeReads {
+  let files = JS_SCOPE_READS.get(context);
+  if (!files) JS_SCOPE_READS.set(context, (files = new WeakMap()));
+  let reads = files.get(file);
+  if (!reads) files.set(file, (reads = {}));
+  return reads;
+}
+
 function jsScopeFile(filePath: string, context: ResolutionContext): JsScopeFile | null {
   let files = JS_SCOPE_FILES.get(context);
   if (!files) JS_SCOPE_FILES.set(context, (files = new Map()));
@@ -26643,46 +26719,54 @@ function jsScopeFile(filePath: string, context: ResolutionContext): JsScopeFile 
   if (file !== undefined) {
     files.delete(filePath);
   } else {
-    file = null;
     const source = context.readFile(filePath);
-    // A bundle's names are nothing a person declares a receiver with.
-    if (source !== null && source.length <= 1_000_000 && !isMinifiedContent(filePath, source)) {
-      const regexes: number[] = [];
-      let code = blankStringContents(stripCommentsForRegex(source, 'javascript'), regexes);
-      if (regexes.length > 1) {
-        // A regex literal's contents are blanked too, the text between copied by the slice.
-        const parts: string[] = [];
-        let from = 0;
-        for (let r = 0; r + 1 < regexes.length; r += 2) {
-          const start = regexes[r]! + 1;
-          const end = regexes[r + 1]!;
-          if (end <= start) continue;
-          parts.push(code.slice(from, start), ' '.repeat(end - start));
-          from = end;
-        }
-        parts.push(code.slice(from));
-        code = parts.join('');
-      }
-      const lineStarts = [0];
-      const scopes = [{ start: -1, end: code.length, parent: -1 }];
-      const open = [0];
-      for (let i = 0; i < code.length; i++) {
-        const c = code[i];
-        if (c === '\n') lineStarts.push(i + 1);
-        else if (c === '{') {
-          scopes.push({ start: i, end: code.length, parent: open[open.length - 1]! });
-          open.push(scopes.length - 1);
-        } else if (c === '}' && open.length > 1) scopes[open.pop()!]!.end = i;
-      }
-      const offsets = (re: RegExp): number[] => Array.from(code.matchAll(re), (m) => m.index!);
-      const arrows: number[] = [];
-      for (let a = code.indexOf('=>'); a !== -1; a = code.indexOf('=>', a + 2)) arrows.push(a);
-      file = { code, lineStarts, scopes, varDecls: offsets(VAR_DECL_SITE), fnDecls: offsets(FN_DECL_SITE), arrows, bindings: new Map() };
+    const shared = witnessedJsSource(filePath, context, source);
+    if (shared?.scope !== undefined) file = shared.scope;
+    else {
+      file = readJsScopeFile(filePath, source);
+      if (shared) shared.scope = file;
     }
-    if (files.size >= JS_SCOPE_FILES_KEEP) files.delete(files.keys().next().value!);
+    if (files.size >= JS_SCOPE_FILES_KEEP) {
+      const [oldPath, oldFile] = files.entries().next().value!;
+      if (oldFile) JS_SCOPE_READS.get(context)?.delete(oldFile);
+      files.delete(oldPath);
+    }
   }
   files.set(filePath, file);
   return file;
+}
+
+function readJsScopeFile(filePath: string, source: string | null): JsScopeFile | null {
+  // A bundle's names are nothing a person declares a receiver with.
+  if (source === null || source.length > 1_000_000 || isMinifiedContent(filePath, source)) return null;
+  const regexes: number[] = [];
+  let code = blankStringContents(stripCommentsForRegex(source, 'javascript'), regexes);
+  if (regexes.length > 1) {
+    // A regex literal's contents are blanked too, the text between copied by the slice.
+    const parts: string[] = [];
+    let from = 0;
+    for (let r = 0; r + 1 < regexes.length; r += 2) {
+      const start = regexes[r]! + 1;
+      const end = regexes[r + 1]!;
+      if (end <= start) continue;
+      parts.push(code.slice(from, start), ' '.repeat(end - start));
+      from = end;
+    }
+    parts.push(code.slice(from));
+    code = parts.join('');
+  }
+  const lineStarts = [0];
+  const scopes = [{ start: -1, end: code.length, parent: -1 }];
+  const open = [0];
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i];
+    if (c === '\n') lineStarts.push(i + 1);
+    else if (c === '{') {
+      scopes.push({ start: i, end: code.length, parent: open[open.length - 1]! });
+      open.push(scopes.length - 1);
+    } else if (c === '}' && open.length > 1) scopes[open.pop()!]!.end = i;
+  }
+  return { code, lineStarts, scopes, ...readLocalBindingSites(code), bindings: new Map() };
 }
 
 /** The innermost scope of `file` that holds `offset`. */
@@ -27517,23 +27601,48 @@ function jsFunctionWrittenTwice(fn: Node, context: ResolutionContext): boolean {
  * characters) read as empty. Only a context without lines gives the raw
  * source. The scans keep names only, never offsets into the file.
  */
-function jsReaderText(filePath: string, context: ResolutionContext): string {
-  if (!context.getFileLines) return context.readFile(filePath) ?? '';
-  // Both scans read a file on its first reference, one after the other: the last text joined is kept for the second.
-  const last = JS_READER_TEXT.get(context);
-  if (last?.filePath === filePath) return last.text;
-  const lines = context.getFileLines(filePath);
-  const text = !lines ? ''
-    : (lines.some((line) => line.length > 10_000) ? lines.map((line) => (line.length > 10_000 ? '' : line)) : lines).join('\n');
-  JS_READER_TEXT.set(context, { filePath, text });
-  return text;
+interface JsReaderScan {
+  text: string;
+  receivers?: Map<Language, { imports: string[]; candidates: JsReceiverCandidates }>;
+  guards?: RegExpMatchArray[];
 }
 
-/** Per context: the last file jsReaderText joined, and its text. */
-const JS_READER_TEXT = new WeakMap<ResolutionContext, { filePath: string; text: string }>();
+function jsReaderText(filePath: string, context: ResolutionContext): JsReaderScan {
+  const shared = witnessedJsFile(filePath, context);
+  if (!context.getFileLines) {
+    const text = context.readFile(filePath) ?? '';
+    if (!shared) return { text };
+    shared.lines = undefined;
+    if (shared.reader?.text !== text) shared.reader = { text };
+    return shared.reader;
+  }
+  // Keep the original last-file read boundary for the observer.
+  const last = JS_READER_TEXT.get(context);
+  if (last?.filePath === filePath) return last.reader;
+  const lines = context.getFileLines(filePath);
+  let reader: JsReaderScan;
+  const snapshot = lines === null || Object.isFrozen(lines) ? lines : undefined;
+  if (snapshot !== undefined && shared?.reader && shared.lines === snapshot) {
+    reader = shared.reader;
+  } else {
+    const text = !lines ? ''
+      : (lines.some((line) => line.length > 10_000) ? lines.map((line) => (line.length > 10_000 ? '' : line)) : lines).join('\n');
+    reader = shared?.reader?.text === text ? shared.reader : { text };
+    if (shared) {
+      shared.reader = reader;
+      shared.lines = snapshot;
+    }
+  }
+  JS_READER_TEXT.set(context, { filePath, reader });
+  return reader;
+}
+
+/** Per context: the last file jsReaderText read. */
+const JS_READER_TEXT = new WeakMap<ResolutionContext, { filePath: string; reader: JsReaderScan }>();
 
 /** Per context and file: jsReceiverCandidates' answer. */
-const JS_RECEIVER_CANDIDATES = new WeakMap<ResolutionContext, Map<string, { params: Set<string>; calls: Set<string> }>>();
+type JsReceiverCandidates = { params: Set<string>; calls: Set<string> };
+const JS_RECEIVER_CANDIDATES = new WeakMap<ResolutionContext, Map<string, JsReceiverCandidates>>();
 
 /**
  * A `const`/`let`/`var` of a name whose value is a bare call (`x = f(`) or a
@@ -27579,24 +27688,34 @@ function requiredModuleFunction(specifier: string, where: UnresolvedRef, context
  * an arrow — and seldom less (a bracket in a string before a callback), so
  * a name not among them costs them no scope reading of the file.
  */
-function jsReceiverCandidates(filePath: string, language: Language, context: ResolutionContext): { params: Set<string>; calls: Set<string> } {
+function jsReceiverCandidates(filePath: string, language: Language, context: ResolutionContext): JsReceiverCandidates {
   let files = JS_RECEIVER_CANDIDATES.get(context);
   if (!files) JS_RECEIVER_CANDIDATES.set(context, (files = new Map()));
   const known = files.get(filePath);
   if (known) return known;
+  const reader = jsReaderText(filePath, context);
+  const imports = context.getImportMappings?.(filePath, language) ?? [];
+  const previous = reader.receivers?.get(language);
+  let found: JsReceiverCandidates;
+  if (previous && previous.imports.length === imports.length && imports.every((entry, i) => entry.localName === previous.imports[i])) {
+    found = previous.candidates;
+  } else {
+    const names = imports.map(mapping => mapping.localName);
+    found = readJsReceiverCandidates(reader.text, language, names);
+    (reader.receivers ??= new Map()).set(language, { imports: names, candidates: found });
+  }
+  if (files.size >= 64) files.delete(files.keys().next().value!);
+  files.set(filePath, found);
+  return found;
+}
+
+function readJsReceiverCandidates(source: string, language: Language, imports: readonly string[]): JsReceiverCandidates {
   const names = new Set<string>();
   const calls = new Set<string>();
-  const source = jsReaderText(filePath, context);
-  // The sites of this text (not localBindingSites' memo, which holds the raw source's offsets for #2589's reader).
-  const arrows: number[] = [];
-  for (let a = source.indexOf('=>'); a !== -1; a = source.indexOf('=>', a + 2)) arrows.push(a);
-  const sites = {
-    varDecls: Array.from(source.matchAll(VAR_DECL_SITE), (m) => m.index!),
-    fnDecls: Array.from(source.matchAll(FN_DECL_SITE), (m) => m.index!),
-    arrows,
-  };
+  // This text can omit minified lines, unlike the raw source localBindingSites reads.
+  const sites = readLocalBindingSites(source);
   // A bare callee is one of the project's only when the file imports or declares it.
-  const callees = new Set((context.getImportMappings?.(filePath, language) ?? []).map((m) => m.localName));
+  const callees = new Set(imports);
   for (const m of source.matchAll(/\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]/g)) callees.add(m[1]!);
   for (const at of sites.varDecls) {
     JS_CALL_DECLARATION.lastIndex = at;
@@ -27670,10 +27789,7 @@ function jsReceiverCandidates(filePath: string, language: Language, context: Res
       }
     }
   }
-  const found = { params: names, calls };
-  if (files.size >= 64) files.delete(files.keys().next().value!);
-  files.set(filePath, found);
-  return found;
+  return { params: names, calls };
 }
 
 /**
@@ -27693,14 +27809,15 @@ function jsReceiverReadElsewhere(name: string, ref: UnresolvedRef, context: Reso
   const site = jsBindingAt(name, file, callAt);
   if (!site) return null;
   // Read once per binding: every call on it reads the same declaration.
-  if (site.elsewhere === undefined) {
-    const read = site.kind === 'declaration'
+  const reads = (jsScopeReads(context, file).elsewhere ??= new WeakMap());
+  let known = reads.get(site);
+  if (known === undefined) {
+    known = site.kind === 'declaration'
       ? (candidates.calls.has(name) ? jsCallResultReading(name, site, file, ref, context) : null)
       : (param ? jsCallbackParameterReading(name, site, file, ref, context) ?? jsDeclaredFunctionParameterReading(name, site, file, ref, context) : null);
-    site.elsewhere = read;
+    reads.set(site, known);
   }
   // An assignment between the binding and the call gives the receiver what it assigns, which this doesn't read.
-  const known = site.elsewhere;
   return known && !jsAssignedBetween(name, site, file, known.from, callAt) ? known.read : null;
 }
 
@@ -27773,7 +27890,7 @@ function jsCallbackParameterReading(
   } else {
     return null;
   }
-  const callees = (file.callees ??= new Map());
+  const callees = (jsScopeReads(context, file).callees ??= new Map());
   let called = callees.get(list);
   if (called === undefined) {
     const call = jsCallbackCall(code, fnStart);
@@ -28474,7 +28591,9 @@ function jsLocalHoldsOutsideValue(
   name: string, site: JsBindingSite, file: JsScopeFile, at: number, where: UnresolvedRef, context: ResolutionContext, walk: JsOutsideWalk,
 ): boolean {
   if (site.kind !== 'declaration') return false;
-  if (site.outside === undefined) {
+  const reads = (jsScopeReads(context, file).outside ??= new WeakMap());
+  let outside = reads.get(site);
+  if (outside === undefined) {
     if (walk.depth >= JS_OUTSIDE_VALUE_DEPTH) {
       walk.capped = true;
       return false;
@@ -28497,10 +28616,11 @@ function jsLocalHoldsOutsideValue(
       walk.capped = true;
       return false;
     }
-    site.outside = { is, valueAt, ...(inner.from ? { from: inner.from } : {}) };
+    outside = { is, valueAt, ...(inner.from ? { from: inner.from } : {}) };
+    reads.set(site, outside);
   }
-  if (!site.outside.is || jsAssignedBetween(name, site, file, site.outside.valueAt, at)) return false;
-  walk.from ??= site.outside.from;
+  if (!outside.is || jsAssignedBetween(name, site, file, outside.valueAt, at)) return false;
+  walk.from ??= outside.from;
   return true;
 }
 
@@ -28576,7 +28696,9 @@ function jsGuardedNames(filePath: string, context: ResolutionContext): Map<strin
   names = new Map();
   let guards = TS_TYPE_GUARD_NAMES.get(context);
   if (!guards) TS_TYPE_GUARD_NAMES.set(context, (guards = new Map()));
-  for (const m of jsReaderText(filePath, context).matchAll(JS_GUARD_CONDITION)) {
+  const reader = jsReaderText(filePath, context);
+  const matches = reader.guards ??= [...reader.text.matchAll(JS_GUARD_CONDITION)];
+  for (const m of matches) {
     const tested = m[1] ?? m[4]!;
     const guard = m[2] ?? m[3]!;
     let isGuard = guards.get(guard);
@@ -28605,8 +28727,6 @@ function jsGuardedNames(filePath: string, context: ResolutionContext): Map<strin
 interface JsGuard {
   at: number; end: number; negated: boolean; method?: string; fn?: string; fnAt: number;
   thenFrom: number; thenTo: number; exits: boolean; elseAfter: boolean;
-  /** What the guard narrows to, per declared type (jsGuardNarrows). */
-  resolved?: Map<string, JsReadElsewhere | null>;
 }
 
 /** A name's guards in a scope file, in order, read once per file and name (`file.guards`). */
@@ -28767,7 +28887,9 @@ function jsNarrowedReading(
   if (jsAssignedBetween(name, site, file, guard.at, callAt) || jsFunctionHolds(file, guard.negated ? guard.end : guard.thenFrom, callAt)) return null;
   // What the guard narrows the binding's type to, read once per guard and type.
   const key = `${t0 ?? ''}\0${t0Raw ?? ''}\0${at.filePath}`;
-  const resolved = (guard.resolved ??= new Map());
+  const reads = (jsScopeReads(context, file).narrowed ??= new WeakMap());
+  let resolved = reads.get(guard);
+  if (!resolved) reads.set(guard, (resolved = new Map()));
   let narrowedTo = resolved.get(key);
   if (narrowedTo === undefined) {
     narrowedTo = jsGuardNarrows(guard, t0, t0Raw, at, site, file, ref, context);
@@ -37649,6 +37771,12 @@ export function isUnresolvedJsMemberCall(ref: UnresolvedRef): boolean {
 
 const SELECTOR_NAMES = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
+function readSelectorNames(text: string | null): Set<string> {
+  return new Set(text?.includes('=>')
+    ? Array.from(text.matchAll(/\bconst\s+([\w$]+)\s*=\s*[\w$]+\s*\(\s*(?:\(\s*[\w$]+\s*\)|[\w$]+)\s*=>/g), m => m[1]!)
+    : []);
+}
+
 /** A selector returns the named action from one identified store. Keep the
  * lexical block identity so closures may capture it but sibling scopes and
  * shadowing parameters/declarations cannot donate a binding. */
@@ -37657,12 +37785,9 @@ function matchSelectedStoreCall(ref: UnresolvedRef, context: ResolutionContext):
   if (!files) { files = new Map(); SELECTOR_NAMES.set(context, files); }
   let names = files.get(ref.filePath);
   if (!names) {
-    // Read once for the file: a file with no arrow in it was searched to its
-    // end for one, for each of its calls.
     const text = context.readFile(ref.filePath);
-    names = new Set(text?.includes('=>')
-      ? [...text.matchAll(/\bconst\s+([\w$]+)\s*=\s*[\w$]+\s*\(\s*(?:\(\s*[\w$]+\s*\)|[\w$]+)\s*=>/g)].map(m => m[1]!)
-      : []);
+    const shared = witnessedJsSource(ref.filePath, context, text);
+    names = shared ? shared.selectors ??= readSelectorNames(text) : readSelectorNames(text);
     files.set(ref.filePath, names);
   }
   if (!names.has(ref.referenceName)) return null;
