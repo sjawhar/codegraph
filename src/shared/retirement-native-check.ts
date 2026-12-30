@@ -14,7 +14,8 @@ import {
 import { readRetirementContent } from './retirement-sparse-source';
 import {
   O_PATH, openPayloadAt, openScopeAt, openSourceAt, openTrackedSourceLinkAt, openWalkedSourceAt, readWithRetirementClock,
-  readWithSourceWitness, retirementClockNs, retirementReadWasStable, sourceVersion, type RetirementReadMode, type SourceVersion,
+  readWithSourceWitness, retirementClockNs, retirementReadWasStable, sourceMountId, sourceVersion, type RetirementReadMode,
+  type SourceVersion,
 } from './source-witness-linux';
 
 /** Whose view the reader reads: the gVisor sandbox's, the caller's own native kernel's, or another pod's ext4 claim. */
@@ -28,6 +29,8 @@ export interface RetirementPassRecord {
   link?: { key: string; text: string };
   readStartNs: string;
   stable: boolean;
+  /** The first pass's census fingerprint: `forcedCensusDigest` of the entries only the sandbox can read. */
+  census: string;
 }
 
 /** The base and overlay a reader checked. S7 compares it across the readers of one retirement. */
@@ -357,6 +360,11 @@ export function verifyNativeRetirementContent(
 
   const sandboxRequired = found.sandboxOnly.size > 0 || found.forced.length > 0;
   const records: RetirementPassRecord[] = [];
+  let census = '';
+  if (sandboxRequired) {
+    try { census = forcedCensusDigest(view, found.forced); }
+    catch { return verdict(new Set(), new Set(found.forced)); }
+  }
   const requested = Number(options.cursor);
   const start = Number.isSafeInteger(requested) && requested > 0 && requested < ordered.length ? requested : 0;
   let checkedFiles = 0;
@@ -375,7 +383,7 @@ export function verifyNativeRetirementContent(
       for (const { name, language, link } of group.sources) {
         records.push({
           path: name, version: group.version.key, language, readStartNs: String(read.readStartNs), stable: read.stable,
-          ...(link ? { link: { key: link.key, text: link.text.toString('hex') } } : {}),
+          ...(link ? { link: { key: link.key, text: link.text.toString('hex') } } : {}), census,
         });
       }
     }
@@ -429,6 +437,36 @@ function entryCtimeNs(view: NativeRetirementView, name: string): bigint | undefi
   }
 }
 
+/** A census entry's mount, device, inode and file type, read from its held parent without following the entry. */
+function forcedEntryIdentity(view: NativeRetirementView, name: string): string[] {
+  const slash = name.lastIndexOf('/');
+  let parent = view.rootFd;
+  let fd: number | undefined;
+  try {
+    if (slash >= 0) {
+      parent = openScopeAt(view.rootFd, name.slice(0, slash), O_PATH | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    }
+    fd = fs.openSync(`/proc/self/fd/${parent}/${name.slice(slash + 1)}`, O_PATH | fs.constants.O_NOFOLLOW);
+    const stats = fs.fstatSync(fd, { bigint: true });
+    return [name, sourceMountId(fd), String(stats.dev), String(stats.ino), String(stats.mode & BigInt(fs.constants.S_IFMT))];
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    if (parent !== view.rootFd) fs.closeSync(parent);
+  }
+}
+
+/**
+ * The census fingerprint each native first-pass record carries: lowercase hex
+ * SHA-256 of the JSON array of `[path, mount ID, device, inode, file type]`
+ * for every census entry only the sandbox can read, in UTF-8 byte order of
+ * the paths. A mount of another directory between the passes changes it even
+ * when that directory's ctime predates the first read.
+ */
+export function forcedCensusDigest(view: NativeRetirementView, names: readonly string[]): string {
+  const entries = sortedBytewise(names).map(name => forcedEntryIdentity(view, name.toString()));
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
 /**
  * The native final pass (ruling 185c): the same census must prove the same
  * paths at the versions the first pass read, and a racily clean record is
@@ -455,6 +493,13 @@ function nativeFinalPass(
   for (const name of found.forced) {
     const ctime = entryCtimeNs(view, name);
     if (ctime === undefined || firstRead === undefined || ctime >= firstRead) unreadable.add(name);
+  }
+  // The sandbox read the census entries the first pass saw; another entry at the same path is not one it read.
+  let census: string | undefined;
+  try { census = forcedCensusDigest(view, found.forced); }
+  catch { /* An entry that cannot be identified matches no record. */ }
+  if (records.some(record => record.census !== census)) {
+    for (const name of found.forced.length ? found.forced : ['.']) unreadable.add(name);
   }
   const racy: SourceGroup[] = [];
   for (const group of found.groups) {
