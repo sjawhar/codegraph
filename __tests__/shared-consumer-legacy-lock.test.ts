@@ -108,6 +108,57 @@ function spawnNode(cwd: string, env: NodeJS.ProcessEnv, args: string[]): NodeRun
   return { child, done: promise, output: () => stdout + stderr };
 }
 
+interface SqliteEvent {
+  connection: number;
+  event: 'open' | 'prepare' | 'exec' | 'execute' | 'close';
+  sql?: string;
+}
+
+function observeSqlite(root: string, dbPath: string) {
+  const preload = path.join(root, 'observe-sqlite.cjs');
+  const trace = path.join(root, 'sqlite.jsonl');
+  fs.writeFileSync(preload, `
+    const { appendFileSync } = require('node:fs');
+    const { channel } = require('node:diagnostics_channel');
+    const { fileURLToPath } = require('node:url');
+    const sqlite = require('node:sqlite');
+    const connections = new WeakMap();
+    let sequence = 0;
+    function record(db, event, sql) {
+      const connection = connections.get(db);
+      if (connection) appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ connection, event, sql }) + '\\n');
+    }
+    channel('sqlite.db.query').subscribe(({ database, sql }) => record(database, 'execute', sql));
+    sqlite.DatabaseSync = class extends sqlite.DatabaseSync {
+      constructor(filename, options) {
+        super(filename, options);
+        const file = String(filename);
+        if ((file.startsWith('file:') ? fileURLToPath(file) : file) === ${JSON.stringify(dbPath)}) {
+          connections.set(this, ++sequence);
+          record(this, 'open');
+        }
+      }
+      prepare(sql, ...options) {
+        const statement = super.prepare(sql, ...options);
+        record(this, 'prepare', sql);
+        return statement;
+      }
+      exec(sql) {
+        super.exec(sql);
+        record(this, 'exec', sql);
+      }
+      close() {
+        super.close();
+        record(this, 'close');
+      }
+    };
+  `);
+  return {
+    preload,
+    read: (): SqliteEvent[] => fs.readFileSync(trace, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line)),
+  };
+}
+
 function openPaths(pid: number): string[] {
   const dir = `/proc/${pid}/fd`;
   return fs.readdirSync(dir).flatMap(fd => {
@@ -145,11 +196,13 @@ afterEach(() => {
 });
 
 describe.runIf(process.platform === 'linux')('consumer legacy database flock', () => {
-  test('the paused CLI holds the shared lock and answers from the write-ahead log', async () => {
+  test('the paused CLI holds retirement locks before its first SQLite statement and resumes into the write-ahead log', async () => {
     const { root, dbPath, lock, env } = checkout('.codegraph-worktree');
     fs.writeFileSync(path.join(root, 'main.ts'), `export function ${symbol}() {}\n`);
     const writer = openWalWriter(dbPath);
     const fifo = path.join(root, 'resume');
+    const sqlite = observeSqlite(root, dbPath);
+    const lockPaths = [path.dirname(dbPath), lock, dbPath];
     let fifoFd: number | undefined;
     let reader: NodeRun | undefined;
     try {
@@ -162,15 +215,31 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
         db.close();
       }
       expect(fs.statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
-      expect(lockProbe(lock, '-x')).toBe(0);
+      expect(lockPaths.map(filename => lockProbe(filename, '-x'))).toEqual([0, 0, 0]);
 
       execFileSync('mkfifo', [fifo]);
       fifoFd = fs.openSync(fifo, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
-      reader = spawnNode(root, { ...env, CODEGRAPH_TEST_HOLD_AFTER_OPEN: fifo }, query);
+      reader = spawnNode(root, { ...env, CODEGRAPH_TEST_HOLD_AFTER_OPEN: fifo }, ['--require', sqlite.preload, ...query]);
       await waitForFd(reader, fifo);
-      expect(openPaths(reader.child.pid!)).toContain(dbPath);
-      expect(lockProbe(lock, '-s')).toBe(0);
-      expect(lockProbe(lock, '-x')).toBe(1);
+      const pid = reader.child.pid!;
+      const main = fs.readdirSync(`/proc/${pid}/fd`).find(fd => {
+        try { return fs.readlinkSync(`/proc/${pid}/fd/${fd}`) === dbPath; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw error;
+        }
+      });
+      const heldMain = fs.statSync(`/proc/${pid}/fd/${main}`, { bigint: true });
+      const entry = fs.statSync(dbPath, { bigint: true });
+      expect([heldMain.dev, heldMain.ino]).toEqual([entry.dev, entry.ino]);
+      expect(lockPaths.map(filename => lockProbe(filename, '-s'))).toEqual([0, 0, 0]);
+      const exclusiveWhilePaused = lockPaths.map(filename => lockProbe(filename, '-x'));
+      expect(exclusiveWhilePaused).toEqual([1, 1, 1]);
+      const beforeResume = sqlite.read();
+      const live = beforeResume.filter(event => event.event === 'open' &&
+        !beforeResume.some(other => other.connection === event.connection && other.event === 'close'));
+      expect(live).toHaveLength(1);
+      const [connection] = live.map(event => event.connection);
 
       fs.writeSync(fifoFd, Buffer.from([1]));
       const { code, stdout, stderr } = await reader.done;
@@ -181,7 +250,20 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
           filePath: 'main.ts',
         }) })]),
       );
-      expect(lockProbe(lock, '-x')).toBe(0);
+      const exclusiveAfterClose = lockPaths.map(filename => lockProbe(filename, '-x'));
+      expect(exclusiveAfterClose).toEqual([0, 0, 0]);
+      const afterResume = sqlite.read().slice(beforeResume.length).filter(event => event.connection === connection);
+      expect(afterResume.some(event => event.event === 'prepare' || event.event === 'exec')).toBe(true);
+      const pausedConnection = beforeResume.filter(event => event.connection === connection);
+      if (process.env.CODEGRAPH_R8_RECEIPT) {
+        const executed = afterResume.find(event => event.event === 'execute');
+        expect(executed, 'native sqlite3_trace_v2 observer did not see the resumed connection').toBeDefined();
+        console.log(JSON.stringify({
+          pausedConnection, firstNativeStatementAfterResume: executed, exclusiveWhilePaused, exclusiveAfterClose,
+          mainDevice: String(heldMain.dev), mainInode: String(heldMain.ino), walOnlySymbol: symbol,
+        }));
+      }
+      expect(pausedConnection).toEqual([{ connection, event: 'open' }]);
 
       const normal = await spawnNode(root, env, query).done;
       expect(normal.code, normal.stdout + normal.stderr).toBe(0);

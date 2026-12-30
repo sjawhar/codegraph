@@ -74,6 +74,8 @@ interface DatabaseOptions {
   mustExist?: boolean;
   immutable?: boolean;
   legacyLease?: LegacyDatabaseLease;
+  /** Runs after native open and lease validation, before preparing any SQL. */
+  afterOpen?: () => void;
 }
 
 /**
@@ -120,6 +122,10 @@ class NodeSqliteAdapter implements SqliteDatabase {
         allowExtension: Boolean(opts?.trustedFtsScorer || checkLegacyFile),
       });
       lease?.revalidate();
+      if (opts?.afterOpen) {
+        opts.afterOpen();
+        lease?.revalidate();
+      }
       if (checkLegacyFile) {
         loadLegacyFileExtension(this._db);
         const check = this.prepare('SELECT codegraph_legacy_file_has_moved() AS moved');

@@ -93,6 +93,18 @@ function verifyLegacyConnection(db: SqliteDatabase, filename: string): void {
   }
 }
 
+function pauseAfterLegacyOpen(fifo: string): void {
+  const fd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    if (!fs.fstatSync(fd).isFIFO()) throw new Error(`Expected a FIFO at ${fifo}`);
+    if (fs.readSync(fd, Buffer.alloc(1), 0, 1, null) !== 1) {
+      throw new Error(`FIFO closed before releasing the open database: ${fifo}`);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** SQLite's memory-mapped window on the database file: 256 MB. */
 const MMAP_SIZE_BYTES = 268435456;
 
@@ -349,7 +361,13 @@ export class DatabaseConnection {
       if (validate) withLegacyValidation(lease, validate);
       const filename = lease?.filename ?? dbPath;
       lease?.revalidate();
-      const { db, backend } = createDatabase(filename, { ...options, legacyLease: lease });
+      // Pause the reader connection, leaving discovery probes and creators free to open.
+      const fifo = lease && !create ? process.env.CODEGRAPH_TEST_HOLD_AFTER_OPEN : undefined;
+      const { db, backend } = createDatabase(filename, {
+        ...options,
+        legacyLease: lease,
+        afterOpen: fifo ? () => pauseAfterLegacyOpen(fifo) : undefined,
+      });
       const connection = withOpenFailures(db, dbPath, () => {
         lease?.revalidate();
         if (lease && db.hasMovedFromPath?.()) {
@@ -408,18 +426,6 @@ export class DatabaseConnection {
     legacy?: LegacyFileIdentity,
     originalPath = dbPath,
   ): DatabaseConnection {
-    const fifo = process.platform === 'linux' ? process.env.CODEGRAPH_TEST_HOLD_AFTER_OPEN : undefined;
-    if (fifo && path.basename(originalPath) === 'codegraph.db') {
-      const fd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-      try {
-        if (!fs.fstatSync(fd).isFIFO()) throw new Error(`Expected a FIFO at ${fifo}`);
-        if (fs.readSync(fd, Buffer.alloc(1), 0, 1, null) !== 1) {
-          throw new Error(`FIFO closed before releasing the open database: ${fifo}`);
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-    }
     if (legacy) {
       const current = requireLegacyFileIdentity(originalPath);
       if (current.identity !== legacy.identity) {
