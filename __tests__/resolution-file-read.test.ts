@@ -54,7 +54,7 @@ describe('resolution file reads', () => {
   it('keeps oversized node lists on the indexed path for repeated named reads', () => {
     const filePath = 'generated.ts';
     fs.writeFileSync(path.join(root, filePath), '');
-    const nodes: Node[] = Array.from({ length: 32_769 }, (_, i) => ({
+    const nodes: Node[] = Array.from({ length: 65_537 }, (_, i) => ({
       id: `n${i}`, kind: 'constant', name: `n${i}`, qualifiedName: `n${i}`, filePath,
       language: 'typescript', startLine: i + 1, endLine: i + 1,
       startColumn: 0, endColumn: 10, updatedAt: 0,
@@ -67,6 +67,42 @@ describe('resolution file reads', () => {
     expect(wholeFile).toHaveBeenCalledTimes(1);
     expect(context.getNodesInFile(filePath)).toHaveLength(nodes.length);
   });
+
+  it('reuses the complete node array of a wide file for subsequent lookups', () => {
+    const filePath = 'wide.ts';
+    const width = 48_000;
+    cg.queries.insertNodes(Array.from({ length: width }, (_, i): Node => ({
+      id: `wide${i}`, kind: 'constant', name: `wide${i}`, qualifiedName: `wide${i}`, filePath,
+      language: 'typescript', startLine: i + 1, endLine: i + 1,
+      startColumn: 0, endColumn: 10, updatedAt: 0,
+    })));
+    const wholeFile = vi.spyOn(cg.queries, 'getNodesByFile');
+    const first = context.getNodesInFile(filePath);
+    expect(first).toHaveLength(width);
+    expect(context.getNodesInFileNamed!(filePath, 'wide480')).toEqual([first[480]]);
+    expect(context.getNodesInFile(filePath)).toBe(first);
+    expect(wholeFile).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['getNodesByName', 'getNodesByLowerName'] as const)(
+    'retains alternating large answer lists for %s', lookup => {
+      const filePath = 'bindings.ts';
+      const width = 20_000;
+      const names = ['left', 'right'];
+      cg.queries.insertNodes(names.flatMap(name => Array.from({ length: width }, (_, i): Node => ({
+        id: `${name}${i}`, kind: 'constant', name, qualifiedName: name, filePath,
+        language: 'typescript', startLine: i + 1, endLine: i + 1,
+        startColumn: 0, endColumn: 10, updatedAt: 0,
+      }))));
+      const read = vi.spyOn(cg.queries, lookup);
+      const original = names.map(name => context[lookup](name).map(node => node.id));
+      expect(original.map(rows => rows.length)).toEqual([width, width]);
+      for (const [index, name] of names.entries()) {
+        expect(context[lookup](name).map(node => node.id)).toEqual(original[index]);
+      }
+      expect(read).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it('rejects an oversized package archive before decoding and caches the rejection', () => {
     const relative = sparseArchive();
