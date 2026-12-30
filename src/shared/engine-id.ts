@@ -12,6 +12,7 @@ export const engine = {
   search: 1,
   resolutionInputs: 2,
   overlay: 1,
+  retirementContent: 1,
   ambiguousNameCeiling: resolveAmbiguousNameCeiling(process.env.CODEGRAPH_AMBIGUOUS_NAME_CEILING),
   settings: {
     CODEGRAPH_PARSE_TIMEOUT_MS: resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),

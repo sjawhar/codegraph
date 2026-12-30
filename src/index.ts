@@ -65,6 +65,7 @@ import { createYielder } from './resolution/cooperative-yield';
 import { withoutObjectDataMembers } from './resolution/object-members';
 import { sharedCheckout, type SharedCheckout } from './shared/config';
 import { openSharedIndex, readFailure, SharedIndexError, type SharedIndex } from './shared/store';
+import { readRetirementSnapshot, type RetirementSnapshot } from './shared/retirement-content';
 
 // Re-export types for consumers
 export * from './types';
@@ -3058,6 +3059,18 @@ export class CodeGraph {
    */
   getFiles(): FileRecord[] {
     return this.queries.getAllFiles();
+  }
+
+  /** Read retirement evidence through the open, leased shared index. */
+  getRetirementSnapshot(): RetirementSnapshot | null {
+    const revision = this.sharedStatus?.publicationRevision;
+    if (revision == null) return null;
+    try {
+      const snapshot = readRetirementSnapshot(this.db.getDb(), this.db.sharedDifferenceCount);
+      return snapshot?.publicationRevision === revision ? snapshot : null;
+    } catch {
+      return null;
+    }
   }
 
   /**

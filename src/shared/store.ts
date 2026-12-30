@@ -7,7 +7,8 @@ import { DIRECTORY_TOKEN_NAME, readDirectoryToken } from '../db/fts-scorer';
 import { getCodeGraphDir } from '../directory';
 import type { SharedCheckout } from './config';
 import { atomicWrite, fileIdentity, holdLock, openOwnedDirectory, ownedEntry, missing, type HeldFileLock } from './files';
-import { SHARED_DIFFERENCES_KEY, SHARED_GENERATION_KEY } from './attachment';
+import { parseOverlayPublicationRevision, SHARED_DIFFERENCES_KEY, SHARED_GENERATION_KEY,
+  SHARED_OVERLAY_PUBLICATION_REVISION } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
 import { runConsumerCommand } from './consumer-command';
@@ -41,6 +42,7 @@ export interface SharedIndex {
   engine: string;
   generation: string | null;
   differences: number | null;
+  publicationRevision: number | null;
   state: SharedState;
   refusal?: string;
 }
@@ -52,6 +54,7 @@ export const META = {
   differences: SHARED_DIFFERENCES_KEY,
   refusal: 'shared_refusal',
   overlayOwner: 'shared_overlay_owner',
+  publicationRevision: SHARED_OVERLAY_PUBLICATION_REVISION,
 };
 
 export class SharedIndexError extends Error {
@@ -318,6 +321,7 @@ interface OverlayBinding {
   checkout: DirectoryBinding;
   index: DirectoryBinding;
   predecessor?: string;
+  publicationRevisionFloor?: number;
 }
 
 type ObservedOverlayBinding = OverlayBinding & {
@@ -343,7 +347,9 @@ function parseOverlayBinding(record: string | undefined): OverlayBinding | undef
   try { saved = JSON.parse(record.slice(3)); } catch { return undefined; }
   if (!saved || typeof saved.id !== 'string' || !/^[a-f0-9]{64}$/.test(saved.id) ||
       !isDirectoryBinding(saved.checkout) || !isDirectoryBinding(saved.index) ||
-      (saved.predecessor !== undefined && (typeof saved.predecessor !== 'string' || !/^[a-f0-9]{64}$/.test(saved.predecessor)))) {
+      (saved.predecessor !== undefined && (typeof saved.predecessor !== 'string' || !/^[a-f0-9]{64}$/.test(saved.predecessor))) ||
+      (saved.publicationRevisionFloor !== undefined &&
+        (!Number.isSafeInteger(saved.publicationRevisionFloor) || saved.publicationRevisionFloor < 1))) {
     return undefined;
   }
   return saved as OverlayBinding;
@@ -363,7 +369,10 @@ export function readOverlayBinding(
   if (saved.checkout.token !== currentCheckout.token || saved.index.token !== currentIndex.token) refuseOverlayOwnership(overlay);
   checkBindingAliases(checkout, overlay.location, saved, currentCheckout, currentIndex);
   overlay.verifyDirectory();
-  const binding = { id: saved.id, checkout: currentCheckout, index: currentIndex, predecessor: saved.predecessor };
+  const binding = {
+    id: saved.id, checkout: currentCheckout, index: currentIndex, predecessor: saved.predecessor,
+    publicationRevisionFloor: saved.publicationRevisionFloor,
+  };
   const pairs = [[saved.checkout, currentCheckout], [saved.index, currentIndex]] as const;
   const changed = pairs.some(([before, after]) =>
     before.path !== after.path || before.device !== after.device || before.inode !== after.inode);
@@ -371,6 +380,18 @@ export function readOverlayBinding(
   const moved = pairs.filter(([before, after]) => before.path !== after.path)
     .map(([before, after]) => ({ from: before.path, to: after.path }));
   return { ...binding, update: { record: `v5 ${JSON.stringify(binding)}\n`, moved } };
+}
+
+/** Keep the last revision for this owner when the overlay database is removed. */
+export function retainOverlayPublicationRevision(
+  checkout: SharedCheckout, overlay: LockedOverlay, owner: string, revision: number | null,
+): void {
+  if (revision === null) return;
+  const record = readOverlayOwnerRecord(overlay.filename);
+  const saved = parseOverlayBinding(record);
+  if (saved?.id !== owner || readOverlayBinding(checkout, overlay, record)?.id !== owner) refuseOverlayOwnership(overlay);
+  if (revision <= (saved.publicationRevisionFloor ?? 0)) return;
+  atomicWrite(overlayOwnerPath(overlay.filename), `v5 ${JSON.stringify({ ...saved, publicationRevisionFloor: revision })}\n`);
 }
 
 function checkBindingAliases(
@@ -694,16 +715,36 @@ export function readOverlayMetadata(
   try { return checkOverlayOwner(db, overlay, owner, identity); } finally { db.close(); }
 }
 
-export function checkOverlayOwner(
-  db: SqliteDatabase, overlay: LockedOverlay, owner: string, expected: string,
-): Map<string, string> {
+function checkOverlayHandle(db: SqliteDatabase, overlay: LockedOverlay, expected: string): void {
   const opened = db.prepare('PRAGMA database_list').all().find((entry: { name: string }) => entry.name === 'main')?.file;
   overlay.verifyDirectory();
   if (opened !== overlay.filename || db.hasMovedFromPath?.() !== false) refuseOverlayOwnership(overlay);
   checkOverlayEntry(overlay, expected);
+}
+
+export function checkOverlayOwner(
+  db: SqliteDatabase, overlay: LockedOverlay, owner: string, expected: string,
+): Map<string, string> {
+  checkOverlayHandle(db, overlay, expected);
   const saved = metadata(db, 'main');
   if (saved.get(META.overlayOwner) !== owner) refuseOverlayOwnership(overlay);
   return saved;
+}
+
+/** An earlier standalone publication remains evidence even when its base is no longer available. */
+export function readPredecessorPublicationRevision(overlay: LockedOverlay, owner: string): number | null {
+  const identity = overlayFileIdentity(overlay.filename);
+  const { db } = createDatabase(overlay.filename, { readOnly: true, immutable: true, verifyLegacyFile: true });
+  try {
+    checkOverlayHandle(db, overlay, identity);
+    const table = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE name = 'project_metadata' AND type = 'table'").get();
+    if (!table) return null;
+    const columns = db.prepare("SELECT name FROM pragma_table_info('project_metadata', 'main') WHERE name IN ('key', 'value')").all();
+    if (columns.length !== 2) return null;
+    const saved = metadata(db, 'main');
+    if (saved.get(META.overlayOwner) !== owner) return null;
+    return parseOverlayPublicationRevision(saved.get(META.publicationRevision));
+  } finally { db.close(); }
 }
 
 export function missingBaseState(checkout: SharedCheckout): 'base-missing' | 'disk-low' {
@@ -864,8 +905,9 @@ export function readRefusalMarker(overlay: string): RefusalMarker | null {
 }
 
 function metadata(db: SqliteDatabase, schema: 'main' | 'base'): Map<string, string> {
-  return new Map(db.prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key IN (?, ?, ?, ?, ?)`)
-    .all(META.repo, META.generation, META.engine, META.refusal, META.overlayOwner).map(row => [row.key, row.value]));
+  return new Map(db.prepare(`SELECT key, value FROM ${schema}.project_metadata WHERE key IN (?, ?, ?, ?, ?, ?)`)
+    .all(META.repo, META.generation, META.engine, META.refusal, META.overlayOwner, META.publicationRevision)
+    .map(row => [row.key, row.value]));
 }
 
 function matchesBase(values: Map<string, string>, repo: string, generation: string): boolean {
@@ -950,7 +992,8 @@ export function openSharedIndex(checkout: SharedCheckout): OpenSharedIndex {
 }
 
 function sharedStatus({ store, repository: { repo } }: SharedCheckout): SharedIndex {
-  return { mode: 'shared', repo, store, engine: engineHash, generation: null, differences: null, state: 'base-missing' };
+  return { mode: 'shared', repo, store, engine: engineHash, generation: null, differences: null,
+    publicationRevision: null, state: 'base-missing' };
 }
 
 export function openLockedSharedIndex(
@@ -1017,6 +1060,7 @@ export function openLockedSharedIndex(
         if (!matchesBase(reopened, repo, generation) || reopened.get(META.refusal) !== saved.get(META.refusal)) {
           unsafeOverlayDirectory(overlay.location.directory, 'the overlay changed while acquiring the base lease');
         }
+        status.publicationRevision = parseOverlayPublicationRevision(reopened.get(META.publicationRevision));
       });
     if (!matchesBase(metadata(connection.getDb(), 'base'), repo, generation)) {
       status.state = 'incompatible';

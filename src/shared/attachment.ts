@@ -3,6 +3,23 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 
 export const SHARED_DIFFERENCES_KEY = 'shared_differences';
 export const SHARED_GENERATION_KEY = 'shared_generation';
+export const SHARED_OVERLAY_PUBLICATION_REVISION = 'shared_overlay_publication_revision';
+
+export function parseOverlayPublicationRevision(value: unknown): number | null {
+  if (value === undefined) return null;
+  const revision = Number(value);
+  if (!Number.isSafeInteger(revision) || revision < 1 || String(revision) !== value) {
+    throw new Error('Invalid shared overlay publication revision');
+  }
+  return revision;
+}
+
+/** Read on the same SQLite snapshot as the overlay records. Null denotes a legacy overlay. */
+export function readOverlayPublicationRevision(db: SqliteDatabase): number | null {
+  return parseOverlayPublicationRevision(
+    db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(SHARED_OVERLAY_PUBLICATION_REVISION)?.value,
+  );
+}
 
 export function initializeMasks(db: SqliteDatabase): void {
   db.exec(`

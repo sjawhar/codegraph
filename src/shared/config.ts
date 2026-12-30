@@ -44,16 +44,16 @@ export function normalizeOrigin(origin: string): string | null {
   if (origin.includes('://')) {
     let url: URL;
     try { url = new URL(origin); } catch { return null; }
-    if (!['https:', 'http:', 'ssh:', 'git:'].includes(url.protocol)) return null;
+    if (!['https:', 'http:', 'ssh:', 'git:', 'git+ssh:', 'ssh+git:'].includes(url.protocol)) return null;
     host = url.hostname;
-    repoPath = url.pathname.replace(/^\//, '');
+    repoPath = url.pathname;
   } else {
-    const scp = /^(?:[^@/:]+@)?([^/:]+):([^/].*)$/.exec(origin);
+    const scp = /^(?:[^@/:]+@)?([^/:]+):(.+)$/.exec(origin);
     if (!scp?.[1] || !scp[2]) return null;
     host = scp[1];
     repoPath = scp[2];
   }
-  const repo = `${host.toLowerCase()}/${repoPath.replace(/\/$/, '').replace(/\.git$/, '')}`;
+  const repo = `${host.toLowerCase()}/${repoPath.replace(/^\/+/, '').replace(/\/$/, '').replace(/\.git$/, '')}`;
   return validRepo(repo) ? repo : null;
 }
 
@@ -188,19 +188,36 @@ function newestHeldConfig(filename: string, installed: SharedConfig | null, pair
   return { store, repositories, listRevision: image.revision, buckets };
 }
 
-export function checkoutOrigin(root: string): string | null {
+function originValue(root: string, args: string[], absentStatus: number): string {
   try {
-    // Git returns the first fetch URL after applying its insteadOf rules.
-    return normalizeOrigin(git(root, ['remote', 'get-url', 'origin']).replace(/\r?\n$/, ''));
+    return git(root, args);
   } catch (error) {
-    if (error && typeof error === 'object' && 'status' in error && error.status === 2) return null;
+    if (error && typeof error === 'object' && 'status' in error && error.status === absentStatus) return '';
     throw error;
   }
 }
 
-export function checkoutHasOrigin(root: string, repo: string): boolean {
-  const origin = checkoutOrigin(root);
-  return origin !== null && repositoryMatchKey(origin) === repositoryMatchKey(repo);
+function checkoutOrigins(root: string): string[] {
+  // Both commands observe the first fetch URL. A Git cache can rewrite its
+  // transport without changing the repository listed for shared indexing.
+  const effective = normalizeOrigin(originValue(root, ['remote', 'get-url', 'origin'], 2).replace(/\r?\n$/, ''));
+  const configured = normalizeOrigin(originValue(root, ['config', '--null', '--get-all', 'remote.origin.url'], 1).split('\0', 1)[0]!);
+  return [effective, configured === effective ? null : configured].filter((origin): origin is string => origin !== null);
+}
+
+function matchingOrigin(origins: readonly string[], repositories: readonly string[]): string | undefined {
+  const keys = new Set(repositories.map(repositoryMatchKey));
+  return origins.find(origin => keys.has(repositoryMatchKey(origin)));
+}
+
+export function checkoutOrigin(root: string, repositories: readonly string[] = []): string | null {
+  const origins = checkoutOrigins(root);
+  return matchingOrigin(origins, repositories) ?? origins[0] ?? null;
+}
+
+export function checkoutHasOrigin(root: string, repo: string, repositories: readonly SharedRepository[]): boolean {
+  const origin = matchingOrigin(checkoutOrigins(root), repositories.map(entry => entry.repo));
+  return origin !== undefined && repositoryMatchKey(origin) === repositoryMatchKey(repo);
 }
 
 function checkOverlay<T>(
@@ -233,28 +250,31 @@ export function sharedCheckout(location: string, options: {
     }
     throw error;
   }
-  let origin: string | null;
-  try { origin = checkoutOrigin(root); } catch (error) {
+  let origins: string[];
+  try { origins = checkoutOrigins(root); } catch (error) {
     if (!(error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128))) throw error;
-    origin = null;
+    origins = [];
   }
-  if (!origin) return options.checkUnlistedOverlay ? checkOverlay({ root }, () => null) : null;
+  if (!origins.length) return options.checkUnlistedOverlay ? checkOverlay({ root }, () => null) : null;
   const consumerRoot = path.dirname(filename);
   const currentStore = () => config?.store ?? absoluteSetting(process.env.CODEGRAPH_SHARED_DIR || path.join(consumerRoot, engineHash));
-  const originKey = repositoryMatchKey(origin);
-  const matchesOrigin = (entry: SharedRepository) => repositoryMatchKey(entry.repo) === originKey;
-  let repository = config?.repositories.find(matchesOrigin);
+  const select = (repositories: readonly SharedRepository[] = []) => {
+    const origin = matchingOrigin(origins, repositories.map(entry => entry.repo));
+    return origin === undefined ? undefined : repositories.find(entry => repositoryMatchKey(entry.repo) === repositoryMatchKey(origin));
+  };
+  let repository = select(config?.repositories);
   if (!repository && (options.refresh || options.checkUnlistedOverlay)) {
-    repository = checkOverlay({ root, repoDir: path.join(currentStore(), origin) }, migrate => {
+    const registeredRepo = select(unverified)?.repo ?? origins[0]!;
+    repository = checkOverlay({ root, repoDir: path.join(currentStore(), registeredRepo) }, migrate => {
       if (!options.refresh) return undefined;
       const refreshed = runConsumerCommand('sources');
       if (migrate && !refreshed) return undefined;
       config = newestHeldConfig(filename, readConfigFile(filename, pair), pair);
-      return config?.repositories.find(matchesOrigin);
+      return select(config?.repositories);
     }, options.rebuildLegacy);
   }
   if (!repository) {
-    if (unverified?.some(matchesOrigin)) {
+    if (select(unverified)) {
       throw new Error('base-missing: Cannot verify source list bucket provenance. Run "codegraph-bases prepare" for this checkout.');
     }
     return null;

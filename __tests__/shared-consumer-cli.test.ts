@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, test } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
+import { checkoutOrigin } from '../src/shared/config';
 import { holdLock } from '../src/shared/files';
 
 const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
@@ -573,81 +574,60 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(JSON.parse(f.success(['status', '--json']))).not.toHaveProperty('mode');
   }, 50_000);
 
-  const canonicalOrigin = 'https://github.com/example/shared-consumer.git';
-  const otherOrigin = 'https://git.example.test/example/other.git';
-  const originCases: Array<{
-    name: string;
-    urls: string[];
-    listedRepo?: string;
-    rewrite?: [string, string];
-    standalone?: boolean;
-    sources?: string[];
-  }> = [
-    { name: 'canonical origin', urls: [canonicalOrigin] },
-    { name: 'listed first fetch URL', urls: [canonicalOrigin, otherOrigin] },
-    { name: 'listed secondary fetch URL alone', urls: [otherOrigin, canonicalOrigin], standalone: true },
-    { name: 'mixed-case GitHub fetch URL', urls: ['git@GitHub.COM:Example/Shared-Consumer.git'] },
-    { name: 'mixed-case GitHub entry from sources', urls: [canonicalOrigin], listedRepo: 'github.com/Example/Shared-Consumer' },
-    { name: 'GitHub SSH endpoint in the fetch URL', urls: ['ssh://git@ssh.github.com:443/example/shared-consumer.git'] },
-    { name: 'GitHub SSH endpoint in sources', urls: [canonicalOrigin], listedRepo: 'ssh.github.com/Example/Shared-Consumer' },
-    {
-      name: 'exact path at another forge',
-      urls: ['https://git.example.test/Example/Shared-Consumer.git'],
-      listedRepo: 'git.example.test/Example/Shared-Consumer',
-    },
-    {
-      name: 'case mismatch at another forge',
-      urls: ['https://git.example.test/Example/Shared-Consumer.git'],
-      listedRepo: 'git.example.test/example/shared-consumer',
-      standalone: true,
-    },
-    {
-      name: 'insteadOf expands the fetch URL to a listed repository',
-      urls: ['fixture:example/shared-consumer.git'],
-      rewrite: ['url.https://github.com/.insteadOf', 'fixture:'],
-    },
-    {
-      name: 'insteadOf expands the fetch URL away from a listed repository',
-      urls: [canonicalOrigin],
-      rewrite: ['url.https://git.example.test/.insteadOf', 'https://github.com/'],
-      standalone: true,
-    },
-    {
-      name: 'pushInsteadOf leaves the fetch URL listed',
-      urls: [canonicalOrigin],
-      rewrite: ['url.https://git.example.test/.pushInsteadOf', 'https://github.com/'],
-    },
-    { name: 'unsupported file URL', urls: ['file:///example/shared-consumer.git'], standalone: true, sources: [] },
-    { name: 'no origin', urls: [], standalone: true, sources: [] },
-  ];
+  const originTable: {
+    version: number;
+    cases: Array<{
+      name: string;
+      urls: string[];
+      listedRepo: string;
+      alsoListedRepo?: string;
+      normalized: string | null;
+      effectiveUrl?: string;
+      rewrite?: [string, string];
+      standalone?: boolean;
+      sources?: string[];
+    }>;
+  } = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/shared-origin-cases.json'), 'utf8'));
+  expect(originTable.version).toBe(1);
 
-  test.each(originCases)('classifies origin before extraction: $name', ({
-    urls, listedRepo = repo, rewrite, standalone = false, sources = ['sources'],
+  test.each(originTable.cases)('classifies origin before extraction: $name', ({
+    urls, listedRepo, alsoListedRepo, normalized, effectiveUrl, rewrite, standalone = false, sources = ['sources'],
   }) => {
     const f = fixture();
     git(f.source, 'config', '--local', '--unset-all', 'remote.origin.url');
     for (const url of urls) git(f.source, 'config', '--local', '--add', 'remote.origin.url', url);
     if (rewrite) git(f.source, 'config', '--local', ...rewrite);
+    if (effectiveUrl) {
+      expect(execFileSync('git', ['-C', f.source, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim())
+        .toBe(effectiveUrl);
+    }
     const store = path.join(f.consumer, olderEngine);
     jsonFile(f.shared, f.listed(store, 4, false));
     jsonFile(f.latest, {
       ...f.listed(store, 5, false),
-      repositories: [{ repo: listedRepo, defaultBranch: 'main' }],
+      repositories: [...(alsoListedRepo ? [alsoListedRepo] : []), listedRepo].map(repo => ({ repo, defaultBranch: 'main' })),
     });
     fs.writeFileSync(f.trace, '');
 
     const result = f.run(['init', '--yes', '--local-only'], { CODEGRAPH_TRACE_PARSE: f.trace });
     const output = result.stderr + result.stdout;
+    const selected = !standalone && result.status === 1
+      ? JSON.parse(f.success(['status', '--json'])).repo
+      : undefined;
     expect({
       status: result.status,
       baseMissing: /base-missing:.*codegraph-bases prepare/.test(output),
       sources: f.log(),
       extraction: fs.readFileSync(f.trace, 'utf8').trim().split('\n').filter(Boolean),
+      normalized: checkoutOrigin(f.source, [listedRepo, ...(alsoListedRepo ? [alsoListedRepo] : [])]),
+      selected,
       standaloneDatabase: fs.existsSync(path.join(f.index, 'codegraph.db')),
     }, output).toEqual({
       status: standalone ? 0 : 1,
       baseMissing: !standalone,
       sources,
+      normalized,
+      selected: standalone ? undefined : listedRepo,
       extraction: standalone ? ['main.ts'] : [],
       standaloneDatabase: standalone,
     });

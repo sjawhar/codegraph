@@ -7,12 +7,14 @@ import { createDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME } from '../project-config';
+import { hashContent, sourceOrStamp } from '../extraction';
 import { readRegularFileSync } from '../file-limits';
 import { checkoutHasOrigin, consumerConfigPath, git, readSharedConfig, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, checkBaseForRelease, checkLocalBase, checkStoredBaseMetadata, engine, engineId,
   generationDirectory, META, newest, readManifest } from './store';
+import { publishRetirementContent, retirementContent, type RetirementContent } from './retirement-content';
 import { digestText, openInputRecorder, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
@@ -148,7 +150,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
   if (!config || !filename || !entry) throw new Error(`Repository is not configured for shared CodeGraph: ${repo}`);
   const { sourceClone, defaultBranch } = entry;
   if (!sourceClone) throw new Error(`A configured sourceClone is required to build a base for ${repo}`);
-  if (!checkoutHasOrigin(sourceClone, repo)) throw new Error(`Configured source does not have origin ${repo}`);
+  if (!checkoutHasOrigin(sourceClone, repo, config.repositories)) throw new Error(`Configured source does not have origin ${repo}`);
   git(sourceClone, ['check-ref-format', `refs/heads/${defaultBranch}`]);
   ownedDirectory(config.store);
   const release = holdLock(path.join(config.store, 'build.lock'), 'try-exclusive');
@@ -187,7 +189,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
     ownedEntry(path.join(source, '.git'));
     const gitDir = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
     const sourceGitDir = git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
-    if (gitDir !== sourceGitDir || !checkoutHasOrigin(source, repo) ||
+    if (gitDir !== sourceGitDir || !checkoutHasOrigin(source, repo, config.repositories) ||
       fs.realpathSync(git(source, ['rev-parse', '--show-toplevel']).trimEnd()) !== fs.realpathSync(source)) {
       throw new Error(`Base source is not a worktree of the configured source clone: ${source}`);
     }
@@ -234,7 +236,14 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
       } finally { supervision.stop(); }
       delete process.env[RECORD_SHARED_INPUTS];
       const resolutionInputs = readInputRecording(buildState);
-      const after = snapshot(source);
+      const retirement = new Map<string, RetirementContent & { contentHash: string | null }>();
+      const after = snapshot(source, (file, observed) => {
+        const content = sourceOrStamp(file, observed, true);
+        retirement.set(file, {
+          ...retirementContent(observed.stats.size, content),
+          contentHash: content === null ? null : hashContent(content),
+        });
+      });
       const changed = firstDifferentInput(before.inputs, after.inputs);
       if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
       const { db } = createDatabase(workingDb);
@@ -245,6 +254,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
           put.run(META.repo, repo, Date.now());
           put.run(META.generation, generation, Date.now());
           put.run(META.engine, engineId, Date.now());
+          publishRetirementContent(db, retirement);
         })();
         const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
         if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {

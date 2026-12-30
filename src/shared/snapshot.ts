@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { gitDirectoryWarnings, sameGitListingWithoutDirectories, scanDirectory } from '../extraction';
 import { isCodeGraphDataDir } from '../directory';
+import { MAX_SOURCE_FILE_SIZE_BYTES, type BoundedSource } from '../file-limits';
 import { git } from './config';
 import { missing } from './files';
 import { SharedIndexError } from './store';
@@ -54,7 +55,7 @@ function untrackedInputs(root: string): string[] {
 
 // Unindexed Git inputs can change framework detection or resolution (e.g.
 // package manifests). A source-only hash would miss those edits.
-export function snapshot(root: string): Snapshot {
+export function snapshot(root: string, recordSource?: (file: string, source: BoundedSource) => void): Snapshot {
   const entries = new Map<string, string>();
   const blobs = new Map<string, string>();
   for (const row of git(root, ['ls-files', '--stage', '-z']).split('\0')) {
@@ -89,13 +90,16 @@ export function snapshot(root: string): Snapshot {
   const paths: string[] = [];
   for (const file of [...entries.keys()].sort()) {
     const kind = entries.get(file)!;
-    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer)]);
+    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, recordSource)]);
     if (kind === 'file') paths.push(file);
   }
   return { inputs, blobs, paths };
 }
 
-function hashEntry(root: string, file: string, kind: string, indexed: boolean, buffer: Buffer): string {
+function hashEntry(
+  root: string, file: string, kind: string, indexed: boolean, buffer: Buffer,
+  recordSource?: (file: string, source: BoundedSource) => void,
+): string {
   const digest = createHash('sha256').update(indexed ? 'indexed\0' : 'not-indexed\0');
   if (kind !== 'file') return digest.update(`${kind}\0`).digest('hex');
   const filename = path.join(root, file);
@@ -128,15 +132,20 @@ function hashEntry(root: string, file: string, kind: string, indexed: boolean, b
       throw new Error(`File changed during shared snapshot: ${file}`);
     }
     digest.update(`file:${before.size}\0`);
+    const source = indexed && recordSource && before.size <= MAX_SOURCE_FILE_SIZE_BYTES
+      ? Buffer.allocUnsafe(before.size) : null;
     let cursor = 0;
     while (cursor < before.size) {
-      const length = fs.readSync(fd, buffer, 0, Math.min(buffer.length, before.size - cursor), null);
+      const target = source ?? buffer;
+      const offset = source ? cursor : 0;
+      const length = fs.readSync(fd, target, offset, Math.min(buffer.length, before.size - cursor), null);
       if (!length) throw new Error(`File changed during shared snapshot: ${file}`);
-      digest.update(buffer.subarray(0, length));
+      digest.update(target.subarray(offset, offset + length));
       cursor += length;
     }
     const after = fs.fstatSync(fd);
     if (after.ctimeMs !== before.ctimeMs || after.size !== before.size) throw new Error(`File changed during shared snapshot: ${file}`);
+    if (indexed) recordSource?.(file, { stats: before, bytes: source });
     return digest.digest('hex');
   } finally {
     fs.closeSync(fd);

@@ -5,7 +5,7 @@ import { createDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
 import { ReferenceResolver } from '../resolution';
 import { makeGitignoreLocalOnly } from '../directory';
-import { attachImmutableBase, initializeMasks } from './attachment';
+import { attachImmutableBase, initializeMasks, parseOverlayPublicationRevision } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fileIdentity, fsyncPath, holdLock, missing, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
@@ -13,7 +13,8 @@ import { checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration, che
   classifyNewOverlayOwner, engineHash, generationDirectory, legacyOverlayOwnerForRebuild, lockOverlay, missingBaseState, newOverlayOwner,
   newest, openLockedSharedIndex, openSharedIndex, META, overlayFileIdentity, overlayLocation,
   OverlayOwnershipError, overlayOwnerPath, readFailure, readManifest, readOverlayBinding, readOverlayMetadata, readOverlayOwner,
-  readOverlayOwnerRecord, readRefusalMarker, refusalMarkerPath, refuseOverlayOwnership, refreshBaseMarks, requireLocalOverlayForRebuild,
+  readOverlayOwnerRecord, readPredecessorPublicationRevision, readRefusalMarker, refusalMarkerPath, refuseOverlayOwnership,
+  refreshBaseMarks, requireLocalOverlayForRebuild, retainOverlayPublicationRevision,
   SharedIndexError, updateOverlayBinding, type LockedOverlay, type OpenSharedIndex, type OverlayOwner, type OverlayOwnerAdmission } from './store';
 import { consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
   releaseOverlayPublications, releasePublicationRegistration, restoreOverlayRegistration, unregisterOverlay,
@@ -106,12 +107,24 @@ export function initShared(checkout: SharedCheckout, options: {
     } else {
       nextOwner = { id: owner };
     }
+    let revision = binding?.publicationRevisionFloor ?? 0;
+    if (owner) {
+      for (const filename of olderOverlayFiles(overlay).filter(file => file.endsWith('.db'))) {
+        revision = Math.max(revision, readPredecessorPublicationRevision({ ...locked, filename }, owner) ?? 0);
+      }
+      if (replacing) {
+        const saved = readOverlayMetadata(locked, legacyOwner ?? owner);
+        revision = Math.max(revision, parseOverlayPublicationRevision(saved.get(META.publicationRevision)) ?? 0);
+      }
+    }
+    const publicationRevision = revision + 1;
+    if (!Number.isSafeInteger(publicationRevision)) throw new SharedIndexError('incompatible', 'Shared overlay publication revision exhausted');
     const forced = options.force || replacing || olderOverlayFiles(overlay).length > 0;
     const rebuild = forced ? holdLock(path.join(checkout.store, 'rebuild.lock'), 'wait-exclusive') : undefined;
     try {
       buildOverlay(checkout, locked, {
         generation: selected, previousGeneration, explicit: options.base !== undefined,
-        owner: nextOwner,
+        owner: nextOwner, publicationRevision,
         previousOwner, previousOwnerRecord, legacyOwner,
       });
     } finally {
@@ -155,11 +168,12 @@ function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: 
   previousGeneration: string | null;
   explicit: boolean;
   owner: OverlayOwner;
+  publicationRevision: number;
   previousOwner?: string;
   previousOwnerRecord?: string;
   legacyOwner?: string;
 }): void {
-  const { generation, previousGeneration, explicit, owner, previousOwner, previousOwnerRecord, legacyOwner } = options;
+  const { generation, previousGeneration, explicit, owner, publicationRevision, previousOwner, previousOwnerRecord, legacyOwner } = options;
   const overlay = locked.filename;
   const release = lockBase(checkout, generation);
   try {
@@ -181,6 +195,7 @@ function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: 
           db.exec('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata');
           db.prepare('INSERT INTO main.project_metadata VALUES (?,?,?)').run(META.differences, '0', Date.now());
           db.prepare('INSERT INTO main.project_metadata VALUES (?,?,?)').run(META.overlayOwner, owner.id, Date.now());
+          db.prepare('INSERT INTO main.project_metadata VALUES (?,?,?)').run(META.publicationRevision, String(publicationRevision), Date.now());
         })();
         db.exec('DETACH DATABASE base');
         const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
@@ -324,7 +339,8 @@ function publishOverlay(
       if (!refused) restore('overlay removal', () => {
         if (readOverlayOwner(checkout, locked) !== previousOwner) refuseOverlayOwnership(locked);
         const identity = overlayFileIdentity(overlay);
-        readOverlayMetadata(locked, previousOwner, identity);
+        const saved = readOverlayMetadata(locked, previousOwner, identity);
+        retainOverlayPublicationRevision(checkout, locked, previousOwner, parseOverlayPublicationRevision(saved.get(META.publicationRevision)));
         checkOverlayEntry(locked, identity);
         fs.unlinkSync(overlay);
       });
@@ -412,7 +428,8 @@ function cleanReadyOverlay(checkout: SharedCheckout, locked: LockedOverlay, owne
         const older = { ...locked, filename };
         const identity = overlayFileIdentity(filename);
         try {
-          readOverlayMetadata(older, owner, identity);
+          const saved = readOverlayMetadata(older, owner, identity);
+          retainOverlayPublicationRevision(checkout, locked, owner, parseOverlayPublicationRevision(saved.get(META.publicationRevision)));
         } catch (error) {
           // A v3 migration records its authenticated owner in the replacement binding.
           if (!(error instanceof OverlayOwnershipError) || !binding.predecessor) throw error;
@@ -563,7 +580,8 @@ function persistRefusal(checkout: SharedCheckout, locked: LockedOverlay, owner: 
   } catch (markerError) {
     try {
       const identity = overlayFileIdentity(overlay);
-      readOverlayMetadata(locked, owner, identity);
+      const saved = readOverlayMetadata(locked, owner, identity);
+      retainOverlayPublicationRevision(checkout, locked, owner, parseOverlayPublicationRevision(saved.get(META.publicationRevision)));
       checkOverlayEntry(locked, identity);
       fs.unlinkSync(overlay);
       fsyncPath(path.dirname(overlay));
@@ -624,12 +642,13 @@ export function uninitShared(checkout: SharedCheckout): void {
     const binding = readOverlayBinding(checkout, locked);
     const owner = binding?.id;
     const identity = existsOverlay(overlay) ? overlayFileIdentity(overlay) : undefined;
-    if (identity !== undefined) readOverlayMetadata(locked, owner, identity);
+    const saved = identity === undefined ? undefined : readOverlayMetadata(locked, owner, identity);
     if (!owner) {
       if (!locked.location.insideCheckout || readOverlayOwnerRecord(overlay) !== undefined) refuseOverlayOwnership(locked);
       return;
     }
     const removeFiles = () => {
+      retainOverlayPublicationRevision(checkout, locked, owner, parseOverlayPublicationRevision(saved?.get(META.publicationRevision)));
       locked.verifyDirectory();
       if (identity !== undefined) checkOverlayEntry(locked, identity);
       for (const suffix of overlaySuffixes) {

@@ -564,19 +564,21 @@ On Linux with `flock`, the release CLI can share one read-only index among exact
 }
 ```
 
-`repo` matches the Git checkout's `origin` without the protocol, credentials, or `.git` suffix. `CODEGRAPH_SHARED_DIR`, if set, overrides `store`. Run `codegraph base build --repo github.com/example/project` on the host. It builds from a private worktree at the configured default branch in the source clone, preferring its `origin` tracking ref. It does not update an existing base or fetch from the remote.
+`repo` matches the checkout's first Git fetch URL without its protocol, credentials, or `.git` suffix. If Git's rewritten URL has no listed match, CodeGraph checks the configured URL. `CODEGRAPH_SHARED_DIR`, if set, overrides `store`. Run `codegraph base build --repo github.com/example/project` on the host. It builds from a private worktree at the configured default branch in the source clone, preferring its `origin` tracking ref. It does not update an existing base or fetch from the remote.
 
 Run `codegraph init` in an unchanged checkout to create its local overlay without parsing or copying the base. Use `codegraph status --json` to see `mode`, `repo`, `store`, `generation`, `engine`, `differences` and `state`. The read commands use that checkout's source and the base's graph. Before a sync, reads still use the last successful graph. If `init`, `sync`, or `index` discovers a change in an initialized checkout, reads and status report `needs-rebase` instead of serving that graph. Restore the matching inputs and run `codegraph sync` to resume shared reads.
 
 A consumer sets `CODEGRAPH_SHARED_CONFIG` to the path that `codegraph-bases sources` writes. This file lists repositories and their shared store without `sourceClone`. Run `codegraph-bases prepare --checkout <path> --store <store-root>`, then pass its `generation` to `codegraph init <path> --base <generation>`. The CLI reports `base-missing`, `disk-low` or `base-withdrawn` when it cannot use the selected base.
 
-Run `codegraph status --json --verify-content` to check a ready overlay before removing a per-checkout index. It compares the file list and the records a fresh index would write. Files up to 4 MiB must be readable and match their content hashes. For larger files, the check compares the size stamp from file metadata.
+Run `codegraph status --json --verify-content` to check a ready overlay before removing a per-checkout index. It compares the complete source file list with the published records, including the decoded content of text files up to 4 MiB, the size stamps of larger files, and MPEG transport streams excluded from the graph. Missing publication evidence leaves the per-checkout index in place.
 
 The checkout's resolver inputs must also match the base. Shared initialization and sync refuse with `needs-rebase` if an observed lookup changes, for example if an installed package that an indexed file imports changes where that import resolves. An unrelated installed package does not prevent sharing.
 
 Commands that create, sync, or remove the same shared overlay wait for the current writer. Forced overlay rebuilds in the same store run one at a time.
 
 On Linux, per-checkout indexes require `flock` to keep the database in place while a command has it open. An existing index directory must allow CodeGraph to create `codegraph.db.flock` on its first open if the lock file is absent.
+
+On Linux, `npm run build` also needs a C compiler (`cc` by default, or set `CC`). It builds the SQLite extension that verifies the per-checkout index lock.
 
 If the checkout cannot save a refusal, CodeGraph attempts to remove the overlay so it cannot serve stale results. If the overlay was removed, restore the matching inputs and run `codegraph init`.
 
