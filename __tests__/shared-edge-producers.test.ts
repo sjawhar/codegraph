@@ -90,6 +90,7 @@ it('rolls back a failed worker seal and retains postings for a successful seal',
     expect(names.all()).toEqual([]);
     const postings = db.prepare('SELECT * FROM resolution_dependency_posting ORDER BY kind, key, producer');
     expect(postings.all()).toEqual([
+      { kind: 'hierarchy-visibility', key: '1', producer: 0, empty: 0 },
       { kind: 'node', key: 'caller', producer: 1, empty: 0 },
       { kind: 'source', key: 'factory.ts', producer: 1, empty: 1 },
     ]);
@@ -98,7 +99,7 @@ it('rolls back a failed worker seal and retains postings for a successful seal',
     await producers.dependencies.seal(['resolution_deferred_producers'], write);
     expect(names.all()).toHaveLength(4);
     expect(dependencyReceipt(db, 'main')).toBe('sealed');
-    expect(postings.all()).toHaveLength(2);
+    expect(postings.all()).toHaveLength(3);
     db.exec("DELETE FROM resolution_dependency_posting WHERE kind = 'source'");
     expect(dependencyReceipt(db, 'main')).toBe('damaged');
   } finally {
