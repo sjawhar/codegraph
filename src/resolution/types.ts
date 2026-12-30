@@ -5,6 +5,33 @@
  */
 
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
+import type { AmbientDeclarationFileIndex } from './ambient-modules';
+import type { PythonModuleLayout } from './import-resolver';
+import type { CSharpProjectUsings, InputReader } from './input-reader';
+
+/** A VB.NET project's settings as resolution reads them, lowercased. */
+export interface VbProjectInfo {
+  /** The root namespace every file of the project declares its namespaces inside, as segments. */
+  root: string[];
+  /** The namespaces the project imports into every file (`<Import Include="…" />`). */
+  imports: string[];
+}
+
+const PYTHON_LOOKUP_PROBES = {
+  pythonSearchRoots: true,
+  pythonModuleFile: true,
+  pythonPackageInit: true,
+  pythonModuleDirectory: true,
+  pythonRootHeads: true,
+  pythonFolderSuffix: true,
+};
+export type PythonLookupProbe = keyof typeof PYTHON_LOOKUP_PROBES;
+
+export function isPythonLookupProbe(method: string): method is PythonLookupProbe {
+  return Object.hasOwn(PYTHON_LOOKUP_PROBES, method);
+}
+
+export type ObservePythonLookup = (probe: PythonLookupProbe, args: [] | [string], answer: boolean | string) => void;
 
 /**
  * An unresolved reference from extraction
@@ -93,6 +120,7 @@ export interface ResolutionResult {
  * Context for resolution - provides access to the graph
  */
 export interface ResolutionContext {
+  readonly input: InputReader;
   /** Get all nodes in a file */
   getNodesInFile(filePath: string): Node[];
   /** Whether any node in the file is exported (`getNodesInFile(f).some(n => n.isExported)`), as one indexed probe. */
@@ -114,6 +142,8 @@ export interface ResolutionContext {
   isAbsentName?(name: string): boolean;
   /** Get all nodes by qualified name */
   getNodesByQualifiedName(qualifiedName: string): Node[];
+  /** Candidate membership in the project's checked ambient declaration index. */
+  getAmbientDeclaration?(nodeId: string): string | undefined;
   /** Get all nodes of a kind */
   getNodesByKind(kind: Node['kind']): Node[];
   /**
@@ -161,9 +191,17 @@ export interface ResolutionContext {
   getMethodMatches?(typeName: string, methodName: string, language: Language): Node[];
   /** Get project root */
   getProjectRoot(): string;
-  observeAbsolutePhpInclude?(fromFile: string, target: string, resolved: string | null): void;
   /** Get all files */
   getAllFiles(): string[];
+  /** Share the file-only ambient scan across reference witnesses. */
+  getWitnessedAmbientModuleScan?(): AmbientDeclarationFileIndex;
+  /** Share the exact Python layout while witnessing only the lookups an attempt makes. */
+  getPythonModuleLayout?(): PythonModuleLayout;
+  observePythonLookup?: ObservePythonLookup;
+  /** Internal semantic reads that take place above the graph context. */
+  observeDependency?(kind: string, key: string, empty?: boolean): void;
+  captureDependencyMemo?<T>(memo: object, key: string, read: () => T): T;
+  replayDependencyMemo?(memo: object, key: string): void;
   /** Get nodes by lowercase name (O(1) lookup for fuzzy matching) */
   getNodesByLowerName(lowerName: string): Node[];
   /**
@@ -275,6 +313,8 @@ export interface ResolutionContext {
    * imports from outside ones, and to find the package's files.
    */
   getGoPackageDir?(importPath: string, fromFile?: string): string | null;
+  /** Whether unread source in this Go package blocks a method-name guess. */
+  goUnreadMethod?(typeName: string, methodName: string, packageDir: string): boolean;
   /**
    * Monorepo workspace member packages, keyed by declared package name.
    * Returns `null` for single-package repos (no `workspaces` field).
@@ -293,11 +333,13 @@ export interface ResolutionContext {
    * List immediate subdirectories of `relativePath` (relative to the
    * project root). Returns an empty array when the path doesn't exist
    * or isn't a directory. Used by framework resolvers that need to
-   * walk build-system metadata (e.g. Cargo workspace globs). Optional
-   * so external context implementations and test fixtures compile
-   * without modification.
+   * walk build-system metadata.
    */
-  listDirectories?(relativePath: string): string[];
+  listDirectories(relativePath: string): string[];
+  /** The effective settings of the readable `.csproj` and `.props` files directly in `directory`. */
+  readCSharpProjectFiles(directory: string): CSharpProjectUsings;
+  /** The settings of the first `.vbproj` directly in `directory`, in directory order, or null when it has none. */
+  readVbProjectInfo(directory: string): VbProjectInfo | null;
   /**
    * C/C++ include search directories (relative to project root),
    * extracted from compile_commands.json or discovered by heuristic.
@@ -318,6 +360,29 @@ export interface ResolutionContext {
    * reading the import nodes themselves.
    */
   getCppIncludeNodes?(): Array<Pick<Node, 'id' | 'name' | 'filePath' | 'language' | 'startLine' | 'startColumn'>>;
+}
+
+const RESOLUTION_VIEW_OWNERS = new WeakMap<ResolutionContext, { owner: ResolutionContext; witnessed: boolean }>();
+
+/** Key pure parse memos by the graph view, keeping reads on the observer. */
+export function resolutionViewOwner(context: ResolutionContext): ResolutionContext {
+  return RESOLUTION_VIEW_OWNERS.get(context)?.owner ?? context;
+}
+
+export function witnessedResolutionViewOwner(context: ResolutionContext): ResolutionContext | undefined {
+  const origin = RESOLUTION_VIEW_OWNERS.get(context);
+  return origin?.witnessed ? origin.owner : undefined;
+}
+
+export function observeResolutionView(context: ResolutionContext, handler: ProxyHandler<ResolutionContext>,
+  observation: 'dependencies' | 'witness'): ResolutionContext {
+  const view = new Proxy(context, handler);
+  const origin = RESOLUTION_VIEW_OWNERS.get(context);
+  RESOLUTION_VIEW_OWNERS.set(view, {
+    owner: origin?.owner ?? context,
+    witnessed: observation === 'witness' || origin?.witnessed === true,
+  });
+  return view;
 }
 
 /**

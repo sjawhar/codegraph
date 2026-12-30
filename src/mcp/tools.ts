@@ -8822,7 +8822,7 @@ export class ToolHandler {
     const nodes = cg.getNodesInFile(filePath)
       .filter((n) => n.kind !== 'file' && n.kind !== 'import' && n.kind !== 'export')
       .sort((a, b) => a.startLine - b.startLine);
-    const dependents = cg.getFileDependents(filePath);
+    const dependents = cg.getFileDependents(filePath).sort();
 
     // Compact, one-line blast radius (codegraph's value-add over a plain Read).
     const depSummary = dependents.length

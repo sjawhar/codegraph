@@ -24,6 +24,8 @@
 import type { Edge, Language, Node, NodeKind } from '../types';
 import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext } from './types';
+import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
+import { synthesisProposalKey } from '../shared/synthesis-proposals';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { stripCommentsForRegex } from './strip-comments';
 import { escapeRegExp, maxOf } from '../utils';
@@ -31,6 +33,7 @@ import { cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
 import { cppTemplateArgumentEdges } from './cpp-template-instantiations';
 import { goframeRouteEdges } from './goframe-synthesizer';
 import { goFuncFieldEdges } from './go-func-field-synthesizer';
+import { GoFuncFieldCapture, type GoFuncFieldProof } from './go-func-field-inputs';
 import { expoRouterReturnEdges } from './expo-router-synthesizer';
 import { nextLinkEdges, nextProxyEdges } from './next-router-synthesizer';
 import { constAliasEdges, hasConstAliasShape } from './const-alias-synthesizer';
@@ -2997,6 +3000,10 @@ function constantEventName(expr: string, file: string, ctx: ResolutionContext, m
   return value;
 }
 
+const RN_LISTENER_EXTENSIONS: Readonly<Record<string, true>> = {
+  '.js': true, '.jsx': true, '.ts': true, '.tsx': true, '.mjs': true, '.cjs': true,
+};
+
 async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
   const constants = new Map<string, string | null>();
@@ -3008,6 +3015,13 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
 
   for (const file of ctx.getAllFiles()) {
     if ((++scannedFiles & 15) === 0) await onYield();
+    const extension = file.slice(file.lastIndexOf('.'));
+    const objc = extension === '.m' || extension === '.mm';
+    const swift = extension === '.swift';
+    const jvm = extension === '.java' || extension === '.kt';
+    const listener = Object.hasOwn(RN_LISTENER_EXTENSIONS, extension);
+    if (!objc && !swift && !jvm && !listener) continue;
+
     const content = ctx.readFile(file);
     if (!content) continue;
 
@@ -3023,7 +3037,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
 
     // ObjC side: `sendEventWithName:@"X"` only fires inside `.m`/`.mm`
     // files (RCTEventEmitter subclasses).
-    if (file.endsWith('.m') || file.endsWith('.mm')) {
+    if (objc) {
       RN_OBJC_SEND_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = RN_OBJC_SEND_RE.exec(content))) {
@@ -3037,7 +3051,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
     }
 
     // Swift side: same RCTEventEmitter method, parens/named-args syntax.
-    if (file.endsWith('.swift')) {
+    if (swift) {
       RN_SWIFT_SEND_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = RN_SWIFT_SEND_RE.exec(content))) {
@@ -3058,7 +3072,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
     // `sendEvent(ctx, "X", body)` wrapper. (We pattern-match anywhere in the
     // file; the JS in-language path uses a separate emitter object pattern and
     // is already handled by eventEmitterEdges.)
-    if (file.endsWith('.java') || file.endsWith('.kt')) {
+    if (jvm) {
       let m: RegExpExecArray | null;
       RN_JVM_EMIT_RE.lastIndex = 0;
       while ((m = RN_JVM_EMIT_RE.exec(content))) {
@@ -3081,14 +3095,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
     // files so a native file's `addListener:` (the ObjC method) doesn't
     // get mistaken for a JS subscription — they're entirely different
     // things despite sharing a name.
-    if (
-      file.endsWith('.js') ||
-      file.endsWith('.jsx') ||
-      file.endsWith('.ts') ||
-      file.endsWith('.tsx') ||
-      file.endsWith('.mjs') ||
-      file.endsWith('.cjs')
-    ) {
+    if (listener) {
       // Match BOTH the named-handler form (`.addListener('x', fn)`) and
       // an unnamed-handler form (`.addListener('x', listener)` where
       // `listener` is a parameter — common in RN wrapper APIs like
@@ -5301,11 +5308,13 @@ export interface SynthPassDef {
     queries: QueryBuilder,
     ctx: ResolutionContext,
     yieldToLoop: MaybeYield,
-    subProgress?: (fraction: number) => void
+    subProgress?: (fraction: number) => void,
+    goCapture?: GoFuncFieldCapture
   ) => Promise<Edge[]>;
 }
 
 const ALWAYS = (): boolean => true;
+const GO_FUNC_FIELD_PASS = 'goFuncFieldEdges';
 
 /** Conservative input gates for SYNTH_PASSES; keep these in sync when adding a pass. */
 export function hasSynthesisPattern(filePath: string, source: string): boolean {
@@ -5430,7 +5439,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'goframeEdges', gate: (has) => has('go'), run: (_q, c, y) => goframeRouteEdges(c, y) },
   // `d.refreshf(ctx)` onto the functions put in that func field (`RefreshF: d.refresh`).
   // After the Go framework passes: a pair one of them bridges keeps its more specific edge.
-  { name: 'goFuncFieldEdges', gate: (has) => has('go'), run: (q, c, y) => goFuncFieldEdges(q, c, y, MAX_CALLBACKS_PER_CHANNEL) },
+  { name: GO_FUNC_FIELD_PASS, gate: (has) => has('go'), run: (q, c, y, _sub, capture) => goFuncFieldEdges(q, c, y, MAX_CALLBACKS_PER_CHANNEL, capture) },
   // `router.push(await helper())` — the helper's return literals are the screens.
   { name: 'expoRouterReturnEdges', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => expoRouterReturnEdges(c, y) },
   // `<Link href="/x">` / an internal `<a href>` — markup, not a call; the component navigates.
@@ -5475,6 +5484,18 @@ function manualMockNodeIds(ctx: ResolutionContext): Set<string> {
   }
   return ids;
 }
+
+/** Apply the manual-mock rule to the first proposal for a pair. */
+export function admitSynthesisProposal(
+  proposal: Edge,
+  isMockTarget: (id: string) => boolean,
+  ctx: Pick<ResolutionContext, 'getNodeById'>,
+): Edge | undefined {
+  if (!isMockTarget(proposal.target)) return proposal;
+  const source = ctx.getNodeById?.(proposal.source);
+  return !source || isTestPath(source.filePath) ? proposal : undefined;
+}
+
 export async function synthesizeCallbackEdges(
   queries: QueryBuilder,
   ctx: ResolutionContext,
@@ -5489,7 +5510,8 @@ export async function synthesizeCallbackEdges(
   backpressure?: () => Promise<void> | null,
   // Main-thread work to run while the pool computes the passes (the main
   // thread otherwise only waits there) — e.g. building a deferred index.
-  whilePoolBusy?: () => void
+  whilePoolBusy?: () => void,
+  goSynthesis?: GoFuncFieldSynthesis
 ): Promise<number> {
   // Each sub-pass below is a whole-graph scan, and there are ~30 of them, all
   // running synchronously on the indexer's main thread. Their AGGREGATE can run
@@ -5561,6 +5583,7 @@ export async function synthesizeCallbackEdges(
     if (bp) await bp;
   };
 
+  const completeEdgeSpan = goSynthesis?.captureEdgeSpan?.();
   const goMethodContains = has('go') ? await goCrossFileMethodContainsEdges(queries, yieldToLoop) : NONE;
   for (let i = 0; i < goMethodContains.length; i += 2000) {
     queries.insertEdges(goMethodContains.slice(i, i + 2000));
@@ -5597,10 +5620,29 @@ export async function synthesizeCallbackEdges(
     passesDone++;
     emit(passesDone);
   };
+  let publishGo: (() => void) | undefined;
+  let goFuncFieldProof: GoFuncFieldProof | undefined;
+  let allPassesCompleted = true;
   const runPassOnMain = async (i: number): Promise<void> => {
     const pass = SYNTH_PASSES[i]!;
     const t0 = Date.now();
-    passEdges[i] = await pass.run(queries, ctx, yieldToLoop, subProgress);
+    if (pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.reuse) {
+      const reused = await goSynthesis.reuse(queries, ctx, yieldToLoop);
+      if (reused !== undefined) {
+        passEdges[i] = reused;
+        await yieldToLoop();
+        markPass(pass.name, Date.now() - t0);
+        return;
+      }
+    }
+    const capture = pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.seal ? new GoFuncFieldCapture() : undefined;
+    const edges = await pass.run(queries, ctx, yieldToLoop, subProgress, capture);
+    passEdges[i] = edges;
+    const proof = capture?.proof();
+    if (proof) {
+      goFuncFieldProof = proof;
+      publishGo = goSynthesis?.seal?.(edges, proof);
+    }
     await yieldToLoop();
     markPass(pass.name, Date.now() - t0);
   };
@@ -5656,6 +5698,7 @@ export async function synthesizeCallbackEdges(
         if (graphNodes > MAIN_RETRY_MAX_NODES) {
           // Worker died at a scale where the main-thread retry is a process
           // OOM risk: skip the pass, keep the index alive, and say so.
+          allPassesCompleted = false;
           console.error(
             `[synthesis] pass '${pass.name}' failed on a worker at ${graphNodes} nodes — skipped (edges from this pass are absent): ${err instanceof Error ? err.message : String(err)}`
           );
@@ -5699,18 +5742,15 @@ export async function synthesizeCallbackEdges(
   // A Jest or Vitest manual mock answers only for test code (#2455): whatever
   // pass paired them, production code never links into a `__mocks__/` file.
   const mockNodes = manualMockNodeIds(ctx);
-  const fromTestCode = (id: string): boolean => {
-    const source = ctx.getNodeById?.(id);
-    return !source || isTestPath(source.filePath);
-  };
+  const isMockTarget = (id: string): boolean => mockNodes.has(id);
   const merged: Edge[] = [];
   const seen = new Set<string>();
   for (const e of passEdges.flat()) {
-    const key = `${e.source}>${e.target}`;
+    const key = synthesisProposalKey(e.source, e.target);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (mockNodes.size > 0 && mockNodes.has(e.target) && !fromTestCode(e.source)) continue;
-    merged.push(e);
+    const admitted = admitSynthesisProposal(e, isMockTarget, ctx);
+    if (admitted) merged.push(admitted);
   }
   __mark('dedupe-merge');
   // Chunked insert with yields: on the Linux kernel the merged synthesized
@@ -5722,6 +5762,23 @@ export async function synthesizeCallbackEdges(
     await foldIfOver();
   }
   queries.replaceSynthesisInputs(inputs ?? await collectInputs());
+  // The sealed sequence comes from the Go slot before duplicate or mock
+  // filtering. Store it only after this synthesis run completes.
+  publishGo?.();
+  if (allPassesCompleted) completeEdgeSpan?.();
+  // passEdges still holds every proposal in registry order. A skipped worker
+  // failure cannot certify that its slot would have been empty.
+  if (goSynthesis?.sealProposals && allPassesCompleted) {
+    await goSynthesis.sealProposals({
+      passes: SYNTH_PASSES.map(({ name }, i) => ({ name, edges: passEdges[i]! })),
+      goMethodContains,
+      goImplements: goImpl,
+      goFuncFieldProof,
+    }, async () => {
+      await yieldToLoop();
+      await foldIfOver();
+    });
+  }
   __mark('insertMergedEdges');
   return merged.length + goImpl.length + goMethodContains.length;
 }

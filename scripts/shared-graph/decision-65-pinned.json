@@ -1,0 +1,547 @@
+{
+ "about": "Task 3 named decision-65 cases. Fixture and reads: /work/scratch.S0o3JF/order-baseline.cjs (same fixture as __tests__/shared-standalone-order.test.ts). fork = 802b43b1 package, every arm; offer = 305cf0f4 package (no shared mode). Each answer is the list the read returns, compared exactly.",
+ "reads": {
+  "members2": "findObjectMembers('cachePolicy', {limit: 2}) -> [filePath, score]",
+  "members1": "findObjectMembers('cachePolicy', {limit: 1}) -> filePath",
+  "holdingTwo1": "findObjectMembersHoldingTwo(['cache','policy'], {limit: 1}) -> filePath",
+  "exact20": "findNodesByExactName(['sharedTarget'], {limit: 20}) -> filePath",
+  "search20": "searchNodes('sharedTarget', {limit: 20}) -> filePath (shared arm needs the native scorer: package only)",
+  "fullPage": "getExploreMissDiagnostics('alpha beta').candidates",
+  "partialPage": "getExploreMissDiagnostics('omega').candidates"
+ },
+ "fork": {
+  "fresh standalone": {
+   "members2": [
+    [
+     "m/settings.ts",
+     30
+    ],
+    [
+     "z/settings.ts",
+     30
+    ]
+   ],
+   "members1": [
+    "m/settings.ts"
+   ],
+   "holdingTwo1": [
+    "m/settings.ts"
+   ],
+   "exact20": [
+    "defs/early-00.ts",
+    "defs/early-01.ts",
+    "defs/early-02.ts",
+    "defs/early-03.ts",
+    "defs/early-04.ts",
+    "defs/early-05.ts",
+    "defs/early-06.ts",
+    "defs/early-07.ts",
+    "defs/early-08.ts",
+    "defs/early-09.ts",
+    "defs/early-10.ts",
+    "defs/early-11.ts",
+    "defs/late-00.ts",
+    "defs/late-01.ts",
+    "defs/late-02.ts",
+    "defs/late-03.ts",
+    "defs/late-04.ts",
+    "defs/late-05.ts",
+    "defs/late-06.ts",
+    "defs/late-07.ts"
+   ],
+   "fullPage": [
+    "qaAlpha",
+    "qbBeta",
+    "qcAlpha",
+    "qdBeta",
+    "qeAlpha",
+    "qfBeta",
+    "qgAlpha",
+    "qhBeta",
+    "qiAlpha",
+    "qjBeta",
+    "qkAlpha",
+    "qlBeta"
+   ],
+   "partialPage": [
+    "abOmega",
+    "pqOmega",
+    "omegabyte",
+    "omegacorp",
+    "omegaland"
+   ],
+   "search20": [
+    "defs/early-00.ts",
+    "defs/early-01.ts",
+    "defs/early-02.ts",
+    "defs/early-03.ts",
+    "defs/early-04.ts",
+    "defs/early-05.ts",
+    "defs/early-06.ts",
+    "defs/early-07.ts",
+    "defs/early-08.ts",
+    "defs/early-09.ts",
+    "defs/early-10.ts",
+    "defs/early-11.ts",
+    "defs/late-00.ts",
+    "defs/late-01.ts",
+    "defs/late-02.ts",
+    "defs/late-03.ts",
+    "defs/late-04.ts",
+    "defs/late-05.ts",
+    "defs/late-06.ts",
+    "defs/late-07.ts"
+   ]
+  },
+  "synced standalone": {
+   "members2": [
+    [
+     "m/settings.ts",
+     30
+    ],
+    [
+     "z/settings.ts",
+     30
+    ]
+   ],
+   "members1": [
+    "m/settings.ts"
+   ],
+   "holdingTwo1": [
+    "m/settings.ts"
+   ],
+   "exact20": [
+    "defs/early-00.ts",
+    "defs/early-01.ts",
+    "defs/early-02.ts",
+    "defs/early-03.ts",
+    "defs/early-04.ts",
+    "defs/early-05.ts",
+    "defs/early-06.ts",
+    "defs/early-07.ts",
+    "defs/early-08.ts",
+    "defs/early-09.ts",
+    "defs/early-10.ts",
+    "defs/early-11.ts",
+    "defs/late-00.ts",
+    "defs/late-01.ts",
+    "defs/late-02.ts",
+    "defs/late-03.ts",
+    "defs/late-04.ts",
+    "defs/late-05.ts",
+    "defs/late-06.ts",
+    "defs/late-07.ts"
+   ],
+   "fullPage": [
+    "qaAlpha",
+    "qbBeta",
+    "qcAlpha",
+    "qdBeta",
+    "qeAlpha",
+    "qfBeta",
+    "qgAlpha",
+    "qhBeta",
+    "qiAlpha",
+    "qjBeta",
+    "qkAlpha",
+    "qlBeta"
+   ],
+   "partialPage": [
+    "abOmega",
+    "pqOmega",
+    "omegabyte",
+    "omegacorp",
+    "omegaland"
+   ],
+   "search20": [
+    "defs/early-00.ts",
+    "defs/early-01.ts",
+    "defs/early-02.ts",
+    "defs/early-03.ts",
+    "defs/early-04.ts",
+    "defs/early-05.ts",
+    "defs/early-06.ts",
+    "defs/early-07.ts",
+    "defs/early-08.ts",
+    "defs/early-09.ts",
+    "defs/early-10.ts",
+    "defs/early-11.ts",
+    "defs/late-00.ts",
+    "defs/late-01.ts",
+    "defs/late-02.ts",
+    "defs/late-03.ts",
+    "defs/late-04.ts",
+    "defs/late-05.ts",
+    "defs/late-06.ts",
+    "defs/late-07.ts"
+   ]
+  },
+  "shared overlay": {
+   "members2": [
+    [
+     "m/settings.ts",
+     30
+    ],
+    [
+     "z/settings.ts",
+     30
+    ]
+   ],
+   "members1": [
+    "m/settings.ts"
+   ],
+   "holdingTwo1": [
+    "m/settings.ts"
+   ],
+   "exact20": [
+    "defs/early-00.ts",
+    "defs/early-01.ts",
+    "defs/early-02.ts",
+    "defs/early-03.ts",
+    "defs/early-04.ts",
+    "defs/early-05.ts",
+    "defs/early-06.ts",
+    "defs/early-07.ts",
+    "defs/early-08.ts",
+    "defs/early-09.ts",
+    "defs/early-10.ts",
+    "defs/early-11.ts",
+    "defs/late-00.ts",
+    "defs/late-01.ts",
+    "defs/late-02.ts",
+    "defs/late-03.ts",
+    "defs/late-04.ts",
+    "defs/late-05.ts",
+    "defs/late-06.ts",
+    "defs/late-07.ts"
+   ],
+   "fullPage": [
+    "qaAlpha",
+    "qbBeta",
+    "qcAlpha",
+    "qdBeta",
+    "qeAlpha",
+    "qfBeta",
+    "qgAlpha",
+    "qhBeta",
+    "qiAlpha",
+    "qjBeta",
+    "qkAlpha",
+    "qlBeta"
+   ],
+   "partialPage": [
+    "abOmega",
+    "pqOmega",
+    "omegabyte",
+    "omegacorp",
+    "omegaland"
+   ],
+   "search20": [
+    "defs/early-00.ts",
+    "defs/early-01.ts",
+    "defs/early-02.ts",
+    "defs/early-03.ts",
+    "defs/early-04.ts",
+    "defs/early-05.ts",
+    "defs/early-06.ts",
+    "defs/early-07.ts",
+    "defs/early-08.ts",
+    "defs/early-09.ts",
+    "defs/early-10.ts",
+    "defs/early-11.ts",
+    "defs/late-00.ts",
+    "defs/late-01.ts",
+    "defs/late-02.ts",
+    "defs/late-03.ts",
+    "defs/late-04.ts",
+    "defs/late-05.ts",
+    "defs/late-06.ts",
+    "defs/late-07.ts"
+   ]
+  }
+ },
+ "offer": {
+  "fresh standalone": {
+   "members2": [
+    [
+     "m/settings.ts",
+     30
+    ],
+    [
+     "z/settings.ts",
+     30
+    ]
+   ],
+   "members1": [
+    "m/settings.ts"
+   ],
+   "holdingTwo1": [
+    "m/settings.ts"
+   ],
+   "exact20": [
+    "defs/early-00.ts",
+    "defs/early-01.ts",
+    "defs/early-02.ts",
+    "defs/early-03.ts",
+    "defs/early-04.ts",
+    "defs/early-05.ts",
+    "defs/early-06.ts",
+    "defs/early-07.ts",
+    "defs/early-08.ts",
+    "defs/early-09.ts",
+    "defs/early-10.ts",
+    "defs/early-11.ts",
+    "defs/late-00.ts",
+    "defs/late-01.ts",
+    "defs/late-02.ts",
+    "defs/late-03.ts",
+    "defs/late-04.ts",
+    "defs/late-05.ts",
+    "defs/late-06.ts",
+    "defs/late-07.ts"
+   ],
+   "fullPage": [
+    "qaAlpha",
+    "qcAlpha",
+    "qeAlpha",
+    "qgAlpha",
+    "qiAlpha",
+    "qkAlpha",
+    "qmAlpha",
+    "qoAlpha",
+    "qbBeta",
+    "qdBeta",
+    "qfBeta",
+    "qhBeta"
+   ],
+   "partialPage": [
+    "abOmega",
+    "pqOmega",
+    "omegaland",
+    "omegacorp",
+    "omegabyte"
+   ],
+   "search20": [
+    "defs/early-00.ts",
+    "defs/early-01.ts",
+    "defs/early-02.ts",
+    "defs/early-03.ts",
+    "defs/early-04.ts",
+    "defs/early-05.ts",
+    "defs/early-06.ts",
+    "defs/early-07.ts",
+    "defs/early-08.ts",
+    "defs/early-09.ts",
+    "defs/early-10.ts",
+    "defs/early-11.ts",
+    "defs/late-00.ts",
+    "defs/late-01.ts",
+    "defs/late-02.ts",
+    "defs/late-03.ts",
+    "defs/late-04.ts",
+    "defs/late-05.ts",
+    "defs/late-06.ts",
+    "defs/late-07.ts"
+   ]
+  },
+  "synced standalone": {
+   "members2": [
+    [
+     "z/settings.ts",
+     30
+    ],
+    [
+     "m/settings.ts",
+     30
+    ]
+   ],
+   "members1": [
+    "z/settings.ts"
+   ],
+   "holdingTwo1": [
+    "z/settings.ts"
+   ],
+   "exact20": [
+    "defs/late-00.ts",
+    "defs/late-01.ts",
+    "defs/late-02.ts",
+    "defs/late-03.ts",
+    "defs/late-04.ts",
+    "defs/late-05.ts",
+    "defs/late-06.ts",
+    "defs/late-07.ts",
+    "defs/late-08.ts",
+    "defs/late-09.ts",
+    "defs/late-10.ts",
+    "defs/late-11.ts",
+    "defs/late-12.ts",
+    "defs/early-00.ts",
+    "defs/early-01.ts",
+    "defs/early-02.ts",
+    "defs/early-03.ts",
+    "defs/early-04.ts",
+    "defs/early-05.ts",
+    "defs/early-06.ts"
+   ],
+   "fullPage": [
+    "qaAlpha",
+    "qcAlpha",
+    "qeAlpha",
+    "qgAlpha",
+    "qiAlpha",
+    "qkAlpha",
+    "qmAlpha",
+    "qoAlpha",
+    "qbBeta",
+    "qdBeta",
+    "qfBeta",
+    "qhBeta"
+   ],
+   "partialPage": [
+    "abOmega",
+    "pqOmega",
+    "omegaland",
+    "omegacorp",
+    "omegabyte"
+   ],
+   "search20": [
+    "defs/late-00.ts",
+    "defs/late-01.ts",
+    "defs/late-02.ts",
+    "defs/late-03.ts",
+    "defs/late-04.ts",
+    "defs/late-05.ts",
+    "defs/late-06.ts",
+    "defs/late-07.ts",
+    "defs/late-08.ts",
+    "defs/late-09.ts",
+    "defs/late-10.ts",
+    "defs/late-11.ts",
+    "defs/late-12.ts",
+    "defs/early-00.ts",
+    "defs/early-01.ts",
+    "defs/early-02.ts",
+    "defs/early-03.ts",
+    "defs/early-04.ts",
+    "defs/early-05.ts",
+    "defs/early-06.ts"
+   ]
+  }
+ },
+ "cli": {
+  "fork": {
+   "sharedTarget": {
+    "sameBytes": true,
+    "printsUpdatedAt": false,
+    "fresh": [
+     "defs/early-00.ts",
+     "defs/early-01.ts",
+     "defs/early-02.ts"
+    ],
+    "synced": [
+     "defs/early-00.ts",
+     "defs/early-01.ts",
+     "defs/early-02.ts"
+    ]
+   },
+   "kind:function": {
+    "sameBytes": true,
+    "printsUpdatedAt": false,
+    "fresh": [
+     "vocab/change.ts",
+     "vocab/base.ts",
+     "vocab/change.ts"
+    ],
+    "synced": [
+     "vocab/change.ts",
+     "vocab/base.ts",
+     "vocab/change.ts"
+    ]
+   },
+   "shared sharedTarget": {
+    "sameBytesAsFresh": true,
+    "printsUpdatedAt": false,
+    "shared": [
+     "defs/early-00.ts",
+     "defs/early-01.ts",
+     "defs/early-02.ts"
+    ]
+   },
+   "shared kind:function": {
+    "sameBytesAsFresh": true,
+    "printsUpdatedAt": false,
+    "shared": [
+     "vocab/change.ts",
+     "vocab/base.ts",
+     "vocab/change.ts"
+    ]
+   }
+  },
+  "offer": {
+   "sharedTarget": {
+    "sameBytes": false,
+    "printsUpdatedAt": true,
+    "fresh": [
+     "defs/early-00.ts",
+     "defs/early-01.ts",
+     "defs/early-02.ts"
+    ],
+    "synced": [
+     "defs/late-00.ts",
+     "defs/late-01.ts",
+     "defs/late-02.ts"
+    ]
+   },
+   "kind:function": {
+    "sameBytes": false,
+    "printsUpdatedAt": true,
+    "fresh": [
+     "vocab/change.ts",
+     "vocab/base.ts",
+     "vocab/change.ts"
+    ],
+    "synced": [
+     "vocab/change.ts",
+     "vocab/base.ts",
+     "vocab/change.ts"
+    ]
+   }
+  }
+ },
+ "insertionControl": {
+  "fork": {
+   "owners": [
+    "z/settings.ts",
+    "m/settings.ts"
+   ],
+   "omegaText": [
+    "omegaland",
+    "omegacorp",
+    "omegabyte"
+   ]
+  },
+  "offer": {
+   "owners": [
+    "z/settings.ts",
+    "m/settings.ts"
+   ],
+   "omegaText": [
+    "omegaland",
+    "omegacorp",
+    "omegabyte"
+   ]
+  }
+ },
+ "sources": {
+  "305cf0f4": {
+   "file": "/work/scratch.S0o3JF/baseline-305cf0f4.json",
+   "sha256": "54b9464c33520122be1225447568cf960de19008c30cbe6985ab4909c33b93ae",
+   "archive": "/work/scratch.t7b-red-build.qXzckn/305cf0f4/codegraph-linux-x64.tar.gz"
+  },
+  "802b43b1": {
+   "file": "/work/scratch.S0o3JF/baseline-802b43b1.json",
+   "sha256": "352c7e8bdee95c8bd9658c7023604cd7d2c9e7c2ab2be83ca8c6a3bfeeea9b04",
+   "archive": "/work/scratch.t7b-red-build.qXzckn/802b43b1/codegraph-linux-x64.tar.gz"
+  }
+ }
+}

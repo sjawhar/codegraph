@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { CodeGraph } from '../src';
 import { matchReference, matchByQualifiedName, matchFuzzy, gateLanguageMatch } from '../src/resolution/name-matcher';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 describe('cross-language name resolution (#1986)', () => {
   let dir: string;
@@ -118,8 +119,10 @@ describe('cross-language name resolution (#1986)', () => {
       getNodesByKind: (kind) => graph.getNodesByKind(kind),
       getNodeById: (id) => graph.getNode(id),
       getNodesByLowerName: (name) => files.flatMap((file) => graph.getNodesInFile(file)).filter((n) => n.name.toLowerCase() === name),
-      fileExists: (file) => fs.existsSync(path.join(dir, file)),
-      readFile: (file) => fs.existsSync(path.join(dir, file)) ? fs.readFileSync(path.join(dir, file), 'utf8') : null,
+      ...testContextReads({
+        fileExists: (file) => fs.existsSync(path.join(dir, file)),
+        readFile: (file) => fs.existsSync(path.join(dir, file)) ? fs.readFileSync(path.join(dir, file), 'utf8') : null,
+      }),
       getProjectRoot: () => dir,
       getAllFiles: () => files,
     };

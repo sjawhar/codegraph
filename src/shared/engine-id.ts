@@ -10,8 +10,8 @@ export const engine = {
   extraction: EXTRACTION_VERSION,
   schema: CURRENT_SCHEMA_VERSION,
   search: 1,
-  resolutionInputs: 2,
-  overlay: 1,
+  resolutionInputs: 4,
+  overlay: 2,
   ambiguousNameCeiling: resolveAmbiguousNameCeiling(process.env.CODEGRAPH_AMBIGUOUS_NAME_CEILING),
   settings: {
     CODEGRAPH_PARSE_TIMEOUT_MS: resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),

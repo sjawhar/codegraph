@@ -607,7 +607,7 @@ describe('nestjsResolver.detect', () => {
     getNodesByName: () => [],
     getNodesByQualifiedName: () => [],
     getNodesByKind: () => [],
-    fileExists: () => false,
+    ...testContextReads(),
     getProjectRoot: () => '/test',
     getAllFiles: () => [],
     getNodesByLowerName: () => [],
@@ -617,10 +617,12 @@ describe('nestjsResolver.detect', () => {
   it('detects @nestjs/* in package.json', () => {
     const context = {
       ...baseContext,
-      readFile: (p: string) =>
-        p === 'package.json'
-          ? JSON.stringify({ dependencies: { '@nestjs/common': '^10.0.0' } })
-          : null,
+      ...testContextReads({
+        readFile: (p: string) =>
+          p === 'package.json'
+            ? JSON.stringify({ dependencies: { '@nestjs/common': '^10.0.0' } })
+            : null,
+      }),
     };
     expect(nestjsResolver.detect(context as any)).toBe(true);
   });
@@ -629,10 +631,12 @@ describe('nestjsResolver.detect', () => {
     const context = {
       ...baseContext,
       getAllFiles: () => ['src/users.controller.ts'],
-      readFile: (p: string) =>
-        p === 'src/users.controller.ts'
-          ? `@Controller('users')\nexport class UsersController {}`
-          : null,
+      ...testContextReads({
+        readFile: (p: string) =>
+          p === 'src/users.controller.ts'
+            ? `@Controller('users')\nexport class UsersController {}`
+            : null,
+      }),
     };
     expect(nestjsResolver.detect(context as any)).toBe(true);
   });
@@ -640,8 +644,10 @@ describe('nestjsResolver.detect', () => {
   it('returns false for a non-Nest project', () => {
     const context = {
       ...baseContext,
-      readFile: (p: string) =>
-        p === 'package.json' ? JSON.stringify({ dependencies: { express: '^4' } }) : null,
+      ...testContextReads({
+        readFile: (p: string) =>
+          p === 'package.json' ? JSON.stringify({ dependencies: { express: '^4' } }) : null,
+      }),
     };
     expect(nestjsResolver.detect(context as any)).toBe(false);
   });
@@ -653,8 +659,7 @@ describe('nestjsResolver.resolve', () => {
     getNodesByName: () => [],
     getNodesByQualifiedName: () => [],
     getNodesByKind: () => [],
-    fileExists: () => false,
-    readFile: () => null,
+    ...testContextReads(),
     getProjectRoot: () => '/test',
     getAllFiles: () => [],
     getNodesByLowerName: () => [],
@@ -758,8 +763,10 @@ describe('nestjsResolver.postExtract — RouterModule', () => {
       getNodesByName: (name: string) => all.filter((n) => n.name === name),
       getNodesByQualifiedName: () => [],
       getNodesByKind: (kind: Node['kind']) => all.filter((n) => n.kind === kind),
-      fileExists: (fp: string) => files[fp] !== undefined,
-      readFile: (fp: string) => files[fp] ?? null,
+      ...testContextReads({
+        fileExists: (fp: string) => files[fp] !== undefined,
+        readFile: (fp: string) => files[fp] ?? null,
+      }),
       getProjectRoot: () => '/test',
       getAllFiles: () => Object.keys(files),
       getNodesByLowerName: () => [],
@@ -1282,8 +1289,7 @@ describe('springResolver.resolve — DI heuristics are gated to Java/Kotlin non-
     getNodesByName: (n: string) => (n === 'ExtCustomer' ? [decoyNode] : []),
     getNodesByQualifiedName: () => [],
     getNodesByKind: () => [],
-    fileExists: () => false,
-    readFile: () => null,
+    ...testContextReads(),
     getProjectRoot: () => '/test',
     getAllFiles: () => [],
     getNodesByLowerName: () => [],
@@ -1582,16 +1588,18 @@ version = "0.1.0"
       getNodesByName: () => [],
       getNodesByQualifiedName: () => [],
       getNodesByKind: () => [],
-      fileExists: (p: string) => (
-        p === 'Cargo.toml' ||
-        p === 'crates/mytool-core/Cargo.toml' ||
-        p === 'crates/mytool-core/src/lib.rs'
-      ),
-      readFile: (p: string) => {
-        if (p === 'Cargo.toml') return workspaceCargo;
-        if (p === 'crates/mytool-core/Cargo.toml') return coreCargo;
-        return null;
-      },
+      ...testContextReads({
+        fileExists: (p: string) => (
+          p === 'Cargo.toml' ||
+          p === 'crates/mytool-core/Cargo.toml' ||
+          p === 'crates/mytool-core/src/lib.rs'
+        ),
+        readFile: (p: string) => {
+          if (p === 'Cargo.toml') return workspaceCargo;
+          if (p === 'crates/mytool-core/Cargo.toml') return coreCargo;
+          return null;
+        },
+      }),
       getProjectRoot: () => '/test',
       getAllFiles: () => [
         'Cargo.toml',
@@ -1651,16 +1659,18 @@ version = "0.1.0"
       getNodesByName: () => [],
       getNodesByQualifiedName: () => [],
       getNodesByKind: () => [],
-      fileExists: (p: string) => (
-        p === 'Cargo.toml' ||
-        p === 'crates/mytool-runner/Cargo.toml' ||
-        p === 'crates/mytool-runner/src/main.rs'
-      ),
-      readFile: (p: string) => {
-        if (p === 'Cargo.toml') return workspaceCargo;
-        if (p === 'crates/mytool-runner/Cargo.toml') return runnerCargo;
-        return null;
-      },
+      ...testContextReads({
+        fileExists: (p: string) => (
+          p === 'Cargo.toml' ||
+          p === 'crates/mytool-runner/Cargo.toml' ||
+          p === 'crates/mytool-runner/src/main.rs'
+        ),
+        readFile: (p: string) => {
+          if (p === 'Cargo.toml') return workspaceCargo;
+          if (p === 'crates/mytool-runner/Cargo.toml') return runnerCargo;
+          return null;
+        },
+      }),
       getProjectRoot: () => '/test',
       getAllFiles: () => [
         'Cargo.toml',
@@ -1749,11 +1759,14 @@ version = "0.1.0"
       getNodesByName: () => [],
       getNodesByQualifiedName: () => [],
       getNodesByKind: () => [],
-      fileExists: (p: string) => (
-        Object.prototype.hasOwnProperty.call(filesByPath, p) ||
-        Object.prototype.hasOwnProperty.call(nodesByFile, p)
-      ),
-      readFile: (p: string) => filesByPath[p] ?? null,
+      ...testContextReads({
+        fileExists: (p: string) => (
+          Object.prototype.hasOwnProperty.call(filesByPath, p) ||
+          Object.prototype.hasOwnProperty.call(nodesByFile, p)
+        ),
+        readFile: (p: string) => filesByPath[p] ?? null,
+        listDirectories: (rel: string) => dirsByPath[rel] ?? [],
+      }),
       getProjectRoot: () => '/test',
       getAllFiles: () => [
         'Cargo.toml',
@@ -1762,7 +1775,6 @@ version = "0.1.0"
       ],
       getNodesByLowerName: () => [],
       getImportMappings: () => [],
-      listDirectories: (rel: string) => dirsByPath[rel] ?? [],
     };
 
     const fooRef = {
@@ -1829,11 +1841,14 @@ version = "0.1.0"
       getNodesByName: () => [],
       getNodesByQualifiedName: () => [],
       getNodesByKind: () => [],
-      fileExists: (p: string) => (
-        Object.prototype.hasOwnProperty.call(filesByPath, p) ||
-        Object.prototype.hasOwnProperty.call(nodesByFile, p)
-      ),
-      readFile: (p: string) => filesByPath[p] ?? null,
+      ...testContextReads({
+        fileExists: (p: string) => (
+          Object.prototype.hasOwnProperty.call(filesByPath, p) ||
+          Object.prototype.hasOwnProperty.call(nodesByFile, p)
+        ),
+        readFile: (p: string) => filesByPath[p] ?? null,
+        listDirectories: (rel: string) => dirsByPath[rel] ?? [],
+      }),
       getProjectRoot: () => '/test',
       getAllFiles: () => [
         'Cargo.toml',
@@ -1842,7 +1857,6 @@ version = "0.1.0"
       ],
       getNodesByLowerName: () => [],
       getImportMappings: () => [],
-      listDirectories: (rel: string) => dirsByPath[rel] ?? [],
     };
 
     const ref = {
@@ -2005,6 +2019,7 @@ import { reactResolver } from '../src/resolution/frameworks/react';
 import { nextjsResolver } from '../src/resolution/frameworks/nextjs';
 import { svelteResolver } from '../src/resolution/frameworks/svelte';
 import { astroResolver } from '../src/resolution/frameworks/astro';
+import { testContextReads } from './resolution-context-input';
 
 describe('reactResolver.extract — React Router', () => {
   it('extracts a v6 <Route path element={<Comp/>}>', () => {

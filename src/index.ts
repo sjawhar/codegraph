@@ -65,6 +65,13 @@ import { createYielder } from './resolution/cooperative-yield';
 import { withoutObjectDataMembers } from './resolution/object-members';
 import { sharedCheckout, type SharedCheckout } from './shared/config';
 import { openSharedIndex, readFailure, SharedIndexError, type SharedIndex } from './shared/store';
+import { observeSharedPhases } from './shared/phases';
+import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './shared/replay-facts';
+import { ReferenceWitnesses } from './shared/reference-witnesses';
+import { ResolutionProducers } from './shared/resolution-producers';
+import { sealReferenceGroups } from './shared/reference-groups';
+import { openBaseBuildProgress } from './shared/base-build-progress';
+import { captureGoFuncFieldSynthesis } from './shared/go-func-field-replay';
 
 // Re-export types for consumers
 export * from './types';
@@ -138,6 +145,9 @@ export interface IndexOptions {
   verbose?: boolean;
   /** Watcher fast path: reconcile ONLY these project-relative paths (see ExtractionOrchestrator.sync). */
   paths?: string[];
+  captureRawFacts?: boolean;
+  captureReferenceWitnesses?: boolean;
+  verifySource?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
 }
 
 /**
@@ -769,6 +779,12 @@ export class CodeGraph {
         walValve.start();
       }
       try {
+        const phases = observeSharedPhases(this.db.getDb(), [this.db.getPath()]);
+        const baseProgress = options.captureRawFacts ? openBaseBuildProgress() : undefined;
+        if (options.captureRawFacts && !freshDb) throw new Error('Raw extraction facts require a fresh database');
+        if (options.captureReferenceWitnesses && !options.captureRawFacts) {
+          throw new Error('Reference witnesses require preserved raw facts');
+        }
         const gitState = this.orchestrator.beginGitIndexState(true);
         const before = this.queries.getNodeAndEdgeCount();
         // Mark the index as in-flight BEFORE any writes: a run killed
@@ -804,7 +820,8 @@ export class CodeGraph {
             // Store-writer offload is fresh-DB-only: with any pre-existing
             // data the store path must read (existing-file checks, cross-file
             // edge snapshots) and delete, which belongs on one thread.
-            freshDb ? { dbPath: this.db.getPath(), fastInit } : null
+            freshDb ? { dbPath: this.db.getPath(), fastInit } : null,
+            options.verifySource ? { verifyRead: options.verifySource } : undefined,
           );
         } finally {
           if (freshDb) {
@@ -823,6 +840,15 @@ export class CodeGraph {
         // watchdog's 60s window in the #1231 repro. Off-thread + awaited,
         // so the event loop keeps turning.
         if (walValve) await walValve.foldNow();
+        phases?.checkpoint('raw');
+        phases?.enter('raw-facts');
+        if (options.captureRawFacts && result.success) {
+          const db = this.db.getDb();
+          const finish = baseProgress?.('capture-raw-facts');
+          captureBaseFacts(db);
+          captureExtractionContext(db, (file, language) => this.orchestrator.extractionSignature(file, language));
+          finish?.();
+        }
 
         if (result.success && result.filesIndexed > 0) {
           // Fast-init leaves the DB in memory-journal (rollback) mode, where
@@ -860,20 +886,46 @@ export class CodeGraph {
             } catch { /* keep current mode; the workers' reads just contend with the commits */ }
           } : undefined;
 
+          if (options.captureReferenceWitnesses) {
+            this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
+            this.resolver.resolutionProducers = new ResolutionProducers(this.db.getDb());
+            this.resolver.goFuncFieldSynthesis = captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
+          }
+          if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
           await this.resolver.resolveFullIndex(
             (progress) => options.onProgress?.(progress),
-            (onProgress, onSynthesisProgress) => this.resolveReferencesBatched(
-              onProgress,
-              onSynthesisProgress,
-              // Looked up on each call: the valve can come up with the pool.
-              walValve || beforePool ? () => walValve?.backpressure() ?? null : undefined,
-              true,
-              true,
-              beforePool
-            ),
-            () => { this.lastSynthesisAt = Date.now(); }
+            (onProgress, onSynthesisProgress) => {
+              this.resolver.resolutionProducers?.capturePostExtractReferences();
+              return this.resolveReferencesBatched(
+                onProgress,
+                onSynthesisProgress,
+                // Looked up on each call: the valve can come up with the pool.
+                walValve || beforePool ? () => walValve?.backpressure() ?? null : undefined,
+                true,
+                true,
+                beforePool
+              );
+            },
+            () => { this.lastSynthesisAt = Date.now(); },
+            phases,
           );
+          if (this.resolver.resolutionProducers) {
+            const finish = baseProgress?.('producer-seal');
+            this.resolver.resolutionProducers.seal();
+            finish?.();
+          }
+          if (options.captureReferenceWitnesses) {
+            const finish = baseProgress?.('group-seal');
+            await sealReferenceGroups(this.db.getDb());
+            finish?.();
+          }
         }
+        if (options.captureRawFacts && result.success) {
+          const finish = baseProgress?.('raw-facts-seal');
+          sealBaseFacts(this.db.getDb());
+          finish?.();
+        }
+        phases?.enter('maintenance');
 
         // Over an existing graph the vocabulary was kept (see the top of the
         // run). Every write of this run has landed, so drop the rows of names
@@ -890,14 +942,17 @@ export class CodeGraph {
         // of IO, and inline it starved the #850 watchdog AFTER a fully
         // successful index. Never load-bearing for correctness.
         if (result.success && result.filesIndexed > 0) {
+          const finish = baseProgress?.('maintenance');
           const tMaint = Date.now();
           // Quiesce the valve first so its in-flight checkpoint and the
           // maintenance checkpoint don't contend for the checkpointer lock
           // (the loser would silently no-op and leave the WAL unfolded).
           if (walValve) { walValve.stop(); await walValve.drain(); }
           await this.db.runMaintenance();
+          finish?.();
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] maintenance: ${Date.now() - tMaint}ms`);
         }
+        phases?.finish();
 
         // The orchestrator only sees extraction-phase counts; resolution and
         // synthesizer edges (often >50% of the graph on JVM repos) come later.
@@ -910,24 +965,8 @@ export class CodeGraph {
           result.edgesCreated = after.edges - before.edges;
         }
 
-        // Stamp the index with the engine that built it, so `codegraph status`
-        // and `codegraph upgrade` can recommend a re-index when the running
-        // engine produces richer extraction than the one on disk. Only on a
-        // real full index — a sync touches a subset, so it must NOT advance the
-        // extraction stamp (the bulk would still be stale). See extraction-version.ts.
-        if (result.success) this.stampPythonRootFingerprint();
-        if (result.success) this.stampPhpWebRoots();
-        if (result.success) this.stampWorkspaceFingerprint();
-        if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
-        if (result.success) this.stampModuleConfigSnapshot();
-        if (result.success) this.stampIndexedFrameworks();
-
-        if (result.success && result.filesIndexed > 0) {
-          try {
-            this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);
-            this.queries.setMetadata('indexed_with_extraction_version', String(EXTRACTION_VERSION));
-          } catch { /* metadata is advisory — never fail an index over it */ }
-        }
+        // A sync cannot advance the extraction stamp because it only reparses a subset.
+        if (result.success) this.stampFullExtraction(this.orchestrator, result.filesIndexed > 0);
 
         if (result.success && result.filesErrored === 0 &&
           (result.filesDiscovered === undefined || result.filesIndexed + result.filesSkipped >= result.filesDiscovered)) {
@@ -971,6 +1010,12 @@ export class CodeGraph {
         result.durationMs = Date.now() - startedAt;
         return result;
       } finally {
+        if (options.captureRawFacts && this.builtResolver) this.builtResolver.baseBuildProgress = undefined;
+        if (options.captureReferenceWitnesses && this.builtResolver) {
+          this.builtResolver.referenceWitnesses = undefined;
+          this.builtResolver.resolutionProducers = undefined;
+          this.builtResolver.goFuncFieldSynthesis = undefined;
+        }
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
         // next ordinary write doesn't inherit a giant inline checkpoint. On
         // the error path the WAL may still be large; correctness is unchanged
@@ -1018,6 +1063,38 @@ export class CodeGraph {
         this.fileLock.release();
       }
     });
+  }
+
+  static stampReplayMetadata(
+    db: DatabaseConnection,
+    queries: QueryBuilder,
+    checkoutRoot: string,
+    extraction: ExtractionOrchestrator,
+    resolver: ReferenceResolver,
+    discovered: number,
+  ): void {
+    const graph = new CodeGraph(db, queries, checkoutRoot);
+    graph.builtResolver = resolver;
+    graph.stampFullExtraction(extraction, queries.getAllFilePaths().length > 0);
+    graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
+    queries.setMetadata('index_state', 'complete');
+    queries.setMetadata('index_files_discovered', String(discovered));
+    queries.setMetadata('index_files_accounted', String(discovered));
+  }
+
+  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean): void {
+    this.stampPythonRootFingerprint();
+    this.stampPhpWebRoots();
+    this.stampWorkspaceFingerprint();
+    this.stampWorkspaceManifests(extraction.takeManifestEvidence());
+    this.stampModuleConfigSnapshot();
+    this.stampIndexedFrameworks(extraction.getDetectedFrameworkNames());
+    if (hasFiles) {
+      try {
+        this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);
+        this.queries.setMetadata('indexed_with_extraction_version', String(EXTRACTION_VERSION));
+      } catch { /* metadata is advisory — never fail an index over it */ }
+    }
   }
 
   /**
@@ -1084,8 +1161,7 @@ export class CodeGraph {
   }
 
   /** Record the frameworks a full index extracted every file with; none has come or gone since. */
-  private stampIndexedFrameworks(): void {
-    const names = this.orchestrator.getDetectedFrameworkNames();
+  private stampIndexedFrameworks(names: string[] | null): void {
     if (names === null) return;
     try {
       this.queries.setMetadata(FRAMEWORKS_AT_INDEX_KEY, JSON.stringify([...names].sort()));
@@ -1374,12 +1450,13 @@ export class CodeGraph {
         // re-opened for the sweep below, as a moved workspace map re-opens
         // the ES-module imports. Cargo manifests and a compile database count
         // too. Looked at on every sync, read only when one's stamp moved.
-        // An index stamped by an older engine has no snapshot: record one.
+        // An older index also reopens C# and VB.NET once, before it records
+        // their first snapshot, to account for changes since it was built.
         {
           const tConfig = Date.now();
           const stored = this.queries.getMetadata(MODULE_CONFIG_METADATA_KEY);
           const snapshot = this.resolver.getModuleConfigSnapshot(stored, result.filesAdded > 0 || result.filesRemoved > 0);
-          const changed = stored === null ? [] : changedModuleConfigs(parseModuleConfigSnapshot(stored), snapshot);
+          const changed = changedModuleConfigs(stored === null ? null : parseModuleConfigSnapshot(stored), snapshot);
           if (changed.length > 0) {
             this.resolver.resetModuleConfig();
             let reopened = 0;

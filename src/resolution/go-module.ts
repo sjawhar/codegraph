@@ -29,14 +29,15 @@ export interface GoModule {
  * Read the `go.mod` file in `moduleDir` and extract the module path.
  * Returns `null` if no `go.mod` exists there or it has no `module` directive.
  */
-export function loadGoModule(moduleDir: string): GoModule | null {
+export function loadGoModule(moduleDir: string, readConfig?: (absolutePath: string) => string | null): GoModule | null {
   const goModPath = path.join(moduleDir, 'go.mod');
-  let content: string;
+  let content: string | null;
   try {
-    content = readRegularFileSync(goModPath, 'utf-8');
+    content = readConfig ? readConfig(goModPath) : readRegularFileSync(goModPath, 'utf-8');
   } catch {
     return null;
   }
+  if (content === null) return null;
   // `module <path>` is the first non-comment directive in any valid go.mod.
   // Strip line comments so a `// module foo` doesn't false-match.
   const stripped = content.replace(/\/\/[^\n]*/g, '');

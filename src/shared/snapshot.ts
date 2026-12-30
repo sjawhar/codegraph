@@ -1,14 +1,18 @@
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, type Hash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { gitDirectoryWarnings, sameGitListingWithoutDirectories, scanDirectory } from '../extraction';
+import { gitDirectoryWarnings, sameGitListingWithoutDirectories, scanDirectory, type OrderedSourceScan, type ScanSkipStats } from '../extraction';
 import { isCodeGraphDataDir } from '../directory';
+import { hasMpegTsExtension, isMpegTransportStream, MPEG_TS_SNIFF_BYTES } from '../extraction/grammars';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
+import type { ManifestEvidence } from '../resolution/workspace-packages';
+import { escapesRoot, isMissingPathError } from '../utils';
 import { git } from './config';
-import { missing } from './files';
-import { SharedIndexError } from './store';
+import { SharedIndexError, type BaseManifest } from './store';
 
-export type InputFile = [path: string, digest: string];
+export type InputFile = readonly [path: string, digest: string];
+export type InputDifference = readonly [path: string, digest: string | null];
 
 export function firstDifferentInput(base: readonly InputFile[], checkout: readonly InputFile[]): string | undefined {
   if (!base.length && !checkout.length) {
@@ -29,6 +33,7 @@ export interface Snapshot {
   inputs: InputFile[];
   blobs: Map<string, string>;
   paths: string[];
+  sourcePaths: readonly string[];
 }
 
 function untrackedInputs(root: string): string[] {
@@ -52,9 +57,175 @@ function untrackedInputs(root: string): string[] {
   throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs: ${detail}`);
 }
 
+// Bind each reusable scan to the exact, immutable hash inputs that it scoped.
+const sourceScans = new WeakMap<readonly InputFile[], OrderedSourceScan>();
+
+export function authorizedSourceScan(root: string, inputs: readonly InputFile[]): OrderedSourceScan | undefined {
+  const scan = sourceScans.get(inputs);
+  return scan?.root === root ? scan : undefined;
+}
+
+export type BaseIndexedFile = BaseManifest['files'][number];
+
+interface CheckoutBase {
+  commit: string;
+  inputs: readonly InputFile[];
+  blobs: Record<string, string>;
+  files: readonly BaseIndexedFile[];
+}
+
+export interface CheckoutDelta {
+  snapshot: Snapshot;
+  added: string[];
+  changed: string[];
+  deleted: string[];
+  nonIndexed: string[];
+  inputDifferences: InputDifference[];
+}
+
+export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta {
+  if (!/^(?:[\da-f]{40}|[\da-f]{64})$/.test(base.commit)) {
+    throw new SharedIndexError('incompatible', 'Invalid shared base commit');
+  }
+
+  const indexed = new Map<string, number>();
+  // The production scanner launches Git itself. Keep even those child processes
+  // offline; the protocol restriction also covers Git without lazy-fetch control.
+  const noLazyFetch = process.env.GIT_NO_LAZY_FETCH;
+  const allowProtocol = process.env.GIT_ALLOW_PROTOCOL;
+  process.env.GIT_NO_LAZY_FETCH = '1';
+  process.env.GIT_ALLOW_PROTOCOL = '';
+  let current: Snapshot;
+  let candidates: Map<string, boolean>;
+  try {
+    current = readSnapshot(root, indexed);
+    candidates = trackedCandidates(root, base, current.blobs);
+  } finally {
+    if (noLazyFetch === undefined) delete process.env.GIT_NO_LAZY_FETCH;
+    else process.env.GIT_NO_LAZY_FETCH = noLazyFetch;
+    if (allowProtocol === undefined) delete process.env.GIT_ALLOW_PROTOCOL;
+    else process.env.GIT_ALLOW_PROTOCOL = allowProtocol;
+  }
+
+  const before = new Map(base.inputs);
+  const inputDifferences: InputDifference[] = [];
+  // Git can miss files with racy stat data or assume-unchanged, and can report
+  // index edits whose worktree bytes already match the base.
+  for (const [file, digest] of current.inputs) {
+    if (before.get(file) !== digest) {
+      candidates.set(file, true);
+      inputDifferences.push([file, digest]);
+    }
+    before.delete(file);
+  }
+  for (const file of before.keys()) {
+    candidates.set(file, true);
+    inputDifferences.push([file, null]);
+  }
+
+  const baseFiles = new Map<string, BaseIndexedFile>();
+  for (const file of base.files) {
+    baseFiles.set(file.path, file);
+    if (!indexed.has(file.path) && !candidates.has(file.path)) candidates.set(file.path, false);
+  }
+  for (const file of indexed.keys()) {
+    if (!baseFiles.has(file) && !candidates.has(file)) candidates.set(file, false);
+  }
+
+  const delta: CheckoutDelta = { snapshot: current, added: [], changed: [], deleted: [], nonIndexed: [], inputDifferences };
+  for (const file of [...candidates.keys()].sort()) {
+    const prior = baseFiles.get(file);
+    const size = indexed.get(file);
+    if (prior && size === undefined) delta.deleted.push(file);
+    else if (!prior && size !== undefined) delta.added.push(file);
+    else if (candidates.get(file)) {
+      if (!prior) delta.nonIndexed.push(file);
+      // Oversize source contributes only its size marker, not parser bytes.
+      else if (size !== prior.size || size <= MAX_SOURCE_FILE_SIZE_BYTES) delta.changed.push(file);
+    }
+  }
+  return delta;
+}
+
+function trackedCandidates(root: string, base: CheckoutBase, blobs: ReadonlyMap<string, string>): Map<string, boolean> {
+  const candidates = new Map<string, boolean>();
+  const type = git(root, ['cat-file', '--batch-check=%(objecttype)'], `${base.commit}\n`).trimEnd();
+  if (type === `${base.commit} missing`) {
+    for (const [file, oid] of Object.entries(base.blobs)) {
+      if (blobs.get(file) !== oid) candidates.set(file, false);
+    }
+    for (const file of base.files) {
+      if (blobs.get(file.path) !== (file.blob ?? undefined)) candidates.set(file.path, false);
+    }
+    return candidates;
+  }
+  if (type !== 'commit') throw new SharedIndexError('incompatible', 'Shared base object is not a commit');
+
+  const output = git(root, [
+    'diff', '--no-renames', '--name-status', '-z', '--no-ext-diff', '--no-textconv',
+    '--no-color', '--ignore-submodules=all', base.commit, '--',
+  ]);
+  const columns = output.split('\0');
+  if (columns.length % 2 !== 1 || columns.at(-1) !== '') throw new Error('Malformed Git name-status output');
+  for (let i = 0; i < columns.length - 1; i += 2) {
+    const status = columns[i];
+    const file = columns[i + 1];
+    if (!status || !/^[ADMTUXB]\d*$/.test(status) || !file) throw new Error('Malformed Git name-status record');
+    candidates.set(file, false);
+  }
+  return candidates;
+}
+
+export function digestSnapshotFile(bytes: Uint8Array, indexed: boolean, link?: Uint8Array): string {
+  return fileDigest(indexed, link).update(`file:${bytes.length}\0`).update(bytes).digest('hex');
+}
+
+export function snapshotFileDigest(root: string, file: string, indexed: boolean, expectedSize?: number): string {
+  if (path.isAbsolute(file) || escapesRoot(path.normalize(file))) {
+    throw new Error(`Path leaves the shared checkout: ${file}`);
+  }
+  return hashEntry(root, file, 'file', indexed, Buffer.allocUnsafe(SNAPSHOT_READ_SIZE), undefined, expectedSize);
+}
+
+export function admitSourceReads(root: string, inputs: readonly InputFile[]) {
+  return verifySourceReads(root, new Map(inputs));
+}
+
+export function verifySourceReads(root: string, admitted: ReadonlyMap<string, string>) {
+  return (file: string, bytes: Buffer | null, indexed?: boolean, expectedSize?: number): boolean => {
+    const expected = admitted.get(file);
+    if (expected === undefined && indexed === undefined) return false;
+    const absolute = path.join(root, file);
+    const stat = fs.lstatSync(absolute);
+    const target = stat.isSymbolicLink() ? fs.readlinkSync(absolute, { encoding: 'buffer' }) : undefined;
+    const flags = indexed === undefined ? [true, false] : [indexed];
+    if (!flags.some((inScope) => expected === (bytes === null
+      ? snapshotFileDigest(root, file, inScope, expectedSize)
+      : digestSnapshotFile(bytes, inScope, target)))) {
+      throw new Error(`Source input changed before parsing or resolution: ${file}`);
+    }
+    return true;
+  };
+}
+
+function fileDigest(indexed: boolean, link?: Uint8Array): Hash {
+  const digest = createHash('sha256').update(indexed ? 'indexed\0' : 'not-indexed\0');
+  if (link !== undefined) digest.update('link\0').update(link).update('\0');
+  return digest;
+}
+
+const SNAPSHOT_READ_SIZE = 128 * 1024;
+
 // Unindexed Git inputs can change framework detection or resolution (e.g.
 // package manifests). A source-only hash would miss those edits.
-export function snapshot(root: string): Snapshot {
+/** A read required by discovery before the snapshot knows which files it owns. */
+type PriorTextRead = { path: string; bytes: Buffer | null };
+
+export function snapshot(root: string, priorTextRead?: PriorTextRead): Snapshot {
+  return readSnapshot(root, undefined, priorTextRead);
+}
+
+function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead?: PriorTextRead): Snapshot {
   const entries = new Map<string, string>();
   const blobs = new Map<string, string>();
   for (const row of git(root, ['ls-files', '--stage', '-z']).split('\0')) {
@@ -75,69 +246,109 @@ export function snapshot(root: string): Snapshot {
     }
   }
   for (const file of untrackedInputs(root)) {
-    if (file && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
+    if (file && !file.endsWith('/') && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
   }
+  const skipStats: ScanSkipStats | undefined = indexed && { unsupportedByExtension: new Map() };
+  let manifestEvidence: ManifestEvidence | undefined;
   let unreadable: string | undefined;
-  const scope = new Set(scanDirectory(root, undefined, (file) => { unreadable ??= file; }));
+  const sourcePaths = scanDirectory(root, undefined, skipStats, skipStats
+    ? evidence => { manifestEvidence = evidence; }
+    : undefined, file => { unreadable ??= file; });
   if (unreadable !== undefined) {
     throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs: ${unreadable}`);
   }
+  const scope = new Set(sourcePaths);
   for (const file of scope) if (!entries.has(file)) entries.set(file, 'file');
 
-  const buffer = Buffer.allocUnsafe(128 * 1024);
+  const buffer = Buffer.allocUnsafe(SNAPSHOT_READ_SIZE);
   const inputs: InputFile[] = [];
   const paths: string[] = [];
   for (const file of [...entries.keys()].sort()) {
     const kind = entries.get(file)!;
-    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer)]);
+    const priorBytes = priorTextRead?.path === file ? priorTextRead.bytes : undefined;
+    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, priorBytes)]);
     if (kind === 'file') paths.push(file);
   }
-  return { inputs, blobs, paths };
+  // A filesystem fallback has no Git evidence. Replay can still scan normally.
+  if (skipStats && manifestEvidence) {
+    for (const input of inputs) Object.freeze(input);
+    Object.freeze(inputs);
+    sourceScans.set(inputs, Object.freeze({ root, paths: Object.freeze(sourcePaths), skipStats, manifestEvidence }));
+  }
+  return { inputs, blobs, paths, sourcePaths };
 }
 
-function hashEntry(root: string, file: string, kind: string, indexed: boolean, buffer: Buffer): string {
-  const digest = createHash('sha256').update(indexed ? 'indexed\0' : 'not-indexed\0');
-  if (kind !== 'file') return digest.update(`${kind}\0`).digest('hex');
+function confirmSnapshotText(
+  file: string, digest: string, priorBytes: Buffer | null | undefined, indexed: boolean, link?: Buffer, regular = false,
+): string {
+  if (priorBytes !== undefined &&
+      (regular ? priorBytes === null || digestSnapshotFile(priorBytes, indexed, link) !== digest : priorBytes !== null)) {
+    throw new Error(`Source input changed before parsing or resolution: ${file}`);
+  }
+  return digest;
+}
+
+function hashEntry(
+  root: string, file: string, kind: string, indexed: boolean, buffer: Buffer, indexedFiles?: Map<string, number>,
+  expectedSize?: number, priorBytes?: Buffer | null,
+): string {
+  if (kind !== 'file') {
+    return confirmSnapshotText(file, fileDigest(indexed).update(`${kind}\0`).digest('hex'), priorBytes, indexed);
+  }
   const filename = path.join(root, file);
   let sourcePath = filename;
+  let link: Buffer | undefined;
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(filename);
     if (stat.isSymbolicLink()) {
-      digest.update('link\0').update(fs.readlinkSync(filename, { encoding: 'buffer' })).update('\0');
+      link = fs.readlinkSync(filename, { encoding: 'buffer' });
       sourcePath = fs.realpathSync(filename);
       stat = fs.lstatSync(sourcePath);
       if (stat.isDirectory()) {
         const relative = path.relative(root, sourcePath);
-        if (relative === '..' || relative.startsWith('../') ||
+        if (escapesRoot(relative) ||
             relative.split(path.sep).some((part) => part === '.git' || isCodeGraphDataDir(part))) {
           throw new SharedIndexError('needs-rebase', `Directory link leaves the shared input tree: ${file}`);
         }
-        return digest.update(`directory:${relative}\0`).digest('hex');
+        return confirmSnapshotText(file, fileDigest(indexed, link).update(`directory:${relative}\0`).digest('hex'), priorBytes, indexed, link);
       }
     }
   } catch (error) {
-    if (!missing(error)) throw error;
-    return digest.update('missing\0').digest('hex');
+    if (!isMissingPathError(error)) throw error;
+    return confirmSnapshotText(file, fileDigest(indexed, link).update('missing\0').digest('hex'), priorBytes, indexed, link);
   }
+  const digest = fileDigest(indexed, link);
+  if (stat.isDirectory()) return confirmSnapshotText(file, digest.update('directory\0').digest('hex'), priorBytes, indexed, link);
   if (!stat.isFile()) throw new Error(`Non-regular file in shared checkout: ${file}`);
   const fd = fs.openSync(sourcePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const before = fs.fstatSync(fd);
-    if (!before.isFile() || before.ino !== stat.ino || before.dev !== stat.dev) {
+    if (!before.isFile() || before.ino !== stat.ino || before.dev !== stat.dev ||
+        (expectedSize !== undefined && before.size !== expectedSize)) {
       throw new Error(`File changed during shared snapshot: ${file}`);
     }
     digest.update(`file:${before.size}\0`);
     let cursor = 0;
+    let skipped = false;
     while (cursor < before.size) {
-      const length = fs.readSync(fd, buffer, 0, Math.min(buffer.length, before.size - cursor), null);
-      if (!length) throw new Error(`File changed during shared snapshot: ${file}`);
+      const length = Math.min(buffer.length, before.size - cursor);
+      let filled = 0;
+      while (filled < length) {
+        const read = fs.readSync(fd, buffer, filled, length - filled, null);
+        if (!read) throw new Error(`File changed during shared snapshot: ${file}`);
+        filled += read;
+      }
+      if (!cursor && indexedFiles && indexed && before.size <= MAX_SOURCE_FILE_SIZE_BYTES && hasMpegTsExtension(file)) {
+        skipped = isMpegTransportStream(buffer.subarray(0, Math.min(length, MPEG_TS_SNIFF_BYTES)));
+      }
       digest.update(buffer.subarray(0, length));
       cursor += length;
     }
     const after = fs.fstatSync(fd);
     if (after.ctimeMs !== before.ctimeMs || after.size !== before.size) throw new Error(`File changed during shared snapshot: ${file}`);
-    return digest.digest('hex');
+    if (indexed && !skipped) indexedFiles?.set(file, before.size);
+    return confirmSnapshotText(file, digest.digest('hex'), priorBytes, indexed, link, true);
   } finally {
     fs.closeSync(fd);
   }

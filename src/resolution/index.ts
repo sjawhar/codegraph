@@ -4,7 +4,6 @@
  * Coordinates all reference resolution strategies.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 import { Language, Node, UnresolvedReference, Edge } from '../types';
 import { QueryBuilder } from '../db/queries';
@@ -20,6 +19,7 @@ import {
   isSupertypeTarget,
   isInheritanceRef,
   isImportableKind,
+  isPythonLookupProbe,
   CPP_DEFINE_SIGNATURE,
 } from './types';
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
@@ -32,7 +32,7 @@ import { isLexicalBindingOfJsThisCall } from './name-matcher';
 import { isCppDeclaredTypeRef, isCppSupertypeRef, matchCppDeclaredType, matchCppSupertype, clearCppSupertypeMemos } from './cpp-supertypes';
 import { gateSwiftTypeTarget, clearSwiftTypeVisibility, swiftExtendedConformances } from './swift-type-visibility';
 import { clearDartLibraryMemos } from './dart-libraries';
-import { clearVbnetReceiverMemos, isVbMemberRead, isVbPathCall, matchVbMemberRead, matchVbPathCall } from './vbnet-receivers';
+import { clearVbnetReceiverMemos, isVbMemberRead, isVbPathCall, matchVbMemberRead, matchVbPathCall, vbProjectSettings } from './vbnet-receivers';
 import {
   clearPascalScopeMemos, gatePascalCall, isPascalInheritedCall, isPascalParenlessRef, isPascalSystemCall, matchPascalHelperCall,
   matchPascalInheritedCall, matchPascalNestedCall, matchPascalParenlessRef, matchPascalSystemCall,
@@ -46,38 +46,72 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
+import { csharpProjectSettings, goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
-import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
+import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
 import { importsBoundTo, importsReadBy } from './import-lookup';
-import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
+import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, getPythonModuleLayout, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
-import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
+import { expressResolveIsNoop, expressResolver } from './frameworks/express';
+import { goResolver } from './frameworks/go';
+import { reactResolveIsNoop, reactResolver } from './frameworks/react';
+import { reactRouterReferenceVerb, reactRouterResolver } from './frameworks/react-router';
 import { clearDeclaredDependencies } from './frameworks/package-deps';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
-import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
+import { loadWebRoot, PROJECT_CONFIG_FILENAME, webRootFromText } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
-import { digestText, openInputRecorder, type AliasMode, type InputRecorder, type InputWitness } from '../shared/witnesses';
-import { resolvePhpIncludePath } from './import-resolver';
+import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
+import { admitSourceReads } from '../shared/snapshot';
+import { openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
+import { contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat, isNpmPackageName, lastWorkspaceDiscovery, readResolverSource, type ContextReads, type InputReader } from './input-reader';
+import type { SharedPhaseObserver } from '../shared/phases';
+import type { BaseBuildProgress } from '../shared/base-build-progress';
+import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
+import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
+import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
+import { safeJsonParse } from '../utils';
+import type { DeferredReferencePhase, ResolutionProducers } from '../shared/resolution-producers';
+import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
+import type { ReplayDependencyOutcomes } from '../shared/replay-dependency-outcomes';
+import { observeResolutionContext } from './dependency-reads';
+import { readPythonLookup } from './import-resolver';
+
+function snapshotFrameworkResult(result: ResolvedRef | null): unknown {
+  return result && { ...result, original: { ...result.original, rowId: undefined } };
+}
+
+function hasWitnessedFrameworkReads(framework: FrameworkResolver): boolean {
+  return framework === reactResolver || framework === goResolver;
+}
+
+function supportsFrameworkNoop(framework: FrameworkResolver): boolean {
+  return framework === expressResolver || framework === reactResolver || framework === reactRouterResolver;
+}
+
+function frameworkNoop(framework: FrameworkResolver, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'typescript' || ref.referenceKind !== 'calls') return false;
+  if (framework === expressResolver) return expressResolveIsNoop(ref.referenceName);
+  if (framework === reactRouterResolver) return reactRouterReferenceVerb(ref) === null;
+  return framework === reactResolver && reactResolveIsNoop(ref, context);
+}
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
 import { createHash } from 'crypto';
-import { aliasConfigFields, loadProjectAliases, type AliasMap } from './path-aliases';
+import { aliasConfigFields, loadProjectAliases, type AliasConfigReader, type AliasMap } from './path-aliases';
 import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule } from './go-module';
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 import { logDebug } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
-import { lexicalPathWithinRoot } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
 import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
@@ -136,12 +170,9 @@ const CFML_CONSTRUCTED_CALL = /^([A-Za-z_$][\w$.-]*)\(\)\.([A-Za-z_$][\w$]*)$/;
 const DEFAULT_READER_SAMPLE_FILES = 8;
 
 /**
- * Cache size limits. Each per-resolver cache is bounded so memory
- * stays flat on large codebases (20k+ files). Sizes were chosen to
- * cover the working set for typical resolution batches without
- * exceeding a few hundred MB worst-case. Override via the env var
- * `CODEGRAPH_RESOLVER_CACHE_SIZE` (single integer applied to all
- * caches) when tuning for very large or very small projects.
+ * Bound the entries in the lookup working set. The larger cache values
+ * have a separate payload budget. CODEGRAPH_RESOLVER_CACHE_SIZE sets
+ * the entry-count limit.
  */
 const DEFAULT_CACHE_LIMIT = 5_000;
 function resolveCacheLimit(): number {
@@ -151,6 +182,13 @@ function resolveCacheLimit(): number {
   if (Number.isFinite(parsed) && parsed > 0) return parsed;
   return DEFAULT_CACHE_LIMIT;
 }
+
+const NODE_LIST_CACHE_BUDGET = { max: 32_768, measure: (nodes: Node[]) => nodes.length };
+// Keep per-file lookup indexes usable for large generated source files.
+const FILE_NODE_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 65_536 };
+// Project-wide names can return many rows and recur across unrelated files.
+const NAME_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 131_072 };
+const SOURCE_CACHE_WEIGHT_LIMIT = 32 * 1024 * 1024;
 
 // Re-export types
 export * from './types';
@@ -315,9 +353,21 @@ const MODULE_CONFIG_ROOT_FILES = ['tsconfig.json', 'jsconfig.json', 'tsconfig.ba
  * Project-relative config path → `<digest>@<stamp>`: a digest of what
  * resolution reads from it (see `moduleConfigDigest`) and the stamp of the file
  * it was read from (see `moduleConfigEntry`), 'absent' for one not there. An
- * older engine wrote the digest alone.
+ * older engine wrote the digest alone. A key ending in one of the listings
+ * below stands for the C# or VB.NET project files of its folder (see
+ * `projectListingEntry`).
  */
 export type ModuleConfigSnapshot = Record<string, string>;
+
+/**
+ * The snapshot key of a folder's C# project files (`src/*.{csproj,props}`) and
+ * of its VB.NET project files (`src/*.{vbproj}`). No file either listing names
+ * ends in `}`, so no file's key is one of these.
+ */
+const CSHARP_PROJECT_LISTING = '*.{csproj,props}';
+const VB_PROJECT_LISTING = '*.{vbproj}';
+/** A C# or VB.NET project file, or a folder's listing of them. */
+const PROJECT_INPUT = /(?:\.(?:csproj|props|vbproj)|\*\.\{(?:csproj,props|vbproj)\})$/i;
 
 /** A stored snapshot's files (see `getModuleConfigSnapshot`); an index without one, or one an older engine wrote, has none. */
 export function parseModuleConfigSnapshot(stored: string | null): ModuleConfigSnapshot {
@@ -331,16 +381,55 @@ export function parseModuleConfigSnapshot(stored: string | null): ModuleConfigSn
   }
 }
 
-/** Each of `files` (absolute) as the project sees it now, keyed by its project-relative path. */
+/**
+ * Each of `files` (absolute) as the project sees it now, keyed by its
+ * project-relative path, and the project files each listing among them names.
+ */
 function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, previous: ModuleConfigSnapshot): ModuleConfigSnapshot {
   const snapshot: ModuleConfigSnapshot = {};
-  for (const abs of files) {
+  const pending = [...files];
+  for (let i = 0; i < pending.length; i++) {
+    const abs = pending[i]!;
     const rel = path.relative(projectRoot, abs).replace(/\\/g, '/');
+    if (rel in snapshot) continue;
+    const listing = path.basename(abs);
+    if (listing === CSHARP_PROJECT_LISTING || listing === VB_PROJECT_LISTING) {
+      const { entry, names } = projectListingEntry(path.dirname(abs), listing === CSHARP_PROJECT_LISTING, previous[rel]);
+      snapshot[rel] = entry;
+      for (const name of names) pending.push(path.join(path.dirname(abs), name));
+      continue;
+    }
     // A config outside the project (an `extends` into node_modules or a parent
     // folder) is read where it is; the key stays relative so the index moves.
     snapshot[rel] = moduleConfigEntry(abs, previous[rel], projectRoot);
   }
   return snapshot;
+}
+
+// A permission change can alter the resolver's answer without changing file
+// bytes or directory entries. Such a change leaves mtime and size untouched.
+function projectInputStamp(stat: { mtimeMs: number; size: number; ctimeMs: number; mode: number }): string {
+  return `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.mode}`;
+}
+
+/**
+ * One folder's listing entry: a digest of the project file names resolution
+ * reads there (C#: every `.csproj` and `.props`, as a set; VB.NET: the first
+ * `.vbproj` in directory order) and the folder's stamp, 'absent' for none.
+ * Adding, removing or renaming a file moves a folder's stamp, so a folder
+ * whose stamp hasn't moved isn't listed again, and its project files carry on
+ * from the snapshot before; otherwise the names come back for their files to
+ * join this one.
+ */
+function projectListingEntry(dir: string, csharp: boolean, previous: string | undefined): { entry: string; names: string[] } {
+  const stat = inputStat(dir);
+  if (!stat?.isDirectory()) return { entry: 'absent', names: [] };
+  const stamp = projectInputStamp(stat);
+  if (previous?.endsWith(`@${stamp}`)) return { entry: previous, names: [] };
+  const input = createInputReader(dir, undefined, { trace: false });
+  const names = csharp ? csharpProjectFileNames(input, '.').sort() : [firstVbProjectFile(input, '.')].filter((name): name is string => name !== null);
+  const digest = names.length === 0 ? 'absent' : createHash('sha256').update(JSON.stringify(names)).digest('hex').slice(0, 16);
+  return { entry: `${digest}@${stamp}`, names };
 }
 
 /**
@@ -350,13 +439,10 @@ function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, prev
  * crate.
  */
 function moduleConfigEntry(abs: string, previous: string | undefined, projectRoot: string): string {
-  let stat: fs.Stats | undefined;
-  try {
-    stat = fs.statSync(abs, { throwIfNoEntry: false });
-  } catch { /* a file that can't be looked at is not there */ }
+  const stat = inputStat(abs);
   // (A FIFO under one of these names would park the read.)
   if (!stat?.isFile()) return 'absent';
-  const stamp = `${stat.mtimeMs}:${stat.size}`;
+  const stamp = PROJECT_INPUT.test(abs) ? projectInputStamp(stat) : `${stat.mtimeMs}:${stat.size}`;
   return previous?.endsWith(`@${stamp}`) ? previous : `${moduleConfigDigest(abs, projectRoot)}@${stamp}`;
 }
 
@@ -382,8 +468,25 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
+    : /\.(?:csproj|props)$/i.test(file) ? csharpProjectDigestText(abs)
+    : /\.vbproj$/i.test(file) ? vbProjectDigestText(abs)
     : aliasConfigFields(abs) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
+}
+
+/** What C# resolution reads from a project or props file (see csharpProjectSettings), each part as a set; it skips one it can't read. */
+function csharpProjectDigestText(abs: string): string {
+  const text = createInputReader(path.dirname(abs), undefined, { trace: false }).readText(path.basename(abs));
+  if (text === null) return 'unreadable';
+  const { staticUsings, usings, implicitUsings } = csharpProjectSettings(text);
+  return JSON.stringify([[...new Set(staticUsings)].sort(), [...new Set(usings)].sort(), implicitUsings]);
+}
+
+/** What VB.NET resolution reads from a project file (see vbProjectSettings); one it can't read still makes its folder a project. */
+function vbProjectDigestText(abs: string): string {
+  const text = createInputReader(path.dirname(abs), undefined, { trace: false }).readText(path.basename(abs));
+  if (text === null) return 'unreadable';
+  return JSON.stringify(vbProjectSettings(text, path.basename(abs)));
 }
 
 /**
@@ -391,10 +494,9 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
  * missing, not a regular file (a FIFO or a device would block or flood the
  * read), over the source size limit, or not a JSON object.
  */
-function readPackageJson(abs: string): Record<string, unknown> | null {
+function readPackageJson(text: string | null): Record<string, unknown> | null {
+  if (text === null) return null;
   try {
-    const text = readSourceText(abs);
-    if (text === null) return null;
     const json = JSON.parse(text.replace(/^\uFEFF/, '')) as unknown;
     return json && typeof json === 'object' && !Array.isArray(json) ? json as Record<string, unknown> : null;
   } catch {
@@ -407,35 +509,38 @@ const LOCAL_DEPENDENCY_SPEC = /^(?:(?:workspace|file|link|portal):|\.{1,2}\/|~\/
 
 /** A folder's `package.json` `main`, which a relative import of the folder loads (see `relativeDirectoryMain`). */
 function packageJsonMainOf(abs: string): string {
-  try {
-    return packageJsonMain(fs.readFileSync(abs, 'utf-8')) ?? '';
-  } catch {
-    return '';
-  }
+  const text = createInputReader(path.dirname(abs), undefined, { trace: false }).readText(path.basename(abs));
+  return text === null ? '' : packageJsonMain(text) ?? '';
 }
 
 function cargoManifestDigestText(abs: string): string {
-  try {
-    return cargoManifestFields(fs.readFileSync(abs, 'utf-8'));
-  } catch {
-    return '';
-  }
+  const text = createInputReader(path.dirname(abs), undefined, { trace: false }).readText(path.basename(abs));
+  return text === null ? '' : cargoManifestFields(text);
 }
 
-/** The files of `now` whose digest differs from `was`'s; a stamp alone moved nothing. */
-export function changedModuleConfigs(was: ModuleConfigSnapshot, now: ModuleConfigSnapshot): string[] {
+/** Changed input digests and first project listings that require one upgrade reconciliation. */
+export function changedModuleConfigs(was: ModuleConfigSnapshot | null, now: ModuleConfigSnapshot): string[] {
+  // An index built before project files counted may already contain stale
+  // references, even when all its project files have since been removed.
+  const firstProjectListings = [CSHARP_PROJECT_LISTING, VB_PROJECT_LISTING]
+    .filter((rel) => rel in now && (was === null || !(rel in was)));
+  if (was === null) return firstProjectListings;
+
   const digest = (entry: string): string => entry.split('@')[0]!;
   // A snapshot from before manifests and compile databases counted says nothing about them.
   const buildFilesKnown = 'Cargo.toml' in was;
-  return Object.keys(now).filter((rel) =>
+  return firstProjectListings.concat(Object.keys(now).filter((rel) =>
     (buildFilesKnown || !/(?:^|\/)(?:Cargo\.toml|compile_commands\.json)$/.test(rel)) &&
-    digest(was[rel] ?? 'absent') !== digest(now[rel]!));
+    // A known listing tracks additions. A newly indexed folder already
+    // resolves its own sources, so its new entries do not reopen the language.
+    (rel in was || !PROJECT_INPUT.test(rel)) &&
+    digest(was[rel] ?? 'absent') !== digest(now[rel]!)));
 }
 
 /**
  * The languages whose imports a changed config file governs: the ES-module
  * family for a tsconfig / jsconfig, Go for a go.mod, Rust for a Cargo manifest,
- * C and C++ for a compile database.
+ * C and C++ for a compile database, C# and VB.NET for their project files.
  */
 export function moduleConfigLanguages(changed: readonly string[]): Set<Language> {
   const languages = new Set<Language>();
@@ -444,6 +549,8 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     else if (rel === PROJECT_CONFIG_FILENAME) languages.add('php');
     else if (/(?:^|\/)Cargo\.toml$/.test(rel)) languages.add('rust');
     else if (/(?:^|\/)compile_commands\.json$/.test(rel)) for (const language of ['c', 'cpp'] as const) languages.add(language);
+    else if (/(?:\.(?:csproj|props)|\*\.\{csproj,props\})$/i.test(rel)) languages.add('csharp');
+    else if (/(?:\.vbproj|\*\.\{vbproj\})$/i.test(rel)) languages.add('vbnet');
     else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }
   return languages;
@@ -478,9 +585,7 @@ export class ReferenceResolver {
   // `_Imports.razor`, cascading to the project root). Used to disambiguate a
   // markup type ref to the right C# namespace.
   private razorUsingsCache = new Map<string, string[]>();
-  // All per-resolver caches are LRU-bounded. Previously these were
-  // unbounded Maps that grew with every distinct lookup and OOM'd on
-  // codebases with 20k+ files (see issue: unbounded cache growth).
+  // Bound the node and source lookups by both entry count and payload size.
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
   /** By a file's nodes, as nodeCache holds them: those of each name (getNodesInFileNamed). */
   private namedInFile = new WeakMap<Node[], Map<string, Node[]>>();
@@ -505,7 +610,7 @@ export class ReferenceResolver {
   // (type, method) query is a lookup instead of an O(candidates) filter per
   // methodMatchCache miss. Derived purely from node rows (stable through the
   // resolution loop, same window nameCache relies on); dropped in clearCaches.
-  private methodOwnerIndexCache = new Map<string, Map<string, Node[]>>();
+  private methodOwnerIndexCache: LRUCache<string, Map<string, Node[]>>;
   // Generation-tagged memo for getSupertypes. Supertype edges GROW during the
   // resolution loop (batch k persists its implements/extends edges BEFORE
   // batch k+1 fans out — the #1320 ordering), so a plain cache would freeze an
@@ -547,6 +652,7 @@ export class ReferenceResolver {
   private fileContainsMemo = new Map<string, boolean>();
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
+  private replayNodeName?: (name: string) => boolean;
   private cachesWarmed = false;
   // tsconfig/jsconfig path-alias map. `undefined` = not yet computed,
   // `null` = computed and absent. Treated as immutable for the
@@ -563,10 +669,7 @@ export class ReferenceResolver {
   // once, whatever the size of the workspace or the database, and dropped by
   // resetModuleConfig when the module-config snapshot says they moved.
   private cargoCrates: Map<string, string> | undefined = undefined;
-  private compileDbIncludeDirs: string[] | null | undefined = undefined;
-  // The include directories of a project with no compile database, found by
-  // listing its top folders: read again when files come or go (getModuleConfigSnapshot).
-  private layoutIncludeDirs: string[] | undefined = undefined;
+  private cppIncludeDirs: string[] | undefined;
   // Per project-relative directory ('' = the root): the module of the nearest
   // go.mod at or above it, up to the project root. Same lazy/immutable
   // convention as dirAliases.
@@ -587,29 +690,63 @@ export class ReferenceResolver {
   // files the maps above were read from, as absolute paths. A sync compares
   // what they say now with what the index was resolved by (#2977).
   private moduleConfigFiles = new Set<string>();
-  private readonly recordInput: InputRecorder | undefined;
+  private readonly input: InputReader;
+  private readonly diskReads: ContextReads;
+  referenceWitnesses?: ReferenceWitnesses;
+  resolutionProducers?: ResolutionProducers;
+  referenceDependencies?: {
+    capture: ResolutionDependencyCapture;
+    producer: (ref: UnresolvedRef) => number | undefined;
+    outcomes: ReplayDependencyOutcomes;
+    exact: () => boolean;
+    rejectDerivedReplay?: (phase: 'synthesis' | 'parameter-flow', error: unknown) => never;
+  };
+  private dependencyContext?: { capture: ResolutionDependencyCapture; context: ResolutionContext };
+  private dependencyViews = new WeakMap<ResolutionContext, ResolutionContext>();
+  private activeDependencyCapture?: ResolutionDependencyCapture;
+  baseBuildProgress?: BaseBuildProgress;
+  goFuncFieldSynthesis?: GoFuncFieldSynthesis;
+  private ambientWitnessInputs?: string;
 
-  constructor(projectRoot: string, queries: QueryBuilder) {
+  constructor(projectRoot: string, queries: QueryBuilder, replayChecks?: ReplayInputChecks) {
     this.projectRoot = projectRoot;
     this.queries = queries;
-    this.recordInput = openInputRecorder(projectRoot);
+    const recording = replayChecks ? undefined : openInputRecording(projectRoot, admitSourceReads);
+    this.input = createInputReader(projectRoot, replayChecks?.record ?? recording?.record, {
+      probe: replayChecks?.probe, verifyText: replayChecks?.verifyText ?? recording?.verifyText,
+    });
+    this.diskReads = contextReads(this.input);
 
     const limit = resolveCacheLimit();
     // The content cache is heavier (full file text), so we give it a
     // smaller budget than the metadata caches.
     const contentLimit = Math.max(64, Math.floor(limit / 5));
-    this.nodeCache = new LRUCache(limit);
-    this.fileCache = new LRUCache(contentLimit);
+    this.nodeCache = new LRUCache(limit, FILE_NODE_CACHE_BUDGET);
+    this.fileCache = new LRUCache(contentLimit, {
+      max: SOURCE_CACHE_WEIGHT_LIMIT,
+      measure: source => 2 * (source?.length ?? 0),
+    });
     this.importMappingCache = new LRUCache(limit);
     this.reExportCache = new LRUCache(limit);
-    this.nameCache = new LRUCache(limit);
-    this.lowerNameCache = new LRUCache(limit);
-    this.qualifiedNameCache = new LRUCache(limit);
+    this.nameCache = new LRUCache(limit, NAME_CACHE_BUDGET);
+    this.lowerNameCache = new LRUCache(limit, NAME_CACHE_BUDGET);
+    this.qualifiedNameCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
     // Split-lines arrays are heavier than content strings; refs arrive
     // file-ordered, so a small cache still hits nearly always.
-    this.fileLinesCache = new LRUCache(contentLimit);
+    this.fileLinesCache = new LRUCache(contentLimit, {
+      max: SOURCE_CACHE_WEIGHT_LIMIT,
+      measure: lines => lines?.reduce((weight, line) => weight + 2 * line.length + 32, 0) ?? 0,
+    });
     this.nodeByIdCache = new LRUCache(Math.max(limit * 4, 20_000));
-    this.methodMatchCache = new LRUCache(limit);
+    this.methodMatchCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
+    this.methodOwnerIndexCache = new LRUCache(limit, {
+      max: NODE_LIST_CACHE_BUDGET.max,
+      measure: byOwner => {
+        let rows = 0;
+        for (const nodes of byOwner.values()) rows += nodes.length;
+        return rows;
+      },
+    });
 
     this.context = this.createContext();
   }
@@ -626,8 +763,7 @@ export class ReferenceResolver {
     this.workspacePackages = undefined;
     this.workspaceDiscovery = null;
     this.cargoCrates = undefined;
-    this.compileDbIncludeDirs = undefined;
-    this.layoutIncludeDirs = undefined;
+    this.cppIncludeDirs = undefined;
     // Detection reads through the caches (file contents, existence probes,
     // declared dependencies): clear them first, or a process that read the
     // manifests earlier detects by what they said then (#2519).
@@ -645,7 +781,25 @@ export class ReferenceResolver {
       frameworks = getResolvingFrameworks(this.frameworks, language);
       this.frameworksByLanguage.set(language, frameworks);
     }
+    this.activeDependencyCapture?.read('framework-set', language, frameworks.length === 0);
     return frameworks;
+  }
+
+  private frameworkClaimsReference(ref: UnresolvedRef): boolean {
+    const claimed = this.frameworksFor(ref.language).some((framework) => {
+      if (!framework.claimsReference) return false;
+      const claim = framework.claimsReference(ref.referenceName);
+      const routerDeclines = ref.language === 'typescript' && framework === reactRouterResolver && !claim;
+      if (this.activeDependencyCapture && !hasWitnessedFrameworkReads(framework) && !routerDeclines) {
+        this.activeDependencyCapture.read('scope', 'project');
+      }
+      if (!hasWitnessedFrameworkReads(framework) && !routerDeclines) this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
+      return claim;
+    });
+    if (this.referenceWitnesses?.observing) {
+      this.referenceWitnesses.observe('frameworkClaim', [ref.language, ref.referenceName], claimed);
+    }
+    return claimed;
   }
 
   /**
@@ -656,7 +810,8 @@ export class ReferenceResolver {
    * Caches are cleared before/after so the post-extract pass sees fresh DB
    * state and downstream queries see the updated names.
    */
-  runPostExtract(): number {
+  runPostExtract(beforeReferenceMutation?: () => void, appendReferences?: (refs: UnresolvedReference[]) => void,
+    onHookFailure?: () => void): number {
     let updated = 0;
     this.clearCaches();
     for (const fw of this.frameworks) {
@@ -668,6 +823,7 @@ export class ReferenceResolver {
           updated++;
         }
       } catch (err) {
+        onHookFailure?.();
         logDebug(`Framework '${fw.name}' postExtract failed`, {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -676,8 +832,9 @@ export class ReferenceResolver {
     for (const fw of this.frameworks) {
       if (!fw.crossFileNodes) continue;
       try {
-        updated += this.reconcileCrossFileNodes(fw.crossFileNodes(this.context));
+        updated += this.reconcileCrossFileNodes(fw.crossFileNodes(this.context), beforeReferenceMutation, appendReferences);
       } catch (err) {
+        onHookFailure?.();
         logDebug(`Framework '${fw.name}' crossFileNodes failed`, {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -696,7 +853,8 @@ export class ReferenceResolver {
    * so they rebind elsewhere or park as failed. Unchanged nodes are not
    * touched, so their edges survive. Returns the number of nodes changed.
    */
-  private reconcileCrossFileNodes(result: CrossFileNodes): number {
+  private reconcileCrossFileNodes(result: CrossFileNodes, beforeReferenceMutation?: () => void,
+    appendReferences?: (refs: UnresolvedReference[]) => void): number {
     const wanted = new Map<string, Node>();
     for (const node of result.nodes) if (result.owns(node)) wanted.set(node.id, node);
     const existing = new Map<string, Node>();
@@ -704,6 +862,7 @@ export class ReferenceResolver {
     let changed = 0;
     for (const [id, old] of existing) {
       if (wanted.has(id)) continue;
+      beforeReferenceMutation?.();
       const refs = this.queries.getCrossFileIncomingEdgesWithTarget(old.filePath)
         .filter((e) => e.target === id)
         .map((e) => resurrectRefFromDroppedEdge(e))
@@ -722,9 +881,12 @@ export class ReferenceResolver {
       }
     }
     if (added.length > 0) {
+      if (!appendReferences) beforeReferenceMutation?.();
       this.queries.insertNodes(added);
       const ids = new Set(added.map((n) => n.id));
-      this.queries.insertUnresolvedRefsBatch(result.references.filter((r) => ids.has(r.fromNodeId)));
+      const refs = result.references.filter((r) => ids.has(r.fromNodeId));
+      if (appendReferences) appendReferences(refs);
+      else this.queries.insertUnresolvedRefsBatch(refs);
       changed += added.length;
     }
     return changed;
@@ -773,7 +935,7 @@ export class ReferenceResolver {
    * We cache the set of known symbol names for fast pre-filtering.
    */
   warmCaches(): void {
-    if (this.cachesWarmed) return;
+    if (this.cachesWarmed || this.replayNodeName) return;
 
     // Only cache the set of known file paths (lightweight string set)
     this.knownFiles = new Set(this.queries.getAllFilePaths());
@@ -793,7 +955,7 @@ export class ReferenceResolver {
    * result, same memory — only the event loop keeps turning.
    */
   async warmCachesYielding(onYield: MaybeYield): Promise<void> {
-    if (this.cachesWarmed) return;
+    if (this.cachesWarmed || this.replayNodeName) return;
 
     this.knownFiles = new Set(this.queries.getAllFilePaths());
 
@@ -821,9 +983,15 @@ export class ReferenceResolver {
   /** `queries.getNodeById` through the resolver's own id → node cache. */
   private nodeById(id: string): Node | null {
     const cached = this.nodeByIdCache.get(id);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      this.referenceWitnesses?.observe('nodeById', [id], cached);
+      this.activeDependencyCapture?.read('node', id, false);
+      return cached;
+    }
     const node = this.queries.getNodeById(id);
     if (node) this.nodeByIdCache.set(id, node);
+    this.referenceWitnesses?.observe('nodeById', [id], node);
+    this.activeDependencyCapture?.read('node', id, node === null);
     return node;
   }
 
@@ -831,12 +999,15 @@ export class ReferenceResolver {
    * Clear internal caches
    */
   clearCaches(): void {
+    this.ambientWitnessInputs = undefined;
+    this.lastResolved = null;
     this.mocklessContext = null;
     this.mocklessBase = null;
     this.manualMocks = undefined;
     this.classExpressionFreeViews = new WeakMap();
     this.classExpressionFreeBases = new WeakMap();
     this.classExpressionIndex = undefined;
+    this.classExpressionSourceFiles = undefined;
     this.classExpressionOnlyNameSet = null;
     this.nodeCache.clear();
     this.namedLookups.clear();
@@ -859,19 +1030,18 @@ export class ReferenceResolver {
     this.fileContainsMemo.clear();
     this.manifestScopes.clear();
     this.installedPackages.clear();
-    this.directoryListings.clear();
-    this.searchedModules.clear();
-    this.realModulesDirs.clear();
     this.ownPackageNames = null;
     this.phpWebRoots = null;
-    this.installedNames.clear();
     this.knownNames = null;
     this.knownLowerNames = null;
     this.knownFiles = null;
+    this.replayNodeName = undefined;
     this.goModules = null;
     this.goPackageDirs.clear();
     this.cachesWarmed = false;
     this.pythonFileBindings = null;
+    this.dependencyContext = undefined;
+    this.dependencyViews = new WeakMap();
     // The import-resolver's and name-matcher's per-context memos assume the
     // same stable window as the caches above — drop them together.
     if (this.context) {
@@ -908,8 +1078,7 @@ export class ReferenceResolver {
       found = this.goModuleByDir.get(dir);
       if (found !== undefined) break;
       walked.push(dir);
-      found = loadGoModule(path.join(this.projectRoot, dir));
-      this.recordInput?.('go-module', dir, '', found?.modulePath ?? 'absent');
+      found = loadGoModule(path.join(this.projectRoot, dir), absolute => this.input.readText(absolute));
       if (found) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'go.mod'));
       if (found || dir === '') break;
       dir = goDirOf(dir);
@@ -943,21 +1112,7 @@ export class ReferenceResolver {
 
   /** `readFile` through the LRU content cache (null = read failed, also cached). */
   private readFileCached(filePath: string): string | null {
-    if (this.fileCache.has(filePath)) {
-      return this.fileCache.get(filePath)!;
-    }
-    const fullPath = path.join(this.projectRoot, filePath);
-    let content: string | null = null;
-    try {
-      // Reject binary or oversized files before decoding them for names.
-      const source = readSourceText(fullPath);
-      content = source === null ? null : withoutLongRuns(source);
-    } catch (error) {
-      logDebug('Failed to read file for resolution', { filePath, error: String(error) });
-    }
-    this.recordInput?.('text', filePath, 'utf8', () => digestText(content));
-    this.fileCache.set(filePath, content);
-    return content;
+    return this.context.readFile(filePath);
   }
 
   /**
@@ -974,109 +1129,58 @@ export class ReferenceResolver {
     if (known !== undefined) return known;
     const contains = this.fileContainsNow(filePath, needle);
     this.fileContainsMemo.set(key, contains);
-    this.recordInput?.('contains', filePath, needle, String(contains));
     return contains;
   }
 
   private fileContainsNow(filePath: string, needle: string): boolean {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath)?.includes(needle) ?? false;
-    const fullPath = path.join(this.projectRoot, filePath);
-    try {
-      const stats = fs.statSync(fullPath);
-      if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return false;
-      return fs.readFileSync(fullPath).includes(needle);
-    } catch {
-      return false;
-    }
+    return readResolverSource(this.input, filePath, MAX_SOURCE_FILE_SIZE_BYTES).bytes?.includes(needle) ?? false;
   }
 
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */
   private scanFile(filePath: string): string | null {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath) ?? null;
-    let content: string | null = null;
-    try {
-      const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
-      content = source === null ? null : withoutLongRuns(source);
-    } catch { /* unreadable source */ }
-    this.recordInput?.('text', filePath, 'latin1', () => digestText(content));
-    return content;
+    const { bytes } = readResolverSource(this.input, filePath, MAX_SOURCE_FILE_SIZE_BYTES);
+    return bytes === null ? null : withoutLongRuns(bytes.toString('latin1'));
   }
 
-  private readAliases(directory: string, mode: AliasMode, record = this.recordInput): AliasMap | null {
+  private readAliases(directory: string, mode: 'nearest' | ''): AliasMap | null {
     const root = path.join(this.projectRoot, directory);
-    if (mode === 'nearest' && !['tsconfig.json', 'jsconfig.json'].some((name) => fs.existsSync(path.join(root, name)))) {
-      record?.('aliases', directory, 'nearest', 'null');
-      return null;
-    }
-    if (!record) return loadProjectAliases(root, this.moduleConfigFiles);
-    const configs = new Set<string>();
-    const aliases = loadProjectAliases(root, configs);
-    for (const file of configs) this.moduleConfigFiles.add(file);
-    record('aliases', directory, mode, () => JSON.stringify({
-      aliases: aliases && {
-        ...aliases,
-        baseUrl: path.relative(this.projectRoot, aliases.baseUrl),
-        patterns: aliases.patterns.map((pattern) => ({
-          ...pattern,
-          replacements: pattern.replacements.map((target) => path.isAbsolute(target) ? path.relative(this.projectRoot, target) : target),
-        })),
+    const reader: AliasConfigReader = {
+      read: file => this.input.readText(file),
+      exists: (file, type) => {
+        const kind = this.input.kind(file);
+        return type === 'entry' ? kind !== 'absent' : kind === 'file';
       },
-      configs: [...configs].sort().map((file) => {
-        let digest: string;
-        try { digest = digestText(readRegularFileSync(file, 'utf8')); } catch { digest = 'absent'; }
-        return [path.relative(this.projectRoot, file), digest];
-      }),
-    }));
-    return aliases;
+    };
+    if (mode === 'nearest' && !['tsconfig.json', 'jsconfig.json'].some(name =>
+      reader.exists(path.join(root, name), 'entry'))) return null;
+    return loadProjectAliases(root, this.moduleConfigFiles, reader);
   }
 
-  replayInput(witness: InputWitness): string {
-    const { kind, input, detail } = witness;
-    switch (kind) {
-      case 'package': return String(this.isInstalledPackage(detail, input));
-      case 'exists': return String(this.probeFileExists(input));
-      case 'text': {
-        switch (detail) {
-          case 'disk': return digestText(this.readDiskFile(input));
-          case 'latin1': return digestText(this.scanFile(input));
-          case 'utf8': return digestText(this.readFileCached(input));
-        }
-        throw new Error(`Unsupported resolver text mode: ${detail satisfies never}`);
-      }
-      case 'contains': return String(this.fileContains(input, detail));
-      case 'directories': return JSON.stringify(this.context.listDirectories?.(input) ?? []);
-      case 'cpp-includes': return JSON.stringify(this.context.getCppIncludeDirs?.() ?? []);
-      case 'go-module': return loadGoModule(path.join(this.projectRoot, input))?.modulePath ?? 'absent';
-      case 'workspace': return workspaceFingerprint(this.context.getWorkspacePackages?.() ?? null);
-      case 'php-include': return resolvePhpIncludePath(detail, input, this.context) ?? 'absent';
-      case 'aliases': {
-        let answer = 'null';
-        this.readAliases(input, detail, (_kind, _input, _mode, value) => {
-          answer = typeof value === 'function' ? value() : value;
-        });
-        return answer;
-      }
-    }
-    throw new Error(`Unsupported resolver probe: ${kind satisfies never}`);
-  }
-
-  private probeFileExists(filePath: string): boolean {
-    const fullPath = lexicalPathWithinRoot(this.projectRoot, filePath);
-    if (fullPath !== null) {
-      try {
-        return fs.existsSync(fullPath);
-      } catch (error) {
-        logDebug('Error checking file existence', { filePath, error: String(error) });
-      }
-    }
-    return false;
-  }
 
   /**
    * Create the resolution context
    */
   private createContext(): ResolutionContext {
+    const getNodesByName = (name: string) => {
+      const cached = this.nameCache.get(name);
+      if (cached !== undefined) return cached;
+      const result = withoutObjectDataMembers(this.queries.getNodesByName(name));
+      this.nameCache.set(name, result);
+      return result;
+    };
+
     return {
+      input: this.input,
+      ...contextReads(this.input, {
+        content: this.fileCache,
+        existence: this.fileExistsMemo,
+        indexed: file => this.knownFiles?.has(file) === true ||
+          (file.includes('\\') && this.knownFiles?.has(file.replace(/\\/g, '/')) === true) ||
+          (this.replayNodeName !== undefined && (this.queries.getFileByPath(file) !== null ||
+            file.includes('\\') && this.isIndexedFile(file))),
+      }),
       // A C or C++ `#include` the import resolver can't place is linked by the
       // end of its path, as resolveOneInner's name matching does: protobuf's
       // `google/protobuf/descriptor.upb.h`, which two generated copies end in.
@@ -1099,19 +1203,18 @@ export class ReferenceResolver {
         if (resolved !== null && this.isIndexedFile(resolved)) return false;
         if (this.isDeclaredOutsidePackage(source, fromFile)) return true;
         if (!ESM_IMPORT_LANGUAGES.has(language)) return false;
-        const installed = this.isInstalledPackage(source, fromFile);
-        this.recordInput?.('package', fromFile, source, String(installed));
-        return installed;
+        return this.isInstalledPackage(source, fromFile);
       },
       resolveModuleFile: (source, fromFile, language) =>
         resolveImportPath(source, fromFile, language, this.context),
       isDeclaredPackage: (source, fromFile) => this.isDeclaredOutsidePackage(source, fromFile),
       isIndexedFile: (filePath) => this.isIndexedFile(filePath),
       getNodesInFile: (filePath: string) => {
-        if (!this.nodeCache.has(filePath)) {
-          this.nodeCache.set(filePath, withoutObjectDataMembers(this.queries.getNodesByFile(filePath)));
-        }
-        return this.nodeCache.get(filePath)!;
+        const cached = this.nodeCache.get(filePath);
+        if (cached !== undefined) return cached;
+        const nodes = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
+        this.nodeCache.set(filePath, nodes);
+        return nodes;
       },
 
       fileHasExportedNode: (filePath: string) => {
@@ -1131,13 +1234,18 @@ export class ReferenceResolver {
           // (the one being resolved, or a module half the project imports) is
           // read whole instead: each query went through all of the file's
           // rows, the square of them for a file whose every call asks.
-          const asked = (this.namedLookups.get(filePath) ?? 0) + 1;
-          if (asked <= NAMED_LOOKUPS_BEFORE_READ) {
-            this.namedLookups.set(filePath, asked);
+          const count = this.namedLookups.get(filePath) ?? 0;
+          if (count < NAMED_LOOKUPS_BEFORE_READ) {
+            // A negative count marks a file too large to promote.
+            if (count >= 0) this.namedLookups.set(filePath, count + 1);
             return withoutObjectDataMembers(this.queries.getNodesByFileAndName(filePath, name));
           }
           this.namedLookups.delete(filePath);
           cached = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
+          if (cached.length > FILE_NODE_CACHE_BUDGET.max) {
+            this.namedLookups.set(filePath, -1);
+            return withoutObjectDataMembers(this.queries.getNodesByFileAndName(filePath, name));
+          }
           this.nodeCache.set(filePath, cached);
         }
         let byName = this.namedInFile.get(cached);
@@ -1154,27 +1262,16 @@ export class ReferenceResolver {
         return byName.get(name)?.slice() ?? [];
       },
 
-      getNodesByName: (name: string) => {
-        const cached = this.nameCache.get(name);
-        if (cached !== undefined) return cached;
-        const result = withoutObjectDataMembers(this.queries.getNodesByName(name));
-        this.nameCache.set(name, result);
-        return result;
-      },
+      getNodesByName,
 
-      // The set warmCaches loads (`SELECT DISTINCT name FROM nodes`, the exact
-      // match getNodesByName makes); unloaded, no name is absent.
-      isAbsentName: (name: string) => this.knownNames !== null && !this.knownNames.has(name),
+      // Exact membership uses either the warmed set or the indexed replay view.
+      // With neither available, a name cannot be declared absent.
+      isAbsentName: (name: string) => (this.knownNames !== null || this.replayNodeName !== undefined) && !this.hasKnownName(name),
 
       getMethodMatches: (typeName: string, methodName: string, language: Language) => {
         const key = `${language} ${typeName}::${methodName}`;
         const cached = this.methodMatchCache.get(key);
         if (cached !== undefined) return cached;
-        let candidates = this.nameCache.get(methodName);
-        if (candidates === undefined) {
-          candidates = withoutObjectDataMembers(this.queries.getNodesByName(methodName));
-          this.nameCache.set(methodName, candidates);
-        }
         const want = `${typeName}::${methodName}`;
         let matches: Node[];
         if (typeName.includes('::') || methodName.includes(':')) {
@@ -1184,7 +1281,7 @@ export class ReferenceResolver {
           // single/empty-keyword colons defeat the segment split). Tiny
           // populations; the per-key memo above still amortizes them.
           matches = [];
-          for (const m of candidates) {
+          for (const m of getNodesByName(methodName)) {
             if (m.kind !== 'method') continue;
             if (!sameLanguageFamily(m.language, language)) continue;
             const qn = m.qualifiedName;
@@ -1207,7 +1304,7 @@ export class ReferenceResolver {
           let ownerIndex = this.methodOwnerIndexCache.get(idxKey);
           if (!ownerIndex) {
             ownerIndex = new Map<string, Node[]>();
-            for (const m of candidates) {
+            for (const m of getNodesByName(methodName)) {
               if (m.kind !== 'method') continue;
               if (!sameLanguageFamily(m.language, language)) continue;
               const qn = m.qualifiedName;
@@ -1250,42 +1347,10 @@ export class ReferenceResolver {
       iterateNodesByKind: (kind: Node['kind']) =>
         kind === 'field' ? iterateWithoutObjectDataMembers(this.queries.iterateNodesByKind(kind)) : this.queries.iterateNodesByKind(kind),
 
-      fileExists: (filePath: string) => {
-        // Check pre-built known files set first (O(1))
-        if (this.knownFiles) {
-          if (this.knownFiles.has(filePath)) return true;
-          if (filePath.includes('\\') && this.knownFiles.has(filePath.replace(/\\/g, '/'))) return true;
-        }
-        // Fall back to filesystem for files not yet indexed. `path.join` does
-        // not clamp, and relative-import resolution hands us paths carrying
-        // `../` segments, so the probe has to be contained (#1631): a path
-        // outside the root can never be an indexed project file, and the
-        // `knownFiles` check above already answered for everything that is.
-        // Lexical containment only: this is a per-candidate hot path, and the
-        // symlink half of `validatePathWithinRoot` costs two `realpathSync`
-        // calls per probe (~70x slower here). It would also be wrong to apply
-        // — indexing deliberately follows in-root symlinks whose targets live
-        // outside the root (#935), so only the `../` escape is refused.
-        // Memoized: import resolution probes the same candidate paths (every
-        // extension of a specifier) from every file that imports it, and the
-        // tree does not change within a resolution pass (same window as the
-        // file-content cache; dropped by clearCaches).
-        const probed = this.fileExistsMemo.get(filePath);
-        if (probed !== undefined) return probed;
-        const exists = this.probeFileExists(filePath);
-        if (this.fileExistsMemo.size >= 200_000) this.fileExistsMemo.clear();
-        this.fileExistsMemo.set(filePath, exists);
-        this.recordInput?.('exists', filePath, '', String(exists));
-        return exists;
-      },
-
-      readFile: (filePath: string) => this.readFileCached(filePath),
       noteModuleConfigFile: (filePath: string) => {
         this.moduleConfigFiles.add(path.join(this.projectRoot, filePath));
       },
 
-      observeAbsolutePhpInclude: this.recordInput ?
-        (fromFile, target, resolved) => this.recordInput?.('php-include', fromFile, target, resolved ?? 'absent') : undefined,
       fileContains: (filePath: string, needle: string) => this.fileContains(filePath, needle),
       scanFile: (filePath: string) => this.scanFile(filePath),
 
@@ -1294,6 +1359,7 @@ export class ReferenceResolver {
         if (cached !== undefined) return cached;
         const source = this.readFileCached(filePath);
         const lines = source === null ? null : source.split(/\r?\n/);
+        if (lines && this.referenceWitnesses) Object.freeze(lines);
         this.fileLinesCache.set(filePath, lines);
         return lines;
       },
@@ -1304,24 +1370,6 @@ export class ReferenceResolver {
         return this.queries.getAllFilePaths();
       },
 
-      listDirectories: (relativePath: string) => {
-        const target = relativePath === '.' || relativePath === ''
-          ? this.projectRoot
-          : path.join(this.projectRoot, relativePath);
-        try {
-          const directories = fs.readdirSync(target, { withFileTypes: true })
-            .filter((entry) => entry.isDirectory()).map((entry) => entry.name);
-          if (this.recordInput) this.recordInput('directories', relativePath, '', JSON.stringify(directories));
-          return directories;
-        } catch (error) {
-          logDebug('Failed to list directory for resolution', {
-            relativePath,
-            error: String(error),
-          });
-          this.recordInput?.('directories', relativePath, '', '[]');
-          return [];
-        }
-      },
 
       getNodesByLowerName: (lowerName: string) => {
         const cached = this.lowerNameCache.get(lowerName);
@@ -1413,12 +1461,11 @@ export class ReferenceResolver {
         if (cached) return cached;
 
         const content = this.context.readFile(filePath);
-        if (!content) {
-          this.importMappingCache.set(cacheKey, []);
-          return [];
+        const mappings = content ? extractImportMappings(filePath, content, language) : [];
+        if (language === 'python' && this.referenceWitnesses) {
+          for (const mapping of mappings) Object.freeze(mapping);
+          Object.freeze(mappings);
         }
-
-        const mappings = extractImportMappings(filePath, content, language);
         this.importMappingCache.set(cacheKey, mappings);
         return mappings;
       },
@@ -1467,10 +1514,8 @@ export class ReferenceResolver {
 
       getWorkspacePackages: () => {
         if (this.workspacePackages === undefined) {
-          const { packages, discovery } = loadWorkspacePackagesAndManifests(this.projectRoot);
-          this.workspacePackages = packages;
-          this.workspaceDiscovery = discovery;
-          if (this.recordInput) this.recordInput('workspace', 'workspace package manifests', '', () => workspaceFingerprint(packages));
+          this.workspacePackages = this.input.derived('workspace-fingerprint', '.');
+          this.workspaceDiscovery = lastWorkspaceDiscovery(this.input);
         }
         return this.workspacePackages;
       },
@@ -1479,10 +1524,6 @@ export class ReferenceResolver {
         const cached = this.reExportCache.get(filePath);
         if (cached) return cached;
         const content = this.context.readFile(filePath);
-        if (!content) {
-          this.reExportCache.set(filePath, []);
-          return [];
-        }
         // What matters is the BARREL file's own language — not the consuming
         // reference's. A `.svelte`/`.vue` consumer threads its own language
         // down the re-export chase, which would make extractReExports() bail
@@ -1492,17 +1533,16 @@ export class ReferenceResolver {
         // imports (a package `__init__.py`), so a `.py` barrel parses as Python.
         const isJsFamily = /\.(?:d\.ts|[cm]?tsx?|[cm]?jsx?|ets)$/i.test(filePath);
         const barrelLanguage = isJsFamily ? 'typescript' : /\.py$/i.test(filePath) ? 'python' : language;
-        const reExports = extractReExports(content, barrelLanguage);
+        const reExports = content ? extractReExports(content, barrelLanguage) : [];
+        if (barrelLanguage === 'python' && this.referenceWitnesses) {
+          for (const reExport of reExports) Object.freeze(reExport);
+          Object.freeze(reExports);
+        }
         this.reExportCache.set(filePath, reExports);
         return reExports;
       },
 
-      getCppIncludeDirs: () => {
-        if (this.compileDbIncludeDirs === undefined) this.compileDbIncludeDirs = loadCppIncludeDirsFromCompileDB(this.projectRoot);
-        const dirs = this.compileDbIncludeDirs ?? (this.layoutIncludeDirs ??= loadCppIncludeDirsHeuristic(this.projectRoot));
-        if (this.recordInput) this.recordInput('cpp-includes', 'C/C++ compile database and include directories', '', JSON.stringify(dirs));
-        return dirs;
-      },
+      getCppIncludeDirs: () => this.cppIncludeDirs ??= this.input.derived('cpp-include-dirs', '.'),
 
       getCargoCrates: () => this.readCargoCrates(),
 
@@ -1581,16 +1621,29 @@ export class ReferenceResolver {
   /** Lowercased `knownNames`, built the first time a case-insensitive language asks. */
   private knownLowerNames: Set<string> | null = null;
 
+  private hasKnownName(name: string): boolean {
+    const known = this.knownNames?.has(name) ?? this.replayNodeName?.(name) ?? false;
+    this.activeDependencyCapture?.read('name', name, !known);
+    return known;
+  }
+
   /** `hasAnyPossibleMatch` for a language whose names ignore case: the name, or any `.`/`::`/`->` part of it. */
   private hasAnyPossibleMatchIgnoringCase(name: string): boolean {
-    if (!this.knownNames) return true;
+    if (!this.knownNames) {
+      if (!this.replayNodeName) return true;
+      this.knownNames = new Set(this.queries.getAllNodeNames());
+    }
     if (!this.knownLowerNames || this.knownLowerNames.size === 0) {
       this.knownLowerNames = new Set();
       for (const known of this.knownNames) this.knownLowerNames.add(known.toLowerCase());
     }
     const lower = name.toLowerCase();
-    if (this.knownLowerNames.has(lower)) return true;
-    return lower.split(/::|->|\./).some((part) => part.length > 0 && this.knownLowerNames!.has(part));
+    const known = (part: string) => {
+      const present = this.knownLowerNames!.has(part);
+      this.activeDependencyCapture?.read('folded-name', part, !present);
+      return present;
+    };
+    return known(lower) || lower.split(/::|->|\./).some((part) => part.length > 0 && known(part));
   }
 
   /**
@@ -1599,11 +1652,15 @@ export class ReferenceResolver {
    * for names that definitely don't exist as symbols.
    */
   private hasAnyPossibleMatch(name: string): boolean {
-    if (!this.knownNames) return true; // no pre-filter available
+    if (!this.knownNames && !this.replayNodeName) return true;
     // In the view outside the class expressions, names only their classes
     // and members carry name nothing (classExpressionFreeContextFor).
     const only = this.classExpressionFreeBases.has(this.context) ? this.classExpressionOnlyNames() : null;
-    const known = (n: string): boolean => this.knownNames!.has(n) && !(only?.has(n) ?? false);
+    const known = (n: string): boolean => {
+      const result = this.hasKnownName(n) && !(only?.has(n) ?? false);
+      this.referenceWitnesses?.observe('knownName', [n], result);
+      return result;
+    };
 
     // Direct name match
     if (known(name)) return true;
@@ -1780,7 +1837,12 @@ export class ReferenceResolver {
     return new Set(kept.map(keyOf)).size <= ceiling ? resolvable(load(kept)) : null;
   }
 
-  resolveOne(ref: UnresolvedRef): ResolvedRef | null {
+  resolveOne(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
+    if (selectedView) {
+      const context = this.observeDependencyView(selectedView);
+      this.lastResolved = { ref, context };
+      return this.resolveOneWith(context, ref);
+    }
     // Production code is resolved as if the project's manual mocks were not
     // indexed (see mocklessContextFor), and code outside the named class
     // expressions as if their classes were not (classExpressionFreeContextFor);
@@ -1790,9 +1852,22 @@ export class ReferenceResolver {
     const unviewed = this.classExpressionFreeBases.get(outer) ?? outer;
     const base = unviewed === this.mocklessContext && this.mocklessBase ? this.mocklessBase : unviewed;
     const mockless = this.mocklessContextFor(ref, base) ?? base;
-    const context = this.classExpressionFreeContextFor(ref, mockless) ?? mockless;
+    const context = this.observeDependencyView(this.classExpressionFreeContextFor(ref, mockless) ?? mockless);
     this.lastResolved = { ref, context };
     return this.resolveOneWith(context, ref);
+  }
+
+  private observeDependencyView(view: ResolutionContext): ResolutionContext {
+    const capture = this.activeDependencyCapture;
+    if (!capture || view.observeDependency) return view;
+    let observed = this.dependencyViews.get(view);
+    if (!observed) {
+      observed = observeResolutionContext(view, capture);
+      this.dependencyViews.set(view, observed);
+      const base = this.classExpressionFreeBases.get(view);
+      if (base) this.classExpressionFreeBases.set(observed, base);
+    }
+    return observed;
   }
 
   /** The reference resolveOne read last and the context it read it through, for parkable. */
@@ -1879,7 +1954,10 @@ export class ReferenceResolver {
     // through an import of `x`, never by its bare name from a file that
     // reaches no `x` (see reachesAmbientModule).
     if (resolved && resolved.resolvedBy !== 'import') {
-      const specifier = ambientModuleDeclarations(this.context).get(resolved.targetNodeId);
+      const specifier = this.context.getAmbientDeclaration
+        ? this.context.getAmbientDeclaration(resolved.targetNodeId)
+        : ambientModuleDeclarations(this.context).get(resolved.targetNodeId);
+      this.activeDependencyCapture?.read('ambient', 'declaration-files', specifier === undefined);
       const declaringFile = specifier === undefined ? undefined : this.nodeById(resolved.targetNodeId)?.filePath;
       if (declaringFile !== undefined && declaringFile !== ref.filePath &&
           !reachesAmbientModule(ref, specifier!, declaringFile, this.context)) return null;
@@ -2139,7 +2217,7 @@ export class ReferenceResolver {
       // calls `FormatPrice`, which the exact-name set never lists.
       (CASE_INSENSITIVE_LANGUAGES.has(ref.language) && this.hasAnyPossibleMatchIgnoringCase(existenceName)) ||
       this.matchesAnyImport(ref) ||
-      this.frameworksFor(ref.language).some((f) => f.claimsReference?.(ref.referenceName));
+      this.frameworkClaimsReference(ref);
     if (this.profileStages) this.stageAdd('preFilter', ref, preFilterPass, tPre);
     if (!preFilterPass) {
       return this.gateLanguage(matchJsStoreBindingCall(ref, this.context), ref);
@@ -2231,8 +2309,29 @@ export class ReferenceResolver {
     // family gate.
     const tFw = this.profileStages ? process.hrtime.bigint() : 0n;
     let fwEarly: ResolvedRef | null = null;
-    for (const framework of this.frameworksFor(ref.language)) {
-      const resolved = this.gateFrameworkLanguage(framework.resolve(ref, this.context), ref);
+    const frameworks = this.frameworksFor(ref.language);
+    if (this.referenceWitnesses?.observing) {
+      this.referenceWitnesses.observe('frameworkOrder', [ref.language], frameworks.map((framework) => framework.name));
+    }
+    for (const framework of frameworks) {
+      const witness = this.referenceWitnesses;
+      const noop = witness?.observing && frameworkNoop(framework, ref, this.context);
+      if (!noop && !hasWitnessedFrameworkReads(framework)) witness?.invalidate(`framework:${framework.name}`);
+      if (this.activeDependencyCapture && !noop && !hasWitnessedFrameworkReads(framework)) {
+        this.activeDependencyCapture.read('scope', 'project');
+      }
+      const candidate = framework.resolve(ref, this.context);
+      if (witness?.observing) {
+        if (noop) {
+          if (candidate === null) witness.observe('frameworkNoop', [framework.name, ref.filePath, ref.referenceName], true);
+          else witness.invalidate(`framework-noop-disagrees:${framework.name}`);
+        } else {
+          witness.observe('frameworkResult',
+            [framework.name, ref.language, ref.filePath, ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column],
+            snapshotFrameworkResult(candidate));
+        }
+      }
+      const resolved = this.gateFrameworkLanguage(candidate, ref);
       // Name the resolver on the edge (`metadata.framework`): a Swift→ObjC or
       // React Native bridge hop says how it got into the graph, as a
       // synthesized edge's `synthesizedBy` does.
@@ -2250,7 +2349,12 @@ export class ReferenceResolver {
     // A reference a framework answers alone ends with the frameworks' answer
     // (see FrameworkResolver.ownsReference): Nuxt's `navigateTo(x)` with a
     // destination no route serves is no namesake's call.
-    if (this.frameworksFor(ref.language).some((f) => f.ownsReference?.(ref, this.context))) {
+    if (frameworks.some((f) => {
+      if (!f.ownsReference) return false;
+      this.referenceWitnesses?.invalidate(`framework-ownership:${f.name}`);
+      this.activeDependencyCapture?.read('scope', 'project');
+      return f.ownsReference(ref, this.context);
+    })) {
       return candidates.length > 0
         ? candidates.reduce((best, curr) => (curr.confidence > best.confidence ? curr : best))
         : null;
@@ -2401,7 +2505,7 @@ export class ReferenceResolver {
   /**
    * Create edges from resolved references
    */
-  createEdges(resolved: ResolvedRef[]): Edge[] {
+  createEdges(resolved: ResolvedRef[], rawOrdinals?: (number | undefined)[]): Edge[] {
     return resolved.flatMap((ref) => {
       // `function_ref` (#756) is internal-only: it persists as a `references`
       // edge (the registration site depends on the callback), distinguishable
@@ -2466,6 +2570,9 @@ export class ReferenceResolver {
         { targetNodeId: ref.targetNodeId, metadata: ref.metadata },
         ...(ref.alsoTargets ?? []),
       ];
+      if (rawOrdinals) {
+        for (let i = 0; i < targets.length; i++) rawOrdinals.push(ref.original.rowId);
+      }
       return targets.map((t) => ({
         source: ref.original.fromNodeId,
         target: t.targetNodeId,
@@ -2571,6 +2678,8 @@ export class ReferenceResolver {
   }
 
   private deferReference(ref: UnresolvedRef, queue: UnresolvedRef[]): void {
+    this.referenceWitnesses?.invalidate();
+    this.activeDependencyCapture?.read('scope', 'deferred');
     queue.push(ref);
     if (ref.rowId != null) this.deferredRowIds.add(ref.rowId);
   }
@@ -2648,11 +2757,19 @@ export class ReferenceResolver {
     return result;
   }
 
-  private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield): Promise<number> {
+  private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield,
+    phase?: DeferredReferencePhase): Promise<number> {
     const PERSIST_CHUNK = 1000;
-    const edges = this.createEdges(result.resolved);
+    const producers = phase === undefined ? undefined : this.resolutionProducers;
+    const outcomes = phase === undefined ? undefined : this.referenceDependencies?.outcomes;
+    const ordinals: (number | undefined)[] | undefined = producers || outcomes?.observesDeferred() ? [] : undefined;
+    const edges = this.createEdges(result.resolved, ordinals);
+    if (phase && ordinals) outcomes?.verifyDeferred(phase, result, edges, ordinals);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
-      this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
+      const stop = i + PERSIST_CHUNK;
+      const chunk = edges.slice(i, stop);
+      if (producers && phase && ordinals) producers.recordEdges(phase, 0, ordinals.slice(i, stop), chunk, this.queries, i);
+      else this.queries.insertEdges(chunk);
       await maybeYield();
     }
 
@@ -2680,7 +2797,8 @@ export class ReferenceResolver {
   }
 
   /** Finalize the durable queue only AFTER its edges have been inserted. */
-  private async persistDeferredReferences(deferred: UnresolvedRef[], resolved: ResolvedRef[]): Promise<number> {
+  private async persistDeferredReferences(phase: DeferredReferencePhase,
+    deferred: UnresolvedRef[], resolved: ResolvedRef[]): Promise<number> {
     for (const ref of deferred) if (ref.rowId != null) this.deferredRowIds.delete(ref.rowId);
     const matched = new Set(resolved.map((ref) => ref.original));
     const unresolved = deferred.filter((ref) => !matched.has(ref));
@@ -2688,9 +2806,39 @@ export class ReferenceResolver {
       resolved,
       unresolved,
       stats: { total: deferred.length, resolved: resolved.length, unresolved: unresolved.length, byMethod: {} },
-    }, createYielder());
+    }, createYielder(), phase);
+    const producers = this.resolutionProducers;
+    if (producers) {
+      producers.recordDeferred(phase, deferred.map(ref => ref.rowId),
+        new Set(resolved.flatMap(({ original }) => original.rowId === undefined ? [] : [original.rowId])));
+      producers.dependencies.flush();
+    }
     if (count > 0) this.clearCaches();
     return count;
+  }
+
+  private observeDeferred<T>(ref: UnresolvedRef, settle: () => T): T {
+    const dependencies = this.referenceDependencies;
+    const capture = this.resolutionProducers?.dependencies ??
+      (dependencies?.outcomes.observesDeferred() ? dependencies.capture : undefined);
+    if (!capture) return settle();
+    const original = this.context;
+    if (this.dependencyContext?.capture !== capture) {
+      this.dependencyContext = { capture, context: observeResolutionContext(original, capture) };
+    }
+    this.context = this.dependencyContext.context;
+    this.activeDependencyCapture = capture;
+    capture.begin(dependencies ? dependencies.producer(ref) : ref.rowId, ref.fromNodeId, true);
+    let recorded = false;
+    try {
+      const result = settle();
+      recorded = true;
+      return result;
+    } finally {
+      capture.end(recorded);
+      this.activeDependencyCapture = undefined;
+      this.context = original;
+    }
   }
 
   /** Same two phases as the bounded DB reader: persist wiring before calls. */
@@ -2747,18 +2895,279 @@ export class ReferenceResolver {
       // inference + resolveMethodOnType conformance walk); `::`-receiver
       // languages (Rust) split on `::` (matchScopedCallChain); other
       // dotted-receiver languages on `.` (matchDottedCallChain).
-      const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
-        ? matchMethodCall(ref, this.context)
-        : NEW_RECEIVER_SHAPE.test(ref.referenceName)
-        ? matchNewReceiverCall(ref, this.context)
-        : SCOPED_CHAIN_LANGUAGES.has(ref.language)
-        ? matchScopedCallChain(ref, this.context)
-        : matchDottedCallChain(ref, this.context);
-      const match = this.gateLanguage(chainMatch, ref);
+      const match = this.observeDeferred(ref, () => {
+        this.activeDependencyCapture?.read('scope', 'project');
+        const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
+          ? matchMethodCall(ref, this.context)
+          : NEW_RECEIVER_SHAPE.test(ref.referenceName)
+          ? matchNewReceiverCall(ref, this.context)
+          : SCOPED_CHAIN_LANGUAGES.has(ref.language)
+          ? matchScopedCallChain(ref, this.context)
+          : matchDottedCallChain(ref, this.context);
+        return this.gateLanguage(chainMatch, ref);
+      });
       if (match) resolved.push(match);
       await maybeYield();
     }
-    return this.persistDeferredReferences(deferred, resolved);
+    return this.persistDeferredReferences('conformance', deferred, resolved);
+  }
+
+  private readGoMethodWitness(typeName: string, methodName: string, dir: string, context: ResolutionContext) {
+    return witnessGoUnreadMethod(typeName, methodName, dir, context,
+      (file, limit) => readResolverSource(this.input, file, limit).bytes);
+  }
+
+  private fingerprintAmbientInputs(): string {
+    if (this.ambientWitnessInputs !== undefined) return this.ambientWitnessInputs;
+    const hash = createHash('sha256');
+    for (const file of this.queries.getAllFilePaths()) {
+      if (!isDeclarationFile(file)) continue;
+      let digest = 'absent';
+      try {
+        const { bytes, size } = readResolverSource(this.input, file, MAX_SOURCE_FILE_SIZE_BYTES);
+        if (bytes) digest = createHash('sha256').update(bytes).digest('hex');
+        else if (size !== undefined) digest = `oversize:${size}`;
+      } catch { /* no declaration content was readable */ }
+      hash.update(JSON.stringify([file, digest]));
+    }
+    return (this.ambientWitnessInputs = hash.digest('hex'));
+  }
+
+  canAdmitReferenceGroups(): boolean {
+    return this.referenceWitnesses?.canReuse === true &&
+      this.frameworksFor('go').every(framework => framework === goResolver && framework.claimsReference === undefined) &&
+      this.frameworks.every(framework => (!framework.postExtract || framework.name === 'express' || framework.name === 'react') &&
+        (!framework.crossFileNodes || framework.name === 'react'));
+  }
+
+  hasPostExtractFrameworkHooks(): boolean {
+    return this.frameworks.some(framework => framework.postExtract || framework.crossFileNodes);
+  }
+
+  canExecuteAffectedReferences(): boolean {
+    return this.canAdmitReferenceGroups() && !this.hasPostExtractFrameworkHooks();
+  }
+
+  canExecuteTransitiveReferences(): boolean {
+    return this.canExecuteAffectedReferences() && this.plainTypeScriptScope() && this.frameworksFor('typescript').length === 0;
+  }
+
+  private plainPythonScope(): boolean {
+    return this.frameworksFor('python').length === 0 && this.manualMockNames() === null;
+  }
+
+  private plainJavaScriptScope(): boolean {
+    return this.frameworksFor('javascript').length === 0 && this.manualMockNames() === null && this.classExpressions() === null;
+  }
+
+  private plainTypeScriptScope(): boolean {
+    return this.frameworksFor('typescript').every(supportsFrameworkNoop) && this.manualMockNames() === null && this.classExpressions() === null;
+  }
+
+  private filteredTypeScriptScope(filePath: string): boolean {
+    return this.frameworksFor('typescript').every(supportsFrameworkNoop) && this.manualMockNames() === null &&
+      this.classExpressions() !== null && this.classExpressionSourceFiles?.has(filePath) === false;
+  }
+
+  verifyReferenceGroupProbe(probe: string, expected: string): boolean {
+    const parsed = safeJsonParse<[string, unknown[]] | null>(probe, null);
+    if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== 'string' || !Array.isArray(parsed[1])) return false;
+    const [method, args] = parsed;
+    let result: unknown;
+    switch (method) {
+      case 'plainPythonScope':
+        if (args.length !== 0) return false;
+        result = this.referenceWitnesses?.canReusePython === true && this.plainPythonScope();
+        break;
+      case 'getPythonModuleLayout':
+        if (args.length !== 0) return false;
+        result = getPythonModuleLayout(this.context).fingerprint;
+        break;
+      case 'plainJavaScriptScope':
+        if (args.length !== 0) return false;
+        result = this.plainJavaScriptScope();
+        break;
+      case 'plainTypeScriptScope':
+        if (args.length !== 0) return false;
+        result = this.plainTypeScriptScope();
+        break;
+      case 'filteredTypeScriptScope':
+        if (args.length !== 1 || typeof args[0] !== 'string') return false;
+        result = this.filteredTypeScriptScope(args[0]);
+        break;
+      case 'getWorkspacePackages':
+        if (args.length !== 0) return false;
+        result = this.context.getWorkspacePackages?.();
+        break;
+      case 'frameworkClaim': {
+        const name = args[1];
+        const language = args[0];
+        if ((language !== 'go' && language !== 'typescript' && language !== 'python') || typeof name !== 'string') return false;
+        result = this.frameworksFor(language).some(framework => framework.claimsReference?.(name));
+        break;
+      }
+      case 'frameworkOrder':
+        if (args[0] !== 'go' && args[0] !== 'typescript' && args[0] !== 'python') return false;
+        result = this.frameworksFor(args[0]).map(({ name }) => name);
+        break;
+      case 'frameworkNoopOrder':
+        result = this.matchesFrameworkNoopOrder(args);
+        break;
+      case 'ambientInputs':
+        result = this.fingerprintAmbientInputs();
+        break;
+      case 'getGoPackageDir':
+        if (typeof args[0] !== 'string' || (args[1] != null && typeof args[1] !== 'string')) return false;
+        result = this.context.getGoPackageDir?.(args[0], args[1] ?? undefined);
+        break;
+      case 'fileExists':
+        if (args.length !== 1 || typeof args[0] !== 'string') return false;
+        result = this.isIndexedFile(args[0]) || this.context.fileExists(args[0]);
+        break;
+      case 'readFile':
+      case 'getFileLines':
+      case 'getImportMappings':
+      case 'getReExports':
+      case 'scanFile':
+      case 'fileContains': {
+        const read = this.context[method] as ((...params: unknown[]) => unknown) | undefined;
+        if (!read || typeof args[0] !== 'string') return false;
+        result = read(...args);
+        break;
+      }
+      default:
+        if (!isPythonLookupProbe(method)) return false;
+        result = readPythonLookup(this.context, method, args);
+        if (result === undefined) return false;
+    }
+    return fingerprintReferenceProbe(result) === expected;
+  }
+
+  private matchesFrameworkNoopOrder(args: unknown[]): boolean {
+    const frameworks = this.frameworksFor('typescript');
+    return args[0] === FRAMEWORK_NOOP_VERSION && args.length === frameworks.length + 1 &&
+      frameworks.every((framework, index) => supportsFrameworkNoop(framework) && framework.name === args[index + 1]);
+  }
+
+  private resolveWitnessed(ref: UnresolvedRef, candidates: readonly string[] | undefined,
+    witnesses: ReferenceWitnesses, appended: boolean): ReferenceOutcome {
+    const resolve = (selectedView?: ResolutionContext): ReferenceOutcome => {
+      const result = this.resolveOneTimed(ref, selectedView);
+      return { result, nameTail: result ? undefined : this.parkable(ref).nameTail };
+    };
+    if (appended) {
+      witnesses.stats.resolved++;
+      return resolve();
+    }
+    const base = this.context;
+    const name = ref.referenceName;
+    // The builtin checks can use a file binding cache or read the global
+    // name table directly. Keep those references on the exact path.
+    const plainPython = ref.language === 'python' && /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(name) &&
+      !PYTHON_BUILT_INS.has(name) && !PYTHON_BUILTIN_NAMES.has(name) && !PYTHON_BUILT_IN_METHODS.has(name) &&
+      !this.isPythonBuiltinNamedMethodCall(ref) && this.plainPythonScope();
+    const scopedLanguage = ref.language === 'go' || ref.language === 'typescript' || ref.language === 'javascript' ||
+      ref.language === 'tsx' || ref.language === 'jsx' || plainPython;
+    const scopedKind = ref.referenceKind === 'calls' ||
+      plainPython && ref.referenceKind === 'imports' ||
+      ref.language === 'go' && (ref.referenceKind === 'references' || ref.referenceKind === 'function_ref') ||
+      ref.language === 'typescript' && witnesses.canCapturePhaseReferences && (ref.referenceKind === 'imports' || ref.referenceKind === 'extends' ||
+        ref.referenceKind === 'references');
+    const exactReason = !scopedKind ? 'reference kind' : !scopedLanguage ? 'language'
+      : this.mocklessContextFor(ref, base) !== null ? 'manual mock view' : undefined;
+    const eligible = exactReason === undefined;
+    const expressionLanguage = eligible && CLASS_EXPRESSION_REF_LANGUAGES.has(ref.language);
+    const classView = expressionLanguage ? this.classExpressionFreeContextFor(ref, base) : null;
+    const effective = classView ?? base;
+    const hiddenOnly = classView ? this.classExpressionOnlyNames() : null;
+    // Version 5 can supply individual bare-call witnesses under the same
+    // scope. Builtins and excluded graph views still take the exact path.
+    const reuseScope = ref.language !== 'python' || witnesses.canReusePython ||
+      (ref.referenceKind === 'calls' && !name.includes('.'));
+    if (eligible && witnesses.mode === 'reuse' && reuseScope && !this.referenceDependencies?.exact()) {
+      const hit = witnesses.reuse(ref, candidates, (method, args) => {
+        switch (method) {
+          case 'nodeById': return this.nodeById(args[0] as string);
+          case 'classExpressionView': return classView !== null;
+          case 'plainPythonScope': return this.plainPythonScope();
+          case 'getPythonModuleLayout': return args.length === 0 && plainPython ? getPythonModuleLayout(base).fingerprint : undefined;
+          case 'plainJavaScriptScope': return this.plainJavaScriptScope();
+          case 'plainTypeScriptScope': return this.plainTypeScriptScope();
+          case 'filteredTypeScriptScope': return this.filteredTypeScriptScope(ref.filePath);
+          case 'knownName': return this.hasKnownName(args[0] as string) && !(hiddenOnly?.has(args[0] as string) ?? false);
+          case 'ambientTarget': return ambientModuleDeclarations(effective).get(args[0] as string);
+          case 'ambientInputs': return this.fingerprintAmbientInputs();
+          case 'frameworkClaim': return this.frameworkClaimsReference(ref);
+          case 'frameworkOrder': return this.frameworksFor(ref.language).map((framework) => framework.name);
+          case 'frameworkNoopOrder': return this.matchesFrameworkNoopOrder(args);
+          case 'frameworkNoop': {
+            const framework = this.frameworksFor(ref.language).find(({ name }) => name === args[0]);
+            return !!framework && args[1] === ref.filePath && args[2] === ref.referenceName && frameworkNoop(framework, ref, effective);
+          }
+          case 'goUnreadMethod':
+            return this.readGoMethodWitness(args[0] as string, args[1] as string, args[2] as string, base);
+          case 'frameworkResult': {
+            const framework = this.frameworksFor(ref.language).find(({ name }) => name === args[0]);
+            return framework && hasWitnessedFrameworkReads(framework)
+              ? snapshotFrameworkResult(framework.resolve(ref, effective)) : undefined;
+          }
+          default: {
+            if (isPythonLookupProbe(method)) return plainPython ? readPythonLookup(base, method, args) : undefined;
+            const inBase = method.startsWith('base:');
+            const key = (inBase ? method.slice(5) : method) as keyof ResolutionContext;
+            const operation = (inBase ? base : effective)[key] as ((...args: unknown[]) => unknown) | undefined;
+            return operation?.(...args);
+          }
+        }
+      }, classView !== null);
+      if (hit) return hit;
+    }
+    witnesses.stats.resolved++;
+    if (exactReason) witnesses.note(exactReason);
+    if (!eligible || !witnesses.canCapture(ref)) return resolve();
+    // Keep dependency memo hooks on the stable view before adding a per-reference proxy.
+    const observedView = this.observeDependencyView(effective);
+    const ambientDeclaration = (id: string) => {
+      const answer = ambientModuleDeclarations(observedView).get(id);
+      if (classView) observedView.observeDependency?.('ambient', 'declaration-files', answer === undefined);
+      witnesses.observe('ambientInputs', [], this.fingerprintAmbientInputs());
+      witnesses.observe('ambientTarget', [id], answer);
+      return answer;
+    };
+    const goUnreadMethod: ResolutionContext['goUnreadMethod'] = ref.language === 'go'
+      ? (typeName, methodName, dir) => {
+        const evidence = this.readGoMethodWitness(typeName, methodName, dir, base);
+        if (!evidence) {
+          witnesses.invalidate('go-unread-input');
+          return goUnreadFileDeclares(typeName, methodName, dir, base);
+        }
+        witnesses.observe('goUnreadMethod', [typeName, methodName, dir], evidence);
+        return evidence.blocked;
+      }
+      : undefined;
+    return witnesses.capture(ref, candidates, observedView, ambientDeclaration, (observed, unfiltered) => {
+      this.context = unfiltered;
+      if (classView) this.classExpressionFreeBases.set(observed, unfiltered);
+      if (expressionLanguage) witnesses.observe('classExpressionView', [], classView !== null);
+      if (plainPython) witnesses.observe('plainPythonScope', [], true);
+      if (ref.language === 'javascript' && this.plainJavaScriptScope()) witnesses.observe('plainJavaScriptScope', [], true);
+      if (ref.language === 'typescript') {
+        if (this.frameworksFor('typescript').every(supportsFrameworkNoop)) {
+          witnesses.observe('frameworkNoopOrder', [FRAMEWORK_NOOP_VERSION, ...this.frameworksFor('typescript').map(({ name }) => name)], true);
+        }
+        if (classView) witnesses.observe('filteredTypeScriptScope', [ref.filePath], this.filteredTypeScriptScope(ref.filePath));
+        else witnesses.observe('plainTypeScriptScope', [], this.plainTypeScriptScope());
+      }
+      try {
+        observed.readFile(ref.filePath);
+        if (plainPython) observed.getImportMappings(ref.filePath, ref.language);
+        return resolve(observed);
+      } finally {
+        if (classView) this.classExpressionFreeBases.delete(observed);
+        this.context = base;
+        this.lastResolved = null;
+      }
+    }, goUnreadMethod, classView ? base : undefined, plainPython ? () => getPythonModuleLayout(base) : undefined);
   }
 
   /**
@@ -2776,37 +3185,66 @@ export class ReferenceResolver {
    */
   private async resolveBatchYielding(
     batch: UnresolvedReference[],
-    maybeYield: MaybeYield
+    maybeYield: MaybeYield,
+    postExtractStart = Number.POSITIVE_INFINITY,
   ): Promise<ResolutionResult> {
     this.warmCaches();
     this.advanceSupertypeGeneration();
+    this.referenceWitnesses?.beginBatch();
 
+    const capture = this.resolutionProducers?.dependencies ?? this.referenceDependencies?.capture;
+    const original = this.context;
+    if (capture) {
+      this.activeDependencyCapture = capture;
+      if (this.dependencyContext?.capture !== capture) {
+        this.dependencyContext = { capture, context: observeResolutionContext(original, capture) };
+      }
+      this.context = this.dependencyContext.context;
+    }
     const resolved: ResolvedRef[] = [];
     const unresolved: UnresolvedRef[] = [];
     const byMethod: Record<string, number> = {};
-
-    for (const raw of batch) {
-      const ref: UnresolvedRef = {
-        fromNodeId: raw.fromNodeId,
-        referenceName: raw.referenceName,
-        referenceKind: raw.referenceKind,
-        line: raw.line,
-        column: raw.column,
-        filePath: raw.filePath || this.getFilePathFromNodeId(raw.fromNodeId),
-        language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
-        rowId: raw.rowId,
-      };
-      const result = this.resolveOneTimed(ref);
-      if (result) {
-        resolved.push(result);
-        byMethod[result.resolvedBy] = (byMethod[result.resolvedBy] || 0) + 1;
-      } else {
-        unresolved.push(this.parkable(ref));
+    try {
+      for (const raw of batch) {
+        const previousReuse = this.referenceWitnesses?.stats.reused;
+        const ref: UnresolvedRef = {
+          fromNodeId: raw.fromNodeId,
+          referenceName: raw.referenceName,
+          referenceKind: raw.referenceKind,
+          line: raw.line,
+          column: raw.column,
+          filePath: raw.filePath || this.getFilePathFromNodeId(raw.fromNodeId),
+          language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
+          rowId: raw.rowId,
+        };
+        capture?.begin(this.referenceDependencies ? this.referenceDependencies.producer(ref) : raw.rowId, raw.fromNodeId);
+        const outcome = this.referenceWitnesses && this.resolveWitnessed(ref, raw.candidates, this.referenceWitnesses,
+          (raw.rowId ?? 0) >= postExtractStart);
+        const result = outcome ? outcome.result : this.resolveOneTimed(ref);
+        if (result) {
+          resolved.push(result);
+          byMethod[result.resolvedBy] = (byMethod[result.resolvedBy] || 0) + 1;
+        } else {
+          if (outcome) {
+            if (outcome.nameTail !== undefined) ref.nameTail = outcome.nameTail;
+            unresolved.push(ref);
+          } else {
+            unresolved.push(this.parkable(ref));
+          }
+        }
+        capture?.end(this.referenceWitnesses?.stats.reused === previousReuse);
+        // Fast-path the per-ref yield check: awaiting the async no-op costs a
+        // microtask hop per ref, which dominates at ~10⁵ refs (see MaybeYield).
+        const y = maybeYield();
+        if (y) await y;
       }
-      // Fast-path the per-ref yield check: awaiting the async no-op costs a
-      // microtask hop per ref, which dominates at ~10⁵ refs (see MaybeYield).
-      const y = maybeYield();
-      if (y) await y;
+      this.referenceWitnesses?.flush();
+      capture?.flush();
+    } finally {
+      if (capture) {
+        this.activeDependencyCapture = undefined;
+        this.context = original;
+      }
     }
 
     return {
@@ -2862,10 +3300,10 @@ export class ReferenceResolver {
     }
   }
 
-  private resolveOneTimed(ref: UnresolvedRef): ResolvedRef | null {
-    if (!this.resolveProfile) return this.resolveOne(ref);
+  private resolveOneTimed(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
+    if (!this.resolveProfile) return this.resolveOne(ref, selectedView);
     const t0 = process.hrtime.bigint();
-    const result = this.resolveOne(ref);
+    const result = this.resolveOne(ref, selectedView);
     const dt = process.hrtime.bigint() - t0;
     const key = result ? result.resolvedBy : `fail:${ref.referenceKind}`;
     const slot = this.resolveProfile.get(key);
@@ -2958,38 +3396,80 @@ export class ReferenceResolver {
     onProgress: ((progress: IndexProgress) => void) | undefined,
     runBatches: (
       onResolution: (current: number, total: number) => void,
-      onLinking: (current: number, total: number) => void
+      onLinking: (current: number, total: number) => void,
+      feed: ReplayReferenceFeed | undefined,
+      pendingPopulation: number,
     ) => Promise<ResolutionResult>,
-    afterBatchedResolution?: () => void
+    afterBatchedResolution?: () => void,
+    phases?: SharedPhaseObserver,
+    prepareReferences?: (canStream: boolean, appended: readonly UnresolvedReference[],
+      postExtractUnchanged: boolean) => ReplayReferenceFeed | undefined,
   ): Promise<void> {
+    phases?.enter('post-extract');
     // Some framework detectors need the indexed files (for example the Swift
     // and Objective-C bridge). Detection at open can't see them on a fresh DB.
     const tReinit = Date.now();
     this.initialize();
-    // Cross-file finalization (for example NestJS RouterModule prefixes) runs
-    // before resolution, so resolution reads the final names.
-    this.runPostExtract();
+    // These hooks read source and graph nodes. Only React's table reconciliation
+    // appends pending inputs; a node deletion can also remove raw pending rows.
+    let canStream = prepareReferences !== undefined && !this.frameworks.some((framework) =>
+      (framework.crossFileNodes && framework !== reactResolver) ||
+      (framework.postExtract && framework !== reactResolver && framework !== expressResolver));
+    const appended: UnresolvedReference[] = [];
+    if (!canStream) prepareReferences?.(false, appended, false);
+    const fallback: { failure?: { error: unknown } } = {};
+    const spillBeforeDelete = () => {
+      if (!canStream) return;
+      canStream = false;
+      try { prepareReferences?.(false, appended, false); }
+      catch (error) { fallback.failure = { error }; throw error; }
+    };
+    let hookFailed = false;
+    const updates = this.runPostExtract(canStream ? spillBeforeDelete : undefined, canStream ? (refs) => {
+      if (canStream) for (const ref of refs) appended.push(ref);
+      else this.queries.insertUnresolvedRefsBatch(refs);
+    } : undefined, () => { hookFailed = true; });
+    if (fallback.failure) throw fallback.failure.error;
+    const feed = canStream ? prepareReferences?.(true, appended, updates === 0 && !hookFailed) : undefined;
+    phases?.checkpoint('post-extract');
+    phases?.enter('resolve-and-link');
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
 
-    const unresolvedCount = this.queries.getUnresolvedReferencesCount();
+    const unresolvedCount = feed?.total ?? this.queries.getUnresolvedReferencesCount();
     onProgress?.({ phase: 'resolving', current: 0, total: unresolvedCount });
     const tResolve = Date.now();
     await runBatches(
-      (current, total) => onProgress?.({ phase: 'resolving', current, total }),
-      (current, total) => onProgress?.({ phase: 'linking', current, total })
+      (current, total) => {
+        phases?.sample();
+        onProgress?.({ phase: 'resolving', current, total });
+      },
+      (current, total) => onProgress?.({ phase: 'linking', current, total }),
+      feed,
+      unresolvedCount,
     );
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
     afterBatchedResolution?.();
+    phases?.checkpoint('resolve-and-link');
+    phases?.enter('deferred-and-parameter-flow');
 
     // Deferred lookups need the conformance and inheritance edges written by
     // the batched pass (#750, #808). Parameter flow also needs its persisted call edges.
     const tChained = Date.now();
+    const conformance = this.baseBuildProgress?.('deferred-conformance');
     await this.resolveChainedCallsViaConformance();
+    feed?.afterDeferred?.('conformance');
+    conformance?.();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
     const tDeferred = Date.now();
+    const deferredMembers = this.baseBuildProgress?.('deferred-this-members');
     await this.resolveDeferredThisMemberRefs();
+    feed?.afterDeferred?.('this-member');
+    deferredMembers?.();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
+    const parameterFlow = this.baseBuildProgress?.('parameter-flow');
     await this.resolveParameterFlows();
+    parameterFlow?.();
+    phases?.checkpoint('final');
   }
 
   /**
@@ -3038,7 +3518,9 @@ export class ReferenceResolver {
        */
       beforePool?: () => void;
     },
-    synthesize: boolean = true
+    synthesize: boolean = true,
+    referenceFeed?: ReplayReferenceFeed,
+    referenceWrites?: ReplayReferenceWrites,
   ): Promise<ResolutionResult> {
     // Resolution runs on the indexer's MAIN thread, and the #850 liveness
     // watchdog SIGKILLs a process whose event loop stalls past its window (60s
@@ -3062,9 +3544,10 @@ export class ReferenceResolver {
     const lp = (k: string, t0: number): void => { if (loopProf) loopProf[k] = (loopProf[k] ?? 0) + (Date.now() - t0); };
     let tLp = 0;
 
+    this.replayNodeName = referenceFeed?.hasNodeName;
     await this.warmCachesYielding(maybeYield);
 
-    const total = this.queries.getUnresolvedReferencesCount();
+    const total = referenceFeed?.total ?? this.queries.getUnresolvedReferencesCount();
     let processed = 0;
     const aggregateStats = {
       total: 0,
@@ -3098,7 +3581,7 @@ export class ReferenceResolver {
     let poolEngageTried = false;
     const createPool = (t0: number, why: string, worth?: number): ResolverPool | null => {
       poolEngageTried = true;
-      if (!parallel) return null;
+      if (!parallel || this.referenceWitnesses || referenceFeed) return null;
       const p = ResolverPool.tryCreate(
         parallel.dbPath,
         this.projectRoot,
@@ -3208,7 +3691,7 @@ export class ReferenceResolver {
         if (pool) await pool.destroy().catch(() => undefined);
         pool = null;
       }
-      return this.resolveBatchYielding(batch, maybeYield);
+      return this.resolveBatchYielding(batch, maybeYield, referenceFeed?.postExtractStart);
     };
 
     // Bulk edge load: on big runs, drop the non-unique edge indexes for the
@@ -3244,35 +3727,43 @@ export class ReferenceResolver {
     // the remaining kinds. The disjoint filters let us prefetch across the
     // phase boundary before cleanup without re-reading the current batch.
     let prerequisites = true;
+    const phaseBarrier = referenceFeed?.phaseBarrier;
     let afterRowId = 0;
     // Was the batch read last past the prerequisites?
     let readDependents = false;
-    const readNextBatch = (): UnresolvedReference[] => {
-      let next = this.queries.getUnresolvedReferencesBatchAfter(afterRowId, batchSize, prerequisites);
-      if (next.length === 0 && prerequisites) {
+    const readReferences = (after: number, prereqs: boolean): ReplayReferenceWindow => {
+      if (referenceFeed?.readWindow) return referenceFeed.readWindow(after, batchSize, prereqs);
+      const rows = referenceFeed ? referenceFeed.read(after, batchSize, prereqs)
+        : this.queries.getUnresolvedReferencesBatchAfter(after, batchSize, prereqs);
+      return { rows, groups: [], population: rows.length, cursor: rows.at(-1)?.rowId ?? after };
+    };
+    const readNextBatch = (): ReplayReferenceWindow => {
+      let next = readReferences(afterRowId, prerequisites);
+      if (next.population === 0 && prerequisites) {
         prerequisites = false;
         afterRowId = 0;
-        next = this.queries.getUnresolvedReferencesBatchAfter(afterRowId, batchSize, prerequisites);
+        next = readReferences(afterRowId, prerequisites);
       }
-      if (next.length > 0) afterRowId = next[next.length - 1]!.rowId!;
+      afterRowId = next.cursor;
       readDependents = !prerequisites;
       return next;
     };
     tLp = Date.now();
-    let batch = readNextBatch();
+    let window = readNextBatch();
+    let batch = window.rows;
     lp('read', tLp);
     let batchIsDependents = readDependents;
-    let inFlight: InFlight | null = batch.length > 0 ? beginBatch(batch) : null;
-    while (batch.length > 0 && inFlight) {
+    let batchOrdinal = 0;
+    let inFlight: InFlight | null = window.population > 0 ? beginBatch(batch) : null;
+    while (window.population > 0 && inFlight) {
       // Prefetch the NEXT batch before this one persists: this batch's rows
       // are still pending (nothing has mutated the table since they were
       // read), so seeking past this batch's last row id in the same rowid
       // enumeration yields the following batch (keyset — OFFSET re-walked the
       // accumulated failed prefix every read, 54.6s at kernel scale, §7a.2).
       tLp = Date.now();
-      const nextBatch = readNextBatch();
+      let nextWindow = phaseBarrier ? undefined : readNextBatch();
       lp('read', tLp);
-      const nextIsDependents = readDependents;
 
       // Past the prerequisites a batch makes no edge resolving reads (see
       // RESOLUTION_READ_EDGE_KINDS below), so the next one can queue behind it
@@ -3282,14 +3773,15 @@ export class ReferenceResolver {
       // are in. Not when the workers' connections are due for a recycle, which
       // needs them idle.
       let nextInFlight: InFlight | null = null;
-      if (batchIsDependents && inFlight.mode === 'pool' && nextBatch.length > 0 && batchesSinceRecycle + 1 < RECYCLE_EVERY_BATCHES) {
-        const ahead = beginBatch(nextBatch);
+      if (batchIsDependents && inFlight.mode === 'pool' && nextWindow?.rows.length && batchesSinceRecycle + 1 < RECYCLE_EVERY_BATCHES) {
+        const ahead = beginBatch(nextWindow.rows);
         if (ahead.mode === 'pool') nextInFlight = ahead;
       }
 
       const tBatch = Date.now();
       const result = await settleBatch(inFlight, batch);
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] batch ${inFlight.mode}: ${batch.length} refs in ${Date.now() - tBatch}ms`);
+      const phase = batchIsDependents ? 'dependent' : 'prerequisite';
       lp('settle', tBatch);
 
       // Adaptive pool engagement: the fixed ref-count gate can't see PER-REF
@@ -3375,71 +3867,122 @@ export class ReferenceResolver {
       // next batch out now and inserts while it resolves: the same writes in
       // the same order, and nothing the workers read differs.
       tLp = Date.now();
-      const edges = this.createEdges(result.resolved);
+      const producerOrdinals: (number | undefined)[] | undefined =
+        this.resolutionProducers || this.referenceDependencies || window.groups.some(group => group.edgeStart !== null) ? [] : undefined;
+      const edges = this.createEdges(result.resolved, producerOrdinals);
+      if (this.referenceDependencies && producerOrdinals) {
+        this.referenceDependencies.outcomes.record(phase, batchOrdinal, result, this.deferredRowIds, edges, producerOrdinals);
+      }
       lp('createEdges', tLp);
+      phaseBarrier?.beforeLink(phase, edges);
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
-      else if (!nextInFlight && nextBatch.length > 0) nextInFlight = beginBatch(nextBatch);
+      else if (!nextInFlight && nextWindow?.population) nextInFlight = beginBatch(nextWindow.rows);
       tLp = Date.now();
-      for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
-        this.queries.insertEdges(edges.slice(i, i + PERSIST_CHUNK));
-        await maybeYield();
+      let edgeStart = 0;
+      const insertThrough = async (end: number) => {
+        for (let i = edgeStart; i < end; i += PERSIST_CHUNK) {
+          const stop = Math.min(i + PERSIST_CHUNK, end);
+          const chunk = edges.slice(i, stop);
+          if (this.resolutionProducers && producerOrdinals) {
+            this.resolutionProducers.recordEdges(phase, batchOrdinal, producerOrdinals.slice(i, stop), chunk, this.queries, i);
+          } else {
+            this.queries.insertEdges(chunk);
+          }
+          await maybeYield();
+        }
+        edgeStart = end;
+      };
+      let groupedFailed = window.retained?.failed ?? 0;
+      const groupedDeferred = window.retained?.deferred ?? 0;
+      let grouped = (window.retained?.resolved ?? 0) + groupedFailed + groupedDeferred;
+      for (const group of window.groups) {
+        if (group.batch !== batchOrdinal || !referenceFeed?.admit) {
+          throw new Error('A proven reference group reached the wrong linking batch');
+        }
+        // Parked-only groups do not occupy edge order. Flushing here would
+        // fragment a batch whenever exact producers alternate with misses.
+        if (group.edgeStart !== null) {
+          if (!producerOrdinals) throw new Error('A proven edge group has no producer order');
+          let split = edgeStart;
+          while (split < edges.length && (producerOrdinals[split] ?? Number.MAX_SAFE_INTEGER) < group.first) split++;
+          await insertThrough(split);
+        }
+        referenceFeed.admit(group);
+        grouped += group.population ?? group.last - group.first + 1;
+        groupedFailed += group.failed;
       }
+      await insertThrough(edges.length);
       lp('insertEdges', tLp);
+      // An affected window's producer set depends on the edges just admitted.
+      phaseBarrier?.afterLink(phase);
+      nextWindow ??= readNextBatch();
+      const nextBatch = nextWindow.rows;
+      const nextIsDependents = readDependents;
 
       // NOW fan the next batch out (if not already) — workers see exactly the
       // edge state the sequential baseline would (every batch ≤ this one
       // committed), while the main thread spends the REST of the persist (ref
       // deletes + failed parking below) overlapped with their resolution —
       // the double-buffer.
-      if (!nextInFlight && nextBatch.length > 0) nextInFlight = beginBatch(nextBatch);
+      if (!nextInFlight && nextWindow.population > 0) nextInFlight = beginBatch(nextBatch);
 
-      // Clean up resolved refs so they don't appear in the next batch —
-      // by row id, so a same-key sibling ref in a LATER batch (same caller
-      // calling the same callee at another line) is left pending for its own
-      // attempt instead of being swept out with this batch's rows (#1269).
-      tLp = Date.now();
       let removedThisBatch = 0;
-      const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
-      for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
-        removedThisBatch += this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
-        await maybeYield();
-      }
-      for (let i = 0; i < resolvedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
-        removedThisBatch += this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
-        await maybeYield();
-      }
-      lp('deletes', tLp);
-
-      // Park unresolvable refs from this batch as status='failed' so they
-      // leave the pending set (the batch reader and non-progress guard below
-      // only see pending rows) but stay retryable when a later sync adds a
-      // symbol that could satisfy them (#1240).
-      tLp = Date.now();
       const failures = this.nonDeferredFailures(result.unresolved);
       const deferredCount = result.unresolved.length - failures.length;
-      const failedCleanup = ReferenceResolver.partitionFailedCleanup(failures);
-      for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
-        removedThisBatch += this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
-        await maybeYield();
+      this.resolutionProducers?.recordReferences(phase, batchOrdinal,
+        result.resolved.map((entry) => entry.original.rowId), result.unresolved.map((entry) => entry.rowId), this.deferredRowIds);
+      if (referenceFeed) {
+        // The feed presents every original row in fresh batch order. Only a
+        // failure that stays visible (including deferred rows) needs a write.
+        tLp = Date.now();
+        for (let i = 0; i < result.unresolved.length; i += PERSIST_CHUNK) {
+          referenceFeed.persist(result.unresolved.slice(i, i + PERSIST_CHUNK), this.deferredRowIds);
+          await maybeYield();
+        }
+        referenceFeed.writes.omitted += result.resolved.length;
+        removedThisBatch = failures.length + result.resolved.length + grouped;
+        lp('marks', tLp);
+      } else {
+        // Cleanup is keyed by row ID so an equal key in a later batch is not
+        // deleted or parked before its own resolution attempt (#1269).
+        tLp = Date.now();
+        const resolvedCleanup = ReferenceResolver.partitionResolvedCleanup(result.resolved);
+        for (let i = 0; i < resolvedCleanup.rowIds.length; i += PERSIST_CHUNK) {
+          removedThisBatch += this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds.slice(i, i + PERSIST_CHUNK));
+          await maybeYield();
+        }
+        for (let i = 0; i < resolvedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
+          removedThisBatch += this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
+          await maybeYield();
+        }
+        if (referenceWrites) referenceWrites.deleted += removedThisBatch;
+        lp('deletes', tLp);
+        tLp = Date.now();
+        const failedCleanup = ReferenceResolver.partitionFailedCleanup(failures);
+        for (let i = 0; i < failedCleanup.byRowId.length; i += PERSIST_CHUNK) {
+          removedThisBatch += this.queries.markReferencesFailedByRowIds(failedCleanup.byRowId.slice(i, i + PERSIST_CHUNK));
+          await maybeYield();
+        }
+        for (let i = 0; i < failedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
+          removedThisBatch += this.queries.markReferencesFailed(failedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
+          await maybeYield();
+        }
+        lp('marks', tLp);
       }
-      for (let i = 0; i < failedCleanup.legacyKeys.length; i += PERSIST_CHUNK) {
-        removedThisBatch += this.queries.markReferencesFailed(failedCleanup.legacyKeys.slice(i, i + PERSIST_CHUNK));
-        await maybeYield();
-      }
-      lp('marks', tLp);
 
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] batch persist: ${Date.now() - tPersist}ms`);
 
       // Aggregate stats
-      aggregateStats.total += result.stats.total;
-      aggregateStats.resolved += result.stats.resolved;
-      aggregateStats.unresolved += result.stats.unresolved;
+      aggregateStats.total += result.stats.total + grouped;
+      aggregateStats.resolved += result.stats.resolved + grouped - groupedFailed - groupedDeferred;
+      aggregateStats.unresolved += result.stats.unresolved + groupedFailed + groupedDeferred;
       for (const [method, count] of Object.entries(result.stats.byMethod)) {
         aggregateStats.byMethod[method] = (aggregateStats.byMethod[method] || 0) + count;
       }
 
-      processed += batch.length;
+      processed += window.population;
+      batchOrdinal++;
       onProgress?.(processed, total);
 
       // Yield so progress UI can render between batches
@@ -3480,6 +4023,7 @@ export class ReferenceResolver {
       // Advance the pipeline: the prefetched batch (already fanned out when
       // the pool is on) becomes the current one.
       batch = nextBatch;
+      window = nextWindow;
       batchIsDependents = nextIsDependents;
       inFlight = nextInFlight;
     }
@@ -3511,9 +4055,11 @@ export class ReferenceResolver {
       if (deferredBuilt) return;
       deferredBuilt = true;
       const tDeferred = Date.now();
+      const finish = this.baseBuildProgress?.('deferred-edge-indexes');
       try {
         parallel!.bulkEdgeLoad!.deferred!();
       } catch { /* healed by schema.sql on the next open, like a crash in the window */ }
+      finish?.();
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] deferred-edge-index: ${Date.now() - tDeferred}ms`);
     };
 
@@ -3525,6 +4071,7 @@ export class ReferenceResolver {
     // lives in the finally below, after synthesis, not at the end of the batch
     // loop. See docs/design/callback-edge-synthesis.md.
     const tSynth = Date.now();
+    const synthesis = synthesize ? this.baseBuildProgress?.('callback-synthesis') : undefined;
     try {
       if (synthesize) aggregateStats.byMethod['callback-synthesis'] = await synthesizeCallbackEdges(
         this.queries,
@@ -3532,11 +4079,14 @@ export class ReferenceResolver {
         onSynthesisProgress,
         pool,
         parallel?.backpressure,
-        buildDeferredIndexes
+        buildDeferredIndexes,
+        this.goFuncFieldSynthesis
       );
-    } catch {
+    } catch (error) {
+      this.referenceDependencies?.rejectDerivedReplay?.('synthesis', error);
       // synthesis is additive and optional; ignore failures
     }
+    synthesis?.();
     buildDeferredIndexes();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] callback-synthesis: ${Date.now() - tSynth}ms`);
     } finally {
@@ -3548,6 +4098,7 @@ export class ReferenceResolver {
       console.error(`[resolve-profile] loop-stages ${parts}`);
     }
     this.dumpResolveProfile('main');
+    this.referenceWitnesses?.reportDiagnostics();
 
     return {
       resolved: [],
@@ -3575,6 +4126,9 @@ export class ReferenceResolver {
     try {
       const flows = this.queries.parameterFlows;
       for (const { retarget, drop, restore, stats, language, record } of await planParameterFlows(this.queries, this.context, change)) {
+        if (this.referenceDependencies?.rejectDerivedReplay && retarget.length + drop.length + restore.length > 0) {
+          throw new Error('Resolved parameter flow requires rewriting references');
+        }
         flows.retargetCalls(
           retarget.flatMap((r) => (r.edgeId === undefined ? [] : [r.edgeId])),
           retarget.flatMap((r) => (r.rowId === undefined ? [] : [r.rowId])),
@@ -3596,6 +4150,7 @@ export class ReferenceResolver {
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] parameter-flow: ${Date.now() - t0}ms ${JSON.stringify(stats)}`);
       }
     } catch (error) {
+      this.referenceDependencies?.rejectDerivedReplay?.('parameter-flow', error);
       logDebug('Parameter flows failed', { error: String(error) });
     }
     return changed;
@@ -3642,7 +4197,9 @@ export class ReferenceResolver {
     // `knownManifests`: where the manifests are, when the caller can tell that
     // a walk would find the ones it found last time (see trustedManifestList).
     // Each is read again all the same, so an edit to one is seen.
-    const { packages: fresh, discovery } = loadWorkspacePackagesAndManifests(this.projectRoot, knownManifests);
+    const { packages: fresh, discovery } = knownManifests
+      ? loadWorkspacePackagesAndManifests(this.projectRoot, knownManifests, this.input)
+      : { packages: this.input.derived('workspace-fingerprint', '.'), discovery: lastWorkspaceDiscovery(this.input) };
     if (discovery) this.workspaceDiscovery = discovery;
     const fingerprint = workspaceFingerprint(fresh);
     if (this.workspacePackages === undefined || workspaceFingerprint(this.workspacePackages) !== fingerprint) {
@@ -3673,19 +4230,43 @@ export class ReferenceResolver {
     const was = parseModuleConfigSnapshot(previous);
     if (treeMoved || !('Cargo.toml' in was)) {
       this.cargoCrates = undefined;
-      this.layoutIncludeDirs = undefined;
+      this.cppIncludeDirs = undefined;
       this.readCargoCrates();
     }
     const files = new Set<string>(this.moduleConfigFiles);
     for (const name of MODULE_CONFIG_ROOT_FILES) files.add(path.join(this.projectRoot, name));
     for (const rel of Object.keys(was)) files.add(path.join(this.projectRoot, rel));
+    for (const listing of this.projectFileListings()) files.add(listing);
     return moduleConfigSnapshot(this.projectRoot, files, was);
+  }
+
+  /**
+   * The folders C# and VB.NET resolution read project files from, as listing
+   * paths (see CSHARP_PROJECT_LISTING): the folder of every indexed file of
+   * the language and each folder above it. Taken from the index, not from
+   * what this process resolved, so a later process and the resolver workers'
+   * reads count alike; a project without such files costs one indexed seek
+   * per language.
+   */
+  private projectFileListings(): string[] {
+    const listings: string[] = [];
+    for (const [language, listing] of [['csharp', CSHARP_PROJECT_LISTING], ['vbnet', VB_PROJECT_LISTING]] as const) {
+      const folders = new Set<string>();
+      for (const file of this.queries.getFilePathsOfLanguage(language)) {
+        for (let dir = path.posix.dirname(file); !folders.has(dir); dir = path.posix.dirname(dir)) {
+          folders.add(dir);
+          if (dir === '.') break;
+        }
+      }
+      for (const dir of folders) listings.push(path.join(this.projectRoot, dir, listing));
+    }
+    return listings;
   }
 
   /** The Cargo workspace's crates, read from disk the first time; every member's manifest joins the snapshot. */
   private readCargoCrates(): Map<string, string> {
     if (!this.cargoCrates) {
-      this.cargoCrates = readCargoWorkspaceCrateMap(this.diskContext());
+      this.cargoCrates = this.input.derived('cargo-aliases', '.');
       for (const dir of this.cargoCrates.values()) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'Cargo.toml'));
     }
     return this.cargoCrates;
@@ -3703,7 +4284,7 @@ export class ReferenceResolver {
     this.goModuleByDir.clear();
     this.goPackageDirs.clear();
     this.cargoCrates = undefined;
-    this.compileDbIncludeDirs = undefined;
+    this.cppIncludeDirs = undefined;
     this.moduleConfigFiles.clear();
     this.clearCaches();
     // Its manifests stay in the snapshot, whatever this sync resolves.
@@ -3722,7 +4303,7 @@ export class ReferenceResolver {
    * php-web-root.ts), else null.
    */
   phpWebRootOf(fromFile: string): string | null {
-    const configured = loadWebRoot(this.projectRoot);
+    const configured = webRootFromText(this.input.readText(PROJECT_CONFIG_FILENAME), path.join(this.projectRoot, PROJECT_CONFIG_FILENAME));
     if (configured !== null) return configured;
     return this.inferredPhpWebRoots().get(folderOf(fromFile)) ?? null;
   }
@@ -3785,22 +4366,11 @@ export class ReferenceResolver {
   private diskContext(): ResolutionContext {
     return {
       ...this.context,
-      fileExists: (filePath: string) => {
-        if (!PYTHON_TOOL_CONFIGS.has(filePath)) return this.context.fileExists(filePath);
-        const exists = this.probeFileExists(filePath);
-        this.recordInput?.('exists', filePath, '', String(exists));
-        return exists;
-      },
-      readFile: (filePath: string) => this.readDiskFile(filePath),
+      fileExists: file => PYTHON_TOOL_CONFIGS.has(file) ? this.diskReads.fileExists(file) : this.context.fileExists(file),
+      readFile: file => this.input.readText(file),
     };
   }
 
-  private readDiskFile(filePath: string): string | null {
-    let content: string | null = null;
-    try { content = readRegularFileSync(path.join(this.projectRoot, filePath), 'utf8'); } catch { /* unreadable source */ }
-    this.recordInput?.('text', filePath, 'disk', () => digestText(content));
-    return content;
-  }
 
   /**
    * Get detected frameworks
@@ -4210,7 +4780,7 @@ export class ReferenceResolver {
       // symbol with that exact name — e.g. a Flask/FastAPI view `def index()` or
       // `def get()` — is a real reference target. Without this guard, every
       // handler named after a builtin method silently loses its route→handler edge.
-      if (PYTHON_BUILT_IN_METHODS.has(name) && !this.knownNames?.has(name)) {
+      if (PYTHON_BUILT_IN_METHODS.has(name) && !this.hasKnownName(name)) {
         return true;
       }
     }
@@ -4616,20 +5186,25 @@ export class ReferenceResolver {
     // edges, and each supertype's callable members by name, once.
     const supertypeEdges = new Map<string, Edge[]>();
     const callableMembers = new Map<string, Map<string, Node[]>>();
+    const membersReadOutsideOwner = new Set<string>();
     const supertypesOf = (id: string): Edge[] => {
       let edges = supertypeEdges.get(id);
       if (!edges) {
         edges = this.queries.getOutgoingEdges(id, ['implements', 'extends']);
         supertypeEdges.set(id, edges);
       }
+      this.activeDependencyCapture?.read('hierarchy', id, edges.length === 0);
       return edges;
     };
-    const callableMembersOf = (id: string): Map<string, Node[]> => {
+    const callableMembersOf = (owner: Node): Map<string, Node[]> => {
+      const id = owner.id;
+      this.activeDependencyCapture?.read('deferred-member-file', owner.filePath);
       let byName = callableMembers.get(id);
       if (!byName) {
         byName = new Map();
         for (const c of this.queries.getOutgoingEdges(id, ['contains'])) {
           const m = this.nodeById(c.target);
+          if (!m || m.filePath !== owner.filePath) membersReadOutsideOwner.add(id);
           if (!m || (m.kind !== 'function' && m.kind !== 'method')) continue;
           const list = byName.get(m.name);
           if (list) list.push(m);
@@ -4637,13 +5212,13 @@ export class ReferenceResolver {
         }
         callableMembers.set(id, byName);
       }
+      if (membersReadOutsideOwner.has(id)) this.activeDependencyCapture?.read('scope', 'project');
       return byName;
     };
-    for (const ref of deferred) {
-      await maybeYield();
+    const settle = (ref: UnresolvedRef): ResolvedRef | null => {
       const member = ref.referenceName.slice('this.'.length);
       const written = this.nodeById(ref.fromNodeId);
-      if (!written || !member) continue;
+      if (!written || !member) return null;
       const fromNode = thisScopeCaller(written, this.context);
       // Class-body-level hooks (Ruby) attribute to the CLASS node itself.
       let className: string;
@@ -4651,7 +5226,7 @@ export class ReferenceResolver {
         className = fromNode.name;
       } else {
         const sep = fromNode.qualifiedName.lastIndexOf('::');
-        if (sep <= 0) continue;
+        if (sep <= 0) return null;
         const classPrefix = fromNode.qualifiedName.slice(0, sep);
         className = classPrefix.includes('::')
           ? classPrefix.slice(classPrefix.lastIndexOf('::') + 2)
@@ -4694,7 +5269,7 @@ export class ReferenceResolver {
             if (!SUPERTYPE_BEARING_KINDS.has(superNode.kind)) continue;
             // Member lookup anchored on the supertype's contains edges.
             target =
-              callableMembersOf(superNode.id)
+              callableMembersOf(superNode)
                 .get(member)
                 ?.find((m) => sameLanguageFamily(m.language, ref.language)) ?? null;
             if (target) break;
@@ -4705,16 +5280,16 @@ export class ReferenceResolver {
         frontierNodes = next;
       }
 
-      if (target) {
-        resolved.push({
-          original: ref,
-          targetNodeId: target.id,
-          confidence: 0.85,
-          resolvedBy: 'function-ref',
-        });
-      }
+      if (!target) return null;
+      this.activeDependencyCapture?.read('node', target.id);
+      return { original: ref, targetNodeId: target.id, confidence: 0.85, resolvedBy: 'function-ref' };
+    };
+    for (const ref of deferred) {
+      await maybeYield();
+      const match = this.observeDeferred(ref, () => settle(ref));
+      if (match) resolved.push(match);
     }
-    return this.persistDeferredReferences(deferred, resolved);
+    return this.persistDeferredReferences('this-member', deferred, resolved);
   }
 
   /**
@@ -4962,6 +5537,7 @@ export class ReferenceResolver {
   private manualMocks: { names: Set<string>; lowerNames: Set<string> } | null | undefined;
 
   private manualMockNames(): { names: Set<string>; lowerNames: Set<string> } | null {
+    this.activeDependencyCapture?.read('manual-mocks', '');
     if (this.manualMocks !== undefined) return this.manualMocks;
     const files = [...(this.knownFiles ?? this.queries.getAllFilePaths())].filter(isManualMockPath);
     const names = new Set<string>();
@@ -5084,18 +5660,23 @@ export class ReferenceResolver {
    * as a declaration is.
    */
   private classExpressionIndex: ClassExpressionIndex | null | undefined;
+  private classExpressionSourceFiles?: ReadonlySet<string>;
 
   private classExpressions(): ClassExpressionIndex | null {
+    this.activeDependencyCapture?.read('class-expressions', '');
     if (this.classExpressionIndex !== undefined) return this.classExpressionIndex;
     const byName = new Map<string, Node[]>();
     const byFile = new Map<string, Node[]>();
     const byKey = new Map<string, Node>();
+    const expressionFiles = new Set<string>();
     const files = new Set<string>();
     const hiddenIds = new Set<string>();
     const linesOf = (file: string): readonly string[] =>
       this.context.getFileLines?.(file) ?? this.context.readFile(file)?.split(/\r?\n/) ?? [];
     for (const n of this.queries.getNodesByKind('class')) {
-      if (!isJsClassExpression(n) || isCommonJsExportedClass(n, linesOf(n.filePath))) continue;
+      if (!isJsClassExpression(n)) continue;
+      expressionFiles.add(n.filePath);
+      if (isCommonJsExportedClass(n, linesOf(n.filePath))) continue;
       const named = byName.get(n.name);
       if (named) named.push(n); else byName.set(n.name, [n]);
       const inFile = byFile.get(n.filePath);
@@ -5115,6 +5696,7 @@ export class ReferenceResolver {
         if ((n.kind === 'method' || n.kind === 'property' || n.kind === 'field') && ownerOf(n)) hiddenIds.add(n.id);
       }
     }
+    this.classExpressionSourceFiles = expressionFiles;
     this.classExpressionIndex = byName.size > 0 ? { byName, byFile, files, hiddenIds, ownerOf } : null;
     return this.classExpressionIndex;
   }
@@ -5128,18 +5710,10 @@ export class ReferenceResolver {
   /** The repository's own package name, from its root package.json; null without one. */
   /** Per directory: the package names its package.json and every enclosing one own and depend on. */
   private manifestScopes = new Map<string, { own: Set<string>; deps: Set<string> }>();
-  /** isRegistryCopy's answers, by `node_modules` folder and package name; undefined: not there. */
-  private installedPackages = new Map<string, boolean | undefined>();
-  /** Per absolute directory: the names of what it holds, exactly as spelled; null when it can't be listed. */
-  private directoryListings = new Map<string, Set<string> | null>();
-  /** Per importing directory: the `node_modules` folders Node searches from it, nearest first. */
-  private searchedModules = new Map<string, string[]>();
-  /** Per `node_modules` folder: its real path. */
-  private realModulesDirs = new Map<string, string>();
+  /** Registry package locations keyed by importing folder and package name. */
+  private installedPackages = new Map<string, string | null>();
   /** The package names the project's own manifests give (see projectPackageNames). */
   private ownPackageNames: Set<string> | null = null;
-  /** The name an installed package's own package.json gives, by `node_modules` folder and import name ('' for none). */
-  private installedNames = new Map<string, string>();
 
   /**
    * Is `source` a package from outside the repository? Only when the importing
@@ -5178,39 +5752,22 @@ export class ReferenceResolver {
     const name = source.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]!;
     // Capitals only in a name npm accepted before it stopped, like `JSONStream`:
     // the folder listing below matches the spelling exactly.
-    if (!/^(?:@[A-Za-z0-9][\w.~-]*\/)?[A-Za-z0-9][\w.~-]*$/.test(name)) return false;
+    if (!isNpmPackageName(name)) return false;
     const normalized = fromFile.replace(/\\/g, '/');
     const fromDir = normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '';
     const scope = this.manifestScope(fromDir);
     if (scope.own.has(name) || this.context.getWorkspacePackages?.()?.byName.has(name)) return false;
-    for (const modules of this.modulesSearchedFrom(fromDir)) {
-      // Not there at all: no answer to keep for it.
-      if (this.listing(modules) === null) continue;
-      const copy = this.isRegistryCopy(modules, name);
-      if (copy !== undefined) return copy && !this.isProjectPackageCopy(modules, name);
+    const key = `${fromDir}\0${name}`;
+    let packageLocation = this.installedPackages.get(key);
+    if (packageLocation === undefined) {
+      packageLocation = this.input.derived('package-location', normalized, { packageName: name });
+      this.installedPackages.set(key, packageLocation);
     }
-    return false;
+    if (packageLocation === null) return false;
+    const own = this.projectPackageNames();
+    return !own.has(name) && (packageLocation === '' || !own.has(packageLocation));
   }
 
-  /**
-   * Is the package `name` installed in `modules` a copy of one of the
-   * project's own packages? It is when a project manifest names it (see
-   * projectPackageNames), under the name it is imported by or under the name
-   * its own package.json gives, which differs when an install put it under
-   * another name (`"kit": "file:../libs/lib"`).
-   */
-  private isProjectPackageCopy(modules: string, name: string): boolean {
-    const own = this.projectPackageNames();
-    if (own.has(name)) return true;
-    const key = modules + '\0' + name;
-    let installedAs = this.installedNames.get(key);
-    if (installedAs === undefined) {
-      const json = readPackageJson(path.join(modules, name, 'package.json'));
-      installedAs = typeof json?.name === 'string' ? json.name : '';
-      this.installedNames.set(key, installedAs);
-    }
-    return installedAs !== '' && own.has(installedAs);
-  }
 
   /**
    * The names of the project's own packages: the `name` of every package.json
@@ -5236,7 +5793,7 @@ export class ReferenceResolver {
     }
     for (const dir of dirs) {
       // Read directly: a sweep of every directory would push source text out of the read cache.
-      const json = readPackageJson(path.join(this.projectRoot, dir, 'package.json'));
+      const json = readPackageJson(this.input.readText(path.join(dir, 'package.json'), { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES }));
       if (!json) continue;
       if (typeof json.name === 'string') names.add(json.name);
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
@@ -5248,67 +5805,6 @@ export class ReferenceResolver {
       }
     }
     this.ownPackageNames = names;
-    return names;
-  }
-
-  /**
-   * The `node_modules` folders Node would search from project directory
-   * `dir`, nearest first: one in every directory at or above where `dir`
-   * really is, past the project root too (a subdirectory indexed on its own
-   * installs into its parent). Paths only; the caller lists each one as it
-   * gets to it, so a nearer answer leaves the rest unread.
-   */
-  private modulesSearchedFrom(dir: string): string[] {
-    const memo = this.searchedModules.get(dir);
-    if (memo) return memo;
-    let real = path.resolve(this.projectRoot, dir);
-    try { real = fs.realpathSync(real); } catch { /* searched where it is written */ }
-    const found: string[] = [];
-    for (let at = real; ; at = path.dirname(at)) {
-      if (path.basename(at) !== 'node_modules') found.push(path.join(at, 'node_modules'));
-      if (path.dirname(at) === at) break;
-    }
-    this.searchedModules.set(dir, found);
-    return found;
-  }
-
-  /**
-   * Is the package `name` in the `modules` folder a copy from a registry?
-   * True for a folder there, or a link into a `node_modules` folder (pnpm's
-   * `.pnpm` store); false for a link to any other folder, which is a sibling
-   * package wherever the project's real path puts it (a package linked in
-   * from a checkout elsewhere, as `npm link` does, counts as one too, and so
-   * keeps today's behaviour); undefined when `modules` doesn't hold it, or
-   * holds a broken link, so Node looks further up.
-   */
-  private isRegistryCopy(modules: string, name: string): boolean | undefined {
-    const key = modules + '\0' + name;
-    if (this.installedPackages.has(key)) return this.installedPackages.get(key);
-    let answer: boolean | undefined;
-    const scope = name.startsWith('@') ? name.slice(0, name.indexOf('/')) : null;
-    const listed = scope
-      ? this.listing(modules)?.has(scope) && this.listing(path.join(modules, scope))?.has(name.slice(scope.length + 1))
-      : this.listing(modules)?.has(name);
-    if (listed) {
-      try {
-        let realModules = this.realModulesDirs.get(modules);
-        if (realModules === undefined) {
-          realModules = fs.realpathSync(modules);
-          this.realModulesDirs.set(modules, realModules);
-        }
-        const rel = path.relative(path.dirname(realModules), fs.realpathSync(path.join(modules, name)));
-        answer = rel.split(path.sep).includes('node_modules');
-      } catch { /* a broken link */ }
-    }
-    this.installedPackages.set(key, answer);
-    return answer;
-  }
-
-  private listing(dir: string): Set<string> | null {
-    if (this.directoryListings.has(dir)) return this.directoryListings.get(dir)!;
-    let names: Set<string> | null = null;
-    try { names = new Set(fs.readdirSync(dir)); } catch { /* not a readable directory */ }
-    this.directoryListings.set(dir, names);
     return names;
   }
 

@@ -10,6 +10,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { execFileSync, spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import {
   Language,
   FileRecord,
@@ -39,6 +40,9 @@ import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
 import { manifestEvidence, manifestWalkReaches, type ManifestEvidence } from '../resolution/workspace-packages';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync, type BoundedSource } from '../file-limits';
+import { admitSourceReads } from '../shared/snapshot';
+import { openInputRecording, RECORD_SHARED_INPUTS, type ReplayInputChecks } from '../shared/witnesses';
+import { contextReads, createInputReader, type InputReader } from '../resolution/input-reader';
 export { oversizeStamp };
 
 /**
@@ -86,6 +90,17 @@ export interface IndexProgress {
   current: number;
   total: number;
   currentFile?: string;
+}
+
+export interface ExtractionSelection {
+  /** Shared replay can supply the source order already read for its verified inputs. */
+  sourceScan?: OrderedSourceScan;
+  selectFiles?: (files: string[]) => string[];
+  verifyRead?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
+  // Reuse only after the same bounded source read and verification as parsing.
+  reuseFile?: (filePath: string, language: Language, stats: fs.Stats) => (() => { nodes: number; edges: number }) | undefined;
+  onFileStored?: (filePath: string, language: Language, clean: boolean) => void;
+  onParse?: (filePath: string) => void;
 }
 
 /**
@@ -2219,34 +2234,23 @@ function collectGitStatus(repoDir: string, prefix: string, out: GitChanges, isSo
 export function scanDirectory(
   rootDir: string,
   onProgress?: (current: number, file: string) => void,
+  statsOrIncomplete?: ScanSkipStats | IncompleteScan,
+  onManifestEvidence?: (evidence: ManifestEvidence) => void,
   onIncomplete?: IncompleteScan,
 ): string[] {
-  // Custom extension → language overrides from the project's codegraph.json.
+  const stats = typeof statsOrIncomplete === 'function' ? undefined : statsOrIncomplete;
+  const incomplete = typeof statsOrIncomplete === 'function' ? statsOrIncomplete : onIncomplete;
   const overrides = loadExtensionOverrides(rootDir);
+  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, incomplete);
+  if (!gitFiles) return scanDirectoryWalk(rootDir, onProgress, stats, incomplete);
 
-  // Fast path: use git to get all visible files (respects .gitignore everywhere)
-  const gitFiles = getGitVisibleFiles(rootDir, undefined, onIncomplete);
-  if (gitFiles) {
-    const files: string[] = [];
-    let count = 0;
-    for (const filePath of gitFiles) {
-      if (isSourceFile(filePath, overrides, rootDir)) {
-        files.push(filePath);
-        count++;
-        onProgress?.(count, filePath);
-      }
-    }
-    return files;
+  const files: string[] = [];
+  for (const file of gitSourceFiles(rootDir, gitFiles, overrides, stats)) {
+    files.push(file);
+    onProgress?.(files.length, file);
   }
-
-  // Fallback: walk filesystem for non-git projects
-  return scanDirectoryWalk(rootDir, onProgress, undefined, onIncomplete);
+  return files;
 }
-
-/**
- * Async variant of scanDirectory that yields to the event loop periodically,
- * allowing worker threads to receive and render progress messages.
- */
 
 /**
  * What a scan saw but could not index, tallied by extension.
@@ -2260,6 +2264,22 @@ export interface ScanSkipStats {
   unsupportedByExtension: Map<string, number>;
 }
 
+export interface OrderedSourceScan {
+  readonly root: string;
+  readonly paths: readonly string[];
+  readonly skipStats: ScanSkipStats;
+  readonly manifestEvidence: ManifestEvidence;
+}
+
+function* gitSourceFiles(
+  root: string, paths: Iterable<string>, overrides: Record<string, Language>, stats?: ScanSkipStats,
+): IterableIterator<string> {
+  for (const file of paths) {
+    if (isSourceFile(file, overrides, root)) yield file;
+    else tallySkip(stats, file);
+  }
+}
+
 /** Record one file the scan declined to index. */
 function tallySkip(stats: ScanSkipStats | undefined, rel: string): void {
   if (!stats) return;
@@ -2268,6 +2288,7 @@ function tallySkip(stats: ScanSkipStats | undefined, rel: string): void {
   stats.unsupportedByExtension.set(ext, (stats.unsupportedByExtension.get(ext) ?? 0) + 1);
 }
 
+/** Async variant that yields periodically to let worker threads render progress. */
 export async function scanDirectoryAsync(
   rootDir: string,
   onProgress?: (current: number, file: string) => void,
@@ -2275,24 +2296,15 @@ export async function scanDirectoryAsync(
   /** Given what git's listings say about the package manifests (git repositories only; see ManifestEvidence). */
   onManifestEvidence?: (evidence: ManifestEvidence) => void
 ): Promise<string[]> {
-  // Custom extension → language overrides from the project's codegraph.json.
   const overrides = loadExtensionOverrides(rootDir);
-
   const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence);
   if (gitFiles) {
     const files: string[] = [];
-    let count = 0;
-    for (const filePath of gitFiles) {
-      if (isSourceFile(filePath, overrides, rootDir)) {
-        files.push(filePath);
-        count++;
-        onProgress?.(count, filePath);
-        // Yield every 100 files so worker threads can render progress
-        if (count % 100 === 0) {
-          await new Promise<void>(r => setImmediate(r));
-        }
-      } else {
-        tallySkip(stats, filePath);
+    for (const file of gitSourceFiles(rootDir, gitFiles, overrides, stats)) {
+      files.push(file);
+      onProgress?.(files.length, file);
+      if (files.length % 100 === 0) {
+        await yieldToEventLoop();
       }
     }
     return files;
@@ -2571,7 +2583,8 @@ export class ExtractionOrchestrator {
    * hundred files some detectors sample (react-native-bridge reads up to 200).
    * The contents are kept only while {@link keepDetectionContents} says so.
    */
-  private detectionReads = new Map<string, { full: string; signature: string; content?: string | null }>();
+  private detectionReads = new Map<string, { signature: string; content?: string | null }>();
+  private detectionInput?: InputReader;
   /**
    * Whether detection keeps what it read for the next detection: in a graph
    * that watches the project, which detects again as files change. A one-off
@@ -2588,7 +2601,7 @@ export class ExtractionOrchestrator {
    */
   private scopedMatcher: { key: string; matcher: ScopeIgnore } | null = null;
 
-  constructor(rootDir: string, queries: QueryBuilder) {
+  constructor(rootDir: string, queries: QueryBuilder, private readonly inputChecks?: ReplayInputChecks) {
     this.rootDir = rootDir;
     this.queries = queries;
   }
@@ -2643,28 +2656,51 @@ export class ExtractionOrchestrator {
    * the DB hasn't been populated yet, but detect() only uses readFile,
    * fileExists, and getAllFiles, so that's fine.
    *
-   * With `inputs`, every path a detector reads or probes is recorded there,
-   * and answered from {@link detectionReads} when it was read before.
+   * Standalone sync keeps the stamps for the paths the reader observed.
    */
-  private buildDetectionContext(files: string[], inputs?: NonNullable<ExtractionOrchestrator['detectionInputs']>): ResolutionContext {
+  private buildDetectionContext(files: string[], inputs: NonNullable<ExtractionOrchestrator['detectionInputs']>): ResolutionContext {
     const rootDir = this.rootDir;
-    const listed = inputs ? new Set(files) : null;
-    const reads = inputs ? this.detectionReads : null;
-    // What is at a path, once per path until a sync says it changed.
-    const probe = (relativePath: string): { full: string; signature: string; content?: string | null } | null => {
-      const rel = normalizePath(relativePath);
-      let known = reads?.get(rel);
-      if (!known) {
-        const full = validatePathWithinRoot(rootDir, relativePath, { readOnly: true });
-        if (!full) return null;
-        known = { full, signature: diskSignature(full) };
-        reads?.set(rel, known);
+    const listed = new Set(files);
+    const recording = this.inputChecks ? undefined : openInputRecording(rootDir, admitSourceReads);
+    const observeFile = (relative: string) => {
+      const rel = normalizePath(relative);
+      const previous = this.detectionReads.get(rel);
+      if (listed.has(rel)) inputs.sourceFiles.add(rel);
+      else if (!inputs.diskPaths.has(rel)) {
+        const signature = previous?.signature ?? diskSignature(path.join(rootDir, rel));
+        inputs.diskPaths.set(rel, signature);
+        if (!previous) this.detectionReads.set(rel, { signature });
       }
-      if (inputs) {
-        if (listed!.has(rel)) inputs.sourceFiles.add(rel);
-        else if (!inputs.diskPaths.has(rel)) inputs.diskPaths.set(rel, known.signature);
-      }
-      return known;
+    };
+    const input = createInputReader(rootDir, this.inputChecks?.record ?? recording?.record, {
+      profile: 'detection',
+      probe: this.inputChecks?.probe,
+      verifyText: this.inputChecks?.verifyText ?? recording?.verifyText,
+      observe: (op, answer) => {
+        if (recording || this.inputChecks) return;
+        if (op.op === 'list') {
+          const relative = normalizePath(path.relative(rootDir, path.resolve(rootDir, op.path))) + '/';
+          const entries = answer as string[];
+          if (!inputs.diskPaths.has(relative)) {
+            inputs.diskPaths.set(relative, entries.length ? [...entries].sort().join('/') : diskSignature(path.join(rootDir, relative), true));
+          }
+        } else if (op.op === 'readText' || op.op === 'kind') observeFile(op.path);
+      },
+    });
+    this.detectionInput = input;
+    const content = recording || this.inputChecks ? new Map<string, string | null>() : {
+      has: (file: string) => {
+        const known = this.detectionReads.get(normalizePath(file));
+        if (known?.content === undefined) return false;
+        observeFile(file);
+        return true;
+      },
+      get: (file: string) => this.detectionReads.get(normalizePath(file))?.content,
+      set: (file: string, value: string | null) => {
+        const relative = normalizePath(file);
+        const signature = inputs.diskPaths.get(relative) ?? '';
+        this.detectionReads.set(relative, { signature, content: value });
+      },
     };
     return {
       getNodesInFile: () => [],
@@ -2675,47 +2711,8 @@ export class ExtractionOrchestrator {
       getImportMappings: () => [],
       getAllFiles: () => files,
       getProjectRoot: () => rootDir,
-      fileExists: (relativePath: string) => {
-        const known = probe(relativePath);
-        return known !== null && known.signature !== '-';
-      },
-      readFile: (relativePath: string) => {
-        const known = probe(relativePath);
-        if (!known) return null;
-        if (known.content === undefined) {
-          try {
-            // Framework detectors scan source by name; a file over the size
-            // limit was never indexed and must not be decoded here either (#1910).
-            known.content = readBoundedSourceSync(known.full).bytes?.toString('utf8') ?? null;
-          } catch {
-            known.content = null;
-          }
-        }
-        return known.content;
-      },
-      // Monorepo support — needed by framework detect()s that probe
-      // subpackage manifests (e.g. fabric-view looking at
-      // packages/<sub>/package.json when the root manifest is just a
-      // workspace declaration). Matches the resolver-context shape.
-      listDirectories: (relativePath: string) => {
-        const target =
-          relativePath === '.' || relativePath === ''
-            ? rootDir
-            : path.join(rootDir, relativePath);
-        // A folder appearing or going changes what a monorepo probe sees.
-        if (inputs) {
-          const key = normalizePath(path.relative(rootDir, target)) + '/';
-          if (!inputs.diskPaths.has(key)) inputs.diskPaths.set(key, diskSignature(target, true));
-        }
-        try {
-          return fs
-            .readdirSync(target, { withFileTypes: true })
-            .filter((entry) => entry.isDirectory())
-            .map((entry) => entry.name);
-        } catch {
-          return [];
-        }
-      },
+      input,
+      ...contextReads(input, { profile: 'detection', content, existence: new Map() }),
     };
   }
 
@@ -2772,6 +2769,16 @@ export class ExtractionOrchestrator {
     return kept.length === names.length ? names : kept;
   }
 
+  extractionSignature(filePath: string, language: Language): string {
+    const applicable = this.frameworksForFile(filePath, this.ensureDetectedFrameworks()).filter((name) => {
+      const fw = getFrameworkResolver(name);
+      return !!fw?.extract && (!fw.languages || fw.languages.includes(language));
+    });
+    const overrides = loadExtensionOverrides(this.rootDir);
+    const ext = filePath.slice(filePath.lastIndexOf('.')).toLowerCase();
+    return JSON.stringify([overrides[ext] ?? null, detectLanguage(filePath, undefined, overrides, this.rootDir), applicable.sort()]);
+  }
+
   private frameworkAppliesIn(dir: string, name: string): boolean {
     const deps = this.gatedFrameworks.get(name);
     if (!deps) return true;
@@ -2802,9 +2809,17 @@ export class ExtractionOrchestrator {
     const manifest = path.join(this.rootDir, dir, 'package.json');
     // Kept until the next detection, so an edit of this manifest must bring one about.
     const rel = dir ? `${dir}/package.json` : 'package.json';
-    if (this.detectionInputs && !this.detectionInputs.diskPaths.has(rel)) this.detectionInputs.diskPaths.set(rel, diskSignature(manifest));
+    if (!this.inputChecks && process.env[RECORD_SHARED_INPUTS] !== '1' &&
+        this.detectionInputs && !this.detectionInputs.diskPaths.has(rel)) {
+      this.detectionInputs.diskPaths.set(rel, diskSignature(manifest));
+    }
     try {
-      const pkg = JSON.parse(readRegularFileSync(manifest, 'utf8')) as Record<string, unknown>;
+      const source = this.detectionInput!.readText(rel);
+      if (source === null) {
+        this.manifestDependencies.set(dir, null);
+        return null;
+      }
+      const pkg = JSON.parse(source) as Record<string, unknown>;
       declared = new Set();
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies']) {
         const group = pkg[field];
@@ -2879,7 +2894,8 @@ export class ExtractionOrchestrator {
     // passed for a COMPLETELY fresh database, where the main thread performs
     // no reads/writes during the parse loop, so one writer applying bundles
     // in file order preserves the #1015 determinism exactly.
-    storeWriterOpts?: { dbPath: string; fastInit: boolean } | null
+    storeWriterOpts?: { dbPath: string; fastInit: boolean } | null,
+    selection?: ExtractionSelection,
   ): Promise<IndexResult> {
     const tGrammar = Date.now();
     await initGrammars();
@@ -2912,9 +2928,11 @@ export class ExtractionOrchestrator {
     // early-run 5-10s single stalls were observed on 95k-file repos but never
     // attributed — these labels settle scan vs framework-detect vs grammars.
     const tScan = Date.now();
-    const skipStats: ScanSkipStats = { unsupportedByExtension: new Map() };
-    this.manifestEvidence = null;
-    const files = await scanDirectoryAsync(this.rootDir, (current, file) => {
+    const priorScan = selection?.verifyRead && selection.sourceScan?.root === this.rootDir
+      ? selection.sourceScan : undefined;
+    const skipStats: ScanSkipStats = priorScan?.skipStats ?? { unsupportedByExtension: new Map() };
+    this.manifestEvidence = priorScan?.manifestEvidence ?? null;
+    const scanned = priorScan ? [...priorScan.paths] : await scanDirectoryAsync(this.rootDir, (current, file) => {
       onProgress?.({
         phase: 'scanning',
         current,
@@ -2922,7 +2940,7 @@ export class ExtractionOrchestrator {
         currentFile: file,
       });
     }, skipStats, (evidence) => { this.manifestEvidence = evidence; });
-    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] scan: ${Date.now() - tScan}ms (${files.length} files)`);
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] scan: ${Date.now() - tScan}ms (${scanned.length} files)`);
     /** Only meaningful when nothing was indexable — see IndexResult (#1502). */
     const skipSummary = (): Pick<IndexResult, 'filesSkippedUnsupported' | 'topUnsupportedExtensions'> => {
       let total = 0;
@@ -2950,7 +2968,8 @@ export class ExtractionOrchestrator {
     this.detectedFrameworkNames = null;
     this.detectionReads.clear();
     const tFw = Date.now();
-    const frameworkNames = this.ensureDetectedFrameworks(files);
+    const frameworkNames = this.ensureDetectedFrameworks(scanned);
+    const files = selection?.selectFiles?.(scanned) ?? scanned;
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] framework-detect: ${Date.now() - tFw}ms`);
 
     if (signal?.aborted) {
@@ -3055,6 +3074,7 @@ export class ExtractionOrchestrator {
      * here on the main thread, where the codegraph.json overrides are loaded.
      */
     const parseFile = (filePath: string, content: string): Promise<ExtractionResult> => {
+      selection?.onParse?.(filePath);
       const language = detectLanguage(filePath, content, overrides, this.rootDir);
       const names = this.frameworksForFile(filePath, frameworkNames);
       if (!pool) return Promise.resolve(extractFromSource(filePath, content, language, names));
@@ -3074,6 +3094,7 @@ export class ExtractionOrchestrator {
     const windowSize = pool ? parseWindowSize(pool.size) : 1;
     const inFlight = new Set<Promise<void>>();
     const completed = new Map<number,
+      | { reuse: () => { nodes: number; edges: number }; filePath: string; language: Language }
       | { ok: true; filePath: string; content: string; stats: fs.Stats; result: ExtractionResult }
       | { ok: false; filePath: string; content: string; stats: fs.Stats; err: unknown }>();
     let nextSeq = 0;       // file-order sequence assigned at dispatch
@@ -3128,6 +3149,11 @@ export class ExtractionOrchestrator {
       } else {
         const materialized = materializeKernelResult(result, filePath, language);
         await this.storeExtractionResult(filePath, content, language, stats, materialized, commitYield);
+        // Oversize markers can be stored while the ordered parse writer is
+        // yielding. They have no graph rows and do not end a file's run.
+        if (stats.size <= MAX_SOURCE_FILE_SIZE_BYTES) {
+          selection?.onFileStored?.(filePath, language, result.errors.length === 0);
+        }
       }
 
       if (result.errors.length > 0) {
@@ -3194,7 +3220,16 @@ export class ExtractionOrchestrator {
             const item = completed.get(nextToStore)!;
             completed.delete(nextToStore);
             nextToStore++;
-            if (item.ok) await storeResult(item.filePath, item.content, item.stats, item.result);
+            if ('reuse' in item) {
+              const { nodes, edges } = item.reuse();
+              processed++;
+              if (nodes > 0 || isFileLevelOnlyLanguage(item.language)) {
+                filesIndexed++;
+                totalNodes += nodes;
+                totalEdges += edges;
+              } else filesSkipped++;
+              onProgress?.({ phase: 'parsing', current: processed, total, currentFile: item.filePath });
+            } else if (item.ok) await storeResult(item.filePath, item.content, item.stats, item.result);
             else await recordParseFailure(item.filePath, item.content, item.stats, item.err);
           }
         } catch (err) {
@@ -3211,8 +3246,14 @@ export class ExtractionOrchestrator {
       const seq = nextSeq++;
       const p = (async () => {
         try {
-          const result = await parseFile(filePath, content);
-          completed.set(seq, { ok: true, filePath, content, stats, result });
+          const language = selection?.reuseFile ? detectLanguage(filePath, content, overrides, this.rootDir) : undefined;
+          const reuse = language === undefined ? undefined : selection?.reuseFile?.(filePath, language, stats);
+          if (reuse && language !== undefined) {
+            completed.set(seq, { filePath, language, reuse });
+          } else {
+            const result = await parseFile(filePath, content);
+            completed.set(seq, { ok: true, filePath, content, stats, result });
+          }
         } catch (parseErr) {
           completed.set(seq, { ok: false, filePath, content, stats, err: parseErr });
         }
@@ -3256,6 +3297,7 @@ export class ExtractionOrchestrator {
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: new Error('Path traversal blocked') };
             }
             const read = await readBoundedSource(fullPath);
+            selection?.verifyRead?.(fp, read.bytes, read.stats);
             const content = sourceOrStamp(fp, read);
             if (content === null) {
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: null as Error | null, skipped: true };
@@ -3267,7 +3309,7 @@ export class ExtractionOrchestrator {
             // until the deletion is staged, a symlink can point at nothing (the
             // directory walk skips one quietly), and a file can go between the
             // scan and this read. Skip it. EACCES, EIO and the like still report.
-            if (isMissingPathError(err)) {
+            if (!selection?.verifyRead && isMissingPathError(err)) {
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: null as Error | null, gone: true };
             }
             return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: err as Error };
@@ -3427,10 +3469,15 @@ export class ExtractionOrchestrator {
           const fullPath = validatePathWithinRoot(this.rootDir, filePath);
           if (!fullPath) continue;
           // Bounded like the first read: the file may have grown since (#1910).
-          const bytes = (await readBoundedSource(fullPath)).bytes;
+          const { bytes, stats } = await readBoundedSource(fullPath);
+          selection?.verifyRead?.(filePath, bytes, stats);
           if (bytes === null) continue;
           content = bytes.toString('utf8');
-        } catch {
+        } catch (error) {
+          if (selection?.verifyRead) {
+            await pool.destroy();
+            throw error;
+          }
           continue;
         }
 
@@ -3481,10 +3528,15 @@ export class ExtractionOrchestrator {
           try {
             const fullPath = validatePathWithinRoot(this.rootDir, filePath);
             if (!fullPath) continue;
-            const bytes = (await readBoundedSource(fullPath)).bytes;
+            const { bytes, stats } = await readBoundedSource(fullPath);
+            selection?.verifyRead?.(filePath, bytes, stats);
             if (bytes === null) continue;
             fullContent = bytes.toString('utf8');
-          } catch {
+          } catch (error) {
+            if (selection?.verifyRead) {
+              await pool.destroy();
+              throw error;
+            }
             continue;
           }
 

@@ -5,13 +5,10 @@
  */
 
 import { importsBoundTo } from './import-lookup';
-import * as fs from 'fs';
 import * as path from 'path';
-import { readRegularFileSync } from '../file-limits';
-import { resolveAmbiguousNameCeiling } from '../index-settings';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
-import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
+import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind, resolutionViewOwner, witnessedResolutionViewOwner } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
@@ -33,25 +30,8 @@ import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWor
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
-/**
- * Ceiling on how many same-named definitions a FUZZY name-match strategy will
- * score. A name defined more times than this is "ubiquitous" — a method/symbol
- * re-declared across a vendored theme or SDK (e.g. `init`/`update`/`render` on
- * every widget of a committed Metronic theme — #999). No directory-proximity or
- * receiver-word-overlap score can reliably pick THE one true target among
- * thousands, so the fuzzy strategies (matchByExactName's findBestMatch, and
- * matchMethodCall Strategy 3) decline above the ceiling instead of emitting a
- * low-confidence, almost-certainly-wrong edge. This also caps their per-ref cost
- * at O(ceiling): without it, K same-named refs each scored K candidates — the
- * O(K²) blow-up that pinned a core for 15-28 min at "Resolving refs … 94%" on a
- * repo vendoring a large JS/TS theme (#999). The PRECISE strategies are
- * unaffected: qualified-name, import-based, and class-name (Strategy 1/2)
- * resolution all still run and resolve a ubiquitous name when the context names
- * its exact target. Real repos top out near ~40 same-named methods, so a normal
- * codebase never reaches this; only bulk-vendored code does. Tune via
- * `CODEGRAPH_AMBIGUOUS_NAME_CEILING`.
- */
-const AMBIGUOUS_NAME_CEILING = resolveAmbiguousNameCeiling(process.env.CODEGRAPH_AMBIGUOUS_NAME_CEILING);
+import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
+import { createHash } from 'node:crypto';
 
 /**
  * Try to resolve a path-like reference (e.g., "snippets/drawer-menu.liquid")
@@ -1473,7 +1453,12 @@ const PYTHON_NAME_SCANS = new WeakMap<ResolutionContext, Map<string, unknown>>()
 function pythonNameScan<T>(context: ResolutionContext, key: string, scan: () => T): T {
   let memo = PYTHON_NAME_SCANS.get(context);
   if (!memo) { memo = new Map(); PYTHON_NAME_SCANS.set(context, memo); }
-  if (!memo.has(key)) memo.set(key, scan());
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+  } else {
+    const answer = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, scan) : scan();
+    memo.set(key, answer);
+  }
   return memo.get(key) as T;
 }
 
@@ -3960,7 +3945,13 @@ interface GoDecl {
   value?: { at: number; k: number; n: number };
 }
 
+interface GoSourceFacts {
+  index?: GoScopeIndex;
+  assertionBindings?: ReadonlySet<string>;
+}
+
 const GO_SCOPE_INDEXES = new WeakMap<ResolutionContext, Map<string, GoScopeIndex | null>>();
+const GO_SCOPE_BY_LINES = new WeakMap<readonly string[], GoSourceFacts>();
 const GO_TYPE_KEYWORDS: ReadonlySet<string> = new Set(['chan', 'func', 'interface', 'map', 'struct']);
 /** What a `:=` can call that is no function of the file's package: a builtin, a conversion to a predeclared type, a literal. */
 const GO_PREDECLARED_CALLS: ReadonlySet<string> = new Set([
@@ -4047,17 +4038,30 @@ export function isGoLocallyBound(ref: UnresolvedRef, context: ResolutionContext)
   return goLocalDecl(ref.referenceName, ref, context) !== undefined;
 }
 
+/** Read through each witness context before sharing facts from its frozen lines. */
+function goSourceFacts(lines: readonly string[] | undefined): GoSourceFacts | undefined {
+  if (!lines || !Object.isFrozen(lines)) return undefined;
+  let facts = GO_SCOPE_BY_LINES.get(lines);
+  if (!facts) GO_SCOPE_BY_LINES.set(lines, (facts = {}));
+  return facts;
+}
+
 function goScopeIndex(filePath: string, context: ResolutionContext): GoScopeIndex | null {
   let memo = GO_SCOPE_INDEXES.get(context);
   if (!memo) GO_SCOPE_INDEXES.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
   if (hit !== undefined) return hit;
   const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/);
-  const index = lines ? readGoScopes(blankGoCode(lines.join('\n'))) : null;
+  const facts = goSourceFacts(lines);
+  let index = facts?.index;
+  if (index === undefined && lines) {
+    index = readGoScopes(blankGoCode(lines.join('\n')));
+    if (facts) facts.index = index;
+  }
   // Refs arrive file by file; a few files' worth is all a pass revisits.
   if (memo.size >= 64) memo.delete(memo.keys().next().value!);
-  memo.set(filePath, index);
-  return index;
+  memo.set(filePath, index ?? null);
+  return index ?? null;
 }
 
 function isGoIdentChar(c: number): boolean {
@@ -9060,6 +9064,22 @@ function csharpStaticUsings(file: string, context: ResolutionContext): Set<strin
   return owners;
 }
 
+
+/**
+ * What C# resolution reads from one project or props file: the types of its
+ * `<Using Include="A.B.Type" Static="true"/>` (by their last segment), the
+ * namespaces of its other `<Using Include>`, and whether it turns on the SDK's
+ * implicit usings. Each is used as a set.
+ */
+export function csharpProjectSettings(text: string): { staticUsings: string[]; usings: string[]; implicitUsings: boolean } {
+  return {
+    staticUsings: Array.from(text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi), (m) => m[1]!.split('.').pop()!),
+    usings: Array.from(text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"(?![^>]*\bStatic\s*=\s*"true")[^>]*>/gi), (m) => m[1]!),
+    implicitUsings: /<ImplicitUsings>\s*(?:enable|true)\s*<\/ImplicitUsings>/i.test(text),
+  };
+}
+
+
 /** Static usings that apply to every file under `dir`: project files on the way up, and every `global using static`. */
 function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo: Map<string, Set<string>>): Set<string> {
   const key = `dir:${dir}`;
@@ -9077,22 +9097,7 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
   } else {
     owners = new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
   }
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir));
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
-    for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi)) owners.add(m[1]!.split('.').pop()!);
-  }
+  for (const owner of context.readCSharpProjectFiles(dir).staticUsings) owners.add(owner);
   memo.set(key, owners);
   return owners;
 }
@@ -9143,29 +9148,15 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
   const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
   const usings = new Set<string>(parent?.usings ?? []);
   let project = parent?.project ?? false;
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), root ? '' : dir));
-  } catch {
-    entries = [];
+  const settings = context.readCSharpProjectFiles(dir);
+  if (settings.project && !project) {
+    project = true;
+    for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
   }
-  for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
-    if (/\.csproj$/i.test(entry) && !project) {
-      project = true;
-      for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
-    }
-    for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"(?![^>]*\bStatic\s*=\s*"true")[^>]*>/gi)) usings.add(m[1]!);
-    // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
-    if (/<ImplicitUsings>\s*(?:enable|true)\s*<\/ImplicitUsings>/i.test(text)) {
-      for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
-    }
+  for (const u of settings.usings) usings.add(u);
+  // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
+  if (settings.implicitUsings) {
+    for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
   }
   const result = { usings, project };
   memo.set(key, result);
@@ -16860,7 +16851,7 @@ export function matchByExactName(
   const tsBareTypeName = (): boolean => (bareTypeName ??= isTsBareTypeName(ref, context));
   let bareGlobalName: boolean | undefined;
   const jsBareGlobalName = (): boolean => (bareGlobalName ??= isJsBareGlobalName(ref, context));
-  const ambientDeclarations = ambientModuleDeclarations(context);
+  const ambientDeclarations = context.getAmbientDeclaration ? undefined : ambientModuleDeclarations(context);
   // Import statements are dropped from the name's nodes once, not for each
   // reference to it: every `use crate::…` of a Rust project is an import
   // named `crate`, and each of them went through all the others.
@@ -16987,7 +16978,8 @@ export function matchByExactName(
     // Nor is a `declare module` block a file can't see any candidate, ahead of
     // the ranking, where the gate on the winner would drop the reference: a
     // sibling's test stub's `createRef` is no rival to `packages/react`'s own.
-    !(ambientDeclarations.has(n.id) && !declaringFileAnswers(n.filePath, ref.filePath, context)) &&
+    !((ambientDeclarations ? ambientDeclarations.has(n.id) : context.getAmbientDeclaration!(n.id) !== undefined) &&
+      !declaringFileAnswers(n.filePath, ref.filePath, context)) &&
     // Likewise for `imports`: a member that only exists inside a type is not
     // importable, so it is not a candidate. Without this a `path`/`id`/`url`
     // import resolved to some interface's same-named property.
@@ -25238,6 +25230,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   GO_PACKAGE_FILES.delete(context);
   GO_UNREAD_FILES.delete(context);
   GO_UNREAD_METHODS.delete(context);
+  GO_UNREAD_WITNESSES.delete(context);
   JAVA_FILE_SCOPES.delete(context);
   JAVA_ANCESTORS.delete(context);
   JAVA_PARAMETERS.delete(context);
@@ -25271,6 +25264,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   SELECTOR_NAMES.delete(context);
   GET_STATE_FILES.delete(context);
   DESTRUCTURED_FILES.delete(context);
+  WITNESSED_DESTRUCTURED_FILES.delete(resolutionViewOwner(context));
   JS_FN_LOCAL_MEMO.delete(context);
   JS_CODE_BINDS.delete(context);
   JS_FILE_BRACES.delete(context);
@@ -31438,7 +31432,7 @@ interface GoReceiverDecl {
   line?: number;
 }
 
-const GO_ASSERTION_BINDINGS = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
+const GO_ASSERTION_BINDINGS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
 
 /**
  * The type a Go local was asserted to, as written (`http.Flusher`,
@@ -31904,15 +31898,22 @@ export function preferGoBuildTwin(result: ResolvedRef | null, ref: UnresolvedRef
  * each `:=` or `=` on a line that asserts a type — so that only calls through
  * those names read the file's scopes.
  */
-function goAssertionBindings(filePath: string, context: ResolutionContext): Set<string> {
+function goAssertionBindings(filePath: string, context: ResolutionContext): ReadonlySet<string> {
   let memo = GO_ASSERTION_BINDINGS.get(context);
   if (!memo) GO_ASSERTION_BINDINGS.set(context, (memo = new Map()));
-  let names = memo.get(filePath);
-  if (names) return names;
-  names = new Set();
-  for (const line of context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []) {
-    if (!line.includes('.(') || line.length > 10_000) continue;
-    for (const m of line.matchAll(/(?:^|[^\w.])([A-Za-z_]\w*)\s*(?:,\s*[A-Za-z_]\w*\s*)?:?=(?!=)/g)) names.add(m[1]!);
+  const hit = memo.get(filePath);
+  if (hit) return hit;
+  const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/);
+  const facts = goSourceFacts(lines);
+  let names = facts?.assertionBindings;
+  if (!names) {
+    const bindings = new Set<string>();
+    for (const line of lines ?? []) {
+      if (!line.includes('.(') || line.length > 10_000) continue;
+      for (const m of line.matchAll(/(?:^|[^\w.])([A-Za-z_]\w*)\s*(?:,\s*[A-Za-z_]\w*\s*)?:?=(?!=)/g)) bindings.add(m[1]!);
+    }
+    names = bindings;
+    if (facts) facts.assertionBindings = names;
   }
   memo.set(filePath, names);
   return names;
@@ -32369,7 +32370,8 @@ function goValuedHasNoProjectMethods(t: GoTypeText, context: ResolutionContext):
  * from the files' text, so a method that really is promoted, like the
  * `GetName` `ObjectMeta` gives `Pod`, still links.
  */
-function goUnreadFileDeclares(typeName: string, methodName: string, dir: string, context: ResolutionContext): boolean {
+export function goUnreadFileDeclares(typeName: string, methodName: string, dir: string, context: ResolutionContext): boolean {
+  if (context.goUnreadMethod) return context.goUnreadMethod(typeName, methodName, dir);
   for (const f of goUnreadPackageFiles(dir, context)) {
     const methods = goUnreadFileMethods(f, context);
     if (methods === null || methods.has(`${typeName}::${methodName}`)) return true;
@@ -32380,6 +32382,7 @@ function goUnreadFileDeclares(typeName: string, methodName: string, dir: string,
 const GO_PACKAGE_FILES = new WeakMap<ResolutionContext, Map<string, string[]>>();
 const GO_UNREAD_FILES = new WeakMap<ResolutionContext, Map<string, string[]>>();
 const GO_UNREAD_METHODS = new WeakMap<ResolutionContext, Map<string, Set<string> | null>>();
+const GO_UNREAD_WITNESSES = new WeakMap<ResolutionContext, Map<string, { digest: string; methods: Set<string> } | null>>();
 
 /**
  * The files of a Go package the index read nothing from — one over the size
@@ -32424,19 +32427,46 @@ function goUnreadFileMethods(filePath: string, context: ResolutionContext): Set<
   if (!memo) GO_UNREAD_METHODS.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
   if (hit !== undefined) return hit;
-  let methods: Set<string> | null = null;
-  try {
-    const abs = path.join(context.getProjectRoot(), filePath);
-    if (fs.statSync(abs).size <= GO_UNREAD_SCAN_BYTES) {
-      methods = new Set();
-      const decl = /^func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*\)\s*([A-Za-z_]\w*)\s*[[(]/gm;
-      for (const m of fs.readFileSync(abs, 'utf8').matchAll(decl)) methods.add(`${m[1]}::${m[2]}`);
-    }
-  } catch {
-    methods = null;
-  }
+  const text = context.input.readText(filePath, { maxBytes: GO_UNREAD_SCAN_BYTES });
+  const methods = text === null ? null : goUnreadDeclarations(text);
   memo.set(filePath, methods);
   return methods;
+}
+
+function goUnreadDeclarations(text: string): Set<string> {
+  const methods = new Set<string>();
+  const decl = /^func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*\)\s*([A-Za-z_]\w*)\s*[[(]/gm;
+  for (const m of text.matchAll(decl)) methods.add(`${m[1]}::${m[2]}`);
+  return methods;
+}
+
+export interface GoUnreadMethodWitness {
+  unread: readonly string[];
+  checked: Array<[file: string, digest: string]>;
+  blocked: boolean;
+}
+
+export function witnessGoUnreadMethod(
+  typeName: string, methodName: string, dir: string, context: ResolutionContext,
+  read: (file: string, limit: number) => Buffer | null,
+): GoUnreadMethodWitness | undefined {
+  const unread = goUnreadPackageFiles(dir, context);
+  const checked: GoUnreadMethodWitness['checked'] = [];
+  let memo = GO_UNREAD_WITNESSES.get(context);
+  if (!memo) GO_UNREAD_WITNESSES.set(context, (memo = new Map()));
+  const sought = `${typeName}::${methodName}`;
+  for (const file of unread) {
+    let fact = memo.get(file);
+    if (fact === undefined) {
+      const bytes = read(file, GO_UNREAD_SCAN_BYTES);
+      fact = bytes ? { digest: createHash('sha256').update(bytes).digest('hex'), methods: goUnreadDeclarations(bytes.toString('utf8')) } : null;
+      memo.set(file, fact);
+    }
+    if (!fact) return undefined;
+    checked.push([file, fact.digest]);
+    if (fact.methods.has(sought)) return { unread, checked, blocked: true };
+  }
+  return { unread, checked, blocked: false };
 }
 
 /**
@@ -37378,18 +37408,24 @@ interface DestructuredFile {
 }
 
 const DESTRUCTURED_BINDING = /\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*(?:await\s+)?([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?\s*\(/g;
-/** Per context: the files matchDestructuredCallResult read last (calls arrive file by file); null for one without destructuring. */
-const DESTRUCTURED_FILES = new WeakMap<ResolutionContext, Map<string, DestructuredFile | null>>();
+// Preserve the ordinary per-context working set. Witnessed calls share a
+// separate working set without keeping the per-occurrence observer alive.
+type DestructuredFileMemo = Map<string, { source?: string; file: DestructuredFile | null }>;
+const DESTRUCTURED_FILES = new WeakMap<ResolutionContext, DestructuredFileMemo>();
+const WITNESSED_DESTRUCTURED_FILES = new WeakMap<ResolutionContext, DestructuredFileMemo>();
 const DESTRUCTURED_FILES_KEEP = 16;
 
 function destructuredBindings(filePath: string, source: string, context: ResolutionContext): DestructuredFile | null {
-  let files = DESTRUCTURED_FILES.get(context);
-  if (!files) DESTRUCTURED_FILES.set(context, (files = new Map()));
-  let file = files.get(filePath);
-  if (file !== undefined) return file;
-  file = /\b(?:const|let|var)\s*\{/.test(source) ? readDestructuredBindings(source) : null;
-  if (files.size >= DESTRUCTURED_FILES_KEEP) files.delete(files.keys().next().value!);
-  files.set(filePath, file);
+  const witnessedOwner = witnessedResolutionViewOwner(context);
+  const cache = witnessedOwner ? WITNESSED_DESTRUCTURED_FILES : DESTRUCTURED_FILES;
+  const owner = witnessedOwner ?? context;
+  let files = cache.get(owner);
+  if (!files) cache.set(owner, (files = new Map()));
+  const cached = files.get(filePath);
+  if (cached && (!witnessedOwner || cached.source === source)) return cached.file;
+  const file = /\b(?:const|let|var)\s*\{/.test(source) ? readDestructuredBindings(source) : null;
+  if (!cached && files.size >= DESTRUCTURED_FILES_KEEP) files.delete(files.keys().next().value!);
+  files.set(filePath, witnessedOwner ? { source, file } : { file });
   return file;
 }
 

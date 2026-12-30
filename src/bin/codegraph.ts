@@ -1063,7 +1063,7 @@ async function runInit(
       : sharedCheckout(projectPath, 'always');
     if (shared) {
       const { initShared } = await import('../shared/init');
-      const generation = initShared(shared, { ...options, rebuildLegacy: options.force });
+      const generation = await initShared(shared, { ...options, rebuildLegacy: options.force });
       await releaseSharedMessage(shared, generation, `Ready on shared base ${generation}`);
       clack.outro('');
       return;
@@ -1326,7 +1326,7 @@ program
       const shared = sharedCheckout(projectPath, 'always');
       if (shared) {
         const { initShared } = await import('../shared/init');
-        const generation = initShared(shared, options);
+        const generation = await initShared(shared, options);
         allowCommandPersistence();
         if (!options.quiet) await releaseSharedMessage(shared, generation, `Ready on shared base ${generation}`);
         return;
@@ -1458,7 +1458,7 @@ program
     try {
       if (shared) {
         const { syncShared } = await import('../shared/init');
-        const generation = syncShared(shared);
+        const generation = await syncShared(shared);
         allowCommandPersistence();
         if (!options.quiet) await releaseSharedMessage(shared, generation, `Up to date on shared base ${generation}`);
         return;
