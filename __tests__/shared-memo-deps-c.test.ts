@@ -1,5 +1,6 @@
-import { describe, test } from 'vitest';
-import { expectKeyedTargetParity, runMemoCase, type MemoCase } from './shared-memo-fixture';
+import { describe, expect, test, vi } from 'vitest';
+import * as dependencyPatch from '../src/shared/replay-dependency-patch';
+import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoCaseOptions } from './shared-memo-fixture';
 
 // Ruling 190, group C: a memoized resolver read posts its dependencies for
 // every reader that uses the memo, not only for the reader that filled it.
@@ -10,6 +11,7 @@ import { expectKeyedTargetParity, runMemoCase, type MemoCase } from './shared-me
 // planner, so a sync with one active falls back (`unproved-synthesis-passes`).
 // They are off for the whole case, so the keyed selection itself is proven.
 const CPP_PASSES_OFF = ['cppEdges', 'cppTemplateEdges'];
+const DART_PASSES_OFF = ['flutterEdges'];
 
 const cppTwoIncluders: MemoCase = {
   before: {
@@ -20,37 +22,42 @@ const cppTwoIncluders: MemoCase = {
   change: { 'include/util.h': 'int util();\n' },
 };
 
-const cppTwoIncludersDb: MemoCase = {
-  before: {
-    'compile_commands.json': JSON.stringify([
-      { directory: '', file: 'app/a.cpp', command: 'c++ -Iinclude -Ilib -c app/a.cpp' },
-      { directory: '', file: 'app/b.cpp', command: 'c++ -Iinclude -Ilib -c app/b.cpp' }]) + '\n',
-    'include/other.h': 'int other();\n', 'lib/util.h': 'int util();\n',
-    'app/a.cpp': '#include "util.h"\nint a() { return util(); }\n',
-    'app/b.cpp': '#include "util.h"\nint b() { return util(); }\n',
-  },
-  change: { 'include/util.h': 'int util();\n' },
-};
+/** The options each dependency patch attempt of the case was called with. */
+async function patchAttempts(spec: MemoCase, options: MemoCaseOptions) {
+  const attempts: Array<{ forced: boolean; reason?: string; prior: boolean }> = [];
+  const original = dependencyPatch.tryDependencyPatch;
+  const spy = vi.spyOn(dependencyPatch, 'tryDependencyPatch').mockImplementation(async replayOptions => {
+    attempts.push({ forced: replayOptions.forceExactReplay === true, reason: replayOptions.sparsePublicationFallback,
+      prior: replayOptions.previousOverlayPath !== undefined });
+    return original(replayOptions);
+  });
+  try {
+    const run = await runMemoCase(spec, options);
+    return { run, attempts };
+  } finally { spy.mockRestore(); }
+}
 
 describe.runIf(process.platform === 'linux')('group C memoized resolver reads', () => {
-  // import-resolver.ts cppIncludeSearches: keyed by include path, not includer.
-  // From the base, adding include/util.h fails the inherited `kind` witness
-  // (replay-dependency-patch.ts baseInputsMatch), so an unrelated edit is
-  // published first and the target sync starts from that overlay.
-  test('C++ include search: a header added in an earlier directory reaches a later includer', async () => {
-    expectKeyedTargetParity(await runMemoCase(cppTwoIncluders, { established: true, disabledPasses: CPP_PASSES_OFF }));
+  // import-resolver.ts cppIncludeSearches is keyed by include path, not by the
+  // includer. Every search probe of a header that does not exist is an
+  // external `kind` witness, so adding include/util.h fails an inherited
+  // witness and the sync is forced to exact replay before any keyed attempt.
+  test('refusal: C++ include search from an established overlay is forced to exact replay', async () => {
+    const { run, attempts } = await patchAttempts(cppTwoIncluders, { established: true, disabledPasses: CPP_PASSES_OFF });
+    expect(attempts.at(-1)).toEqual({ forced: true, reason: 'changed-inherited-resolver-input', prior: true });
+    expect(run.synced).toEqual(run.target);
   }, 180_000);
 
-  test('C++ include search from compile_commands.json reaches a later includer', async () => {
-    expectKeyedTargetParity(await runMemoCase(cppTwoIncludersDb, { established: true, disabledPasses: CPP_PASSES_OFF }));
+  test('refusal: C++ include search from the base is forced to exact replay', async () => {
+    const { run, attempts } = await patchAttempts(cppTwoIncluders, { disabledPasses: CPP_PASSES_OFF });
+    expect(attempts.at(-1)).toEqual({ forced: true, reason: 'changed-inherited-resolver-input', prior: false });
+    expect(run.synced).toEqual(run.target);
   }, 180_000);
 
-  test('diagnostic: C++ include search with the C++ passes on', async () => {
-    expectKeyedTargetParity(await runMemoCase(cppTwoIncluders, { established: true }));
-  }, 180_000);
-
-  test('diagnostic: C++ include search from the base', async () => {
-    expectKeyedTargetParity(await runMemoCase(cppTwoIncluders, { disabledPasses: CPP_PASSES_OFF }));
+  test('refusal control: an edit to an indexed header is not forced to exact replay', async () => {
+    const { attempts } = await patchAttempts({ ...cppTwoIncluders, change: { 'lib/util.h': 'int util();\nint util2();\n' } },
+      { established: true, disabledPasses: CPP_PASSES_OFF });
+    expect(attempts.at(-1)).toEqual({ forced: false, reason: undefined, prior: true });
   }, 180_000);
 
   // c-feature-variants.ts Memo.answers/defines/cFiles: a.c fills the answer for
@@ -82,5 +89,136 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
       },
       change: { 'mid.h': '#include "v.h"\nint mid(void);\n' },
     }));
+  }, 180_000);
+
+  // c-macro-renames.ts Memo.byName: a.c's `sds` builds the index of every
+  // header's renames; b.c's `zz` finds no entry and reads no header.
+  test('C macro rename index: a rename added to a header reaches a later member type', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'types.h': 'typedef char *hisds;\ntypedef char *zz;\n',
+        'compat.h': '#define sds hisds\n',
+        'a.c': '#include "types.h"\n#include "compat.h"\nstruct A { sds v; };\n',
+        'b.c': '#include "types.h"\n#include "compat.h"\nstruct B { zz z; };\n',
+      },
+      change: { 'compat.h': '#define sds hisds\n#define zz hisds\n' },
+    }));
+  }, 180_000);
+
+  // c-macro-renames.ts Memo.answers (and cpp-macro-visibility.ts watched):
+  // struct A, above the include, fills the answer for `b.c\0sds` and is not
+  // renamed; struct B, below it, reads the same answer.
+  test('C macro rename answer: a changed rename reaches a later member type in the same file', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'types.h': 'typedef char *sds;\ntypedef char *hisds;\ntypedef char *xsds;\n',
+        'compat.h': '#define sds hisds\n',
+        'b.c': '#include "types.h"\nstruct A { sds v; };\n#include "compat.h"\nstruct B { sds w; };\n',
+      },
+      change: { 'compat.h': '#define sds xsds\n' },
+    }));
+  }, 180_000);
+
+  // cpp-macro-visibility.ts Cache.summaries: a.c's walk reads h.h's directives
+  // (a.c undefines FOO again, so its call stays on the function); b.c's walk
+  // reuses h.h's summary. The define stays on line 2, so FOO's node is the same.
+  test('C function-like macro: a header summary change reaches a later includer', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'h.h': '#ifdef NEVER_SET\n#define FOO(x) (x)\n#endif\n',
+        'foo.c': 'int FOO(int x) { return x; }\n',
+        'a.c': '#include "h.h"\n#undef FOO\nint a(void) { return FOO(1); }\n',
+        'b.c': '#include "h.h"\nint b(void) { return FOO(1); }\n',
+      },
+      change: { 'h.h': '#if 1\n#define FOO(x) (x)\n#endif\n' },
+    }));
+  }, 180_000);
+
+  // cpp-macro-visibility.ts Cache.roots: the call above the include fills b.c's
+  // timeline and stays on the function; the call below it reads that timeline.
+  test('C function-like macro: a translation unit timeline reaches a later call in the same file', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'h.h': '#ifdef NEVER_SET\n#define FOO(x) (x)\n#endif\n',
+        'foo.c': 'int FOO(int x) { return x; }\n',
+        'b.c': 'int b0(void) { return FOO(0); }\n#include "h.h"\nint b(void) { return FOO(1); }\n',
+      },
+      change: { 'h.h': '#if 1\n#define FOO(x) (x)\n#endif\n' },
+    }));
+  }, 180_000);
+
+  // cpp-namespaces.ts CPP_NS_MACROS: a.cpp's base fills the macro scan of every
+  // header (and stays unresolved); b.cpp's base reads `fmt` through it.
+  test('C++ namespace macros: a renamed namespace macro reaches a later base class', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'ns.h': '#define NS_BEGIN namespace fmt {\n#define NS_END }\n',
+        'buf.h': '#include "ns.h"\nNS_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n',
+        'a.cpp': '#include "buf.h"\nclass A : public zz::detail::buffer {};\n',
+        'b.cpp': '#include "buf.h"\nclass B : public fmt::detail::buffer {};\n',
+      },
+      change: { 'ns.h': '#define NS_BEGIN namespace gmt {\n#define NS_END }\n' },
+    }, { disabledPasses: CPP_PASSES_OFF }));
+  }, 180_000);
+
+  // cpp-namespaces.ts CPP_NS_FRAMES: a.cpp's base fills buf.h's macro frames;
+  // b.cpp's base reads them. Only buf.h's opener line changes.
+  test('C++ namespace frames: a changed opener reaches a later base class', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'ns.h': '#define NS_BEGIN namespace fmt {\n#define NS2_BEGIN namespace gmt {\n#define NS_END }\n',
+        'buf.h': '#include "ns.h"\nNS_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n',
+        'a.cpp': '#include "buf.h"\nclass A : public zz::detail::buffer {};\n',
+        'b.cpp': '#include "buf.h"\nclass B : public fmt::detail::buffer {};\n',
+      },
+      change: { 'buf.h': '#include "ns.h"\nNS2_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n' },
+    }, { disabledPasses: CPP_PASSES_OFF }));
+  }, 180_000);
+
+  // cpp-namespaces.ts CPP_NS_ALIASES: a.cpp's `zz::buffer` fills the alias scan
+  // of every file (and stays unresolved); b.cpp's `al::buffer` reads it.
+  test('C++ namespace aliases: a retargeted alias reaches a later base class', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'lib.h': 'namespace lib { class buffer {}; }\n',
+        'other.h': 'namespace other { class buffer {}; }\n',
+        'alias.h': 'namespace al = lib;\n',
+        'a.cpp': '#include "lib.h"\nclass A : public zz::buffer {};\n',
+        'b.cpp': '#include "lib.h"\n#include "other.h"\n#include "alias.h"\nclass B : public al::buffer {};\n',
+      },
+      change: { 'alias.h': 'namespace al = other;\n' },
+    }, { disabledPasses: CPP_PASSES_OFF }));
+  }, 180_000);
+
+  // dart-libraries.ts Memo.exports/directives: b.dart's `bar` fills a.dart's
+  // export namespace and keeps its outcome; c.dart's `foo` reads it.
+  test('Dart exports: a hide added to an export reaches a later importer', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'pubspec.yaml': 'name: app\n',
+        'lib/src/x.dart': 'void foo() {}\nvoid bar() {}\n',
+        'lib/a.dart': "export 'src/x.dart';\n",
+        'lib/b.dart': "import 'a.dart';\nvoid b() { bar(); }\n",
+        'lib/c.dart': "import 'a.dart';\nvoid c() { foo(); }\n",
+      },
+      change: { 'lib/a.dart': "export 'src/x.dart' hide foo;\n" },
+    }, { disabledPasses: DART_PASSES_OFF }));
+  }, 180_000);
+
+  // dart-libraries.ts Memo.pathDependencies: two packages are named `repo`;
+  // b.dart's missing import fills app's path dependencies for `repo` (it stays
+  // unresolved); c.dart's import and call read them.
+  test('Dart path dependencies: an override reaches a later importer', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'app/pubspec.yaml': 'name: app\n',
+        'app/pubspec_overrides.yaml': 'dependency_overrides:\n  other:\n    path: ../r2\n',
+        'app/lib/b.dart': "import 'package:repo/missing.dart';\nvoid b() {}\n",
+        'app/lib/c.dart': "import 'package:repo/x.dart';\nvoid c() { foo(); }\n",
+        'r1/pubspec.yaml': 'name: repo\n', 'r1/lib/x.dart': 'void foo() {}\n',
+        'r2/pubspec.yaml': 'name: repo\n', 'r2/lib/x.dart': 'void foo() {}\n',
+      },
+      change: { 'app/pubspec_overrides.yaml': 'dependency_overrides:\n  repo:\n    path: ../r2\n' },
+    }, { disabledPasses: DART_PASSES_OFF }));
   }, 180_000);
 });
