@@ -15,6 +15,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking Changes
 
 - On Linux, CodeGraph requires the `flock` command to open per-checkout indexes.
+- On Linux, `npm run build` requires a C compiler to build the SQLite extension used by per-checkout indexes.
+- On Linux with shared indexing configured, CodeGraph refuses a standalone index whose `codegraph.db` is a symlink, has multiple hard links, or is bind-mounted.
 
 ### New Features
 
