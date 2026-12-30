@@ -5606,6 +5606,7 @@ export class ReferenceResolver {
     this.mocklessBase = base;
     this.mocklessContext = {
       ...base,
+      getDeclarationFiles: base.getDeclarationFiles,
       getNodesByName: (name) => {
         if (!mocks.names.has(name)) return base.getNodesByName(name);
         let nodes = byName.get(name);
@@ -5709,6 +5710,7 @@ export class ReferenceResolver {
     const { files } = this.classExpressions()!;
     return {
       ...base,
+      getDeclarationFiles: base.getDeclarationFiles,
       getNodesByName: (name) => keep(base.getNodesByName(name)),
       getNodesByLowerName: (lowerName) => keep(base.getNodesByLowerName(lowerName)),
       getNodesByQualifiedName: (qualifiedName) => keep(base.getNodesByQualifiedName(qualifiedName)),
