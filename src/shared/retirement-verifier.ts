@@ -195,18 +195,19 @@ export async function runNativeRetirementVerifier(
             verified = policyChanged;
           } else {
             const leasedGraph = graph;
+            const configText = config.bytes?.toString('utf8') ?? null;
             const { validate, ...checked } = withObservedProjectConfig(
-              shared.root, config.bytes?.toString('utf8') ?? null,
+              shared.root, configText,
               () => verifyNativeRetirementContent(leasedGraph, view, request.cursor, () => performance.now() >= deadline),
             );
             verified = checked;
             if (validate) finalValidation = () => {
+              const { unreadable, pathStats } = withObservedProjectConfig(shared.root, configText, validate);
               const policy = path.join(shared.root, PROJECT_CONFIG_FILENAME);
               const unchanged = config.version
                 ? sourceVersion(policy)?.key === config.version.key
                 : fs.lstatSync(policy, { throwIfNoEntry: false }) === undefined;
-              if (!unchanged) throw new RetirementSourcesChanged([PROJECT_CONFIG_FILENAME], 0);
-              const { unreadable, pathStats } = validate();
+              if (!unchanged) throw new RetirementSourcesChanged([PROJECT_CONFIG_FILENAME], pathStats);
               if (unreadable.length) throw new RetirementSourcesChanged(unreadable, pathStats);
             };
           }

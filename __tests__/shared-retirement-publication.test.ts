@@ -249,6 +249,39 @@ process.once('exit', () => fs.writeFileSync(${JSON.stringify(receipt)}, JSON.str
     }
   }, 120_000);
 
+  it('rejects a source added under the observed policy after the first census', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    expect(nativeStatus(root)).toMatchObject(match);
+    const subject = path.join(root, 'stamp.ts');
+    const added = path.join(root, 'late.custom');
+    const preload = path.join(temp, 'late-source-add.cjs');
+    const content = 'export const lateSource = 1;\n';
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const close = fs.closeSync;
+let added = false;
+fs.closeSync = fd => {
+  let filename;
+  try { filename = fs.readlinkSync('/proc/self/fd/' + fd); } catch {}
+  close(fd);
+  if (filename === ${JSON.stringify(subject)} && !added) {
+    fs.writeFileSync(${JSON.stringify(added)}, ${JSON.stringify(content)});
+    added = true;
+  }
+};
+require('node:module').syncBuiltinESMExports();
+`);
+    try {
+      const result = nativeStatus(root, preload);
+      expect(fs.readFileSync(added, 'utf8')).toBe(content);
+      expect(nativeStatus(root)).toMatchObject({ contentCheck: 'mismatch', mismatched: ['late.custom'] });
+      expect(result).toMatchObject({ contentCheck: 'unknown', unreadable: ['late.custom'] });
+    } finally {
+      fs.rmSync(added, { force: true });
+    }
+  }, 120_000);
+
   it('returns unknown for a source whose ctime falls in the read timestamp tick', async () => {
     if (fs.statfsSync(root).type !== 0xef53) return;
     await initShared(checkout);
