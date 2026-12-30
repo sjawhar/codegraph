@@ -64,9 +64,17 @@ export function normalizeOrigin(origin: string): string | null {
   return validRepo(repo) ? repo : null;
 }
 
+// This namespace is shared with Legion's codegraphbases.ValidateRepo.
+const reservedRepositoryHosts = new Set([
+  'list', 'grant-probe', 'gc.lock', 'shared.json', 'sources.lock', 'pending-index-deletions', '.engine-locks',
+  'marks-read', 'marks-read.lock', 'rebuild.lock', 'build.lock',
+]);
+
 function validRepo(repo: string): boolean {
-  return /^[A-Za-z0-9][A-Za-z0-9.-]*\/[\w.-]+\/[\w.-]+$/.test(repo) &&
-    repo.split('/').every((segment) => segment !== '.' && segment !== '..');
+  if (!/^[A-Za-z0-9][A-Za-z0-9.-]*\/[\w.-]+\/[\w.-]+$/.test(repo)) return false;
+  const [host, ...segments] = repo.toLowerCase().split('/');
+  return host !== undefined && !reservedRepositoryHosts.has(host) && !/^[0-9a-f]{64}$/.test(host) &&
+    segments.every(segment => segment !== '.' && segment !== '..');
 }
 
 function repositoryMatchKey(repo: string): string {
