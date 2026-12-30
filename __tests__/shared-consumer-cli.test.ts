@@ -608,7 +608,7 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
   }
 
   test.each(originTable.cases)('classifies origin before extraction: $name', (row) => {
-    const { listedRepo, alsoListedRepo, normalized, standalone = false, sources = ['sources'] } = row;
+    const { listedRepo, alsoListedRepo, normalized, standalone = false, sources = normalized === null ? [] : ['sources'] } = row;
     const f = fixture();
     configureOrigin(f, row);
     const store = path.join(f.consumer, olderEngine);
