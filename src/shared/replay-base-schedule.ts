@@ -19,8 +19,8 @@ export function readBaseDependencySchedule(db: SqliteDatabase) {
   if (producers.map(column => column.name).join(',') !== 'raw_id,phase,batch,outcome') return undefined;
   const versionColumns = db.prepare('PRAGMA base.table_info(resolution_producer_version)').all();
   if (versionColumns.length !== 1 || versionColumns[0]!.name !== 'version') return undefined;
-  const versions = db.prepare('SELECT version FROM base.resolution_producer_version LIMIT 2').all();
-  if (versions.length !== 1 || versions[0]!.version !== 2) return undefined;
+  const versions = db.prepare('SELECT version = 2 AS supported FROM base.resolution_producer_version LIMIT 2').all();
+  if (versions.length !== 1 || versions[0]!.supported !== 1) return undefined;
   return { version: row.version, population: row.population as number, visibility: row.prerequisite_visibility === 1 };
 }
 

@@ -7,6 +7,7 @@ import { isManualMockPath } from '../resolution/name-matcher';
 import { isObjectDataMember, OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { parseListedMemberId } from '../search/object-member-names';
 import { overlayNodeMasks } from './attachment';
+import { readBaseDependencySchedule } from './replay-base-schedule';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { columns } from './replay-facts';
@@ -81,9 +82,8 @@ function phaseOf(ref: Record<string, unknown>): 'prerequisite' | 'dependent' {
 
 /** Check stable raw occurrence positions for an overlay with no local reference rows. */
 export function matchingBaseReferencePopulation(db: SqliteDatabase, paths: readonly string[]): number | undefined {
-  if (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'resolution_dependency_schedule'`).get() ||
-      db.prepare(`SELECT 1 FROM main.raw_unresolved_refs LIMIT 1`).get()) return undefined;
-  const schedule = db.prepare('SELECT population FROM base.resolution_dependency_schedule WHERE version IN (1, 2)').get();
+  if (db.prepare('SELECT 1 FROM main.raw_unresolved_refs LIMIT 1').get()) return undefined;
+  const schedule = readBaseDependencySchedule(db);
   if (!schedule) return undefined;
   const ordered = db.prepare('SELECT path FROM base.resolution_dependency_files ORDER BY first_raw').all().map(row => row.path);
   const rawPaths = new Set(ordered);
