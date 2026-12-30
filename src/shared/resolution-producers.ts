@@ -1,7 +1,7 @@
 import type { EdgeInsertionOutcome, QueryBuilder } from '../db/queries';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { Edge } from '../types';
-import { ResolutionDependencyCapture } from './resolution-dependencies';
+import { ResolutionDependencyCapture, type DependencySealTransaction } from './resolution-dependencies';
 import { sealBaseDependencySchedule } from './replay-dependency-schedule';
 
 export type ReferencePhase = 'prerequisite' | 'dependent';
@@ -150,7 +150,7 @@ export class ResolutionProducers {
     })();
   }
 
-  seal(): void {
+  seal(write?: DependencySealTransaction): void | Promise<void> {
     this.db.exec(`
       CREATE TABLE resolution_producer_version (version INTEGER PRIMARY KEY);
       INSERT INTO resolution_producer_version VALUES (2);
@@ -173,6 +173,6 @@ export class ResolutionProducers {
     `);
     this.dependencies.flush();
     sealBaseDependencySchedule(this.db);
-    this.dependencies.seal([DEFERRED_PRODUCERS]);
+    return this.dependencies.seal([DEFERRED_PRODUCERS], write);
   }
 }

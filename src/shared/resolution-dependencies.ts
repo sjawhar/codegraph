@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 
 export type ResolutionDependency = readonly [kind: string, key: string, empty: boolean];
+export type DependencySealTransaction = (statements: readonly string[]) => Promise<void>;
 
 export const DEPENDENCY_POSTINGS = 'resolution_dependency_posting';
 const DEPENDENCY_SEAL = 'resolution_dependency_seal';
@@ -98,20 +99,22 @@ export class ResolutionDependencyCapture {
     this.pending = [];
   }
 
-  seal(tables: readonly string[] = []): void {
+  seal(tables: readonly string[] = [], write?: DependencySealTransaction): void | Promise<void> {
     this.flush();
-    this.db.transaction(() => {
-      this.db.exec(`CREATE INDEX main.resolution_dependency_by_producer
-        ON ${DEPENDENCY_POSTINGS}(producer, kind, key);
-      INSERT INTO main.${DEPENDENCY_SEAL} VALUES (1);`);
-      // A missing posting is otherwise indistinguishable from a lookup with
-      // no consumers. Validate integrity without scanning unrelated postings.
-      for (const table of [DEPENDENCY_POSTINGS, ...tables]) {
-        for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
-          this.db.exec(`CREATE TRIGGER main.dependency_${table}_${operation.toLowerCase()}
-            AFTER ${operation} ON ${table} BEGIN DELETE FROM ${DEPENDENCY_SEAL}; END;`);
-        }
+    const statements = [`CREATE INDEX main.resolution_dependency_by_producer
+      ON ${DEPENDENCY_POSTINGS}(producer, kind, key);
+    INSERT INTO main.${DEPENDENCY_SEAL} VALUES (1);`];
+    // A missing posting is otherwise indistinguishable from a lookup with
+    // no consumers. Validate integrity without scanning unrelated postings.
+    for (const table of [DEPENDENCY_POSTINGS, ...tables]) {
+      for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+        statements.push(`CREATE TRIGGER main.dependency_${table}_${operation.toLowerCase()}
+          AFTER ${operation} ON ${table} BEGIN DELETE FROM ${DEPENDENCY_SEAL}; END;`);
       }
+    }
+    if (write) return write(statements);
+    this.db.transaction(() => {
+      for (const sql of statements) this.db.exec(sql);
     })();
   }
 }
