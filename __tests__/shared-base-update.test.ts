@@ -176,6 +176,39 @@ function callees(db: GraphReader, caller: string) {
     WHERE edges.kind = 'calls' AND source.name = ? AND target.name = 'run' ORDER BY target.file_path`).all(caller);
 }
 
+interface ReadStatistics {
+  totals: Array<{ file_path: string; edge_count: number }>;
+  tokens: Array<{ node_id: string; tokens: number }>;
+}
+
+function readStatistics(db: DatabaseSync): ReadStatistics {
+  return {
+    totals: db.prepare('SELECT file_path, edge_count FROM shared_file_edge_totals ORDER BY file_path').all() as ReadStatistics['totals'],
+    tokens: db.prepare('SELECT node_id, tokens FROM shared_node_fts_tokens ORDER BY node_id').all() as ReadStatistics['tokens'],
+  };
+}
+
+// Counts the same quantities from the graph's own rows, without the seal's SQL or its FTS5 size decoder.
+function countStatisticsFromGraph(db: DatabaseSync): ReadStatistics {
+  const fileOf = new Map((db.prepare('SELECT id, file_path FROM nodes').all() as Array<{ id: string; file_path: string }>)
+    .map(({ id, file_path }) => [id, file_path]));
+  const totals = new Map<string, number>();
+  for (const { source, target } of db.prepare('SELECT source, target FROM edges').all() as Array<{ source: string; target: string }>) {
+    const file = fileOf.get(source);
+    if (file !== undefined && file === fileOf.get(target)) totals.set(file, (totals.get(file) ?? 0) + 1);
+  }
+  db.exec('CREATE VIRTUAL TABLE temp.node_token_instances USING fts5vocab(main, nodes_fts, instance)');
+  const instances = new Map((db.prepare(`SELECT n.id AS node_id, count(i.doc) AS tokens FROM nodes n
+    LEFT JOIN temp.node_token_instances i ON i.doc = n.rowid GROUP BY n.id`).all() as ReadStatistics['tokens'])
+    .map(({ node_id, tokens }) => [node_id, tokens]));
+  return {
+    totals: [...totals].map(([file_path, edge_count]) => ({ file_path, edge_count }))
+      .sort((a, b) => (a.file_path < b.file_path ? -1 : a.file_path > b.file_path ? 1 : 0)),
+    tokens: [...instances].map(([node_id, tokens]) => ({ node_id, tokens }))
+      .sort((a, b) => (a.node_id < b.node_id ? -1 : a.node_id > b.node_id ? 1 : 0)),
+  };
+}
+
 function expectSealed(f: Fixture, manifest: BaseManifest): void {
   const database = f.database(manifest.generation);
   const directory = path.dirname(database);
@@ -428,6 +461,36 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
       expect(callees(connection!.getDb(), 'extra')).toEqual([{ path: 'second.ts' }]);
       expect(callees(connection!.getDb(), 'caller')).toEqual([{ path: 'second.ts' }]);
     } finally { connection?.close(); }
+  });
+
+  test('recomputes both read-statistics tables on update, even from a parent with stale totals', () => {
+    const f = fixture();
+    const parent = legacyBuild(f);
+    // Make the parent's sealed totals disagree with its own graph.
+    const parentDatabase = f.database(parent.generation);
+    // The independent count agrees with a fresh seal and must catch the stale one.
+    expect(readValue(parentDatabase, readStatistics)).toEqual(readValue(parentDatabase, countStatisticsFromGraph));
+    fs.chmodSync(parentDatabase, 0o600);
+    const stale = new DatabaseSync(parentDatabase);
+    try {
+      expect(stale.prepare('UPDATE shared_file_edge_totals SET edge_count = edge_count + 7').run().changes).toBeGreaterThan(0);
+      expect(stale.prepare('UPDATE shared_node_fts_tokens SET tokens = tokens + 5').run().changes).toBeGreaterThan(0);
+    } finally { stale.close(); }
+    fs.chmodSync(parentDatabase, 0o400);
+    const staleParent = readValue(parentDatabase, readStatistics);
+    const parentGraph = readValue(parentDatabase, countStatisticsFromGraph);
+    expect(staleParent.totals).not.toEqual(parentGraph.totals);
+    expect(staleParent.tokens).not.toEqual(parentGraph.tokens);
+    const target = advance(f.source);
+    const updated = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', parent.generation]));
+    const oracle = freshTarget(f, target);
+    const updatedStatistics = readValue(f.database(updated.generation), readStatistics);
+    // The fresh full build is one oracle; the graph's own rows are another.
+    expect(updatedStatistics).toEqual(readValue(oracle.database, readStatistics));
+    expect(updatedStatistics).toEqual(readValue(f.database(updated.generation), countStatisticsFromGraph));
+    expect(updatedStatistics.totals.length).toBeGreaterThan(0);
+    expect(updatedStatistics.tokens.length).toBe(readValue(oracle.database, db =>
+      Number(db.prepare('SELECT count(*) AS count FROM nodes').get()?.count)));
   });
 
   test('applies a scope-only ignore change without requiring a full build', () => {
