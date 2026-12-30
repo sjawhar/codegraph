@@ -834,6 +834,8 @@ test.runIf(process.platform === 'linux').each([
     mutation: 'UPDATE synthesis_edge_span SET after_id = after_id + 1 WHERE closed = 1' },
   { scenario: 'missing after publication', reason: 'unproved-predecessor-derived-output',
     mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
+  { scenario: 'missing span without a source edit', reason: 'unproved-predecessor-derived-output',
+    mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
   { scenario: 'masked after publication', reason: 'damaged-prior-dependency-receipt', mutation: null },
   { scenario: 'masked without a source edit', reason: 'damaged-prior-dependency-receipt', mutation: null },
   { scenario: 'unreadable receipt', reason: 'unproved-predecessor-derived-output',
@@ -845,8 +847,9 @@ test.runIf(process.platform === 'linux').each([
   { scenario: 'appended reference edge', reason: null, mutation: null },
 ] as const)('keeps unchanged synthesis edges at the canonical barrier and order ($scenario)', async ({ scenario, reason, mutation }) => {
   const appendsReferenceEdge = scenario === 'appended reference edge' || scenario === 'substituted receipt';
-  const noEdit = scenario === 'masked without a source edit';
-  const maskAfterPublication = noEdit || scenario === 'masked after publication';
+  const missingSpan = scenario === 'missing after publication' || scenario === 'missing span without a source edit';
+  const noEdit = scenario === 'masked without a source edit' || scenario === 'missing span without a source edit';
+  const maskAfterPublication = scenario === 'masked after publication' || scenario === 'masked without a source edit';
   const { checkout, generation, directory, base } = await fixture(0, false, {
     [providerPath]: `${provider}\ndef alternate_action():\n    return 2\n\ndef intermediate_action():\n    return 3\n`,
     [readerPath]: appendsReferenceEdge ? reader : reader.replace(callName, 'changing_provider.existing_action'),
@@ -859,7 +862,7 @@ test.runIf(process.platform === 'linux').each([
     { source: 'Alpha', target: 'Firster', kind: 'implements', synthesizedBy: 'go-implements' },
     { source: 'Firster::First', target: 'Alpha::First', kind: 'calls', synthesizedBy: 'interface-impl' },
   ];
-  if (scenario === 'missing after publication' || maskAfterPublication) {
+  if (missingSpan || maskAfterPublication) {
     write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.intermediate_action'));
     const first = await observeSync(checkout);
     expect(first.runs).toHaveLength(1);
@@ -879,7 +882,7 @@ test.runIf(process.platform === 'linux').each([
         try {
           if (mutation) {
             expect(db.prepare(mutation).run().changes).toBe(1);
-            const spanRows = scenario === 'unreadable receipt' ? 2 : Number(scenario !== 'missing after publication');
+            const spanRows = scenario === 'unreadable receipt' ? 2 : Number(!missingSpan);
             expect(db.prepare('SELECT count(*) AS n FROM synthesis_edge_span').get().n).toBe(spanRows);
           } else {
             db.exec(`ALTER TABLE synthesis_edge_span RENAME TO former_synthesis_edge_span;
