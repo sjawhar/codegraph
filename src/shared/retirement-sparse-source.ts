@@ -12,6 +12,11 @@ class TextObservation {
   private readonly decoder = new StringDecoder('utf8');
   private readonly hash = createHash('sha256').update('codegraph:retirement-text:v1\0');
   private zeroes = 0;
+  private text: string[] | undefined;
+
+  constructor(observeText: boolean) {
+    this.text = observeText ? [] : undefined;
+  }
 
   private flushZeroes(): void {
     if (this.zeroes === 0) return;
@@ -26,6 +31,7 @@ class TextObservation {
   }
 
   private append(text: string): void {
+    this.text?.push(text);
     const bytes = Buffer.from(text, 'utf8');
     let cursor = 0;
     while (cursor < bytes.length) {
@@ -48,23 +54,27 @@ class TextObservation {
 
   hole(length: number): void {
     if (length === 0) return;
+    // Some language probes require the complete text. Without materializing
+    // holes, we cannot reuse those probes on a sparse file.
+    this.text = undefined;
     this.bytes(nul);
     this.zeroes += length - 1;
   }
 
-  digest(): string {
+  finish(): { canonicalDigest: string; sourceText?: string } {
     this.append(this.decoder.end());
     this.flushZeroes();
-    return this.hash.update(endOfText).digest('hex');
+    return { canonicalDigest: this.hash.update(endOfText).digest('hex'), sourceText: this.text?.join('') };
   }
 }
 
 /** The caller qualifies the mount and holds the same regular-file descriptor throughout the observation. */
-export function readSparseRetirementContent(fd: number, size: number, sniffTransport: boolean): {
+export function readSparseRetirementContent(fd: number, size: number, sniffTransport: boolean, observeText: boolean): {
   canonicalDigest: string;
   transportStream: boolean;
+  sourceText?: string;
 } {
-  const observation = new TextObservation();
+  const observation = new TextObservation(observeText);
   const prefix = sniffTransport ? Buffer.alloc(Math.min(size, MPEG_TS_SNIFF_BYTES)) : null;
   const chunk = Buffer.allocUnsafe(Math.min(size, readChunkBytes));
   let position = 0;
@@ -86,5 +96,5 @@ export function readSparseRetirementContent(fd: number, size: number, sniffTrans
       position += read;
     }
   }
-  return { canonicalDigest: observation.digest(), transportStream: prefix !== null && isMpegTransportStream(prefix) };
+  return { ...observation.finish(), transportStream: prefix !== null && isMpegTransportStream(prefix) };
 }

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CodeGraph } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
@@ -131,7 +132,7 @@ describe.runIf(process.platform === 'linux')('shared retirement publication', ()
     return opened;
   }
 
-  function nativeStatus(authorized: string, preload?: string) {
+  function runNative(authorized: string, preload?: string) {
     const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
     const request = JSON.stringify({ checkout: root, directory: '.codegraph', budgetMS: 30_000 });
     const fd = fs.openSync(authorized, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
@@ -142,9 +143,15 @@ describe.runIf(process.platform === 'linux')('shared retirement publication', ()
         cwd: root, encoding: 'utf8', input: `${request}\n`, stdio: ['pipe', 'pipe', 'pipe', fd], timeout: 40_000,
         env: { ...process.env, CODEGRAPH_TELEMETRY: '0' },
       });
-      expect(result.status, result.stderr).toBe(0);
-      return JSON.parse(result.stdout);
+      expect(result.error).toBeUndefined();
+      return result;
     } finally { fs.closeSync(fd); }
+  }
+
+  function nativeStatus(authorized: string, preload?: string) {
+    const result = runNative(authorized, preload);
+    expect(result.status, result.stderr).toBe(0);
+    return JSON.parse(result.stdout);
   }
 
   it('serves the owner’s native retirement command using its inherited checkout directory', async () => {
@@ -172,6 +179,111 @@ describe.runIf(process.platform === 'linux')('shared retirement publication', ()
     } finally { fs.writeFileSync(target, original); }
   }, 120_000);
 
+  it('rechecks withdrawal after final native source validation and releases the lease', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    const generationDir = path.dirname(base);
+    const lease = path.join(generationDir, 'lease');
+    const probeLease = () => spawnSync('flock', ['-n', '-x', '-E', '72', lease, 'true']).status;
+    expect(probeLease()).toBe(0);
+    expect(nativeStatus(root)).toMatchObject(match);
+    expect(probeLease()).toBe(0);
+    const tombstone = path.join(checkout.repoDir, 'withdrawn', path.basename(generationDir));
+    fs.mkdirSync(path.dirname(tombstone), { recursive: true });
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const verifier = path.resolve(path.dirname(cli), '../shared/retirement-native-check.js');
+    const preload = path.join(temp, 'withdraw-during-validation.cjs');
+    const receipt = path.join(temp, 'withdraw-during-validation.json');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const native = require(${JSON.stringify(verifier)});
+const verify = native.verifyNativeRetirementContent;
+native.verifyNativeRetirementContent = (...args) => {
+  const result = verify(...args);
+  const validate = result.validate;
+  if (validate) result.validate = () => {
+    const held = spawnSync('flock', ['-n', '-x', '-E', '72', ${JSON.stringify(lease)}, 'true']).status;
+    fs.writeFileSync(${JSON.stringify(tombstone)}, '');
+    const checked = validate();
+    fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ held, ...checked }));
+    return checked;
+  };
+  return result;
+};
+`);
+    try {
+      const result = runNative(root, preload);
+      const observed = JSON.parse(fs.readFileSync(receipt, 'utf8'));
+      expect(observed).toMatchObject({ held: 72, unreadable: [] });
+      expect(observed.pathStats).toBeGreaterThan(0);
+      expect(probeLease()).toBe(0);
+      expect(result.stdout).toBe('');
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('base-withdrawn');
+    } finally { fs.rmSync(tombstone, { force: true }); }
+  }, 120_000);
+
+  it('keeps native reads inside the inherited checkout when another tree takes its path', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    expect(nativeStatus(root)).toMatchObject(match);
+    const replacement = path.join(temp, 'replacement');
+    const parked = path.join(temp, 'held-checkout');
+    fs.cpSync(root, replacement, {
+      recursive: true, verbatimSymlinks: true,
+      filter: filename => filename !== path.join(root, '.codegraph'),
+    });
+    await delay(1100);
+    const original = fs.statSync(path.join(root, 'stamp.ts'), { bigint: true });
+    const other = fs.statSync(path.join(replacement, 'stamp.ts'), { bigint: true });
+    expect(other.dev).toBe(original.dev);
+    expect(other.ino).not.toBe(original.ino);
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const engine = path.resolve(path.dirname(cli), '../index.js');
+    const sourceWitness = path.resolve(path.dirname(cli), '../shared/source-witness-linux.js');
+    const preload = path.join(temp, 'swap-native-root.cjs');
+    const receipt = path.join(temp, 'swap-native-root.json');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const CodeGraph = require(${JSON.stringify(engine)}).default;
+const native = require(${JSON.stringify(sourceWitness)});
+const open = CodeGraph.openShared;
+const observe = native.readWithSourceWitness;
+const visible = ${JSON.stringify(root)};
+let swapped = false;
+const replacementReads = [];
+CodeGraph.openShared = function (...args) {
+  const result = open.apply(this, args);
+  if (result.graph && !swapped) {
+    fs.renameSync(visible, ${JSON.stringify(parked)});
+    fs.renameSync(${JSON.stringify(replacement)}, visible);
+    swapped = true;
+  }
+  return result;
+};
+native.readWithSourceWitness = (fd, read) => observe(fd, () => {
+  const filename = fs.readlinkSync('/proc/self/fd/' + fd);
+  if (swapped && filename.startsWith(visible + '/')) replacementReads.push(filename);
+  return read();
+});
+process.once('exit', () => fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ swapped, replacementReads })));
+`);
+    try {
+      const result = runNative(root, preload);
+      const observed = JSON.parse(fs.readFileSync(receipt, 'utf8'));
+      expect(observed.swapped).toBe(true);
+      expect(fs.statSync(path.join(root, 'stamp.ts'), { bigint: true }).ino).toBe(other.ino);
+      expect(observed.replacementReads).toEqual([]);
+      if (result.stdout !== '') expect(JSON.parse(result.stdout).contentCheck).not.toBe('match');
+    } finally {
+      if (fs.existsSync(parked)) {
+        fs.renameSync(root, replacement);
+        fs.renameSync(parked, root);
+      }
+    }
+  }, 120_000);
+
   it('refuses an oversized alias outside the checkout without opening its payload', async () => {
     if (fs.statfsSync(root).type !== 0xef53) return;
     await initShared(checkout);
@@ -180,19 +292,29 @@ describe.runIf(process.platform === 'linux')('shared retirement publication', ()
     const outside = path.join(temp, 'outside-oversize.ts');
     const preload = path.join(temp, 'outside-oversize.cjs');
     const attempts = path.join(temp, 'outside-oversize-opens.log');
+    const metadata = path.join(temp, 'outside-oversize-metadata.log');
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const sourceWitness = path.resolve(path.dirname(cli), '../shared/source-witness-linux.js');
     fs.writeFileSync(outside, '');
     fs.truncateSync(outside, fs.statSync(local).size);
     fs.writeFileSync(preload, `
 const fs = require('node:fs');
-const open = fs.openSync;
-fs.openSync = (file, ...args) => {
-  if (file === ${JSON.stringify(outside)} || file === ${JSON.stringify(local)}) {
-    fs.appendFileSync(${JSON.stringify(attempts)}, 'opened\\n');
-    throw new Error('The oversized payload was opened');
+const native = require(${JSON.stringify(sourceWitness)});
+const open = native.openSourceAt;
+native.openSourceAt = (rootFd, name, flags) => {
+  if (name === 'oversize.ts') {
+    if ((flags & native.O_PATH) === 0) {
+      fs.appendFileSync(${JSON.stringify(attempts)}, 'opened\\n');
+      throw new Error('The oversized payload was opened');
+    }
+    fs.appendFileSync(${JSON.stringify(metadata)}, 'metadata\\n');
   }
-  return open(file, ...args);
+  return open(rootFd, name, flags);
 };
 `);
+    expect(nativeStatus(root, preload)).toMatchObject(match);
+    expect(fs.readFileSync(metadata, 'utf8')).toBe('metadata\nmetadata\n');
+    expect(fs.existsSync(attempts)).toBe(false);
     fs.renameSync(local, `${local}.held`);
     try {
       fs.symlinkSync(outside, local);
@@ -223,7 +345,10 @@ let edit;
 let laterObserved = false;
 fs.closeSync = fd => {
   let filename;
-  try { filename = fs.readlinkSync('/proc/self/fd/' + fd); } catch {}
+  try {
+    const flags = /^flags:\\s+([0-7]+)/m.exec(fs.readFileSync('/proc/self/fdinfo/' + fd, 'utf8'));
+    if ((parseInt(flags[1], 8) & 0o10000000) === 0) filename = fs.readlinkSync('/proc/self/fd/' + fd);
+  } catch {}
   close(fd);
   if (filename === subject && !edit) {
     edit = JSON.parse(execFileSync('python3', ['-c', ${JSON.stringify(editWithRestoredMtime)}, subject, '5000000', '5000001'],
@@ -263,7 +388,10 @@ const close = fs.closeSync;
 let added = false;
 fs.closeSync = fd => {
   let filename;
-  try { filename = fs.readlinkSync('/proc/self/fd/' + fd); } catch {}
+  try {
+    const flags = /^flags:\\s+([0-7]+)/m.exec(fs.readFileSync('/proc/self/fdinfo/' + fd, 'utf8'));
+    if ((parseInt(flags[1], 8) & 0o10000000) === 0) filename = fs.readlinkSync('/proc/self/fd/' + fd);
+  } catch {}
   close(fd);
   if (filename === ${JSON.stringify(subject)} && !added) {
     fs.writeFileSync(${JSON.stringify(added)}, ${JSON.stringify(content)});
@@ -348,6 +476,35 @@ native.readWithSourceWitness = (fd, read) => {
     }
   }, 90_000);
 
+  it('keeps a nonzero retirement delta unknown when the extraction policy changes', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    expect(nativeStatus(root)).toMatchObject(match);
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const added = path.join(root, 'new-retirement-delta.ts');
+    const policy = path.join(root, 'codegraph.json');
+    const original = fs.readFileSync(policy);
+    try {
+      fs.writeFileSync(added, 'export const newRetirementDelta = 1;\n');
+      const synced = spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, cli, 'sync', '--quiet'], {
+        cwd: root, encoding: 'utf8', timeout: 30_000, env: { ...process.env, CODEGRAPH_TELEMETRY: '0' },
+      });
+      expect(synced.status, synced.stderr).toBe(0);
+      const live = nativeStatus(root);
+      expect(live).toMatchObject({ state: 'ready', contentCheck: 'unknown' });
+      expect(live.differences).toBeGreaterThan(0);
+      fs.writeFileSync(policy, '{"extensions":{".custom":"javascript"}}');
+      await delay(1100);
+      expect(nativeStatus(root)).toMatchObject({
+        state: 'ready', contentCheck: 'unknown', differences: live.differences,
+      });
+    } finally {
+      fs.writeFileSync(policy, original);
+      fs.rmSync(added, { force: true });
+      await initShared(checkout, { force: true });
+    }
+  }, 120_000);
+
   it.each([
     ['target.h', 'cpp', 'c'],
     ['flow.js', 'tsx', 'javascript'],
@@ -357,17 +514,25 @@ native.readWithSourceWitness = (fd, read) => {
     await initShared(checkout);
     expect(nativeStatus(root).contentCheck).toBe('match');
     fs.chmodSync(base, 0o600);
-    const setLanguage = (language: string) => {
+    const setLanguage = (language: string, includeRetirementRecord = false) => {
       const { db } = createDatabase(base, { mustExist: true });
-      try { db.prepare('UPDATE files SET language = ? WHERE path = ?').run(language, file); }
-      finally { db.close(); }
+      try {
+        db.prepare('UPDATE files SET language = ? WHERE path = ?').run(language, file);
+        if (includeRetirementRecord) db.prepare('UPDATE retirement_content SET language = ? WHERE path = ?').run(language, file);
+      } finally { db.close(); }
     };
     try {
       withDatabase(base, db => expect(db.prepare('SELECT language FROM files WHERE path = ?').get(file)).toEqual({ language: correct }));
       setLanguage(wrong);
       expect(nativeStatus(root).contentCheck).not.toBe('match');
+      setLanguage(wrong, true);
+      withDatabase(base, db => expect(db.prepare(`
+        SELECT f.language AS fileLanguage, r.language AS retirementLanguage
+        FROM files AS f JOIN retirement_content AS r ON r.path = f.path WHERE f.path = ?
+      `).get(file)).toEqual({ fileLanguage: wrong, retirementLanguage: wrong }));
+      expect(nativeStatus(root)).toMatchObject({ contentCheck: 'mismatch', mismatched: [file] });
     } finally {
-      setLanguage(correct);
+      setLanguage(correct, true);
       fs.chmodSync(base, 0o400);
     }
   }, 60_000);

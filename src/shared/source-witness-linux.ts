@@ -1,4 +1,7 @@
 import { resolve } from 'node:path';
+import { getSystemErrorName } from 'node:util';
+
+export const O_PATH = 0o10000000;
 
 export interface SourceHandle {
   type: number;
@@ -13,6 +16,7 @@ export interface SourceWitness {
 export interface SourceVersion {
   mountId: string;
   key: string;
+  inode: bigint;
   size: bigint;
   ctimeSeconds: bigint;
   ctimeNanoseconds: number;
@@ -24,7 +28,8 @@ interface NativeSourceWitness {
   directSourceHandle(fd: number): SourceHandle | null;
   readWithSourceWitness<T>(fd: number, read: () => T): WitnessedRead<T>;
   seekSourceExtent?(fd: number, offset: number, data: boolean): number | null | undefined;
-  sourceVersion?(subject: string | number): SourceVersion | null;
+  sourceVersion?(fd: number): SourceVersion | null;
+  openSourceAt?(rootFd: number, filename: string, flags: number): number;
 }
 
 function loadNative(): NativeSourceWitness | null {
@@ -58,8 +63,17 @@ export function seekSourceExtent(fd: number, offset: number, kind: 'data' | 'hol
 }
 
 /** Observe mount, inode, size, mtime and ctime in one statx call. */
-export function sourceVersion(subject: string | number): SourceVersion | null {
-  return native?.sourceVersion?.(subject) ?? null;
+export function sourceVersion(fd: number): SourceVersion | null {
+  return native?.sourceVersion?.(fd) ?? null;
+}
+
+/** Open beneath the authenticated checkout without crossing a mount or resolving an absolute target. */
+export function openSourceAt(rootFd: number, filename: string, flags: number): number {
+  const fd = native?.openSourceAt?.(rootFd, filename, flags);
+  if (fd === undefined) throw new Error('Descriptor-relative source opens are unavailable');
+  if (fd >= 0) return fd;
+  const code = getSystemErrorName(fd);
+  throw Object.assign(new Error(`Cannot open ${filename} beneath the retirement checkout: ${code}`), { code });
 }
 
 // ext-family inodes can store ctime with one-second granularity. Treat the

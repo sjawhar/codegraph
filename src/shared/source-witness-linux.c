@@ -17,6 +17,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(SYS_openat2)
+#include <linux/openat2.h>
+#endif
+
 struct lease_scope {
     sigset_t sigio;
     struct f_owner_ex previous_owner;
@@ -230,31 +234,52 @@ static napi_value read_with_source_witness(napi_env env, napi_callback_info info
     return result;
 }
 
+static napi_value open_source_at(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3], result;
+    if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok) return NULL;
+    int root = argc == 3 ? source_fd(env, args[0]) : -1;
+    uint32_t flags;
+    char filename[PATH_MAX];
+    size_t length;
+    if (root < 0 || napi_get_value_uint32(env, args[2], &flags) != napi_ok ||
+        (flags & ~(O_PATH | O_DIRECTORY | O_NONBLOCK | O_NOFOLLOW)) != 0 ||
+        napi_get_value_string_utf8(env, args[1], NULL, 0, &length) != napi_ok ||
+        length == 0 || length >= sizeof(filename) ||
+        napi_get_value_string_utf8(env, args[1], filename, sizeof(filename), &length) != napi_ok ||
+        filename[0] == '/' || memchr(filename, '\0', length) != NULL) {
+        napi_throw_type_error(env, NULL, "Expected a checkout descriptor, relative path and read-only flags");
+        return NULL;
+    }
+    int opened;
+#if defined(SYS_openat2)
+    const struct open_how how = {
+        .flags = flags | O_CLOEXEC,
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV,
+    };
+    do {
+        opened = syscall(SYS_openat2, root, filename, &how, sizeof(how));
+    } while (opened < 0 && errno == EINTR);
+    if (opened < 0) opened = -errno;
+#else
+    opened = -ENOSYS;
+#endif
+    if (napi_create_int32(env, opened, &result) == napi_ok) return result;
+    if (opened >= 0) close(opened);
+    return NULL;
+}
+
 static napi_value source_version(napi_env env, napi_callback_info info) {
     napi_value result;
 #if defined(SYS_statx) && defined(STATX_MNT_ID)
     size_t argc = 1;
     napi_value subject;
-    napi_valuetype type;
-    if (napi_get_cb_info(env, info, &argc, &subject, NULL, NULL) != napi_ok ||
-        argc != 1 || napi_typeof(env, subject, &type) != napi_ok) return NULL;
-    int dir = AT_FDCWD;
-    int flags = AT_NO_AUTOMOUNT;
-    char filename[PATH_MAX] = {0};
-    if (type == napi_number) {
-        dir = source_fd(env, subject);
-        if (dir < 0) return napi_get_null(env, &result) == napi_ok ? result : NULL;
-        flags |= AT_EMPTY_PATH;
-    } else {
-        size_t length;
-        if (type != napi_string || napi_get_value_string_utf8(env, subject, NULL, 0, &length) != napi_ok ||
-            length == 0 || length >= sizeof(filename) ||
-            napi_get_value_string_utf8(env, subject, filename, sizeof(filename), &length) != napi_ok ||
-            memchr(filename, '\0', length) != NULL) return napi_get_null(env, &result) == napi_ok ? result : NULL;
-    }
+    if (napi_get_cb_info(env, info, &argc, &subject, NULL, NULL) != napi_ok) return NULL;
+    int fd = argc == 1 ? source_fd(env, subject) : -1;
+    if (fd < 0) return napi_get_null(env, &result) == napi_ok ? result : NULL;
     struct statx stat;
     const unsigned int fields = STATX_TYPE | STATX_INO | STATX_SIZE | STATX_MTIME | STATX_CTIME | STATX_MNT_ID;
-    if (syscall(SYS_statx, dir, filename, flags, fields, &stat) == 0 &&
+    if (syscall(SYS_statx, fd, "", AT_NO_AUTOMOUNT | AT_EMPTY_PATH, fields, &stat) == 0 &&
         (stat.stx_mask & fields) == fields && S_ISREG(stat.stx_mode)) {
         char mount[32], key[256];
         snprintf(mount, sizeof(mount), "%llu", (unsigned long long)stat.stx_mnt_id);
@@ -262,16 +287,18 @@ static napi_value source_version(napi_env env, napi_callback_info info) {
             stat.stx_dev_major, stat.stx_dev_minor, (unsigned long long)stat.stx_ino,
             (unsigned long long)stat.stx_size, (long long)stat.stx_mtime.tv_sec, stat.stx_mtime.tv_nsec,
             (long long)stat.stx_ctime.tv_sec, stat.stx_ctime.tv_nsec);
-        napi_value mount_id, tuple, size, seconds, nanoseconds;
+        napi_value mount_id, tuple, inode, size, seconds, nanoseconds;
         if (napi_create_object(env, &result) != napi_ok ||
             napi_create_string_utf8(env, mount, NAPI_AUTO_LENGTH, &mount_id) != napi_ok ||
             napi_create_string_utf8(env, key, NAPI_AUTO_LENGTH, &tuple) != napi_ok ||
+            napi_create_bigint_uint64(env, stat.stx_ino, &inode) != napi_ok ||
             napi_create_bigint_uint64(env, stat.stx_size, &size) != napi_ok ||
             napi_create_bigint_int64(env, stat.stx_ctime.tv_sec, &seconds) != napi_ok ||
             napi_create_uint32(env, stat.stx_ctime.tv_nsec, &nanoseconds) != napi_ok ||
             napi_set_named_property(env, result, "mountId", mount_id) != napi_ok ||
             napi_set_named_property(env, result, "key", tuple) != napi_ok ||
             napi_set_named_property(env, result, "size", size) != napi_ok ||
+            napi_set_named_property(env, result, "inode", inode) != napi_ok ||
             napi_set_named_property(env, result, "ctimeSeconds", seconds) != napi_ok ||
             napi_set_named_property(env, result, "ctimeNanoseconds", nanoseconds) != napi_ok) return NULL;
         return result;
@@ -288,6 +315,7 @@ NAPI_MODULE_INIT() {
         { .utf8name = "readWithSourceWitness", .method = read_with_source_witness },
         { .utf8name = "seekSourceExtent", .method = seek_source_extent },
         { .utf8name = "sourceVersion", .method = source_version },
+        { .utf8name = "openSourceAt", .method = open_source_at },
     };
     if (napi_define_properties(env, exports, sizeof(properties) / sizeof(properties[0]), properties) != napi_ok) return NULL;
     return exports;

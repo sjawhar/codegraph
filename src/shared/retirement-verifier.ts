@@ -9,7 +9,7 @@ import { matchesTextInput } from '../resolution/input-reader';
 import { isMissingPathError } from '../utils';
 import { sharedCheckout, type SharedCheckout } from './config';
 import { verifyNativeRetirementContent, type NativeRetirementView } from './retirement-native-check';
-import { readWithSourceWitness, retirementReadWasStable, sourceVersion } from './source-witness-linux';
+import { O_PATH, openSourceAt, readWithSourceWitness, retirementReadWasStable, sourceVersion } from './source-witness-linux';
 import { readManifest, type SharedIndex } from './store';
 
 const maxReadBudgetMS = 50 * 60 * 1000;
@@ -58,9 +58,6 @@ function openQualifiedView(fd: number | undefined, root: string): NativeRetireme
   }
   const mount = mountId(fd);
   const covers = coveringMounts(root);
-  const admitsStat: NativeRetirementView['admitsStat'] = (filename, stats) =>
-    inside(root, filename) && stats.dev === held.dev &&
-    !covers.some(cover => filename === cover || inside(cover, filename));
   const verify = () => {
     const now = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
     try {
@@ -73,10 +70,10 @@ function openQualifiedView(fd: number | undefined, root: string): NativeRetireme
   };
   verify();
   return {
+    rootFd: fd,
+    // Git's child processes need the same directory descriptor as the scanner.
+    discoveryRoot: `/proc/${process.pid}/fd/${fd}`,
     mountId: mount,
-    admitsStat,
-    admits: (filename, sourceFd, stats) =>
-      admitsStat(filename, stats) && mountId(sourceFd) === mount && fs.readlinkSync(`/proc/self/fd/${sourceFd}`) === filename,
     verify,
   };
 }
@@ -102,32 +99,44 @@ function parseRequest(line: string): RetirementRequest {
   return request as RetirementRequest;
 }
 
-function directoryIdentity(directory: string): string {
-  const stats = fs.statSync(directory, { bigint: true });
-  if (!stats.isDirectory()) throw new Error('Retirement view is no longer a directory');
-  return `${stats.dev}:${stats.ino}:${stats.birthtimeNs}`;
+function directoryIdentity(view: NativeRetirementView, directory: string): string {
+  const fd = openSourceAt(view.rootFd, directory, O_PATH | fs.constants.O_DIRECTORY);
+  try {
+    const stats = fs.fstatSync(fd, { bigint: true });
+    return `${stats.dev}:${stats.ino}:${stats.birthtimeNs}`;
+  } finally { fs.closeSync(fd); }
 }
 
-function readConfig(root: string, view: NativeRetirementView) {
-  const filename = path.join(root, PROJECT_CONFIG_FILENAME);
+function policyVersion(view: NativeRetirementView) {
+  let fd: number;
+  try {
+    fd = openSourceAt(view.rootFd, PROJECT_CONFIG_FILENAME, O_PATH | fs.constants.O_NOFOLLOW);
+  } catch (error) {
+    if (isMissingPathError(error)) return null;
+    throw error;
+  }
+  try {
+    const version = sourceVersion(fd);
+    if (!version || version.mountId !== view.mountId) throw new Error('Cannot identify the retirement policy');
+    return version;
+  } finally { fs.closeSync(fd); }
+}
+
+function readConfig(view: NativeRetirementView) {
   let descriptor: number;
   try {
-    descriptor = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    descriptor = openSourceAt(view.rootFd, PROJECT_CONFIG_FILENAME,
+      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
   } catch (error) {
     if (isMissingPathError(error)) return { bytes: null, version: null };
     throw error;
   }
   try {
-    const before = fs.fstatSync(descriptor, { bigint: true });
-    if (!before.isFile() || !view.admits(filename, descriptor, before)) throw new Error('Retirement policy is outside the qualified view');
     const observed = readWithSourceWitness(descriptor, () => {
       const version = sourceVersion(descriptor);
       if (!version || version.mountId !== view.mountId) throw new Error('Cannot identify the retirement policy');
       const bytes = fs.readFileSync(descriptor);
-      const after = fs.lstatSync(filename, { bigint: true });
-      if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino ||
-          before.size !== after.size || before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs ||
-          sourceVersion(descriptor)?.key !== version.key) {
+      if (sourceVersion(descriptor)?.key !== version.key || policyVersion(view)?.key !== version.key) {
         throw new Error('Retirement policy changed while it was read');
       }
       return { bytes, version };
@@ -163,10 +172,8 @@ export async function runNativeRetirementVerifier(
       const shared = sharedCheckout(request.checkout);
       if (!shared || shared.root !== request.checkout) throw new Error('Cannot authenticate the shared checkout');
       indexPath = getCodeGraphDir(shared.root);
-      const indexIdentity = fs.statSync(indexPath, { bigint: true });
-      if (!indexIdentity.isDirectory() || !view.admitsStat(fs.realpathSync(indexPath), indexIdentity)) {
-        throw new Error('Retirement index is outside the qualified view');
-      }
+      const indexDirectory = path.relative(shared.root, indexPath);
+      const indexIdentity = directoryIdentity(view, indexDirectory);
       const opened = CodeGraph.openShared(shared, { observe: true });
       const { status } = opened;
       graph = opened.graph;
@@ -174,45 +181,44 @@ export async function runNativeRetirementVerifier(
       if (graph && status.state === 'ready' && status.generation) {
         let finalValidation: (() => void) | undefined;
         const verifyView = () => {
-          view.verify();
-          if (directoryIdentity(indexPath) !== `${indexIdentity.dev}:${indexIdentity.ino}:${indexIdentity.birthtimeNs}`) {
+          finalValidation?.();
+          if (directoryIdentity(view, indexDirectory) !== indexIdentity) {
             throw new Error('Retirement index directory changed during verification');
           }
-          finalValidation?.();
+          view.verify();
         };
-        const manifest = readManifest(shared.repoDir, status.generation);
-        const witnesses = manifest.resolutionInputs.filter(input =>
-          input.op.op === 'readText' && input.op.path === PROJECT_CONFIG_FILENAME &&
-          input.op.profile === 'detection' && input.op.maxBytes === undefined);
-        let verified: ReturnType<typeof verifyNativeRetirementContent> = {
-          contentCheck: 'unknown', mismatched: [], unreadable: [PROJECT_CONFIG_FILENAME],
-        };
-        const witness = witnesses.length === 1 ? witnesses[0] : undefined;
-        if (witness !== undefined) {
-          const config = readConfig(shared.root, view);
-          const policyChanged = { contentCheck: 'mismatch' as const, mismatched: [PROJECT_CONFIG_FILENAME], unreadable: [] };
-          if (!matchesTextInput(witness, config.bytes)) {
-            verified = policyChanged;
-          } else {
-            const leasedGraph = graph;
-            const configText = config.bytes?.toString('utf8') ?? null;
-            const { validate, ...checked } = withObservedProjectConfig(
-              shared.root, configText,
-              () => verifyNativeRetirementContent(leasedGraph, view, request.cursor, () => performance.now() >= deadline),
-            );
-            verified = checked;
-            if (validate) finalValidation = () => {
-              const { unreadable, pathStats } = withObservedProjectConfig(shared.root, configText, validate);
-              const policy = path.join(shared.root, PROJECT_CONFIG_FILENAME);
-              const unchanged = config.version
-                ? sourceVersion(policy)?.key === config.version.key
-                : fs.lstatSync(policy, { throwIfNoEntry: false }) === undefined;
-              if (!unchanged) throw new RetirementSourcesChanged([PROJECT_CONFIG_FILENAME], pathStats);
-              if (unreadable.length) throw new RetirementSourcesChanged(unreadable, pathStats);
-            };
+        const expected = graph.getRetirementSnapshot();
+        if (expected) {
+          const manifest = readManifest(shared.repoDir, status.generation);
+          const witnesses = manifest.resolutionInputs.filter(input =>
+            input.op.op === 'readText' && input.op.path === PROJECT_CONFIG_FILENAME &&
+            input.op.profile === 'detection' && input.op.maxBytes === undefined);
+          const witness = witnesses.length === 1 ? witnesses[0] : undefined;
+          let verified: ReturnType<typeof verifyNativeRetirementContent> = {
+            contentCheck: 'unknown', mismatched: [], unreadable: [PROJECT_CONFIG_FILENAME],
+          };
+          if (witness !== undefined) {
+            const config = readConfig(view);
+            if (!matchesTextInput(witness, config.bytes)) {
+              verified = { contentCheck: 'mismatch', mismatched: [PROJECT_CONFIG_FILENAME], unreadable: [] };
+            } else {
+              const configText = config.bytes?.toString('utf8') ?? null;
+              const { validate, ...checked } = withObservedProjectConfig(view.discoveryRoot, configText,
+                () => verifyNativeRetirementContent(expected, view, request.cursor, () => performance.now() >= deadline));
+              verified = checked;
+              if (validate) finalValidation = () => {
+                const { unreadable, pathStats } = withObservedProjectConfig(view.discoveryRoot, configText, validate);
+                try {
+                  if (policyVersion(view)?.key !== config.version?.key) unreadable.push(PROJECT_CONFIG_FILENAME);
+                } catch {
+                  unreadable.push(PROJECT_CONFIG_FILENAME);
+                }
+                if (unreadable.length) throw new RetirementSourcesChanged(unreadable.sort(), pathStats);
+              };
+            }
           }
+          result = { indexPath, ...status, ...verified };
         }
-        result = { indexPath, ...status, ...verified };
         reply = { checkout: shared, status, verifyView };
       }
     } catch (error) {

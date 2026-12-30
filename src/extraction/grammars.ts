@@ -588,6 +588,19 @@ export function getParser(language: Language): Parser | null {
   return parser;
 }
 
+function contentLanguageProbe(ext: string, language: Language, overrides?: Record<string, Language>) {
+  if (language === 'javascript' || language === 'jsx') return 'flow';
+  if (language === 'c' && ext === '.h') return 'header';
+  if (language === 'php' && ext === '.inc' && !overrides?.[ext]) return 'include';
+  return undefined;
+}
+
+/** Whether the detector needs source text in addition to the path and extension policy. */
+export function languageNeedsSource(filePath: string, language: Language, overrides?: Record<string, Language>): boolean {
+  const ext = filePath.substring(filePath.lastIndexOf('.')).toLowerCase();
+  return contentLanguageProbe(ext, language, overrides) !== undefined;
+}
+
 /**
  * Detect language from file extension.
  *
@@ -610,14 +623,16 @@ export function detectLanguage(filePath: string, source?: string, overrides?: Re
   // top-level expressions (last-dot ext `.src` is too generic for the map).
   if (isErlangAppFile(filePath)) return 'erlang';
   const lang = (overrides && overrides[ext]) || EXTENSION_MAP[ext] || 'unknown';
+  if (!source) return lang;
+  const probe = contentLanguageProbe(ext, lang, overrides);
 
   // A Flow-typed `.js` (`// @flow` in its leading comments) parses as TSX:
   // the JavaScript grammar can't read its annotations — `render(): React.Node`
   // cut a class short — and TypeScript's syntax covers most of Flow's.
-  if ((lang === 'javascript' || lang === 'jsx') && source && hasFlowPragma(source)) return 'tsx';
+  if (probe === 'flow' && hasFlowPragma(source)) return 'tsx';
 
   // .h files could be C, C++, or Objective-C — check source content
-  if (lang === 'c' && ext === '.h' && source) {
+  if (probe === 'header') {
     if (looksLikeCpp(source)) return 'cpp';
     if (looksLikeObjc(source)) return 'objc';
     // A declaration-only C++ header (#3397) — checked after Objective-C,
@@ -630,7 +645,7 @@ export function detectLanguage(filePath: string, source?: string, overrides?: Re
   // (`{$I defs.inc}`: directive blocks, declaration fragments), so it is
   // decided per file by content (#2279). An explicit codegraph.json mapping
   // for `.inc` is the user's answer and is not second-guessed.
-  if (lang === 'php' && ext === '.inc' && source && !(overrides && overrides[ext]) && looksLikePascalInclude(source)) {
+  if (probe === 'include' && looksLikePascalInclude(source)) {
     return 'pascal';
   }
 
