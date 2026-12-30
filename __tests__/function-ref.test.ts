@@ -1473,20 +1473,22 @@ def init():
     };
     const got: Record<string, string[]> = {};
     for (const [name, [files, _]] of Object.entries(cases)) {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `cg-fnref-global-${name}-`));
+      const caseDir = fs.mkdtempSync(path.join(os.tmpdir(), `cg-fnref-global-${name}-`));
       const all = { 'store.py': 'class Store:\n    def fetch(self, ids):\n        return ids\n',
         'decoy.py': 'class Decoy:\n    def fetch(self, ids):\n        return []\n', ...files };
-      for (const [file, content] of Object.entries(all)) {
-        fs.mkdirSync(path.dirname(path.join(tmpDir, file)), { recursive: true });
-        fs.writeFileSync(path.join(tmpDir, file), content);
-      }
-      const cg = CodeGraph.initSync(tmpDir);
       try {
-        await cg.indexAll();
-        got[name] = cg.getNodesByName('fetch').flatMap(t => cg.getIncomingEdges(t.id)
-          .filter(e => e.kind === 'references' && e.metadata?.fnRef === true)
-          .map(e => `${cg.getNode(e.source)?.name} -> ${t.qualifiedName}`)).sort();
-      } finally { cg.close(); fs.rmSync(tmpDir, { recursive: true, force: true }); tmpDir = undefined; }
+        for (const [file, content] of Object.entries(all)) {
+          fs.mkdirSync(path.dirname(path.join(caseDir, file)), { recursive: true });
+          fs.writeFileSync(path.join(caseDir, file), content);
+        }
+        const cg = CodeGraph.initSync(caseDir);
+        try {
+          await cg.indexAll();
+          got[name] = cg.getNodesByName('fetch').flatMap(t => cg.getIncomingEdges(t.id)
+            .filter(e => e.kind === 'references' && e.metadata?.fnRef === true)
+            .map(e => `${cg.getNode(e.source)?.name} -> ${t.qualifiedName}`)).sort();
+        } finally { cg.close(); }
+      } finally { fs.rmSync(caseDir, { recursive: true, force: true }); }
     }
     expect(got).toEqual(Object.fromEntries(Object.entries(cases).map(([name, [, want]]) => [name, want])));
   }, 60_000);

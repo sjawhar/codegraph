@@ -83,6 +83,7 @@ describe('CODEGRAPH_SYNTH_MIN_INTERVAL_MS holds a sync\'s synthesis (#2911)', ()
 
   afterEach(async () => {
     delete process.env[ENV];
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     // A put-off synthesis clears the flag and then runs its maintenance off-thread:
     // close only when it has finished, or the database file is still busy on Windows.
@@ -191,6 +192,7 @@ describe('CODEGRAPH_SYNTH_MIN_INTERVAL_MS holds a sync\'s synthesis (#2911)', ()
   }, 60_000);
 
   it('a put-off synthesis defers WAL checkpoints as a sync does', async () => {
+    vi.stubEnv('CODEGRAPH_NO_WAL_DEFER', undefined);
     const graph = await indexed();
     process.env[ENV] = String(HOLD_MS);
     addRemovedEvent(dir);
