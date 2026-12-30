@@ -399,6 +399,8 @@ function cleanReadyOverlay(checkout: SharedCheckout, locked: LockedOverlay, owne
     if (older.size === 0) return;
     const binding = readOverlayBinding(checkout, locked);
     if (binding?.id !== owner) refuseOverlayOwnership(locked);
+    // Sync a replacement rename that may have survived an interrupted publication.
+    fsyncPath(local);
     for (const filename of older) {
       try {
         if (!existsOverlay(filename)) continue;
@@ -412,10 +414,18 @@ function cleanReadyOverlay(checkout: SharedCheckout, locked: LockedOverlay, owne
           readOverlayMetadata(older, binding.predecessor, identity);
         }
         checkOverlayEntry(older, identity);
-        for (const suffix of overlaySuffixes) {
+        let removedSidecar = false;
+        for (const suffix of overlaySuffixes.slice(1)) {
           const entry = filename + suffix;
-          if (existsOverlay(entry)) fs.unlinkSync(entry);
+          if (!existsOverlay(entry)) continue;
+          fs.unlinkSync(entry);
+          removedSidecar = true;
         }
+        // Keep the owner proof until the sidecar removals are durable.
+        if (removedSidecar) fsyncPath(local);
+        locked.verifyDirectory();
+        checkOverlayEntry(older, identity);
+        fs.unlinkSync(filename);
       } catch (error) {
         console.warn(`Could not remove old CodeGraph overlay file ${filename}: ${String(error)}`);
       }
