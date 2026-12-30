@@ -9,16 +9,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/vfs.h>
-#ifndef AT_HANDLE_FID
-#define AT_HANDLE_FID 0x200
-#endif
+#include <unistd.h>
 static __thread const sqlite3_api_routines *sqlite3_api;
 #endif
 
@@ -197,53 +195,261 @@ static void legacy_file_has_moved(sqlite3_context *ctx, int argc, sqlite3_value 
   }
 }
 
-/* A reused inode number is not the same filesystem object. */
-static void directory_handle(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
-  (void)argc;
-  int mount_id;
-  struct statfs fs;
-  if (fstatfs(sqlite3_value_int(argv[0]), &fs) == -1) {
-    sqlite3_result_error(ctx, strerror(errno), -1);
+#define DIRECTORY_TOKEN_NAME ".codegraph-directory-id"
+enum {
+  DIRECTORY_TOKEN_BYTES = 32,
+  DIRECTORY_TOKEN_TMP_BYTES = sizeof(DIRECTORY_TOKEN_NAME "." ".tmp") + DIRECTORY_TOKEN_BYTES
+};
+
+typedef enum {
+  DIRECTORY_TOKEN_ERROR,
+  DIRECTORY_TOKEN_MISSING,
+  DIRECTORY_TOKEN_PRESENT,
+  DIRECTORY_TOKEN_STAGED
+} DirectoryTokenState;
+
+typedef struct {
+  char bytes[DIRECTORY_TOKEN_BYTES + 1];
+  char tmp[DIRECTORY_TOKEN_TMP_BYTES];
+} DirectoryToken;
+
+static void directory_token_error(sqlite3_context *ctx, const char *message, int os_error) {
+  if (os_error == 0) {
+    sqlite3_result_error(ctx, message, -1);
     return;
   }
-  const unsigned char empty_id[sizeof(fs.f_fsid)] = {0};
-  if (memcmp(&fs.f_fsid, empty_id, sizeof(fs.f_fsid)) == 0) {
-    sqlite3_result_text(ctx, "Filesystem has no stable identifier", -1, SQLITE_STATIC);
-    return;
+  char detail[256];
+  snprintf(detail, sizeof(detail), "%s: %s", message, strerror(os_error));
+  sqlite3_result_error(ctx, detail, -1);
+}
+
+static int directory_token_fd(sqlite3_context *ctx, sqlite3_value *value) {
+  const sqlite3_int64 fd = sqlite3_value_type(value) == SQLITE_INTEGER ? sqlite3_value_int64(value) : -1;
+  if (fd < 0 || fd > INT_MAX) {
+    sqlite3_result_error(ctx, "Expected a held directory descriptor", -1);
+    return -1;
   }
-  struct file_handle *handle = sqlite3_malloc(sizeof(*handle) + MAX_HANDLE_SZ);
-  if (!handle) {
-    sqlite3_result_error_nomem(ctx);
-    return;
+  struct stat info;
+  if (fstat((int)fd, &info) == -1) {
+    directory_token_error(ctx, "Could not inspect held directory", errno);
+    return -1;
   }
-  handle->handle_bytes = MAX_HANDLE_SZ;
-  const int fd = sqlite3_value_int(argv[0]);
-  int result = name_to_handle_at(fd, "", handle, &mount_id, AT_EMPTY_PATH);
-  if (result == -1 && errno == EOPNOTSUPP) {
-    // We compare identities and never reopen by handle.
-    handle->handle_bytes = MAX_HANDLE_SZ;
-    result = name_to_handle_at(fd, "", handle, &mount_id, AT_EMPTY_PATH | AT_HANDLE_FID);
-    if (result == -1 && errno == EINVAL) errno = EOPNOTSUPP;
+  if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid()) {
+    sqlite3_result_error(ctx, "Unsafe directory for CodeGraph directory token", -1);
+    return -1;
   }
-  if (result == -1) {
-    if (errno == EOPNOTSUPP) {
-      sqlite3_result_text(ctx, "Filesystem does not supply a persistent file handle", -1, SQLITE_STATIC);
-    } else {
-      sqlite3_result_error(ctx, strerror(errno), -1);
+  return (int)fd;
+}
+
+static int valid_directory_token(const char *token, size_t size) {
+  if (size != DIRECTORY_TOKEN_BYTES) return 0;
+  for (size_t i = 0; i < size; i++) {
+    const char byte = token[i];
+    if ((byte < '0' || byte > '9') && (byte < 'a' || byte > 'f')) return 0;
+  }
+  return 1;
+}
+
+static void directory_token_tmp_name(char *tmp, const char *token) {
+  snprintf(tmp, DIRECTORY_TOKEN_TMP_BYTES, DIRECTORY_TOKEN_NAME ".%.*s.tmp", DIRECTORY_TOKEN_BYTES, token);
+}
+
+static const char *directory_token_file_error(int fd, off_t size, struct stat *info, int *os_error) {
+  if (fstat(fd, info) == -1) {
+    *os_error = errno;
+    return "Could not inspect directory token file";
+  }
+  if (!S_ISREG(info->st_mode) || info->st_uid != geteuid() ||
+      !(info->st_mode & S_IRUSR) || (info->st_mode & (S_IWGRP | S_IWOTH))) {
+    return "Unsafe directory token file";
+  }
+  if (info->st_size != size) return "Invalid directory token length";
+  return NULL;
+}
+
+static const char *read_directory_token_file(int fd, char *token, int *os_error) {
+  const size_t limit = DIRECTORY_TOKEN_BYTES + 1;
+  size_t size = 0;
+  while (size < limit) {
+    const ssize_t count = read(fd, token + size, limit - size);
+    if (count == 0) break;
+    if (count > 0) {
+      size += (size_t)count;
+    } else if (errno != EINTR) {
+      *os_error = errno;
+      return "Could not read directory token";
     }
-  } else {
-    unsigned char identity[sizeof(fs.f_type) + sizeof(fs.f_fsid) + sizeof(handle->handle_type) + MAX_HANDLE_SZ];
-    size_t offset = 0;
-    memcpy(identity + offset, &fs.f_type, sizeof(fs.f_type));
-    offset += sizeof(fs.f_type);
-    memcpy(identity + offset, &fs.f_fsid, sizeof(fs.f_fsid));
-    offset += sizeof(fs.f_fsid);
-    memcpy(identity + offset, &handle->handle_type, sizeof(handle->handle_type));
-    offset += sizeof(handle->handle_type);
-    memcpy(identity + offset, handle->f_handle, handle->handle_bytes);
-    sqlite3_result_blob(ctx, identity, offset + handle->handle_bytes, SQLITE_TRANSIENT);
   }
-  sqlite3_free(handle);
+  return valid_directory_token(token, size) ? NULL : "Invalid directory token contents";
+}
+
+static int has_directory_token_staging_link(int dirfd, const struct stat *info, DirectoryToken *token) {
+  // After linkat, an interruption before unlinkat can leave both names
+  // pointing to the same inode. A read defers cleanup to a locked publisher.
+  if (info->st_nlink != 2) return 0;
+  directory_token_tmp_name(token->tmp, token->bytes);
+  struct stat staged;
+  return fstatat(dirfd, token->tmp, &staged, AT_SYMLINK_NOFOLLOW) == 0 &&
+    staged.st_dev == info->st_dev && staged.st_ino == info->st_ino && staged.st_nlink == 2;
+}
+
+static DirectoryTokenState read_directory_token_at(sqlite3_context *ctx, int dirfd, DirectoryToken *token) {
+  int fd;
+  do {
+    fd = openat(dirfd, DIRECTORY_TOKEN_NAME, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  } while (fd == -1 && errno == EINTR);
+  if (fd == -1) {
+    if (errno == ENOENT) return DIRECTORY_TOKEN_MISSING;
+    directory_token_error(ctx, "Could not open directory token", errno);
+    return DIRECTORY_TOKEN_ERROR;
+  }
+  struct stat info;
+  int os_error = 0;
+  const char *error = directory_token_file_error(fd, DIRECTORY_TOKEN_BYTES, &info, &os_error);
+  if (!error) error = read_directory_token_file(fd, token->bytes, &os_error);
+  DirectoryTokenState state = DIRECTORY_TOKEN_PRESENT;
+  if (!error && info.st_nlink != 1) {
+    if (has_directory_token_staging_link(dirfd, &info, token)) {
+      state = DIRECTORY_TOKEN_STAGED;
+    } else {
+      error = "Unsafe directory token link count";
+    }
+  }
+  if (close(fd) == -1 && !error) {
+    os_error = errno;
+    error = "Could not close directory token";
+  }
+  if (error) {
+    directory_token_error(ctx, error, os_error);
+    return DIRECTORY_TOKEN_ERROR;
+  }
+  return state;
+}
+
+static void read_directory_token(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  (void)argc;
+  const int dirfd = directory_token_fd(ctx, argv[0]);
+  if (dirfd < 0) return;
+  DirectoryToken token;
+  const DirectoryTokenState state = read_directory_token_at(ctx, dirfd, &token);
+  if (state == DIRECTORY_TOKEN_PRESENT) {
+    sqlite3_result_text(ctx, token.bytes, DIRECTORY_TOKEN_BYTES, SQLITE_TRANSIENT);
+  } else if (state != DIRECTORY_TOKEN_ERROR) {
+    sqlite3_result_null(ctx);
+  }
+}
+
+static int write_directory_token(int fd, const char *token) {
+  size_t written = 0;
+  while (written < DIRECTORY_TOKEN_BYTES) {
+    const ssize_t count = write(fd, token + written, DIRECTORY_TOKEN_BYTES - written);
+    if (count > 0) {
+      written += (size_t)count;
+    } else if (count == 0) {
+      errno = EIO;
+      return -1;
+    } else if (errno != EINTR) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int sync_directory_token_fd(int fd) {
+  int rc;
+  do {
+    rc = fsync(fd);
+  } while (rc == -1 && errno == EINTR);
+  return rc;
+}
+
+static int sync_token_directory(sqlite3_context *ctx, int dirfd) {
+  if (sync_directory_token_fd(dirfd) == 0) return 1;
+  directory_token_error(ctx, "Could not sync directory after token publication", errno);
+  return 0;
+}
+
+static void finish_directory_token_publication(sqlite3_context *ctx, int dirfd, int staging_collision) {
+  if (!sync_token_directory(ctx, dirfd)) return;
+  DirectoryToken token;
+  DirectoryTokenState state = read_directory_token_at(ctx, dirfd, &token);
+  if (state == DIRECTORY_TOKEN_STAGED) {
+    // The caller's exclusive flock covers validation and removal of this name.
+    if (unlinkat(dirfd, token.tmp, 0) == -1) {
+      directory_token_error(ctx, "Could not remove interrupted directory token staging file", errno);
+      return;
+    }
+    if (!sync_token_directory(ctx, dirfd)) return;
+    state = read_directory_token_at(ctx, dirfd, &token);
+  }
+  if (state == DIRECTORY_TOKEN_PRESENT) {
+    sqlite3_result_text(ctx, token.bytes, DIRECTORY_TOKEN_BYTES, SQLITE_TRANSIENT);
+  } else if (state == DIRECTORY_TOKEN_MISSING && staging_collision) {
+    directory_token_error(ctx, "Could not create directory token staging file", EEXIST);
+  } else if (state != DIRECTORY_TOKEN_ERROR) {
+    sqlite3_result_error(ctx, "Could not read the published directory token", -1);
+  }
+}
+
+static void publish_directory_token(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  (void)argc;
+  const int dirfd = directory_token_fd(ctx, argv[0]);
+  if (dirfd < 0) return;
+  const char *token = sqlite3_value_type(argv[1]) == SQLITE_TEXT
+    ? (const char *)sqlite3_value_text(argv[1]) : NULL;
+  if (!token || !valid_directory_token(token, (size_t)sqlite3_value_bytes(argv[1]))) {
+    sqlite3_result_error(ctx, "Invalid directory token candidate", -1);
+    return;
+  }
+
+  // The caller holds the directory's exclusive flock. An interruption before
+  // linkat can leave this staging name behind. A later candidate has its own name.
+  char tmp[DIRECTORY_TOKEN_TMP_BYTES];
+  directory_token_tmp_name(tmp, token);
+  int fd;
+  do {
+    fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  } while (fd == -1 && errno == EINTR);
+  if (fd == -1) {
+    if (errno == EEXIST) {
+      // A retry using the same candidate may encounter its own staging link.
+      finish_directory_token_publication(ctx, dirfd, 1);
+    } else {
+      directory_token_error(ctx, "Could not create directory token staging file", errno);
+    }
+    return;
+  }
+
+  int os_error = 0;
+  struct stat info;
+  const char *error = directory_token_file_error(fd, 0, &info, &os_error);
+  if (!error && info.st_nlink != 1) error = "Unsafe directory token staging link count";
+  if (!error && write_directory_token(fd, token) == -1) {
+    os_error = errno;
+    error = "Could not write directory token staging file";
+  }
+  if (!error && sync_directory_token_fd(fd) == -1) {
+    os_error = errno;
+    error = "Could not sync directory token staging file";
+  }
+  if (close(fd) == -1 && !error) {
+    os_error = errno;
+    error = "Could not close directory token staging file";
+  }
+  // EEXIST preserves the first token. Read it back after syncing the directory.
+  if (!error && linkat(dirfd, tmp, dirfd, DIRECTORY_TOKEN_NAME, 0) == -1 && errno != EEXIST) {
+    os_error = errno;
+    error = "Could not publish directory token";
+  }
+  if (unlinkat(dirfd, tmp, 0) == -1 && !error) {
+    os_error = errno;
+    error = "Could not remove directory token staging file";
+  }
+  if (error) {
+    directory_token_error(ctx, error, os_error);
+  } else {
+    finish_directory_token_publication(ctx, dirfd, 0);
+  }
 }
 
 __attribute__((visibility("default")))
@@ -253,38 +459,11 @@ int sqlite3_codegraph_provenance_init(sqlite3 *db, char **error, const sqlite3_a
   int rc = sqlite3_create_function(db, "codegraph_legacy_file_has_moved", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY,
                                    NULL, legacy_file_has_moved, NULL, NULL);
   if (rc != SQLITE_OK) return rc;
-  return sqlite3_create_function(db, "codegraph_directory_handle", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY,
-                                 NULL, directory_handle, NULL, NULL);
-}
-
-/* Checking in the extension initializer avoids opening SQLite's pager before
- * verifying that the VFS-opened overlay has no journal to recover or create. */
-__attribute__((visibility("default")))
-int sqlite3_codegraph_sealed_overlay_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
-  sqlite3_api = api;
-  sqlite3_file *file = NULL;
-  unsigned char header[20];
-  int rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &file);
-  if (rc != SQLITE_OK || !file || !file->pMethods ||
-      file->pMethods->xRead(file, header, sizeof(header), 0) != SQLITE_OK ||
-      memcmp(header, "SQLite format 3", 16) != 0 || header[18] != 1 || header[19] != 1) {
-    *error = sqlite3_mprintf("Degraded shared read requires a sealed overlay database");
-    return SQLITE_ERROR;
-  }
-  const char *filename = sqlite3_db_filename(db, "main");
-  const char *suffixes[] = {"-journal", "-wal", "-shm"};
-  for (size_t i = 0; i < sizeof(suffixes) / sizeof(*suffixes); i++) {
-    char *journal = sqlite3_mprintf("%s%s", filename, suffixes[i]);
-    if (!journal) return SQLITE_NOMEM;
-    struct stat entry;
-    const int absent = lstat(journal, &entry) == -1 && errno == ENOENT;
-    sqlite3_free(journal);
-    if (!absent) {
-      *error = sqlite3_mprintf("Degraded shared read requires a sealed overlay database without journals");
-      return SQLITE_ERROR;
-    }
-  }
-  return sqlite3_codegraph_provenance_init(db, error, api);
+  rc = sqlite3_create_function(db, "codegraph_read_directory_token", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+                               NULL, read_directory_token, NULL, NULL);
+  if (rc != SQLITE_OK) return rc;
+  return sqlite3_create_function(db, "codegraph_publish_directory_token", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+                                 NULL, publish_directory_token, NULL, NULL);
 }
 
 static sqlite3_vfs guarded_vfs;

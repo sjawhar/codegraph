@@ -71,7 +71,6 @@ interface DatabaseOptions {
   readOnly?: boolean;
   trustedFtsScorer?: boolean;
   verifyLegacyFile?: boolean;
-  requireSealedOverlay?: boolean;
   mustExist?: boolean;
   immutable?: boolean;
   legacyLease?: LegacyDatabaseLease;
@@ -106,7 +105,6 @@ class NodeSqliteAdapter implements SqliteDatabase {
       }
       if (anchored && !hasExtension) throw new Error('Cannot anchor SQLite to the locked overlay directory');
       const checkLegacyFile = Boolean(lease || opts?.verifyLegacyFile) && hasExtension;
-      if (opts?.requireSealedOverlay && !checkLegacyFile) throw new Error('Cannot verify the sealed overlay database');
       const { DatabaseSync } = loadNodeSqlite();
       lease?.revalidate();
       const uri = opts?.mustExist || opts?.immutable || anchored ? pathToFileURL(dbPath) : undefined;
@@ -123,7 +121,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
       });
       lease?.revalidate();
       if (checkLegacyFile) {
-        loadLegacyFileExtension(this._db, opts?.requireSealedOverlay);
+        loadLegacyFileExtension(this._db);
         const check = this.prepare('SELECT codegraph_legacy_file_has_moved() AS moved');
         this.hasMovedFromPath = () => check.get().moved !== 0;
       }

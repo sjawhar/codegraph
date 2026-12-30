@@ -126,12 +126,17 @@ export function checkoutOrigin(root: string): string | null {
   return values.length === 2 && url ? normalizeOrigin(url) : null;
 }
 
-function checkOverlay<T>(root: string, proceed: () => T): T {
+function checkOverlay<T>(
+  checkout: Pick<SharedCheckout, 'root'> & Partial<Pick<SharedCheckout, 'repoDir'>>,
+  proceed: (migrate: boolean) => T, rebuildLegacy = false,
+): T {
   const { withUnlistedOverlay }: typeof import('./store') = require('./store');
-  return withUnlistedOverlay(root, proceed);
+  return withUnlistedOverlay(checkout, proceed, rebuildLegacy);
 }
 
-export function sharedCheckout(location: string, options: { refresh?: boolean; checkUnlistedOverlay?: boolean } = {}): SharedCheckout | null {
+export function sharedCheckout(location: string, options: {
+  refresh?: boolean; checkUnlistedOverlay?: boolean; rebuildLegacy?: boolean;
+} = {}): SharedCheckout | null {
   const filename = consumerConfigPath();
   if (!filename) return null;
   let config = readConfigFile(filename);
@@ -141,7 +146,7 @@ export function sharedCheckout(location: string, options: { refresh?: boolean; c
     root = realpathSync(git(location, ['rev-parse', '--show-toplevel']).trimEnd());
   } catch (error) {
     if (error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128)) {
-      return options.checkUnlistedOverlay ? checkOverlay(path.resolve(location), () => null) : null;
+      return options.checkUnlistedOverlay ? checkOverlay({ root: path.resolve(location) }, () => null) : null;
     }
     throw error;
   }
@@ -150,17 +155,21 @@ export function sharedCheckout(location: string, options: { refresh?: boolean; c
     if (!(error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128))) throw error;
     origin = null;
   }
-  if (!origin) return options.checkUnlistedOverlay ? checkOverlay(root, () => null) : null;
+  if (!origin) return options.checkUnlistedOverlay ? checkOverlay({ root }, () => null) : null;
+  const consumerRoot = path.dirname(filename);
+  const currentStore = () => config?.store ?? absoluteSetting(process.env.CODEGRAPH_SHARED_DIR || path.join(consumerRoot, engineHash));
   let repository = config?.repositories.find((entry) => entry.repo === origin);
   if (!repository && (options.refresh || options.checkUnlistedOverlay)) {
-    const refreshed = checkOverlay(root, () => options.refresh && runConsumerCommand('sources'));
-    if (!options.refresh) return null;
-    config = readConfigFile(filename);
-    const repositories = refreshed ? config?.repositories ?? [] : imageRepositories(config);
-    repository = repositories.find((entry) => entry.repo === origin);
+    repository = checkOverlay({ root, repoDir: path.join(currentStore(), origin) }, migrate => {
+      if (!options.refresh) return undefined;
+      const refreshed = runConsumerCommand('sources');
+      if (migrate && !refreshed) return undefined;
+      config = readConfigFile(filename);
+      const repositories = refreshed ? config?.repositories ?? [] : imageRepositories(config);
+      return repositories.find(entry => entry.repo === origin);
+    }, options.rebuildLegacy);
   }
   if (!repository) return null;
-  const consumerRoot = path.dirname(filename);
-  const store = config?.store ?? absoluteSetting(process.env.CODEGRAPH_SHARED_DIR || path.join(consumerRoot, engineHash));
+  const store = currentStore();
   return { root, store, repository, repoDir: path.join(store, repository.repo), consumerRoot };
 }

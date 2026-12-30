@@ -497,18 +497,15 @@ class GraphReply {
     const { checkout, generation, status } = this.base;
     if (!generation) throw new Error('Shared reply has no base generation');
     // The store loads the SQLite reader. Leave it lazy for commands that need no graph.
-    const { checkBaseForRelease, checkSharedReadForRelease, isDegradedSharedRead } = await import('../shared/store');
-    const degraded = status !== undefined && isDegradedSharedRead(status);
+    const { checkBaseForRelease, checkSharedReadForRelease } = await import('../shared/store');
     const check = status
       ? () => checkSharedReadForRelease(checkout, status)
       : () => checkBaseForRelease(checkout, generation);
     if (!this.output.length && !this.diagnostics.length) check();
     if (this.output.length) await this.releaseTo(1, process.stdout.isTTY, this.output, check);
     if (this.diagnostics.length) await this.releaseTo(2, process.stderr.isTTY, this.diagnostics, check);
-    if (!degraded) {
-      allowCommandPersistence();
-      for (const { filename, text } of this.sidecars) this.releaseSidecar(filename, text, check);
-    }
+    allowCommandPersistence();
+    for (const { filename, text } of this.sidecars) this.releaseSidecar(filename, text, check);
   }
 
   private releaseSidecar(filename: string, text: string, check: () => void): void {
@@ -630,9 +627,9 @@ async function openIndexToRead(projectPath: string): Promise<{ cg: CodeGraph; re
   const shared = sharedCheckout(projectPath);
   if (shared) {
     const { graph, status } = CodeGraph.openShared(shared);
-    const { readFailure, isDegradedSharedRead } = await import('../shared/store');
+    const { readFailure } = await import('../shared/store');
     if (graph) {
-      if (!isDegradedSharedRead(status)) allowCommandPersistence();
+      allowCommandPersistence();
       return { cg: graph, reply: new GraphReply({ checkout: shared, generation: status.generation, status }) };
     }
     throw readFailure(status, shared);
@@ -1062,10 +1059,11 @@ async function runInit(
       return;
     }
 
-    shared = sharedCheckout(projectPath, 'always');
+    shared = options.force ? findSharedCheckout(projectPath, { refresh: true, checkUnlistedOverlay: true, rebuildLegacy: true })
+      : sharedCheckout(projectPath, 'always');
     if (shared) {
       const { initShared } = await import('../shared/init');
-      const generation = initShared(shared, options);
+      const generation = initShared(shared, { ...options, rebuildLegacy: options.force });
       await releaseSharedMessage(shared, generation, `Ready on shared base ${generation}`);
       clack.outro('');
       return;
@@ -3795,7 +3793,7 @@ program
         const checkout = sharedCheckout(process.cwd());
         if (checkout) {
           const { withUnlistedOverlay } = await import('../shared/store');
-          withUnlistedOverlay(checkout.root, allowCommandPersistence);
+          withUnlistedOverlay(checkout, allowCommandPersistence);
         } else {
           allowCommandPersistence();
         }

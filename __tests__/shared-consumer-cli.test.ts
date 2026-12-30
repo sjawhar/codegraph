@@ -20,7 +20,8 @@ function hash(text: string): string {
 }
 
 function ownerOf(index: string): string {
-  return hash(fs.readFileSync(path.join(index, '.shared-overlay-owner'), 'utf8'));
+  const record = fs.readFileSync(path.join(index, '.shared-overlay-owner'), 'utf8');
+  return record.startsWith('v5 ') ? JSON.parse(record.slice(3)).id : hash(record);
 }
 
 function readyRegistration(index: string, repoDir: string): string {
@@ -71,7 +72,10 @@ const killOnOverlay = process.env.FIXTURE_KILL_ON_OVERLAY_RENAME;
 const failRegistration = process.env.FIXTURE_FAIL_ON_REGISTRATION_RENAME;
 const failRollback = process.env.FIXTURE_FAIL_ROLLBACK_REGISTRATION;
 const failFsync = process.env.FIXTURE_FAIL_FSYNC_AFTER_RECORD_RENAME;
-if (killOnOverlay || failRegistration || failRollback || failFsync) {
+const failOverlayFsync = process.env.FIXTURE_FAIL_FSYNC_AFTER_OVERLAY_RENAME;
+const killBeforeOverlay = process.env.FIXTURE_KILL_BEFORE_OVERLAY_RENAME;
+const failRefusalRestore = process.env.FIXTURE_FAIL_REFUSAL_RESTORE;
+if (killOnOverlay || failRegistration || failRollback || failFsync || failOverlayFsync || killBeforeOverlay || failRefusalRestore) {
   const fs = require('node:fs');
   const rename = fs.renameSync;
   const fsync = fs.fsyncSync;
@@ -98,11 +102,13 @@ if (killOnOverlay || failRegistration || failRollback || failFsync) {
       published = true;
       throw new Error('fixture publication failed after registration rename');
     }
-    if (failRollback && from.endsWith('/previous.db.refusal')) {
+    if ((failRollback || failRefusalRestore) && from.endsWith('/previous.db.refusal')) {
       throw new Error('fixture refusal marker restore failed');
     }
+    if (killBeforeOverlay && to.endsWith('/' + killBeforeOverlay) && from.endsWith('/overlay.db')) process.kill(process.pid, 'SIGKILL');
     rename(from, to);
     if (to === failFsync && !fsyncFailed) fsyncPending = true;
+    if (failOverlayFsync && to.endsWith('/' + failOverlayFsync) && from.endsWith('/overlay.db')) fsyncPending = true;
     if (killOnOverlay) {
       const path = require('node:path');
       const canonical = file => path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file));
@@ -199,6 +205,83 @@ if (process.env.FIXTURE_LATE_SHARED_OPEN) {
     } finally {
       fs.writeFileSync(config, unlisted);
     }
+  };
+}
+if (process.env.FIXTURE_EXCHANGE_OVERLAY_DIRECTORY) {
+  const fs = require('node:fs');
+  const directory = process.env.FIXTURE_EXCHANGE_OVERLAY_DIRECTORY;
+  const { CodeGraph } = require(${JSON.stringify(path.resolve(scorer, '../index.js'))});
+  const search = CodeGraph.prototype.searchNodes;
+  CodeGraph.prototype.searchNodes = function (...args) {
+    const result = search.apply(this, args);
+    fs.renameSync(directory, directory + '-original');
+    fs.cpSync(directory + '-original', directory, { recursive: true });
+    return result;
+  };
+}
+if (process.env.FIXTURE_EXCHANGE_BEFORE_SIBLING_OPEN) {
+  const fs = require('node:fs');
+  const { checkout, sibling, copy } = JSON.parse(process.env.FIXTURE_EXCHANGE_BEFORE_SIBLING_OPEN);
+  const open = fs.openSync;
+  fs.openSync = (name, ...options) => {
+    if (name === sibling) {
+      fs.openSync = open;
+      fs.renameSync(checkout, checkout + '-original');
+      fs.renameSync(copy, checkout);
+    }
+    return open(name, ...options);
+  };
+}
+if (process.env.FIXTURE_EXCHANGE_BEFORE_UNREGISTER) {
+  const fs = require('node:fs');
+  const { spawnSync } = require('node:child_process');
+  const { index, overlay, backup, registrationLock, evidence } = JSON.parse(process.env.FIXTURE_EXCHANGE_BEFORE_UNREGISTER);
+  const sync = fs.fsyncSync;
+  fs.fsyncSync = fd => {
+    sync(fd);
+    if (fs.readlinkSync('/proc/self/fd/' + fd) !== index || fs.existsSync(overlay)) return;
+    fs.fsyncSync = sync;
+    fs.renameSync(index, index + '-original');
+    fs.renameSync(backup, index);
+    const lock = spawnSync('flock', ['-xn', registrationLock, 'true'], { encoding: 'utf8', timeout: 8000 });
+    let contender;
+    if (lock.status === 0) {
+      // Without the common receipt lock a second holder can open and refresh
+      // the same registration before the first holder resumes its uninit.
+      const args = ${JSON.stringify([...WASM_RUNTIME_FLAGS, cli, 'query', 'sharedConsumerFixture', '--json'])};
+      contender = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 20_000 });
+    }
+    fs.writeFileSync(evidence, JSON.stringify({ lock: lock.status, contender }));
+  };
+}
+if (process.env.FIXTURE_REGISTER_BEFORE_PUBLICATION) {
+  const fs = require('node:fs');
+  const { spawnSync } = require('node:child_process');
+  const { checkout, evidence } = JSON.parse(process.env.FIXTURE_REGISTER_BEFORE_PUBLICATION);
+  const mkdtemp = fs.mkdtempSync;
+  fs.mkdtempSync = (prefix, ...options) => {
+    if (prefix.endsWith('/.overlay-')) {
+      fs.mkdtempSync = mkdtemp;
+      const args = ${JSON.stringify([...WASM_RUNTIME_FLAGS, cli, 'query', 'sharedConsumerFixture', '--json'])};
+      const result = spawnSync(process.execPath, args, {
+        cwd: checkout, env: { ...process.env, CODEGRAPH_DIR: '.codegraph' }, encoding: 'utf8', timeout: 20_000,
+      });
+      fs.writeFileSync(evidence, JSON.stringify(result));
+    }
+    return mkdtemp(prefix, ...options);
+  };
+}
+if (process.env.FIXTURE_RECORD_UNLINK) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { overlay, evidence } = JSON.parse(process.env.FIXTURE_RECORD_UNLINK);
+  const unlink = fs.unlinkSync;
+  fs.unlinkSync = file => {
+    if (path.basename(file) !== path.basename(overlay) ||
+        path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)) !== overlay) return unlink(file);
+    const { dev, ino } = fs.lstatSync(file, { bigint: true });
+    unlink(file);
+    fs.writeFileSync(evidence, JSON.stringify({ dev: String(dev), ino: String(ino) }));
   };
 }
 `);
@@ -299,6 +382,24 @@ function prepared(f: Fixture, generationCount = 1, settings?: NodeJS.ProcessEnv)
   fs.writeFileSync(newest, `${generations.at(-1)}\n`);
   const overlay = path.join(f.index, `overlay-${engine}.db`);
   return { engine, store, repoDir, generations, newest, overlay };
+}
+
+function legacyOverlay(f: Fixture, settings?: NodeJS.ProcessEnv) {
+  const base = prepared(f, 1, settings);
+  f.success(['init', '--yes'], settings);
+  const gitDir = path.join(f.source, '.git');
+  const checkoutId = fs.readFileSync(path.join(gitDir, '.codegraph-shared-id'), 'utf8');
+  const record = `v3 ${hash(`${checkoutId}:${hash(gitDir)}`)} ${'1'.repeat(64)} ${'2'.repeat(64)} ${absent}\n`;
+  const owner = path.join(f.index, '.shared-overlay-owner');
+  const { db } = createDatabase(base.overlay);
+  try {
+    db.prepare("UPDATE project_metadata SET value = ? WHERE key = 'shared_overlay_owner'").run(hash(record));
+  } finally {
+    db.close();
+  }
+  fs.writeFileSync(owner, record);
+  for (const directory of [f.source, f.index]) fs.unlinkSync(path.join(directory, '.codegraph-directory-id'));
+  return { ...base, owner, record };
 }
 
 function prepareRegistration(checkoutRoot: string, registration: string, generation: string, engine: string): string {
@@ -469,10 +570,637 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
       mode: 'shared', repo, store, engine, generation: first, differences: 0, state: 'ready', indexPath: f.index,
     });
     const saved = JSON.parse(fs.readFileSync(registration, 'utf8'));
-    expect(saved).toEqual({ checkout: fs.realpathSync(f.source), generation: first, engine, lastCommand: expect.any(Number) });
+    expect(saved).toEqual({
+      checkout: fs.realpathSync(f.source), directory: f.index, generation: first, engine, lastCommand: expect.any(Number),
+    });
     jsonFile(registration, { ...saved, lastCommand: 1 });
     expect(f.success(['files'])).toContain('main.ts');
     expect(JSON.parse(fs.readFileSync(registration, 'utf8')).lastCommand).toBeGreaterThan(1);
+  }, 60_000);
+
+  test('binds a shared overlay to the original directory even when a copy carries its token', () => {
+    const f = fixture();
+    const { overlay, repoDir } = prepared(f);
+    f.success(['init', '--yes']);
+    const tokenName = '.codegraph-directory-id';
+    const checkoutToken = fs.readFileSync(path.join(f.source, tokenName), 'utf8');
+    const indexToken = fs.readFileSync(path.join(f.index, tokenName), 'utf8');
+    expect(checkoutToken).toMatch(/^[0-9a-f]{32}$/);
+    expect(indexToken).toMatch(/^[0-9a-f]{32}$/);
+    expect(checkoutToken).not.toBe(indexToken);
+    expect(execFileSync('git', ['-C', f.source, 'status', '--porcelain'], { encoding: 'utf8' })).toBe('');
+    const args = ['query', 'sharedConsumerFixture', '--json'];
+    expect(f.success(args)).toContain('sharedConsumerFixture');
+
+    const registration = readyRegistration(f.index, repoDir);
+    const receipts = [overlay, registration, path.join(f.index, '.shared-overlay-owner')];
+    const before = receipts.map(name => fs.readFileSync(name));
+    const copy = path.join(f.root, 'checkout-copy');
+    execFileSync('cp', ['-a', f.source, copy]);
+    expect(fs.statSync(copy).ino).not.toBe(fs.statSync(f.source).ino);
+    expect(fs.readFileSync(path.join(copy, tokenName), 'utf8')).toBe(checkoutToken);
+    for (const command of [args, ['init', '--yes', '--force'], ['sync'], ['uninit', '--force']]) {
+      const refused = f.run(command, {}, copy);
+      expect(refused.status, refused.stderr + refused.stdout).toBe(1);
+      expect(refused.stderr).toContain('checkout ownership is unknown');
+      expect(refused.stderr).toContain(JSON.stringify(f.source));
+      expect(refused.stderr).toContain(JSON.stringify(copy));
+    }
+    expect(receipts.map(name => fs.readFileSync(name))).toEqual(before);
+    expect(f.success(args)).toContain('sharedConsumerFixture');
+  }, 60_000);
+
+  test.each(['diagnostic recovery', 'missing owner marker'])('a new owner replaces copied tokens after %s', recovery => {
+    const f = fixture();
+    const { overlay, repoDir } = prepared(f);
+    f.success(['init', '--yes']);
+    const token = '.codegraph-directory-id';
+    const registration = readyRegistration(f.index, repoDir);
+    const originals = [path.join(f.source, token), path.join(f.index, token), overlay,
+      registration, path.join(f.index, '.shared-overlay-owner')];
+    const before = originals.map(name => fs.readFileSync(name));
+    const copiedTokens = before.slice(0, 2).map(value => value.toString('utf8'));
+    const copy = path.join(f.root, 'copy');
+    execFileSync('cp', ['-a', f.source, copy]);
+    const args = ['init', '--yes', '--force'];
+    if (recovery === 'diagnostic recovery') {
+      const query = f.run(['query', 'sharedConsumerFixture', '--json'], {}, copy);
+      const force = f.run(args, {}, copy);
+      expect(query.status).toBe(1);
+      expect(force.status).toBe(1);
+      const commands = (stderr: string) => stderr.split('\n').filter(line => line.startsWith('  ')).map(line => line.trim());
+      const steps = commands(force.stderr);
+      expect(steps).toHaveLength(4);
+      expect(commands(query.stderr)).toEqual(steps);
+      fs.writeFileSync(path.join(f.root, 'bin', 'codegraph'), '#!/bin/sh\n' +
+        'exec "$FIXTURE_NODE" ' + WASM_RUNTIME_FLAGS.join(' ') + ' --require "$FIXTURE_PRELOAD" "$FIXTURE_CLI" "$@"\n', { mode: 0o700 });
+      execFileSync('sh', ['-ec', steps.join('\n')], {
+        cwd: copy,
+        env: { ...f.env, FIXTURE_NODE: process.execPath, FIXTURE_PRELOAD: f.preload, FIXTURE_CLI: cli },
+      });
+      const saved = fs.readdirSync(f.root).find(name => name.startsWith('codegraph-copy.'));
+      expect(saved).toBeDefined();
+      expect(fs.readFileSync(path.join(f.root, saved!, '.codegraph', token), 'utf8')).toBe(copiedTokens[1]);
+    } else {
+      fs.unlinkSync(path.join(copy, '.codegraph', '.shared-overlay-owner'));
+      const init = f.run(args, {}, copy);
+      expect(init.status, init.stderr).toBe(0);
+    }
+    const fresh = [copy, path.join(copy, '.codegraph')].map(directory => fs.readFileSync(path.join(directory, token), 'utf8'));
+    expect(fresh[0]).not.toBe(fresh[1]);
+    for (const value of fresh) {
+      expect(value).toMatch(/^[0-9a-f]{32}$/);
+      expect(copiedTokens, 'the new owner inherited a directory token').not.toContain(value);
+    }
+    expect(originals.map(name => fs.readFileSync(name))).toEqual(before);
+    expect(f.run(['query', 'sharedConsumerFixture', '--json'], {}, copy).stdout).toContain('sharedConsumerFixture');
+  }, 60_000);
+
+  test.each([false, true])('keeps the checkout token when another index directory gets a new owner (moved=%s)', moved => {
+    const f = fixture();
+    prepared(f);
+    f.success(['init', '--yes']);
+    const token = '.codegraph-directory-id';
+    const checkoutToken = fs.readFileSync(path.join(f.source, token), 'utf8');
+    const indexToken = fs.readFileSync(path.join(f.index, token), 'utf8');
+    const alternate = '.codegraph-alt';
+    const checkout = moved ? path.join(f.root, 'relocated-before-init') : f.source;
+    if (moved) fs.renameSync(f.source, checkout);
+    const directory = path.join(checkout, alternate);
+    const init = f.run(['init', '--yes'], { CODEGRAPH_DIR: alternate }, checkout);
+    expect(init.status, init.stderr).toBe(0);
+    expect(fs.readFileSync(path.join(checkout, token), 'utf8'), 'initializing a sibling index rotated the live checkout token').toBe(checkoutToken);
+    const first = path.join(checkout, '.codegraph');
+    if (moved) {
+      expect(init.stderr).toContain(JSON.stringify(f.source));
+      expect(init.stderr).toContain(JSON.stringify(checkout));
+      const owner = fs.readFileSync(path.join(first, '.shared-overlay-owner'), 'utf8');
+      expect(JSON.parse(owner.slice(3)).checkout.path).toBe(checkout);
+    }
+    const fresh = fs.readFileSync(path.join(directory, token), 'utf8');
+    expect(fresh).toMatch(/^[0-9a-f]{32}$/);
+    expect([checkoutToken, indexToken]).not.toContain(fresh);
+    expect(fs.readFileSync(path.join(first, token), 'utf8')).toBe(indexToken);
+    const status = f.run(['status', '--json'], {}, checkout);
+    expect(status.status, status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout).state).toBe('ready');
+    const sync = f.run(['sync'], {}, checkout);
+    expect(sync.status, sync.stderr).toBe(0);
+    const secondary = f.run(['status', '--json'], { CODEGRAPH_DIR: alternate }, checkout);
+    expect(secondary.status, secondary.stderr).toBe(0);
+    expect(JSON.parse(secondary.stdout).state).toBe('ready');
+  }, 60_000);
+
+  test.each([
+    { held: 'exclusive', moved: false, status: 1 },
+    { held: 'shared', moved: true, status: 1 },
+    { held: 'shared', moved: false, status: 0 },
+  ] as const)('takes a sibling lock without waiting (held=$held, moved=$moved)', ({ held, moved, status }) => {
+    const f = fixture();
+    prepared(f);
+    f.success(['init', '--yes']);
+    const checkout = moved ? path.join(f.root, 'relocated-before-init') : f.source;
+    if (moved) fs.renameSync(f.source, checkout);
+    const index = path.join(checkout, '.codegraph');
+    const filename = path.join(index, 'shared-init.lock');
+    const owner = path.join(index, '.shared-overlay-owner');
+    const token = path.join(checkout, '.codegraph-directory-id');
+    const oldOwner = fs.readFileSync(owner);
+    const oldToken = fs.readFileSync(token);
+    const fd = fs.openSync(filename, 'r+');
+    try {
+      const lock = spawnSync('flock', [held === 'exclusive' ? '-xn' : '-sn', '3'], { stdio: ['ignore', 'pipe', 'pipe', fd] });
+      expect(lock.status, lock.stderr.toString()).toBe(0);
+      expect(spawnSync('flock', ['-xn', filename, 'true']).status).toBe(1);
+      const init = spawnSync(process.execPath, cliArgs(f.preload, ['init', '--yes']), {
+        cwd: checkout, env: { ...f.env, CODEGRAPH_DIR: '.codegraph-alt' }, encoding: 'utf8', timeout: 10_000,
+      });
+      expect(init.status, init.error?.message ?? init.stderr).toBe(status);
+      if (status === 1) {
+        expect(init.stderr).toContain(`Could not lock sibling overlay at ${index}`);
+        expect(init.stderr).toContain('another command holds the lock');
+      }
+      expect(fs.readFileSync(owner)).toEqual(oldOwner);
+      expect(fs.readFileSync(token)).toEqual(oldToken);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (status === 1) {
+      const retry = f.run(['init', '--yes'], { CODEGRAPH_DIR: '.codegraph-alt' }, checkout);
+      expect(retry.status, retry.stderr).toBe(0);
+    }
+  }, 60_000);
+
+  test('refuses to refresh a sibling in a replacement checkout', () => {
+    const f = fixture();
+    const { repoDir } = prepared(f);
+    f.success(['init', '--yes']);
+    const owner = path.join(f.index, '.shared-overlay-owner');
+    const registration = readyRegistration(f.index, repoDir);
+    const oldOwner = fs.readFileSync(owner);
+    const oldRegistration = fs.readFileSync(registration);
+    const copy = path.join(f.root, 'replacement-checkout');
+    execFileSync('cp', ['-a', f.source, copy]);
+    const init = f.run(['init', '--yes'], {
+      CODEGRAPH_DIR: '.codegraph-alt',
+      FIXTURE_EXCHANGE_BEFORE_SIBLING_OPEN: JSON.stringify({ checkout: f.source, sibling: f.index, copy }),
+    });
+    expect(fs.existsSync(`${f.source}-original`)).toBe(true);
+    expect(init.status, init.stderr).toBe(1);
+    expect(init.stderr).toContain(f.source);
+    expect(fs.readFileSync(owner), 'the displaced initializer rewrote the replacement owner').toEqual(oldOwner);
+    expect(fs.readFileSync(registration)).toEqual(oldRegistration);
+  }, 60_000);
+
+  test('refuses a second index on a live copy of the original checkout', () => {
+    const f = fixture();
+    const { overlay, repoDir } = prepared(f);
+    f.success(['init', '--yes']);
+    const token = '.codegraph-directory-id';
+    const registration = readyRegistration(f.index, repoDir);
+    const files = [overlay, registration, path.join(f.index, '.shared-overlay-owner'),
+      path.join(f.source, token), path.join(f.index, token)];
+    const before = files.map(name => fs.readFileSync(name));
+    const copy = path.join(f.root, 'copied-checkout');
+    execFileSync('cp', ['-a', f.source, copy]);
+    const result = f.run(['init', '--yes'], { CODEGRAPH_DIR: '.codegraph-alt' }, copy);
+    expect(result.status, 'a live copy acquired a second index').toBe(1);
+    expect(result.stderr).toContain(JSON.stringify(f.source));
+    expect(result.stderr).toContain(JSON.stringify(copy));
+    expect(fs.readFileSync(path.join(copy, token))).toEqual(before[3]);
+    expect(files.map(name => fs.readFileSync(name))).toEqual(before);
+  }, 60_000);
+
+  test('a new sibling refuses when another checkout registers the root token during staging', () => {
+    const f = fixture();
+    const { overlay, repoDir } = prepared(f);
+    f.success(['init', '--yes']);
+    const registration = readyRegistration(f.index, repoDir);
+    const backup = path.join(f.root, 'backup');
+    const contender = path.join(f.root, 'contender');
+    execFileSync('cp', ['-a', f.source, backup]);
+    fs.renameSync(f.source, contender);
+    const query = ['query', 'sharedConsumerFixture', '--json'];
+    expect(f.run(query, {}, contender).stdout).toContain('sharedConsumerFixture');
+    fs.unlinkSync(registration);
+    fs.renameSync(backup, f.source);
+    const originalDb = fs.readFileSync(overlay);
+    const evidence = path.join(f.root, 'contender-query');
+    const result = f.run(['init', '--yes'], {
+      CODEGRAPH_DIR: '.codegraph-alt',
+      FIXTURE_REGISTER_BEFORE_PUBLICATION: JSON.stringify({ checkout: contender, evidence }),
+    });
+    const registered = JSON.parse(fs.readFileSync(evidence, 'utf8'));
+    expect(registered.status, registered.stderr).toBe(0);
+    expect(registered.stdout).toContain('sharedConsumerFixture');
+    expect(result.status, 'a new sibling published after a conflicting checkout registered').toBe(1);
+    expect(result.stderr).toContain(JSON.stringify(contender));
+    expect(result.stderr).toContain(JSON.stringify(f.source));
+    expect(fs.existsSync(path.join(f.source, '.codegraph-alt', path.basename(overlay)))).toBe(false);
+    expect(fs.readFileSync(overlay)).toEqual(originalDb);
+    expect(JSON.parse(fs.readFileSync(registration, 'utf8')).checkout).toBe(contender);
+  }, 60_000);
+
+  test('accepts a copied checkout as relocated once the original pathname is gone', () => {
+    const f = fixture();
+    const { repoDir } = prepared(f);
+    f.success(['init', '--yes']);
+    const args = ['query', 'sharedConsumerFixture', '--json'];
+    const ordinary = f.success(args);
+    const token = fs.readFileSync(path.join(f.index, '.codegraph-directory-id'), 'utf8');
+    const registration = readyRegistration(f.index, repoDir);
+    const oldOwnerRecord = fs.readFileSync(path.join(f.index, '.shared-overlay-owner'));
+    const copy = path.join(f.root, 'relocated-checkout');
+    execFileSync('cp', ['-a', f.source, copy]);
+    fs.rmSync(f.source, { recursive: true });
+    const relocated = f.run(args, {}, copy);
+    expect(relocated.status, relocated.stderr).toBe(0);
+    expect(relocated.stdout).toBe(ordinary);
+    expect(relocated.stderr).toContain(JSON.stringify(f.source));
+    expect(relocated.stderr).toContain(JSON.stringify(copy));
+    expect(JSON.parse(fs.readFileSync(registration, 'utf8')).checkout).toBe(copy);
+    const index = path.join(copy, '.codegraph');
+    expect(fs.readFileSync(path.join(index, '.codegraph-directory-id'), 'utf8')).toBe(token);
+    const record = fs.readFileSync(path.join(index, '.shared-overlay-owner'), 'utf8');
+    const { dev, ino } = fs.statSync(index, { bigint: true });
+    expect(JSON.parse(record.slice(3))).toMatchObject({
+      checkout: { path: copy },
+      index: { path: index, token, device: String(dev), inode: String(ino) },
+    });
+
+    // Restoring an older copy cannot hide the current binding recorded in the store.
+    execFileSync('cp', ['-a', copy, f.source]);
+    fs.writeFileSync(path.join(f.index, '.shared-overlay-owner'), oldOwnerRecord);
+    const restored = f.run(args);
+    expect(restored).toMatchObject({ status: 1, stdout: '' });
+    expect(restored.stderr).toContain(JSON.stringify(copy));
+    expect(restored.stderr).toContain(JSON.stringify(f.source));
+    expect(JSON.parse(fs.readFileSync(registration, 'utf8')).checkout).toBe(copy);
+  }, 60_000);
+
+  test.runIf(process.getuid?.() !== 0).each(['foreign owned', 'searchable only'])(
+    'accepts relocation when the old path is %s and has no token', replacement => {
+    const f = fixture();
+    prepared(f);
+    f.success(['init', '--yes']);
+    const copy = path.join(f.root, 'relocated');
+    fs.renameSync(f.source, copy);
+    let result: ReturnType<typeof f.run>;
+    if (replacement === 'foreign owned') {
+      expect(fs.statSync('/usr/share').uid).not.toBe(process.getuid?.());
+      expect(fs.existsSync('/usr/share/.codegraph-directory-id')).toBe(false);
+      fs.symlinkSync('/usr/share', f.source, 'dir');
+      result = f.run(['query', 'sharedConsumerFixture', '--json'], {}, copy);
+    } else {
+      fs.mkdirSync(f.source, { mode: 0o111 });
+      try {
+        expect(() => fs.readdirSync(f.source)).toThrow(/EACCES/);
+        result = f.run(['query', 'sharedConsumerFixture', '--json'], {}, copy);
+      } finally {
+        fs.chmodSync(f.source, 0o700);
+      }
+    }
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('sharedConsumerFixture');
+    expect(result.stderr).toContain(JSON.stringify(f.source));
+    expect(result.stderr).toContain(JSON.stringify(copy));
+  }, 60_000);
+
+  test('unlisted uninit refuses a restored copy whose current registration names another checkout', () => {
+    const f = fixture();
+    f.success(['init', '--yes'], { CODEGRAPH_SHARED_CONFIG: '' });
+    const { store, repoDir, overlay } = prepared(f);
+    f.success(['init', '--yes']);
+    const registration = readyRegistration(f.index, repoDir);
+    const backup = path.join(f.root, 'backup');
+    const copy = path.join(f.root, 'relocated');
+    execFileSync('cp', ['-a', f.source, backup]);
+    fs.renameSync(f.source, copy);
+    const live = f.run(['query', 'sharedConsumerFixture', '--json'], {}, copy);
+    expect(live.status, live.stderr).toBe(0);
+    fs.renameSync(backup, f.source);
+    const legacy = path.join(f.index, 'codegraph.db');
+    const files = [overlay, legacy, registration];
+    const before = files.map(name => fs.readFileSync(name));
+    jsonFile(f.shared, f.listed(store, 5, false));
+    jsonFile(f.latest, f.listed(store, 6, false));
+    const result = f.run(['uninit', '--force']);
+    expect(result.status, 'unlisted uninit removed the restored copy').toBe(1);
+    expect(result.stderr).toContain(JSON.stringify(copy));
+    expect(result.stderr).toContain(JSON.stringify(f.source));
+    expect(files.map(name => fs.readFileSync(name))).toEqual(before);
+    git(f.source, 'remote', 'remove', 'origin');
+    const unknown = f.run(['uninit', '--force']);
+    expect(unknown.status, unknown.stderr).toBe(1);
+    expect(unknown.stderr).toContain('checkout ownership is unknown');
+    expect(files.map(name => fs.readFileSync(name))).toEqual(before);
+  }, 60_000);
+
+  test('refuses an index directory replaced while the query holds it open', () => {
+    const f = fixture();
+    const { overlay } = prepared(f);
+    f.success(['init', '--yes']);
+    const args = ['query', 'sharedConsumerFixture', '--json'];
+    expect(f.success(args)).toContain('sharedConsumerFixture');
+    const before = fs.readFileSync(overlay);
+    const result = f.run(args, { FIXTURE_EXCHANGE_OVERLAY_DIRECTORY: f.index });
+    const original = `${f.index}-original`;
+    expect(fs.statSync(f.index).ino).not.toBe(fs.statSync(original).ino);
+    expect(result).toMatchObject({ status: 1, stdout: '' });
+    expect(result.stderr).toContain('the resolved data directory changed while opening the overlay');
+    expect(fs.readFileSync(overlay)).toEqual(before);
+    expect(fs.readFileSync(path.join(original, path.basename(overlay)))).toEqual(before);
+  }, 60_000);
+
+  test('a displaced uninit cannot remove the replacement overlay registration', () => {
+    const f = fixture();
+    const { repoDir, overlay } = prepared(f);
+    f.success(['init', '--yes']);
+    const registration = readyRegistration(f.index, repoDir);
+    const backup = path.join(f.root, 'replacement-index');
+    const evidence = path.join(f.root, 'registration-contender');
+    fs.cpSync(f.index, backup, { recursive: true });
+    const result = f.run(['uninit', '--force'], { FIXTURE_EXCHANGE_BEFORE_UNREGISTER: JSON.stringify({
+      index: f.index, overlay, backup, evidence, registrationLock: path.join(repoDir, 'overlay-registration.lock'),
+    }) });
+    const observed = JSON.parse(fs.readFileSync(evidence, 'utf8'));
+    if (observed.contender) expect(observed.contender.stdout, observed.contender.stderr).toContain('sharedConsumerFixture');
+    expect(fs.existsSync(registration), 'the displaced holder removed the replacement registration').toBe(true);
+    expect(observed.lock).toBe(1);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('the resolved data directory changed while opening the overlay');
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
+  }, 60_000);
+
+  test('forced init cannot publish over a newly registered copy with the same tokens', () => {
+    const f = fixture();
+    const { repoDir, overlay } = prepared(f);
+    f.success(['init', '--yes']);
+    const registration = readyRegistration(f.index, repoDir);
+    const publisher = path.join(f.root, 'publisher');
+    const contender = path.join(f.root, 'contender');
+    const evidence = path.join(f.root, 'contender-query');
+    for (const checkout of [publisher, contender]) execFileSync('cp', ['-a', f.source, checkout]);
+    fs.rmSync(f.source, { recursive: true });
+    // A previous process could have stopped after the overlay swap, before registration.
+    fs.unlinkSync(registration);
+    const publisherDb = path.join(publisher, '.codegraph', path.basename(overlay));
+    const originalInode = fs.statSync(publisherDb, { bigint: true }).ino;
+    const result = f.run(['init', '--yes', '--force'], {
+      FIXTURE_REGISTER_BEFORE_PUBLICATION: JSON.stringify({ checkout: contender, evidence }),
+    }, publisher);
+    const query = JSON.parse(fs.readFileSync(evidence, 'utf8'));
+    expect(query.status, query.stderr).toBe(0);
+    expect(query.stdout).toContain('sharedConsumerFixture');
+    expect(JSON.parse(fs.readFileSync(registration, 'utf8')).checkout, 'forced init replaced the live copy registration').toBe(contender);
+    expect(result.status).toBe(1);
+    expect(result.stdout).not.toContain('Initialized shared index');
+    expect(result.stderr).toContain(JSON.stringify(contender));
+    expect(result.stderr).toContain(JSON.stringify(publisher));
+    expect(fs.statSync(publisherDb, { bigint: true }).ino).toBe(originalInode);
+  }, 60_000);
+
+  test('refuses a bound overlay when its directory token is missing, malformed, or a symlink', () => {
+    const f = fixture();
+    prepared(f);
+    f.success(['init', '--yes']);
+    const token = path.join(f.index, '.codegraph-directory-id');
+    const saved = fs.readFileSync(token, 'utf8');
+    const args = ['query', 'sharedConsumerFixture', '--json'];
+    const live = f.success(args);
+    expect(live).toContain('sharedConsumerFixture');
+    fs.unlinkSync(token);
+    const cases = ['missing', 'malformed', 'symlink'];
+    if (process.getuid?.() !== 0) cases.push('unreadable');
+    for (const kind of cases) {
+      if (kind === 'malformed') fs.writeFileSync(token, 'not a token', { mode: 0o600 });
+      if (kind === 'symlink') {
+        const outside = path.join(f.root, 'token-copy');
+        fs.writeFileSync(outside, saved, { mode: 0o600 });
+        fs.symlinkSync(outside, token);
+      }
+      if (kind === 'unreadable') fs.writeFileSync(token, saved, { mode: 0 });
+      const refused = f.run(args);
+      expect(refused, kind).toMatchObject({ status: 1, stdout: '' });
+      expect(refused.stderr, kind).toContain('checkout ownership is unknown');
+      if (kind !== 'missing') fs.unlinkSync(token);
+    }
+    fs.writeFileSync(token, saved, { mode: 0o600 });
+    expect(f.success(args)).toBe(live);
+  }, 60_000);
+
+  test('does not treat a token with a missing overlay lock as an empty index directory', () => {
+    const f = fixture();
+    prepared(f);
+    const token = '.codegraph-directory-id';
+    fs.mkdirSync(f.index, { recursive: true });
+    fs.writeFileSync(path.join(f.index, token), '1'.repeat(32), { mode: 0o600 });
+    const result = f.run(['init', '--yes', '--force']);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('checkout ownership is unknown');
+    expect(fs.readdirSync(f.index)).toEqual([token]);
+  }, 60_000);
+
+  test('migrates a local v3 overlay only through forced init on a listed checkout', () => {
+    const f = fixture();
+    const { overlay, owner, record, store } = legacyOverlay(f);
+    const oldDatabase = fs.readFileSync(overlay);
+    for (const args of [['query', 'sharedConsumerFixture', '--json'], ['index', '--force'], ['init', '--yes']]) {
+      const result = f.run(args);
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).toContain('checkout ownership is unknown');
+    }
+    jsonFile(f.shared, f.listed(store, 4, false));
+    jsonFile(f.latest, f.listed(store, 5, false));
+    expect(f.run(['init', '--yes', '--force']).status).toBe(1);
+    expect(f.log()).toEqual(['sources']);
+    expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(false);
+    expect(fs.readFileSync(owner, 'utf8')).toBe(record);
+    expect(fs.readFileSync(overlay)).toEqual(oldDatabase);
+    jsonFile(f.latest, f.listed(store, 6));
+    f.success(['init', '--yes', '--force']);
+    expect(f.log()).toEqual(['sources', 'sources']);
+    expect(fs.readFileSync(owner, 'utf8')).toMatch(/^v5 /);
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
+  }, 60_000);
+
+  test('migrates an authenticated v3 overlay from an earlier engine without deleting it', () => {
+    const f = fixture();
+    const previous = legacyOverlay(f, { CODEGRAPH_PARSE_TIMEOUT_MS: '12345' });
+    const next = prepared(f);
+    expect(next.overlay).not.toBe(previous.overlay);
+    const oldDatabase = fs.readFileSync(previous.overlay);
+    jsonFile(f.shared, f.listed(next.store, 4, false));
+    jsonFile(f.latest, f.listed(next.store, 5));
+    f.success(['init', '--force', '--yes']);
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
+    expect(fs.readFileSync(previous.overlay)).toEqual(oldDatabase);
+  }, 60_000);
+
+  test.each([false, true])('refreshes a stale source list for a local token left by failed initialization (staged=%s)', staged => {
+    const f = fixture();
+    const { store } = prepared(f);
+    fs.mkdirSync(f.index);
+    expect(f.run(['init', '--yes', '--base', absent]).status).toBe(1);
+    const token = path.join(f.index, '.codegraph-directory-id');
+    expect(fs.existsSync(token)).toBe(true);
+    const residue = `${token}.${fs.readFileSync(token, 'utf8')}.tmp`;
+    if (staged) fs.linkSync(token, residue);
+    expect(fs.existsSync(path.join(f.index, '.shared-overlay-owner'))).toBe(false);
+    jsonFile(f.shared, f.listed(store, 4, false));
+    jsonFile(f.latest, f.listed(store, 5));
+    f.success(['init', '--force', '--yes']);
+    expect(fs.existsSync(residue)).toBe(false);
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
+  }, 60_000);
+
+  test('refuses to replace a copied v3 overlay in another checkout', () => {
+    const f = fixture();
+    const { overlay, record } = legacyOverlay(f);
+    const copy = path.join(f.root, 'copy');
+    git(f.root, 'clone', '--quiet', f.source, copy);
+    git(copy, 'remote', 'set-url', 'origin', 'git@github.com:example/shared-consumer.git');
+    const copiedIndex = path.join(copy, '.codegraph');
+    fs.cpSync(f.index, copiedIndex, { recursive: true });
+    // Copying the Git witness does not reproduce the administrative path it binds.
+    fs.copyFileSync(path.join(f.source, '.git/.codegraph-shared-id'), path.join(copy, '.git/.codegraph-shared-id'));
+    const result = f.run(['init', '--yes', '--force'], {}, copy);
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stderr).toContain('checkout ownership is unknown');
+    expect(fs.readFileSync(path.join(copiedIndex, '.shared-overlay-owner'), 'utf8')).toBe(record);
+    expect(fs.readFileSync(path.join(copiedIndex, path.basename(overlay)))).toEqual(fs.readFileSync(overlay));
+    fs.renameSync(path.join(copy, '.git'), path.join(f.root, 'different-git'));
+    fs.writeFileSync(path.join(copy, '.git'), `gitdir: ${path.join(f.source, '.git')}\n`);
+    const sameCommonDirectory = f.run(['init', '--yes', '--force'], {}, copy);
+    expect(sameCommonDirectory.status, sameCommonDirectory.stdout + sameCommonDirectory.stderr).toBe(1);
+    expect(sameCommonDirectory.stderr).toContain('checkout ownership is unknown');
+    expect(fs.readFileSync(path.join(copiedIndex, '.shared-overlay-owner'), 'utf8')).toBe(record);
+  }, 60_000);
+
+  test.runIf(process.env.CODEGRAPH_TEST_BIND_MOUNT === '1')('refuses to migrate a v3 overlay over a real directory bind', () => {
+    const f = fixture();
+    const { overlay, owner, record } = legacyOverlay(f);
+    const otherDirectory = path.join(f.root, 'mounted-data');
+    fs.renameSync(f.index, otherDirectory);
+    fs.mkdirSync(f.index);
+    execFileSync('mount', ['--bind', otherDirectory, f.index], { stdio: 'pipe' });
+    try {
+      expect(fs.statSync(f.index).ino).toBe(fs.statSync(otherDirectory).ino);
+      const saved = fs.readFileSync(overlay);
+      const result = f.run(['init', '--yes', '--force']);
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).toContain('checkout ownership is unknown');
+      expect(fs.readFileSync(owner, 'utf8')).toBe(record);
+      expect(fs.readFileSync(overlay)).toEqual(saved);
+    } finally {
+      execFileSync('umount', [f.index], { stdio: 'pipe' });
+    }
+    fs.rmdirSync(f.index);
+    fs.renameSync(otherDirectory, f.index);
+    f.success(['init', '--yes', '--force']);
+  }, 60_000);
+
+  test.runIf(process.env.CODEGRAPH_TEST_BIND_MOUNT === '1')('retries v3 migration with a bind alias of its locked directory', () => {
+    const f = fixture();
+    legacyOverlay(f);
+    expect(f.run(['init', '--yes', '--force', '--base', absent]).status).toBe(1);
+    expect(fs.existsSync(path.join(f.source, '.codegraph-directory-id'))).toBe(true);
+    const alias = path.join(f.source, '.codegraph-alias');
+    fs.mkdirSync(alias);
+    execFileSync('mount', ['--bind', f.index, alias], { stdio: 'pipe' });
+    try {
+      const index = fs.statSync(f.index, { bigint: true });
+      expect(fs.statSync(alias, { bigint: true })).toMatchObject({ dev: index.dev, ino: index.ino });
+      const retry = spawnSync(process.execPath, cliArgs(f.preload, ['init', '--yes', '--force']), {
+        cwd: f.source, env: f.env, encoding: 'utf8', timeout: 10_000,
+      });
+      expect(retry.status, retry.error?.message ?? retry.stderr).toBe(0);
+      expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
+    } finally {
+      execFileSync('umount', [alias], { stdio: 'pipe' });
+    }
+  }, 60_000);
+
+  function writeLegacyJournal(overlay: string): string[] {
+    const writeJournal = spawnSync(process.execPath, ['-e', `
+const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]);
+db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE journal_witness (value); INSERT INTO journal_witness VALUES ('from WAL');");
+process.exit(0);
+`, overlay], { encoding: 'utf8' });
+    expect(writeJournal.status, writeJournal.stderr).toBe(0);
+    expect(fs.statSync(`${overlay}-wal`).size).toBeGreaterThan(32);
+    return [overlay, `${overlay}-wal`, `${overlay}-shm`];
+  }
+
+  test('restores a v3 overlay and its write-ahead log after failed publication', () => {
+    const f = fixture();
+    const { overlay, owner, record } = legacyOverlay(f);
+    const files = writeLegacyJournal(overlay);
+    const before = files.map(file => fs.readFileSync(file));
+    const result = f.run(['init', '--yes', '--force'], { FIXTURE_FAIL_FSYNC_AFTER_OVERLAY_RENAME: path.basename(overlay) });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('fixture record directory fsync failed after rename');
+    expect(fs.readFileSync(owner, 'utf8')).toBe(record);
+    expect(files.map(file => fs.readFileSync(file))).toEqual(before);
+    f.success(['init', '--yes', '--force']);
+    expect(files.slice(1).every(file => !fs.existsSync(file))).toBe(true);
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
+  }, 60_000);
+
+  test('keeps a v3 overlay unavailable when rollback cannot restore its refusal marker', () => {
+    const f = fixture();
+    const { overlay, owner } = legacyOverlay(f);
+    const marker = `${overlay}.refusal`;
+    fs.writeFileSync(marker, 'previous refusal');
+    const files = writeLegacyJournal(overlay);
+    const original = files.map(name => fs.readFileSync(name));
+    const result = f.run(['init', '--yes', '--force'], {
+      FIXTURE_FAIL_FSYNC_AFTER_OVERLAY_RENAME: path.basename(overlay),
+      FIXTURE_FAIL_REFUSAL_RESTORE: '1',
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('fixture refusal marker restore failed');
+    expect(files.map(name => fs.readFileSync(name))).toEqual(original);
+    expect(fs.readFileSync(owner, 'utf8')).toMatch(/^v5 /);
+    expect(f.run(['query', 'sharedConsumerFixture', '--json'])).toMatchObject({ status: 1, stdout: '' });
+    const stage = fs.readdirSync(f.index).find(name => name.startsWith('.overlay-'));
+    expect(fs.readFileSync(path.join(f.index, stage!, 'previous.db.refusal'), 'utf8')).toBe('previous refusal');
+    f.success(['init', '--yes', '--force']);
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
+  }, 60_000);
+
+  test('keeps committed v3 journal changes when a migration stops before the overlay swap', () => {
+    const f = fixture();
+    const { overlay, store } = legacyOverlay(f);
+    writeLegacyJournal(overlay);
+    const result = f.run(['init', '--yes', '--force'], { FIXTURE_KILL_BEFORE_OVERLAY_RENAME: path.basename(overlay) });
+    expect(result.signal, result.stdout + result.stderr).toBe('SIGKILL');
+    const { db } = createDatabase(overlay, { readOnly: true, immutable: true });
+    try {
+      expect(db.prepare('SELECT value FROM journal_witness').get().value).toBe('from WAL');
+    } finally {
+      db.close();
+    }
+    expect(f.run(['query', 'sharedConsumerFixture', '--json'])).toMatchObject({ status: 1, stdout: '' });
+    expect(f.run(['index', '--force']).status).toBe(1);
+    jsonFile(f.shared, f.listed(store, 4, false));
+    jsonFile(f.latest, f.listed(store, 5));
+    f.success(['init', '--yes', '--force']);
+    expect(f.log()).toEqual(['sources']);
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
+  }, 60_000);
+
+  test('refuses before publishing a root token exposed by Git ignore rules', () => {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.source, '.gitignore'), '!/.codegraph-directory-id\n');
+    git(f.source, 'add', '.gitignore');
+    git(f.source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Expose the token');
+    prepared(f);
+    const result = f.run(['init', '--yes']);
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stderr).toContain(f.source);
+    expect(result.stderr).toContain('Git ignore rules expose the directory identity token');
+    expect(fs.existsSync(path.join(f.source, '.codegraph-directory-id'))).toBe(false);
   }, 60_000);
 
   test('reads and maintains an overlay through a symlinked checkout data directory', () => {
@@ -552,10 +1280,14 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
       expect(fs.lstatSync(movedOverlay, { bigint: true })).toMatchObject({ dev, ino, nlink: 1n });
       expect(JSON.parse(fs.readFileSync(registration, 'utf8'))).toMatchObject({ checkout: moved, generation, engine });
 
-      const removed = f.run(['uninit', '--force'], {}, moved);
+      const evidence = path.join(f.root, 'unlinked-overlay');
+      const removed = f.run(['uninit', '--force'], {
+        FIXTURE_RECORD_UNLINK: JSON.stringify({ overlay: movedOverlay, evidence }),
+      }, moved);
       expect(removed.status, removed.stderr).toBe(0);
       expect(fs.lstatSync(movedOverlay, { throwIfNoEntry: false })).toBeUndefined();
-      expect(fs.fstatSync(fd, { bigint: true }).nlink).toBe(0n);
+      // A previously opened descriptor can report a cached link count on gVisor 9p.
+      expect(JSON.parse(fs.readFileSync(evidence, 'utf8'))).toEqual({ dev: String(dev), ino: String(ino) });
       expect(fs.lstatSync(registration, { throwIfNoEntry: false })).toBeUndefined();
     } finally {
       fs.closeSync(fd);

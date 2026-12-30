@@ -376,15 +376,13 @@ export class DatabaseConnection {
     releaseOverlay?: () => void,
     checkBase?: () => void,
     checkOverlay?: (db: SqliteDatabase) => void,
-    requireSealedOverlay = false,
   ): DatabaseConnection {
     const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared', { verifyEntry: true });
     try {
       checkBase?.();
       ownedEntry(basePath);
       ownedEntry(overlayPath);
-      const options = { readOnly: true, trustedFtsScorer: purpose === 'read',
-        verifyLegacyFile: Boolean(checkOverlay), requireSealedOverlay };
+      const options = { readOnly: true, trustedFtsScorer: purpose === 'read', verifyLegacyFile: Boolean(checkOverlay) };
       const { db, backend } = createDatabase(overlayPath, options);
       return withOpenFailures(db, overlayPath, () => {
         checkOverlay?.(db);

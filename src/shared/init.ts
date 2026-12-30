@@ -7,18 +7,21 @@ import { ReferenceResolver } from '../resolution';
 import { makeGitignoreLocalOnly } from '../directory';
 import { attachImmutableBase, initializeMasks } from './attachment';
 import { git, type SharedCheckout } from './config';
-import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
+import { atomicWrite, fsyncPath, holdLock, missing, openOwnedDirectory, ownedDirectory, ownedEntry, type HeldFileLock } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
-import { checkBaseForRelease, checkDonorMetadata, checkLocalBase, checkOverlayEntry, checkOverlayOwner, engineHash,
-  generationDirectory, lockOverlay, missingBaseState, newOverlayOwner, openLockedSharedIndex, openSharedIndex, META,
-  newest, overlayFileIdentity, overlayLocation,
-  OverlayOwnershipError, overlayOwnerPath, readFailure, readManifest, readOverlayMetadata, readOverlayOwner,
-  readOverlayOwnerRecord, readRefusalMarker, refusalMarkerPath, refuseOverlayOwnership, refreshBaseMarks,
-  SharedIndexError, type LockedOverlay, type OpenSharedIndex } from './store';
-import { checkoutWitness, consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
-  releaseOverlayPublications, releasePublicationRegistration, restoreOverlayRegistration, unregisterOverlay } from './registry';
+import { checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration, checkLocalBase, checkOverlayEntry, checkOverlayOwner, engineHash,
+  generationDirectory, legacyOverlayOwnerForRebuild, lockOverlay, missingBaseState, newOverlayOwner,
+  newest, openLockedSharedIndex, openSharedIndex, META, overlayFileIdentity, overlayLocation,
+  OverlayOwnershipError, overlayOwnerPath, readFailure, readManifest, readOverlayBinding, readOverlayMetadata, readOverlayOwner,
+  readOverlayOwnerRecord, readRefusalMarker, refusalMarkerPath, refuseOverlayOwnership, refreshBaseMarks, requireLocalOverlayForRebuild,
+  SharedIndexError, updateOverlayBinding, type LockedOverlay, type OpenSharedIndex, type OverlayOwner } from './store';
+import { consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
+  releaseOverlayPublications, releasePublicationRegistration, restoreOverlayRegistration, unregisterOverlay,
+  withOverlayRegistrationLock } from './registry';
 
-export function initShared(checkout: SharedCheckout, options: { base?: string; force?: boolean } = {}): string {
+export function initShared(checkout: SharedCheckout, options: {
+  base?: string; force?: boolean; rebuildLegacy?: boolean;
+} = {}): string {
   const location = overlayLocation(checkout);
   const local = location.directory;
   const repo = checkout.repository.repo;
@@ -26,24 +29,39 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
   // An unusable base must not leave a new index directory in the checkout.
   if (!fs.existsSync(local)) {
     if (!location.insideCheckout) throw new SharedIndexError('incompatible', `Overlay directory disappeared at ${local}`);
-    checkoutWitness(checkout.root);
+    fs.closeSync(openOwnedDirectory(checkout.root));
     selected ??= newest(checkout.repoDir) ?? undefined;
     if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
     const release = lockBase(checkout, selected);
     try { verifyInputs(checkout, selected); } finally { release(); }
     ownedDirectory(local);
   }
-  const locked = lockOverlay(location, 'wait-exclusive', checkout.root);
+  const locked = lockOverlay(location, 'wait-exclusive', { create: true });
   if (!locked) throw new SharedIndexError('incompatible', `Could not lock the overlay directory at ${local}`);
   const overlay = locked.filename;
   let releasePrevious: (() => void) | undefined;
+  let checkoutLock: HeldFileLock | undefined;
+  let nextOwner: OverlayOwner | undefined;
   try {
     const replacing = existsOverlay(overlay);
     const previousOwnerRecord = readOverlayOwnerRecord(overlay);
-    const owner = readOverlayOwner(checkout, locked, { record: previousOwnerRecord });
+    const binding = readOverlayBinding(checkout, locked, previousOwnerRecord);
+    const owner = binding?.id;
     const localRebuild = options.force === true && location.insideCheckout;
-    if (!owner && (!location.insideCheckout || ((replacing || previousOwnerRecord !== undefined) && !localRebuild))) {
-      refuseOverlayOwnership(locked);
+    let legacyOwner: string | undefined;
+    if (previousOwnerRecord?.startsWith('v3 ')) {
+      if (!localRebuild || !options.rebuildLegacy) refuseOverlayOwnership(locked);
+      legacyOwner = legacyOverlayOwnerForRebuild(checkout.root, locked, previousOwnerRecord);
+      if (!legacyOwner) refuseOverlayOwnership(locked);
+      if (!replacing && overlaySuffixes.slice(1).some(suffix => existsOverlay(overlay + suffix))) {
+        refuseOverlayOwnership(locked);
+      }
+    } else if (!owner) {
+      if (!location.insideCheckout) refuseOverlayOwnership(locked);
+      if (replacing || previousOwnerRecord !== undefined) {
+        if (!localRebuild || !options.rebuildLegacy) refuseOverlayOwnership(locked);
+        requireLocalOverlayForRebuild(checkout.root, locked);
+      }
     }
     let previousOwner: string | undefined;
     let previousGeneration: string | null = null;
@@ -67,26 +85,38 @@ export function initShared(checkout: SharedCheckout, options: { base?: string; f
         if (!options.force && !options.base) throw readFailure(status, checkout);
         if (connection) selected ??= status.generation ?? undefined;
       } catch (error) {
-        if (!(error instanceof OverlayOwnershipError && localRebuild)) throw error;
+        if (!binding || !localRebuild || !options.rebuildLegacy) throw error;
+        legacyOwner = checkInterruptedMigration(checkout.root, locked, binding, error);
+        if (binding.update) updateOverlayBinding(checkout, locked, binding.id, legacyOwner);
       }
     }
     selected ??= newest(checkout.repoDir) ?? undefined;
     if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
-    const nextOwner = owner === undefined ? newOverlayOwner(checkout, locked) : { id: owner };
+    if (!replacing && binding?.update) updateOverlayBinding(checkout, locked, binding.id);
+    if (owner === undefined) {
+      checkoutLock = locked.lockCheckoutIdentity();
+      nextOwner = newOverlayOwner(checkout, locked, checkoutLock.fd, legacyOwner);
+    } else {
+      nextOwner = { id: owner };
+    }
     const forced = options.force || replacing || olderOverlayFiles(overlay).length > 0;
     const rebuild = forced ? holdLock(path.join(checkout.store, 'rebuild.lock'), 'wait-exclusive') : undefined;
     try {
       buildOverlay(checkout, locked, {
         generation: selected, previousGeneration, explicit: options.base !== undefined,
         owner: nextOwner,
-        previousOwner, previousOwnerRecord,
+        previousOwner, previousOwnerRecord, legacyOwner,
       });
     } finally {
       rebuild?.();
     }
     return selected;
   } finally {
-    try { releasePrevious?.(); } finally { locked.release(); }
+    try { releasePrevious?.(); } finally {
+      try { nextOwner?.release?.(); } finally {
+        try { checkoutLock?.(); } finally { locked.release(); }
+      }
+    }
   }
 }
 
@@ -119,11 +149,12 @@ function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: 
   generation: string;
   previousGeneration: string | null;
   explicit: boolean;
-  owner: { id: string; record?: string };
+  owner: OverlayOwner;
   previousOwner?: string;
   previousOwnerRecord?: string;
+  legacyOwner?: string;
 }): void {
-  const { generation, previousGeneration, explicit, owner, previousOwner, previousOwnerRecord } = options;
+  const { generation, previousGeneration, explicit, owner, previousOwner, previousOwnerRecord, legacyOwner } = options;
   const overlay = locked.filename;
   const release = lockBase(checkout, generation);
   try {
@@ -153,7 +184,12 @@ function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: 
         }
       } finally { conn.close(); }
       fsyncPath(stagedDb);
-      publishOverlay(checkout, locked, generation, staged, stagedDb, owner, previousOwner, previousOwnerRecord);
+      withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
+        // Another copy can publish its registration while this overlay is being staged.
+        if (readOverlayBinding(checkout, locked, owner.record)?.id !== owner.id) refuseOverlayOwnership(locked);
+        owner.verify?.();
+        publishOverlay(checkout, locked, generation, staged, stagedDb, owner, previousOwner, previousOwnerRecord, legacyOwner);
+      });
       committed = true;
     } finally {
       try {
@@ -166,11 +202,13 @@ function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: 
       }
     }
     cleanReadyOverlay(locked, owner.id);
-    releasePublicationRegistration(checkout, owner.id, generation);
-    if (previousGeneration && previousGeneration !== generation) {
-      releasePublicationRegistration(checkout, owner.id, previousGeneration);
-    }
-    if (explicit) consumePrepareRegistration(checkout, generation);
+    withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
+      releasePublicationRegistration(checkout, owner.id, generation);
+      if (previousGeneration && previousGeneration !== generation) {
+        releasePublicationRegistration(checkout, owner.id, previousGeneration);
+      }
+      if (explicit) consumePrepareRegistration(checkout, generation);
+    });
   } finally {
     release();
   }
@@ -195,7 +233,8 @@ function restoreOverlayPart(overlay: string, part: string, step: () => void): bo
 
 function publishOverlay(
   checkout: SharedCheckout, locked: LockedOverlay, generation: string, staged: string, stagedDb: string,
-  owner: { id: string; record?: string }, previousOwner: string | undefined, previousOwnerRecord: string | undefined,
+  owner: OverlayOwner, previousOwner: string | undefined, previousOwnerRecord: string | undefined,
+  legacyOwner: string | undefined,
 ): void {
   const overlay = locked.filename;
   const local = path.dirname(overlay);
@@ -205,12 +244,30 @@ function publishOverlay(
   const hadOverlay = existsOverlay(overlay);
   const hadMarker = existsOverlay(marker);
   const previousRegistration = readOverlayRegistration(checkout, owner.id);
-  // Checkpoint the previous database so restoring one file also restores any journaled changes.
-  sealPreviousOverlay(locked, hadOverlay, previousOwner);
+  // A migration keeps byte-for-byte backups. Seal the live database with SQLite
+  // so an interruption before replacement leaves its committed changes readable.
+  const legacyJournals = legacyOwner ? journalSuffixes.filter(suffix => existsOverlay(overlay + suffix)) : [];
+  if (!legacyOwner) sealPreviousOverlay(locked, hadOverlay, previousOwner);
   if (hadOverlay) fs.copyFileSync(overlay, previousDb, fs.constants.COPYFILE_FICLONE);
   if (hadMarker) fs.copyFileSync(marker, previousMarker);
+  for (const suffix of legacyJournals) {
+    fs.copyFileSync(overlay + suffix, previousDb + suffix, fs.constants.COPYFILE_FICLONE);
+  }
+  if (legacyOwner) {
+    if (hadOverlay) fsyncPath(previousDb);
+    if (hadMarker) fsyncPath(previousMarker);
+    for (const suffix of legacyJournals) fsyncPath(previousDb + suffix);
+    fsyncPath(staged);
+  }
   checkBaseForRelease(checkout, generation);
-  // A process that stops after the swap can leave the old checkout registration in place.
+  const restore = (part: string, step: () => void) => restoreOverlayPart(overlay, part, step);
+  const restoreDatabase = () => restore('overlay database', () => {
+    if (hadOverlay) fs.renameSync(previousDb, overlay);
+    else fs.unlinkSync(overlay);
+  });
+  const restoreJournals = () => legacyJournals.map(suffix =>
+    restore(`SQLite ${suffix.slice(1)}`, () => fs.renameSync(previousDb + suffix, overlay + suffix)),
+  ).every(Boolean);
   let restorePublication: (() => void) | undefined;
   const restoreOwner = () => {
     if (owner.record === undefined || readOverlayOwnerRecord(overlay) === previousOwnerRecord) return;
@@ -223,33 +280,38 @@ function publishOverlay(
   };
   try {
     checkBaseForRelease(checkout, generation);
+    if (legacyOwner && legacyJournals.length) {
+      requireLocalOverlayForRebuild(checkout.root, locked);
+      readOverlayMetadata(locked, legacyOwner);
+      sealPreviousOverlay(locked, hadOverlay, legacyOwner);
+    }
     // An interrupted first publication is readable only if its staged database
     // already has the identity recorded here. A migration gets a new identity.
     if (owner.record !== undefined) atomicWrite(overlayOwnerPath(overlay), owner.record);
     restorePublication = holdPublicationRegistration(checkout, owner.id, generation, engineHash);
     checkBaseForRelease(checkout, generation);
+    locked.verifyDirectory();
     fs.renameSync(stagedDb, overlay);
   } catch (error) {
-    restoreOverlayPart(overlay, 'overlay ownership record', restoreOwner);
-    if (restorePublication) restoreOverlayPart(overlay, 'publication reservation', restorePublication);
+    // The live predecessor still has all committed SQLite data after sealing.
+    restore('overlay ownership record', restoreOwner);
+    if (restorePublication) restore('publication reservation', restorePublication);
     throw error;
   }
   try {
     if (hadMarker) fs.unlinkSync(marker);
     fsyncPath(local);
     checkBaseForRelease(checkout, generation);
-    registerOverlay(checkout, owner.id, generation, engineHash);
+    locked.verifyDirectory();
+    registerOverlay(checkout, owner.id, generation, engineHash, locked.location.directory);
     checkBaseForRelease(checkout, generation);
   } catch (error) {
-    const restore = (part: string, step: () => void) => restoreOverlayPart(overlay, part, step);
     const restoredRegistration = restore('checkout registration', () => restoreOverlayRegistration(checkout, owner.id, previousRegistration));
-    const restoredOverlay = restore('overlay database', () => {
-      if (hadOverlay) fs.renameSync(previousDb, overlay);
-      else fs.unlinkSync(overlay);
-    });
-    const restoredOwner = restore('overlay ownership record', restoreOwner);
-    if (hadMarker && !restore('refusal marker', () => fs.renameSync(previousMarker, marker)) &&
-        restoredOverlay && restoredOwner && previousOwner) {
+    const restoredOverlay = restoreDatabase();
+    const restoredJournals = restoredOverlay && restoreJournals();
+    let restoredOwner = !legacyOwner && restore('overlay ownership record', restoreOwner);
+    const restoredMarker = !hadMarker || restore('refusal marker', () => fs.renameSync(previousMarker, marker));
+    if (!restoredMarker && restoredOverlay && restoredOwner && previousOwner) {
       const refused = restore('overlay refusal', () => {
         if (readOverlayOwner(checkout, locked) !== previousOwner) refuseOverlayOwnership(locked);
         writeRefusal(locked, previousOwner, 'The previous overlay refusal marker could not be restored');
@@ -263,7 +325,10 @@ function publishOverlay(
       });
     }
     const syncedDirectory = restore('overlay directory state', () => fsyncPath(local));
-    if (restorePublication && restoredOverlay && restoredOwner && restoredRegistration && syncedDirectory) {
+    if (legacyOwner && restoredOverlay && restoredJournals && restoredMarker && syncedDirectory) {
+      restoredOwner = restore('overlay ownership record', restoreOwner);
+    }
+    if (restorePublication && restoredOverlay && restoredJournals && restoredOwner && restoredRegistration && syncedDirectory) {
       restore('publication reservation', restorePublication);
     }
     throw error;
@@ -408,33 +473,37 @@ function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner: stri
     try {
       verifyInputs(checkout, generation, connection);
       checkBaseForRelease(checkout, generation);
-      const previous = readOverlayRegistration(checkout, owner);
-      const refusal = status.refusal === undefined ? undefined : snapshotRefusal(overlay, connection);
-      checkBaseForRelease(checkout, generation);
-      try {
-        if (refusal) {
-          writeRefusal(locked, owner, null);
-          clearRefusalMarker(overlay);
-        }
+      withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
+        if (readOverlayOwner(checkout, locked) !== owner) refuseOverlayOwnership(locked);
+        const previous = readOverlayRegistration(checkout, owner);
+        const refusal = status.refusal === undefined ? undefined : snapshotRefusal(overlay, connection);
         checkBaseForRelease(checkout, generation);
-        registerOverlay(checkout, owner, generation, engineHash);
-        checkBaseForRelease(checkout, generation);
-      } catch (error) {
-        restoreOverlayPart(overlay, 'checkout registration', () => restoreOverlayRegistration(checkout, owner, previous));
-        if (refusal && status.refusal !== undefined) {
-          const restoredValue = restoreOverlayPart(overlay, 'refusal metadata', () =>
-            writeRefusal(locked, owner, refusal.metadata?.value ?? null, refusal.metadata?.updated_at));
-          const restoredMarker = restoreOverlayPart(overlay, 'refusal marker', () => {
-            if (refusal.marker === undefined) clearRefusalMarker(overlay);
-            else atomicWrite(refusalMarkerPath(overlay), refusal.marker);
-          });
-          if (!restoredValue || !restoredMarker) {
-            const reason = status.refusal;
-            restoreOverlayPart(overlay, 'overlay refusal', () => persistRefusal(checkout, locked, owner, generation, reason));
+        try {
+          if (refusal) {
+            writeRefusal(locked, owner, null);
+            clearRefusalMarker(overlay);
           }
+          checkBaseForRelease(checkout, generation);
+          locked.verifyDirectory();
+          registerOverlay(checkout, owner, generation, engineHash, locked.location.directory);
+          checkBaseForRelease(checkout, generation);
+        } catch (error) {
+          restoreOverlayPart(overlay, 'checkout registration', () => restoreOverlayRegistration(checkout, owner, previous));
+          if (refusal && status.refusal !== undefined) {
+            const restoredValue = restoreOverlayPart(overlay, 'refusal metadata', () =>
+              writeRefusal(locked, owner, refusal.metadata?.value ?? null, refusal.metadata?.updated_at));
+            const restoredMarker = restoreOverlayPart(overlay, 'refusal marker', () => {
+              if (refusal.marker === undefined) clearRefusalMarker(overlay);
+              else atomicWrite(refusalMarkerPath(overlay), refusal.marker);
+            });
+            if (!restoredValue || !restoredMarker) {
+              const reason = status.refusal;
+              restoreOverlayPart(overlay, 'overlay refusal', () => persistRefusal(checkout, locked, owner, generation, reason));
+            }
+          }
+          throw error;
         }
-        throw error;
-      }
+      });
     } finally {
       connection.close();
     }
@@ -445,8 +514,10 @@ function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner: stri
     throw error;
   }
   cleanReadyOverlay(locked, owner);
-  releasePublicationRegistration(checkout, owner, generation);
-  if (explicit) consumePrepareRegistration(checkout, generation);
+  withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
+    releasePublicationRegistration(checkout, owner, generation);
+    if (explicit) consumePrepareRegistration(checkout, generation);
+  });
   return generation;
 }
 
@@ -526,21 +597,33 @@ export function uninitShared(checkout: SharedCheckout): void {
   if (!locked) return;
   const overlay = locked.filename;
   try {
-    const owner = readOverlayOwner(checkout, locked);
+    const binding = readOverlayBinding(checkout, locked);
+    const owner = binding?.id;
     const identity = existsOverlay(overlay) ? overlayFileIdentity(overlay) : undefined;
     if (identity !== undefined) readOverlayMetadata(locked, owner, identity);
     if (!owner) {
       if (!locked.location.insideCheckout || readOverlayOwnerRecord(overlay) !== undefined) refuseOverlayOwnership(locked);
       return;
     }
-    if (identity !== undefined) checkOverlayEntry(locked, identity);
-    for (const suffix of overlaySuffixes) {
-      const filename = overlay + suffix;
-      if (existsOverlay(filename)) fs.unlinkSync(filename);
-    }
-    fsyncPath(path.dirname(overlay));
-    unregisterOverlay(checkout, owner);
-    releaseOverlayPublications(checkout, owner, engineHash);
+    const removeFiles = () => {
+      locked.verifyDirectory();
+      if (identity !== undefined) checkOverlayEntry(locked, identity);
+      for (const suffix of overlaySuffixes) {
+        const filename = overlay + suffix;
+        if (existsOverlay(filename)) fs.unlinkSync(filename);
+      }
+      fsyncPath(path.dirname(overlay));
+    };
+    if (fs.lstatSync(checkout.repoDir, { throwIfNoEntry: false })) {
+      if (binding?.update) updateOverlayBinding(checkout, locked, owner);
+      withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
+        if (readOverlayOwner(checkout, locked) !== owner) refuseOverlayOwnership(locked);
+        removeFiles();
+        locked.verifyDirectory();
+        unregisterOverlay(checkout, owner);
+        releaseOverlayPublications(checkout, owner, engineHash);
+      });
+    } else removeFiles();
   } finally {
     locked.release();
   }

@@ -51,27 +51,46 @@ export function hasLegacyFileExtension(): boolean {
   return process.platform === 'linux' && existsSync(linuxExtensionPath);
 }
 
-export function loadLegacyFileExtension(db: ExtensionConnection, requireSealedOverlay = false): void {
+export function loadLegacyFileExtension(db: ExtensionConnection): void {
   try {
     db.enableLoadExtension(true);
-    db.loadExtension(linuxExtensionPath, requireSealedOverlay
-      ? 'sqlite3_codegraph_sealed_overlay_init' : 'sqlite3_codegraph_provenance_init');
+    db.loadExtension(linuxExtensionPath, 'sqlite3_codegraph_provenance_init');
   } finally {
     db.enableLoadExtension(false);
   }
 }
 
-export class DirectoryHandleUnavailableError extends Error {}
+export const DIRECTORY_TOKEN_NAME = '.codegraph-directory-id';
 
-export function directoryHandle(fd: number): string {
+function isDirectoryToken(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 32 && !/[^0-9a-f]/.test(value);
+}
+
+function queryDirectoryToken(sql: string, fd: number, ...params: string[]): string | null {
+  if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff) {
+    throw new Error('Expected a held directory descriptor');
+  }
   const { DatabaseSync } = loadNodeSqlite();
   const db = new DatabaseSync(':memory:', { allowExtension: true });
   try {
     loadLegacyFileExtension(db);
-    const { handle } = db.prepare('SELECT codegraph_directory_handle(?) AS handle').get(fd);
-    if (typeof handle === 'string') throw new DirectoryHandleUnavailableError(handle);
-    return Buffer.from(handle).toString('hex');
+    const token: unknown = db.prepare(sql).get(BigInt(fd), ...params)?.token;
+    if (token === null || isDirectoryToken(token)) return token;
+    throw new Error('Invalid result from the native directory token operation');
   } finally {
     db.close();
   }
+}
+
+/** A missing token or a verified staging link from an interrupted publish is absent to readers. */
+export function readDirectoryToken(fd: number): string | undefined {
+  return queryDirectoryToken('SELECT codegraph_read_directory_token(?) AS token', fd) ?? undefined;
+}
+
+/** The caller must hold an exclusive flock on the directory descriptor. */
+export function publishDirectoryToken(fd: number, token: string): string {
+  if (!isDirectoryToken(token)) throw new Error('Invalid directory token candidate');
+  const published = queryDirectoryToken('SELECT codegraph_publish_directory_token(?, ?) AS token', fd, token);
+  if (published === null) throw new Error('Published directory token is missing');
+  return published;
 }

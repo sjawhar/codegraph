@@ -1,49 +1,161 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { directoryHandle, DirectoryHandleUnavailableError } from '../db/fts-scorer';
+import { DIRECTORY_TOKEN_NAME, publishDirectoryToken, readDirectoryToken } from '../db/fts-scorer';
 import { git, type SharedCheckout } from './config';
-import { atomicWrite, fsyncPath, holdLock, missing, openOwnedDirectory, ownedDirectory, ownedEntry } from './files';
+import { atomicWrite, fileIdentity, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 
 export function checkoutHash(root: string): string {
   return createHash('sha256').update(root).digest('hex');
 }
 
-export class DirectoryIdentityUnavailableError extends Error {}
+function identityError(directory: string, error: unknown): Error {
+  const detail = error instanceof Error ? error.message : String(error);
+  return new Error(`Unsafe shared index path: ${directory} (checkout ownership is unknown: ${detail})`, { cause: error });
+}
 
-export function directoryIdentity(fd: number, directory: string): string {
+export interface DirectoryBinding {
+  path: string;
+  token: string;
+  device?: string;
+  inode?: string;
+}
+
+export type DirectoryObservation = Required<DirectoryBinding>;
+
+export function directoryIdentity(fd: number, directory: string): DirectoryObservation {
   try {
-    return directoryHandle(fd);
+    const token = readDirectoryToken(fd);
+    if (token === undefined) throw new Error('directory identity token is missing');
+    return observeDirectory(fd, directory, token);
   } catch (error) {
-    // Look up the filesystem of the held descriptor, even if its path moved.
-    let filesystem = 'an unidentified filesystem';
-    try {
-      const id = /^mnt_id:\s+(\d+)$/m.exec(fs.readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8'))?.[1];
-      const mount = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').find(row => row.startsWith(`${id} `));
-      filesystem = mount?.split(' - ')[1]?.split(' ', 1)[0] ?? filesystem;
-    } catch {
-      // Preserve the identity failure if the mount table is inaccessible.
-    }
-    const detail = error instanceof Error ? error.message : String(error);
-    const message = `Unsafe shared index path: ${directory} (ownership UNKNOWN on ${filesystem}: ${detail}). ` +
-      'Use the bundled Linux release on a filesystem with persistent file handles, then run "codegraph init --force".';
-    if (error instanceof DirectoryHandleUnavailableError) {
-      throw new DirectoryIdentityUnavailableError(message, { cause: error });
-    }
-    throw new Error(message, { cause: error });
+    throw identityError(directory, error);
   }
 }
 
-export function checkoutWitness(root: string): string {
-  const fd = openOwnedDirectory(root);
-  try { return directoryIdentity(fd, root); } finally { fs.closeSync(fd); }
+function observeDirectory(fd: number, directory: string, token: string): DirectoryObservation {
+  const { dev, ino } = fs.fstatSync(fd, { bigint: true });
+  return { path: directory, token, device: String(dev), inode: String(ino) };
 }
 
-function checkoutIdentityPath(root: string): string | undefined {
+/** Require another visible spelling of this token to resolve to our held directory. */
+export function checkDirectoryAlias(
+  current: DirectoryObservation, alias: string, checkout: { root: string; entry: string },
+): void {
+  if (current.path === alias) return;
+  const detail = `paths ${JSON.stringify(alias)} and ${JSON.stringify(current.path)}`;
+  try {
+    const resolved = fs.realpathSync.native(alias);
+    // Linux O_PATH permits checking the token name in a searchable directory.
+    const fd = fs.openSync(resolved, 0o10000000 | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      if (!fs.lstatSync(`/proc/self/fd/${fd}/${DIRECTORY_TOKEN_NAME}`, { throwIfNoEntry: false })) return;
+      const token = readDirectoryToken(fd);
+      if (token === undefined && fs.lstatSync(`/proc/self/fd/${fd}/${DIRECTORY_TOKEN_NAME}`, { throwIfNoEntry: false })) {
+        throw new Error(`could not read the token at ${JSON.stringify(alias)}`);
+      }
+      if (token !== current.token) return;
+      const other = observeDirectory(fd, resolved, token);
+      if (other.device !== current.device || other.inode !== current.inode) {
+        throw new Error(`the same directory token is visible at ${detail}\n${duplicateRecovery(checkout)}`);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (error) {
+    if (missing(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return;
+    throw identityError(current.path, error);
+  }
+}
+
+function duplicateRecovery({ root, entry }: { root: string; entry: string }): string {
+  const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+  const template = quote(path.join(path.dirname(root), 'codegraph-copy.XXXXXXXXXX'));
+  const checkout = quote(root);
+  return [
+    'Run these commands to keep the copied index in a backup and build a new index.',
+    `  backup=$(mktemp -d -- ${template})`,
+    `  mv -- ${quote(entry)} "$backup/.codegraph"`,
+    `  codegraph uninit --force ${checkout}`,
+    `  codegraph init --yes --force ${checkout}`,
+    '',
+  ].join('\n');
+}
+
+function publishFreshDirectoryToken(fd: number, candidate: string): string {
+  const name = `/proc/self/fd/${fd}/${DIRECTORY_TOKEN_NAME}`;
+  if (fs.lstatSync(name, { throwIfNoEntry: false })) {
+    // Finish any interrupted link before discarding the old token.
+    const previous = readDirectoryToken(fd) ?? publishDirectoryToken(fd, candidate);
+    if (previous === candidate) throw new Error('new directory token matches the previous token');
+    fs.unlinkSync(name);
+  }
+  const published = publishDirectoryToken(fd, candidate);
+  if (published !== candidate) throw new Error('new directory token was replaced during publication');
+  return published;
+}
+
+export function createDirectoryIdentity(
+  fd: number, directory: string, candidate = randomBytes(16).toString('hex'),
+): DirectoryObservation {
+  try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    // A directory alias can reach the retirement flock while the writer holds shared-init.lock.
+    // Retirement can take shared-init.lock for its status check.
+    const unlock = holdLock(`/proc/self/fd/${fd}/.`, 'try-exclusive', { directory: true });
+    try {
+      if (fileIdentity(fs.fstatSync(unlock.fd, { bigint: true })) !== fileIdentity(stat)) {
+        throw new Error('directory changed while taking its identity lock');
+      }
+      return observeDirectory(unlock.fd, directory, publishFreshDirectoryToken(unlock.fd, candidate));
+    } finally {
+      unlock();
+    }
+  } catch (error) {
+    throw identityError(directory, error);
+  }
+}
+
+
+/** The caller holds the checkout directory flock through owner publication. */
+export function createCheckoutWitness(root: string, fd: number, verify: () => void): DirectoryObservation {
+  const candidate = randomBytes(16).toString('hex');
+  const names = [DIRECTORY_TOKEN_NAME, `${DIRECTORY_TOKEN_NAME}.${candidate}.tmp`];
+  try {
+    // Preserve the checkout's tracked ignore files.
+    if (git(root, ['ls-files', '--', ...names]).length) throw new Error('a directory identity token path is tracked by Git');
+    const exclude = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude']).trimEnd();
+    ownedDirectory(path.dirname(exclude));
+    const ignore = fs.openSync(exclude, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT |
+      fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+    try {
+      const stat = fs.fstatSync(ignore);
+      if (!stat.isFile() || stat.nlink !== 1 || (process.getuid && stat.uid !== process.getuid())) {
+        throw new Error(`Unsafe shared index path: ${exclude}`);
+      }
+      const patterns = [`/${DIRECTORY_TOKEN_NAME}`, `/${DIRECTORY_TOKEN_NAME}.*.tmp`];
+      const existing = fs.readFileSync(ignore, 'utf8');
+      const lines = new Set(existing.split(/\r?\n/));
+      const add = patterns.filter(pattern => !lines.has(pattern));
+      if (add.length) fs.writeSync(ignore, `${existing && !existing.endsWith('\n') ? '\n' : ''}${add.join('\n')}\n`);
+    } finally {
+      fs.closeSync(ignore);
+    }
+    const ignored = new Set(git(root, ['check-ignore', '--no-index', '--', ...names]).trimEnd().split('\n'));
+    if (names.some(name => !ignored.has(name))) throw new Error('Git ignore rules expose the directory identity token');
+    verify();
+    return observeDirectory(fd, root, publishFreshDirectoryToken(fd, candidate));
+  } catch (error) {
+    throw identityError(root, error);
+  }
+}
+
+function checkoutIdentityPath(root: string, requireBoundGit = false): string | undefined {
   const gitDir = fs.realpathSync.native(git(root, ['rev-parse', '--absolute-git-dir']).replace(/\r?\n$/, ''));
   const localGit = path.join(fs.realpathSync.native(root), '.git');
   const commonDir = gitDir === localGit ? gitDir :
     fs.realpathSync.native(git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).replace(/\r?\n$/, ''));
+  if (requireBoundGit && gitDir === commonDir && gitDir !== localGit) return undefined;
   if (gitDir !== commonDir) {
     // A linked checkout's gitfile and the Git administrative backlink must agree.
     try {
@@ -83,8 +195,8 @@ function readCheckoutIdentity(filename: string): string | undefined {
   }
 }
 
-export function checkoutIdentity(root: string): string | undefined {
-  const filename = checkoutIdentityPath(root);
+export function checkoutIdentity(root: string, requireBoundGit = false): string | undefined {
+  const filename = checkoutIdentityPath(root, requireBoundGit);
   const uuid = filename === undefined ? undefined : readCheckoutIdentity(filename);
   return filename === undefined || uuid === undefined ? undefined :
     `${uuid}:${checkoutHash(path.dirname(filename))}`;
@@ -112,11 +224,22 @@ export function ensureCheckoutIdentity(root: string): string {
   }
 }
 
-export function registerOverlay(checkout: SharedCheckout, owner: string, generation: string, engineHash: string): void {
-  writeRegistration(checkout, overlayRegistrationPath(checkout, owner), generation, engineHash);
+/** Independently held copies must serialize mutations of the same store receipts. */
+export function withOverlayRegistrationLock<T>(checkout: SharedCheckout, verify: () => void, run: () => T): T {
+  const release = holdLock(path.join(checkout.repoDir, 'overlay-registration.lock'), 'wait-exclusive', { verifyEntry: true });
+  try {
+    verify();
+    return run();
+  } finally {
+    release();
+  }
 }
 
-function overlayRegistrationPath(checkout: SharedCheckout, owner: string): string {
+export function registerOverlay(checkout: SharedCheckout, owner: string, generation: string, engineHash: string, directory: string): void {
+  writeRegistration(checkout, overlayRegistrationPath(checkout, owner), generation, engineHash, directory);
+}
+
+function overlayRegistrationPath(checkout: Pick<SharedCheckout, 'repoDir'>, owner: string): string {
   return path.join(checkout.repoDir, 'overlays', `${checkoutHash(`overlay\0${owner}`)}.json`);
 }
 
@@ -128,10 +251,12 @@ function reservationPath(
   return path.join(checkout.repoDir, 'overlays', `${key}.json`);
 }
 
-function writeRegistration(checkout: Pick<SharedCheckout, 'repoDir' | 'root'>, filename: string, generation: string, engine: string): void {
+function writeRegistration(
+  checkout: Pick<SharedCheckout, 'repoDir' | 'root'>, filename: string, generation: string, engine: string, directory?: string,
+): void {
   ownedDirectory(path.dirname(filename));
   fsyncPath(checkout.repoDir);
-  atomicWrite(filename, JSON.stringify({ checkout: checkout.root, generation, engine, lastCommand: Date.now() }));
+  atomicWrite(filename, JSON.stringify({ checkout: checkout.root, generation, engine, lastCommand: Date.now(), directory }));
 }
 
 export function holdPublicationRegistration(checkout: SharedCheckout, owner: string, generation: string, engineHash: string): () => void {
@@ -150,8 +275,17 @@ export function holdPublicationRegistration(checkout: SharedCheckout, owner: str
   return restore;
 }
 
-export function readOverlayRegistration(checkout: SharedCheckout, owner: string): string | undefined {
+export function readOverlayRegistration(checkout: Pick<SharedCheckout, 'repoDir'>, owner: string): string | undefined {
   return readRegistration(overlayRegistrationPath(checkout, owner));
+}
+
+export function relocateOverlayRegistration(checkout: SharedCheckout, owner: string, directory: string): void {
+  const filename = overlayRegistrationPath(checkout, owner);
+  const previous = readRegistration(filename);
+  if (previous !== undefined) {
+    const receipt = JSON.parse(previous);
+    atomicWrite(filename, JSON.stringify({ ...receipt, checkout: checkout.root, directory }));
+  }
 }
 
 function readRegistration(filename: string): string | undefined {
