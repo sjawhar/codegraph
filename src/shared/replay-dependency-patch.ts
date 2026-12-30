@@ -14,18 +14,18 @@ import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { replayInput } from '../resolution/input-reader';
-import { attachImmutableBase, initializeMasks, OVERLAY_BASE_EDGE_ORDER } from './attachment';
+import { attachImmutableBase, initializeMasks } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder } from './replay-bundle-coordinates';
 import { settleReplayParameterFlow } from './replay-bundle-parameter-flow';
 import { prepareBundleSettlement, type BundleSettlement } from './replay-bundle-settlement';
 import { settleBundleSynthesis, type BundleSynthesisResult } from './replay-bundle-synthesis';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
-import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
+import { planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
 import { dependencyPublication } from './replay-dependency-publication';
 import { stageGoReferenceReceipts, type StagedGoReferenceReceipts } from './replay-dependency-go-receipts';
 import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, dependencySourceOrder,
-  readBaseDependencySchedule, readBaseSynthesisEdgeSpan, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+  sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES, installDependencyStage,
   writeDependencySnapshot } from './replay-dependency-stage';
@@ -38,6 +38,7 @@ import { initializeReplayDerivedReferenceOrder, installReplayLogicalOrder, openR
   openReplayEdgePositions, REPLAY_EDGE_ORDER_RECEIPT } from './replay-logical-order';
 import { createReplayWork } from './replay-facts';
 import { PatchRows, patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
+import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import type { ReplayReferenceWrites } from './replay-references';
@@ -45,7 +46,6 @@ import { decodeSourcePaths, movedSourcePaths, readBaseSourcePaths } from './repl
 import { bundleSynthesisInputs } from './replay-synthesis-inputs';
 import { admitSourceReads, type OverlayReplay, type ReplayOverlayOptions } from './replay';
 import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
-import { DEFERRED_PRODUCERS } from './resolution-producers';
 import { readSharedFlowOutputOrders } from './scoped-parameter-flow';
 import { planScopedCFnPtrSynthesis } from './scoped-c-fnptr-synthesis';
 import { planScopedConstAliasSynthesis } from './scoped-const-alias-synthesis';
@@ -117,47 +117,18 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   let verifiedPriorExtractionPath: string | undefined;
   try {
     attachImmutableBase(db, baseDbPath);
-    const schedule = readBaseDependencySchedule(db);
-    if (schedule?.version === 1 && db.prepare(`SELECT 1 FROM base.sqlite_schema
-      WHERE type = 'table' AND name = ?`).get(DEFERRED_PRODUCERS)) {
-      requirePatch(!db.prepare(`SELECT 1 FROM base.${DEFERRED_PRODUCERS} LIMIT 1`).get(),
-        'unproved-base-deferred-schedule');
-    }
+    const schedule = readProvenBaseSchedule(db);
     if (fromBase && (!schedule || !stageBasePredecessor(predecessor, baseDbPath,
         readBaseSourcePaths(db) ?? scan.paths, options.publicationPageSize))) return undefined;
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
     if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) return undefined;
     attachPriorOverlay(db, predecessor);
-    const coverage = db.prepare('SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = ? AND name = ?')
-      .get('table', DEPENDENCY_COVERAGE);
-    if (!coverage || (!fromBase && db.prepare('PRAGMA prior_overlay.journal_mode').get().journal_mode !== 'wal')) return undefined;
-    requirePatch(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
-    requirePatch(dependencyReceipt(db, 'prior_overlay') === 'sealed', 'damaged-prior-dependency-receipt');
-    const edgeMaskGuards = db.prepare(`SELECT name FROM prior_overlay.sqlite_schema
-      WHERE type = 'trigger' AND tbl_name = 'mask_edge'
-        AND name IN ('dependency_mask_edge_insert', 'dependency_mask_edge_update', 'dependency_mask_edge_delete')`).all();
-    requirePatch(edgeMaskGuards.length === 3, 'damaged-prior-dependency-receipt');
+    if (!requireProvenPriorReceipts(db, 'prior_overlay', !fromBase)) return undefined;
     verifiedPriorExtractionPath = previousOverlayPath;
-    // Exact replay can still check each retained extraction proof independently.
-    requirePatch(db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema
-      WHERE type = 'table' AND name = 'raw_files'`).get(), 'unproved-predecessor-raw-files');
-    // A sealed suffix can supply positions, but the staged feed must also
-    // expose and mask those occurrences before it can resolve their readers.
-    requirePatch(!db.prepare('SELECT 1 FROM base.resolution_post_extract_refs LIMIT 1').get(),
-      'unproved-post-extract-reference-delta');
+    const graph = readProvenPriorCoverage(db, 'prior_overlay');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
-    const columns = new Set(db.prepare(`PRAGMA prior_overlay.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
-    requirePatch(columns.has('edge_closure'), 'unproved-predecessor-derived-output');
-    requirePatch(columns.has('edge_order'), 'unproved-predecessor-edge-order');
-    const graph = db.prepare(`SELECT * FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
-    const synthesis = readBaseSynthesisEdgeSpan(db);
-    requirePatch(graph?.edge_closure === 1 &&
-      (graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
-      (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'unproved-predecessor-derived-output');
-    const shifted = db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
-    requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
     requirePatch(offsets.size === scan.paths.length, 'duplicate-source-scan-path');
     const previousPaths = typeof graph.source_paths === 'string' ? decodeSourcePaths(graph.source_paths) : scan.paths;
     requirePatch(graph.source_order === dependencySourceOrder(previousPaths), 'unproved-predecessor-source-order');

@@ -1,0 +1,68 @@
+import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { DEPENDENCY_COVERAGE, readBaseDependencySchedule, readBaseSynthesisEdgeSpan } from './replay-base-schedule';
+import { requirePatch } from './replay-patch-proof';
+import { OVERLAY_BASE_EDGE_ORDER } from './replay-storage-names';
+import { dependencyReceipt } from './resolution-dependencies';
+import { DEFERRED_PRODUCERS } from './resolution-producers';
+
+// Keyed replay and an unchanged sync keep prior rows only after these checks.
+// Both callers use this module, so a check added here applies to both.
+
+type PriorSchema = 'main' | 'prior_overlay';
+
+const EDGE_MASK_GUARDS = ['dependency_mask_edge_insert', 'dependency_mask_edge_update', 'dependency_mask_edge_delete'];
+
+/** Read the attached base's schedule. A version 1 schedule with deferred producers proves nothing. */
+export function readProvenBaseSchedule(db: SqliteDatabase) {
+  const schedule = readBaseDependencySchedule(db);
+  if (schedule?.version === 1 && db.prepare(`SELECT 1 FROM base.sqlite_schema
+    WHERE type = 'table' AND name = ?`).get(DEFERRED_PRODUCERS)) {
+    requirePatch(!db.prepare(`SELECT 1 FROM base.${DEFERRED_PRODUCERS} LIMIT 1`).get(),
+      'unproved-base-deferred-schedule');
+  }
+  return schedule;
+}
+
+/**
+ * Check the dependency receipts of the base and of the prior overlay, and the
+ * triggers that keep the overlay's edge masks inside those receipts. Returns
+ * false for an overlay without dependency coverage, or a live overlay that is
+ * not in WAL mode. A staged first predecessor is not live.
+ */
+export function requireProvenPriorReceipts(db: SqliteDatabase, prior: PriorSchema, live: boolean): boolean {
+  const coverage = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
+    .get('table', DEPENDENCY_COVERAGE);
+  if (!coverage || (live && db.prepare(`PRAGMA ${prior}.journal_mode`).get().journal_mode !== 'wal')) return false;
+  requirePatch(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
+  requirePatch(dependencyReceipt(db, prior) === 'sealed', 'damaged-prior-dependency-receipt');
+  const edgeMaskGuards = db.prepare(`SELECT name FROM ${prior}.sqlite_schema
+    WHERE type = 'trigger' AND tbl_name = 'mask_edge' AND name IN (?, ?, ?)`).all(...EDGE_MASK_GUARDS);
+  requirePatch(edgeMaskGuards.length === EDGE_MASK_GUARDS.length, 'damaged-prior-dependency-receipt');
+  return true;
+}
+
+/**
+ * Read the prior overlay's coverage row after its receipts are proven. The row
+ * must close the derived edges over the base's current synthesis span and
+ * record the edge order that the overlay stores.
+ */
+export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) {
+  // Exact replay can still check each retained extraction proof independently.
+  requirePatch(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema
+    WHERE type = 'table' AND name = 'raw_files'`).get(), 'unproved-predecessor-raw-files');
+  // A sealed suffix can supply positions, but the staged feed must also
+  // expose and mask those occurrences before it can resolve their readers.
+  requirePatch(!db.prepare('SELECT 1 FROM base.resolution_post_extract_refs LIMIT 1').get(),
+    'unproved-post-extract-reference-delta');
+  const columns = new Set(db.prepare(`PRAGMA ${prior}.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
+  requirePatch(columns.has('edge_closure'), 'unproved-predecessor-derived-output');
+  requirePatch(columns.has('edge_order'), 'unproved-predecessor-edge-order');
+  const graph = db.prepare(`SELECT * FROM ${prior}.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
+  const synthesis = readBaseSynthesisEdgeSpan(db);
+  requirePatch(graph?.edge_closure === 1 &&
+    (graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
+    (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'unproved-predecessor-derived-output');
+  const shifted = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
+  requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
+  return graph;
+}

@@ -14,7 +14,7 @@ import { replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
-import { dependencyReceipt } from './resolution-dependencies';
+import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
 import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
   overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
@@ -192,15 +192,15 @@ function verifyPublicationInputs(
   }
 }
 
-function hasCurrentDependencyOrder(db: SqliteDatabase, paths: readonly string[]): boolean {
+function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean {
   try {
-    if (dependencyReceipt(db, 'main') !== 'sealed') return false;
-    return db.prepare(`SELECT 1 FROM main.${DEPENDENCY_COVERAGE}
-      WHERE version = 1 AND source_order = ? AND edge_closure = 1`)
-      .get(dependencySourceOrder(paths)) !== undefined &&
+    // Keep the overlay only when keyed replay would accept it as its predecessor.
+    readProvenBaseSchedule(db);
+    if (!requireProvenPriorReceipts(db, 'main', true)) return false;
+    return readProvenPriorCoverage(db, 'main').source_order === dependencySourceOrder(paths) &&
       db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) === undefined;
   } catch {
-    // Older or damaged overlays must take the existing replay and recovery path.
+    // Older or damaged overlays take the replay path, which reports the reason.
     return false;
   }
 }
@@ -232,7 +232,7 @@ async function publishOverlay(
   // The base-relative delta stays nonempty after publishing an edit. Skip
   // replay only when the prior receipt proves the checkout is already current.
   if (receipt && donor && receipt.discovery?.paths.length === 0 && fallback === undefined &&
-      inherited && hasCurrentDependencyOrder(donor, delta.snapshot.sourcePaths)) {
+      inherited && isCurrentOverlay(donor, delta.snapshot.sourcePaths)) {
     verifyPublicationInputs(checkout.root, delta, delta.snapshot.sourcePaths);
     verifyReplayWitnesses(checkout.root, inherited);
     reportVerificationWindow('initial-verification', null, 'end');
