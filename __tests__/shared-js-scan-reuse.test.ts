@@ -142,3 +142,67 @@ it('reads updated line values from a frozen array with a getter', async () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+it('keeps each witnessed occurrence’s raw awaited eligibility when sharing the parsed file', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-await-eligibility-'));
+  let graph: CodeGraph | undefined;
+  try {
+    const filePath = 'caller.ts';
+    fs.writeFileSync(path.join(root, filePath), [
+      "import { makeAsync } from './factory';",
+      'export async function drive() {',
+      '  const first = await makeAsync();',
+      '  const client =',
+      '    // Retain this comment in the raw source.',
+      '    await makeAsync();',
+      '  first.run();',
+      '  client.run();',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(root, 'factory.ts'), [
+      'export class Engine { run(): void {} }',
+      'export async function makeAsync(): Promise<Engine> { return new Engine(); }',
+    ].join('\n'));
+    graph = await CodeGraph.init(root, { index: true });
+    const caller = graph.getNodesInFile(filePath).find(node => node.name === 'drive')!;
+    const target = graph.getNodesInFile('factory.ts').find(node => node.name === 'run')!;
+    const { queries } = graph;
+    const capture = (shareView: boolean) => {
+      const { db } = createDatabase(':memory:');
+      try {
+        const dependencies = new ResolutionDependencyCapture(db);
+        const witnesses = new ReferenceWitnesses(db, 'capture');
+        const resolver = new ReferenceResolver(root, queries);
+        const context = resolver.getResolutionContext();
+        const refs: UnresolvedRef[] = ['first.run', 'client.run'].map((referenceName, i) => ({
+          filePath, referenceName, fromNodeId: caller.id, line: 7 + i, column: 2,
+          language: 'typescript', referenceKind: 'calls',
+        }));
+        const targets = refs.map((ref, i) => {
+          const view = observeResolutionContext(shareView ? context : { ...context }, dependencies);
+          dependencies.begin(i + 1, caller.id);
+          const { result } = witnesses.capture(ref, undefined, view, () => undefined, observed => ({
+            result: resolver.resolveOne(ref, observed),
+          }));
+          dependencies.end(true);
+          return result?.targetNodeId ?? null;
+        });
+        witnesses.flush();
+        dependencies.flush();
+        const witnessRows = db.prepare('SELECT key, outcome, probes FROM reference_witness ORDER BY key').all();
+        const postings = db.prepare('SELECT kind, key, producer, empty FROM resolution_dependency_posting ORDER BY kind, key, producer').all();
+        return { targets, witnessRows, postings };
+      } finally {
+        db.close();
+      }
+    };
+    const cold = capture(false);
+    expect(cold.targets[0]).toBe(target.id);
+    expect(cold.witnessRows).toHaveLength(2);
+    expect(new Set(cold.postings.map(row => row.producer))).toEqual(new Set([1, 2]));
+    expect(capture(true)).toEqual(cold);
+  } finally {
+    graph?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

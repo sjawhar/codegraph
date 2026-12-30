@@ -16226,7 +16226,7 @@ interface WitnessedJsSource {
   text: string | null;
   localBindings?: LocalBindingSites;
   localNames?: Map<string, boolean>;
-  awaited?: AwaitedFile | null;
+  awaited?: AwaitedSource | null;
   scope?: JsScopeFile | null;
   objectSyntax?: JsFileSyntax;
   selectors?: Set<string>;
@@ -25114,13 +25114,14 @@ const INFER_SCAN_STATES = new WeakMap<ResolutionContext, Map<string, InferScanSt
  * keys distinguish shadowed bindings and sibling blocks. Both caches are bounded
  * and are invalidated with file/import caches on sync. */
 type AwaitedType = { name: string | null; filePath: string };
+type AwaitedSource = { source: string; names: Set<string>; parsed?: AwaitedFile };
 type AwaitedFile = {
-  code: string; ready: boolean; offsets: number[]; names: Set<string>;
+  code: string; offsets: number[]; names: Set<string>;
   scopes: { start: number; end: number; parent: number }[];
   declarations: Map<string, { index: number; length: number }[]>;
 };
 const AWAITED_TYPE_MEMO = new WeakMap<ResolutionContext, Map<string, AwaitedType | null>>();
-const AWAITED_FILES = new WeakMap<ResolutionContext, Map<string, AwaitedFile | null>>();
+const AWAITED_FILES = new WeakMap<ResolutionContext, Map<string, AwaitedSource | AwaitedFile | null>>();
 
 function getInferScanStates(context: ResolutionContext): Map<string, InferScanState> {
   let m = INFER_SCAN_STATES.get(context);
@@ -26464,11 +26465,36 @@ export function inferLocalReceiverType(
   return null;
 }
 
-function readAwaitedFile(source: string): AwaitedFile | null {
-  // Comments cannot donate a binding. The first lookup on an eligible name
-  // checks these names again after sanitizing.
-  const names = new Set(Array.from(source.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g), m => m[1]!));
-  return names.size ? { code: source, ready: false, names, offsets: [], scopes: [], declarations: new Map() } : null;
+function awaitedNames(code: string): Set<string> {
+  return new Set(Array.from(code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g), m => m[1]!));
+}
+
+function readAwaitedSource(source: string): AwaitedSource | null {
+  const names = awaitedNames(source);
+  return names.size ? { source, names } : null;
+}
+
+function readAwaitedFile(source: string): AwaitedFile {
+  const code = blankStringContents(stripCommentsForRegex(source, 'typescript'));
+  const names = awaitedNames(code);
+  const offsets = [0];
+  const scopes = [{ start: -1, end: code.length, parent: -1 }];
+  const stack = [0];
+  for (let i = 0; i < code.length; i++) {
+    if (code[i] === '\n') offsets.push(i + 1);
+    if (code[i] === '{') {
+      scopes.push({ start: i, end: code.length, parent: stack[stack.length - 1]! });
+      stack.push(scopes.length - 1);
+    } else if (code[i] === '}' && stack.length > 1) scopes[stack.pop()!]!.end = i;
+  }
+  const declarations = new Map<string, { index: number; length: number }[]>();
+  for (const m of code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*/g)) {
+    if (!names.has(m[1]!)) continue;
+    const entries = declarations.get(m[1]!) ?? [];
+    entries.push({ index: m.index!, length: m[0].length });
+    declarations.set(m[1]!, entries);
+  }
+  return { code, names, offsets, scopes, declarations };
 }
 
 /** Infer only a visible awaited binding and its actual local/imported callee.
@@ -26490,35 +26516,19 @@ function inferEsmAwaitedCallType(
     const shared = witnessedJsSource(ref.filePath, context, source);
     if (shared?.awaited !== undefined) file = shared.awaited;
     else {
-      file = readAwaitedFile(source ?? '');
+      file = readAwaitedSource(source ?? '');
       if (shared) shared.awaited = file;
     }
     if (files.size >= 256) files.delete(files.keys().next().value!);
     files.set(ref.filePath, file);
   }
   if (!file?.names.has(receiverName)) return null;
-  if (!file.ready) {
-    const code = blankStringContents(stripCommentsForRegex(file.code, 'typescript'));
-    const names = new Set([...code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(/g)].map(m => m[1]!));
-    const offsets = [0];
-    const scopes = [{ start: -1, end: code.length, parent: -1 }];
-    const stack = [0];
-    for (let i = 0; i < code.length; i++) {
-      if (code[i] === '\n') offsets.push(i + 1);
-      if (code[i] === '{') {
-        scopes.push({ start: i, end: code.length, parent: stack[stack.length - 1]! });
-        stack.push(scopes.length - 1);
-      } else if (code[i] === '}' && stack.length > 1) scopes[stack.pop()!]!.end = i;
-    }
-    const declarations = new Map<string, { index: number; length: number }[]>();
-    for (const m of code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*/g)) {
-      if (!names.has(m[1]!)) continue;
-      const entries = declarations.get(m[1]!) ?? [];
-      entries.push({ index: m.index!, length: m[0].length });
-      declarations.set(m[1]!, entries);
-    }
-    Object.assign(file, { code, ready: true, names, offsets, scopes, declarations });
-    if (!names.has(receiverName)) return null;
+  if ('source' in file) {
+    // Each context checks the raw names until it first needs the sanitized
+    // index. Sharing the index must not advance another context's gate.
+    file = file.parsed ??= readAwaitedFile(file.source);
+    files.set(ref.filePath, file);
+    if (!file.names.has(receiverName)) return null;
   }
   let memo = AWAITED_TYPE_MEMO.get(context);
   if (!memo) { memo = new Map(); AWAITED_TYPE_MEMO.set(context, memo); }
