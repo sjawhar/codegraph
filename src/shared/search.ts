@@ -17,6 +17,7 @@ export function matchingNodes(schema: SearchSchema, expression: string): string 
 
 const WEIGHTS = '0, 20, 5, 1, 2';
 export const NATIVE_NODE_BM25 = `bm25(nodes_fts, ${WEIGHTS})`;
+export const SHARED_NODE_FTS_TOKENS = 'shared_node_fts_tokens';
 
 /**
  * The index's averages record (nodes_fts_data id=1) stores document count
@@ -25,7 +26,7 @@ export const NATIVE_NODE_BM25 = `bm25(nodes_fts, ${WEIGHTS})`;
  * the tokenizer or scanning the base to sum per-row lengths.
  * https://sqlite.org/fts5.html#the_fts_index_data_database_table
  */
-function tokenCounts(blob: Uint8Array, withDocuments: boolean): { documents: number; tokens: number } {
+export function tokenCounts(blob: Uint8Array, withDocuments: boolean): { documents: number; tokens: number } {
   let documents = 0;
   let tokens = 0;
   let index = 0;
@@ -55,6 +56,7 @@ function tokenCounts(blob: Uint8Array, withDocuments: boolean): { documents: num
 /** Statistics for the visible corpus, in the same phrase order as the MATCH. */
 export class SharedNodeSearch {
   private totals?: SqliteStatement;
+  private maskedTotals?: SqliteStatement | null;
   private maskedSizes?: SqliteStatement;
   private unmaskedBaseHits?: SqliteStatement;
   private maskedBaseHits?: SqliteStatement;
@@ -62,30 +64,55 @@ export class SharedNodeSearch {
 
   constructor(private readonly db: SqliteDatabase) {}
 
-  rank(phrases: readonly string[]): { score: string; args: number[]; schemas: SearchSchema[] } {
-    this.totals ??= this.db.prepare(`
-      SELECT (SELECT block FROM base.nodes_fts_data WHERE id = 1) AS base,
-             (SELECT block FROM main.nodes_fts_data WHERE id = 1) AS overlay
-    `);
+  private readMaskedTotals(): { documents: number; tokens: number } {
+    if (this.maskedTotals === undefined) {
+      const sealed = this.db.prepare("SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?")
+        .get(SHARED_NODE_FTS_TOKENS);
+      this.maskedTotals = sealed ? this.db.prepare(`
+        SELECT count(t.node_id) AS documents, coalesce(sum(t.tokens), 0) AS tokens,
+          coalesce(max(CASE WHEN t.node_id IS NULL THEN
+            EXISTS (SELECT 1 FROM base.nodes n WHERE n.id = m.node_id) ELSE 0 END), 0) AS incomplete
+        FROM main.mask_node m
+        LEFT JOIN base.${SHARED_NODE_FTS_TOKENS} t ON t.node_id = m.node_id
+      `) : null;
+    }
+    if (this.maskedTotals) {
+      const { documents, tokens, incomplete } = this.maskedTotals.get() as {
+        documents: number; tokens: number; incomplete: number;
+      };
+      if (incomplete === 0) return { documents, tokens };
+    }
+
     this.maskedSizes ??= this.db.prepare(`
       SELECT d.sz FROM main.mask_node m
       CROSS JOIN base.nodes n ON n.id = m.node_id
       LEFT JOIN base.nodes_fts_docsize d ON d.id = n.rowid
     `);
+    let documents = 0;
+    let tokens = 0;
+    for (const { sz } of this.maskedSizes.iterate() as IterableIterator<{ sz: Uint8Array | null }>) {
+      if (sz === null) throw new Error('Missing FTS5 length for a masked base node');
+      documents++;
+      tokens += tokenCounts(sz, false).tokens;
+    }
+    return { documents, tokens };
+  }
+
+  rank(phrases: readonly string[]): { score: string; args: number[]; schemas: SearchSchema[] } {
+    this.totals ??= this.db.prepare(`
+      SELECT (SELECT block FROM base.nodes_fts_data WHERE id = 1) AS base,
+             (SELECT block FROM main.nodes_fts_data WHERE id = 1) AS overlay
+    `);
     const totals = this.totals.get() as { base: Uint8Array; overlay: Uint8Array };
     const base = tokenCounts(totals.base, true);
     const overlay = tokenCounts(totals.overlay, true);
-    let masked = false;
-    for (const { sz } of this.maskedSizes.iterate() as IterableIterator<{ sz: Uint8Array | null }>) {
-      if (sz === null) throw new Error('Missing FTS5 length for a masked base node');
-      masked = true;
-      base.documents--;
-      base.tokens -= tokenCounts(sz, false).tokens;
-    }
+    const masked = this.readMaskedTotals();
+    base.documents -= masked.documents;
+    base.tokens -= masked.tokens;
     const schemas: SearchSchema[] = [];
     if (base.documents > 0) schemas.push('base');
     if (overlay.documents > 0) schemas.push('main');
-    const baseHits = base.documents <= 0 ? undefined : masked
+    const baseHits = base.documents <= 0 ? undefined : masked.documents > 0
       ? (this.maskedBaseHits ??= this.db.prepare(`SELECT count(*) AS n ${matchingNodes('base', '?')}`))
       : (this.unmaskedBaseHits ??= this.db.prepare('SELECT count(*) AS n FROM base.nodes_fts WHERE nodes_fts MATCH ?'));
     const overlayHits = overlay.documents <= 0 ? undefined

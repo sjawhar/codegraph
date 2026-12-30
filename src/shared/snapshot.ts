@@ -253,7 +253,7 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
   const sourcePaths = scanDirectory(root, undefined, skipStats, skipStats
     ? evidence => { manifestEvidence = evidence; }
     : undefined, relativePath => { incomplete ??= relativePath; },
-    listings && { staged: hasGitlink ? undefined : listings.staged, untracked: listings.untracked });
+    listings && { ...listings, staged: hasGitlink ? undefined : listings.staged });
   if (incomplete !== undefined) {
     throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs at ${incomplete}`);
   }

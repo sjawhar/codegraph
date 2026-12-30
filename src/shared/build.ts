@@ -10,12 +10,13 @@ import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-conf
 import { checkoutOrigin, git, readSharedConfig } from './config';
 import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './files';
 import { admitSourceReads, firstDifferentInput, snapshot } from './snapshot';
-import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readManifest } from './store';
+import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readPublishedBuildManifest } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
-import { openBaseBuildMemory } from './base-build-progress';
+import { openBaseBuildMemory, openBaseBuildProgress } from './base-build-progress';
+import { sealBaseReadStatistics } from './base-read-statistics';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
   for (const name of fs.readdirSync(parent)) {
@@ -48,9 +49,8 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
     for (const dir of [hostDir, ownerDir, repoDir]) ownedDirectory(dir);
     const published = newest(repoDir);
     if (published) {
-      const manifest = readManifest(repoDir, published);
-      if (manifest.repo !== repo) throw new Error('Published base belongs to another repository');
-      return manifest;
+      const manifest = readPublishedBuildManifest(repoDir, published, repo);
+      if (manifest) return manifest;
     }
 
     const source = path.join(repoDir, 'source');
@@ -142,11 +142,20 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
           if (!replayInput(source, witness)) throw new Error(`Resolver input changed during the base build: ${witness.op.path}`);
         }
         const put = db.prepare('INSERT INTO project_metadata(key,value,updated_at) VALUES (?,?,?)');
+        const trace = openBaseBuildProgress();
+        const pagesBefore = trace ? Number(db.pragma('main.page_count', { simple: true })) : 0;
+        const finishReadStatistics = trace?.('read-statistics-seal');
         db.transaction(() => {
+          sealBaseReadStatistics(db);
           put.run(META.repo, repo, Date.now());
           put.run(META.generation, generation, Date.now());
           put.run(META.engine, engineId, Date.now());
         })();
+        if (finishReadStatistics) {
+          const pagesAfter = Number(db.pragma('main.page_count', { simple: true }));
+          const pageSize = Number(db.pragma('main.page_size', { simple: true }));
+          finishReadStatistics({ databasePageBytesAdded: (pagesAfter - pagesBefore) * pageSize });
+        }
         const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
         if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
           throw new Error('Could not seal base in rollback-journal mode');

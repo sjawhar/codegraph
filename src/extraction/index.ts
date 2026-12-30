@@ -581,6 +581,10 @@ function expandUserPath(p: string): string {
   return p;
 }
 
+interface GitListingConfig {
+  readonly excludesFile: string;
+}
+
 /**
  * Root-relative exclude patterns from git sources that are NOT the root
  * `.gitignore`: `.git/info/exclude` and `core.excludesFile`. Same semantics as
@@ -588,7 +592,7 @@ function expandUserPath(p: string): string {
  * these, the watcher / FS-walk scope silently diverged from
  * `git ls-files --exclude-standard` (#1728).
  */
-function readGitExcludeExtraPatterns(rootDir: string): string {
+function readGitExcludeExtraPatterns(rootDir: string, listingConfig?: GitListingConfig): string {
   const chunks: string[] = [];
   const gitDir = resolveGitDir(rootDir);
   if (gitDir) {
@@ -599,7 +603,7 @@ function readGitExcludeExtraPatterns(rootDir: string): string {
     }
   }
   try {
-    const configured = execFileSync(
+    const configured = listingConfig ? listingConfig.excludesFile : execFileSync(
       'git',
       ['-C', rootDir, 'config', '--get', 'core.excludesFile'],
       { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true },
@@ -665,7 +669,7 @@ function listGitIgnoredDirectories(rootDir: string, sink?: string[]): string[] {
  * doesn't make it project code; the explicit `.gitignore` negation is the only
  * opt-in).
  */
-export function buildDefaultIgnore(rootDir: string): Ignore {
+export function buildDefaultIgnore(rootDir: string, listingConfig?: GitListingConfig): Ignore {
   const ig = ignore().add(DEFAULT_IGNORE_PATTERNS);
   const projectRules = ignore();
   const rootGitignore = path.join(rootDir, '.gitignore');
@@ -674,7 +678,7 @@ export function buildDefaultIgnore(rootDir: string): Ignore {
     ig.add(patterns);
     projectRules.add(patterns);
   }
-  const extra = readGitExcludeExtraPatterns(rootDir);
+  const extra = readGitExcludeExtraPatterns(rootDir, listingConfig);
   if (extra) {
     ig.add(extra);
     projectRules.add(extra);
@@ -1256,7 +1260,9 @@ export class ScopeIgnore {
  * LinkedWorktreeProbe). The scanner's needs no such check and makes no file
  * call per path.
  */
-export function buildScopeIgnore(rootDir: string, embeddedRoots?: Iterable<string>, ignoredEntries?: string[]): ScopeIgnore {
+export function buildScopeIgnore(
+  rootDir: string, embeddedRoots?: Iterable<string>, ignoredEntries?: string[], listingConfig?: GitListingConfig,
+): ScopeIgnore {
   const roots = embeddedRoots ? [...embeddedRoots] : discoverEmbeddedRepoRoots(rootDir);
   const include = loadIncludeMatcher(rootDir);
   // The root matcher has defaults + root `.gitignore` + info/exclude +
@@ -1264,7 +1270,7 @@ export function buildScopeIgnore(rootDir: string, embeddedRoots?: Iterable<strin
   // them, so nested `.gitignore` effects prune the watcher identically to the
   // indexer (#1728) — as literal paths, not patterns (#2849).
   return new ScopeIgnore(
-    buildDefaultIgnore(rootDir),
+    buildDefaultIgnore(rootDir, listingConfig),
     roots.map((root) => ({ root, matcher: buildDefaultIgnore(path.join(rootDir, root)) })),
     loadExcludeMatcher(rootDir),
     include,
@@ -1514,6 +1520,7 @@ export function incompleteGitListingWarning(stderr: string): string | undefined 
 interface GitFileListings {
   readonly staged?: readonly string[]; // Tagged entries. Omit when Git must expand submodules.
   readonly untracked: readonly string[];
+  readonly config: GitListingConfig;
 }
 
 const GIT_FILE_LIST_OPTIONS = {
@@ -1531,22 +1538,42 @@ export function tryGitFileListings(root: string): Required<GitFileListings> | un
   }
   // GIT_CONFIG changes only the config command's source. Git's test monitor
   // can install a hook even when core.fsmonitor is absent.
-  if (process.env.GIT_CONFIG !== undefined || process.env.GIT_TEST_FSMONITOR) return undefined;
+  if (process.env.GIT_CONFIG !== undefined || process.env.GIT_TEST_FSMONITOR || process.env.GIT_FSMONITOR_TEST) return undefined;
   const scope = ['--no-optional-locks', '-C', root];
   const options = { ...GIT_FILE_LIST_OPTIONS, stdio: ['ignore', 'pipe', 'pipe'] as ['ignore', 'pipe', 'pipe'] };
-  // Keep independent reads when Git can run a configured filesystem monitor.
-  // Its hook can observe the snapshot's optional-lock setting.
-  const monitor = spawnSync('git', [...scope, 'config', '--get', 'core.fsmonitor'], options);
-  if (monitor.error || monitor.status !== 1 || monitor.stderr !== '') return undefined;
-  const listing = spawnSync('git', [...scope, 'ls-files', '--stage', '-t', '--others', '--exclude-standard', '-z'], options);
+  // Keep the speculative list from invoking a configured monitor under a
+  // different lock setting. If a monitor is configured, discard this list
+  // and run the original separate reads so the monitor sees each setting.
+  // An empty value also disables hooks on Git versions that treat "false"
+  // as a hook pathname.
+  const listing = spawnSync('git', [...scope, '-c', 'core.fsmonitor=',
+    'ls-files', '--stage', '-t', '--others', '--exclude-standard', '-z'], options);
   if (listing.error || listing.status !== 0 || listing.stderr !== '') return undefined;
+  // Read the scanner's excludes setting after listing, as a separate scan
+  // does. Git prints repeated settings in precedence order.
+  const config = spawnSync('git', [...scope, 'config', '--null', '--get-regexp', '^core\\.(fsmonitor|excludesfile)$'],
+    { ...options, timeout: 5_000 });
+  if (config.error || config.stderr !== '' || (config.status !== 0 && config.status !== 1)) return undefined;
+  const entries = config.stdout.split('\0');
+  if (entries.pop() !== '' || (config.status === 0) !== (entries.length > 0)) return undefined;
+  let excludesFile = '';
+  for (const entry of entries) {
+    if (entry === 'core.excludesfile') {
+      excludesFile = '';
+    } else if (entry.startsWith('core.excludesfile\n')) {
+      excludesFile = entry.slice('core.excludesfile\n'.length).trim();
+    } else {
+      // Includes a configured monitor and malformed records.
+      return undefined;
+    }
+  }
   const staged: string[] = [];
   const untracked: string[] = [];
   for (const entry of listing.stdout.split('\0')) {
     if (entry.startsWith('? ')) untracked.push(entry.slice(2));
     else if (entry) staged.push(entry);
   }
-  return { staged, untracked };
+  return { staged, untracked, config: { excludesFile } };
 }
 
 function lsFilesUntracked(repoDir: string, prefix: string, onIncomplete?: IncompleteScan): string[] {
@@ -1662,7 +1689,7 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
   // is left alone, as is a submodule worktree (a duplicate view, #945). (#1031, #1033)
   if (gitlinkRels.length > 0) {
     const defaults = defaultsOnlyIgnore();
-    const repoIgnore = buildDefaultIgnore(repoDir);
+    const repoIgnore = buildDefaultIgnore(repoDir, listings?.config);
     for (const rel of gitlinkRels) {
       const relDir = rel.endsWith('/') ? rel : rel + '/';
       // A gitlink under a gitignored path is respected (not indexed) unless the
@@ -1765,7 +1792,8 @@ function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: Man
     const files = new Set<string>();
     const embeddedRoots = new Set<string>();
     const gitlinks: string[] = [];
-    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), gitlinks, atGitRoot ? listings : undefined, onIncomplete);
+    const rootListings = atGitRoot ? listings : undefined;
+    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), gitlinks, rootListings, onIncomplete);
     // Apply built-in default ignores uniformly — to tracked files too, since
     // committing a dependency/build dir doesn't make it project code. A
     // `.gitignore` negation (e.g. `!vendor/`) is the explicit opt-in. (issue #407)
@@ -1773,7 +1801,7 @@ function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: Man
     // not the parent's: the parent's .gitignore hides the child repo from git,
     // not from the index. (#514)
     const ignoredEntries: string[] | undefined = onManifestEvidence ? [] : undefined;
-    const ig = buildScopeIgnore(rootDir, embeddedRoots, ignoredEntries);
+    const ig = buildScopeIgnore(rootDir, embeddedRoots, ignoredEntries, rootListings?.config);
     const visible = new Set([...files].filter((f) => !ig.ignores(f)));
     // Force-include first-party source the project whitelisted in
     // `codegraph.json` `include`. These are gitignored, so `git ls-files` never

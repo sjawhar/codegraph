@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path';
 import { DatabaseConnection as SourceConnection } from '../src/db';
 import { QueryBuilder as SourceQueries } from '../src/db/queries';
 import * as SourceAttachment from '../src/shared/attachment';
+import { sealBaseReadStatistics } from '../src/shared/base-read-statistics';
+import { SharedNodeSearch } from '../src/shared/search';
 import type { Node, SearchOptions, SearchResult } from '../src/types';
 import type { SqliteDatabase } from '../src/db/sqlite-adapter';
 import type * as Search from '../src/shared/search';
@@ -105,6 +107,42 @@ it('does not turn a missing shared scorer into a text-search miss', () => {
   attachBase(overlay.getDb(), join(dir, 'base.db'));
   expect(() => new Queries(overlay.getDb(), true).searchNodes('uniquePro'))
     .toThrow(/codegraph_bm25/);
+});
+
+it.each(['legacy', 'sealed', 'incomplete'])('subtracts masked FTS corpus statistics (%s)', (format) => {
+  const base = initialize('base');
+  const overlay = initialize();
+  const visible = node('visible', 'alpha', 'visible.ts');
+  const hidden = node('hidden', 'alpha', 'hidden.ts', { docstring: 'alpha '.repeat(160) });
+  const local = node('local', 'beta', 'local.ts');
+  new Queries(base.getDb()).insertNodes([visible, hidden]);
+  new Queries(overlay.getDb()).insertNode(local);
+  if (format !== 'legacy') {
+    const donor = base.getDb();
+    donor.transaction(() => sealBaseReadStatistics(donor))();
+    expect(donor.prepare('SELECT node_id, tokens FROM shared_node_fts_tokens ORDER BY node_id').all())
+      .toEqual([{ node_id: 'hidden', tokens: 163 }, { node_id: 'visible', tokens: 3 }]);
+    if (format === 'incomplete') donor.exec("DELETE FROM shared_node_fts_tokens WHERE node_id = 'hidden'");
+  }
+  seal(base);
+  const db = overlay.getDb();
+  initializeMasks(db);
+  db.exec("INSERT INTO main.mask_node VALUES ('hidden'), ('absent')");
+  attachBase(db, join(dir, 'base.db'));
+  const prepare = db.prepare.bind(db);
+  const statements: string[] = [];
+  db.prepare = (sql: string) => {
+    statements.push(sql);
+    return prepare(sql);
+  };
+  try {
+    const { args, schemas } = new SharedNodeSearch(db).rank(['"alpha"', '"beta"']);
+    expect(args).toEqual([2, 6, 1, 1]);
+    expect(schemas).toEqual(['base', 'main']);
+    expect(statements.some(sql => sql.includes('base.nodes_fts_docsize'))).toBe(format !== 'sealed');
+  } finally {
+    db.prepare = prepare;
+  }
 });
 
 describe.runIf(Boolean(dist))('sealed shared-search release fixture', () => {

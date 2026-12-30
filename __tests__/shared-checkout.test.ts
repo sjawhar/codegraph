@@ -516,6 +516,7 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
     const build = () => spawnSync(process.execPath, [cli, 'base', 'build', '--repo', repo], {
       cwd: source, encoding: 'utf8', timeout: 45_000,
       env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config),
+        CODEGRAPH_TRACE_REFERENCE_WITNESS: '1',
         CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: store, CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' },
     });
     const unknown = path.join(worktree, 'not-owned-by-build.txt');
@@ -532,6 +533,38 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
     expect(manifest.commit).toBe(current);
     expect(fs.existsSync(stopped)).toBe(false);
     expect(fs.existsSync(staging)).toBe(false);
+    const priorManifestPath = path.join(repoDir, 'bases', generation, 'manifest.json');
+    delete manifest.engine.baseFormat;
+    fs.chmodSync(priorManifestPath, 0o600);
+    fs.writeFileSync(priorManifestPath, JSON.stringify(manifest));
+    fs.chmodSync(priorManifestPath, 0o400);
+    const rebuilt = build();
+    expect(rebuilt.status, rebuilt.stdout + rebuilt.stderr).toBe(0);
+    const sealPhases = rebuilt.stderr.split('\n')
+      .filter(line => line.startsWith('[base-build-progress] '))
+      .map(line => JSON.parse(line.slice('[base-build-progress] '.length)))
+      .filter(event => event.stage === 'read-statistics-seal');
+    expect(sealPhases).toEqual([
+      { stage: 'read-statistics-seal', event: 'start' },
+      { stage: 'read-statistics-seal', event: 'done', wallMs: expect.any(Number), databasePageBytesAdded: expect.any(Number) },
+    ]);
+    expect(sealPhases[1].databasePageBytesAdded).toBeGreaterThanOrEqual(0);
+    const newGeneration = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
+    expect(newGeneration).not.toBe(generation);
+    expect(JSON.parse(fs.readFileSync(priorManifestPath, 'utf8'))).toEqual(manifest);
+    const newBase = path.join(repoDir, 'bases', newGeneration);
+    expect(JSON.parse(fs.readFileSync(path.join(newBase, 'manifest.json'), 'utf8')).engine.baseFormat).toBe(2);
+    const sealed = createDatabase(path.join(newBase, 'codegraph.db'), { readOnly: true }).db;
+    try {
+      const sameFileEdges = sealed.prepare('SELECT count(*) AS count FROM edges').get().count;
+      expect(sameFileEdges).toBeGreaterThan(0);
+      expect(sealed.prepare('SELECT * FROM shared_file_edge_totals').all()).toEqual([
+        { file_path: 'main.ts', edge_count: sameFileEdges },
+      ]);
+      const documents = sealed.prepare('SELECT count(*) AS count FROM nodes').get().count;
+      expect(documents).toBeGreaterThan(0);
+      expect(sealed.prepare('SELECT count(*) AS count FROM shared_node_fts_tokens').get().count).toBe(documents);
+    } finally { sealed.close(); }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

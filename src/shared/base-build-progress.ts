@@ -3,9 +3,13 @@ import { getHeapStatistics } from 'node:v8';
 
 export type BaseBuildStage = 'capture-raw-facts' | 'callback-synthesis' | 'deferred-edge-indexes' |
   'deferred-conformance' | 'deferred-this-members' | 'parameter-flow' |
-  'producer-seal' | 'group-seal' | 'raw-facts-seal' | 'maintenance';
+  'producer-seal' | 'group-seal' | 'raw-facts-seal' | 'maintenance' | 'read-statistics-seal';
 
-export type BaseBuildProgress = (stage: BaseBuildStage) => () => void;
+interface BaseBuildMeasurement {
+  databasePageBytesAdded?: number;
+}
+
+export type BaseBuildProgress = (stage: BaseBuildStage) => (measurement?: BaseBuildMeasurement) => void;
 
 export function openBaseBuildProgress(): BaseBuildProgress | undefined {
   if (process.env.CODEGRAPH_TRACE_REFERENCE_WITNESS !== '1') return undefined;
@@ -14,11 +18,11 @@ export function openBaseBuildProgress(): BaseBuildProgress | undefined {
     // A stage can block the event loop before an asynchronous stderr write
     // drains. Emit the start marker directly before entering that stage.
     emit({ stage, event: 'start' });
-    return () => emit({ stage, event: 'done', wallMs: performance.now() - start });
+    return (measurement) => emit({ stage, event: 'done', wallMs: performance.now() - start, ...measurement });
   };
 }
 
-function emit(entry: { stage: BaseBuildStage; event: 'start' | 'done'; wallMs?: number }): void {
+function emit(entry: BaseBuildMeasurement & { stage: BaseBuildStage; event: 'start' | 'done'; wallMs?: number }): void {
   try {
     writeSync(2, `[base-build-progress] ${JSON.stringify(entry)}\n`);
   } catch { /* diagnostics must not fail an index if stderr closes */ }

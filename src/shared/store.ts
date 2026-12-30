@@ -21,6 +21,7 @@ export const engine = {
   search: 1,
   resolutionInputs: 4,
   overlay: 2,
+  baseFormat: 2,
   // These knobs can change indexed records even when source bytes match.
   ambiguousNameCeiling: AMBIGUOUS_NAME_CEILING,
   parseTimeoutMs: resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),
@@ -85,13 +86,13 @@ export function newest(repoDir: string): string | null {
   return generation;
 }
 
-export function readManifest(repoDir: string, generation: string): BaseManifest {
+function readManifestFile(repoDir: string, generation: string): BaseManifest {
   const dir = generationDirectory(repoDir, generation);
   ownedEntry(dir, true);
   const filename = path.join(dir, 'manifest.json');
   ownedEntry(filename);
   const value: BaseManifest = JSON.parse(fs.readFileSync(filename, 'utf8'));
-  if (value.generation !== generation || JSON.stringify(value.engine) !== engineId ||
+  if (value.generation !== generation ||
     !Array.isArray(value.extractionInputs) ||
     !value.extractionInputs.every((entry, index, inputs) =>
       Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && entry[0].length > 0 &&
@@ -102,6 +103,25 @@ export function readManifest(repoDir: string, generation: string): BaseManifest 
     throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
   }
   return value;
+}
+
+export function readManifest(repoDir: string, generation: string): BaseManifest {
+  const value = readManifestFile(repoDir, generation);
+  if (JSON.stringify(value.engine) !== engineId) {
+    throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
+  }
+  return value;
+}
+
+/** The local builder can replace its pointer after sealing the new base format. */
+export function readPublishedBuildManifest(repoDir: string, generation: string, repo: string): BaseManifest | null {
+  const value = readManifestFile(repoDir, generation);
+  if (value.repo !== repo) throw new Error('Published base belongs to another repository');
+  const publishedEngine = JSON.stringify(value.engine);
+  if (publishedEngine === engineId) return value;
+  const { baseFormat: _baseFormat, ...previousEngine } = engine;
+  if (publishedEngine === JSON.stringify(previousEngine)) return null;
+  throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
 }
 
 export function overlayPath(checkout: SharedCheckout): string {

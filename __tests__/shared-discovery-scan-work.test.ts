@@ -120,10 +120,10 @@ async function traceGitLists(bin: string, checkout: SharedCheckout, operation: (
   vi.stubEnv('PATH', [bin, ...pathEntries].join(path.delimiter));
   try {
     expect(snapshot(checkout.root).sourcePaths).toEqual([...trackedSources, 'added.ts']);
-    expect.soft(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual(['monitor-config', 'combined']);
+    expect.soft(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual(['combined', 'listing-config']);
     write(bin, 'scans', '');
     expect(scanDirectory(checkout.root)).toEqual([...trackedSources, 'added.ts']);
-    expect(fs.readFileSync(trace, 'utf8')).toMatch(/^scan-staged\n(?:scan-staged-fallback\n)?scan-untracked\n$/);
+    expect(fs.readFileSync(trace, 'utf8')).toMatch(/^scan-staged\n(?:scan-staged-fallback\n)?scan-untracked\nexcludes-config\n$/);
     write(bin, 'scans', '');
     expect(await operation()).toBe(generation);
     return fs.readFileSync(trace, 'utf8').trim().split('\n');
@@ -153,9 +153,30 @@ test.runIf(process.platform === 'linux' && process.getuid?.() !== 0)(
   },
 );
 
+test('shared snapshot uses the effective configured exclude file for tracked and untracked inputs', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-excludes-'));
+  temporary.push(directory);
+  const root = path.join(directory, 'checkout');
+  fs.mkdirSync(root);
+  const first = path.join(directory, 'first excludes');
+  const last = path.join(directory, 'last excludes');
+  fs.writeFileSync(first, '/keep.ts\n');
+  fs.writeFileSync(last, '/skip.ts\n/untracked.ts\n');
+  git(root, ['init', '-q']);
+  for (const file of ['keep.ts', 'skip.ts', 'untracked.ts']) write(root, file, 'export const number = 1;\n');
+  git(root, ['add', '-f', '--', 'keep.ts', 'skip.ts']);
+  git(root, ['config', '--add', 'core.excludesFile', first]);
+  git(root, ['config', '--add', 'core.excludesFile', last]);
+  expect(scanDirectory(root)).toEqual(['keep.ts']);
+  expect(snapshot(root)).toMatchObject({
+    paths: ['keep.ts', 'skip.ts'],
+    sourcePaths: ['keep.ts'],
+  });
+});
+
 test.runIf(process.platform === 'linux')('dirty shared init and sync each read two independent Git censuses', async () => {
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
-  for (const name of ['GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS', 'GIT_TEST_FSMONITOR',
+  for (const name of ['GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS', 'GIT_TEST_FSMONITOR', 'GIT_FSMONITOR_TEST',
     ...Object.keys(process.env).filter(name => name.startsWith('GIT_TRACE'))]) {
     vi.stubEnv(name, undefined);
   }
@@ -172,8 +193,14 @@ test.runIf(process.platform === 'linux')('dirty shared init and sync each read t
   fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
 if [ "$1" = --no-optional-locks ] && [ "$2" = -C ] && [ "$3" = "$CODEGRAPH_TEST_SCAN_ROOT" ]; then
   case "$4:$5" in
+    config:--null)
+      if [ "$6" = --get-regexp ]; then printf 'listing-config\\n'; fi
+      ;;
     config:--get)
       if [ "$6" = core.fsmonitor ]; then printf 'monitor-config\\n'; fi
+      ;;
+    -c:core.fsmonitor=)
+      if [ "$6" = ls-files ] && [ "$9" = --others ]; then printf 'combined\\n'; fi
       ;;
     ls-files:--stage)
       if [ "$7" = --others ]; then printf 'combined\\n'
@@ -182,6 +209,9 @@ if [ "$1" = --no-optional-locks ] && [ "$2" = -C ] && [ "$3" = "$CODEGRAPH_TEST_
       ;;
     ls-files:--others) printf 'legacy-untracked\\n' ;;
   esac >> "$CODEGRAPH_TEST_SCAN_TRACE" || exit 1
+elif [ "$1" = -C ] && [ "$2" = "$CODEGRAPH_TEST_SCAN_ROOT" ] && [ "$3" = config ] &&
+     [ "$4" = --get ] && [ "$5" = core.excludesFile ]; then
+  printf 'excludes-config\\n' >> "$CODEGRAPH_TEST_SCAN_TRACE" || exit 1
 elif [ "$PWD" = "$CODEGRAPH_TEST_SCAN_ROOT" ] && [ "$1" = ls-files ] && [ "$2" = -z ]; then
   case "$3" in
     -s)
@@ -196,7 +226,7 @@ exec "$CODEGRAPH_TEST_REAL_GIT" "$@"
 `, { mode: 0o755 });
   for (const [checkout, operation] of [[init, initShared], [sync, syncShared]] as const) {
     expect.soft(await traceGitLists(bin, checkout, () => operation(checkout), generation))
-      .toEqual(['monitor-config', 'combined', 'monitor-config', 'combined']);
+      .toEqual(['combined', 'listing-config', 'excludes-config', 'excludes-config', 'combined', 'listing-config']);
   }
 
   for (const checkout of [init, sync]) {
@@ -243,6 +273,51 @@ test.runIf(process.platform === 'linux')('shared sync rejects a source order cha
     return graphRows(db);
   });
   await expectFreshRows(checkout, rows);
+}, 60_000);
+
+test.runIf(process.platform === 'linux')('shared sync observes a changed excludes file setting after the late listing', async () => {
+  const { directory, generation, worktree } = await fixture();
+  const checkout = worktree('excludes-changed-during-late-listing');
+  const oldExcludes = path.join(directory, 'old-excludes');
+  const newExcludes = path.join(directory, 'new-excludes');
+  fs.writeFileSync(oldExcludes, '');
+  fs.writeFileSync(newExcludes, '/first.ts\n');
+  git(checkout.root, ['config', 'core.excludesFile', oldExcludes]);
+  expect(await initShared(checkout)).toBe(generation);
+  editSources(checkout.root);
+  expect(scanDirectory(checkout.root)).toContain('first.ts');
+
+  const bin = path.join(directory, 'excludes-bin');
+  fs.mkdirSync(bin);
+  const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trimEnd();
+  vi.stubEnv('CODEGRAPH_TEST_SCAN_ROOT', checkout.root);
+  vi.stubEnv('CODEGRAPH_TEST_REAL_GIT', realGit);
+  vi.stubEnv('CODEGRAPH_TEST_EXCLUDES', newExcludes);
+  const trace = path.join(directory, 'excludes-listings');
+  vi.stubEnv('CODEGRAPH_TEST_SCAN_TRACE', trace);
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+if [ "$1" = --no-optional-locks ] && [ "$3" = "$CODEGRAPH_TEST_SCAN_ROOT" ] &&
+   { [ "$4:$5:$7" = ls-files:--stage:--others ] ||
+     [ "$6:$7:$9" = ls-files:--stage:--others ]; }; then
+  if [ -e "$CODEGRAPH_TEST_SCAN_TRACE" ]; then
+    "$CODEGRAPH_TEST_REAL_GIT" -C "$3" config core.excludesFile "$CODEGRAPH_TEST_EXCLUDES" || exit 1
+  fi
+  printf 'combined\\n' >> "$CODEGRAPH_TEST_SCAN_TRACE" || exit 1
+fi
+exec "$CODEGRAPH_TEST_REAL_GIT" "$@"
+`, { mode: 0o755 });
+  const previousPath = (process.env.PATH ?? '').split(path.delimiter).map(entry => path.resolve(entry));
+  vi.stubEnv('PATH', [bin, ...previousPath].join(path.delimiter));
+
+  const settled = await Promise.allSettled([syncShared(checkout)]);
+  expect(fs.readFileSync(trace, 'utf8')).toBe('combined\ncombined\n');
+  expect(git(checkout.root, ['config', '--get', 'core.excludesFile']).trimEnd()).toBe(newExcludes);
+  expect(scanDirectory(checkout.root)).not.toContain('first.ts');
+  expect(settled).toEqual([{ status: 'rejected', reason: expect.objectContaining({
+    message: expect.stringContaining('Checkout changed during overlay build: first.ts'),
+  }) }]);
+  expect(inspectOverlay(checkout, generation, 0, callerTargets, 'Checkout changed during overlay build: first.ts'))
+    .toEqual([{ path: 'first.ts' }]);
 }, 60_000);
 
 test.runIf(process.platform === 'linux')('shared discovery sees a hidden edit and rebuilds a damaged input receipt', async () => {

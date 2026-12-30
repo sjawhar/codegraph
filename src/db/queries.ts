@@ -501,6 +501,8 @@ export const DOMINANT_FILE_SQL = `
   ORDER BY edge_count DESC, n.file_path
 `;
 
+export const SHARED_FILE_EDGE_TOTALS = 'shared_file_edge_totals';
+
 // A row can be hidden by its own mask and by either endpoint's mask.
 const MASKED_BASE_EDGE_IDS = `
   SELECT base_id AS id FROM main.mask_edge
@@ -510,21 +512,21 @@ const MASKED_BASE_EDGE_IDS = `
   SELECT e.id FROM main.mask_node m CROSS JOIN base.edges e ON e.target = m.node_id
 `;
 
-// Base edges have two base endpoints. Joining the combined node view instead
-// materializes it twice and builds transient indexes over the whole graph.
-// Overlay edges resolve endpoints through point lookups on each physical shard.
+// Resolve overlay endpoints through point lookups on the physical shards.
+const OVERLAY_EDGE_PATHS_SQL = `
+  SELECT coalesce(
+           (SELECT file_path FROM main.nodes WHERE id = o.source),
+           (SELECT file_path FROM base.nodes WHERE id = o.source AND id NOT IN (SELECT node_id FROM main.mask_node))
+         ) AS source_file,
+         coalesce(
+           (SELECT file_path FROM main.nodes WHERE id = o.target),
+           (SELECT file_path FROM base.nodes WHERE id = o.target AND id NOT IN (SELECT node_id FROM main.mask_node))
+         ) AS target_file
+  FROM main.edges o
+`;
+
 const SHARED_DOMINANT_FILE_SQL = `
-  WITH overlay_edge_paths AS MATERIALIZED (
-    SELECT coalesce(
-             (SELECT file_path FROM main.nodes WHERE id = e.source),
-             (SELECT file_path FROM base.nodes WHERE id = e.source AND id NOT IN (SELECT node_id FROM main.mask_node))
-           ) AS source_file,
-           coalesce(
-             (SELECT file_path FROM main.nodes WHERE id = e.target),
-             (SELECT file_path FROM base.nodes WHERE id = e.target AND id NOT IN (SELECT node_id FROM main.mask_node))
-           ) AS target_file
-    FROM main.edges e
-  ), file_edges AS (
+  WITH overlay_edge_paths AS MATERIALIZED (${OVERLAY_EDGE_PATHS_SQL}), file_edges AS (
     SELECT n.file_path, COUNT(*) AS edge_count
     FROM base.edges e
     CROSS JOIN base.nodes n ON n.id = e.source
@@ -539,6 +541,29 @@ const SHARED_DOMINANT_FILE_SQL = `
   )
   SELECT file_path, SUM(edge_count) AS edge_count FROM file_edges
   GROUP BY file_path ORDER BY edge_count DESC, file_path
+`;
+
+// Sealed counts cover every base edge before the checkout masks are applied.
+// Subtract each hidden edge once and add the same-file overlay edges.
+const SEALED_DOMINANT_FILE_SQL = `
+  WITH masked_ids AS MATERIALIZED (${MASKED_BASE_EDGE_IDS}),
+  overlay_edge_paths AS MATERIALIZED (${OVERLAY_EDGE_PATHS_SQL}),
+  file_edges AS (
+    SELECT file_path, edge_count FROM base.${SHARED_FILE_EDGE_TOTALS}
+    UNION ALL
+    SELECT n.file_path, -COUNT(*) FROM masked_ids ids
+    CROSS JOIN base.edges e ON e.id = ids.id
+    CROSS JOIN base.nodes n ON n.id = e.source
+    CROSS JOIN base.nodes m ON m.id = e.target
+    WHERE n.file_path = m.file_path
+    GROUP BY n.file_path
+    UNION ALL
+    SELECT source_file, COUNT(*) FROM overlay_edge_paths
+    WHERE source_file = target_file
+    GROUP BY source_file
+  )
+  SELECT file_path, SUM(edge_count) AS edge_count FROM file_edges
+  GROUP BY file_path HAVING SUM(edge_count) > 0 ORDER BY edge_count DESC, file_path
 `;
 
 /**
@@ -587,6 +612,8 @@ export class QueryBuilder {
 
   // The parameter-flow pass's reads, asked once per method a flow gets to.
   private flowQueries?: ParameterFlowQueries;
+
+  private readonly sharedAdjacency = new Map<string, SqliteStatement>();
 
   // Prepared statements (lazily initialized)
   private stmts: {
@@ -756,6 +783,7 @@ export class QueryBuilder {
     this.stmts = {};
     this.batchStmts.clear();
     this.edgeKindStmts.clear();
+    this.sharedAdjacency.clear();
     this.flowQueries = undefined;
     // The change stamp is per connection, and fresh connections to two
     // different databases report the same one — the memo goes with the old
@@ -1658,7 +1686,13 @@ export class QueryBuilder {
       // (470 edges) by 4×, and the boost would push the agent toward
       // generated code.
       // Edges-first and tie-broken by path on purpose: see DOMINANT_FILE_SQL (#2571).
-      this.stmts.getDominantFile = this.db.prepare(this.shared ? SHARED_DOMINANT_FILE_SQL : DOMINANT_FILE_SQL);
+      let sql = DOMINANT_FILE_SQL;
+      if (this.shared) {
+        const hasSealedCounts = this.db.prepare("SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?")
+          .get(SHARED_FILE_EDGE_TOTALS);
+        sql = hasSealedCounts ? SEALED_DOMINANT_FILE_SQL : SHARED_DOMINANT_FILE_SQL;
+      }
+      this.stmts.getDominantFile = this.db.prepare(sql);
     }
     const rows = this.stmts.getDominantFile.all() as Array<{ file_path: string; edge_count: number }>;
     // The first two files the filter keeps, in rank order: the dominant file
@@ -4055,6 +4089,27 @@ export class QueryBuilder {
    * and the files of one Go package call each other freely.
    */
   getFileImportPairs(): Array<{ source: string; target: string }> {
+    if (this.shared) {
+      // Keep the edge view's masks, but seek each import's endpoints by ID on
+      // the physical shards. Joining the node view builds it twice.
+      return this.db.prepare(`
+        WITH import_paths AS MATERIALIZED (
+          SELECT coalesce(
+                   (SELECT file_path FROM main.nodes WHERE id = e.source),
+                   (SELECT file_path FROM base.nodes WHERE id = e.source
+                     AND id NOT IN (SELECT node_id FROM main.mask_node))
+                 ) AS source,
+                 coalesce(
+                   (SELECT file_path FROM main.nodes WHERE id = e.target),
+                   (SELECT file_path FROM base.nodes WHERE id = e.target
+                     AND id NOT IN (SELECT node_id FROM main.mask_node))
+                 ) AS target
+          FROM edges e
+          WHERE e.kind = 'imports'
+        )
+        SELECT DISTINCT source, target FROM import_paths WHERE source <> target
+      `).all() as Array<{ source: string; target: string }>;
+    }
     return this.db
       .prepare(
         `SELECT DISTINCT sn.file_path AS source, tn.file_path AS target
@@ -4314,28 +4369,34 @@ export class QueryBuilder {
   }
 
   private getSharedAdjacentFilePaths(filePath: string, root: 'source' | 'target', skipTiers = false): string[] {
-    const neighbor = root === 'source' ? 'target' : 'source';
-    const filter = `e.kind <> 'contains'${skipTiers ? `
-      AND (e.metadata IS NULL OR json_extract(e.metadata, '$.tier') IS NULL)` : ''}`;
-    // Joining the compound views materializes the edges and the far node
-    // shard. Start at this file and seek each physical adjacency index.
-    const rows = this.db.prepare(`
-      WITH roots AS MATERIALIZED (SELECT id FROM nodes WHERE file_path = ?),
-      neighbors AS MATERIALIZED (
-        SELECT e.${neighbor} AS id FROM roots r CROSS JOIN main.edges e ON e.${root} = r.id
-          WHERE ${filter}
+    const key = `${root}:${skipTiers}`;
+    let statement = this.sharedAdjacency.get(key);
+    if (!statement) {
+      const neighbor = root === 'source' ? 'target' : 'source';
+      const filter = `e.kind <> 'contains'${skipTiers ? `
+        AND (e.metadata IS NULL OR json_extract(e.metadata, '$.tier') IS NULL)` : ''}`;
+      // Start at this file and seek each physical adjacency index. Prepare
+      // once per direction and tier filter for the entire traversal.
+      statement = this.db.prepare(`
+        WITH roots AS MATERIALIZED (SELECT id FROM nodes WHERE file_path = ?),
+        neighbors AS MATERIALIZED (
+          SELECT e.${neighbor} AS id FROM roots r CROSS JOIN main.edges e ON e.${root} = r.id
+            WHERE ${filter}
+          UNION
+          SELECT e.${neighbor} AS id FROM roots r CROSS JOIN base.edges e ON e.${root} = r.id
+            WHERE ${filter}
+              AND NOT EXISTS (SELECT 1 FROM main.mask_edge m WHERE m.base_id = e.id)
+              AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.source)
+              AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.target)
+        )
+        SELECT n.file_path AS fp FROM neighbors r CROSS JOIN main.nodes n ON n.id = r.id WHERE n.file_path <> ?
         UNION
-        SELECT e.${neighbor} AS id FROM roots r CROSS JOIN base.edges e ON e.${root} = r.id
-          WHERE ${filter}
-            AND NOT EXISTS (SELECT 1 FROM main.mask_edge m WHERE m.base_id = e.id)
-            AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.source)
-            AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = e.target)
-      )
-      SELECT n.file_path AS fp FROM neighbors r CROSS JOIN main.nodes n ON n.id = r.id WHERE n.file_path <> ?
-      UNION
-      SELECT n.file_path AS fp FROM neighbors r CROSS JOIN base.nodes n ON n.id = r.id WHERE n.file_path <> ?
-        AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = n.id)
-    `).all(filePath, filePath, filePath) as Array<{ fp: string }>;
+        SELECT n.file_path AS fp FROM neighbors r CROSS JOIN base.nodes n ON n.id = r.id WHERE n.file_path <> ?
+          AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = n.id)
+      `);
+      this.sharedAdjacency.set(key, statement);
+    }
+    const rows = statement.all(filePath, filePath, filePath) as Array<{ fp: string }>;
     return rows.map((row) => row.fp);
   }
 

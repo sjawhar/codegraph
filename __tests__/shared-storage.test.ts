@@ -3,12 +3,35 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { expect, test } from 'vitest';
 import { DatabaseConnection } from '../src/db';
-import { QueryBuilder } from '../src/db/queries';
+import { DOMINANT_FILE_SQL, QueryBuilder } from '../src/db/queries';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import CodeGraph from '../src/index';
 import { ToolHandler } from '../src/mcp/tools';
 import { attachBase, initializeMasks, verifyOverlayReferences } from '../src/shared/attachment';
 import { holdLock } from '../src/shared/files';
+import { engine, readManifest } from '../src/shared/store';
+
+test('rejects a base manifest from before sealed read statistics', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-base-format-'));
+  const generation = 'de162c9a-38e5-45f7-8ec0-59c6c21d1161';
+  const generationDir = path.join(dir, 'bases', generation);
+  const file = path.join(generationDir, 'manifest.json');
+  const manifest = {
+    repo: 'github.com/example/project', generation, parent: null, commit: 'a'.repeat(40), tree: 'b'.repeat(40),
+    engine, extractionInputs: [], resolutionInputs: [],
+    files: [{ path: 'a.ts', size: 1, contentHash: 'hash', blob: null, language: 'typescript' }],
+  };
+  try {
+    fs.mkdirSync(generationDir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(manifest));
+    expect(readManifest(dir, generation)).toEqual(manifest);
+    const oldEngine = Object.fromEntries(Object.entries(engine).filter(([key]) => key !== 'baseFormat'));
+    fs.writeFileSync(file, JSON.stringify({ ...manifest, engine: oldEngine }));
+    expect(() => readManifest(dir, generation)).toThrow(/Invalid base manifest/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test.each(['0', '00'])('attaches a zero-difference base (%s) read-only without a compound point lookup', (differences) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-storage-'));
@@ -130,9 +153,11 @@ test('shared file dependencies seek both edge shards without resurrecting masked
         INSERT INTO mask_node VALUES ('masked-caller');
         INSERT INTO mask_edge SELECT id FROM base.edges WHERE source = 'suppressed-caller';`);
       const plans: string[] = [];
+      let prepared = 0;
       const traced = new Proxy(db, {
         get(target, key) {
           if (key === 'prepare') return (sql: string) => {
+            if (sql.includes('neighbors AS MATERIALIZED')) prepared++;
             const statement = target.prepare(sql);
             return { ...statement, all: (...args: unknown[]) => {
               for (const row of target.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args)) plans.push(row.detail);
@@ -149,6 +174,10 @@ test('shared file dependencies seek both edge shards without resurrecting masked
       expect(queries.getDependencyFilePaths('local-caller.ts')).toEqual(['target.ts']);
       expect(plans.filter(plan => /^SEARCH .*idx_edges_target_kind.*\(target=\?\)/.test(plan))).toHaveLength(4);
       expect(plans.filter(plan => /^SEARCH .*idx_edges_(?:source_kind|identity).*\(source=\?\)/.test(plan))).toHaveLength(2);
+      expect(queries.getDependentFilePaths('bystander.ts')).toEqual([]);
+      expect(queries.getDependentFilePaths('target.ts', { skipTiers: true }).sort()).toEqual(['base-caller.ts', 'local-caller.ts']);
+      expect(queries.getDependencyFilePaths('local-caller.ts')).toEqual(['target.ts']);
+      expect(prepared).toBe(3);
       expect(() => verifyOverlayReferences(db)).not.toThrow();
       for (const insertion of [
         "INSERT INTO main.files SELECT * FROM base.files WHERE path = 'target.ts'",
@@ -160,11 +189,74 @@ test('shared file dependencies seek both edge shards without resurrecting masked
           verifyOverlayReferences(db);
         })()).toThrow(/duplicates a visible base row/);
       }
+      const replacement = DatabaseConnection.initialize(path.join(dir, 'replacement.db'));
+      try {
+        const next = replacement.getDb();
+        initializeMasks(next);
+        next.prepare(node).run('local-caller', 'local-caller.ts');
+        new QueryBuilder(next).setMetadata('shared_differences', '1');
+        attachBase(next, basePath);
+        next.exec(`PRAGMA foreign_keys = OFF;
+          INSERT INTO main.edges (source, target, kind) VALUES ('local-caller', 'base-caller', 'calls');`);
+        queries.rebind(next);
+        expect(queries.getDependencyFilePaths('local-caller.ts')).toEqual(['base-caller.ts']);
+      } finally { replacement.close(); }
     } finally {
       overlay.close();
       base.close();
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('shared import pairs seek visible endpoints without materializing the node view', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-imports-'));
+  const basePath = path.join(dir, 'base.db');
+  const base = DatabaseConnection.initialize(basePath);
+  const overlay = DatabaseConnection.initialize(path.join(dir, 'overlay.db'));
+  try {
+    const insert = `INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line,
+      end_line, start_column, end_column, updated_at) VALUES (?, 'file', ?, ?, ?, 'typescript', 1, 1, 0, 1, 0)`;
+    const donor = base.getDb();
+    const baseNode = donor.prepare(insert);
+    for (const [id, file] of [
+      ['a', 'a.ts'], ['a2', 'a.ts'], ['b', 'b.ts'], ['gone', 'gone.ts'], ['masked', 'old.ts'],
+    ]) baseNode.run(id, id, id, file);
+    donor.exec(`INSERT INTO edges (source, target, kind) VALUES
+      ('a', 'b', 'imports'), ('a2', 'b', 'imports'), ('a2', 'a', 'imports'),
+      ('b', 'gone', 'calls'), ('b', 'masked', 'imports'), ('gone', 'a', 'imports');`);
+    donor.pragma('journal_mode = DELETE');
+
+    const db = overlay.getDb();
+    initializeMasks(db);
+    db.prepare(insert).run('masked', 'masked', 'masked', 'new.ts');
+    db.exec(`INSERT INTO project_metadata VALUES ('shared_differences', '1', 0);
+      INSERT INTO mask_node VALUES ('masked');
+      PRAGMA foreign_keys = OFF;
+      INSERT INTO edges (source, target, kind) VALUES ('masked', 'b', 'imports'), ('b', 'masked', 'imports');`);
+    attachBase(db, basePath);
+    db.exec("INSERT INTO main.mask_edge SELECT id FROM base.edges WHERE source = 'gone'");
+    verifyOverlayReferences(db);
+
+    const prepare = db.prepare.bind(db);
+    const plans: string[] = [];
+    const queries = new QueryBuilder(db, true);
+    db.prepare = (sql: string) => {
+      plans.push(...prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => row.detail));
+      return prepare(sql);
+    };
+    try {
+      const pairs = queries.getFileImportPairs().map(({ source, target }) => `${source} -> ${target}`).sort();
+      expect(pairs).toEqual(['a.ts -> b.ts', 'b.ts -> new.ts', 'new.ts -> b.ts']);
+    } finally {
+      db.prepare = prepare;
+    }
+    expect(plans.filter(plan => /SEARCH .*idx_edges_kind.*\(kind=\?\)/.test(plan))).toHaveLength(2);
+    expect(plans.join('\n')).not.toMatch(/(?:MATERIALIZE|CO-ROUTINE) nodes\b|USING AUTOMATIC\b/);
+  } finally {
+    overlay.close();
+    base.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('renders the same eight path-ordered dependents for direct and attached indexes', async () => {
@@ -263,7 +355,7 @@ test('graph stats describe one committed database state', () => {
   }
 });
 
-test('shared explore ranking and stats apply masks without scanning compound graph views', () => {
+test.each([false, true])('shared explore ranking and stats apply masks (sealed file counts: %s)', (sealedCounts) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-dominant-'));
   const basePath = path.join(dir, 'base.db');
   const base = DatabaseConnection.initialize(basePath);
@@ -291,6 +383,11 @@ test('shared explore ranking and stats apply masks without scanning compound gra
         ('runner', 'runner', 'calls', 1), ('runner', 'runner', 'calls', 2),
         ('runner', 'core', 'calls', 3);
     `);
+    if (sealedCounts) {
+      donor.exec(`CREATE TABLE shared_file_edge_totals (file_path TEXT PRIMARY KEY, edge_count INTEGER NOT NULL)
+        WITHOUT ROWID;
+        INSERT INTO shared_file_edge_totals ${DOMINANT_FILE_SQL}`);
+    }
     donor.pragma('journal_mode = DELETE');
 
     const db = overlay.getDb();
@@ -320,6 +417,11 @@ test('shared explore ranking and stats apply masks without scanning compound gra
       expect(queries.getDominantFile()).toEqual({ filePath: 'core.go', edgeCount: 23, nextEdgeCount: 2 });
       expect(plans.join('\n')).toMatch(/SEARCH n USING .+ \(id=\?\)/);
       expect(plans.join('\n')).toMatch(/SEARCH m USING .+ \(id=\?\)/);
+      if (sealedCounts) {
+        expect(plans.join('\n')).toMatch(/SCAN (?:base\.)?shared_file_edge_totals\b/);
+        expect(plans.join('\n')).toMatch(/SEARCH e USING INTEGER PRIMARY KEY \(rowid=\?\)/);
+        expect(plans.join('\n')).not.toMatch(/SCAN e\b/);
+      }
       plans.length = 0;
       expect(queries.getStats()).toMatchObject({
         nodeCount: 4, edgeCount: 26, fileCount: 3, nodesByKind: { function: 4 },
