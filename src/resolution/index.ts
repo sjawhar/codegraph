@@ -80,8 +80,11 @@ import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcom
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
 import { safeJsonParse } from '../utils';
 import type { DeferredReferencePhase, ResolutionProducers } from '../shared/resolution-producers';
-import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
+import { writeDerivedReads, type ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import type { ReplayDependencyOutcomes } from '../shared/replay-dependency-outcomes';
+import { planSharedParameterFlows } from '../shared/scoped-parameter-flow';
+import { runScopedPostExtract } from '../shared/scoped-post-extract';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { observeResolutionContext } from './dependency-reads';
 import { readPythonLookup } from './import-resolver';
 
@@ -690,6 +693,7 @@ export class ReferenceResolver {
   private readonly diskReads: ContextReads;
   referenceWitnesses?: ReferenceWitnesses;
   resolutionProducers?: ResolutionProducers;
+  baseDerivedDb?: SqliteDatabase;
   referenceDependencies?: {
     capture: ResolutionDependencyCapture;
     producer: (ref: UnresolvedRef) => number | undefined;
@@ -810,6 +814,20 @@ export class ReferenceResolver {
     onHookFailure?: () => void): number {
     let updated = 0;
     this.clearCaches();
+    if (this.baseDerivedDb) {
+      const result = runScopedPostExtract(this.frameworks, this.context, undefined, {
+        applyNodes: nodes => {
+          for (const node of nodes) this.queries.updateNode(node);
+          updated += nodes.length;
+        },
+        reconcile: crossFile => {
+          updated += this.reconcileCrossFileNodes(crossFile, beforeReferenceMutation, appendReferences);
+        },
+      });
+      writeDerivedReads(this.baseDerivedDb, result.updates.flatMap(update => update.reads));
+      if (updated > 0) this.clearCaches();
+      return updated;
+    }
     for (const fw of this.frameworks) {
       if (!fw.postExtract) continue;
       try {
@@ -3777,6 +3795,7 @@ export class ReferenceResolver {
       const result = await settleBatch(inFlight, batch);
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] batch ${inFlight.mode}: ${batch.length} refs in ${Date.now() - tBatch}ms`);
       const phase = batchIsDependents ? 'dependent' : 'prerequisite';
+      const freshBatch = window.batch ?? batchOrdinal;
       lp('settle', tBatch);
 
       // Adaptive pool engagement: the fixed ref-count gate can't see PER-REF
@@ -3866,21 +3885,22 @@ export class ReferenceResolver {
         this.resolutionProducers || this.referenceDependencies || window.groups.some(group => group.edgeStart !== null) ? [] : undefined;
       const edges = this.createEdges(result.resolved, producerOrdinals);
       if (this.referenceDependencies && producerOrdinals) {
-        this.referenceDependencies.outcomes.record(phase, batchOrdinal, result, this.deferredRowIds, edges, producerOrdinals);
+        this.referenceDependencies.outcomes.record(phase, freshBatch, result, this.deferredRowIds, edges, producerOrdinals);
       }
       lp('createEdges', tLp);
-      phaseBarrier?.beforeLink(phase, edges);
+      const insertCandidates = phaseBarrier?.beforeLink(phase, edges) !== false;
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
       else if (!nextInFlight && nextWindow?.population) nextInFlight = beginBatch(nextWindow.rows);
       tLp = Date.now();
       let edgeStart = 0;
       const insertThrough = async (end: number) => {
+        if (!insertCandidates) return;
         for (let i = edgeStart; i < end; i += PERSIST_CHUNK) {
           const stop = Math.min(i + PERSIST_CHUNK, end);
           const chunk = edges.slice(i, stop);
           if (this.resolutionProducers && producerOrdinals) {
-            this.resolutionProducers.recordEdges(phase, batchOrdinal, producerOrdinals.slice(i, stop), chunk, this.queries, i);
+            this.resolutionProducers.recordEdges(phase, freshBatch, producerOrdinals.slice(i, stop), chunk, this.queries, i);
           } else {
             this.queries.insertEdges(chunk);
           }
@@ -3892,7 +3912,7 @@ export class ReferenceResolver {
       const groupedDeferred = window.retained?.deferred ?? 0;
       let grouped = (window.retained?.resolved ?? 0) + groupedFailed + groupedDeferred;
       for (const group of window.groups) {
-        if (group.batch !== batchOrdinal || !referenceFeed?.admit) {
+        if (group.batch !== freshBatch || !referenceFeed?.admit) {
           throw new Error('A proven reference group reached the wrong linking batch');
         }
         // Parked-only groups do not occupy edge order. Flushing here would
@@ -3925,7 +3945,7 @@ export class ReferenceResolver {
       let removedThisBatch = 0;
       const failures = this.nonDeferredFailures(result.unresolved);
       const deferredCount = result.unresolved.length - failures.length;
-      this.resolutionProducers?.recordReferences(phase, batchOrdinal,
+      this.resolutionProducers?.recordReferences(phase, freshBatch,
         result.resolved.map((entry) => entry.original.rowId), result.unresolved.map((entry) => entry.rowId), this.deferredRowIds);
       if (referenceFeed) {
         // The feed presents every original row in fresh batch order. Only a
@@ -4068,7 +4088,8 @@ export class ReferenceResolver {
     const tSynth = Date.now();
     const synthesis = synthesize ? this.baseBuildProgress?.('callback-synthesis') : undefined;
     try {
-      if (synthesize) aggregateStats.byMethod['callback-synthesis'] = await synthesizeCallbackEdges(
+      if (synthesize) aggregateStats.byMethod['callback-synthesis'] = referenceFeed?.settleSynthesis
+        ? await referenceFeed.settleSynthesis() : await synthesizeCallbackEdges(
         this.queries,
         this.context,
         onSynthesisProgress,
@@ -4120,7 +4141,9 @@ export class ReferenceResolver {
     let changed = 0;
     try {
       const flows = this.queries.parameterFlows;
-      for (const { retarget, drop, restore, stats, language, record } of await planParameterFlows(this.queries, this.context, change)) {
+      const basePlan = this.baseDerivedDb && await planSharedParameterFlows(this.queries, this.context, this.baseDerivedDb);
+      const plans = basePlan ? [basePlan.plan] : await planParameterFlows(this.queries, this.context, change);
+      for (const { retarget, drop, restore, stats, language, record } of plans) {
         if (this.referenceDependencies?.rejectDerivedReplay && retarget.length + drop.length + restore.length > 0) {
           throw new Error('Resolved parameter flow requires rewriting references');
         }
@@ -4129,7 +4152,7 @@ export class ReferenceResolver {
           retarget.flatMap((r) => (r.rowId === undefined ? [] : [r.rowId])),
           this.createEdges(retarget.map((r) => r.resolved)),
         );
-        flows.replaceEdgesWithFlowMarkedRefs(drop.map((d) => d.edgeId), drop.map((d) => d.reference));
+        flows.replaceEdgesWithFlowMarkedRefs(drop.flatMap(d => d.edgeId === undefined ? [] : [d.edgeId]), drop.map(d => d.reference));
         if (retarget.length + drop.length > 0) flows.noteParameterFlows();
         if (restore.length > 0) {
           flows.restoreCalls(
@@ -4144,7 +4167,16 @@ export class ReferenceResolver {
         changed += retarget.length + drop.length + restore.length;
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] parameter-flow: ${Date.now() - t0}ms ${JSON.stringify(stats)}`);
       }
+      if (basePlan && this.baseDerivedDb) {
+        const maybeYield = createYielder();
+        const chunk = 1000;
+        for (let start = 0; start < basePlan.partitions.length; start += chunk) {
+          writeDerivedReads(this.baseDerivedDb, basePlan.partitions.slice(start, start + chunk).flatMap(update => update.reads));
+          await maybeYield();
+        }
+      }
     } catch (error) {
+      if (this.baseDerivedDb) throw error;
       this.referenceDependencies?.rejectDerivedReplay?.('parameter-flow', error);
       logDebug('Parameter flows failed', { error: String(error) });
     }

@@ -19,8 +19,8 @@ export const engine = {
   extraction: EXTRACTION_VERSION,
   schema: CURRENT_SCHEMA_VERSION,
   search: 1,
-  resolutionInputs: 4,
-  overlay: 2,
+  resolutionInputs: 5,
+  overlay: 3,
   // These knobs can change indexed records even when source bytes match.
   ambiguousNameCeiling: AMBIGUOUS_NAME_CEILING,
   parseTimeoutMs: resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),

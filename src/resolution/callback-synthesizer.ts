@@ -34,6 +34,8 @@ import { cppTemplateArgumentEdges } from './cpp-template-instantiations';
 import { goframeRouteEdges } from './goframe-synthesizer';
 import { goFuncFieldEdges } from './go-func-field-synthesizer';
 import { GoFuncFieldCapture, type GoFuncFieldProof } from './go-func-field-inputs';
+import { goCrossFileMethodContainsEdges } from './go-method-contains-synthesizer';
+import type { DerivedRead } from '../shared/resolution-dependencies';
 import { expoRouterReturnEdges } from './expo-router-synthesizer';
 import { nextLinkEdges, nextProxyEdges } from './next-router-synthesizer';
 import { constAliasEdges, hasConstAliasShape } from './const-alias-synthesizer';
@@ -48,7 +50,7 @@ import { createYielder, type MaybeYield } from './cooperative-yield';
 import { crossTierEdges, hasCrossTierPattern, hasTestRequestPattern, testRequestEdges } from './tier-synthesizer';
 import { hasTauriPattern, tauriEdges } from './tauri-synthesizer';
 import { enclosingFn, makeLineAt, releaseLineAtTexts } from './synth-utils';
-import { eventEmitterEdges } from './event-emitter-synthesizer';
+import { EMITTER_PASS, eventEmitterEdges, type EventEmitterPartition } from './event-emitter-synthesizer';
 import { resolveImportPath } from './import-resolver';
 import { cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
 import { goStdlibMethods } from './go-stdlib-methods';
@@ -1072,7 +1074,12 @@ function goGrpcServerArity(signature: string | undefined): string | null {
  * match every type, and a struct that embeds the interface keeps the edge its
  * embedding already is.
  */
-async function goImplementsEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+export async function goImplementsEdges(
+  queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield,
+  /** Limits outputs while still reading the Go method-set inventory. */
+  interfaces?: ReadonlySet<string>,
+): Promise<Edge[]> {
+  if (interfaces?.size === 0) return [];
   let scanned255 = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
@@ -1371,6 +1378,7 @@ async function goImplementsEdges(queries: QueryBuilder, ctx: ResolutionContext, 
 
   for (const iface of goInterfaces) {
     if ((++scanned255 & 63) === 0) await onYield();
+    if (interfaces && !interfaces.has(iface.id)) continue;
     const want = methodNames(iface.id);
     if (want.methods.size + want.opaque.size === 0) continue; // empty interface (`any`) — would match everything
     let added = 0;
@@ -1420,77 +1428,6 @@ async function goImplementsEdges(queries: QueryBuilder, ctx: ResolutionContext, 
       if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
       link(s);
     }
-  }
-  return edges;
-}
-
-/**
- * Cross-file Go method → receiver-type `contains` edges. In Go a type's methods
- * are commonly declared in a different file from the `type` declaration itself
- * (`type User struct{…}` in `user.go`, `func (u *User) Save()` in
- * `user_store.go`). Extraction attaches the struct→method `contains` edge only
- * when the receiver type is in the SAME file — the owner lookup in
- * `tree-sitter.ts` is scoped to the file being parsed — so a cross-file method
- * is left orphaned from its type (it's still `contains`ed by its file, just not
- * its struct). That breaks `codegraph_node` member outlines, any
- * callers/callees/impact traversal that goes through the type's `contains`
- * edges, and the {@link goImplementsEdges} method-set computation (which derives
- * a struct's method set from those same edges, so it under-counts interfaces a
- * cross-file struct satisfies).
- *
- * Go guarantees a method's receiver type is declared in the SAME PACKAGE as the
- * method, and a Go package is a single directory — so this is a deterministic
- * structural link, not a heuristic: find the same-named type in the method's
- * own directory and add the missing `contains` edge with no provenance, matching
- * same-file extraction. Tag synthesis ownership so an incremental
- * refresh can replace it alongside implicit `implements`. Skips methods that
- * already have a type parent (the same-file case). (#583, cross-file half)
- */
-async function goCrossFileMethodContainsEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
-  const TYPE_KINDS = new Set<NodeKind>(['struct', 'class', 'interface', 'enum', 'type_alias']);
-  const dirOf = (p: string): string => {
-    const i = p.replace(/\\/g, '/').lastIndexOf('/');
-    return i >= 0 ? p.slice(0, i) : '';
-  };
-
-  for (const method of queries.iterateNodesByKindIn('method', ['go'])) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    // The receiver type is encoded in the method's qualifiedName as `Recv::name`
-    // (extraction sets `${receiverType}::${name}` for receiver methods).
-    const qn = method.qualifiedName;
-    if (!qn) continue;
-    const sep = qn.lastIndexOf('::');
-    if (sep <= 0) continue;
-    const receiver = qn.slice(0, sep);
-    if (!receiver) continue;
-
-    // Already attached to its type (same-file case handled at extraction)?
-    const hasTypeParent = queries
-      .getIncomingEdges(method.id, ['contains'])
-      .some((e) => {
-        const src = queries.getNodeById(e.source);
-        return src != null && TYPE_KINDS.has(src.kind);
-      });
-    if (hasTypeParent) continue;
-
-    // Find the receiver type in the SAME directory (= same Go package). Go forbids
-    // duplicate type names within a package, so a same-name same-dir match is
-    // unambiguous; scoping to the directory avoids linking to a same-named type
-    // in another package.
-    const dir = dirOf(method.filePath);
-    const owner = queries
-      .getNodesByName(receiver)
-      .find((n) => n.language === 'go' && TYPE_KINDS.has(n.kind) && dirOf(n.filePath) === dir);
-    if (!owner) continue;
-
-    const key = `${owner.id}>${method.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    edges.push({ source: owner.id, target: method.id, kind: 'contains', line: method.startLine,
-      metadata: { synthesizedBy: 'go-method-contains' } });
   }
   return edges;
 }
@@ -5376,7 +5313,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   // `$this->postJson('api/x')`) onto the route it reaches, so the handler
   // counts as tested.
   { name: 'testRequestEdges', gate: (has) => has('java', 'kotlin', 'php'), run: (_q, c, y) => testRequestEdges(c, y) },
-  { name: 'emitterEdges', gate: ALWAYS, run: (q, c, y) => eventEmitterEdges(q, c, y) },
+  { name: EMITTER_PASS, gate: ALWAYS, run: (q, c, y) => eventEmitterEdges(q, c, y) },
   { name: 'renderEdges', gate: ALWAYS, run: (q, c, y) => reactRenderEdges(q, c, y) },
   { name: 'jsxEdges', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => reactJsxChildEdges(c, y) },
   { name: 'vueEdges', gate: (has) => has('vue'), run: (_q, c, y) => vueTemplateEdges(c, y) },
@@ -5584,7 +5521,9 @@ export async function synthesizeCallbackEdges(
   };
 
   const completeEdgeSpan = goSynthesis?.captureEdgeSpan?.();
-  const goMethodContains = has('go') ? await goCrossFileMethodContainsEdges(queries, yieldToLoop) : NONE;
+  const goOwnershipReads: DerivedRead[][] | undefined = goSynthesis?.sealProposals ? [] : undefined;
+  const goMethodContains = has('go') ? await goCrossFileMethodContainsEdges(queries, yieldToLoop,
+    goOwnershipReads && (result => goOwnershipReads.push(result.reads))) : NONE;
   for (let i = 0; i < goMethodContains.length; i += 2000) {
     queries.insertEdges(goMethodContains.slice(i, i + 2000));
     await yieldToLoop();
@@ -5622,6 +5561,7 @@ export async function synthesizeCallbackEdges(
   };
   let publishGo: (() => void) | undefined;
   let goFuncFieldProof: GoFuncFieldProof | undefined;
+  const emitterPartitions: EventEmitterPartition[] | undefined = goSynthesis?.sealProposals ? [] : undefined;
   let allPassesCompleted = true;
   const runPassOnMain = async (i: number): Promise<void> => {
     const pass = SYNTH_PASSES[i]!;
@@ -5636,7 +5576,9 @@ export async function synthesizeCallbackEdges(
       }
     }
     const capture = pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.seal ? new GoFuncFieldCapture() : undefined;
-    const edges = await pass.run(queries, ctx, yieldToLoop, subProgress, capture);
+    const edges = pass.name === EMITTER_PASS && emitterPartitions
+      ? await eventEmitterEdges(queries, ctx, yieldToLoop, partition => emitterPartitions.push(partition))
+      : await pass.run(queries, ctx, yieldToLoop, subProgress, capture);
     passEdges[i] = edges;
     const proof = capture?.proof();
     if (proof) {
@@ -5690,6 +5632,12 @@ export async function synthesizeCallbackEdges(
   if (pool && gatedIn.length > 1) {
     const runPooled = async (i: number): Promise<void> => {
       const pass = SYNTH_PASSES[i]!;
+      // The sealed base needs the same partition reads as scoped replay, even
+      // for channels that produce no edges. Workers currently return edges only.
+      if (pass.name === EMITTER_PASS && emitterPartitions) {
+        await runPassOnMain(i);
+        return;
+      }
       try {
         const out = await pool.runSynthPass(pass.name);
         passEdges[i] = out.edges;
@@ -5774,6 +5722,8 @@ export async function synthesizeCallbackEdges(
       goMethodContains,
       goImplements: goImpl,
       goFuncFieldProof,
+      emitterPartitions,
+      goOwnershipReads,
     }, async () => {
       await yieldToLoop();
       await foldIfOver();

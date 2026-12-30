@@ -871,6 +871,7 @@ export class CodeGraph {
           if (options.captureReferenceWitnesses) {
             this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
             this.resolver.resolutionProducers = new ResolutionProducers(this.db.getDb());
+            this.resolver.baseDerivedDb = this.db.getDb();
             this.resolver.goFuncFieldSynthesis = captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
           }
           if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
@@ -996,6 +997,7 @@ export class CodeGraph {
         if (options.captureReferenceWitnesses && this.builtResolver) {
           this.builtResolver.referenceWitnesses = undefined;
           this.builtResolver.resolutionProducers = undefined;
+          this.builtResolver.baseDerivedDb = undefined;
           this.builtResolver.goFuncFieldSynthesis = undefined;
         }
         // Restore the auto-checkpoint interval AFTER the fold-up above so the

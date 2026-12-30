@@ -416,9 +416,11 @@ function endpointGroupRoutes(context: ResolutionContext): Node[] {
   let looked = 0;
   for (const file of context.getAllFiles()) {
     if (!file.endsWith('.cs')) continue;
+    if (context.fileContains && !context.fileContains(file, 'MapGroup')) continue;
     const content = context.readFile(file);
     if (!content || !content.includes('MapGroup')) continue;
     if (++looked > 400) break;
+    context.observeDependency?.('group-order', JSON.stringify([looked, file]));
     const m = /\$"([^"{]*)\{\s*(?:groupName|type\.Name|name|prefix)\s*\}"/.exec(content) ?? /MapGroup\(\s*\$"([^"{]*)\{/.exec(content);
     if (m) {
       head = m[1]!;

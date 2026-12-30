@@ -42,7 +42,7 @@ import type { Language, UnresolvedReference } from '../types';
 import type { ResolutionContext, ResolvedRef } from './types';
 import { detectLanguage } from '../extraction/grammars';
 import { createYielder, type MaybeYield } from './cooperative-yield';
-import { rubyParameterFlow } from './ruby-parameter-flow';
+import { rubyParameterFlow, type RubyFlowSources } from './ruby-parameter-flow';
 
 /** A value whose class is known exactly. */
 export interface FlowValue {
@@ -82,6 +82,11 @@ export interface FlowMethods {
   /** The classes and modules a file declares. */
   scopesIn(file: string): FlowMethod[];
 }
+
+export type FlowLookupObserver = (kind: string, key: string, empty?: boolean) => void;
+
+export type FlowPartitionQueries = Pick<ParameterFlowQueries,
+  'getCallEdges' | 'getFailedCallSites' | 'getNodeOutline' | 'getScopesInFile' | 'hasMethodNamed'>;
 
 /** How often each file writes a name, by name. */
 export type FlowWritten = Map<string, Map<string, number>>;
@@ -138,7 +143,7 @@ export interface ParameterFlowAdapter<S extends FlowSignature = FlowSignature> {
 export interface ParameterFlowLanguage {
   language: Language;
   /** The adapter for one pass. */
-  adapter(context: ResolutionContext, methods: FlowMethods): ParameterFlowAdapter<any>;
+  adapter(context: ResolutionContext, methods: FlowMethods, observe?: FlowLookupObserver): ParameterFlowAdapter<any>;
 }
 
 const LANGUAGES: readonly ParameterFlowLanguage[] = [rubyParameterFlow];
@@ -229,7 +234,7 @@ class FlowPass<S extends FlowSignature> {
   constructor(
     private readonly adapter: ParameterFlowAdapter<S>,
     private readonly methods: FlowMethods,
-    private readonly queries: ParameterFlowQueries,
+    private readonly queries: FlowPartitionQueries,
     private readonly language: Language,
   ) {}
 
@@ -421,7 +426,7 @@ class MethodsRead implements FlowMethods {
   private readonly names = new Map<string, boolean>();
   private readonly scopes = new Map<string, FlowMethod[]>();
 
-  constructor(private readonly queries: ParameterFlowQueries, private readonly language: Language) {}
+  constructor(private readonly queries: FlowPartitionQueries, private readonly language: Language) {}
 
   /** Methods already read. */
   know(methods: FlowMethod[]): void {
@@ -537,6 +542,66 @@ function referenceOf(site: CallSiteRow, language: Language): UnresolvedReference
     filePath: site.filePath,
     language,
   };
+}
+
+export type ParameterFlowDecision =
+  | { site: FlowSite; kind: 'retarget'; resolved: ResolvedRef }
+  | { site: FlowSite; kind: 'drop' };
+
+/** Evaluate a single caller method against the ordinary call graph, before any flow writes. */
+export async function evaluateParameterFlowPartition(
+  queries: FlowPartitionQueries,
+  context: ResolutionContext,
+  id: string,
+  writtenCount: (name: string) => number,
+  observe: FlowLookupObserver,
+  stats: ParameterFlowStats,
+  maybeYield: MaybeYield,
+  sources: RubyFlowSources,
+): Promise<ParameterFlowDecision[]> {
+  const language = rubyParameterFlow.language;
+  const methods = new MethodsRead(queries, language);
+  const method = methods.get(id);
+  if (method?.kind !== 'method' || queries.getCallEdges({ target: id }, methods).length === 0) return [];
+  const adapter = rubyParameterFlow.adapter(context, methods, observe, sources);
+  const pass = new FlowPass(adapter, methods, queries, language);
+  const answers = (await pass.run([method], maybeYield)).map(flow => {
+    const sites = flow.sites.map(site => {
+      const target = adapter.methodOn(flow.value, site.method);
+      const drop = target === null && site.targetId !== null && adapter.answersItself(flow.value, site.method);
+      return { site, target, drop };
+    });
+    return { flow, sites };
+  });
+  const rests = new Set(answers.filter(({ sites }) => sites.some(({ site, target, drop }) =>
+    drop || (target !== null && target.id !== site.targetId))).flatMap(({ flow }) => [...flow.through]));
+  pass.writtenElsewhere = new Set([...rests].filter(name =>
+    writtenCount(name) > adapter.declared(name) + pass.sitesOf(name)));
+
+  const decisions: ParameterFlowDecision[] = [];
+  for (const { flow, sites } of answers) {
+    if ([...flow.through].some(name => pass.writtenElsewhere.has(name)) && !pass.stands(flow)) continue;
+    stats.typed++;
+    stats.calls += sites.length;
+    for (const { site, target, drop } of sites) {
+      if (target === null) {
+        stats.noMethod++;
+        if (drop) decisions.push({ site, kind: 'drop' });
+      } else if (target.id === site.targetId) {
+        stats.confirmed++;
+      } else {
+        decisions.push({ site, kind: 'retarget', resolved: {
+          original: referenceOf(site, language),
+          targetNodeId: target.id,
+          confidence: 0.9,
+          resolvedBy: 'instance-method',
+          metadata: { parameterFlow: flow.parameter.name },
+        } });
+      }
+    }
+  }
+  for (const [why, count] of Object.entries(pass.abstained)) stats.abstained[why] = (stats.abstained[why] ?? 0) + count;
+  return decisions;
 }
 
 /** A language's part of a sync, with a record to go on. */

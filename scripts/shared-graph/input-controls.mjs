@@ -78,8 +78,9 @@ class InputFixture extends Fixture {
   manifestWitnesses() {
     try {
       const manifest = JSON.parse(readFileSync(this.manifestPath, 'utf8'));
-      this.see(manifest.engine?.resolutionInputs === 4 && Array.isArray(manifest.resolutionInputs) && manifest.resolutionInputs.length > 0,
-        'the base manifest did not contain a populated v4 input witness set');
+      this.see(Number.isSafeInteger(manifest.engine?.resolutionInputs) && manifest.engine.resolutionInputs > 0 &&
+        Array.isArray(manifest.resolutionInputs) && manifest.resolutionInputs.length > 0,
+      'the base manifest did not contain a populated input witness set');
       return manifest.resolutionInputs;
     } catch (error) {
       if (!(error instanceof SyntaxError) && error.code !== 'ENOENT') throw error;
@@ -91,7 +92,7 @@ class InputFixture extends Fixture {
     this.see(Array.isArray(witnesses), `missing witnesses for ${JSON.stringify(operation)}`);
     const matches = witnesses.filter((witness) => isDeepStrictEqual(witness?.op, operation));
     this.see(matches.length === 1 && typeof matches[0].digest === 'string' && /^[a-f0-9]{64}$/.test(matches[0].digest),
-      `expected one v4 digest for ${JSON.stringify(operation)}, found ${matches.length}`);
+      `expected one input digest for ${JSON.stringify(operation)}, found ${matches.length}`);
     return matches[0];
   }
 

@@ -10,6 +10,8 @@ import { FrameworkResolver, UnresolvedRef, ResolvedRef, ResolutionContext } from
 import { stripCommentsForRegex } from '../strip-comments';
 import { lineAt } from '../synth-utils';
 import { nodesNamed } from '../nodes-around';
+import { evaluateRouteMounts } from './post-extract-mounts';
+import type { PostExtractPartitions } from './post-extract-partitions';
 
 /**
  * Laravel facade mappings to underlying classes
@@ -218,70 +220,89 @@ export const laravelResolver: FrameworkResolver = {
    * path, group prefixes included), so the pass is idempotent and a mount
    * that goes away is undone on the next run.
    */
-  postExtract(context: ResolutionContext): Node[] {
-    const routes = context.getNodesByKind('route').filter(isLaravelRoute);
-    if (routes.length === 0) return [];
-
-    const mounts: Array<{ source: string; target: string; prefix: string }> = [];
-    let customLoader = false;
-    for (const file of context.getAllFiles()) {
-      if (!file.endsWith('.php')) continue;
-      // A mount names a `routes/` path (base_path('routes/api.php'),
-      // __DIR__.'/../routes/api.php'), is a routes file including a sibling
-      // (`require __DIR__.'/auth.php'`), or is Laravel 11's `withRouting(`,
-      // whose `using:` loader may name no path at all. Everything else is
-      // skipped unread.
-      const inRoutes = file.startsWith('routes/');
-      if (!inRoutes && context.fileContains &&
-          !MOUNT_NEEDLES.some((needle) => context.fileContains!(file, needle))) continue;
-      const content = context.readFile(file);
-      if (!content || (!inRoutes && !MOUNT_NEEDLES.some((needle) => content.includes(needle)))) continue;
-      const safe = stripCommentsForRegex(content, 'php');
-      const found = routeFileMounts(safe, file, context);
-      mounts.push(...found.mounts);
-      if (found.customLoader) customLoader = true;
-    }
-
-    // Nothing mounts routes/api.php, and no custom loader might: Laravel's
-    // own default is `/api`. Seeded before composing, so a file api.php
-    // includes inherits it.
-    const defaults = new Map<string, string>();
-    const mounted = new Set(mounts.map((m) => m.target));
-    if (!customLoader && !mounted.has(DEFAULT_API_FILE) && context.fileExists(DEFAULT_API_FILE)) {
-      defaults.set(DEFAULT_API_FILE, '/api');
-    }
-
-    // Compose prefixes down the include tree until nothing changes.
-    let prefixOf = new Map(defaults);
-    for (let round = 0; round < 8; round++) {
-      const next = new Map(defaults);
-      const ambiguous = new Set<string>();
-      for (const { source, target, prefix } of mounts) {
-        if (target === source) continue;
-        const full = joinRoutePath(prefixOf.get(source) ?? '', prefix);
-        const seen = next.get(target);
-        if (seen !== undefined && seen !== full) ambiguous.add(target);
-        else next.set(target, full);
-      }
-      for (const a of ambiguous) next.delete(a);
-      let changed = next.size !== prefixOf.size;
-      if (!changed) for (const [k, v] of next) if (prefixOf.get(k) !== v) changed = true;
-      prefixOf = next;
-      if (!changed) break;
-    }
-    const updates: Node[] = [];
-    for (const route of routes) {
-      const at = route.qualifiedName.indexOf(ROUTE_QN);
-      const inFile = route.qualifiedName.slice(at + ROUTE_QN.length);
-      const full = joinRoutePath(prefixOf.get(route.filePath) ?? '', inFile);
-      const name = route.name.startsWith('resource:')
-        ? `resource:${full.slice(1)}`
-        : `${route.name.slice(0, route.name.indexOf(' '))} ${full}`;
-      if (name !== route.name) updates.push({ ...route, name });
-    }
-    return updates;
-  },
+  postExtract: laravelMountRoutes,
 };
+
+export function laravelMountRoutes(context: ResolutionContext, partitions?: PostExtractPartitions, active = true): Node[] {
+  const scope = partitions?.scope;
+  const full = !scope || (active && !scope.previousFrameworks.includes('laravel'));
+  const routesByFile = full ? new Map<string, Node[]>() : undefined;
+  if (routesByFile) {
+    for (const route of context.getNodesByKind('route')) {
+      if (!isLaravelRoute(route)) continue;
+      const routes = routesByFile.get(route.filePath);
+      if (routes) routes.push(route);
+      else routesByFile.set(route.filePath, [route]);
+    }
+    if (!routesByFile.size && !partitions) return [];
+  }
+  const loaders = new Map<string, boolean>();
+  let defaultPrefix: string | undefined;
+  let defaultChecked = false;
+  return evaluateRouteMounts(context, {
+    accepts: file => file.endsWith('.php'),
+    fileOf: key => key,
+    join: joinRoutePath,
+    visitUnmounted: true,
+    seedPrefix(key, incoming) {
+      if (key !== DEFAULT_API_FILE || !active) return undefined;
+      if (!defaultChecked) {
+        defaultChecked = true;
+        if (!incoming(key).length && context.fileExists(key)) {
+          let customLoader = [...loaders.values()].includes(true);
+          if (!customLoader && !full) {
+            for (const read of partitions?.lookup('custom-loader', '') ?? []) {
+              if (loaders.get(read.partition) !== false) {
+                customLoader = true;
+                break;
+              }
+            }
+          }
+          if (!customLoader) defaultPrefix = '/api';
+        }
+      }
+      return defaultPrefix;
+    },
+    additionalSources(dirty, readMounts) {
+      if (!active || scope?.changedInputPaths?.includes(DEFAULT_API_FILE)) return [DEFAULT_API_FILE];
+      for (const file of dirty) {
+        readMounts(file);
+        if (loaders.get(file)) return [DEFAULT_API_FILE];
+        for (const read of partitions?.prior(file) ?? []) {
+          if (read.lookupKind === 'custom-loader') return [DEFAULT_API_FILE];
+        }
+      }
+      return [];
+    },
+    readMounts(file, view) {
+      loaders.set(file, false);
+      const inRoutes = file.startsWith('routes/');
+      if (!inRoutes && view.fileContains && !MOUNT_NEEDLES.some(needle => view.fileContains!(file, needle))) return [];
+      const content = view.readFile(file);
+      if (!content || (!inRoutes && !MOUNT_NEEDLES.some(needle => content.includes(needle)))) return [];
+      const found = routeFileMounts(stripCommentsForRegex(content, 'php'), file, view);
+      loaders.set(file, found.customLoader);
+      if (found.customLoader) view.observeDependency?.('custom-loader', '');
+      return found.mounts.map(mount => ({ from: mount.source, to: mount.target, prefix: mount.prefix,
+        ignorePrefix: mount.source === mount.target }));
+    },
+    routes(file, prefixOf, view) {
+      const routes = routesByFile ? routesByFile.get(file) ?? [] : view.getNodesInFile(file).filter(isLaravelRoute);
+      if (!routes.length) return [];
+      const prefix = prefixOf(file) ?? '';
+      const updates: Node[] = [];
+      for (const route of routes) {
+        const at = route.qualifiedName.indexOf(ROUTE_QN);
+        const path = joinRoutePath(prefix, route.qualifiedName.slice(at + ROUTE_QN.length));
+        const name = route.name.startsWith('resource:')
+          ? `resource:${path.slice(1)}`
+          : `${route.name.slice(0, route.name.indexOf(' '))} ${path}`;
+        if (name !== route.name) updates.push({ ...route, name });
+      }
+      return updates;
+    },
+  }, partitions, active);
+}
 
 const ROUTE_QN = '::route:';
 const DEFAULT_API_FILE = 'routes/api.php';

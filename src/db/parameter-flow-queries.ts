@@ -77,7 +77,7 @@ const CALLS_OF_NAME = `SELECT e.id, e.source, e.target, e.line, e.col, e.metadat
 const FAILED_CALL_COLUMNS = 'SELECT id, from_node_id, line, col, reference_name, file_path, candidates FROM unresolved_refs';
 const FAILED_CALL_SITE = `${FAILED_CALL_COLUMNS} WHERE status = 'failed' AND reference_kind = 'calls' AND language = ?`;
 const FAILED_CALLS_OF_NAME = `${FAILED_CALL_SITE} AND name_tail = ?`;
-const FAILED_CALLS_BY = `${FAILED_CALL_COLUMNS} INDEXED BY idx_unresolved_from_node
+const failedCallsBy = (refIndex: string) => `${FAILED_CALL_COLUMNS}${refIndex}
   WHERE from_node_id = ? AND status = 'failed' AND reference_kind = 'calls' AND language = ?`;
 
 const FACT_NODES = `SELECT kind, name, qualified_name AS owner, start_line AS line, start_column AS col FROM nodes
@@ -102,10 +102,13 @@ export class ParameterFlowQueries {
   private readonly statements = new Map<string, SqliteStatement>();
 
   private readonly nodeIndex: string;
+  private readonly refIndex: string;
   private readonly factEdges: string;
 
   constructor(private readonly db: SqliteDatabase, private readonly queries: QueryBuilder) {
-    this.nodeIndex = db.replayStorage ? '' : ' INDEXED BY idx_nodes_name';
+    const isView = db.prepare(`SELECT 1 FROM temp.sqlite_schema WHERE type = 'view' AND name = ?`);
+    this.nodeIndex = db.replayStorage || isView.get('nodes') ? '' : ' INDEXED BY idx_nodes_name';
+    this.refIndex = isView.get('unresolved_refs') ? '' : ' INDEXED BY idx_unresolved_from_node';
     this.factEdges = FACT_EDGES(db.replayStorage ? 'replay_order' : 'id');
   }
 
@@ -119,6 +122,16 @@ export class ParameterFlowQueries {
   getFilePathsByLanguage(language: Language): string[] {
     const rows = this.statement('SELECT path FROM files WHERE language = ?').all(language) as Array<{ path: string }>;
     return rows.map((row) => row.path);
+  }
+
+  /** One changed bundle's declarations, including names a lookup used to miss. */
+  getFlowNodesInFile(filePath: string, language: Language): NodeOutline[] {
+    return this.statement(`SELECT ${NODE_OUTLINE} FROM nodes WHERE file_path = ? AND language = ?`)
+      .all(filePath, language) as NodeOutline[];
+  }
+
+  isFlowFile(filePath: string, language: Language): boolean {
+    return this.statement('SELECT 1 FROM files WHERE path = ? AND language = ?').get(filePath, language) !== undefined;
   }
 
   /** A language's methods that a call reaches, as outlines. */
@@ -151,6 +164,13 @@ export class ParameterFlowQueries {
   /** Whether a language has a method of this name. */
   hasMethodNamed(name: string, language: Language): boolean {
     return this.statement(METHOD_NAMED(this.nodeIndex)).get(name, language) !== undefined;
+  }
+
+  /** Which files to invalidate if a method-name lookup loses a declaration. */
+  getMethodFilesNamed(name: string, language: Language): string[] {
+    return (this.statement(`SELECT DISTINCT file_path FROM nodes${this.nodeIndex}
+      WHERE name = ? AND ${METHOD_KINDS} AND language = ?`).all(name, language) as Array<{ file_path: string }>)
+      .map(row => row.file_path);
   }
 
   /** Whether any call reaches a node. */
@@ -207,7 +227,7 @@ export class ParameterFlowQueries {
   /** A language's failed calls of a method name, or made by one caller. */
   getFailedCallSites(language: Language, of: { tail: string } | { callerId: string }): CallSiteRow[] {
     const rows = ('tail' in of ? this.statement(FAILED_CALLS_OF_NAME).all(language, of.tail)
-      : this.statement(FAILED_CALLS_BY).all(of.callerId, language)) as FailedCallRow[];
+      : this.statement(failedCallsBy(this.refIndex)).all(of.callerId, language)) as FailedCallRow[];
     return rows.map(toFailedCallSite);
   }
 

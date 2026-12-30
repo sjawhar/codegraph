@@ -16,6 +16,8 @@ export interface ReplayReferenceWindow {
   groups: ReplayReferenceGroup[];
   population: number;
   cursor: number;
+  /** The fresh batch coordinate when the feed omits unaffected batches. */
+  batch?: number;
   retained?: { resolved: number; failed: number; deferred?: number };
 }
 
@@ -34,10 +36,12 @@ export interface ReplayReferenceFeed {
   readWindow?(after: number, limit: number, prerequisites: boolean): ReplayReferenceWindow;
   admit?(group: ReplayReferenceGroup): void;
   phaseBarrier?: {
-    beforeLink(phase: ReferencePhase, edges: readonly Edge[]): void;
+    /** Return false if the feed settled the affected identities itself. */
+    beforeLink(phase: ReferencePhase, edges: readonly Edge[]): void | false;
     afterLink(phase: ReferencePhase): void;
   };
   afterDeferred?(phase: DeferredReferencePhase): void;
+  settleSynthesis?(): Promise<number>;
   persist(unresolved: readonly UnresolvedRef[], deferredIds: ReadonlySet<number>): number;
   writes: ReplayReferenceWrites;
 }

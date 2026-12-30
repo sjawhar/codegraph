@@ -10,6 +10,9 @@ import { stripCommentsForRegex } from '../strip-comments';
 import { resolveImportPath } from '../import-resolver';
 import { pickByNameAndKind } from './name-heuristic';
 import { lineAt } from '../synth-utils';
+import { importsBoundTo } from '../import-lookup';
+import { evaluateRouteMounts, type RouteMount } from './post-extract-mounts';
+import type { PostExtractPartitions } from './post-extract-partitions';
 
 export const djangoResolver: FrameworkResolver = {
   name: 'django',
@@ -309,91 +312,100 @@ export const fastapiResolver: FrameworkResolver = {
    * routes decorated with each router to the path a request takes. `id` and
    * `qualifiedName` are preserved, so the pass is idempotent on every sync.
    */
-  postExtract(context) {
-    interface Mount {
-      fromVar: string;
-      prefix: string;
-      target: { file: string; variable: string };
+  postExtract: fastapiMountRoutes,
+};
+
+interface FastApiMountSource {
+  safe: string;
+  prefixes: Map<string, string>;
+}
+
+export function fastapiMountRoutes(context: ResolutionContext, partitions?: PostExtractPartitions, active = true): Node[] {
+  const files = new Map<string, FastApiMountSource | null>();
+  function sourceOf(file: string, view: ResolutionContext): FastApiMountSource | null {
+    const cached = files.get(file);
+    if (cached !== undefined) {
+      view.observeDependency?.('path', file, cached === null);
+      return cached;
     }
-    const own = new Map<string, Map<string, string>>(); // file → router variable → APIRouter(prefix=)
-    const mounts = new Map<string, Mount[]>(); // mounting file → mounts
-    const receivers = new Map<string, Map<number, string>>(); // file → decorator line → router variable
-    for (const file of context.getAllFiles()) {
-      if (!file.endsWith('.py')) continue;
-      const content = context.readFile(file);
-      if (!content || (!content.includes('APIRouter') && !content.includes('include_router'))) continue;
-      const safe = stripCommentsForRegex(content, 'python');
-      const vars = new Map<string, string>();
-      const decl = /\b([A-Za-z_]\w*)\s*=\s*APIRouter\s*\(([^)]*)\)/g;
-      let m: RegExpExecArray | null;
-      while ((m = decl.exec(safe)) !== null) {
-        const p = /\bprefix\s*=\s*['"]([^'"]*)['"]/.exec(m[2]!);
-        vars.set(m[1]!, p ? p[1]! : '');
+    let source: FastApiMountSource | null = null;
+    if (!view.fileContains || view.fileContains(file, 'APIRouter') || view.fileContains(file, 'include_router')) {
+      const content = view.readFile(file);
+      if (content && (content.includes('APIRouter') || content.includes('include_router'))) {
+        const safe = stripCommentsForRegex(content, 'python');
+        const prefixes = new Map<string, string>();
+        for (const m of safe.matchAll(/\b([A-Za-z_]\w*)\s*=\s*APIRouter\s*\(([^)]*)\)/g)) {
+          const p = /\bprefix\s*=\s*['"]([^'"]*)['"]/.exec(m[2]!);
+          prefixes.set(m[1]!, p?.[1] ?? '');
+        }
+        source = { safe, prefixes };
       }
-      own.set(file, vars);
-      const byLine = new Map<number, string>();
-      const deco = /@([A-Za-z_]\w*)\.(?:get|post|put|patch|delete|options|head)\s*\(/g;
-      while ((m = deco.exec(safe)) !== null) byLine.set(lineAt(safe, m.index), m[1]!);
-      receivers.set(file, byLine);
-      const inc = /\b([A-Za-z_]\w*)\.include_router\s*\(\s*([A-Za-z_][\w.]*)\s*((?:,[^)]*)?)\)/g;
-      while ((m = inc.exec(safe)) !== null) {
+    }
+    files.set(file, source);
+    return source;
+  }
+  return evaluateRouteMounts(context, {
+    accepts: file => file.endsWith('.py'),
+    fileOf: key => key.slice(0, key.indexOf('\0')),
+    join: joinPyPaths,
+    visitUnmounted: true,
+    readMounts(file, view) {
+      const source = sourceOf(file, view);
+      if (!source) return [];
+      const mounts: RouteMount[] = [];
+      for (const m of source.safe.matchAll(/\b([A-Za-z_]\w*)\.include_router\s*\(\s*([A-Za-z_][\w.]*)\s*((?:,[^)]*)?)\)/g)) {
         const rest = m[3] ?? '';
         const literal = /\bprefix\s*=\s*['"]([^'"]*)['"]/.exec(rest);
-        if (!literal && /\bprefix\s*=/.test(rest)) continue; // a computed prefix: unknown, not guessed
-        const target = includedRouter(m[2]!, file, vars, context);
-        if (!target) continue;
-        const list = mounts.get(file) ?? [];
-        list.push({ fromVar: m[1]!, prefix: literal ? literal[1]! : '', target });
-        mounts.set(file, list);
+        if (!literal && /\bprefix\s*=/.test(rest)) continue;
+        const target = includedRouter(m[2]!, file, source.prefixes, view);
+        if (target) mounts.push({
+          from: `${file}\0${m[1]!}`, to: `${target.file}\0${target.variable}`,
+          prefix: joinPyPaths(source.prefixes.get(m[1]!) ?? '', literal?.[1] ?? ''),
+        });
       }
-    }
-    if (mounts.size === 0 && ![...own.values()].some((vars) => [...vars.values()].some((p) => p !== ''))) return [];
-
-    // The include-derived base of each (file, variable): the mounting router's
-    // base, plus its own prefix, plus the mount's — to a fixed point.
-    const key = (file: string, variable: string): string => `${file}\0${variable}`;
-    let base = new Map<string, string>();
-    for (let round = 0; round < 8; round++) {
-      const next = new Map<string, string>();
-      for (const [file, list] of mounts) {
-        for (const mount of list) {
-          const fromBase = base.get(key(file, mount.fromVar)) ?? '';
-          const fromOwn = own.get(file)?.get(mount.fromVar) ?? '';
-          const full = joinPyPaths(joinPyPaths(fromBase, fromOwn), mount.prefix);
-          const k = key(mount.target.file, mount.target.variable);
-          const seen = next.get(k);
-          if (seen !== undefined && seen !== full) next.set(k, '\0'); // two mounts, two paths: ambiguous
-          else next.set(k, full);
+      return mounts;
+    },
+    routes(file, prefixOf, view, restore) {
+      const source = sourceOf(file, view);
+      const before = new Map<string, string>();
+      if (restore) {
+        for (const read of partitions?.prior(file) ?? []) {
+          if (read.lookupKind !== 'renamed-route') continue;
+          const [id, name] = JSON.parse(read.lookupKey) as [string, string];
+          before.set(id, name);
         }
       }
-      for (const [k, v] of [...next]) if (v === '\0') next.delete(k);
-      let changed = next.size !== base.size;
-      if (!changed) for (const [k, v] of next) if (base.get(k) !== v) changed = true;
-      base = next;
-      if (!changed) break;
-    }
-
-    const updates: Node[] = [];
-    for (const [file, byLine] of receivers) {
-      const vars = own.get(file) ?? new Map<string, string>();
-      for (const route of context.getNodesInFile(file)) {
+      if (!source && !before.size) return [];
+      const receivers = new Map<number, string>();
+      if (active && source) {
+        for (const m of source.safe.matchAll(/@([A-Za-z_]\w*)\.(?:get|post|put|patch|delete|options|head)\s*\(/g)) {
+          receivers.set(lineAt(source.safe, m.index), m[1]!);
+        }
+      }
+      const updates: Node[] = [];
+      for (const route of view.getNodesInFile(file)) {
         if (route.kind !== 'route') continue;
-        const variable = byLine.get(route.startLine);
-        if (!variable) continue;
-        const prefix = joinPyPaths(base.get(key(file, variable)) ?? '', vars.get(variable) ?? '');
-        if (prefix === '' || prefix === '/') continue;
-        const sep = route.qualifiedName.indexOf('::');
-        const colon = sep < 0 ? -1 : route.qualifiedName.indexOf(':', sep + 2);
-        if (colon < 0) continue;
-        const method = route.qualifiedName.slice(sep + 2, colon);
-        const original = route.qualifiedName.slice(colon + 1);
-        const name = `${method} ${joinPyPaths(prefix, original)}`.trim();
+        const variable = receivers.get(route.startLine);
+        const prefix = variable && joinPyPaths(prefixOf(`${file}\0${variable}`) ?? '', source?.prefixes.get(variable) ?? '');
+        const originalName = before.get(route.id) ?? route.name;
+        let name = originalName;
+        if (prefix && prefix !== '/') {
+          const sep = route.qualifiedName.indexOf('::');
+          const colon = sep < 0 ? -1 : route.qualifiedName.indexOf(':', sep + 2);
+          if (colon < 0) continue;
+          const method = route.qualifiedName.slice(sep + 2, colon);
+          name = `${method} ${joinPyPaths(prefix, route.qualifiedName.slice(colon + 1))}`.trim();
+          if (name !== originalName) {
+            partitions?.record(file, 'renamed-route', JSON.stringify([route.id, originalName]));
+            partitions?.record(file, 'mount-route-output', '');
+          }
+        }
         if (name !== route.name) updates.push({ ...route, name });
       }
-    }
-    return updates;
-  },
-};
+      return updates;
+    },
+  }, partitions, active);
+}
 
 /** `/api/v1` + `/items` → `/api/v1/items`; `/items` + `` → `/items`; `` + `` → ``. */
 function joinPyPaths(prefix: string, path: string): string {
@@ -417,7 +429,7 @@ function includedRouter(
   const segs = expr.split('.');
   const head = segs[0]!;
   if (segs.length === 1 && local.has(head)) return { file, variable: head };
-  const mapping = context.getImportMappings(file, 'python').find((im) => im.localName === head);
+  const mapping = importsBoundTo(context.getImportMappings(file, 'python'), head)[0];
   if (!mapping) return null;
   if (segs.length > 1) {
     // `items.router`: `items` is a module — `from app.api.routes import items`.

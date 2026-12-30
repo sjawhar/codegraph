@@ -42,6 +42,9 @@ import { makeLineAt } from '../synth-utils';
 import { isTestPath } from '../../search/query-utils';
 import { dependsOn } from './package-deps';
 import { closesOnLine, handlerCallNames, handlerRefs, joinPaths, scanCall, topLevelArgs, type ScriptLanguage } from './express';
+import { importsBoundTo } from '../import-lookup';
+import { evaluateRouteMounts, type RouteMount } from './post-extract-mounts';
+import type { PostExtractPartitions } from './post-extract-partitions';
 
 const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?)$/;
 
@@ -626,18 +629,19 @@ function routeRefs(safe: string, code: string, site: RouteSite, fromNodeId: stri
 }
 
 /** The instance a `.use()` argument names, keyed by file and binding; null when it is no project instance. */
-function mountedInstance(target: string, file: string, walks: ReadonlyMap<string, ElysiaFile>, context: ResolutionContext): string | null {
+function mountedInstance(target: string, file: string, walkFor: (file: string) => ElysiaFile | null,
+  context: ResolutionContext): string | null {
   const language = languageOf(file);
   const lazy = /^(?:await\s+)?import\s*\(\s*(['"`])([^'"`]+)\1\s*\)$/.exec(target);
   if (lazy) {
     const resolved = resolveImportPath(lazy[2]!, file, language, context);
-    return resolved ? exportedInstance(resolved, 'default', walks, context, 0) : null;
+    return resolved ? exportedInstance(resolved, 'default', walkFor, context, 0) : null;
   }
   const ref = /^([A-Za-z_$][\w$]*)(?:\s*\.\s*([A-Za-z_$][\w$]*))?\s*(?:\([\s\S]*\))?$/.exec(target);
   if (!ref) return null;
   const head = ref[1]!;
   const member = ref[2];
-  const mapping = context.getImportMappings(file, language).find((im) => im.localName === head);
+  const mapping = importsBoundTo(context.getImportMappings(file, language), head)[0];
   if (mapping) {
     const resolved = mapping.resolvedPath ?? resolveImportPath(mapping.source, file, language, context);
     if (!resolved) return null;
@@ -646,20 +650,21 @@ function mountedInstance(target: string, file: string, walks: ReadonlyMap<string
       : member !== undefined && member !== 'default'
         ? undefined
         : mapping.isDefault ? 'default' : mapping.exportedName;
-    return name ? exportedInstance(resolved, name, walks, context, 0) : null;
+    return name ? exportedInstance(resolved, name, walkFor, context, 0) : null;
   }
-  const lazyImport = walks.get(file)?.lazyImports.get(head);
+  const lazyImport = walkFor(file)?.lazyImports.get(head);
   if (lazyImport) {
     const resolved = resolveImportPath(lazyImport.specifier, file, language, context);
-    return resolved ? exportedInstance(resolved, member ?? lazyImport.member, walks, context, 0) : null;
+    return resolved ? exportedInstance(resolved, member ?? lazyImport.member, walkFor, context, 0) : null;
   }
   if (member !== undefined && member !== 'default') return null;
-  return walks.get(file)?.owners.has(head) ? instanceKey(file, head) : null;
+  return walkFor(file)?.owners.has(head) ? instanceKey(file, head) : null;
 }
 
 /** The binding `file` exports as `name`, following the barrels that pass it on. */
-function exportedInstance(file: string, name: string, walks: ReadonlyMap<string, ElysiaFile>, context: ResolutionContext, depth: number): string | null {
-  const walk = walks.get(file);
+function exportedInstance(file: string, name: string, walkFor: (file: string) => ElysiaFile | null,
+  context: ResolutionContext, depth: number): string | null {
+  const walk = walkFor(file);
   if (walk) {
     const owner = walk.exports.get(name) ?? name;
     if (walk.owners.has(owner)) return instanceKey(file, owner);
@@ -670,13 +675,13 @@ function exportedInstance(file: string, name: string, walks: ReadonlyMap<string,
   for (const re of reExports) {
     if (re.kind !== 'named' || re.exportedName !== name) continue;
     const resolved = resolveImportPath(re.source, file, language, context);
-    return resolved ? exportedInstance(resolved, re.originalName, walks, context, depth + 1) : null;
+    return resolved ? exportedInstance(resolved, re.originalName, walkFor, context, depth + 1) : null;
   }
   if (name === 'default') return null;
   for (const re of reExports) {
     if (re.kind !== 'wildcard') continue;
     const resolved = resolveImportPath(re.source, file, language, context);
-    const hit = resolved ? exportedInstance(resolved, name, walks, context, depth + 1) : null;
+    const hit = resolved ? exportedInstance(resolved, name, walkFor, context, depth + 1) : null;
     if (hit) return hit;
   }
   return null;
@@ -742,68 +747,61 @@ export const elysiaResolver: FrameworkResolver = {
    * request takes. A route whose mounts went away gets its in-file name back.
    * A test suite's own app (`new Elysia().use(users)`) mounts nothing here.
    */
-  postExtract(context: ResolutionContext): Node[] {
-    const walks = new Map<string, ElysiaFile>();
-    for (const file of context.getAllFiles()) {
-      if (!SCRIPT_FILE.test(file)) continue;
-      if (context.fileContains && !context.fileContains(file, 'Elysia')) continue;
-      const content = context.readFile(file);
-      if (!content || !ELYSIA_WORD.test(content)) continue;
-      const walk = walkElysia(stripFor(file, content));
-      if (walk.routes.length > 0 || walk.mounts.length > 0) walks.set(file, walk);
-    }
-    if (walks.size === 0) return [];
+  postExtract: elysiaMountRoutes,
+};
 
-    const mounts = new Map<string, Array<{ prefix: string; target: string }>>();
-    for (const [file, walk] of walks) {
-      // A test suite mounts a plugin on an app of its own (`new Elysia().use(users)`)
-      // to drive it; that is not where the app serves it.
-      if (isTestPath(file)) continue;
-      for (const m of walk.mounts) {
-        const target = mountedInstance(m.target, file, walks, context);
-        const parent = instanceKey(file, m.owner);
-        if (!target || target === parent) continue;
-        let list = mounts.get(parent);
-        if (!list) mounts.set(parent, (list = []));
-        list.push({ prefix: m.prefix, target });
+export function elysiaMountRoutes(context: ResolutionContext, partitions?: PostExtractPartitions, active = true): Node[] {
+  const walks = new Map<string, ElysiaFile | null>();
+  const indexed = context.isIndexedFile ? undefined : new Set(context.getAllFiles());
+  function walkIn(file: string, view: ResolutionContext): ElysiaFile | null {
+    const cached = walks.get(file);
+    if (cached !== undefined) {
+      view.observeDependency?.('path', file, cached === null);
+      return cached;
+    }
+    let walk: ElysiaFile | null = null;
+    if (SCRIPT_FILE.test(file) && (indexed?.has(file) ?? view.isIndexedFile?.(file)) &&
+      (!view.fileContains || view.fileContains(file, 'Elysia'))) {
+      const content = view.readFile(file);
+      if (content && ELYSIA_WORD.test(content)) {
+        const parsed = walkElysia(stripFor(file, content));
+        if (parsed.routes.length || parsed.mounts.length) walk = parsed;
       }
     }
-
-    // Compose prefixes down the mount tree until nothing changes; an instance
-    // reached at two different paths is ambiguous and keeps its own.
-    let prefixOf = new Map<string, string>();
-    for (let round = 0; round < 8 && mounts.size > 0; round++) {
-      const next = new Map<string, string>();
-      const ambiguous = new Set<string>();
-      for (const [parent, list] of mounts) {
-        const base = prefixOf.get(parent) ?? '';
-        for (const { prefix, target } of list) {
-          const full = joinPrefix(base, prefix);
-          const seen = next.get(target);
-          if (seen !== undefined && seen !== full) ambiguous.add(target);
-          else next.set(target, full);
-        }
+    walks.set(file, walk);
+    return walk;
+  }
+  return evaluateRouteMounts(context, {
+    accepts: file => SCRIPT_FILE.test(file),
+    fileOf: key => key.slice(0, key.indexOf('\0')),
+    join: joinPrefix,
+    visitUnmounted: true,
+    readMounts(file, view) {
+      const walk = walkIn(file, view);
+      // A test suite's private app does not serve the plugin's routes.
+      if (!walk || isTestPath(file)) return [];
+      const mounts: RouteMount[] = [];
+      for (const mount of walk.mounts) {
+        const target = mountedInstance(mount.target, file, targetFile => walkIn(targetFile, view), view);
+        const from = instanceKey(file, mount.owner);
+        if (target && target !== from) mounts.push({ from, to: target, prefix: mount.prefix });
       }
-      for (const a of ambiguous) next.delete(a);
-      let changed = next.size !== prefixOf.size;
-      if (!changed) for (const [k, v] of next) if (prefixOf.get(k) !== v) changed = true;
-      prefixOf = next;
-      if (!changed) break;
-    }
-
-    const updates: Node[] = [];
-    for (const [file, walk] of walks) {
-      if (walk.routes.length === 0) continue;
+      return mounts;
+    },
+    routes(file, prefixOf, view) {
+      const walk = walkIn(file, view);
+      if (!walk?.routes.length) return [];
       const routes = new Map<string, Node>();
-      for (const node of context.getNodesInFile(file)) if (node.kind === 'route') routes.set(node.id, node);
+      for (const node of view.getNodesInFile(file)) if (node.kind === 'route') routes.set(node.id, node);
+      const updates: Node[] = [];
       for (const site of walk.routes) {
         const node = routes.get(routeId(file, site));
         if (!node) continue;
         routes.delete(node.id);
-        const name = `${site.method} ${joinRoute(prefixOf.get(instanceKey(file, site.owner)) ?? '', site.path)}`;
+        const name = `${site.method} ${joinRoute(prefixOf(instanceKey(file, site.owner)) ?? '', site.path)}`;
         if (name !== node.name) updates.push({ ...node, name });
       }
-    }
-    return updates;
-  },
-};
+      return updates;
+    },
+  }, partitions, active);
+}
