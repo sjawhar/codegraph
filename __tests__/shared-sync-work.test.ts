@@ -321,13 +321,15 @@ test.runIf(process.platform === 'linux')('seeks affected failed producers in ord
       const resolve = vi.spyOn(ReferenceResolver.prototype, 'resolveOne');
       const producerQuery = /\b(?:FROM|JOIN)\s+base\.resolution_reference_producers\b/i;
       const postingQuery = /\bJOIN base\.reference_group_contact_range\b/i;
-      const keyedPostingQuery = /\bFROM (?:base|prior_overlay)\.resolution_dependency_posting WHERE kind = \? AND key = \?/i;
+      const keyedPostingQuery = /^SELECT producer FROM (base|prior_overlay)\.resolution_dependency_posting WHERE kind = \? AND key = \?$/;
       const adapter = Object.getPrototypeOf(db) as SqliteDatabase;
       const prepareSql = adapter.prepare;
-      const replayPlans: string[][] = [];
+      const replayPlans: { schema: string; details: string[] }[] = [];
       const prepareReplay = vi.spyOn(adapter, 'prepare').mockImplementation(function (this: SqliteDatabase, sql) {
-        if (keyedPostingQuery.test(sql)) {
-          replayPlans.push(prepareSql.call(this, `EXPLAIN QUERY PLAN ${sql}`).all('name', 'editedFirst').map(row => row.detail));
+        const schema = keyedPostingQuery.exec(sql)?.[1];
+        if (schema) {
+          const details = prepareSql.call(this, `EXPLAIN QUERY PLAN ${sql}`).all('name', 'editedFirst').map(row => row.detail);
+          replayPlans.push({ schema, details });
         }
         return prepareSql.call(this, sql);
       });
@@ -335,9 +337,9 @@ test.runIf(process.platform === 'linux')('seeks affected failed producers in ord
         try { expect(await syncShared(checkout)).toBe(generation); } finally { observe.mockRestore(); }
         expect(resolve.mock.calls.filter(([ref]) => ref.referenceKind === 'calls' &&
           (ref.filePath === 'client.go' || ref.filePath === 'prior.go')).map(([ref]) => ref.rowId)).toEqual(rawIds);
-        expect(replayPlans).toHaveLength(2);
-        for (const plan of replayPlans) {
-          expect(plan).toEqual([expect.stringMatching(/SEARCH .* USING PRIMARY KEY \(kind=\? AND key=\?\)/)]);
+        expect(replayPlans.map(({ schema }) => schema)).toEqual(['base', 'prior_overlay']);
+        for (const { details } of replayPlans) {
+          expect(details).toEqual([expect.stringMatching(/SEARCH .* USING PRIMARY KEY \(kind=\? AND key=\?\)/)]);
         }
         resolve.mockClear();
         expect(await syncShared(checkout)).toBe(generation);
