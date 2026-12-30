@@ -629,6 +629,41 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.readFileSync(f.trace, 'utf8').trim().split('\n')).toContain('main.ts');
   });
 
+  test.each([
+    ['init', '--yes', '--local-only'], ['index', '--quiet'], ['sync', '--quiet'],
+  ])('refuses %s when the only list naming the checkout lacks bucket provenance', (command, ...args) => {
+    const f = fixture();
+    const database = path.join(f.index, 'codegraph.db');
+    if (command !== 'init') {
+      f.success(['init', '--yes', '--local-only'], { CODEGRAPH_SHARED_CONFIG: undefined });
+      fs.writeFileSync(path.join(f.source, 'main.ts'), 'export function shouldNeverParse() { return 2; }\n');
+    }
+    const before = command === 'init' ? null : fs.readFileSync(database);
+    jsonFile(f.shared, f.listed(path.join(f.consumer, olderEngine), 4));
+
+    const result = f.run([command, ...args], { ...managedEnv, CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout + result.stderr).toMatch(/base-missing:.*bucket provenance/);
+    expect(f.log()).toEqual(['sources']);
+    expect(fs.existsSync(f.trace)).toBe(false);
+    if (before) expect(fs.readFileSync(database).equals(before)).toBe(true);
+    else expect(fs.existsSync(database)).toBe(false);
+  });
+
+  test.each(['published', 'image'])('uses a verified %s list to establish absence despite missing bucket provenance', (kind) => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, f.listed(store, 4));
+    // Revision 4 is from an unknown pair. It cannot outrank verified revision 3.
+    if (kind === 'published') jsonFile(f.latest, { ...f.listed(store, 3, false), buckets });
+    else jsonFile(f.imageList, { buckets, revision: 3, sources: [] });
+
+    f.success(['init', '--yes', '--local-only'], { ...managedEnv, CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(f.log()).toEqual(['sources']);
+    expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(true);
+    expect(fs.readFileSync(f.trace, 'utf8').trim().split('\n')).toContain('main.ts');
+  });
+
   test('refuses to build a base with consumer config and no source clone', () => {
     const f = fixture();
     const store = path.join(f.consumer, olderEngine);

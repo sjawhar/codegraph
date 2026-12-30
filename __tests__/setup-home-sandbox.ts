@@ -62,6 +62,7 @@ for (const override of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'COPILOT_HOME', 'HERM
 delete process.env.CODEGRAPH_SHARED_CONFIG;
 delete process.env.CODEGRAPH_SHARED_DIR;
 delete process.env.CODEGRAPH_BASES_IMAGE_LIST;
+delete process.env.CODEGRAPH_BASES_BUCKETS;
 
 // Both spellings: GIT_CONFIG_GLOBAL for git >= 2.32, and `$HOME/.gitconfig`
 // (the same file) for older ones.
