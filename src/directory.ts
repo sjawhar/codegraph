@@ -9,9 +9,12 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { isWslWindowsDrive } from './sync/watch-policy';
-import { loadNodeSqlite } from './db/node-sqlite';
+import type { createDatabase as CreateDatabase, SqliteDatabase } from './db/sqlite-adapter';
+import type { sharedCheckout as SharedCheckoutForPath } from './shared/config';
 import { sensitiveDirectoryRefusal } from './utils';
 import { readRegularFileSync, writeRegularFileSync } from './file-limits';
+import { fileIdentity, holdLock, missing } from './shared/files';
+import type { HeldFileLock } from './shared/files';
 
 /** The default per-project data directory name. */
 export const DEFAULT_CODEGRAPH_DIR = '.codegraph';
@@ -125,6 +128,194 @@ export function getCodeGraphDir(projectRoot: string): string {
   return path.join(projectRoot, codeGraphDirNameFor(projectRoot));
 }
 
+export function isLegacyDatabasePath(dbPath: string): boolean {
+  return process.platform === 'linux' && path.basename(dbPath) === 'codegraph.db' &&
+    isCodeGraphDataDir(path.basename(path.dirname(path.resolve(dbPath))));
+}
+
+function retirementMarkerIn(directory: string): boolean {
+  try {
+    return fs.lstatSync(path.join(directory, 'codegraph.db.retirement'), { throwIfNoEntry: false }) !== undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return false;
+    throw error;
+  }
+}
+
+export function legacyRetirementPending(projectRoot: string): boolean {
+  return process.platform === 'linux' && retirementMarkerIn(getCodeGraphDir(projectRoot));
+}
+
+// An unresolved alias is not a discoverable index. Explicit opens and
+// initialization still refuse that slot instead of treating it as vacant.
+export function unresolvedLegacyAlias(projectRoot: string): string | undefined {
+  const dbPath = path.join(getCodeGraphDir(projectRoot), 'codegraph.db');
+  if (!isLegacyDatabasePath(dbPath)) return;
+  try {
+    if (fs.lstatSync(dbPath, { throwIfNoEntry: false })?.isSymbolicLink() && !fs.existsSync(dbPath)) return dbPath;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOTDIR') throw error;
+  }
+  return undefined;
+}
+
+export class LegacyRetirementPendingError extends Error {
+  constructor(filename: string) {
+    super(`Legacy CodeGraph database state is unknown at ${filename}: retirement rollback is incomplete`);
+    this.name = 'LegacyRetirementPendingError';
+  }
+}
+
+function keepUnknownLegacyCandidate(dbPath: string, error: unknown): boolean {
+  if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return false;
+  if (!missing(error)) return true;
+  if (!isLegacyDatabasePath(dbPath)) return false;
+  try {
+    return retirementMarkerIn(path.dirname(dbPath));
+  } catch {
+    return true;
+  }
+}
+
+function mountedLegacyFile(filename: string): boolean {
+  const entry = filename.replace(/[ \t\n\\]/g, char => `\\${char.charCodeAt(0).toString(8).padStart(3, '0')}`);
+  return fs.readFileSync('/proc/self/mountinfo', 'utf8').trimEnd().split('\n')
+    .some(line => line.split(' ', 5)[4] === entry);
+}
+
+function canonicalLegacyFilename(dbPath: string): string {
+  try {
+    return fs.realpathSync.native(dbPath);
+  } catch (error) {
+    // Initialization can start with no database, but an unresolved alias
+    // cannot be assigned a lock beside its lexical spelling.
+    if (!missing(error)) throw error;
+    if (fs.lstatSync(dbPath, { throwIfNoEntry: false })) {
+      throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`, { cause: error });
+    }
+    return path.join(fs.realpathSync.native(path.dirname(dbPath)), path.basename(dbPath));
+  }
+}
+
+function holdLegacySidecar(filename: string, mode: 'shared' | 'try-exclusive' = 'shared'): HeldFileLock {
+  if (!fs.lstatSync(filename, { throwIfNoEntry: false })) {
+    try {
+      fs.closeSync(fs.openSync(filename, 'wx', 0o666));
+    } catch (error) {
+      if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'EEXIST') throw error;
+    }
+  }
+  return holdLock(filename, mode, { legacy: true, existing: true });
+}
+
+function verifiedLegacyDirectory(lock: HeldFileLock, identity: string, dbPath: string): string {
+  const anchor = `/proc/self/fd/${lock.fd}`;
+  try {
+    if (fileIdentity(fs.statSync(anchor, { bigint: true })) === identity) return anchor;
+  } catch (error) {
+    throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`, { cause: error });
+  }
+  throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+}
+
+const LEGACY_MUTATION_LOCK = 'codegraph.db.mutation';
+
+export interface LegacyDatabaseLease {
+  filename: string;
+  originalPath: string;
+  readonly identity: string | undefined;
+  revalidate: () => void;
+  release: () => void;
+}
+
+/** Protect the canonical main slot with a directory flock across creation and retirement. */
+export function acquireLegacyDatabaseLease(
+  dbPath: string, create = false, requireExistingSidecar = false, validate?: () => void,
+  protectMutation = create,
+): LegacyDatabaseLease | undefined {
+  if (!isLegacyDatabasePath(dbPath)) return;
+  const filename = canonicalLegacyFilename(dbPath);
+  const directory = path.dirname(filename);
+  const directoryIdentity = fileIdentity(fs.statSync(directory, { bigint: true }));
+  const initial = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+  const releaseDirectory = holdLock(directory, 'shared', { legacy: true, directory: true });
+  let releaseSidecar: HeldFileLock | undefined;
+  let releaseMutation: HeldFileLock | undefined;
+  const release = (): void => {
+    try {
+      releaseSidecar?.();
+    } finally {
+      try { releaseMutation?.(); } finally { releaseDirectory(); }
+    }
+  };
+  try {
+    const anchor = verifiedLegacyDirectory(releaseDirectory, directoryIdentity, dbPath);
+    const entry = path.join(anchor, path.basename(filename));
+    const verifyDirectory = (): void => {
+      try {
+        releaseDirectory.revalidate();
+        if (canonicalLegacyFilename(dbPath) !== filename) throw new Error('The database path changed');
+      } catch (error) {
+        throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`, { cause: error });
+      }
+      if (retirementMarkerIn(anchor)) throw new LegacyRetirementPendingError(dbPath);
+    };
+    let identity = initial && fileIdentity(initial);
+    const revalidate = (): void => {
+      releaseSidecar?.revalidate();
+      releaseMutation?.revalidate();
+      verifyDirectory();
+      const current = fs.lstatSync(entry, { bigint: true, throwIfNoEntry: false });
+      if (!current) {
+        if (identity === undefined) {
+          if (create) return;
+          throw Object.assign(new Error(`Database is missing at ${dbPath}`), { code: 'ENOENT' });
+        }
+        throw new Error(`The database at ${dbPath} disappeared while acquiring the retirement lock`);
+      }
+      if (!current.isFile() || current.nlink !== 1n || (identity !== undefined && fileIdentity(current) !== identity)) {
+        throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+      }
+      identity ??= fileIdentity(current);
+    };
+    revalidate();
+    // A main file mounted independently can be visible under two physical
+    // parents. In that layout these directory locks would not serialize it.
+    if (mountedLegacyFile(filename)) throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+    validate?.();
+    if (protectMutation) {
+      releaseMutation = holdLegacySidecar(path.join(anchor, LEGACY_MUTATION_LOCK));
+      revalidate();
+    }
+    const sidecar = `${filename}.flock`;
+    releaseSidecar = requireExistingSidecar ? holdLock(sidecar, 'shared', { legacy: true }) : holdLegacySidecar(sidecar);
+    revalidate();
+    return {
+      filename,
+      originalPath: path.resolve(dbPath),
+      get identity() { return identity; },
+      revalidate,
+      release,
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+export function holdLegacyDatabaseLock(dbPath: string): (() => void) | undefined {
+  return acquireLegacyDatabaseLease(dbPath, false, false, undefined, true)?.release;
+}
+
+// The caller's synchronous validation may itself open the schema probe.
+let validationLease: LegacyDatabaseLease | undefined;
+
+export function withLegacyValidation(lease: LegacyDatabaseLease | undefined, validate: () => void): void {
+  const previous = validationLease;
+  validationLease = lease;
+  try { validate(); } finally { validationLease = previous; }
+}
+
 /**
  * Check if a project has been initialized with CodeGraph.
  *
@@ -143,19 +334,37 @@ export function getCodeGraphDir(projectRoot: string): string {
  * schema, or a file SQLite refuses as not a database, says no.
  */
 export function isInitialized(projectRoot: string): boolean {
-  const codegraphDir = getCodeGraphDir(projectRoot);
-  if (!fs.existsSync(codegraphDir) || !fs.statSync(codegraphDir).isDirectory()) {
-    return false;
-  }
-  // Must have codegraph.db, not just .codegraph folder
-  const dbPath = path.join(codegraphDir, 'codegraph.db');
+  return isLegacyDatabaseInitialized(path.join(getCodeGraphDir(projectRoot), 'codegraph.db'));
+}
+
+/** Discover a candidate without creating a sidecar or opening a SQLite journal. */
+export function isInitializedWithoutWrites(projectRoot: string): boolean {
+  const database = path.join(getCodeGraphDir(projectRoot), 'codegraph.db');
   let st: fs.Stats;
   try {
-    st = fs.statSync(dbPath);
-  } catch {
-    return false;
+    if (legacyRetirementPending(projectRoot)) return true;
+    st = fs.statSync(database);
+  } catch (error) {
+    return keepUnknownLegacyCandidate(database, error);
   }
-  return hasCodeGraphSchema(dbPath, st);
+  if (!st.isFile() || st.size < SQLITE_HEADER_SIZE) return false;
+  if (isListedLegacyDatabase(database)) return true; // the caller will open the shared graph
+  const probe = probeSchema(database, undefined, true);
+  if (probe === 'schema' || probe === 'unknown') return true;
+  // An uncheckpointed schema will be settled by the real opener.
+  return probe === 'no-schema' && (fs.statSync(`${database}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 32;
+}
+
+export function isLegacyDatabaseInitialized(dbPath: string, leaseHeld = false): boolean {
+  let st: fs.Stats;
+  try {
+    if (isLegacyDatabasePath(dbPath) && retirementMarkerIn(path.dirname(dbPath))) return true;
+    st = fs.statSync(dbPath);
+  } catch (error) {
+    return keepUnknownLegacyCandidate(dbPath, error);
+  }
+  const lease = leaseHeld && validationLease?.originalPath === path.resolve(dbPath) ? validationLease : undefined;
+  return hasCodeGraphSchema(dbPath, st, lease);
 }
 
 /**
@@ -191,14 +400,25 @@ const SQLITE_HEADER_SIZE = 100;
 const SQLITE_NOTADB = 26;
 const schemaProbeCache = new Map<string, { mtimeMs: number; size: number; ok: boolean }>();
 
-function hasCodeGraphSchema(dbPath: string, st: fs.Stats): boolean {
+function hasCodeGraphSchema(dbPath: string, st: fs.Stats, lease?: LegacyDatabaseLease): boolean {
   if (!st.isFile() || st.size < SQLITE_HEADER_SIZE) return false;
   const cached = schemaProbeCache.get(dbPath);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.ok;
-  const probe = probeSchema(dbPath);
-  const ok = probe === 'schema' || probe === 'unknown';
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.ok && !isListedLegacyDatabase(dbPath);
+  }
+  const probe = probeSchema(dbPath, lease);
+  if (probe === 'missing') return false;
+  if (probe === 'unknown') return true;
+  const ok = probe === 'schema';
   schemaProbeCache.set(dbPath, { mtimeMs: st.mtimeMs, size: st.size, ok });
   return ok;
+}
+
+function isListedLegacyDatabase(dbPath: string): boolean {
+  if (!process.env.CODEGRAPH_SHARED_CONFIG) return false;
+  // Load the consumer dependency on demand so directory discovery stays light.
+  const sharedCheckout: typeof SharedCheckoutForPath = require('./shared/config').sharedCheckout;
+  return sharedCheckout(path.dirname(path.dirname(path.resolve(dbPath)))) !== null;
 }
 
 /**
@@ -217,20 +437,39 @@ function hasCodeGraphSchema(dbPath: string, st: fs.Stats): boolean {
  * its writer. SQLite's own connections share one lock table per file, so a
  * second connection opened and closed here leaves the first one's locks alone.
  */
-function probeSchema(dbPath: string): 'schema' | 'no-schema' | 'not-sqlite' | 'unknown' {
-  let db: any = null;
+function probeSchema(
+  dbPath: string,
+  heldLease?: LegacyDatabaseLease,
+  immutable = false,
+): 'schema' | 'no-schema' | 'not-sqlite' | 'unknown' | 'missing' {
+  if (isListedLegacyDatabase(dbPath)) return 'missing';
+  let lease: LegacyDatabaseLease | undefined;
+  try { lease = heldLease ?? acquireLegacyDatabaseLease(dbPath, false, immutable); } catch (error) {
+    if (missing(error) && !fs.lstatSync(dbPath, { throwIfNoEntry: false })) return 'missing';
+    return 'unknown';
+  }
+  let db: SqliteDatabase | undefined;
   try {
+    const filename = lease?.filename ?? dbPath;
+    if (!fs.lstatSync(filename, { throwIfNoEntry: false })) return lease ? 'unknown' : 'missing';
+    lease?.revalidate();
     // A runtime without node:sqlite can't inspect the file: `unknown`, so the
     // command goes on to open it and reports why that is impossible.
-    const { DatabaseSync } = loadNodeSqlite();
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    const createDatabase: typeof CreateDatabase = require('./db/sqlite-adapter').createDatabase;
+    db = createDatabase(filename, { readOnly: true, legacyLease: lease, immutable }).db;
+    lease?.revalidate();
+    if (db.hasMovedFromPath?.()) return 'unknown';
     const row = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get();
     return row !== undefined ? 'schema' : 'no-schema';
   } catch (error) {
-    return (error as { errcode?: number })?.errcode === SQLITE_NOTADB ? 'not-sqlite' : 'unknown';
+    if (!lease && missing(error) && !fs.lstatSync(dbPath, { throwIfNoEntry: false })) return 'missing';
+    return error && typeof error === 'object' && 'errcode' in error && error.errcode === SQLITE_NOTADB
+      ? 'not-sqlite' : 'unknown';
   } finally {
     // Never hold the handle: Windows file locking would block the owner.
-    try { db?.close(); } catch { /* already closed */ }
+    try { db?.close(); } catch { /* already closed */ } finally {
+      if (!heldLease) lease?.release();
+    }
   }
 }
 
@@ -363,12 +602,15 @@ export function isSameIndexRoot(a: string, b: string): boolean {
   return id !== null && id === statInode(getCodeGraphDir(b));
 }
 
-export function findNearestCodeGraphRoot(startPath: string): string | null {
+export function findNearestCodeGraphRoot(
+  startPath: string,
+  initialized = process.env.CODEGRAPH_SHARED_CONFIG ? isInitializedWithoutWrites : isInitialized,
+): string | null {
   let current = path.resolve(startPath);
   const root = path.parse(current).root;
 
   while (current !== root) {
-    if (isInitialized(current)) {
+    if (initialized(current)) {
       return current;
     }
     const parent = path.dirname(current);
@@ -377,7 +619,7 @@ export function findNearestCodeGraphRoot(startPath: string): string | null {
   }
 
   // Check root as well
-  if (isInitialized(current)) {
+  if (initialized(current)) {
     return current;
   }
 
@@ -419,12 +661,14 @@ function escapeRegExp(s: string): string {
  */
 export function findIndexedSubprojectRoots(
   root: string,
-  opts: { maxDepth?: number; max?: number } = {},
+  opts: { maxDepth?: number; max?: number; initialized?: (projectRoot: string) => boolean } = {},
 ): string[] {
   // A stray workspace manifest must not enable scanning home or broader roots (#1454).
   if (unsafeIndexRootReason(root) !== null) return [];
   const maxDepth = opts.maxDepth ?? 4;
   const max = opts.max ?? 64;
+  const initialized = opts.initialized ??
+    (process.env.CODEGRAPH_SHARED_CONFIG ? isInitializedWithoutWrites : isInitialized);
   const out: string[] = [];
   const walk = (dir: string, depth: number): void => {
     if (out.length >= max || depth > maxDepth) return;
@@ -435,7 +679,7 @@ export function findIndexedSubprojectRoots(
       if (!e.isDirectory()) continue;
       if (e.name.startsWith('.') || SUBPROJECT_SCAN_SKIP.has(e.name)) continue;
       const child = path.join(dir, e.name);
-      if (isInitialized(child)) { out.push(child); continue; } // don't descend into an indexed project
+      if (initialized(child)) { out.push(child); continue; } // don't descend into an indexed project
       walk(child, depth + 1);
     }
   };
@@ -860,14 +1104,14 @@ export interface FrontloadPlan {
  *      the agent passes `projectPath`, rather than guessing wrong.
  *   3. **nothing indexed reachable** → do nothing (the agent's own tools apply).
  */
-export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
+export function planFrontload(cwd: string, prompt: string, initialized = isInitialized): FrontloadPlan {
   const none: FrontloadPlan = { exploreRoot: null, nudgeProjects: [], viaSubScan: false };
 
   // 1. up-walk — nearest indexed ancestor (incl. cwd). Cheap; covers the common
   //    single-project case without a down-scan.
   let dir = path.resolve(cwd);
   for (let i = 0; i < 6; i++) {
-    if (isInitialized(dir)) return { exploreRoot: dir, nudgeProjects: [], viaSubScan: false };
+    if (initialized(dir)) return { exploreRoot: dir, nudgeProjects: [], viaSubScan: false };
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -877,7 +1121,7 @@ export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
   //    non-project cwd (e.g. $HOME) is a cheap no-op, not a deep crawl.
   const base = path.resolve(cwd);
   if (!looksLikeProjectRoot(base)) return none;
-  const subs = findIndexedSubprojectRoots(base);
+  const subs = findIndexedSubprojectRoots(base, { initialized });
   if (subs.length === 0) return none;
   if (subs.length === 1) return { exploreRoot: subs[0]!, nudgeProjects: [], viaSubScan: true };
 
@@ -996,8 +1240,8 @@ function isTrackedByGit(file: string): boolean {
  * Only a file CodeGraph generated is replaced: anything else, or one a project
  * has committed to share the rule, stays as it is and the caller says why.
  */
-export function makeGitignoreLocalOnly(projectRoot: string): LocalOnlyGitignoreResult {
-  const gitignorePath = path.join(getCodeGraphDir(projectRoot), '.gitignore');
+export function makeGitignoreLocalOnly(projectRoot: string, dataDirectory = getCodeGraphDir(projectRoot)): LocalOnlyGitignoreResult {
+  const gitignorePath = path.join(dataDirectory, '.gitignore');
   let existing: string | null;
   try {
     existing = readRegularFileSync(gitignorePath, 'utf-8').replace(/\r\n/g, '\n');
@@ -1026,6 +1270,8 @@ export function createDirectory(projectRoot: string): void {
   if (isInitialized(projectRoot)) {
     throw new Error(`CodeGraph already initialized in ${projectRoot}`);
   }
+  const alias = unresolvedLegacyAlias(projectRoot);
+  if (alias) throw new Error(`Cannot verify the per-checkout CodeGraph database at ${alias}`);
 
   // Create main directory (if it doesn't exist)
   fs.mkdirSync(codegraphDir, { recursive: true });
@@ -1046,7 +1292,7 @@ export function removeDirectory(projectRoot: string): void {
   }
 
   // Verify .codegraph is a real directory, not a symlink pointing elsewhere
-  const lstat = fs.lstatSync(codegraphDir);
+  const lstat = fs.lstatSync(codegraphDir, { bigint: true });
   if (lstat.isSymbolicLink()) {
     // Only remove the symlink itself, never follow it for recursive delete
     fs.unlinkSync(codegraphDir);
@@ -1059,8 +1305,33 @@ export function removeDirectory(projectRoot: string): void {
     return;
   }
 
-  // Recursively remove directory
-  fs.rmSync(codegraphDir, { recursive: true, force: true });
+  if (process.platform !== 'linux') {
+    fs.rmSync(codegraphDir, { recursive: true, force: true });
+    return;
+  }
+
+  const dbPath = path.join(codegraphDir, 'codegraph.db');
+  const lock = holdLock(codegraphDir, 'try-shared', { legacy: true, directory: true });
+  try {
+    const anchor = verifiedLegacyDirectory(lock, fileIdentity(lstat), dbPath);
+    if (retirementMarkerIn(anchor)) throw new LegacyRetirementPendingError(dbPath);
+    // Readers can keep their open inodes. A creator or rebuilder needs the
+    // whole slot, so detach it only after taking its separate lock.
+    const mutation = holdLegacySidecar(path.join(anchor, LEGACY_MUTATION_LOCK), 'try-exclusive');
+    try {
+      lock.revalidate();
+      const parked = fs.mkdtempSync(path.join(path.dirname(codegraphDir), '.codegraph-uninit-'));
+      try {
+        fs.renameSync(codegraphDir, parked);
+      } finally {
+        fs.rmSync(parked, { recursive: true, force: true });
+      }
+    } finally {
+      mutation();
+    }
+  } finally {
+    lock();
+  }
 }
 
 /**

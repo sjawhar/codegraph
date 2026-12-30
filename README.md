@@ -530,6 +530,7 @@ codegraph unlock [path]           # Remove a stale lock file that's blocking ind
 codegraph base build --repo <repo> [--commit <sha>] # Build a new shared base
 codegraph base update --repo <repo> --parent <generation> # Update from an installed shared base
 codegraph base gc --repo <repo>   # Collect unused shared bases
+codegraph base engine-id          # Print the engine settings and their hash
 codegraph query <search>          # Search symbols (--kind, --limit, --json)
 codegraph explore <query>         # Relevant symbols' source + call paths in one shot (same output as the codegraph_explore MCP tool)
 codegraph context <task>          # Relevant symbols, relationships and code for a task description (--format markdown|json)
@@ -552,7 +553,7 @@ codegraph help [command]          # Show help, optionally for one command
 
 ### Shared indexes for Git checkouts
 
-On Linux with `flock`, the release CLI can share one read-only index among clones and worktrees of a repository. Opt in by writing `~/.config/codegraph/shared.json` (or `$XDG_CONFIG_HOME/codegraph/shared.json`):
+On Linux with `flock`, the release CLI can share one read-only index among clones and worktrees of a repository. Set `CODEGRAPH_SHARED_CONFIG` to the path of a JSON configuration file with this structure.
 
 ```json
 {
@@ -575,9 +576,15 @@ Run `codegraph base gc --repo github.com/example/project` to collect unused gene
 
 Run `codegraph init` to create a checkout's overlay. It parses only files whose inputs differ from the base, and stores the resulting graph differences. Run `codegraph sync` after edits; queries use the last successful graph until then. `codegraph status --json` shows `mode`, `repo`, `store`, `generation`, `differences` and `state`.
 
+A consumer sets `CODEGRAPH_SHARED_CONFIG` to the path that `codegraph-bases sources` writes. This file lists repositories and their shared store without `sourceClone`. Run `codegraph-bases prepare --checkout <path> --store <store-root>`, then pass its `generation` to `codegraph init <path> --base <generation>`. The CLI reports `base-missing`, `disk-low` or `base-withdrawn` when it cannot use the selected base.
+
+Run `codegraph status --json --verify-content` to check a ready overlay before removing a per-checkout index. It compares the file list and the records a fresh index would write. Files up to 4 MiB must be readable and match their content hashes. For larger files, the check compares the size stamp from file metadata.
+
 If a checkout cannot safely reuse the base, for example because an installed dependency changes a recorded lookup when there are no source differences, CodeGraph reports `needs-rebase` instead of giving an answer from the wrong graph. An unrelated installed package does not prevent sharing. Restore the affected inputs and run `codegraph sync` to resume shared reads.
 
-Commands that create, sync, or remove the same shared overlay wait for the current writer. They do not block writes in other checkouts.
+Commands that create, sync, or remove the same shared overlay wait for the current writer. Forced overlay rebuilds in the same store run one at a time.
+
+On Linux, per-checkout indexes require `flock` to keep the database in place while a command has it open. An existing index directory must allow CodeGraph to create `codegraph.db.flock` on its first open if the lock file is absent.
 
 If the checkout cannot save a refusal, CodeGraph attempts to remove the overlay so it cannot serve stale results. If the overlay was removed, restore the matching inputs and run `codegraph init`.
 

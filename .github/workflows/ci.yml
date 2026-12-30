@@ -81,6 +81,7 @@ jobs:
           shared-key: codegraph-linux-x64
           save-if: 'false'
       - run: bash scripts/build-kernel.sh
+      - run: CODEGRAPH_LINUX_BUNDLE_CC=cc bash scripts/build-fts-scorer.sh linux-x64 dist/db
       - run: npm test
 
   scorer:

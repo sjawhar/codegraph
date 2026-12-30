@@ -339,6 +339,7 @@ export class Telemetry {
   private exitHookInstalled = false;
   private configCache: ConfigFile | null | undefined; // last observed identity, not a lifetime cache
   private intervalHandle: NodeJS.Timeout | null = null;
+  private persistenceAllowed = true;
   /** Looked up once, on the first status asked for that the environment does not settle. */
   private devBuild: boolean | undefined;
   /** Looked up once, by the first send: nothing on a command's start-up path reads /proc. */
@@ -353,6 +354,11 @@ export class Telemetry {
     this.env = opts.env ?? process.env;
     this.writeStderr = opts.stderr ?? ((line) => process.stderr.write(line));
     this.installExitHook = opts.installExitHook ?? true;
+  }
+
+  deferPersistence(): () => void {
+    this.persistenceAllowed = false;
+    return () => { this.persistenceAllowed = true; };
   }
 
   // ---------------------------------------------------------------- consent
@@ -479,7 +485,7 @@ export class Telemetry {
    * next process. Awaited only where latency is invisible (install/init).
    */
   async flushNow(timeoutMs: number = DEFAULT_FLUSH_TIMEOUT_MS): Promise<void> {
-    if (!this.isEnabled()) return;
+    if (!this.persistenceAllowed || !this.isEnabled()) return;
     try {
       this.persistSync();
       this.recoverStaleClaims();
@@ -617,6 +623,7 @@ export class Telemetry {
    * Runs on `process.on('exit')`, so it must never be async or slow.
    */
   persistSync(): void {
+    if (!this.persistenceAllowed) return;
     const status = this.getStatus();
     if (!status.enabled) return;
     if (this.counts.size === 0 && this.events.length === 0) return;

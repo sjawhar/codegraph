@@ -26,8 +26,18 @@ describe('test home sandbox', () => {
   it('os.homedir() is a throwaway dir under the temp root, not the real home', () => {
     const home = sandboxHome();
     expect(path.basename(home)).toMatch(/^codegraph-test-home-/);
-    // The account's profile dir, which ignores HOME / USERPROFILE.
-    expect(home).not.toBe(os.userInfo().homedir);
+    let profileHome: string;
+    try {
+      profileHome = os.userInfo().homedir;
+    } catch (error) {
+      // A container can run with a numeric UID that has no passwd entry.
+      const lookup = error as NodeJS.ErrnoException & { info?: { code?: string } };
+      if (lookup.syscall !== 'uv_os_get_passwd' || lookup.info?.code !== 'ENOENT') throw error;
+      const entry = path.join(inject('homeSandboxRegistry'), path.basename(home));
+      expect(fs.readFileSync(entry, 'utf8')).toBe(home);
+      return;
+    }
+    expect(home).not.toBe(profileHome);
   });
 
   it('the global Claude profile and the daemon registry resolve inside it', () => {
@@ -43,6 +53,15 @@ describe('test home sandbox', () => {
       windowsHide: true,
     }).trim();
     expect(childHome).toBe(sandboxHome());
+  });
+
+  it('clears an inherited shared source bucket pair for tests and their child processes', () => {
+    expect(process.env.CODEGRAPH_BASES_BUCKETS).toBeUndefined();
+    const childPair = execFileSync(process.execPath, ['-p', 'process.env.CODEGRAPH_BASES_BUCKETS ?? "unset"'], {
+      encoding: 'utf-8',
+      windowsHide: true,
+    }).trim();
+    expect(childPair).toBe('unset');
   });
 
   it("git's global config is the seeded sandbox file", () => {

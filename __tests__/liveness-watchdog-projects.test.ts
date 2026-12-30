@@ -24,9 +24,10 @@ import { getWriterPidPath } from '../src/mcp/writer-lock';
 
 const WATCHDOG = path.resolve(__dirname, '../dist/mcp/liveness-watchdog.js');
 const LIFECYCLE = path.resolve(__dirname, '../dist/mcp/project-lifecycle.js');
+const ADAPTER = path.resolve(__dirname, '../dist/db/sqlite-adapter.js');
 
 beforeAll(() => {
-  for (const file of [WATCHDOG, LIFECYCLE]) {
+  for (const file of [WATCHDOG, LIFECYCLE, ADAPTER]) {
     if (!fs.existsSync(file)) throw new Error(`Build the project first: ${file} is missing (run npm run build).`);
   }
 });
@@ -299,7 +300,7 @@ describe('another project this process writes (#2404)', () => {
     return runChild(`
       const { installMainThreadWatchdog } = require(${JSON.stringify(WATCHDOG)});
       const { acquireProject } = require(${JSON.stringify(LIFECYCLE)});
-      const { DatabaseSync } = require('node:sqlite');
+      const { createDatabase } = require(${JSON.stringify(ADAPTER)});
       const graph = { watch: () => true, sync: async () => ({}), close() {}, isIndexing: () => false };
       installMainThreadWatchdog({ progressPaths: [${JSON.stringify(a.db)}, ${JSON.stringify(`${a.db}-wal`)}] });
       const lease = acquireProject(${JSON.stringify(b.root)}, () => graph, {});
@@ -309,7 +310,7 @@ describe('another project this process writes (#2404)', () => {
           await new Promise((resolve) => setTimeout(resolve, 50)); // dropped files re-arm on the next turn
         }
         require('fs').writeSync(1, 'BLOCKING\\n');
-        const db = new DatabaseSync(${JSON.stringify(b.db)});
+        const { db } = createDatabase(${JSON.stringify(b.db)});
         db.exec('CREATE TABLE IF NOT EXISTS store_2404 (x BLOB)');
         const end = Date.now() + 3000;
         while (Date.now() < end) db.exec('INSERT INTO store_2404 VALUES (randomblob(2048))');

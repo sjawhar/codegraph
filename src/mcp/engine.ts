@@ -13,7 +13,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import type CodeGraph from '../index';
-import { isMcpSharedCheckout, resolveMcpServerRoot } from './project-root';
+import { isMcpSharedCheckout, McpSharedCheckoutError, requirePerCheckoutGraph, resolveMcpServerRoot } from './project-root';
 import { ToolHandler } from './tools';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
@@ -293,7 +293,8 @@ export class MCPEngine {
       assertNoRebuild(resolvedRoot);
       // Indexes an interrupted bulk load dropped are rebuilt off this thread
       // (#1887); the catch-up and tool calls wait for them.
-      this.cg = loadCodeGraph().openSync(resolvedRoot, { readOnly: this.opts.readOnly, deferIndexRecovery: true });
+      const graph = loadCodeGraph().openSync(resolvedRoot, { readOnly: this.opts.readOnly, deferIndexRecovery: true });
+      this.cg = requirePerCheckoutGraph(graph, resolvedRoot);
       this.projectPath = resolvedRoot;
       this.toolHandler.setDefaultCodeGraph(this.cg);
       this.startWatching();
@@ -310,6 +311,7 @@ export class MCPEngine {
       }
     } catch (err) {
       // Still failing — caller will try again on the next tool call.
+      if (err instanceof McpSharedCheckoutError) this.toolHandler.setDefaultSharedCheckout(true);
       this.toolHandler.setDefaultOpenFailure(reportableOpenFailure(err));
     }
   }
@@ -438,12 +440,16 @@ export class MCPEngine {
       assertNoRebuild(resolvedRoot);
       const opened = await loadCodeGraph().open(resolvedRoot, { readOnly: this.opts.readOnly });
       if (this.closed) { opened.close(); return; }
-      this.cg = opened;
+      this.cg = requirePerCheckoutGraph(opened, resolvedRoot);
       this.toolHandler.setDefaultCodeGraph(this.cg);
       this.startWatching();
       this.catchUpSync();
       this.maybeStartPool(resolvedRoot);
     } catch (err) {
+      if (err instanceof McpSharedCheckoutError) {
+        this.toolHandler.setDefaultSharedCheckout(true);
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[CodeGraph MCP] Failed to open project at ${resolvedRoot}: ${msg}\n`);
       // The agent otherwise hears only "no project loaded" (#995).

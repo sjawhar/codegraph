@@ -9,14 +9,101 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { SchemaVersion } from '../types';
 import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
-import { getCodeGraphDir, statInode } from '../directory';
+import {
+  acquireLegacyDatabaseLease, getCodeGraphDir, isCodeGraphDataDir, isLegacyDatabasePath, statInode, withLegacyValidation,
+} from '../directory';
+import type { LegacyDatabaseLease } from '../directory';
 import { toDatabaseOpenError } from './open-error';
-import { attachBase } from '../shared/attachment';
-import { holdLock, ownedEntry } from '../shared/files';
+import { legacyDatabaseUri } from './fts-scorer';
+import { attachBase, SHARED_GENERATION_KEY } from '../shared/attachment';
+import { holdLock, missing, ownedEntry } from '../shared/files';
 
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
 export { DatabaseOpenError } from './open-error';
 export { NodeSqliteUnavailableError } from './node-sqlite';
+
+export class DatabaseNotFoundError extends Error {
+  constructor(dbPath: string) {
+    super(`Database not found: ${dbPath}`);
+  }
+}
+
+interface DatabaseOpenOptions {
+  readOnly?: boolean;
+  deferIndexRecovery?: boolean;
+}
+
+interface LegacyFileIdentity {
+  filename: string;
+  identity: string;
+}
+
+/** Check the checkout's directory entry without assuming it is SQLite's descriptor. */
+function legacyFileIdentity(filename: string): LegacyFileIdentity | null {
+  try {
+    const directory = path.dirname(filename);
+    const checkout = fs.realpathSync.native(path.dirname(directory));
+    const dataDirectory = path.join(checkout, path.basename(directory));
+    const expected = path.join(dataDirectory, path.basename(filename));
+    if (fs.realpathSync.native(filename) !== expected) return null;
+    const stat = fs.lstatSync(expected, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n) return null;
+    const parent = fs.lstatSync(dataDirectory, { bigint: true });
+    if (!parent.isDirectory()) return null;
+
+    // A bind mount can have one link and the expected realpath. Read this
+    // process's mount table, including escapes used within a mount point.
+    const mountedEntries = new Set([dataDirectory, expected].map(entry =>
+      entry.replace(/[ \t\n\\]/g, char => `\\${char.charCodeAt(0).toString(8).padStart(3, '0')}`)));
+    const mountInfo = fs.readFileSync('/proc/self/mountinfo', 'utf8');
+    const mountPoints = mountInfo.trimEnd().split('\n').map(line => line.split(' ', 5)[4]);
+    if (mountPoints.some(point => !point || mountedEntries.has(point))) return null;
+
+    return {
+      filename: expected,
+      identity: `${expected}:${parent.dev}:${parent.ino}:${stat.dev}:${stat.ino}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function requireLegacyFileIdentity(filename: string): LegacyFileIdentity {
+  const legacy = legacyFileIdentity(filename);
+  if (!legacy) throw new Error(`Cannot verify the per-checkout CodeGraph database at ${filename}`);
+  return legacy;
+}
+
+function unavailableLegacyIdentity(filename: string): Error {
+  return new Error(`Cannot verify the per-checkout CodeGraph database at ${filename}: native SQLite file identity check is unavailable. Use the bundled Linux release for shared-consumer reads.`);
+}
+
+function verifyLegacyConnection(db: SqliteDatabase, filename: string): void {
+  if (!db.hasMovedFromPath) throw unavailableLegacyIdentity(filename);
+  const databases: { name: string; file: string }[] = db.prepare('PRAGMA database_list').all();
+  if (db.hasMovedFromPath() ||
+      databases.find(row => row.name === 'main')?.file !== filename ||
+      databases.some(row => row.name !== 'main' && row.name !== 'temp')) {
+    throw new Error(`Cannot verify the per-checkout CodeGraph database at ${filename}`);
+  }
+  // A physical copy has a new inode, but it still contains a shared generation.
+  const hasMetadata = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'").get();
+  if (hasMetadata && db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(SHARED_GENERATION_KEY)) {
+    throw new Error(`Cannot open a shared generation as the per-checkout CodeGraph database at ${filename}`);
+  }
+}
+
+function pauseAfterLegacyOpen(fifo: string): void {
+  const fd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    if (!fs.fstatSync(fd).isFIFO()) throw new Error(`Expected a FIFO at ${fifo}`);
+    if (fs.readSync(fd, Buffer.alloc(1), 0, 1, null) !== 1) {
+      throw new Error(`FIFO closed before releasing the open database: ${fifo}`);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 /** SQLite's memory-mapped window on the database file: 256 MB. */
 const MMAP_SIZE_BYTES = 268435456;
@@ -91,6 +178,32 @@ export function resolveWalHealBytes(envVal: string | undefined): number {
   return 64 * 1024 * 1024;
 }
 
+// These workers borrow the main connection's lease. Validate the actual
+// pathname in the worker too, immediately before it opens a new connection.
+const offThreadOpen = `
+  function openDatabase() {
+    const { dbPath, legacyIdentity, legacyUri } = workerData;
+    const { DatabaseSync } = require('node:sqlite');
+    if (!legacyIdentity) return new DatabaseSync(dbPath);
+    const fs = require('node:fs');
+    const revalidate = () => {
+      const stat = fs.lstatSync(dbPath, { bigint: true });
+      if (!stat.isFile() || stat.dev + ':' + stat.ino !== legacyIdentity) {
+        throw new Error('Cannot verify the per-checkout CodeGraph database at ' + dbPath);
+      }
+    };
+    revalidate();
+    const db = new DatabaseSync(legacyUri);
+    try {
+      revalidate();
+      return db;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+`;
+
 /**
  * Database connection wrapper with lifecycle management
  */
@@ -107,13 +220,17 @@ export class DatabaseConnection {
    * dead inode forever (#925). See `isReplacedOnDisk`.
    */
   private openedInode: string | null;
+  private verifiedLegacyIdentity?: string;
 
   /**
    * Whether FTS5 is available in this Node.js build. When false, search
    * falls back to LIKE + fuzzy matching (#1532).
    */
   readonly fts5Available: boolean;
-  private releaseSharedLocks?: () => void;
+  private baseLease?: () => void;
+  private legacyLease?: LegacyDatabaseLease;
+  private legacyOriginalPath?: string;
+  private offThreadOpens = 0;
   private differenceCount: number | null = null;
 
   get sharedDifferenceCount(): number | null {
@@ -138,8 +255,8 @@ export class DatabaseConnection {
       fs.mkdirSync(dir, { recursive: true });
     }
 
-    const { db, backend } = createDatabase(dbPath);
-    return withOpenFailures(db, dbPath, () => DatabaseConnection.initializeOn(db, backend, dbPath, options.pageSize));
+    return DatabaseConnection.connectWithLegacyLease(dbPath, {}, (db, backend, filename) =>
+      DatabaseConnection.initializeOn(db, backend, filename, options.pageSize), undefined, true);
   }
 
   /** The rest of {@link initialize}: configure the connection and create the schema. */
@@ -203,26 +320,91 @@ export class DatabaseConnection {
    * liveness watchdog kills the process before the index commits, every time
    * it starts (#1887). Reads stay correct meanwhile, only slower.
    */
-  static open(dbPath: string, options: { readOnly?: boolean; deferIndexRecovery?: boolean } = {}): DatabaseConnection {
-    if (!fs.existsSync(dbPath)) {
-      throw new Error(`Database not found: ${dbPath}`);
+  static open(dbPath: string, options: DatabaseOpenOptions = {}, validate?: () => void): DatabaseConnection {
+    if (!isLegacyDatabasePath(dbPath) && !fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
+    let legacy: LegacyFileIdentity | undefined;
+    let captureLegacy: (() => void) | undefined;
+    if (process.env.CODEGRAPH_SHARED_CONFIG &&
+        path.basename(dbPath) === DATABASE_FILENAME && isCodeGraphDataDir(path.basename(path.dirname(dbPath)))) {
+      captureLegacy = () => {
+        if (process.platform !== 'linux') throw unavailableLegacyIdentity(dbPath);
+        legacy = requireLegacyFileIdentity(dbPath);
+      };
     }
+    const connection = DatabaseConnection.connectWithLegacyLease(dbPath, options, (db, backend, filename) =>
+      DatabaseConnection.openOn(db, backend, filename, options, legacy, dbPath), () => {
+        if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
+        validate?.();
+        if (legacy) {
+          // The schema probe can run before the main connection opens.
+          const current = requireLegacyFileIdentity(dbPath);
+          if (current.identity !== legacy.identity) {
+            throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+          }
+        }
+      }, false, captureLegacy);
+    if (!options.readOnly) void connection.healOversizedWal();
+    return connection;
+  }
 
-    const { db, backend } = createDatabase(dbPath, options);
-    return withOpenFailures(db, dbPath, () => DatabaseConnection.openOn(db, backend, dbPath, options));
+  private static connectWithLegacyLease(
+    dbPath: string,
+    options: DatabaseOpenOptions,
+    finish: (db: SqliteDatabase, backend: SqliteBackend, filename: string) => DatabaseConnection,
+    validate?: () => void,
+    create = false,
+    validateBeforeSidecar?: () => void,
+  ): DatabaseConnection {
+    let lease: LegacyDatabaseLease | undefined;
+    try {
+      lease = acquireLegacyDatabaseLease(dbPath, create, false, validateBeforeSidecar);
+      if (!lease) validateBeforeSidecar?.();
+      if (validate) withLegacyValidation(lease, validate);
+      const filename = lease?.filename ?? dbPath;
+      lease?.revalidate();
+      // Pause the reader connection, leaving discovery probes and creators free to open.
+      const fifo = lease && !create ? process.env.CODEGRAPH_TEST_HOLD_AFTER_OPEN : undefined;
+      const { db, backend } = createDatabase(filename, {
+        ...options,
+        legacyLease: lease,
+        afterOpen: fifo ? () => pauseAfterLegacyOpen(fifo) : undefined,
+      });
+      const connection = withOpenFailures(db, dbPath, () => {
+        lease?.revalidate();
+        if (lease && db.hasMovedFromPath?.()) {
+          throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+        }
+        const opened = finish(db, backend, filename);
+        lease?.revalidate();
+        return opened;
+      });
+      connection.legacyLease = lease;
+      if (lease) connection.legacyOriginalPath = dbPath;
+      return connection;
+    } catch (error) {
+      lease?.release();
+      if (!lease && !create && missing(error) && !fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
+      throw error;
+    }
   }
 
   static openShared(
-    overlayPath: string, basePath: string, purpose: 'read' | 'verify' = 'read', releaseOverlay?: () => void,
-    beforeAttach?: () => void,
+    overlayPath: string,
+    basePath: string,
+    purpose: 'read' | 'verify' = 'read',
+    releaseOverlay?: () => void,
+    checkBase?: () => void,
+    checkOverlay?: (db: SqliteDatabase) => void,
   ): DatabaseConnection {
-    const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
+    const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared', { verifyEntry: true });
     try {
+      checkBase?.();
       ownedEntry(basePath);
       ownedEntry(overlayPath);
-      const options = { readOnly: true, trustedFtsScorer: purpose === 'read' };
+      const options = { readOnly: true, trustedFtsScorer: purpose === 'read', verifyLegacyFile: Boolean(checkOverlay) };
       const { db, backend } = createDatabase(overlayPath, options);
       return withOpenFailures(db, overlayPath, () => {
+        checkOverlay?.(db);
         const connection = DatabaseConnection.openOn(db, backend, overlayPath, options);
         if (db.pragma('main.journal_mode', { simple: true }) === 'wal') {
           // BEGIN is deferred. Read main before attachBase chooses the views
@@ -230,9 +412,9 @@ export class DatabaseConnection {
           db.exec('BEGIN');
           db.prepare('SELECT 1 FROM main.sqlite_schema LIMIT 1').get();
         }
-        beforeAttach?.();
+        checkBase?.();
         connection.differenceCount = attachBase(db, basePath);
-        connection.releaseSharedLocks = () => {
+        connection.baseLease = () => {
           try { release(); } finally { releaseOverlay?.(); }
         };
         return connection;
@@ -248,8 +430,17 @@ export class DatabaseConnection {
     db: SqliteDatabase,
     backend: SqliteBackend,
     dbPath: string,
-    options: { readOnly?: boolean; deferIndexRecovery?: boolean },
+    options: DatabaseOpenOptions,
+    legacy?: LegacyFileIdentity,
+    originalPath = dbPath,
   ): DatabaseConnection {
+    if (legacy) {
+      const current = requireLegacyFileIdentity(originalPath);
+      if (current.identity !== legacy.identity) {
+        throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+      }
+      verifyLegacyConnection(db, legacy.filename);
+    }
     configureConnection(db, options.readOnly);
 
     // Detect FTS5 availability for search fallback (#1532)
@@ -262,6 +453,7 @@ export class DatabaseConnection {
 
     // Check and run migrations if needed
     const conn = new DatabaseConnection(db, dbPath, backend, fts5Available, options.readOnly);
+    conn.verifiedLegacyIdentity = legacy?.identity;
     // A concurrent reader must leave migrations, bulk-load repair, and WAL
     // maintenance to the writer, including when versions differ (#1963).
     if (options.readOnly) return conn;
@@ -277,10 +469,6 @@ export class DatabaseConnection {
     conn.healBulkNodeLoad();
     if (options.deferIndexRecovery) conn.deferredIndexDdls = conn.missingBulkSecondaryIndexDdls();
     else conn.healBulkSecondaryIndexes();
-
-    // Self-heal a killed session's leftover oversized WAL (#1431) — one
-    // statSync when healthy, off-thread checkpoint+truncate when not.
-    void conn.healOversizedWal();
 
     return conn;
   }
@@ -565,8 +753,8 @@ export class DatabaseConnection {
    * at once when nothing was deferred.
    */
   recoverIndexesOffThread(): Promise<void> {
-    if (this.deferredIndexDdls.length === 0) return Promise.resolve();
-    this.indexRecovery ??= this.runRecoveryOffThread(this.deferredIndexDdls)
+    if (!this.db.open || this.deferredIndexDdls.length === 0) return Promise.resolve();
+    this.indexRecovery ??= this.withOffThreadOpen(() => this.runRecoveryOffThread(this.deferredIndexDdls))
       .then(() => { this.deferredIndexDdls = []; })
       .finally(() => { this.indexRecovery = null; });
     return this.indexRecovery;
@@ -587,10 +775,10 @@ export class DatabaseConnection {
     // in flight (worker-teardown.ts), and nothing terminates it.
     const workerSource = `
       const { workerData, parentPort } = require('node:worker_threads');
+      ${offThreadOpen}
       let error = null;
       try {
-        const { DatabaseSync } = require('node:sqlite');
-        const db = new DatabaseSync(workerData.dbPath);
+        const db = openDatabase();
         try {
           db.exec('PRAGMA busy_timeout = 30000');
           for (const sql of workerData.statements) db.exec(sql);
@@ -611,21 +799,18 @@ export class DatabaseConnection {
     `;
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const worker = new WorkerCtor(workerSource, { eval: true, workerData: { dbPath: this.dbPath, statements } });
+      let failure: Error | undefined;
+      const worker = new WorkerCtor(workerSource, { eval: true, workerData: { ...this.workerDatabase(), statements } });
       worker.once('message', (message: { error: string | null }) => {
         settled = true;
         if (message.error) reject(new Error(`Could not restore the indexes of ${this.dbPath}: ${message.error}`));
         else resolve();
       });
-      worker.once('error', (err) => {
-        if (settled) return;
-        settled = true;
-        reject(err);
-      });
+      worker.once('error', (error) => { failure = error; });
       worker.once('exit', (code) => {
         if (settled) return;
         settled = true;
-        reject(new Error(`Restoring the indexes of ${this.dbPath} stopped early (worker exit ${code}).`));
+        reject(failure ?? new Error(`Restoring the indexes of ${this.dbPath} stopped early (worker exit ${code}).`));
       });
     });
   }
@@ -672,7 +857,19 @@ export class DatabaseConnection {
    * Get database file path
    */
   getPath(): string {
-    return this.dbPath;
+    return this.legacyOriginalPath ?? this.dbPath;
+  }
+
+  isVerifiedLegacyFile(filename: string): boolean {
+    if (this.verifiedLegacyIdentity === undefined) return false;
+    const current = legacyFileIdentity(filename);
+    if (!current || current.identity !== this.verifiedLegacyIdentity) return false;
+    try {
+      verifyLegacyConnection(this.db, current.filename);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -853,6 +1050,7 @@ export class DatabaseConnection {
   }
 
   private async checkpointWal(mode: 'PASSIVE' | 'TRUNCATE'): Promise<{ busy: number; log: number; checkpointed: number } | null> {
+    if (!this.db.open) return null;
     if (!this.dbPath || this.dbPath === ':memory:') {
       try {
         const row = this.db.prepare(`PRAGMA wal_checkpoint(${mode})`).get() as Record<string, number> | undefined;
@@ -861,15 +1059,19 @@ export class DatabaseConnection {
         return null;
       }
     }
+    return this.withOffThreadOpen(() => this.runCheckpointOffThread(mode));
+  }
+
+  private async runCheckpointOffThread(mode: 'PASSIVE' | 'TRUNCATE'): Promise<{ busy: number; log: number; checkpointed: number } | null> {
     try {
       const { Worker } = await import('node:worker_threads');
       const workerSource = `
         const { workerData, parentPort } = require('node:worker_threads');
+        ${offThreadOpen}
         let row = null;
         let err = null;
         try {
-          const { DatabaseSync } = require('node:sqlite');
-          const db = new DatabaseSync(workerData.dbPath);
+          const db = openDatabase();
           const mode = workerData.mode === 'TRUNCATE' ? 'TRUNCATE' : 'PASSIVE';
           try {
             if (mode === 'TRUNCATE') db.exec('PRAGMA busy_timeout = 2000');
@@ -887,7 +1089,7 @@ export class DatabaseConnection {
           resolve(row ? { busy: Number(row.busy), log: Number(row.log), checkpointed: Number(row.checkpointed) } : null);
         };
         try {
-          const worker = new Worker(workerSource, { eval: true, workerData: { dbPath: this.dbPath, mode } });
+          const worker = new Worker(workerSource, { eval: true, workerData: { ...this.workerDatabase(), mode } });
           worker.once('message', (m: { row?: Record<string, number> | null; err?: string | null }) => {
             if (m?.err && process.env.CODEGRAPH_WAL_VALVE_DEBUG) {
               console.error(`[wal-valve] checkpoint worker (${mode}): ${m.err}`);
@@ -895,7 +1097,7 @@ export class DatabaseConnection {
             void worker.terminate();
             finish(m?.row ?? null);
           });
-          worker.once('error', () => { void worker.terminate(); finish(null); });
+          worker.once('error', () => { void worker.terminate(); });
           worker.once('exit', () => finish(null));
         } catch {
           finish(null);
@@ -944,17 +1146,17 @@ export class DatabaseConnection {
    * CLI has already disarmed its watchdog).
    */
   async runMaintenance(): Promise<void> {
+    if (!this.db.open) return;
     // In-memory / test databases: nothing worth a worker round-trip.
     if (!this.dbPath || this.dbPath === ':memory:') {
       try { this.db.exec('PRAGMA optimize'); } catch { /* ignore */ }
       try { this.db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch { /* ignore */ }
       return;
     }
-    await this.runPragmasOffThread(
+    await this.withOffThreadOpen(() => this.runPragmasOffThread(
       ['PRAGMA analysis_limit=1000', 'PRAGMA optimize', 'PRAGMA wal_checkpoint(PASSIVE)'],
-      // Worker threads unavailable — bounded in-line fallback, no checkpoint.
       ['PRAGMA analysis_limit=1000', 'PRAGMA optimize']
-    );
+    ));
   }
 
   /**
@@ -970,9 +1172,9 @@ export class DatabaseConnection {
       const { Worker } = await import('node:worker_threads');
       const workerSource = `
         const { workerData, parentPort } = require('node:worker_threads');
+        ${offThreadOpen}
         try {
-          const { DatabaseSync } = require('node:sqlite');
-          const db = new DatabaseSync(workerData.dbPath);
+          const db = openDatabase();
           for (const p of workerData.pragmas) { try { db.exec(p); } catch {} }
           try { db.close(); } catch {}
         } catch {}
@@ -984,9 +1186,9 @@ export class DatabaseConnection {
           if (!settled) { settled = true; resolve(); }
         };
         try {
-          const worker = new Worker(workerSource, { eval: true, workerData: { dbPath: this.dbPath, pragmas } });
+          const worker = new Worker(workerSource, { eval: true, workerData: { ...this.workerDatabase(), pragmas } });
           worker.once('message', () => { void worker.terminate(); finish(); });
-          worker.once('error', () => { void worker.terminate(); finish(); });
+          worker.once('error', () => { void worker.terminate(); });
           worker.once('exit', finish);
         } catch {
           finish();
@@ -1012,6 +1214,35 @@ export class DatabaseConnection {
     this.db.pragma(`mmap_size = ${MMAP_SIZE_BYTES}`);
   }
 
+  private workerDatabase() {
+    const lease = this.legacyLease;
+    lease?.revalidate();
+    return {
+      dbPath: this.dbPath,
+      legacyIdentity: lease?.identity,
+      legacyUri: lease && legacyDatabaseUri(lease.filename, lease.identity),
+    };
+  }
+
+  /** A worker can still have SQLite open after the main connection closes. */
+  private async withOffThreadOpen<T>(run: () => Promise<T>): Promise<T> {
+    if (!this.legacyLease) return run();
+    this.offThreadOpens++;
+    try {
+      return await run();
+    } finally {
+      this.offThreadOpens--;
+      this.releaseClosedLegacyLease();
+    }
+  }
+
+  private releaseClosedLegacyLease(): void {
+    if (this.offThreadOpens !== 0 || this.db.open) return;
+    const release = this.legacyLease;
+    this.legacyLease = undefined;
+    release?.release();
+  }
+
   /**
    * Close the database connection
    */
@@ -1019,9 +1250,9 @@ export class DatabaseConnection {
     try {
       this.db.close();
     } finally {
-      const release = this.releaseSharedLocks;
-      this.releaseSharedLocks = undefined;
-      release?.();
+      const release = this.baseLease;
+      this.baseLease = undefined;
+      try { release?.(); } finally { this.releaseClosedLegacyLease(); }
     }
   }
 
@@ -1045,7 +1276,7 @@ export class DatabaseConnection {
    */
   isReplacedOnDisk(): boolean {
     if (this.openedInode === null) return false;
-    const current = statInode(this.dbPath);
+    const current = statInode(this.getPath());
     return current !== null && current !== this.openedInode;
   }
 }

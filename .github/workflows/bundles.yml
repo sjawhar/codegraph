@@ -50,6 +50,11 @@ jobs:
           path: ~/.npm
           key: npm-node24.22.1-${{ hashFiles('package-lock.json') }}
       - run: npm ci
+      - name: Set up Linux release compiler
+        if: inputs.release && startsWith(matrix.target, 'linux-')
+        run: |
+          compiler=$(bash scripts/setup-linux-bundle-cc.sh "$RUNNER_TEMP/linux-toolchain")
+          echo "CODEGRAPH_LINUX_BUNDLE_CC=$compiler" >> "$GITHUB_ENV"
       - name: Build extraction kernel
         if: inputs.release
         env:
@@ -57,7 +62,13 @@ jobs:
           TARGET: ${{ matrix.rust-target }}
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
-          bash scripts/build-kernel.sh --target "$TARGET"
+          if [[ "$TARGET" == *-linux-gnu ]]; then
+            linker="CARGO_TARGET_${TARGET^^}_LINKER"
+            env "CC=$CODEGRAPH_LINUX_BUNDLE_CC" "${linker//-/_}=$CODEGRAPH_LINUX_BUNDLE_CC" \
+              bash scripts/build-kernel.sh --target "$TARGET"
+          else
+            bash scripts/build-kernel.sh --target "$TARGET"
+          fi
       - name: Build and unpack archive
         env:
           TARGET: ${{ matrix.target }}
@@ -85,9 +96,14 @@ jobs:
         env:
           CODEGRAPH_KERNEL_EXPECT: '1'
         run: npx vitest run __tests__/kernel-*.test.ts
+      - name: Record the default engine from the Linux x64 archive
+        if: inputs.release && matrix.target == 'linux-x64'
+        run: node scripts/print-release-engine.mjs release/codegraph-linux-x64.tar.gz > release/ENGINE
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: inputs.release
         with:
           name: archive-${{ matrix.target }}
-          path: release/codegraph-${{ matrix.target }}.tar.gz
+          path: |
+            release/codegraph-${{ matrix.target }}.tar.gz
+            ${{ matrix.target == 'linux-x64' && 'release/ENGINE' || '' }}
           if-no-files-found: error
