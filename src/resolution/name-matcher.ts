@@ -16236,6 +16236,7 @@ interface WitnessedJsFile {
   source?: WitnessedJsSource;
   reader?: JsReaderScan;
   lines?: readonly string[] | null;
+  functionWrites?: { input: readonly string[] | string | null; counts: Map<string, number> | null };
 }
 
 const WITNESSED_JS_FILES = new WeakMap<ResolutionContext, Map<string, WitnessedJsFile>>();
@@ -16260,6 +16261,15 @@ function witnessedJsSource(filePath: string, context: ResolutionContext, text: s
   if (!file) return undefined;
   if (file.source?.text !== text) file.source = { text };
   return file.source;
+}
+
+function sameSourceStrings(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function readLocalBindingSites(source: string): LocalBindingSites {
@@ -27571,12 +27581,34 @@ function jsCalledFunction(name: string, at: number, file: JsScopeFile, ref: Unre
   return named.length === 1 && !jsFunctionWrittenTwice(fn, context) ? fn : null;
 }
 
-/** Per context: `<file>\0<name>` → whether the file writes `function <name>` more than once. */
 /** Per context: a file → how many times it writes `function <name>`, per name (null: the file can't be read). */
 const JS_FUNCTION_WRITTEN_TWICE = new WeakMap<ResolutionContext, Map<string, Map<string, number> | null>>();
 
 /** `function <name>` (`function*`, `async function`) followed by its parameter list or type parameters, on one line. */
 const JS_FUNCTION_WRITTEN = /(?<![\w$.])function\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]/g;
+
+function jsFunctionWrites(filePath: string, context: ResolutionContext): Map<string, number> | null {
+  const lines = context.getFileLines?.(filePath);
+  const shared = witnessedJsFile(filePath, context);
+  // Only resolver-owned line snapshots are safe to keep by identity.
+  const input = lines == null ? context.readFile(filePath) ?? null
+    : shared && !isResolutionFileLineSnapshot(lines) ? [...lines] : lines;
+  const previous = shared?.functionWrites;
+  if (previous && (previous.input === input ||
+      Array.isArray(previous.input) && Array.isArray(input) && sameSourceStrings(previous.input, input))) {
+    return previous.counts;
+  }
+  let counts: Map<string, number> | null = null;
+  if (input !== null) {
+    counts = new Map();
+    for (const line of typeof input === 'string' ? input.split(/\r?\n/) : input) {
+      if (!line.includes('function')) continue;
+      for (const m of line.matchAll(JS_FUNCTION_WRITTEN)) counts.set(m[1]!, (counts.get(m[1]!) ?? 0) + 1);
+    }
+  }
+  if (shared) shared.functionWrites = { input, counts };
+  return counts;
+}
 
 /**
  * Whether `fn`'s file writes `function <its name>` more than once: an
@@ -27592,12 +27624,7 @@ function jsFunctionWrittenTwice(fn: Node, context: ResolutionContext): boolean {
   if (!files) JS_FUNCTION_WRITTEN_TWICE.set(context, (files = new Map()));
   let written = files.get(fn.filePath);
   if (written === undefined) {
-    const lines = context.getFileLines?.(fn.filePath) ?? context.readFile(fn.filePath)?.split(/\r?\n/) ?? null;
-    written = lines ? new Map() : null;
-    for (const line of lines ?? []) {
-      if (!line.includes('function')) continue;
-      for (const m of line.matchAll(JS_FUNCTION_WRITTEN)) written!.set(m[1]!, (written!.get(m[1]!) ?? 0) + 1);
-    }
+    written = jsFunctionWrites(fn.filePath, context);
     if (files.size >= PATTERN_MEMO_CAP) files.delete(files.keys().next().value!);
     files.set(fn.filePath, written);
   }
@@ -27614,7 +27641,7 @@ function jsFunctionWrittenTwice(fn: Node, context: ResolutionContext): boolean {
 interface JsReaderScan {
   text: string;
   receivers?: Map<Language, { imports: string[]; candidates: JsReceiverCandidates }>;
-  guards?: RegExpMatchArray[];
+  guards?: Array<readonly [tested: string, guard: string]>;
 }
 
 function jsReaderText(filePath: string, context: ResolutionContext): JsReaderScan {
@@ -27705,12 +27732,12 @@ function jsReceiverCandidates(filePath: string, language: Language, context: Res
   if (known) return known;
   const reader = jsReaderText(filePath, context);
   const imports = context.getImportMappings?.(filePath, language) ?? [];
+  const names = imports.map(mapping => mapping.localName);
   const previous = reader.receivers?.get(language);
   let found: JsReceiverCandidates;
-  if (previous && previous.imports.length === imports.length && imports.every((entry, i) => entry.localName === previous.imports[i])) {
+  if (previous && sameSourceStrings(previous.imports, names)) {
     found = previous.candidates;
   } else {
-    const names = imports.map(mapping => mapping.localName);
     found = readJsReceiverCandidates(reader.text, language, names);
     (reader.receivers ??= new Map()).set(language, { imports: names, candidates: found });
   }
@@ -28693,6 +28720,20 @@ const TS_TYPE_GUARD_NAMES = new WeakMap<ResolutionContext, Map<string, boolean>>
 
 const TS_PREDICATE_SIGNATURE = /\)\s*:\s*(?:this|[A-Za-z_$][\w$]*)\s+is\s/;
 
+function readJsGuardPairs(source: string): Array<readonly [tested: string, guard: string]> {
+  const seen = new Set<string>();
+  const pairs: Array<readonly [string, string]> = [];
+  for (const match of source.matchAll(JS_GUARD_CONDITION)) {
+    const tested = match[1] ?? match[4]!;
+    const guard = match[2] ?? match[3]!;
+    const key = `${tested}\0${guard}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pairs.push([tested, guard]);
+  }
+  return pairs;
+}
+
 /**
  * The names a JS/TS file tests in an `if` whose whole condition is a call of
  * a type guard, read off the raw text, each with the guards' names: those a
@@ -28707,10 +28748,8 @@ function jsGuardedNames(filePath: string, context: ResolutionContext): Map<strin
   let guards = TS_TYPE_GUARD_NAMES.get(context);
   if (!guards) TS_TYPE_GUARD_NAMES.set(context, (guards = new Map()));
   const reader = jsReaderText(filePath, context);
-  const matches = reader.guards ??= [...reader.text.matchAll(JS_GUARD_CONDITION)];
-  for (const m of matches) {
-    const tested = m[1] ?? m[4]!;
-    const guard = m[2] ?? m[3]!;
+  const pairs = reader.guards ??= readJsGuardPairs(reader.text);
+  for (const [tested, guard] of pairs) {
     let isGuard = guards.get(guard);
     if (isGuard === undefined) {
       isGuard = context.getNodesByName(guard).some((n) => (n.kind === 'method' || n.kind === 'function') && TS_PREDICATE_SIGNATURE.test(n.signature ?? ''));

@@ -11,7 +11,7 @@ import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 
-it('scans receiver candidates, bindings and awaited declarations once in each witnessed graph view', async () => {
+it('scans receiver candidates, bindings, and imported declarations once in each witnessed graph view', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-js-scans-'));
   const { db } = createDatabase(':memory:');
   let graph: CodeGraph | undefined;
@@ -43,7 +43,7 @@ it('scans receiver candidates, bindings and awaited declarations once in each wi
     const dependencies = new ResolutionDependencyCapture(db);
     const resolvers = [new ReferenceResolver(root, graph.queries), new ReferenceResolver(root, graph.queries)];
     const views = resolvers.map(resolver => observeResolutionContext(resolver.getResolutionContext(), dependencies));
-    const scans = views.map(() => ({ receiver: 0, bindings: 0, awaited: 0 }));
+    const scans = views.map(() => ({ receiver: 0, bindings: 0, awaited: 0, factoryDeclarations: 0 }));
     let viewIndex = 0;
     const matchAll = String.prototype.matchAll;
     const spy = vi.spyOn(String.prototype, 'matchAll').mockImplementation(function (this: string, pattern: RegExp) {
@@ -52,6 +52,10 @@ it('scans receiver candidates, bindings and awaited declarations once in each wi
         if (pattern.source === String.raw`\b(?:const|let|var)\s`) scans[viewIndex]!.bindings++;
         if (pattern.source === String.raw`\b(?:const|let|var)\s+([\w$]+)\s*=\s*await\s+[\w$]+\s*\(` &&
             this.includes("'./factory'")) scans[viewIndex]!.awaited++;
+      }
+      if (pattern instanceof RegExp && this.includes('export function make(): Engine') &&
+          pattern.source === String.raw`(?<![\w$.])function\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]`) {
+        scans[viewIndex]!.factoryDeclarations++;
       }
       return matchAll.call(this, pattern);
     });
@@ -78,8 +82,8 @@ it('scans receiver candidates, bindings and awaited declarations once in each wi
     expect(db.prepare("SELECT producer FROM resolution_dependency_posting WHERE kind = 'source' AND key = ? ORDER BY producer").all(filePath))
       .toEqual([8, 9, 10, 11, 18, 19, 20, 21].map(producer => ({ producer })));
     expect(scans).toEqual([
-      { receiver: 1, bindings: 2, awaited: 1 },
-      { receiver: 1, bindings: 2, awaited: 1 },
+      { receiver: 1, bindings: 2, awaited: 1, factoryDeclarations: 1 },
+      { receiver: 1, bindings: 2, awaited: 1, factoryDeclarations: 1 },
     ]);
   } finally {
     db.close();
@@ -136,6 +140,60 @@ it('reads updated line values from a frozen array with a getter', async () => {
     source[2] = '  const engine = make();';
     expect(typeFile(view(), 5)).toBe('factory.ts');
     expect(typeFile(retained, 5)).toBe('factory.ts');
+  } finally {
+    db.close();
+    graph?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('keeps witness probes when an import mapping is removed from a sparse list', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-sparse-imports-'));
+  const { db } = createDatabase(':memory:');
+  let graph: CodeGraph | undefined;
+  try {
+    const filePath = 'caller.ts';
+    fs.writeFileSync(path.join(root, filePath), [
+      "import { make } from './factory';",
+      'export function drive() {',
+      '  const engine = make();',
+      '  engine.run();',
+      '  engine.run();',
+      '  engine.run();',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(root, 'factory.ts'), [
+      'export class Engine { run(): void {} }',
+      'export function make(): Engine { return new Engine(); }',
+    ].join('\n'));
+    graph = await CodeGraph.init(root, { index: true });
+    const caller = graph.getNodesInFile(filePath).find(node => node.name === 'drive')!;
+    const recorder = new ReferenceWitnesses(db, 'capture');
+    const context = new ReferenceResolver(root, graph.queries).getResolutionContext();
+    const original = context.getImportMappings!;
+    const mappings = original(filePath, 'typescript').slice();
+    expect(mappings.map(mapping => mapping.localName)).toEqual(['make']);
+    context.getImportMappings = (file, language) => file === filePath ? mappings : original(file, language);
+    const capture = (view: ResolutionContext, line: number) => {
+      const ref: UnresolvedRef = { filePath, referenceName: 'engine.run', fromNodeId: caller.id,
+        line, column: 2, language: 'typescript', referenceKind: 'calls' };
+      let target: string | undefined;
+      recorder.capture(ref, undefined, view, () => undefined, observed => {
+        target = jsReceiverTypeFile('engine', ref, observed);
+        return { result: null };
+      });
+      return target;
+    };
+
+    expect(capture(context, 4)).toBe('factory.ts');
+    delete mappings[0];
+    expect(capture({ ...context }, 5)).toBeUndefined();
+    expect(capture(context, 6)).toBeUndefined();
+    recorder.flush();
+
+    const rows = db.prepare("SELECT probes FROM reference_witness ORDER BY json_extract(key, '$[5]')").all();
+    expect(rows).toHaveLength(3);
+    expect(rows[2]!.probes).toBe(rows[1]!.probes);
   } finally {
     db.close();
     graph?.close();

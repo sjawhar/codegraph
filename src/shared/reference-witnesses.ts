@@ -15,9 +15,12 @@ const MAX_REF_PROBES = 256;
 const MAX_MEMO = 65_536;
 const MAX_PRIMITIVE_DIGESTS = 256;
 const MAX_PRIMITIVE_TEXT_LENGTH = 512;
+const MAX_TEXT_DIGESTS = 256;
+const MAX_TEXT_DIGEST_BYTES = 16 * 1024 * 1024;
 const MAX_GRAPH_DIGEST_BUCKETS = 4096;
 const MAX_GRAPH_DIGEST_BYTES = 64 * 1024 * 1024;
 const MAX_GRAPH_SNAPSHOT_DEPTH = 32;
+const MAX_GRAPH_SNAPSHOT_ROWS = 65_536;
 const SNAPSHOT_VALUE_BYTES = 32;
 
 const CONTEXT_PROBES: Readonly<Record<string, true>> = {
@@ -91,12 +94,15 @@ interface SnapshotBudget {
 }
 const NOT_PLAIN = Symbol('not a plain graph answer');
 const isRawJSON = (JSON as JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON;
+const GRAPH_PROBES: Readonly<Record<string, true>> = {
+  getNodesInFile: true, getNodesInFileNamed: true, getNodesByName: true, getNodesByLowerName: true,
+  getNodesByQualifiedName: true, getNodeById: true, nodeById: true, getNodesByKind: true, getNodeNamesOfKinds: true,
+  getMethodMatches: true, getExportedNodesInFile: true, getSuperclassNodes: true,
+};
 
 function graphProbe(method: string): boolean {
   if (method.startsWith('base:')) method = method.slice(5);
-  // nodesAroundLine first reads the ordered getNodesInFile answer.
-  return method === 'getNodesInFile' || method === 'getNodesByQualifiedName' ||
-    method === 'getNodeById' || method === 'nodeById';
+  return Object.hasOwn(GRAPH_PROBES, method);
 }
 
 function plainGraphObject(value: object): boolean {
@@ -210,7 +216,10 @@ export class ReferenceWitnesses {
   readonly canReusePython: boolean = false;
   private active: Capture | undefined;
   private readonly memo = new Map<string, string>();
-  private readonly textDigests = new Map<string, { answer: string; digest: string }>();
+  private readonly textDigests = new LRUCache<string, { answer: string; digest: string }>(MAX_TEXT_DIGESTS, {
+    max: MAX_TEXT_DIGEST_BYTES,
+    measure: ({ answer }) => 2 * answer.length,
+  });
   private readonly immutableDigests = new WeakMap<readonly unknown[], string>();
   private readonly primitiveDigests = new Map<PlainScalar, string>();
   private readonly uncacheableGraphAnswers = new WeakSet<object>();
@@ -286,7 +295,14 @@ export class ReferenceWitnesses {
   }
 
   private digestAnswer(method: string, answer: unknown): string {
-    if (plainScalar(answer) && (typeof answer !== 'string' || answer.length <= MAX_PRIMITIVE_TEXT_LENGTH)) {
+    if (typeof answer === 'string' && answer.length > MAX_PRIMITIVE_TEXT_LENGTH) {
+      const saved = this.textDigests.get(answer);
+      if (saved !== undefined) return saved.digest;
+      const digest = fingerprint(answer);
+      this.textDigests.set(answer, { answer, digest });
+      return digest;
+    }
+    if (plainScalar(answer)) {
       const saved = this.primitiveDigests.get(answer);
       if (saved !== undefined) return saved;
       const digest = fingerprint(answer);
@@ -310,6 +326,9 @@ export class ReferenceWitnesses {
   }
 
   private digestGraphAnswer(answer: object): string {
+    // Very wide lists are rematerialized by the resolver on each lookup.
+    // Skip a partial snapshot that could not be reused from those arrays.
+    if (Array.isArray(answer) && answer.length > MAX_GRAPH_SNAPSHOT_ROWS) return fingerprint(answer);
     if (this.uncacheableGraphAnswers.has(answer)) return fingerprint(answer);
     const key = graphAnswerHint(answer);
     // The hint only selects candidates. Sharing a key never proves equality.
@@ -344,19 +363,7 @@ export class ReferenceWitnesses {
     const current = this.active;
     if (!current?.complete) return;
     const key = JSON.stringify([method, args]);
-    let digest: string;
-    if (typeof answer === 'string' && answer.length > MAX_PRIMITIVE_TEXT_LENGTH) {
-      const prior = this.textDigests.get(key);
-      if (prior?.answer === answer) {
-        digest = prior.digest;
-      } else {
-        digest = fingerprint(answer);
-        if (this.textDigests.size >= 256) this.textDigests.clear();
-        this.textDigests.set(key, { answer, digest });
-      }
-    } else {
-      digest = this.digestAnswer(method, answer);
-    }
+    const digest = this.digestAnswer(method, answer);
     const previous = current.probes.get(key);
     if ((previous !== undefined && previous !== digest) || current.probes.size >= MAX_REF_PROBES) {
       current.complete = false;

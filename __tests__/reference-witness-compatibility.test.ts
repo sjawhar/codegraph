@@ -178,6 +178,66 @@ it('serializes interleaved equal witness answers once across probe keys in captu
   expect(reuseCount).toEqual({ graph: 3, primitive: 1 });
 });
 
+it('shares named graph answers and long source text across probe keys', () => {
+  const source = '// shared source\n'.repeat(80);
+  const node = witnessNode('alpha');
+  const context = new ReferenceResolver(root, new QueryBuilder(base)).getResolutionContext();
+  context.getNodesByName = (name) => name.startsWith('absent') ? [] : [{ ...node }];
+  context.readFile = () => source;
+  const reads = [
+    ['getNodesByName', 'absent1'], ['getNodesByName', 'absent2'],
+    ['getNodesByName', 'name1'], ['getNodesByName', 'name2'],
+    ['readFile', 'first.ts'], ['readFile', 'second.ts'],
+  ] as const;
+  const answer = (method: string, arg: string) => method === 'readFile' ? context.readFile(arg) : context.getNodesByName(arg);
+  const quotedSource = JSON.stringify(source);
+  const countSerializations = (run: () => void) => {
+    const stringify = vi.spyOn(JSON, 'stringify');
+    try {
+      run();
+      const answers = stringify.mock.results.flatMap(({ value }, i) =>
+        typeof stringify.mock.calls[i]?.[1] === 'function' && typeof value === 'string' ? [value] : []);
+      return {
+        misses: answers.filter(text => text === '[]').length,
+        nodes: answers.filter(text => text.includes('"name":"witnessTarget"')).length,
+        source: answers.filter(text => text === quotedSource).length,
+      };
+    } finally {
+      stringify.mockRestore();
+    }
+  };
+
+  const recorder = new ReferenceWitnesses(base, 'capture', 2);
+  const captured = countSerializations(() => {
+    recorder.capture(ref, undefined, context, () => undefined, (view) => {
+      for (const [method, arg] of reads) view[method](arg);
+      return { result: null };
+    });
+  });
+  recorder.flush();
+  const stored = base.prepare('SELECT probes FROM reference_witness').all();
+  expect(stored).toHaveLength(1);
+  expect(JSON.parse(stored[0]!.probes)).toEqual(
+    reads.map(([method, arg]) => [JSON.stringify([method, [arg]]), fingerprintReferenceProbe(answer(method, arg))]),
+  );
+
+  base.close();
+  attachImmutableBase(stage, path.join(root, 'base.db'));
+  const reuser = new ReferenceWitnesses(stage, 'reuse', 2);
+  const visited: string[][] = [];
+  const reused = countSerializations(() => {
+    expect(reuser.reuse(ref, undefined, (method, [arg]) => {
+      visited.push([method, String(arg)]);
+      return answer(method, String(arg));
+    })?.result).toBeNull();
+  });
+  expect(visited).toEqual(reads);
+  expect([captured, reused]).toEqual([
+    { misses: 1, nodes: 1, source: 1 },
+    { misses: 1, nodes: 1, source: 1 },
+  ]);
+});
+
 it('records the exact graph witness digest after nested mutation or reordering', () => {
   const recorder = new ReferenceWitnesses(base, 'capture', 2);
   const context = new ReferenceResolver(root, new QueryBuilder(base)).getResolutionContext();
