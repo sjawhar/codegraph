@@ -66,10 +66,8 @@ import { openSharedIndex, readFailure, SharedIndexError, type SharedIndex } from
 import { observeSharedPhases } from './shared/phases';
 import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './shared/replay-facts';
 import { ReferenceWitnesses } from './shared/reference-witnesses';
-import { ResolutionProducers } from './shared/resolution-producers';
 import { sealReferenceGroups } from './shared/reference-groups';
 import { openBaseBuildProgress } from './shared/base-build-progress';
-import { captureGoFuncFieldSynthesis } from './shared/go-func-field-replay';
 
 // Re-export types for consumers
 export * from './types';
@@ -871,9 +869,9 @@ export class CodeGraph {
 
           if (options.captureReferenceWitnesses) {
             this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
-            this.resolver.resolutionProducers = new ResolutionProducers(this.db.getDb());
+            this.resolver.resolutionProducers = new (engine().ResolutionProducers)(this.db.getDb());
             this.resolver.baseDerivedDb = this.db.getDb();
-            this.resolver.goFuncFieldSynthesis = captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
+            this.resolver.goFuncFieldSynthesis = engine().captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
           }
           if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
           await this.resolver.resolveFullIndex(
