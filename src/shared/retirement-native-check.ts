@@ -58,6 +58,17 @@ function readGroup(group: SourceGroup, view: NativeRetirementView) {
   }
 }
 
+function recordUnindexedPaths(root: string, paths: Iterable<string>, present: Set<string>, unreadable: Set<string>): void {
+  for (const name of paths) {
+    try {
+      fs.statSync(path.join(root, name));
+      present.add(name);
+    } catch (error) {
+      if (!isMissingPathError(error)) unreadable.add(name);
+    }
+  }
+}
+
 export interface NativeRetirementResult {
   contentCheck: 'match' | 'mismatch' | 'unknown' | 'pending';
   mismatched: string[];
@@ -103,14 +114,7 @@ export function verifyNativeRetirementContent(
       (isMissingPathError(error) ? mismatched : unreadable).add(name);
     }
   }
-  for (const name of candidates) {
-    try {
-      fs.statSync(path.join(root, name));
-      mismatched.add(name);
-    } catch (error) {
-      if (!isMissingPathError(error)) unreadable.add(name);
-    }
-  }
+  recordUnindexedPaths(root, candidates, mismatched, unreadable);
   if (mismatched.size || unreadable.size) {
     return { contentCheck: mismatched.size ? 'mismatch' : 'unknown', mismatched: [...mismatched].sort(), unreadable: [...unreadable].sort() };
   }
@@ -168,22 +172,29 @@ export function verifyNativeRetirementContent(
     contentCheck: 'match', mismatched: [], unreadable: [],
     verificationStats: { finalPathStats: checkedFiles },
     validate: () => {
-      const changed: string[] = [];
+      const changed = new Set<string>();
       let pathStats = 0;
+      if (timeExpired?.()) return { unreadable: ['.'], pathStats };
+      // A path added since discovery has no recorded descriptor version to recheck.
+      const currentPaths = new Set(scanDirectory(root, undefined, file => changed.add(file)));
+      for (const { path: name } of expected.records) {
+        if (!currentPaths.delete(name)) changed.add(name);
+      }
+      recordUnindexedPaths(root, currentPaths, changed, changed);
       for (const { sources, version } of ordered) {
         for (const { name, resolved } of sources) {
-          if (timeExpired?.()) return { unreadable: [...changed, '.'].sort(), pathStats };
+          if (timeExpired?.()) return { unreadable: [...changed.add('.')].sort(), pathStats };
           const filename = path.join(root, name);
           pathStats++;
           const current = sourceVersion(filename);
           try {
-            if (!current || current.key !== version || fs.realpathSync.native(filename) !== resolved) changed.push(name);
+            if (!current || current.key !== version || fs.realpathSync.native(filename) !== resolved) changed.add(name);
           } catch {
-            changed.push(name);
+            changed.add(name);
           }
         }
       }
-      return { unreadable: changed.sort(), pathStats };
+      return { unreadable: [...changed].sort(), pathStats };
     },
   };
 }
