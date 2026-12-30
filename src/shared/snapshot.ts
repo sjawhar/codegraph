@@ -1,7 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, type Hash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { scanDirectory, type OrderedSourceScan, type ScanSkipStats } from '../extraction';
+import { incompleteGitListingWarning, scanDirectory, tryGitFileListings, type OrderedSourceScan, type ScanSkipStats } from '../extraction';
 import { isCodeGraphDataDir } from '../directory';
 import { hasMpegTsExtension, isMpegTransportStream, MPEG_TS_SNIFF_BYTES } from '../extraction/grammars';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
@@ -200,17 +201,39 @@ export function snapshot(root: string, priorTextRead?: PriorTextRead): Snapshot 
   return readSnapshot(root, undefined, priorTextRead);
 }
 
+function untrackedInputs(root: string): string[] {
+  const args = ['--no-optional-locks', '-C', root, 'ls-files', '--others', '--exclude-standard', '-z'];
+  const listing = spawnSync('git', args, {
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    env: { ...process.env, LC_ALL: 'C' },
+  });
+  if (listing.error) throw listing.error;
+  const warning = incompleteGitListingWarning(listing.stderr);
+  if (listing.status !== 0 || warning) {
+    const detail = warning || listing.stderr.trim() || `Git exit ${listing.status}`;
+    throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs: ${detail}`);
+  }
+  return listing.stdout.split('\0');
+}
+
 function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead?: PriorTextRead): Snapshot {
   const entries = new Map<string, string>();
   const blobs = new Map<string, string>();
-  for (const row of git(root, ['ls-files', '--stage', '-z']).split('\0')) {
+  // When discovery cannot use the combined list, read each snapshot list
+  // independently with the original Git options.
+  const listings = tryGitFileListings(root);
+  const staged = listings?.staged ?? git(root, ['ls-files', '--stage', '-z']).split('\0');
+  const modeOffset = listings ? 2 : 0;
+  let hasGitlink = false;
+  for (const row of staged) {
     if (!row) continue;
     const tab = row.indexOf('\t');
-    const [mode, oid, stage] = row.slice(0, tab).split(' ');
+    const [mode, oid, stage] = row.slice(modeOffset, tab).split(' ');
     const file = row.slice(tab + 1);
     if (tab < 0 || !file || !oid) throw new Error('Malformed Git index record in shared checkout');
     if (stage !== '0') throw new SharedIndexError('needs-rebase', `Unmerged path in shared checkout: ${file}`);
     if (mode === '160000') {
+      hasGitlink = true;
       if (fs.existsSync(path.join(root, file, '.git'))) {
         throw new SharedIndexError('needs-rebase', `Initialized submodule in shared checkout: ${file}`);
       }
@@ -220,14 +243,20 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
       blobs.set(file, oid);
     }
   }
-  for (const file of git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0')) {
+  const untracked = listings?.untracked ?? untrackedInputs(root);
+  for (const file of untracked) {
     if (file && !file.endsWith('/') && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
   }
   const skipStats: ScanSkipStats | undefined = indexed && { unsupportedByExtension: new Map() };
   let manifestEvidence: ManifestEvidence | undefined;
+  let incomplete: string | undefined;
   const sourcePaths = scanDirectory(root, undefined, skipStats, skipStats
     ? evidence => { manifestEvidence = evidence; }
-    : undefined);
+    : undefined, relativePath => { incomplete ??= relativePath; },
+    listings && { staged: hasGitlink ? undefined : listings.staged, untracked: listings.untracked });
+  if (incomplete !== undefined) {
+    throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs at ${incomplete}`);
+  }
   const scope = new Set(sourcePaths);
   for (const file of scope) if (!entries.has(file)) entries.set(file, 'file');
 

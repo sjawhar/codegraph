@@ -108,28 +108,57 @@ function rawProbeOrder(db: SqliteDatabase) {
     .all().map(({ file_path }) => file_path);
 }
 
-async function countScans(bin: string, checkout: SharedCheckout, operation: () => Promise<string>, generation: string) {
+async function traceGitLists(bin: string, checkout: SharedCheckout, operation: () => Promise<string>, generation: string) {
   const previousPath = process.env.PATH;
-  const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trimEnd();
+  const realGit = path.resolve(execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trimEnd());
   const trace = path.join(bin, 'scans');
   write(bin, 'scans', '');
   vi.stubEnv('CODEGRAPH_TEST_SCAN_ROOT', checkout.root);
   vi.stubEnv('CODEGRAPH_TEST_SCAN_TRACE', trace);
   vi.stubEnv('CODEGRAPH_TEST_REAL_GIT', realGit);
-  vi.stubEnv('PATH', [bin, previousPath].join(path.delimiter));
+  const pathEntries = (previousPath ?? '').split(path.delimiter).map(entry => path.resolve(entry));
+  vi.stubEnv('PATH', [bin, ...pathEntries].join(path.delimiter));
   try {
-    // The snapshot's own Git listing has a different argument vector.
-    expect(git(checkout.root, ['ls-files', '--others', '--exclude-standard', '-z'])).toBe('added.ts\0');
-    expect(fs.readFileSync(trace, 'utf8')).toBe('');
+    expect(snapshot(checkout.root).sourcePaths).toEqual([...trackedSources, 'added.ts']);
+    expect.soft(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual(['monitor-config', 'combined']);
+    write(bin, 'scans', '');
     expect(scanDirectory(checkout.root)).toEqual([...trackedSources, 'added.ts']);
-    expect(fs.readFileSync(trace, 'utf8')).toBe('scan\n');
+    expect(fs.readFileSync(trace, 'utf8')).toMatch(/^scan-staged\n(?:scan-staged-fallback\n)?scan-untracked\n$/);
     write(bin, 'scans', '');
     expect(await operation()).toBe(generation);
-    return fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean).length;
+    return fs.readFileSync(trace, 'utf8').trim().split('\n');
   } finally { vi.stubEnv('PATH', previousPath); }
 }
 
-test.runIf(process.platform === 'linux')('dirty shared init and sync enumerate source scope twice', async () => {
+test.runIf(process.platform === 'linux' && process.getuid?.() !== 0)(
+  'shared snapshot refuses a Git listing with unreadable directories',
+  () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-shared-unreadable-'));
+    temporary.push(root);
+    git(root, ['init', '-q']);
+    write(root, 'tracked.ts', 'export const tracked = 1;\n');
+    git(root, ['add', 'tracked.ts']);
+    const unreadable = path.join(root, 'unreadable');
+    fs.mkdirSync(unreadable);
+    write(unreadable, 'source.ts', 'export const additional = 2;\n');
+    expect(snapshot(root).sourcePaths).toEqual(['tracked.ts', 'unreadable/source.ts']);
+
+    fs.chmodSync(unreadable, 0o000);
+    try {
+      expect(() => fs.readdirSync(unreadable)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+      expect(() => snapshot(root)).toThrow(/Cannot enumerate extraction inputs.*could not open directory/);
+    } finally {
+      fs.chmodSync(unreadable, 0o755);
+    }
+  },
+);
+
+test.runIf(process.platform === 'linux')('dirty shared init and sync each read two independent Git censuses', async () => {
+  vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+  for (const name of ['GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS', 'GIT_TEST_FSMONITOR',
+    ...Object.keys(process.env).filter(name => name.startsWith('GIT_TRACE'))]) {
+    vi.stubEnv(name, undefined);
+  }
   const { directory, generation, worktree } = await fixture();
   const init = worktree('dirty-init');
   const sync = worktree('dirty-sync');
@@ -141,17 +170,34 @@ test.runIf(process.platform === 'linux')('dirty shared init and sync enumerate s
   const bin = path.join(directory, 'bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
-if [ "$PWD" = "$CODEGRAPH_TEST_SCAN_ROOT" ] && [ "$#" -eq 4 ] &&
-   [ "$1" = ls-files ] && [ "$2" = -z ] && [ "$3" = -o ] && [ "$4" = --exclude-standard ]; then
-  printf 'scan\\n' >> "$CODEGRAPH_TEST_SCAN_TRACE" || exit 1
+if [ "$1" = --no-optional-locks ] && [ "$2" = -C ] && [ "$3" = "$CODEGRAPH_TEST_SCAN_ROOT" ]; then
+  case "$4:$5" in
+    config:--get)
+      if [ "$6" = core.fsmonitor ]; then printf 'monitor-config\\n'; fi
+      ;;
+    ls-files:--stage)
+      if [ "$7" = --others ]; then printf 'combined\\n'
+      else printf 'legacy-staged\\n'
+      fi
+      ;;
+    ls-files:--others) printf 'legacy-untracked\\n' ;;
+  esac >> "$CODEGRAPH_TEST_SCAN_TRACE" || exit 1
+elif [ "$PWD" = "$CODEGRAPH_TEST_SCAN_ROOT" ] && [ "$1" = ls-files ] && [ "$2" = -z ]; then
+  case "$3" in
+    -s)
+      if [ "$5" = --recurse-submodules ]; then printf 'scan-staged\\n'
+      else printf 'scan-staged-fallback\\n'
+      fi
+      ;;
+    -o) printf 'scan-untracked\\n' ;;
+  esac >> "$CODEGRAPH_TEST_SCAN_TRACE" || exit 1
 fi
 exec "$CODEGRAPH_TEST_REAL_GIT" "$@"
 `, { mode: 0o755 });
-  const scans = {
-    init: await countScans(bin, init, () => initShared(init), generation),
-    sync: await countScans(bin, sync, () => syncShared(sync), generation),
-  };
-  expect.soft(scans).toEqual({ init: 2, sync: 2 });
+  for (const [checkout, operation] of [[init, initShared], [sync, syncShared]] as const) {
+    expect.soft(await traceGitLists(bin, checkout, () => operation(checkout), generation))
+      .toEqual(['monitor-config', 'combined', 'monitor-config', 'combined']);
+  }
 
   for (const checkout of [init, sync]) {
     const rows = inspectOverlay(checkout, generation, 2, db => {

@@ -9,7 +9,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import {
   Language,
@@ -1503,6 +1503,63 @@ function isGitlinkEntry(entry: string): boolean {
   return entry.slice(2, 8) === '160000';
 }
 
+type IncompleteScan = (relativePath: string) => void;
+
+/** Git can omit unreadable inputs while exiting successfully. */
+export function incompleteGitListingWarning(stderr: string): string | undefined {
+  return /^warning: (?:could not open directory|unable to access) .+$/m.exec(stderr)?.[0];
+}
+
+/** Git listing records read from the scan root for the current snapshot. */
+interface GitFileListings {
+  readonly staged?: readonly string[]; // Tagged entries. Omit when Git must expand submodules.
+  readonly untracked: readonly string[];
+}
+
+const GIT_FILE_LIST_OPTIONS = {
+  encoding: 'utf-8' as const, timeout: 30000, maxBuffer: 50 * 1024 * 1024,
+  stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'], windowsHide: true,
+};
+
+/** Read tracked and untracked records in one Git call within the discovery limits. */
+export function tryGitFileListings(root: string): Required<GitFileListings> | undefined {
+  // The scanner launches Git from the checkout. A relative PATH or Windows'
+  // executable search can select a different Git when the directory changes.
+  if (root !== process.cwd() &&
+      (process.platform === 'win32' || !process.env.PATH?.split(path.delimiter).every(dir => path.isAbsolute(dir)))) {
+    return undefined;
+  }
+  // GIT_CONFIG changes only the config command's source. Git's test monitor
+  // can install a hook even when core.fsmonitor is absent.
+  if (process.env.GIT_CONFIG !== undefined || process.env.GIT_TEST_FSMONITOR) return undefined;
+  const scope = ['--no-optional-locks', '-C', root];
+  const options = { ...GIT_FILE_LIST_OPTIONS, stdio: ['ignore', 'pipe', 'pipe'] as ['ignore', 'pipe', 'pipe'] };
+  // Keep independent reads when Git can run a configured filesystem monitor.
+  // Its hook can observe the snapshot's optional-lock setting.
+  const monitor = spawnSync('git', [...scope, 'config', '--get', 'core.fsmonitor'], options);
+  if (monitor.error || monitor.status !== 1 || monitor.stderr !== '') return undefined;
+  const listing = spawnSync('git', [...scope, 'ls-files', '--stage', '-t', '--others', '--exclude-standard', '-z'], options);
+  if (listing.error || listing.status !== 0 || listing.stderr !== '') return undefined;
+  const staged: string[] = [];
+  const untracked: string[] = [];
+  for (const entry of listing.stdout.split('\0')) {
+    if (entry.startsWith('? ')) untracked.push(entry.slice(2));
+    else if (entry) staged.push(entry);
+  }
+  return { staged, untracked };
+}
+
+function lsFilesUntracked(repoDir: string, prefix: string, onIncomplete?: IncompleteScan): string[] {
+  const args = ['ls-files', '-z', '-o', '--exclude-standard'];
+  const options = { ...GIT_FILE_LIST_OPTIONS, cwd: repoDir };
+  if (!onIncomplete) return execFileSync('git', args, options).split('\0');
+  const listing = spawnSync('git', args, { ...options, env: { ...process.env, LC_ALL: 'C' } });
+  if (listing.error) throw listing.error;
+  if (listing.status !== 0) throw new Error(listing.stderr.trim() || `Git exit ${listing.status}`);
+  if (incompleteGitListingWarning(listing.stderr)) onIncomplete(prefix.slice(0, -1) || '.');
+  return listing.stdout.split('\0');
+}
+
 /**
  * Collect git-visible files (tracked + untracked, .gitignore-respected) from the
  * git repository rooted at `repoDir`, adding each to `files` with `prefix`
@@ -1522,8 +1579,8 @@ function isGitlinkEntry(entry: string): boolean {
  * found) is recorded in `embeddedRoots` so callers can exempt its files from the
  * parent's own gitignore rules.
  */
-function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, embeddedRoots?: Set<string>, includeIgnored: Ignore | null = null, gitlinks?: string[]): void {
-  const gitOpts = { cwd: repoDir, encoding: 'utf-8' as const, timeout: 30000, maxBuffer: 50 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'], windowsHide: true };
+function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, embeddedRoots?: Set<string>, includeIgnored: Ignore | null = null, gitlinks?: string[], listings?: GitFileListings, onIncomplete?: IncompleteScan): void {
+  const gitOpts = { ...GIT_FILE_LIST_OPTIONS, cwd: repoDir };
 
   // Tracked files. --recurse-submodules pulls in files from active submodules,
   // which the index would otherwise represent only as a commit pointer.
@@ -1556,8 +1613,8 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
   // `update-index --skip-worktree` hides local edits to a file that stays where
   // it is, so the disk decides.
   const gitlinkRels: string[] = [];
-  const tracked = lsFilesStaged(gitOpts);
-  for (const entry of tracked.split('\0')) {
+  const tracked = listings?.staged ?? lsFilesStaged(gitOpts).split('\0');
+  for (const entry of tracked) {
     if (!entry) continue;
     const tab = entry.indexOf('\t');
     if (tab === -1) continue; // --stage always emits "<tag> <mode> <object> <stage>\t<path>"
@@ -1574,8 +1631,8 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
   // Untracked files (submodules manage their own untracked state). Embedded git
   // repos surface here as a single "subdir/" entry that git refuses to descend
   // into — recurse into those as their own repos so their source gets indexed.
-  const untracked = execFileSync('git', ['ls-files', '-z', '-o', '--exclude-standard'], gitOpts);
-  for (const rel of untracked.split('\0')) {
+  const untracked = listings?.untracked ?? lsFilesUntracked(repoDir, prefix, onIncomplete);
+  for (const rel of untracked) {
     if (!rel) continue;
     if (rel.endsWith('/')) {
       // git only emits a trailing-slash directory entry for an embedded repo.
@@ -1588,7 +1645,7 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
       // it's a duplicate working view of an already-indexed repo (#848).
       if (classifyGitDir(childDir) === 'embedded' && !defaultsOnlyIgnore().ignores(rel)) {
         embeddedRoots?.add(normalizePath(prefix + rel));
-        collectGitFiles(childDir, prefix + rel, files, embeddedRoots, includeIgnored);
+        collectGitFiles(childDir, prefix + rel, files, embeddedRoots, includeIgnored, undefined, undefined, onIncomplete);
       }
       continue;
     }
@@ -1616,7 +1673,7 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
       // 'embedded' = a real .git checkout on disk; 'worktree' and 'none' are skipped.
       if (classifyGitDir(childDir) !== 'embedded') continue;
       embeddedRoots?.add(normalizePath(prefix + relDir));
-      collectGitFiles(childDir, prefix + relDir, files, embeddedRoots, includeIgnored);
+      collectGitFiles(childDir, prefix + relDir, files, embeddedRoots, includeIgnored, undefined, undefined, onIncomplete);
     }
   }
 
@@ -1627,7 +1684,7 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
   // `includeIgnored` (#622, #699), which `findIgnoredEmbeddedRepos` enforces.
   for (const rel of findIgnoredEmbeddedRepos(repoDir, includeIgnored, prefix)) {
     embeddedRoots?.add(normalizePath(prefix + rel));
-    collectGitFiles(path.join(repoDir, rel), prefix + rel, files, embeddedRoots, includeIgnored);
+    collectGitFiles(path.join(repoDir, rel), prefix + rel, files, embeddedRoots, includeIgnored, undefined, undefined, onIncomplete);
   }
 }
 
@@ -1684,7 +1741,7 @@ function gitRepoPrefix(dir: string): string {
  * embedded (nested, non-submodule) git repos. Returns null on failure
  * (non-git project) so callers can fall back to a filesystem walk.
  */
-function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: ManifestEvidence) => void): Set<string> | null {
+function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: ManifestEvidence) => void, onIncomplete?: IncompleteScan, listings?: GitFileListings): Set<string> | null {
   try {
     // Check if the project directory is gitignored by a parent repo.
     // When rootDir lives inside a parent git repo that ignores it,
@@ -1695,7 +1752,8 @@ function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: Man
       { cwd: rootDir, encoding: 'utf-8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
     ).trim();
 
-    if (path.resolve(gitRoot) !== path.resolve(rootDir) && isIgnoredByEnclosingRepo(rootDir)) {
+    const atGitRoot = path.resolve(gitRoot) === path.resolve(rootDir);
+    if (!atGitRoot && isIgnoredByEnclosingRepo(rootDir)) {
       // Directory is gitignored by parent repo — fall back to filesystem walk
       logDebug('project root is gitignored by a parent repo — falling back to filesystem walk', {
         rootDir,
@@ -1707,7 +1765,7 @@ function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: Man
     const files = new Set<string>();
     const embeddedRoots = new Set<string>();
     const gitlinks: string[] = [];
-    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), gitlinks);
+    collectGitFiles(rootDir, '', files, embeddedRoots, loadIncludeIgnoredMatcher(rootDir), gitlinks, atGitRoot ? listings : undefined, onIncomplete);
     // Apply built-in default ignores uniformly — to tracked files too, since
     // committing a dependency/build dir doesn't make it project code. A
     // `.gitignore` negation (e.g. `!vendor/`) is the explicit opt-in. (issue #407)
@@ -2026,9 +2084,11 @@ export function scanDirectory(
   onProgress?: (current: number, file: string) => void,
   stats?: ScanSkipStats,
   onManifestEvidence?: (evidence: ManifestEvidence) => void,
+  onIncomplete?: IncompleteScan,
+  gitListings?: GitFileListings,
 ): string[] {
   const overrides = loadExtensionOverrides(rootDir);
-  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence);
+  const gitFiles = getGitVisibleFiles(rootDir, onManifestEvidence, onIncomplete, gitListings);
   if (!gitFiles) return scanDirectoryWalk(rootDir, onProgress, stats);
 
   const files: string[] = [];
