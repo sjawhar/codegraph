@@ -362,6 +362,20 @@ export interface ResolutionContext {
   getCppIncludeNodes?(): Array<Pick<Node, 'id' | 'name' | 'filePath' | 'language' | 'startLine' | 'startColumn'>>;
 }
 
+const RESOLUTION_VIEW_OWNERS = new WeakMap<ResolutionContext, ResolutionContext>();
+
+/** Use this only to key pure parse memos. Perform reads through the supplied view. */
+export function resolutionViewOwner(context: ResolutionContext): ResolutionContext {
+  return RESOLUTION_VIEW_OWNERS.get(context) ?? context;
+}
+
+/** Observation wrappers share the memo owner of their underlying graph view. */
+export function observeResolutionView(context: ResolutionContext, handler: ProxyHandler<ResolutionContext>): ResolutionContext {
+  const view = new Proxy(context, handler);
+  RESOLUTION_VIEW_OWNERS.set(view, resolutionViewOwner(context));
+  return view;
+}
+
 /**
  * Result of framework-specific file extraction.
  */

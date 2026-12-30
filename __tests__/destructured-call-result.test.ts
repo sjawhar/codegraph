@@ -20,6 +20,9 @@ import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 
 let root = '';
 let cg: CodeGraph;
+const productionPages = ['src/pages/index.ts', 'src/pages/other.ts',
+  ...Array.from({ length: 14 }, (_, index) => `src/pages/page-${index}.ts`)];
+const testPage = 'src/pages/page.test.ts';
 
 beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-destructured-'));
@@ -52,7 +55,8 @@ export function go() {
 }
 `,
   };
-  files['src/pages/other.ts'] = files['src/pages/index.ts'];
+  for (const file of [...productionPages, testPage]) files[file] = files['src/pages/index.ts'];
+  files['src/__mocks__/unused.ts'] = 'export const unusedMock = true;';
   for (const [rel, content] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
     fs.writeFileSync(path.join(root, rel), content);
@@ -133,6 +137,32 @@ describe('names destructured from a call', () => {
       scan.mockRestore();
       if (padding) for (const { filename, source } of files) fs.writeFileSync(filename, source);
       db.close();
+    }
+  });
+
+  it('keeps the production and test view working sets across interleaved calls', () => {
+    const name = 'getDefaultActivityRoute';
+    const target = cg.getNodesInFile('src/composables/use-default-activity.ts').find(node => node.name === name)!;
+    const files = [...productionPages, testPage].map(filePath => ({
+      filePath, fromNodeId: cg.getNodesInFile(filePath).find(node => node.name === 'go')!.id,
+    }));
+    const refs: UnresolvedRef[] = [{ line: 8, column: 2 }, { line: 9, column: 9 }].flatMap(position =>
+      files.map(file => ({ ...file, ...position, referenceName: name, referenceKind: 'calls', language: 'typescript' })));
+    const resolver = new ReferenceResolver(root, cg.queries);
+    expect(cg.getNodesInFile('src/__mocks__/unused.ts').some(node => node.name === 'unusedMock')).toBe(true);
+    const matchAll = String.prototype.matchAll;
+    let scans = 0;
+    const scan = vi.spyOn(String.prototype, 'matchAll').mockImplementation(function (this: string, pattern: RegExp) {
+      if (pattern instanceof RegExp && pattern.source.includes('(?:await\\s+)?') && this.includes(`const { ${name} }`)) scans++;
+      return matchAll.call(this, pattern);
+    });
+    try {
+      const { resolved, unresolved } = resolver.resolveAll(refs);
+      expect(unresolved).toEqual([]);
+      expect(resolved.map(ref => ref.targetNodeId)).toEqual(refs.map(() => target.id));
+      expect(scans).toBe(17);
+    } finally {
+      scan.mockRestore();
     }
   });
 });

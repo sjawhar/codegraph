@@ -8,7 +8,7 @@ import { importsBoundTo } from './import-lookup';
 import * as path from 'path';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
-import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
+import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind, resolutionViewOwner } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
@@ -31,7 +31,6 @@ import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInne
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
-import { inputReaderIdentity } from './input-reader';
 import { createHash } from 'node:crypto';
 
 /**
@@ -25264,7 +25263,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   DYNAMIC_IMPORT_SCANS.delete(context);
   SELECTOR_NAMES.delete(context);
   GET_STATE_FILES.delete(context);
-  DESTRUCTURED_FILES.delete(inputReaderIdentity(context.input));
+  DESTRUCTURED_FILES.delete(resolutionViewOwner(context));
   JS_FN_LOCAL_MEMO.delete(context);
   JS_CODE_BINDS.delete(context);
   JS_FILE_BRACES.delete(context);
@@ -37408,15 +37407,15 @@ interface DestructuredFile {
 }
 
 const DESTRUCTURED_BINDING = /\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*(?:await\s+)?([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?\s*\(/g;
-// Keep the last 16 files per reader, shared across occurrence-specific views.
-// Each reference reads through its own view before checking the exact text.
-const DESTRUCTURED_FILES = new WeakMap<object, Map<string, { source: string; file: DestructuredFile | null }>>();
+// Keep up to 16 files per graph view. An observation wrapper still reads the
+// source for each reference before reusing the parse by exact text.
+const DESTRUCTURED_FILES = new WeakMap<ResolutionContext, Map<string, { source: string; file: DestructuredFile | null }>>();
 const DESTRUCTURED_FILES_KEEP = 16;
 
 function destructuredBindings(filePath: string, source: string, context: ResolutionContext): DestructuredFile | null {
-  const reader = inputReaderIdentity(context.input);
-  let files = DESTRUCTURED_FILES.get(reader);
-  if (!files) DESTRUCTURED_FILES.set(reader, (files = new Map()));
+  const owner = resolutionViewOwner(context);
+  let files = DESTRUCTURED_FILES.get(owner);
+  if (!files) DESTRUCTURED_FILES.set(owner, (files = new Map()));
   const cached = files.get(filePath);
   if (cached?.source === source) return cached.file;
   const file = /\b(?:const|let|var)\s*\{/.test(source) ? readDestructuredBindings(source) : null;

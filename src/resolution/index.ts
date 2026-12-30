@@ -1000,6 +1000,7 @@ export class ReferenceResolver {
    */
   clearCaches(): void {
     this.ambientWitnessInputs = undefined;
+    this.lastResolved = null;
     this.mocklessContext = null;
     this.mocklessBase = null;
     this.manualMocks = undefined;

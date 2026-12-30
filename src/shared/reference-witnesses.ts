@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { ambientDeclarationFileIndex } from '../resolution/ambient-modules';
-import { isPythonLookupProbe, type ObservePythonLookup, type ResolutionContext, type ResolvedRef, type UnresolvedRef } from '../resolution/types';
+import { isPythonLookupProbe, observeResolutionView, type ObservePythonLookup, type ResolutionContext, type ResolvedRef, type UnresolvedRef } from '../resolution/types';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
 
@@ -187,7 +187,7 @@ export class ReferenceWitnesses {
     const capture: Capture = { probes: new Map(), complete: true };
     this.active = capture;
     const observePythonLookup: ObservePythonLookup = (method, args, answer) => this.observe(method, args, answer);
-    const wrap = (view: ResolutionContext, parkingBase: boolean) => new Proxy(view, {
+    const wrap = (view: ResolutionContext, parkingBase: boolean) => observeResolutionView(view, {
       get: (target, property) => {
         if (property === 'getWitnessedAmbientModuleScan') return () => {
           // A project-wide file enumeration still requires exact resolution.

@@ -359,11 +359,6 @@ export function readAbsoluteInputKind(input: InputReader, file: string): InputKi
   return readerState.get(input)?.kind(file, undefined, true) ?? input.kind(file);
 }
 
-/** Memo owner shared by a reader and its observation wrappers. */
-export function inputReaderIdentity(input: InputReader): object {
-  return readerState.get(input) ?? input;
-}
-
 export function observeInputText(input: InputReader, observe: (file: string, answer: string | null) => void): InputReader {
   const reader: InputReader = {
     ...input,

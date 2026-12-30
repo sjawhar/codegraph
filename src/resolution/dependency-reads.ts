@@ -1,7 +1,7 @@
 import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import { getPythonModuleLayout } from './import-resolver';
 import { observeInputText } from './input-reader';
-import type { ResolutionContext } from './types';
+import { observeResolutionView, type ResolutionContext } from './types';
 
 /** Observe capability answers after the capability's cache, not just its SQL. */
 export function observeResolutionContext(context: ResolutionContext, capture: ResolutionDependencyCapture): ResolutionContext {
@@ -11,7 +11,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
   const replayMemo = capture.replayMemo.bind(capture);
   const pythonLayout = () => getPythonModuleLayout(context);
   const input = observeInputText(context.input, (file, answer) => capture.read('source', file, answer === null));
-  return new Proxy(context, {
+  return observeResolutionView(context, {
     get(target, property) {
       if (property === 'input') return input;
       if (property === 'observeDependency') return observeDependency;
