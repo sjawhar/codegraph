@@ -28,7 +28,7 @@ test('sync refreshes an ignored TypeScript alias installed after two keyed syncs
     CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_DAEMON: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'file', CI: '1', NO_COLOR: '1' };
   const fresh = { cwd: checkout, env: { ...env, CODEGRAPH_DIR: '.codegraph-fresh' } };
-  const shared = { cwd: checkout, env: { ...env, XDG_CONFIG_HOME: sharedConfig, CODEGRAPH_SHARED_CONFIG: config,
+  const shared = { cwd: checkout, env: { ...env, XDG_CONFIG_HOME: sharedConfig,
     CODEGRAPH_SHARED_DIR: store, CODEGRAPH_DIR: '.codegraph-shared' } };
   const git = (...args) => run('git', ['-c', 'core.hooksPath=/dev/null', ...args], fresh).stdout.toString().trim();
   const write = (file, source) => {

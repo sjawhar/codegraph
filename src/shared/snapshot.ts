@@ -202,7 +202,7 @@ const SNAPSHOT_READ_SIZE = 128 * 1024;
 // Unindexed Git inputs can change framework detection or resolution (e.g.
 // package manifests). A source-only hash would miss those edits.
 /** A read required by discovery before the snapshot knows which files it owns. */
-type PriorTextRead = { path: string; bytes: Buffer | null };
+type PriorTextRead = { path: string; bytes: Buffer | null; confirmAbsent: () => boolean };
 
 export function snapshot(root: string, source: 'checkout' | 'commit' = 'checkout', priorTextRead?: PriorTextRead): Snapshot {
   return readSnapshot(root, undefined, source, priorTextRead);
@@ -253,6 +253,10 @@ function readSnapshot(
     if (entries.has(file)) continue;
     if (commit) throw new Error(`Base source is outside the committed file set: ${file}`);
     entries.set(file, 'file');
+  }
+  if (priorTextRead && !entries.has(priorTextRead.path) &&
+      (priorTextRead.bytes !== null || !priorTextRead.confirmAbsent())) {
+    throw new Error(`Source input changed before parsing or resolution: ${priorTextRead.path}`);
   }
 
   const buffer = Buffer.allocUnsafe(SNAPSHOT_READ_SIZE);

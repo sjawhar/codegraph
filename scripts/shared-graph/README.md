@@ -229,9 +229,10 @@ Reuse the predecessor `make-cluster-job.cjs` template and pipe its JSON through
 For full Agent Infrastructure jobs (`update-chain`, `parity`, `graph`,
 `performance` and `measure-first`), get the numeric GitHub repository ID from
 an authenticated `gh api repos/theorem-labs/agent-infra --jq '.id'` lookup.
-Record that lookup for the archived repository and pass its ID as `repository_id`.
-Choose a distinct `run_id` per job so each job has its own result keys. Use a
-letter or digit first, followed by letters, digits, hyphens or underscores.
+Use the lookup to form the output prefix. The renderer checks the private
+repository’s identity in GitHub and requires `--repository-id` to match when
+supplied. Choose a distinct lowercase `run_id` for each job, starting with a
+letter or digit and containing only lowercase letters, digits or hyphens.
 The renderer checks both exact prefixes, with the same run ID and a trailing
 slash on each, and sets the pod's service account to `codegraph-bases-acceptance`.
 The worker uses that ID in the builder configuration and checks it in the
@@ -257,27 +258,18 @@ in the same bucket, followed by `TARGET-MODE/`. Synthetic modes stage only the
 release and harness archives. Full Legion modes stage Legion repository
 inputs.
 
-For full-tree jobs, pack the bare clone named `TARGET.git` as `TARGET.git.tgz`,
-including the required history. Stage `TARGET.scenario.json` for `graph`,
-`parity` and `update-chain`. Use the verified `stock-1.6.7.tgz` for `graph`,
-`parity` and the timing modes. Agent Infrastructure `graph` and `parity` also
-use `stock-1.6.4.tgz`. The stock archives' top-level folders must match their
-filenames without `.tgz`. Verify each upstream archive against its release
-checksum before staging.
+For full-tree jobs, pack the bare clone named `TARGET.git` as `TARGET.git.tgz`
+with the pinned trees and merge history. Include the first-parent blobs needed
+to replay the performance sample edits offline. Stage `TARGET.scenario.json`
+for `graph`, `parity` and `update-chain`. Use the verified `stock-1.6.7.tgz`
+for `graph`, `parity` and the timing modes. Agent Infrastructure `graph` and
+`parity` also use `stock-1.6.4.tgz`. The stock archives' top-level folders must
+match their filenames without `.tgz`. Verify each upstream archive against its
+release checksum before staging.
 
-For Agent Infrastructure, use a unique lowercase run ID and stage all inputs
-under `gs://theorem-codegraph-source/acceptance/RUN_ID/`. Set `route` to an
-empty shell array for Legion. For Agent Infrastructure, set it using the
-repository ID returned by GitHub and the same run ID used for staging.
-
-```sh
-repo_id=$(gh api repos/theorem-labs/agent-infra --jq '.id')
-route=(
-  --service-account codegraph-bases-acceptance
-  --input "gs://theorem-codegraph-source/acceptance/$run_id/"
-  --output "gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/repositories/$repo_id/$run_id/"
-)
-```
+For Agent Infrastructure `performance`, stage `agent-infra.edits-v1.json` and
+`agent-infra.old-edits-v1.json` under the protected input prefix. Keep credentials
+out of archives, manifests and job arguments.
 
 ```sh
 node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" \
@@ -351,8 +343,9 @@ route `wal` (publish `commit`) or `private-swap` (publish `backup` or `rename`).
 `{"receipts":"<file>"}` in that variable appends one JSON line per edge. These
 are product receipts. They are not harness records.
 
-The preload keeps the c-r2 publication pauses (`{kind, ready, release}`) as
-they were. `CODEGRAPH_FAULT_PLAN` adds:
+The preload supports the c-r2 publication pauses and the base-update and lease
+controls described above. Each `ready` file contains a JSON receipt with the
+process ID and details of the observed operation. `CODEGRAPH_FAULT_PLAN` adds:
 
 - `{mode:'inventory', dir}`: one line per call to `<dir>/faults.<pid>.jsonl`,
   `{kind:'call', pid, thread, window, route, publish, op, path|fd|argv, ordinal,

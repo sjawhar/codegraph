@@ -8,8 +8,8 @@ import { createDatabase } from '../db/sqlite-adapter';
 import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
 import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
-import { BaseInvariantError, BASE_FILE_ROWS, verifyBaseInvariants } from './base-invariants';
 import { openBaseBuildMemory } from './base-build-progress';
+import { BaseInvariantError, BASE_FILE_ROWS, verifyBaseInvariants } from './base-invariants';
 import { reuseBaseExtraction, type BaseExtractionReuse } from './base-reuse';
 import { checkoutOrigin, git, readSharedConfig, resolveSharedStore, type SharedRepository } from './config';
 import { extractionContextDigest } from './extraction-context';
@@ -18,8 +18,8 @@ import { startSharedPhase } from './phases';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
-import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 import { engine, engineId, generationDirectory, generationName, hasWithdrawalTombstone, META, readManifest, SharedIndexError, type BaseManifest } from './store';
+import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
 const STATUS_ARGS = ['status', '--porcelain=v1', '--untracked-files=normal', '-z'];
@@ -242,13 +242,18 @@ async function indexGeneration(
   const workingDb = getDatabasePath(source);
   let releaseConfig: (() => void) | undefined;
   try {
+    // Detection, extraction and the first committed snapshot must agree on these captured bytes.
     const configInputs: InputWitness[] = [];
     let configBytes: Buffer | null = null;
     const configText = createInputReader(source, witness => { configInputs.push(witness); }, {
       observe: (_operation, answer) => { configBytes = Buffer.isBuffer(answer) ? answer : null; },
     }).readText(PROJECT_CONFIG_FILENAME);
     releaseConfig = useSealedProjectConfig(source, configText);
-    const capturedConfig = { path: PROJECT_CONFIG_FILENAME, bytes: configBytes };
+    const capturedConfig = {
+      path: PROJECT_CONFIG_FILENAME,
+      bytes: configBytes,
+      confirmAbsent: () => configInputs.every(witness => replayInput(source, witness)),
+    };
     const delta = parent && compareSnapshot(source, {
       commit: parent.manifest.commit, inputs: parent.manifest.extractionInputs, blobs: {}, files: parent.manifest.files,
     }, 'commit', capturedConfig);

@@ -16,9 +16,9 @@ import type { PatchPublication } from './replay-patch';
 import { registerOverlay } from './registry';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { beginVerification, clearRefusalMarker, endVerification, engineHash, engineId, generationDirectory, hasWithdrawalTombstone, openSharedIndex,
-  META, newest, overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
-  SharedIndexError, type BaseManifest } from './store';
+import { beginVerification, clearRefusalMarker, endVerification, engineHash, engineId, generationDirectory, hasWithdrawalTombstone,
+  openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker,
+  refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
 import { inputOperationKey, isInputWitness, type InputWitness } from './witnesses';
 
 const STAGING_OWNER = '.shared-overlay-staging';
@@ -480,11 +480,11 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
         const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'
           ? db.pragma('main.page_size', { simple: true }) as number : undefined;
         await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize });
-      } else if (status.refusal !== undefined) {
-        writeRefusal(overlay, null);
-        clearRefusalMarker(overlay);
+        registerOverlay(checkout, generation, engineHash);
+        return generation;
       }
       storedRefusal = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) !== undefined;
+      registerOverlay(checkout, generation, engineHash);
     } finally { connection.close(); }
   } catch (error) {
     // The pending record replaced any earlier sidecar, so store the concrete
@@ -497,7 +497,6 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
   reportVerificationWindow('initial-verification', null, 'end');
   if (storedRefusal) writeRefusal(overlay, null);
   endVerification(overlay);
-  registerOverlay(checkout, generation, engineHash);
   return generation;
 }
 

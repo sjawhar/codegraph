@@ -54,17 +54,17 @@ export async function runHarness(deps) {
     part: { type: 'string', default: 'all' }, 'sealed-store': { type: 'string' }, 'measure-first': { type: 'boolean' },
     'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' },
     'sync-generation': { type: 'string' }, 'require-reuse': { type: 'boolean' },
+    'repository-id': { type: 'string' },
     'edit-sample': { type: 'string' }, 'edit-sample-history': { type: 'string' }, 'prepare-edit-sample': { type: 'string' },
     'edit-sample-history-sha': { type: 'string' },
     'old-edit-sample': { type: 'string' },
-    'repository-id': { type: 'string' },
   } });
   if (options.help) {
     console.log('Usage: npm run test:shared-graph -- --cli PATH [--dist PATH] [--scratch DIR]\n'
       + '  --quick [--c-r6]\n'
+      + '  --part lease-probe|update-smoke|update-controls\n'
       + '  --part physical-ids\n'
       + '  --part status\n'
-      + '  --part lease-probe|update-smoke|update-controls\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH\n'
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph | --part parity] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --part update-chain\n'
@@ -130,7 +130,8 @@ export async function runHarness(deps) {
   assert(!physicalOnly || !options['c-r6'], '--part physical-ids uses the unchanged public fixture');
   assert(!statusOnly || !options['c-r6'], '--part status uses the public fixture');
   const graph = full && !initOnly && !updateChain && !options.performance;
-  assert(full || (!options.performance && ['all', 'parity', ...publicParts].includes(options.part)), 'split and performance modes require --fixture full');
+  assert(full || (!options.performance && ['all', 'parity', ...publicParts].includes(options.part)),
+    'split and performance modes require --fixture full');
   assert(!options.performance || options.part === 'all', '--part and --performance are separate modes');
   if (full) {
     if (graph) {
@@ -304,8 +305,8 @@ export async function runHarness(deps) {
     renameSync(join(old.repoDir, 'newest.next'), join(old.repoDir, 'newest'));
   };
   const ctx = {
-    arm, checkout, scratch, source, from, to, repo, repositoryId, git, blob, env, scenario, init, allocated, measure, setRevision,
-    buildBase, readShared, publishNewest, run, cli, dist, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
+    arm, checkout, scratch, source, from, to, repo, repositoryId, git, blob, env, scenario, init, allocated, measure, setRevision, dist,
+    buildBase, readShared, publishNewest, run, cli, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
   };
   if (options.performance) {
     if (sampleOutput || !measureFirst) {

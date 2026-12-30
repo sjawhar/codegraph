@@ -35,8 +35,9 @@ export function checkCliControls(ctx, oracle, second, arms, zero, differences, s
     WHERE target IN (SELECT id FROM nodes WHERE name=? AND file_path=?) AND kind='calls'`).run(symbol, path);
   try {
     assert(second.prepare('DELETE FROM edges WHERE id IN (SELECT id FROM excluded_edges)').run().changes > 0);
-    assert.throws(() => compareRows(oracle, second, 'main', 'dropped caller edges', { only: ['edges'] }),
-      { message: /^dropped caller edges: edges payload mismatch/ });
+    const failure = expectCheckFailure(() => compareRows(oracle, second, 'main', 'dropped caller edges', { only: ['edges'] }),
+      'ROW_MISMATCH', { check: 'rows.payload' });
+    assert.equal(failure.detail.table, 'edges');
     const missing = run(cli, args, arms[1], { permitFailure: true });
     assert.equal(missing.status, 0, 'caller control did not execute a read');
     expectCheckFailure(() => compareStreams(correct, missing, 'c-r2 removed caller'), 'BYTE_MISMATCH', { check: 'rows.cli-bytes' });

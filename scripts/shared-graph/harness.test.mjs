@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileDifferences, fullScenario, hasObservedManifestFiles } from './fixtures.mjs';
 import { expectParses } from './acceptance.mjs';
 import * as baseChain from './base-chain.mjs';
+import { expectCheckFailure } from './check-failure.mjs';
 import * as performanceChecks from './performance.mjs';
 import { checkOrigins } from './rows.mjs';
 
@@ -86,7 +87,7 @@ test('update chain requires fixed samples before opening a bundle or checkout', 
   const run = spawnSync(process.execPath, [harness, '--fixture', 'full', '--part', 'update-chain', '--cli', '/not-opened'],
     { encoding: 'utf8' });
   assert.ifError(run.error);
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 2);
   assert.match(run.stderr, /UNKNOWN: update-chain requires --scenario/);
 });
 
@@ -123,10 +124,10 @@ test('the chain oracle distinguishes retained extraction changes from extra pars
   assert.deepEqual(expectedParses, [app, changed]);
   assert.deepEqual(retainedExtractionChanges, [app]);
   expectParses('/fixture', [`/fixture/${app}`, `/fixture/${changed}`], expectedParses, 'fresh extraction control');
-  assert.throws(() => expectParses('/fixture', [`/fixture/${changed}`], expectedParses, 'missed scope parse'),
-    /missed scope parse: unexpected parser-entry paths/);
-  assert.throws(() => expectParses('/fixture', [`/fixture/${app}`, `/fixture/${changed}`, `/fixture/${helper}`], expectedParses, 'extra scope parse'),
-    /extra scope parse: unexpected parser-entry paths/);
+  expectCheckFailure(() => expectParses('/fixture', [`/fixture/${changed}`], expectedParses, 'missed scope parse'),
+    'PARSED_FILES', { check: 'acceptance.parse-trace' });
+  expectCheckFailure(() => expectParses('/fixture', [`/fixture/${app}`, `/fixture/${changed}`, `/fixture/${helper}`], expectedParses, 'extra scope parse'),
+    'PARSED_FILES', { check: 'acceptance.parse-trace' });
 });
 
 test('an empty manifest requires an independently empty file table', () => {

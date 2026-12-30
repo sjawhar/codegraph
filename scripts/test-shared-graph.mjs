@@ -39,11 +39,9 @@ function isolatedEnv(scratch, label) {
 function configure(env, store, repo, sourceClone, repositoryId) {
   const dir = join(env.XDG_CONFIG_HOME, 'codegraph');
   mkdirSync(dir, { recursive: true });
-  const config = join(dir, 'shared.json');
-  writeFileSync(config, JSON.stringify({
+  writeFileSync(join(dir, 'shared.json'), JSON.stringify({
     store, repositories: [{ repo, repositoryId, defaultBranch: branch, sourceClone }],
   }));
-  env.CODEGRAPH_SHARED_CONFIG = config;
 }
 
 function fixture(scratch, options, env, normalizeOrigin) {
