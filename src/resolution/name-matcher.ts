@@ -8,7 +8,7 @@ import { importsBoundTo } from './import-lookup';
 import * as path from 'path';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
-import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind, resolutionViewOwner, witnessedResolutionViewOwner } from './types';
+import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind, resolutionViewOwner, witnessedResolutionViewOwner, isResolutionFileLineSnapshot } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
@@ -27621,7 +27621,7 @@ function jsReaderText(filePath: string, context: ResolutionContext): JsReaderSca
   if (last?.filePath === filePath) return last.reader;
   const lines = context.getFileLines(filePath);
   let reader: JsReaderScan;
-  const snapshot = lines === null || Object.isFrozen(lines) ? lines : undefined;
+  const snapshot = lines === null || isResolutionFileLineSnapshot(lines) ? lines : undefined;
   if (snapshot !== undefined && shared?.reader && shared.lines === snapshot) {
     reader = shared.reader;
   } else {

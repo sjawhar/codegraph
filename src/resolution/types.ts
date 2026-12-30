@@ -385,6 +385,18 @@ export function observeResolutionView(context: ResolutionContext, handler: Proxy
   return view;
 }
 
+const RESOLUTION_FILE_LINE_SNAPSHOTS = new WeakSet<readonly string[]>();
+
+/** Mark the resolver's own dense arrays from splitting source text. */
+export function freezeResolutionFileLines(lines: string[]): void {
+  Object.freeze(lines);
+  RESOLUTION_FILE_LINE_SNAPSHOTS.add(lines);
+}
+
+export function isResolutionFileLineSnapshot(lines: readonly string[]): boolean {
+  return RESOLUTION_FILE_LINE_SNAPSHOTS.has(lines);
+}
+
 /**
  * Result of framework-specific file extraction.
  */

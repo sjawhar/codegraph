@@ -6,7 +6,8 @@ import { CodeGraph } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
-import type { UnresolvedRef } from '../src/resolution/types';
+import { jsReceiverTypeFile } from '../src/resolution/name-matcher';
+import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 
@@ -80,6 +81,61 @@ it('scans receiver candidates, bindings and awaited declarations once in each wi
       { receiver: 1, bindings: 2, awaited: 1 },
       { receiver: 1, bindings: 2, awaited: 1 },
     ]);
+  } finally {
+    db.close();
+    graph?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('reads updated line values from a frozen array with a getter', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-line-getter-'));
+  const { db } = createDatabase(':memory:');
+  let graph: CodeGraph | undefined;
+  try {
+    const filePath = 'caller.ts';
+    const source = [
+      "import { make } from './factory';",
+      'export function drive() {',
+      '  const engine = skip();',
+      '  engine.run();',
+      '  engine.run();',
+      '}',
+    ];
+    fs.writeFileSync(path.join(root, filePath), source.join('\n'));
+    fs.writeFileSync(path.join(root, 'factory.ts'), [
+      'export class Engine { run(): void {} }',
+      'export function make(): Engine { return new Engine(); }',
+    ].join('\n'));
+    graph = await CodeGraph.init(root, { index: true });
+    const caller = graph.getNodesInFile(filePath).find(node => node.name === 'drive')!;
+    const witnesses = new ReferenceWitnesses(db, 'capture');
+    const lines = source.slice();
+    Object.defineProperty(lines, 2, { enumerable: true, get: () => source[2] });
+    Object.freeze(lines);
+    const queries = graph.queries;
+    const view = () => {
+      const context = new ReferenceResolver(root, queries).getResolutionContext();
+      const { readFile, getFileLines } = context;
+      context.readFile = file => file === filePath ? source.join('\n') : readFile(file);
+      context.getFileLines = file => file === filePath ? lines : getFileLines?.(file) ?? null;
+      return context;
+    };
+    const typeFile = (context: ResolutionContext, line: number) => {
+      const ref: UnresolvedRef = { filePath, line, column: 2, fromNodeId: caller.id,
+        language: 'typescript', referenceKind: 'calls', referenceName: 'engine.run' };
+      let target: string | undefined;
+      witnesses.capture(ref, undefined, context, () => undefined, observed => {
+        target = jsReceiverTypeFile('engine', ref, observed);
+        return { result: null };
+      });
+      return target;
+    };
+    const retained = view();
+    expect(typeFile(retained, 4)).toBeUndefined();
+    source[2] = '  const engine = make();';
+    expect(typeFile(view(), 5)).toBe('factory.ts');
+    expect(typeFile(retained, 5)).toBe('factory.ts');
   } finally {
     db.close();
     graph?.close();
