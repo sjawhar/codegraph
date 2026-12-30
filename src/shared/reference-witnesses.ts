@@ -226,7 +226,7 @@ export class ReferenceWitnesses {
           return answer;
         };
       },
-    });
+    }, 'witness');
     try {
       const lookup = wrap(context, false);
       const outcome = run(lookup, base ? wrap(base, true) : lookup);

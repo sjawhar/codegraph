@@ -33,7 +33,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       }
       return wrapped;
     },
-  });
+  }, 'dependencies');
 
   function observePythonLookup(method: string, args: unknown[], answer: unknown) {
     const key = typeof args[0] === 'string' ? args[0] : '';

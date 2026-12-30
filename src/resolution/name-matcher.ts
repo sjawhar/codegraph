@@ -8,7 +8,7 @@ import { importsBoundTo } from './import-lookup';
 import * as path from 'path';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
-import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind, resolutionViewOwner } from './types';
+import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind, resolutionViewOwner, witnessedResolutionViewOwner } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
@@ -25263,7 +25263,8 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   DYNAMIC_IMPORT_SCANS.delete(context);
   SELECTOR_NAMES.delete(context);
   GET_STATE_FILES.delete(context);
-  DESTRUCTURED_FILES.delete(resolutionViewOwner(context));
+  DESTRUCTURED_FILES.delete(context);
+  WITNESSED_DESTRUCTURED_FILES.delete(resolutionViewOwner(context));
   JS_FN_LOCAL_MEMO.delete(context);
   JS_CODE_BINDS.delete(context);
   JS_FILE_BRACES.delete(context);
@@ -37407,20 +37408,24 @@ interface DestructuredFile {
 }
 
 const DESTRUCTURED_BINDING = /\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*(?:await\s+)?([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?\s*\(/g;
-// Keep up to 16 files per graph view. An observation wrapper still reads the
-// source for each reference before reusing the parse by exact text.
-const DESTRUCTURED_FILES = new WeakMap<ResolutionContext, Map<string, { source: string; file: DestructuredFile | null }>>();
+// Preserve the ordinary per-context working set. Witnessed calls share a
+// separate working set without keeping the per-occurrence observer alive.
+type DestructuredFileMemo = Map<string, { source?: string; file: DestructuredFile | null }>;
+const DESTRUCTURED_FILES = new WeakMap<ResolutionContext, DestructuredFileMemo>();
+const WITNESSED_DESTRUCTURED_FILES = new WeakMap<ResolutionContext, DestructuredFileMemo>();
 const DESTRUCTURED_FILES_KEEP = 16;
 
 function destructuredBindings(filePath: string, source: string, context: ResolutionContext): DestructuredFile | null {
-  const owner = resolutionViewOwner(context);
-  let files = DESTRUCTURED_FILES.get(owner);
-  if (!files) DESTRUCTURED_FILES.set(owner, (files = new Map()));
+  const witnessedOwner = witnessedResolutionViewOwner(context);
+  const cache = witnessedOwner ? WITNESSED_DESTRUCTURED_FILES : DESTRUCTURED_FILES;
+  const owner = witnessedOwner ?? context;
+  let files = cache.get(owner);
+  if (!files) cache.set(owner, (files = new Map()));
   const cached = files.get(filePath);
-  if (cached?.source === source) return cached.file;
+  if (cached && (!witnessedOwner || cached.source === source)) return cached.file;
   const file = /\b(?:const|let|var)\s*\{/.test(source) ? readDestructuredBindings(source) : null;
   if (!cached && files.size >= DESTRUCTURED_FILES_KEEP) files.delete(files.keys().next().value!);
-  files.set(filePath, { source, file });
+  files.set(filePath, witnessedOwner ? { source, file } : { file });
   return file;
 }
 

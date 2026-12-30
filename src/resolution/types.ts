@@ -362,17 +362,26 @@ export interface ResolutionContext {
   getCppIncludeNodes?(): Array<Pick<Node, 'id' | 'name' | 'filePath' | 'language' | 'startLine' | 'startColumn'>>;
 }
 
-const RESOLUTION_VIEW_OWNERS = new WeakMap<ResolutionContext, ResolutionContext>();
+const RESOLUTION_VIEW_OWNERS = new WeakMap<ResolutionContext, { owner: ResolutionContext; witnessed: boolean }>();
 
-/** Use this only to key pure parse memos. Perform reads through the supplied view. */
+/** Key pure parse memos by the graph view, keeping reads on the observer. */
 export function resolutionViewOwner(context: ResolutionContext): ResolutionContext {
-  return RESOLUTION_VIEW_OWNERS.get(context) ?? context;
+  return RESOLUTION_VIEW_OWNERS.get(context)?.owner ?? context;
 }
 
-/** Observation wrappers share the memo owner of their underlying graph view. */
-export function observeResolutionView(context: ResolutionContext, handler: ProxyHandler<ResolutionContext>): ResolutionContext {
+export function witnessedResolutionViewOwner(context: ResolutionContext): ResolutionContext | undefined {
+  const origin = RESOLUTION_VIEW_OWNERS.get(context);
+  return origin?.witnessed ? origin.owner : undefined;
+}
+
+export function observeResolutionView(context: ResolutionContext, handler: ProxyHandler<ResolutionContext>,
+  observation: 'dependencies' | 'witness'): ResolutionContext {
   const view = new Proxy(context, handler);
-  RESOLUTION_VIEW_OWNERS.set(view, resolutionViewOwner(context));
+  const origin = RESOLUTION_VIEW_OWNERS.get(context);
+  RESOLUTION_VIEW_OWNERS.set(view, {
+    owner: origin?.owner ?? context,
+    witnessed: observation === 'witness' || origin?.witnessed === true,
+  });
   return view;
 }
 

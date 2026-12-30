@@ -23,6 +23,7 @@ let cg: CodeGraph;
 const productionPages = ['src/pages/index.ts', 'src/pages/other.ts',
   ...Array.from({ length: 14 }, (_, index) => `src/pages/page-${index}.ts`)];
 const testPage = 'src/pages/page.test.ts';
+const vuePages = Array.from({ length: 16 }, (_, index) => `src/pages/page-${index}.test.vue`);
 
 beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-destructured-'));
@@ -56,6 +57,7 @@ export function go() {
 `,
   };
   for (const file of [...productionPages, testPage]) files[file] = files['src/pages/index.ts'];
+  for (const file of vuePages) files[file] = `<script lang="ts">\n${files[testPage]}</script>`;
   files['src/__mocks__/unused.ts'] = 'export const unusedMock = true;';
   for (const [rel, content] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
@@ -163,6 +165,39 @@ describe('names destructured from a call', () => {
       expect(scans).toBe(17);
     } finally {
       scan.mockRestore();
+    }
+  });
+
+  it('keeps exact and witnessed parse working sets across interleaved calls', async () => {
+    const name = 'getDefaultActivityRoute';
+    const target = cg.getNodesInFile('src/composables/use-default-activity.ts').find(node => node.name === name)!;
+    const files = [...vuePages, testPage].map(filePath => ({
+      filePath, caller: cg.getNodesInFile(filePath).find(node => node.name === 'go')!,
+    }));
+    const refs: UnresolvedRef[] = [{ line: 8, column: 2 }, { line: 9, column: 9 }].flatMap(position =>
+      files.map(({ filePath, caller }) => ({
+        ...position, line: position.line + Number(caller.language === 'vue'),
+        fromNodeId: caller.id, filePath, referenceName: name, referenceKind: 'calls', language: caller.language,
+      })));
+    const { db } = createDatabase(':memory:');
+    const resolver = new ReferenceResolver(root, cg.queries);
+    resolver.referenceWitnesses = new ReferenceWitnesses(db, 'capture');
+    const matchAll = String.prototype.matchAll;
+    let scans = 0;
+    const scan = vi.spyOn(String.prototype, 'matchAll').mockImplementation(function (this: string, pattern: RegExp) {
+      if (pattern instanceof RegExp && pattern.source.includes('(?:await\\s+)?') && this.includes(`const { ${name} }`)) scans++;
+      return matchAll.call(this, pattern);
+    });
+    try {
+      const { resolved, unresolved } = await resolver.resolveAndPersistListYielding(refs);
+      expect(unresolved).toEqual([]);
+      expect(resolved.map(ref => ref.targetNodeId)).toEqual(refs.map(() => target.id));
+      expect(db.prepare("SELECT json_extract(key, '$[0]') AS file FROM reference_witness ORDER BY key").all())
+        .toEqual([{ file: testPage }, { file: testPage }]);
+      expect(scans).toBe(17);
+    } finally {
+      scan.mockRestore();
+      db.close();
     }
   });
 });
