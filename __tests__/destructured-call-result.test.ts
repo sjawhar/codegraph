@@ -75,12 +75,14 @@ describe('names destructured from a call', () => {
     expect(targets).toContain('src/hooks/useAuth.ts:login');
   });
 
-  it('reads destructured bindings once across witnessed calls and records both source reads', () => {
+  it.each([0, 3_000_000])('reads destructured bindings once across witnessed calls with %i trailing line feeds', (padding) => {
     const filePath = 'src/pages/index.ts';
     const name = 'getDefaultActivityRoute';
     const caller = cg.getNodesInFile(filePath).find(node => node.name === 'go')!;
     const target = cg.getNodesInFile('src/composables/use-default-activity.ts').find(node => node.name === name)!;
-    const calls = fs.readFileSync(path.join(root, filePath), 'utf8').split('\n').flatMap((line, offset) => {
+    const filename = path.join(root, filePath);
+    const source = fs.readFileSync(filename, 'utf8');
+    const calls = source.split('\n').flatMap((line, offset) => {
       const column = line.indexOf(`${name}(`);
       return column < 0 ? [] : [{ line: offset + 1, column }];
     });
@@ -99,6 +101,7 @@ describe('names destructured from a call', () => {
       return matchAll.call(this, pattern);
     });
     try {
+      if (padding) fs.writeFileSync(filename, source + '\n'.repeat(padding));
       for (const [index, call] of calls.entries()) {
         const ref: UnresolvedRef = {
           ...call, fromNodeId: caller.id, referenceName: name, referenceKind: 'calls', filePath, language: 'typescript',
@@ -116,6 +119,7 @@ describe('names destructured from a call', () => {
       expect(scans).toBe(1);
     } finally {
       scan.mockRestore();
+      if (padding) fs.writeFileSync(filename, source);
       db.close();
     }
   });
