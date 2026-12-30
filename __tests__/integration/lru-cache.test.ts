@@ -27,6 +27,38 @@ describe('LRUCache', () => {
     expect(cache.get('d')).toBe(4);
   });
 
+  it('evicts enough entries to keep variable-sized payloads within their budget', () => {
+    const cache = new LRUCache<string, string>(4, { max: 10, measure: value => value.length });
+    cache.set('hot', 'one');
+    cache.set('old', 'two');
+    cache.set('recent', 'four');
+    expect(cache.get('hot')).toBe('one');
+
+    cache.set('large', '1234567');
+
+    expect(cache.get('hot')).toBe('one');
+    expect(cache.get('old')).toBeUndefined();
+    expect(cache.get('recent')).toBeUndefined();
+    expect(cache.get('large')).toBe('1234567');
+    expect(cache.size).toBe(2);
+  });
+
+  it('drops an oversized replacement and makes its previous weight available', () => {
+    const cache = new LRUCache<string, string>(3, { max: 6, measure: value => value.length });
+    cache.set('replaced', '1234');
+    cache.set('kept', '12');
+
+    cache.set('replaced', '1234567');
+    cache.set('new', '1234');
+
+    expect(cache.get('replaced')).toBeUndefined();
+    expect(cache.get('kept')).toBe('12');
+    expect(cache.get('new')).toBe('1234');
+    cache.clear();
+    cache.set('after clear', '123456');
+    expect(cache.get('after clear')).toBe('123456');
+  });
+
   it('promotes touched keys to most-recent so they survive eviction', () => {
     const cache = new LRUCache<string, number>(3);
     cache.set('a', 1);

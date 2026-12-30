@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
+import { witnessedAmbientModuleScan } from '../resolution/ambient-modules';
 import { isPythonLookupProbe, type ObservePythonLookup, type ResolutionContext, type ResolvedRef, type UnresolvedRef } from '../resolution/types';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
@@ -188,6 +189,11 @@ export class ReferenceWitnesses {
     const observePythonLookup: ObservePythonLookup = (method, args, answer) => this.observe(method, args, answer);
     const wrap = (view: ResolutionContext, parkingBase: boolean) => new Proxy(view, {
       get: (target, property) => {
+        if (property === 'getWitnessedAmbientModuleScan') return () => {
+          // A project-wide file enumeration still requires exact resolution.
+          this.invalidate('getAllFiles');
+          return witnessedAmbientModuleScan(view);
+        };
         if (!parkingBase && property === 'getAmbientDeclaration') return ambientDeclaration;
         if (!parkingBase && property === 'goUnreadMethod' && goUnreadMethod) return goUnreadMethod;
         if (pythonLayout) {

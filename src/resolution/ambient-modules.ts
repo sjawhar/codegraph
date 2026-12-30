@@ -590,9 +590,15 @@ export interface AmbientModule extends AmbientModuleBlock {
   test: boolean;
 }
 
+export interface AmbientDeclarationFileIndex {
+  byFile: Map<string, AmbientModule[]>;
+  bySpecifier: Map<string, AmbientModule[]>;
+}
+
 interface Memo {
   /** Every declaration file's blocks, by file and by module name (patterns left out). Built on first use. */
-  scanned: { byFile: Map<string, AmbientModule[]>; bySpecifier: Map<string, AmbientModule[]> } | null;
+  scanned: AmbientDeclarationFileIndex | null;
+  witnessedScan?: AmbientDeclarationFileIndex;
   /** Per block (`file`, line, column): its declarations, by name. */
   members: Map<string, Map<string, Node[]>>;
   /** See ambientModuleDeclarations. */
@@ -640,9 +646,26 @@ export function namespaceBlocks(file: string, context: ResolutionContext): reado
  * TypeScript file for the rare one written elsewhere would cost each
  * resolution pass a read of the whole project.
  */
-function scanned(context: ResolutionContext): NonNullable<Memo['scanned']> {
+function scanned(context: ResolutionContext): AmbientDeclarationFileIndex {
+  if (context.getWitnessedAmbientModuleScan) return context.getWitnessedAmbientModuleScan();
   const memo = memoFor(context);
-  if (memo.scanned) return memo.scanned;
+  return memo.scanned ??= scanDeclarationFiles(context);
+}
+
+/** Share the file-only scan across per-reference proxies and replay its reads. */
+export function witnessedAmbientModuleScan(view: ResolutionContext): AmbientDeclarationFileIndex {
+  const memo = memoFor(view);
+  const key = 'declaration-files';
+  if (memo.witnessedScan) {
+    view.replayDependencyMemo?.(memo, key);
+    return memo.witnessedScan;
+  }
+  return memo.witnessedScan = view.captureDependencyMemo
+    ? view.captureDependencyMemo(memo, key, () => scanDeclarationFiles(view))
+    : scanDeclarationFiles(view);
+}
+
+function scanDeclarationFiles(context: ResolutionContext): AmbientDeclarationFileIndex {
   const byFile = new Map<string, AmbientModule[]>();
   const bySpecifier = new Map<string, AmbientModule[]>();
   for (const file of [...context.getAllFiles()].sort()) {
@@ -662,8 +685,7 @@ function scanned(context: ResolutionContext): NonNullable<Memo['scanned']> {
       else bySpecifier.set(mod.specifier, [mod]);
     }
   }
-  memo.scanned = { byFile, bySpecifier };
-  return memo.scanned;
+  return { byFile, bySpecifier };
 }
 
 /** Kinds a statement in a module body declares. */

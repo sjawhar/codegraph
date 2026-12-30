@@ -9,6 +9,7 @@ import type { ResolutionContext } from '../src/resolution/types';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 import { cppNamespaceAliases, cppNamespaceAliasWalk } from '../src/resolution/cpp-namespaces';
 import { cppTemplateArgumentEdges } from '../src/resolution/cpp-template-instantiations';
+import type { Node } from '../src/types';
 
 vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
 
@@ -48,6 +49,23 @@ describe('resolution file reads', () => {
   it('reads normal source files', () => {
     fs.writeFileSync(path.join(root, 'small.ts'), 'export const answer = 42;\n');
     expect(context.readFile('small.ts')).toBe('export const answer = 42;\n');
+  });
+
+  it('keeps oversized node lists on the indexed path for repeated named reads', () => {
+    const filePath = 'generated.ts';
+    fs.writeFileSync(path.join(root, filePath), '');
+    const nodes: Node[] = Array.from({ length: 32_769 }, (_, i) => ({
+      id: `n${i}`, kind: 'constant', name: `n${i}`, qualifiedName: `n${i}`, filePath,
+      language: 'typescript', startLine: i + 1, endLine: i + 1,
+      startColumn: 0, endColumn: 10, updatedAt: 0,
+    }));
+    cg.queries.insertNodes(nodes);
+    const wholeFile = vi.spyOn(cg.queries, 'getNodesByFile');
+    for (let i = 0; i < 40; i++) {
+      expect(context.getNodesInFileNamed!(filePath, `n${i}`).map(node => node.id)).toEqual([`n${i}`]);
+    }
+    expect(wholeFile).toHaveBeenCalledTimes(1);
+    expect(context.getNodesInFile(filePath)).toHaveLength(nodes.length);
   });
 
   it('rejects an oversized package archive before decoding and caches the rejection', () => {

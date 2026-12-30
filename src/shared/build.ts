@@ -15,6 +15,7 @@ import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_S
 import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
+import { openBaseBuildMemory } from './base-build-progress';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
   for (const name of fs.readdirSync(parent)) {
@@ -37,6 +38,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
   git(sourceClone, ['check-ref-format', `refs/heads/${defaultBranch}`]);
   ownedDirectory(config.store);
   const release = holdLock(path.join(config.store, 'build.lock'), 'try-exclusive');
+  const memory = openBaseBuildMemory();
   try {
     const [host, owner, name] = repo.split('/');
     if (!host || !owner || !name) throw new Error(`Invalid configured repository: ${repo}`);
@@ -117,12 +119,14 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
             captureRawFacts: true,
             captureReferenceWitnesses: true,
             verifySource: (file, bytes, stats) => verifySource(file, bytes, true, stats.size),
+            onProgress: memory?.sample,
           });
           if (!result.success || result.filesErrored || graph.getIndexState() !== 'complete' || !result.filesIndexed) {
             throw new Error(`Base build is incomplete: indexed ${result.filesIndexed}, errors ${result.filesErrored}, state ${graph.getIndexState()}`);
           }
         } finally { graph.close(); }
       } finally { supervision.stop(); }
+      memory?.sample();
       delete process.env[RECORD_SHARED_INPUTS];
       const resolutionInputs = readInputRecording(buildState);
       const { db } = createDatabase(workingDb);
@@ -147,6 +151,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
         if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
           throw new Error('Could not seal base in rollback-journal mode');
         }
+        memory?.sample();
         files = db.prepare('SELECT path, size, content_hash AS contentHash, language FROM files ORDER BY path').all()
           .map((file) => ({ ...file, blob: after.blobs.get(file.path) ?? null }));
         if (!files.length || db.pragma('quick_check', { simple: true }) !== 'ok') throw new Error('Base validation failed');
@@ -175,5 +180,8 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       fs.rmSync(staged, { recursive: true, force: true });
       if (ownsBuildState) fs.rmSync(buildState, { recursive: true, force: true });
     }
-  } finally { release(); }
+  } finally {
+    release();
+    memory?.finish();
+  }
 }

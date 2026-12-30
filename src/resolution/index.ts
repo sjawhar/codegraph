@@ -170,12 +170,9 @@ const CFML_CONSTRUCTED_CALL = /^([A-Za-z_$][\w$.-]*)\(\)\.([A-Za-z_$][\w$]*)$/;
 const DEFAULT_READER_SAMPLE_FILES = 8;
 
 /**
- * Cache size limits. Each per-resolver cache is bounded so memory
- * stays flat on large codebases (20k+ files). Sizes were chosen to
- * cover the working set for typical resolution batches without
- * exceeding a few hundred MB worst-case. Override via the env var
- * `CODEGRAPH_RESOLVER_CACHE_SIZE` (single integer applied to all
- * caches) when tuning for very large or very small projects.
+ * Bound the entries in the lookup working set. The larger cache values
+ * have a separate payload budget. CODEGRAPH_RESOLVER_CACHE_SIZE sets
+ * the entry-count limit.
  */
 const DEFAULT_CACHE_LIMIT = 5_000;
 function resolveCacheLimit(): number {
@@ -185,6 +182,9 @@ function resolveCacheLimit(): number {
   if (Number.isFinite(parsed) && parsed > 0) return parsed;
   return DEFAULT_CACHE_LIMIT;
 }
+
+const NODE_LIST_CACHE_BUDGET = { max: 32_768, measure: (nodes: Node[]) => nodes.length };
+const SOURCE_CACHE_WEIGHT_LIMIT = 32 * 1024 * 1024;
 
 // Re-export types
 export * from './types';
@@ -581,9 +581,7 @@ export class ReferenceResolver {
   // `_Imports.razor`, cascading to the project root). Used to disambiguate a
   // markup type ref to the right C# namespace.
   private razorUsingsCache = new Map<string, string[]>();
-  // All per-resolver caches are LRU-bounded. Previously these were
-  // unbounded Maps that grew with every distinct lookup and OOM'd on
-  // codebases with 20k+ files (see issue: unbounded cache growth).
+  // Bound the node and source lookups by both entry count and payload size.
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
   /** By a file's nodes, as nodeCache holds them: those of each name (getNodesInFileNamed). */
   private namedInFile = new WeakMap<Node[], Map<string, Node[]>>();
@@ -608,7 +606,7 @@ export class ReferenceResolver {
   // (type, method) query is a lookup instead of an O(candidates) filter per
   // methodMatchCache miss. Derived purely from node rows (stable through the
   // resolution loop, same window nameCache relies on); dropped in clearCaches.
-  private methodOwnerIndexCache = new Map<string, Map<string, Node[]>>();
+  private methodOwnerIndexCache: LRUCache<string, Map<string, Node[]>>;
   // Generation-tagged memo for getSupertypes. Supertype edges GROW during the
   // resolution loop (batch k persists its implements/extends edges BEFORE
   // batch k+1 fans out — the #1320 ordering), so a plain cache would freeze an
@@ -719,18 +717,32 @@ export class ReferenceResolver {
     // The content cache is heavier (full file text), so we give it a
     // smaller budget than the metadata caches.
     const contentLimit = Math.max(64, Math.floor(limit / 5));
-    this.nodeCache = new LRUCache(limit);
-    this.fileCache = new LRUCache(contentLimit);
+    this.nodeCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
+    this.fileCache = new LRUCache(contentLimit, {
+      max: SOURCE_CACHE_WEIGHT_LIMIT,
+      measure: source => 2 * (source?.length ?? 0),
+    });
     this.importMappingCache = new LRUCache(limit);
     this.reExportCache = new LRUCache(limit);
-    this.nameCache = new LRUCache(limit);
-    this.lowerNameCache = new LRUCache(limit);
-    this.qualifiedNameCache = new LRUCache(limit);
+    this.nameCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
+    this.lowerNameCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
+    this.qualifiedNameCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
     // Split-lines arrays are heavier than content strings; refs arrive
     // file-ordered, so a small cache still hits nearly always.
-    this.fileLinesCache = new LRUCache(contentLimit);
+    this.fileLinesCache = new LRUCache(contentLimit, {
+      max: SOURCE_CACHE_WEIGHT_LIMIT,
+      measure: lines => lines?.reduce((weight, line) => weight + 2 * line.length + 32, 0) ?? 0,
+    });
     this.nodeByIdCache = new LRUCache(Math.max(limit * 4, 20_000));
-    this.methodMatchCache = new LRUCache(limit);
+    this.methodMatchCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
+    this.methodOwnerIndexCache = new LRUCache(limit, {
+      max: NODE_LIST_CACHE_BUDGET.max,
+      measure: byOwner => {
+        let rows = 0;
+        for (const nodes of byOwner.values()) rows += nodes.length;
+        return rows;
+      },
+    });
 
     this.context = this.createContext();
   }
@@ -1146,6 +1158,14 @@ export class ReferenceResolver {
    * Create the resolution context
    */
   private createContext(): ResolutionContext {
+    const getNodesByName = (name: string) => {
+      const cached = this.nameCache.get(name);
+      if (cached !== undefined) return cached;
+      const result = withoutObjectDataMembers(this.queries.getNodesByName(name));
+      this.nameCache.set(name, result);
+      return result;
+    };
+
     return {
       input: this.input,
       ...contextReads(this.input, {
@@ -1185,10 +1205,11 @@ export class ReferenceResolver {
       isDeclaredPackage: (source, fromFile) => this.isDeclaredOutsidePackage(source, fromFile),
       isIndexedFile: (filePath) => this.isIndexedFile(filePath),
       getNodesInFile: (filePath: string) => {
-        if (!this.nodeCache.has(filePath)) {
-          this.nodeCache.set(filePath, withoutObjectDataMembers(this.queries.getNodesByFile(filePath)));
-        }
-        return this.nodeCache.get(filePath)!;
+        const cached = this.nodeCache.get(filePath);
+        if (cached !== undefined) return cached;
+        const nodes = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
+        this.nodeCache.set(filePath, nodes);
+        return nodes;
       },
 
       fileHasExportedNode: (filePath: string) => {
@@ -1208,13 +1229,18 @@ export class ReferenceResolver {
           // (the one being resolved, or a module half the project imports) is
           // read whole instead: each query went through all of the file's
           // rows, the square of them for a file whose every call asks.
-          const asked = (this.namedLookups.get(filePath) ?? 0) + 1;
-          if (asked <= NAMED_LOOKUPS_BEFORE_READ) {
-            this.namedLookups.set(filePath, asked);
+          const count = this.namedLookups.get(filePath) ?? 0;
+          if (count < NAMED_LOOKUPS_BEFORE_READ) {
+            // A negative count marks a file too large to promote.
+            if (count >= 0) this.namedLookups.set(filePath, count + 1);
             return withoutObjectDataMembers(this.queries.getNodesByFileAndName(filePath, name));
           }
           this.namedLookups.delete(filePath);
           cached = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
+          if (cached.length > NODE_LIST_CACHE_BUDGET.max) {
+            this.namedLookups.set(filePath, -1);
+            return withoutObjectDataMembers(this.queries.getNodesByFileAndName(filePath, name));
+          }
           this.nodeCache.set(filePath, cached);
         }
         let byName = this.namedInFile.get(cached);
@@ -1231,13 +1257,7 @@ export class ReferenceResolver {
         return byName.get(name)?.slice() ?? [];
       },
 
-      getNodesByName: (name: string) => {
-        const cached = this.nameCache.get(name);
-        if (cached !== undefined) return cached;
-        const result = withoutObjectDataMembers(this.queries.getNodesByName(name));
-        this.nameCache.set(name, result);
-        return result;
-      },
+      getNodesByName,
 
       // Exact membership uses either the warmed set or the indexed replay view.
       // With neither available, a name cannot be declared absent.
@@ -1247,11 +1267,6 @@ export class ReferenceResolver {
         const key = `${language} ${typeName}::${methodName}`;
         const cached = this.methodMatchCache.get(key);
         if (cached !== undefined) return cached;
-        let candidates = this.nameCache.get(methodName);
-        if (candidates === undefined) {
-          candidates = withoutObjectDataMembers(this.queries.getNodesByName(methodName));
-          this.nameCache.set(methodName, candidates);
-        }
         const want = `${typeName}::${methodName}`;
         let matches: Node[];
         if (typeName.includes('::') || methodName.includes(':')) {
@@ -1261,7 +1276,7 @@ export class ReferenceResolver {
           // single/empty-keyword colons defeat the segment split). Tiny
           // populations; the per-key memo above still amortizes them.
           matches = [];
-          for (const m of candidates) {
+          for (const m of getNodesByName(methodName)) {
             if (m.kind !== 'method') continue;
             if (!sameLanguageFamily(m.language, language)) continue;
             const qn = m.qualifiedName;
@@ -1284,7 +1299,7 @@ export class ReferenceResolver {
           let ownerIndex = this.methodOwnerIndexCache.get(idxKey);
           if (!ownerIndex) {
             ownerIndex = new Map<string, Node[]>();
-            for (const m of candidates) {
+            for (const m of getNodesByName(methodName)) {
               if (m.kind !== 'method') continue;
               if (!sameLanguageFamily(m.language, language)) continue;
               const qn = m.qualifiedName;

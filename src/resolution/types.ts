@@ -5,6 +5,7 @@
  */
 
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
+import type { AmbientDeclarationFileIndex } from './ambient-modules';
 import type { PythonModuleLayout } from './import-resolver';
 import type { CSharpProjectUsings, InputReader } from './input-reader';
 
@@ -192,6 +193,8 @@ export interface ResolutionContext {
   getProjectRoot(): string;
   /** Get all files */
   getAllFiles(): string[];
+  /** Share the file-only ambient scan across reference witnesses. */
+  getWitnessedAmbientModuleScan?(): AmbientDeclarationFileIndex;
   /** Share the exact Python layout while witnessing only the lookups an attempt makes. */
   getPythonModuleLayout?(): PythonModuleLayout;
   observePythonLookup?: ObservePythonLookup;

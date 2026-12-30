@@ -5,10 +5,13 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { QueryBuilder } from '../src/db/queries';
 import { ReferenceResolver } from '../src/resolution';
+import { isInModuleBlock } from '../src/resolution/ambient-modules';
+import { observeResolutionContext } from '../src/resolution/dependency-reads';
 import { isGoLocallyBound } from '../src/resolution/name-matcher';
 import type { UnresolvedRef } from '../src/resolution/types';
 import { attachImmutableBase } from '../src/shared/attachment';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
+import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 
 const ref: UnresolvedRef = { fromNodeId: 'caller', referenceName: 'target', referenceKind: 'calls',
   filePath: 'caller.ts', language: 'typescript', line: 1, column: 0 };
@@ -72,6 +75,50 @@ it('digests a file-lines snapshot once and digests the next snapshot after sourc
   resolver.clearCaches();
   useLines({ ...ref, column: 4 }, 'target(1);');
   expect(recorder.stats.lineInputsDigested).toBe(2);
+});
+
+it('scans ambient declarations once while preserving each occurrence’s dependencies', () => {
+  const declaration = 'types.d.ts';
+  fs.writeFileSync(path.join(root, declaration), `declare module 'example' {\n  export const item: number;\n}\n`);
+  const recorder = new ReferenceWitnesses(base, 'capture');
+  const dependencies = new ResolutionDependencyCapture(base);
+  const resolver = new ReferenceResolver(root, new QueryBuilder(base));
+  const context = resolver.getResolutionContext();
+  let scans = 0;
+  context.getAllFiles = () => {
+    scans++;
+    return [declaration, ref.filePath];
+  };
+  const observed = observeResolutionContext(context, dependencies);
+  for (const producer of [1, 2]) {
+    dependencies.begin(producer, ref.fromNodeId);
+    recorder.capture({ ...ref, column: producer }, undefined, observed, () => undefined, (view) => {
+      expect(isInModuleBlock(declaration, 2, 4, 'example', view)).toBe(true);
+      return { result: null };
+    });
+    dependencies.end(true);
+  }
+  recorder.flush();
+  dependencies.flush();
+
+  expect(base.prepare(`SELECT producer, kind, key, empty FROM resolution_dependency_posting
+    WHERE kind IN ('source-order', 'source') ORDER BY producer, kind`).all()).toEqual([
+    { producer: 1, kind: 'source', key: declaration, empty: 0 },
+    { producer: 1, kind: 'source-order', key: '', empty: 0 },
+    { producer: 2, kind: 'source', key: declaration, empty: 0 },
+    { producer: 2, kind: 'source-order', key: '', empty: 0 },
+  ]);
+  expect(base.prepare('SELECT count(*) AS n FROM reference_witness').get()?.n).toBe(0);
+  expect(scans).toBe(1);
+
+  fs.writeFileSync(path.join(root, declaration), 'declare global {}\n');
+  resolver.clearCaches();
+  const afterEdit = observeResolutionContext(context, dependencies);
+  recorder.capture({ ...ref, column: 3 }, undefined, afterEdit, () => undefined, (view) => {
+    expect(isInModuleBlock(declaration, 2, 4, 'example', view)).toBe(false);
+    return { result: null };
+  });
+  expect(scans).toBe(2);
 });
 
 it('reuses a Go scope scan but records the exact line input for every witness', () => {
