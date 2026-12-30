@@ -4,8 +4,22 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 export const SHARED_DIFFERENCES_KEY = 'shared_differences';
 export const SHARED_GENERATION_KEY = 'shared_generation';
 export const SHARED_HAS_DELTA_KEY = 'shared_has_delta';
+export const SHARED_OVERLAY_PUBLICATION_REVISION = 'shared_overlay_publication_revision';
+export const SHARED_OVERLAY_WAL_VERIFICATION = 'shared_overlay_wal_verification';
 export const OVERLAY_EDGE_ORDINAL = 'overlay_edge_ordinal';
 export const OVERLAY_BASE_EDGE_ORDER = 'overlay_base_edge_order';
+
+/** Read on the same SQLite snapshot as the overlay records. Null denotes a legacy overlay. */
+export function readOverlayPublicationRevision(db: SqliteDatabase): number | null {
+  const row = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?')
+    .get(SHARED_OVERLAY_PUBLICATION_REVISION);
+  if (!row) return null;
+  const revision = Number(row.value);
+  if (!Number.isSafeInteger(revision) || revision < 1 || String(revision) !== row.value) {
+    throw new Error('Invalid shared overlay publication revision');
+  }
+  return revision;
+}
 
 export function overlayBaseEdgeOrder(db: SqliteDatabase, schema: 'main' | 'prior_overlay') {
   const present = db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`)

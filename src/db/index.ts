@@ -403,7 +403,7 @@ export class DatabaseConnection {
       return withOpenFailures(db, overlayPath, () => {
         checkOverlay?.(db);
         const connection = DatabaseConnection.openOn(db, backend, overlayPath, options);
-        if (db.pragma('main.journal_mode', { simple: true }) === 'wal') {
+        if (checkOverlay || db.pragma('main.journal_mode', { simple: true }) === 'wal') {
           // BEGIN is deferred. Read main before attachBase chooses the views
           // so those views and all subsequent queries use the same snapshot.
           db.exec('BEGIN');

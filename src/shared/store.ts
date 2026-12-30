@@ -8,7 +8,8 @@ import { getCodeGraphDir } from '../directory';
 import { validRepositoryId, type SharedCheckout } from './config';
 import { BaseInvariantError } from './base-invariants';
 import { atomicWrite, fileIdentity, fsyncPath, holdLock, openOwnedDirectory, ownedEntry, missing, type HeldFileLock } from './files';
-import { SHARED_DIFFERENCES_KEY, SHARED_GENERATION_KEY } from './attachment';
+import { readOverlayPublicationRevision, SHARED_DIFFERENCES_KEY, SHARED_GENERATION_KEY,
+  SHARED_OVERLAY_WAL_VERIFICATION } from './attachment';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
 import { runConsumerCommand } from './consumer-command';
@@ -46,6 +47,7 @@ export interface SharedIndex {
   engine: string;
   generation: string | null;
   differences: number | null;
+  publicationRevision: number | null;
   state: SharedState;
   refusal?: string;
 }
@@ -374,6 +376,7 @@ interface OverlayBinding {
   checkout: DirectoryBinding;
   index: DirectoryBinding;
   predecessor?: string;
+  publicationRevisionFloor?: number;
 }
 
 type ObservedOverlayBinding = OverlayBinding & {
@@ -399,7 +402,9 @@ function parseOverlayBinding(record: string | undefined): OverlayBinding | undef
   try { saved = JSON.parse(record.slice(3)); } catch { return undefined; }
   if (!saved || typeof saved.id !== 'string' || !/^[a-f0-9]{64}$/.test(saved.id) ||
       !isDirectoryBinding(saved.checkout) || !isDirectoryBinding(saved.index) ||
-      (saved.predecessor !== undefined && (typeof saved.predecessor !== 'string' || !/^[a-f0-9]{64}$/.test(saved.predecessor)))) {
+      (saved.predecessor !== undefined && (typeof saved.predecessor !== 'string' || !/^[a-f0-9]{64}$/.test(saved.predecessor))) ||
+      (saved.publicationRevisionFloor !== undefined &&
+        (!Number.isSafeInteger(saved.publicationRevisionFloor) || saved.publicationRevisionFloor < 1))) {
     return undefined;
   }
   return saved as OverlayBinding;
@@ -419,7 +424,8 @@ export function readOverlayBinding(
   if (saved.checkout.token !== currentCheckout.token || saved.index.token !== currentIndex.token) refuseOverlayOwnership(overlay);
   checkBindingAliases(checkout, overlay.location, saved, currentCheckout, currentIndex);
   overlay.verifyDirectory();
-  const binding = { id: saved.id, checkout: currentCheckout, index: currentIndex, predecessor: saved.predecessor };
+  const binding = { id: saved.id, checkout: currentCheckout, index: currentIndex, predecessor: saved.predecessor,
+    publicationRevisionFloor: saved.publicationRevisionFloor };
   const pairs = [[saved.checkout, currentCheckout], [saved.index, currentIndex]] as const;
   const changed = pairs.some(([before, after]) =>
     before.path !== after.path || before.device !== after.device || before.inode !== after.inode);
@@ -427,6 +433,17 @@ export function readOverlayBinding(
   const moved = pairs.filter(([before, after]) => before.path !== after.path)
     .map(([before, after]) => ({ from: before.path, to: after.path }));
   return { ...binding, update: { record: `v5 ${JSON.stringify(binding)}\n`, moved } };
+}
+
+/** Preserve the last revision if a later step removes the database for this token. */
+export function retainOverlayPublicationRevision(
+  checkout: SharedCheckout, overlay: LockedOverlay, owner: string, revision: number,
+): void {
+  const record = readOverlayOwnerRecord(overlay.filename);
+  const saved = parseOverlayBinding(record);
+  if (saved?.id !== owner || readOverlayBinding(checkout, overlay, record)?.id !== owner) refuseOverlayOwnership(overlay);
+  if (revision <= (saved.publicationRevisionFloor ?? 0)) return;
+  atomicWrite(overlayOwnerPath(overlay.filename), `v5 ${JSON.stringify({ ...saved, publicationRevisionFloor: revision })}\n`);
 }
 
 function checkBindingAliases(
@@ -750,13 +767,17 @@ export function readOverlayMetadata(
   try { return checkOverlayOwner(db, overlay, owner, identity); } finally { db.close(); }
 }
 
-export function checkOverlayOwner(
-  db: SqliteDatabase, overlay: LockedOverlay, owner: string, expected: string,
-): Map<string, string> {
+export function checkOverlayHandle(db: SqliteDatabase, overlay: LockedOverlay, expected: string): void {
   const opened = db.prepare('PRAGMA database_list').all().find((entry: { name: string }) => entry.name === 'main')?.file;
   overlay.verifyDirectory();
   if (opened !== overlay.filename || db.hasMovedFromPath?.() !== false) refuseOverlayOwnership(overlay);
   checkOverlayEntry(overlay, expected);
+}
+
+export function checkOverlayOwner(
+  db: SqliteDatabase, overlay: LockedOverlay, owner: string, expected: string,
+): Map<string, string> {
+  checkOverlayHandle(db, overlay, expected);
   const saved = metadata(db, 'main');
   if (saved.get(META.overlayOwner) !== owner) refuseOverlayOwnership(overlay);
   return saved;
@@ -884,35 +905,47 @@ export function refusalMarkerPath(overlay: string): string {
 /** The refusal a sync stores before it reads any input, until every input check has passed. */
 export const VERIFICATION_PENDING = 'verification did not finish';
 
-interface RefusalMarker {
+type RefusalMarker = { generation: string; reason: string } & (
+  { pending: false; head: string; attempt?: undefined } |
+  { pending: true; head?: undefined; attempt?: undefined } |
+  WalVerificationMarker
+);
+
+interface WalVerificationMarker {
   generation: string;
   reason: string;
-  /** The checkout HEAD a concrete refusal was found at. The pending record has none. */
-  head?: string;
-  pending: boolean;
+  pending: true;
+  attempt: string;
+  identity: string;
 }
 
 /**
  * A sidecar holds either a concrete refusal, `{generation, head, reason}`, or
  * the pending record, `{generation, pending: true, reason: VERIFICATION_PENDING}`.
- * The pending record has no `head`: it is written before the sync reads Git or
- * any other input. A reader that predates it rejects it as invalid, so it still
- * refuses to read.
+ * The pending record has no `head`. A WAL publication can add an `attempt`
+ * after the generic marker has refused reads during the initial input scan.
  */
 export function readRefusalMarker(overlay: string): RefusalMarker | null {
   const filename = refusalMarkerPath(overlay);
   try {
-    ownedEntry(filename);
-    const marker = JSON.parse(fs.readFileSync(filename, 'utf8')) as Partial<Record<keyof RefusalMarker, unknown>> | null;
+    const identity = overlayFileIdentity(filename);
+    const marker = JSON.parse(fs.readFileSync(filename, 'utf8')) as
+      { generation?: unknown; head?: unknown; reason?: unknown; pending?: unknown; attempt?: unknown } | null;
     const pending = marker?.pending === true && marker.head === undefined && marker.reason === VERIFICATION_PENDING;
     const concrete = marker?.pending === undefined &&
       typeof marker?.head === 'string' && /^(?:[\da-f]{40}|[\da-f]{64})$/.test(marker.head) &&
       typeof marker.reason === 'string' && marker.reason !== '';
     const generation = marker?.generation;
-    if (!marker || !generationName(generation) || !(pending || concrete)) {
+    const attempt = marker?.attempt;
+    if (!marker || !generationName(generation) || !(pending || concrete) ||
+        (attempt !== undefined && (!pending || !generationName(attempt) || attempt.length !== 36))) {
       throw new SharedIndexError('incompatible', 'Invalid shared refusal marker');
     }
     const reason = marker.reason as string;
+    if (typeof attempt === 'string') {
+      if (overlayFileIdentity(filename) !== identity) throw new Error(`Verification marker changed while reading ${filename}`);
+      return { generation, reason, pending: true, attempt, identity };
+    }
     return pending
       ? { generation, reason, pending: true }
       : { generation, head: marker.head as string, reason, pending: false };
@@ -931,6 +964,44 @@ export function readRefusalMarker(overlay: string): RefusalMarker | null {
  */
 export function beginVerification(overlay: string, generation: string): void {
   atomicWrite(refusalMarkerPath(overlay), JSON.stringify({ generation, pending: true, reason: VERIFICATION_PENDING }));
+}
+
+export function beginWalVerification(overlay: string, generation: string): WalVerificationMarker {
+  const attempt = randomUUID();
+  atomicWrite(refusalMarkerPath(overlay), JSON.stringify({ generation, pending: true, reason: VERIFICATION_PENDING, attempt }));
+  const marker = readRefusalMarker(overlay);
+  if (marker?.attempt === undefined || marker.attempt !== attempt || marker.generation !== generation) {
+    throw new Error(`Verification marker changed at ${refusalMarkerPath(overlay)}`);
+  }
+  return marker;
+}
+
+export function walVerificationReceipt(marker: WalVerificationMarker, owner: string, directoryToken: string): string {
+  return JSON.stringify([marker.attempt, owner, directoryToken, marker.generation]);
+}
+
+export function checkWalVerificationMarker(overlay: string, marker: WalVerificationMarker): void {
+  const actual = readRefusalMarker(overlay);
+  if (actual?.attempt === undefined || actual.attempt !== marker.attempt ||
+      actual.generation !== marker.generation || actual.identity !== marker.identity) {
+    throw new Error(`Verification marker changed at ${refusalMarkerPath(overlay)}`);
+  }
+}
+
+/** COMMIT has settled this attempt. The next writer can retry a failed cleanup. */
+export function clearCommittedWalVerification(
+  overlay: LockedOverlay, marker: WalVerificationMarker, authenticate: () => void,
+): void {
+  const filename = refusalMarkerPath(overlay.filename);
+  try {
+    authenticate();
+    checkWalVerificationMarker(overlay.filename, marker);
+    fs.unlinkSync(filename);
+    fsyncPath(path.dirname(filename));
+  } catch (error) {
+    const location = path.join(overlay.location.directory, path.basename(filename));
+    console.warn(`Could not clear overlay verification marker ${location}: ${String(error)}`);
+  }
 }
 
 /** Call only when every input check on the current route has passed, including late revalidation. */
@@ -1029,7 +1100,8 @@ export function openSharedIndex(checkout: SharedCheckout): OpenSharedIndex {
 }
 
 function sharedStatus({ store, repository: { repo } }: SharedCheckout): SharedIndex {
-  return { mode: 'shared', repo, store, engine: engineHash, generation: null, differences: null, state: 'base-missing' };
+  return { mode: 'shared', repo, store, engine: engineHash, generation: null, differences: null,
+    publicationRevision: null, state: 'base-missing' };
 }
 
 export function openLockedSharedIndex(
@@ -1080,25 +1152,47 @@ export function openLockedSharedIndex(
         return { status, connection: null };
       }
     }
-    const refusal = marker?.reason ?? saved.get(META.refusal);
+    if (purpose === 'read' && marker && marker.attempt === undefined) {
+      status.state = 'needs-rebase';
+      status.refusal = marker.reason;
+      return { status, connection: null };
+    }
+    const authenticate = (db: SqliteDatabase) => {
+      const reopened = checkOverlayOwner(db, overlay, verifiedOwner, expected);
+      if (!matchesBase(reopened, repo, generation)) {
+        unsafeOverlayDirectory(overlay.location.directory, 'the overlay changed while acquiring the base lease');
+      }
+      return reopened;
+    };
+    connection = DatabaseConnection.openShared(filename, path.join(baseDir, 'codegraph.db'), purpose,
+      purpose === 'read' ? overlay.release : undefined, () => {
+        checkLocalBase(checkout, generation);
+        checkBaseSupplier(checkout, generation, supplier);
+      }, authenticate);
+    if (!matchesBase(metadata(connection.getDb(), 'base'), repo, generation)) {
+      status.state = 'incompatible';
+      return { status, connection: null };
+    }
+    const db = connection.getDb();
+    const overlayRefusal = authenticate(db).get(META.refusal);
+    const publicationRevision = readOverlayPublicationRevision(db);
+    const committedMarker = marker?.attempt !== undefined && marker.generation === generation &&
+      publicationRevision !== null &&
+      db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(SHARED_OVERLAY_WAL_VERIFICATION)?.value ===
+        walVerificationReceipt(marker, verifiedOwner, binding.index.token)
+      ? marker : undefined;
+    const refusal = (committedMarker ? undefined : marker?.reason) ?? overlayRefusal;
     if (purpose === 'read' && refusal !== undefined) {
       status.state = 'needs-rebase';
       status.refusal = refusal;
       return { status, connection: null };
     }
-    connection = DatabaseConnection.openShared(filename, path.join(baseDir, 'codegraph.db'), purpose,
-      purpose === 'read' ? overlay.release : undefined, () => {
-        checkLocalBase(checkout, generation);
-        checkBaseSupplier(checkout, generation, supplier);
-      }, db => {
-        const reopened = checkOverlayOwner(db, overlay, verifiedOwner, expected);
-        if (!matchesBase(reopened, repo, generation) || reopened.get(META.refusal) !== saved.get(META.refusal)) {
-          unsafeOverlayDirectory(overlay.location.directory, 'the overlay changed while acquiring the base lease');
-        }
-      });
-    if (!matchesBase(metadata(connection.getDb(), 'base'), repo, generation)) {
-      status.state = 'incompatible';
-      return { status, connection: null };
+    if (purpose === 'verify' && committedMarker && (overlay.mode === 'wait-exclusive' || overlay.mode === 'try-exclusive')) {
+      withOverlayRegistrationLock(checkout, validate, () => clearCommittedWalVerification(overlay, committedMarker, () => {
+        const current = readOverlayBinding(checkout, overlay);
+        if (current?.id !== verifiedOwner || current.index.token !== binding.index.token) refuseOverlayOwnership(overlay);
+        checkOverlayHandle(db, overlay, expected);
+      }));
     }
     const differences = connection.sharedDifferenceCount;
     if (differences === null) throw new SharedIndexError('incompatible', 'Invalid overlay difference count');
@@ -1110,6 +1204,7 @@ export function openLockedSharedIndex(
     }
     sharedReadPolicies.set(status, { supplier, validate });
     status.differences = differences;
+    status.publicationRevision = publicationRevision;
     if (refusal !== undefined) status.refusal = refusal;
     status.state = 'ready';
     const ready = connection;
