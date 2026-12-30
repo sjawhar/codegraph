@@ -156,6 +156,30 @@ if (sidecarFault) {
     return write(destination, data, options);
   };
 }
+const baseReport = process.env.FIXTURE_BASE_REPORT;
+if (baseReport) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { arm, repoDir, witness } = JSON.parse(baseReport);
+  const write = fs.writeSync;
+  fs.writeSync = (fd, data, offset, length, ...rest) => {
+    if (fd !== 1 || !Buffer.isBuffer(data) || !data.subarray(offset, offset + length).toString().includes('Shared base ')) {
+      return write(fd, data, offset, length, ...rest);
+    }
+    const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
+    if (arm === 'failed write') {
+      fs.writeFileSync(witness, JSON.stringify({ generation, accepted: 0 }));
+      throw Object.assign(new Error('fixture refused the base report write'), { code: 'EIO' });
+    }
+    const accepted = write(fd, data, offset, length, ...rest);
+    if (accepted !== length) throw new Error('fixture requires a complete regular-file write');
+    fs.writeFileSync(witness, JSON.stringify({ generation, accepted }));
+    const withdrawn = path.join(repoDir, 'withdrawn');
+    fs.mkdirSync(withdrawn, { recursive: true });
+    fs.writeFileSync(path.join(withdrawn, generation), '');
+    return accepted;
+  };
+}
 if (process.env.FIXTURE_FLOCK_PATH) {
   const fs = require('node:fs');
   const childProcess = require('node:child_process');
@@ -700,6 +724,42 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(result.stderr).toContain('sourceClone');
     expect(fs.existsSync(store)).toBe(false);
   });
+
+  test.each(['withdrawal after write', 'failed write'])('base build report keeps its delivery outcome after %s', arm => {
+    const f = fixture();
+    const store = path.join(f.consumer, 'build-store');
+    const repoDir = path.join(store, repo);
+    jsonFile(f.shared, { store, repositories: [{ repo, defaultBranch: 'main', sourceClone: f.source }] });
+    const stdout = path.join(f.root, 'report.out');
+    const witness = path.join(f.root, 'report-write.json');
+    const fd = fs.openSync(stdout, 'w');
+    let result: ReturnType<typeof f.run>;
+    try {
+      result = spawnSync(process.execPath, cliArgs(f.preload, ['base', 'build', '--repo', repo]), {
+        cwd: f.source,
+        env: { ...f.env, FIXTURE_BASE_REPORT: JSON.stringify({ arm, repoDir, witness }) },
+        encoding: 'utf8', stdio: ['ignore', fd, 'pipe'], timeout: 40_000,
+      });
+    } finally { fs.closeSync(fd); }
+
+    expect(result.error, result.stderr).toBeUndefined();
+    const { generation, accepted } = JSON.parse(fs.readFileSync(witness, 'utf8'));
+    const output = fs.readFileSync(stdout);
+    const newest = path.join(repoDir, 'newest');
+    expect(output.length).toBe(accepted);
+    expect(fs.existsSync(path.join(repoDir, 'newest.pending'))).toBe(false);
+    if (arm === 'withdrawal after write') {
+      expect(output.toString()).toContain(`Shared base ${generation}`);
+      expect(fs.existsSync(path.join(repoDir, 'withdrawn', generation))).toBe(true);
+      expect(result.status, result.stderr).toBe(0);
+      expect(fs.readFileSync(newest, 'utf8').trim()).toBe(generation);
+    } else {
+      expect(accepted).toBe(0);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('fixture refused the base report write');
+      expect(fs.existsSync(newest)).toBe(false);
+    }
+  }, 60_000);
 
   test('refuses an explicit generation when the checkout is no longer listed', () => {
     const f = fixture();

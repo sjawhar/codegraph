@@ -112,15 +112,12 @@ const MMAP_SIZE_BYTES = 268435456;
  * Apply connection-level PRAGMAs. Shared by `initialize` and `open` so the two
  * paths can't drift.
  *
- * `busy_timeout` is set FIRST, before any pragma that might touch the database
- * file (notably `journal_mode`). If another process holds a write lock at open
- * time, the later pragmas — and the connection's first query — then wait out
- * the lock instead of throwing "database is locked" immediately. See issue #238.
+ * Set `busy_timeout` before any pragma that might touch the database file
+ * (notably `journal_mode`). On guarded connections the Linux provenance
+ * extension sets the same timeout before the file identity query.
  *
- * The 5s window (was 120s) rides out a normal incremental sync; the old
- * 2-minute wait presented as a frozen, hung agent. With WAL, reads never block
- * on a writer, so this timeout only governs cross-process write contention
- * (e.g. the git-hook `codegraph sync` running while the MCP server writes).
+ * The five-second window lets the open wait for transient contention,
+ * including write-ahead log recovery and writes from another process.
  */
 function configureConnection(db: SqliteDatabase, readOnly = false, pageSize?: number): void {
   db.pragma('busy_timeout = 5000');      // MUST be first — see above

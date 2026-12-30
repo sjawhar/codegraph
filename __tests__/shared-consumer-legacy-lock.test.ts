@@ -253,11 +253,13 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
       const exclusiveAfterClose = lockPaths.map(filename => lockProbe(filename, '-x'));
       expect(exclusiveAfterClose).toEqual([0, 0, 0]);
       const afterResume = sqlite.read().slice(beforeResume.length).filter(event => event.connection === connection);
-      expect(afterResume.some(event => event.event === 'prepare' || event.event === 'exec')).toBe(true);
+      const identitySql = 'SELECT codegraph_legacy_file_has_moved() AS moved';
+      expect(afterResume.find(event => event.event === 'prepare' || event.event === 'exec'))
+        .toEqual({ connection, event: 'prepare', sql: identitySql });
       const pausedConnection = beforeResume.filter(event => event.connection === connection);
       if (process.env.CODEGRAPH_R8_RECEIPT) {
         const executed = afterResume.find(event => event.event === 'execute');
-        expect(executed, 'native sqlite3_trace_v2 observer did not see the resumed connection').toBeDefined();
+        expect(executed).toEqual({ connection, event: 'execute', sql: identitySql });
         console.log(JSON.stringify({
           pausedConnection, firstNativeStatementAfterResume: executed, exclusiveWhilePaused, exclusiveAfterClose,
           mainDevice: String(heldMain.dev), mainInode: String(heldMain.ino), walOnlySymbol: symbol,
