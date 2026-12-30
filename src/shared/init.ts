@@ -7,14 +7,14 @@ import { ReferenceResolver } from '../resolution';
 import { makeGitignoreLocalOnly } from '../directory';
 import { attachImmutableBase, initializeMasks } from './attachment';
 import { git, type SharedCheckout } from './config';
-import { atomicWrite, fsyncPath, holdLock, missing, openOwnedDirectory, ownedDirectory, ownedEntry, type HeldFileLock } from './files';
+import { atomicWrite, fileIdentity, fsyncPath, holdLock, missing, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
-import { checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration, checkLocalBase, checkOverlayEntry, checkOverlayOwner, engineHash,
-  generationDirectory, legacyOverlayOwnerForRebuild, lockOverlay, missingBaseState, newOverlayOwner,
+import { checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration, checkLocalBase, checkOverlayEntry, checkOverlayOwner,
+  classifyNewOverlayOwner, engineHash, generationDirectory, legacyOverlayOwnerForRebuild, lockOverlay, missingBaseState, newOverlayOwner,
   newest, openLockedSharedIndex, openSharedIndex, META, overlayFileIdentity, overlayLocation,
   OverlayOwnershipError, overlayOwnerPath, readFailure, readManifest, readOverlayBinding, readOverlayMetadata, readOverlayOwner,
   readOverlayOwnerRecord, readRefusalMarker, refusalMarkerPath, refuseOverlayOwnership, refreshBaseMarks, requireLocalOverlayForRebuild,
-  SharedIndexError, updateOverlayBinding, type LockedOverlay, type OpenSharedIndex, type OverlayOwner } from './store';
+  SharedIndexError, updateOverlayBinding, type LockedOverlay, type OpenSharedIndex, type OverlayOwner, type OverlayOwnerAdmission } from './store';
 import { consumePrepareRegistration, holdPublicationRegistration, readOverlayRegistration, registerOverlay,
   releaseOverlayPublications, releasePublicationRegistration, restoreOverlayRegistration, unregisterOverlay,
   withOverlayRegistrationLock } from './registry';
@@ -26,23 +26,29 @@ export function initShared(checkout: SharedCheckout, options: {
   const local = location.directory;
   const repo = checkout.repository.repo;
   let selected = options.base;
-  // An unusable base must not leave a new index directory in the checkout.
-  if (!fs.existsSync(local)) {
-    if (!location.insideCheckout) throw new SharedIndexError('incompatible', `Overlay directory disappeared at ${local}`);
-    fs.closeSync(openOwnedDirectory(checkout.root));
-    selected ??= newest(checkout.repoDir) ?? undefined;
-    if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
-    const release = lockBase(checkout, selected);
-    try { verifyInputs(checkout, selected); } finally { release(); }
-    ownedDirectory(local);
-  }
-  const locked = lockOverlay(location, 'wait-exclusive', { create: true });
-  if (!locked) throw new SharedIndexError('incompatible', `Could not lock the overlay directory at ${local}`);
-  const overlay = locked.filename;
+  let locked = lockOverlay(location, 'wait-exclusive');
   let releasePrevious: (() => void) | undefined;
-  let checkoutLock: HeldFileLock | undefined;
-  let nextOwner: OverlayOwner | undefined;
+  let admission: OverlayOwnerAdmission | undefined;
   try {
+    if (!locked) {
+      // Classify ownership under the checkout flock before refreshing marks
+      // or creating a directory or lock. Retain that decision through publication.
+      admission = classifyNewOverlayOwner(checkout, location);
+      let { indexIdentity } = admission;
+      if (indexIdentity === undefined) {
+        selected ??= newest(checkout.repoDir) ?? undefined;
+        if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
+        const release = lockBase(checkout, selected);
+        try { verifyInputs(checkout, selected); } finally { release(); }
+        admission.verifyDirectory();
+        const directory = path.join(`/proc/self/fd/${admission.fd}`, path.basename(location.entry));
+        fs.mkdirSync(directory, { mode: 0o700 });
+        indexIdentity = fileIdentity(fs.lstatSync(directory, { bigint: true }));
+      }
+      locked = lockOverlay(location, 'try-exclusive', { create: { fd: admission.fd, indexIdentity } });
+      if (!locked) throw new SharedIndexError('incompatible', `Could not lock the overlay directory at ${local}`);
+    }
+    const overlay = locked.filename;
     const replacing = existsOverlay(overlay);
     const previousOwnerRecord = readOverlayOwnerRecord(overlay);
     const binding = readOverlayBinding(checkout, locked, previousOwnerRecord);
@@ -93,9 +99,10 @@ export function initShared(checkout: SharedCheckout, options: {
     selected ??= newest(checkout.repoDir) ?? undefined;
     if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
     if (!replacing && binding?.update) updateOverlayBinding(checkout, locked, binding.id);
+    let nextOwner: OverlayOwner;
     if (owner === undefined) {
-      checkoutLock = locked.lockCheckoutIdentity();
-      nextOwner = newOverlayOwner(checkout, locked, checkoutLock.fd, legacyOwner);
+      admission ??= classifyNewOverlayOwner(checkout, location, locked);
+      nextOwner = newOverlayOwner(checkout, locked, admission, legacyOwner);
     } else {
       nextOwner = { id: owner };
     }
@@ -113,9 +120,7 @@ export function initShared(checkout: SharedCheckout, options: {
     return selected;
   } finally {
     try { releasePrevious?.(); } finally {
-      try { nextOwner?.release?.(); } finally {
-        try { checkoutLock?.(); } finally { locked.release(); }
-      }
+      try { admission?.release(); } finally { locked?.release(); }
     }
   }
 }

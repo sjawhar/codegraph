@@ -803,21 +803,54 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(JSON.parse(secondary.stdout).state).toBe('ready');
   }, 60_000);
 
-  test.skipIf(process.getuid?.() === 0)('refuses a second index while the original index is inaccessible', () => {
+  test.skipIf(process.getuid?.() === 0).each(['missing', 'empty'])('refuses a second index while the original index is inaccessible (alternate=%s)', async alternateState => {
     const f = fixture();
-    prepared(f);
+    const { repoDir, store, generations: [generation] } = prepared(f);
     f.success(['init', '--yes']);
     const token = path.join(f.source, '.codegraph-directory-id');
     const checkoutToken = fs.readFileSync(token);
     const owner = path.join(f.index, '.shared-overlay-owner');
     const mode = fs.statSync(f.index).mode & 0o777;
     const alternate = { CODEGRAPH_DIR: '.codegraph-alt' };
-    const init = (() => {
+    const alternatePath = path.join(f.source, alternate.CODEGRAPH_DIR);
+    const existing = alternateState === 'empty';
+    if (existing) fs.mkdirSync(alternatePath);
+    fs.writeFileSync(path.join(repoDir, 'bases', generation!, 'source-bucket'), 'test-fallback');
+    const marksWrite = path.join(store, 'forbidden-marks-write');
+    const watched = [f.source, ...(existing ? [alternatePath] : []), store];
+    const events: string[] = [];
+    // Receive a creation and a removal on each watch. Repeating this after
+    // init also drains events queued by the child before it exited.
+    const sentinel = 'watch-sentinel';
+    const drain = async () => {
+      for (const directory of watched) {
+        const filename = path.join(directory, sentinel);
+        const rename = `rename ${path.relative(f.root, filename)}`;
+        const count = () => events.filter(event => event === rename).length;
+        const before = count();
+        fs.writeFileSync(filename, '');
+        await expect.poll(count).toBe(before + 1);
+        fs.unlinkSync(filename);
+        await expect.poll(count).toBe(before + 2);
+      }
+    };
+    const init = await (async () => {
+      const watchers: fs.FSWatcher[] = [];
       fs.chmodSync(f.index, 0o000);
       try {
+        for (const directory of watched) {
+          watchers.push(fs.watch(directory, (event, name) => {
+            events.push(`${event} ${path.relative(f.root, path.join(directory, name ?? ''))}`);
+          }));
+        }
+        await drain();
         expect(() => fs.lstatSync(owner)).toThrow(expect.objectContaining({ code: 'EACCES' }));
-        return f.run(['init', '--yes'], alternate);
+        events.length = 0;
+        const result = f.run(['init', '--yes'], { ...alternate, FIXTURE_WITHDRAW: marksWrite });
+        await drain();
+        return result;
       } finally {
+        for (const watcher of watchers) watcher.close();
         fs.chmodSync(f.index, mode);
       }
     })();
@@ -834,6 +867,32 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(init.stderr).toContain(f.index);
     expect(init.stderr).toContain('checkout ownership is unknown');
     expect(original.stdout).toContain('sharedConsumerFixture');
+    expect.soft(events.filter(event => !event.endsWith(`/${sentinel}`)), 'writes observed before ownership refusal').toEqual([]);
+    expect(fs.existsSync(marksWrite)).toBe(false);
+    expect(fs.existsSync(alternatePath)).toBe(existing);
+    if (existing) expect(fs.readdirSync(alternatePath)).toEqual([]);
+  }, 60_000);
+
+  test.skipIf(process.getuid?.() === 0)('keeps a readable sibling owner after an earlier inaccessible sibling', () => {
+    const f = fixture();
+    prepared(f);
+    const candidates = ['.codegraph-one', '.codegraph-two'];
+    const alternate = '.codegraph-alt';
+    for (const directory of [...candidates, alternate]) fs.mkdirSync(path.join(f.source, directory));
+    const [blocked, original] = fs.readdirSync(f.source).filter(name => candidates.includes(name));
+    f.success(['init', '--yes'], { CODEGRAPH_DIR: original });
+    expect(fs.readdirSync(f.source).filter(name => candidates.includes(name))).toEqual([blocked, original]);
+    const unreadable = path.join(f.source, blocked!);
+    const token = path.join(f.source, '.codegraph-directory-id');
+    const before = fs.readFileSync(token);
+    fs.chmodSync(unreadable, 0o000);
+    try {
+      expect(() => fs.lstatSync(path.join(unreadable, '.shared-overlay-owner'))).toThrow(expect.objectContaining({ code: 'EACCES' }));
+      f.success(['init', '--yes'], { CODEGRAPH_DIR: alternate });
+      expect(fs.readFileSync(token)).toEqual(before);
+    } finally {
+      fs.chmodSync(unreadable, 0o755);
+    }
   }, 60_000);
 
   test.each([
