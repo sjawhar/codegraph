@@ -11,9 +11,10 @@ import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { reportVerificationWindow, startSharedPhase } from './phases';
 import { replayOverlay, verifyReplayWitnesses } from './replay';
-import { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
+import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
+import { dependencyReceipt } from './resolution-dependencies';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
 import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
   overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
@@ -191,6 +192,19 @@ function verifyPublicationInputs(
   }
 }
 
+function hasCurrentDependencyOrder(db: SqliteDatabase, paths: readonly string[]): boolean {
+  try {
+    if (dependencyReceipt(db, 'main') !== 'sealed') return false;
+    return db.prepare(`SELECT 1 FROM main.${DEPENDENCY_COVERAGE}
+      WHERE version = 1 AND source_order = ? AND edge_closure = 1`)
+      .get(dependencySourceOrder(paths)) !== undefined &&
+      db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) === undefined;
+  } catch {
+    // Older or damaged overlays must take the existing replay and recovery path.
+    return false;
+  }
+}
+
 async function publishOverlay(
   checkout: SharedCheckout, overlay: string, base: string, prepared: PreparedOverlay,
   prior?: PriorOverlay,
@@ -210,6 +224,21 @@ async function publishOverlay(
     nodesVisited: receipt.discovery?.nodesVisited ?? 0,
     priorRowsRead: receipt.discovery?.priorRowsRead ?? 0,
   });
+  const priorWitnesses = receipt && (donor ? readReplayInputWitnesses(donor) : []);
+  const inherited = priorWitnesses && [...manifest.resolutionInputs, ...priorWitnesses];
+  const fallback = sparsePublicationFallback ?? (inherited === undefined ? 'missing-replay-input-witnesses'
+    : inherited && !inherited.every(witness => replayInput(checkout.root, witness))
+      ? 'changed-inherited-resolver-input' : undefined);
+  // The base-relative delta stays nonempty after publishing an edit. Skip
+  // replay only when the prior receipt proves the checkout is already current.
+  if (receipt && donor && receipt.discovery?.paths.length === 0 && fallback === undefined &&
+      inherited && hasCurrentDependencyOrder(donor, delta.snapshot.sourcePaths)) {
+    verifyPublicationInputs(checkout.root, delta, delta.snapshot.sourcePaths);
+    verifyReplayWitnesses(checkout.root, inherited);
+    reportVerificationWindow('initial-verification', null, 'end');
+    endVerification(overlay);
+    return;
+  }
   const local = path.dirname(overlay);
   const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
   let publication: PatchPublication | undefined;
@@ -222,11 +251,6 @@ async function publishOverlay(
     let differences = prepared.differences;
     if (receipt) {
       const added = new Set(delta.added);
-      const priorWitnesses = donor ? readReplayInputWitnesses(donor) : [];
-      const inherited = priorWitnesses && [...manifest.resolutionInputs, ...priorWitnesses];
-      const fallback = sparsePublicationFallback ?? (inherited === undefined
-        ? 'missing-replay-input-witnesses'
-        : inherited.every(witness => replayInput(checkout.root, witness)) ? undefined : 'changed-inherited-resolver-input');
       const result = await replayOverlay({
         checkoutRoot: checkout.root, baseDbPath: base, added: delta.added, changed: delta.changed,
         deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
