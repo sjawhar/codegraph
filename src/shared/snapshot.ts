@@ -1,7 +1,8 @@
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { scanDirectory } from '../extraction';
+import { gitDirectoryWarnings, sameGitListingWithoutDirectories, scanDirectory } from '../extraction';
 import { isCodeGraphDataDir } from '../directory';
 import { git } from './config';
 import { missing } from './files';
@@ -10,6 +11,9 @@ import { SharedIndexError } from './store';
 export type InputFile = [path: string, digest: string];
 
 export function firstDifferentInput(base: readonly InputFile[], checkout: readonly InputFile[]): string | undefined {
+  if (!base.length && !checkout.length) {
+    throw new SharedIndexError('incompatible', 'Cannot compare empty extraction input lists');
+  }
   for (let i = 0; i < Math.max(base.length, checkout.length); i++) {
     const before = base[i];
     const after = checkout[i];
@@ -25,6 +29,27 @@ export interface Snapshot {
   inputs: InputFile[];
   blobs: Map<string, string>;
   paths: string[];
+}
+
+function untrackedInputs(root: string): string[] {
+  // Git may return a partial listing with exit zero. Source exclusions do not
+  // apply here because even files skipped by the index can affect extraction.
+  const args = ['--no-optional-locks', '-C', root, 'ls-files', '--others', '--exclude-standard', '-z'];
+  const options: SpawnSyncOptionsWithStringEncoding = {
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true, env: { ...process.env, LC_ALL: 'C' },
+  };
+  const listing = spawnSync('git', args, options);
+  if (!listing.error && listing.status === 0) {
+    if (!listing.stderr) return listing.stdout.split('\0');
+    const directories = gitDirectoryWarnings(root, listing.stderr);
+    if (directories?.every(({ relative }) => relative.split('/').some(isCodeGraphDataDir)) &&
+        sameGitListingWithoutDirectories(args, options, directories.map(({ gitPath }) => gitPath), listing.stdout)) {
+      return listing.stdout.split('\0');
+    }
+  }
+  const detail = listing.error?.message || listing.stderr?.trim() || `Git exit ${listing.status}`;
+  throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs: ${detail}`);
 }
 
 // Unindexed Git inputs can change framework detection or resolution (e.g.
@@ -49,10 +74,14 @@ export function snapshot(root: string): Snapshot {
       blobs.set(file, oid);
     }
   }
-  for (const file of git(root, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0')) {
+  for (const file of untrackedInputs(root)) {
     if (file && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
   }
-  const scope = new Set(scanDirectory(root));
+  let unreadable: string | undefined;
+  const scope = new Set(scanDirectory(root, undefined, (file) => { unreadable ??= file; }));
+  if (unreadable !== undefined) {
+    throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs: ${unreadable}`);
+  }
   for (const file of scope) if (!entries.has(file)) entries.set(file, 'file');
 
   const buffer = Buffer.allocUnsafe(128 * 1024);

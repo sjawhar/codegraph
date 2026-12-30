@@ -7,6 +7,10 @@ export function missing(error: unknown): boolean {
   return error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT';
 }
 
+export function fileIdentity(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}`;
+}
+
 export function ownedEntry(filename: string, directory = false): fs.Stats {
   const info = fs.lstatSync(filename);
   if (!(directory ? info.isDirectory() : info.isFile() && info.nlink === 1) ||
@@ -35,20 +39,25 @@ export function openOwnedDirectory(directory: string): number {
   }
 }
 
+export interface HeldFileLock {
+  (): void;
+  revalidate: () => void;
+}
+
 export function holdLock(
   filename: string,
   mode: 'shared' | 'exclusive' | 'wait-exclusive' | 'try-exclusive',
   options: { legacy?: boolean; directory?: boolean; existing?: boolean; verifyEntry?: boolean } = {},
-): () => void {
+): HeldFileLock {
   const access = mode === 'shared' || options.directory ? fs.constants.O_RDONLY :
     fs.constants.O_RDWR | (options.existing ? 0 : fs.constants.O_CREAT);
   // A FIFO at a lock path must not block before fstat can reject it.
   const kind = options.directory ? fs.constants.O_DIRECTORY : fs.constants.O_NONBLOCK;
   const fd = fs.openSync(filename, fs.constants.O_NOFOLLOW | access | kind, 0o600);
   try {
-    const info = fs.fstatSync(fd);
+    const info = fs.fstatSync(fd, { bigint: true });
     const unsafeFile = !info.isFile() || (!options.legacy &&
-      (info.nlink !== 1 || (process.getuid && info.uid !== process.getuid())));
+      (info.nlink !== 1n || (process.getuid && info.uid !== BigInt(process.getuid()))));
     if (options.directory ? !info.isDirectory() : unsafeFile) {
       throw new Error(`Unsafe ${options.legacy ? 'legacy' : 'shared'} index lock: ${filename}`);
     }
@@ -66,18 +75,19 @@ export function holdLock(
       throw new Error(`${indexes} require the flock command`, { cause: lock.error });
     }
     if (lock.status !== 0) throw new Error(`Could not lock ${filename}: ${lock.stderr?.toString().trim() || 'another command holds the lock'}`);
-    if (options.verifyEntry) {
-      const held = fs.fstatSync(fd, { bigint: true });
+    const revalidate = (): void => {
       const entry = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
-      if (held.dev !== entry?.dev || held.ino !== entry.ino || !entry.isFile() || entry.nlink !== 1n) {
-        throw new Error(`Unsafe shared index lock: ${filename} changed while acquiring the lock`);
+      if (!entry || fileIdentity(info) !== fileIdentity(entry) ||
+          (options.directory ? !entry.isDirectory() : !entry.isFile() || (!options.legacy && entry.nlink !== 1n))) {
+        throw new Error(`Unsafe ${options.legacy ? 'legacy' : 'shared'} index lock: ${filename} changed while held`);
       }
-    }
+    };
+    if (options.legacy || options.verifyEntry) revalidate();
+    return Object.assign(() => fs.closeSync(fd), { revalidate });
   } catch (error) {
     fs.closeSync(fd);
     throw error;
   }
-  return () => fs.closeSync(fd);
 }
 
 export function fsyncPath(filename: string): void {

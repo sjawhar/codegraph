@@ -12,9 +12,10 @@
 
 import { pathToFileURL } from 'node:url';
 import { loadNodeSqlite } from './node-sqlite';
-import { hasLegacyFileExtension, loadAnchoredOverlayVfs, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
+import { hasLegacyFileExtension, legacyDatabaseUri, loadFtsScorer, loadLegacyFileExtension } from './fts-scorer';
 import { toDatabaseOpenError } from './open-error';
 import { toWslSharedIndexError } from './wsl-shared-index';
+import { acquireLegacyDatabaseLease, type LegacyDatabaseLease } from '../directory';
 
 export interface SqliteStatement {
   run(...params: any[]): { changes: number; lastInsertRowid: number | bigint };
@@ -73,6 +74,7 @@ interface DatabaseOptions {
   requireSealedOverlay?: boolean;
   mustExist?: boolean;
   immutable?: boolean;
+  legacyLease?: LegacyDatabaseLease;
 }
 
 /**
@@ -88,25 +90,38 @@ class NodeSqliteAdapter implements SqliteDatabase {
   private _db: any;
   private _txDepth = 0;
   private readonly _dbPath: string;
+  private releaseLegacySidecar?: () => void;
   readonly hasMovedFromPath?: () => boolean;
 
   constructor(dbPath: string, opts?: DatabaseOptions) {
-    const { DatabaseSync } = loadNodeSqlite();
-    const checkLegacyFile = opts?.verifyLegacyFile && hasLegacyFileExtension();
-    if (opts?.requireSealedOverlay && !checkLegacyFile) throw new Error('Cannot verify the sealed overlay database');
     this._dbPath = dbPath;
-    const anchored = /^\/proc\/self\/fd\/\d+\//.test(dbPath);
-    if (anchored) loadAnchoredOverlayVfs();
-    const uri = opts?.mustExist || opts?.immutable || anchored ? pathToFileURL(dbPath) : undefined;
-    if (opts?.immutable) uri?.searchParams.set('immutable', '1');
-    if (opts?.readOnly) uri?.searchParams.set('mode', 'ro');
-    else if (opts?.mustExist) uri?.searchParams.set('mode', 'rw');
-    if (anchored) uri?.searchParams.set('vfs', 'codegraph-anchored-overlay');
-    this._db = new DatabaseSync(uri?.href ?? dbPath, {
-      readOnly: opts?.readOnly ?? false,
-      allowExtension: Boolean(opts?.trustedFtsScorer || checkLegacyFile),
-    });
+    const owned = opts?.legacyLease ? undefined : acquireLegacyDatabaseLease(dbPath, !opts?.readOnly);
+    const lease = opts?.legacyLease ?? owned;
+    this.releaseLegacySidecar = owned?.release;
     try {
+      const anchored = /^\/proc\/self\/fd\/\d+\//.test(dbPath);
+      const hasExtension = hasLegacyFileExtension();
+      if (lease && !hasExtension) {
+        throw new Error(`Cannot verify the SQLite retirement lock for ${dbPath}. Use the bundled Linux CodeGraph release.`);
+      }
+      if (anchored && !hasExtension) throw new Error('Cannot anchor SQLite to the locked overlay directory');
+      const checkLegacyFile = Boolean(lease || opts?.verifyLegacyFile) && hasExtension;
+      if (opts?.requireSealedOverlay && !checkLegacyFile) throw new Error('Cannot verify the sealed overlay database');
+      const { DatabaseSync } = loadNodeSqlite();
+      lease?.revalidate();
+      const uri = opts?.mustExist || opts?.immutable || anchored ? pathToFileURL(dbPath) : undefined;
+      if (opts?.immutable) uri?.searchParams.set('immutable', '1');
+      if (opts?.readOnly) uri?.searchParams.set('mode', 'ro');
+      else if (opts?.mustExist) uri?.searchParams.set('mode', 'rw');
+      if (anchored) uri?.searchParams.set('vfs', 'codegraph-guarded');
+      const filename = lease
+        ? legacyDatabaseUri(lease.filename, lease.identity, opts?.readOnly, opts?.immutable)
+        : uri?.href ?? dbPath;
+      this._db = new DatabaseSync(filename, {
+        readOnly: opts?.readOnly ?? false,
+        allowExtension: Boolean(opts?.trustedFtsScorer || checkLegacyFile),
+      });
+      lease?.revalidate();
       if (checkLegacyFile) {
         loadLegacyFileExtension(this._db, opts?.requireSealedOverlay);
         const check = this.prepare('SELECT codegraph_legacy_file_has_moved() AS moved');
@@ -118,7 +133,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
         else this._db.enableLoadExtension(false);
       }
     } catch (error) {
-      this._db.close();
+      this.close();
       throw error;
     }
   }
@@ -250,7 +265,10 @@ class NodeSqliteAdapter implements SqliteDatabase {
   close(): void {
     // node:sqlite's DatabaseSync.close() throws if already closed; make it
     // idempotent to match better-sqlite3 (callers may close more than once).
-    if (this._db.isOpen) this._db.close();
+    if (this._db?.isOpen) this._db.close();
+    const release = this.releaseLegacySidecar;
+    this.releaseLegacySidecar = undefined;
+    release?.();
   }
 }
 

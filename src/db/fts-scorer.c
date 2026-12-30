@@ -8,7 +8,11 @@
 #if defined(__linux__)
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -283,16 +287,18 @@ int sqlite3_codegraph_sealed_overlay_init(sqlite3 *db, char **error, const sqlit
   return sqlite3_codegraph_provenance_init(db, error, api);
 }
 
-static sqlite3_vfs anchored_overlay_vfs;
-static sqlite3_vfs *overlay_unix_vfs;
+static sqlite3_vfs guarded_vfs;
+static sqlite3_vfs checked_default_vfs;
+static sqlite3_vfs *unix_vfs;
+static const sqlite3_api_routines *guarded_api;
+static const char descriptor_prefix[] = "/proc/self/fd/";
 
 static int anchored_overlay_path(sqlite3_vfs *vfs, const char *filename, int length, char *result) {
   (void)vfs;
-  static const char prefix[] = "/proc/self/fd/";
-  if (strncmp(filename, prefix, sizeof(prefix) - 1) != 0) {
-    return overlay_unix_vfs->xFullPathname(overlay_unix_vfs, filename, length, result);
+  if (strncmp(filename, descriptor_prefix, sizeof(descriptor_prefix) - 1) != 0) {
+    return unix_vfs->xFullPathname(unix_vfs, filename, length, result);
   }
-  const char *descriptor = filename + sizeof(prefix) - 1;
+  const char *descriptor = filename + sizeof(descriptor_prefix) - 1;
   const char *relative = descriptor + strspn(descriptor, "0123456789");
   const size_t bytes = strlen(filename) + 1;
   if (relative == descriptor || relative[0] != '/' || relative[1] == '\0' ||
@@ -304,25 +310,120 @@ static int anchored_overlay_path(sqlite3_vfs *vfs, const char *filename, int len
   return SQLITE_OK;
 }
 
+static int (*sqlite_fstat)(int, struct stat *);
+static __thread int *observed_fd;
+
+static int observe_fstat(int fd, struct stat *info) {
+  const int rc = sqlite_fstat(fd, info);
+  if (rc == 0 && observed_fd) *observed_fd = *observed_fd == -1 ? fd : -2;
+  return rc;
+}
+
+static int is_legacy_path(const char *name) {
+  if (!name) return 0;
+  const char *leaf = strrchr(name, '/');
+  if (!leaf || strcmp(leaf + 1, "codegraph.db") != 0) return 0;
+  const char *directory = leaf;
+  while (directory > name && directory[-1] != '/') --directory;
+  const size_t length = (size_t)(leaf - directory);
+  if (length >= 10 && memcmp(directory, ".codegraph", 10) == 0 &&
+      (length == 10 || directory[10] == '-')) return 1;
+  const char *override = getenv("CODEGRAPH_DIR");
+  if (!override) return 0;
+  override += strspn(override, " \t\r\n");
+  size_t override_length = strlen(override);
+  while (override_length && strchr(" \t\r\n", override[override_length - 1])) --override_length;
+  return length == override_length && memcmp(directory, override, length) == 0;
+}
+
+static int matches_locked_entry(sqlite3_filename filename, int fd) {
+  struct stat held, entry;
+  if (sqlite_fstat(fd, &held) != 0 || !S_ISREG(held.st_mode) ||
+      lstat(filename, &entry) != 0 || held.st_dev != entry.st_dev || held.st_ino != entry.st_ino) return 0;
+  const char *expected = guarded_api->uri_parameter(filename, "codegraph_inode");
+  if (!expected) return 1;
+  char actual[2 * 3 * sizeof(uintmax_t) + 2];
+  snprintf(actual, sizeof(actual), "%" PRIuMAX ":%" PRIuMAX,
+           (uintmax_t)held.st_dev, (uintmax_t)held.st_ino);
+  return strcmp(expected, actual) == 0;
+}
+
+static int guarded_open(sqlite3_vfs *vfs, sqlite3_filename filename, sqlite3_file *file,
+                        int flags, int *out_flags) {
+  const int main_db = flags & SQLITE_OPEN_MAIN_DB;
+  const int legacy_db = main_db && vfs == &guarded_vfs &&
+    guarded_api->uri_boolean(filename, "codegraph_retirement", 0);
+  if (main_db && !legacy_db && is_legacy_path(filename)) {
+    fprintf(stderr, "CodeGraph: legacy SQLite open omitted the retirement VFS: %s\n", filename);
+    return SQLITE_CANTOPEN;
+  }
+  const int rc = unix_vfs->xOpen(unix_vfs, filename, file, flags, out_flags);
+  if (rc != SQLITE_OK || !legacy_db) return rc;
+
+  // The POSIX Unix VFS's file-size method stats precisely this SQLite file's
+  // descriptor. Observe that call before the pager reads the database header.
+  // This handles recycled descriptors without opening or closing another fd.
+  int fd = -1;
+  sqlite3_int64 ignored;
+  observed_fd = &fd;
+  const int sized = file->pMethods->xFileSize(file, &ignored);
+  observed_fd = NULL;
+  if (sized == SQLITE_OK && fd >= 0 && matches_locked_entry(filename, fd) &&
+      flock(fd, LOCK_SH | LOCK_NB) == 0 && matches_locked_entry(filename, fd)) return SQLITE_OK;
+
+  file->pMethods->xClose(file);
+  file->pMethods = NULL;
+  return SQLITE_CANTOPEN;
+}
+
+static int checked_full_path(sqlite3_vfs *vfs, const char *filename, int length, char *result) {
+  if (vfs == &guarded_vfs) return anchored_overlay_path(vfs, filename, length, result);
+  // Refuse the lexical legacy path even if its symlink target has a different name.
+  if (is_legacy_path(filename)) {
+    fprintf(stderr, "CodeGraph: legacy SQLite open omitted the retirement VFS: %s\n", filename);
+    return SQLITE_CANTOPEN;
+  }
+  if (strncmp(filename, descriptor_prefix, sizeof(descriptor_prefix) - 1) == 0) {
+    fprintf(stderr, "CodeGraph: SQLite open of a held path omitted the anchored VFS: %s\n", filename);
+    return SQLITE_CANTOPEN;
+  }
+  return unix_vfs->xFullPathname(unix_vfs, filename, length, result);
+}
+
 __attribute__((visibility("default")))
-int sqlite3_codegraph_anchored_overlay_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
+int sqlite3_codegraph_guarded_vfs_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
   (void)db;
   (void)error;
   sqlite3_api = api;
   sqlite3_mutex *mutex = sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
   sqlite3_mutex_enter(mutex);
   int rc = SQLITE_OK;
-  if (!sqlite3_vfs_find("codegraph-anchored-overlay")) {
-    overlay_unix_vfs = sqlite3_vfs_find("unix");
-    if (!overlay_unix_vfs) {
+  if (!sqlite3_vfs_find("codegraph-guarded")) {
+    sqlite3_vfs *parent = sqlite3_vfs_find("unix");
+    if (!parent || !parent->xGetSystemCall || !parent->xSetSystemCall) {
       rc = SQLITE_ERROR;
     } else {
-      anchored_overlay_vfs = *overlay_unix_vfs;
-      anchored_overlay_vfs.pNext = NULL;
-      anchored_overlay_vfs.zName = "codegraph-anchored-overlay";
-      anchored_overlay_vfs.xFullPathname = anchored_overlay_path;
-      rc = sqlite3_vfs_register(&anchored_overlay_vfs, 0);
-      if (rc == SQLITE_OK) rc = SQLITE_OK_LOAD_PERMANENTLY;
+      sqlite_fstat = (int (*)(int, struct stat *))parent->xGetSystemCall(parent, "fstat");
+      rc = sqlite_fstat ? parent->xSetSystemCall(parent, "fstat", (sqlite3_syscall_ptr)observe_fstat) : SQLITE_ERROR;
+      if (rc == SQLITE_OK) {
+        unix_vfs = parent;
+        guarded_api = api;
+        guarded_vfs = *parent;
+        guarded_vfs.pNext = NULL;
+        guarded_vfs.zName = "codegraph-guarded";
+        guarded_vfs.xOpen = guarded_open;
+        guarded_vfs.xFullPathname = checked_full_path;
+        checked_default_vfs = guarded_vfs;
+        checked_default_vfs.zName = "codegraph-checked-unix";
+        rc = sqlite3_vfs_register(&guarded_vfs, 0);
+        if (rc == SQLITE_OK) rc = sqlite3_vfs_register(&checked_default_vfs, 1);
+        if (rc == SQLITE_OK) {
+          rc = SQLITE_OK_LOAD_PERMANENTLY;
+        } else {
+          sqlite3_vfs_unregister(&guarded_vfs);
+          parent->xSetSystemCall(parent, "fstat", (sqlite3_syscall_ptr)sqlite_fstat);
+        }
+      }
     }
   }
   sqlite3_mutex_leave(mutex);

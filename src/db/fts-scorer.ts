@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { loadNodeSqlite } from './node-sqlite';
+import { pathToFileURL } from 'node:url';
+import { loadNodeSqlite, type NodeSqliteModule } from './node-sqlite';
 
 interface ExtensionConnection {
   enableLoadExtension(allow: boolean): void;
@@ -18,24 +19,36 @@ export function loadFtsScorer(db: ExtensionConnection): void {
   }
 }
 
-const linuxExtensionPath = join(__dirname, 'codegraph-fts-scorer.so');
+const bundledExtension = join(__dirname, 'codegraph-fts-scorer.so');
+// Source-based tests use the extension built alongside the CLI.
+const linuxExtensionPath = existsSync(bundledExtension) ? bundledExtension :
+  join(__dirname, '../../dist/db/codegraph-fts-scorer.so');
 
-export function hasLegacyFileExtension(): boolean {
-  return process.platform === 'linux' && existsSync(linuxExtensionPath);
-}
+let guardedVfsLoaded = false;
 
-let anchoredOverlayVfsLoaded = false;
-
-export function loadAnchoredOverlayVfs(): void {
-  if (anchoredOverlayVfsLoaded) return;
-  const { DatabaseSync } = loadNodeSqlite();
+export function loadGuardedVfs(DatabaseSync: NodeSqliteModule['DatabaseSync']): void {
+  if (guardedVfsLoaded || !hasLegacyFileExtension()) return;
   const bootstrap = new DatabaseSync(':memory:', { allowExtension: true });
   try {
-    bootstrap.loadExtension(linuxExtensionPath, 'sqlite3_codegraph_anchored_overlay_init');
-    anchoredOverlayVfsLoaded = true;
+    bootstrap.loadExtension(linuxExtensionPath, 'sqlite3_codegraph_guarded_vfs_init');
+    guardedVfsLoaded = true;
   } finally {
     bootstrap.close();
   }
+}
+
+export function legacyDatabaseUri(filename: string, identity: string | undefined, readOnly = false, immutable = false): string {
+  const uri = pathToFileURL(filename);
+  uri.searchParams.set('vfs', 'codegraph-guarded');
+  uri.searchParams.set('codegraph_retirement', '1');
+  uri.searchParams.set('mode', readOnly ? 'ro' : identity ? 'rw' : 'rwc');
+  if (identity !== undefined) uri.searchParams.set('codegraph_inode', identity);
+  if (immutable) uri.searchParams.set('immutable', '1');
+  return uri.href;
+}
+
+export function hasLegacyFileExtension(): boolean {
+  return process.platform === 'linux' && existsSync(linuxExtensionPath);
 }
 
 export function loadLegacyFileExtension(db: ExtensionConnection, requireSealedOverlay = false): void {

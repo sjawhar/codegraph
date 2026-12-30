@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CodeGraph } from '../src';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
-import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp } from '../src/file-limits';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
 import { verifyOverlayContent } from '../src/shared/content-check';
@@ -165,6 +165,65 @@ describe.runIf(process.platform === 'linux')('shared overlay content verificatio
     } finally {
       fs.chmodSync(file, mode);
       fs.writeFileSync(file, source);
+    }
+  });
+
+  it('reports UNKNOWN when no indexed or checkout files can be read', async () => {
+    expect(process.getuid!()).not.toBe(0);
+    const checkout = path.join(temp, 'empty-census');
+    const hidden = path.join(checkout, 'hidden');
+    fs.mkdirSync(hidden, { recursive: true });
+    fs.writeFileSync(path.join(hidden, 'source.ts'), source);
+    const empty = await CodeGraph.init(checkout);
+    fs.chmodSync(hidden, 0o000);
+    try {
+      expect(() => fs.readdirSync(hidden)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+      expect(empty.getFiles()).toEqual([]);
+      expect(verifyOverlayContent(empty)).toEqual({ contentCheck: 'unknown', mismatched: [], unreadable: ['hidden'] });
+      expect(verifyOverlayContent(graph)).toEqual(match);
+    } finally {
+      empty.close();
+      fs.chmodSync(hidden, 0o700);
+    }
+  });
+
+  it('reports UNKNOWN when Git skips an unreadable directory beside matched files', () => {
+    expect(process.getuid!()).not.toBe(0);
+    const hidden = path.join(root, 'hidden');
+    const hiddenFile = path.join(hidden, 'source.ts');
+    fs.mkdirSync(hidden);
+    fs.writeFileSync(hiddenFile, source);
+    fs.chmodSync(hidden, 0o000);
+    try {
+      expect(() => fs.readdirSync(hidden)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+      expect(verifyOverlayContent(graph)).toEqual({ contentCheck: 'unknown', mismatched: [], unreadable: ['hidden'] });
+      const indexed = path.join(root, 'app.ts');
+      const { mode } = fs.statSync(indexed);
+      fs.chmodSync(indexed, 0o000);
+      try {
+        expect(() => fs.readFileSync(indexed)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+        expect(verifyOverlayContent(graph)).toEqual({
+          contentCheck: 'mismatch', mismatched: [], unreadable: ['app.ts', 'hidden'],
+        });
+      } finally {
+        fs.chmodSync(indexed, mode);
+      }
+      fs.chmodSync(hidden, 0o700);
+      expect(verifyOverlayContent(graph)).toEqual({ contentCheck: 'mismatch', mismatched: ['hidden/source.ts'], unreadable: [] });
+    } finally {
+      fs.chmodSync(hidden, 0o700);
+      fs.rmSync(hidden, { recursive: true });
+    }
+    expect(verifyOverlayContent(graph)).toEqual(match);
+  });
+
+  it('reports an oversized file replaced by its former stamp text', () => {
+    const file = path.join(root, 'huge.ts');
+    fs.writeFileSync(file, oversizeStamp(oversize));
+    try {
+      expect(verifyOverlayContent(graph)).toEqual({ contentCheck: 'mismatch', mismatched: ['huge.ts'], unreadable: [] });
+    } finally {
+      fs.truncateSync(file, oversize);
     }
   });
 

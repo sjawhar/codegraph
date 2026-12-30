@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_pr
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { CodeGraph, DatabaseConnection } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
@@ -74,8 +75,16 @@ function lockProbe(lock: string, mode: '-s' | '-x'): number | null {
   return result.status;
 }
 
+// Model an independent pre-fork SQLite client, leaving first sidecar creation
+// and the new reader's inode lease to the CLI under test.
+function independentSqlitePath(dbPath: string): string {
+  const uri = pathToFileURL(dbPath);
+  uri.searchParams.set('vfs', 'unix');
+  return uri.href;
+}
+
 function openWalWriter(dbPath: string) {
-  const { db } = createDatabase(dbPath);
+  const { db } = createDatabase(independentSqlitePath(dbPath));
   db.exec('PRAGMA wal_autocheckpoint = 0');
   db.prepare(`INSERT INTO nodes
     (id, kind, name, qualified_name, file_path, language, start_line, end_line,
@@ -201,7 +210,7 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     expect(lockProbe(lock, '-x')).toBe(0);
   });
 
-  test.each(['probe', 'open'] as const)('a waiting %s rechecks the index after exclusive deletion', async operation => {
+  test.each(['probe', 'open'] as const)('a waiting %s treats post-lock disappearance as unknown', async operation => {
     const fixture = checkout();
     const { root, dbPath, lock } = fixture;
     const read = operation === 'probe'
@@ -223,10 +232,15 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
       const { code, stdout, stderr } = await reader.done;
       if (operation === 'probe') {
         expect(code, stderr).toBe(0);
-        expect(stdout.trim()).toBe('false');
+        // Discovery keeps an unknown database as a candidate.
+        expect(stdout.trim()).toBe('true');
+        const absent = await spawnNode(root, fixture.env, ['-e', read, command]).done;
+        expect(absent.code, absent.stderr).toBe(0);
+        expect(absent.stdout.trim()).toBe('false');
       } else {
         expect(code, stdout + stderr).toBe(1);
-        expect(stderr).toContain('base-missing');
+        expect(stderr).toContain('disappeared while acquiring the retirement lock');
+        expect(JSON.parse(fs.readFileSync(fixture.env.CODEGRAPH_SHARED_CONFIG!, 'utf8')).listRevision).toBe(1);
         expect(fs.existsSync(dbPath)).toBe(false);
       }
     } finally {
@@ -235,7 +249,7 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     }
   });
 
-  test('content verification reports mismatch for an unlisted checkout under the retirement lock', async () => {
+  test('content verification stays UNKNOWN for an unlisted checkout under the retirement lock', async () => {
     const fixture = checkout();
     const { root, store, dbPath, lock } = fixture;
     const env = stubSources(fixture);
@@ -246,7 +260,7 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
       expect(code, stdout + stderr).toBe(0);
       expect(JSON.parse(stdout)).toMatchObject({
         indexPath: path.dirname(dbPath),
-        contentCheck: 'mismatch',
+        contentCheck: 'unknown',
       });
       expect(lockProbe(lock, '-x')).toBe(1);
       expect(fs.existsSync(dbPath)).toBe(true);
@@ -321,7 +335,7 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     fs.chmodSync(directory, 0o555);
     try {
       expect(() => fs.accessSync(directory, fs.constants.W_OK)).toThrow(/EACCES/);
-      const { db } = createDatabase(dbPath, { readOnly: true });
+      const { db } = createDatabase(independentSqlitePath(dbPath), { readOnly: true });
       try {
         expect(db.prepare('SELECT name FROM nodes WHERE name = ?').get(symbol)).toMatchObject({ name: symbol });
       } finally {

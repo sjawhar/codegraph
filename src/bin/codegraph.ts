@@ -306,7 +306,7 @@ function sharedCheckout(location: string, refresh: 'never' | 'missing' | 'always
     sharedCheckouts.set(key, cached);
   }
   if (!cached.checkout && !cached.refreshed && process.env.CODEGRAPH_SHARED_CONFIG &&
-    (refresh === 'always' || (refresh === 'missing' && !discoverInitialized(key)))) {
+    (refresh === 'always' || (refresh === 'missing' && !isInitialized(key)))) {
     cached.checkout = findSharedCheckout(key, { refresh: true });
     cached.refreshed = true;
   }
@@ -325,7 +325,7 @@ function resolveProjectPath(pathArg?: string, beforeWrite = false): string {
   if (shared) return shared.root;
 
   // If exact path is initialized (has codegraph.db), use it
-  if (discoverInitialized(absolutePath)) {
+  if (isInitialized(absolutePath)) {
     return absolutePath;
   }
   const refreshed = sharedCheckout(absolutePath, 'always');
@@ -350,7 +350,7 @@ function resolveProjectPath(pathArg?: string, beforeWrite = false): string {
 }
 
 function missingReadIndex(projectPath: string): boolean {
-  return !sharedCheckout(projectPath, 'never') && !discoverInitialized(projectPath) && !sharedCheckout(projectPath, 'always');
+  return !sharedCheckout(projectPath, 'never') && !isInitialized(projectPath) && !sharedCheckout(projectPath, 'always');
 }
 
 /**
@@ -1604,7 +1604,7 @@ program
     let shared = verifyContent ? sharedCheckout(startPath, 'always') : null;
     const projectPath = verifyContent ? shared?.root ?? startPath : resolveProjectPath(pathArg);
     const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
-    const missingContent = verifyContent ? { contentCheck: 'mismatch', mismatched: [], unreadable: [] } : undefined;
+    const missingContent = verifyContent ? { contentCheck: 'unknown', mismatched: [], unreadable: ['.'] } : undefined;
     const reportUninitialized = (status?: SharedIndex): void => {
       console.log(JSON.stringify({
         initialized: false,
