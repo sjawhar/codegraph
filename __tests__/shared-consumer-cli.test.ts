@@ -1024,17 +1024,34 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
   }, 60_000);
 
-  test('migrates an authenticated v3 overlay from an earlier engine without deleting it', () => {
+  test('removes the authenticated v3 overlay from an earlier engine after successful migration', () => {
     const f = fixture();
     const previous = legacyOverlay(f, { CODEGRAPH_PARSE_TIMEOUT_MS: '12345' });
     const next = prepared(f);
     expect(next.overlay).not.toBe(previous.overlay);
-    const oldDatabase = fs.readFileSync(previous.overlay);
+    const oldFiles = [...writeLegacyJournal(previous.overlay), `${previous.overlay}.refusal`];
+    fs.writeFileSync(`${previous.overlay}.refusal`, 'previous refusal');
+    const oldContents = oldFiles.map(file => fs.readFileSync(file));
+    const foreign = path.join(f.index, `overlay-${'b'.repeat(64)}.db`);
+    const { db } = createDatabase(foreign);
+    db.close();
+    const foreignContents = fs.readFileSync(foreign);
     jsonFile(f.shared, f.listed(next.store, 4, false));
     jsonFile(f.latest, f.listed(next.store, 5));
+
+    const failed = f.run(['init', '--force', '--yes'], {
+      FIXTURE_FAIL_FSYNC_AFTER_OVERLAY_RENAME: path.basename(next.overlay),
+    });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain('fixture record directory fsync failed after rename');
+    expect(fs.existsSync(next.overlay)).toBe(false);
+    expect(fs.readFileSync(previous.owner, 'utf8')).toBe(previous.record);
+    expect(oldFiles.map(file => fs.readFileSync(file))).toEqual(oldContents);
+
     f.success(['init', '--force', '--yes']);
     expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
-    expect(fs.readFileSync(previous.overlay)).toEqual(oldDatabase);
+    expect(fs.readFileSync(foreign)).toEqual(foreignContents);
+    for (const file of oldFiles) expect(fs.existsSync(file), file).toBe(false);
   }, 60_000);
 
   test.each([false, true])('refreshes a stale source list for a local token left by failed initialization (staged=%s)', staged => {
