@@ -479,7 +479,7 @@ static sqlite3_vfs *unix_vfs;
 static const sqlite3_api_routines *guarded_api;
 static const char descriptor_prefix[] = "/proc/self/fd/";
 
-static int anchored_overlay_path(sqlite3_vfs *vfs, const char *filename, int length, char *result) {
+static int anchored_full_path(sqlite3_vfs *vfs, const char *filename, int length, char *result) {
   (void)vfs;
   if (strncmp(filename, descriptor_prefix, sizeof(descriptor_prefix) - 1) != 0) {
     return unix_vfs->xFullPathname(unix_vfs, filename, length, result);
@@ -497,11 +497,151 @@ static int anchored_overlay_path(sqlite3_vfs *vfs, const char *filename, int len
 }
 
 static int (*sqlite_fstat)(int, struct stat *);
+static int (*sqlite_open)(const char *, int, int);
+static int (*sqlite_close)(int);
+static int (*sqlite_unlink)(const char *);
+static __thread const char *closing_shm_path;
 static __thread int *observed_fd;
 
 static int observe_fstat(int fd, struct stat *info) {
   const int rc = sqlite_fstat(fd, info);
   if (rc == 0 && observed_fd) *observed_fd = *observed_fd == -1 ? fd : -2;
+  return rc;
+}
+
+typedef struct LegacyAnchor {
+  struct LegacyAnchor *next;
+  sqlite3_filename filename;
+  int directory_fd;
+  int shm_fd;
+  int main_open;
+} LegacyAnchor;
+
+typedef struct {
+  sqlite3_io_methods methods;
+  const sqlite3_io_methods *unix_methods;
+  LegacyAnchor *anchor;
+} LegacyFileMethods;
+
+static size_t legacy_methods_offset;
+static sqlite3_mutex *legacy_anchor_mutex;
+static LegacyAnchor *legacy_anchors;
+
+static void drop_unused_anchor(LegacyAnchor *anchor) {
+  if (anchor->main_open || anchor->shm_fd >= 0) return;
+  LegacyAnchor **entry = &legacy_anchors;
+  while (*entry != anchor) entry = &(*entry)->next;
+  *entry = anchor->next;
+  guarded_api->free_filename(anchor->filename);
+  close(anchor->directory_fd);
+  free(anchor);
+}
+
+static void release_main_anchor(LegacyAnchor *anchor) {
+  guarded_api->mutex_enter(legacy_anchor_mutex);
+  anchor->main_open = 0;
+  drop_unused_anchor(anchor);
+  guarded_api->mutex_leave(legacy_anchor_mutex);
+}
+
+static int open_with_shm_anchor(const char *filename, int flags, int mode) {
+  const int fd = sqlite_open(filename, flags, mode);
+  const size_t length = strlen(filename);
+  if (fd < 0 || length < sizeof(descriptor_prefix) + 4 ||
+      strncmp(filename, descriptor_prefix, sizeof(descriptor_prefix) - 1) != 0 ||
+      strcmp(filename + length - 4, "-shm") != 0) return fd;
+
+  // Unix SQLite keeps a copy of this pathname in its per-inode SHM node,
+  // which can outlive the legacy handle that first opened it.
+  guarded_api->mutex_enter(legacy_anchor_mutex);
+  for (LegacyAnchor *anchor = legacy_anchors; anchor; anchor = anchor->next) {
+    if (strlen(anchor->filename) == length - 4 &&
+        memcmp(filename, anchor->filename, length - 4) == 0) {
+      anchor->shm_fd = fd;
+      break;
+    }
+  }
+  guarded_api->mutex_leave(legacy_anchor_mutex);
+  return fd;
+}
+
+static int close_with_shm_anchor(int fd) {
+  guarded_api->mutex_enter(legacy_anchor_mutex);
+  const int rc = sqlite_close(fd);
+  const int close_errno = errno;
+  for (LegacyAnchor *anchor = legacy_anchors; anchor; anchor = anchor->next) {
+    if (anchor->shm_fd == fd) {
+      anchor->shm_fd = -1;
+      drop_unused_anchor(anchor);
+      break;
+    }
+  }
+  guarded_api->mutex_leave(legacy_anchor_mutex);
+  errno = close_errno;
+  return rc;
+}
+
+static int hold_main_anchor(sqlite3_filename filename, LegacyAnchor **saved) {
+  char *relative;
+  const int original_fd = (int)strtol(filename + sizeof(descriptor_prefix) - 1, &relative, 10);
+  const int fd = fcntl(original_fd, F_DUPFD_CLOEXEC, 3);
+  if (fd < 0) return SQLITE_CANTOPEN;
+
+  int count = 0;
+  while (guarded_api->uri_key(filename, count)) ++count;
+  const char *parameters[2 * count + 1];
+  for (int i = 0; i < count; ++i) {
+    parameters[2 * i] = guarded_api->uri_key(filename, i);
+    parameters[2 * i + 1] = guarded_api->uri_parameter(filename, parameters[2 * i]);
+  }
+  char pathname[sizeof(descriptor_prefix) + 3 * sizeof(fd) + strlen(relative)];
+  snprintf(pathname, sizeof(pathname), "%s%d%s", descriptor_prefix, fd, relative);
+  LegacyAnchor *anchor = malloc(sizeof(*anchor));
+  if (!anchor) {
+    close(fd);
+    return SQLITE_NOMEM;
+  }
+  anchor->filename = guarded_api->create_filename(pathname, guarded_api->filename_journal(filename),
+      guarded_api->filename_wal(filename), count, parameters);
+  if (!anchor->filename) {
+    close(fd);
+    free(anchor);
+    return SQLITE_NOMEM;
+  }
+  anchor->directory_fd = fd;
+  anchor->shm_fd = -1;
+  anchor->main_open = 1;
+  guarded_api->mutex_enter(legacy_anchor_mutex);
+  anchor->next = legacy_anchors;
+  legacy_anchors = anchor;
+  guarded_api->mutex_leave(legacy_anchor_mutex);
+  *saved = anchor;
+  return SQLITE_OK;
+}
+
+static int close_legacy_file(sqlite3_file *file) {
+  LegacyFileMethods *held = (LegacyFileMethods *)((char *)file + legacy_methods_offset);
+  const int rc = held->unix_methods->xClose(file);
+  release_main_anchor(held->anchor);
+  return rc;
+}
+
+static int unlink_held_shm(const char *filename) {
+  return sqlite_unlink(closing_shm_path ? closing_shm_path : filename);
+}
+
+static int legacy_shm_unmap(sqlite3_file *file, int delete_flag) {
+  LegacyFileMethods *held = (LegacyFileMethods *)((char *)file + legacy_methods_offset);
+  if (!delete_flag) return held->unix_methods->xShmUnmap(file, delete_flag);
+
+  // An ordinary Unix handle may have opened the SHM file before this handle.
+  // When this handle closes last, use its own directory for the unlink.
+  const char *filename = held->anchor->filename;
+  char shm[strlen(filename) + sizeof("-shm")];
+  snprintf(shm, sizeof(shm), "%s-shm", filename);
+  closing_shm_path = shm;
+  const int rc = held->unix_methods->xShmUnmap(file, delete_flag);
+  closing_shm_path = NULL;
   return rc;
 }
 
@@ -543,8 +683,21 @@ static int guarded_open(sqlite3_vfs *vfs, sqlite3_filename filename, sqlite3_fil
     fprintf(stderr, "CodeGraph: legacy SQLite open omitted the retirement VFS: %s\n", filename);
     return SQLITE_CANTOPEN;
   }
-  const int rc = unix_vfs->xOpen(unix_vfs, filename, file, flags, out_flags);
-  if (rc != SQLITE_OK || !legacy_db) return rc;
+  LegacyAnchor *anchor = NULL;
+  if (legacy_db && strncmp(filename, descriptor_prefix, sizeof(descriptor_prefix) - 1) == 0) {
+    const int rc = hold_main_anchor(filename, &anchor);
+    if (rc != SQLITE_OK) return rc;
+  }
+  const int rc = unix_vfs->xOpen(unix_vfs, anchor ? anchor->filename : filename, file, flags, out_flags);
+  if (!legacy_db) return rc;
+  if (rc != SQLITE_OK) {
+    if (anchor) {
+      if (file->pMethods) file->pMethods->xClose(file);
+      file->pMethods = NULL;
+      release_main_anchor(anchor);
+    }
+    return rc;
+  }
 
   // The POSIX Unix VFS's file-size method stats precisely this SQLite file's
   // descriptor. Observe that call before the pager reads the database header.
@@ -555,15 +708,27 @@ static int guarded_open(sqlite3_vfs *vfs, sqlite3_filename filename, sqlite3_fil
   const int sized = file->pMethods->xFileSize(file, &ignored);
   observed_fd = NULL;
   if (sized == SQLITE_OK && fd >= 0 && matches_locked_entry(filename, fd) &&
-      flock(fd, LOCK_SH | LOCK_NB) == 0 && matches_locked_entry(filename, fd)) return SQLITE_OK;
+      flock(fd, LOCK_SH | LOCK_NB) == 0 && matches_locked_entry(filename, fd)) {
+    if (anchor) {
+      LegacyFileMethods *held = (LegacyFileMethods *)((char *)file + legacy_methods_offset);
+      held->unix_methods = file->pMethods;
+      held->methods = *file->pMethods;
+      held->anchor = anchor;
+      held->methods.xClose = close_legacy_file;
+      if (held->methods.iVersion >= 2 && held->methods.xShmUnmap) held->methods.xShmUnmap = legacy_shm_unmap;
+      file->pMethods = &held->methods;
+    }
+    return SQLITE_OK;
+  }
 
   file->pMethods->xClose(file);
   file->pMethods = NULL;
+  if (anchor) release_main_anchor(anchor);
   return SQLITE_CANTOPEN;
 }
 
 static int checked_full_path(sqlite3_vfs *vfs, const char *filename, int length, char *result) {
-  if (vfs == &guarded_vfs) return anchored_overlay_path(vfs, filename, length, result);
+  if (vfs == &guarded_vfs) return anchored_full_path(vfs, filename, length, result);
   // Refuse the lexical legacy path even if its symlink target has a different name.
   if (is_legacy_path(filename)) {
     fprintf(stderr, "CodeGraph: legacy SQLite open omitted the retirement VFS: %s\n", filename);
@@ -590,26 +755,42 @@ int sqlite3_codegraph_guarded_vfs_init(sqlite3 *db, char **error, const sqlite3_
       rc = SQLITE_ERROR;
     } else {
       sqlite_fstat = (int (*)(int, struct stat *))parent->xGetSystemCall(parent, "fstat");
-      rc = sqlite_fstat ? parent->xSetSystemCall(parent, "fstat", (sqlite3_syscall_ptr)observe_fstat) : SQLITE_ERROR;
+      sqlite_unlink = (int (*)(const char *))parent->xGetSystemCall(parent, "unlink");
+      sqlite_open = (int (*)(const char *, int, int))parent->xGetSystemCall(parent, "open");
+      sqlite_close = (int (*)(int))parent->xGetSystemCall(parent, "close");
+      guarded_api = api;
+      legacy_anchor_mutex = api->mutex_alloc(SQLITE_MUTEX_STATIC_APP2);
+      if (!sqlite_fstat || !sqlite_unlink || !sqlite_open || !sqlite_close) {
+        rc = SQLITE_ERROR;
+      } else {
+        rc = parent->xSetSystemCall(parent, "fstat", (sqlite3_syscall_ptr)observe_fstat);
+        if (rc == SQLITE_OK) rc = parent->xSetSystemCall(parent, "unlink", (sqlite3_syscall_ptr)unlink_held_shm);
+        if (rc == SQLITE_OK) rc = parent->xSetSystemCall(parent, "open", (sqlite3_syscall_ptr)open_with_shm_anchor);
+        if (rc == SQLITE_OK) rc = parent->xSetSystemCall(parent, "close", (sqlite3_syscall_ptr)close_with_shm_anchor);
+      }
       if (rc == SQLITE_OK) {
         unix_vfs = parent;
-        guarded_api = api;
         guarded_vfs = *parent;
         guarded_vfs.pNext = NULL;
         guarded_vfs.zName = "codegraph-guarded";
         guarded_vfs.xOpen = guarded_open;
         guarded_vfs.xFullPathname = checked_full_path;
         checked_default_vfs = guarded_vfs;
+        const size_t alignment = __alignof__(LegacyFileMethods);
+        legacy_methods_offset = (parent->szOsFile + alignment - 1) / alignment * alignment;
+        guarded_vfs.szOsFile = legacy_methods_offset + sizeof(LegacyFileMethods);
         checked_default_vfs.zName = "codegraph-checked-unix";
         rc = sqlite3_vfs_register(&guarded_vfs, 0);
         if (rc == SQLITE_OK) rc = sqlite3_vfs_register(&checked_default_vfs, 1);
-        if (rc == SQLITE_OK) {
-          rc = SQLITE_OK_LOAD_PERMANENTLY;
-        } else {
-          sqlite3_vfs_unregister(&guarded_vfs);
-          parent->xSetSystemCall(parent, "fstat", (sqlite3_syscall_ptr)sqlite_fstat);
-        }
+        if (rc != SQLITE_OK) sqlite3_vfs_unregister(&guarded_vfs);
       }
+      if (rc != SQLITE_OK && sqlite_fstat && sqlite_unlink && sqlite_open && sqlite_close) {
+        parent->xSetSystemCall(parent, "fstat", (sqlite3_syscall_ptr)sqlite_fstat);
+        parent->xSetSystemCall(parent, "unlink", (sqlite3_syscall_ptr)sqlite_unlink);
+        parent->xSetSystemCall(parent, "open", (sqlite3_syscall_ptr)sqlite_open);
+        parent->xSetSystemCall(parent, "close", (sqlite3_syscall_ptr)sqlite_close);
+      }
+      if (rc == SQLITE_OK) rc = SQLITE_OK_LOAD_PERMANENTLY;
     }
   }
   sqlite3_mutex_leave(mutex);

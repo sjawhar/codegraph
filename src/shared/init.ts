@@ -136,8 +136,8 @@ function lockBase(checkout: SharedCheckout, generation: string): () => void {
   const baseDir = generationDirectory(checkout.repoDir, generation);
   let release: (() => void) | undefined;
   try {
-    refreshBaseMarks(checkout, generation);
     checkLocalBase(checkout, generation);
+    refreshBaseMarks(checkout, generation);
     release = holdLock(path.join(baseDir, 'lease'), 'shared', { verifyEntry: true });
     checkLocalBase(checkout, generation);
     return release;

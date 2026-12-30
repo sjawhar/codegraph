@@ -573,6 +573,125 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(JSON.parse(f.success(['status', '--json']))).not.toHaveProperty('mode');
   }, 50_000);
 
+  const canonicalOrigin = 'https://github.com/example/shared-consumer.git';
+  const otherOrigin = 'https://git.example.test/example/other.git';
+  const originCases: Array<{
+    name: string;
+    urls: string[];
+    listedRepo?: string;
+    rewrite?: [string, string];
+    standalone?: boolean;
+    sources?: string[];
+  }> = [
+    { name: 'canonical origin', urls: [canonicalOrigin] },
+    { name: 'listed first fetch URL', urls: [canonicalOrigin, otherOrigin] },
+    { name: 'listed secondary fetch URL alone', urls: [otherOrigin, canonicalOrigin], standalone: true },
+    { name: 'mixed-case GitHub fetch URL', urls: ['git@GitHub.COM:Example/Shared-Consumer.git'] },
+    { name: 'mixed-case GitHub entry from sources', urls: [canonicalOrigin], listedRepo: 'github.com/Example/Shared-Consumer' },
+    { name: 'GitHub SSH endpoint in the fetch URL', urls: ['ssh://git@ssh.github.com:443/example/shared-consumer.git'] },
+    { name: 'GitHub SSH endpoint in sources', urls: [canonicalOrigin], listedRepo: 'ssh.github.com/Example/Shared-Consumer' },
+    {
+      name: 'exact path at another forge',
+      urls: ['https://git.example.test/Example/Shared-Consumer.git'],
+      listedRepo: 'git.example.test/Example/Shared-Consumer',
+    },
+    {
+      name: 'case mismatch at another forge',
+      urls: ['https://git.example.test/Example/Shared-Consumer.git'],
+      listedRepo: 'git.example.test/example/shared-consumer',
+      standalone: true,
+    },
+    {
+      name: 'insteadOf expands the fetch URL to a listed repository',
+      urls: ['fixture:example/shared-consumer.git'],
+      rewrite: ['url.https://github.com/.insteadOf', 'fixture:'],
+    },
+    {
+      name: 'insteadOf expands the fetch URL away from a listed repository',
+      urls: [canonicalOrigin],
+      rewrite: ['url.https://git.example.test/.insteadOf', 'https://github.com/'],
+      standalone: true,
+    },
+    {
+      name: 'pushInsteadOf leaves the fetch URL listed',
+      urls: [canonicalOrigin],
+      rewrite: ['url.https://git.example.test/.pushInsteadOf', 'https://github.com/'],
+    },
+    { name: 'unsupported file URL', urls: ['file:///example/shared-consumer.git'], standalone: true, sources: [] },
+    { name: 'no origin', urls: [], standalone: true, sources: [] },
+  ];
+
+  test.each(originCases)('classifies origin before extraction: $name', ({
+    urls, listedRepo = repo, rewrite, standalone = false, sources = ['sources'],
+  }) => {
+    const f = fixture();
+    git(f.source, 'config', '--local', '--unset-all', 'remote.origin.url');
+    for (const url of urls) git(f.source, 'config', '--local', '--add', 'remote.origin.url', url);
+    if (rewrite) git(f.source, 'config', '--local', ...rewrite);
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, f.listed(store, 4, false));
+    jsonFile(f.latest, {
+      ...f.listed(store, 5, false),
+      repositories: [{ repo: listedRepo, defaultBranch: 'main' }],
+    });
+    fs.writeFileSync(f.trace, '');
+
+    const result = f.run(['init', '--yes', '--local-only'], { CODEGRAPH_TRACE_PARSE: f.trace });
+    const output = result.stderr + result.stdout;
+    expect({
+      status: result.status,
+      baseMissing: /base-missing:.*codegraph-bases prepare/.test(output),
+      sources: f.log(),
+      extraction: fs.readFileSync(f.trace, 'utf8').trim().split('\n').filter(Boolean),
+      standaloneDatabase: fs.existsSync(path.join(f.index, 'codegraph.db')),
+    }, output).toEqual({
+      status: standalone ? 0 : 1,
+      baseMissing: !standalone,
+      sources,
+      extraction: standalone ? ['main.ts'] : [],
+      standaloneDatabase: standalone,
+    });
+  }, 50_000);
+
+  test('classifies origin before extraction: duplicate GitHub aliases refuse', () => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    const config = f.listed(store, 5);
+    config.repositories.push({ repo: 'ssh.github.com/Example/Shared-Consumer', defaultBranch: 'main' });
+    jsonFile(f.shared, config);
+    fs.writeFileSync(f.trace, '');
+
+    const result = f.run(['init', '--yes', '--local-only'], { CODEGRAPH_TRACE_PARSE: f.trace });
+    const output = result.stderr + result.stdout;
+    expect({
+      status: result.status,
+      invalidList: output.includes('Invalid or repeated repository'),
+      extraction: fs.readFileSync(f.trace, 'utf8'),
+    }, output).toEqual({ status: 1, invalidList: true, extraction: '' });
+  });
+
+  test('builds a base under its listed name after a GitHub fetch rewrite', () => {
+    const f = fixture();
+    const listedRepo = 'github.com/Example/Shared-Consumer';
+    const store = path.join(f.consumer, olderEngine);
+    git(f.source, 'remote', 'set-url', 'origin', `https://${listedRepo}.git`);
+    git(f.source, 'config', '--local', 'url.ssh://git@ssh.github.com:443/.insteadOf', 'https://github.com/');
+    jsonFile(f.shared, { store, repositories: [{ repo: listedRepo, defaultBranch: 'main', sourceClone: f.source }] });
+    fs.writeFileSync(f.trace, '');
+
+    const result = f.run(['base', 'build', '--repo', listedRepo], { CODEGRAPH_TRACE_PARSE: f.trace });
+    const repoDir = path.join(store, listedRepo);
+    const newest = path.join(repoDir, 'newest');
+    const manifest = fs.existsSync(newest) ? JSON.parse(fs.readFileSync(path.join(
+      repoDir, 'bases', fs.readFileSync(newest, 'utf8').trim(), 'manifest.json',
+    ), 'utf8')) : undefined;
+    expect({
+      status: result.status,
+      publishedRepo: manifest?.repo,
+      extraction: fs.readFileSync(f.trace, 'utf8').trim().split('\n').filter(Boolean),
+    }, result.stderr + result.stdout).toEqual({ status: 0, publishedRepo: listedRepo, extraction: ['main.ts'] });
+  }, 50_000);
+
   const buckets = { 'us-west1': 'fixture-west', 'us-central1': 'fixture-central' };
   const managedEnv = { CODEGRAPH_BASES_BUCKETS: 'us-west1=fixture-west,us-central1=fixture-central' };
   const sourceRow = { repo, defaultBranch: 'main', repositoryId: 12345 };
@@ -838,6 +957,74 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     }
     expect(receipts.map(name => fs.readFileSync(name))).toEqual(before);
     expect(f.success(args)).toContain('sharedConsumerFixture');
+  }, 60_000);
+
+  test('checks a copied index directory before refreshing marks when only an older overlay exists', () => {
+    const f = fixture();
+    const { overlay, store, repoDir, generations: [generation] } = prepared(f);
+    f.success(['init', '--yes']);
+    const older = path.join(f.index, `overlay-${olderEngine}.db`);
+    fs.renameSync(overlay, older);
+    fs.writeFileSync(path.join(repoDir, 'bases', generation!, 'source-bucket'), 'test-fallback');
+
+    const copy = path.join(f.root, 'copy');
+    fs.cpSync(f.source, copy, { recursive: true });
+    const copiedIndex = path.join(copy, '.codegraph');
+    const copiedOverlay = path.join(copiedIndex, path.basename(older));
+    expect(fs.existsSync(path.join(copiedIndex, path.basename(overlay)))).toBe(false);
+    const proof = [older, copiedOverlay, ...[f.index, copiedIndex].flatMap(directory =>
+      ['.codegraph-directory-id', '.shared-overlay-owner'].map(name => path.join(directory, name)))];
+    const before = proof.map(name => fs.readFileSync(name));
+    const witness = path.join(store, 'marks-write');
+    const marks = `marks --store ${f.consumer}`;
+
+    const original = f.run(['status', '--json'], { FIXTURE_WITHDRAW: witness });
+    expect(original.status, original.stderr).toBe(0);
+    expect(JSON.parse(original.stdout)).toMatchObject({ state: 'not-initialized', generation });
+    expect(f.log()).toEqual([marks]);
+    expect(fs.statSync(witness).isFile()).toBe(true);
+    fs.unlinkSync(witness);
+
+    const copied = f.run(['status', '--json'], { FIXTURE_WITHDRAW: witness }, copy);
+    expect.soft(copied.status, copied.stdout + copied.stderr).toBe(1);
+    expect.soft(copied.stderr).toContain('the same directory token is visible');
+    expect.soft(copied.stderr).toContain(f.source);
+    expect.soft(copied.stderr).toContain(copy);
+    expect.soft(f.log()).toEqual([marks]);
+    expect.soft(fs.existsSync(witness)).toBe(false);
+    expect(proof.map(name => fs.readFileSync(name))).toEqual(before);
+  }, 60_000);
+
+  test('records an older overlay move before refreshing marks and rejects a copy restored at the old path', () => {
+    const f = fixture();
+    const { overlay, store, repoDir, generations: [generation] } = prepared(f);
+    f.success(['init', '--yes']);
+    fs.renameSync(overlay, path.join(f.index, `overlay-${olderEngine}.db`));
+    fs.writeFileSync(path.join(repoDir, 'bases', generation!, 'source-bucket'), 'test-fallback');
+    const copy = path.join(f.root, 'saved-copy');
+    const moved = path.join(f.root, 'moved');
+    const receipt = readyRegistration(f.index, repoDir);
+    const witness = path.join(store, 'marks-write');
+    fs.cpSync(f.source, copy, { recursive: true });
+    fs.renameSync(f.source, moved);
+
+    const original = f.run(['status', '--json'], { FIXTURE_WITHDRAW: witness }, moved);
+    expect(original.status, original.stderr).toBe(0);
+    expect(JSON.parse(original.stdout)).toMatchObject({ state: 'not-initialized', generation });
+    expect(fs.statSync(witness).isFile()).toBe(true);
+    const movedIndex = path.join(moved, '.codegraph');
+    const owner = fs.readFileSync(path.join(movedIndex, '.shared-overlay-owner'), 'utf8');
+    expect.soft(JSON.parse(owner.slice(3))).toMatchObject({ checkout: { path: moved }, index: { path: movedIndex } });
+    expect.soft(JSON.parse(fs.readFileSync(receipt, 'utf8'))).toMatchObject({ checkout: moved, directory: movedIndex });
+
+    fs.unlinkSync(witness);
+    fs.renameSync(copy, f.source);
+    const copied = f.run(['status', '--json'], { FIXTURE_WITHDRAW: witness });
+    expect.soft(copied.status, copied.stdout + copied.stderr).toBe(1);
+    expect.soft(copied.stderr).toContain('the same directory token is visible');
+    expect.soft(copied.stderr).toContain(moved);
+    expect.soft(f.log()).toEqual([`marks --store ${f.consumer}`]);
+    expect(fs.existsSync(witness)).toBe(false);
   }, 60_000);
 
   test.each(['diagnostic recovery', 'missing owner marker'])('a new owner replaces copied tokens after %s', recovery => {
@@ -2020,6 +2207,129 @@ process.exit(0);
     expect(noReceipt.status, noReceipt.stderr).toBe(0);
     expect(noReceipt.stdout).toContain('main.ts');
     expect(noReceipt.stderr).toContain('No fresh withdrawal observation');
+  }, 60_000);
+
+  test.each(['managed list', 'managed list with a source clone', 'managed manifest'])('refuses to release graph output without a supplying bucket (%s)', managed => {
+    const f = fixture();
+    const { repoDir, store, generations: [generation] } = prepared(f);
+    f.success(['init', '--yes']);
+    const base = path.join(repoDir, 'bases', generation!);
+    const supplier = path.join(base, 'source-bucket');
+    const bucket = 'fixture-west';
+    const manifest = path.join(base, 'manifest.json');
+    const baseManifest = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    if (managed !== 'managed manifest') {
+      jsonFile(f.shared, {
+        store, listRevision: 5, buckets: { 'us-west1': bucket, 'us-central1': 'fixture-central' },
+        repositories: [{
+          repo, defaultBranch: 'main', repositoryId: 12345,
+          ...(managed === 'managed list with a source clone' ? { sourceClone: f.source } : {}),
+        }],
+      });
+    }
+    jsonFile(manifest, { ...baseManifest, repositoryId: 12345 });
+    fs.writeFileSync(supplier, bucket);
+    jsonFile(path.join(store, 'marks-read'), { [`v1/${repo}/repositories/12345`]: { [bucket]: Date.now() } });
+    expect(f.success(['files'])).toContain('main.ts');
+    fs.unlinkSync(supplier);
+    if (managed !== 'managed manifest') jsonFile(manifest, baseManifest);
+
+    const answer = f.run(['files']);
+    expect.soft(answer.status, answer.stdout + answer.stderr).toBe(1);
+    expect.soft(answer.stdout).toBe('');
+    expect(answer.stderr).toMatch(/supplying bucket.*source-bucket/);
+  }, 60_000);
+
+  test.each(['malformed bucket', 'bucket outside the pair', 'missing repository ID', 'different repository ID'])(
+    'refuses a managed graph with invalid supplying provenance (%s)', problem => {
+      const f = fixture();
+      const { repoDir, store, generations: [generation] } = prepared(f);
+      f.success(['init', '--yes']);
+      const base = path.join(repoDir, 'bases', generation!);
+      const supplier = path.join(base, 'source-bucket');
+      const manifest = path.join(base, 'manifest.json');
+      const baseManifest = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+      const bucket = 'fixture-west';
+      jsonFile(f.shared, {
+        store, listRevision: 5, buckets: { 'us-west1': bucket, 'us-central1': 'fixture-central' },
+        repositories: [{ repo, defaultBranch: 'main', repositoryId: 12345 }],
+      });
+      fs.writeFileSync(supplier, `${bucket}\n`);
+      jsonFile(manifest, { ...baseManifest, repositoryId: 12345 });
+      const observation = path.join(store, 'marks-read');
+      jsonFile(observation, { [`v1/${repo}/repositories/12345`]: { [bucket]: Date.now() } });
+      expect(f.success(['files'])).toContain('main.ts');
+      expect(f.log()).toEqual([]);
+
+      if (problem === 'malformed bucket') fs.writeFileSync(supplier, 'bad/bucket\n');
+      if (problem === 'bucket outside the pair') fs.writeFileSync(supplier, 'fixture-elsewhere\n');
+      if (problem === 'missing repository ID') jsonFile(manifest, baseManifest);
+      if (problem === 'different repository ID') jsonFile(manifest, { ...baseManifest, repositoryId: 12346 });
+      jsonFile(observation, {
+        [bucket]: Date.now(),
+        [`v1/${repo}/repositories/12345`]: { 'fixture-elsewhere': Date.now() },
+        [`v1/${repo}/repositories/12346`]: { [bucket]: Date.now() },
+      });
+      const answer = f.run(['files'], { FIXTURE_MARKS_NO_RECEIPT: '1' });
+      expect.soft(answer.status, answer.stdout + answer.stderr).toBe(1);
+      expect.soft(answer.stdout).toBe('');
+      expect.soft(f.log()).toEqual([]);
+      expect(answer.stderr).toMatch(/supplying bucket|repository ID/);
+    }, 60_000,
+  );
+
+  test.each([false, true])('explicit init replaces a base with missing provenance (database missing=%s)', databaseMissing => {
+    const f = fixture();
+    const { repoDir, store, generations: [first, second] } = prepared(f, 2);
+    f.success(['init', '--yes', '--base', first!]);
+    const bucket = 'fixture-west';
+    jsonFile(f.shared, {
+      store, listRevision: 5, buckets: { 'us-west1': bucket, 'us-central1': 'fixture-central' },
+      repositories: [{ repo, defaultBranch: 'main', repositoryId: 12345 }],
+    });
+    for (const generation of [first!, second!]) {
+      const manifest = path.join(repoDir, 'bases', generation, 'manifest.json');
+      jsonFile(manifest, { ...JSON.parse(fs.readFileSync(manifest, 'utf8')), repositoryId: 12345 });
+    }
+    const missingBase = path.join(repoDir, 'bases', first!);
+    if (databaseMissing) fs.unlinkSync(path.join(missingBase, 'codegraph.db'));
+    fs.writeFileSync(path.join(repoDir, 'bases', second!, 'source-bucket'), `${bucket}\n`);
+    jsonFile(path.join(store, 'marks-read'), { [`v1/${repo}/repositories/12345`]: { [bucket]: Date.now() } });
+    const status = f.run(['status', '--json']);
+    expect.soft(status.status, status.stderr).toBe(0);
+    if (status.status === 0) {
+      expect.soft(JSON.parse(status.stdout)).toMatchObject({
+        state: databaseMissing ? 'base-missing' : 'incompatible', generation: first,
+      });
+    }
+    const replacement = f.run(['init', '--yes', '--base', second!]);
+    expect(replacement.status, replacement.stdout + replacement.stderr).toBe(0);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: second });
+  }, 60_000);
+
+  test('reports a locally built base when the producer configuration includes a repository ID', () => {
+    const f = fixture();
+    const store = path.join(f.consumer, 'build-store');
+    jsonFile(f.shared, {
+      store, listRevision: 5, buckets: { 'us-west1': 'fixture-west', 'us-central1': 'fixture-central' },
+      repositories: [{ repo, defaultBranch: 'main', repositoryId: 12345, sourceClone: f.source }],
+    });
+    expect(f.success(['base', 'build', '--repo', repo])).toContain('Shared base ');
+    const repoDir = path.join(store, repo);
+    const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
+    expect(fs.statSync(path.join(repoDir, 'bases', generation, 'codegraph.db')).isFile()).toBe(true);
+    expect(f.log()).toEqual([]);
+  }, 60_000);
+
+  test('reads a locally built base with a repository ID in untagged configuration', () => {
+    const f = fixture();
+    const { store, generations: [generation] } = prepared(f);
+    jsonFile(f.shared, {
+      store, listRevision: 5, repositories: [{ repo, defaultBranch: 'main', repositoryId: 12345 }],
+    });
+    f.success(['init', '--yes', '--base', generation!]);
+    expect(f.success(['files'])).toContain('main.ts');
+    expect(f.log()).toEqual([]);
   }, 60_000);
 
   test.each(['live', 'expired observation', 'fresh tombstone', 'fresh in-base mark', 'blocked output', 'impact warning', 'status withdrawal'])(

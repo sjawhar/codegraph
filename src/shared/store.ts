@@ -756,13 +756,21 @@ interface BaseSupplier {
   receiptKey: string | undefined;
 }
 
+class BaseSupplierError extends SharedIndexError {
+  constructor(detail: string) {
+    super('incompatible', detail);
+  }
+}
+
 function readSourceBucket(checkout: SharedCheckout, generation: string): string | undefined {
   checkWithdrawalMarker(path.join(checkout.repoDir, 'withdrawn', generation), generation);
   if (!checkout.consumerRoot) return undefined;
-  const filename = path.join(generationDirectory(checkout.repoDir, generation), 'source-bucket');
+  const base = generationDirectory(checkout.repoDir, generation);
+  checkWithdrawalMarker(path.join(base, 'withdrawn'), generation);
+  const filename = path.join(base, 'source-bucket');
   try {
     ownedEntry(filename);
-    return fs.readFileSync(filename, 'utf8').trimEnd();
+    return fs.readFileSync(filename, 'utf8').replace(/\n$/, '') || undefined;
   } catch (error) {
     if (missing(error)) return undefined;
     throw error;
@@ -771,7 +779,25 @@ function readSourceBucket(checkout: SharedCheckout, generation: string): string 
 
 function readBaseSupplier(checkout: SharedCheckout, generation: string): BaseSupplier | null {
   const bucket = readSourceBucket(checkout, generation);
-  return bucket === undefined ? null : { bucket, receiptKey: supplyingReceiptKey(checkout, generation) };
+  if (!checkout.consumerRoot) return null;
+  const receiptKey = supplyingReceiptKey(checkout, generation);
+  if (bucket !== undefined) {
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(bucket) ||
+        (checkout.buckets && !Object.values(checkout.buckets).includes(bucket))) {
+      throw new BaseSupplierError(`Invalid supplying bucket for base ${generation} in source-bucket`);
+    }
+    const { repo, repositoryId } = checkout.repository;
+    if (repositoryId !== undefined && receiptKey !== `v1/${repo}/repositories/${repositoryId}`) {
+      throw new BaseSupplierError(`Base ${generation} does not match the configured repository ID`);
+    }
+    return { bucket, receiptKey };
+  }
+  // A locally built base need not have a supplier. A downloaded base must
+  // name its supplier because an observation for a different bucket is no proof.
+  if (receiptKey !== undefined || (checkout.buckets !== undefined && !checkout.buildingBase)) {
+    throw new BaseSupplierError(`Cannot identify the supplying bucket for base ${generation}: missing source-bucket`);
+  }
+  return null;
 }
 
 function checkBaseSupplier(checkout: SharedCheckout, generation: string, supplier: BaseSupplier | null): void {
@@ -858,19 +884,26 @@ export function checkDonorMetadata(db: SqliteDatabase, repo: string, generation:
   }
 }
 
+function applyBaseReadFailure(status: SharedIndex, error: unknown): boolean {
+  if (error instanceof BaseSupplierError) status.refusal = error.detail;
+  else if (!(error instanceof SharedIndexError && error.state === 'base-withdrawn')) return false;
+  status.state = error.state;
+  return true;
+}
+
 function withoutOverlay(checkout: SharedCheckout, status: SharedIndex): { status: SharedIndex; connection: null } {
   const generation = newest(checkout.repoDir);
   if (generation) {
     try {
+      checkLocalBase(checkout, generation);
       refreshBaseMarks(checkout, generation);
       checkLocalBase(checkout, generation);
       status.generation = generation;
       status.state = 'not-initialized';
       return { status, connection: null };
     } catch (error) {
-      if (error instanceof SharedIndexError && error.state === 'base-withdrawn') {
+      if (applyBaseReadFailure(status, error)) {
         status.generation = generation;
-        status.state = error.state;
         return { status, connection: null };
       }
       if (!missing(error)) throw error;
@@ -901,7 +934,7 @@ export function openSharedIndex(checkout: SharedCheckout): OpenSharedIndex {
   if (!overlay) return withoutOverlay(checkout, sharedStatus(checkout));
   try {
     // Most reads retain a shared lock. Reacquire exclusively only to refresh the durable binding.
-    if (fs.lstatSync(overlay.filename, { throwIfNoEntry: false }) && readOverlayBinding(checkout, overlay)?.update) {
+    if (readOverlayBinding(checkout, overlay)?.update) {
       overlay.release();
       overlay = lockOverlay(location, 'wait-exclusive');
       if (!overlay) return withoutOverlay(checkout, sharedStatus(checkout));
@@ -930,14 +963,22 @@ export function openLockedSharedIndex(
   let connection: DatabaseConnection | undefined;
   let expected: string;
   try {
+    const binding = readOverlayBinding(checkout, overlay);
+    if (owner !== undefined && owner !== binding?.id) refuseOverlayOwnership(overlay);
     try {
       expected = overlayFileIdentity(filename);
     } catch (error) {
-      if (missing(error)) return withoutOverlay(checkout, status);
+      if (missing(error)) {
+        if (!binding && (!overlay.location.insideCheckout || hasSharedIndexEntries(path.dirname(filename)))) {
+          refuseOverlayOwnership(overlay);
+        }
+        if (binding?.update) updateOverlayBinding(checkout, overlay, binding.id);
+        overlay.verifyDirectory();
+        return withoutOverlay(checkout, status);
+      }
       throw error;
     }
-    const binding = readOverlayBinding(checkout, overlay);
-    if (!binding || (owner !== undefined && owner !== binding.id)) refuseOverlayOwnership(overlay);
+    if (!binding) refuseOverlayOwnership(overlay);
     const verifiedOwner = binding.id;
     const saved = readOverlayMetadata(overlay, verifiedOwner, expected);
     if (binding.update) updateOverlayBinding(checkout, overlay, verifiedOwner);
@@ -948,6 +989,7 @@ export function openLockedSharedIndex(
     }
     status.generation = generation;
     const baseDir = generationDirectory(repoDir, generation);
+    checkLocalBase(checkout, generation);
     const supplier = readBaseSupplier(checkout, generation);
     const validate = () => {
       overlay.verifyDirectory();
@@ -1000,10 +1042,7 @@ export function openLockedSharedIndex(
       status.state = missingBaseState(checkout);
       return { status, connection: null };
     }
-    if (error instanceof SharedIndexError && error.state === 'base-withdrawn') {
-      status.state = error.state;
-      return { status, connection: null };
-    }
+    if (applyBaseReadFailure(status, error)) return { status, connection: null };
     throw error;
   } finally {
     connection?.close();

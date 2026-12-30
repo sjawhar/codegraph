@@ -27,7 +27,9 @@ export interface SharedCheckout {
   store: string;
   repository: SharedRepository;
   repoDir: string;
+  buckets?: BucketPair;
   consumerRoot?: string;
+  buildingBase?: true;
 }
 
 export function git(root: string, args: string[]): string {
@@ -60,6 +62,11 @@ function validRepo(repo: string): boolean {
     repo.split('/').every((segment) => segment !== '.' && segment !== '..');
 }
 
+function repositoryMatchKey(repo: string): string {
+  // The source list's spelling still names its directory and base manifests.
+  return /^(?:ssh\.)?github\.com\//.test(repo) ? repo.replace(/^ssh\./, '').toLowerCase() : repo;
+}
+
 function absoluteSetting(value: string): string {
   const resolved = value.startsWith('~/') ? path.join(homedir(), value.slice(2)) : value;
   if (!path.isAbsolute(resolved)) throw new Error('CodeGraph shared paths must be absolute');
@@ -80,12 +87,14 @@ function readRepositories(input: unknown, filename: string, managed = false): Sh
   const seen = new Set<string>();
   const ids = new Set<number>();
   return input.map((entry: SharedRepository) => {
-    if (!entry || typeof entry.repo !== 'string' || !validRepo(entry.repo) || seen.has(entry.repo) ||
+    if (!entry || typeof entry.repo !== 'string' || !validRepo(entry.repo) ||
       typeof entry.defaultBranch !== 'string' || !entry.defaultBranch || entry.defaultBranch.startsWith('-') ||
       (entry.sourceClone !== undefined && typeof entry.sourceClone !== 'string')) {
       throw new Error(`Invalid or repeated repository in ${filename}`);
     }
-    seen.add(entry.repo);
+    const key = repositoryMatchKey(entry.repo);
+    if (seen.has(key)) throw new Error(`Invalid or repeated repository in ${filename}`);
+    seen.add(key);
     const { repo, defaultBranch, sourceClone, repositoryId } = entry;
     if (repositoryId === undefined ? managed
       : !Number.isSafeInteger(repositoryId) || repositoryId <= 0 || ids.has(repositoryId)) {
@@ -180,9 +189,18 @@ function newestHeldConfig(filename: string, installed: SharedConfig | null, pair
 }
 
 export function checkoutOrigin(root: string): string | null {
-  const values = git(root, ['config', '--null', '--get-all', 'remote.origin.url']).split('\0');
-  const url = values[0];
-  return values.length === 2 && url ? normalizeOrigin(url) : null;
+  try {
+    // Git returns the first fetch URL after applying its insteadOf rules.
+    return normalizeOrigin(git(root, ['remote', 'get-url', 'origin']).replace(/\r?\n$/, ''));
+  } catch (error) {
+    if (error && typeof error === 'object' && 'status' in error && error.status === 2) return null;
+    throw error;
+  }
+}
+
+export function checkoutHasOrigin(root: string, repo: string): boolean {
+  const origin = checkoutOrigin(root);
+  return origin !== null && repositoryMatchKey(origin) === repositoryMatchKey(repo);
 }
 
 function checkOverlay<T>(
@@ -223,24 +241,26 @@ export function sharedCheckout(location: string, options: {
   if (!origin) return options.checkUnlistedOverlay ? checkOverlay({ root }, () => null) : null;
   const consumerRoot = path.dirname(filename);
   const currentStore = () => config?.store ?? absoluteSetting(process.env.CODEGRAPH_SHARED_DIR || path.join(consumerRoot, engineHash));
-  let repository = config?.repositories.find((entry) => entry.repo === origin);
+  const originKey = repositoryMatchKey(origin);
+  const matchesOrigin = (entry: SharedRepository) => repositoryMatchKey(entry.repo) === originKey;
+  let repository = config?.repositories.find(matchesOrigin);
   if (!repository && (options.refresh || options.checkUnlistedOverlay)) {
     repository = checkOverlay({ root, repoDir: path.join(currentStore(), origin) }, migrate => {
       if (!options.refresh) return undefined;
       const refreshed = runConsumerCommand('sources');
       if (migrate && !refreshed) return undefined;
       config = newestHeldConfig(filename, readConfigFile(filename, pair), pair);
-      return config?.repositories.find(entry => entry.repo === origin);
+      return config?.repositories.find(matchesOrigin);
     }, options.rebuildLegacy);
   }
   if (!repository) {
-    if (unverified?.some(entry => entry.repo === origin)) {
+    if (unverified?.some(matchesOrigin)) {
       throw new Error('base-missing: Cannot verify source list bucket provenance. Run "codegraph-bases prepare" for this checkout.');
     }
     return null;
   }
   const store = currentStore();
-  return { root, store, repository, repoDir: path.join(store, repository.repo), consumerRoot };
+  return { root, store, repository, repoDir: path.join(store, repository.repo), buckets: config?.buckets, consumerRoot };
 }
 
 /** An unlisted checkout is admitted while holding the list publisher's lock. */

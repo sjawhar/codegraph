@@ -34,7 +34,6 @@ interface DatabaseOpenOptions {
 }
 
 interface LegacyFileIdentity {
-  filename: string;
   identity: string;
 }
 
@@ -60,7 +59,6 @@ function legacyFileIdentity(filename: string): LegacyFileIdentity | null {
     if (mountPoints.some(point => !point || mountedEntries.has(point))) return null;
 
     return {
-      filename: expected,
       identity: `${expected}:${parent.dev}:${parent.ino}:${stat.dev}:${stat.ino}`,
     };
   } catch {
@@ -78,11 +76,12 @@ function unavailableLegacyIdentity(filename: string): Error {
   return new Error(`Cannot verify the per-checkout CodeGraph database at ${filename}: native SQLite file identity check is unavailable. Use the bundled Linux release for shared-consumer reads.`);
 }
 
-function verifyLegacyConnection(db: SqliteDatabase, filename: string): void {
+function verifyLegacyConnection(db: SqliteDatabase, lease: LegacyDatabaseLease): void {
+  const { filename, anchoredFilename } = lease;
   if (!db.hasMovedFromPath) throw unavailableLegacyIdentity(filename);
   const databases: { name: string; file: string }[] = db.prepare('PRAGMA database_list').all();
   if (db.hasMovedFromPath() ||
-      databases.find(row => row.name === 'main')?.file !== filename ||
+      databases.find(row => row.name === 'main')?.file !== anchoredFilename ||
       databases.some(row => row.name !== 'main' && row.name !== 'temp')) {
     throw new Error(`Cannot verify the per-checkout CodeGraph database at ${filename}`);
   }
@@ -327,8 +326,8 @@ export class DatabaseConnection {
         legacy = requireLegacyFileIdentity(dbPath);
       };
     }
-    const connection = DatabaseConnection.connectWithLegacyLease(dbPath, options, (db, backend, filename) =>
-      DatabaseConnection.openOn(db, backend, filename, options, legacy, dbPath), () => {
+    const connection = DatabaseConnection.connectWithLegacyLease(dbPath, options, (db, backend, filename, lease) =>
+      DatabaseConnection.openOn(db, backend, filename, options, legacy, lease), () => {
         if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
         validate?.();
         if (legacy) {
@@ -346,7 +345,7 @@ export class DatabaseConnection {
   private static connectWithLegacyLease(
     dbPath: string,
     options: DatabaseOpenOptions,
-    finish: (db: SqliteDatabase, backend: SqliteBackend, filename: string) => DatabaseConnection,
+    finish: (db: SqliteDatabase, backend: SqliteBackend, filename: string, lease?: LegacyDatabaseLease) => DatabaseConnection,
     validate?: () => void,
     create = false,
     validateBeforeSidecar?: () => void,
@@ -370,7 +369,7 @@ export class DatabaseConnection {
         if (lease && db.hasMovedFromPath?.()) {
           throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
         }
-        const opened = finish(db, backend, filename);
+        const opened = finish(db, backend, filename, lease);
         lease?.revalidate();
         return opened;
       });
@@ -421,14 +420,13 @@ export class DatabaseConnection {
     dbPath: string,
     options: DatabaseOpenOptions,
     legacy?: LegacyFileIdentity,
-    originalPath = dbPath,
+    lease?: LegacyDatabaseLease,
   ): DatabaseConnection {
     if (legacy) {
-      const current = requireLegacyFileIdentity(originalPath);
-      if (current.identity !== legacy.identity) {
+      if (!lease || requireLegacyFileIdentity(lease.originalPath).identity !== legacy.identity) {
         throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
       }
-      verifyLegacyConnection(db, legacy.filename);
+      verifyLegacyConnection(db, lease);
     }
     configureConnection(db, options.readOnly);
 
@@ -850,11 +848,12 @@ export class DatabaseConnection {
   }
 
   isVerifiedLegacyFile(filename: string): boolean {
-    if (this.verifiedLegacyIdentity === undefined) return false;
+    const lease = this.legacyLease;
+    if (!lease || this.verifiedLegacyIdentity === undefined) return false;
     const current = legacyFileIdentity(filename);
     if (!current || current.identity !== this.verifiedLegacyIdentity) return false;
     try {
-      verifyLegacyConnection(this.db, current.filename);
+      verifyLegacyConnection(this.db, lease);
       return true;
     } catch {
       return false;
@@ -1209,7 +1208,7 @@ export class DatabaseConnection {
     return {
       dbPath: this.dbPath,
       legacyIdentity: lease?.identity,
-      legacyUri: lease && legacyDatabaseUri(lease.filename, lease.identity),
+      legacyUri: lease && legacyDatabaseUri(lease.anchoredFilename, lease.identity),
     };
   }
 

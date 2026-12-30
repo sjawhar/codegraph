@@ -222,6 +222,7 @@ const LEGACY_MUTATION_LOCK = 'codegraph.db.mutation';
 
 export interface LegacyDatabaseLease {
   filename: string;
+  readonly anchoredFilename: string;
   originalPath: string;
   readonly identity: string | undefined;
   revalidate: () => void;
@@ -292,6 +293,7 @@ export function acquireLegacyDatabaseLease(
     revalidate();
     return {
       filename,
+      anchoredFilename: entry,
       originalPath: path.resolve(dbPath),
       get identity() { return identity; },
       revalidate,

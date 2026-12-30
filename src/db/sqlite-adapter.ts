@@ -115,7 +115,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
       else if (opts?.mustExist) uri?.searchParams.set('mode', 'rw');
       if (anchored) uri?.searchParams.set('vfs', 'codegraph-guarded');
       const filename = lease
-        ? legacyDatabaseUri(lease.filename, lease.identity, opts?.readOnly, opts?.immutable)
+        ? legacyDatabaseUri(lease.anchoredFilename, lease.identity, opts?.readOnly, opts?.immutable)
         : uri?.href ?? dbPath;
       this._db = new DatabaseSync(filename, {
         readOnly: opts?.readOnly ?? false,

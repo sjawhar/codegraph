@@ -118,7 +118,7 @@ function observeSqlite(root: string, dbPath: string) {
   const preload = path.join(root, 'observe-sqlite.cjs');
   const trace = path.join(root, 'sqlite.jsonl');
   fs.writeFileSync(preload, `
-    const { appendFileSync } = require('node:fs');
+    const { appendFileSync, realpathSync } = require('node:fs');
     const { channel } = require('node:diagnostics_channel');
     const { fileURLToPath } = require('node:url');
     const sqlite = require('node:sqlite');
@@ -133,7 +133,9 @@ function observeSqlite(root: string, dbPath: string) {
       constructor(filename, options) {
         super(filename, options);
         const file = String(filename);
-        if ((file.startsWith('file:') ? fileURLToPath(file) : file) === ${JSON.stringify(dbPath)}) {
+        const opened = file.startsWith('file:') ? fileURLToPath(file) : file;
+        if (opened === ${JSON.stringify(dbPath)} ||
+            (opened.startsWith('/proc/self/fd/') && realpathSync.native(opened) === ${JSON.stringify(dbPath)})) {
           connections.set(this, ++sequence);
           record(this, 'open');
         }
@@ -196,6 +198,124 @@ afterEach(() => {
 });
 
 describe.runIf(process.platform === 'linux')('consumer legacy database flock', () => {
+  test.each([
+    ['wal', 'exchange'],
+    ['wal', 'unchanged'],
+    ['journal', 'exchange'],
+    ['journal', 'unchanged'],
+  ])('legacy SQLite resolves %s siblings through its directory lease (%s)', (kind, scenario) => {
+    const script = path.join(__dirname, 'fixtures/legacy-directory-exchange.cjs');
+    const result = spawnSync(process.execPath, [script, dist, kind, scenario, 'green'], { encoding: 'utf8', timeout: 25_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+  }, 30_000);
+
+  test.each(['guarded', 'unix'])('the last SQLite closer removes its own SHM after descriptor reuse (%s)', secondVfs => {
+    const script = path.join(__dirname, 'fixtures/legacy-shm-close.cjs');
+    const result = spawnSync(process.execPath, [script, dist, 'green', secondVfs], { encoding: 'utf8', timeout: 10_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+  }, 15_000);
+
+  test('worker connections open through the directory lease and close before release', async () => {
+    const { root, dbPath, env } = checkout();
+    const workerObserver = `{
+      const { appendFileSync } = require('node:fs');
+      const { workerData } = require('node:worker_threads');
+      const sqlite = require('node:sqlite');
+      const operation = workerData.mode ? 'checkpoint' : workerData.pragmas ? 'maintenance' : 'recovery';
+      sqlite.DatabaseSync = class extends sqlite.DatabaseSync {
+        constructor(filename) {
+          super(filename);
+          const opened = this.prepare('PRAGMA database_list').all().find(row => row.name === 'main').file;
+          appendFileSync(workerData.receipt, JSON.stringify({ operation, opened }) + '\\n');
+          if (workerData.mode === 'TRUNCATE') {
+            const barrier = workerData.barrier;
+            Atomics.store(barrier, 0, 1);
+            Atomics.notify(barrier, 0);
+            if (Atomics.wait(barrier, 1, 0, 5000) === 'timed-out') throw new Error('checkpoint did not resume');
+          }
+        }
+        close() {
+          super.close();
+          appendFileSync(workerData.receipt, JSON.stringify({ operation, closed: true }) + '\\n');
+        }
+      };
+    }`;
+    const receipt = path.join(root, 'worker-sqlite.jsonl');
+    const program = `
+      const assert = require('node:assert/strict');
+      const { readFileSync, realpathSync } = require('node:fs');
+      const { spawnSync } = require('node:child_process');
+      const threads = require('node:worker_threads');
+      const dbPath = ${JSON.stringify(dbPath)};
+      const receipt = ${JSON.stringify(receipt)};
+      const barrier = new Int32Array(new SharedArrayBuffer(8));
+      const locks = [require('node:path').dirname(dbPath), dbPath + '.flock', dbPath];
+      function lockStates() {
+        return locks.map(filename => {
+          const result = spawnSync('flock', ['-x', '-n', filename, 'true'], { encoding: 'utf8', timeout: 1000 });
+          assert.ifError(result.error);
+          assert.equal(result.stderr, '');
+          return result.status;
+        });
+      }
+      const { DatabaseConnection } = require(${JSON.stringify(path.join(dist, 'db/index.js'))});
+      threads.Worker = class extends threads.Worker {
+        constructor(source, options) {
+          super(${JSON.stringify(workerObserver)} + source, {
+            ...options, workerData: { ...options.workerData, receipt, barrier },
+          });
+        }
+      };
+      (async () => {
+        const preparer = DatabaseConnection.open(dbPath);
+        preparer.beginBulkRefLoad();
+        preparer.close();
+        const connection = DatabaseConnection.open(dbPath, { deferIndexRecovery: true });
+        try {
+          assert(connection.isVerifiedLegacyFile(dbPath));
+          const db = connection.getDb();
+          assert(connection.hasDeferredIndexRecovery());
+          const filename = db.prepare('PRAGMA database_list').all().find(row => row.name === 'main').file;
+          assert.match(filename, /^\\/proc\\/self\\/fd\\/\\d+\\/codegraph\\.db$/);
+          assert.equal(realpathSync.native(filename), dbPath);
+          assert.equal(connection.getPath(), dbPath);
+          await connection.recoverIndexesOffThread();
+          assert.equal(connection.hasDeferredIndexRecovery(), false);
+          assert(await connection.checkpointWalPassive());
+          await connection.runMaintenance();
+          const active = connection.checkpointWalTruncate();
+          let during;
+          try {
+            await Atomics.waitAsync(barrier, 0, 0, 5000).value;
+            assert.equal(Atomics.load(barrier, 0), 1);
+            connection.close();
+            assert.equal(realpathSync.native(filename), dbPath);
+            during = lockStates();
+            assert.deepEqual(during, [1, 1, 1]);
+          } finally {
+            Atomics.store(barrier, 1, 1);
+            Atomics.notify(barrier, 1);
+          }
+          assert(await active);
+          const after = lockStates();
+          assert.deepEqual(after, [0, 0, 0]);
+          const rows = readFileSync(receipt, 'utf8').trim().split('\\n').map(line => JSON.parse(line));
+          assert.deepEqual(rows, ['recovery', 'checkpoint', 'maintenance', 'checkpoint'].flatMap(operation =>
+            [{ operation, opened: filename }, { operation, closed: true }]));
+          console.log(JSON.stringify({ filename, rows, during, after }));
+        } finally {
+          connection.close();
+        }
+      })().catch(error => { console.error(error); process.exitCode = 1; });
+    `;
+    const result = await spawnNode(root, env, ['-e', program]).done;
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    if (process.env.CODEGRAPH_R8_RECEIPT) console.log(result.stdout.trim());
+    expect([path.dirname(dbPath), `${dbPath}.flock`, dbPath].map(filename => lockProbe(filename, '-x'))).toEqual([0, 0, 0]);
+  });
+
   test('the paused CLI holds retirement locks before its first SQLite statement and resumes into the write-ahead log', async () => {
     const { root, dbPath, lock, env } = checkout('.codegraph-worktree');
     fs.writeFileSync(path.join(root, 'main.ts'), `export function ${symbol}() {}\n`);
