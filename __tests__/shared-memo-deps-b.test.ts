@@ -81,10 +81,11 @@ const cases: Record<string, Case> = {
   // the context handed in. `new Other()` fills it from pkg/types.d.ts; `new
   // Helper()` asks it whether its candidate is a member of another package's
   // `declare module` block. A `new` is no witnessed reference kind, so both
-  // read through the one shared observed context and share the memo. The
-  // change ends the block before `Helper`, whose node row stays the same
-  // (line, column; `export {}` keeps the body from exporting it), so no node
-  // change selects the reader: only the memo's read of the block does.
+  // read through the one shared observed context and share the memo: the
+  // later reader posts no read of pkg/types.d.ts. The change ends the block
+  // before `Helper`, whose node row stays the same. This holds today only
+  // because the later reader posts (ambient, declaration-files) elsewhere on
+  // its path, which any .d.ts change selects.
   'ambient-modules declarationIds': {
     spec: {
       before: {
