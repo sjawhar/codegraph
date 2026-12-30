@@ -3120,8 +3120,11 @@ export class ReferenceResolver {
     witnesses.stats.resolved++;
     if (exactReason) witnesses.note(exactReason);
     if (!eligible || !witnesses.canCapture(ref)) return resolve();
+    // Keep dependency memo hooks on the stable view before adding a per-reference proxy.
+    const observedView = this.observeDependencyView(effective);
     const ambientDeclaration = (id: string) => {
-      const answer = ambientModuleDeclarations(effective).get(id);
+      const answer = ambientModuleDeclarations(observedView).get(id);
+      if (classView) observedView.observeDependency?.('ambient', 'declaration-files', answer === undefined);
       witnesses.observe('ambientInputs', [], this.fingerprintAmbientInputs());
       witnesses.observe('ambientTarget', [id], answer);
       return answer;
@@ -3137,7 +3140,7 @@ export class ReferenceResolver {
         return evidence.blocked;
       }
       : undefined;
-    return witnesses.capture(ref, candidates, effective, ambientDeclaration, (observed, unfiltered) => {
+    return witnesses.capture(ref, candidates, observedView, ambientDeclaration, (observed, unfiltered) => {
       this.context = unfiltered;
       if (classView) this.classExpressionFreeBases.set(observed, unfiltered);
       if (expressionLanguage) witnesses.observe('classExpressionView', [], classView !== null);

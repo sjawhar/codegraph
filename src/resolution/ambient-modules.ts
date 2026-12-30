@@ -598,7 +598,6 @@ export interface AmbientDeclarationFileIndex {
 interface Memo {
   /** Every declaration file's blocks, by file and by module name (patterns left out). Built on first use. */
   scanned: AmbientDeclarationFileIndex | null;
-  witnessedScan?: AmbientDeclarationFileIndex;
   /** Per block (`file`, line, column): its declarations, by name. */
   members: Map<string, Map<string, Node[]>>;
   /** See ambientModuleDeclarations. */
@@ -647,22 +646,20 @@ export function namespaceBlocks(file: string, context: ResolutionContext): reado
  * resolution pass a read of the whole project.
  */
 function scanned(context: ResolutionContext): AmbientDeclarationFileIndex {
-  if (context.getWitnessedAmbientModuleScan) return context.getWitnessedAmbientModuleScan();
-  const memo = memoFor(context);
-  return memo.scanned ??= scanDeclarationFiles(context);
+  return context.getWitnessedAmbientModuleScan?.() ?? ambientDeclarationFileIndex(context);
 }
 
-/** Share the file-only scan across per-reference proxies and replay its reads. */
-export function witnessedAmbientModuleScan(view: ResolutionContext): AmbientDeclarationFileIndex {
-  const memo = memoFor(view);
+/** Reuse the declaration-file scan within a resolver view and replay its reads. */
+export function ambientDeclarationFileIndex(context: ResolutionContext): AmbientDeclarationFileIndex {
+  const memo = memoFor(context);
   const key = 'declaration-files';
-  if (memo.witnessedScan) {
-    view.replayDependencyMemo?.(memo, key);
-    return memo.witnessedScan;
+  if (memo.scanned) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.scanned;
   }
-  return memo.witnessedScan = view.captureDependencyMemo
-    ? view.captureDependencyMemo(memo, key, () => scanDeclarationFiles(view))
-    : scanDeclarationFiles(view);
+  return memo.scanned = context.captureDependencyMemo
+    ? context.captureDependencyMemo(memo, key, () => scanDeclarationFiles(context))
+    : scanDeclarationFiles(context);
 }
 
 function scanDeclarationFiles(context: ResolutionContext): AmbientDeclarationFileIndex {

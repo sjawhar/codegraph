@@ -2,14 +2,23 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import CodeGraph, { getDatabasePath } from '../src';
+import { DatabaseConnection } from '../src/db';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { QueryBuilder } from '../src/db/queries';
 import { ReferenceResolver } from '../src/resolution';
 import { isInModuleBlock } from '../src/resolution/ambient-modules';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
 import { isGoLocallyBound } from '../src/resolution/name-matcher';
-import type { UnresolvedRef } from '../src/resolution/types';
+import type { ResolutionResult, UnresolvedRef } from '../src/resolution/types';
+import type { UnresolvedReference } from '../src/types';
 import { attachImmutableBase } from '../src/shared/attachment';
+import { ReplayDependencyOutcomes } from '../src/shared/replay-dependency-outcomes';
+import { seekChangedReferenceDependencies } from '../src/shared/replay-dependency-selection';
+import { replayExtractionSelection } from '../src/shared/replay-extraction';
+import { createReplayWork } from '../src/shared/replay-facts';
+import { ReplayGroupAdmission } from '../src/shared/replay-reference-groups';
+import { seedReplay } from '../src/shared/replay-sparse';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 
@@ -120,6 +129,80 @@ it('scans ambient declarations once while preserving each occurrence’s depende
   });
   expect(scans).toBe(2);
 });
+
+it.each(['exact', 'class-expression'] as const)(
+  'replays ambient declaration dependencies on a cache hit in the %s resolver',
+  async mode => {
+    const checkout = path.join(root, 'checkout');
+    fs.mkdirSync(checkout);
+    const write = (file: string, source: string) => fs.writeFileSync(path.join(checkout, file), source);
+    const sources = ['caller.ts', 'types.d.ts', 'unrelated.ts'];
+    write('types.d.ts', `declare module 'example' { export function ping(): number; }\n`);
+    write('caller.ts', [
+      "import { ping } from 'example';",
+      ...(mode === 'class-expression' ? ['export const Wrapper = class Hidden { };'] : []),
+      'export function first() { return ping(); }',
+      'export function second() { return ping(); }',
+    ].join('\n'));
+    write('unrelated.ts', 'export const independent = 0;\n');
+    const graph = await CodeGraph.init(checkout);
+    try { expect((await graph.indexAll({ captureRawFacts: true })).success).toBe(true); }
+    finally { graph.close(); }
+
+    const basePath = getDatabasePath(checkout);
+    const { db } = createDatabase(basePath);
+    try {
+      const refs = db.prepare(`SELECT id AS rowId, from_node_id AS fromNodeId, reference_name AS referenceName,
+        reference_kind AS referenceKind, line, col AS column, file_path AS filePath, language
+        FROM raw_unresolved_refs WHERE reference_kind = 'calls' AND reference_name = 'ping' ORDER BY id`
+      ).all() as unknown as UnresolvedReference[];
+      expect(refs).toHaveLength(2);
+      const resolver = new ReferenceResolver(checkout, new QueryBuilder(db));
+      const capture = new ResolutionDependencyCapture(db);
+      const producer = (at: UnresolvedRef) => at.rowId;
+      resolver.referenceDependencies = { capture, producer, exact: () => mode === 'exact',
+        outcomes: new ReplayDependencyOutcomes(db, producer, () => false) };
+      if (mode === 'class-expression') resolver.referenceWitnesses = new ReferenceWitnesses(db, 'capture');
+      const result: ResolutionResult = await resolver['resolveBatchYielding'](refs, () => undefined);
+      expect(result.resolved).toHaveLength(2);
+      expect(result.resolved.map(at => resolver.getResolutionContext().getNodeById?.(at.targetNodeId)?.filePath))
+        .toEqual(['types.d.ts', 'types.d.ts']);
+      capture.seal();
+      expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toEqual({ journal_mode: 'delete' });
+    } finally { db.close(); }
+
+    const unrelated = 'unrelated.ts';
+    write(unrelated, 'export const independent = 0;\n// An unrelated edit.\n');
+    const extractionPath = path.join(root, 'extraction.db');
+    const extracted = DatabaseConnection.initialize(extractionPath);
+    try {
+      const sql = extracted.getDb();
+      attachImmutableBase(sql, basePath);
+      const receipt = replayExtractionSelection(sql, new Set([unrelated]), new Map([[unrelated, 'edited']]), () => 'typescript');
+      sql.prepare('INSERT INTO main.files SELECT * FROM base.files WHERE path = ?').run(unrelated);
+      sql.prepare("UPDATE main.files SET content_hash = 'edited' WHERE path = ?").run(unrelated);
+      sql.prepare('INSERT INTO main.nodes SELECT * FROM base.nodes WHERE file_path = ?').run(unrelated);
+      receipt.onFileStored!(unrelated, 'typescript', true);
+    } finally { extracted.close(); }
+
+    const selectionDb = DatabaseConnection.initialize(path.join(root, 'selection.db'));
+    try {
+      const sql = selectionDb.getDb();
+      attachImmutableBase(sql, basePath);
+      sql.prepare('ATTACH DATABASE ? AS extracted').run(extractionPath);
+      const work = createReplayWork(true);
+      seedReplay(sql, sources, new Set([unrelated]), new Set(), work, new ReplayGroupAdmission(work));
+      const selection = seekChangedReferenceDependencies(sql, [unrelated], false);
+      expect(selection).toMatchObject({ existingFiles: true, changedOccurrences: 0, producers: [] });
+      expect(sql.prepare(`SELECT producer, kind, key, empty FROM base.resolution_dependency_posting
+        WHERE (kind = 'source' AND key = 'types.d.ts') OR kind = 'source-order' ORDER BY producer, kind`).all())
+        .toEqual(sql.prepare(`SELECT id AS producer, 'source' AS kind, 'types.d.ts' AS key, 0 AS empty
+          FROM base.raw_unresolved_refs WHERE reference_kind = 'calls' AND reference_name = 'ping'
+          UNION ALL SELECT id, 'source-order', '', 0
+          FROM base.raw_unresolved_refs WHERE reference_kind = 'calls' AND reference_name = 'ping' ORDER BY producer, kind`).all());
+    } finally { selectionDb.close(); }
+  },
+);
 
 it('reuses a Go scope scan but records the exact line input for every witness', () => {
   const goRef: UnresolvedRef = { ...ref, language: 'go', filePath: 'caller.go', line: 2, column: 30, referenceName: 'item' };

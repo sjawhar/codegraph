@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
-import { witnessedAmbientModuleScan } from '../resolution/ambient-modules';
+import { ambientDeclarationFileIndex } from '../resolution/ambient-modules';
 import { isPythonLookupProbe, type ObservePythonLookup, type ResolutionContext, type ResolvedRef, type UnresolvedRef } from '../resolution/types';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
@@ -192,7 +192,7 @@ export class ReferenceWitnesses {
         if (property === 'getWitnessedAmbientModuleScan') return () => {
           // A project-wide file enumeration still requires exact resolution.
           this.invalidate('getAllFiles');
-          return witnessedAmbientModuleScan(view);
+          return ambientDeclarationFileIndex(view);
         };
         if (!parkingBase && property === 'getAmbientDeclaration') return ambientDeclaration;
         if (!parkingBase && property === 'goUnreadMethod' && goUnreadMethod) return goUnreadMethod;
