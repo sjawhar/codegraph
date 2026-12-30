@@ -2,13 +2,14 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as store from '../src/shared/store';
-import { openSharedIndex, overlayPath, readRefusalMarker, refusalMarkerPath } from '../src/shared/store';
+import { generationDirectory, openSharedIndex, overlayPath, readRefusalMarker, refusalMarkerPath } from '../src/shared/store';
 
 // The pending record must be written by a sync before it reads any checkout
 // input, and a fresh reader must refuse until every input check has passed.
@@ -178,18 +179,24 @@ const damaged = [
 
 for (const { name, code, run, damage, restore } of damaged) {
   test.runIf(process.platform === 'linux' && run)(`${name}: a sync that cannot read a tracked file refuses fresh reads until a clean sync`, async () => {
-    const { root, checkout, generation, marker } = await fixture();
+    const { root, checkout, generation, overlay, marker } = await fixture();
     expect(names(checkout, 'staleAnchor')).toEqual(['src/main.ts']);
-    const held = openSharedIndex(checkout).connection;
-    if (!held) throw new Error('UNKNOWN: held reader could not open the initial overlay');
+    const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+    // The storage snapshot keeps the base lease while sync takes the checkout lock.
+    const held = DatabaseConnection.openShared(overlay, base);
     const file = path.join(root, 'src/main.ts');
     try {
+      const db = held.getDb();
+      if (db.pragma('main.journal_mode', { simple: true }) !== 'wal') {
+        db.exec('BEGIN');
+        db.prepare('SELECT 1 FROM main.sqlite_schema LIMIT 1').get();
+      }
       damage(file);
       await expect(syncShared(checkout)).rejects.toThrow(code);
       expectFreshReadRefused(checkout, pendingReason);
       expect(JSON.parse(fs.readFileSync(marker, 'utf8'))).toEqual({ generation, pending: true, reason: pendingReason });
       // A reader that opened before the sync keeps its pinned snapshot.
-      expect(held.getDb().prepare("SELECT file_path AS path FROM nodes WHERE name = 'staleAnchor'").all())
+      expect(db.prepare("SELECT file_path AS path FROM nodes WHERE name = 'staleAnchor'").all())
         .toEqual([{ path: 'src/main.ts' }]);
     } finally {
       held.close();
