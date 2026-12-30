@@ -109,6 +109,27 @@ describe('git index currency across commits and restores (#1829)', () => {
     expect(injected).toBeGreaterThan(0);
   });
 
+  it('skips the final Git status when the starting status was unavailable', async () => {
+    let statusCalls = 0;
+    injectExecFileSync((real, file: string, args: string[], options: cp.ExecFileSyncOptions) => {
+      if (file === 'git' && args[0] === 'status' && ++statusCalls === 1) {
+        throw new Error('Injected initial Git status failure');
+      }
+      return real(file, args, options);
+    });
+
+    expect((await cg.indexAll()).success).toBe(true);
+    expect(statusCalls).toBe(1);
+    expect(metadata().getMetadata('indexed_at_commit')).toBe('');
+
+    write('source.ts', 'freshCommit');
+    const head = commit();
+    expect((await cg.indexAll()).success).toBe(true);
+    expect(statusCalls).toBe(3);
+    expect(metadata().getMetadata('indexed_at_commit')).toBe(head);
+    expect(symbols('freshCommit')).toContain('freshCommit');
+  });
+
   it('does not advance the commit stamp after a scoped sync', async () => {
     const oldHead = metadata().getMetadata('indexed_at_commit');
     write('one.ts', 'one'); write('two.ts', 'two'); commit();

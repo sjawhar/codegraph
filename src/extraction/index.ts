@@ -4397,8 +4397,9 @@ export class ExtractionOrchestrator {
   }
 
   finishGitIndexState(snapshot: { head: string; stamp: string; dirty: string[] | null; sparse: string }, full: boolean, retries: string[] = []): void {
+    if (!snapshot.dirty) return;
     const after = getGitChangedFiles(this.rootDir);
-    if (!snapshot.dirty || !after) return;
+    if (!after) return;
     const commit = full ? snapshot.head : snapshot.stamp;
     const paths = [...new Set([...snapshot.dirty, ...after.added, ...after.modified, ...after.deleted, ...retries])].sort();
     // The embedded commit makes a torn pair fail closed: readers reject a dirty
