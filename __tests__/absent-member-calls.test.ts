@@ -5,6 +5,7 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
+import { createDatabase } from '../src/db/sqlite-adapter';
 import { createResolver, type ReferenceResolver } from '../src/resolution';
 import { matchMethodCall } from '../src/resolution/name-matcher';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
@@ -253,9 +254,7 @@ describe('A call of a member no node is named (#2829)', () => {
 
 /** Edges and parked references by natural keys, sorted, as scripts/dump-graph.mjs dumps them. */
 function dumpGraph(dir: string): string[] {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
-  const db = new DatabaseSync(path.join(dir, '.codegraph', 'codegraph.db'), { readOnly: true });
+  const { db } = createDatabase(path.join(dir, '.codegraph', 'codegraph.db'), { readOnly: true });
   try {
     const rows = [
       ...db.prepare(`SELECT s.qualified_name AS source, t.qualified_name AS target, e.kind, e.line, e.col, e.metadata

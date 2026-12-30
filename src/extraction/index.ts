@@ -915,7 +915,7 @@ function isWholeCwdEntry(entry: string): boolean {
 function gitFileListingOptions(cwd: string) {
   return {
     cwd, encoding: 'utf-8' as const, timeout: 30000, maxBuffer: 50 * 1024 * 1024,
-    stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
   };
 }
 
@@ -928,7 +928,7 @@ interface GitListingWarning {
 function lsFilesUntracked(
   repoDir: string, args: string[], onWarning?: (warning: GitListingWarning) => void,
 ): string {
-  const options = gitFileListingOptions(repoDir);
+  const options = { ...gitFileListingOptions(repoDir), windowsHide: true };
   if (!onWarning) return execFileSync('git', args, options);
   const listing = spawnSync('git', args, { ...options, env: { ...process.env, LC_ALL: 'C' } });
   if (listing.error) throw listing.error;
@@ -1529,7 +1529,7 @@ export function gitDirectoryWarnings(repoDir: string, stderr: string): { gitPath
   if (lines.pop() !== '' || lines.length === 0) return null;
   try {
     const repoPrefix = execFileSync('git', ['rev-parse', '--show-prefix'], {
-      ...gitFileListingOptions(repoDir), timeout: 5000,
+      ...gitFileListingOptions(repoDir), timeout: 5000, windowsHide: true,
     }).replace(/\r?\n$/, '');
     const directories: { gitPath: string; relative: string }[] = [];
     for (const line of lines) {
@@ -1559,6 +1559,7 @@ export function sameGitListingWithoutDirectories(
       ...process.env, LC_ALL: 'C', GIT_LITERAL_PATHSPECS: '0', GIT_GLOB_PATHSPECS: '0',
       GIT_NOGLOB_PATHSPECS: '0', GIT_ICASE_PATHSPECS: '0',
     },
+    windowsHide: true,
   });
   return !retry.error && retry.status === 0 && !retry.stderr && retry.stdout === stdout;
 }
@@ -1716,7 +1717,7 @@ function collectGitFiles(
   // `update-index --skip-worktree` hides local edits to a file that stays where
   // it is, so the disk decides.
   const gitlinkRels: string[] = [];
-  const tracked = lsFilesStaged(gitFileListingOptions(repoDir));
+  const tracked = lsFilesStaged({ ...gitFileListingOptions(repoDir), windowsHide: true });
   for (const entry of tracked.split('\0')) {
     if (!entry) continue;
     const tab = entry.indexOf('\t');

@@ -201,7 +201,7 @@ function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: 
         console.warn(`Could not remove overlay staging directory ${staged}: ${String(error)}`);
       }
     }
-    cleanReadyOverlay(locked, owner.id);
+    cleanReadyOverlay(checkout, locked, owner.id);
     withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
       releasePublicationRegistration(checkout, owner.id, generation);
       if (previousGeneration && previousGeneration !== generation) {
@@ -391,18 +391,26 @@ function olderOverlayFiles(overlay: string): string[] {
   return older;
 }
 
-function cleanReadyOverlay(locked: LockedOverlay, owner: string): void {
+function cleanReadyOverlay(checkout: SharedCheckout, locked: LockedOverlay, owner: string): void {
   const overlay = locked.filename;
   const local = path.dirname(overlay);
   try {
     const older = new Set(olderOverlayFiles(overlay).map(filename => filename.replace(/(?:-wal|-shm|-journal|\.refusal)$/, '')));
-    // Other engines use the same directory lock and ownership record.
+    if (older.size === 0) return;
+    const binding = readOverlayBinding(checkout, locked);
+    if (binding?.id !== owner) refuseOverlayOwnership(locked);
     for (const filename of older) {
       try {
         if (!existsOverlay(filename)) continue;
         const older = { ...locked, filename };
         const identity = overlayFileIdentity(filename);
-        readOverlayMetadata(older, owner, identity);
+        try {
+          readOverlayMetadata(older, owner, identity);
+        } catch (error) {
+          // A v3 migration records its authenticated owner in the replacement binding.
+          if (!(error instanceof OverlayOwnershipError) || !binding.predecessor) throw error;
+          readOverlayMetadata(older, binding.predecessor, identity);
+        }
         checkOverlayEntry(older, identity);
         for (const suffix of overlaySuffixes) {
           const entry = filename + suffix;
@@ -412,11 +420,12 @@ function cleanReadyOverlay(locked: LockedOverlay, owner: string): void {
         console.warn(`Could not remove old CodeGraph overlay file ${filename}: ${String(error)}`);
       }
     }
-    if (older.size > 0) fsyncPath(local);
+    fsyncPath(local);
   } catch (error) {
     console.warn(`Could not finish cleaning old overlays in ${local}: ${String(error)}`);
+  } finally {
+    cleanAbandonedStages(local);
   }
-  cleanAbandonedStages(local);
 }
 
 function verifyInputs(checkout: SharedCheckout, generation: string, leased?: DatabaseConnection): void {
@@ -513,7 +522,7 @@ function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner: stri
     }
     throw error;
   }
-  cleanReadyOverlay(locked, owner);
+  cleanReadyOverlay(checkout, locked, owner);
   withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
     releasePublicationRegistration(checkout, owner, generation);
     if (explicit) consumePrepareRegistration(checkout, generation);

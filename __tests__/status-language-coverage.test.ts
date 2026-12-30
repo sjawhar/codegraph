@@ -14,6 +14,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
+import { createDatabase } from '../src/db/sqlite-adapter';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 import { ToolHandler } from '../src/mcp/tools';
 import { endFreshnessMeasurements } from '../src/mcp/index-freshness';
@@ -221,9 +222,7 @@ describe('status language coverage', () => {
     const healthy = { 'a.ts': HAS_SYMBOL, 'config.yaml': 'key: value\n', 'pom.xml': '<project></project>\n' };
 
     function setIndexState(state: string): void {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { DatabaseSync } = require('node:sqlite');
-      const db = new DatabaseSync(path.join(dir, '.codegraph', 'codegraph.db'));
+      const { db } = createDatabase(path.join(dir, '.codegraph', 'codegraph.db'));
       db.prepare(
         "INSERT INTO project_metadata (key, value, updated_at) VALUES ('index_state', ?, 0) " +
           'ON CONFLICT(key) DO UPDATE SET value = excluded.value',

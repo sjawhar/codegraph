@@ -299,6 +299,7 @@ if (process.env.FIXTURE_RECORD_UNLINK) {
     CODEGRAPH_SHARED_CONFIG: shared,
     CODEGRAPH_SHARED_DIR: '',
     CODEGRAPH_BASES_IMAGE_LIST: imageList,
+    CODEGRAPH_BASES_BUCKETS: undefined,
     CODEGRAPH_DIR: '.codegraph',
     CODEGRAPH_PARSE_TIMEOUT_MS: '',
     CODEGRAPH_VALUE_REFS: '',
@@ -418,12 +419,12 @@ function expectBaseMissing(f: Fixture, args: string[]) {
   expect(fs.existsSync(f.trace)).toBe(false);
 }
 
-function start(f: Fixture, cwd: string, lock: string, args: string[]) {
+function start(f: Fixture, cwd: string, lock: string, args: string[], vars: NodeJS.ProcessEnv = {}) {
   const event = path.join(f.root, `${path.basename(cwd)}-flock-event`);
   fs.writeFileSync(event, '');
   const child = spawn(process.execPath, cliArgs(f.preload, args), {
     cwd,
-    env: { ...f.env, FIXTURE_FLOCK_PATH: lock, FIXTURE_FLOCK_EVENT: event },
+    env: { ...f.env, ...vars, FIXTURE_FLOCK_PATH: lock, FIXTURE_FLOCK_EVENT: event },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   let stderr = '';
@@ -520,6 +521,113 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(true);
     expect(JSON.parse(f.success(['status', '--json']))).not.toHaveProperty('mode');
   }, 50_000);
+
+  const buckets = { 'us-west1': 'fixture-west', 'us-central1': 'fixture-central' };
+  const managedEnv = { CODEGRAPH_BASES_BUCKETS: 'us-west1=fixture-west,us-central1=fixture-central' };
+  const sourceRow = { repo, defaultBranch: 'main', repositoryId: 12345 };
+
+  test.each([
+    ['init', '--yes', '--local-only'], ['index', '--quiet'], ['sync', '--quiet'],
+  ])('rechecks the published list under its lock before %s admits standalone work', async (command, ...args) => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    const database = path.join(f.index, 'codegraph.db');
+    const fifo = path.join(f.root, 'before-admission');
+    const lock = path.join(f.consumer, 'sources.lock');
+    const replacement = path.join(f.consumer, 'shared.next');
+
+    if (command !== 'init') {
+      f.success(['init', '--yes', '--local-only'], { CODEGRAPH_SHARED_CONFIG: undefined });
+      fs.writeFileSync(path.join(f.source, 'main.ts'), 'export function shouldNeverParse() { return 2; }\n');
+    }
+    const before = fs.existsSync(database) ? fs.readFileSync(database) : null;
+    fs.writeFileSync(f.trace, '');
+    jsonFile(f.shared, { ...f.listed(store, 4, false), buckets });
+    jsonFile(f.latest, { ...f.listed(store, 4, false), buckets });
+    jsonFile(replacement, { store, buckets, listRevision: 5, repositories: [sourceRow] });
+    execFileSync('mkfifo', [fifo]);
+    fs.closeSync(fs.openSync(lock, 'a'));
+
+    const worker = start(f, f.source, lock, [command, ...args], {
+      ...managedEnv, CODEGRAPH_TEST_HOLD_BEFORE_ADMISSION: fifo, CODEGRAPH_TRACE_PARSE: f.trace,
+    });
+    let writer: number | undefined;
+    try {
+      await expect.poll(() => {
+        try {
+          writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+          return true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error;
+          return false;
+        }
+      }, { timeout: 8_000 }).toBe(true);
+      expect(f.log()).toEqual(['sources']);
+      expect(JSON.parse(fs.readFileSync(f.shared, 'utf8')).listRevision).toBe(4);
+
+      const unlock = holdLock(lock, 'wait-exclusive');
+      try {
+        fs.writeSync(writer!, '1');
+        await expectLockWait([worker]);
+        fs.renameSync(replacement, f.shared);
+        expect(JSON.parse(fs.readFileSync(f.shared, 'utf8')).listRevision).toBe(5);
+      } finally {
+        unlock();
+      }
+      const result = await worker.done;
+      expect(fs.readFileSync(worker.event, 'utf8')).toBe('acquired');
+      expect(result.code, result.stderr).toBe(1);
+      expect(result.stderr).toMatch(/base-missing:.*codegraph-bases prepare/);
+      expect(fs.readFileSync(f.trace, 'utf8')).toBe('');
+      if (before) expect(fs.readFileSync(database).equals(before)).toBe(true);
+      else expect(fs.existsSync(database)).toBe(false);
+    } finally {
+      if (writer !== undefined) fs.closeSync(writer);
+      if (worker.child.exitCode === null) worker.child.kill('SIGKILL');
+      await worker.done;
+    }
+  }, 30_000);
+
+  test.each(['invalid configuration', 'unsafe publication lock'])('reports %s even during quiet sync', (problem) => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, f.listed(store, 4, false));
+    jsonFile(f.latest, f.listed(store, 4, false));
+    if (problem === 'invalid configuration') {
+      jsonFile(f.shared, { store, repositories: null });
+    } else {
+      fs.symlinkSync(f.shared, path.join(f.consumer, 'sources.lock'));
+    }
+    const result = f.run(['sync', '--quiet'], { CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(problem === 'invalid configuration' ? 'Expected repositories array' : 'sources.lock');
+    expect(fs.existsSync(f.trace)).toBe(false);
+  });
+
+  test('uses a newer managed image list even when refresh succeeds with an older copy', () => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, { ...f.listed(store, 4, false), buckets });
+    jsonFile(f.latest, { ...f.listed(store, 4, false), buckets });
+    jsonFile(f.imageList, { buckets, revision: 5, sources: [sourceRow] });
+    const result = f.run(['init', '--yes'], { ...managedEnv, CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stderr).toContain('base-missing:');
+    expect(f.log()).toEqual(['sources']);
+    expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(false);
+    expect(fs.existsSync(f.trace)).toBe(false);
+  });
+
+  test('builds an unlisted checkout when a newer image belongs to another bucket pair', () => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, { ...f.listed(store, 4, false), buckets });
+    jsonFile(f.imageList, { buckets: { ...buckets, 'us-west1': 'other-west' }, revision: 5, sources: [sourceRow] });
+    f.success(['init', '--yes', '--local-only'], { ...managedEnv, CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(f.log()).toEqual(['sources']);
+    expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(true);
+    expect(fs.readFileSync(f.trace, 'utf8').trim().split('\n')).toContain('main.ts');
+  });
 
   test('refuses to build a base with consumer config and no source clone', () => {
     const f = fixture();
@@ -664,6 +772,10 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const checkoutToken = fs.readFileSync(path.join(f.source, token), 'utf8');
     const indexToken = fs.readFileSync(path.join(f.index, token), 'utf8');
     const alternate = '.codegraph-alt';
+    fs.appendFileSync(path.join(f.source, '.git', 'info', 'exclude'), '\nplain-directory/\nlink-to-file\ndangling-link\n');
+    fs.mkdirSync(path.join(f.source, 'plain-directory'));
+    fs.symlinkSync('main.ts', path.join(f.source, 'link-to-file'));
+    fs.symlinkSync('missing-directory', path.join(f.source, 'dangling-link'));
     const checkout = moved ? path.join(f.root, 'relocated-before-init') : f.source;
     if (moved) fs.renameSync(f.source, checkout);
     const directory = path.join(checkout, alternate);
@@ -689,6 +801,39 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const secondary = f.run(['status', '--json'], { CODEGRAPH_DIR: alternate }, checkout);
     expect(secondary.status, secondary.stderr).toBe(0);
     expect(JSON.parse(secondary.stdout).state).toBe('ready');
+  }, 60_000);
+
+  test.skipIf(process.getuid?.() === 0)('refuses a second index while the original index is inaccessible', () => {
+    const f = fixture();
+    prepared(f);
+    f.success(['init', '--yes']);
+    const token = path.join(f.source, '.codegraph-directory-id');
+    const checkoutToken = fs.readFileSync(token);
+    const owner = path.join(f.index, '.shared-overlay-owner');
+    const mode = fs.statSync(f.index).mode & 0o777;
+    const alternate = { CODEGRAPH_DIR: '.codegraph-alt' };
+    const init = (() => {
+      fs.chmodSync(f.index, 0o000);
+      try {
+        expect(() => fs.lstatSync(owner)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+        return f.run(['init', '--yes'], alternate);
+      } finally {
+        fs.chmodSync(f.index, mode);
+      }
+    })();
+    const original = f.run(['query', 'sharedConsumerFixture', '--json']);
+    expect({
+      secondInitStatus: init.status,
+      checkoutTokenUnchanged: fs.readFileSync(token).equals(checkoutToken),
+      originalQueryStatus: original.status,
+    }, init.stderr + original.stderr).toEqual({
+      secondInitStatus: 1,
+      checkoutTokenUnchanged: true,
+      originalQueryStatus: 0,
+    });
+    expect(init.stderr).toContain(f.index);
+    expect(init.stderr).toContain('checkout ownership is unknown');
+    expect(original.stdout).toContain('sharedConsumerFixture');
   }, 60_000);
 
   test.each([
@@ -1024,17 +1169,34 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
   }, 60_000);
 
-  test('migrates an authenticated v3 overlay from an earlier engine without deleting it', () => {
+  test('removes the authenticated v3 overlay from an earlier engine after successful migration', () => {
     const f = fixture();
     const previous = legacyOverlay(f, { CODEGRAPH_PARSE_TIMEOUT_MS: '12345' });
     const next = prepared(f);
     expect(next.overlay).not.toBe(previous.overlay);
-    const oldDatabase = fs.readFileSync(previous.overlay);
+    const oldFiles = [...writeLegacyJournal(previous.overlay), `${previous.overlay}.refusal`];
+    fs.writeFileSync(`${previous.overlay}.refusal`, 'previous refusal');
+    const oldContents = oldFiles.map(file => fs.readFileSync(file));
+    const foreign = path.join(f.index, `overlay-${'b'.repeat(64)}.db`);
+    const { db } = createDatabase(foreign);
+    db.close();
+    const foreignContents = fs.readFileSync(foreign);
     jsonFile(f.shared, f.listed(next.store, 4, false));
     jsonFile(f.latest, f.listed(next.store, 5));
+
+    const failed = f.run(['init', '--force', '--yes'], {
+      FIXTURE_FAIL_FSYNC_AFTER_OVERLAY_RENAME: path.basename(next.overlay),
+    });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain('fixture record directory fsync failed after rename');
+    expect(fs.existsSync(next.overlay)).toBe(false);
+    expect(fs.readFileSync(previous.owner, 'utf8')).toBe(previous.record);
+    expect(oldFiles.map(file => fs.readFileSync(file))).toEqual(oldContents);
+
     f.success(['init', '--force', '--yes']);
     expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
-    expect(fs.readFileSync(previous.overlay)).toEqual(oldDatabase);
+    expect(fs.readFileSync(foreign)).toEqual(foreignContents);
+    for (const file of oldFiles) expect(fs.existsSync(file), file).toBe(false);
   }, 60_000);
 
   test.each([false, true])('refreshes a stale source list for a local token left by failed initialization (staged=%s)', staged => {

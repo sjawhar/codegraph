@@ -523,7 +523,11 @@ function authenticatedCheckoutIdentity(
       if (!fs.lstatSync(path.join(heldEntry, overlayOwnerName), { throwIfNoEntry: false })) continue;
       directory = fs.realpathSync.native(heldEntry);
     } catch (error) {
-      if (missing(error) || ['EACCES', 'EPERM', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) continue;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (missing(error) || code === 'ENOTDIR') continue;
+      if (code === 'EACCES' || code === 'EPERM') {
+        unsafeOverlayDirectory(entry, `checkout ownership is unknown: cannot inspect the sibling owner record (${code})`);
+      }
       throw error;
     }
     if (directory === root || directory === overlay.location.directory) continue;
