@@ -243,6 +243,9 @@ function readDefaultExport(
  * doesn't vouches for nothing, and every head counts.
  */
 function statedDefaultExport(filePath: string, idx: FileExportIndex, context: ResolutionContext): StatedDefault {
+  // The same default can be cached under one barrel and read through another.
+  context.observeDependency?.('source', filePath);
+  context.observeDependency?.('graph-file', filePath);
   if (idx.statedDefault !== undefined) return idx.statedDefault;
   let stated: StatedDefault | undefined;
   const source = JS_FAMILY_FILE.test(filePath) ? context.readFile(filePath) : null;
@@ -294,6 +297,7 @@ const COMMONJS_DEFAULT_EXPORT =
 
 function commonJsDefaultExport(filePath: string, context: ResolutionContext): { source?: string; name?: string } | null {
   if (!JS_FAMILY_FILE.test(filePath)) return null;
+  context.observeDependency?.('source', filePath);
   if (context.fileContains && !context.fileContains(filePath, 'module.exports')) return null;
   const idx = getFileExportIndex(filePath, context);
   if (idx.commonJsDefault !== undefined) return idx.commonJsDefault;

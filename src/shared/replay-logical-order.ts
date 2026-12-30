@@ -4,9 +4,10 @@ import { replayOrderReaders } from './lazy-replay-order';
 import { DEPENDENCY_COVERAGE, readBaseSynthesisEdgeSpan } from './replay-base-schedule';
 import type { BundleReferenceRanks } from './replay-bundle-coordinates';
 import { priorDerivedReads } from './replay-derived-dependencies';
-import type { ReplayEdgeOwner } from './replay-edge-arbitration';
+import type { AttemptRow, ReplayEdgeOwner } from './replay-edge-arbitration';
 import { openReplayFlowOutputOrder, readSharedFlowOutputOrders, REPLAY_FLOW_ORDER_KEY } from './replay-flow-output-order';
 import { decodeSourcePaths } from './replay-source-order';
+import { openSynthesisEdgeOrder, synthesisOwnerPhase } from './replay-synthesis-edge-order';
 import type { ReferencePhase, DeferredReferencePhase } from './resolution-producers';
 
 const REFERENCE_RECEIPT = 'overlay_reference_order_receipt';
@@ -201,6 +202,11 @@ export function openReplayEdgePositions(db: SqliteDatabase, ranks: Pick<BundleRe
   const baseFlowEdge = db.prepare(`SELECT 1 FROM base.edges WHERE id = ? AND kind = 'calls'
     AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.parameterFlow') END = 'text'`);
   const synthesis = readBaseSynthesisEdgeSpan(db);
+  const synthesisOrder = synthesis && synthesis.through > synthesis.after ? openSynthesisEdgeOrder(db) : undefined;
+  const baseSynthesisRow = synthesisOrder && db.prepare(`SELECT source, target, kind, line, col, metadata, provenance
+    FROM base.edges WHERE id = ?`);
+  let lastSynthesisId = 0;
+  let lastSynthesisPosition: ReplayEdgePosition | undefined;
 
   const validAttempt = (attempt: number): boolean => Number.isSafeInteger(attempt) && attempt >= 0;
   const rawPosition = (file: string, attempt: number): ReplayEdgePosition | undefined => {
@@ -218,8 +224,9 @@ export function openReplayEdgePositions(db: SqliteDatabase, ranks: Pick<BundleRe
 
   return id => {
     const live = owner?.(id);
-    if (live) return live.phase === 'raw' ? rawPosition(live.file, live.attempt) :
-      referencePosition(live.phase, live.rawId, live.attempt);
+    if (live?.phase === 'raw') return rawPosition(live.file, live.attempt);
+    if (live?.phase === 'synthesis') return [REPLAY_EDGE_PHASE.synthesis, live.position, 0, 0];
+    if (live) return referencePosition(live.phase, live.rawId, live.attempt);
     const placed = flow?.(id);
     if (placed) return [REPLAY_EDGE_PHASE['parameter-flow'], placed[0], 0, placed[1]];
 
@@ -228,6 +235,9 @@ export function openReplayEdgePositions(db: SqliteDatabase, ranks: Pick<BundleRe
       if (!winner) continue;
       if (winner.raw_id !== null) return referencePosition(winner.phase, winner.raw_id, winner.attempt);
       if (winner.phase === 'raw' && sourcePositions) return rawPosition(winner.owner, winner.attempt);
+      if (winner.phase === 'synthesis' && synthesisOwnerPhase(winner.owner)) {
+        return [REPLAY_EDGE_PHASE.synthesis, winner.owner, 0, 0];
+      }
       const phase = REPLAY_EDGE_PHASE[winner.phase];
       if (!Number.isInteger(phase) || !validAttempt(winner.attempt)) return undefined;
       const anchor = receipt.anchor.get(winner.phase, winner.owner);
@@ -248,7 +258,14 @@ export function openReplayEdgePositions(db: SqliteDatabase, ranks: Pick<BundleRe
       const source = rawSource.get(baseId);
       return source && rawPosition(source.file_path, baseId);
     }
-    if (synthesis && baseId > synthesis.after && baseId <= synthesis.through) return [REPLAY_EDGE_PHASE.synthesis, baseId, 0, 0];
+    if (synthesis && baseId > synthesis.after && baseId <= synthesis.through) {
+      if (lastSynthesisId === baseId) return lastSynthesisPosition;
+      const row = baseSynthesisRow ? baseSynthesisRow.get(baseId) as AttemptRow | undefined : undefined;
+      const position = row && synthesisOrder?.baseOwner(row)?.position;
+      lastSynthesisPosition = [REPLAY_EDGE_PHASE.synthesis, position ?? baseId, 0, 0];
+      lastSynthesisId = baseId;
+      return lastSynthesisPosition;
+    }
     if (baseFlowEdge.get(baseId)) return [REPLAY_EDGE_PHASE['parameter-flow'], baseId, 0, 0];
     return undefined;
   };

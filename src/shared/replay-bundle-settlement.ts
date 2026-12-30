@@ -2,6 +2,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { Edge } from '../types';
 import { bundleCoordinates, type BundleReferenceOrderPlan } from './replay-bundle-coordinates';
 import { bundleReferenceFeed, type BundleFeedHooks, type RankedReference } from './replay-bundle-feed';
+import type { BundleSynthesisPhase, BundleSynthesisStageResult, SynthesisChangedLookup } from './replay-bundle-synthesis';
 import type { DependencySelection } from './replay-dependency-selection';
 import type { DependencyStage } from './replay-dependency-stage';
 import { openReferenceEdgeArbitration, type AttemptRow, type ReplayEdgeOwner } from './replay-edge-arbitration';
@@ -10,6 +11,7 @@ import { REPLAY_EDGE_ORDER_WINNERS } from './replay-logical-order';
 import type { RawReference, ReferenceBundlePatch } from './replay-reference-bundles';
 import { REFERENCE_FIELDS, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
 import { DEFERRED_PRODUCERS, type ReferencePhase } from './resolution-producers';
+import type { SynthesisPair, SynthesisRegistryDelta } from './scoped-synthesis';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 
 export interface BundleSettlement {
@@ -25,6 +27,8 @@ export interface BundleSettlement {
   settledEdges: ReadonlySet<number>;
   edgeOwners: ReadonlyMap<number, ReplayEdgeOwner>;
   selected: ReadonlySet<number>;
+  synthesisInputs(): { competingPairs: Iterable<SynthesisPair>; changedLookups: Iterable<SynthesisChangedLookup> };
+  applySynthesis(phase: BundleSynthesisPhase, pairs: readonly SynthesisRegistryDelta[]): BundleSynthesisStageResult;
 }
 
 interface BundleVisibilityChange {
@@ -68,7 +72,8 @@ export function prepareBundleSettlement(
   const ranked = [...exact.values()].map(rank);
   const superseded = new Set([...bundles.withdrawn, ...exact.keys()]);
   stage.withdrawReferences(superseded);
-  const arbitration = openReferenceEdgeArbitration(db, superseded, id => coords.coordinate(id).coordinate.rawOrdinal);
+  const arbitration = openReferenceEdgeArbitration(db, superseded, id => coords.coordinate(id).coordinate.rawOrdinal,
+    hooks.settleSynthesis !== undefined);
   if (hooks.afterBatch) {
     const previousHasWinners = db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`)
       .get(REPLAY_EDGE_ORDER_WINNERS);
@@ -186,5 +191,11 @@ export function prepareBundleSettlement(
   return { feed, bundles, ranks: coords, orderPatch: coords.orderPatch, orderWork: coords.work,
     population: coords.totals.raw, get exactProducers() { return exact.size; }, get oldAttemptsRead() { return oldAttemptsRead; },
     arbitration: arbitration.work, settledEdges: arbitration.settledEdges, edgeOwners: arbitration.owners,
+    synthesisInputs: arbitration.synthesisInputs,
+    applySynthesis(phase, pairs) {
+      const result = arbitration.applySynthesis(phase, pairs);
+      stage.afterSynthesis(phase);
+      return result;
+    },
     get selected() { return new Set(exact.keys()); } };
 }

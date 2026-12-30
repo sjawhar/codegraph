@@ -72,7 +72,7 @@ import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
-import { openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
+import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
 import {
   captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat,
   isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
@@ -85,7 +85,7 @@ import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcom
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
 import { safeJsonParse } from '../utils';
 import type { DeferredReferencePhase, ResolutionProducers } from '../shared/resolution-producers';
-import { writeDerivedReads, type ResolutionDependencyCapture } from '../shared/resolution-dependencies';
+import { INPUT_OPERATION_POSTING_KIND, writeDerivedReads, type ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import type { ReplayDependencyOutcomes } from '../shared/replay-dependency-outcomes';
 import { planSharedParameterFlows } from '../shared/scoped-parameter-flow';
 import { runScopedPostExtract } from '../shared/scoped-post-extract';
@@ -157,6 +157,10 @@ const RESOLUTION_READ_EDGE_KINDS: Edge['kind'][] = ['implements', 'extends'];
  */
 const CHAIN_LANGUAGES = new Set(['java', 'kotlin', 'csharp', 'swift', 'rust', 'go', 'scala', 'dart', 'objc', 'pascal']);
 const SCOPED_CHAIN_LANGUAGES = new Set(['rust']);
+const KEYED_CONFORMANCE_LANGUAGES: Readonly<Partial<Record<Language, true>>> = {
+  typescript: true, javascript: true, tsx: true, jsx: true, java: true, kotlin: true,
+  rust: true, php: true, scala: true, objc: true, pascal: true,
+};
 
 /** Languages whose `this.m()` the extractor records by the bare method name (isJsThisCall). */
 const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro']);
@@ -633,7 +637,7 @@ export class ReferenceResolver {
   private superclassNodeMemo = new Map<string, { gen: number; nodes: Node[] }>();
 
   /** Invalidate the getSupertypes memo — call when resolved edges may have advanced. */
-  private advanceSupertypeGeneration(): void {
+  advanceSupertypeGeneration(): void {
     this.supertypeGen++;
     // Lazy invalidation via the gen tag; bound the map so a long run over many
     // batches doesn't accrete dead entries.
@@ -1228,17 +1232,18 @@ export class ReferenceResolver {
       // to its own. Nor is a path that exists on disk: home-assistant's
       // `"lit/decorators": ["./node_modules/lit/decorators.js"]` lands in
       // `node_modules`, topcoder's `config` package on its `config/` folder.
-      isOutOfRepoImport: (source, fromFile, language) => {
-        if (!isExternalImport(source, language, this.context, { aliasPrefixes: false, fromFile })) return false;
-        const resolved = resolveImportPath(source, fromFile, language, this.context);
-        if (resolved !== null && this.isIndexedFile(resolved)) return false;
-        if (this.isDeclaredOutsidePackage(source, fromFile)) return true;
+      isOutOfRepoImport: (source, fromFile, language, observed) => {
+        const view = observed ?? this.context;
+        if (!isExternalImport(source, language, view, { aliasPrefixes: false, fromFile })) return false;
+        const resolved = resolveImportPath(source, fromFile, language, view);
+        if (resolved !== null && (observed?.isIndexedFile?.(resolved) ?? this.isIndexedFile(resolved))) return false;
+        if (this.isDeclaredOutsidePackage(source, fromFile, observed)) return true;
         if (!ESM_IMPORT_LANGUAGES.has(language)) return false;
-        return this.isInstalledPackage(source, fromFile);
+        return this.isInstalledPackage(source, fromFile, observed);
       },
       resolveModuleFile: (source, fromFile, language) =>
         resolveImportPath(source, fromFile, language, this.context),
-      isDeclaredPackage: (source, fromFile) => this.isDeclaredOutsidePackage(source, fromFile),
+      isDeclaredPackage: (source, fromFile, observed) => this.isDeclaredOutsidePackage(source, fromFile, observed),
       isIndexedFile: (filePath) => this.isIndexedFile(filePath),
       getNodesInFile: (filePath: string) => {
         const cached = this.nodeCache.get(filePath);
@@ -1436,16 +1441,16 @@ export class ReferenceResolver {
         // times per batch.
         const memoKey = `${language} ${typeName}`;
         const hit = this.supertypeMemo.get(memoKey);
-        if (hit && hit.gen === this.supertypeGen) return hit.supers;
-        const typeNodes = this.context
-          .getNodesByName(typeName)
-          // Scala singletons can inherit members even though they cannot be parents.
-          .filter((n) => n.language === language && (SUPERTYPE_BEARING_KINDS.has(n.kind) ||
-            (n.language === 'scala' && n.kind === 'module')));
-        let supers: string[];
-        if (typeNodes.length === 0) {
-          supers = [];
-        } else {
+        if (hit && hit.gen === this.supertypeGen) {
+          this.context.replayDependencyMemo?.(hit, 'supertypes');
+          return hit.supers;
+        }
+        const read = () => {
+          const typeNodes = this.context
+            .getNodesByName(typeName)
+            // Scala singletons can inherit members even though they cannot be parents.
+            .filter((n) => n.language === language && (SUPERTYPE_BEARING_KINDS.has(n.kind) ||
+              (n.language === 'scala' && n.kind === 'module')));
           const supertypes = new Set<string>();
           for (const tn of typeNodes) {
             for (const edge of this.queries.getOutgoingEdges(tn.id, RESOLUTION_READ_EDGE_KINDS)) {
@@ -1461,10 +1466,15 @@ export class ReferenceResolver {
               }
             }
           }
-          supers = [...supertypes];
-        }
-        this.supertypeMemo.set(memoKey, { gen: this.supertypeGen, supers });
-        return supers;
+          return [...supertypes];
+        };
+        // Keep the read set with this generation's cache entry so eviction
+        // discards both the answer and its observations.
+        const memo = { gen: this.supertypeGen, supers: [] as string[] };
+        memo.supers = this.context.captureDependencyMemo
+          ? this.context.captureDependencyMemo(memo, 'supertypes', read) : read();
+        this.supertypeMemo.set(memoKey, memo);
+        return memo.supers;
       },
 
       getSupertypeNodes: (id: string) => {
@@ -1533,8 +1543,9 @@ export class ReferenceResolver {
         return dir;
       },
 
-      getWorkspacePackages: () => {
+      getWorkspacePackages: observe => {
         if (this.workspacePackages === undefined) {
+          observe?.('workspace-manifest-inventory', '');
           this.workspacePackages = captureInputMemo(this.input, this, 'workspacePackages', () =>
             this.input.derived('workspace-fingerprint', '.'));
           this.workspaceDiscovery = lastWorkspaceDiscovery(this.input);
@@ -2935,7 +2946,11 @@ export class ReferenceResolver {
       // languages (Rust) split on `::` (matchScopedCallChain); other
       // dotted-receiver languages on `.` (matchDottedCallChain).
       const match = this.observeDeferred(ref, () => {
-        this.activeDependencyCapture?.read('scope', 'project');
+        // Go's unread package inventory, C# global usings, Dart's library
+        // memos, and Swift's source-only conformances still need broad reads.
+        if (!Object.hasOwn(KEYED_CONFORMANCE_LANGUAGES, ref.language)) {
+          this.activeDependencyCapture?.read('scope', 'project');
+        }
         const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
           ? matchMethodCall(ref, this.context)
           : NEW_RECEIVER_SHAPE.test(ref.referenceName)
@@ -5790,7 +5805,7 @@ export class ReferenceResolver {
   /** Per directory: the package names its package.json and every enclosing one own and depend on. */
   private manifestScopes = new Map<string, { own: Set<string>; deps: Set<string> }>();
   /** Registry package locations keyed by importing folder and package name. */
-  private installedPackages = new Map<string, string | null>();
+  private installedPackages = new Map<string, { location: string | null; from: string }>();
   /** The package names the project's own manifests give (see projectPackageNames). */
   private ownPackageNames: Set<string> | null = null;
 
@@ -5801,18 +5816,18 @@ export class ReferenceResolver {
    * an alias this resolver does not know — SvelteKit's `$lib/…`, Nuxt's
    * `~/…`, a nested app's own `@/…` — and stays the project's.
    */
-  private isDeclaredOutsidePackage(source: string, fromFile: string): boolean {
+  private isDeclaredOutsidePackage(source: string, fromFile: string, observed?: ResolutionContext): boolean {
     // Deno's standard library is `@std/…` from JSR.
     if (/^(?:node|bun|jsr|npm|https?):/.test(source) || source.startsWith('@std/') || NODE_BUILTINS.has(source)) return true;
     const name = source.startsWith('@') ? source.split('/').slice(0, 2).join('/') : source.split('/')[0]!;
     const normalized = fromFile.replace(/\\/g, '/');
-    const scope = this.manifestScope(normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '');
+    const scope = this.manifestScope(normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '', observed);
     if (scope.own.has(name)) return false;
     if (scope.deps.has(name)) return true;
     // SvelteKit's `$app/…` and Astro's `astro:…` belong to the framework —
     // unless this repository is that framework.
     const provider = source.startsWith('astro:') ? 'astro' : /^\$(?:app|env|service-worker)(?:\/|$)/.test(source) ? '@sveltejs/kit' : null;
-    return provider !== null && !scope.own.has(provider) && !this.context.getWorkspacePackages?.()?.byName.has(provider);
+    return provider !== null && !scope.own.has(provider) && !(observed ?? this.context).getWorkspacePackages?.()?.byName.has(provider);
   }
 
   /**
@@ -5826,7 +5841,7 @@ export class ReferenceResolver {
    * of one (see projectPackageNames). Only a valid npm package name
    * qualifies, so `$lib/…`, `~/…`, `@/…` and `#…` keep the project's.
    */
-  private isInstalledPackage(source: string, fromFile: string): boolean {
+  private isInstalledPackage(source: string, fromFile: string, observed?: ResolutionContext): boolean {
     const segments = source.split('/');
     const name = source.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]!;
     // Capitals only in a name npm accepted before it stopped, like `JSONStream`:
@@ -5834,12 +5849,22 @@ export class ReferenceResolver {
     if (!isNpmPackageName(name)) return false;
     const normalized = fromFile.replace(/\\/g, '/');
     const fromDir = normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '';
-    const scope = this.manifestScope(fromDir);
-    if (scope.own.has(name) || this.context.getWorkspacePackages?.()?.byName.has(name)) return false;
+    const scope = this.manifestScope(fromDir, observed);
+    if (scope.own.has(name) || (observed ?? this.context).getWorkspacePackages?.()?.byName.has(name)) return false;
     const key = `${fromDir}\0${name}`;
-    const packageLocation = readInputMemo(this.input, this.installedPackages, key, () =>
-      this.input.derived('package-location', normalized, { packageName: name }));
+    const { location: packageLocation, from } = readInputMemo(this.input, this.installedPackages, key, () => ({
+      location: this.input.derived('package-location', normalized, { packageName: name }), from: normalized,
+    }));
+    if (observed?.observeDependency) {
+      observed.observeDependency(INPUT_OPERATION_POSTING_KIND, inputOperationKey({
+        op: 'derived', name: 'package-location', path: path.posix.normalize(from), profile: 'resolver', packageName: name,
+      }), packageLocation === null);
+    }
     if (packageLocation === null) return false;
+    // The cached answer also depends on the indexed directory and manifest population.
+    observed?.observeDependency?.('source-order', '');
+    observed?.observeDependency?.('declared-package', '');
+    if (!this.ownPackageNames) observed?.observeDependency?.('project-package-inventory', '');
     const own = this.projectPackageNames();
     return !own.has(name) && (packageLocation === '' || !own.has(packageLocation));
   }
@@ -5885,7 +5910,16 @@ export class ReferenceResolver {
     return names;
   }
 
-  private manifestScope(dir: string): { own: Set<string>; deps: Set<string> } {
+  private manifestScope(dir: string, observed?: ResolutionContext): { own: Set<string>; deps: Set<string> } {
+    if (observed?.observeDependency) {
+      // Reproduce the address set even when manifestScope answers from its memo.
+      for (let at = dir; ; at = at.includes('/') ? at.slice(0, at.lastIndexOf('/')) : '') {
+        for (const manifest of ['package.json', 'deno.json', 'deno.jsonc']) {
+          observed.observeDependency('source', at ? `${at}/${manifest}` : manifest);
+        }
+        if (!at) break;
+      }
+    }
     return readInputMemo(this.input, this.manifestScopes, dir, () => {
       const parent = dir === '' ? null : this.manifestScope(dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '');
       let scope = parent ?? { own: new Set<string>(), deps: new Set<string>() };

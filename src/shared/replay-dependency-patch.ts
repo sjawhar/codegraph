@@ -8,12 +8,18 @@ import { detectLanguage } from '../extraction/grammars';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
+import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChildEdges } from '../resolution/callback-synthesizer';
+import { createYielder } from '../resolution/cooperative-yield';
+import { settleGoImplements } from '../resolution/go-implements-synthesis';
+import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
+import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { replayInput } from '../resolution/input-reader';
 import { attachImmutableBase, initializeMasks, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder } from './replay-bundle-coordinates';
 import { settleReplayParameterFlow } from './replay-bundle-parameter-flow';
 import { prepareBundleSettlement, type BundleSettlement } from './replay-bundle-settlement';
+import { settleBundleSynthesis, type BundleSynthesisResult } from './replay-bundle-synthesis';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
 import { dependencyPublication } from './replay-dependency-publication';
@@ -32,12 +38,28 @@ import { initializeReplayDerivedReferenceOrder, installReplayLogicalOrder, openR
   openReplayEdgePositions, REPLAY_EDGE_ORDER_RECEIPT } from './replay-logical-order';
 import { createReplayWork } from './replay-facts';
 import { PatchRows, patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
+import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import type { ReplayReferenceWrites } from './replay-references';
 import { decodeSourcePaths, movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
+import { bundleSynthesisInputs } from './replay-synthesis-inputs';
 import { admitSourceReads, type OverlayReplay, type ReplayOverlayOptions } from './replay';
 import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
+import { DEFERRED_PRODUCERS } from './resolution-producers';
 import { readSharedFlowOutputOrders } from './scoped-parameter-flow';
+import { planScopedCFnPtrSynthesis } from './scoped-c-fnptr-synthesis';
+import { planScopedConstAliasSynthesis } from './scoped-const-alias-synthesis';
+import { planScopedFieldChannelSynthesis } from './scoped-field-channel-synthesis';
+import { planScopedGoFuncFieldSynthesis } from './scoped-go-func-field-synthesis';
+import { planScopedInterfaceOverride } from './scoped-interface-override';
+import { planScopedJsxSynthesis } from './scoped-jsx-synthesis';
+import { planScopedReactRenderSynthesis } from './scoped-react-render-synthesis';
+import { canRetainReactRouterSynthesis } from './scoped-react-router-synthesis';
+import { planScopedObjectRegistrySynthesis } from './scoped-object-registry-synthesis';
+import { planScopedSynthesisAdmission } from './scoped-synthesis-admission';
+import { planScopedSynthesisMembership } from './scoped-synthesis-membership';
+import { planScopedTierSynthesis } from './scoped-tier-synthesis';
+import { planScopedVuexDispatchSynthesis } from './scoped-vuex-dispatch-synthesis';
 import { runScopedPostExtract, type ScopedPostExtractResult } from './scoped-post-extract';
 import { authorizedSourceScan } from './snapshot';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
@@ -96,6 +118,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   try {
     attachImmutableBase(db, baseDbPath);
     const schedule = readBaseDependencySchedule(db);
+    if (schedule?.version === 1 && db.prepare(`SELECT 1 FROM base.sqlite_schema
+      WHERE type = 'table' AND name = ?`).get(DEFERRED_PRODUCERS)) {
+      requirePatch(!db.prepare(`SELECT 1 FROM base.${DEFERRED_PRODUCERS} LIMIT 1`).get(),
+        'unproved-base-deferred-schedule');
+    }
     if (fromBase && (!schedule || !stageBasePredecessor(predecessor, baseDbPath,
         readBaseSourcePaths(db) ?? scan.paths, options.publicationPageSize))) return undefined;
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
@@ -106,6 +133,10 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     if (!coverage || (!fromBase && db.prepare('PRAGMA prior_overlay.journal_mode').get().journal_mode !== 'wal')) return undefined;
     requirePatch(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
     requirePatch(dependencyReceipt(db, 'prior_overlay') === 'sealed', 'damaged-prior-dependency-receipt');
+    const edgeMaskGuards = db.prepare(`SELECT name FROM prior_overlay.sqlite_schema
+      WHERE type = 'trigger' AND tbl_name = 'mask_edge'
+        AND name IN ('dependency_mask_edge_insert', 'dependency_mask_edge_update', 'dependency_mask_edge_delete')`).all();
+    requirePatch(edgeMaskGuards.length === 3, 'damaged-prior-dependency-receipt');
     verifiedPriorExtractionPath = previousOverlayPath;
     // A sealed suffix can supply positions, but the staged feed must also
     // expose and mask those occurrences before it can resolve their readers.
@@ -141,6 +172,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       .get(BUNDLE_REFERENCE_ORDER_TABLES[3]);
     // An older aligned overlay must first acquire an order receipt.
     const useBundles = !!hasBundleOrder || (fromBase && !!schedule);
+    if (useBundles) requirePatch(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
     if (!useBundles && (moved.size || changed.length !== inputPaths.length ||
         changed.some(file => !indexedReplacements.has(file) || !alreadyIndexed.get({ path: file })))) return undefined;
     if (!inputPaths.length && !changed.length && !moved.size) return undefined;
@@ -202,7 +234,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
-    resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
+    if (!stage.bundles) resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
     resolver.referenceDependencies = { capture, producer, exact: () => true,
@@ -217,6 +249,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const frameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
     const bundleRun: { settlement?: BundleSettlement; visibility?: HierarchyVisibilityPlan } = {};
     const derivedPartitions: DerivedPartitionUpdate[] = [];
+    let synthesisSettlement: BundleSynthesisResult | undefined;
+    let synthesisInputUpdates: ReadonlyMap<string, boolean> | undefined;
     let flowWrites: ReplayFlowWrites | undefined;
     let flowOrder: ReturnType<typeof openReplayFlowOutputOrder> | undefined;
     let postExtract: ScopedPostExtractResult | undefined;
@@ -264,6 +298,83 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       });
       const bundle = prepareBundleSettlement(db, stage, selection, offsets, BATCH_SIZE, writes, {
         order: ranks, initialVisibilityReaders: visibility.select(), afterBatch: visibility.afterBatch,
+        async settleSynthesis(context) {
+          const inputs = bundleSynthesisInputs(db, bundle, selection, new Set([...changed, ...moved]), inputPaths);
+          const result = await settleBundleSynthesis(db, queries, context, {
+            ...inputs,
+            onYield: createYielder(),
+            apply(phase, pairs) {
+              const settled = bundle.applySynthesis(phase, pairs);
+              if (phase === 'goImplements' && (inputs.previousLanguages.has('go') || inputs.nextLanguages.has('go'))) {
+                resolver.advanceSupertypeGeneration();
+              }
+              return settled;
+            },
+            settleGoImplements,
+            async settleRegistry(provider) {
+              const hasJsFamily = (languages: ReadonlySet<string>) =>
+                ['typescript', 'javascript', 'tsx', 'jsx'].some(language => languages.has(language));
+              const jsxActive = hasJsFamily(inputs.nextLanguages);
+              const tier = await planScopedTierSynthesis({
+                ...provider,
+                tierActive: jsxActive,
+              });
+              const admission = await planScopedSynthesisAdmission({
+                ...provider,
+                changedFiles: new Set([
+                  ...provider.changedFiles, ...provider.changedNodes.map(node => node.filePath),
+                  ...provider.changedLookups.filter(({ kind }) => kind === 'graph-file' || kind === 'source').map(({ key }) => key),
+                ]),
+                isIndexedFile: file => queries.getFileByPath(file) !== null,
+              });
+              const registry = await planScopedObjectRegistrySynthesis(provider);
+              const overrides = await planScopedInterfaceOverride({
+                ...provider,
+                ifaceActive: interfaceOverrideGate((...languages) => languages.some(language => inputs.nextLanguages.has(language))),
+              });
+              const goFuncField = await planScopedGoFuncFieldSynthesis({ ...provider, maxPerChannel: MAX_CALLBACKS_PER_CHANNEL });
+              const jsx = await planScopedJsxSynthesis({
+                ...provider, previousJsxActive: hasJsFamily(inputs.previousLanguages), jsxActive,
+              }, reactJsxChildEdges);
+              const constAlias = await planScopedConstAliasSynthesis(provider);
+              const fieldChannel = await planScopedFieldChannelSynthesis(provider);
+              const vuex = await planScopedVuexDispatchSynthesis({
+                ...provider,
+                previousVuexActive: inputs.previousLanguages.has('vue') || hasJsFamily(inputs.previousLanguages),
+                vuexActive: inputs.nextLanguages.has('vue') || jsxActive,
+              });
+              const render = await planScopedReactRenderSynthesis({ ...provider, maxPerChannel: MAX_CALLBACKS_PER_CHANNEL });
+              const cFnPtr = await planScopedCFnPtrSynthesis({
+                ...provider, cFnPtrActive: inputs.nextLanguages.has('c') || inputs.nextLanguages.has('cpp'),
+                changedFilesFromBase: [...options.added, ...options.changed, ...options.deleted],
+              });
+              const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, fieldChannel, vuex, render, cFnPtr];
+              const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
+              if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
+                  await canRetainReactRouterSynthesis(provider)) {
+                settledPasses.add(REACT_ROUTER_LINK_PASS);
+              }
+              return {
+                settledPasses: [...settledPasses],
+                derivedPartitions: [...writers.flatMap(writer => writer.derivedPartitions), ...admission.derivedPartitions],
+                proposalReplacements: writers.flatMap(writer => writer.proposalReplacements),
+                registryUpdates: writers.flatMap(writer => [...writer.registryUpdates]),
+                globalPasses: [...tier.globalPasses, ...goFuncField.globalPasses, ...jsx.globalPasses,
+                  ...constAlias.globalPasses, ...vuex.globalPasses],
+                constAliasWork: constAlias.work,
+              };
+            },
+          });
+          requirePatch(!result.unscopedPasses.length, `unproved-synthesis-passes: ${result.unscopedPasses.join(', ')}`);
+          requirePatch(!result.globalPasses.length, `global-synthesis-reads: ${result.globalPasses.join(', ')}`);
+          const membership = await planScopedSynthesisMembership({
+            ...inputs, queries, context, priorReads: priorDerivedReads(db), onYield: createYielder(),
+          }, createSynthesisInputEvaluator(context, true));
+          derivedPartitions.push(...result.derivedPartitions, ...membership.partitions);
+          synthesisSettlement = result;
+          synthesisInputUpdates = membership.updates;
+          return result.writes;
+        },
         async settleParameterFlow(context) {
           stage.showParameterFlowOutputs();
           if (!queries.hasFilesOfLanguage('ruby') && !changed.some(file => detectLanguage(file) === 'ruby')) return;
@@ -377,6 +488,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }
     const applyGraph = dependencyPublication(db, changed, plan?.previous ?? new Map(), publication, bundle && {
       bundles: bundle.bundles, orderPatch: bundle.orderPatch, settledEdges, derivedPartitions,
+      synthesisProposals: synthesisSettlement?.proposalReplacements,
+      synthesisInputUpdates,
       referenceHighWaterMark: flowWrites?.highWaterMark,
       derivedFlowEdges,
       retiredContributionKeys: bundleRun.visibility?.retiredContributionKeys,

@@ -95,6 +95,33 @@ const C_CPP_EXT = /\.(c|h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
 const FN_KINDS = new Set(['function', 'method']);
 const FANOUT_CAP = 300; // a real command table (git ~150) is legitimate fan-out; this only stops pathological cases.
 
+export const C_FN_PTR_PASS = 'cFnPtrEdges';
+
+export function isCFnPtrFile(file: string): boolean {
+  return C_CPP_EXT.test(file);
+}
+
+export function isCFnPtrStruct(node: Node): boolean {
+  return node.kind === 'struct' || node.kind === 'union';
+}
+
+export function isCFnPtrFunction(node: Node): boolean {
+  return FN_KINDS.has(node.kind);
+}
+
+export function cFnPtrNamedFunctions(ctx: Pick<ResolutionContext, 'getNodesByName'>, name: string): Node[] {
+  return ctx.getNodesByName(name).filter(node => isCFnPtrFunction(node) && isCFnPtrFile(node.filePath));
+}
+
+/** Observations from the real evaluator, after its file and name filters. */
+export interface CFnPtrSynthesisCapture {
+  files(files: readonly string[]): void;
+  source(file: string, text: string | null): void;
+  exists(file: string, exists: boolean): void;
+  fileNodes(kind: 'structs' | 'functions', file: string, nodes: readonly Node[]): void;
+  name(name: string, candidates: readonly Node[]): void;
+}
+
 /** A struct field, in declaration order, flagged when it is a function pointer. */
 interface FieldInfo {
   name: string;
@@ -435,10 +462,12 @@ export async function cFnPointerDispatchEdges(
   _queries: QueryBuilder,
   ctx: ResolutionContext,
   onYield: MaybeYield,
-  onFraction?: (fraction: number) => void
+  onFraction?: (fraction: number) => void,
+  capture?: CFnPtrSynthesisCapture,
 ): Promise<Edge[]> {
   let scannedFiles = 0;
-  const files = ctx.getAllFiles().filter((f) => C_CPP_EXT.test(f));
+  const files = ctx.getAllFiles().filter(isCFnPtrFile);
+  capture?.files(files);
   if (files.length === 0) return [];
 
   // CODEGRAPH_SYNTH_TIMINGS sub-attribution: this pass is 86% of kernel-scale
@@ -486,6 +515,7 @@ export async function cFnPointerDispatchEdges(
     if (rawCache.has(file)) return rawCache.get(file)!;
     const t0 = prof ? Date.now() : 0;
     const r = ctx.readFile(file);
+    capture?.source(file, r);
     if (prof) { prof.readMs += Date.now() - t0; prof.readN++; }
     rawCache.set(file, r);
     return r;
@@ -505,14 +535,20 @@ export async function cFnPointerDispatchEdges(
     return r == null ? null : s;
   };
 
+  const includeExists = (file: string): boolean => {
+    const exists = ctx.fileExists(file);
+    capture?.exists(file, exists);
+    return exists;
+  };
+
   // Resolve a quoted include relative to the includer's directory, then the
   // project root. Returns a project-root-relative path that exists on disk
   // (even if it was never indexed — e.g. redis' generated `commands.def`).
   const resolveInclude = (includer: string, inc: string): string | null => {
     const dir = path.posix.dirname(includer.replace(/\\/g, '/'));
     const cand = path.posix.normalize(path.posix.join(dir, inc));
-    if (ctx.fileExists(cand)) return cand;
-    if (ctx.fileExists(inc)) return inc;
+    if (includeExists(cand)) return cand;
+    if (includeExists(inc)) return inc;
     return null;
   };
 
@@ -701,9 +737,10 @@ export async function cFnPointerDispatchEdges(
       const tN = prof ? Date.now() : 0;
       const fileNodes = ctx.getNodesInFile(file);
       if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
+      capture?.fileNodes('structs', file, fileNodes);
       const structs: CfnptrFileIn['structs'] = [];
       for (const st of fileNodes) {
-        if (st.kind !== 'struct' && st.kind !== 'union') continue;
+        if (!isCFnPtrStruct(st)) continue;
         // sliceLinesPre semantics ride along: falsy startLine never parses,
         // and `endLine ?? startLine` is applied here so the kernel sees the
         // exact slice bounds the JS sweep would use.
@@ -738,9 +775,10 @@ export async function cFnPointerDispatchEdges(
     const tN = prof ? Date.now() : 0;
     const fileNodes = ctx.getNodesInFile(file);
     if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
+    capture?.fileNodes('structs', file, fileNodes);
     let lines: string[] | null = null;
     for (const st of fileNodes) {
-      if (st.kind !== 'struct' && st.kind !== 'union') continue;
+      if (!isCFnPtrStruct(st)) continue;
       lines ??= s.split('\n');
       const body = sliceLinesPre(lines, st.startLine, st.endLine);
       const open = body.indexOf('{');
@@ -857,7 +895,7 @@ export async function cFnPointerDispatchEdges(
   for (const kind of ['struct', 'union'] as const) {
     for (const st of (ctx.iterateNodesByKind?.(kind) ?? ctx.getNodesByKind(kind))) {
       if ((++scannedFiles & 255) === 0) await onYield();
-      if (!C_CPP_EXT.test(st.filePath)) continue;
+      if (!isCFnPtrFile(st.filePath)) continue;
       const rawFields = rawFieldsByNode.get(st.id);
       if (!rawFields) continue; // file unreadable or body unparsable at sweep time — the old pass skipped it too
       registerStructLayout(st.name, classifyFields(rawFields));
@@ -881,7 +919,8 @@ export async function cFnPointerDispatchEdges(
   const resolveFn = (name: string, preferFile?: string): Node | null => {
     // C and C++ functions only: a same-named Python or Rust function is never
     // what a C table registers, and must not displace the C one.
-    const cands = ctx.getNodesByName(name).filter((n) => FN_KINDS.has(n.kind) && C_CPP_EXT.test(n.filePath));
+    const cands = cFnPtrNamedFunctions(ctx, name);
+    capture?.name(name, cands);
     if (cands.length === 0) return null;
     if (cands.length === 1) return cands[0]!;
     if (preferFile) {
@@ -1285,9 +1324,10 @@ export async function cFnPointerDispatchEdges(
     const tN = prof ? Date.now() : 0;
     const fnsD = ctx.getNodesInFile(file);
     if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
+    capture?.fileNodes('functions', file, fnsD);
     const dLines = s.split('\n');
     for (const fn of fnsD) {
-      if (!FN_KINDS.has(fn.kind)) continue;
+      if (!isCFnPtrFunction(fn)) continue;
       const body = sliceLinesPre(dLines, fn.startLine, fn.endLine);
       if (!body.includes('=')) continue;
       FIELD_ASSIGN_RE.lastIndex = 0;
@@ -1346,9 +1386,10 @@ export async function cFnPointerDispatchEdges(
     const tN = prof ? Date.now() : 0;
     const fnsE = ctx.getNodesInFile(file);
     if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
+    capture?.fileNodes('functions', file, fnsE);
     const eLines = s.split('\n');
     for (const fn of fnsE) {
-    if (!FN_KINDS.has(fn.kind)) continue;
+    if (!isCFnPtrFunction(fn)) continue;
     const body = sliceLinesPre(eLines, fn.startLine, fn.endLine);
     DISPATCH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;

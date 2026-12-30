@@ -1,4 +1,5 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
+import { isDeclarationFile } from '../resolution/ambient-modules';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
@@ -167,6 +168,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     add('node', id!);
     add('hierarchy', id!);
     add('graph-file', file!);
+    if (isDeclarationFile(file!)) add('ambient', 'declaration-files');
     add('name', name!);
     add('folded-name', name!.toLowerCase());
     add('lower-name', name!.replace(/[A-Z]/g, letter => letter.toLowerCase()));
@@ -190,6 +192,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   }
   for (const file of inputPaths) {
     add('source', file);
+    if (isDeclarationFile(file)) add('ambient', 'declaration-files');
     if (bundles) add('path-exists', file);
     const basename = file.slice(file.lastIndexOf('/') + 1);
     if (bundles && (PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg')) {
@@ -214,7 +217,10 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       add('source-order', '');
     }
     if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
-    if (!inputPaths.includes(file)) add('source', file);
+    if (!inputPaths.includes(file)) {
+      add('source', file);
+      if (isDeclarationFile(file)) add('ambient', 'declaration-files');
+    }
     add('deferred-member-file', file);
     const nextNodes = new Map(current.nodes.map(node => [node.id, node]));
     for (const node of old.nodes) {
@@ -283,6 +289,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       }
     }
   }
+  // Prior receipts and resolvers with unkeyed reads still rely on this contact.
   if (paths.length || inputPaths.length) add('scope', 'project');
   const candidateRows = bundles
     ? retainChangedCandidateAnswers(db, fields, contacts, [...comparedPaths], membershipChanges, hasPrior)

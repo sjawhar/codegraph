@@ -1,6 +1,8 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { GoFuncFieldProof } from '../resolution/go-func-field-inputs';
 import { EDGE_KINDS, type Edge } from '../types';
+import type { GoImplementsPartition } from '../resolution/go-implements-synthesis';
+import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { startSharedPhase } from './phases';
 import { stageGoFuncFieldDependencies } from './synthesis-dependencies';
 import { writeDerivedReads, type DerivedRead } from './resolution-dependencies';
@@ -18,6 +20,11 @@ const BATCH_SIZE = 2000;
 
 type PassOutput = { name: string; edges: readonly Edge[] };
 
+export interface OrderedSynthesisPass {
+  readonly attempts: readonly SynthesisProposal[];
+  readonly derivedPartitions: readonly DerivedPartitionUpdate[];
+}
+
 export interface SynthesisRun {
   passes: readonly PassOutput[];
   goMethodContains: readonly Edge[];
@@ -26,13 +33,18 @@ export interface SynthesisRun {
   emitterPartitions?: readonly EventEmitterPartition[];
   tier?: TierSynthesisSeal;
   goOwnershipReads?: readonly (readonly DerivedRead[])[];
+  goImplementsPartitions?: readonly GoImplementsPartition[];
+  admissionReads?: readonly DerivedRead[];
+  inputMembershipReads?: readonly DerivedRead[];
+  orderedPasses?: ReadonlyMap<string, OrderedSynthesisPass>;
 }
 
-type SynthesisProposalOrder = EventEmitterProposalOrder & { priority?: number };
+type SynthesisProposalOrder = EventEmitterProposalOrder & { priority?: number; tie?: string };
 
 export function compareSynthesisProposalOrders(a: SynthesisProposalOrder, b: SynthesisProposalOrder): number {
   return (a.priority ?? 0) - (b.priority ?? 0) ||
-    compareSynthesisPaths(a.file, b.file) || a.offset - b.offset || a.ordinal - b.ordinal;
+    compareSynthesisPaths(a.file, b.file) || a.offset - b.offset ||
+    compareSynthesisPaths(a.tie ?? '', b.tie ?? '') || a.ordinal - b.ordinal;
 }
 
 export interface SynthesisProposal {
@@ -82,6 +94,12 @@ export async function sealSynthesisProposals(
       for (const partition of emitterPartitions ?? []) yield* partition.reads;
       for (const partition of run.tier?.derivedPartitions ?? []) yield* partition.reads;
       for (const reads of run.goOwnershipReads ?? []) yield* reads;
+      for (const partition of run.goImplementsPartitions ?? []) yield* partition.reads;
+      for (const ordered of run.orderedPasses?.values() ?? []) {
+        for (const partition of ordered.derivedPartitions) yield* partition.reads;
+      }
+      yield* run.admissionReads ?? [];
+      yield* run.inputMembershipReads ?? [];
     }
     let batch: DerivedRead[] = [];
     for (const read of memberships()) {
@@ -97,10 +115,15 @@ export async function sealSynthesisProposals(
     }
     type StoredProposal = { edge: Edge; order?: SynthesisProposalOrder };
     function* candidates(pass: PassOutput): IterableIterator<StoredProposal> {
+      const ordered = run.orderedPasses?.get(pass.name);
       if (pass.name === EMITTER_PASS && emitterPartitions) {
         for (const partition of emitterPartitions) yield* partition.proposals;
       } else if (pass.name === TIER_PASS && run.tier) {
         yield* run.tier.attempts;
+      } else if (pass.name === GO_STRUCTURAL_PASSES[1] && run.goImplementsPartitions) {
+        for (const partition of run.goImplementsPartitions) yield* partition.proposals;
+      } else if (ordered) {
+        yield* ordered.attempts;
       } else {
         for (const edge of pass.edges) yield { edge };
       }
@@ -176,7 +199,9 @@ function isSynthesisProposalOrder(value: unknown): value is SynthesisProposalOrd
   const order = value as Partial<SynthesisProposalOrder>;
   return typeof order.partition === 'string' && typeof order.file === 'string' &&
     typeof order.offset === 'number' && Number.isSafeInteger(order.offset) && order.offset >= 0 &&
-    typeof order.ordinal === 'number' && Number.isSafeInteger(order.ordinal) && order.ordinal >= 0;
+    typeof order.ordinal === 'number' && Number.isSafeInteger(order.ordinal) && order.ordinal >= 0 &&
+    (order.priority === undefined || (Number.isSafeInteger(order.priority) && order.priority >= 0)) &&
+    (order.tie === undefined || typeof order.tie === 'string');
 }
 
 /** Decode both the original edge payload and the ordered partition proposal format. */
@@ -196,7 +221,7 @@ export function decodeSynthesisProposal(
       const channel = order.priority === 0 ? 'http-client' : order.priority === 1 ? 'queue-job'
         : order.priority === 2 ? 'event-bus' : undefined;
       if (channel === undefined || edge.metadata?.synthesizedBy !== channel) return undefined;
-    } else if (order.priority !== undefined) return undefined;
+    }
     return { pass, ordinal, edge, order };
   }
   if (ordered === true || !isProposalEdge(value) || synthesisProposalKey(value.source, value.target) !== pairKey) return undefined;
@@ -226,8 +251,9 @@ export function openSynthesisProposalReceipt(
           for (const row of statement.iterate(key)) {
             const pass = passes[row.pass_index];
             if (!Number.isSafeInteger(row.pass_index) || pass === undefined) return undefined;
-            const proposal = decodeSynthesisProposal(pass, row.ordinal, row.edge, key,
-              (version !== LEGACY_VERSION && pass === EMITTER_PASS) || (version === SCOPED_TIER_VERSION && pass === TIER_PASS));
+            const ordered = (version !== LEGACY_VERSION && pass === EMITTER_PASS) ||
+              (version === SCOPED_TIER_VERSION && pass === TIER_PASS) ? true : 'optional';
+            const proposal = decodeSynthesisProposal(pass, row.ordinal, row.edge, key, ordered);
             if (!proposal) return undefined;
             proposals.push(proposal);
           }

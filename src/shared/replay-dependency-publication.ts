@@ -16,8 +16,10 @@ import { initializeReplayDerivedReferenceOrder, initializeReplayEdgeOrder,
 import { PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
 import { writeReferenceHighWaterMark, type ReferenceBundlePatch } from './replay-reference-bundles';
 import { OVERLAY_POST_EXTRACT_NODES } from './replay-storage-names';
+import { publishSynthesisProposalReplacements } from './replay-synthesis-proposals';
 import { DEFERRED_PRODUCERS } from './resolution-producers';
 import { DEPENDENCY_POSTINGS, dependencyReceipt, HIERARCHY_VISIBILITY_KIND, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
+import type { SynthesisProposalReplacement } from './synthesis-proposals';
 
 type Row = Record<string, string | number | null>;
 type Producer = { raw_id: number; phase: string; batch: number; outcome: string };
@@ -31,6 +33,8 @@ export function dependencyPublication(
     bundles: ReferenceBundlePatch;
     orderPatch: BundleReferenceOrderPatch;
     derivedPartitions: readonly DerivedPartitionUpdate[];
+    synthesisProposals?: readonly SynthesisProposalReplacement[];
+    synthesisInputUpdates?: ReadonlyMap<string, boolean>;
     settledEdges: ReadonlySet<number>;
     retiredContributionKeys?: ReadonlySet<string>;
     sourcePaths?: readonly string[];
@@ -126,15 +130,34 @@ export function dependencyPublication(
     if (rank.old_id > 0) edge.id = rank.old_id;
     if (rank.visible_id < 0) projectedOrdinals.set(Number(edge.id), rank.visible_id);
   }
-  const synthesis = stage.prepare(`SELECT file_path FROM main.synthesis_inputs
-    WHERE EXISTS (SELECT 1 FROM temp.files WHERE path = file_path)`).all().map(row => row.file_path as string);
-  const predecessorSynthesis = stage.prepare(`SELECT file_path FROM prior_overlay.synthesis_inputs
-    UNION ALL SELECT file_path FROM base.synthesis_inputs b
-    WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_synthesis m WHERE m.file_path = b.file_path)`).all();
-  const previousSynth = new Set(predecessorSynthesis.map(row => row.file_path as string));
-  const nextSynth = new Set(synthesis);
-  const withdrawnSynth = [...previousSynth].filter(file => !nextSynth.has(file));
-  const addedSynth = [...nextSynth].filter(file => !previousSynth.has(file));
+  const withdrawnSynth: string[] = [];
+  const addedSynth: string[] = [];
+  if (replacements?.synthesisProposals) {
+    const live = stage.prepare('SELECT 1 FROM temp.files WHERE path = ?');
+    const prior = stage.prepare(`SELECT 1 FROM prior_overlay.synthesis_inputs WHERE file_path = @file
+      UNION ALL SELECT 1 FROM base.synthesis_inputs WHERE file_path = @file
+        AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_synthesis WHERE file_path = @file) LIMIT 1`);
+    const updates = new Map(replacements.synthesisInputUpdates);
+    for (const file of paths) if (!live.get(file)) updates.set(file, false);
+    for (const [file, present] of updates) {
+      const existed = !!prior.get({ file });
+      if (present && !existed) {
+        requirePatch(live.get(file), 'unindexed-synthesis-input');
+        addedSynth.push(file);
+      }
+      if (!present && existed) withdrawnSynth.push(file);
+    }
+  } else {
+    const synthesis = stage.prepare(`SELECT file_path FROM main.synthesis_inputs
+      WHERE EXISTS (SELECT 1 FROM temp.files WHERE path = file_path)`).all();
+    const predecessorSynthesis = stage.prepare(`SELECT file_path FROM prior_overlay.synthesis_inputs
+      UNION ALL SELECT file_path FROM base.synthesis_inputs b
+      WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_synthesis m WHERE m.file_path = b.file_path)`).all();
+    const previous = new Set(predecessorSynthesis.map(row => row.file_path as string));
+    const next = new Set(synthesis.map(row => row.file_path as string));
+    for (const file of previous) if (!next.has(file)) withdrawnSynth.push(file);
+    for (const file of next) if (!previous.has(file)) addedSynth.push(file);
+  }
   return db => {
     requirePatch(dependencyReceipt(db, 'main') === 'sealed', 'changed-publication-predecessor');
     if (replacements) db.exec('DELETE FROM main.resolution_dependency_seal');
@@ -227,10 +250,12 @@ export function dependencyPublication(
       rows.insert(EXTRACTION_RECEIPT, shifted);
     }
     for (const edge of freshEdges) rows.insert('edges', edge);
-    for (const [edge_id, owner] of replacements?.logicalEdges?.owners ?? []) {
-      rows.insert(REPLAY_EDGE_ORDER_WINNERS, owner.phase === 'raw'
-        ? { edge_id, phase: owner.phase, raw_id: null, owner: owner.file, attempt: owner.attempt }
-        : { edge_id, phase: owner.phase, raw_id: owner.rawId, owner: null, attempt: owner.attempt });
+    for (const [edge_id, winner] of replacements?.logicalEdges?.owners ?? []) {
+      const phase = winner.phase;
+      const raw_id = 'rawId' in winner ? winner.rawId : null;
+      const owner = phase === 'raw' ? winner.file : phase === 'synthesis' ? winner.position : null;
+      const attempt = phase === 'synthesis' ? 0 : winner.attempt;
+      rows.insert(REPLAY_EDGE_ORDER_WINNERS, { edge_id, phase, raw_id, owner, attempt });
     }
     for (const [edge_id, visible_id] of projectedOrdinals) rows.insert(OVERLAY_EDGE_ORDINAL, { edge_id, visible_id });
     const removedProducers = new Set(producers.map(producer => producer.raw_id));
@@ -311,6 +336,7 @@ export function dependencyPublication(
         }
       }
       publishDerivedPartitions(db, replacements.derivedPartitions);
+      if (replacements.synthesisProposals) publishSynthesisProposalReplacements(db, replacements.synthesisProposals);
       if (replacements.derivedFlowEdges) {
         rows.run('project_metadata', 'INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)',
           REPLAY_FLOW_ORDER_KEY, '1', Date.now());

@@ -3,6 +3,7 @@ import { rowToNode } from '../db/queries';
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
 import type { Node } from '../types';
 import { overlayBaseEdgeOrder, overlayNodeMasks } from './attachment';
+import type { BundleSynthesisPhase } from './replay-bundle-synthesis';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
 import { DEPENDENCY_FILES, readBaseDependencySchedule, readBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import type { AlignedReferenceSlot } from './replay-dependency-selection';
@@ -12,7 +13,9 @@ import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
 import { materializeReplayLogicalOrderCheckpoint, REPLAY_EDGE_ORDER_WINNERS } from './replay-logical-order';
 import { replaceReferenceBundles, type ReferenceBundlePatch } from './replay-reference-bundles';
 import { materializeCheckpointSearch } from './replay-sparse';
+import { synthesisEdgePhase, synthesisOwnerPhase, synthesisStep } from './replay-synthesis-edge-order';
 import type { SharedCheckpoint } from './phases';
+import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 import { DEFERRED_PRODUCERS, type DeferredReferencePhase } from './resolution-producers';
 
 export interface DependencyStage {
@@ -27,6 +30,7 @@ export interface DependencyStage {
   withdrawDerivedReferences(ids: Iterable<number>): void;
   setBundleVisibility(visible: (id: number, batch: number) => boolean): void;
   linked(): void;
+  afterSynthesis(phase: BundleSynthesisPhase): void;
   afterDeferred(phase: DeferredReferencePhase): void;
   showParameterFlowOutputs(): void;
   captureSynthesis(): () => void;
@@ -106,12 +110,17 @@ export function installDependencyStage(
   if (schedule?.visibility) registerReplayFunction(db, 'dependency_completed_batches', () => completedBatches);
   const synthesis = readBaseSynthesisEdgeSpan(db);
   let synthesizing = false;
-  let synthesized = false;
+  let synthesisVisible = 0;
   registerReplayFunction(db, 'dependency_synthesizing', () => Number(synthesizing));
   const outsideSynthesis = synthesis && synthesis.through > synthesis.after
     ? `(e.id >= -${synthesis.after} OR e.id < -${synthesis.through})` : '';
-  const hideSynthesis = outsideSynthesis ? `AND (${outsideSynthesis} OR dependency_synthesized())` : '';
-  if (outsideSynthesis) registerReplayFunction(db, 'dependency_synthesized', () => Number(synthesized));
+  registerReplayFunction(db, 'dependency_synthesis_step', () => synthesisVisible);
+  if (outsideSynthesis) registerReplayFunction(db, 'dependency_base_synthesis_step',
+    (metadata: string | null) => synthesisStep[synthesisEdgePhase(metadata)]);
+  const hideSynthesis = outsideSynthesis ? `AND CASE
+    WHEN dependency_synthesis_step() = ${synthesisStep.registry} OR ${outsideSynthesis} THEN 1
+    WHEN dependency_synthesis_step() > 0 THEN dependency_base_synthesis_step(e.metadata) <= dependency_synthesis_step()
+    ELSE 0 END` : '';
   const hasRuby = bundles && db.prepare(`SELECT 1 FROM main.files WHERE language = 'ruby'
     UNION ALL SELECT 1 FROM prior_overlay.files WHERE language = 'ruby'
     UNION ALL SELECT 1 FROM base.files WHERE language = 'ruby' LIMIT 1`).get();
@@ -148,6 +157,11 @@ export function installDependencyStage(
     WHERE a.edge_id = -e.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted' AND ${pending('a.phase')}))` : '';
   const priorHasWinners = bundles && db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema
     WHERE type = 'table' AND name = ?`).get(REPLAY_EDGE_ORDER_WINNERS);
+  if (priorHasWinners) registerReplayFunction(db, 'dependency_prior_synthesis_step',
+    (owner: string) => synthesisStep[synthesisOwnerPhase(owner) ?? 'registry']);
+  const hidePriorSynthesis = priorHasWinners ? `AND (e.id < 0 OR dependency_synthesis_step() = ${synthesisStep.registry} OR NOT EXISTS (
+    SELECT 1 FROM prior_overlay.${REPLAY_EDGE_ORDER_WINNERS} w WHERE w.edge_id = e.id AND w.phase = 'synthesis'
+      AND dependency_prior_synthesis_step(w.owner) > dependency_synthesis_step()))` : '';
   const priorHasDeferred = bundles && db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema
     WHERE type = 'table' AND name = ?`).get(DEFERRED_PRODUCERS);
   const deferPriorEdge = priorHasWinners ? `AND (e.id < 0 OR dependency_deferred_step() = 2 OR NOT EXISTS (
@@ -156,19 +170,24 @@ export function installDependencyStage(
     SELECT 1 FROM prior_overlay.${DEFERRED_PRODUCERS} d WHERE d.raw_id = r.id AND ${pending('d.phase')}))` : '';
   const deferFailure = retainsDeferred ? `AND (dependency_deferred_step() = 2 OR NOT EXISTS (
     SELECT 1 FROM base.${DEFERRED_PRODUCERS} d WHERE d.raw_id = r.id AND ${pending('d.phase')}))` : '';
-  const pendingRefFields = `r.from_node_id, r.reference_name, r.reference_kind, r.line, r.col, r.candidates,
+  const pendingRefFields = `r.reference_name, r.reference_kind, r.line, r.col, r.candidates,
     r.file_path, r.language, 'pending', r.name_tail`;
   const unselectedPending = `AND NOT EXISTS (SELECT 1 FROM dependency_selected_ref s WHERE s.id = d.raw_id)
     AND NOT EXISTS (SELECT 1 FROM dependency_touched_file p WHERE p.path = r.file_path)`;
-  const pendingRefs = retainsDeferred ? `UNION ALL SELECT -r.rowid, ${pendingRefFields}
-    FROM base.${DEFERRED_PRODUCERS} d CROSS JOIN base.raw_unresolved_refs r ON r.rowid = d.raw_id
+  const pendingRefs = retainsDeferred ? `UNION ALL SELECT -r.rowid, r.from_node_id, ${pendingRefFields}
+    FROM base.raw_unresolved_refs r CROSS JOIN base.${DEFERRED_PRODUCERS} d ON d.raw_id = r.rowid
     WHERE dependency_deferred_step() < 2 AND ${pending('d.phase')}
       ${unselectedPending}
       AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path m WHERE m.path = r.file_path)
       AND NOT EXISTS (SELECT 1 FROM prior_overlay.resolution_reference_producers p WHERE p.raw_id = d.raw_id)` : '';
-  const pendingPriorRefs = priorHasDeferred ? `UNION ALL SELECT d.raw_id, ${pendingRefFields}
-    FROM prior_overlay.${DEFERRED_PRODUCERS} d CROSS JOIN temp.dependency_raw_refs r ON r.id = d.raw_id
-    WHERE dependency_deferred_step() < 2 AND ${pending('d.phase')} ${unselectedPending}` : '';
+  // A deferred producer records a node posting for its source. Drive the
+  // overlay arm from that owner key, then verify the raw owner because the
+  // same producer can also have node postings for its contacts.
+  const pendingPriorRefs = priorHasDeferred ? `UNION ALL SELECT d.raw_id, owner.key, ${pendingRefFields}
+    FROM prior_overlay.${DEPENDENCY_POSTINGS} owner
+    CROSS JOIN prior_overlay.${DEFERRED_PRODUCERS} d ON d.raw_id = owner.producer
+    CROSS JOIN temp.dependency_raw_refs r ON r.id = d.raw_id AND r.from_node_id = owner.key
+    WHERE owner.kind = 'node' AND dependency_deferred_step() < 2 AND ${pending('d.phase')} ${unselectedPending}` : '';
   const priorNodeMasks = overlayNodeMasks(db, 'prior_overlay');
   const nodeFields = columns(db, 'nodes').join(', ');
   const rawNodes = baseRawRows(db, 'nodes');
@@ -226,7 +245,7 @@ export function installDependencyStage(
       FROM dependency_old_edges e LEFT JOIN prior_overlay.overlay_edge_ordinal o ON o.edge_id = e.id
       WHERE (dependency_linked() ${priorPrerequisites})
         AND NOT EXISTS (SELECT 1 FROM dependency_withdrawn_edge w WHERE w.id = e.id)
-        ${deferEdge} ${deferPriorEdge} ${hideSynthesis} ${hideFlowEdge};
+        ${deferEdge} ${deferPriorEdge} ${hideSynthesis} ${hidePriorSynthesis} ${hideFlowEdge};
     CREATE TEMP TRIGGER dependency_insert_edge INSTEAD OF INSERT ON edges BEGIN
       INSERT OR IGNORE INTO ${DEPENDENCY_STAGE_EDGES} (${PATCH_EDGE_FIELDS})
         SELECT NEW.source, NEW.target, NEW.kind, NEW.metadata, NEW.line, NEW.col, NEW.provenance
@@ -397,6 +416,10 @@ export function installDependencyStage(
     afterBatch(batch) {
       completedBatches = batch + 1;
     },
+    afterSynthesis(phase) {
+      requirePatch(linked && synthesisStep[phase] === synthesisVisible + 1, 'out-of-order-synthesis-visibility');
+      synthesisVisible = synthesisStep[phase];
+    },
     afterDeferred(phase) {
       deferredStep = phase === 'conformance' ? 1 : 2;
     },
@@ -422,7 +445,7 @@ export function installDependencyStage(
         // Keep the inherited IDs, including their effective overlay ordinals.
         db.prepare(`DELETE FROM main.${DEPENDENCY_STAGE_EDGES} WHERE id > ?`).run(stagedBefore);
         synthesizing = false;
-        synthesized = true;
+        synthesisVisible = synthesisStep.registry;
       };
     },
   };

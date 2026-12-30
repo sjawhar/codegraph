@@ -24,6 +24,11 @@ export interface ReferenceBundlePatch {
   highWaterMark: number;
 }
 
+export function hasBaseReferenceBundleIndex(db: SqliteDatabase): boolean {
+  return db.prepare(`SELECT 1 FROM base.sqlite_schema
+    WHERE type = 'index' AND tbl_name = 'raw_unresolved_refs' AND name = 'raw_unresolved_refs_file'`).get() !== undefined;
+}
+
 /** The private stage has raw extraction rows for edited files only. */
 export function replaceReferenceBundles(db: SqliteDatabase, paths: readonly string[]): ReferenceBundlePatch {
   const previousHighWater = db.prepare('SELECT value FROM prior_overlay.project_metadata WHERE key = ?')

@@ -6,7 +6,8 @@ import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { columns } from './replay-facts';
 import { contributionKeys } from './replay-hierarchy-visibility';
 import { requirePatch, UnprovedOverlayPatch } from './replay-patch-proof';
-import { writeReferenceHighWaterMark, type RawReference, type ReferenceBundleReplacement } from './replay-reference-bundles';
+import { hasBaseReferenceBundleIndex, writeReferenceHighWaterMark,
+  type RawReference, type ReferenceBundleReplacement } from './replay-reference-bundles';
 import { UnprovedReplayReferenceOrder } from './replay-reference-order';
 import { REFERENCE_FIELDS } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
@@ -42,7 +43,7 @@ export function prepareInitialReferenceOrder(
   db: SqliteDatabase, sourcePaths: readonly string[], batchSize: number, expectedPopulation: number,
 ): InitialReferenceOrder | undefined {
   const base = readBaseDependencySchedule(db);
-  if (!base || base.version !== 1) return undefined;
+  if (!base || base.version !== 1 || !hasBaseReferenceBundleIndex(db)) return undefined;
   // The exact overlay does not record deferred or Ruby parameter-flow producers.
   // Their effects cannot serve as ordinary outcomes in the next replay.
   if (db.prepare(`SELECT 1 FROM temp.files WHERE language = 'ruby' LIMIT 1`).get()) return undefined;

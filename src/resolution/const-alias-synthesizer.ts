@@ -27,16 +27,22 @@
 
 import type { Edge, Node } from '../types';
 import type { QueryBuilder } from '../db/queries';
+import type { DerivedPartitionUpdate } from '../shared/replay-derived-dependencies';
+import { INPUT_OPERATION_POSTING_KIND, type DerivedRead } from '../shared/resolution-dependencies';
+import type { SynthesisProposal } from '../shared/synthesis-proposals';
+import { inputOperationKey } from '../shared/witnesses';
 import type { ResolutionContext, UnresolvedRef } from './types';
 import type { MaybeYield } from './cooperative-yield';
 import { isGeneratedFile } from '../extraction/generated-detection';
+import { ambientDeclarationFileIndex } from './ambient-modules';
 import { stripCommentsForRegex } from './strip-comments';
 import { matchBracket, skipString } from './frameworks/object-literal';
 import { declarationText, initializerAt } from './frameworks/react';
-import { isStatedDefaultExport } from './import-resolver';
+import { isStatedDefaultExport, resolveImportPath, resolveViaImport } from './import-resolver';
 import { resolveObjectLiteralBinding, resolveObjectLiteralMember } from './name-matcher';
 import { FN_KINDS } from './synth-utils';
 import { nodesNamed } from './nodes-around';
+import { SynthesisReads } from './synthesis-reads';
 
 const ALIAS_KINDS = ['constant', 'variable'] as const;
 const ALIAS_LANGUAGES = ['typescript', 'javascript', 'tsx', 'jsx'];
@@ -210,6 +216,7 @@ function aliasTarget(path: string, alias: Node, ctx: ResolutionContext): Node | 
   };
   const [root, ...members] = path.split('.') as [string, ...string[]];
   const binding = ctx.getImportMappings(alias.filePath, alias.language).find((m) => m.localName === root);
+  ctx.observeDependency?.('import-name', JSON.stringify([alias.filePath, root]), binding === undefined);
   let target: Node | null;
   if (binding) {
     // `ns.f` is the module's export `f`, and an import of a symbol is that symbol.
@@ -254,47 +261,256 @@ export function aliasMayName(queries: QueryBuilder, defined: readonly Node[]): b
     signature.startsWith('= ') && aliasedPaths(signature.slice(2)).some((path) => names.has(path.slice(path.lastIndexOf('.') + 1))));
 }
 
-export async function constAliasEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  const named = new Map<string, { alias: Node; links: Array<{ target: Node; via: string }> }>();
-  let scanned = 0;
-  for (const alias of queries.iterateNodesByKindIn(ALIAS_KINDS, ALIAS_LANGUAGES)) {
-    if ((++scanned & 255) === 0) await onYield();
-    const initializer = initializerOf(alias, ctx);
-    const paths = initializer === null ? [] : aliasedPaths(initializer);
-    if (paths.length === 0 || isGeneratedFile(alias.filePath)) continue;
-    const links: Array<{ target: Node; via: string }> = [];
-    for (const via of paths) {
-      const target = aliasTarget(via, alias, ctx);
-      if (target && target.id !== alias.id && (FN_KINDS.has(target.kind) || isValue(target))) links.push({ target, via });
-    }
-    if (links.length > 0) named.set(alias.id, { alias, links });
-  }
+export const CONST_ALIAS_PASS = 'constAliasEdges';
+export const CONST_ALIAS_BOUNDARY = 'callback-const-alias';
+export const CONST_ALIAS_INPUT = 'alias-input';
+export const CONST_ALIAS_VALUE = 'alias-value';
+export const CONST_ALIAS_LIVE = 'alias-live';
+export const CONST_ALIAS_PAIR = 'proposal-pair';
+export const CONST_ALIAS_FORMAT = '1';
 
-  // A value another one names counts only once it reaches a function.
-  const live = new Set<string>();
-  for (let grew = true; grew;) {
-    grew = false;
-    for (const [id, { links }] of named) {
-      if (!live.has(id) && links.some((l) => !isValue(l.target) || live.has(l.target.id))) {
-        live.add(id);
-        grew = true;
+export interface ConstAliasBinding {
+  id: string;
+  line: number;
+  links: readonly { target: string; value: boolean; via: string }[];
+}
+
+export interface ConstAliasFile {
+  file: string;
+  reads: readonly DerivedRead[];
+  bindings: readonly ConstAliasBinding[];
+}
+
+export interface ConstAliasPartition extends DerivedPartitionUpdate {
+  proposals: readonly SynthesisProposal[];
+}
+
+type ConstAliasInventory = 'project-files' | 'nodes-by-kind' | 'project-package-inventory' |
+  'workspace-manifest-inventory' | 'ambient-declaration-inventory';
+
+export class ConstAliasGlobalRead extends Error {
+  constructor(readonly inventory: ConstAliasInventory) {
+    super(`Constant alias needs ${inventory}`);
+  }
+}
+
+export function constAliasReady(): ConstAliasPartition {
+  const boundary = CONST_ALIAS_BOUNDARY;
+  const pass = CONST_ALIAS_PASS;
+  return { boundary, pass, partition: '', reads: [
+    { boundary, pass, partition: '', lookupKind: 'format', lookupKey: CONST_ALIAS_FORMAT, empty: false },
+  ], proposals: [] };
+}
+
+export function isConstAliasCandidate(node: Node): boolean {
+  return isValue(node) && ALIAS_LANGUAGES.includes(node.language) &&
+    node.qualifiedName === node.name && node.signature?.startsWith('= ') === true && !isGeneratedFile(node.filePath);
+}
+
+function trackedConstAliasContext(context: ResolutionContext, reads: SynthesisReads, scoped: boolean): ResolutionContext {
+  const view = reads.context(context);
+  const inventory = (kind: ConstAliasInventory): never => { throw new ConstAliasGlobalRead(kind); };
+  if (scoped) {
+    view.getAllFiles = () => inventory('project-files');
+    view.getNodesByKind = () => inventory('nodes-by-kind');
+    if (context.iterateNodesByKind) view.iterateNodesByKind = () => inventory('nodes-by-kind');
+  }
+  const observe = view.observeDependency!;
+  view.observeDependency = (kind, key, empty) => {
+    if (scoped && (kind === 'project-package-inventory' || kind === 'workspace-manifest-inventory')) inventory(kind);
+    observe(kind, key, empty);
+    // The import resolver's export-index contact also covers memoized default
+    // export text, which it may not reopen for this reader.
+    if (kind === 'graph-file') observe('source', key);
+  };
+  if (context.getNodesInFileNamed) view.getNodesInFileNamed = (file, name) => {
+    const nodes = context.getNodesInFileNamed!(file, name);
+    reads.read('graph-file', file, nodes.length === 0);
+    reads.read('file-name', JSON.stringify([file, name]), nodes.length === 0);
+    return nodes;
+  };
+  if (context.getExportedNodesInFile) view.getExportedNodesInFile = file => {
+    const nodes = context.getExportedNodesInFile!(file);
+    reads.read('graph-file', file, nodes.length === 0);
+    return nodes;
+  };
+  view.getNodesByQualifiedName = name => {
+    const nodes = context.getNodesByQualifiedName(name);
+    reads.read('qualified', name, nodes.length === 0);
+    return nodes;
+  };
+  if (context.getMethodMatches) view.getMethodMatches = (type, name, language) => {
+    const nodes = context.getMethodMatches!(type, name, language);
+    reads.read('name', name, nodes.length === 0);
+    return nodes;
+  };
+  if (context.getSupertypeNodes) view.getSupertypeNodes = node => {
+    const parents = context.getSupertypeNodes!(node);
+    reads.read('outgoing', JSON.stringify([node, 'extends']), parents.length === 0);
+    reads.read('outgoing', JSON.stringify([node, 'implements']), parents.length === 0);
+    for (const parent of parents) reads.read('node', parent.id);
+    return parents;
+  };
+  if (context.isAbsentName) view.isAbsentName = name => {
+    const absent = context.isAbsentName!(name);
+    reads.read('name', name, absent);
+    return absent;
+  };
+  view.readFile = file => {
+    const source = context.readFile(file);
+    reads.read('source', file, source === null);
+    if (scoped && source === null && view.isIndexedFile?.(file)) {
+      throw new Error(`Cannot read indexed constant alias source ${file}`);
+    }
+    return source;
+  };
+  if (context.getFileLines) view.getFileLines = file => {
+    const lines = context.getFileLines!(file);
+    reads.read('source', file, lines === null);
+    return lines;
+  };
+  if (context.fileContains) view.fileContains = (file, text) => {
+    const found = context.fileContains!(file, text);
+    reads.read('source', file, !found);
+    return found;
+  };
+  if (context.resolveImport) view.resolveImport = ref => resolveViaImport(ref, view);
+  if (context.resolveModuleFile) view.resolveModuleFile = (source, file, language) => resolveImportPath(source, file, language, view);
+  if (context.isDeclaredPackage) view.isDeclaredPackage = (source, file) => {
+    const answer = context.isDeclaredPackage!(source, file, view);
+    reads.read('declared-package', '', !answer);
+    return answer;
+  };
+  if (context.isOutOfRepoImport) view.isOutOfRepoImport = (source, file, language) =>
+    context.isOutOfRepoImport!(source, file, language, view);
+  if (context.getWorkspacePackages) view.getWorkspacePackages = () => {
+    const answer = context.getWorkspacePackages!(view.observeDependency);
+    reads.read('workspace-set', '', answer === null);
+    reads.read('source', 'pnpm-workspace.yaml');
+    reads.read(INPUT_OPERATION_POSTING_KIND,
+      inputOperationKey({ op: 'derived', name: 'workspace-fingerprint', path: '.', profile: 'resolver' }), answer === null);
+    return answer;
+  };
+  const ambientView = { ...view, getAllFiles: context.getAllFiles };
+  view.getWitnessedAmbientModuleScan = () => {
+    reads.read('ambient', 'declaration-files');
+    return scoped ? inventory('ambient-declaration-inventory') : ambientDeclarationFileIndex(ambientView);
+  };
+  return view;
+}
+
+/** Collect raw links, including links to values that cannot yet reach a callable. */
+export function createConstAliasEvaluator(context: ResolutionContext, capture: boolean, scoped = false) {
+  const reads = new SynthesisReads(CONST_ALIAS_BOUNDARY, CONST_ALIAS_PASS, capture);
+  const view = capture ? trackedConstAliasContext(context, reads, scoped) : context;
+  return (file: string, nodes: Iterable<Node>): ConstAliasFile => {
+    const bindings: ConstAliasBinding[] = [];
+    reads.inPartition(file, () => {
+      for (const alias of nodes) {
+        if (!isConstAliasCandidate(alias)) continue;
+        const initializer = initializerOf(alias, view);
+        const paths = initializer === null ? [] : aliasedPaths(initializer);
+        if (paths.length === 0) continue;
+        reads.read('graph-file', file);
+        const links: Array<ConstAliasBinding['links'][number]> = [];
+        for (const via of paths) {
+          const target = aliasTarget(via, alias, view);
+          if (target && target.id !== alias.id && (FN_KINDS.has(target.kind) || isValue(target))) {
+            links.push({ target: target.id, value: isValue(target), via });
+          }
+        }
+        if (links.length) bindings.push({ id: alias.id, line: alias.startLine, links });
       }
-    }
-  }
+    });
+    return { file, bindings, reads: reads.reads(file) };
+  };
+}
 
-  const edges: Edge[] = [];
-  for (const { alias, links } of named.values()) {
-    for (const { target, via } of links) {
-      if (isValue(target) && !live.has(target.id)) continue;
-      edges.push({
-        source: alias.id,
-        target: target.id,
-        kind: 'calls',
-        line: alias.startLine,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'const-alias', via, registeredAt: `${alias.filePath}:${alias.startLine}` },
-      });
+/** The least fixed point of alias reachability, also for cycles. */
+export function liveConstAliases(
+  files: Iterable<ConstAliasFile>, retained?: (target: string) => boolean,
+): ReadonlySet<string> {
+  const bindings = new Map<string, ConstAliasBinding>();
+  for (const file of files) for (const binding of file.bindings) bindings.set(binding.id, binding);
+  const reverse = new Map<string, string[]>();
+  const live = new Set<string>();
+  for (const { id, links } of bindings.values()) {
+    for (const { target, value } of links) {
+      if (!value || (!bindings.has(target) && retained?.(target))) live.add(id);
+      if (!value || !bindings.has(target)) continue;
+      let sources = reverse.get(target);
+      if (!sources) reverse.set(target, sources = []);
+      sources.push(id);
     }
   }
+  for (const id of live) for (const source of reverse.get(id) ?? []) live.add(source);
+  return live;
+}
+
+export function constAliasPartition(
+  input: ConstAliasFile, live: (target: string) => boolean, capture = true,
+): ConstAliasPartition {
+  const { file, bindings } = input;
+  const boundary = CONST_ALIAS_BOUNDARY;
+  const pass = CONST_ALIAS_PASS;
+  const reads = capture ? [...input.reads] : [];
+  const proposals: SynthesisProposal[] = [];
+  function read(lookupKind: string, lookupKey: string, empty = false): void {
+    if (capture) reads.push({ boundary, pass, partition: file, lookupKind, lookupKey, empty });
+  }
+  for (const alias of bindings) {
+    if (capture) read(CONST_ALIAS_INPUT, JSON.stringify(alias));
+    read(CONST_ALIAS_LIVE, alias.id, !live(alias.id));
+    for (const { target, value, via } of alias.links) {
+      if (value) read(CONST_ALIAS_VALUE, target);
+      if (value && !live(target)) continue;
+      const edge: Edge = {
+        source: alias.id, target, kind: 'calls', line: alias.line, provenance: 'heuristic',
+        metadata: { synthesizedBy: 'const-alias', via, registeredAt: `${file}:${alias.line}` },
+      };
+      if (capture) read(CONST_ALIAS_PAIR, JSON.stringify([alias.id, target]));
+      const ordinal = proposals.length;
+      proposals.push({ pass, ordinal, edge, order: { partition: file, file, offset: 0, ordinal } });
+    }
+  }
+  return { boundary, pass, partition: file, reads, proposals };
+}
+
+export async function constAliasEdges(
+  queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield,
+  capture?: (partition: ConstAliasPartition) => void,
+): Promise<Edge[]> {
+  const evaluate = createConstAliasEvaluator(ctx, capture !== undefined);
+  const files: ConstAliasFile[] = [];
+  let file: string | undefined;
+  let candidates: Node[] = [];
+  let scanned = 0;
+  function finishFile(): void {
+    if (file === undefined || !candidates.length) return;
+    const input = evaluate(file, candidates);
+    if (input.bindings.length || input.reads.length) files.push(input);
+  }
+  // The query interleaves both kinds by BINARY path, start line, then node ID.
+  for (const alias of queries.iterateNodesByKindIn(ALIAS_KINDS, ALIAS_LANGUAGES)) {
+    if ((++scanned & 255) === 0) {
+      const pause = onYield();
+      if (pause) await pause;
+    }
+    if (file !== alias.filePath) {
+      finishFile();
+      file = alias.filePath;
+      candidates = [];
+    }
+    if (isConstAliasCandidate(alias)) candidates.push(alias);
+  }
+  finishFile();
+  const live = liveConstAliases(files);
+  const edges: Edge[] = [];
+  for (const input of files) {
+    const partition = constAliasPartition(input, target => live.has(target), capture !== undefined);
+    capture?.(partition);
+    for (const { edge } of partition.proposals) edges.push(edge);
+  }
+  if (capture) capture(constAliasReady());
   return edges;
 }

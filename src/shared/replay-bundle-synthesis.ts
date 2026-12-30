@@ -4,16 +4,22 @@ import { SYNTH_PASSES } from '../resolution/callback-synthesizer';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import { GO_OWNERSHIP_PASS } from '../resolution/go-method-contains-synthesizer';
 import { TIER_PASS } from '../resolution/tier-synthesizer';
+import { IFACE_OVERRIDE_PASS } from '../resolution/interface-override-synthesis';
+import { VUEX_DISPATCH_PASS } from '../resolution/vuex-dispatch-synthesizer';
+import { JSX_SYNTHESIS_PASS } from './scoped-jsx-synthesis';
 import type { ResolutionContext } from '../resolution/types';
 import type { Node } from '../types';
 import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
+import { requirePatch } from './replay-patch-proof';
 import { openPriorSynthesisProposals, type PriorSynthesisProposals } from './replay-synthesis-proposals';
+import type { ScopedConstAliasWork } from './scoped-const-alias-synthesis';
 import {
   activeUnscopedSynthesisPasses, planScopedEmitterSynthesis, planScopedGoOwnership,
   synthesisRegistryWinnerProposal, type ScopedEmitterSynthesis, type ScopedGoOwnership, type ScopedSynthesisInput,
   type SynthesisPair, type SynthesisRegistryDelta,
 } from './scoped-synthesis';
 import { planGoFuncFieldSynthesis, type GoFuncFieldChangedInputs } from './synthesis-dependencies';
+import { SYNTHESIS_ADMISSION_BOUNDARY } from './scoped-synthesis-admission';
 import type { SynthesisProposal, SynthesisProposalReplacement } from './synthesis-proposals';
 
 export { publishSynthesisProposalReplacements } from './replay-synthesis-proposals';
@@ -65,6 +71,7 @@ export interface BundleSynthesisInput {
   settleRegistry?(input: ProviderInputs): Promise<ProviderOutput & {
     settledPasses: readonly string[];
     registryUpdates: NonNullable<ScopedSynthesisInput['registryUpdates']>;
+    constAliasWork?: BundleSynthesisResult['work']['constAlias'];
   }>;
 }
 
@@ -78,6 +85,7 @@ export interface BundleSynthesisResult {
     goOwnership: ScopedGoOwnership['work'];
     emitter: ScopedEmitterSynthesis['work'];
     goFuncFieldReuse: 'not-checked' | 'overlay-replaced' | 'affected' | 'unavailable' | 'unaffected';
+    constAlias?: ScopedConstAliasWork;
   };
   unscopedPasses: string[];
   globalPasses: string[];
@@ -111,7 +119,7 @@ export async function settleBundleSynthesis(
   db: SqliteDatabase, queries: QueryBuilder, context: ResolutionContext, input: BundleSynthesisInput,
 ): Promise<BundleSynthesisResult> {
   const prior = openBundleSynthesisPredecessor(db, input.previousContext);
-  if (!prior) throw new Error('Cannot settle callback synthesis without a compatible predecessor proposal receipt');
+  requirePatch(prior, 'unproved-synthesis-proposal-receipt');
   const priorReads = priorDerivedReads(db);
   const remaining = new Set(activeUnscopedSynthesisPasses(input.previousLanguages, input.nextLanguages));
   const globalPasses = new Set<string>();
@@ -153,7 +161,11 @@ export async function settleBundleSynthesis(
       globalPasses.add(pass);
     }
     for (const partition of output.derivedPartitions) {
-      if (!passes.has(partition.pass) && !(allowPassiveTierMembership && partition.pass === TIER_PASS)) {
+      const passAdmission = partition.boundary === SYNTHESIS_ADMISSION_BOUNDARY && registry.includes(partition.pass);
+      const passiveProvider = !remaining.has(partition.pass) &&
+        (partition.pass === IFACE_OVERRIDE_PASS || partition.pass === JSX_SYNTHESIS_PASS ||
+          partition.pass === VUEX_DISPATCH_PASS || (allowPassiveTierMembership && partition.pass === TIER_PASS));
+      if (!passes.has(partition.pass) && !passAdmission && !passiveProvider) {
         throw new Error('Synthesis provider wrote a partition in a pass it did not settle');
       }
       derivedPartitions.push(partition);
@@ -213,6 +225,9 @@ export async function settleBundleSynthesis(
 
   return {
     derivedPartitions, proposalReplacements, writes, unscopedPasses: [...remaining], globalPasses: [...globalPasses],
-    work: { priorProposals: prior.work, derivedPostings: priorReads.work, goOwnership: ownership.work, emitter: emitter.work, goFuncFieldReuse },
+    work: {
+      priorProposals: prior.work, derivedPostings: priorReads.work, goOwnership: ownership.work,
+      emitter: emitter.work, goFuncFieldReuse, constAlias: registryOutput?.constAliasWork,
+    },
   };
 }

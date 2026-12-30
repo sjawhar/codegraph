@@ -55,6 +55,9 @@ import { enclosingFn } from './synth-utils';
 import { escapeRegExp } from '../utils';
 import { blankGoCode, goLocalDeclarationAt, GO_TYPE_KINDS } from './name-matcher';
 import { GoFuncFieldInputs, type GoFuncFieldCapture } from './go-func-field-inputs';
+import { compareSynthesisPaths, type EventEmitterProposalOrder } from './event-emitter-synthesizer';
+
+export const GO_FUNC_FIELD_PASS = 'goFuncFieldEdges';
 
 /** One field of a Go struct, in declaration order. */
 interface GoField {
@@ -80,7 +83,7 @@ interface GoStructType {
 
 /** A function put in a field, and where. */
 interface FieldValue {
-  target: Node;
+  target: string;
   /** `file:line` of the wiring. */
   site: string;
   test: boolean;
@@ -254,7 +257,7 @@ function wiringOrder(a: FieldValue, b: FieldValue): number {
   // The last tie-break is by code unit: a bare localeCompare follows the
   // host's locale (Danish sorts an id's `aa` after `z`).
   return Number(a.test) - Number(b.test) || a.site.localeCompare(b.site, 'en', { numeric: true }) ||
-    (a.target.id < b.target.id ? -1 : a.target.id > b.target.id ? 1 : 0);
+    (a.target < b.target ? -1 : a.target > b.target ? 1 : 0);
 }
 
 /** Store `value` under `key` in a memo that drops its oldest entry past `max`, so a whole-repo walk stays bounded. */
@@ -264,18 +267,39 @@ function remember<K, V>(map: Map<K, V>, max: number, key: K, value: V): V {
   return value;
 }
 
-/**
- * Edges from each Go function that calls through a func-typed struct field to
- * the functions the field is given. See the file comment.
- */
-export async function goFuncFieldEdges(
-  queries: QueryBuilder,
-  ctx: ResolutionContext,
-  onYield: MaybeYield,
-  maxPerChannel: number,
-  capture?: GoFuncFieldCapture,
-): Promise<Edge[]> {
-  const inputs = new GoFuncFieldInputs(queries, ctx, capture);
+export interface GoFuncFieldFile {
+  owners: string[];
+  gate: string[];
+  selectors: string[];
+}
+
+type WiringSite = { file: string; ordinal: number; literal: boolean };
+type Direct = { kind: 'direct'; value: FieldValue } & WiringSite;
+type Copy = { kind: 'copy'; from: string; label: string } & WiringSite;
+type Dispatch = { kind: 'dispatch'; source: string; file: string; offset: number; line: number; field: string };
+export type GoFuncFieldFact = { channel: string } & (Direct | Copy | Dispatch);
+export type GoFuncFieldAttempt = { edge: Edge; order: EventEmitterProposalOrder };
+
+export interface GoFuncFieldEvaluator {
+  discover(file: string, declarations?: readonly Node[]): GoFuncFieldFile;
+  literals(owner: string, onYield: MaybeYield): Promise<GoFuncFieldFact[]>;
+  selectors(file: string, gate: readonly string[], hasField: (name: string) => boolean): GoFuncFieldFact[];
+  fieldNames(owner: string): ReadonlySet<string>;
+  witnessDeclaredPackages(declarations: readonly Node[]): void;
+}
+
+export function goFuncFieldOwner(node: Node): string {
+  return JSON.stringify([pkgDir(node.filePath), node.name]);
+}
+
+function selectorNames(text: string): string[] {
+  const names = new Set<string>();
+  for (const match of text.matchAll(SELECTOR_USE_RE)) names.add(match[1]!);
+  return [...names];
+}
+
+/** Keyed type, literal, and selector producers used by both walks. */
+export function createGoFuncFieldEvaluator(inputs: GoFuncFieldInputs): GoFuncFieldEvaluator {
   // ---- Source -----------------------------------------------------------------
   const maskedMemo = new Map<string, MaskedFile | null>();
   const maskedFile = (file: string, raw?: string | null): MaskedFile | null => {
@@ -307,10 +331,15 @@ export async function goFuncFieldEdges(
   };
   const typeNodes = (name: string, dir: string): Node[] =>
     PREDECLARED_TYPES.has(name) ? [] : nodesNamed(name).filter((n) => GO_TYPE_KINDS.has(n.kind) && pkgDir(n.filePath) === dir);
-  /** type_alias node id → the type it is declared as, as written after its name (filled by the type scan below). */
-  const specs = new Map<string, string | null>();
   /** The declared type of a `type` spec node: `func(*Context)` for `type HandlerFunc func(*Context)`. */
-  const specType = (n: Node): string | null => specs.get(n.id) ?? null;
+  const specs = new Map<string, string | null>();
+  const specType = (n: Node): string | null => {
+    const hit = specs.get(n.id);
+    if (hit !== undefined) return hit;
+    const f = n.kind === 'type_alias' && !inputs.fileState(n.filePath).generated ? maskedFile(n.filePath) : null;
+    const at = f ? offsetOf(f, n.startLine, n.startColumn ?? 0) : 0;
+    return remember(specs, 8192, n.id, f ? TYPE_SPEC_RE.exec(f.text.slice(at, at + 400))?.[1]?.trim() ?? null : null);
+  };
   const funcTypeMemo = new Map<string, boolean>();
   /** Whether a `type` spec declares a function type: `type HandlerFunc func(*Context)`. */
   const isFuncTypeNode = (n: Node): boolean => {
@@ -379,81 +408,56 @@ export async function goFuncFieldEdges(
     return fields;
   };
 
-  // Generated code — protobuf messages, deep copies, clientsets, mocks (`// Code
-  // generated … DO NOT EDIT.`) — is left out: it is no flow a reader follows.
-  const goFiles = inputs.files();
-  const isGenerated = inputs.generated(goFiles);
-
-  // Each file declaring a struct or another type is read once: its structs'
-  // fields, its specs' types, and the names it uses as `.F(` / `.F =`, so the
-  // site scan below reads it again only when one of those is a func field's.
-  const declsByFile = new Map<string, Node[]>();
-  let scanned = 0;
-  for (const kind of ['struct', 'type_alias'] as const) {
-    for (const n of inputs.declarations(kind)) {
-      if ((++scanned & 255) === 0) await onYield();
-      if (isGenerated(n.filePath)) continue;
-      const list = declsByFile.get(n.filePath);
-      if (list) list.push(n);
-      else declsByFile.set(n.filePath, [n]);
-    }
-  }
-  const structs = new Map<string, GoStructType>(); // `${dir}\0${name}`
-  const selectorNames = new Map<string, string>(); // file → ` F G … `, the names it uses as `.F(` / `.F =`
-  let filesRead = 0;
-  for (const [file, decls] of declsByFile) {
-    if ((++filesRead & 31) === 0) await onYield();
-    const f = maskedFile(file);
-    if (!f) continue;
-    const dir = pkgDir(file);
-    const pkg = /^\s*package\s+([A-Za-z_]\w*)/m.exec(f.text)?.[1] ?? dir.slice(dir.lastIndexOf('/') + 1);
-    // The packages the types written here come through, looked up while the
-    // file's imports are at hand rather than after it has left every cache.
-    const qualifiers = (type: string | null | undefined): void => {
-      const q = type ? NAMED_TYPE_RE.exec(type) : null;
-      if (q?.[2]) importDir(q[1]!, file);
-    };
-    for (const n of decls) {
-      if (n.kind === 'type_alias') {
-        const at = offsetOf(f, n.startLine, n.startColumn ?? 0);
-        const spec = TYPE_SPEC_RE.exec(f.text.slice(at, at + 400))?.[1]?.trim() ?? null;
-        specs.set(n.id, spec);
-        qualifiers(spec);
-        continue;
-      }
-      const key = `${dir}\0${n.name}`;
-      if (structs.has(key)) continue; // a build-tag twin: the first declaration speaks for both
+  const structs = new Map<string, GoStructType | null>();
+  const structOf = (key: string, candidates?: readonly Node[]): GoStructType | null => {
+    const hit = structs.get(key);
+    if (hit !== undefined) return hit;
+    const [dir, name] = JSON.parse(key) as [string, string];
+    const twins = (candidates ?? nodesNamed(name)).filter(n => n.kind === 'struct' && pkgDir(n.filePath) === dir);
+    twins.sort((a, b) => compareSynthesisPaths(a.filePath, b.filePath) || a.startLine - b.startLine ||
+      compareSynthesisPaths(a.id, b.id));
+    for (const n of twins) {
+      if (inputs.fileState(n.filePath).generated) continue;
+      const f = maskedFile(n.filePath);
+      if (!f) continue;
       const fields = readFields(f, n);
       if (!fields) continue;
-      structs.set(key, { key, name: n.name, dir, pkg, node: n, fields, funcFields: new Set() });
-      for (const fld of fields) qualifiers(fld.type);
+      const pkg = /^\s*package\s+([A-Za-z_]\w*)/m.exec(f.text)?.[1] ?? dir.slice(dir.lastIndexOf('/') + 1);
+      const funcFields = new Set<string>();
+      for (const fld of fields) {
+        if (!fld.embedded && isFuncFieldType(fld.type, n.filePath)) funcFields.add(fld.name);
+      }
+      return remember(structs, 8192, key, { key, name, dir, pkg, node: n, fields, funcFields });
     }
-    const used = new Set<string>();
-    SELECTOR_USE_RE.lastIndex = 0;
-    for (let m = SELECTOR_USE_RE.exec(f.text); m; m = SELECTOR_USE_RE.exec(f.text)) used.add(m[1]!);
-    // Joined into one new string, which keeps no slice of the file's text alive.
-    selectorNames.set(file, ` ${[...used].join(' ')} `);
-  }
-  const funcFieldNames = new Set<string>();
-  for (const s of structs.values()) {
-    for (const fld of s.fields) {
-      if (fld.embedded || !isFuncFieldType(fld.type, s.node.filePath)) continue;
-      s.funcFields.add(fld.name);
-      funcFieldNames.add(fld.name);
+    return remember(structs, 8192, key, null);
+  };
+
+  /** The legacy input proof also witnesses qualified declarations that no site uses. */
+  function witnessDeclaredPackages(declarations: readonly Node[]): void {
+    const witness = (type: string | null, file: string) => {
+      const qualifier = type === null ? null : NAMED_TYPE_RE.exec(type);
+      if (qualifier?.[2]) importDir(qualifier[1]!, file);
+    };
+    for (const decl of declarations) {
+      if (decl.kind === 'type_alias') {
+        witness(specType(decl), decl.filePath);
+      } else if (decl.kind === 'struct') {
+        const owner = structOf(goFuncFieldOwner(decl));
+        if (owner?.node.id === decl.id) for (const field of owner.fields) witness(field.type, decl.filePath);
+      }
     }
   }
-  if (funcFieldNames.size === 0) return [];
 
   const resolveMemo = new Map<string, ResolvedType>();
   /** What a type written in `file` names: a project struct or interface; a defined type or alias is followed. */
   const resolveType = (text: string, file: string, depth = 0): ResolvedType => {
-    const key = `${file}\0${text}`;
+    const key = `${file}\0${depth}\0${text}`;
     const hit = resolveMemo.get(key);
     if (hit !== undefined) return hit;
     let out: ResolvedType = null;
     const named = depth <= 3 ? namedTypes(text, file) : null;
     if (named) {
-      const s = structs.get(`${named.dir}\0${named.name}`);
+      const s = structOf(JSON.stringify([named.dir, named.name]), named.nodes);
       const iface = named.nodes.find((t) => t.kind === 'interface');
       if (s) out = { kind: 'struct', struct: s };
       else if (iface) out = { kind: 'interface', node: iface };
@@ -645,50 +649,25 @@ export async function goFuncFieldEdges(
     return fns.length === 1 ? { kind: 'fn', target: fns[0]! } : null;
   };
 
-  const direct = new Map<string, FieldValue[]>(); // channel → functions put in it
-  const copies = new Map<string, Array<{ from: string; label: string }>>(); // channel → channels copied into it
-  /** Note what a value put in `into`'s field `field` is. */
-  const record = (into: GoStructType, field: string, outcome: ValueOutcome, file: string, line: number): void => {
-    if (!outcome) return;
-    const channel = `${into.key}\0${field}`;
-    if (outcome.kind === 'copy') {
-      const from = `${outcome.holder.key}\0${outcome.field}`;
-      if (from === channel) return;
-      // `refreshf: opts.RefreshF` reads `Options.RefreshF`; another package's is `rest.Config.WrapTransport`.
-      const { holder } = outcome;
-      const label = `${holder.dir === into.dir ? '' : `${holder.pkg}.`}${holder.name}.${outcome.field}`;
-      const list = copies.get(channel) ?? [];
-      if (!list.some((c) => c.from === from)) list.push({ from, label });
-      copies.set(channel, list);
-      return;
+  function wiring(into: GoStructType, field: string, outcome: ValueOutcome, file: string, line: number,
+    ordinal: number, literal: boolean): GoFuncFieldFact | undefined {
+    if (!outcome) return undefined;
+    const channel = JSON.stringify([into.key, field]);
+    if (outcome.kind === 'fn') {
+      return { kind: 'direct', channel, file, ordinal, literal,
+        value: { target: outcome.target.id, site: `${file}:${line}`, test: file.endsWith('_test.go') } };
     }
-    const list = direct.get(channel) ?? [];
-    const value: FieldValue = { target: outcome.target, site: `${file}:${line}`, test: file.endsWith('_test.go') };
-    const had = list.findIndex((v) => v.target.id === value.target.id);
-    if (had < 0) list.push(value);
-    else if (wiringOrder(value, list[had]!) < 0) list[had] = value;
-    direct.set(channel, list);
-  };
-
-  // ---- Composite literals of the structs with func fields, by the file they're in ----
-  const literalsByFile = new Map<string, Array<{ s: GoStructType; owner: Node; line: number; column: number }>>();
-  for (const s of structs.values()) {
-    if (s.funcFields.size === 0) continue;
-    for (const decl of typeNodes(s.name, s.dir)) {
-      if (decl.kind !== 'struct') continue;
-      for (const e of inputs.instances(decl.id)) {
-        const owner = e.line ? inputs.node(e.source) : null;
-        if (!owner || owner.language !== 'go') continue;
-        const list = literalsByFile.get(owner.filePath) ?? [];
-        list.push({ s, owner, line: e.line!, column: e.column ?? 0 });
-        literalsByFile.set(owner.filePath, list);
-      }
-    }
+    const { holder } = outcome;
+    const from = JSON.stringify([holder.key, outcome.field]);
+    if (from === channel) return undefined;
+    // `refreshf: opts.RefreshF` reads `Options.RefreshF`; another package's is `rest.Config.WrapTransport`.
+    const label = `${holder.dir === into.dir ? '' : `${holder.pkg}.`}${holder.name}.${outcome.field}`;
+    return { kind: 'copy', channel, file, ordinal, literal, from, label };
   }
-  await onYield();
 
   /** The functions a struct literal puts in func fields: `S{F: v}`, or positional `S{a, v}`. */
-  const readLiteral = (f: MaskedFile, lit: { s: GoStructType; owner: Node; line: number; column: number }): void => {
+  const readLiteral = (facts: GoFuncFieldFact[], f: MaskedFile,
+    lit: { s: GoStructType; owner: Node; line: number; column: number }): void => {
     const { s, owner } = lit;
     // The literal's `{` is on its type's line: Go puts no line break between them.
     const lineStart = f.lineStarts[lit.line - 1] ?? 0;
@@ -720,50 +699,69 @@ export async function goFuncFieldEdges(
     for (const { field, value, at } of fieldsAt) {
       if (!s.funcFields.has(field)) continue;
       const line = lineAt(f, at);
-      record(s, field, valueOf(owner, fn, f, value, at, line), owner.filePath, line);
+      const fact = wiring(s, field, valueOf(owner, fn, f, value, at, line), owner.filePath, line, facts.length, true);
+      if (fact) facts.push(fact);
     }
   };
 
-  // ---- Each Go file once: its literals, its calls through a field, its assignments to one ----
-  interface Dispatch { fn: Node; line: number; channel: string; field: string }
-  const dispatches: Dispatch[] = [];
-  let filesScanned = 0;
-  for (const file of goFiles) {
-    if ((++filesScanned & 31) === 0) await onYield();
-    if (isGenerated(file)) continue;
-    const literals = literalsByFile.get(file);
-    const used = selectorNames.get(file);
-    let raw: string | null | undefined;
-    let mentions = false;
-    if (used !== undefined) {
-      mentions = used.split(' ').some((name) => funcFieldNames.has(name));
-    } else {
-      raw = inputs.source(file);
-      if (!raw) continue;
-      SELECTOR_USE_RE.lastIndex = 0;
-      for (let m = SELECTOR_USE_RE.exec(raw); m && !mentions; m = SELECTOR_USE_RE.exec(raw)) mentions = funcFieldNames.has(m[1]!);
+  function discover(file: string, declarations?: readonly Node[]): GoFuncFieldFile {
+    const { indexed, generated } = inputs.fileState(file);
+    if (!indexed || generated) return { owners: [], gate: [], selectors: [] };
+    const decls = declarations ?? inputs.fileNodes(file).filter(n => n.language === 'go' &&
+      (n.kind === 'struct' || n.kind === 'type_alias'));
+    const owners = [...new Set(decls.filter(n => n.kind === 'struct').map(goFuncFieldOwner))];
+    const raw = inputs.source(file);
+    if (!raw) return { owners, gate: [], selectors: [] };
+    const f = maskedFile(file, raw)!;
+    const masked = selectorNames(f.text);
+    // The original prefilter used masked text for files declaring a type, and
+    // raw text otherwise. Both sets are needed to find a newly active name.
+    const gate = decls.length ? masked : selectorNames(raw);
+    return { owners, gate, selectors: decls.length ? masked : [...new Set([...gate, ...masked])] };
+  }
+
+  async function literals(owner: string, onYield: MaybeYield): Promise<GoFuncFieldFact[]> {
+    const facts: GoFuncFieldFact[] = [];
+    const s = structOf(owner);
+    if (!s?.funcFields.size) return facts;
+    let visited = 0;
+    for (const decl of typeNodes(s.name, s.dir)) {
+      if (decl.kind !== 'struct') continue;
+      for (const e of inputs.instances(decl.id)) {
+        if ((++visited & 255) === 0) await onYield();
+        const owner = e.line ? inputs.node(e.source) : null;
+        if (!owner || owner.language !== 'go') continue;
+        const { indexed, generated } = inputs.fileState(owner.filePath);
+        if (!indexed || generated) continue;
+        const f = maskedFile(owner.filePath);
+        if (f) readLiteral(facts, f, { s, owner, line: e.line!, column: e.column ?? 0 });
+      }
     }
-    if (!mentions && !literals) continue;
-    const f = maskedFile(file, raw);
-    if (!f) continue;
-    for (const lit of literals ?? []) readLiteral(f, lit);
-    if (!mentions) continue;
+    return facts;
+  }
+
+  function selectors(file: string, gate: readonly string[], hasField: (name: string) => boolean): GoFuncFieldFact[] {
+    const facts: GoFuncFieldFact[] = [];
+    if (!gate.some(hasField)) return facts;
+    const f = maskedFile(file);
+    if (!f) return facts;
     const nodes = inputs.fileNodes(file);
     SELECTOR_CALL_RE.lastIndex = 0;
     for (let m = SELECTOR_CALL_RE.exec(f.text); m; m = SELECTOR_CALL_RE.exec(f.text)) {
       const field = m[2]!;
-      if (!funcFieldNames.has(field)) continue;
+      if (!hasField(field)) continue;
       const line = lineAt(f, m.index);
       const fn = enclosingFn(nodes, line);
       if (!fn || fn.language !== 'go') continue;
       const t = typeOfExpr(fn, f, m[1]!.replace(/\s+/g, ''), m.index);
       const holder = t?.kind === 'struct' ? fieldOwner(t.struct, field) : null;
-      if (holder) dispatches.push({ fn, line, channel: `${holder.key}\0${field}`, field: `${holder.name}.${field}` });
+      if (holder) facts.push({ kind: 'dispatch', source: fn.id, file, offset: m.index, line,
+        channel: JSON.stringify([holder.key, field]), field: `${holder.name}.${field}` });
     }
     SELECTOR_ASSIGN_RE.lastIndex = 0;
     for (let m = SELECTOR_ASSIGN_RE.exec(f.text); m; m = SELECTOR_ASSIGN_RE.exec(f.text)) {
       const field = m[2]!;
-      if (!funcFieldNames.has(field)) continue;
+      if (!hasField(field)) continue;
       const fn = enclosingFn(nodes, lineAt(f, m.index));
       if (!fn || fn.language !== 'go') continue;
       const t = typeOfExpr(fn, f, m[1]!.replace(/\s+/g, ''), m.index);
@@ -773,52 +771,130 @@ export async function goFuncFieldEdges(
       const value = f.text.slice(valueStart, statementEnd(f.text, valueStart));
       const at = valueStart + value.length - value.trimStart().length;
       const line = lineAt(f, at);
-      record(holder, field, valueOf(fn, fn, f, value, at, line), file, line);
+      const fact = wiring(holder, field, valueOf(fn, fn, f, value, at, line), file, line, facts.length, false);
+      if (fact) facts.push(fact);
     }
+    return facts;
   }
 
-  // ---- Edges -------------------------------------------------------------------
-  const valuesMemo = new Map<string, FieldValue[]>();
-  const valuesOf = (channel: string): FieldValue[] => {
-    let out = valuesMemo.get(channel);
-    if (out) return out;
-    const byTarget = new Map<string, FieldValue>();
-    const add = (v: FieldValue): void => {
-      const had = byTarget.get(v.target.id);
-      if (!had || wiringOrder(v, had) < 0) byTarget.set(v.target.id, v);
-    };
-    for (const v of direct.get(channel) ?? []) add(v);
-    for (const c of copies.get(channel) ?? []) for (const v of direct.get(c.from) ?? []) add({ ...v, via: c.label });
-    out = [...byTarget.values()].sort(wiringOrder).slice(0, maxPerChannel);
-    valuesMemo.set(channel, out);
-    return out;
+  return { discover, literals, selectors, witnessDeclaredPackages,
+    fieldNames: (owner: string) => structOf(owner)?.funcFields ?? new Set<string>() };
+}
+
+type ChannelFacts = (channel: string) => readonly GoFuncFieldFact[];
+
+/** Recompute the cap over every direct value and one hop of field copies. */
+export function evaluateGoFuncFieldChannel(channel: string, factsOf: ChannelFacts, maxPerChannel: number): GoFuncFieldAttempt[] {
+  const facts = factsOf(channel);
+  const dispatches = facts.filter((fact): fact is GoFuncFieldFact & Dispatch => fact.kind === 'dispatch');
+  if (!dispatches.length) return [];
+  const byTarget = new Map<string, FieldValue>();
+  const add = (value: FieldValue): void => {
+    const had = byTarget.get(value.target);
+    if (!had || wiringOrder(value, had) < 0) byTarget.set(value.target, value);
   };
-  const edges: Edge[] = [];
-  const seen = new Set<string>();
+  const wiringSiteOrder = (a: WiringSite, b: WiringSite) =>
+    compareSynthesisPaths(a.file, b.file) || Number(b.literal) - Number(a.literal) || a.ordinal - b.ordinal;
+  const addDirect = (sourceFacts: readonly GoFuncFieldFact[], via?: string) => {
+    const sorted = sourceFacts.filter((fact): fact is GoFuncFieldFact & Direct => fact.kind === 'direct').sort(wiringSiteOrder);
+    for (const fact of sorted) add(via ? { ...fact.value, via } : fact.value);
+  };
+  addDirect(facts);
+  const copies = facts.filter((fact): fact is GoFuncFieldFact & Copy => fact.kind === 'copy').sort(wiringSiteOrder);
+  const seenCopies = new Set<string>();
+  for (const copy of copies) {
+    if (seenCopies.has(copy.from)) continue;
+    seenCopies.add(copy.from);
+    addDirect(factsOf(copy.from), copy.label);
+  }
+  const values = [...byTarget.values()].sort(wiringOrder).slice(0, maxPerChannel);
+  const attempts: GoFuncFieldAttempt[] = [];
   for (const d of dispatches) {
-    const testCall = d.fn.filePath.endsWith('_test.go');
-    for (const v of valuesOf(d.channel)) {
-      if (v.target.id === d.fn.id) continue;
-      // Each package's tests build a binary of their own: what one package's
-      // test puts in a field, another package's test never calls.
-      if (testCall && v.test && pkgDir(v.site.slice(0, v.site.lastIndexOf(':'))) !== pkgDir(d.fn.filePath)) continue;
-      const key = `${d.fn.id}>${v.target.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: d.fn.id,
-        target: v.target.id,
-        kind: 'calls',
-        line: d.line,
-        provenance: 'heuristic',
-        metadata: {
-          synthesizedBy: 'go-func-field',
-          field: d.field,
-          ...(v.via ? { via: v.via } : {}),
-          registeredAt: v.site,
+    const testCall = d.file.endsWith('_test.go');
+    for (const [ordinal, v] of values.entries()) {
+      if (v.target === d.source) continue;
+      // Each package's tests build a binary of their own.
+      if (testCall && v.test && pkgDir(v.site.slice(0, v.site.lastIndexOf(':'))) !== pkgDir(d.file)) continue;
+      attempts.push({
+        edge: {
+          source: d.source, target: v.target, kind: 'calls', line: d.line, provenance: 'heuristic',
+          metadata: { synthesizedBy: 'go-func-field', field: d.field,
+            ...(v.via ? { via: v.via } : {}), registeredAt: v.site },
         },
+        order: { partition: channel, file: d.file, offset: d.offset, ordinal },
       });
     }
   }
+  return attempts;
+}
+
+export function compareGoFuncFieldAttempts(a: GoFuncFieldAttempt, b: GoFuncFieldAttempt): number {
+  return compareSynthesisPaths(a.order.file, b.order.file) || a.order.offset - b.order.offset ||
+    a.order.ordinal - b.order.ordinal;
+}
+
+export function firstGoFuncFieldAttempts(attempts: GoFuncFieldAttempt[]): Edge[] {
+  attempts.sort(compareGoFuncFieldAttempts);
+  const seen = new Set<string>();
+  const edges: Edge[] = [];
+  for (const { edge } of attempts) {
+    const pair = `${edge.source}>${edge.target}`;
+    if (!seen.has(pair)) edges.push(edge);
+    seen.add(pair);
+  }
   return edges;
+}
+
+export async function goFuncFieldEdges(
+  queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield, maxPerChannel: number,
+  capture?: GoFuncFieldCapture,
+): Promise<Edge[]> {
+  const inventory = new GoFuncFieldInputs(queries, ctx, capture);
+  const files = inventory.files();
+  const fileSet = new Set(files);
+  const generated = inventory.generated(files);
+  const inputs = new GoFuncFieldInputs(queries, ctx, capture, {
+    fileState: file => ({ indexed: fileSet.has(file), generated: generated(file) }),
+  });
+  const evaluator = createGoFuncFieldEvaluator(inputs);
+  const declarations = new Map<string, Node[]>();
+  const owners = new Set<string>();
+  let visited = 0;
+  for (const kind of ['struct', 'type_alias'] as const) for (const node of inputs.declarations(kind)) {
+    if ((++visited & 255) === 0) await onYield();
+    if (generated(node.filePath)) continue;
+    const list = declarations.get(node.filePath);
+    if (list) list.push(node);
+    else declarations.set(node.filePath, [node]);
+    if (kind === 'struct') owners.add(goFuncFieldOwner(node));
+  }
+  if (capture) for (const decls of declarations.values()) {
+    if ((++visited & 31) === 0) await onYield();
+    evaluator.witnessDeclaredPackages(decls);
+  }
+  const fields = new Set<string>();
+  const byChannel = new Map<string, GoFuncFieldFact[]>();
+  const collect = (facts: readonly GoFuncFieldFact[]) => {
+    for (const fact of facts) {
+      const list = byChannel.get(fact.channel);
+      if (list) list.push(fact);
+      else byChannel.set(fact.channel, [fact]);
+    }
+  };
+  for (const owner of owners) {
+    if ((++visited & 31) === 0) await onYield();
+    for (const field of evaluator.fieldNames(owner)) fields.add(field);
+    collect(await evaluator.literals(owner, onYield));
+  }
+  if (!fields.size) return [];
+  for (const file of files) {
+    if ((++visited & 31) === 0) await onYield();
+    const { gate } = evaluator.discover(file, declarations.get(file) ?? []);
+    collect(evaluator.selectors(file, gate, field => fields.has(field)));
+  }
+  const attempts: GoFuncFieldAttempt[] = [];
+  for (const channel of byChannel.keys()) {
+    for (const attempt of evaluateGoFuncFieldChannel(channel, key => byChannel.get(key) ?? [], maxPerChannel)) attempts.push(attempt);
+  }
+  return firstGoFuncFieldAttempts(attempts);
 }
