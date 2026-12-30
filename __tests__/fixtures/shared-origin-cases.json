@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "cases": [
+    {"name":"canonical origin","urls":["https://github.com/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer"},
+    {"name":"listed first fetch URL","urls":["https://github.com/example/shared-consumer.git","https://git.example.test/example/other.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer"},
+    {"name":"listed secondary fetch URL alone","urls":["https://git.example.test/example/other.git","https://github.com/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"git.example.test/example/other","standalone":true},
+    {"name":"mixed-case GitHub fetch URL","urls":["git@GitHub.COM:Example/Shared-Consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/Example/Shared-Consumer"},
+    {"name":"mixed-case GitHub entry from sources","urls":["https://github.com/example/shared-consumer.git"],"listedRepo":"github.com/Example/Shared-Consumer","normalized":"github.com/example/shared-consumer"},
+    {"name":"GitHub SSH endpoint in the fetch URL","urls":["ssh://git@ssh.github.com:443/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"ssh.github.com/example/shared-consumer"},
+    {"name":"GitHub SSH endpoint in sources","urls":["https://github.com/example/shared-consumer.git"],"listedRepo":"ssh.github.com/Example/Shared-Consumer","normalized":"github.com/example/shared-consumer"},
+    {"name":"exact path at another forge","urls":["https://git.example.test/Example/Shared-Consumer.git"],"listedRepo":"git.example.test/Example/Shared-Consumer","normalized":"git.example.test/Example/Shared-Consumer"},
+    {"name":"case mismatch at another forge","urls":["https://git.example.test/Example/Shared-Consumer.git"],"listedRepo":"git.example.test/example/shared-consumer","normalized":"git.example.test/Example/Shared-Consumer","standalone":true},
+    {"name":"insteadOf expands the fetch URL to a listed repository","urls":["fixture:example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer","rewrite":["url.https://github.com/.insteadOf","fixture:"]},
+    {"name":"insteadOf expands the fetch URL away from a listed repository","urls":["https://github.com/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer","effectiveUrl":"https://git.example.test/example/shared-consumer.git","rewrite":["url.https://git.example.test/.insteadOf","https://github.com/"]},
+    {"name":"Git cache rewrite preserves the listed checkout","urls":["https://github.com/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer","effectiveUrl":"https://git-cache.example.test/github.com/example/shared-consumer.git","rewrite":["url.https://git-cache.example.test/github.com/.insteadOf","https://github.com/"]},
+    {"name":"listed effective fetch URL takes precedence over a listed configured URL","urls":["https://github.com/example/shared-consumer.git"],"listedRepo":"git.example.test/example/shared-consumer","alsoListedRepo":"github.com/example/shared-consumer","normalized":"git.example.test/example/shared-consumer","effectiveUrl":"https://git.example.test/example/shared-consumer.git","rewrite":["url.https://git.example.test/.insteadOf","https://github.com/"]},
+    {"name":"pushInsteadOf leaves the fetch URL listed","urls":["https://github.com/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer","rewrite":["url.https://git.example.test/.pushInsteadOf","https://github.com/"]},
+    {"name":"unsupported file URL","urls":["file:///example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":null,"standalone":true,"sources":[]},
+    {"name":"no origin","urls":[],"listedRepo":"github.com/example/shared-consumer","normalized":null,"standalone":true,"sources":[]},
+    {"name":"leading slash in an SCP fetch path","urls":["git@github.com:/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer"},
+    {"name":"leading double slash after the pod insteadOf rewrite","urls":["git@github.com:/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","effectiveUrl":"https://github.com//example/shared-consumer.git","normalized":"github.com/example/shared-consumer","rewrite":["url.https://github.com/.insteadOf","git@github.com:"]},
+    {"name":"git+ssh scheme","urls":["git+ssh://git@github.com/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer"},
+    {"name":"ssh+git scheme","urls":["ssh+git://git@github.com/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer"}
+  ]
+}
