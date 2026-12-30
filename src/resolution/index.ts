@@ -722,6 +722,7 @@ export class ReferenceResolver {
   private activeDependencyCapture?: ResolutionDependencyCapture;
   baseBuildProgress?: BaseBuildProgress;
   goFuncFieldSynthesis?: GoFuncFieldSynthesis;
+  recordResolutionFile?: (filePath: string) => void;
   private ambientWitnessInputs?: string;
 
   constructor(projectRoot: string, queries: QueryBuilder, replayChecks?: ReplayInputChecks) {
@@ -1893,6 +1894,7 @@ export class ReferenceResolver {
   }
 
   resolveOne(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
+    this.recordResolutionFile?.(ref.filePath);
     if (selectedView) {
       const context = this.observeDependencyView(selectedView);
       this.lastResolved = { ref, context };
@@ -2948,6 +2950,7 @@ export class ReferenceResolver {
     const maybeYield = createYielder();
     const resolved: ResolvedRef[] = [];
     for (const ref of deferred) {
+      this.recordResolutionFile?.(ref.filePath);
       // PHP `this->prop.method` resolves via matchMethodCall (declared-type
       // inference + resolveMethodOnType conformance walk); `::`-receiver
       // languages (Rust) split on `::` (matchScopedCallChain); other
@@ -5397,6 +5400,7 @@ export class ReferenceResolver {
     };
     for (const ref of deferred) {
       await maybeYield();
+      this.recordResolutionFile?.(ref.filePath);
       const match = this.observeDeferred(ref, () => settle(ref));
       if (match) resolved.push(match);
     }

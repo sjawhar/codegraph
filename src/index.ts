@@ -69,6 +69,7 @@ import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './sha
 import { ReferenceWitnesses } from './shared/reference-witnesses';
 import { sealReferenceGroups } from './shared/reference-groups';
 import { openBaseBuildProgress } from './shared/base-build-progress';
+import { startResolutionTrace } from './shared/resolve-trace';
 
 // Re-export types for consumers
 export * from './types';
@@ -762,6 +763,7 @@ export class CodeGraph {
         );
         walValve.start();
       }
+      let resolutionTrace: ReturnType<typeof startResolutionTrace>;
       try {
         const phases = observeSharedPhases(this.db.getDb(), [this.db.getPath()]);
         const baseProgress = options.captureRawFacts ? openBaseBuildProgress() : undefined;
@@ -837,6 +839,7 @@ export class CodeGraph {
           captureExtractionContext(db, (file, language) => this.orchestrator.extractionSignature(file, language));
           finish?.();
         }
+        resolutionTrace = options.captureReferenceWitnesses && result.success ? startResolutionTrace() : undefined;
 
         // A shared base whose scope holds no file still carries every sealed
         // receipt a base build writes, each empty, so the build seals and an
@@ -882,6 +885,7 @@ export class CodeGraph {
             this.resolver.resolutionProducers = new (engine().ResolutionProducers)(this.db.getDb());
             this.resolver.baseDerivedDb = this.db.getDb();
             this.resolver.goFuncFieldSynthesis = engine().captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
+            this.resolver.recordResolutionFile = resolutionTrace?.visit;
           }
           if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
           await this.resolver.resolveFullIndex(
@@ -912,6 +916,7 @@ export class CodeGraph {
             finish?.();
           }
         }
+        resolutionTrace?.finish();
         if (options.captureRawFacts && result.success) {
           const finish = baseProgress?.('raw-facts-seal');
           sealBaseFacts(this.db.getDb());
@@ -1002,12 +1007,14 @@ export class CodeGraph {
         result.durationMs = Date.now() - startedAt;
         return result;
       } finally {
+        resolutionTrace?.close();
         if (options.captureRawFacts && this.builtResolver) this.builtResolver.baseBuildProgress = undefined;
         if (options.captureReferenceWitnesses && this.builtResolver) {
           this.builtResolver.referenceWitnesses = undefined;
           this.builtResolver.resolutionProducers = undefined;
           this.builtResolver.baseDerivedDb = undefined;
           this.builtResolver.goFuncFieldSynthesis = undefined;
+          this.builtResolver.recordResolutionFile = undefined;
         }
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
         // next ordinary write doesn't inherit a giant inline checkpoint. On

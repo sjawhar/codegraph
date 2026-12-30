@@ -543,7 +543,7 @@ test.runIf(process.platform === 'linux')('replays the first edit using the base 
     expect(dependencyExecution(measured.runs[0]!.result)).toMatchObject({ route: 'keyed', donorBytes: 0 });
     expect(measured.runs[0]!.result.publication?.work.tables.overlay_input_receipt).toMatchObject({ read: 0 });
     const references = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line))
-      .filter(row => row.phase === 'reference-replay');
+      .filter(row => row.phase === 'reference-replay' && row.event === 'complete');
     expect(references).toEqual([expect.objectContaining({ dependencyDonorBytes: 0 })]);
     expect(references[0].dependencyExactAttempts).toBeGreaterThan(0);
   } finally { held.close(); }
