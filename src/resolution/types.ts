@@ -8,6 +8,7 @@ import { EdgeKind, Language, Node, ReferenceKind } from '../types';
 import type { AmbientDeclarationFileIndex } from './ambient-modules';
 import type { PythonModuleLayout } from './import-resolver';
 import type { CSharpProjectUsings, InputReader } from './input-reader';
+import type { WorkspacePackages } from './workspace-packages';
 
 /** A VB.NET project's settings as resolution reads them, lowercased. */
 export interface VbProjectInfo {
@@ -193,6 +194,8 @@ export interface ResolutionContext {
   getProjectRoot(): string;
   /** Get all files */
   getAllFiles(): string[];
+  /** List the indexed TypeScript declaration files for ambient module lookup. */
+  getDeclarationFiles?(): readonly string[];
   /** Share the file-only ambient scan across reference witnesses. */
   getWitnessedAmbientModuleScan?(): AmbientDeclarationFileIndex;
   /** Share the exact Python layout while witnessing only the lookups an attempt makes. */
@@ -258,8 +261,9 @@ export interface ResolutionContext {
    * the repository: a package that is not a relative path, a tsconfig alias, a
    * workspace member or the repository's own package name, and that resolves
    * to no project file. Supplied by the coordinator, like `resolveImport`.
+   * The optional view observes the nested import, package, and path reads.
    */
-  isOutOfRepoImport?(source: string, fromFile: string, language: Language): boolean;
+  isOutOfRepoImport?(source: string, fromFile: string, language: Language, observed?: ResolutionContext): boolean;
   /**
    * The project file a module specifier, written in `fromFile`, names — the
    * import resolver's own answer (for Python: from the package roots), or null
@@ -273,7 +277,7 @@ export interface ResolutionContext {
    * never binds to a same-named project module, only to a declaration file
    * the project keeps for the package. Supplied by the coordinator.
    */
-  isDeclaredPackage?(source: string, fromFile: string): boolean;
+  isDeclaredPackage?(source: string, fromFile: string, observed?: ResolutionContext): boolean;
   /**
    * Whether `filePath` (project-relative) is one of the files the index holds.
    * `fileExists` also answers for a directory and for a file on disk the
@@ -321,7 +325,7 @@ export interface ResolutionContext {
    * Lets the resolver treat `@scope/ui/sub` as a local import into the
    * member's directory instead of an external npm package (#629).
    */
-  getWorkspacePackages?(): import('./workspace-packages').WorkspacePackages | null;
+  getWorkspacePackages?(observe?: ResolutionContext['observeDependency']): WorkspacePackages | null;
   /**
    * Re-exports declared by a file (`export { x } from './other'`,
    * `export * from './other'`). Empty array when the file has none.

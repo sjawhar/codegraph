@@ -17,6 +17,8 @@ import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { openBaseBuildMemory, openBaseBuildProgress } from './base-build-progress';
 import { sealBaseReadStatistics } from './base-read-statistics';
+import { sealBaseUnownedInputOperations } from './resolution-dependencies';
+import { BASE_SOURCE_PATHS } from './replay-source-order';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
   for (const name of fs.readdirSync(parent)) {
@@ -134,10 +136,15 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       let files: BaseManifest['files'];
       try {
         sealBaseSynthesisEdgeSpan(db);
+        sealBaseUnownedInputOperations(db, resolutionInputs, configInputs);
         await sealReferenceSourceReceipts(db, source, new Map(before.inputs), admitSourceReads(source, before.inputs));
         after = snapshot(source);
         const changed = firstDifferentInput(before.inputs, after.inputs);
         if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
+        if (before.sourcePaths.length !== after.sourcePaths.length ||
+            before.sourcePaths.some((file, index) => file !== after.sourcePaths[index])) {
+          throw new Error('Private base source discovery order changed during its build');
+        }
         for (const witness of resolutionInputs) {
           if (!replayInput(source, witness)) throw new Error(`Resolver input changed during the base build: ${witness.op.path}`);
         }
@@ -150,6 +157,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
           put.run(META.repo, repo, Date.now());
           put.run(META.generation, generation, Date.now());
           put.run(META.engine, engineId, Date.now());
+          put.run(BASE_SOURCE_PATHS, JSON.stringify(after.sourcePaths), Date.now());
         })();
         if (finishReadStatistics) {
           const pagesAfter = Number(db.pragma('main.page_count', { simple: true }));

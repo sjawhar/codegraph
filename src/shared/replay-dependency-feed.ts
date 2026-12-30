@@ -9,7 +9,8 @@ import type { DependencySelection } from './replay-dependency-selection';
 import type { DependencyExecutionWork, ReplayWork } from './replay-facts';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import type { ReplayGroupAdmission, ReplayReferenceGroup } from './replay-reference-groups';
-import { REFERENCE_FIELDS, referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
+import { referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
+import { REFERENCE_FIELDS } from './replay-row-fields';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import { prepareResolutionEdgeCandidateLookup, type DeferredReferencePhase, type ReferencePhase } from './resolution-producers';
 

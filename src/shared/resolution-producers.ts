@@ -2,7 +2,8 @@ import type { EdgeInsertionOutcome, QueryBuilder } from '../db/queries';
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { Edge } from '../types';
 import { ResolutionDependencyCapture, type DependencySealTransaction } from './resolution-dependencies';
-import { sealBaseDependencySchedule } from './replay-dependency-schedule';
+import { sealBaseDependencySchedule, verifyBaseOrdinaryBoundary, type OrdinaryBoundaryProof } from './replay-dependency-schedule';
+import { sealBaseHierarchyVisibility } from './replay-hierarchy-visibility';
 
 export type ReferencePhase = 'prerequisite' | 'dependent';
 export type DeferredReferencePhase = 'conformance' | 'this-member';
@@ -68,6 +69,7 @@ export class ResolutionProducers {
   private readonly edge: SqliteStatement;
   private readonly ref: SqliteStatement;
   private readonly deferred: SqliteStatement;
+  private ordinaryBoundary?: OrdinaryBoundaryProof;
   readonly dependencies: ResolutionDependencyCapture;
 
   constructor(private readonly db: SqliteDatabase) {
@@ -150,6 +152,11 @@ export class ResolutionProducers {
     })();
   }
 
+  captureOrdinaryBoundary(): void {
+    this.dependencies.flush();
+    this.ordinaryBoundary = verifyBaseOrdinaryBoundary(this.db);
+  }
+
   seal(write?: DependencySealTransaction): void | Promise<void> {
     this.db.exec(`
       CREATE TABLE resolution_producer_version (version INTEGER PRIMARY KEY);
@@ -172,7 +179,8 @@ export class ResolutionProducers {
       DROP TABLE temp.resolution_edge_producers;
     `);
     this.dependencies.flush();
-    sealBaseDependencySchedule(this.db);
+    sealBaseDependencySchedule(this.db, this.ordinaryBoundary);
+    sealBaseHierarchyVisibility(this.db);
     return this.dependencies.seal([DEFERRED_PRODUCERS], write);
   }
 }

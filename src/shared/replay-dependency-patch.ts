@@ -4,27 +4,63 @@ import CodeGraph from '../index';
 import { DatabaseConnection } from '../db';
 import { createDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
+import { detectLanguage } from '../extraction/grammars';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
+import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChildEdges } from '../resolution/callback-synthesizer';
+import { createYielder } from '../resolution/cooperative-yield';
+import { settleGoImplements } from '../resolution/go-implements-synthesis';
+import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
+import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { replayInput } from '../resolution/input-reader';
-import { attachImmutableBase, initializeMasks, OVERLAY_BASE_EDGE_ORDER } from './attachment';
+import { attachImmutableBase, initializeMasks } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
+import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder } from './replay-bundle-coordinates';
+import { settleReplayParameterFlow } from './replay-bundle-parameter-flow';
+import { prepareBundleSettlement, type BundleSettlement } from './replay-bundle-settlement';
+import { settleBundleSynthesis, type BundleSynthesisResult } from './replay-bundle-synthesis';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
-import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed } from './replay-dependency-feed';
+import { planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
 import { dependencyPublication } from './replay-dependency-publication';
-import { stageGoReferenceReceipts } from './replay-dependency-go-receipts';
-import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, DEPENDENCY_SCHEDULE,
-  readBaseSynthesisEdgeSpan, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+import { stageGoReferenceReceipts, type StagedGoReferenceReceipts } from './replay-dependency-go-receipts';
+import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, dependencySourceOrder,
+  sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
-import { installDependencyStage, writeDependencySnapshot } from './replay-dependency-stage';
+import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES, installDependencyStage,
+  writeDependencySnapshot } from './replay-dependency-stage';
+import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { attachPriorOverlay, replayExtractionSelection, seedReplayExtraction } from './replay-extraction';
+import { openReplayFlowOutputOrder } from './replay-flow-output-order';
+import { openReplayFlowWrites, type ReplayFlowWrites } from './replay-flow-writes';
+import { planHierarchyVisibility, type HierarchyVisibilityPlan } from './replay-hierarchy-visibility';
+import { initializeReplayDerivedReferenceOrder, installReplayLogicalOrder, openReplayDerivedReferenceOrder,
+  openReplayEdgePositions, REPLAY_EDGE_ORDER_RECEIPT } from './replay-logical-order';
 import { createReplayWork } from './replay-facts';
 import { PatchRows, patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
+import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
+import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import type { ReplayReferenceWrites } from './replay-references';
+import { decodeSourcePaths, movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
+import { bundleSynthesisInputs } from './replay-synthesis-inputs';
 import { admitSourceReads, type OverlayReplay, type ReplayOverlayOptions } from './replay';
 import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
+import { readSharedFlowOutputOrders } from './scoped-parameter-flow';
+import { planScopedCFnPtrSynthesis } from './scoped-c-fnptr-synthesis';
+import { planScopedConstAliasSynthesis } from './scoped-const-alias-synthesis';
+import { planScopedFieldChannelSynthesis } from './scoped-field-channel-synthesis';
+import { planScopedGoFuncFieldSynthesis } from './scoped-go-func-field-synthesis';
+import { planScopedInterfaceOverride } from './scoped-interface-override';
+import { planScopedJsxSynthesis } from './scoped-jsx-synthesis';
+import { planScopedReactRenderSynthesis } from './scoped-react-render-synthesis';
+import { canRetainReactRouterSynthesis } from './scoped-react-router-synthesis';
+import { planScopedObjectRegistrySynthesis } from './scoped-object-registry-synthesis';
+import { planScopedSynthesisAdmission } from './scoped-synthesis-admission';
+import { planScopedSynthesisMembership } from './scoped-synthesis-membership';
+import { planScopedTierSynthesis } from './scoped-tier-synthesis';
+import { planScopedVuexDispatchSynthesis } from './scoped-vuex-dispatch-synthesis';
+import { runScopedPostExtract, type ScopedPostExtractResult } from './scoped-post-extract';
 import { authorizedSourceScan } from './snapshot';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
 
@@ -63,15 +99,11 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
 /** Settle the affected occurrences against a private stage with no donor copy. */
 export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise<OverlayReplay | undefined> {
   const { checkoutRoot, baseDbPath, previousOverlayPath, discovery, verificationInputs } = options;
-  if (options.forceExactReplay || (!previousOverlayPath && !options.basePredecessor) ||
-      !discovery?.paths.length || options.deleted.length) return undefined;
-  if (!previousOverlayPath && options.added.length) return undefined;
+  if (options.forceExactReplay || (!previousOverlayPath && !options.basePredecessor) || !discovery) return undefined;
   const scan = options.reuseSourceScan && authorizedSourceScan(checkoutRoot, verificationInputs);
   if (!scan) return undefined;
-  const files = discovery.paths;
+  const inputPaths = discovery.paths;
   const offsets = new Map(scan.paths.map((file, order) => [file, order]));
-  if (files.some(file => !offsets.has(file))) return undefined;
-  const changed = [...files].sort((left, right) => offsets.get(left)! - offsets.get(right)!);
   const directory = fs.mkdtempSync(path.join(options.workArea, '.dependency-'));
   const stageDbPath = path.join(directory, 'stage.db');
   const extractedPath = path.join(directory, 'extracted.db');
@@ -85,31 +117,39 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   let verifiedPriorExtractionPath: string | undefined;
   try {
     attachImmutableBase(db, baseDbPath);
-    if (fromBase && (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?`).get(DEPENDENCY_SCHEDULE) ||
-        !stageBasePredecessor(predecessor, baseDbPath, scan.paths, options.publicationPageSize))) return undefined;
+    const schedule = readProvenBaseSchedule(db);
+    if (fromBase && (!schedule || !stageBasePredecessor(predecessor, baseDbPath,
+        readBaseSourcePaths(db) ?? scan.paths, options.publicationPageSize))) return undefined;
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
     if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) return undefined;
     attachPriorOverlay(db, predecessor);
-    const coverage = db.prepare('SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = ? AND name = ?')
-      .get('table', DEPENDENCY_COVERAGE);
-    if (!coverage || (!fromBase && db.prepare('PRAGMA prior_overlay.journal_mode').get().journal_mode !== 'wal')) return undefined;
-    requirePatch(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
-    requirePatch(dependencyReceipt(db, 'prior_overlay') === 'sealed', 'damaged-prior-dependency-receipt');
+    if (!requireProvenPriorReceipts(db, 'prior_overlay', !fromBase)) return undefined;
     verifiedPriorExtractionPath = previousOverlayPath;
+    const graph = readProvenPriorCoverage(db, 'prior_overlay');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
-    if (changed.some(file => !alreadyIndexed.get({ path: file }))) return undefined;
-    const columns = new Set(db.prepare(`PRAGMA prior_overlay.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
-    requirePatch(columns.has('edge_closure'), 'unproved-predecessor-derived-output');
-    requirePatch(columns.has('edge_order'), 'unproved-predecessor-edge-order');
-    const graph = db.prepare(`SELECT * FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
-    const synthesis = readBaseSynthesisEdgeSpan(db);
-    requirePatch(graph?.edge_closure === 1 &&
-      (graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
-      (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'unproved-predecessor-derived-output');
-    const shifted = db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
-    requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
+    requirePatch(offsets.size === scan.paths.length, 'duplicate-source-scan-path');
+    const previousPaths = typeof graph.source_paths === 'string' ? decodeSourcePaths(graph.source_paths) : scan.paths;
+    requirePatch(graph.source_order === dependencySourceOrder(previousPaths), 'unproved-predecessor-source-order');
+    const previousSources = new Set(previousPaths);
+    const candidates = new Set(inputPaths);
+    for (const file of scan.paths) if (!previousSources.has(file)) candidates.add(file);
+    for (const file of previousPaths) if (!offsets.has(file)) candidates.add(file);
+    const extractedFiles = scan.paths.filter(file => candidates.has(file) &&
+      fs.statSync(path.join(checkoutRoot, file), { throwIfNoEntry: false })?.isFile());
+    const indexedReplacements = new Set(extractedFiles);
+    const changed = [...extractedFiles, ...[...candidates].filter(file =>
+      !indexedReplacements.has(file) && alreadyIndexed.get({ path: file }))];
+    const moved = movedSourcePaths(previousPaths, offsets, new Set(changed));
+    const hasBundleOrder = db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?")
+      .get(BUNDLE_REFERENCE_ORDER_TABLES[3]);
+    // An older aligned overlay must first acquire an order receipt.
+    const useBundles = !!hasBundleOrder || (fromBase && !!schedule);
+    if (useBundles) requirePatch(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
+    if (!useBundles && (moved.size || changed.length !== inputPaths.length ||
+        changed.some(file => !indexedReplacements.has(file) || !alreadyIndexed.get({ path: file })))) return undefined;
+    if (!inputPaths.length && !changed.length && !moved.size) return undefined;
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
     const verify = admitSourceReads(checkoutRoot, verificationInputs);
@@ -123,49 +163,56 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, new QueryBuilder(extracted.getDb()), checks);
     let inputError: unknown;
     try {
-      const extraction = replayExtractionSelection(extracted.getDb(), new Set(changed), new Map(verificationInputs), (file, language) =>
+      const extraction = replayExtractionSelection(extracted.getDb(), indexedReplacements, new Map(verificationInputs), (file, language) =>
         JSON.stringify([language, orchestrator.extractionSignature(file, language), kernelRoutes(language),
           process.env.CODEGRAPH_KERNEL_PATH ?? null]));
-      const result = await orchestrator.indexAll(undefined, undefined, undefined, undefined, undefined, {
-        ...extraction,
-        sourceScan: scan,
-        selectFiles: () => changed,
-        onParse: options.onParse,
-        verifyRead: (file, bytes, stats) => {
-          try {
-            verify(file, bytes, true, stats.size);
-            publication.source.verifiedReads++;
-            publication.source.verifiedBytes += bytes?.length ?? 0;
-          } catch (error) { inputError ??= error; throw error; }
-        },
-      });
-      if (inputError !== undefined) throw inputError;
-      requirePatch(result.success && result.filesErrored === 0 && result.filesIndexed === changed.length, 'unproved-touched-extraction');
+      if (extractedFiles.length) {
+        const result = await orchestrator.indexAll(undefined, undefined, undefined, undefined, undefined, {
+          ...extraction,
+          sourceScan: scan,
+          selectFiles: () => extractedFiles,
+          onParse: options.onParse,
+          verifyRead: (file, bytes, stats) => {
+            try {
+              verify(file, bytes, true, stats.size);
+              publication.source.verifiedReads++;
+              publication.source.verifiedBytes += bytes?.length ?? 0;
+            } catch (error) { inputError ??= error; throw error; }
+          },
+        });
+        if (inputError !== undefined) throw inputError;
+        requirePatch(result.success && result.filesErrored === 0 && result.filesIndexed === extractedFiles.length, 'unproved-touched-extraction');
+      }
       requirePatch(extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete', 'unsealed-touched-extraction');
       verifiedExtractionPath = extractedPath;
     } finally { extracted.close(); }
     phases?.enter('seed-replay');
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
-    const stage = installDependencyStage(db, changed);
+    const stage = installDependencyStage(db, changed, useBundles ? indexedReplacements : undefined);
     db.exec('DETACH DATABASE extracted');
-    const selection = seekChangedReferenceDependencies(db, changed, !fromBase, { alignTouchedSlots: true });
-    requirePatch(selection, 'missing-touched-dependency-reads');
-    requirePatch(selection.alignedSlots, 'changed-dependency-slot-shape');
-    work.dependencySelection = selection;
     const writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
-    const plan = planDependencyFeed(db, selection, work, new ReplayGroupAdmission(work), writes, () => {
-      throw new UnprovedDependencyFeed('in-place-dependency-carry');
-    }, { hasPrior: true, batchSize: BATCH_SIZE, complete: selection.existingFiles,
-      sourcePaths: scan.paths, changedPaths: changed, retainedInPlace: stage });
-    requirePatch(plan && plan.previous, work.dependencyExecution?.reason ?? 'missing-in-place-dependency-proof');
-    stage.select(plan.previous, selection.alignedSlots);
-    const goReceipts = stageGoReferenceReceipts(db, selection.producers, discovery, work, !fromBase);
+    let plan: DependencyFeedPlan | undefined;
+    let goReceipts: StagedGoReferenceReceipts | undefined;
+    if (!stage.bundles) {
+      const selection = seekChangedReferenceDependencies(db, changed, !fromBase, { alignTouchedSlots: true });
+      requirePatch(selection, 'missing-touched-dependency-reads');
+      requirePatch(selection.alignedSlots, 'changed-dependency-slot-shape');
+      work.dependencySelection = selection;
+      plan = planDependencyFeed(db, selection, work, new ReplayGroupAdmission(work), writes, () => {
+        throw new UnprovedDependencyFeed('in-place-dependency-carry');
+      }, { hasPrior: true, batchSize: BATCH_SIZE, complete: selection.existingFiles,
+        sourcePaths: scan.paths, changedPaths: changed, retainedInPlace: stage });
+      requirePatch(plan && plan.previous, work.dependencyExecution?.reason ?? 'missing-in-place-dependency-proof');
+      stage.select(plan.previous, selection.alignedSlots);
+      goReceipts = stageGoReferenceReceipts(db, selection.producers, discovery, work, !fromBase);
+    }
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
-    resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
+    if (!stage.bundles) resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
     resolver.referenceDependencies = { capture, producer, exact: () => true,
+      captureDeferred: !!stage.bundles,
       outcomes: new ReplayDependencyOutcomes(db, producer, () => false),
       rejectDerivedReplay: (phase, cause) => {
         if (cause instanceof UnprovedOverlayPatch) throw cause;
@@ -174,25 +221,260 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       },
     };
     const frameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
+    const bundleRun: { settlement?: BundleSettlement; visibility?: HierarchyVisibilityPlan } = {};
+    const derivedPartitions: DerivedPartitionUpdate[] = [];
+    let synthesisSettlement: BundleSynthesisResult | undefined;
+    let synthesisInputUpdates: ReadonlyMap<string, boolean> | undefined;
+    let flowWrites: ReplayFlowWrites | undefined;
+    let flowOrder: ReturnType<typeof openReplayFlowOutputOrder> | undefined;
+    let postExtract: ScopedPostExtractResult | undefined;
+    const ranks = stage.bundles && bundleCoordinates(db, stage.bundles, offsets, BATCH_SIZE, moved);
+    if (ranks) {
+      initializeReplayDerivedReferenceOrder(db);
+      installReplayLogicalOrder(db, {
+        referenceOrdinal: id => ranks.coordinate(Math.abs(id)).coordinate.rawOrdinal,
+        derivedReferences: {
+          position: openReplayDerivedReferenceOrder(db, ranks.orderPatch.after.baseRaw, ['main', 'prior_overlay'],
+            id => flowOrder?.reference(id)),
+          rawTotal: ranks.totals.raw,
+        },
+        edgePosition: openReplayEdgePositions(db, ranks, {
+          schemas: ['prior_overlay'], sourcePositions: offsets,
+          owner: id => {
+            const flowOwner = flowWrites?.insertedEdges.get(id);
+            if (flowOwner) return flowOwner === 'parameter-flow' ? undefined : flowOwner;
+            return bundleRun.settlement?.edgeOwners.get(id) ?? stage.rawEdgeOwner(id);
+          },
+          flow: id => flowOrder?.edge(id),
+        }),
+      });
+    }
     phases?.checkpoint('raw');
     const finish = startSharedPhase('reference-replay');
     await resolver.resolveFullIndex(undefined, (resolve, link, feed) =>
       resolver.resolveAndPersistBatched(resolve, BATCH_SIZE, link, undefined, true, feed, writes), undefined, phases,
     (canStream, appended, postExtractUnchanged) => {
-      if (resolver.hasPostExtractFrameworkHooks()) {
+      if (!ranks && resolver.hasPostExtractFrameworkHooks()) {
         requirePatch(graph.raw_node_closure === 1, 'unproved-predecessor-post-extract-graph');
       }
       requirePatch(canStream && !appended.length && postExtractUnchanged &&
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
-      return plan.prepare();
-    });
-    plan.seal();
-    finish(undefined, { dependencyProducerVisits: plan.stats.producerVisits, dependencyPostingReads: plan.stats.postingReads,
-      dependencyExactAttempts: plan.stats.exactAttempts, dependencyDonorBytes: plan.stats.donorBytes,
+      if (!stage.bundles || !ranks) return plan?.prepare();
+      const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
+        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0,
+          postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
+      requirePatch(selection, 'missing-touched-dependency-reads');
+      work.dependencySelection = selection;
+      const visibility = planHierarchyVisibility(db, {
+        ranks, predecessor: openBundleReferenceOrder(db, BATCH_SIZE, 'prior_overlay'),
+        withdrawn: stage.bundles.withdrawn,
+        prerequisiteCutRanges: ranks.prerequisiteCutRanges(),
+      });
+      const bundle = prepareBundleSettlement(db, stage, selection, offsets, BATCH_SIZE, writes, {
+        order: ranks, initialVisibilityReaders: visibility.select(), afterBatch: visibility.afterBatch,
+        async settleSynthesis(context) {
+          const inputs = bundleSynthesisInputs(db, bundle, selection, new Set([...changed, ...moved]), inputPaths);
+          const result = await settleBundleSynthesis(db, queries, context, {
+            ...inputs,
+            onYield: createYielder(),
+            apply(phase, pairs) {
+              const settled = bundle.applySynthesis(phase, pairs);
+              if (phase === 'goImplements' && (inputs.previousLanguages.has('go') || inputs.nextLanguages.has('go'))) {
+                resolver.advanceSupertypeGeneration();
+              }
+              return settled;
+            },
+            settleGoImplements,
+            async settleRegistry(provider) {
+              const hasJsFamily = (languages: ReadonlySet<string>) =>
+                ['typescript', 'javascript', 'tsx', 'jsx'].some(language => languages.has(language));
+              const jsxActive = hasJsFamily(inputs.nextLanguages);
+              const tier = await planScopedTierSynthesis({
+                ...provider,
+                tierActive: jsxActive,
+              });
+              const admission = await planScopedSynthesisAdmission({
+                ...provider,
+                changedFiles: new Set([
+                  ...provider.changedFiles, ...provider.changedNodes.map(node => node.filePath),
+                  ...provider.changedLookups.filter(({ kind }) => kind === 'graph-file' || kind === 'source').map(({ key }) => key),
+                ]),
+                isIndexedFile: file => queries.getFileByPath(file) !== null,
+              });
+              const registry = await planScopedObjectRegistrySynthesis(provider);
+              const overrides = await planScopedInterfaceOverride({
+                ...provider,
+                ifaceActive: interfaceOverrideGate((...languages) => languages.some(language => inputs.nextLanguages.has(language))),
+              });
+              const goFuncField = await planScopedGoFuncFieldSynthesis({ ...provider, maxPerChannel: MAX_CALLBACKS_PER_CHANNEL });
+              const jsx = await planScopedJsxSynthesis({
+                ...provider, previousJsxActive: hasJsFamily(inputs.previousLanguages), jsxActive,
+              }, reactJsxChildEdges);
+              const constAlias = await planScopedConstAliasSynthesis(provider);
+              const fieldChannel = await planScopedFieldChannelSynthesis(provider);
+              const vuex = await planScopedVuexDispatchSynthesis({
+                ...provider,
+                previousVuexActive: inputs.previousLanguages.has('vue') || hasJsFamily(inputs.previousLanguages),
+                vuexActive: inputs.nextLanguages.has('vue') || jsxActive,
+              });
+              const render = await planScopedReactRenderSynthesis({ ...provider, maxPerChannel: MAX_CALLBACKS_PER_CHANNEL });
+              const cFnPtr = await planScopedCFnPtrSynthesis({
+                ...provider, cFnPtrActive: inputs.nextLanguages.has('c') || inputs.nextLanguages.has('cpp'),
+                changedFilesFromBase: [...options.added, ...options.changed, ...options.deleted],
+                changedSourcePaths: changed,
+              });
+              work.cFnPtr = cFnPtr.work;
+              const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, fieldChannel, vuex, render, cFnPtr];
+              const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
+              if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
+                  await canRetainReactRouterSynthesis(provider)) {
+                settledPasses.add(REACT_ROUTER_LINK_PASS);
+              }
+              return {
+                settledPasses: [...settledPasses],
+                derivedPartitions: [...writers.flatMap(writer => writer.derivedPartitions), ...admission.derivedPartitions],
+                proposalReplacements: writers.flatMap(writer => writer.proposalReplacements),
+                registryUpdates: writers.flatMap(writer => [...writer.registryUpdates]),
+                globalPasses: [...tier.globalPasses, ...goFuncField.globalPasses, ...jsx.globalPasses,
+                  ...constAlias.globalPasses, ...vuex.globalPasses],
+                constAliasWork: constAlias.work,
+              };
+            },
+          });
+          requirePatch(!result.unscopedPasses.length, `unproved-synthesis-passes: ${result.unscopedPasses.join(', ')}`);
+          requirePatch(!result.globalPasses.length, `global-synthesis-reads: ${result.globalPasses.join(', ')}`);
+          const membership = await planScopedSynthesisMembership({
+            ...inputs, queries, context, priorReads: priorDerivedReads(db), onYield: createYielder(),
+          }, createSynthesisInputEvaluator(context, true));
+          derivedPartitions.push(...result.derivedPartitions, ...membership.partitions);
+          synthesisSettlement = result;
+          synthesisInputUpdates = membership.updates;
+          return result.writes;
+        },
+        async settleParameterFlow(context) {
+          stage.showParameterFlowOutputs();
+          if (!queries.hasFilesOfLanguage('ruby') && !changed.some(file => detectLanguage(file) === 'ruby')) return;
+          const output = openReplayFlowWrites(db, stage);
+          await settleReplayParameterFlow(db, queries, context, {
+            selectedIds: bundle.selected, retiredIds: bundle.bundles.withdrawn, replacedFiles: changed,
+            rawOrdinal: id => ranks.coordinate(id).coordinate.rawOrdinal,
+            stagedOrdinaryEdgeOwner: id => bundle.edgeOwners.get(id),
+            withdrawPredecessor: output.withdrawPredecessor,
+            apply: plan => output.apply(plan, resolver.createEdges(plan.retarget)),
+            collect: updates => { for (const update of updates) derivedPartitions.push(update); },
+          });
+          const current = new Map(derivedPartitions.map(update =>
+            [JSON.stringify([update.boundary, update.pass, update.partition]), update.reads]));
+          const prior = priorDerivedReads(db);
+          flowOrder = openReplayFlowOutputOrder(db, DEPENDENCY_STAGE_EDGES, caller => readSharedFlowOutputOrders({
+            byPartition(boundary, pass, partition) {
+              return current.get(JSON.stringify([boundary, pass, partition])) ?? prior.byPartition(boundary, pass, partition);
+            },
+          }, caller));
+          for (const [id, owner] of output.insertedEdges) {
+            if (owner === 'parameter-flow') requirePatch(flowOrder.edge(id), 'missing-staged-flow-edge-order');
+          }
+          for (const id of output.insertedFailureIds) requirePatch(flowOrder.reference(id), 'missing-staged-flow-failure-order');
+          flowWrites = output;
+        },
+      });
+      bundleRun.visibility = visibility;
+      bundleRun.settlement = bundle;
+      work.rawReferencePopulation = bundle.population;
+      work.rawReferencesVisited = bundle.exactProducers;
+      work.dependencyExecution = {
+        route: 'keyed', producerVisits: bundle.exactProducers, postingReads: selection.basePostings + selection.overlayPostings,
+        exactAttempts: bundle.exactProducers, donorBytes: 0,
+      };
+      return bundle.feed;
+    }, ranks ? (active, context, invalidate) => {
+      if (!active.some(framework => framework.postExtract || framework.crossFileNodes)) return;
+      requirePatch(typeof frameworks === 'string', 'unproved-predecessor-frameworks');
+      postExtract = runScopedPostExtract(active, context, {
+        previous: priorDerivedReads(db),
+        changedPaths: [...new Set([...changed, ...moved])],
+        changedInputPaths: inputPaths,
+        changedNodePaths: new Set(changed),
+        changedNodeIds: new Set(db.prepare(`SELECT id FROM temp.dependency_touched_node UNION SELECT id FROM main.nodes`)
+          .all().map(row => row.id)),
+        orderedPaths: scan.paths,
+        previousFrameworks: JSON.parse(frameworks),
+        readRawNodes: stage.readRawNodes,
+      }, {
+        applyNodes(nodes) {
+          for (const node of nodes) stage.renamePostExtractNode(node);
+          if (nodes.length) invalidate();
+        },
+        reconcile(_result, _paths, changes) {
+          requirePatch(changes && !changes.appended.length && !changes.removed.length && !changes.removedNodeIds.length,
+            'unproved-post-extract-reference-delta');
+        },
+      });
+      derivedPartitions.push(...postExtract.updates);
+    } : undefined);
+    plan?.seal();
+    const bundle = bundleRun.settlement;
+    requirePatch(!ranks || bundle, 'missing-bundle-settlement');
+    const stats = work.dependencyExecution;
+    requirePatch(stats, 'missing-dependency-execution');
+    if (bundle) {
+      capture.flush();
+      work.sealEdgesVisited = bundle.arbitration.candidateRows;
+      stats.producerVisits = stats.exactAttempts = bundle.exactProducers;
+      work.rawReferencesVisited = bundle.exactProducers;
+    }
+    finish(undefined, { dependencyProducerVisits: stats.producerVisits, dependencyPostingReads: stats.postingReads,
+      dependencyExactAttempts: stats.exactAttempts, dependencyDonorBytes: stats.donorBytes,
+      ...(bundle ? { referenceOrderRowsRead: bundle.orderWork.indexRowsRead, referenceOrderRowsWritten: bundle.orderWork.indexRowsWritten,
+        referenceOrderBaseFileSeeks: bundle.orderWork.baseFileSeeks, referenceCutAllocationSeeks: bundle.orderWork.cutAllocationSeeks,
+        referenceCutOffsetProbes: bundle.orderWork.cutOffsetProbes,
+        edgeCandidateRows: bundle.arbitration.candidateRows, previousAttemptsRead: bundle.oldAttemptsRead } : {}),
+      ...(postExtract ? { postExtractVisits: postExtract.visits, postExtractPostingRows: postExtract.postingReads,
+        postExtractDetectorVisits: postExtract.detectorVisits } : {}),
+      ...(bundleRun.visibility ? {
+        hierarchyCutPostingRows: bundleRun.visibility.work.cutPostingRows,
+        hierarchyCutAttemptRows: bundleRun.visibility.work.cutAttemptRows,
+        hierarchyCutRanges: bundleRun.visibility.work.cutRanges,
+        hierarchyCutLookupSeeks: bundleRun.visibility.work.cutLookupSeeks,
+        hierarchyDirectPostingRows: bundleRun.visibility.work.directPostingRows,
+        hierarchyDirectLookupSeeks: bundleRun.visibility.work.directLookupSeeks,
+        hierarchyPredecessorAttemptsRead: bundleRun.visibility.work.predecessorAttemptsRead,
+        hierarchyContributionSeeks: bundleRun.visibility.work.contributionSeeks,
+        hierarchyProducerSeeks: bundleRun.visibility.work.producerSeeks,
+        hierarchyMaskSeeks: bundleRun.visibility.work.maskSeeks,
+        hierarchyNodeSeeks: bundleRun.visibility.work.nodeSeeks,
+        hierarchyReaderChecks: bundleRun.visibility.work.readerChecks,
+        hierarchyVisibilityChecks: bundleRun.visibility.work.visibilityChecks,
+        hierarchyContributionPostsWritten: bundleRun.visibility.work.contributionPostsWritten,
+      } : {}),
       ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
-    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length);
-    const applyGraph = dependencyPublication(db, changed, plan.previous, publication);
+    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
+      scan.paths.filter(file => file.endsWith('.py')));
+    const owners = new Map(bundle?.edgeOwners);
+    const settledEdges = new Set(bundle?.settledEdges);
+    const derivedFlowEdges = flowWrites && new Set<number>();
+    for (const id of flowWrites?.removedEdgeIds ?? []) {
+      owners.delete(id);
+      settledEdges.delete(id);
+    }
+    for (const [id, owner] of flowWrites?.insertedEdges ?? []) {
+      settledEdges.add(id);
+      if (owner === 'parameter-flow') derivedFlowEdges?.add(id);
+      else owners.set(id, owner);
+    }
+    const applyGraph = dependencyPublication(db, changed, plan?.previous ?? new Map(), publication, bundle && {
+      bundles: bundle.bundles, orderPatch: bundle.orderPatch, settledEdges, derivedPartitions,
+      synthesisProposals: synthesisSettlement?.proposalReplacements,
+      synthesisInputUpdates,
+      referenceHighWaterMark: flowWrites?.highWaterMark,
+      derivedFlowEdges,
+      retiredContributionKeys: bundleRun.visibility?.retiredContributionKeys,
+      sourcePaths: scan.paths,
+      logicalEdges: { owners, complete: (!queries.hasFilesOfLanguage('ruby') || !!flowOrder) &&
+        (fromBase || !!db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`)
+          .get(REPLAY_EDGE_ORDER_RECEIPT)) },
+    });
     const applyGoReceipts = goReceipts?.seal();
     const apply: typeof applyGraph = candidate => {
       applyGraph(candidate);
@@ -212,10 +494,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       } finally { candidate.close(); }
     }
     return { stageDbPath: fromBase ? predecessor : stageDbPath, changedPaths: changed, sourcePaths: scan.paths, witnesses,
-      referenceReuse: { reused: 0, invalidated: 0, resolved: plan.stats.exactAttempts, lineInputsDigested: 0 },
+      referenceReuse: { reused: 0, invalidated: 0, resolved: stats.exactAttempts, lineInputsDigested: 0 },
       referenceWrites: writes, replayWork: work,
       publication: { kind: 'patched', ...(fromBase ? {} : { apply }), validate(candidate) {
         requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
+        if (bundle) requirePatch(openBundleReferenceOrder(candidate, BATCH_SIZE, 'main'), 'unsealed-published-bundle-order');
       }, discardSnapshots, work: publication } };
   } catch (error) {
     discardSnapshots();

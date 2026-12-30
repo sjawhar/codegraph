@@ -10,9 +10,11 @@ export function visibleOwner(schema: SearchSchema, owner: string): string {
 }
 
 export function matchingNodes(schema: SearchSchema, expression: string): string {
+  const mask = schema === 'base'
+    ? ' AND NOT EXISTS (SELECT 1 FROM temp.shared_node_masks WHERE node_id = nodes.id)' : '';
   return `FROM ${schema}.nodes_fts
           CROSS JOIN ${schema}.nodes ON nodes.rowid = nodes_fts.rowid
-          WHERE nodes_fts MATCH ${expression}${visibleOwner(schema, 'nodes.id')}`;
+          WHERE nodes_fts MATCH ${expression}${mask}`;
 }
 
 const WEIGHTS = '0, 20, 5, 1, 2';
@@ -84,7 +86,7 @@ export class SharedNodeSearch {
     }
 
     this.maskedSizes ??= this.db.prepare(`
-      SELECT d.sz FROM main.mask_node m
+      SELECT d.sz FROM temp.shared_node_masks m
       CROSS JOIN base.nodes n ON n.id = m.node_id
       LEFT JOIN base.nodes_fts_docsize d ON d.id = n.rowid
     `);

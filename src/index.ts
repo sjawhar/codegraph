@@ -66,10 +66,8 @@ import { openSharedIndex, readFailure, SharedIndexError, type SharedIndex } from
 import { observeSharedPhases } from './shared/phases';
 import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './shared/replay-facts';
 import { ReferenceWitnesses } from './shared/reference-witnesses';
-import { ResolutionProducers } from './shared/resolution-producers';
 import { sealReferenceGroups } from './shared/reference-groups';
 import { openBaseBuildProgress } from './shared/base-build-progress';
-import { captureGoFuncFieldSynthesis } from './shared/go-func-field-replay';
 
 // Re-export types for consumers
 export * from './types';
@@ -236,6 +234,7 @@ export class CodeGraph {
     projectRoot: string,
     rebuildLock?: FileLock,
     private readonly sharedStatus?: SharedIndex,
+    resolver?: ReferenceResolver,
   ) {
     this.db = db;
     this.queries = queries;
@@ -244,7 +243,7 @@ export class CodeGraph {
       path.join(getCodeGraphDir(projectRoot), 'codegraph.lock')
     );
     this.hasRebuildLock = rebuildLock !== undefined;
-    this.wireLayers();
+    this.wireLayers(resolver);
   }
 
   /**
@@ -253,7 +252,7 @@ export class CodeGraph {
    * can rebuild them against a fresh connection without duplicating the wiring.
    * The path-based `fileLock` is independent of the DB handle, so it stays put.
    */
-  private wireLayers(): void {
+  private wireLayers(resolver?: ReferenceResolver): void {
     // Down-weight the project name as a query term in search ranking — it names
     // the whole repo, not a symbol, so it has no discriminative value (#720).
     try {
@@ -318,7 +317,7 @@ export class CodeGraph {
     this.queries.setDeprioritizedPathMatcher(deprioritized);
 
     this.builtOrchestrator = null;
-    this.builtResolver = null;
+    this.builtResolver = resolver ?? null;
     if (!this.db.readOnly) {
       void this.orchestrator;
       void this.resolver;
@@ -870,8 +869,9 @@ export class CodeGraph {
 
           if (options.captureReferenceWitnesses) {
             this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
-            this.resolver.resolutionProducers = new ResolutionProducers(this.db.getDb());
-            this.resolver.goFuncFieldSynthesis = captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
+            this.resolver.resolutionProducers = new (engine().ResolutionProducers)(this.db.getDb());
+            this.resolver.baseDerivedDb = this.db.getDb();
+            this.resolver.goFuncFieldSynthesis = engine().captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
           }
           if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
           await this.resolver.resolveFullIndex(
@@ -996,6 +996,7 @@ export class CodeGraph {
         if (options.captureReferenceWitnesses && this.builtResolver) {
           this.builtResolver.referenceWitnesses = undefined;
           this.builtResolver.resolutionProducers = undefined;
+          this.builtResolver.baseDerivedDb = undefined;
           this.builtResolver.goFuncFieldSynthesis = undefined;
         }
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
@@ -1054,18 +1055,18 @@ export class CodeGraph {
     extraction: ExtractionOrchestrator,
     resolver: ReferenceResolver,
     discovered: number,
+    pythonCandidates?: readonly string[],
   ): void {
-    const graph = new CodeGraph(db, queries, checkoutRoot);
-    graph.builtResolver = resolver;
-    graph.stampFullExtraction(extraction, queries.getAllFilePaths().length > 0);
+    const graph = new CodeGraph(db, queries, checkoutRoot, undefined, undefined, resolver);
+    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates);
     graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
     queries.setMetadata('index_state', 'complete');
     queries.setMetadata('index_files_discovered', String(discovered));
     queries.setMetadata('index_files_accounted', String(discovered));
   }
 
-  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean): void {
-    this.stampPythonRootFingerprint();
+  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[]): void {
+    this.stampPythonRootFingerprint(this.resolver.getPythonRootFingerprint(pythonCandidates));
     this.stampPhpWebRoots();
     this.stampWorkspaceFingerprint();
     this.stampWorkspaceManifests(extraction.takeManifestEvidence());

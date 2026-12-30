@@ -39,6 +39,8 @@ import { FN_KINDS } from './synth-utils';
 import { resolveImportPath } from './import-resolver';
 import { isManualMockHiddenFrom } from './name-matcher';
 import { nodesAroundLineIn, nodesNamedIn } from './nodes-around';
+import type { DerivedRead } from '../shared/resolution-dependencies';
+import { SynthesisReads } from './synthesis-reads';
 
 /** `.on('e', handler)`: 1 the event; 2 an inline `function name`, or 3 `this.` and 4 a name. */
 const ON_RE = /\.(?:on|once|addListener)\(\s*['"]([^'"]+)['"]\s*,\s*(?:function\s+(\w+)|(this\.)?(\w+))/g;
@@ -53,6 +55,10 @@ const NOT_A_NAME: ReadonlySet<string> = new Set([
 const EMIT_RE = /\.(?:emit|fire|dispatchEvent)\(\s*['"]([^'"]+)['"]/g;
 /** Skip events with more handlers/dispatchers than this, project-wide: the name is too generic to pair on. */
 const EVENT_FANOUT_CAP = 6;
+export const EMITTER_BOUNDARY = 'callback';
+export const EMITTER_PASS = 'emitterEdges';
+export const EMITTER_FILE = 'emitter-file';
+export const EMITTER_PAIR = 'proposal-pair';
 /** The languages whose receivers this pass reads: JavaScript's `this`, bindings and imports. */
 const RECEIVER_LANGUAGES: ReadonlySet<string> = new Set(['javascript', 'jsx', 'typescript', 'tsx', 'vue', 'svelte']);
 /** One object wherever the code runs. */
@@ -107,6 +113,7 @@ interface OnSite extends Site { handler: Node }
 interface Env {
   ctx: ResolutionContext;
   queries: QueryBuilder;
+  reads: SynthesisReads;
   /** `source id` → its function references by name (`refName` → edges). */
   fnRefs: Map<string, Map<string, Edge[]>>;
   /** method id → the class it belongs to (or null). */
@@ -121,74 +128,114 @@ interface Env {
   typeEdges: Map<string, Edge[]>;
 }
 
-export async function eventEmitterEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+export interface EventEmitterProposalOrder {
+  partition: string;
+  file: string;
+  offset: number;
+  ordinal: number;
+}
+
+export interface EventEmitterPartition {
+  partition: string;
+  reads: DerivedRead[];
+  proposals: { edge: Edge; order: EventEmitterProposalOrder }[];
+}
+
+function eventMatches(content: string, pattern: RegExp): Iterable<RegExpMatchArray> {
+  const prefixes = pattern === EMIT_RE ? ['.emit(', '.fire(', '.dispatchEvent('] : ['.on(', '.once(', '.addListener('];
+  return prefixes.some(prefix => content.includes(prefix)) ? content.matchAll(pattern) : [];
+}
+
+/** Discover new members from the exact literal grammar used by the evaluator. */
+export function eventEmitterLiterals(content: string): Set<string> {
+  const events = new Set<string>();
+  for (const pattern of [EMIT_RE, ON_RE]) {
+    for (const match of eventMatches(content, pattern)) events.add(match[1]!);
+  }
+  return events;
+}
+
+export function compareSynthesisPaths(a: string, b: string): number {
+  // getAllFilePaths uses SQLite's default BINARY collation.
+  return a === b ? 0 : Buffer.compare(Buffer.from(a), Buffer.from(b));
+}
+
+export async function eventEmitterEdges(
+  queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield,
+  capture?: (partition: EventEmitterPartition) => void,
+  /** When present, each file supplies only the named partitions. */
+  scope?: ReadonlyMap<string, ReadonlySet<string>>,
+): Promise<Edge[]> {
+  const reads = new SynthesisReads(EMITTER_BOUNDARY, EMITTER_PASS, capture !== undefined);
   const env: Env = {
-    ctx, queries, fnRefs: new Map(), owners: new Map(), ancestors: new Map(), exportNames: new Map(), fields: new Map(), typeEdges: new Map(),
+    ctx: reads.context(ctx), queries, reads, fnRefs: new Map(), owners: new Map(), ancestors: new Map(),
+    exportNames: new Map(), fields: new Map(), typeEdges: new Map(),
   };
   const emitsByEvent = new Map<string, EmitSite[]>();
   const onsByEvent = new Map<string, OnSite[]>();
+  const literalEvents = new Set<string>();
+  const files = scope ? [...scope.keys()].sort(compareSynthesisPaths) : ctx.getAllFiles();
 
   let scanned = 0;
-  for (const file of ctx.getAllFiles()) {
+  for (const file of files) {
     if ((++scanned & 15) === 0) await onYield();
     const content = ctx.readFile(file);
     if (!content) continue;
-    const hasEmit = content.includes('.emit(') || content.includes('.fire(') || content.includes('.dispatchEvent(');
-    const hasOn = content.includes('.on(') || content.includes('.once(') || content.includes('.addListener(');
-    if (!hasEmit && !hasOn) continue;
-    const facts = fileFacts(ctx, file, content);
-
-    if (hasEmit) {
-      EMIT_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = EMIT_RE.exec(content))) {
-        const line = lineOf(facts, m.index);
-        const chain = fnChain(facts, line);
-        const dispatcher = chain[0];
-        if (!dispatcher) continue;
-        push(emitsByEvent, m[1]!, { file, index: m.index, line, chain, dispatcher });
-      }
-    }
-    if (hasOn) {
-      ON_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = ON_RE.exec(content))) {
-        if (!m[2] && (!m[4] || (!m[3] && NOT_A_NAME.has(m[4])))) continue;
-        const line = lineOf(facts, m.index);
-        const chain = fnChain(facts, line);
-        const handler = handlerAt(env, facts, m, line, chain);
-        // A manual mock's function is a handler only test code registers (#2455).
-        if (!handler || isManualMockHiddenFrom(handler.filePath, file)) continue;
-        push(onsByEvent, m[1]!, { file, index: m.index, line, chain, handler });
+    let facts: FileFacts | undefined;
+    for (const pattern of [EMIT_RE, ON_RE]) {
+      for (const match of eventMatches(content, pattern)) {
+        const event = match[1]!;
+        if (scope && !scope.get(file)?.has(event)) continue;
+        if (capture) literalEvents.add(event);
+        reads.inPartition(event, () => {
+          // Record the raw site before resolving handler/owner and before
+          // checking peers or caps. A future edit can make any of them viable.
+          reads.read(EMITTER_FILE, file);
+          reads.read('source', file);
+          facts ??= fileFacts(ctx, file, content);
+          reads.read('graph-file', file, facts.nodes.length === 0);
+          const index = match.index!;
+          const line = lineOf(facts, index);
+          const chain = fnChain(facts, line);
+          const site = { file, index, line, chain };
+          if (pattern === EMIT_RE) {
+            const dispatcher = chain[0];
+            if (dispatcher) push(emitsByEvent, event, { ...site, dispatcher });
+          } else if (match[2] || (match[4] && (match[3] || !NOT_A_NAME.has(match[4])))) {
+            const handler = handlerAt(env, facts, match, line, chain);
+            if (handler && !isManualMockHiddenFrom(handler.filePath, file)) push(onsByEvent, event, { ...site, handler });
+          }
+        });
       }
     }
   }
 
-  // The events that can pair. Precision guard: a name with many handlers or
-  // dispatchers is a generic one (`error`, `close`, `data`) — too common to
-  // pair on, receivers or not.
   const channels: Array<{ event: string; emits: EmitSite[]; ons: OnSite[] }> = [];
-  const byFile = new Map<string, Site[]>();
+  const byFile = new Map<string, Array<{ event: string; site: Site }>>();
   for (const [event, emits] of emitsByEvent) {
     const ons = onsByEvent.get(event);
     if (!ons) continue;
     if (distinct(emits, (e) => e.dispatcher.id) > EVENT_FANOUT_CAP || distinct(ons, (o) => o.handler.id) > EVENT_FANOUT_CAP) continue;
     channels.push({ event, emits, ons });
-    for (const site of [...emits, ...ons]) push(byFile, site.file, site);
+    for (const site of emits) push(byFile, site.file, { event, site });
+    for (const site of ons) push(byFile, site.file, { event, site });
   }
-  // Each file's receivers, read with the file once.
   for (const [file, sites] of byFile) {
     await onYield();
     const content = ctx.readFile(file);
     const facts = content ? fileFacts(ctx, file, content) : null;
-    for (const site of sites) site.keys = facts ? receiverKeys(env, facts, site) : null;
+    for (const { event, site } of sites) {
+      site.keys = reads.inPartition(event, () => facts ? receiverKeys(env, facts, site) : null);
+    }
   }
-
   const edges: Edge[] = [];
   const seen = new Set<string>();
   let paired = 0;
   for (const channel of channels) {
     const { event } = channel;
+    const firstEmit = channel.emits[0]!;
+    const seenInChannel = new Set<string>();
+    const proposals: EventEmitterPartition['proposals'] = [];
     // Sites of one dispatcher (or one handler) on one object in one file pair
     // alike, and the first pair found for a dispatcher and a handler is the
     // edge: so the first of each such group stands for the rest. A minified
@@ -203,17 +250,36 @@ export async function eventEmitterEdges(queries: QueryBuilder, ctx: ResolutionCo
         const h = o.handler.id;
         if (d === h) continue;
         const key = `${d}>${h}`;
-        if (seen.has(key) || !sameObject(env, e, o)) continue;
-        seen.add(key);
-        edges.push({
+        if ((capture ? seenInChannel : seen).has(key) || !reads.inPartition(event, () => sameObject(env, e, o))) continue;
+        const edge: Edge = {
           source: d,
           target: h,
           kind: 'calls',
           line: e.line,
           provenance: 'heuristic',
           metadata: { synthesizedBy: 'event-emitter', event, registeredAt: `${o.file}:${o.line}` },
-        });
+        };
+        if (capture) {
+          seenInChannel.add(key);
+          reads.inPartition(event, () => reads.read(EMITTER_PAIR, JSON.stringify([d, h])));
+          proposals.push({ edge, order: { partition: event, file: firstEmit.file, offset: firstEmit.index, ordinal: proposals.length } });
+        }
+        if (!seen.has(key)) {
+          seen.add(key);
+          edges.push(edge);
+        }
       }
+    }
+    if (capture) {
+      literalEvents.delete(event);
+      reads.inPartition(event, () => reads.read('event', event, proposals.length === 0));
+      capture({ partition: event, reads: reads.reads(event), proposals });
+    }
+  }
+  if (capture) {
+    for (const event of literalEvents) {
+      reads.inPartition(event, () => reads.read('event', event, true));
+      capture({ partition: event, reads: reads.reads(event), proposals: [] });
     }
   }
   return edges;
@@ -307,11 +373,11 @@ function linesKey(node: Pick<Node, 'startLine' | 'endLine'>, name: string): stri
 // The handler a registration names
 // =============================================================================
 
-function handlerAt(env: Env, facts: FileFacts, m: RegExpExecArray, line: number, chain: readonly Node[]): Node | null {
+function handlerAt(env: Env, facts: FileFacts, m: RegExpMatchArray, line: number, chain: readonly Node[]): Node | null {
   const inline = m[2];
   if (inline) {
     // `on('mount', function onmount(parent) {…})`: the function expression is its own node.
-    const nameLine = lineOf(facts, m.index + m[0].length - inline.length);
+    const nameLine = lineOf(facts, m.index! + m[0].length - inline.length);
     return nodesNamedIn(facts.nodes, inline).find((n) => FN_KINDS.has(n.kind) && n.name === inline && n.startLine === nameLine) ?? null;
   }
   // Every registration on one line that names its handler the same way names
@@ -319,12 +385,7 @@ function handlerAt(env: Env, facts: FileFacts, m: RegExpExecArray, line: number,
   // that name. A minified script registers its thousands of handlers from one
   // line, most of them by a few short names.
   const key = `${line}:${m[3] !== undefined ? 'this.' : ''}${m[4]!}`;
-  let handler = facts.handlers.get(key);
-  if (handler === undefined) {
-    handler = namedHandlerAt(env, facts, m[4]!, m[3] !== undefined, line, chain);
-    facts.handlers.set(key, handler);
-  }
-  return handler;
+  return env.reads.memo(facts.handlers, key, () => namedHandlerAt(env, facts, m[4]!, m[3] !== undefined, line, chain));
 }
 
 function namedHandlerAt(env: Env, facts: FileFacts, name: string, viaThis: boolean, line: number, chain: readonly Node[]): Node | null {
@@ -408,7 +469,7 @@ function resolvedReference(env: Env, sources: readonly string[], refName: string
   for (const sourceId of sources) {
     const ref = fnRefsOf(env, sourceId).get(refName)?.find(accept);
     if (!ref) continue;
-    const target = env.ctx.getNodeById?.(ref.target) ?? env.queries.getNodeById(ref.target);
+    const target = readNode(env, ref.target);
     if (target && (target.kind === 'function' || target.kind === 'method')) return target;
   }
   return null;
@@ -428,21 +489,26 @@ const MANY_SOURCES = 64;
 function resolvedOnLine(env: Env, facts: FileFacts, line: number, sources: readonly string[], refName: string, atLine: boolean): Node | null {
   if (sources.length <= MANY_SOURCES) return resolvedReference(env, sources, refName, atLine ? (r) => r.line === line : () => true);
   const memo = atLine ? facts.resolvedAtLine : facts.resolvedAny;
-  let byName = memo.get(line);
-  if (!byName) {
-    byName = new Map();
+  const memoKey = String(line);
+  const cached = memo.get(line);
+  if (cached) {
+    env.reads.replayMemo(memo, memoKey);
+    return cached.get(refName) ?? null;
+  }
+  const byName = env.reads.captureMemo(memo, memoKey, () => {
+    const resolved = new Map<string, Node>();
     for (const sourceId of sources) {
       for (const [name, refs] of fnRefsOf(env, sourceId)) {
-        // The first source with a reference that points at a function decides, as in `resolvedReference`.
-        if (byName.has(name)) continue;
+        if (resolved.has(name)) continue;
         const ref = atLine ? refs.find((r) => r.line === line) : refs[0];
         if (!ref) continue;
-        const target = env.ctx.getNodeById?.(ref.target) ?? env.queries.getNodeById(ref.target);
-        if (target && (target.kind === 'function' || target.kind === 'method')) byName.set(name, target);
+        const target = readNode(env, ref.target);
+        if (target && (target.kind === 'function' || target.kind === 'method')) resolved.set(name, target);
       }
     }
-    memo.set(line, byName);
-  }
+    return resolved;
+  });
+  memo.set(line, byName);
   return byName.get(refName) ?? null;
 }
 
@@ -462,16 +528,26 @@ function referenceSources(facts: FileFacts, line: number, chain: readonly Node[]
 }
 
 function fnRefsOf(env: Env, sourceId: string): Map<string, Edge[]> {
-  let byName = env.fnRefs.get(sourceId);
-  if (!byName) {
-    byName = new Map();
-    for (const e of env.queries.getOutgoingEdges(sourceId, ['references'])) {
+  return env.reads.memo(env.fnRefs, sourceId, () => {
+    const byName = new Map<string, Edge[]>();
+    for (const e of readEdges(env, 'outgoing', sourceId, ['references'])) {
       const refName = e.metadata?.fnRef === true ? e.metadata.refName : undefined;
       if (typeof refName === 'string') push(byName, refName, e);
     }
-    env.fnRefs.set(sourceId, byName);
-  }
-  return byName;
+    return byName;
+  });
+}
+
+function readNode(env: Env, id: string): Node | null | undefined {
+  const node = env.ctx.getNodeById?.(id) ?? env.queries.getNodeById(id);
+  env.reads.read('node', id, node == null);
+  return node;
+}
+
+function readEdges(env: Env, direction: 'incoming' | 'outgoing', id: string, kinds: Edge['kind'][]): Edge[] {
+  const edges = direction === 'incoming' ? env.queries.getIncomingEdges(id, kinds) : env.queries.getOutgoingEdges(id, kinds);
+  for (const kind of kinds) env.reads.read(direction, JSON.stringify([id, kind]), edges.length === 0);
+  return edges;
 }
 
 /**
@@ -551,22 +627,21 @@ function related(env: Env, a: string, b: string): boolean {
 }
 
 function ancestorsOf(env: Env, id: string): Set<string> {
-  let out = env.ancestors.get(id);
-  if (out) return out;
-  out = new Set();
-  env.ancestors.set(id, out);
-  const queue = [id];
-  for (let depth = 0; queue.length > 0 && depth < 16; depth++) {
-    const next = queue.shift()!;
-    const parents = env.ctx.getSuperclassNodes?.(next)
-      ?? env.queries.getOutgoingEdges(next, ['extends']).map((e) => ({ id: e.target }));
-    for (const p of parents) {
-      if (out.has(p.id) || p.id === id) continue;
-      out.add(p.id);
-      queue.push(p.id);
+  return env.reads.memo(env.ancestors, id, () => {
+    const out = new Set<string>();
+    const queue = [id];
+    for (let depth = 0; queue.length > 0 && depth < 16; depth++) {
+      const next = queue.shift()!;
+      const parents = env.ctx.getSuperclassNodes?.(next)
+        ?? readEdges(env, 'outgoing', next, ['extends']).map((e) => ({ id: e.target }));
+      for (const p of parents) {
+        if (out.has(p.id) || p.id === id) continue;
+        out.add(p.id);
+        queue.push(p.id);
+      }
     }
-  }
-  return out;
+    return out;
+  });
 }
 
 /**
@@ -644,17 +719,13 @@ function isArrowFunction(facts: FileFacts, fn: Node): boolean {
 /** The class `fn` is a method of. */
 function ownerClass(env: Env, fn: Node): Node | null {
   if (fn.kind !== 'method') return null;
-  if (env.owners.has(fn.id)) return env.owners.get(fn.id)!;
-  let owner: Node | null = null;
-  for (const e of env.queries.getIncomingEdges(fn.id, ['contains'])) {
-    const n = env.ctx.getNodeById?.(e.source) ?? env.queries.getNodeById(e.source);
-    if (n && CLASS_KINDS.has(n.kind)) {
-      owner = n;
-      break;
+  return env.reads.memo(env.owners, fn.id, () => {
+    for (const e of readEdges(env, 'incoming', fn.id, ['contains'])) {
+      const owner = readNode(env, e.source);
+      if (owner && CLASS_KINDS.has(owner.kind)) return owner;
     }
-  }
-  env.owners.set(fn.id, owner);
-  return owner;
+    return null;
+  });
 }
 
 /**
@@ -691,25 +762,23 @@ function insideAnonymousFunction(facts: FileFacts, fn: Node, index: number): boo
  */
 function fieldClass(env: Env, owner: Node, field: string): Node | null {
   const memoKey = `${owner.id}#${field}`;
-  if (env.fields.has(memoKey)) return env.fields.get(memoKey)!;
-  let cls: Node | null = null;
-  const content = env.ctx.readFile(owner.filePath);
-  if (content) {
+  return env.reads.memo(env.fields, memoKey, () => {
+    const content = env.ctx.readFile(owner.filePath);
+    if (!content) return null;
     const facts = fileFacts(env.ctx, owner.filePath, content);
     const declared = nodesNamedIn(facts.nodes, field).find((n) => (n.kind === 'property' || n.kind === 'field') && n.name === field &&
       n.startLine >= owner.startLine && (n.endLine ?? n.startLine) <= (owner.endLine ?? owner.startLine));
-    if (declared) cls = classReferencedAt(env, owner.filePath, [declared.id], declared.startLine, null);
-    if (!cls) {
-      const { text, start } = textOf(facts, owner);
-      const f = escapeRe(field);
-      const m =
-        new RegExp(String.raw`\b(?:public|private|protected|readonly)\s+(?:readonly\s+)?${f}\s*[?!]?\s*:\s*([A-Z][\w$]*)`).exec(text) ??
-        new RegExp(String.raw`\bthis\.${f}\s*=\s*[^;\n]*?\bnew\s+([A-Za-z_$][\w$]*)`).exec(text);
-      if (m) cls = classNamed(env, facts, m[1]!, lineOf(facts, start + m.index));
+    if (declared) {
+      const bound = classReferencedAt(env, owner.filePath, [declared.id], declared.startLine, null);
+      if (bound) return bound;
     }
-  }
-  env.fields.set(memoKey, cls);
-  return cls;
+    const { text, start } = textOf(facts, owner);
+    const f = escapeRe(field);
+    const m =
+      new RegExp(String.raw`\b(?:public|private|protected|readonly)\s+(?:readonly\s+)?${f}\s*[?!]?\s*:\s*([A-Z][\w$]*)`).exec(text) ??
+      new RegExp(String.raw`\bthis\.${f}\s*=\s*[^;\n]*?\bnew\s+([A-Za-z_$][\w$]*)`).exec(text);
+    return m ? classNamed(env, facts, m[1]!, lineOf(facts, start + m.index)) : null;
+  });
 }
 
 /**
@@ -969,14 +1038,11 @@ function exportedClass(env: Env, module: string, exported: string, depth: number
  */
 function classReferencedAt(env: Env, file: string, sources: readonly string[], line: number, name: string | null): Node | null {
   for (const id of sources) {
-    let edges = env.typeEdges.get(id);
-    if (!edges) {
-      edges = env.queries.getOutgoingEdges(id, ['instantiates', 'references']).filter((e) => e.metadata?.fnRef !== true);
-      env.typeEdges.set(id, edges);
-    }
+    const edges = env.reads.memo(env.typeEdges, id, () =>
+      readEdges(env, 'outgoing', id, ['instantiates', 'references']).filter((e) => e.metadata?.fnRef !== true));
     for (const e of edges) {
       if (e.line !== line) continue;
-      const target = env.ctx.getNodeById?.(e.target) ?? env.queries.getNodeById(e.target);
+      const target = readNode(env, e.target);
       if (!target || !CLASS_KINDS.has(target.kind) || (name !== null && target.name !== name)) continue;
       if (e.metadata?.resolvedBy === 'import' || target.filePath === file) return target;
     }

@@ -29,21 +29,43 @@
  * attribute (`to`, not `href`) and the other table.
  */
 
-import type { Edge, Language } from '../types';
+import * as path from 'node:path';
+import type { DerivedPartitionUpdate } from '../shared/replay-derived-dependencies';
+import { INPUT_OPERATION_POSTING_KIND } from '../shared/resolution-dependencies';
+import type { SynthesisProposal } from '../shared/synthesis-proposals';
+import { inputOperationKey } from '../shared/witnesses';
+import type { Edge, Language, Node } from '../types';
 import type { ResolutionContext } from './types';
 import type { MaybeYield } from './cooperative-yield';
 import { stripCommentsForRegex } from './strip-comments';
 import { escapeRegExp } from '../utils';
 import { isTestPath } from '../search/query-utils';
-import { parseHrefExpression, routesForFile, toHref, type HrefLiteral } from './frameworks/expo-router';
+import { parseHrefExpression, routesForFile, toHref, type HrefLiteral, type RouteTable } from './frameworks/expo-router';
 import { matchBracket } from './frameworks/object-literal';
 import { destinationsForHref } from './frameworks/nextjs';
-import { reactRouterTable } from './frameworks/react-router';
+import { reactRouterResolver, reactRouterTable } from './frameworks/react-router';
 import { configHrefExpression } from './frameworks/react';
 import { enclosingFn, makeLineAt } from './synth-utils';
 import { resolveImportPath } from './import-resolver';
+import { loadProjectAliases, type AliasConfigReader, type AliasMap } from './path-aliases';
+import { SynthesisReads } from './synthesis-reads';
+
+export const REACT_ROUTER_LINK_PASS = 'reactRouterLinkEdges';
+export const REACT_ROUTER_LINK_BOUNDARY = 'callback-react-router-link';
+export const REACT_ROUTER_ROUTE_FILE = 'route-member-file';
+
+type CaptureLinkPartition = (partition: DerivedPartitionUpdate & { proposals: readonly SynthesisProposal[] }) => void;
 
 const JSX_FILE = /\.(?:[cm]?[jt]sx?|mdx)$/;
+
+/** The path gate for link and wrapper readers. Route targets use the table's own gate. */
+export function isReactRouterLinkFile(file: string): boolean {
+  return JSX_FILE.test(file) && !isTestPath(file);
+}
+
+export function isReactRouterLinkRoute(node: Node, context: ResolutionContext): boolean {
+  return node.kind === 'route' && reactRouterResolver.navigation?.scope(node, context) != null;
+}
 
 /** The tags that carry a route as a `to` attribute. */
 const LINK_TAGS = ['Link', 'NavLink', 'Navigate', 'Redirect', 'LinkContainer', 'IndexLinkContainer'];
@@ -75,14 +97,13 @@ interface LinkWrappers {
  * project — react-boilerplate's header links are `export default
  * styled(Link)`…``, used as `<HeaderLink to="/features">` from another file.
  */
-function linkWrappers(ctx: ResolutionContext): LinkWrappers {
+function linkWrappers(ctx: ResolutionContext, observe?: (file: string, scan: () => void) => void): LinkWrappers {
   const named = new Map<string, Set<string>>();
   const defaults = new Set<string>();
-  for (const file of ctx.getAllFiles()) {
-    if (!JSX_FILE.test(file) || isTestPath(file)) continue;
-    if (ctx.fileContains && !ctx.fileContains(file, 'styled')) continue;
+  function scan(file: string): void {
+    if (ctx.fileContains && !ctx.fileContains(file, 'styled')) return;
     const source = ctx.readFile(file);
-    if (!source || !/\bstyled\s*\(\s*(?:Link|NavLink)\s*\)/.test(source) || !ROUTER_IMPORT.test(source)) continue;
+    if (!source || !/\bstyled\s*\(\s*(?:Link|NavLink)\s*\)/.test(source) || !ROUTER_IMPORT.test(source)) return;
     if (STYLED_LINK_DEFAULT.test(source)) defaults.add(file);
     STYLED_LINK_CONST.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -91,6 +112,11 @@ function linkWrappers(ctx: ResolutionContext): LinkWrappers {
       if (!set) named.set(file, (set = new Set()));
       set.add(m[1]!);
     }
+  }
+  for (const file of ctx.getAllFiles()) {
+    if (!isReactRouterLinkFile(file)) continue;
+    if (observe) observe(file, () => scan(file));
+    else scan(file);
   }
   return { named, defaults };
 }
@@ -115,24 +141,112 @@ function languageOf(file: string): Language {
 /** Links a single component may carry before it is a navigation menu, not a decision. */
 const MAX_LINKS_PER_COMPONENT = 24;
 
-export async function reactRouterLinkEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  const table = reactRouterTable(ctx);
+/** Record the keyed reads that the coordinator can serve from its own caches. */
+function linkReadContext(context: ResolutionContext, reads: SynthesisReads): ResolutionContext {
+  const view = reads.context(context);
+  if (context.fileContains) view.fileContains = (file, needle) => {
+    const answer = context.fileContains!(file, needle);
+    reads.read('source', file, !answer);
+    return answer;
+  };
+  if (context.getNodesInFileNamed) view.getNodesInFileNamed = (file, name) => {
+    const nodes = context.getNodesInFileNamed!(file, name);
+    reads.read('graph-file', file, nodes.length === 0);
+    return nodes;
+  };
+  if (context.getWorkspacePackages) view.getWorkspacePackages = () => {
+    const answer = context.getWorkspacePackages!(view.observeDependency);
+    reads.read('workspace-set', '', answer === null);
+    reads.read(INPUT_OPERATION_POSTING_KIND, inputOperationKey({
+      op: 'derived', name: 'workspace-fingerprint', path: '.', profile: 'resolver',
+    }), answer === null);
+    return answer;
+  };
+  if (context.isDeclaredPackage) view.isDeclaredPackage = (source, file) => {
+    const answer = context.isDeclaredPackage!(source, file, view);
+    reads.read('declared-package', '', !answer);
+    return answer;
+  };
+
+  const root = context.getProjectRoot();
+  const configReader: AliasConfigReader = {
+    read(file) {
+      const key = path.relative(root, file).replace(/\\/g, '/');
+      const answer = context.input.readText(key);
+      reads.read('source', key, answer === null);
+      return answer;
+    },
+    exists(file, type) {
+      const key = path.relative(root, file).replace(/\\/g, '/');
+      const kind = context.input.kind(key);
+      const answer = type === 'entry' ? kind !== 'absent' : kind === 'file';
+      reads.read('path-exists', key, !answer);
+      return answer;
+    },
+  };
+  const project = new Map<string, AliasMap | null>();
+  const nearest = new Map<string, boolean>();
+  function noteNearest(dir: string): boolean {
+    if (!dir || dir === '.' || dir === '/') return false;
+    return reads.memo(nearest, dir, () => {
+      const folder = path.join(root, dir);
+      const exists = ['tsconfig.json', 'jsconfig.json'].some(name => configReader.exists(path.join(folder, name), 'entry'));
+      return (exists && loadProjectAliases(folder, undefined, configReader) !== null) || noteNearest(path.posix.dirname(dir));
+    });
+  }
+  const getProjectAliases = view.getProjectAliases;
+  if (getProjectAliases) view.getProjectAliases = () => {
+    reads.memo(project, '', () => loadProjectAliases(root, undefined, configReader));
+    return getProjectAliases();
+  };
+  const getNearestAliases = view.getNearestAliases;
+  if (getNearestAliases) view.getNearestAliases = file => {
+    noteNearest(path.posix.dirname(file.replace(/\\/g, '/')));
+    return getNearestAliases(file);
+  };
+  return view;
+}
+
+export async function reactRouterLinkEdges(
+  context: ResolutionContext, onYield: MaybeYield, capture?: CaptureLinkPartition,
+): Promise<Edge[]> {
+  const table = reactRouterTable(context);
+  const pass = REACT_ROUTER_LINK_PASS;
+  const boundary = REACT_ROUTER_LINK_BOUNDARY;
+  if (capture) {
+    capture({ boundary, pass, partition: '', proposals: [], reads: [
+      { boundary, pass, partition: '', lookupKind: 'format', lookupKey: '1', empty: false },
+      { boundary, pass, partition: '', lookupKind: 'route-domain', lookupKey: '', empty: table.byRoot.size === 0 },
+    ] });
+    let ordinal = 0;
+    for (const node of table.source) {
+      if (!isReactRouterLinkRoute(node, context)) continue;
+      // Record candidates in table input order, including duplicate paths and test declarations.
+      const partition = `route:${ordinal++}`;
+      capture({ boundary, pass, partition, proposals: [], reads: [
+        { boundary, pass, partition, lookupKind: REACT_ROUTER_ROUTE_FILE, lookupKey: node.filePath, empty: false },
+        { boundary, pass, partition, lookupKind: 'node', lookupKey: node.id, empty: false },
+      ] });
+    }
+  }
   if (table.byRoot.size === 0) return [];
+  const reads = capture && new SynthesisReads(boundary, pass);
+  const ctx = reads ? linkReadContext(context, reads) : context;
   const edges: Edge[] = [];
   const seen = new Set<string>();
   const perComponent = new Map<string, number>();
-  const wrappers = linkWrappers(ctx);
-  let scanned = 0;
-  for (const file of ctx.getAllFiles()) {
-    if (!JSX_FILE.test(file) || isTestPath(file)) continue;
-    const routes = routesForFile(table, file);
-    if (!routes || routes.exact.size === 0) continue;
-    if ((++scanned & 63) === 0) await onYield();
+  const wrappers = linkWrappers(ctx, capture && reads ? (file, scan) => {
+    const partition = `wrapper:${file}`;
+    reads.inPartition(partition, scan);
+    capture({ boundary, pass, partition, proposals: [], reads: reads.reads(partition) });
+  } : undefined);
+
+  function scan(file: string, routes: RouteTable): void {
     const source = ctx.readFile(file);
-    if (!source || !/\bto\s*=/.test(source)) continue;
+    if (!source || !/\bto\s*=/.test(source)) return;
     const tags = linkTagsFor(file, wrappers, ctx);
     const pattern = tags.length === LINK_TAGS.length ? LINK_TAG : linkTagPattern(tags);
-    if (!new RegExp(`<(?:${tags.map(escapeRegExp).join('|')})\\b`).test(source)) continue;
+    if (!new RegExp(`<(?:${tags.map(escapeRegExp).join('|')})\\b`).test(source)) return;
     const safe = stripCommentsForRegex(source, 'typescript');
     const nodes = ctx.getNodesInFile(file);
     const lineOf = makeLineAt(safe, 1);
@@ -190,6 +304,23 @@ export async function reactRouterLinkEdges(ctx: ResolutionContext, onYield: Mayb
           },
         });
       }
+    }
+  }
+
+  let scanned = 0;
+  for (const file of ctx.getAllFiles()) {
+    if (!isReactRouterLinkFile(file)) continue;
+    const routes = routesForFile(table, file);
+    if (!routes || routes.exact.size === 0) continue;
+    if ((++scanned & 63) === 0) await onYield();
+    if (capture && reads) {
+      const partition = `link:${file}`;
+      const start = edges.length;
+      reads.inPartition(partition, () => scan(file, routes));
+      const proposals = edges.slice(start).map((edge, i) => ({ pass, edge, ordinal: start + i }));
+      capture({ boundary, pass, partition, proposals, reads: reads.reads(partition) });
+    } else {
+      scan(file, routes);
     }
   }
   return edges;

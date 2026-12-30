@@ -7,10 +7,11 @@
  */
 
 import type { Node } from '../types';
-import type { Abstention, FlowMethod, FlowParameter, FlowSignature, FlowSite, FlowValue, FollowParameter, ParameterFlowAdapter, ParameterFlowLanguage } from './parameter-flow';
+import type { Abstention, FlowLookupObserver, FlowMethod, FlowMethods, FlowParameter, FlowSignature, FlowSite, FlowValue, FollowParameter, ParameterFlowAdapter, ParameterFlowLanguage } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { rubyAncestry, rubyClassMethodOf, rubyConstantQn, rubyMethodsOf } from './name-matcher';
 import { ivarClass } from './ruby-constant-paths';
+import type { ResolutionContext } from './types';
 import { createYielder } from './cooperative-yield';
 
 /** The arguments of one call, as written. */
@@ -427,12 +428,55 @@ function constructedClass(text: string): string | null {
   return made && (made[2] === undefined || closesAtEnd(made[2])) ? made[1]! : null;
 }
 
-export const rubyParameterFlow: ParameterFlowLanguage = {
+/** Count names the call graph can use, including symbols and strings it never records as calls. */
+export function countRubyFlowWrites(text: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  const word = /(?<![\w@$])[A-Za-z_]\w*[?!]?(?![\w?!])/g;
+  for (const name of rubyFlowWords(text, word)) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return counts;
+}
+
+function* rubyFlowWords(text: string, word: RegExp): IterableIterator<string> {
+  let lineEnd = -1;
+  let inComment = false;
+  for (const match of text.matchAll(word)) {
+    if (match.index > lineEnd) {
+      const lineStart = text.lastIndexOf('\n', match.index) + 1;
+      const end = text.indexOf('\n', match.index);
+      lineEnd = end < 0 ? text.length : end;
+      inComment = /^[ \t]*#/.test(text.slice(lineStart, lineEnd));
+    }
+    if (!inComment) yield match[0];
+  }
+}
+
+export interface RubyFlowSources {
+  texts: Map<string, string>;
+  linesOf(file: string): SourceLines;
+}
+
+export function createRubyFlowSources(readText: (file: string) => string): RubyFlowSources {
+  const texts = new Map<string, string>();
+  const sources = new Map<string, SourceLines>();
+  return {
+    texts,
+    linesOf(file) {
+      let lines = sources.get(file);
+      if (!lines) {
+        const text = readText(file);
+        texts.set(file, text);
+        sources.set(file, (lines = new SourceLines(text)));
+      }
+      return lines;
+    },
+  };
+}
+
+export const rubyParameterFlow = {
   language: 'ruby',
 
-  adapter(context, methods): ParameterFlowAdapter<RubySignature> {
-    const texts = new Map<string, string>();
-    const sources = new Map<string, SourceLines>();
+  adapter(context: ResolutionContext, methods: FlowMethods, observe?: FlowLookupObserver,
+    sharedSources?: RubyFlowSources): ParameterFlowAdapter<RubySignature> {
     const signatures = new Map<string, RubySignature | null>();
     const bindings = new Map<string, Bindings>();
     const argumentMemo = new Map<FlowSite, RubyArguments | null>();
@@ -440,20 +484,10 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
     const usedElsewhere = new Map<string, RegExp>();
 
     const readText = (file: string): string => context.input.readText(file, { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES }) ?? '';
-
-    /** Each file is read once in a pass, whoever asks: on Windows an open costs more than what follows it. */
-    const textOf = (file: string): string => {
-      let text = texts.get(file);
-      if (text === undefined) {
-        text = readText(file);
-        texts.set(file, text);
-      }
-      return text;
-    };
+    const { texts, linesOf: cachedLines } = sharedSources ?? createRubyFlowSources(readText);
     const linesOf = (file: string): SourceLines => {
-      let lines = sources.get(file);
-      if (!lines) sources.set(file, (lines = new SourceLines(textOf(file))));
-      return lines;
+      observe?.('file', file);
+      return cachedLines(file);
     };
 
     /** The innermost class or module around a line. */
@@ -635,11 +669,13 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
 
       family(method) {
         const owner = ownerOf(method);
+        observe?.('hierarchy', owner);
         const up = rubyAncestry(owner, context, true);
         const family = new Set([method.id]);
         for (const other of context.getNodesByName(method.name)) {
           if (other.kind !== 'method' || other.language !== 'ruby' || (other.isStatic === true) !== (method.isStatic === 1)) continue;
           const theirs = ownerOf(other);
+          observe?.('hierarchy', theirs);
           if (up.has(theirs) || rubyAncestry(theirs, context, true).has(owner)) family.add(other.id);
         }
         return family;
@@ -694,6 +730,7 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
 
       methodOn(value, name) {
         if (value.outside) return null;
+        observe?.('hierarchy', value.type);
         const first = (found: Node[]): FlowMethod | null => {
           const node = [...found].sort((a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : a.startLine - b.startLine))[0];
           return node ? methods.get(node.id) ?? null : null;
@@ -713,6 +750,7 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
       answersItself(value, name) {
         if (value.outside) return true;
         if (value.isClass) return false;
+        observe?.('hierarchy', value.type);
         // `attr_reader :name`, in a list that may run over lines.
         const reader = new RegExp(String.raw`\battr_(?:reader|accessor)\s+(?::\w+[?!]?\s*,\s*)*:${escapeRegExp(name)}(?![\w?!])`);
         for (const owner of rubyAncestry(value.type, context, true)) {
@@ -740,19 +778,9 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
         const maybeYield = createYielder();
         for (const file of files) {
           const text = texts.get(file) ?? readText(file);
-          // A comment calls nothing. Asked once a line: a line can be all matches.
-          let lineEnd = -1;
-          let inComment = false;
-          for (const m of text.matchAll(word)) {
-            if (m.index > lineEnd) {
-              const lineStart = text.lastIndexOf('\n', m.index) + 1;
-              const end = text.indexOf('\n', m.index);
-              lineEnd = end < 0 ? text.length : end;
-              inComment = /^[ \t]*#/.test(text.slice(lineStart, lineEnd));
-            }
-            if (inComment) continue;
-            let byFile = written.get(m[0]);
-            if (!byFile) written.set(m[0], (byFile = new Map()));
+          for (const name of rubyFlowWords(text, word)) {
+            let byFile = written.get(name);
+            if (!byFile) written.set(name, (byFile = new Map()));
             byFile.set(file, (byFile.get(file) ?? 0) + 1);
           }
           const pause = maybeYield();
@@ -762,4 +790,4 @@ export const rubyParameterFlow: ParameterFlowLanguage = {
       },
     };
   },
-};
+} satisfies ParameterFlowLanguage;

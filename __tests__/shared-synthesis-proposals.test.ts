@@ -4,7 +4,12 @@ import { expect, it, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { admitSynthesisProposal, SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
+import { TIER_FILE_BOUNDARY, TIER_PASS } from '../src/resolution/tier-synthesizer';
 import { attachImmutableBase } from '../src/shared/attachment';
+import { settleBundleSynthesis } from '../src/shared/replay-bundle-synthesis';
+import { priorDerivedReads, publishDerivedPartitions } from '../src/shared/replay-derived-dependencies';
+import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
+import { planScopedTierSynthesis } from '../src/shared/scoped-tier-synthesis';
 import { planGoFuncFieldSynthesis, type GoFuncFieldChangedInput } from '../src/shared/synthesis-dependencies';
 import { openSynthesisProposalReceipt } from '../src/shared/synthesis-proposals';
 
@@ -99,6 +104,84 @@ it.each([0, 12])('seals the later winner with %i unrelated socket pairs', async 
   } finally {
     fresh.close();
     base.close();
+  }
+});
+
+it('publishes an edited HTTP route membership while callback synthesis is gated off', async () => {
+  const root = fixtureRoot();
+  const graphs: CodeGraph[] = [];
+  const overlayPath = path.join(root, 'overlay.db');
+  const overlay = createDatabase(overlayPath).db;
+  const stage = createDatabase(':memory:').db;
+  try {
+    for (const route of ['old', 'current']) {
+      const checkout = path.join(root, route);
+      fs.mkdirSync(checkout);
+      fs.writeFileSync(path.join(checkout, 'main.py'), `from fastapi import FastAPI
+app = FastAPI()
+@app.get('/orders/${route}')
+async def orders():
+    return []
+`);
+      const graph = await CodeGraph.init(checkout);
+      graphs.push(graph);
+      const capture = route === 'old';
+      expect(await graph.indexAll({ captureRawFacts: capture, captureReferenceWitnesses: capture }))
+        .toMatchObject({ success: true, filesErrored: 0 });
+    }
+    const [before, after] = graphs;
+    if (!before || !after) throw new Error('Missing route fixture');
+    const basePath = path.join(root, 'base.db');
+    before['db'].getDb().prepare('VACUUM INTO ?').run(basePath);
+    attachImmutableBase(stage, basePath);
+    overlay.exec('CREATE TABLE project_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)');
+    new ResolutionDependencyCapture(overlay).seal();
+    const attachOverlay = () => stage.prepare('ATTACH DATABASE ? AS prior_overlay').run(overlayPath);
+    attachOverlay();
+    const routeFact = () => {
+      const prior = priorDerivedReads(stage);
+      const members = [...prior.byPartition(TIER_FILE_BOUNDARY, TIER_PASS, 'main.py')];
+      expect(members).toHaveLength(1);
+      const facts = [...prior.byPartition('callback-tier-facts', TIER_PASS, members[0]!.lookupKey)];
+      const payload = facts.find(read => read.lookupKind === 'tier-value');
+      expect(payload).toBeDefined();
+      return JSON.parse(payload!.lookupKey);
+    };
+    expect(routeFact()).toMatchObject({ kind: 'route', site: { method: 'GET', segs: ['orders', 'old'] } });
+    const context = after['resolver'].getResolutionContext();
+    const languages = new Set(['python']);
+    const baseTier = openSynthesisProposalReceipt(stage, SYNTH_PASSES.map(pass => pass.name))?.scopedTier;
+    expect(baseTier).toBe(true);
+    const settle = (useBaseTier: boolean) => settleBundleSynthesis(stage, after['queries'], context, {
+      changedFiles: ['main.py'], changedNodes: [], changedLookups: [],
+      previousContext: before['resolver'].getResolutionContext(), previousLanguages: languages, nextLanguages: languages,
+      onYield: () => undefined,
+      apply(_phase, pairs) {
+        expect(pairs).toEqual([]);
+        return { writes: 0 };
+      },
+      settleRegistry: input => planScopedTierSynthesis({
+        ...input, prior: useBaseTier ? { ...input.prior, scopedTier: baseTier } : input.prior, tierActive: false,
+      }),
+    });
+    // Exercise the inactive pass guard before checking receipt flag forwarding.
+    const withBaseTier = await settle(true);
+    const result = await settle(false);
+    expect(result.derivedPartitions).toEqual(withBaseTier.derivedPartitions);
+    expect(result.proposalReplacements).toEqual([]);
+    overlay.transaction(() => {
+      overlay.exec('DELETE FROM resolution_dependency_seal');
+      publishDerivedPartitions(overlay, result.derivedPartitions);
+      overlay.exec('INSERT INTO resolution_dependency_seal VALUES (1)');
+    })();
+    stage.exec('DETACH DATABASE prior_overlay');
+    attachOverlay();
+    expect(routeFact()).toMatchObject({ kind: 'route', site: { method: 'GET', segs: ['orders', 'current'] } });
+  } finally {
+    stage.close();
+    overlay.close();
+    for (const graph of graphs) graph.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

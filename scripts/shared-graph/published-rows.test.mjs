@@ -55,16 +55,39 @@ test('published rows reject a changed reference sequence without a tie', t => {
   assert.throws(() => compare(fresh, changed, 'references reversed'), mismatch('rows.unresolved-order', 'unresolved_refs'));
 });
 
-test('published edge ordinals distinguish a signed equivalent, a gap and a reversed sequence', t => {
+test('published edges accept physical gaps and reject a changed payload sequence', t => {
   const fresh = openFixture(t), published = openFixture(t);
   for (const db of [fresh, published]) db.exec("INSERT INTO edges (source, target, kind) VALUES ('b', 'a', 'calls')");
   published.exec('UPDATE edges SET id = -id');
   assert.equal(compare(fresh, published, 'equivalent signed edge IDs').edges, 2);
+  fresh.exec('UPDATE edges SET id = id * 10');
+  assert.equal(compare(fresh, published, 'renumbered fresh edge sequence').edges, 2);
   published.exec("UPDATE edges SET id = -3 WHERE source = 'b'");
-  assert.equal(compareRows(fresh, published, 'main', 'same edge payloads').edges, 2);
-  assert.throws(() => compare(fresh, published, 'changed edge ordinal'), mismatch('rows.edge-order', 'edges'));
+  assert.equal(compare(fresh, published, 'same edge sequence with different IDs').edges, 2);
   published.exec("UPDATE edges SET id = -2 WHERE source = 'a'; UPDATE edges SET id = -1 WHERE source = 'b'");
   assert.throws(() => compare(fresh, published, 'reversed edge order'), mismatch('rows.edge-order', 'edges'));
+});
+
+test('published order uses logical positions independently of physical edge and reference IDs', t => {
+  const fresh = openFixture(t), published = openFixture(t);
+  for (const db of [fresh, published]) db.exec("INSERT INTO edges (source, target, kind) VALUES ('b', 'a', 'calls')");
+  published.exec(`
+    UPDATE edges SET id = 300 - id;
+    UPDATE unresolved_refs SET id = 400 - id;
+    CREATE VIEW logical_edge_order AS SELECT id, 300 - id AS ordinal FROM edges;
+    CREATE VIEW logical_reference_order AS SELECT id, 400 - id AS ordinal FROM unresolved_refs;
+  `);
+  assert.equal(compare(fresh, published, 'physical IDs reversed').edges, 2);
+  published.exec(`
+    DROP VIEW logical_reference_order;
+    CREATE VIEW logical_reference_order AS SELECT id, id - 397 AS ordinal FROM unresolved_refs;
+  `);
+  assert.throws(() => compare(fresh, published, 'logical references reversed'), mismatch('rows.unresolved-order', 'unresolved_refs'));
+  published.exec(`
+    DROP VIEW logical_reference_order;
+    CREATE VIEW logical_reference_order AS SELECT id, 400 - id AS ordinal FROM unresolved_refs WHERE file_path = 'a.py';
+  `);
+  assert.throws(() => compare(fresh, published, 'logical position missing'), mismatch('rows.unresolved-order', 'unresolved_refs'));
 });
 
 for (const [table, edit, match] of [
@@ -207,6 +230,23 @@ test('sealed receipt parity follows a producer across a change of physical refer
   const counts = compareSealedReceipts(fresh.db, published.db, [fresh.manifest, published.manifest],
     'renumbered reference producers');
   assert.equal(counts.resolution_dependency_posting, 2);
+});
+
+test('sealed receipt parity compares derived memberships without a reference occurrence', t => {
+  const fresh = sealedFixture(t), published = sealedFixture(t);
+  const compare = () => compareSealedReceipts(fresh.db, published.db, [fresh.manifest, published.manifest],
+    'derived memberships');
+  for (const { db } of [fresh, published]) db.exec(`
+    INSERT INTO resolution_dependency_posting VALUES
+      ('derived-lookup', '5:final7:emitter7:channel1:x1:a', 0, 1),
+      ('derived-partition', '5:final7:emitter1:a7:channel1:x', 0, 1);
+  `);
+  assert.equal(compare().resolution_dependency_posting, 4);
+  published.db.exec("DELETE FROM resolution_dependency_posting WHERE kind = 'derived-partition'");
+  assert.throws(compare, mismatch('rows.sealed-receipts', 'resolution_dependency_posting'));
+  published.db.exec(`INSERT INTO resolution_dependency_posting VALUES
+    ('derived-partition', '5:final7:emitter1:a7:channel1:x', 1, 1);`);
+  assert.throws(compare, mismatch('rows.sealed-receipts', 'resolution_dependency_posting'));
 });
 
 test('sealed receipt parity distinguishes empty from unread dependency evidence', t => {

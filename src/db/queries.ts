@@ -29,6 +29,7 @@ import { findListedMembers, findListedMembersHoldingTwo, listedMemberId, memberN
 import { ParameterFlowQueries } from './parameter-flow-queries';
 import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
 import { matchingNodes, NATIVE_NODE_BM25, NODE_SEARCH_ORDER, SHARED_SEARCH_SCHEMAS, SharedNodeSearch, visibleOwner } from '../shared/search';
+import { compareReplayEdgePositions, replayEdgePosition, replayReferenceOrderTie, type ReplayEdgePosition } from '../shared/replay-logical-order';
 
 // A vocabulary row proposes a name; a mask can remove its last definition.
 const VISIBLE_VOCAB_NAME = "AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import'))";
@@ -271,7 +272,7 @@ function listedMemberNode(owner: Node, member: ListedMember): Node {
   };
 }
 
-function rowToNode(row: NodeRow): Node {
+export function rowToNode(row: NodeRow): Node {
   return {
     id: row.id,
     kind: row.kind as NodeKind,
@@ -637,6 +638,7 @@ export class QueryBuilder {
     getDependentEdgesByTarget?: SqliteStatement;
     getUnresolvedFromNode?: SqliteStatement;
     getUnresolvedInFile?: SqliteStatement;
+    getOrderedUnresolvedInFile?: SqliteStatement;
     insertFile?: SqliteStatement;
     updateFile?: SqliteStatement;
     deleteFile?: SqliteStatement;
@@ -667,6 +669,7 @@ export class QueryBuilder {
     getUnresolvedPrerequisitesAfter?: SqliteStatement;
     getUnresolvedDependentsAfter?: SqliteStatement;
     deleteRefsByRowIdsFull?: SqliteStatement;
+    hasIndexedFiles?: SqliteStatement;
     getAllFilePaths?: SqliteStatement;
     getAllNodeNames?: SqliteStatement;
     getCppIncludeNodes?: SqliteStatement;
@@ -4137,12 +4140,12 @@ export class QueryBuilder {
    * order, so a cap trims the END of the file, which is at least legible.
    */
   getUnresolvedReferencesInFile(filePath: string, limit = 5000): UnresolvedReference[] {
-    if (!this.stmts.getUnresolvedInFile) {
-      this.stmts.getUnresolvedInFile = this.db.prepare(
-        'SELECT * FROM unresolved_refs WHERE file_path = ? ORDER BY line, col LIMIT ?'
-      );
-    }
-    const rows = this.stmts.getUnresolvedInFile.all(filePath, limit) as UnresolvedRefRow[];
+    const tie = replayReferenceOrderTie(this.db);
+    const key = tie ? 'getOrderedUnresolvedInFile' : 'getUnresolvedInFile';
+    this.stmts[key] ??= this.db.prepare(
+      `SELECT * FROM unresolved_refs WHERE file_path = ? ORDER BY line, col${tie} LIMIT ?`
+    );
+    const rows = this.stmts[key].all(filePath, limit) as UnresolvedRefRow[];
     return rows.map((row) => ({
       fromNodeId: row.from_node_id,
       referenceName: row.reference_name,
@@ -4178,7 +4181,7 @@ export class QueryBuilder {
       .get(tail, ...excludeKinds) as { n: number }).n;
     if (total === 0 || limit <= 0) return { refs: [], total };
     const rows = this.db
-      .prepare(`SELECT * FROM unresolved_refs ${where} ORDER BY file_path, line, col LIMIT ?`)
+      .prepare(`SELECT * FROM unresolved_refs ${where} ORDER BY file_path, line, col${replayReferenceOrderTie(this.db)} LIMIT ?`)
       .all(tail, ...excludeKinds, limit) as UnresolvedRefRow[];
     return {
       total,
@@ -5315,6 +5318,11 @@ export class QueryBuilder {
     }));
   }
 
+  hasIndexedFiles(): boolean {
+    this.stmts.hasIndexedFiles ??= this.db.prepare('SELECT 1 FROM files LIMIT 1');
+    return this.stmts.hasIndexedFiles.get() !== undefined;
+  }
+
   /**
    * Get all tracked file paths (lightweight — no full FileRecord objects)
    */
@@ -6043,8 +6051,9 @@ export class QueryBuilder {
     sourceLanguage: Language;
   }> {
     if (filePaths.length === 0) return [];
+    const position = replayEdgePosition(this.db);
     const files = JSON.stringify(filePaths);
-    const rows = this.db
+    const rows = position ? this.readOrderedRouteEdges(new Set(filePaths), position) : this.db
       .prepare(
         `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
            FROM nodes src
@@ -6065,6 +6074,36 @@ export class QueryBuilder {
       sourceFilePath: row.source_file_path,
       sourceLanguage: row.source_language,
     }));
+  }
+
+  private readOrderedRouteEdges(changed: ReadonlySet<string>, position: (id: number) => ReplayEdgePosition | undefined) {
+    type RouteSource = { id: string; file_path: string; language: Language };
+    type Candidate = EdgeRow & { source_file_path: string; source_language: Language };
+    const sources = this.db.prepare("SELECT id, file_path, language FROM nodes WHERE kind = 'route'");
+    // A separate source probe pushes the key into each physical edge shard.
+    // A join of the composed views can materialize the whole edge relation.
+    const edges = this.db.prepare(`SELECT * FROM edges WHERE source = ? AND kind != 'contains'
+      AND (provenance IS NULL OR provenance != 'heuristic')`);
+    const target = this.db.prepare('SELECT file_path, kind FROM nodes WHERE id = ?');
+    const candidates: { row: Candidate; order: ReplayEdgePosition }[] = [];
+    for (const src of sources.iterate() as Iterable<RouteSource>) {
+      if (changed.has(src.file_path)) continue;
+      for (const edge of edges.iterate(src.id) as Iterable<EdgeRow>) {
+        const tgt = target.get(edge.target);
+        if (!tgt || !(changed.has(tgt.file_path) || tgt.file_path === src.file_path &&
+          (tgt.kind === 'constant' || tgt.kind === 'variable'))) continue;
+        const order = position(edge.id);
+        if (!order) throw new Error(`Missing replay order for route edge ${edge.id}`);
+        candidates.push({ row: { ...edge, source_file_path: src.file_path, source_language: src.language }, order });
+      }
+    }
+    candidates.sort((left, right) => compareReplayEdgePositions(left.order, right.order));
+    for (let i = 1; i < candidates.length; i++) {
+      if (compareReplayEdgePositions(candidates[i - 1]!.order, candidates[i]!.order) === 0) {
+        throw new Error('Conflicting replay order for route edges');
+      }
+    }
+    return candidates.map(({ row }) => row);
   }
 
   /**
@@ -6576,7 +6615,7 @@ export class QueryBuilder {
     // One statement keeps the totals and distributions on the same snapshot
     // even when a separate connection commits during a standalone read.
     const rows = this.db.prepare([
-      countBy('nodes', 'kind', 'SELECT b.kind FROM main.mask_node m CROSS JOIN base.nodes b ON b.id = m.node_id'),
+      countBy('nodes', 'kind', 'SELECT b.kind FROM temp.shared_node_masks m CROSS JOIN base.nodes b ON b.id = m.node_id'),
       countBy('edges', 'kind', `SELECT b.kind FROM (${MASKED_BASE_EDGE_IDS}) m CROSS JOIN base.edges b ON b.id = m.id`),
       countBy('files', 'language', 'SELECT b.language FROM main.mask_path m CROSS JOIN base.files b ON b.path = m.path'),
     ].join('\nUNION ALL\n')).all() as Array<{ table_name: Table; key: string; count: number }>;

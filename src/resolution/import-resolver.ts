@@ -5,7 +5,7 @@
  */
 
 import * as crypto from 'crypto';
-import { createInputReader, readAbsoluteInputKind, type InputReader } from './input-reader';
+import { createInputReader, readAbsoluteInputKind, unownedInputReads, type InputReader } from './input-reader';
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
@@ -243,6 +243,9 @@ function readDefaultExport(
  * doesn't vouches for nothing, and every head counts.
  */
 function statedDefaultExport(filePath: string, idx: FileExportIndex, context: ResolutionContext): StatedDefault {
+  // The same default can be cached under one barrel and read through another.
+  context.observeDependency?.('source', filePath);
+  context.observeDependency?.('graph-file', filePath);
   if (idx.statedDefault !== undefined) return idx.statedDefault;
   let stated: StatedDefault | undefined;
   const source = JS_FAMILY_FILE.test(filePath) ? context.readFile(filePath) : null;
@@ -294,6 +297,7 @@ const COMMONJS_DEFAULT_EXPORT =
 
 function commonJsDefaultExport(filePath: string, context: ResolutionContext): { source?: string; name?: string } | null {
   if (!JS_FAMILY_FILE.test(filePath)) return null;
+  context.observeDependency?.('source', filePath);
   if (context.fileContains && !context.fileContains(filePath, 'module.exports')) return null;
   const idx = getFileExportIndex(filePath, context);
   if (idx.commonJsDefault !== undefined) return idx.commonJsDefault;
@@ -740,7 +744,9 @@ export function getPythonModuleLayout(context: ResolutionContext): PythonModuleL
   let rootsFingerprint: string | undefined;
   let fingerprint: string | undefined;
   layout = {
-    get index() { return index ??= buildPythonModuleIndex(context); },
+    // Concrete Python lookups own their path probes. The project-wide root
+    // discovery has no per-reference proof for its external configuration.
+    get index() { return index ??= unownedInputReads(context.input, () => buildPythonModuleIndex(context)); },
     get folderSuffixes() { return folderSuffixes ??= buildProjectFolderSuffixes(context); },
     get rootsFingerprint() {
       const { projectRoots, localRoots } = this.index;

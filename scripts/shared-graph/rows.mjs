@@ -85,38 +85,48 @@ function rowOrder([aKey, aPayload], [bKey, bPayload]) {
 export function compareRows(expected, actual, schema, label, options = {}) {
   const counts = compareLogicalRows(expected, actual, schema, label, payload, options);
   if (options.published || options.ordered) {
-    compareOrdinals(expected, actual, schema, label, 'edges', edgeOrder);
-    compareOrdinals(expected, actual, schema, label, 'unresolved_refs', unresolvedOrder);
+    compareOrderedPayloads(expected, actual, schema, label, 'edges', edgeOrder);
+    compareOrderedPayloads(expected, actual, schema, label, 'unresolved_refs', unresolvedOrder);
   }
   if (!options.published) return counts;
   return { ...counts, ...compareSearchIndexes(expected, actual, schema, label, options) };
 }
 
-function compareOrdinals(expected, actual, schema, label, table, check) {
+function compareOrderedPayloads(expected, actual, schema, label, table, check) {
   const names = columns(expected, 'main', table).filter(name => name !== 'id' && name !== 'rowid');
-  const query = namespace => `SELECT id, ${names.map(quote).join(', ')}
-    FROM ${namespace}.${table} ORDER BY abs(id), id DESC`;
-  const a = expected.prepare(query('main')).iterate();
-  const b = actual.prepare(query(schema)).iterate();
+  const orderView = table === 'edges' ? 'logical_edge_order' : 'logical_reference_order';
+  const query = (db, namespace) => {
+    const ordered = db.prepare(`SELECT 1 FROM ${namespace}.sqlite_schema WHERE name = ?`).get(orderView);
+    const logicalOrder = ordered ? 'o.ordinal' : 'abs(r.id)';
+    const join = ordered ? `LEFT JOIN ${namespace}.${orderView} o ON o.id = r.id` : '';
+    return `SELECT ${logicalOrder} AS ordinal, ${names.map(name => `r.${quote(name)}`).join(', ')}
+      FROM ${namespace}.${table} r ${join} ORDER BY ordinal, r.id DESC`;
+  };
+  const a = expected.prepare(query(expected, 'main')).iterate();
+  const b = actual.prepare(query(actual, schema)).iterate();
   const json = tables[table].json;
   const value = row => names.map(name =>
     json.includes(name) && row[name] !== null ? JSON.parse(row[name]) : row[name]);
-  let previous = 0;
+  let position = 0;
+  let previousExpected = 0;
+  let previousActual = 0;
   try {
     for (const row of a) {
       const next = b.next();
-      check.assert(!next.done, { table }, `${label}: ${table} missing row after ordinal ${previous}`);
-      const wanted = Math.abs(row.id), observed = Math.abs(next.value.id);
+      check.assert(!next.done, { table }, `${label}: ${table} missing row after position ${position}`);
+      const wanted = row.ordinal, observed = next.value.ordinal;
       const subject = table === 'edges' ? 'edge' : 'reference';
-      check.assert(Number.isSafeInteger(wanted) && wanted > previous, { table },
+      check.assert(Number.isSafeInteger(wanted) && wanted > previousExpected, { table },
         `${label}: invalid or repeated fresh ${subject} ordinal ${wanted}`);
-      check.assert(Number.isSafeInteger(observed) && observed > previous, { table },
+      check.assert(Number.isSafeInteger(observed) && observed > previousActual, { table },
         `${label}: invalid or repeated published ${subject} ordinal ${observed}`);
-      check.assert(wanted === observed && JSON.stringify(value(row)) === JSON.stringify(value(next.value)),
-        { table }, `${label}: ${subject} at ordinal ${wanted} (${row.file_path ?? row.source}) differs from ordinal ${observed} (${next.value.file_path ?? next.value.source})`);
-      previous = wanted;
+      position++;
+      check.assert(JSON.stringify(value(row)) === JSON.stringify(value(next.value)),
+        { table }, `${label}: ${subject} payload at position ${position} (${row.file_path ?? row.source}) differs`);
+      previousExpected = wanted;
+      previousActual = observed;
     }
-    check.assert(b.next().done, { table }, `${label}: ${table} unexpected row after ordinal ${previous}`);
+    check.assert(b.next().done, { table }, `${label}: ${table} unexpected row after position ${position}`);
   } finally {
     a.return();
     b.return();
@@ -129,8 +139,12 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
   const counts = { searchRowsByShard: {} };
   const shards = schema === 'temp' ? ['main', 'base'] : ['main'];
   const membership = shards.map(shard => `in_${shard}`);
-  const visibleOwner = (shard, owner) => shard === 'base'
-    ? `WHERE NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = ${owner})` : '';
+  const renamed = schema === 'temp' && actual.prepare(`SELECT 1 FROM main.sqlite_schema
+    WHERE name = 'overlay_post_extract_nodes' AND type = 'table'`).get();
+  const visibleOwner = (shard, owner, relation) => shard === 'base'
+    ? `WHERE NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = ${owner})${
+      renamed && relation === 'nodes'
+        ? ` AND NOT EXISTS (SELECT 1 FROM main.overlay_post_extract_nodes WHERE node_id = ${owner})` : ''}` : '';
   const visibleVocabulary = (source, nodes, flags) => `SELECT v.segment, v.name${flags ? `, ${flags}` : ''}
     FROM ${source}.name_segment_vocab v
     WHERE EXISTS (SELECT 1 FROM ${nodes}.nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))`;
@@ -141,7 +155,7 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
     }
     const relation = table === 'nodes_fts' ? 'nodes' : 'object_members';
     return actual.prepare(`SELECT 1 FROM ${shard}.${relation} AS backing
-      ${visibleOwner(shard, table === 'nodes_fts' ? 'backing.id' : 'backing.owner')} LIMIT 1`).get() !== undefined;
+      ${visibleOwner(shard, table === 'nodes_fts' ? 'backing.id' : 'backing.owner', relation)} LIMIT 1`).get() !== undefined;
   };
   const compare = (table, left, right, names, mayBeEmpty) => {
     const populations = { fresh: 0, ...Object.fromEntries(shards.map(shard => [shard, 0])) };
@@ -185,7 +199,7 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
     temporary.push([db, vocabulary]);
     return `SELECT r.${ownerId} AS owner, v.term, v.col, v.offset, ${sourceColumns(shard).join(', ')}
       FROM temp.${vocabulary} v LEFT JOIN ${shard}.${relation} r ON r.${rowId} = v.doc
-      ${visibleOwner(shard, `r.${ownerId}`)}`;
+      ${visibleOwner(shard, `r.${ownerId}`, relation)}`;
   };
   try {
     for (const table of ['nodes_fts', 'object_members_fts', 'object_members', 'name_segment_vocab']) {
@@ -273,7 +287,13 @@ const dependencyPostingRows = `(
   SELECT r.file_path, r.occurrence, r.from_node_id, r.reference_name, r.reference_kind, r.line, r.col,
     r.language, r.candidates, p.kind, p.key, p.empty
   FROM main.resolution_dependency_posting p LEFT JOIN numbered r ON r.id = p.producer
+  WHERE p.producer > 0
 )`;
+
+const derivedPostingKinds = "'derived-lookup', 'derived-partition'";
+
+const derivedPostingRows = `(SELECT kind, key, empty FROM main.resolution_dependency_posting
+  WHERE kind IN (${derivedPostingKinds}))`;
 
 export function compareSealedReceipts(expected, actual, manifests, label) {
   const counts = {};
@@ -303,6 +323,9 @@ export function compareSealedReceipts(expected, actual, manifests, label) {
     }
     assert(db.prepare('SELECT 1 FROM main.resolution_dependency_seal WHERE version = 1').get(),
       `UNKNOWN: ${label} has no sealed dependency postings`);
+    sealedReceipts.assert(!db.prepare(`SELECT 1 FROM main.${posting}
+      WHERE producer < 0 OR (producer = 0) <> (kind IN (${derivedPostingKinds})) LIMIT 1`).get(),
+      { table: posting }, `${label}: invalid producer for dependency posting kind`);
     sealedReceipts.assert(!db.prepare(`SELECT f.path FROM main.files f LEFT JOIN main.${context} c USING (path)
       WHERE c.signature IS NULL OR c.signature = ''
       UNION ALL SELECT c.path FROM main.${context} c LEFT JOIN main.files f USING (path) WHERE f.path IS NULL
@@ -316,6 +339,8 @@ export function compareSealedReceipts(expected, actual, manifests, label) {
       sealedReceipts.assert(row.file_path !== null, { table: posting }, `${label}: posting has no input occurrence`);
     } });
   counts[posting] = compareRowStreams(postings(expected), postings(actual), posting, label, sealedReceipts, mayBeEmpty);
+  const derived = db => stableRows(db, derivedPostingRows, ['kind', 'key', 'empty'], []);
+  counts[posting] += compareRowStreams(derived(expected), derived(actual), posting, label, sealedReceipts, true);
   return counts;
 }
 

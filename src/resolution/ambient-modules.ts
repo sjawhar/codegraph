@@ -629,6 +629,7 @@ function memoFor(context: ResolutionContext): Memo {
 
 /** The namespace blocks of `file` (scanNamespaceBlocks), read once a resolution pass. */
 export function namespaceBlocks(file: string, context: ResolutionContext): readonly NamespaceBlock[] {
+  context.observeDependency?.('source', file);
   const memo = memoFor(context);
   let blocks = memo.namespaces.get(file);
   if (!blocks) {
@@ -651,6 +652,7 @@ function scanned(context: ResolutionContext): AmbientDeclarationFileIndex {
 
 /** Reuse the declaration-file scan within a resolver view and replay its reads. */
 export function ambientDeclarationFileIndex(context: ResolutionContext): AmbientDeclarationFileIndex {
+  context.observeDependency?.('ambient', 'declaration-files');
   const memo = memoFor(context);
   const key = 'declaration-files';
   if (memo.scanned) {
@@ -665,8 +667,8 @@ export function ambientDeclarationFileIndex(context: ResolutionContext): Ambient
 function scanDeclarationFiles(context: ResolutionContext): AmbientDeclarationFileIndex {
   const byFile = new Map<string, AmbientModule[]>();
   const bySpecifier = new Map<string, AmbientModule[]>();
-  for (const file of [...context.getAllFiles()].sort()) {
-    if (!DECLARATION_FILE.test(file)) continue;
+  const files = context.getDeclarationFiles?.() ?? context.getAllFiles().filter(isDeclarationFile);
+  for (const file of [...files].sort()) {
     if (context.fileContains && !context.fileContains(file, 'declare')) continue;
     const source = context.readFile(file);
     if (!source || !/\bdeclare\s+module\s*['"]/.test(source)) continue;
@@ -705,6 +707,7 @@ function isBlockLevel(node: Node): boolean {
 
 /** The declarations at the block's own level, by name, in position order. */
 function blockMembers(mod: AmbientModule, context: ResolutionContext): Map<string, Node[]> {
+  context.observeDependency?.('graph-file', mod.file);
   const memo = memoFor(context);
   const key = `${mod.file}\0${mod.startLine}\0${mod.startColumn}`;
   const cached = memo.members.get(key);
@@ -755,8 +758,11 @@ function packageManifest(dir: string, context: ResolutionContext): PackageManife
   const memo = memoFor(context).manifests;
   let manifest = memo.get(dir);
   if (manifest === undefined) {
-    manifest = parseManifest(context.readFile(dir ? `${dir}/package.json` : 'package.json'));
+    const read = () => parseManifest(context.readFile(dir ? `${dir}/package.json` : 'package.json'));
+    manifest = context.captureDependencyMemo ? context.captureDependencyMemo(memo, dir, read) : read();
     memo.set(dir, manifest);
+  } else {
+    context.replayDependencyMemo?.(memo, dir);
   }
   return manifest;
 }
@@ -802,21 +808,27 @@ function declarationsFor(specifier: string, fromFile: string, context: Resolutio
   const memo = memoFor(context);
   const key = `${specifier}\0${fromFile}`;
   const cached = memo.declarations.get(key);
-  if (cached) return cached;
-  const fromTest = isTestCode(fromFile);
-  const dir = fromFile.slice(0, fromFile.lastIndexOf('/') + 1);
-  const usable = all.filter((m) => m.script && reachesProgram(m.file, m.test, fromFile, fromTest, context));
-  const from = dir.split('/');
-  const shared = (file: string): number => {
-    const parts = file.split('/');
-    let k = 0;
-    while (k < from.length - 1 && k < parts.length - 1 && from[k] === parts[k]) k++;
-    return k;
+  if (cached) {
+    context.replayDependencyMemo?.(memo.declarations, key);
+    return cached;
+  }
+  const read = () => {
+    const fromTest = isTestCode(fromFile);
+    const dir = fromFile.slice(0, fromFile.lastIndexOf('/') + 1);
+    const usable = all.filter((m) => m.script && reachesProgram(m.file, m.test, fromFile, fromTest, context));
+    const from = dir.split('/');
+    const shared = (file: string): number => {
+      const parts = file.split('/');
+      let k = 0;
+      while (k < from.length - 1 && k < parts.length - 1 && from[k] === parts[k]) k++;
+      return k;
+    };
+    return usable.length < 2 ? usable : usable
+      .map((m, index) => ({ m, index, near: shared(m.file) }))
+      .sort((a, b) => Number(a.m.test) - Number(b.m.test) || b.near - a.near || a.index - b.index)
+      .map((x) => x.m);
   };
-  const ordered = usable.length < 2 ? usable : usable
-    .map((m, index) => ({ m, index, near: shared(m.file) }))
-    .sort((a, b) => Number(a.m.test) - Number(b.m.test) || b.near - a.near || a.index - b.index)
-    .map((x) => x.m);
+  const ordered = context.captureDependencyMemo ? context.captureDependencyMemo(memo.declarations, key, read) : read();
   memo.declarations.set(key, ordered);
   return ordered;
 }
@@ -953,6 +965,8 @@ export function isInModuleBlock(file: string, line: number, column: number, spec
  * value of the type calls.
  */
 export function isMergedAmbientDeclaration(node: Node, context: ResolutionContext): boolean {
+  if (!isBlockLevel(node) || !isDeclarationFile(node.filePath)) return false;
+  context.observeDependency?.('ambient', 'declaration-files');
   const memo = memoFor(context);
   const cached = memo.merged.get(node.id);
   if (cached !== undefined) return cached;

@@ -10,6 +10,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { DEPENDENCY_STAGE_EDGES } from '../src/shared/replay-dependency-stage';
 import { generationDirectory, openSharedIndex } from '../src/shared/store';
 
 const repo = 'github.com/example/transitive-reference';
@@ -26,7 +27,7 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-async function fixture(background: number, { middle = false, legacy = false } = {}) {
+async function fixture(background: number, { middle = false, legacy = false, additionDamage = '' } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-transitive-'));
   directories.push(directory);
   const root = path.join(directory, 'checkout');
@@ -82,6 +83,17 @@ async function fixture(background: number, { middle = false, legacy = false } = 
     } finally { fs.chmodSync(base, mode); }
   }
   expect(await initShared(checkout)).toBe(generation);
+  if (additionDamage) {
+    const mode = fs.statSync(base).mode & 0o777;
+    fs.chmodSync(base, mode | 0o200);
+    try {
+      const db = createDatabase(base).db;
+      try {
+        db.exec(additionDamage);
+        db.pragma('journal_mode = DELETE');
+      } finally { db.close(); }
+    } finally { fs.chmodSync(base, mode); }
+  }
   write(root, 'established.ts', 'export function established() {}\n');
   expect(await syncShared(checkout)).toBe(generation);
   return { checkout, generation, base };
@@ -130,6 +142,20 @@ async function expectFresh(checkout: SharedCheckout, db: SqliteDatabase): Promis
   try { expect(graphRows(db)).toEqual(graphRows(oracle)); }
   finally { oracle.close(); fs.unlinkSync(filename); }
 }
+
+test.runIf(process.platform === 'linux').each([
+  ['a renamed outcome column', 'ALTER TABLE resolution_reference_producers RENAME COLUMN outcome TO unavailable'],
+  ['an oversized producer version', `DROP TABLE resolution_producer_version;
+    CREATE TABLE resolution_producer_version (version INTEGER PRIMARY KEY);
+    INSERT INTO resolution_producer_version VALUES (9007199254740992)`],
+] as const)('settles the first reference-free addition with %s', async (_description, additionDamage) => {
+  const { checkout } = await fixture(4, { additionDamage });
+  const published = openPublished(checkout);
+  try {
+    expect(published.getDb().prepare("SELECT 1 FROM files WHERE path = 'established.ts'").get()).toBeDefined();
+    await expectFresh(checkout, published.getDb());
+  } finally { published.close(); }
+});
 
 function baseProducers(db: SqliteDatabase) {
   return db.prepare(`SELECT r.file_path AS path, r.reference_name AS name, r.reference_kind AS kind,
@@ -188,6 +214,18 @@ async function measureSync(checkout: SharedCheckout, generation: string, db: Sql
     const statement = prepare.call(this, sql);
     if (sql.includes('FROM base.reference_phase_contact')) {
       postingPlans.push(prepare.call(this, `EXPLAIN QUERY PLAN ${sql}`).all('extends', derivedId).map(row => row.detail));
+    }
+    if (sql.startsWith(`INSERT INTO main.${DEPENDENCY_STAGE_EDGES} (`)) {
+      // Bundle replay publishes its edge winners directly to the stage.
+      const writeEdge = statement.run;
+      statement.run = (...params) => {
+        const result = writeEdge.apply(statement, params);
+        const [source, target, kind] = params;
+        if (result.changes === 1 && source === prerequisiteOwner && target === rightId && kind === 'extends') {
+          events.push({ event: 'right prerequisite admitted' });
+        }
+        return result;
+      };
     }
     return statement;
   });
@@ -328,7 +366,7 @@ test.runIf(process.platform === 'linux').each([
     expect(exact.some(row => row.path === 'background.ts')).toBe(false);
     expect(edgeReads.some(row => row.fromEdgeReader && row.kinds?.includes('extends'))).toBe(true);
     expect(result.replayWork.dependencyExecution).toMatchObject({
-      route: 'keyed', producerVisits: 7, postingReads: 13, exactAttempts: 7, donorBytes: 0,
+      route: 'keyed', producerVisits: 7, postingReads: 9, exactAttempts: 7, donorBytes: 0,
     });
     expect(result.publication?.work.clone).toBe('in-place');
   } finally { prior.close(); }

@@ -95,6 +95,79 @@ const C_CPP_EXT = /\.(c|h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
 const FN_KINDS = new Set(['function', 'method']);
 const FANOUT_CAP = 300; // a real command table (git ~150) is legitimate fan-out; this only stops pathological cases.
 
+export const C_FN_PTR_PASS = 'cFnPtrEdges';
+
+export function isCFnPtrFile(file: string): boolean {
+  return C_CPP_EXT.test(file);
+}
+
+export function isCFnPtrStruct(node: Node): boolean {
+  return node.kind === 'struct' || node.kind === 'union';
+}
+
+export function isCFnPtrFunction(node: Node): boolean {
+  return FN_KINDS.has(node.kind);
+}
+
+export function cFnPtrNamedFunctions(ctx: Pick<ResolutionContext, 'getNodesByName'>, name: string): Node[] {
+  return ctx.getNodesByName(name).filter(node => isCFnPtrFunction(node) && isCFnPtrFile(node.filePath));
+}
+
+/** File-owned reads and writes from the same evaluator used for a fresh index. */
+export interface CFnPtrSynthesisCapture {
+  input(owner: string, kind: 'source' | 'path-exists' | 'name', key: string, empty: boolean): void;
+  source(file: string, text: string | null): void;
+  exists(file: string, exists: boolean): void;
+  table(owner: string, operation: 'read' | 'write', table: string, key: string, empty: boolean): void;
+  edge(file: string, edge: Edge): void;
+}
+
+interface CFnPtrScope {
+  /** Indexed owners in SQLite path order. Includes and exact-name reads may leave this set. */
+  files: readonly string[];
+  isIndexed(file: string): boolean;
+}
+
+class CFnPtrTable<V> extends Map<string, V> {
+  constructor(
+    private readonly observe: (operation: 'read' | 'write', key: string, empty: boolean) => void,
+  ) { super(); }
+
+  override get(key: string): V | undefined {
+    const value = super.get(key);
+    this.observe('read', key, value === undefined);
+    return value;
+  }
+
+  override has(key: string): boolean {
+    const found = super.has(key);
+    this.observe('read', key, !found);
+    return found;
+  }
+
+  override set(key: string, value: V): this {
+    this.observe('write', key, false);
+    return super.set(key, value);
+  }
+}
+
+class CFnPtrSet extends Set<string> {
+  constructor(
+    private readonly observe: (operation: 'read' | 'write', key: string, empty: boolean) => void,
+  ) { super(); }
+
+  override has(key: string): boolean {
+    const found = super.has(key);
+    this.observe('read', key, !found);
+    return found;
+  }
+
+  override add(key: string): this {
+    this.observe('write', key, false);
+    return super.add(key);
+  }
+}
+
 /** A struct field, in declaration order, flagged when it is a function pointer. */
 interface FieldInfo {
   name: string;
@@ -435,11 +508,20 @@ export async function cFnPointerDispatchEdges(
   _queries: QueryBuilder,
   ctx: ResolutionContext,
   onYield: MaybeYield,
-  onFraction?: (fraction: number) => void
+  onFraction?: (fraction: number) => void,
+  capture?: CFnPtrSynthesisCapture,
+  scope?: CFnPtrScope,
 ): Promise<Edge[]> {
   let scannedFiles = 0;
-  const files = ctx.getAllFiles().filter((f) => C_CPP_EXT.test(f));
+  const files = scope?.files ?? ctx.getAllFiles().filter(isCFnPtrFile);
   if (files.length === 0) return [];
+  let owner = '';
+  const table = <V>(name: string): Map<string, V> => capture
+    ? new CFnPtrTable((operation, key, empty) => capture.table(owner, operation, name, key, empty))
+    : new Map();
+  const set = (name: string): Set<string> => capture
+    ? new CFnPtrSet((operation, key, empty) => capture.table(owner, operation, name, key, empty))
+    : new Set();
 
   // CODEGRAPH_SYNTH_TIMINGS sub-attribution: this pass is 86% of kernel-scale
   // synthesis (306s, §7a.2/§7a.3) — per-stage walls + read/strip accounting
@@ -483,36 +565,51 @@ export async function cFnPointerDispatchEdges(
   const cacheCap = memoryBudgetBytes() * 0.5 >= fullCacheCap * 24_576 ? fullCacheCap : 128;
   const rawCache = new LRUCache<string, string | null>(Math.min(cacheCap, 4096));
   const raw = (file: string): string | null => {
-    if (rawCache.has(file)) return rawCache.get(file)!;
+    if (rawCache.has(file)) {
+      const cached = rawCache.get(file)!;
+      capture?.input(owner, 'source', file, cached === null);
+      return cached;
+    }
     const t0 = prof ? Date.now() : 0;
     const r = ctx.readFile(file);
+    capture?.source(file, r);
+    capture?.input(owner, 'source', file, r === null);
     if (prof) { prof.readMs += Date.now() - t0; prof.readN++; }
     rawCache.set(file, r);
     return r;
   };
-  const srcCache = new LRUCache<string, string>(cacheCap);
+  const srcCache = new LRUCache<string, string | null>(cacheCap);
   const src = (file: string): string | null => {
-    // A cached '' (empty or unreadable file) returns '' where the miss path
-    // returns null for unreadable — every caller falsy-checks, so the two are
-    // interchangeable.
     const hit = srcCache.get(file);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined) {
+      // The source might be the shared input of several includers, even on a cache hit.
+      capture?.input(owner, 'source', file, hit === null);
+      return hit;
+    }
     const r = raw(file);
     const t0 = prof ? Date.now() : 0;
-    const s = r == null ? '' : stripCommentsForRegex(r, 'c');
+    const s = r === null ? null : stripCommentsForRegex(r, 'c');
     if (prof) { prof.stripMs += Date.now() - t0; prof.stripN++; }
     srcCache.set(file, s);
-    return r == null ? null : s;
+    return s;
+  };
+
+  const includeExists = (file: string, probes?: Map<string, boolean>): boolean => {
+    const exists = ctx.fileExists(file);
+    probes?.set(file, exists);
+    capture?.exists(file, exists);
+    capture?.input(owner, 'path-exists', file, !exists);
+    return exists;
   };
 
   // Resolve a quoted include relative to the includer's directory, then the
   // project root. Returns a project-root-relative path that exists on disk
   // (even if it was never indexed — e.g. redis' generated `commands.def`).
-  const resolveInclude = (includer: string, inc: string): string | null => {
+  const resolveInclude = (includer: string, inc: string, probes?: Map<string, boolean>): string | null => {
     const dir = path.posix.dirname(includer.replace(/\\/g, '/'));
     const cand = path.posix.normalize(path.posix.join(dir, inc));
-    if (ctx.fileExists(cand)) return cand;
-    if (ctx.fileExists(inc)) return inc;
+    if (includeExists(cand, probes)) return cand;
+    if (includeExists(inc, probes)) return inc;
     return null;
   };
 
@@ -536,8 +633,8 @@ export async function cFnPointerDispatchEdges(
   //   fn-type:     typedef RET NAME(params)       → a field `NAME *f` is a fn ptr
   // The fn-type form is redis' command idiom: `typedef void redisCommandProc(client*)`
   // declared as `redisCommandProc *proc;`. Without this, `proc` reads as data.
-  const fnPtrTypedefs = new Set<string>();
-  const fnTypeTypedefs = new Set<string>();
+  const fnPtrTypedefs = set('pointer-typedef');
+  const fnTypeTypedefs = set('function-typedef');
   /** Struct node id → its structurally-parsed fields (classified + registered
    *  in the linking stage, in kind-scan order). */
   const rawFieldsByNode = new Map<string, RawFieldDecl[]>();
@@ -545,9 +642,9 @@ export async function cFnPointerDispatchEdges(
   /** Every inline-struct candidate tag anywhere — an over-approximation of the
    *  tags the registration stage can add to `structLayout` mid-stage, folded
    *  into the registration filter's layout check. */
-  const inlineTags = new Set<string>();
+  const inlineTags = set('inline-tag');
   /** Object-macro names with an alias-shaped value anywhere (see OBJ_ALIAS_RE). */
-  const aliasNames = new Set<string>();
+  const aliasNames = set('alias');
 
   // Parse a struct body (the text between its `{` and `}`) into ordered fields,
   // structure only — see RawFieldDecl for why classification is deferred.
@@ -602,30 +699,39 @@ export async function cFnPointerDispatchEdges(
   const parseStructFields = (inner: string): FieldInfo[] => classifyFields(parseStructFieldsRaw(inner));
 
   // Exact per-file include resolution (from RAW source — string contents survive).
-  const scanIncludes = (file: string): string[] => {
-    const rawText = raw(file);
+  const scanIncludes = (file: string, rawText: string | null, probes?: Map<string, boolean>): string[] => {
     if (!rawText || !rawText.includes('include')) return NO_INCLUDES;
     const out: string[] = [];
     INCLUDE_RE.lastIndex = 0;
     let im: RegExpExecArray | null;
     while ((im = INCLUDE_RE.exec(rawText))) {
       if (!INCLUDABLE_EXT.test(im[1]!)) continue;
-      const t = resolveInclude(file, im[1]!);
+      const t = resolveInclude(file, im[1]!, probes);
       if (t) out.push(intern(t));
     }
     return out.length ? out : NO_INCLUDES;
   };
   // Indexed files answer from their facts; non-indexed includes (reached by
   // buildEnv's depth-2 recursion) fall back to a bounded lazy scan.
-  const includeCache = new LRUCache<string, string[]>(1024);
+  type IncludeList = { targets: string[]; sourceMissing: boolean; probes?: Map<string, boolean> };
+  const includeCache = new LRUCache<string, IncludeList>(1024);
+  const indexedSet = new Set(files);
   const localIncludesOf = (file: string): string[] => {
-    const f = factsByFile.get(file);
-    if (f) return f.includes;
+    if (isCFnPtrFile(file) && (scope?.isIndexed(file) ?? indexedSet.has(file))) {
+      capture?.table(owner, 'read', 'include-list', file, !indexedSet.has(file));
+      if (indexedSet.has(file)) return factsByFile.get(file)?.includes ?? NO_INCLUDES;
+    }
     let out = includeCache.get(file);
-    if (out) return out;
-    out = scanIncludes(file);
-    includeCache.set(file, out);
-    return out;
+    if (!out) {
+      const probes = capture && new Map<string, boolean>();
+      const text = raw(file);
+      out = { targets: scanIncludes(file, text, probes), sourceMissing: text === null, probes };
+      includeCache.set(file, out);
+    } else if (capture) {
+      capture.input(owner, 'source', file, out.sourceMissing);
+      for (const [probe, exists] of out.probes!) capture.input(owner, 'path-exists', probe, !exists);
+    }
+    return out.targets;
   };
 
   // ---- Stage A: the extraction sweep — ONE read + strip per file ----
@@ -648,6 +754,7 @@ export async function cFnPointerDispatchEdges(
     kernel && typeof kernel.cfnptrScanFiles === 'function' ? kernel.cfnptrScanFiles.bind(kernel) : null;
 
   const mergeNativeFacts = (file: string, out: CfnptrFactsOut): void => {
+    owner = file;
     for (const t of out.fnPtrTypedefs) fnPtrTypedefs.add(intern(t));
     for (const t of out.fnTypeTypedefs) fnTypeTypedefs.add(intern(t));
     for (const so of out.structs) {
@@ -695,6 +802,8 @@ export async function cFnPointerDispatchEdges(
       batch = [];
     };
     for (const file of files) {
+      owner = file;
+      capture?.table(owner, 'write', 'include-list', file, false);
       await tick();
       const rawText = raw(file);
       if (!rawText) continue; // unreadable or empty — the JS sweep skips these too
@@ -703,7 +812,7 @@ export async function cFnPointerDispatchEdges(
       if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
       const structs: CfnptrFileIn['structs'] = [];
       for (const st of fileNodes) {
-        if (st.kind !== 'struct' && st.kind !== 'union') continue;
+        if (!isCFnPtrStruct(st)) continue;
         // sliceLinesPre semantics ride along: falsy startLine never parses,
         // and `endLine ?? startLine` is applied here so the kernel sees the
         // exact slice bounds the JS sweep would use.
@@ -716,6 +825,8 @@ export async function cFnPointerDispatchEdges(
   }
   // JS sweep (fallback path — see the stage comment above).
   if (!nativeSweep) for (const file of files) {
+    owner = file;
+    capture?.table(owner, 'write', 'include-list', file, false);
     await tick();
     const s = src(file);
     if (!s) continue;
@@ -740,7 +851,7 @@ export async function cFnPointerDispatchEdges(
     if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
     let lines: string[] | null = null;
     for (const st of fileNodes) {
-      if (st.kind !== 'struct' && st.kind !== 'union') continue;
+      if (!isCFnPtrStruct(st)) continue;
       lines ??= s.split('\n');
       const body = sliceLinesPre(lines, st.startLine, st.endLine);
       const open = body.indexOf('{');
@@ -807,7 +918,7 @@ export async function cFnPointerDispatchEdges(
     ARRAY_DISPATCH_RE.lastIndex = 0;
     while ((dm = ARRAY_DISPATCH_RE.exec(s))) arrayNames.add(intern(dm[1]!));
 
-    const includes = scanIncludes(file);
+    const includes = scanIncludes(file, raw(file));
     if (
       initTokens.size || arrayElems.size || inlinePtr || inlineTypes.size ||
       dPairs.size || dispatchFields.size || arrayNames.size || includes.length
@@ -837,29 +948,37 @@ export async function cFnPointerDispatchEdges(
   // Registration REPLAYS the struct kind-scan (rowid order, ≠ the extraction
   // sweep's path order): same-name layout precedence — `structLayout.set`
   // last-wins, `allStructFields` first-match in the chain walk — depends on it.
-  const structLayout = new Map<string, FieldInfo[]>();
-  const allStructFields = new Map<string, FieldInfo[][]>();
-  const fieldToStructs = new Map<string, Set<string>>();
+  const structLayout = table<FieldInfo[]>('layout');
+  const allStructFields = table<FieldInfo[][]>('struct-fields');
+  const fieldToStructs = table<Set<string>>('field-owner');
 
   // Register a parsed struct under `name` into the three indexes.
   const registerStructLayout = (name: string, fields: FieldInfo[]): void => {
     if (!allStructFields.has(name)) allStructFields.set(name, []);
     allStructFields.get(name)!.push(fields);
+    capture?.table(owner, 'write', 'struct-fields', name, false);
     for (const f of fields) {
       if (f.name && f.isFnPtr) {
         if (!fieldToStructs.has(f.name)) fieldToStructs.set(f.name, new Set());
         fieldToStructs.get(f.name)!.add(name);
+        capture?.table(owner, 'write', 'field-owner', f.name, false);
       }
     }
     if (fields.some((f) => f.isFnPtr)) structLayout.set(name, fields);
   };
 
+  function* structsInScope(kind: 'struct' | 'union'): IterableIterator<Node> {
+    for (const file of files) {
+      for (const node of ctx.getNodesInFile(file)) if (node.kind === kind) yield node;
+    }
+  }
   for (const kind of ['struct', 'union'] as const) {
-    for (const st of (ctx.iterateNodesByKind?.(kind) ?? ctx.getNodesByKind(kind))) {
+    for (const st of (scope ? structsInScope(kind) : ctx.iterateNodesByKind?.(kind) ?? ctx.getNodesByKind(kind))) {
       if ((++scannedFiles & 255) === 0) await onYield();
-      if (!C_CPP_EXT.test(st.filePath)) continue;
+      if (!isCFnPtrFile(st.filePath)) continue;
       const rawFields = rawFieldsByNode.get(st.id);
       if (!rawFields) continue; // file unreadable or body unparsable at sweep time — the old pass skipped it too
+      owner = st.filePath;
       registerStructLayout(st.name, classifyFields(rawFields));
     }
   }
@@ -881,7 +1000,8 @@ export async function cFnPointerDispatchEdges(
   const resolveFn = (name: string, preferFile?: string): Node | null => {
     // C and C++ functions only: a same-named Python or Rust function is never
     // what a C table registers, and must not displace the C one.
-    const cands = ctx.getNodesByName(name).filter((n) => FN_KINDS.has(n.kind) && C_CPP_EXT.test(n.filePath));
+    const cands = cFnPtrNamedFunctions(ctx, name);
+    capture?.input(owner, 'name', name, cands.length === 0);
     if (cands.length === 0) return null;
     if (cands.length === 1) return cands[0]!;
     if (preferFile) {
@@ -894,24 +1014,26 @@ export async function cFnPointerDispatchEdges(
   // ---- Stage C: registrations — Map<"struct.field", Set<funcNodeId>> ----
   // Ids only — retaining the full Node per registration (the old `idToNode`)
   // was write-only dead weight at O(registrations) memory.
-  const reg = new Map<string, Set<string>>();
+  const reg = table<Set<string>>('field-registration');
   const addReg = (struct: string, field: string, fn: Node): void => {
     const key = `${struct}.${field}`;
     if (!reg.has(key)) reg.set(key, new Set());
     reg.get(key)!.add(fn.id);
+    capture?.table(owner, 'write', 'field-registration', key, false);
   };
 
   // Bare arrays-of-fn-pointers (no struct): array VARIABLE name → per-file sets
   // of registered function ids. Multi-entry because a file-scope `static` table
   // name can recur across files (SameBoy declares `static opcode_t *opcodes[256]`
   // in BOTH sm83_cpu.c and sm83_disassembler.c), so dispatch resolves same-file.
-  const arrayReg = new Map<string, { file: string; ids: Set<string> }[]>();
+  const arrayReg = table<{ file: string; ids: Set<string> }[]>('array-registration');
   const addArrayReg = (name: string, file: string, fn: Node): void => {
     let entries = arrayReg.get(name);
     if (!entries) { entries = []; arrayReg.set(name, entries); }
     let e = entries.find((x) => x.file === file);
     if (!e) { e = { file, ids: new Set() }; entries.push(e); }
     e.ids.add(fn.id);
+    capture?.table(owner, 'write', 'array-registration', name, false);
   };
 
   // A struct value `{ … }` (one element) — register its function entries to the
@@ -993,24 +1115,24 @@ export async function cFnPointerDispatchEdges(
   // parsed tables is ruled out by the kernel's 6.1M `#define`s, and the
   // registration stage below only builds an env for files that survive its
   // filter or carry local includes, so most files never need one.
-  const fnMacroCache = new LRUCache<string, Map<string, MacroDef>>(256);
-  const fileFnMacros = (file: string): Map<string, MacroDef> => {
-    let m = fnMacroCache.get(file);
-    if (!m) { m = parseFunctionMacros(src(file) ?? ''); fnMacroCache.set(file, m); }
-    return m;
+  type ParsedSource<T> = { value: T; missing: boolean };
+  const readParsedSource = <T>(cache: LRUCache<string, ParsedSource<T>>, file: string, parse: (text: string) => T): T => {
+    const hit = cache.get(file);
+    if (hit) {
+      capture?.input(owner, 'source', file, hit.missing);
+      return hit.value;
+    }
+    const text = src(file);
+    const value = parse(text ?? '');
+    cache.set(file, { value, missing: text === null });
+    return value;
   };
-  const objMacroCache = new LRUCache<string, Map<string, string>>(256);
-  const fileObjMacros = (file: string): Map<string, string> => {
-    let m = objMacroCache.get(file);
-    if (!m) { m = parseObjectMacros(src(file) ?? ''); objMacroCache.set(file, m); }
-    return m;
-  };
-  const definedCache = new LRUCache<string, Set<string>>(256);
-  const fileDefinedNames = (file: string): Set<string> => {
-    let d = definedCache.get(file);
-    if (!d) { d = parseDefinedNames(src(file) ?? ''); definedCache.set(file, d); }
-    return d;
-  };
+  const fnMacroCache = new LRUCache<string, ParsedSource<Map<string, MacroDef>>>(256);
+  const fileFnMacros = (file: string) => readParsedSource(fnMacroCache, file, parseFunctionMacros);
+  const objMacroCache = new LRUCache<string, ParsedSource<Map<string, string>>>(256);
+  const fileObjMacros = (file: string) => readParsedSource(objMacroCache, file, parseObjectMacros);
+  const definedCache = new LRUCache<string, ParsedSource<Set<string>>>(256);
+  const fileDefinedNames = (file: string) => readParsedSource(definedCache, file, parseDefinedNames);
 
   // A file's effective macro environment = its own #defines PLUS those of the
   // headers it #includes (redis' `MAKE_CMD` sits beside the table; sqlite's
@@ -1049,12 +1171,11 @@ export async function cFnPointerDispatchEdges(
     env: Map<string, MacroDef>;
     objEnv: Map<string, string>;
   }
-  const indexedSet = new Set(files);
-  const seenInclude = new Set<string>();
+  const seenInclude = set('included-unit');
 
   // Global variable → struct type, for resolving a dispatch through a file-scope
   // table by subscript (`cmdnames[i].cmd_func(…)`).
-  const globalVarType = new Map<string, string>();
+  const globalVarType = table<string>('variable-type');
 
   // Process a `{ … }` initializer body (array of elements or a single struct).
   const processInit = (
@@ -1169,6 +1290,7 @@ export async function cFnPointerDispatchEdges(
   // ---- Stage C: registrations — stream each surviving file (and every file's
   // qualifying local includes) through processUnit, one at a time.
   for (const file of files) {
+    owner = file;
     await tick();
     const facts = factsByFile.get(file);
     if (!facts) continue; // no facts ⇒ nothing matched at sweep time ⇒ the old pass would no-op here
@@ -1186,7 +1308,7 @@ export async function cFnPointerDispatchEdges(
       if (seenInclude.has(`${file}>${target}`)) continue;
       const incSrc = src(target);
       if (!incSrc) continue;
-      if (indexedSet.has(target)) {
+      if (scope ? scope.isIndexed(target) : indexedSet.has(target)) {
         // Re-scan an indexed header only when this includer unlocks guarded code.
         const ownDef = fileDefinedNames(target);
         const adds = [...defined].some((n) => !ownDef.has(n));
@@ -1270,8 +1392,9 @@ export async function cFnPointerDispatchEdges(
   // Filter: a file matters only if SOME collected pair has BOTH fields known as
   // fn-pointer fields — the loop body's own pre-gate. A skipped file's matches
   // would all `continue` there, so skipping is side-effect-free.
-  const propagations: { to: string; from: string }[] = [];
+  const propagations: { to: string; from: string; file: string }[] = [];
   for (const file of files) {
+    owner = file;
     await tick();
     const facts = factsByFile.get(file);
     if (
@@ -1287,7 +1410,7 @@ export async function cFnPointerDispatchEdges(
     if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
     const dLines = s.split('\n');
     for (const fn of fnsD) {
-      if (!FN_KINDS.has(fn.kind)) continue;
+      if (!isCFnPtrFunction(fn)) continue;
       const body = sliceLinesPre(dLines, fn.startLine, fn.endLine);
       if (!body.includes('=')) continue;
       FIELD_ASSIGN_RE.lastIndex = 0;
@@ -1302,14 +1425,15 @@ export async function cFnPointerDispatchEdges(
         const lt = recvTypeIn(body, lrecv!);
         const rt = recvTypeIn(body, rrecv!);
         if (lt && rt && fnPtrFieldOf(lt, lfield!) && fnPtrFieldOf(rt, rfield!)) {
-          propagations.push({ to: `${lt}.${lfield}`, from: `${rt}.${rfield}` });
+          propagations.push({ to: `${lt}.${lfield}`, from: `${rt}.${rfield}`, file });
         }
       }
     }
   }
   for (let pass = 0; pass < 3 && propagations.length; pass++) {
     let changed = false;
-    for (const { to, from } of propagations) {
+    for (const { to, from, file } of propagations) {
+      owner = file;
       const fromSet = reg.get(from);
       if (!fromSet) continue;
       if (!reg.has(to)) reg.set(to, new Set());
@@ -1317,6 +1441,7 @@ export async function cFnPointerDispatchEdges(
       for (const id of fromSet) {
         if (!toSet.has(id)) {
           toSet.add(id);
+          capture?.table(owner, 'write', 'field-registration', to, false);
           changed = true;
         }
       }
@@ -1324,7 +1449,7 @@ export async function cFnPointerDispatchEdges(
     if (!changed) break;
   }
   if (prof) { prof.D = Date.now() - tPass; tPass = Date.now(); }
-  if (reg.size === 0 && arrayReg.size === 0) return [];
+  if (!capture && reg.size === 0 && arrayReg.size === 0) return [];
 
   // ---- Stage E: dispatch sites → edges ----
   // Filter: a file matters only if some dispatch field is a known fn-pointer
@@ -1332,14 +1457,15 @@ export async function cFnPointerDispatchEdges(
   // body's own first gates (`owners` / `entries`), which a skipped file's
   // matches would all fail before touching `seen`/`added`/`edges`.
   const edges: Edge[] = [];
-  const seen = new Set<string>();
+  const seen = set('emitted-pair');
   for (const file of files) {
+    owner = file;
     await tick();
     const facts = factsByFile.get(file);
     if (!facts) continue;
     const eSurvives =
       (facts.dispatchFields?.some((f) => fieldToStructs.has(f)) ?? false) ||
-      (arrayReg.size > 0 && (facts.arrayDispatchNames?.some((n) => arrayReg.has(n)) ?? false));
+      ((capture || arrayReg.size > 0) && (facts.arrayDispatchNames?.some((n) => arrayReg.has(n)) ?? false));
     if (!eSurvives) continue;
     const s = src(file);
     if (!s) continue;
@@ -1348,7 +1474,7 @@ export async function cFnPointerDispatchEdges(
     if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
     const eLines = s.split('\n');
     for (const fn of fnsE) {
-    if (!FN_KINDS.has(fn.kind)) continue;
+    if (!isCFnPtrFunction(fn)) continue;
     const body = sliceLinesPre(eLines, fn.startLine, fn.endLine);
     DISPATCH_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -1387,7 +1513,7 @@ export async function cFnPointerDispatchEdges(
         const key = `${fn.id}>${tid}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        edges.push({
+        const edge: Edge = {
           source: fn.id,
           target: tid,
           kind: 'calls',
@@ -1398,13 +1524,15 @@ export async function cFnPointerDispatchEdges(
             via: `${struct}.${field}`,
             registeredAt: `${fn.filePath}:${line}`,
           },
-        });
+        };
+        edges.push(edge);
+        capture?.edge(file, edge);
         if (++added >= FANOUT_CAP) break;
       }
     }
 
     // ---- bare array-of-fn-pointers dispatch (`tbl[i](…)`) ----
-    if (arrayReg.size && added < FANOUT_CAP) {
+    if ((capture || arrayReg.size) && added < FANOUT_CAP) {
       // Fresh scan from the body's start — rewind the line-count cursor too.
       lcIdx = 0;
       lcLine = fn.startLine;
@@ -1424,7 +1552,7 @@ export async function cFnPointerDispatchEdges(
           const key = `${fn.id}>${tid}`;
           if (seen.has(key)) continue;
           seen.add(key);
-          edges.push({
+          const edge: Edge = {
             source: fn.id,
             target: tid,
             kind: 'calls',
@@ -1435,7 +1563,9 @@ export async function cFnPointerDispatchEdges(
               via: `${m[1]}[]`,
               registeredAt: `${fn.filePath}:${line}`,
             },
-          });
+          };
+          edges.push(edge);
+          capture?.edge(file, edge);
           if (++added >= FANOUT_CAP) break;
         }
       }

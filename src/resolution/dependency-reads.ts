@@ -1,6 +1,8 @@
 import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
+import { isDeclarationFile } from './ambient-modules';
 import { getPythonModuleLayout } from './import-resolver';
 import { observeInputText } from './input-reader';
+import type { Node } from '../types';
 import { observeResolutionView, type ResolutionContext } from './types';
 
 /** Observe capability answers after the capability's cache, not just its SQL. */
@@ -10,15 +12,25 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
   const captureMemo = capture.captureMemo.bind(capture);
   const replayMemo = capture.replayMemo.bind(capture);
   const pythonLayout = () => getPythonModuleLayout(context);
+  const declarationFiles = () => {
+    const files = context.getDeclarationFiles?.() ?? context.getAllFiles().filter(isDeclarationFile);
+    capture.read('ambient', 'declaration-files');
+    return files;
+  };
   const input = observeInputText(context.input, (file, answer) => capture.read('source', file, answer === null));
-  return observeResolutionView(context, {
+  const isOutOfRepoImport = context.isOutOfRepoImport;
+  const classifyImport: ResolutionContext['isOutOfRepoImport'] = isOutOfRepoImport &&
+    ((source, file, language, view) => isOutOfRepoImport(source, file, language, view ?? observed));
+  const observed: ResolutionContext = observeResolutionView(context, {
     get(target, property) {
       if (property === 'input') return input;
       if (property === 'observeDependency') return observeDependency;
       if (property === 'captureDependencyMemo') return captureMemo;
       if (property === 'replayDependencyMemo') return replayMemo;
       if (property === 'getPythonModuleLayout') return pythonLayout;
+      if (property === 'getDeclarationFiles') return declarationFiles;
       if (property === 'observePythonLookup') return observePythonLookup;
+      if (property === 'isOutOfRepoImport') return classifyImport;
       const method = property as keyof ResolutionContext;
       const original = target[method];
       if (typeof original !== 'function') return original;
@@ -34,6 +46,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       return wrapped;
     },
   }, 'dependencies');
+  return observed;
 
   function observePythonLookup(method: string, args: unknown[], answer: unknown) {
     const key = typeof args[0] === 'string' ? args[0] : '';
@@ -82,9 +95,15 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       }
       case 'getAllFiles': capture.read('source-order', ''); break;
       case 'getProjectRoot': break;
-      case 'getSuperclassNodes': capture.read('extends', first, empty); break;
-      case 'getSupertypeNodes': capture.read('supertype', first, empty); break;
-      case 'getSupertypes': capture.read('supertype-name', first, empty); break;
+      case 'getSuperclassNodes':
+      case 'getSupertypeNodes':
+        capture.readHierarchy(method === 'getSuperclassNodes' ? 'extends' : 'supertype', first, empty);
+        for (const node of (answer ?? []) as readonly Node[]) capture.read('node', node.id, false);
+        break;
+      case 'getSupertypes':
+        capture.readHierarchy('supertype-name', first, empty, String(args[1] ?? ''));
+        for (const name of (answer ?? []) as readonly string[]) capture.read('name', name, false);
+        break;
       case 'getAmbientDeclaration': capture.read('ambient', 'declaration-files', empty); break;
       case 'getGoPackageDir': capture.read('go-module-layout', '', empty); break;
       case 'getWorkspacePackages': capture.read('workspace-set', '', empty); break;

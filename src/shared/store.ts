@@ -10,7 +10,7 @@ import { CodeGraphPackageVersion } from '../mcp/version';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import type { SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, ownedEntry, missing } from './files';
-import { SHARED_DIFFERENCES_KEY } from './attachment';
+import { SHARED_DIFFERENCES_KEY } from './replay-storage-names';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
 
@@ -19,8 +19,8 @@ export const engine = {
   extraction: EXTRACTION_VERSION,
   schema: CURRENT_SCHEMA_VERSION,
   search: 1,
-  resolutionInputs: 4,
-  overlay: 2,
+  resolutionInputs: 6,
+  overlay: 3,
   baseFormat: 2,
   // These knobs can change indexed records even when source bytes match.
   ambiguousNameCeiling: AMBIGUOUS_NAME_CEILING,

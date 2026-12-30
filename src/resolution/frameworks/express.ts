@@ -11,6 +11,9 @@ import { resolveImportPath } from '../import-resolver';
 import { dependsOn } from './package-deps';
 import { lineAt } from '../synth-utils';
 import { escapeRegExp } from '../../utils';
+import { importsBoundTo } from '../import-lookup';
+import { evaluateRouteMounts, type RouteMount } from './post-extract-mounts';
+import type { PostExtractPartitions } from './post-extract-partitions';
 
 /** The languages a route file is read in here and by the Elysia resolver, which shares these readers. */
 export type ScriptLanguage = 'typescript' | 'javascript' | 'tsx' | 'jsx';
@@ -364,16 +367,14 @@ export const expressResolver: FrameworkResolver = {
 
     // Check for common Express patterns
     const allFiles = context.getAllFiles();
+    const contains = context.fileContains ?? ((path, text) => context.readFile(path)?.includes(text) ?? false);
     for (const file of allFiles) {
       if (
         file.includes('routes') ||
         file.includes('controllers') ||
         file.includes('middleware')
       ) {
-        const content = context.readFile(file);
-        if (content && (content.includes('express') || content.includes('app.get') || content.includes('router.get'))) {
-          return true;
-        }
+        if (contains(file, 'express') || contains(file, 'app.get') || contains(file, 'router.get')) return true;
       }
     }
 
@@ -544,77 +545,72 @@ export const expressResolver: FrameworkResolver = {
    * still encodes the in-file `METHOD:path`), so the pass is idempotent on
    * every sync, exactly as the NestJS `RouterModule` pass is.
    */
-  postExtract(context: ResolutionContext): Node[] {
-    const files = context.getAllFiles().filter((f) => /\.(m?js|tsx?|cjs)$/.test(f));
-    const mounts = new Map<string, Array<{ prefix: string; target: string }>>();
-    for (const file of files) {
-      // Most files mount nothing: look for `.use(` before decoding the file.
-      if (context.fileContains && !context.fileContains(file, '.use(')) continue;
-      const content = context.readFile(file);
-      if (!content || !content.includes('.use(')) continue;
-      const lang = detectLanguage(file);
-      const safe = stripCommentsForRegex(content, lang);
-      const mount = /\b[A-Za-z_$][\w$]*\.use\s*\(\s*(['"`])(\/[^'"`]*)\1\s*,/g;
-      let m: RegExpExecArray | null;
-      while ((m = mount.exec(safe)) !== null) {
-        const open = safe.indexOf('(', m.index);
-        const call = open >= 0 ? scanCall(safe, open) : null;
-        if (!call) continue;
-        // Split where the blanked structure says, but read the target from
-        // `safe`: a `require('./users')` target needs its string.
-        const parts = topLevelArgs(call.structure.slice(1, -1));
-        const lastPart = parts[parts.length - 1];
-        const last = lastPart ? safe.slice(open + 1 + lastPart.start, call.close).trim() : '';
-        const target = mountTarget(last, safe, file, lang, context);
-        if (!target || target === file) continue;
-        const list = mounts.get(file) ?? [];
-        list.push({ prefix: m[2]!, target });
-        mounts.set(file, list);
-      }
-    }
-    if (mounts.size === 0) return [];
+  postExtract: expressMountRoutes,
+};
 
-    // Compose prefixes down the mount tree until nothing changes; a file
-    // reached at two different paths is ambiguous and dropped.
-    let prefixOf = new Map<string, string>();
-    for (let round = 0; round < 8; round++) {
-      const next = new Map<string, string>();
-      const ambiguous = new Set<string>();
-      for (const [file, list] of mounts) {
-        const base = prefixOf.get(file) ?? '';
-        for (const { prefix, target } of list) {
-          const full = joinPaths(base, prefix);
-          const seen = next.get(target);
-          if (seen !== undefined && seen !== full) ambiguous.add(target);
-          else next.set(target, full);
+export function expressMountRoutes(context: ResolutionContext, partitions?: PostExtractPartitions, active = true): Node[] {
+  return evaluateRouteMounts(context, {
+    accepts: file => /\.(m?js|tsx?|cjs)$/.test(file),
+    readMounts: expressMountsIn,
+    fileOf: key => key,
+    join: joinPaths,
+    routes(file, prefixOf, view, restore) {
+      const prefix = prefixOf(file) ?? '';
+      const mounted = prefix !== '' && prefix !== '/';
+      if (!mounted && !restore) return [];
+      const before = new Map<string, string>();
+      if (restore && partitions?.scope) {
+        for (const read of partitions.prior(file)) {
+          if (read.lookupKind !== 'renamed-route') continue;
+          const [id, name] = JSON.parse(read.lookupKey) as [string, string];
+          before.set(id, name);
         }
       }
-      for (const a of ambiguous) next.delete(a);
-      let changed = next.size !== prefixOf.size;
-      if (!changed) for (const [k, v] of next) if (prefixOf.get(k) !== v) changed = true;
-      prefixOf = next;
-      if (!changed) break;
-    }
-
-    const updates: Node[] = [];
-    for (const [file, prefix] of prefixOf) {
-      if (prefix === '' || prefix === '/') continue;
-      for (const route of context.getNodesInFile(file)) {
+      const updates: Node[] = [];
+      for (const route of view.getNodesInFile(file)) {
         if (route.kind !== 'route') continue;
+        const rawName = before.get(route.id) ?? route.name;
+        if (!mounted) {
+          if (rawName !== route.name) updates.push({ ...route, name: rawName });
+          continue;
+        }
         const sep = route.qualifiedName.indexOf('::');
-        if (sep < 0) continue;
-        const colon = route.qualifiedName.indexOf(':', sep + 2);
+        const colon = sep < 0 ? -1 : route.qualifiedName.indexOf(':', sep + 2);
         if (colon < 0) continue;
         const method = route.qualifiedName.slice(sep + 2, colon);
         const original = route.qualifiedName.slice(colon + 1);
         if (!original.startsWith('/')) continue;
         const name = `${method} ${joinPaths(prefix, original)}`;
+        if (name !== rawName) partitions?.record(file, 'renamed-route', JSON.stringify([route.id, rawName]));
         if (name !== route.name) updates.push({ ...route, name });
       }
-    }
-    return updates;
-  },
-};
+      return updates;
+    },
+  }, partitions, active);
+}
+
+function expressMountsIn(file: string, context: ResolutionContext): RouteMount[] {
+  if (context.fileContains && !context.fileContains(file, '.use(')) return [];
+  const content = context.readFile(file);
+  if (!content || !content.includes('.use(')) return [];
+  const lang = detectLanguage(file);
+  const safe = stripCommentsForRegex(content, lang);
+  const mount = /\b[A-Za-z_$][\w$]*\.use\s*\(\s*(['"`])(\/[^'"`]*)\1\s*,/g;
+  const mounts: RouteMount[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = mount.exec(safe)) !== null) {
+    const open = safe.indexOf('(', m.index);
+    const call = open >= 0 ? scanCall(safe, open) : null;
+    if (!call) continue;
+    // Split using the blanked structure and read the last argument from the source.
+    const parts = topLevelArgs(call.structure.slice(1, -1));
+    const lastPart = parts[parts.length - 1];
+    const last = lastPart ? safe.slice(open + 1 + lastPart.start, call.close).trim() : '';
+    const target = mountTarget(last, safe, file, lang, context);
+    if (target && target !== file) mounts.push({ from: file, to: target, prefix: m[2]! });
+  }
+  return mounts;
+}
 
 
 /**
@@ -880,7 +876,7 @@ function mountTarget(expr: string, safe: string, file: string, lang: 'typescript
   const ident = /^([A-Za-z_$][\w$]*)(?:\.(?:default|router|routes))?$/.exec(expr);
   if (!ident) return null;
   const name = ident[1]!;
-  const mapping = context.getImportMappings(file, lang).find((im) => im.localName === name);
+  const mapping = importsBoundTo(context.getImportMappings(file, lang), name)[0];
   if (mapping) return resolveImportPath(mapping.source, file, lang, context);
   const required = new RegExp(`\\b(?:const|let|var)\\s+${name.replace(/\$/g, '\\$')}\\s*=\\s*require\\s*\\(\\s*(['"])([^'"]+)\\1\\s*\\)`).exec(safe);
   return required ? resolveImportPath(required[2]!, file, lang, context) : null;

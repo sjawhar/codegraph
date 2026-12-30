@@ -30,6 +30,7 @@ import { isMinifiedContent } from '../extraction/generated-detection';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
+import { readInputMemo, unownedInputReads } from './input-reader';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
 import { createHash } from 'node:crypto';
@@ -1447,6 +1448,17 @@ function pythonFunctionImportLines(filePath: string, context: ResolutionContext)
 /** Distinct sources a file imports `name` from, at any scope (`from a import x` → `a:x`). */
 function pythonImportKeys(name: string, filePath: string, context: ResolutionContext): Set<string> {
   return pythonNameScan(context, `imports\0${filePath}\0${name}`, () => scanPythonImportKeys(name, filePath, context));
+}
+
+/** Reuse the reads that produced a cached answer, including a miss. */
+function readDependencyMemo<T>(context: ResolutionContext, memo: Map<string, T>, key: string, read: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const answer = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, read) : read();
+  memo.set(key, answer);
+  return answer;
 }
 
 const PYTHON_NAME_SCANS = new WeakMap<ResolutionContext, Map<string, unknown>>();
@@ -3610,21 +3622,18 @@ function isRustTraitImplMethod(candidate: Node, context: ResolutionContext): boo
     memo = new Map();
     RUST_TRAIT_IMPL_MEMO.set(context, memo);
   }
-  const hit = memo.get(candidate.id);
-  if (hit !== undefined) return hit;
-  const lines = context.getFileLines?.(candidate.filePath) ?? context.readFile(candidate.filePath)?.split('\n') ?? [];
-  let isTrait = false;
-  for (let i = candidate.startLine - 2; i >= 0; i--) {
-    const line = lines[i] ?? '';
-    if (/^\s*(pub(\([^)]*\))?\s+)?(unsafe\s+)?impl\b/.test(line)) {
-      isTrait = /\sfor\s/.test(line.replace(/\/\/.*$/, ''));
-      break;
+  return readDependencyMemo(context, memo, candidate.id, () => {
+    const lines = context.getFileLines?.(candidate.filePath) ?? context.readFile(candidate.filePath)?.split('\n') ?? [];
+    for (let i = candidate.startLine - 2; i >= 0; i--) {
+      const line = lines[i] ?? '';
+      if (/^\s*(pub(\([^)]*\))?\s+)?(unsafe\s+)?impl\b/.test(line)) {
+        return /\sfor\s/.test(line.replace(/\/\/.*$/, ''));
+      }
+      // A top-level item above the method means it was not inside an impl.
+      if (/^(pub(\([^)]*\))?\s+)?(fn|struct|enum|mod|trait|const|static|type)\b/.test(line)) break;
     }
-    // A top-level item above the method means it was not inside an impl.
-    if (/^(pub(\([^)]*\))?\s+)?(fn|struct|enum|mod|trait|const|static|type)\b/.test(line)) break;
-  }
-  memo.set(candidate.id, isTrait);
-  return isTrait;
+    return false;
+  });
 }
 
 /**
@@ -4453,16 +4462,14 @@ const JAVA_ANCESTORS = new WeakMap<ResolutionContext, Map<string, Set<string>>>(
 function javaFileScope(file: string, context: ResolutionContext): { pkg: string; single: Set<string>; demand: Set<string> } {
   let memo = JAVA_FILE_SCOPES.get(context);
   if (!memo) JAVA_FILE_SCOPES.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const text = stripCommentsForRegex(context.readFile(file) ?? '', 'java');
-  const pkg = /^\s*package\s+([\w.]+)\s*;/m.exec(text)?.[1] ?? '';
-  const single = new Set<string>();
-  const demand = new Set<string>();
-  for (const m of text.matchAll(/^\s*import\s+(?:static\s+)?([\w.]+?)(\.\*)?\s*;/gm)) (m[2] ? demand : single).add(m[1]!);
-  const scope = { pkg, single, demand };
-  memo.set(file, scope);
-  return scope;
+  return readDependencyMemo(context, memo, file, () => {
+    const text = stripCommentsForRegex(context.readFile(file) ?? '', 'java');
+    const pkg = /^\s*package\s+([\w.]+)\s*;/m.exec(text)?.[1] ?? '';
+    const single = new Set<string>();
+    const demand = new Set<string>();
+    for (const m of text.matchAll(/^\s*import\s+(?:static\s+)?([\w.]+?)(\.\*)?\s*;/gm)) (m[2] ? demand : single).add(m[1]!);
+    return { pkg, single, demand };
+  });
 }
 
 /** The simple names a Java type's own header extends or implements. */
@@ -9057,12 +9064,11 @@ function csharpSupertypesOf(typeName: string, context: ResolutionContext): strin
 function csharpStaticUsings(file: string, context: ResolutionContext): Set<string> {
   let memo = CSHARP_STATIC_USINGS.get(context);
   if (!memo) CSHARP_STATIC_USINGS.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const owners = new Set<string>(csharpProjectStaticUsings(path.posix.dirname(file), context, memo));
-  for (const m of (context.readFile(file) ?? '').matchAll(/^\s*(?:global\s+)?using\s+static\s+([\w.]+)\s*;/gm)) owners.add(m[1]!.split('.').pop()!);
-  memo.set(file, owners);
-  return owners;
+  return readInputMemo(context.input, memo, file, () => {
+    const owners = new Set<string>(csharpProjectStaticUsings(path.posix.dirname(file), context, memo));
+    for (const m of (context.readFile(file) ?? '').matchAll(/^\s*(?:global\s+)?using\s+static\s+([\w.]+)\s*;/gm)) owners.add(m[1]!.split('.').pop()!);
+    return owners;
+  });
 }
 
 
@@ -9083,24 +9089,22 @@ export function csharpProjectSettings(text: string): { staticUsings: string[]; u
 
 /** Static usings that apply to every file under `dir`: project files on the way up, and every `global using static`. */
 function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo: Map<string, Set<string>>): Set<string> {
-  const key = `dir:${dir}`;
-  const hit = memo.get(key);
-  if (hit) return hit;
-  let owners: Set<string>;
-  if (dir === '.' || dir === '' || dir === '/') {
-    owners = new Set();
-    for (const f of context.getAllFiles()) {
-      if (!f.endsWith('.cs')) continue;
-      const text = context.readFile(f) ?? '';
-      if (!text.includes('global using static')) continue;
-      for (const m of text.matchAll(/^\s*global\s+using\s+static\s+([\w.]+)\s*;/gm)) owners.add(m[1]!.split('.').pop()!);
-    }
-  } else {
-    owners = new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
-  }
-  for (const owner of context.readCSharpProjectFiles(dir).staticUsings) owners.add(owner);
-  memo.set(key, owners);
-  return owners;
+  return readInputMemo(context.input, memo, `dir:${dir}`, () => {
+    const owners = dir === '.' || dir === '' || dir === '/'
+      ? unownedInputReads(context.input, () => {
+        const globals = new Set<string>();
+        for (const f of context.getAllFiles()) {
+          if (!f.endsWith('.cs')) continue;
+          const text = context.readFile(f) ?? '';
+          if (!text.includes('global using static')) continue;
+          for (const m of text.matchAll(/^\s*global\s+using\s+static\s+([\w.]+)\s*;/gm)) globals.add(m[1]!.split('.').pop()!);
+        }
+        return globals;
+      })
+      : new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
+    for (const owner of context.readCSharpProjectFiles(dir).staticUsings) owners.add(owner);
+    return owners;
+  });
 }
 
 const CSHARP_NAMESPACE_SCOPES = new WeakMap<ResolutionContext, Map<string, { namespaces: string[]; usings: Set<string>; aliases: Map<string, string> }>>();
@@ -9115,23 +9119,21 @@ const CSHARP_PROJECT_USINGS = new WeakMap<ResolutionContext, Map<string, { using
 function csharpNamespaceScope(file: string, context: ResolutionContext): { namespaces: string[]; usings: Set<string>; aliases: Map<string, string> } {
   let memo = CSHARP_NAMESPACE_SCOPES.get(context);
   if (!memo) CSHARP_NAMESPACE_SCOPES.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const text = stripCommentsForRegex(context.readFile(file) ?? '', 'java');
-  const namespaces = [...text.matchAll(/^\s*namespace\s+([\w.]+)/gm)].map((m) => m[1]!);
-  let projectMemo = CSHARP_PROJECT_USINGS.get(context);
-  if (!projectMemo) CSHARP_PROJECT_USINGS.set(context, (projectMemo = new Map()));
-  const project = csharpProjectUsings(path.posix.dirname(file), context, projectMemo);
-  const usings = new Set<string>(project.usings);
-  if (!project.project) for (const u of csharpGlobalUsings('.', context)) usings.add(u);
-  const aliases = new Map<string, string>();
-  for (const m of text.matchAll(/^\s*(?:global\s+)?using\s+(?!static\b)(?:([A-Za-z_]\w*)\s*=\s*)?([\w.]+)\s*;/gm)) {
-    if (m[1]) aliases.set(m[1], m[2]!);
-    else usings.add(m[2]!);
-  }
-  const scope = { namespaces, usings, aliases };
-  memo.set(file, scope);
-  return scope;
+  return readInputMemo(context.input, memo, file, () => {
+    const text = stripCommentsForRegex(context.readFile(file) ?? '', 'java');
+    const namespaces = [...text.matchAll(/^\s*namespace\s+([\w.]+)/gm)].map((m) => m[1]!);
+    let projectMemo = CSHARP_PROJECT_USINGS.get(context);
+    if (!projectMemo) CSHARP_PROJECT_USINGS.set(context, (projectMemo = new Map()));
+    const project = csharpProjectUsings(path.posix.dirname(file), context, projectMemo);
+    const usings = new Set<string>(project.usings);
+    if (!project.project) for (const u of csharpGlobalUsings('.', context)) usings.add(u);
+    const aliases = new Map<string, string>();
+    for (const m of text.matchAll(/^\s*(?:global\s+)?using\s+(?!static\b)(?:([A-Za-z_]\w*)\s*=\s*)?([\w.]+)\s*;/gm)) {
+      if (m[1]) aliases.set(m[1], m[2]!);
+      else usings.add(m[2]!);
+    }
+    return { namespaces, usings, aliases };
+  });
 }
 
 /**
@@ -9142,26 +9144,23 @@ function csharpNamespaceScope(file: string, context: ResolutionContext): { names
  * `project` says whether a `.csproj` sits at `dir` or above it.
  */
 function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<string, { usings: Set<string>; project: boolean }>): { usings: Set<string>; project: boolean } {
-  const key = dir;
-  const hit = memo.get(key);
-  if (hit) return hit;
-  const root = dir === '.' || dir === '' || dir === '/';
-  const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
-  const usings = new Set<string>(parent?.usings ?? []);
-  let project = parent?.project ?? false;
-  const settings = context.readCSharpProjectFiles(dir);
-  if (settings.project && !project) {
-    project = true;
-    for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
-  }
-  for (const u of settings.usings) usings.add(u);
-  // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
-  if (settings.implicitUsings) {
-    for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
-  }
-  const result = { usings, project };
-  memo.set(key, result);
-  return result;
+  return readInputMemo(context.input, memo, dir, () => {
+    const root = dir === '.' || dir === '' || dir === '/';
+    const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
+    const usings = new Set<string>(parent?.usings ?? []);
+    let project = parent?.project ?? false;
+    const settings = context.readCSharpProjectFiles(dir);
+    if (settings.project && !project) {
+      project = true;
+      for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
+    }
+    for (const u of settings.usings) usings.add(u);
+    // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
+    if (settings.implicitUsings) {
+      for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
+    }
+    return { usings, project };
+  });
 }
 
 const CSHARP_GLOBAL_USINGS = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
@@ -9172,14 +9171,16 @@ function csharpGlobalUsings(dir: string, context: ResolutionContext): Set<string
   if (!memo) CSHARP_GLOBAL_USINGS.set(context, (memo = new Map()));
   const hit = memo.get(dir);
   if (hit) return hit;
-  const usings = new Set<string>();
-  const prefix = dir === '.' ? '' : `${dir}/`;
-  for (const f of context.getAllFiles()) {
-    if (!f.endsWith('.cs') || !f.startsWith(prefix) || (context.fileContains && !context.fileContains(f, 'global using'))) continue;
-    for (const m of (context.readFile(f) ?? '').matchAll(/^\s*global\s+using\s+(?!static\b)([\w.]+)\s*;/gm)) usings.add(m[1]!);
-  }
-  memo.set(dir, usings);
-  return usings;
+  return unownedInputReads(context.input, () => {
+    const usings = new Set<string>();
+    const prefix = dir === '.' ? '' : `${dir}/`;
+    for (const f of context.getAllFiles()) {
+      if (!f.endsWith('.cs') || !f.startsWith(prefix) || (context.fileContains && !context.fileContains(f, 'global using'))) continue;
+      for (const m of (context.readFile(f) ?? '').matchAll(/^\s*global\s+using\s+(?!static\b)([\w.]+)\s*;/gm)) usings.add(m[1]!);
+    }
+    memo.set(dir, usings);
+    return usings;
+  });
 }
 
 /** The namespaces `<ImplicitUsings>enable</ImplicitUsings>` imports into every file (Microsoft.NET.Sdk). */
@@ -10537,19 +10538,17 @@ const KOTLIN_ENCLOSING_KINDS: ReadonlySet<string> = new Set([
 function kotlinFileScope(file: string, context: ResolutionContext): { pkg: string; imports: Set<string>; stars: Set<string> } {
   let memo = KOTLIN_FILE_SCOPES.get(context);
   if (!memo) KOTLIN_FILE_SCOPES.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const text = (context.readFile(file) ?? '').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/`/g, '');
-  const pkg = /^\s*package\s+([\w.]+)/m.exec(text)?.[1] ?? '';
-  const imports = new Set<string>();
-  const stars = new Set<string>();
-  for (const m of text.matchAll(/^\s*import\s+([\w.]+?)(\.\*)?(?:\s+as\s+\w+)?\s*;?\s*(?:\/\/.*)?$/gm)) {
-    if (m[2]) stars.add(m[1]!);
-    else imports.add(m[1]!);
-  }
-  const scope = { pkg, imports, stars };
-  memo.set(file, scope);
-  return scope;
+  return readDependencyMemo(context, memo, file, () => {
+    const text = (context.readFile(file) ?? '').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/`/g, '');
+    const pkg = /^\s*package\s+([\w.]+)/m.exec(text)?.[1] ?? '';
+    const imports = new Set<string>();
+    const stars = new Set<string>();
+    for (const m of text.matchAll(/^\s*import\s+([\w.]+?)(\.\*)?(?:\s+as\s+\w+)?\s*;?\s*(?:\/\/.*)?$/gm)) {
+      if (m[2]) stars.add(m[1]!);
+      else imports.add(m[1]!);
+    }
+    return { pkg, imports, stars };
+  });
 }
 
 /**
@@ -10912,6 +10911,7 @@ const PHP_FILE_SCOPES = new WeakMap<ResolutionContext, Map<string, { namespace: 
 
 /** A PHP file's `namespace` and its `use A\B\C [as D];` imports, alias → fully qualified name. */
 function phpFileScope(file: string, context: ResolutionContext): { namespace: string; uses: Map<string, string> } {
+  context.observeDependency?.('source', file);
   let memo = PHP_FILE_SCOPES.get(context);
   if (!memo) PHP_FILE_SCOPES.set(context, (memo = new Map()));
   const hit = memo.get(file);
@@ -10953,6 +10953,7 @@ function phpTypeQn(name: string, file: string, context: ResolutionContext): stri
 
 /** The qualified names of the traits a PHP class or trait uses, then those it extends: the order PHP finds a method in. */
 function phpSupertypeQns(decl: Node, context: ResolutionContext): string[] {
+  context.observeDependency?.('source', decl.filePath);
   let memo = PHP_SUPERS.get(context);
   if (!memo) {
     memo = new Map();
@@ -11118,18 +11119,14 @@ function phpTypeMethod(qn: string, name: string, context: ResolutionContext): { 
   let memo = PHP_TYPE_METHODS.get(context);
   if (!memo) PHP_TYPE_METHODS.set(context, (memo = new Map()));
   const key = `${qn}\0${name}`;
-  if (memo.has(key)) return memo.get(key);
-  const decls = context.getNodesByQualifiedName(qn).filter((n) => n.language === 'php' && PHP_TYPE_KINDS.has(n.kind));
-  let found: { method: Node | null } | undefined = decls.length > 0 ? { method: null } : undefined;
-  for (const decl of decls) {
-    const method = findOwnMethod(fileMethodsNamed(decl.filePath, name, context), decl, name) ?? phpAncestorMethod(decl, name, context);
-    if (method) {
-      found = { method };
-      break;
+  return readDependencyMemo(context, memo, key, () => {
+    const decls = context.getNodesByQualifiedName(qn).filter((n) => n.language === 'php' && PHP_TYPE_KINDS.has(n.kind));
+    for (const decl of decls) {
+      const method = findOwnMethod(fileMethodsNamed(decl.filePath, name, context), decl, name) ?? phpAncestorMethod(decl, name, context);
+      if (method) return { method };
     }
-  }
-  memo.set(key, found);
-  return found;
+    return decls.length > 0 ? { method: null } : undefined;
+  });
 }
 
 const PHP_TYPE_METHODS = new WeakMap<ResolutionContext, Map<string, { method: Node | null } | undefined>>();
@@ -23871,19 +23868,16 @@ export function tsImportedTypeFile(written: string, ref: UnresolvedRef, context:
     TS_IMPORTED_TYPE_FILES.set(context, memo);
   }
   const key = ref.filePath + '\0' + name;
-  let file = memo.get(key);
-  if (file === undefined) {
-    file = null;
+  const file = readDependencyMemo(context, memo, key, () => {
     const binding = name.split('.')[0]!;
-    if (context.getImportMappings?.(ref.filePath, ref.language)?.some((i) => i.localName === binding)) {
-      const imported = context.resolveImport?.({ ...ref, referenceName: name, referenceKind: 'references' });
-      const node = imported ? context.getNodeById?.(imported.targetNodeId) : undefined;
-      // A type the blocks declaring one module merge (vscode's proposed API files add
-      // members to `vscode.d.ts`'s interfaces) has no one file that holds every member.
-      if (node && node.kind !== 'file' && node.filePath !== ref.filePath && !isMergedAmbientDeclaration(node, context)) file = node.filePath;
-    }
-    memo.set(key, file);
-  }
+    if (!context.getImportMappings?.(ref.filePath, ref.language)?.some((i) => i.localName === binding)) return null;
+    const imported = context.resolveImport?.({ ...ref, referenceName: name, referenceKind: 'references' });
+    const node = imported ? context.getNodeById?.(imported.targetNodeId) : undefined;
+    // A type the blocks declaring one module merge (vscode's proposed API files add
+    // members to `vscode.d.ts`'s interfaces) has no one file that holds every member.
+    return node && node.kind !== 'file' && node.filePath !== ref.filePath && !isMergedAmbientDeclaration(node, context)
+      ? node.filePath : null;
+  });
   return file ?? undefined;
 }
 
@@ -25890,6 +25884,7 @@ const FILE_METHODS = new WeakMap<ResolutionContext, Map<string, Map<string, Node
  * exact one).
  */
 function fileMethodsNamed(file: string, name: string, context: ResolutionContext): Node[] {
+  context.observeDependency?.('graph-file', file);
   let files = FILE_METHODS.get(context);
   if (!files) FILE_METHODS.set(context, (files = new Map()));
   let methods = files.get(file);

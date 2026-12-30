@@ -53,8 +53,12 @@ import { isTestPath } from '../search/query-utils';
 import { HOLE, readStringAt } from './frameworks/expo-router';
 import { enclosingFn, enclosingValue, makeLineAt } from './synth-utils';
 import { sameLanguageFamily } from './name-matcher';
+import { SynthesisReads } from './synthesis-reads';
+import type { DerivedRead } from '../shared/resolution-dependencies';
 
 const JS_FILE = /\.(?:[cm]?[jt]sx?)$/;
+export const TIER_PASS = 'tierEdges';
+export const TIER_FILE_BOUNDARY = 'callback-tier-files';
 
 /** Events with more handlers or dispatchers than this are too generic to pair without type information. */
 const EVENT_FANOUT_CAP = 6;
@@ -345,6 +349,7 @@ function importedFacts(
     target = JS_FILE.test(resolved) ? readFacts(ctx, resolved) : null;
     cache.set(resolved, target);
   }
+  if (JS_FILE.test(resolved)) ctx.observeDependency?.('source', resolved, !target);
   return target ? { facts: target, exportedName: im.exportedName, isDefault: im.isDefault } : null;
 }
 
@@ -376,14 +381,16 @@ const MEMBER_CLIENT_CALL = new RegExp(
   'g'
 );
 
+type TierEndpoint = Pick<Node, 'id' | 'filePath' | 'startLine'>;
+
 interface HttpRoute {
-  node: Node;
+  node: TierEndpoint & Pick<Node, 'language'>;
   method: string;
   segs: string[];
 }
 
 interface HttpSite {
-  fn: Node;
+  fn: TierEndpoint;
   file: string;
   line: number;
   column: number;
@@ -397,17 +404,19 @@ interface HttpSite {
 }
 
 function httpRoutes(ctx: ResolutionContext): HttpRoute[] {
-  const out: HttpRoute[] = [];
-  for (const node of ctx.getNodesByKind('route')) {
-    const space = node.name.indexOf(' ');
-    if (space <= 0) continue;
-    const method = node.name.slice(0, space).toUpperCase();
-    if (!HTTP_VERBS.has(method)) continue;
-    const path = node.name.slice(space + 1).trim();
-    if (!path.startsWith('/')) continue;
-    out.push({ node, method, segs: path.split('/').filter((s) => s.length > 0) });
-  }
-  return out;
+  return ctx.getNodesByKind('route').flatMap(node => {
+    const route = tierHttpRoute(node);
+    return route ? [route] : [];
+  });
+}
+
+function tierHttpRoute(node: Node): HttpRoute | undefined {
+  const space = node.name.indexOf(' ');
+  if (node.kind !== 'route' || space <= 0) return undefined;
+  const method = node.name.slice(0, space).toUpperCase();
+  const path = node.name.slice(space + 1).trim();
+  if (!HTTP_VERBS.has(method) || !path.startsWith('/')) return undefined;
+  return { node, method, segs: path.split('/').filter((segment) => segment.length > 0) };
 }
 
 const PARAM_SEG = /^(?::|\{|\[|<|\*)|\?$/;
@@ -634,7 +643,7 @@ const QUEUE_PROCESS = new RegExp(CHAIN_START + /((?:this\s*\.\s*)?[A-Za-z_$][\w$
 const HANDLER_ARG = /^(?:(?:async\s+)?([A-Za-z_$][\w$.]*)\s*(?:[,)]|$)|(?:async\s*)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>))/;
 
 interface QueueProducer {
-  fn: Node;
+  fn: TierEndpoint;
   file: string;
   line: number;
   column: number;
@@ -644,7 +653,7 @@ interface QueueProducer {
 }
 
 interface QueueConsumer {
-  node: Node;
+  node: TierEndpoint;
   file: string;
   line: number;
   queue: string | null;
@@ -826,7 +835,7 @@ const GENERIC_EVENT =
   /^(?:error|connect|connect_error|connect_failed|connection|disconnect|disconnecting|reconnect|reconnect_attempt|reconnecting|reconnect_error|reconnect_failed|close|open|end|data|ready|drain|finish|pipe|unpipe|listening|timeout|ping|pong|upgrade|newListener|removeListener)$/;
 
 interface Dispatch {
-  fn: Node;
+  fn: TierEndpoint;
   file: string;
   line: number;
   column: number;
@@ -837,7 +846,7 @@ interface Dispatch {
 }
 
 interface Handler {
-  node: Node;
+  node: TierEndpoint;
   file: string;
   line: number;
   /** An event name, or an `@OnEvent` glob. */
@@ -903,7 +912,12 @@ function escapeRe(s: string): string {
 function pairEvents(dispatches: readonly Dispatch[], handlers: readonly Handler[], edges: Edge[], seen: Set<string>): void {
   // Fan-out is judged per event name on each side, as the emitter pass does.
   const dispatchesByEvent = new Map<string, Dispatch[]>();
-  for (const d of dispatches) dispatchesByEvent.set(`${d.shape}:${d.event}`, [...(dispatchesByEvent.get(`${d.shape}:${d.event}`) ?? []), d]);
+  for (const d of dispatches) {
+    const key = `${d.shape}:${d.event}`;
+    const group = dispatchesByEvent.get(key);
+    if (group) group.push(d);
+    else dispatchesByEvent.set(key, [d]);
+  }
   for (const [, group] of dispatchesByEvent) {
     if (group.length > EVENT_FANOUT_CAP) continue;
     for (const d of group) {
@@ -988,8 +1002,12 @@ const PEST_HELPERS = /Pest\\Laravel/;
 const PEST_REQUEST = new RegExp(String.raw`(?<![\w$>:\\])(${TEST_VERBS})(Json)?\s*\(`, 'g');
 const TEST_REQUEST_GATE = /[mM]ockMvc|[wW]ebTestClient\b|[rR]estTemplate\b|\bRestAssured\b|\.\s*when\s*\(\s*\)|\$this\s*->|Pest\\Laravel/;
 
+export function isTestRequestFile(filePath: string): boolean {
+  return TEST_REQUEST_FILE.test(filePath) && isTestPath(filePath);
+}
+
 export function hasTestRequestPattern(filePath: string, content: string): boolean {
-  return TEST_REQUEST_FILE.test(filePath) && isTestPath(filePath) && TEST_REQUEST_GATE.test(content);
+  return isTestRequestFile(filePath) && TEST_REQUEST_GATE.test(content);
 }
 
 interface TestSite {
@@ -1233,7 +1251,7 @@ export async function testRequestEdges(ctx: ResolutionContext, onYield: MaybeYie
   const helpers = new Map<string, boolean>();
   let scanned = 0;
   for (const file of ctx.getAllFiles()) {
-    if (!TEST_REQUEST_FILE.test(file) || !isTestPath(file)) continue;
+    if (!isTestRequestFile(file)) continue;
     if ((++scanned & 63) === 0) await onYield();
     collectTestRequests(ctx, file, sites, helpers);
   }
@@ -1318,32 +1336,177 @@ export async function crossTierEdges(ctx: ResolutionContext, onYield: MaybeYield
 
   const edges: Edge[] = [];
   const seen = new Set<string>();
-  for (const site of httpSites) {
-    const route = matchHttp(site, routes);
-    if (!route || route.node.id === site.fn.id) continue;
-    const key = `${site.fn.id}>${route.node.id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    edges.push({
-      source: site.fn.id,
-      target: route.node.id,
-      kind: 'calls',
-      line: site.line,
-      column: site.column,
-      provenance: 'heuristic',
-      metadata: {
-        synthesizedBy: 'http-client',
-        channel: 'http',
-        callee: site.callee,
-        tier: TIER_CLIENT_TO_SERVER,
-        method: site.method,
-        href: site.display,
-        registeredAt: `${route.node.filePath}:${route.node.startLine}`,
-      },
-    });
-  }
+  for (const site of httpSites) appendHttpEdge(site, routes, edges, seen);
   await onYield();
   pairQueue(producers, consumers, edges, seen);
   pairEvents(dispatches, handlers, edges, seen);
   return edges;
+}
+
+function appendHttpEdge(site: HttpSite, routes: readonly HttpRoute[], edges: Edge[], seen: Set<string>): void {
+  const route = matchHttp(site, routes);
+  if (!route || route.node.id === site.fn.id) return;
+  const key = `${site.fn.id}>${route.node.id}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  edges.push({
+    source: site.fn.id,
+    target: route.node.id,
+    kind: 'calls',
+    line: site.line,
+    column: site.column,
+    provenance: 'heuristic',
+    metadata: {
+      synthesizedBy: 'http-client',
+      channel: 'http',
+      callee: site.callee,
+      tier: TIER_CLIENT_TO_SERVER,
+      method: site.method,
+      href: site.display,
+      registeredAt: `${route.node.filePath}:${route.node.startLine}`,
+    },
+  });
+}
+
+type TierValue =
+  | { kind: 'http'; site: HttpSite }
+  | { kind: 'route'; site: HttpRoute }
+  | { kind: 'queue'; site: QueueProducer }
+  | { kind: 'consumer'; site: QueueConsumer }
+  | { kind: 'event'; site: Dispatch }
+  | { kind: 'handler'; site: Handler };
+export type TierFact = TierValue & { file: string; ordinal: number };
+export interface TierFileFacts {
+  reads: DerivedRead[];
+  facts: TierFact[];
+}
+
+function tierEndpoint(node: TierEndpoint): TierEndpoint {
+  return { id: node.id, filePath: node.filePath, startLine: node.startLine };
+}
+
+/** Extract the original collector's ordered input without requiring any peers. */
+export function tierFileCollector(rawContext: ResolutionContext) {
+  const reads = new SynthesisReads(TIER_FILE_BOUNDARY, TIER_PASS);
+  const ctx = reads.context(rawContext);
+  const cache = new Map<string, FileFacts | null>();
+  return (file: string, routeNodes: readonly Node[], collectCalls: boolean): TierFileFacts => {
+    const facts: TierFact[] = [];
+    for (const node of routeNodes) {
+      const site = tierHttpRoute(node);
+      if (site) facts.push({
+        file, ordinal: facts.length, kind: 'route',
+        site: { ...site, node: { ...tierEndpoint(site.node), language: site.node.language } },
+      });
+    }
+    if (!collectCalls || !JS_FILE.test(file) || isTestPath(file) || isGeneratedFile(file) || rawContext.isIndexedFile?.(file) === false) {
+      return { facts, reads: [] };
+    }
+    const content = rawContext.readFile(file);
+    if (!content || !hasCrossTierPattern(content)) return { facts, reads: [] };
+    reads.inPartition(file, () => {
+      reads.read('source', file);
+      reads.read('graph-file', file);
+      let source = cache.get(file);
+      if (source === undefined) {
+        source = readFacts(ctx, file);
+        cache.set(file, source);
+      }
+      if (!source) return;
+      const http: HttpSite[] = [];
+      const producers: QueueProducer[] = [];
+      const consumers: QueueConsumer[] = [];
+      const dispatches: Dispatch[] = [];
+      const handlers: Handler[] = [];
+      if (HTTP_GATE.test(content)) collectHttpSites(ctx, source, http, cache);
+      if (QUEUE_GATE.test(content)) collectQueue(ctx, source, producers, consumers, cache);
+      if (EVENT_GATE.test(content)) collectEvents(ctx, source, dispatches, handlers, cache);
+      for (const [ordinal, site] of http.entries()) facts.push({ kind: 'http', file, ordinal, site: { ...site, fn: tierEndpoint(site.fn) } });
+      for (const [ordinal, site] of producers.entries()) facts.push({ kind: 'queue', file, ordinal, site: { ...site, fn: tierEndpoint(site.fn) } });
+      for (const [ordinal, site] of consumers.entries()) facts.push({ kind: 'consumer', file, ordinal, site: { ...site, node: tierEndpoint(site.node) } });
+      for (const [ordinal, site] of dispatches.entries()) facts.push({ kind: 'event', file, ordinal, site: { ...site, fn: tierEndpoint(site.fn) } });
+      for (const [ordinal, site] of handlers.entries()) facts.push({ kind: 'handler', file, ordinal, site: { ...site, node: tierEndpoint(site.node) } });
+    });
+    return { facts, reads: reads.reads(file) };
+  };
+}
+
+export function tierGroup(fact: TierFact): string | undefined {
+  switch (fact.kind) {
+    case 'http': return JSON.stringify(['http', fact.site.method, fact.site.suffix, fact.site.segs]);
+    case 'queue': return JSON.stringify(['queue', fact.site.queue, fact.site.job]);
+    case 'event': return JSON.stringify(['event', fact.site.shape, fact.site.event]);
+    default: return undefined;
+  }
+}
+
+type HttpAnchor = readonly [suffix: boolean, length: number | null, position: number, literal: string];
+
+export function tierHttpAnchors(fact: Extract<TierFact, { kind: 'http' | 'route' }>): HttpAnchor[] {
+  const segments = fact.site.segs;
+  if (fact.kind === 'http') {
+    const { suffix } = fact.site;
+    if (suffix && segments.length < 2) return [];
+    if (!segments.length) return [[false, 0, 0, '']];
+    return segments.flatMap((literal, position): HttpAnchor[] => suffix
+      ? [[true, segments.length, position, literal]]
+      : [[false, segments.length, position, literal], [false, null, position, literal]]);
+  }
+  if (!segments.length) return [[false, 0, 0, '']];
+  // Score each possible window against a literal it spells at a fixed
+  // position. A catch-all in a discarded prefix does not constrain the tail.
+  const anchors: HttpAnchor[] = [];
+  function add(suffix: boolean, start: number): void {
+    const catchAll = segments.findIndex((segment, index) => index >= start && CATCH_ALL.test(segment));
+    if (catchAll !== -1 && catchAll !== segments.length - 1) return;
+    let literal = (catchAll === -1 ? segments.length : catchAll) - 1;
+    while (literal >= start && PARAM_SEG.test(segments[literal]!)) literal--;
+    if (literal < start) return;
+    const length = suffix || catchAll === -1 ? segments.length - start : null;
+    anchors.push([suffix, length, literal - start, segments[literal]!]);
+  }
+  add(false, 0);
+  for (let start = 0; start <= 2 && segments.length - start >= 2; start++) add(true, start);
+  return anchors;
+}
+
+export function tierCanPair(producer: TierFact, consumer: TierFact): boolean {
+  if (producer.kind === 'http' && consumer.kind === 'route') return matchHttp(producer.site, [consumer.site]) !== null;
+  if (producer.kind === 'queue' && consumer.kind === 'consumer') {
+    const p = producer.site;
+    const c = consumer.site;
+    return (p.queue === null || c.queue === null || c.queue === p.queue) &&
+      (c.job === null ? p.queue !== null && c.queue === p.queue : c.job === p.job);
+  }
+  if (producer.kind === 'event' && consumer.kind === 'handler') {
+    const d = producer.site;
+    const h = consumer.site;
+    return d.shape === h.kind && (d.shape === 'bus'
+      ? eventMatches(h.pattern, d.event) : d.side !== h.side && d.event === h.pattern);
+  }
+  return false;
+}
+
+export function evaluateTierGroup(
+  sources: readonly TierFact[], targets: readonly TierFact[],
+): Array<{ edge: Edge; rank: TierFact; ordinal: number; priority: number }> {
+  const seen = new Set<string>();
+  const output: Array<{ edge: Edge; rank: TierFact; ordinal: number; priority: number }> = [];
+  const first = sources[0];
+  if (!first) return output;
+  if (first.kind === 'event') {
+    const edges: Edge[] = [];
+    pairEvents(sources.flatMap(fact => fact.kind === 'event' ? [fact.site] : []),
+      targets.flatMap(fact => fact.kind === 'handler' ? [fact.site] : []), edges, seen);
+    return edges.map((edge, ordinal) => ({ edge, rank: first, ordinal, priority: 2 }));
+  }
+  const routes = targets.flatMap(fact => fact.kind === 'route' ? [fact.site] : []);
+  const consumers = targets.flatMap(fact => fact.kind === 'consumer' ? [fact.site] : []);
+  for (const rank of sources) {
+    const edges: Edge[] = [];
+    if (rank.kind === 'http') appendHttpEdge(rank.site, routes, edges, seen);
+    else if (rank.kind === 'queue') pairQueue([rank.site], consumers, edges, seen);
+    for (const [ordinal, edge] of edges.entries()) output.push({ edge, rank, ordinal, priority: rank.kind === 'http' ? 0 : 1 });
+  }
+  return output;
 }

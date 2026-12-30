@@ -1,10 +1,10 @@
 import { pathToFileURL } from 'node:url';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { installReplayLogicalOrder, openPublishedReplayLogicalOrder } from './replay-logical-order';
+import { OVERLAY_BASE_EDGE_ORDER, OVERLAY_EDGE_ORDINAL, OVERLAY_POST_EXTRACT_NODES,
+  SHARED_DIFFERENCES_KEY, SHARED_HAS_DELTA_KEY } from './replay-storage-names';
 
-export const SHARED_DIFFERENCES_KEY = 'shared_differences';
-export const SHARED_HAS_DELTA_KEY = 'shared_has_delta';
-export const OVERLAY_EDGE_ORDINAL = 'overlay_edge_ordinal';
-export const OVERLAY_BASE_EDGE_ORDER = 'overlay_base_edge_order';
+export { OVERLAY_BASE_EDGE_ORDER, OVERLAY_EDGE_ORDINAL, SHARED_DIFFERENCES_KEY, SHARED_HAS_DELTA_KEY } from './replay-storage-names';
 
 export function overlayBaseEdgeOrder(db: SqliteDatabase, schema: 'main' | 'prior_overlay') {
   const present = db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`)
@@ -37,6 +37,15 @@ export function attachImmutableBase(db: SqliteDatabase, basePath: string): void 
   db.prepare('ATTACH DATABASE ? AS base').run(url.href);
 }
 
+/** A post-extract rename shadows the base node payload and preserves incident graph rows. */
+export function overlayNodeMasks(db: SqliteDatabase, schema: 'main' | 'prior_overlay'): string {
+  const hasDerived = db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`)
+    .get(OVERLAY_POST_EXTRACT_NODES);
+  return hasDerived
+    ? `(SELECT node_id FROM ${schema}.mask_node UNION SELECT node_id FROM ${schema}.${OVERLAY_POST_EXTRACT_NODES})`
+    : `${schema}.mask_node`;
+}
+
 export function verifyOverlayReferences(db: SqliteDatabase): void {
   // SQLite's physical foreign keys cannot see a node in a different database.
   const visible = (expr: string) => `(EXISTS (SELECT 1 FROM main.nodes WHERE id = ${expr}) OR
@@ -55,11 +64,12 @@ export function verifyOverlayReferences(db: SqliteDatabase): void {
   if (broken) throw new Error('An overlay row refers to a hidden or missing input');
 
   // Start at an overlay key so validation costs only indexed base probes.
+  const nodeMasks = overlayNodeMasks(db, 'main');
   const duplicate = db.prepare(`
     SELECT 1 FROM main.files f WHERE EXISTS (SELECT 1 FROM base.files b WHERE b.path = f.path)
       AND NOT EXISTS (SELECT 1 FROM main.mask_path WHERE path = f.path)
     UNION ALL SELECT 1 FROM main.nodes n WHERE EXISTS (SELECT 1 FROM base.nodes b WHERE b.id = n.id)
-      AND NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = n.id)
+      AND NOT EXISTS (SELECT 1 FROM ${nodeMasks} WHERE node_id = n.id)
     UNION ALL SELECT 1 FROM main.edges e WHERE EXISTS (
       SELECT 1 FROM base.edges b WHERE b.source = e.source AND b.target = e.target AND b.kind = e.kind
         AND ifnull(b.line, -1) = ifnull(e.line, -1) AND ifnull(b.col, -1) = ifnull(e.col, -1)
@@ -76,11 +86,14 @@ export function verifyOverlayReferences(db: SqliteDatabase): void {
 
 export function attachBase(db: SqliteDatabase, basePath: string): number | null {
   attachImmutableBase(db, basePath);
+  const order = openPublishedReplayLogicalOrder(db);
   const value = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(SHARED_DIFFERENCES_KEY)?.value;
   const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
   const differences = Number.isSafeInteger(count) ? count : null;
   const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(SHARED_HAS_DELTA_KEY);
-  if (differences === 0 && !hasDelta) {
+  const nodeMasks = overlayNodeMasks(db, 'main');
+  db.exec(`CREATE TEMP VIEW shared_node_masks AS SELECT node_id FROM ${nodeMasks}`);
+  if (differences === 0 && !hasDelta && !order.referenceOrdinal) {
     // Avoid compound views for the zero-delta case. A join on a compound
     // view can otherwise materialize a whole shard instead of seeking it.
     db.exec(`
@@ -94,19 +107,20 @@ export function attachBase(db: SqliteDatabase, basePath: string): number | null 
     `);
     return differences;
   }
-  const ordered = db.prepare('SELECT 1 FROM main.sqlite_schema WHERE type = ? AND name = ?').get('table', OVERLAY_EDGE_ORDINAL);
+  const ordered = !order.edgePosition &&
+    db.prepare('SELECT 1 FROM main.sqlite_schema WHERE type = ? AND name = ?').get('table', OVERLAY_EDGE_ORDINAL);
   const overlayEdges = ordered
     ? `SELECT coalesce(o.visible_id, m.id) AS id, m.source, m.target, m.kind, m.metadata, m.line, m.col, m.provenance
        FROM main.edges m LEFT JOIN main.${OVERLAY_EDGE_ORDINAL} o ON o.edge_id = m.id`
     : 'SELECT * FROM main.edges';
-  const baseEdgeId = overlayBaseEdgeOrder(db, 'main').visibleId('e.id');
+  const baseEdgeId = order.edgePosition ? '-e.id' : overlayBaseEdgeOrder(db, 'main').visibleId('e.id');
   db.exec(`
     CREATE TEMP VIEW files AS
       SELECT * FROM main.files UNION ALL
       SELECT f.* FROM base.files f WHERE NOT EXISTS (SELECT 1 FROM main.mask_path m WHERE m.path = f.path);
     CREATE TEMP VIEW nodes AS
       SELECT m.rowid AS rowid, m.* FROM main.nodes m UNION ALL
-      SELECT -n.rowid AS rowid, n.* FROM base.nodes n WHERE NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = n.id);
+      SELECT -n.rowid AS rowid, n.* FROM base.nodes n WHERE NOT EXISTS (SELECT 1 FROM shared_node_masks m WHERE m.node_id = n.id);
     CREATE TEMP VIEW edges AS
       ${overlayEdges} UNION ALL
       SELECT ${baseEdgeId} AS id, e.source, e.target, e.kind, e.metadata, e.line, e.col, e.provenance FROM base.edges e
@@ -130,5 +144,6 @@ export function attachBase(db: SqliteDatabase, basePath: string): number | null 
       SELECT * FROM main.name_segment_vocab UNION
       SELECT * FROM base.name_segment_vocab;
   `);
+  installReplayLogicalOrder(db, order);
   return differences;
 }

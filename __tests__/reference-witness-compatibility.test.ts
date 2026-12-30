@@ -347,6 +347,26 @@ it.runIf(typeof rawJSON === 'function').each(['plain first', 'raw first'])(
   },
 );
 
+it('records bare import manifest reads through an independently observed context', () => {
+  fs.mkdirSync(path.join(root, 'app'));
+  fs.writeFileSync(path.join(root, 'app/package.json'), '{"dependencies":{"example-helpers":"^1.0.0"}}');
+  const baseContext = new ReferenceResolver(root, new QueryBuilder(base)).getResolutionContext();
+  const dependencies = new ResolutionDependencyCapture(base);
+  const observed = observeResolutionContext(baseContext, dependencies);
+
+  dependencies.begin(1, ref.fromNodeId);
+  expect(observed.isOutOfRepoImport?.('example-helpers', 'app/reader.ts', 'typescript', observed)).toBe(true);
+  dependencies.end(true);
+  dependencies.begin(2, ref.fromNodeId);
+  expect(observed.isOutOfRepoImport?.('example-helpers', 'app/reader.ts', 'typescript')).toBe(true);
+  dependencies.end(true);
+  dependencies.flush();
+
+  expect(base.prepare(`SELECT producer FROM resolution_dependency_posting
+    WHERE kind = 'source' AND key = 'app/package.json' ORDER BY producer`).all())
+    .toEqual([{ producer: 1 }, { producer: 2 }]);
+});
+
 it('scans ambient declarations once while preserving each occurrence’s dependencies', () => {
   const declaration = 'types.d.ts';
   fs.writeFileSync(path.join(root, declaration), `declare module 'example' {\n  export const item: number;\n}\n`);
@@ -372,11 +392,11 @@ it('scans ambient declarations once while preserving each occurrence’s depende
   dependencies.flush();
 
   expect(base.prepare(`SELECT producer, kind, key, empty FROM resolution_dependency_posting
-    WHERE kind IN ('source-order', 'source') ORDER BY producer, kind`).all()).toEqual([
+    WHERE kind IN ('ambient', 'source-order', 'source') ORDER BY producer, kind`).all()).toEqual([
+    { producer: 1, kind: 'ambient', key: 'declaration-files', empty: 0 },
     { producer: 1, kind: 'source', key: declaration, empty: 0 },
-    { producer: 1, kind: 'source-order', key: '', empty: 0 },
+    { producer: 2, kind: 'ambient', key: 'declaration-files', empty: 0 },
     { producer: 2, kind: 'source', key: declaration, empty: 0 },
-    { producer: 2, kind: 'source-order', key: '', empty: 0 },
   ]);
   expect(base.prepare('SELECT count(*) AS n FROM reference_witness').get()?.n).toBe(0);
   expect(scans).toBe(1);
@@ -391,7 +411,7 @@ it('scans ambient declarations once while preserving each occurrence’s depende
   expect(scans).toBe(2);
 });
 
-it.each(['exact', 'class-expression'] as const)(
+it.each(['exact', 'class-expression', 'manual-mocks'] as const)(
   'replays ambient declaration dependencies on a cache hit in the %s resolver',
   async mode => {
     const checkout = path.join(root, 'checkout');
@@ -406,6 +426,12 @@ it.each(['exact', 'class-expression'] as const)(
       'export function second() { return ping(); }',
     ].join('\n'));
     write('unrelated.ts', 'export const independent = 0;\n');
+    if (mode === 'manual-mocks') {
+      fs.mkdirSync(path.join(checkout, '__mocks__'));
+      const mock = '__mocks__/example.ts';
+      write(mock, 'export function ping() { return -1; }\n');
+      sources.push(mock);
+    }
     const graph = await CodeGraph.init(checkout);
     try { expect((await graph.indexAll({ captureRawFacts: true })).success).toBe(true); }
     finally { graph.close(); }
@@ -423,7 +449,7 @@ it.each(['exact', 'class-expression'] as const)(
       const producer = (at: UnresolvedRef) => at.rowId;
       resolver.referenceDependencies = { capture, producer, exact: () => mode === 'exact',
         outcomes: new ReplayDependencyOutcomes(db, producer, () => false) };
-      if (mode === 'class-expression') resolver.referenceWitnesses = new ReferenceWitnesses(db, 'capture');
+      if (mode !== 'exact') resolver.referenceWitnesses = new ReferenceWitnesses(db, 'capture');
       const result: ResolutionResult = await resolver['resolveBatchYielding'](refs, () => undefined);
       const declarations = db.prepare(`SELECT id FROM nodes
         WHERE file_path = 'types.d.ts' AND kind = 'function' AND name = 'ping'`).all();
@@ -457,11 +483,13 @@ it.each(['exact', 'class-expression'] as const)(
       seedReplay(sql, sources, new Set([unrelated]), new Set(), work, new ReplayGroupAdmission(work));
       const selection = seekChangedReferenceDependencies(sql, [unrelated], false);
       expect(selection).toMatchObject({ existingFiles: true, changedOccurrences: 0, producers: [] });
-      expect(sql.prepare(`SELECT producer, kind, key, empty FROM base.resolution_dependency_posting
-        WHERE (kind = 'source' AND key = 'types.d.ts') OR kind = 'source-order' ORDER BY producer, kind`).all())
+      expect(sql.prepare(`SELECT producer, kind, key, CASE WHEN kind = 'source' THEN empty END AS empty
+        FROM base.resolution_dependency_posting
+        WHERE (kind = 'source' AND key = 'types.d.ts') OR (kind = 'ambient' AND key = 'declaration-files')
+          OR kind = 'source-order' ORDER BY producer, kind`).all())
         .toEqual(sql.prepare(`SELECT id AS producer, 'source' AS kind, 'types.d.ts' AS key, 0 AS empty
           FROM base.raw_unresolved_refs WHERE reference_kind = 'calls' AND reference_name = 'ping'
-          UNION ALL SELECT id, 'source-order', '', 0
+          UNION ALL SELECT id, 'ambient', 'declaration-files', NULL
           FROM base.raw_unresolved_refs WHERE reference_kind = 'calls' AND reference_name = 'ping' ORDER BY producer, kind`).all());
     } finally { selectionDb.close(); }
   },

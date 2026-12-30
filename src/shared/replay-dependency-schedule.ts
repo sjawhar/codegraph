@@ -1,16 +1,18 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { OVERLAY_BASE_EDGE_ORDER, OVERLAY_EDGE_ORDINAL } from './attachment';
+import { readReactReferenceOrder, type ReactOrderedReference } from '../resolution/frameworks/react-table-order';
+import { DEPENDENCY_BATCHES, DEPENDENCY_COVERAGE, DEPENDENCY_FILES, DEPENDENCY_SCHEDULE,
+  readBaseSynthesisEdgeSpan, synthesisSpanKey } from './replay-base-schedule';
+import { OVERLAY_BASE_EDGE_ORDER, OVERLAY_EDGE_ORDINAL } from './replay-storage-names';
 import { columns, PREREQUISITE_REFERENCES } from './replay-facts';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
-import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
+import { FRAMEWORK_REFERENCE_ORDER_POSTING, isFrameworkReferenceCoordinate } from './replay-reference-order';
+import { DEPENDENCY_POSTINGS, seekDerivedReadsByPartition } from './resolution-dependencies';
 import { DEFERRED_PRODUCERS } from './resolution-producers';
-import { readSynthesisEdgeSpan, SYNTHESIS_EDGE_SPAN, type SynthesisEdgeSpan } from './synthesis-edge-span';
+import { readSynthesisEdgeSpan, SYNTHESIS_EDGE_SPAN } from './synthesis-edge-span';
 
-export const DEPENDENCY_SCHEDULE = 'resolution_dependency_schedule';
-export const DEPENDENCY_BATCHES = 'resolution_dependency_batches';
-export const DEPENDENCY_FILES = 'resolution_dependency_files';
-export const DEPENDENCY_COVERAGE = 'resolution_dependency_schedule_coverage';
+export { DEPENDENCY_BATCHES, DEPENDENCY_COVERAGE, DEPENDENCY_FILES, DEPENDENCY_SCHEDULE,
+  readBaseDependencySchedule, readBaseSynthesisEdgeSpan } from './replay-base-schedule';
 export const DEPENDENCY_BATCH_DELTA = 'resolution_dependency_batch_delta';
 
 export const DEPENDENCY_OVERLAY_EXTRACTION = ['raw_files', 'raw_nodes', 'raw_unresolved_refs', EXTRACTION_RECEIPT] as const;
@@ -25,45 +27,21 @@ export function dependencySourceOrder(paths: readonly string[]): string {
   return createHash('sha256').update(JSON.stringify(paths)).digest('hex');
 }
 
-export function readBaseDependencySchedule(db: SqliteDatabase) {
-  if (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = ?`).get(DEPENDENCY_SCHEDULE)) return undefined;
-  const schedules = db.prepare(`SELECT * FROM base.${DEPENDENCY_SCHEDULE} LIMIT 2`).all();
-  const row = schedules[0];
-  if (schedules.length !== 1 || !row || (row.version !== 1 && row.version !== 2) ||
-      !Number.isSafeInteger(row.population) || row.population < 0 ||
-      row.prerequisite_visibility !== undefined && row.prerequisite_visibility !== 0 && row.prerequisite_visibility !== 1) {
-    return undefined;
-  }
-  return { version: row.version, population: row.population as number, visibility: row.prerequisite_visibility === 1 };
-}
-
-const synthesisSpanKey = ({ after, through }: SynthesisEdgeSpan) => JSON.stringify([after, through]);
-
 /** Seal the span once, after raw and reference ownership are both known. */
 export function sealBaseSynthesisEdgeSpan(db: SqliteDatabase): void {
   const span = readSynthesisEdgeSpan(db, 'main', 0);
   if (!span || !db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(DEPENDENCY_SCHEDULE)) return;
-  if (db.prepare(`SELECT 1 FROM main.raw_edge_other_final f
-    WHERE (f.id <= ? OR f.id > ?) AND NOT EXISTS (
-      SELECT 1 FROM main.resolution_edge_admission a INDEXED BY resolution_admission_edge
-      WHERE a.edge_id = f.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted') LIMIT 1`)
+  if (db.prepare(`SELECT 1 FROM main.raw_edge_other_final f JOIN main.edges e ON e.id = f.id
+    WHERE (f.id <= ? OR f.id > ?)
+      AND NOT coalesce(e.kind = 'calls' AND json_type(e.metadata, '$.parameterFlow') = 'text', 0)
+      AND NOT EXISTS (
+        SELECT 1 FROM main.resolution_edge_admission a INDEXED BY resolution_admission_edge
+        WHERE a.edge_id = f.id AND a.uses_final_edge = 1 AND a.outcome = 'inserted') LIMIT 1`)
     .get(span.after, span.through)) return;
   db.transaction(() => {
     db.prepare(`UPDATE main.${DEPENDENCY_SCHEDULE} SET synthesis_span = ?`).run(synthesisSpanKey(span));
     db.prepare(`UPDATE main.${SYNTHESIS_EDGE_SPAN} SET closed = 1 WHERE version = 1`).run();
   })();
-}
-
-export function readBaseSynthesisEdgeSpan(db: SqliteDatabase): SynthesisEdgeSpan | undefined {
-  const span = readSynthesisEdgeSpan(db, 'base', 1);
-  if (!span) return;
-  try {
-    return db.prepare(`SELECT 1 FROM base.${DEPENDENCY_SCHEDULE} WHERE synthesis_span = ?`).get(synthesisSpanKey(span))
-      ? span : undefined;
-  } catch {
-    // A span without the matching base schedule does not certify edge ownership.
-    return undefined;
-  }
 }
 
 function inheritsRawNodes(db: SqliteDatabase): boolean {
@@ -83,6 +61,7 @@ function inheritsRawNodes(db: SqliteDatabase): boolean {
 export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: readonly string[]): void {
   db.exec(`CREATE TABLE main.${DEPENDENCY_COVERAGE} (
       version INTEGER PRIMARY KEY, source_order TEXT NOT NULL, edge_closure INTEGER NOT NULL, edge_order INTEGER NOT NULL,
+      source_paths TEXT NOT NULL,
       synthesis_after INTEGER, synthesis_through INTEGER, raw_node_closure INTEGER NOT NULL
     );
     CREATE TABLE main.${DEPENDENCY_BATCH_DELTA} (
@@ -135,9 +114,11 @@ export function sealInitialOverlayDependencySchedule(db: SqliteDatabase, paths: 
       CROSS JOIN base.resolution_edge_admission a INDEXED BY resolution_admission_edge ON a.edge_id = m.base_id
       WHERE a.uses_final_edge = 1 AND a.phase IN ('conformance', 'this-member') LIMIT 1`).get();
   const shifted = db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
-  db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE} VALUES (1, ?, ?, ?, ?, ?, ?)`)
+  db.prepare(`INSERT INTO main.${DEPENDENCY_COVERAGE}
+    (version, source_order, edge_closure, edge_order, source_paths, synthesis_after, synthesis_through, raw_node_closure)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?)`)
     .run(dependencySourceOrder(paths), Number(!extraBaseEdges && !extraOverlayEdges && !hiddenDeferred), shifted ? 2 : 1,
-      synthesis?.after ?? null, synthesis?.through ?? null, Number(inheritsRawNodes(db)));
+      JSON.stringify(paths), synthesis?.after ?? null, synthesis?.through ?? null, Number(inheritsRawNodes(db)));
 }
 
 /** A change to these edges can change what a later batch reads. */
@@ -145,22 +126,62 @@ export function affectsResolutionVisibility(kind: string): boolean {
   return kind === 'extends' || kind === 'implements';
 }
 
-/** Certify the original raw slots and the outcomes recorded by the batch driver. */
-export function sealBaseDependencySchedule(db: SqliteDatabase): void {
+export interface OrdinaryBoundaryProof {
+  producers: number;
+  deferred: number;
+  verifiedEdgePayloads: boolean;
+  frameworkCoordinates?: ReadonlyArray<readonly [id: number, coordinate: string]>;
+}
+
+/** Match each archived append occurrence to its exact full-evaluator position. */
+function verifyBaseFrameworkReferences(db: SqliteDatabase, rawCount: number): OrdinaryBoundaryProof['frameworkCoordinates'] {
+  const rows = db.prepare('SELECT * FROM main.resolution_post_extract_refs ORDER BY id').iterate();
+  const owners = new Map<string, { occurrences: readonly ReactOrderedReference[]; seen: number }>();
+  const byPartition = (boundary: string, pass: string, partition: string) =>
+    seekDerivedReadsByPartition(db, 'main', boundary, pass, partition);
+  const coordinates: Array<readonly [number, string]> = [];
+  for (const row of rows) {
+    const id = rawCount + coordinates.length + 1;
+    if (row.id !== id || row.status !== 'pending' || row.reference_kind !== 'references') return;
+    let owner = owners.get(row.from_node_id);
+    if (!owner) {
+      const occurrences = readReactReferenceOrder({ byPartition }, row.from_node_id);
+      owners.set(row.from_node_id, owner = { occurrences, seen: 0 });
+    }
+    const ordered = owner.occurrences[owner.seen++];
+    if (!ordered || !isFrameworkReferenceCoordinate(ordered.coordinate) ||
+        (coordinates.at(-1)?.[1] ?? '') >= ordered.coordinate) return;
+    const ref = ordered.reference;
+    if (ref.fromNodeId !== row.from_node_id || ref.referenceName !== row.reference_name ||
+        ref.referenceKind !== row.reference_kind || ref.line !== row.line || (ref.column ?? 0) !== row.col ||
+        ref.filePath !== row.file_path || ref.language !== row.language || row.candidates !== null) return;
+    coordinates.push([id, ordered.coordinate]);
+  }
+  return [...owners.values()].every(owner => owner.seen === owner.occurrences.length) ? coordinates : undefined;
+}
+
+/** Verify ordinary outcomes against the graph before parameter flow rewrites it. */
+export function verifyBaseOrdinaryBoundary(db: SqliteDatabase): OrdinaryBoundaryProof | undefined {
   const hasRaw = db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE name = 'raw_unresolved_refs'`).get();
   const hasRawEdges = db.prepare(`SELECT 1 FROM temp.sqlite_schema WHERE name = 'before_edges'`).get();
   if (!hasRaw || !hasRawEdges) return;
-  if (db.prepare(`SELECT 1 FROM main.resolution_post_extract_refs
-    UNION ALL SELECT 1 FROM main.resolution_post_extract_removed
+  if (db.prepare(`SELECT 1 FROM main.resolution_post_extract_removed
     UNION ALL SELECT 1 FROM temp.before_edges WHERE kind IN ('extends', 'implements') LIMIT 1`).get()) return;
+  const rawCount = db.prepare(`SELECT count(*) AS n FROM main.raw_unresolved_refs`).get().n;
+  const frameworkCoordinates = verifyBaseFrameworkReferences(db, rawCount);
+  if (!frameworkCoordinates) return;
+  const inputs = frameworkCoordinates.length
+    ? `(SELECT rowid AS physical_id, * FROM main.raw_unresolved_refs
+        UNION ALL SELECT id AS physical_id, * FROM main.resolution_post_extract_refs)`
+    : '(SELECT rowid AS physical_id, * FROM main.raw_unresolved_refs)';
 
   const producers = db.prepare(`SELECT count(*) AS n FROM main.resolution_reference_producers`).get().n;
   const checked = db.prepare(`SELECT count(*) AS n, coalesce(sum(coalesce(d.outcome, p.outcome) = 'failed'), 0) AS failed,
       coalesce(sum(p.outcome = 'deferred'), 0) AS deferred
-    FROM main.raw_unresolved_refs r CROSS JOIN main.resolution_reference_producers p ON p.raw_id = r.id
+    FROM ${inputs} r CROSS JOIN main.resolution_reference_producers p ON p.raw_id = r.id
     LEFT JOIN main.${DEFERRED_PRODUCERS} d ON d.raw_id = r.id
     LEFT JOIN main.unresolved_refs f ON f.id = r.id
-    WHERE r.id = r.rowid AND r.status = 'pending'
+    WHERE r.id = r.physical_id AND r.status = 'pending'
       AND p.phase = CASE WHEN r.reference_kind IN (${PREREQUISITE_REFERENCES}) THEN 'prerequisite' ELSE 'dependent' END
       AND (p.outcome = 'deferred' AND p.phase = 'dependent' AND d.phase IN ('conformance', 'this-member')
         OR p.outcome IN ('resolved', 'failed') AND d.raw_id IS NULL)
@@ -172,9 +193,27 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
       AND EXISTS (SELECT 1 FROM main.${DEPENDENCY_POSTINGS} d
         WHERE d.kind = 'node' AND d.key = r.from_node_id AND d.producer = r.id)`).get();
   // Raw CTAS rowids start at 1. Equality for every row above proves dense input IDs.
-  if (checked.n !== producers || checked.n !== db.prepare('SELECT count(*) AS n FROM main.raw_unresolved_refs').get().n ||
+  if (checked.n !== producers || checked.n !== rawCount + frameworkCoordinates.length ||
       checked.failed !== db.prepare('SELECT count(*) AS n FROM main.unresolved_refs').get().n ||
       checked.deferred !== db.prepare(`SELECT count(*) AS n FROM main.${DEFERRED_PRODUCERS}`).get().n) return;
+
+  const attemptCapture = db.prepare(`SELECT 1 FROM temp.sqlite_schema WHERE name = 'resolution_edge_producers'`).get();
+  if (attemptCapture && db.prepare(`SELECT 1 FROM temp.resolution_edge_producers a
+    LEFT JOIN main.edges e ON e.id = a.edge_id
+    WHERE a.outcome IN ('inserted', 'duplicate') AND (
+      e.id IS NULL OR a.source IS NOT e.source OR a.target IS NOT e.target OR a.kind IS NOT e.kind
+      OR ifnull(a.line, -1) <> ifnull(e.line, -1) OR ifnull(a.col, -1) <> ifnull(e.col, -1)
+      OR a.outcome = 'inserted' AND (a.metadata IS NOT e.metadata OR a.provenance IS NOT e.provenance)
+    ) LIMIT 1`).get()) return;
+  return { producers, deferred: checked.deferred, verifiedEdgePayloads: !!attemptCapture, frameworkCoordinates };
+}
+
+/** Certify the original raw slots and the outcomes recorded by the batch driver. */
+export function sealBaseDependencySchedule(db: SqliteDatabase, ordinary?: OrdinaryBoundaryProof): void {
+  const checked = ordinary ?? verifyBaseOrdinaryBoundary(db);
+  if (!checked) return;
+  const { producers } = checked;
+  const preFlow = Number(ordinary?.verifiedEdgePayloads === true);
 
   // The deferred queue is a subsequence of the dependent input order.
   if (db.prepare(`SELECT 1 FROM (
@@ -202,14 +241,17 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
       (p.phase = a.phase AND p.batch = a.batch AND p.outcome = 'resolved')
       OR (d.phase = a.phase AND a.batch = 0 AND d.outcome = 'resolved'), 0)
       OR CASE a.outcome
-        WHEN 'inserted' THEN a.uses_final_edge <> 1 OR e.id IS NULL OR x.phase IS NOT NULL
-        WHEN 'duplicate' THEN e.id IS NULL OR a.uses_final_edge <> (x.phase IS NULL)
-          OR x.phase IS NOT NULL AND (x.source IS NOT e.source OR x.target IS NOT e.target OR x.kind IS NOT e.kind
-            OR ifnull(x.line, -1) <> ifnull(e.line, -1) OR ifnull(x.col, -1) <> ifnull(e.col, -1))
+        WHEN 'inserted' THEN CASE WHEN a.uses_final_edge = 1
+          THEN e.id IS NULL OR x.phase IS NOT NULL
+          ELSE ${preFlow} = 0 OR x.phase IS NULL END
+        WHEN 'duplicate' THEN CASE WHEN e.id IS NULL THEN ${preFlow} = 0 OR x.phase IS NULL
+          ELSE a.uses_final_edge <> (x.phase IS NULL)
+            OR x.phase IS NOT NULL AND (x.source IS NOT e.source OR x.target IS NOT e.target OR x.kind IS NOT e.kind
+              OR ifnull(x.line, -1) <> ifnull(e.line, -1) OR ifnull(x.col, -1) <> ifnull(e.col, -1)) END
         WHEN 'missing-endpoint' THEN a.edge_id IS NOT NULL OR a.uses_final_edge <> 0 OR x.phase IS NULL
         ELSE 1 END
       OR (coalesce(x.kind, e.kind) IN ('extends', 'implements')
-        AND (a.phase <> 'prerequisite' OR a.outcome <> 'inserted'))
+        AND (a.phase <> 'prerequisite' OR a.outcome NOT IN ('inserted', 'duplicate')))
       OR a.attempt <> a.position - 1
       OR a.previous_raw > a.raw_id LIMIT 1`).get()) return;
 
@@ -258,6 +300,12 @@ export function sealBaseDependencySchedule(db: SqliteDatabase): void {
       CROSS JOIN main.resolution_edge_admission a ON a.phase = x.phase AND a.batch = x.batch AND a.attempt = x.attempt
       LEFT JOIN main.nodes n ON n.id = x.source;
   `);
+  if (checked.frameworkCoordinates?.length) {
+    const post = db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES (?, ?, ?, 0)`);
+    db.transaction(() => {
+      for (const [id, coordinate] of checked.frameworkCoordinates!) post.run(FRAMEWORK_REFERENCE_ORDER_POSTING, coordinate, id);
+    })();
+  }
   // Keep schedule integrity separate from posting integrity. Other replay
   // plans may still use their own proof or restart when these rows change.
   for (const table of [DEPENDENCY_BATCHES, DEPENDENCY_FILES, 'files', 'nodes', 'edges', 'raw_unresolved_refs',

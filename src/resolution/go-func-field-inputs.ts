@@ -65,13 +65,23 @@ export class GoFuncFieldCapture {
     return this.inconsistent ? undefined : [...this.contacts.values()];
   }
 }
+export interface GoFuncFieldReader {
+  record(kind: GoFuncFieldInputKind, key: string, detail: string, digest: () => string, empty?: boolean): void;
+}
+
+
+export interface GoFuncFieldKeyedInputs {
+  fileState?(file: string): { indexed: boolean; generated: boolean };
+  packageDir?(path: string, file: string): string | null;
+}
 
 /** The graph and source answers read by the Go pass at the synthesis barrier. */
 export class GoFuncFieldInputs {
   readonly scopeContext: ResolutionContext;
 
   constructor(private readonly queries: QueryBuilder, private readonly ctx: ResolutionContext,
-    private readonly capture?: Pick<GoFuncFieldCapture, 'record'>) {
+    private readonly capture?: GoFuncFieldReader,
+    private readonly keyed?: GoFuncFieldKeyedInputs) {
     this.scopeContext = capture ? {
       ...ctx,
       getFileLines: (file) => this.scopeLines(file),
@@ -80,7 +90,8 @@ export class GoFuncFieldInputs {
   }
 
   private keep<T>(kind: InputKind, key: string, value: T, fields: () => unknown = () => value, detail = ''): T {
-    this.capture?.record(kind, key, detail, () => goFuncFieldDigest(fields()));
+    this.capture?.record(kind, key, detail, () => goFuncFieldDigest(fields()),
+      value == null || (Array.isArray(value) && value.length === 0));
     return value;
   }
 
@@ -91,6 +102,14 @@ export class GoFuncFieldInputs {
   generated(files: readonly string[]): (file: string) => boolean {
     const predicate = this.queries.generatedPredicateFor(files);
     return this.keep('generated', '', predicate, () => files.filter(predicate));
+  }
+
+  fileState(file: string): { indexed: boolean; generated: boolean } {
+    if (this.keyed?.fileState) return this.keyed.fileState(file);
+    return {
+      indexed: file.endsWith('.go') && (this.ctx.isIndexedFile?.(file) ?? this.queries.getFileByPath(file) !== null),
+      generated: this.queries.generatedPredicateFor([file])(file),
+    };
   }
 
   *declarations(kind: Declarations): IterableIterator<Node> {
@@ -122,7 +141,9 @@ export class GoFuncFieldInputs {
   }
 
   packageDir(path: string, file: string): string | null {
-    return this.keep('package', path, this.ctx.getGoPackageDir?.(path, file) ?? null, undefined, file);
+    const dir = this.keyed?.packageDir
+      ? this.keyed.packageDir(path, file) : this.ctx.getGoPackageDir?.(path, file) ?? null;
+    return this.keep('package', path, dir, undefined, file);
   }
 
   named(name: string): Node[] {

@@ -59,6 +59,7 @@ import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClas
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
+import { clearCodeIgniterControllerFiles, codeigniterResolver, isCodeIgniterRouteReference } from './frameworks/codeigniter';
 import { expressResolveIsNoop, expressResolver } from './frameworks/express';
 import { goResolver } from './frameworks/go';
 import { reactResolveIsNoop, reactResolver } from './frameworks/react';
@@ -72,8 +73,12 @@ import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
-import { openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
-import { contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat, isNpmPackageName, lastWorkspaceDiscovery, readResolverSource, type ContextReads, type InputReader } from './input-reader';
+import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
+import {
+  captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat,
+  isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
+  type ContextReads, type InputReader,
+} from './input-reader';
 import type { SharedPhaseObserver } from '../shared/phases';
 import type { BaseBuildProgress } from '../shared/base-build-progress';
 import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
@@ -81,8 +86,11 @@ import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcom
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
 import { safeJsonParse } from '../utils';
 import type { DeferredReferencePhase, ResolutionProducers } from '../shared/resolution-producers';
-import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
+import { INPUT_OPERATION_POSTING_KIND, writeDerivedReads, type ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import type { ReplayDependencyOutcomes } from '../shared/replay-dependency-outcomes';
+import { planSharedParameterFlows } from '../shared/scoped-parameter-flow';
+import { runScopedPostExtract } from '../shared/scoped-post-extract';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { observeResolutionContext } from './dependency-reads';
 import { readPythonLookup } from './import-resolver';
 
@@ -150,6 +158,10 @@ const RESOLUTION_READ_EDGE_KINDS: Edge['kind'][] = ['implements', 'extends'];
  */
 const CHAIN_LANGUAGES = new Set(['java', 'kotlin', 'csharp', 'swift', 'rust', 'go', 'scala', 'dart', 'objc', 'pascal']);
 const SCOPED_CHAIN_LANGUAGES = new Set(['rust']);
+const KEYED_CONFORMANCE_LANGUAGES: Readonly<Partial<Record<Language, true>>> = {
+  typescript: true, javascript: true, tsx: true, jsx: true, java: true, kotlin: true,
+  rust: true, php: true, scala: true, objc: true, pascal: true,
+};
 
 /** Languages whose `this.m()` the extractor records by the bare method name (isJsThisCall). */
 const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro']);
@@ -630,7 +642,7 @@ export class ReferenceResolver {
   private superclassNodeMemo = new Map<string, { gen: number; nodes: Node[] }>();
 
   /** Invalidate the getSupertypes memo — call when resolved edges may have advanced. */
-  private advanceSupertypeGeneration(): void {
+  advanceSupertypeGeneration(): void {
     this.supertypeGen++;
     // Lazy invalidation via the gen tag; bound the map so a long run over many
     // batches doesn't accrete dead entries.
@@ -654,6 +666,7 @@ export class ReferenceResolver {
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private replayNodeName?: (name: string) => boolean;
+  private replayFoldedNodeName?: ReplayReferenceFeed['hasFoldedNodeName'];
   private cachesWarmed = false;
   // tsconfig/jsconfig path-alias map. `undefined` = not yet computed,
   // `null` = computed and absent. Treated as immutable for the
@@ -695,11 +708,13 @@ export class ReferenceResolver {
   private readonly diskReads: ContextReads;
   referenceWitnesses?: ReferenceWitnesses;
   resolutionProducers?: ResolutionProducers;
+  baseDerivedDb?: SqliteDatabase;
   referenceDependencies?: {
     capture: ResolutionDependencyCapture;
     producer: (ref: UnresolvedRef) => number | undefined;
     outcomes: ReplayDependencyOutcomes;
     exact: () => boolean;
+    captureDeferred?: boolean;
     rejectDerivedReplay?: (phase: 'synthesis' | 'parameter-flow', error: unknown) => never;
   };
   private dependencyContext?: { capture: ResolutionDependencyCapture; context: ResolutionContext };
@@ -715,6 +730,7 @@ export class ReferenceResolver {
     const recording = replayChecks ? undefined : openInputRecording(projectRoot, admitSourceReads);
     this.input = createInputReader(projectRoot, replayChecks?.record ?? recording?.record, {
       probe: replayChecks?.probe, verifyText: replayChecks?.verifyText ?? recording?.verifyText,
+      dependencies: () => this.resolutionProducers?.dependencies ?? this.referenceDependencies?.capture,
     });
     this.diskReads = contextReads(this.input);
 
@@ -791,7 +807,8 @@ export class ReferenceResolver {
       if (!framework.claimsReference) return false;
       const claim = framework.claimsReference(ref.referenceName);
       const routerDeclines = ref.language === 'typescript' && framework === reactRouterResolver && !claim;
-      if (this.activeDependencyCapture && !hasWitnessedFrameworkReads(framework) && !routerDeclines) {
+      if (this.activeDependencyCapture && framework !== codeigniterResolver &&
+          !hasWitnessedFrameworkReads(framework) && !routerDeclines) {
         this.activeDependencyCapture.read('scope', 'project');
       }
       if (!hasWitnessedFrameworkReads(framework) && !routerDeclines) this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
@@ -815,6 +832,20 @@ export class ReferenceResolver {
     onHookFailure?: () => void): number {
     let updated = 0;
     this.clearCaches();
+    if (this.baseDerivedDb) {
+      const result = runScopedPostExtract(this.frameworks, this.context, undefined, {
+        applyNodes: nodes => {
+          for (const node of nodes) this.queries.updateNode(node);
+          updated += nodes.length;
+        },
+        reconcile: crossFile => {
+          updated += this.reconcileCrossFileNodes(crossFile, beforeReferenceMutation, appendReferences);
+        },
+      });
+      writeDerivedReads(this.baseDerivedDb, result.updates.flatMap(update => update.reads));
+      if (updated > 0) this.clearCaches();
+      return updated;
+    }
     for (const fw of this.frameworks) {
       if (!fw.postExtract) continue;
       try {
@@ -1037,6 +1068,7 @@ export class ReferenceResolver {
     this.knownLowerNames = null;
     this.knownFiles = null;
     this.replayNodeName = undefined;
+    this.replayFoldedNodeName = undefined;
     this.goModules = null;
     this.goPackageDirs.clear();
     this.cachesWarmed = false;
@@ -1046,6 +1078,7 @@ export class ReferenceResolver {
     // The import-resolver's and name-matcher's per-context memos assume the
     // same stable window as the caches above — drop them together.
     if (this.context) {
+      clearCodeIgniterControllerFiles(this.context);
       clearImportResolverMemos(this.context);
       clearNameMatcherMemos(this.context);
       clearRubyConstantPathMemos(this.context);
@@ -1079,7 +1112,8 @@ export class ReferenceResolver {
       found = this.goModuleByDir.get(dir);
       if (found !== undefined) break;
       walked.push(dir);
-      found = loadGoModule(path.join(this.projectRoot, dir), absolute => this.input.readText(absolute));
+      found = unownedInputReads(this.input, () =>
+        loadGoModule(path.join(this.projectRoot, dir), absolute => this.input.readText(absolute)));
       if (found) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'go.mod'));
       if (found || dir === '') break;
       dir = goDirOf(dir);
@@ -1126,21 +1160,23 @@ export class ReferenceResolver {
     // default import asks whether the module's file says `module.exports`,
     // and a file that does not was read to its end for each such reference.
     const key = `${filePath}\0${needle}`;
-    const known = this.fileContainsMemo.get(key);
-    if (known !== undefined) return known;
-    const contains = this.fileContainsNow(filePath, needle);
-    this.fileContainsMemo.set(key, contains);
-    return contains;
+    return readInputMemo(this.input, this.fileContainsMemo, key, () => this.fileContainsNow(filePath, needle));
   }
 
   private fileContainsNow(filePath: string, needle: string): boolean {
-    if (this.fileCache.has(filePath)) return this.fileCache.get(filePath)?.includes(needle) ?? false;
+    if (this.fileCache.has(filePath)) {
+      replayInputMemo(this.input, this.fileCache, filePath);
+      return this.fileCache.get(filePath)?.includes(needle) ?? false;
+    }
     return readResolverSource(this.input, filePath, MAX_SOURCE_FILE_SIZE_BYTES).bytes?.includes(needle) ?? false;
   }
 
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */
   private scanFile(filePath: string): string | null {
-    if (this.fileCache.has(filePath)) return this.fileCache.get(filePath) ?? null;
+    if (this.fileCache.has(filePath)) {
+      replayInputMemo(this.input, this.fileCache, filePath);
+      return this.fileCache.get(filePath) ?? null;
+    }
     const { bytes } = readResolverSource(this.input, filePath, MAX_SOURCE_FILE_SIZE_BYTES);
     return bytes === null ? null : withoutLongRuns(bytes.toString('latin1'));
   }
@@ -1157,6 +1193,12 @@ export class ReferenceResolver {
     if (mode === 'nearest' && !['tsconfig.json', 'jsconfig.json'].some(name =>
       reader.exists(path.join(root, name), 'entry'))) return null;
     return loadProjectAliases(root, this.moduleConfigFiles, reader);
+  }
+
+  private nearestAliases(dir: string): AliasMap | null {
+    if (!dir || dir === '.' || dir === '/') return null;
+    return readInputMemo(this.input, this.dirAliases, dir, () =>
+      this.readAliases(dir, 'nearest') ?? this.nearestAliases(path.posix.dirname(dir)));
   }
 
 
@@ -1198,17 +1240,18 @@ export class ReferenceResolver {
       // to its own. Nor is a path that exists on disk: home-assistant's
       // `"lit/decorators": ["./node_modules/lit/decorators.js"]` lands in
       // `node_modules`, topcoder's `config` package on its `config/` folder.
-      isOutOfRepoImport: (source, fromFile, language) => {
-        if (!isExternalImport(source, language, this.context, { aliasPrefixes: false, fromFile })) return false;
-        const resolved = resolveImportPath(source, fromFile, language, this.context);
-        if (resolved !== null && this.isIndexedFile(resolved)) return false;
-        if (this.isDeclaredOutsidePackage(source, fromFile)) return true;
+      isOutOfRepoImport: (source, fromFile, language, observed) => {
+        const view = observed ?? this.context;
+        if (!isExternalImport(source, language, view, { aliasPrefixes: false, fromFile })) return false;
+        const resolved = resolveImportPath(source, fromFile, language, view);
+        if (resolved !== null && (observed?.isIndexedFile?.(resolved) ?? this.isIndexedFile(resolved))) return false;
+        if (this.isDeclaredOutsidePackage(source, fromFile, observed)) return true;
         if (!ESM_IMPORT_LANGUAGES.has(language)) return false;
-        return this.isInstalledPackage(source, fromFile);
+        return this.isInstalledPackage(source, fromFile, observed);
       },
       resolveModuleFile: (source, fromFile, language) =>
         resolveImportPath(source, fromFile, language, this.context),
-      isDeclaredPackage: (source, fromFile) => this.isDeclaredOutsidePackage(source, fromFile),
+      isDeclaredPackage: (source, fromFile, observed) => this.isDeclaredOutsidePackage(source, fromFile, observed),
       isIndexedFile: (filePath) => this.isIndexedFile(filePath),
       getNodesInFile: (filePath: string) => {
         const cached = this.nodeCache.get(filePath);
@@ -1357,12 +1400,17 @@ export class ReferenceResolver {
 
       getFileLines: (filePath: string) => {
         const cached = this.fileLinesCache.get(filePath);
-        if (cached !== undefined) return cached;
-        const source = this.readFileCached(filePath);
-        const lines = source === null ? null : source.split(/\r?\n/);
-        if (lines && this.referenceWitnesses) freezeResolutionFileLines(lines);
-        this.fileLinesCache.set(filePath, lines);
-        return lines;
+        if (cached !== undefined) {
+          replayInputMemo(this.input, this.fileLinesCache, filePath);
+          return cached;
+        }
+        return captureInputMemo(this.input, this.fileLinesCache, filePath, () => {
+          const source = this.readFileCached(filePath);
+          const lines = source === null ? null : source.split(/\r?\n/);
+          if (lines && this.referenceWitnesses) freezeResolutionFileLines(lines);
+          this.fileLinesCache.set(filePath, lines);
+          return lines;
+        });
       },
 
       getProjectRoot: () => this.projectRoot,
@@ -1401,16 +1449,16 @@ export class ReferenceResolver {
         // times per batch.
         const memoKey = `${language} ${typeName}`;
         const hit = this.supertypeMemo.get(memoKey);
-        if (hit && hit.gen === this.supertypeGen) return hit.supers;
-        const typeNodes = this.context
-          .getNodesByName(typeName)
-          // Scala singletons can inherit members even though they cannot be parents.
-          .filter((n) => n.language === language && (SUPERTYPE_BEARING_KINDS.has(n.kind) ||
-            (n.language === 'scala' && n.kind === 'module')));
-        let supers: string[];
-        if (typeNodes.length === 0) {
-          supers = [];
-        } else {
+        if (hit && hit.gen === this.supertypeGen) {
+          this.context.replayDependencyMemo?.(hit, 'supertypes');
+          return hit.supers;
+        }
+        const read = () => {
+          const typeNodes = this.context
+            .getNodesByName(typeName)
+            // Scala singletons can inherit members even though they cannot be parents.
+            .filter((n) => n.language === language && (SUPERTYPE_BEARING_KINDS.has(n.kind) ||
+              (n.language === 'scala' && n.kind === 'module')));
           const supertypes = new Set<string>();
           for (const tn of typeNodes) {
             for (const edge of this.queries.getOutgoingEdges(tn.id, RESOLUTION_READ_EDGE_KINDS)) {
@@ -1426,10 +1474,15 @@ export class ReferenceResolver {
               }
             }
           }
-          supers = [...supertypes];
-        }
-        this.supertypeMemo.set(memoKey, { gen: this.supertypeGen, supers });
-        return supers;
+          return [...supertypes];
+        };
+        // Keep the read set with this generation's cache entry so eviction
+        // discards both the answer and its observations.
+        const memo = { gen: this.supertypeGen, supers: [] as string[] };
+        memo.supers = this.context.captureDependencyMemo
+          ? this.context.captureDependencyMemo(memo, 'supertypes', read) : read();
+        this.supertypeMemo.set(memoKey, memo);
+        return memo.supers;
       },
 
       getSupertypeNodes: (id: string) => {
@@ -1457,48 +1510,33 @@ export class ReferenceResolver {
       },
 
       getImportMappings: (filePath: string, language) => {
-        const cacheKey = filePath;
-        const cached = this.importMappingCache.get(cacheKey);
-        if (cached) return cached;
-
-        const content = this.context.readFile(filePath);
-        const mappings = content ? extractImportMappings(filePath, content, language) : [];
-        if (language === 'python' && this.referenceWitnesses) {
-          for (const mapping of mappings) Object.freeze(mapping);
-          Object.freeze(mappings);
+        const cached = this.importMappingCache.get(filePath);
+        if (cached) {
+          replayInputMemo(this.input, this.importMappingCache, filePath);
+          return cached;
         }
-        this.importMappingCache.set(cacheKey, mappings);
-        return mappings;
+        return captureInputMemo(this.input, this.importMappingCache, filePath, () => {
+          const content = this.context.readFile(filePath);
+          const mappings = content ? extractImportMappings(filePath, content, language) : [];
+          if (language === 'python' && this.referenceWitnesses) {
+            for (const mapping of mappings) Object.freeze(mapping);
+            Object.freeze(mappings);
+          }
+          this.importMappingCache.set(filePath, mappings);
+          return mappings;
+        });
       },
 
       getProjectAliases: () => {
         if (this.projectAliases === undefined) {
-          this.projectAliases = this.readAliases('', '');
+          this.projectAliases = captureInputMemo(this.input, this, 'projectAliases', () => this.readAliases('', ''));
+        } else {
+          replayInputMemo(this.input, this, 'projectAliases');
         }
         return this.projectAliases;
       },
 
-      getNearestAliases: (fromFile: string) => {
-        let dir = path.posix.dirname(fromFile.replace(/\\/g, '/'));
-        const walked: string[] = [];
-        let found: AliasMap | null = null;
-        while (dir && dir !== '.' && dir !== '/') {
-          const hit = this.dirAliases.get(dir);
-          if (hit !== undefined) {
-            found = hit;
-            break;
-          }
-          walked.push(dir);
-          const aliases = this.readAliases(dir, 'nearest');
-          if (aliases) {
-            found = aliases;
-            break;
-          }
-          dir = path.posix.dirname(dir);
-        }
-        for (const d of walked) this.dirAliases.set(d, found);
-        return found;
-      },
+      getNearestAliases: (fromFile: string) => this.nearestAliases(path.posix.dirname(fromFile.replace(/\\/g, '/'))),
 
       getPhpWebRoot: (fromFile: string) => this.phpWebRootOf(fromFile),
 
@@ -1513,37 +1551,54 @@ export class ReferenceResolver {
         return dir;
       },
 
-      getWorkspacePackages: () => {
+      getWorkspacePackages: observe => {
         if (this.workspacePackages === undefined) {
-          this.workspacePackages = this.input.derived('workspace-fingerprint', '.');
+          observe?.('workspace-manifest-inventory', '');
+          this.workspacePackages = captureInputMemo(this.input, this, 'workspacePackages', () =>
+            this.input.derived('workspace-fingerprint', '.'));
           this.workspaceDiscovery = lastWorkspaceDiscovery(this.input);
+        } else {
+          replayInputMemo(this.input, this, 'workspacePackages');
         }
         return this.workspacePackages;
       },
 
       getReExports: (filePath: string, language) => {
         const cached = this.reExportCache.get(filePath);
-        if (cached) return cached;
-        const content = this.context.readFile(filePath);
-        // What matters is the BARREL file's own language — not the consuming
-        // reference's. A `.svelte`/`.vue` consumer threads its own language
-        // down the re-export chase, which would make extractReExports() bail
-        // on a `.ts` index barrel and silently break the chain (#629). Re-key
-        // the parse on the barrel's extension so the chase works no matter
-        // what kind of file imports through it. Python re-exports through its
-        // imports (a package `__init__.py`), so a `.py` barrel parses as Python.
-        const isJsFamily = /\.(?:d\.ts|[cm]?tsx?|[cm]?jsx?|ets)$/i.test(filePath);
-        const barrelLanguage = isJsFamily ? 'typescript' : /\.py$/i.test(filePath) ? 'python' : language;
-        const reExports = content ? extractReExports(content, barrelLanguage) : [];
-        if (barrelLanguage === 'python' && this.referenceWitnesses) {
-          for (const reExport of reExports) Object.freeze(reExport);
-          Object.freeze(reExports);
+        if (cached) {
+          replayInputMemo(this.input, this.reExportCache, filePath);
+          return cached;
         }
-        this.reExportCache.set(filePath, reExports);
-        return reExports;
+        return captureInputMemo(this.input, this.reExportCache, filePath, () => {
+          const content = this.context.readFile(filePath);
+          // What matters is the BARREL file's own language — not the consuming
+          // reference's. A `.svelte`/`.vue` consumer threads its own language
+          // down the re-export chase, which would make extractReExports() bail
+          // on a `.ts` index barrel and silently break the chain (#629). Re-key
+          // the parse on the barrel's extension so the chase works no matter
+          // what kind of file imports through it. Python re-exports through its
+          // imports (a package `__init__.py`), so a `.py` barrel parses as Python.
+          const isJsFamily = /\.(?:d\.ts|[cm]?tsx?|[cm]?jsx?|ets)$/i.test(filePath);
+          const barrelLanguage = isJsFamily ? 'typescript' : /\.py$/i.test(filePath) ? 'python' : language;
+          const reExports = content ? extractReExports(content, barrelLanguage) : [];
+          if (barrelLanguage === 'python' && this.referenceWitnesses) {
+            for (const reExport of reExports) Object.freeze(reExport);
+            Object.freeze(reExports);
+          }
+          this.reExportCache.set(filePath, reExports);
+          return reExports;
+        });
       },
 
-      getCppIncludeDirs: () => this.cppIncludeDirs ??= this.input.derived('cpp-include-dirs', '.'),
+      getCppIncludeDirs: () => {
+        if (this.cppIncludeDirs === undefined) {
+          this.cppIncludeDirs = captureInputMemo(this.input, this, 'cppIncludeDirs', () =>
+            this.input.derived('cpp-include-dirs', '.'));
+        } else {
+          replayInputMemo(this.input, this, 'cppIncludeDirs');
+        }
+        return this.cppIncludeDirs;
+      },
 
       getCargoCrates: () => this.readCargoCrates(),
 
@@ -1630,17 +1685,16 @@ export class ReferenceResolver {
 
   /** `hasAnyPossibleMatch` for a language whose names ignore case: the name, or any `.`/`::`/`->` part of it. */
   private hasAnyPossibleMatchIgnoringCase(name: string): boolean {
-    if (!this.knownNames) {
-      if (!this.replayNodeName) return true;
-      this.knownNames = new Set(this.queries.getAllNodeNames());
-    }
-    if (!this.knownLowerNames || this.knownLowerNames.size === 0) {
-      this.knownLowerNames = new Set();
-      for (const known of this.knownNames) this.knownLowerNames.add(known.toLowerCase());
-    }
+    if (!this.knownNames && !this.replayNodeName) return true;
     const lower = name.toLowerCase();
     const known = (part: string) => {
-      const present = this.knownLowerNames!.has(part);
+      let present = this.knownLowerNames?.has(part) ?? this.replayFoldedNodeName?.(part);
+      if (present === undefined) {
+        this.knownNames ??= new Set(this.queries.getAllNodeNames());
+        this.knownLowerNames = new Set();
+        for (const name of this.knownNames) this.knownLowerNames.add(name.toLowerCase());
+        present = this.knownLowerNames.has(part);
+      }
       this.activeDependencyCapture?.read('folded-name', part, !present);
       return present;
     };
@@ -2318,7 +2372,8 @@ export class ReferenceResolver {
       const witness = this.referenceWitnesses;
       const noop = witness?.observing && frameworkNoop(framework, ref, this.context);
       if (!noop && !hasWitnessedFrameworkReads(framework)) witness?.invalidate(`framework:${framework.name}`);
-      if (this.activeDependencyCapture && !noop && !hasWitnessedFrameworkReads(framework)) {
+      const keyedCodeIgniter = framework === codeigniterResolver && isCodeIgniterRouteReference(ref.referenceName);
+      if (this.activeDependencyCapture && !noop && !keyedCodeIgniter && !hasWitnessedFrameworkReads(framework)) {
         this.activeDependencyCapture.read('scope', 'project');
       }
       const candidate = framework.resolve(ref, this.context);
@@ -2759,12 +2814,13 @@ export class ReferenceResolver {
   }
 
   private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield,
-    phase?: DeferredReferencePhase): Promise<number> {
+    phase?: DeferredReferencePhase, replay?: ReplayReferenceFeed['persistDeferred']): Promise<number> {
     const PERSIST_CHUNK = 1000;
     const producers = phase === undefined ? undefined : this.resolutionProducers;
     const outcomes = phase === undefined ? undefined : this.referenceDependencies?.outcomes;
-    const ordinals: (number | undefined)[] | undefined = producers || outcomes?.observesDeferred() ? [] : undefined;
+    const ordinals: (number | undefined)[] | undefined = producers || replay || outcomes?.observesDeferred() ? [] : undefined;
     const edges = this.createEdges(result.resolved, ordinals);
+    if (phase && replay && ordinals) return replay(phase, result, edges, ordinals);
     if (phase && ordinals) outcomes?.verifyDeferred(phase, result, edges, ordinals);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
       const stop = i + PERSIST_CHUNK;
@@ -2799,7 +2855,7 @@ export class ReferenceResolver {
 
   /** Finalize the durable queue only AFTER its edges have been inserted. */
   private async persistDeferredReferences(phase: DeferredReferencePhase,
-    deferred: UnresolvedRef[], resolved: ResolvedRef[]): Promise<number> {
+    deferred: UnresolvedRef[], resolved: ResolvedRef[], replay?: ReplayReferenceFeed['persistDeferred']): Promise<number> {
     for (const ref of deferred) if (ref.rowId != null) this.deferredRowIds.delete(ref.rowId);
     const matched = new Set(resolved.map((ref) => ref.original));
     const unresolved = deferred.filter((ref) => !matched.has(ref));
@@ -2807,7 +2863,7 @@ export class ReferenceResolver {
       resolved,
       unresolved,
       stats: { total: deferred.length, resolved: resolved.length, unresolved: unresolved.length, byMethod: {} },
-    }, createYielder(), phase);
+    }, createYielder(), phase, replay);
     const producers = this.resolutionProducers;
     if (producers) {
       producers.recordDeferred(phase, deferred.map(ref => ref.rowId),
@@ -2821,7 +2877,7 @@ export class ReferenceResolver {
   private observeDeferred<T>(ref: UnresolvedRef, settle: () => T): T {
     const dependencies = this.referenceDependencies;
     const capture = this.resolutionProducers?.dependencies ??
-      (dependencies?.outcomes.observesDeferred() ? dependencies.capture : undefined);
+      (dependencies?.captureDeferred || dependencies?.outcomes.observesDeferred() ? dependencies?.capture : undefined);
     if (!capture) return settle();
     const original = this.context;
     if (this.dependencyContext?.capture !== capture) {
@@ -2877,7 +2933,7 @@ export class ReferenceResolver {
    * (re-resolving an already-resolved ref is a no-op since it's been deleted).
    * Returns the number of newly-created edges.
    */
-  async resolveChainedCallsViaConformance(): Promise<number> {
+  async resolveChainedCallsViaConformance(replay?: ReplayReferenceFeed['persistDeferred']): Promise<number> {
     const deferred = this.deferredChainRefs;
     this.deferredChainRefs = [];
     if (deferred.length === 0) return 0;
@@ -2897,7 +2953,11 @@ export class ReferenceResolver {
       // languages (Rust) split on `::` (matchScopedCallChain); other
       // dotted-receiver languages on `.` (matchDottedCallChain).
       const match = this.observeDeferred(ref, () => {
-        this.activeDependencyCapture?.read('scope', 'project');
+        // Go's unread package inventory, C# global usings, Dart's library
+        // memos, and Swift's source-only conformances still need broad reads.
+        if (!Object.hasOwn(KEYED_CONFORMANCE_LANGUAGES, ref.language)) {
+          this.activeDependencyCapture?.read('scope', 'project');
+        }
         const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
           ? matchMethodCall(ref, this.context)
           : NEW_RECEIVER_SHAPE.test(ref.referenceName)
@@ -2910,7 +2970,7 @@ export class ReferenceResolver {
       if (match) resolved.push(match);
       await maybeYield();
     }
-    return this.persistDeferredReferences('conformance', deferred, resolved);
+    return this.persistDeferredReferences('conformance', deferred, resolved, replay);
   }
 
   private readGoMethodWitness(typeName: string, methodName: string, dir: string, context: ResolutionContext) {
@@ -3405,33 +3465,16 @@ export class ReferenceResolver {
     phases?: SharedPhaseObserver,
     prepareReferences?: (canStream: boolean, appended: readonly UnresolvedReference[],
       postExtractUnchanged: boolean) => ReplayReferenceFeed | undefined,
+    scopedPostExtract?: (frameworks: readonly FrameworkResolver[], context: ResolutionContext, invalidate: () => void) => void,
   ): Promise<void> {
     phases?.enter('post-extract');
     // Some framework detectors need the indexed files (for example the Swift
     // and Objective-C bridge). Detection at open can't see them on a fresh DB.
     const tReinit = Date.now();
     this.initialize();
-    // These hooks read source and graph nodes. Only React's table reconciliation
-    // appends pending inputs; a node deletion can also remove raw pending rows.
-    let canStream = prepareReferences !== undefined && !this.frameworks.some((framework) =>
-      (framework.crossFileNodes && framework !== reactResolver) ||
-      (framework.postExtract && framework !== reactResolver && framework !== expressResolver));
-    const appended: UnresolvedReference[] = [];
-    if (!canStream) prepareReferences?.(false, appended, false);
-    const fallback: { failure?: { error: unknown } } = {};
-    const spillBeforeDelete = () => {
-      if (!canStream) return;
-      canStream = false;
-      try { prepareReferences?.(false, appended, false); }
-      catch (error) { fallback.failure = { error }; throw error; }
-    };
-    let hookFailed = false;
-    const updates = this.runPostExtract(canStream ? spillBeforeDelete : undefined, canStream ? (refs) => {
-      if (canStream) for (const ref of refs) appended.push(ref);
-      else this.queries.insertUnresolvedRefsBatch(refs);
-    } : undefined, () => { hookFailed = true; });
-    if (fallback.failure) throw fallback.failure.error;
-    const feed = canStream ? prepareReferences?.(true, appended, updates === 0 && !hookFailed) : undefined;
+    const feed = scopedPostExtract
+      ? this.resolveScopedExtraction(scopedPostExtract, prepareReferences)
+      : this.resolveFullExtraction(prepareReferences);
     phases?.checkpoint('post-extract');
     phases?.enter('resolve-and-link');
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
@@ -3457,20 +3500,59 @@ export class ReferenceResolver {
     // the batched pass (#750, #808). Parameter flow also needs its persisted call edges.
     const tChained = Date.now();
     const conformance = this.baseBuildProgress?.('deferred-conformance');
-    await this.resolveChainedCallsViaConformance();
+    await this.resolveChainedCallsViaConformance(feed?.persistDeferred);
     feed?.afterDeferred?.('conformance');
     conformance?.();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
     const tDeferred = Date.now();
     const deferredMembers = this.baseBuildProgress?.('deferred-this-members');
-    await this.resolveDeferredThisMemberRefs();
+    await this.resolveDeferredThisMemberRefs(feed?.persistDeferred);
     feed?.afterDeferred?.('this-member');
     deferredMembers?.();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
+    if (this.baseDerivedDb && this.queries.hasFilesOfLanguage('ruby')) this.resolutionProducers?.captureOrdinaryBoundary();
     const parameterFlow = this.baseBuildProgress?.('parameter-flow');
-    await this.resolveParameterFlows();
+    if (feed?.settleParameterFlow) await feed.settleParameterFlow(this.context);
+    else await this.resolveParameterFlows();
     parameterFlow?.();
     phases?.checkpoint('final');
+  }
+
+  private resolveScopedExtraction(
+    run: (frameworks: readonly FrameworkResolver[], context: ResolutionContext, invalidate: () => void) => void,
+    prepare: ((canStream: boolean, appended: readonly UnresolvedReference[],
+      postExtractUnchanged: boolean) => ReplayReferenceFeed | undefined) | undefined,
+  ): ReplayReferenceFeed | undefined {
+    run(this.frameworks, this.context, () => this.clearCaches());
+    this.clearCaches();
+    return prepare?.(true, [], true);
+  }
+
+  private resolveFullExtraction(
+    prepare: ((canStream: boolean, appended: readonly UnresolvedReference[],
+      postExtractUnchanged: boolean) => ReplayReferenceFeed | undefined) | undefined,
+  ): ReplayReferenceFeed | undefined {
+    // React's table reconciliation can append pending inputs or delete a node
+    // whose references still live in the raw input stream.
+    let canStream = prepare !== undefined && !this.frameworks.some(framework =>
+      (framework.crossFileNodes && framework !== reactResolver) ||
+      (framework.postExtract && framework !== reactResolver && framework !== expressResolver));
+    const appended: UnresolvedReference[] = [];
+    if (!canStream) prepare?.(false, appended, false);
+    const fallback: { failure?: { error: unknown } } = {};
+    const spillBeforeDelete = () => {
+      if (!canStream) return;
+      canStream = false;
+      try { prepare?.(false, appended, false); }
+      catch (error) { fallback.failure = { error }; throw error; }
+    };
+    let hookFailed = false;
+    const updates = this.runPostExtract(canStream ? spillBeforeDelete : undefined, canStream ? refs => {
+      if (canStream) for (const ref of refs) appended.push(ref);
+      else this.queries.insertUnresolvedRefsBatch(refs);
+    } : undefined, () => { hookFailed = true; });
+    if (fallback.failure) throw fallback.failure.error;
+    return canStream ? prepare?.(true, appended, updates === 0 && !hookFailed) : undefined;
   }
 
   /**
@@ -3546,6 +3628,7 @@ export class ReferenceResolver {
     let tLp = 0;
 
     this.replayNodeName = referenceFeed?.hasNodeName;
+    this.replayFoldedNodeName = referenceFeed?.hasFoldedNodeName;
     await this.warmCachesYielding(maybeYield);
 
     const total = referenceFeed?.total ?? this.queries.getUnresolvedReferencesCount();
@@ -3783,6 +3866,7 @@ export class ReferenceResolver {
       const result = await settleBatch(inFlight, batch);
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] batch ${inFlight.mode}: ${batch.length} refs in ${Date.now() - tBatch}ms`);
       const phase = batchIsDependents ? 'dependent' : 'prerequisite';
+      const freshBatch = window.batch ?? batchOrdinal;
       lp('settle', tBatch);
 
       // Adaptive pool engagement: the fixed ref-count gate can't see PER-REF
@@ -3872,21 +3956,22 @@ export class ReferenceResolver {
         this.resolutionProducers || this.referenceDependencies || window.groups.some(group => group.edgeStart !== null) ? [] : undefined;
       const edges = this.createEdges(result.resolved, producerOrdinals);
       if (this.referenceDependencies && producerOrdinals) {
-        this.referenceDependencies.outcomes.record(phase, batchOrdinal, result, this.deferredRowIds, edges, producerOrdinals);
+        this.referenceDependencies.outcomes.record(phase, freshBatch, result, this.deferredRowIds, edges, producerOrdinals);
       }
       lp('createEdges', tLp);
-      phaseBarrier?.beforeLink(phase, edges);
+      const insertCandidates = phaseBarrier?.beforeLink(phase, edges) !== false;
       const readEdge = edges.some((e) => RESOLUTION_READ_EDGE_KINDS.includes(e.kind));
       if (readEdge) nextInFlight = null;
       else if (!nextInFlight && nextWindow?.population) nextInFlight = beginBatch(nextWindow.rows);
       tLp = Date.now();
       let edgeStart = 0;
       const insertThrough = async (end: number) => {
+        if (!insertCandidates) return;
         for (let i = edgeStart; i < end; i += PERSIST_CHUNK) {
           const stop = Math.min(i + PERSIST_CHUNK, end);
           const chunk = edges.slice(i, stop);
           if (this.resolutionProducers && producerOrdinals) {
-            this.resolutionProducers.recordEdges(phase, batchOrdinal, producerOrdinals.slice(i, stop), chunk, this.queries, i);
+            this.resolutionProducers.recordEdges(phase, freshBatch, producerOrdinals.slice(i, stop), chunk, this.queries, i);
           } else {
             this.queries.insertEdges(chunk);
           }
@@ -3898,7 +3983,7 @@ export class ReferenceResolver {
       const groupedDeferred = window.retained?.deferred ?? 0;
       let grouped = (window.retained?.resolved ?? 0) + groupedFailed + groupedDeferred;
       for (const group of window.groups) {
-        if (group.batch !== batchOrdinal || !referenceFeed?.admit) {
+        if (group.batch !== freshBatch || !referenceFeed?.admit) {
           throw new Error('A proven reference group reached the wrong linking batch');
         }
         // Parked-only groups do not occupy edge order. Flushing here would
@@ -3931,7 +4016,7 @@ export class ReferenceResolver {
       let removedThisBatch = 0;
       const failures = this.nonDeferredFailures(result.unresolved);
       const deferredCount = result.unresolved.length - failures.length;
-      this.resolutionProducers?.recordReferences(phase, batchOrdinal,
+      this.resolutionProducers?.recordReferences(phase, freshBatch,
         result.resolved.map((entry) => entry.original.rowId), result.unresolved.map((entry) => entry.rowId), this.deferredRowIds);
       if (referenceFeed) {
         // The feed presents every original row in fresh batch order. Only a
@@ -4074,7 +4159,8 @@ export class ReferenceResolver {
     const tSynth = Date.now();
     const synthesis = synthesize ? this.baseBuildProgress?.('callback-synthesis') : undefined;
     try {
-      if (synthesize) aggregateStats.byMethod['callback-synthesis'] = await synthesizeCallbackEdges(
+      if (synthesize) aggregateStats.byMethod['callback-synthesis'] = referenceFeed?.settleSynthesis
+        ? await referenceFeed.settleSynthesis(this.context) : await synthesizeCallbackEdges(
         this.queries,
         this.context,
         onSynthesisProgress,
@@ -4085,6 +4171,7 @@ export class ReferenceResolver {
       );
     } catch (error) {
       this.referenceDependencies?.rejectDerivedReplay?.('synthesis', error);
+      if (referenceFeed?.settleSynthesis) throw error;
       // synthesis is additive and optional; ignore failures
     }
     synthesis?.();
@@ -4126,7 +4213,9 @@ export class ReferenceResolver {
     let changed = 0;
     try {
       const flows = this.queries.parameterFlows;
-      for (const { retarget, drop, restore, stats, language, record } of await planParameterFlows(this.queries, this.context, change)) {
+      const basePlan = this.baseDerivedDb && await planSharedParameterFlows(this.queries, this.context, this.baseDerivedDb);
+      const plans = basePlan ? [basePlan.plan] : await planParameterFlows(this.queries, this.context, change);
+      for (const { retarget, drop, restore, stats, language, record } of plans) {
         if (this.referenceDependencies?.rejectDerivedReplay && retarget.length + drop.length + restore.length > 0) {
           throw new Error('Resolved parameter flow requires rewriting references');
         }
@@ -4135,7 +4224,7 @@ export class ReferenceResolver {
           retarget.flatMap((r) => (r.rowId === undefined ? [] : [r.rowId])),
           this.createEdges(retarget.map((r) => r.resolved)),
         );
-        flows.replaceEdgesWithFlowMarkedRefs(drop.map((d) => d.edgeId), drop.map((d) => d.reference));
+        flows.replaceEdgesWithFlowMarkedRefs(drop.flatMap(d => d.edgeId === undefined ? [] : [d.edgeId]), drop.map(d => d.reference));
         if (retarget.length + drop.length > 0) flows.noteParameterFlows();
         if (restore.length > 0) {
           flows.restoreCalls(
@@ -4150,7 +4239,16 @@ export class ReferenceResolver {
         changed += retarget.length + drop.length + restore.length;
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] parameter-flow: ${Date.now() - t0}ms ${JSON.stringify(stats)}`);
       }
+      if (basePlan && this.baseDerivedDb) {
+        const maybeYield = createYielder();
+        const chunk = 1000;
+        for (let start = 0; start < basePlan.partitions.length; start += chunk) {
+          writeDerivedReads(this.baseDerivedDb, basePlan.partitions.slice(start, start + chunk).flatMap(update => update.reads));
+          await maybeYield();
+        }
+      }
     } catch (error) {
+      if (this.baseDerivedDb) throw error;
       this.referenceDependencies?.rejectDerivedReplay?.('parameter-flow', error);
       logDebug('Parameter flows failed', { error: String(error) });
     }
@@ -4182,8 +4280,17 @@ export class ReferenceResolver {
    * the file cache, so a sync after an edit sees the edit. Empty for a
    * project with no Python.
    */
-  getPythonRootFingerprint(): string {
-    return pythonRootFingerprint(this.diskContext());
+  getPythonRootFingerprint(discoveredPythonFiles?: readonly string[]): string {
+    const context = this.diskContext();
+    if (discoveredPythonFiles) {
+      // Disjoint claims on the same root keep the first reach. Match SQLite's BINARY path order.
+      context.getAllFiles = () => discoveredPythonFiles
+        .filter(file => this.isIndexedFile(file))
+        .map(file => ({ file, bytes: Buffer.from(file, 'utf8') }))
+        .sort((a, b) => a.bytes.compare(b.bytes))
+        .map(({ file }) => file);
+    }
+    return pythonRootFingerprint(context);
   }
 
   /**
@@ -4267,8 +4374,10 @@ export class ReferenceResolver {
   /** The Cargo workspace's crates, read from disk the first time; every member's manifest joins the snapshot. */
   private readCargoCrates(): Map<string, string> {
     if (!this.cargoCrates) {
-      this.cargoCrates = this.input.derived('cargo-aliases', '.');
+      this.cargoCrates = captureInputMemo(this.input, this, 'cargoCrates', () => this.input.derived('cargo-aliases', '.'));
       for (const dir of this.cargoCrates.values()) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'Cargo.toml'));
+    } else {
+      replayInputMemo(this.input, this, 'cargoCrates');
     }
     return this.cargoCrates;
   }
@@ -4317,7 +4426,7 @@ export class ReferenceResolver {
         .map((row) => ({ filePath: row.filePath, written: row.name.slice(prefix.length) }));
       this.phpWebRoots = includes.length === 0
         ? new Map()
-        : inferPhpWebRoots(includes, (relPath) => this.context.fileExists(relPath));
+        : unownedInputReads(this.input, () => inferPhpWebRoots(includes, relPath => this.context.fileExists(relPath)));
     }
     return this.phpWebRoots;
   }
@@ -5172,7 +5281,7 @@ export class ReferenceResolver {
    * Mirrors resolveChainedCallsViaConformance's lifecycle. Returns the number
    * of newly-created edges.
    */
-  async resolveDeferredThisMemberRefs(): Promise<number> {
+  async resolveDeferredThisMemberRefs(replay?: ReplayReferenceFeed['persistDeferred']): Promise<number> {
     const deferred = this.deferredThisMemberRefs;
     this.deferredThisMemberRefs = [];
     if (deferred.length === 0) return 0;
@@ -5195,6 +5304,7 @@ export class ReferenceResolver {
         supertypeEdges.set(id, edges);
       }
       this.activeDependencyCapture?.read('hierarchy', id, edges.length === 0);
+      this.activeDependencyCapture?.readHierarchy('supertype', id, edges.length === 0);
       return edges;
     };
     const callableMembersOf = (owner: Node): Map<string, Node[]> => {
@@ -5290,7 +5400,7 @@ export class ReferenceResolver {
       const match = this.observeDeferred(ref, () => settle(ref));
       if (match) resolved.push(match);
     }
-    return this.persistDeferredReferences('this-member', deferred, resolved);
+    return this.persistDeferredReferences('this-member', deferred, resolved, replay);
   }
 
   /**
@@ -5498,6 +5608,7 @@ export class ReferenceResolver {
     this.mocklessBase = base;
     this.mocklessContext = {
       ...base,
+      getDeclarationFiles: base.getDeclarationFiles,
       getNodesByName: (name) => {
         if (!mocks.names.has(name)) return base.getNodesByName(name);
         let nodes = byName.get(name);
@@ -5601,6 +5712,7 @@ export class ReferenceResolver {
     const { files } = this.classExpressions()!;
     return {
       ...base,
+      getDeclarationFiles: base.getDeclarationFiles,
       getNodesByName: (name) => keep(base.getNodesByName(name)),
       getNodesByLowerName: (lowerName) => keep(base.getNodesByLowerName(lowerName)),
       getNodesByQualifiedName: (qualifiedName) => keep(base.getNodesByQualifiedName(qualifiedName)),
@@ -5712,7 +5824,7 @@ export class ReferenceResolver {
   /** Per directory: the package names its package.json and every enclosing one own and depend on. */
   private manifestScopes = new Map<string, { own: Set<string>; deps: Set<string> }>();
   /** Registry package locations keyed by importing folder and package name. */
-  private installedPackages = new Map<string, string | null>();
+  private installedPackages = new Map<string, { location: string | null; from: string }>();
   /** The package names the project's own manifests give (see projectPackageNames). */
   private ownPackageNames: Set<string> | null = null;
 
@@ -5723,18 +5835,18 @@ export class ReferenceResolver {
    * an alias this resolver does not know — SvelteKit's `$lib/…`, Nuxt's
    * `~/…`, a nested app's own `@/…` — and stays the project's.
    */
-  private isDeclaredOutsidePackage(source: string, fromFile: string): boolean {
+  private isDeclaredOutsidePackage(source: string, fromFile: string, observed?: ResolutionContext): boolean {
     // Deno's standard library is `@std/…` from JSR.
     if (/^(?:node|bun|jsr|npm|https?):/.test(source) || source.startsWith('@std/') || NODE_BUILTINS.has(source)) return true;
     const name = source.startsWith('@') ? source.split('/').slice(0, 2).join('/') : source.split('/')[0]!;
     const normalized = fromFile.replace(/\\/g, '/');
-    const scope = this.manifestScope(normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '');
+    const scope = this.manifestScope(normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '', observed);
     if (scope.own.has(name)) return false;
     if (scope.deps.has(name)) return true;
     // SvelteKit's `$app/…` and Astro's `astro:…` belong to the framework —
     // unless this repository is that framework.
     const provider = source.startsWith('astro:') ? 'astro' : /^\$(?:app|env|service-worker)(?:\/|$)/.test(source) ? '@sveltejs/kit' : null;
-    return provider !== null && !scope.own.has(provider) && !this.context.getWorkspacePackages?.()?.byName.has(provider);
+    return provider !== null && !scope.own.has(provider) && !(observed ?? this.context).getWorkspacePackages?.()?.byName.has(provider);
   }
 
   /**
@@ -5748,7 +5860,7 @@ export class ReferenceResolver {
    * of one (see projectPackageNames). Only a valid npm package name
    * qualifies, so `$lib/…`, `~/…`, `@/…` and `#…` keep the project's.
    */
-  private isInstalledPackage(source: string, fromFile: string): boolean {
+  private isInstalledPackage(source: string, fromFile: string, observed?: ResolutionContext): boolean {
     const segments = source.split('/');
     const name = source.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]!;
     // Capitals only in a name npm accepted before it stopped, like `JSONStream`:
@@ -5756,15 +5868,22 @@ export class ReferenceResolver {
     if (!isNpmPackageName(name)) return false;
     const normalized = fromFile.replace(/\\/g, '/');
     const fromDir = normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '';
-    const scope = this.manifestScope(fromDir);
-    if (scope.own.has(name) || this.context.getWorkspacePackages?.()?.byName.has(name)) return false;
+    const scope = this.manifestScope(fromDir, observed);
+    if (scope.own.has(name) || (observed ?? this.context).getWorkspacePackages?.()?.byName.has(name)) return false;
     const key = `${fromDir}\0${name}`;
-    let packageLocation = this.installedPackages.get(key);
-    if (packageLocation === undefined) {
-      packageLocation = this.input.derived('package-location', normalized, { packageName: name });
-      this.installedPackages.set(key, packageLocation);
+    const { location: packageLocation, from } = readInputMemo(this.input, this.installedPackages, key, () => ({
+      location: this.input.derived('package-location', normalized, { packageName: name }), from: normalized,
+    }));
+    if (observed?.observeDependency) {
+      observed.observeDependency(INPUT_OPERATION_POSTING_KIND, inputOperationKey({
+        op: 'derived', name: 'package-location', path: path.posix.normalize(from), profile: 'resolver', packageName: name,
+      }), packageLocation === null);
     }
     if (packageLocation === null) return false;
+    // The cached answer also depends on the indexed directory and manifest population.
+    observed?.observeDependency?.('source-order', '');
+    observed?.observeDependency?.('declared-package', '');
+    if (!this.ownPackageNames) observed?.observeDependency?.('project-package-inventory', '');
     const own = this.projectPackageNames();
     return !own.has(name) && (packageLocation === '' || !own.has(packageLocation));
   }
@@ -5794,7 +5913,8 @@ export class ReferenceResolver {
     }
     for (const dir of dirs) {
       // Read directly: a sweep of every directory would push source text out of the read cache.
-      const json = readPackageJson(this.input.readText(path.join(dir, 'package.json'), { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES }));
+      const json = readPackageJson(unownedInputReads(this.input, () =>
+        this.input.readText(path.join(dir, 'package.json'), { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES })));
       if (!json) continue;
       if (typeof json.name === 'string') names.add(json.name);
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
@@ -5809,43 +5929,51 @@ export class ReferenceResolver {
     return names;
   }
 
-  private manifestScope(dir: string): { own: Set<string>; deps: Set<string> } {
-    const memo = this.manifestScopes.get(dir);
-    if (memo) return memo;
-    const parent = dir === '' ? null : this.manifestScope(dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '');
-    let scope = parent ?? { own: new Set<string>(), deps: new Set<string>() };
-    try {
-      const json = JSON.parse(this.context.readFile(dir ? `${dir}/package.json` : 'package.json') ?? 'null') as Record<string, unknown> | null;
-      if (json && typeof json === 'object') {
-        scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
-        if (typeof json.name === 'string' && json.name.length > 0) scope.own.add(json.name);
-        for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
-          const deps = json[field];
-          if (!deps || typeof deps !== 'object') continue;
-          for (const [dep, version] of Object.entries(deps)) {
-            // `workspace:*`, `file:../shared`, `link:…`: a package in this repository.
-            if (typeof version === 'string' && /^(?:workspace|file|link|portal):/.test(version)) scope.own.add(dep);
-            else scope.deps.add(dep);
-          }
+  private manifestScope(dir: string, observed?: ResolutionContext): { own: Set<string>; deps: Set<string> } {
+    if (observed?.observeDependency) {
+      // Reproduce the address set even when manifestScope answers from its memo.
+      for (let at = dir; ; at = at.includes('/') ? at.slice(0, at.lastIndexOf('/')) : '') {
+        for (const manifest of ['package.json', 'deno.json', 'deno.jsonc']) {
+          observed.observeDependency('source', at ? `${at}/${manifest}` : manifest);
         }
-      }
-    } catch { /* no or unreadable package.json */ }
-    // A Deno import map names packages the same way — an entry that maps to a
-    // registry or a URL, not one that maps to a path in the repository.
-    for (const file of ['deno.json', 'deno.jsonc']) {
-      const raw = this.context.readFile(dir ? `${dir}/${file}` : file);
-      if (!raw) continue;
-      const json = parseJsonc(raw) as { imports?: Record<string, unknown> } | undefined;
-      const imports = json && typeof json === 'object' ? json.imports : undefined;
-      if (!imports || typeof imports !== 'object') continue;
-      for (const [key, target] of Object.entries(imports)) {
-        if (typeof target !== 'string' || !/^(?:jsr|npm|https?):/.test(target)) continue;
-        if (scope === parent) scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
-        scope.deps.add(key.replace(/\/$/, ''));
+        if (!at) break;
       }
     }
-    this.manifestScopes.set(dir, scope);
-    return scope;
+    return readInputMemo(this.input, this.manifestScopes, dir, () => {
+      const parent = dir === '' ? null : this.manifestScope(dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '');
+      let scope = parent ?? { own: new Set<string>(), deps: new Set<string>() };
+      try {
+        const json = JSON.parse(this.context.readFile(dir ? `${dir}/package.json` : 'package.json') ?? 'null') as Record<string, unknown> | null;
+        if (json && typeof json === 'object') {
+          scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
+          if (typeof json.name === 'string' && json.name.length > 0) scope.own.add(json.name);
+          for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+            const deps = json[field];
+            if (!deps || typeof deps !== 'object') continue;
+            for (const [dep, version] of Object.entries(deps)) {
+              // `workspace:*`, `file:../shared`, `link:…`: a package in this repository.
+              if (typeof version === 'string' && /^(?:workspace|file|link|portal):/.test(version)) scope.own.add(dep);
+              else scope.deps.add(dep);
+            }
+          }
+        }
+      } catch { /* no or unreadable package.json */ }
+      // A Deno import map names packages the same way — an entry that maps to a
+      // registry or a URL, not one that maps to a path in the repository.
+      for (const file of ['deno.json', 'deno.jsonc']) {
+        const raw = this.context.readFile(dir ? `${dir}/${file}` : file);
+        if (!raw) continue;
+        const json = parseJsonc(raw) as { imports?: Record<string, unknown> } | undefined;
+        const imports = json && typeof json === 'object' ? json.imports : undefined;
+        if (!imports || typeof imports !== 'object') continue;
+        for (const [key, target] of Object.entries(imports)) {
+          if (typeof target !== 'string' || !/^(?:jsr|npm|https?):/.test(target)) continue;
+          if (scope === parent) scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
+          scope.deps.add(key.replace(/\/$/, ''));
+        }
+      }
+      return scope;
+    });
   }
 
   /** The one supertype-kind node a TypeScript value shares its name and file with. */

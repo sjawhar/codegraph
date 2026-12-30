@@ -58,7 +58,7 @@ export interface SqliteDatabase {
   readonly replayStorage?: boolean;
 }
 
-type ReplayFunction<Args extends (number | string | null)[]> = (...args: Args) => number;
+type ReplayFunction<Args extends (number | string | null)[]> = (...args: Args) => number | string;
 type NativeBackup = (source: unknown, destination: string) => Promise<number>;
 
 /**

@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'node:path';
 import { threadId } from 'node:worker_threads';
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
+import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import { escapesRoot, lexicalPathWithinRoot, normalizePath, validatePathWithinRoot } from '../utils';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic } from './import-resolver';
@@ -53,6 +54,7 @@ interface ReaderOptions {
   probe?: <T>(operation: InputOperation, read: () => T) => T;
   verifyText?: (file: string, bytes: Buffer | null, size?: number) => boolean;
   observe?: (operation: InputOperation, answer: unknown) => void;
+  dependencies?: () => ResolutionDependencyCapture | undefined;
   trace?: boolean;
   replayed?: true;
 }
@@ -60,6 +62,7 @@ interface ReaderOptions {
 interface ReaderState {
   root: string;
   discovery?: ManifestDiscovery | null;
+  dependencies?: ReaderOptions['dependencies'];
   read: (file: string, options?: Parameters<InputReader['readText']>[1]) => TextRead;
   kind: (file: string, options?: Parameters<InputReader['kind']>[1], checkoutAbsolute?: boolean) => InputKind;
   realPath: (file: string) => string | null;
@@ -228,7 +231,9 @@ export function createInputReader(root: string, record?: InputRecorder, options:
     path.posix.normalize(normalizePath(path.isAbsolute(file) ? path.relative(root, file) : file)).replace(/\/$/, '') || '.';
   function makeReader(profile: ReadProfile, parent: number | null): InputReader {
     function report(operation: InputOperation, answer: unknown, seq: number, covered = false): void {
-      const recorded = record !== undefined && parent === null && !covered;
+      const external = parent === null && !covered;
+      const recorded = external && record !== undefined;
+      if (external) options.dependencies?.()?.readInputOperation(operation);
       if (recorded || trace) {
         const digest = answerDigest(operation, answer);
         if (recorded) record({ op: operation, digest });
@@ -319,6 +324,7 @@ export function createInputReader(root: string, record?: InputRecorder, options:
     };
     readerState.set(reader, {
       root,
+      dependencies: options.dependencies,
       get discovery() { return state.discovery; },
       set discovery(value) { state.discovery = value; },
       read: text,
@@ -357,6 +363,33 @@ export function readResolverSource(input: InputReader, file: string, maxBytes: n
 /** Keep a literal PHP path anchored to its original checkout when replaying it. */
 export function readAbsoluteInputKind(input: InputReader, file: string): InputKind {
   return readerState.get(input)?.kind(file, undefined, true) ?? input.kind(file);
+}
+
+export function captureInputMemo<T>(input: InputReader, memo: object | undefined, key: string, read: () => T): T {
+  const capture = readerState.get(input)?.dependencies?.();
+  return capture && memo ? capture.captureInputMemo(memo, key, read) : read();
+}
+
+export function replayInputMemo(input: InputReader, memo: object | undefined, key: string): void {
+  if (memo) readerState.get(input)?.dependencies?.()?.replayInputMemo(memo, key);
+}
+
+export function readInputMemo<T>(input: InputReader, memo: Map<string, T>, key: string, read: () => T): T {
+  const cached = memo.get(key);
+  if (cached !== undefined || memo.has(key)) {
+    replayInputMemo(input, memo, key);
+    return cached as T;
+  }
+  return captureInputMemo(input, memo, key, () => {
+    const value = read();
+    memo.set(key, value);
+    return value;
+  });
+}
+
+export function unownedInputReads<T>(input: InputReader, read: () => T): T {
+  const capture = readerState.get(input)?.dependencies?.();
+  return capture ? capture.unownedInputReads(read) : read();
 }
 
 export function observeInputText(input: InputReader, observe: (file: string, answer: string | null) => void): InputReader {
@@ -406,22 +439,32 @@ export function contextReads(input: InputReader, options: ContextReadOptions = {
   const profile = options.profile ?? 'resolver';
   return {
     readFile(file) {
-      if (options.content?.has(file)) return options.content.get(file) ?? null;
-      let text = input.readText(file, { profile, maxBytes: MAX_SOURCE_FILE_SIZE_BYTES });
-      if (profile === 'resolver' && text !== null) text = withoutLongRuns(text);
-      options.content?.set(file, text);
-      return text;
+      if (options.content?.has(file)) {
+        replayInputMemo(input, options.content, file);
+        return options.content.get(file) ?? null;
+      }
+      return captureInputMemo(input, options.content, file, () => {
+        let text = input.readText(file, { profile, maxBytes: MAX_SOURCE_FILE_SIZE_BYTES });
+        if (profile === 'resolver' && text !== null) text = withoutLongRuns(text);
+        options.content?.set(file, text);
+        return text;
+      });
     },
     fileExists(file) {
       if (options.indexed?.(file)) return true;
       const root = readerState.get(input)?.root;
       if (root === undefined ? escapesRoot(path.posix.normalize(normalizePath(file))) : lexicalPathWithinRoot(root, file) === null) return false;
       const cached = options.existence?.get(file);
-      if (cached !== undefined) return cached;
-      const exists = input.kind(file, { profile }) !== 'absent';
-      if (options.existence && options.existence.size >= 200_000) options.existence.clear();
-      options.existence?.set(file, exists);
-      return exists;
+      if (cached !== undefined) {
+        replayInputMemo(input, options.existence, file);
+        return cached;
+      }
+      return captureInputMemo(input, options.existence, file, () => {
+        const exists = input.kind(file, { profile }) !== 'absent';
+        if (options.existence && options.existence.size >= 200_000) options.existence.clear();
+        options.existence?.set(file, exists);
+        return exists;
+      });
     },
     listDirectories: relative => input.list(relative, { entries: 'directory', profile }),
     readCSharpProjectFiles: relative => input.derived('csharp-project-usings', relative, { profile }),

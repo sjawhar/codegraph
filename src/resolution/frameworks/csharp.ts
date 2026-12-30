@@ -11,6 +11,7 @@ import { pickByNameAndKind } from './name-heuristic';
 import { csharpTypeArityFits } from '../name-matcher';
 import { aspnetAttributeRoutes, aspnetDeclaredTemplates, aspnetRoutePath } from './aspnet-routes';
 import { lineAt } from '../synth-utils';
+import { compareSourcePaths, reconcileRouteNames, type PostExtractPartitions } from './post-extract-partitions';
 
 export const aspnetResolver: FrameworkResolver = {
   name: 'aspnet',
@@ -314,13 +315,218 @@ export const aspnetResolver: FrameworkResolver = {
   },
 
   /** Route names only the whole repository can give: FastEndpoints constant paths, endpoint-group prefixes, inherited controller templates. */
-  postExtract(context: ResolutionContext): Node[] {
-    return [...fastEndpointConstantRoutes(context), ...endpointGroupRoutes(context), ...inheritedControllerRoutes(context)];
-  },
+  postExtract: aspnetRouteNames,
 };
 
 /** A route of a controller that declares no `[Route]` of its own: base, controller, action, verb, and the action's template as JSON. */
 const INHERITED_ROUTE = /::aspnet-base:([A-Za-z_]\w*):([A-Za-z_]\w*):([A-Za-z_]\w*):([A-Z]+):(.*)$/;
+const CONSTANT_ROUTE = /::fastendpoint:([A-Z]+):const:([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/;
+const GROUP_ROUTE = /::group:([A-Za-z_]\w*):([A-Z]+):(.*)$/;
+const GROUP_PREFIX = 'group\0';
+const GROUP_HEAD = '\0group-head';
+const GROUP_ORDER = 'group-order\0';
+
+function aspnetRoute(node: Node): boolean {
+  return node.kind === 'route' && node.language === 'csharp' &&
+    (CONSTANT_ROUTE.test(node.qualifiedName) || GROUP_ROUTE.test(node.qualifiedName) || INHERITED_ROUTE.test(node.qualifiedName));
+}
+
+export function aspnetRouteNames(context: ResolutionContext, partitions?: PostExtractPartitions, active = true): Node[] {
+  if (!partitions) {
+    const routes = context.getNodesByKind('route');
+    return [...fastEndpointConstantRoutes(context, routes), ...endpointGroupRoutes(context, routes, groupHead(context)),
+      ...inheritedControllerRoutes(context, routes, new Map())];
+  }
+  const scope = partitions.scope;
+  const full = !scope || active && !scope.previousFrameworks.includes(partitions.pass);
+  const files = new Set<string>();
+  const routesByFile = new Map<string, Node[]>();
+  if (full) {
+    for (const node of context.getNodesByKind('route')) {
+      if (!aspnetRoute(node)) continue;
+      const bucket = routesByFile.get(node.filePath);
+      if (bucket) bucket.push(node);
+      else routesByFile.set(node.filePath, [node]);
+      files.add(node.filePath);
+    }
+  } else if (active) {
+    for (const file of partitions.dirtyPaths(path => /\.cs$/i.test(path))) {
+      if (!file.startsWith(GROUP_PREFIX) && file !== GROUP_HEAD) files.add(file);
+    }
+    for (const path of scope.changedPaths) {
+      if (!/\.cs$/i.test(path)) continue;
+      for (const decl of context.getNodesInFile(path)) {
+        if (decl.language !== 'csharp' || (decl.kind !== 'class' && decl.kind !== 'struct')) continue;
+        for (const read of partitions.lookup('name', decl.name)) files.add(read.partition);
+      }
+    }
+  } else {
+    const groupOrder = new GroupCandidateOrder(partitions);
+    for (const read of partitions.lookup('group-candidate', '')) {
+      partitions.evaluate(read.partition, () => {});
+      groupOrder.set(read.partition.slice(GROUP_PREFIX.length), undefined);
+    }
+    groupOrder.flush();
+    partitions.evaluate(GROUP_HEAD, () => {});
+    for (const read of partitions.lookup('written-routes', '')) files.add(read.partition);
+  }
+  function routes(file: string): Node[] {
+    let nodes = routesByFile.get(file);
+    if (!nodes) {
+      nodes = context.getNodesInFile(file).filter(aspnetRoute);
+      routesByFile.set(file, nodes);
+    }
+    return nodes;
+  }
+  const head = active ? scopedGroupHead(context, partitions, full, files) : null;
+  if (active) {
+    // The inherited-template memo is shared by ordered routes. Join every
+    // file that can share one of these names, including missing declarations.
+    for (const file of files) {
+      for (const parent of partitions.prior(file)) {
+        if (parent.lookupKind === 'inherited-name') {
+          for (const read of partitions.lookup('inherited-name', parent.lookupKey)) files.add(read.partition);
+        }
+      }
+      const bases = routes(file).flatMap(route => INHERITED_ROUTE.exec(route.qualifiedName)?.[1] ?? []);
+      if (!bases.length) continue;
+      partitions.evaluate(file, view => {
+        const names = new Set(bases);
+        for (const name of names) {
+          for (const read of partitions.lookup('inherited-name', name)) files.add(read.partition);
+          partitions.record(file, 'inherited-name', name);
+          for (const decl of view.getNodesByName(name)) {
+            if (decl.language !== 'csharp' || decl.kind !== 'class') continue;
+            const content = view.readFile(decl.filePath);
+            if (!content) continue;
+            const declared = aspnetDeclaredTemplates(stripCommentsForRegex(content, 'csharp'), name);
+            if (declared?.next && !declared.templates.length) names.add(declared.next);
+          }
+        }
+      });
+    }
+  }
+  const changed: Node[] = [];
+  const templates = new Map<string, string | null>();
+  for (const file of [...files].sort(compareSourcePaths)) {
+    const rows = reconcileRouteNames(partitions, file, routes(file), (original, view) => {
+      if (!active) return [];
+      if (original.some(route => GROUP_ROUTE.test(route.qualifiedName))) partitions.record(file, 'group-route', '');
+      return [...fastEndpointConstantRoutes(view, original), ...endpointGroupRoutes(view, original, head),
+        ...inheritedControllerRoutes(view, original, templates)];
+    });
+    for (const row of rows) changed.push(row);
+  }
+  return changed;
+}
+
+function scopedGroupHead(context: ResolutionContext, partitions: PostExtractPartitions,
+  full: boolean, files: Set<string>): string | null {
+  const prior = [...partitions.prior(GROUP_HEAD)].find(read => read.lookupKind === 'head');
+  const before = prior ? prior.lookupKey : null;
+  const inputs = new Set<string>();
+  const order = new GroupCandidateOrder(partitions);
+  if (full) {
+    for (const file of context.getAllFiles()) if (file.endsWith('.cs')) inputs.add(file);
+  } else {
+    for (const file of partitions.scope?.changedPaths ?? []) {
+      if (!file.endsWith('.cs')) continue;
+      const contains = context.fileContains?.(file, 'MapGroup') ?? context.readFile(file)?.includes('MapGroup');
+      if (contains || [...partitions.prior(GROUP_PREFIX + file)].some(read => read.lookupKind === 'group-candidate')) inputs.add(file);
+    }
+    if (inputs.size === 0) return before;
+  }
+  for (const file of inputs) {
+    const partition = GROUP_PREFIX + file;
+    const prefix = partitions.evaluate(partition, view => groupCandidate(view, file));
+    order.set(file, prefix);
+    if (prefix !== undefined) partitions.record(partition, 'group-candidate', '');
+  }
+  let head: string | null = null;
+  let looked = 0;
+  for (const candidate of order.values()) {
+    if (candidate !== null) {
+      head = candidate;
+      break;
+    }
+    if (++looked === 400) break;
+  }
+  order.flush();
+  partitions.evaluate(GROUP_HEAD, () => {});
+  if (head !== null) partitions.record(GROUP_HEAD, 'head', head);
+  if (head !== before) for (const read of partitions.lookup('group-route', '')) files.add(read.partition);
+  return head;
+}
+
+interface GroupCandidateBranch {
+  children: string[];
+  prefix?: string | null;
+}
+
+/**
+ * Keep the ordered MapGroup candidates in the existing derived postings.
+ * Hex digits preserve SQLite's binary UTF-8 path order, and each branch
+ * has at most sixteen children. Seeking a head stops at the first match
+ * or after 400 candidates without reading the unexamined suffix.
+ */
+class GroupCandidateOrder {
+  private readonly branches = new Map<string, GroupCandidateBranch>();
+  private readonly changed = new Set<string>();
+
+  constructor(private readonly partitions: PostExtractPartitions) {}
+
+  private branch(key: string): GroupCandidateBranch {
+    let branch = this.branches.get(key);
+    if (!branch) {
+      const read = [...this.partitions.prior(GROUP_ORDER + key)].find(row => row.lookupKind === 'branch');
+      branch = read ? JSON.parse(read.lookupKey) as GroupCandidateBranch : { children: [] };
+      this.branches.set(key, branch);
+    }
+    return branch;
+  }
+
+  set(file: string, prefix: string | null | undefined): void {
+    const key = Buffer.from(file).toString('hex');
+    const leaf = this.branch(key);
+    if (leaf.prefix === prefix) return;
+    leaf.prefix = prefix;
+    this.changed.add(key);
+    for (let length = key.length; length > 0; length--) {
+      const child = this.branch(key.slice(0, length));
+      const parentKey = key.slice(0, length - 1);
+      const parent = this.branch(parentKey);
+      const digit = key[length - 1]!;
+      const index = parent.children.indexOf(digit);
+      const present = child.prefix !== undefined || child.children.length > 0;
+      if (present === (index >= 0)) break;
+      if (present) {
+        parent.children.push(digit);
+        parent.children.sort();
+      } else parent.children.splice(index, 1);
+      this.changed.add(parentKey);
+    }
+  }
+
+  *values(): IterableIterator<string | null> {
+    const stack = [''];
+    while (stack.length) {
+      const key = stack.pop()!;
+      const branch = this.branch(key);
+      if (branch.prefix !== undefined) yield branch.prefix;
+      for (let i = branch.children.length - 1; i >= 0; i--) stack.push(key + branch.children[i]!);
+    }
+  }
+
+  flush(): void {
+    for (const key of this.changed) {
+      const partition = GROUP_ORDER + key;
+      const branch = this.branch(key);
+      if (branch.prefix !== undefined || branch.children.length > 0) {
+        this.partitions.record(partition, 'branch', JSON.stringify(branch));
+      } else this.partitions.evaluate(partition, () => {});
+    }
+  }
+}
 
 /**
  * A controller with no `[Route]` of its own takes the templates of the
@@ -330,10 +536,9 @@ const INHERITED_ROUTE = /::aspnet-base:([A-Za-z_]\w*):([A-Za-z_]\w*):([A-Za-z_]\
  * such template names the route. Idempotent: the qualified name keeps what
  * the route is made of.
  */
-function inheritedControllerRoutes(context: ResolutionContext): Node[] {
+function inheritedControllerRoutes(context: ResolutionContext, routes: readonly Node[], templates: Map<string, string | null>): Node[] {
   const updates: Node[] = [];
-  const templates = new Map<string, string | null>();
-  for (const route of context.getNodesByKind('route')) {
+  for (const route of routes) {
     if (route.language !== 'csharp') continue;
     const q = INHERITED_ROUTE.exec(route.qualifiedName);
     if (!q) continue;
@@ -379,11 +584,11 @@ function inheritedTemplate(name: string, context: ResolutionContext, memo: Map<s
  * that class, wherever it is declared. Idempotent — the qualified name keeps the
  * expression.
  */
-function fastEndpointConstantRoutes(context: ResolutionContext): Node[] {
+function fastEndpointConstantRoutes(context: ResolutionContext, routes: readonly Node[]): Node[] {
   const updates: Node[] = [];
-  for (const route of context.getNodesByKind('route')) {
+  for (const route of routes) {
     if (route.language !== 'csharp') continue;
-    const q = /::fastendpoint:([A-Z]+):const:([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/.exec(route.qualifiedName);
+    const q = CONSTANT_ROUTE.exec(route.qualifiedName);
     if (!q) continue;
     const [, method, owner, field] = q;
     let value: string | null = null;
@@ -411,25 +616,32 @@ function fastEndpointConstantRoutes(context: ResolutionContext): Node[] {
  * a class with its own `RoutePrefix` literal already has its path. Idempotent:
  * `qualifiedName` keeps the group and the sub-path.
  */
-function endpointGroupRoutes(context: ResolutionContext): Node[] {
-  let head: string | null = null;
+function groupCandidate(context: ResolutionContext, file: string): string | null | undefined {
+  if (context.fileContains && !context.fileContains(file, 'MapGroup')) return undefined;
+  const content = context.readFile(file);
+  if (!content?.includes('MapGroup')) return undefined;
+  const m = /\$"([^"{]*)\{\s*(?:groupName|type\.Name|name|prefix)\s*\}"/.exec(content) ?? /MapGroup\(\s*\$"([^"{]*)\{/.exec(content);
+  return m?.[1] ?? null;
+}
+
+function groupHead(context: ResolutionContext): string | null {
   let looked = 0;
   for (const file of context.getAllFiles()) {
     if (!file.endsWith('.cs')) continue;
-    const content = context.readFile(file);
-    if (!content || !content.includes('MapGroup')) continue;
+    const prefix = groupCandidate(context, file);
+    if (prefix === undefined) continue;
     if (++looked > 400) break;
-    const m = /\$"([^"{]*)\{\s*(?:groupName|type\.Name|name|prefix)\s*\}"/.exec(content) ?? /MapGroup\(\s*\$"([^"{]*)\{/.exec(content);
-    if (m) {
-      head = m[1]!;
-      break;
-    }
+    if (prefix !== null) return prefix;
   }
+  return null;
+}
+
+function endpointGroupRoutes(context: ResolutionContext, routes: readonly Node[], head: string | null): Node[] {
   if (!head || head === '/' || head === '') return [];
   const updates: Node[] = [];
-  for (const route of context.getNodesByKind('route')) {
+  for (const route of routes) {
     if (route.language !== 'csharp') continue;
-    const q = /::group:([A-Za-z_]\w*):([A-Z]+):(.*)$/.exec(route.qualifiedName);
+    const q = GROUP_ROUTE.exec(route.qualifiedName);
     if (!q) continue;
     const content = context.readFile(route.filePath);
     if (content && /\bRoutePrefix\s*(?:=>|=)\s*"/.test(content)) continue;
