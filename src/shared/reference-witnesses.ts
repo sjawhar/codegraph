@@ -223,6 +223,7 @@ export class ReferenceWitnesses {
   private readonly immutableDigests = new WeakMap<readonly unknown[], string>();
   private readonly primitiveDigests = new Map<PlainScalar, string>();
   private readonly uncacheableGraphAnswers = new WeakSet<object>();
+  private readonly oversizedGraphLists = new LRUCache<string, WeakRef<object>>(256);
   private readonly graphDigests = new LRUCache<string, GraphDigestBucket>(MAX_GRAPH_DIGEST_BUCKETS, {
     max: MAX_GRAPH_DIGEST_BYTES,
     measure: ([recent, older]) => recent.estimatedBytes + (older?.estimatedBytes ?? 0),
@@ -328,7 +329,8 @@ export class ReferenceWitnesses {
   private digestGraphAnswer(answer: object): string {
     // Very wide lists are rematerialized by the resolver on each lookup.
     // Skip a partial snapshot that could not be reused from those arrays.
-    if (Array.isArray(answer) && answer.length > MAX_GRAPH_SNAPSHOT_ROWS) return fingerprint(answer);
+    const rowCount = Array.isArray(answer) ? answer.length : 0;
+    if (rowCount > MAX_GRAPH_SNAPSHOT_ROWS) return fingerprint(answer);
     if (this.uncacheableGraphAnswers.has(answer)) return fingerprint(answer);
     const key = graphAnswerHint(answer);
     // The hint only selects candidates. Sharing a key never proves equality.
@@ -340,11 +342,19 @@ export class ReferenceWitnesses {
       this.graphDigests.set(key, [older, recent]);
       return older.digest;
     }
+    // Filtered answers can use a new array while retaining the same nodes.
+    // A prior budget miss can skip another snapshot of that shape.
+    const priorMiddle = rowCount ? this.oversizedGraphLists.get(key)?.deref() : undefined;
+    if (priorMiddle && priorMiddle === dataProperty(answer, Math.floor(rowCount / 2))) return fingerprint(answer);
     const budget = { remainingBytes: MAX_GRAPH_DIGEST_BYTES };
     const snapshot = snapshotGraphAnswer(answer, budget);
     const digest = fingerprint(answer);
     if (snapshot === NOT_PLAIN) {
       this.uncacheableGraphAnswers.add(answer);
+      if (rowCount && budget.remainingBytes < 0) {
+        const middle = dataProperty(answer, Math.floor(rowCount / 2));
+        if (middle !== null && typeof middle === 'object') this.oversizedGraphLists.set(key, new WeakRef(middle));
+      }
     } else {
       const estimatedBytes = MAX_GRAPH_DIGEST_BYTES - budget.remainingBytes;
       const saved = { snapshot, digest, estimatedBytes };

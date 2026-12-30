@@ -11,6 +11,7 @@ import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind, resolutionViewOwner, witnessedResolutionViewOwner, isResolutionFileLineSnapshot } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
+import { LRUCache } from './lru-cache';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
 import { SWIFT_TYPE_PATH_CALL, resolveSwiftTypePathCall } from './swift-type-visibility';
 import { dartImportPrefixes, dartLibrarySees, dartPrefixSees, dartPrivateVisible, inSameDartLibrary } from './dart-libraries';
@@ -16236,18 +16237,21 @@ interface WitnessedJsFile {
   source?: WitnessedJsSource;
   reader?: JsReaderScan;
   lines?: readonly string[] | null;
-  functionWrites?: { input: readonly string[] | string | null; counts: Map<string, number> | null };
 }
 
 const WITNESSED_JS_FILES = new WeakMap<ResolutionContext, Map<string, WitnessedJsFile>>();
+const WITNESSED_JS_RETURN_FILES = new WeakMap<ResolutionContext, Map<string, WitnessedJsFile>>();
 
 // The observer still performs every read. A separate, bounded cache behind it
 // shares only computations on the returned source, outside the exact working set.
-function witnessedJsFile(filePath: string, context: ResolutionContext): WitnessedJsFile | undefined {
+function witnessedJsFile(filePath: string, context: ResolutionContext, returnBody = false): WitnessedJsFile | undefined {
   const owner = witnessedResolutionViewOwner(context);
   if (!owner) return undefined;
-  let files = WITNESSED_JS_FILES.get(owner);
-  if (!files) WITNESSED_JS_FILES.set(owner, (files = new Map()));
+  // A factory body must not evict a caller's receiver or binding scans.
+  const callers = WITNESSED_JS_FILES.get(owner);
+  const cache = returnBody && !callers?.has(filePath) ? WITNESSED_JS_RETURN_FILES : WITNESSED_JS_FILES;
+  let files = cache.get(owner);
+  if (!files) cache.set(owner, (files = new Map()));
   let file = files.get(filePath);
   if (!file) {
     if (files.size >= 16) files.delete(files.keys().next().value!);
@@ -16256,8 +16260,9 @@ function witnessedJsFile(filePath: string, context: ResolutionContext): Witnesse
   return file;
 }
 
-function witnessedJsSource(filePath: string, context: ResolutionContext, text: string | null): WitnessedJsSource | undefined {
-  const file = witnessedJsFile(filePath, context);
+function witnessedJsSource(filePath: string, context: ResolutionContext, text: string | null,
+  returnBody = false): WitnessedJsSource | undefined {
+  const file = witnessedJsFile(filePath, context, returnBody);
   if (!file) return undefined;
   if (file.source?.text !== text) file.source = { text };
   return file.source;
@@ -25148,6 +25153,9 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   lastJavaNameRead = null;
   INFER_SCAN_STATES.delete(context);
   WITNESSED_JS_FILES.delete(resolutionViewOwner(context));
+  WITNESSED_JS_RETURN_FILES.delete(resolutionViewOwner(context));
+  WITNESSED_JS_FUNCTION_WRITES.delete(resolutionViewOwner(context));
+  WITNESSED_JS_OVERLOADS_BY_LINES.delete(resolutionViewOwner(context));
   JS_SCOPE_READS.delete(context);
   PYTHON_MEMBER_LINES.delete(context);
   PYTHON_STATEMENT_STARTS.delete(context);
@@ -26732,7 +26740,7 @@ function jsScopeReads(context: ResolutionContext, file: JsScopeFile): JsScopeRea
   return reads;
 }
 
-function jsScopeFile(filePath: string, context: ResolutionContext): JsScopeFile | null {
+function jsScopeFile(filePath: string, context: ResolutionContext, returnBody = false): JsScopeFile | null {
   let files = JS_SCOPE_FILES.get(context);
   if (!files) JS_SCOPE_FILES.set(context, (files = new Map()));
   let file = files.get(filePath);
@@ -26740,7 +26748,7 @@ function jsScopeFile(filePath: string, context: ResolutionContext): JsScopeFile 
     files.delete(filePath);
   } else {
     const source = context.readFile(filePath);
-    const shared = witnessedJsSource(filePath, context, source);
+    const shared = witnessedJsSource(filePath, context, source, returnBody);
     if (shared?.scope !== undefined) file = shared.scope;
     else {
       file = readJsScopeFile(filePath, source);
@@ -27581,33 +27589,69 @@ function jsCalledFunction(name: string, at: number, file: JsScopeFile, ref: Unre
   return named.length === 1 && !jsFunctionWrittenTwice(fn, context) ? fn : null;
 }
 
-/** Per context: a file → how many times it writes `function <name>`, per name (null: the file can't be read). */
-const JS_FUNCTION_WRITTEN_TWICE = new WeakMap<ResolutionContext, Map<string, Map<string, number> | null>>();
+/** Per context, the names written as functions more than once in each file. */
+const JS_FUNCTION_WRITTEN_TWICE = new WeakMap<ResolutionContext, Map<string, Set<string> | null>>();
+
+interface JsFunctionWrites {
+  input: readonly string[] | string;
+  overloads: Set<string>;
+  weight: number;
+}
+
+// Imported factory declarations have their own working set so they cannot
+// evict receiver and binding scans for callers. Bound the retained inputs too.
+const WITNESSED_JS_FUNCTION_WRITES = new WeakMap<ResolutionContext, LRUCache<string, JsFunctionWrites>>();
+const WITNESSED_JS_OVERLOADS_BY_LINES = new WeakMap<ResolutionContext, WeakMap<readonly string[], Set<string>>>();
+const JS_FUNCTION_WRITES_BUDGET = { max: 4 * 1024 * 1024, measure: (entry: JsFunctionWrites) => entry.weight };
 
 /** `function <name>` (`function*`, `async function`) followed by its parameter list or type parameters, on one line. */
 const JS_FUNCTION_WRITTEN = /(?<![\w$.])function\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]/g;
 
-function jsFunctionWrites(filePath: string, context: ResolutionContext): Map<string, number> | null {
-  const lines = context.getFileLines?.(filePath);
-  const shared = witnessedJsFile(filePath, context);
-  // Only resolver-owned line snapshots are safe to keep by identity.
-  const input = lines == null ? context.readFile(filePath) ?? null
-    : shared && !isResolutionFileLineSnapshot(lines) ? [...lines] : lines;
-  const previous = shared?.functionWrites;
-  if (previous && (previous.input === input ||
-      Array.isArray(previous.input) && Array.isArray(input) && sameSourceStrings(previous.input, input))) {
-    return previous.counts;
+function jsFunctionOverloads(filePath: string, context: ResolutionContext): Set<string> | null {
+  const input = context.getFileLines?.(filePath) ?? context.readFile(filePath) ?? null;
+  if (input === null) return null;
+  const owner = witnessedResolutionViewOwner(context);
+  if (!owner) return scanJsFunctionOverloads(typeof input === 'string' ? input.split(/\r?\n/) : input);
+  if (Array.isArray(input) && isResolutionFileLineSnapshot(input)) {
+    // The overload set lives with the resolver-owned lines and never keeps them alive.
+    let snapshots = WITNESSED_JS_OVERLOADS_BY_LINES.get(owner);
+    if (!snapshots) WITNESSED_JS_OVERLOADS_BY_LINES.set(owner, (snapshots = new WeakMap()));
+    let overloads = snapshots.get(input);
+    if (!overloads) {
+      overloads = scanJsFunctionOverloads(input);
+      snapshots.set(input, overloads);
+    }
+    return overloads;
   }
-  let counts: Map<string, number> | null = null;
-  if (input !== null) {
-    counts = new Map();
-    for (const line of typeof input === 'string' ? input.split(/\r?\n/) : input) {
-      if (!line.includes('function')) continue;
-      for (const m of line.matchAll(JS_FUNCTION_WRITTEN)) counts.set(m[1]!, (counts.get(m[1]!) ?? 0) + 1);
+  let cache = WITNESSED_JS_FUNCTION_WRITES.get(owner);
+  if (!cache) WITNESSED_JS_FUNCTION_WRITES.set(owner, (cache = new LRUCache(16, JS_FUNCTION_WRITES_BUDGET)));
+  const source = typeof input === 'string' ? input : [...input];
+  const previous = cache.get(filePath);
+  if (previous && (previous.input === source ||
+      Array.isArray(previous.input) && Array.isArray(source) && sameSourceStrings(previous.input, source))) {
+    return previous.overloads;
+  }
+  const lines = typeof source === 'string' ? source.split(/\r?\n/) : source;
+  const overloads = scanJsFunctionOverloads(lines);
+  let weight = typeof source === 'string' ? 2 * source.length
+    : lines.reduce((total, line) => total + 2 * line.length + 32, 0);
+  for (const name of overloads) weight += 2 * name.length + 64;
+  cache.set(filePath, { input: source, overloads, weight });
+  return overloads;
+}
+
+function scanJsFunctionOverloads(lines: readonly string[]): Set<string> {
+  const seen = new Set<string>();
+  const overloads = new Set<string>();
+  for (const line of lines) {
+    if (!line.includes('function')) continue;
+    for (const match of line.matchAll(JS_FUNCTION_WRITTEN)) {
+      const name = match[1]!;
+      if (seen.has(name)) overloads.add(name);
+      else seen.add(name);
     }
   }
-  if (shared) shared.functionWrites = { input, counts };
-  return counts;
+  return overloads;
 }
 
 /**
@@ -27624,11 +27668,11 @@ function jsFunctionWrittenTwice(fn: Node, context: ResolutionContext): boolean {
   if (!files) JS_FUNCTION_WRITTEN_TWICE.set(context, (files = new Map()));
   let written = files.get(fn.filePath);
   if (written === undefined) {
-    written = jsFunctionWrites(fn.filePath, context);
+    written = jsFunctionOverloads(fn.filePath, context);
     if (files.size >= PATTERN_MEMO_CAP) files.delete(files.keys().next().value!);
     files.set(fn.filePath, written);
   }
-  return written === null || (written.get(fn.name) ?? 0) > 1;
+  return written === null || written.has(fn.name);
 }
 
 /**
@@ -27732,7 +27776,8 @@ function jsReceiverCandidates(filePath: string, language: Language, context: Res
   if (known) return known;
   const reader = jsReaderText(filePath, context);
   const imports = context.getImportMappings?.(filePath, language) ?? [];
-  const names = imports.map(mapping => mapping.localName);
+  // Compare the same names the candidate scan consumes, including custom iterators.
+  const names = [...imports.map(mapping => mapping.localName)];
   const previous = reader.receivers?.get(language);
   let found: JsReceiverCandidates;
   if (previous && sameSourceStrings(previous.imports, names)) {
@@ -28259,7 +28304,7 @@ function tsReturnedTypeOf(fn: Node, context: ResolutionContext, walk: { depth: n
   }
   if (typeParameters.size > 0) return null;
   // No type written: the body's one `return`, at the body's own level.
-  const file = jsScopeFile(fn.filePath, context);
+  const file = jsScopeFile(fn.filePath, context, true);
   if (!file) return null;
   const { code } = file;
   const listOpen = code.indexOf('(', (file.lineStarts[fn.startLine - 1] ?? code.length) + fn.startColumn);
