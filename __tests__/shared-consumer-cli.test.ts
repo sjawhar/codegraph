@@ -664,6 +664,10 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const checkoutToken = fs.readFileSync(path.join(f.source, token), 'utf8');
     const indexToken = fs.readFileSync(path.join(f.index, token), 'utf8');
     const alternate = '.codegraph-alt';
+    fs.appendFileSync(path.join(f.source, '.git', 'info', 'exclude'), '\nplain-directory/\nlink-to-file\ndangling-link\n');
+    fs.mkdirSync(path.join(f.source, 'plain-directory'));
+    fs.symlinkSync('main.ts', path.join(f.source, 'link-to-file'));
+    fs.symlinkSync('missing-directory', path.join(f.source, 'dangling-link'));
     const checkout = moved ? path.join(f.root, 'relocated-before-init') : f.source;
     if (moved) fs.renameSync(f.source, checkout);
     const directory = path.join(checkout, alternate);
@@ -689,6 +693,39 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const secondary = f.run(['status', '--json'], { CODEGRAPH_DIR: alternate }, checkout);
     expect(secondary.status, secondary.stderr).toBe(0);
     expect(JSON.parse(secondary.stdout).state).toBe('ready');
+  }, 60_000);
+
+  test.skipIf(process.getuid?.() === 0)('refuses a second index while the original index is inaccessible', () => {
+    const f = fixture();
+    prepared(f);
+    f.success(['init', '--yes']);
+    const token = path.join(f.source, '.codegraph-directory-id');
+    const checkoutToken = fs.readFileSync(token);
+    const owner = path.join(f.index, '.shared-overlay-owner');
+    const mode = fs.statSync(f.index).mode & 0o777;
+    const alternate = { CODEGRAPH_DIR: '.codegraph-alt' };
+    const init = (() => {
+      fs.chmodSync(f.index, 0o000);
+      try {
+        expect(() => fs.lstatSync(owner)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+        return f.run(['init', '--yes'], alternate);
+      } finally {
+        fs.chmodSync(f.index, mode);
+      }
+    })();
+    const original = f.run(['query', 'sharedConsumerFixture', '--json']);
+    expect({
+      secondInitStatus: init.status,
+      checkoutTokenUnchanged: fs.readFileSync(token).equals(checkoutToken),
+      originalQueryStatus: original.status,
+    }, init.stderr + original.stderr).toEqual({
+      secondInitStatus: 1,
+      checkoutTokenUnchanged: true,
+      originalQueryStatus: 0,
+    });
+    expect(init.stderr).toContain(f.index);
+    expect(init.stderr).toContain('checkout ownership is unknown');
+    expect(original.stdout).toContain('sharedConsumerFixture');
   }, 60_000);
 
   test.each([
