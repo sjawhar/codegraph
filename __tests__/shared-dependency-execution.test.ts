@@ -689,29 +689,45 @@ test.runIf(process.platform === 'linux')('scopes callback synthesis after a one-
   } finally { latest.close(); }
 }, 90_000);
 
-test.runIf(process.platform === 'linux')('stamps the inherited Python package root before and after deleting its initializer', async () => {
+test.runIf(process.platform === 'linux').each(['tracked', 'untracked'] as const)(
+  'stamps the inherited Python package root before and after deleting its initializer (%s)', verifyNestedPythonInitializer, 90_000,
+);
+
+async function verifyNestedPythonInitializer(tracking: 'tracked' | 'untracked') {
   const initializer = 'plugins/pkg/__init__.py';
   const publicationPath = 'publication.ts';
   const { checkout, generation, directory } = await fixture(0, false, {
-    [initializer]: '',
+    ...(tracking === 'tracked' ? { [initializer]: '' } : {}),
     [publicationPath]: 'export const release = 1;\n',
   }, 'clean');
   const editedPublication = 'export const release = 2;\n';
+  function putUntrackedInitializer(root: string) {
+    if (tracking === 'untracked') {
+      fs.mkdirSync(path.dirname(path.join(root, initializer)), { recursive: true });
+      write(root, initializer, '');
+    }
+  }
+  putUntrackedInitializer(checkout.root);
+  const trackedInitializer = tracking === 'tracked' ? `${initializer}\0` : '';
+  expect(git(checkout.root, ['ls-files', '-z', '--', initializer])).toBe(trackedInitializer);
+  expect(git(checkout.root, ['ls-files', '-z', '--others', '--exclude-standard', '--', initializer]))
+    .toBe(tracking === 'untracked' ? `${initializer}\0` : '');
   write(checkout.root, publicationPath, editedPublication);
   const oracleBefore = path.join(directory, 'before-deletion');
   git(directory, ['clone', '-q', '--no-hardlinks', checkout.root, oracleBefore]);
+  putUntrackedInitializer(oracleBefore);
   write(oracleBefore, publicationPath, editedPublication);
 
   const metadata = `SELECT key, value FROM project_metadata
     WHERE key IN ('indexed_with_version', 'indexed_with_extraction_version', 'python_root_fingerprint') ORDER BY key`;
-  async function checkPublished(oracleRoot: string, changedPath: string, initializerPresent: boolean) {
+  async function checkPublished(oracleRoot: string, changedPaths: string[], initializerPresent: boolean) {
     const measured = await observeSync(checkout);
     if (measured.outcome.kind === 'refused') throw measured.outcome.error;
     expect(measured.outcome.generation).toBe(generation);
     expect(measured.runs).toHaveLength(1);
     const { result, discoveredChanges } = measured.runs[0]!;
-    expect(discoveredChanges).toEqual([changedPath]);
-    expect(result.changedPaths).toEqual([changedPath]);
+    expect([...discoveredChanges].sort()).toEqual(changedPaths);
+    expect([...result.changedPaths].sort()).toEqual(changedPaths);
     const execution = dependencyExecution(result);
     expect(execution, execution?.reason).toMatchObject({ route: 'keyed', donorBytes: 0 });
     expect(result.publication?.kind).toBe('patched');
@@ -735,9 +751,11 @@ test.runIf(process.platform === 'linux')('stamps the inherited Python package ro
     } finally { published.close(); }
   }
 
-  const withInitializer = await checkPublished(oracleBefore, publicationPath, true);
+  const firstChanges = tracking === 'untracked' ? [initializer, publicationPath] : [publicationPath];
+  const withInitializer = await checkPublished(oracleBefore, firstChanges, true);
   fs.unlinkSync(path.join(checkout.root, initializer));
-  expect(git(checkout.root, ['ls-files', '-z', '--', initializer])).toBe(`${initializer}\0`);
+  expect(git(checkout.root, ['ls-files', '-z', '--', initializer])).toBe(trackedInitializer);
+  expect(git(checkout.root, ['ls-files', '-z', '--others', '--exclude-standard', '--', initializer])).toBe('');
   const stampReplayMetadata = CodeGraph.stampReplayMetadata;
   const stamp = vi.spyOn(CodeGraph, 'stampReplayMetadata').mockImplementation((...args) => {
     const db = args[0].getDb();
@@ -747,12 +765,12 @@ test.runIf(process.platform === 'linux')('stamps the inherited Python package ro
     expect(args[1].getMetadata('indexed_with_version')).toMatch(/\S/);
     expect(args[1].getMetadata('indexed_with_extraction_version')).toMatch(/\S/);
   });
-  const withoutInitializer = await checkPublished(checkout.root, initializer, false).then(value => {
+  const withoutInitializer = await checkPublished(checkout.root, [initializer], false).then(value => {
     expect(stamp).toHaveBeenCalledTimes(1);
     return value;
   }).finally(() => stamp.mockRestore());
   expect(withoutInitializer).not.toBe(withInitializer);
-}, 90_000);
+}
 
 test.runIf(process.platform === 'linux')('stamps competing Python import roots in SQLite path order', async () => {
   // UTF-8 sorts the BMP service first, while JavaScript's default UTF-16 sort puts the astral service first.

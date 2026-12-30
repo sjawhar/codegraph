@@ -86,6 +86,26 @@ it('digests a file-lines snapshot once and digests the next snapshot after sourc
   expect(recorder.stats.lineInputsDigested).toBe(2);
 });
 
+it('records bare import manifest reads through an independently observed context', () => {
+  fs.mkdirSync(path.join(root, 'app'));
+  fs.writeFileSync(path.join(root, 'app/package.json'), '{"dependencies":{"example-helpers":"^1.0.0"}}');
+  const baseContext = new ReferenceResolver(root, new QueryBuilder(base)).getResolutionContext();
+  const dependencies = new ResolutionDependencyCapture(base);
+  const observed = observeResolutionContext(baseContext, dependencies);
+
+  dependencies.begin(1, ref.fromNodeId);
+  expect(observed.isOutOfRepoImport?.('example-helpers', 'app/reader.ts', 'typescript', observed)).toBe(true);
+  dependencies.end(true);
+  dependencies.begin(2, ref.fromNodeId);
+  expect(observed.isOutOfRepoImport?.('example-helpers', 'app/reader.ts', 'typescript')).toBe(true);
+  dependencies.end(true);
+  dependencies.flush();
+
+  expect(base.prepare(`SELECT producer FROM resolution_dependency_posting
+    WHERE kind = 'source' AND key = 'app/package.json' ORDER BY producer`).all())
+    .toEqual([{ producer: 1 }, { producer: 2 }]);
+});
+
 it('scans ambient declarations once while preserving each occurrence’s dependencies', () => {
   const declaration = 'types.d.ts';
   fs.writeFileSync(path.join(root, declaration), `declare module 'example' {\n  export const item: number;\n}\n`);

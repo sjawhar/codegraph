@@ -699,8 +699,7 @@ export async function cFnPointerDispatchEdges(
   const parseStructFields = (inner: string): FieldInfo[] => classifyFields(parseStructFieldsRaw(inner));
 
   // Exact per-file include resolution (from RAW source — string contents survive).
-  const scanIncludes = (file: string, probes?: Map<string, boolean>): string[] => {
-    const rawText = raw(file);
+  const scanIncludes = (file: string, rawText: string | null, probes?: Map<string, boolean>): string[] => {
     if (!rawText || !rawText.includes('include')) return NO_INCLUDES;
     const out: string[] = [];
     INCLUDE_RE.lastIndex = 0;
@@ -714,7 +713,8 @@ export async function cFnPointerDispatchEdges(
   };
   // Indexed files answer from their facts; non-indexed includes (reached by
   // buildEnv's depth-2 recursion) fall back to a bounded lazy scan.
-  const includeCache = new LRUCache<string, { targets: string[]; probes?: Map<string, boolean> }>(1024);
+  type IncludeList = { targets: string[]; sourceMissing: boolean; probes?: Map<string, boolean> };
+  const includeCache = new LRUCache<string, IncludeList>(1024);
   const indexedSet = new Set(files);
   const localIncludesOf = (file: string): string[] => {
     if (isCFnPtrFile(file) && (scope?.isIndexed(file) ?? indexedSet.has(file))) {
@@ -724,9 +724,11 @@ export async function cFnPointerDispatchEdges(
     let out = includeCache.get(file);
     if (!out) {
       const probes = capture && new Map<string, boolean>();
-      out = { targets: scanIncludes(file, probes), probes };
+      const text = raw(file);
+      out = { targets: scanIncludes(file, text, probes), sourceMissing: text === null, probes };
       includeCache.set(file, out);
     } else if (capture) {
+      capture.input(owner, 'source', file, out.sourceMissing);
       for (const [probe, exists] of out.probes!) capture.input(owner, 'path-exists', probe, !exists);
     }
     return out.targets;
@@ -916,7 +918,7 @@ export async function cFnPointerDispatchEdges(
     ARRAY_DISPATCH_RE.lastIndex = 0;
     while ((dm = ARRAY_DISPATCH_RE.exec(s))) arrayNames.add(intern(dm[1]!));
 
-    const includes = scanIncludes(file);
+    const includes = scanIncludes(file, raw(file));
     if (
       initTokens.size || arrayElems.size || inlinePtr || inlineTypes.size ||
       dPairs.size || dispatchFields.size || arrayNames.size || includes.length
@@ -1113,24 +1115,24 @@ export async function cFnPointerDispatchEdges(
   // parsed tables is ruled out by the kernel's 6.1M `#define`s, and the
   // registration stage below only builds an env for files that survive its
   // filter or carry local includes, so most files never need one.
-  const fnMacroCache = new LRUCache<string, Map<string, MacroDef>>(256);
-  const fileFnMacros = (file: string): Map<string, MacroDef> => {
-    let m = fnMacroCache.get(file);
-    if (!m) { m = parseFunctionMacros(src(file) ?? ''); fnMacroCache.set(file, m); }
-    return m;
+  type ParsedSource<T> = { value: T; missing: boolean };
+  const readParsedSource = <T>(cache: LRUCache<string, ParsedSource<T>>, file: string, parse: (text: string) => T): T => {
+    const hit = cache.get(file);
+    if (hit) {
+      capture?.input(owner, 'source', file, hit.missing);
+      return hit.value;
+    }
+    const text = src(file);
+    const value = parse(text ?? '');
+    cache.set(file, { value, missing: text === null });
+    return value;
   };
-  const objMacroCache = new LRUCache<string, Map<string, string>>(256);
-  const fileObjMacros = (file: string): Map<string, string> => {
-    let m = objMacroCache.get(file);
-    if (!m) { m = parseObjectMacros(src(file) ?? ''); objMacroCache.set(file, m); }
-    return m;
-  };
-  const definedCache = new LRUCache<string, Set<string>>(256);
-  const fileDefinedNames = (file: string): Set<string> => {
-    let d = definedCache.get(file);
-    if (!d) { d = parseDefinedNames(src(file) ?? ''); definedCache.set(file, d); }
-    return d;
-  };
+  const fnMacroCache = new LRUCache<string, ParsedSource<Map<string, MacroDef>>>(256);
+  const fileFnMacros = (file: string) => readParsedSource(fnMacroCache, file, parseFunctionMacros);
+  const objMacroCache = new LRUCache<string, ParsedSource<Map<string, string>>>(256);
+  const fileObjMacros = (file: string) => readParsedSource(objMacroCache, file, parseObjectMacros);
+  const definedCache = new LRUCache<string, ParsedSource<Set<string>>>(256);
+  const fileDefinedNames = (file: string) => readParsedSource(definedCache, file, parseDefinedNames);
 
   // A file's effective macro environment = its own #defines PLUS those of the
   // headers it #includes (redis' `MAKE_CMD` sits beside the table; sqlite's

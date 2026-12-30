@@ -12,7 +12,10 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
   const replayMemo = capture.replayMemo.bind(capture);
   const pythonLayout = () => getPythonModuleLayout(context);
   const input = observeInputText(context.input, (file, answer) => capture.read('source', file, answer === null));
-  return new Proxy(context, {
+  const isOutOfRepoImport = context.isOutOfRepoImport;
+  const classifyImport: ResolutionContext['isOutOfRepoImport'] = isOutOfRepoImport &&
+    ((source, file, language, view) => isOutOfRepoImport(source, file, language, view ?? observed));
+  const observed: ResolutionContext = new Proxy(context, {
     get(target, property) {
       if (property === 'input') return input;
       if (property === 'observeDependency') return observeDependency;
@@ -20,6 +23,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       if (property === 'replayDependencyMemo') return replayMemo;
       if (property === 'getPythonModuleLayout') return pythonLayout;
       if (property === 'observePythonLookup') return observePythonLookup;
+      if (property === 'isOutOfRepoImport') return classifyImport;
       const method = property as keyof ResolutionContext;
       const original = target[method];
       if (typeof original !== 'function') return original;
@@ -35,6 +39,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       return wrapped;
     },
   });
+  return observed;
 
   function observePythonLookup(method: string, args: unknown[], answer: unknown) {
     const key = typeof args[0] === 'string' ? args[0] : '';
@@ -56,7 +61,6 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'rememberNode':
       case 'resolveImport':
       case 'resolveModuleFile':
-      case 'isOutOfRepoImport':
       case 'noteModuleConfigFile': break;
       case 'getNodesByName': capture.read('name', first, empty); break;
       case 'isAbsentName': capture.read('name', first, answer === true); break;

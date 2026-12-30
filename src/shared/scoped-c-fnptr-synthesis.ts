@@ -179,7 +179,8 @@ const MEMBER = 'indexed-file';
 const PAIR = 'proposal-pair';
 const READ = 'table-read';
 const WRITE = 'table-write';
-const FORMAT_V2 = 'format';
+// The older marker cannot prove every owner of cached macro and include reads.
+const SCOPE_FORMAT = 'format-v3';
 type ProbeKind = 'source' | 'path-exists';
 type FileReceipt = { reads: Map<string, DerivedRead>; proposals: SynthesisProposal[] };
 type Probe = { kind: ProbeKind; file: string; answer: Answer };
@@ -197,7 +198,7 @@ export interface CFnPtrReplayWork {
 function scopeMarker(active: boolean): DerivedPartitionUpdate {
   return {
     boundary: SCOPE, pass: C_FN_PTR_PASS, partition: '', reads: [{
-      boundary: SCOPE, pass: C_FN_PTR_PASS, partition: '', lookupKind: FORMAT_V2,
+      boundary: SCOPE, pass: C_FN_PTR_PASS, partition: '', lookupKind: SCOPE_FORMAT,
       lookupKey: active ? 'active' : 'inactive', empty: false,
     }],
   };
@@ -320,7 +321,7 @@ export async function planScopedCFnPtrSynthesis(input: ScopedCFnPtrSynthesisInpu
     settledPasses: [], derivedPartitions: [], proposalReplacements: [], registryUpdates: [], work, unproved: { kind, key },
   });
   const ready = marker[0]!;
-  if (marker.length !== 1 || ready.lookupKind !== FORMAT_V2 || ready.empty ||
+  if (marker.length !== 1 || ready.lookupKind !== SCOPE_FORMAT || ready.empty ||
       (ready.lookupKey !== 'active' && ready.lookupKey !== 'inactive')) return unproved('receipt', SCOPE);
 
   const selected = new Set<string>();

@@ -1236,14 +1236,12 @@ export class ReferenceResolver {
       // `node_modules`, topcoder's `config` package on its `config/` folder.
       isOutOfRepoImport: (source, fromFile, language, observed) => {
         const view = observed ?? this.context;
-        // Direct resolver calls use the active view for the nested reads too.
-        const observedReads = observed ?? (view.observeDependency ? view : undefined);
         if (!isExternalImport(source, language, view, { aliasPrefixes: false, fromFile })) return false;
         const resolved = resolveImportPath(source, fromFile, language, view);
-        if (resolved !== null && (observedReads?.isIndexedFile?.(resolved) ?? this.isIndexedFile(resolved))) return false;
-        if (this.isDeclaredOutsidePackage(source, fromFile, observedReads)) return true;
+        if (resolved !== null && (observed?.isIndexedFile?.(resolved) ?? this.isIndexedFile(resolved))) return false;
+        if (this.isDeclaredOutsidePackage(source, fromFile, observed)) return true;
         if (!ESM_IMPORT_LANGUAGES.has(language)) return false;
-        return this.isInstalledPackage(source, fromFile, observedReads);
+        return this.isInstalledPackage(source, fromFile, observed);
       },
       resolveModuleFile: (source, fromFile, language) =>
         resolveImportPath(source, fromFile, language, this.context),
