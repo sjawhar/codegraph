@@ -605,12 +605,14 @@ for (const shape of shapes) {
         const name = `${shape.id} ${predecessor} ${step}`;
         test(`${name}: parity with a fresh index`, async () => {
           const result = await run.step(index);
-          expect(result.parity, `${name} parity`).toEqual([]);
+          // The problems go in the message: vitest prints a long array as `[ Array(n) ]`.
+          expect(result.parity, `${name} parity: ${result.parity.join(' | ')}`).toEqual([]);
         }, STEP_TIMEOUT);
         if (index === 0) return;
         test(`${name}: keyed incremental completion`, async () => {
           const result = await run.step(index);
-          expect(result.incremental, `${name} route and work ${JSON.stringify(result.evidence.sync ?? null)}`).toEqual([]);
+          expect(result.incremental, `${name} route and work: ${result.incremental.join(' | ')} `
+            + `sync=${JSON.stringify(result.evidence.sync ?? null)}`).toEqual([]);
         }, STEP_TIMEOUT);
       });
     });
