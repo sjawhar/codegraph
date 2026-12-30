@@ -53,7 +53,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
-import { isInitializedWithoutWrites } from '../directory';
+import { isInitializedWithoutWrites, legacyRetirementPending, LegacyRetirementPendingError, unresolvedLegacyAlias } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
@@ -350,7 +350,8 @@ function resolveProjectPath(pathArg?: string, beforeWrite = false): string {
 }
 
 function missingReadIndex(projectPath: string): boolean {
-  return !sharedCheckout(projectPath, 'never') && !isInitialized(projectPath) && !sharedCheckout(projectPath, 'always');
+  return !sharedCheckout(projectPath, 'never') && !isInitialized(projectPath) && !sharedCheckout(projectPath, 'always') &&
+    !unresolvedLegacyAlias(projectPath);
 }
 
 /**
@@ -1074,6 +1075,11 @@ async function runInit(
       process.exitCode = 1;
       return;
     }
+    if (legacyRetirementPending(projectPath)) {
+      throw new LegacyRetirementPendingError(path.join(getCodeGraphDir(projectPath), 'codegraph.db'));
+    }
+    const alias = unresolvedLegacyAlias(projectPath);
+    if (alias) throw new Error(`Cannot verify the per-checkout CodeGraph database at ${alias}`);
     allowCommandPersistence();
 
     if (isInitialized(projectPath)) {
@@ -1265,7 +1271,8 @@ program
       }
 
       const { default: CodeGraph } = await loadCodeGraph();
-      const cg = CodeGraph.openSync(projectPath);
+      // Validate the database without running migrations against a creator.
+      const cg = CodeGraph.openSync(projectPath, { readOnly: true });
       cg.uninitialize();
 
       // Clean up any git sync hooks we installed (no-op if none / not a repo).
@@ -1605,7 +1612,7 @@ program
     const projectPath = verifyContent ? shared?.root ?? startPath : resolveProjectPath(pathArg);
     const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
     const missingContent = verifyContent ? { contentCheck: 'unknown', mismatched: [], unreadable: ['.'] } : undefined;
-    const reportUninitialized = (status?: SharedIndex): void => {
+    const reportUninitialized = (status?: SharedIndex | { mode: 'local'; state: 'unknown' }): void => {
       console.log(JSON.stringify({
         initialized: false,
         version: packageJson.version,
@@ -1616,12 +1623,23 @@ program
         ...missingContent,
       }));
     };
+    const reportUnknownLegacy = (): void => {
+      if (options.strict) process.exitCode = 1;
+      reportUninitialized({ mode: 'local', state: 'unknown' });
+    };
 
     let cg: CodeGraph | null | undefined;
     let sharedStatus: SharedIndex | undefined;
     let reply: GraphReply | undefined;
     try {
       if (!verifyContent) shared = sharedCheckout(projectPath, 'never');
+      if (!verifyContent && !shared && legacyRetirementPending(projectPath)) {
+        if (options.json) {
+          reportUnknownLegacy();
+          return;
+        }
+        throw new LegacyRetirementPendingError(path.join(getCodeGraphDir(projectPath), 'codegraph.db'));
+      }
       const legacyIndex = !verifyContent && !shared && isInitialized(projectPath);
       if (!verifyContent && !shared && !legacyIndex) shared = sharedCheckout(projectPath, 'always');
       let sharedGraph: CodeGraph | null = null;
@@ -1642,10 +1660,18 @@ program
         }
       }
       if (!shared && !legacyIndex) {
+        const alias = verifyContent ? undefined : unresolvedLegacyAlias(projectPath);
+        if (alias) {
+          if (options.json) {
+            reportUnknownLegacy();
+            return;
+          }
+          throw new Error(`Cannot verify the per-checkout CodeGraph database at ${alias}`);
+        }
         // A gate with no index to read has proved nothing.
         if (options.strict) process.exitCode = 1;
         if (options.json) {
-          reportUninitialized();
+          reportUninitialized(verifyContent ? { mode: 'local', state: 'unknown' } : undefined);
           return;
         }
         console.log(chalk.bold('\nCodeGraph Status\n'));
@@ -1919,6 +1945,10 @@ program
 
       await reply.release();
     } catch (err) {
+      if (!shared && options.json && err instanceof LegacyRetirementPendingError) {
+        reportUnknownLegacy();
+        return;
+      }
       if (options.json && sharedStatus && reply && !reply.hasWritten) {
         const { SharedIndexError } = await import('../shared/store');
         if (err instanceof SharedIndexError && err.state === 'base-withdrawn') {

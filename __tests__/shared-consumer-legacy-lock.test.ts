@@ -210,6 +210,127 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     expect(lockProbe(lock, '-x')).toBe(0);
   });
 
+  test('uninit removes a local index while an ordinary reader holds it open', async () => {
+    const { root, dbPath, env } = checkout();
+    const index = path.dirname(dbPath);
+    const { DatabaseConnection: BundledConnection } = require(path.join(dist, 'db/index.js')) as typeof import('../src/db');
+    const reader = BundledConnection.open(dbPath, { readOnly: true });
+    try {
+      expect(lockProbe(index, '-x')).toBe(1);
+      const removed = await spawnNode(root, { ...env, CODEGRAPH_SHARED_CONFIG: '' }, [cli, 'uninit', '--force']).done;
+      expect(removed.code, removed.stdout + removed.stderr).toBe(0);
+      expect(fs.existsSync(index)).toBe(false);
+    } finally {
+      reader.close();
+    }
+  });
+
+  test('uninit cannot discard a creator between schema creation and indexing', async () => {
+    const { root, dbPath, env } = checkout();
+    fs.unlinkSync(dbPath);
+    fs.writeFileSync(path.join(root, 'main.ts'), `export function ${symbol}() {}\n`);
+    const local = { ...env, CODEGRAPH_SHARED_CONFIG: '' };
+    const fifo = path.join(root, 'resume-creator');
+    execFileSync('mkfifo', [fifo]);
+    const fd = fs.openSync(fifo, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+    const creator = spawnNode(root, local, ['-e', `
+      const fs = require('node:fs');
+      const { CodeGraph } = require(process.argv[1]);
+      (async () => {
+        const graph = await CodeGraph.init(process.cwd());
+        try {
+          const gate = fs.openSync(process.argv[2], 'r');
+          try { fs.readSync(gate, Buffer.alloc(1), 0, 1, null); }
+          finally { fs.closeSync(gate); }
+          if (!(await graph.indexAll()).success) process.exitCode = 1;
+        } finally { graph.close(); }
+      })().catch(error => { console.error(error); process.exitCode = 1; });
+    `, path.join(dist, 'index.js'), fifo]);
+    try {
+      await waitForFd(creator, fifo);
+      expect(fs.statSync(dbPath).isFile()).toBe(true);
+      const refused = await spawnNode(root, local, [cli, 'uninit', '--force']).done;
+      expect(refused.code, refused.stdout + refused.stderr).toBe(1);
+      expect(fs.statSync(dbPath).isFile()).toBe(true);
+      fs.writeSync(fd, 'g');
+      const created = await creator.done;
+      expect(created.code, created.stdout + created.stderr).toBe(0);
+      const read = await spawnNode(root, local, query).done;
+      expect(read.code, read.stderr).toBe(0);
+      expect(JSON.parse(read.stdout)).toEqual([expect.objectContaining({ node: expect.objectContaining({ name: symbol }) })]);
+    } finally {
+      fs.closeSync(fd);
+      creator.child.kill('SIGKILL');
+      await creator.done;
+    }
+  }, 20_000);
+
+  test('deletion refuses a marked index if the held directory cannot be inspected', async () => {
+    const { root, dbPath, env } = checkout();
+    const marker = `${dbPath}.retirement`;
+    fs.writeFileSync(marker, '{}');
+    const result = await spawnNode(root, env, ['-e', `
+      const fs = require('node:fs');
+      for (const name of ['statSync', 'lstatSync']) {
+        const stat = fs[name];
+        fs[name] = function (file, options) {
+          if (String(file).startsWith('/proc/self/fd/')) {
+            if (options?.throwIfNoEntry === false) return undefined;
+            throw Object.assign(new Error('Fixture proc descriptor path unavailable'), { code: 'ENOENT' });
+          }
+          return stat(file, options);
+        };
+      }
+      try { require(process.argv[1]).removeDirectory(process.cwd()); }
+      catch (error) { console.error(error.message); process.exitCode = 1; }
+    `, path.join(dist, 'directory.js')]).done;
+    expect(result.code, result.stdout + result.stderr).toBe(1);
+    expect(fs.readFileSync(marker, 'utf8')).toBe('{}');
+    expect(fs.statSync(dbPath).isFile()).toBe(true);
+  });
+
+  test('a diagnostic inside the index can be locked while its reader is open', async () => {
+    const { root, dbPath, env } = checkout();
+    const target = path.join(path.dirname(dbPath), 'explore.jsonl');
+    const diagnostics = path.join(dist, 'shared/explore-sidecar.js');
+    const database = path.join(dist, 'db/index.js');
+    const result = await spawnNode(root, env, ['-e', `
+      const [database, diagnostics, dbPath, target] = process.argv.slice(1);
+      const { appendFileSync } = require('node:fs');
+      const reader = require(database).DatabaseConnection.open(dbPath, { readOnly: true });
+      try {
+        const lock = require(diagnostics).lockExploreSidecar(target);
+        try { appendFileSync(lock.target, 'fixture\\n'); }
+        finally { lock.unlock(); }
+      } finally { reader.close(); }
+    `, database, diagnostics, dbPath, target]).done;
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(fs.readFileSync(target, 'utf8')).toBe('fixture\n');
+  }, 16_000);
+
+  test('a dangling legacy main does not capture discovery or report a successful init', async () => {
+    const { root, dbPath, env } = checkout();
+    const nested = path.join(root, 'nested');
+    const alias = path.join(nested, '.codegraph', 'codegraph.db');
+    fs.mkdirSync(path.dirname(alias), { recursive: true });
+    fs.symlinkSync(path.join(root, 'absent.db'), alias);
+    const directory = path.join(dist, 'directory.js');
+    const discovery = await spawnNode(nested, env, ['-e', `
+      const { isInitialized, isInitializedWithoutWrites, findNearestCodeGraphRoot } = require(process.argv[1]);
+      console.log(JSON.stringify([isInitialized(process.cwd()), isInitializedWithoutWrites(process.cwd()), findNearestCodeGraphRoot(process.cwd())]));
+    `, directory]).done;
+    expect(discovery.code, discovery.stderr).toBe(0);
+    expect(JSON.parse(discovery.stdout)).toEqual([false, false, root]);
+    const initialized = await spawnNode(nested, env, [cli, 'init', '--yes', '--local-only']).done;
+    expect(initialized.code, initialized.stdout + initialized.stderr).toBe(1);
+    expect(fs.lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(fs.statSync(dbPath).isFile()).toBe(true);
+    fs.unlinkSync(dbPath);
+    const status = await spawnNode(nested, env, [cli, 'status', '--json']).done;
+    expect(status.code, status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout)).toMatchObject({ mode: 'local', state: 'unknown', initialized: false });
+  });
+
   test.each(['probe', 'open'] as const)('a waiting %s treats post-lock disappearance as unknown', async operation => {
     const fixture = checkout();
     const { root, dbPath, lock } = fixture;
@@ -249,23 +370,67 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     }
   });
 
+  test.each(['present', 'absent'] as const)('a retirement marker protects a %s legacy main until recovery', async main => {
+    const fixture = checkout();
+    const { root, dbPath } = fixture;
+    const indexPath = path.dirname(dbPath);
+    const marker = `${dbPath}.retirement`;
+    const staged = path.join(root, 'staged.db');
+    const env = stubSources(fixture);
+    fs.writeFileSync(env.FIXTURE_SOURCES!, JSON.stringify({ store: fixture.store, listRevision: 2, repositories: [] }));
+    fs.writeFileSync(marker, '{}');
+    const original = fs.statSync(dbPath, { bigint: true }).ino;
+    if (main === 'absent') fs.renameSync(dbPath, staged);
+    const command = path.join(dist, 'db/index.js');
+    for (const open of ['open', 'initialize'] as const) {
+      const result = await spawnNode(root, env, ['-e', `
+        const { DatabaseConnection } = require(process.argv[1]);
+        try { DatabaseConnection.${open}(process.argv[2], { readOnly: true }).close(); }
+        catch (error) { console.error(error.name + ': ' + error.message); process.exitCode = 1; }
+      `, command, dbPath]).done;
+      expect(result.code, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).toContain('LegacyRetirementPendingError');
+      expect(result.stdout).toBe('');
+      expect(fs.existsSync(dbPath)).toBe(main === 'present');
+      expect(fs.readFileSync(marker, 'utf8')).toBe('{}');
+    }
+    const status = await spawnNode(root, env, [cli, 'status', '--json']).done;
+    expect(status.code, status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout)).toMatchObject({
+      mode: 'local', state: 'unknown', initialized: false, indexPath,
+    });
+    const refusedInit = await spawnNode(root, env, [cli, 'init', '--yes', '--local-only']).done;
+    expect(refusedInit.code, refusedInit.stdout + refusedInit.stderr).toBe(1);
+    expect(refusedInit.stdout + refusedInit.stderr).toContain('retirement rollback is incomplete');
+    expect(fs.existsSync(dbPath)).toBe(main === 'present');
+    if (main === 'absent') fs.renameSync(staged, dbPath);
+    expect(fs.statSync(dbPath, { bigint: true }).ino).toBe(original);
+    fs.unlinkSync(marker);
+    const restored = await spawnNode(root, env, [cli, 'status', '--json']).done;
+    expect(restored.code, restored.stderr).toBe(0);
+    expect(JSON.parse(restored.stdout)).toMatchObject({ initialized: true, indexPath });
+  }, 20_000);
+
   test('content verification stays UNKNOWN for an unlisted checkout under the retirement lock', async () => {
     const fixture = checkout();
     const { root, store, dbPath, lock } = fixture;
     const env = stubSources(fixture);
     fs.writeFileSync(env.FIXTURE_SOURCES!, JSON.stringify({ store, listRevision: 2, repositories: [] }));
-    const unlock = holdLock(lock, 'exclusive');
+    const unlockDirectory = holdLock(path.dirname(dbPath), 'exclusive', { directory: true });
+    const unlockSidecar = holdLock(lock, 'exclusive');
     try {
       const { code, stdout, stderr } = await spawnNode(root, env, [cli, 'status', '--json', '--verify-content']).done;
       expect(code, stdout + stderr).toBe(0);
       expect(JSON.parse(stdout)).toMatchObject({
         indexPath: path.dirname(dbPath),
+        mode: 'local',
+        state: 'unknown',
         contentCheck: 'unknown',
       });
       expect(lockProbe(lock, '-x')).toBe(1);
       expect(fs.existsSync(dbPath)).toBe(true);
     } finally {
-      unlock();
+      try { unlockSidecar(); } finally { unlockDirectory(); }
     }
   }, 20_000);
 

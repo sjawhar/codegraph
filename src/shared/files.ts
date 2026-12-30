@@ -41,16 +41,17 @@ export function openOwnedDirectory(directory: string): number {
 
 export interface HeldFileLock {
   (): void;
+  readonly fd: number;
   revalidate: () => void;
 }
 
 export function holdLock(
   filename: string,
-  mode: 'shared' | 'exclusive' | 'wait-exclusive' | 'try-exclusive',
+  mode: 'shared' | 'try-shared' | 'exclusive' | 'wait-exclusive' | 'try-exclusive',
   options: { legacy?: boolean; directory?: boolean; existing?: boolean; verifyEntry?: boolean } = {},
 ): HeldFileLock {
-  const access = mode === 'shared' || options.directory ? fs.constants.O_RDONLY :
-    fs.constants.O_RDWR | (options.existing ? 0 : fs.constants.O_CREAT);
+  const readOnly = mode === 'shared' || mode === 'try-shared' || options.directory;
+  const access = readOnly ? fs.constants.O_RDONLY : fs.constants.O_RDWR | (options.existing ? 0 : fs.constants.O_CREAT);
   // A FIFO at a lock path must not block before fstat can reject it.
   const kind = options.directory ? fs.constants.O_DIRECTORY : fs.constants.O_NONBLOCK;
   const fd = fs.openSync(filename, fs.constants.O_NOFOLLOW | access | kind, 0o600);
@@ -65,6 +66,7 @@ export function holdLock(
     // last descriptor releases it, including on a crash; no PID file can go stale.
     const args = {
       shared: ['-s', '3'],
+      'try-shared': ['-sn', '3'],
       exclusive: ['-x', '-w', '120', '3'],
       'wait-exclusive': ['-x', '3'],
       'try-exclusive': ['-xn', '3'],
@@ -83,7 +85,7 @@ export function holdLock(
       }
     };
     if (options.legacy || options.verifyEntry) revalidate();
-    return Object.assign(() => fs.closeSync(fd), { revalidate });
+    return Object.assign(() => fs.closeSync(fd), { fd, revalidate });
   } catch (error) {
     fs.closeSync(fd);
     throw error;

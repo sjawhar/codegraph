@@ -18,8 +18,11 @@ export function lockExploreSidecar(filename: string): { target: string; unlock: 
         continue;
       }
     }
-    // The directory inode stays locked when the shared writer replaces the file.
-    return { target, unlock: holdLock(path.dirname(target), 'exclusive', { directory: true }) };
+    // A stable lock survives atomic replacement of the diagnostic and does
+    // not contend with a reader's flock on the index directory.
+    const lock = path.join(path.dirname(target), '.codegraph-explore.lock');
+    if (target === lock) throw new Error('Explore diagnostic destination is its lock file');
+    return { target, unlock: holdLock(lock, 'exclusive', { verifyEntry: true }) };
   }
   throw new Error('Too many symlinks in explore diagnostic destination');
 }

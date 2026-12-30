@@ -9,7 +9,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { SchemaVersion } from '../types';
 import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
-import { acquireLegacyDatabaseLease, getCodeGraphDir, isCodeGraphDataDir, statInode, withLegacyValidation } from '../directory';
+import {
+  acquireLegacyDatabaseLease, getCodeGraphDir, isCodeGraphDataDir, isLegacyDatabasePath, statInode, withLegacyValidation,
+} from '../directory';
 import type { LegacyDatabaseLease } from '../directory';
 import { toDatabaseOpenError } from './open-error';
 import { legacyDatabaseUri } from './fts-scorer';
@@ -306,25 +308,28 @@ export class DatabaseConnection {
    * it starts (#1887). Reads stay correct meanwhile, only slower.
    */
   static open(dbPath: string, options: DatabaseOpenOptions = {}, validate?: () => void): DatabaseConnection {
-    if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
+    if (!isLegacyDatabasePath(dbPath) && !fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
     let legacy: LegacyFileIdentity | undefined;
+    let captureLegacy: (() => void) | undefined;
     if (process.env.CODEGRAPH_SHARED_CONFIG &&
         path.basename(dbPath) === DATABASE_FILENAME && isCodeGraphDataDir(path.basename(path.dirname(dbPath)))) {
-      if (process.platform !== 'linux') throw unavailableLegacyIdentity(dbPath);
-      legacy = requireLegacyFileIdentity(dbPath);
+      captureLegacy = () => {
+        if (process.platform !== 'linux') throw unavailableLegacyIdentity(dbPath);
+        legacy = requireLegacyFileIdentity(dbPath);
+      };
     }
     const connection = DatabaseConnection.connectWithLegacyLease(dbPath, options, (db, backend, filename) =>
       DatabaseConnection.openOn(db, backend, filename, options, legacy, dbPath), () => {
         if (!fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
         validate?.();
         if (legacy) {
-          // Recheck the original directory entry after acquiring the legacy lock.
+          // The schema probe can run before the main connection opens.
           const current = requireLegacyFileIdentity(dbPath);
           if (current.identity !== legacy.identity) {
             throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
           }
         }
-      });
+      }, false, captureLegacy);
     if (!options.readOnly) void connection.healOversizedWal();
     return connection;
   }
@@ -335,10 +340,12 @@ export class DatabaseConnection {
     finish: (db: SqliteDatabase, backend: SqliteBackend, filename: string) => DatabaseConnection,
     validate?: () => void,
     create = false,
+    validateBeforeSidecar?: () => void,
   ): DatabaseConnection {
     let lease: LegacyDatabaseLease | undefined;
     try {
-      lease = acquireLegacyDatabaseLease(dbPath, create);
+      lease = acquireLegacyDatabaseLease(dbPath, create, false, validateBeforeSidecar);
+      if (!lease) validateBeforeSidecar?.();
       if (validate) withLegacyValidation(lease, validate);
       const filename = lease?.filename ?? dbPath;
       lease?.revalidate();
