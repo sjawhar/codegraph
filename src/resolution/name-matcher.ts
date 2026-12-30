@@ -25335,6 +25335,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   LOCAL_BINDING_MEMO.delete(context);
   LOCAL_BINDING_SITES.delete(context);
   DYNAMIC_IMPORT_SCANS.delete(context);
+  WITNESSED_DYNAMIC_IMPORT_SCANS.delete(resolutionViewOwner(context));
   SELECTOR_NAMES.delete(context);
   GET_STATE_FILES.delete(context);
   DESTRUCTURED_FILES.delete(context);
@@ -30895,14 +30896,19 @@ function isOutOfRepoBinding(name: string, ref: UnresolvedRef, context: Resolutio
  * A file's dynamic `import()` bindings: what each one binds, from which
  * module, and the stretch of the file it is in scope for (offsets in the
  * file's text). Read once per file; kept for the last few files, since
- * references arrive file by file.
+ * references arrive file by file. A base build wraps the context anew for
+ * each witnessed reference, so witnessed views share one working set under
+ * their owner, and reuse a scan only for the same text: each reference still
+ * reads the file through its own view.
  */
 interface DynamicImportScan {
   names: ReadonlySet<string>;
   lineStarts: number[];
   bindings: Array<{ names: string[]; source: string; at: number; scopeEnd: number }>;
 }
-const DYNAMIC_IMPORT_SCANS = new WeakMap<ResolutionContext, Map<string, DynamicImportScan>>();
+type DynamicImportScanMemo = Map<string, { source?: string; scan: DynamicImportScan }>;
+const DYNAMIC_IMPORT_SCANS = new WeakMap<ResolutionContext, DynamicImportScanMemo>();
+const WITNESSED_DYNAMIC_IMPORT_SCANS = new WeakMap<ResolutionContext, DynamicImportScanMemo>();
 const DYNAMIC_IMPORT_SCANS_KEEP = 64;
 const NO_DYNAMIC_IMPORTS: DynamicImportScan = { names: new Set(), lineStarts: [], bindings: [] };
 /** `const { a, b: c, default: d } = await import('x')`. */
@@ -30925,12 +30931,16 @@ function destructuredLocals(list: string): string[] {
 }
 
 function dynamicImportScan(filePath: string, context: ResolutionContext): DynamicImportScan {
-  let cache = DYNAMIC_IMPORT_SCANS.get(context);
-  if (!cache) DYNAMIC_IMPORT_SCANS.set(context, (cache = new Map()));
-  let scan = cache.get(filePath);
-  if (scan) return scan;
-  scan = NO_DYNAMIC_IMPORTS;
+  const witnessedOwner = witnessedResolutionViewOwner(context);
+  const memo = witnessedOwner ? WITNESSED_DYNAMIC_IMPORT_SCANS : DYNAMIC_IMPORT_SCANS;
+  const owner = witnessedOwner ?? context;
+  let cache = memo.get(owner);
+  if (!cache) memo.set(owner, (cache = new Map()));
+  const cached = cache.get(filePath);
+  if (cached && !witnessedOwner) return cached.scan;
   const source = context.readFile(filePath) ?? '';
+  if (cached && cached.source === source) return cached.scan;
+  let scan = NO_DYNAMIC_IMPORTS;
   const dynamic = /\bimport\s*\(/.test(source);
   const declarations = dynamic ? [...source.matchAll(DYNAMIC_IMPORT_DECLARATION)] : [];
   const callbacks = dynamic ? [...source.matchAll(DYNAMIC_IMPORT_CALLBACK)] : [];
@@ -30959,8 +30969,8 @@ function dynamicImportScan(filePath: string, context: ResolutionContext): Dynami
       scan = { names: new Set(bindings.flatMap((b) => b.names)), lineStarts, bindings };
     }
   }
-  if (cache.size >= DYNAMIC_IMPORT_SCANS_KEEP) cache.delete(cache.keys().next().value!);
-  cache.set(filePath, scan);
+  if (!cached && cache.size >= DYNAMIC_IMPORT_SCANS_KEEP) cache.delete(cache.keys().next().value!);
+  cache.set(filePath, witnessedOwner ? { source, scan } : { scan });
   return scan;
 }
 
