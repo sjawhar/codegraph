@@ -614,7 +614,8 @@ function prepareOverlay(checkout: SharedCheckout, generation: string, base: stri
       catch (error) { if (missing(error)) continue; throw error; }
       const relative = path.relative(checkout.root, destination);
       if (relative === '..' || relative.startsWith(`..${path.sep}`) ||
-          relative.split(path.sep).some((part) => part === '.git' || isCodeGraphDataDir(part))) {
+          relative.split(path.sep).slice(0, -1).some((part) => part === '.git' || isCodeGraphDataDir(part)) ||
+          path.basename(relative) === '.git') {
         throw new SharedIndexError('needs-rebase', `Checkout input differs from the base: ${file}`);
       }
     }
@@ -960,9 +961,14 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
       }
       reportVerificationWindow('initial-verification', null, 'start');
       const prepared = prepareOverlay(checkout, generation, baseDatabase(checkout, generation));
-      const hasDelta = connection.getDb().prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
+      const db = connection.getDb();
+      const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
         .get(SHARED_HAS_DELTA_KEY) !== undefined;
-      if (prepared.replay || hasDelta) {
+      const ignoreScope = prepared.replay || hasDelta ? undefined : observeProducerGitIgnore(checkout.root);
+      const boundScope = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?')
+        .get(RETIREMENT_GIT_IGNORE_SCOPE_KEY)?.value;
+      const expectedScope = ignoreScope && `${status.publicationRevision}:${ignoreScope.digest}`;
+      if (prepared.replay || hasDelta || boundScope !== expectedScope) {
         const previousOwnerRecord = readOverlayOwnerRecord(overlay);
         await buildOverlay(checkout, locked, { generation, previousGeneration: generation, explicit,
           owner: { id: owner }, previousOwner: owner, previousOwnerRecord, previousRefusalMarker: refusal?.marker }, connection);
