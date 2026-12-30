@@ -13,6 +13,8 @@ import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoCaseOptio
 const CPP_PASSES_OFF = ['cppEdges', 'cppTemplateEdges'];
 const DART_PASSES_OFF = ['flutterEdges'];
 const RUBY_PASSES_OFF = ['sidekiqEdges'];
+// A .swift file adds the rnEventEdgesList file pass (scoped-synthesis-admission.ts).
+const SWIFT_PASSES_OFF = ['rnEventEdgesList'];
 
 const cppTwoIncluders: MemoCase = {
   before: {
@@ -256,6 +258,59 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.swift': 'struct B: View {}\n',
       },
       change: { 'a.swift': 'class View {}\nstruct E: View {}\n' },
+    }, { disabledPasses: SWIFT_PASSES_OFF }));
+  }, 180_000);
+
+  // vbnet-receivers.ts VB_CODE_LINES: c.vb's `Make()` call reads a.vb's code
+  // through the memo; `h.Run` then reads Make's declared return type from the
+  // memo. The change keeps a.vb's lines and changes only that return type.
+  test('VB.NET code lines: a changed return type reaches a later call in another file', async () => {
+    const aBefore = 'Public Class Base\n    Public Function Make() As Foo\n        Return Nothing\n    End Function\nEnd Class\n';
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'a.vb': aBefore,
+        'c.vb': 'Public Class C1\n    Inherits Base\n    Public Sub Go()\n        Dim g = Make()\n        g.Ping()\n' +
+          '        Dim h = Make()\n        h.Run()\n    End Sub\nEnd Class\n',
+        't.vb': 'Public Class Common\n    Public Sub Ping()\n    End Sub\nEnd Class\n' +
+          'Public Class Foo\n    Inherits Common\n    Public Sub Run()\n    End Sub\nEnd Class\n',
+        // Edge rows name a target by file and name, so Bar.Run lives in its own file.
+        'u.vb': 'Public Class Bar\n    Inherits Common\n    Public Sub Run()\n    End Sub\nEnd Class\n',
+      },
+      change: { 'a.vb': aBefore.replace('As Foo', 'As Bar') },
+    }));
+  }, 180_000);
+
+  // vbnet-receivers.ts VB_ANCESTRIES: `x.Own` builds Base's ancestry
+  // (Base, Common1); `y.Ping` hits it. The change retargets Base's Inherits.
+  test('VB.NET ancestries: a changed Inherits reaches a later member call', async () => {
+    const aBefore = 'Public Class Base\n    Inherits Common1\n    Public Sub Own()\n    End Sub\nEnd Class\n';
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'a.vb': aBefore,
+        'c.vb': 'Public Class C1\n    Public Sub Go()\n        Dim x As Base\n        x.Own()\n' +
+          '        Dim y As Base\n        y.Ping()\n    End Sub\nEnd Class\n',
+        't.vb': 'Public Class Common1\n    Public Sub Ping()\n    End Sub\nEnd Class\n',
+        'u.vb': 'Public Class Common2\n    Public Sub Ping()\n    End Sub\nEnd Class\n',
+      },
+      change: { 'a.vb': aBefore.replace('Common1', 'Common2') },
+    }));
+  }, 180_000);
+
+  // vbnet-receivers.ts VB_ALIASES: `x.Own` reads a.vb's import aliases
+  // (C = Lib1.Common); `y.Ping` on Derived2 reaches Base's `Inherits C`
+  // and hits the alias memo. The change retargets the alias.
+  test('VB.NET import aliases: a retargeted alias reaches a later member call', async () => {
+    const aBefore = 'Imports C = Lib1.Common\nPublic Class Base\n    Inherits C\n    Public Sub Own()\n    End Sub\nEnd Class\n';
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'a.vb': aBefore,
+        'b.vb': 'Public Class Derived2\n    Inherits Base\nEnd Class\n',
+        'c.vb': 'Public Class C1\n    Public Sub Go()\n        Dim x As Base\n        x.Own()\n' +
+          '        Dim y As Derived2\n        y.Ping()\n    End Sub\nEnd Class\n',
+        't.vb': 'Namespace Lib1\n    Public Class Common\n        Public Sub Ping()\n        End Sub\n    End Class\nEnd Namespace\n',
+        'u.vb': 'Namespace Lib2\n    Public Class Common\n        Public Sub Ping()\n        End Sub\n    End Class\nEnd Namespace\n',
+      },
+      change: { 'a.vb': aBefore.replace('Lib1.Common', 'Lib2.Common') },
     }));
   }, 180_000);
 
