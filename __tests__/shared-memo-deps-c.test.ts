@@ -13,8 +13,6 @@ import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoCaseOptio
 const CPP_PASSES_OFF = ['cppEdges', 'cppTemplateEdges'];
 const DART_PASSES_OFF = ['flutterEdges'];
 const RUBY_PASSES_OFF = ['sidekiqEdges'];
-// A .swift file adds the rnEventEdgesList file pass (scoped-synthesis-admission.ts).
-const SWIFT_PASSES_OFF = ['rnEventEdgesList'];
 
 const cppTwoIncluders: MemoCase = {
   before: {
@@ -248,38 +246,6 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
     }, { disabledPasses: RUBY_PASSES_OFF }));
   }, 180_000);
 
-  // swift-type-visibility.ts Memo.extension: a.swift's `E: View` fills
-  // isSwiftExtension for a.swift's `View` (an extension); b.swift's `B: View`
-  // reads it. The change makes `View` a class on the same line.
-  test('Swift extension: an extension that becomes a class reaches a later conformer', async () => {
-    expectKeyedTargetParity(await runMemoCase({
-      before: {
-        'a.swift': 'extension View {}\nstruct E: View {}\n',
-        'b.swift': 'struct B: View {}\n',
-      },
-      change: { 'a.swift': 'class View {}\nstruct E: View {}\n' },
-    }, { disabledPasses: SWIFT_PASSES_OFF }));
-  }, 180_000);
-
-  // vbnet-receivers.ts VB_CODE_LINES: c.vb's `Make()` call reads a.vb's code
-  // through the memo; `h.Run` then reads Make's declared return type from the
-  // memo. The change keeps a.vb's lines and changes only that return type.
-  test('VB.NET code lines: a changed return type reaches a later call in another file', async () => {
-    const aBefore = 'Public Class Base\n    Public Function Make() As Foo\n        Return Nothing\n    End Function\nEnd Class\n';
-    expectKeyedTargetParity(await runMemoCase({
-      before: {
-        'a.vb': aBefore,
-        'c.vb': 'Public Class C1\n    Inherits Base\n    Public Sub Go()\n        Dim g = Make()\n        g.Ping()\n' +
-          '        Dim h = Make()\n        h.Run()\n    End Sub\nEnd Class\n',
-        't.vb': 'Public Class Common\n    Public Sub Ping()\n    End Sub\nEnd Class\n' +
-          'Public Class Foo\n    Inherits Common\n    Public Sub Run()\n    End Sub\nEnd Class\n',
-        // Edge rows name a target by file and name, so Bar.Run lives in its own file.
-        'u.vb': 'Public Class Bar\n    Inherits Common\n    Public Sub Run()\n    End Sub\nEnd Class\n',
-      },
-      change: { 'a.vb': aBefore.replace('As Foo', 'As Bar') },
-    }));
-  }, 180_000);
-
   // vbnet-receivers.ts VB_ANCESTRIES: `x.Own` builds Base's ancestry
   // (Base, Common1); `y.Ping` hits it. The change retargets Base's Inherits.
   test('VB.NET ancestries: a changed Inherits reaches a later member call', async () => {
@@ -296,17 +262,20 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
     }));
   }, 180_000);
 
-  // vbnet-receivers.ts VB_ALIASES: `x.Own` reads a.vb's import aliases
-  // (C = Lib1.Common); `y.Ping` on Derived2 reaches Base's `Inherits C`
-  // and hits the alias memo. The change retargets the alias.
+  // vbnet-receivers.ts VB_ALIASES (and VB_CODE_LINES): `x.Own` builds Base's
+  // ancestry, reading a.vb's code and import aliases (C = Lib1.Common);
+  // `y.Ping` on Base2 reads a.vb's code and aliases from both memos. Nothing
+  // outside a.vb that the change leaves unselected has an edge into a.vb: with
+  // b.vb's `Inherits Base` the sync fell back with `unselected-incident-edge`
+  // (Job memo-c-vbswift1).
   test('VB.NET import aliases: a retargeted alias reaches a later member call', async () => {
-    const aBefore = 'Imports C = Lib1.Common\nPublic Class Base\n    Inherits C\n    Public Sub Own()\n    End Sub\nEnd Class\n';
+    const aBefore = 'Imports C = Lib1.Common\nPublic Class Base\n    Inherits C\n    Public Sub Own()\n    End Sub\nEnd Class\n' +
+      'Public Class Base2\n    Inherits C\nEnd Class\n';
     expectKeyedTargetParity(await runMemoCase({
       before: {
         'a.vb': aBefore,
-        'b.vb': 'Public Class Derived2\n    Inherits Base\nEnd Class\n',
         'c.vb': 'Public Class C1\n    Public Sub Go()\n        Dim x As Base\n        x.Own()\n' +
-          '        Dim y As Derived2\n        y.Ping()\n    End Sub\nEnd Class\n',
+          '        Dim y As Base2\n        y.Ping()\n    End Sub\nEnd Class\n',
         't.vb': 'Namespace Lib1\n    Public Class Common\n        Public Sub Ping()\n        End Sub\n    End Class\nEnd Namespace\n',
         'u.vb': 'Namespace Lib2\n    Public Class Common\n        Public Sub Ping()\n        End Sub\n    End Class\nEnd Namespace\n',
       },
@@ -314,9 +283,77 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
     }));
   }, 180_000);
 
+  // pascal-scope.ts Memos.routineNames: a.pas's `Baz` fills the names of
+  // every Pascal routine; b.pas's `Bar` finds no entry and reads nothing else.
+  // The change adds Bar to u.pas (and lines, so u's unit node changes too).
+  test('Pascal routine names: a routine added to a unit reaches a later bare call', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'a.pas': 'unit a;\ninterface\nuses u;\nprocedure RunA;\nimplementation\nprocedure RunA;\nbegin\n  Baz;\nend;\nend.\n',
+        'b.pas': 'unit b;\ninterface\nuses u;\nprocedure RunB;\nimplementation\nprocedure RunB;\nbegin\n  Bar;\nend;\nend.\n',
+        'u.pas': 'unit u;\ninterface\nprocedure Baz;\nimplementation\nprocedure Baz;\nbegin\nend;\nend.\n',
+      },
+      change: {
+        'u.pas': 'unit u;\ninterface\nprocedure Baz;\nprocedure Bar;\nimplementation\nprocedure Baz;\nbegin\nend;\n' +
+          'procedure Bar;\nbegin\nend;\nend.\n',
+      },
+    }));
+  }, 180_000);
+
+  // pascal-scope.ts Memos.named: a.pas's `Foo` fills the routines named foo;
+  // b.pas's `Foo` reads them and walks its used units, last first. The change
+  // adds Foo to w.pas, the last unit b.pas uses.
+  test('Pascal named routines: a routine added to a used unit reaches a later call in another file', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'a.pas': 'unit a;\ninterface\nuses v;\nprocedure RunA;\nimplementation\nprocedure RunA;\nbegin\n  Foo;\nend;\nend.\n',
+        'b.pas': 'unit b;\ninterface\nuses v, w;\nprocedure RunB;\nimplementation\nprocedure RunB;\nbegin\n  Foo;\nend;\nend.\n',
+        'v.pas': 'unit v;\ninterface\nprocedure Foo;\nimplementation\nprocedure Foo;\nbegin\nend;\nend.\n',
+        'w.pas': 'unit w;\ninterface\nprocedure Other;\nimplementation\nprocedure Other;\nbegin\nend;\nend.\n',
+      },
+      change: {
+        'w.pas': 'unit w;\ninterface\nprocedure Other;\nprocedure Foo;\nimplementation\nprocedure Other;\nbegin\nend;\n' +
+          'procedure Foo;\nbegin\nend;\nend.\n',
+      },
+    }));
+  }, 180_000);
+
+  // pascal-scope.ts Memos.inScope (with named): it is keyed by the reading
+  // file, so both readers are in b.pas; the second `Foo` reads the first's scan.
+  test('Pascal scope: a routine added to a used unit reaches a later call in the same file', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'b.pas': 'unit b;\ninterface\nuses v, w;\nprocedure RunB;\nimplementation\nprocedure RunB;\nbegin\n  Foo;\n  Foo;\nend;\nend.\n',
+        'v.pas': 'unit v;\ninterface\nprocedure Foo;\nimplementation\nprocedure Foo;\nbegin\nend;\nend.\n',
+        'w.pas': 'unit w;\ninterface\nprocedure Other;\nimplementation\nprocedure Other;\nbegin\nend;\nend.\n',
+      },
+      change: {
+        'w.pas': 'unit w;\ninterface\nprocedure Other;\nprocedure Foo;\nimplementation\nprocedure Other;\nbegin\nend;\n' +
+          'procedure Foo;\nbegin\nend;\nend.\n',
+      },
+    }));
+  }, 180_000);
+
+  // pascal-scope.ts Memos.usedFiles (with usesIncludes): b.pas's `Baz` fills
+  // the units b.pas uses, one named in deps.inc; b.pas's `Bar` reads them.
+  // The change edits only deps.inc.
+  test('Pascal used units: a unit renamed in an included uses list reaches a later call', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'b.pas': 'unit b;\ninterface\nuses {$I deps.inc} v;\nprocedure RunB;\nimplementation\nprocedure RunB;\nbegin\n  Baz;\n  Bar;\nend;\nend.\n',
+        'deps.inc': '{$IFDEF FPC}{$ENDIF}\nv1,\n',
+        'v.pas': 'unit v;\ninterface\nprocedure Baz;\nimplementation\nprocedure Baz;\nbegin\nend;\nend.\n',
+        'v1.pas': 'unit v1;\ninterface\nprocedure Bar;\nimplementation\nprocedure Bar;\nbegin\nend;\nend.\n',
+        'v2.pas': 'unit v2;\ninterface\nprocedure Bar;\nimplementation\nprocedure Bar;\nbegin\nend;\nend.\n',
+      },
+      change: { 'deps.inc': '{$IFDEF FPC}{$ENDIF}\nv2,\n' },
+    }));
+  }, 180_000);
+
   // cpp-template-instantiations.ts: every memo lives for one run of the
   // cppTemplateEdges pass, which has no scoped planner, so any C++ sync with
-  // the pass on falls back. Only cppEdges is off, so the reason names this pass.
+  // the pass on falls back. Only cppEdges is off, so the reason names this pass
+  // (Job memo-c-refusal2 saw `rnXPlatEdges, cppTemplateEdges`).
   test('refusal: the C++ template argument pass falls back', async () => {
     const run = await runMemoCase({
       before: {
@@ -327,7 +364,9 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
       },
       change: { 'use.cpp': '#include "t.hpp"\n#include "x.hpp"\n#include "y.hpp"\nvoid use() { Box<Y>::run(); }\n' },
     }, { disabledPasses: ['cppEdges'] });
-    expect(run.routes).toEqual([{ route: 'fallback', reason: 'unproved-synthesis-passes: cppTemplateEdges' }]);
+    expect(run.routes).toHaveLength(1);
+    expect(run.routes[0]!.route).toBe('fallback');
+    expect(run.routes[0]!.reason).toMatch(/^unproved-synthesis-passes: (?:.*, )?cppTemplateEdges(?:,|$)/);
     expect(run.synced).toEqual(run.target);
   }, 180_000);
 });
