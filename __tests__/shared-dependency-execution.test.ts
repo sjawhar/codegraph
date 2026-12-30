@@ -3,8 +3,12 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
+import { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
+import { loadNodeSqlite } from '../src/db/node-sqlite';
+import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { GraphTraverser } from '../src/graph/traversal';
 import { ReferenceResolver } from '../src/resolution';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
@@ -96,7 +100,24 @@ function openPublished(checkout: SharedCheckout, generation: string) {
   return connection;
 }
 
-function workerCalls(graph: CodeGraph) {
+function openSnapshot(checkout: SharedCheckout, generation: string) {
+  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  // The storage snapshot keeps the base lease while sync takes the checkout lock.
+  const connection = DatabaseConnection.openShared(overlayPath(checkout), base);
+  try {
+    const db = connection.getDb();
+    if (db.pragma('main.journal_mode', { simple: true }) !== 'wal') {
+      db.exec('BEGIN');
+      db.prepare('SELECT 1 FROM main.sqlite_schema LIMIT 1').get();
+    }
+    return connection;
+  } catch (error) {
+    connection.close();
+    throw error;
+  }
+}
+
+function workerCalls(graph: Pick<CodeGraph, 'getNodesInFile' | 'getCallees'>) {
   const caller = graph.getNodesInFile(readerPath).find(node => node.name === 'read_provider' && node.kind === 'function');
   if (!caller) throw new Error(`The read graph has no caller in ${readerPath}`);
   return graph.getCallees(caller.id).map(({ node }) => ({ path: node.filePath, name: node.name, kind: node.kind }));
@@ -218,10 +239,15 @@ test.runIf(process.platform === 'linux')('publishes the base-relative count afte
 async function runIntact(background: number) {
   const { checkout, generation, directory } = await fixture(background);
   const previousFile = fs.statSync(overlayPath(checkout), { bigint: true });
-  const prior = openPublished(checkout, generation);
-  const held = CodeGraph.openSync(checkout.root, { readOnly: true });
+  const prior = openSnapshot(checkout, generation);
   try {
     const db = prior.getDb();
+    const queries = new QueryBuilder(db, true);
+    const traverser = new GraphTraverser(queries);
+    const held = {
+      getNodesInFile: (file: string) => queries.getNodesByFile(file),
+      getCallees: (id: string) => traverser.getCallees(id),
+    };
     expect(workerCalls(held)).toEqual([]);
     expect(readerFailures(db)).toEqual([{ name: callName, status: 'failed' }]);
     expect(db.prepare(`SELECT reference_name AS name FROM base.raw_unresolved_refs
@@ -277,7 +303,7 @@ async function runIntact(background: number) {
       baseline: { rawVisits: result.replayWork.rawReferencesVisited, exactAttempts: result.referenceReuse.resolved },
       paths: { inputs, enumerated: result.sourcePaths.length, discoveredChanges },
     };
-  } finally { held.close(); prior.close(); }
+  } finally { prior.close(); }
 }
 
 test.runIf(process.platform === 'linux')('Python dependency execution stays keyed as base and overlay producers grow', async () => {
@@ -307,7 +333,7 @@ test.runIf(process.platform === 'linux').each([true, false])('keeps deferred wor
     'listener.ts': (register ? 'function register(cb: () => void): void {}\n' : '') + callback,
     'unrelated.ts': 'export class Noise { missing(): void {} }\n',
   });
-  const held = openPublished(checkout, generation);
+  const held = openSnapshot(checkout, generation);
   try {
     const db = held.getDb();
     expect(db.prepare(`SELECT p.outcome, u.status FROM base.raw_unresolved_refs r
@@ -409,11 +435,14 @@ test.runIf(process.platform === 'linux').each(['base schedule version', 'predece
 
 test.runIf(process.platform === 'linux')('replays the first edit using the base as predecessor', async () => {
   const { checkout, generation, directory } = await fixture(4, false, {}, 'clean');
-  const { connection: held, status } = openSharedIndex(checkout);
-  if (!held) throw new Error(`The clean overlay did not open (${status.state})`);
+  const { connection: initial, status } = openSharedIndex(checkout);
+  if (!initial) throw new Error(`The clean overlay did not open (${status.state})`);
   try {
     expect(status).toMatchObject({ state: 'ready', differences: 0, generation });
-    expect(readerFailures(held.getDb())).toEqual([{ name: callName, status: 'failed' }]);
+    expect(readerFailures(initial.getDb())).toEqual([{ name: callName, status: 'failed' }]);
+  } finally { initial.close(); }
+  const held = openSnapshot(checkout, generation);
+  try {
     write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.existing_action'));
     expect(git(checkout.root, ['diff', '--name-only']).trim()).toBe(readerPath);
     const actualPhases = fs.mkdtempSync(path.join(directory, 'first-edit-phases-'));
@@ -456,6 +485,7 @@ test.runIf(process.platform === 'linux').each([
   { scenario: 'appended reference edge', reason: 'unproved-appended-edge-order', mutation: null },
 ] as const)('keeps unchanged synthesis edges at the canonical barrier and order ($scenario)', async ({ scenario, reason, mutation }) => {
   const appendsReferenceEdge = scenario === 'appended reference edge' || scenario === 'substituted receipt';
+  const hasPublishedPredecessor = scenario === 'missing after publication' || scenario === 'masked after publication';
   const { checkout, generation, directory, base } = await fixture(0, false, {
     [providerPath]: `${provider}\ndef alternate_action():\n    return 2\n\ndef intermediate_action():\n    return 3\n`,
     [readerPath]: appendsReferenceEdge ? reader : reader.replace(callName, 'changing_provider.existing_action'),
@@ -473,7 +503,7 @@ test.runIf(process.platform === 'linux').each([
     { source: 'Alpha', target: 'Firster', kind: 'implements', synthesizedBy: 'go-implements' },
     { source: 'Firster::First', target: 'Alpha::First', kind: 'calls', synthesizedBy: 'interface-impl' },
   ];
-  if (scenario === 'missing after publication' || scenario === 'masked after publication') {
+  if (hasPublishedPredecessor) {
     write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.intermediate_action'));
     const first = await observeSync(checkout);
     expect(first.runs).toHaveLength(1);
@@ -498,9 +528,11 @@ test.runIf(process.platform === 'linux').each([
       } finally { db.close(); }
     } finally { fs.chmodSync(base, mode); }
   }
-  const held = openPublished(checkout, generation);
+  let held = openSnapshot(checkout, generation);
   try {
-    const inherited = synthesized(held.getDb());
+    const predecessor = held.getDb();
+    if (hasPublishedPredecessor) expect(predecessor.pragma('main.journal_mode', { simple: true })).toBe('wal');
+    const inherited = synthesized(predecessor);
     expect(inherited).toMatchObject(expected);
     if (scenario === 'masked after publication') {
       const { db } = createDatabase(overlayPath(checkout));
@@ -510,6 +542,19 @@ test.runIf(process.platform === 'linux').each([
           INSERT INTO mask_edge SELECT base_id FROM former_mask_edge`);
         expect(db.prepare('INSERT INTO mask_edge VALUES (?)').run(inherited[0].ordinal).changes).toBe(1);
       } finally { db.close(); }
+      expect(synthesized(predecessor)).toEqual(inherited);
+    }
+    if (hasPublishedPredecessor) {
+      const sqlite = loadNodeSqlite();
+      if (!('backup' in sqlite) || typeof sqlite.backup !== 'function' ||
+          !('backupTo' in predecessor) || typeof predecessor.backupTo !== 'function') {
+        throw new Error('The pinned SQLite connection cannot create a backup');
+      }
+      const backup = path.join(directory, 'predecessor-snapshot.db');
+      // Copy the pinned transaction before releasing the WAL reader so the private swap can seal the live overlay.
+      await predecessor.backupTo(sqlite.backup, backup);
+      held.close();
+      held = DatabaseConnection.openShared(backup, base);
     }
     write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.alternate_action'));
     if (scenario === 'changed output') {
@@ -565,7 +610,7 @@ test.runIf(process.platform === 'linux')('does not withdraw synthesis as raw whe
   }, 'clean');
   const ownership = (db: SqliteDatabase) => db.prepare(`SELECT abs(id) AS ordinal, source, target, line, metadata
     FROM edges WHERE kind = 'contains' AND json_extract(metadata, '$.synthesizedBy') = 'go-method-contains'`).all();
-  const held = openPublished(checkout, generation);
+  const held = openSnapshot(checkout, generation);
   try {
     const before = ownership(held.getDb());
     expect(before).toHaveLength(1);
@@ -607,7 +652,7 @@ export default routes;
     }, 'clean');
     const routeNames = (db: SqliteDatabase) =>
       db.prepare("SELECT name FROM nodes WHERE kind = 'route' AND file_path = 'routes.ts'").all();
-    const held = openPublished(checkout, generation);
+    const held = openSnapshot(checkout, generation);
     try {
       const frameworks = held.getDb().prepare(`SELECT value FROM base.project_metadata
         WHERE key = 'resolver_frameworks_at_index'`).get();
@@ -713,7 +758,7 @@ test.runIf(process.platform === 'linux')('rechecks inherited resolver inputs bef
   const imports = (db: SqliteDatabase) => db.prepare(`SELECT target.file_path AS path FROM edges e
     JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
     WHERE source.file_path = 'entry.ts' AND e.kind = 'imports'`).all();
-  const held = openPublished(checkout, generation);
+  const held = openSnapshot(checkout, generation);
   try {
     expect(imports(held.getDb())).toEqual([{ path: 'src/pick.ts' }]);
     write(checkout.root, 'tsconfig.json', JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['alt/*'] } } }));
@@ -735,7 +780,7 @@ test.runIf(process.platform === 'linux')('replaces the raw payload in an existin
   const { checkout, generation, directory } = await fixture(4, false, {
     [providerPath]: `${provider}\ndef alternate_action():\n    return 2\n`,
   });
-  const held = openPublished(checkout, generation);
+  const held = openSnapshot(checkout, generation);
   try {
     const raw = held.getDb().prepare(`SELECT id, reference_name FROM base.raw_unresolved_refs
       WHERE file_path = ? AND reference_kind = 'calls'`).get(readerPath);
@@ -797,16 +842,16 @@ end
   const previous = openPublished(checkout, generation);
   try {
     expect(targets(previous.getDb())).toEqual([{ name: 'Table::column' }]);
-    write(checkout.root, 'lib/mention.rb', "NOTE = 'unrelated'\n");
-    const measured = await observeSync(checkout);
-    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
-    const latest = openPublished(checkout, generation);
-    try { expect(targets(latest.getDb())).toEqual([{ name: 'TableDefinition::column' }]); }
-    finally { latest.close(); }
-    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({
-      route: 'fallback', reason: 'unsupported-derived-reference-mutation',
-    });
   } finally { previous.close(); }
+  write(checkout.root, 'lib/mention.rb', "NOTE = 'unrelated'\n");
+  const measured = await observeSync(checkout);
+  if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+  const latest = openPublished(checkout, generation);
+  try { expect(targets(latest.getDb())).toEqual([{ name: 'TableDefinition::column' }]); }
+  finally { latest.close(); }
+  expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({
+    route: 'fallback', reason: 'unsupported-derived-reference-mutation',
+  });
 });
 
 function deleteEmptyPosting(base: string): void {

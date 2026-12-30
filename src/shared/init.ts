@@ -647,36 +647,44 @@ function writePublication(
   witnesses: readonly InputWitness[] | undefined, owner: string, revision: number,
   publication?: PatchPublication, fromPrior = false, walVerification?: string,
 ): void {
-  checkDonorMetadata(db, manifest.repo, manifest.generation);
+  const identity = checkDonorMetadata(db, manifest.repo, manifest.generation);
   if (!receipt) {
     db.prepare('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata WHERE key <> ?')
       .run(GO_FUNC_FIELD_PROPOSALS_KEY);
   }
   const put = db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?,?,?)');
   const now = Date.now();
+  let metadataWritten = 0;
   for (const key of [META.repo, META.generation, META.engine]) {
-    const { value } = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get(key);
-    put.run(key, value, now);
+    metadataWritten += put.run(key, identity.get(key)!, now).changes;
   }
-  put.run(META.differences, String(differences), now);
-  put.run(META.overlayOwner, owner, now);
-  db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(META.refusal);
-  put.run(SHARED_OVERLAY_PUBLICATION_REVISION, String(revision), now);
+  metadataWritten += put.run(META.differences, String(differences), now).changes;
+  metadataWritten += put.run(META.overlayOwner, owner, now).changes;
+  metadataWritten += db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(META.refusal).changes;
+  metadataWritten += put.run(SHARED_OVERLAY_PUBLICATION_REVISION, String(revision), now).changes;
   if (walVerification === undefined) {
-    db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(SHARED_OVERLAY_WAL_VERIFICATION);
+    metadataWritten += db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(SHARED_OVERLAY_WAL_VERIFICATION).changes;
   } else {
-    put.run(SHARED_OVERLAY_WAL_VERIFICATION, walVerification, now);
+    metadataWritten += put.run(SHARED_OVERLAY_WAL_VERIFICATION, walVerification, now).changes;
   }
   if (receipt) {
     if (!witnesses) throw new Error('Missing resolver input witnesses for the overlay');
     if (!publication) verifyOverlayReferences(db);
-    put.run(SHARED_HAS_DELTA_KEY, '1', now);
+    metadataWritten += put.run(SHARED_HAS_DELTA_KEY, '1', now).changes;
     const baseWitnesses = new Set(manifest.resolutionInputs.map(witnessKey));
     const localWitnesses = JSON.stringify(witnesses.filter(witness => !baseWitnesses.has(witnessKey(witness))));
-    db.prepare(`INSERT INTO main.project_metadata VALUES (?, ?, ?)
+    metadataWritten += db.prepare(`INSERT INTO main.project_metadata VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      WHERE value <> excluded.value`).run(REPLAY_INPUT_WITNESSES, localWitnesses, now);
-    receipt.publish(db, fromPrior);
+      WHERE value <> excluded.value`).run(REPLAY_INPUT_WITNESSES, localWitnesses, now).changes;
+    const written = receipt.publish(db, fromPrior);
+    if (publication) {
+      const metadata = publication.work.tables.project_metadata ??= { read: 0, copied: 0, written: 0 };
+      metadata.read += identity.size;
+      metadata.written += metadataWritten + written.metadataWritten;
+      publication.work.tables.overlay_input_receipt = {
+        read: receipt.discovery?.priorRowsRead ?? 0, copied: 0, written: written.receiptWritten,
+      };
+    }
   }
 }
 
@@ -814,19 +822,23 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
       // A live plan contains provisional data. Only its synchronous callback
       // can publish it, and only against the authenticated WAL predecessor.
       let rejection = 'private-swap-requires-complete-stage';
+      let published = false;
       try {
         if (live && donor && receipt.discovery && inherited && fallback === undefined) {
           publishWalOverlay(checkout, locked, base, prepared, owner.id, live, receipt, {
             paths: result.sourcePaths, witnesses: mergeReplayWitnesses(inherited, result.witnesses), publication: patch,
           }, patch.apply.bind(patch));
+          published = true;
           return undefined;
         }
       } catch (error) {
         if (!(error instanceof UnprovedOverlayPatch)) throw error;
         rejection = error.message;
       } finally {
-        try { patch.discardSnapshots(); }
-        catch (error) { console.warn(`Could not discard private replay snapshots: ${String(error)}`); }
+        if (!published) {
+          try { patch.discardSnapshots(); }
+          catch (error) { console.warn(`Could not discard private replay snapshots: ${String(error)}`); }
+        }
       }
       fallback = rejection;
       result = await replayOverlay({ ...replayOptions, forceExactReplay: true, sparsePublicationFallback: fallback });

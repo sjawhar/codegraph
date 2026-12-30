@@ -1028,10 +1028,12 @@ export function checkStoredBaseMetadata(db: SqliteDatabase, repo: string, genera
   }
 }
 
-export function checkDonorMetadata(db: SqliteDatabase, repo: string, generation: string): void {
-  if (!matchesBase(metadata(db, 'base'), repo, generation)) {
+export function checkDonorMetadata(db: SqliteDatabase, repo: string, generation: string): Map<string, string> {
+  const identity = metadata(db, 'base');
+  if (!matchesBase(identity, repo, generation)) {
     throw new SharedIndexError('incompatible', `Invalid base metadata for ${generation}`);
   }
+  return identity;
 }
 
 function applyBaseReadFailure(status: SharedIndex, error: unknown): boolean {
