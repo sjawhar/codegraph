@@ -10,6 +10,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import * as initialReferenceOrder from '../src/shared/replay-initial-reference-order';
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
 
 const repo = 'github.com/example/dependency-execution';
@@ -40,6 +41,7 @@ function write(root: string, file: string, source: string): void {
 
 async function fixture(
   background: number, mockless = false, additional: Record<string, string> = {}, predecessor: 'established' | 'clean' = 'established',
+  beforeInit?: (root: string) => void,
 ) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-dependency-execution-'));
   directories.push(directory);
@@ -76,6 +78,7 @@ async function fixture(
   const checkout = sharedCheckout(root);
   if (!checkout) throw new Error('Shared fixture was not configured');
   const { generation } = await buildBase(repo);
+  beforeInit?.(root);
   expect(await initShared(checkout)).toBe(generation);
 
   if (predecessor === 'established') {
@@ -119,10 +122,21 @@ function graphRows(db: SqliteDatabase, tables?: readonly string[]) {
 
 function compareGraphs(actual: SqliteDatabase, expected: SqliteDatabase, label: string, tables?: readonly string[]): void {
   expect(graphRows(actual, tables), label).toEqual(graphRows(expected, tables));
-  const callOrder = (db: SqliteDatabase) => db.prepare(`SELECT source, target, line, col FROM edges
-    WHERE kind = 'calls' ORDER BY abs(id)`).all();
-  const failureOrder = (db: SqliteDatabase) => db.prepare(`SELECT file_path, line, col, reference_name
-    FROM unresolved_refs ORDER BY abs(id)`).all();
+  const orderBy = (db: SqliteDatabase, table: 'edge' | 'reference') => {
+    const order = `logical_${table}_order`;
+    return db.prepare('SELECT 1 FROM temp.sqlite_schema WHERE name = ?').get(order)
+      ? `JOIN temp.${order} o ON o.id = r.id` : '';
+  };
+  const callOrder = (db: SqliteDatabase) => {
+    const order = orderBy(db, 'edge');
+    return db.prepare(`SELECT source, target, line, col FROM edges r ${order}
+      WHERE kind = 'calls' ORDER BY ${order ? 'o.ordinal' : 'abs(r.id)'}`).all();
+  };
+  const failureOrder = (db: SqliteDatabase) => {
+    const order = orderBy(db, 'reference');
+    return db.prepare(`SELECT file_path, line, col, reference_name
+      FROM unresolved_refs r ${order} ORDER BY ${order ? 'o.ordinal' : 'abs(r.id)'}`).all();
+  };
   expect(callOrder(actual), `${label} call order`).toEqual(callOrder(expected));
   expect(failureOrder(actual), `${label} reference order`).toEqual(failureOrder(expected));
 }
@@ -187,6 +201,83 @@ async function observeSync(checkout: SharedCheckout) {
     return { outcome, runs, attempts };
   } finally { resolve.mockRestore(); observed.mockRestore(); }
 }
+
+test.runIf(process.platform === 'linux')('seeds keyed sync from a forced exact dirty initialization', async () => {
+  const parked = `${provider}\ndef parked():\n    missing_probe()\n    missing_probe()\n`;
+  const runs: replay.OverlayReplay[] = [];
+  const original = replay.replayOverlay;
+  const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, forceExactReplay: true, measureReplayWork: true });
+    runs.push(result);
+    return result;
+  });
+  const disabled = process.env.CODEGRAPH_TEST_OMIT_INITIAL_REFERENCE_ORDER === '1'
+    ? vi.spyOn(initialReferenceOrder, 'prepareInitialReferenceOrder').mockReturnValue(undefined) : undefined;
+  const { checkout, generation, directory } = await fixture(0, false, {}, 'clean',
+    root => write(root, providerPath, parked)).finally(() => {
+    observed.mockRestore();
+    disabled?.mockRestore();
+  });
+  expect(runs).toHaveLength(1);
+  const initial = runs[0]!;
+  expect(dependencyExecution(initial), JSON.stringify(dependencyExecution(initial))).toMatchObject({ route: 'fallback' });
+  expect(dependencyExecution(initial)!.exactAttempts).toBeGreaterThan(0);
+  expect(initial.referenceReuse.reused).toBe(0);
+  expect(initial.publication).toBeUndefined();
+
+  async function checkPublished(step: number, source: string, wanted: typeof expectedCall) {
+    const published = openPublished(checkout, generation);
+    try {
+      const db = published.getDb();
+      const receipt = db.prepare(`SELECT name FROM main.sqlite_schema
+        WHERE type = 'table' AND name = 'overlay_reference_order_receipt'`).get();
+      expect(receipt, 'normalized initial reference receipt').toBeDefined();
+      const high = Number(db.prepare(`SELECT value FROM main.project_metadata
+        WHERE key = 'overlay_reference_high_water_mark'`).get()?.value);
+      const basal = db.prepare('SELECT max(id) AS id FROM base.raw_unresolved_refs').get()!.id;
+      const parkedRefs = db.prepare(`SELECT r.id, r.line, r.status, p.outcome, o.ordinal
+        FROM main.raw_unresolved_refs raw JOIN main.unresolved_refs r ON r.id = raw.id
+        JOIN main.resolution_reference_producers p ON p.raw_id = r.id
+        JOIN temp.logical_reference_order o ON o.id = r.id
+        WHERE raw.file_path = ? AND raw.reference_name = 'missing_probe' ORDER BY o.ordinal`).all(providerPath);
+      expect(parkedRefs.map(r => ({ line: r.line, status: r.status, outcome: r.outcome }))).toEqual([
+        { line: 5, status: 'failed', outcome: 'failed' }, { line: 6, status: 'failed', outcome: 'failed' },
+      ]);
+      expect(Number.isSafeInteger(high)).toBe(true);
+      expect(parkedRefs.every(r => r.id > basal && r.id <= high)).toBe(true);
+      expect(new Set(parkedRefs.map(r => r.id)).size).toBe(2);
+      expect(readerFailures(db)).toEqual(wanted.length ? [] : [{ name: callName, status: 'failed' }]);
+      const freshRoot = path.join(directory, `oracle-${step}`);
+      git(directory, ['clone', '-q', '--no-hardlinks', checkout.root, freshRoot]);
+      write(freshRoot, providerPath, source);
+      await expectFresh(freshRoot, directory, db, undefined, wanted);
+      return parkedRefs.map(r => r.id as number);
+    } finally { published.close(); }
+  }
+
+  const dirty = `${parked}\ndef new_action():\n    return 2\n`;
+  const renamed = `${parked}\ndef alternate_action():\n    return 3\n`;
+  const checked = [{ step: 0, ...dependencyExecution(initial), parked: await checkPublished(0, parked, []) }];
+  for (const [step, source, expected] of [[1, dirty, expectedCall], [2, renamed, []]] as const) {
+    write(checkout.root, providerPath, source);
+    const measured = await observeSync(checkout);
+    if (measured.outcome.kind === 'refused') throw measured.outcome.error;
+    expect(measured.outcome.generation).toBe(generation);
+    expect(measured.runs).toHaveLength(1);
+    const { result, discoveredChanges } = measured.runs[0]!;
+    expect(discoveredChanges).toEqual([providerPath]);
+    const route = dependencyExecution(result);
+    expect(route, JSON.stringify(route)).toMatchObject({ route: 'keyed', donorBytes: 0 });
+    expect(route!.producerVisits).toBeGreaterThan(0);
+    expect(route!.exactAttempts).toBeGreaterThan(0);
+    expect(result.publication?.kind).toBe('patched');
+    const parkedIds = await checkPublished(step, source, [...expected]);
+    expect(Math.min(...parkedIds)).toBeGreaterThan(Math.max(...checked.at(-1)!.parked));
+    checked.push({ step, ...route, parked: parkedIds });
+  }
+  expect(fs.readFileSync(path.join(checkout.root, readerPath), 'utf8')).toBe(reader);
+  console.log(JSON.stringify({ check: 'dirty-initialization-reopen-parity', runs: checked }));
+}, 90_000);
 
 test.runIf(process.platform === 'linux')('publishes the base-relative count after a real bounded patch', async () => {
   const established = 4;

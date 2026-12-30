@@ -34,6 +34,7 @@
  * here runs for another language.
  */
 import type { Node } from '../types';
+import { readInputMemo, unownedInputReads } from './input-reader';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef, VbProjectInfo } from './types';
 
 /** A VB.NET declared type: its simple name (no namespace, no type arguments) and whether it is an array. */
@@ -622,25 +623,17 @@ export function vbProjectSettings(text: string, name: string): VbProjectInfo {
 function projectAt(dir: string, context: ResolutionContext): VbProjectInfo | null {
   let memo = VB_PROJECT_INFO.get(context);
   if (!memo) VB_PROJECT_INFO.set(context, (memo = new Map()));
-  let info = memo.get(dir);
-  if (info === undefined) {
-    info = context.readVbProjectInfo(dir);
-    memo.set(dir, info);
-  }
-  return info;
+  return readInputMemo(context.input, memo, dir, () => context.readVbProjectInfo(dir));
 }
 
 /** The directory of the nearest `.vbproj` at or above `dir` (`''` for the root), or null outside any project. */
 function projectOfDir(dir: string, context: ResolutionContext, memo: Map<string, string | null>): string | null {
-  const hit = memo.get(dir);
-  if (hit !== undefined) return hit;
-  let found: string | null = projectAt(dir, context) === null ? null : dir;
-  if (found === null && dir !== '') {
+  return readInputMemo(context.input, memo, dir, () => {
+    if (projectAt(dir, context) !== null) return dir;
+    if (dir === '') return null;
     const cut = dir.lastIndexOf('/');
-    found = projectOfDir(cut < 0 ? '' : dir.slice(0, cut), context, memo);
-  }
-  memo.set(dir, found);
-  return found;
+    return projectOfDir(cut < 0 ? '' : dir.slice(0, cut), context, memo);
+  });
 }
 
 /** The project (the directory of the nearest `.vbproj` above it) a file belongs to, or null. */
@@ -682,15 +675,14 @@ const VB_FILE_IMPORTS = new WeakMap<ResolutionContext, Map<string, string[]>>();
 function importedNamespaces(file: string, context: ResolutionContext): string[] {
   let memo = VB_FILE_IMPORTS.get(context);
   if (!memo) VB_FILE_IMPORTS.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const imports = [...projectInfo(file, context).imports];
-  for (const line of headerLines(file, context)) {
-    const m = /^\s*Imports\s+([\w.]+)\s*$/i.exec(line);
-    if (m) imports.push(m[1]!.toLowerCase().replace(/^global\./, ''));
-  }
-  memo.set(file, imports);
-  return imports;
+  return readInputMemo(context.input, memo, file, () => {
+    const imports = [...projectInfo(file, context).imports];
+    for (const line of headerLines(file, context)) {
+      const m = /^\s*Imports\s+([\w.]+)\s*$/i.exec(line);
+      if (m) imports.push(m[1]!.toLowerCase().replace(/^global\./, ''));
+    }
+    return imports;
+  });
 }
 
 const VB_ALIASES = new WeakMap<ResolutionContext, Map<string, Map<string, VbType>>>();
@@ -853,14 +845,16 @@ const VB_NAMESPACES = new WeakMap<ResolutionContext, Set<string>>();
 function knownNamespaces(context: ResolutionContext): Set<string> {
   const hit = VB_NAMESPACES.get(context);
   if (hit) return hit;
-  const known = new Set<string>();
-  const add = (segments: string[]) => {
-    for (let i = 1; i <= segments.length; i++) known.add(segments.slice(0, i).join('.'));
-  };
-  for (const n of context.getNodesByKind('namespace')) if (n.language === 'vbnet') add(fullSegments(n, context));
-  for (const file of context.getAllFiles()) if (/\.vb$/i.test(file)) add(projectInfo(file, context).root);
-  VB_NAMESPACES.set(context, known);
-  return known;
+  return unownedInputReads(context.input, () => {
+    const known = new Set<string>();
+    const add = (segments: string[]) => {
+      for (let i = 1; i <= segments.length; i++) known.add(segments.slice(0, i).join('.'));
+    };
+    for (const n of context.getNodesByKind('namespace')) if (n.language === 'vbnet') add(fullSegments(n, context));
+    for (const file of context.getAllFiles()) if (/\.vb$/i.test(file)) add(projectInfo(file, context).root);
+    VB_NAMESPACES.set(context, known);
+    return known;
+  });
 }
 
 /** The namespace a line of a file is in, as full segments: its project's root namespace, then the `Namespace` block around it. */

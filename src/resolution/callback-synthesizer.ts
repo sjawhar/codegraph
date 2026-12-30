@@ -47,7 +47,8 @@ import { vueRouterLinkEdges } from './vue-router-synthesizer';
 import { angularTemplateEdges } from './angular-template-synthesizer';
 import { svelteKitLinkEdges, svelteKitPageComponentEdges } from './sveltekit-synthesizer';
 import { createYielder, type MaybeYield } from './cooperative-yield';
-import { crossTierEdges, hasCrossTierPattern, hasTestRequestPattern, testRequestEdges } from './tier-synthesizer';
+import { crossTierEdges, hasCrossTierPattern, hasTestRequestPattern, testRequestEdges, TIER_PASS } from './tier-synthesizer';
+import { captureTierSynthesis, type TierSynthesisSeal } from '../shared/scoped-tier-synthesis';
 import { hasTauriPattern, tauriEdges } from './tauri-synthesizer';
 import { enclosingFn, makeLineAt, releaseLineAtTexts } from './synth-utils';
 import { EMITTER_PASS, eventEmitterEdges, type EventEmitterPartition } from './event-emitter-synthesizer';
@@ -5306,7 +5307,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   // a queue job onto its consumer, a bus / socket event onto its handler.
   // Before the in-process emitter pass: the same (source, target) pair
   // keeps the more specific edge — the one that says which tier it crosses.
-  { name: 'tierEdges', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => crossTierEdges(c, y) },
+  { name: TIER_PASS, gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => crossTierEdges(c, y) },
   // A Tauri frontend's `invoke('x')` onto the Rust command, and events across that seam.
   { name: 'tauriEdges', gate: (has) => has('rust') && has('vue', 'svelte', ...JS_FAMILY), run: (q, c, y) => tauriEdges(q, c, y) },
   // A Spring / Laravel test's request (`mockMvc.perform(post("/x"))`,
@@ -5562,6 +5563,8 @@ export async function synthesizeCallbackEdges(
   let publishGo: (() => void) | undefined;
   let goFuncFieldProof: GoFuncFieldProof | undefined;
   const emitterPartitions: EventEmitterPartition[] | undefined = goSynthesis?.sealProposals ? [] : undefined;
+  let tier: TierSynthesisSeal | undefined;
+  if (goSynthesis?.sealProposals && !has(...JS_FAMILY)) tier = await captureTierSynthesis(ctx, yieldToLoop, false);
   let allPassesCompleted = true;
   const runPassOnMain = async (i: number): Promise<void> => {
     const pass = SYNTH_PASSES[i]!;
@@ -5576,9 +5579,15 @@ export async function synthesizeCallbackEdges(
       }
     }
     const capture = pass.name === GO_FUNC_FIELD_PASS && goSynthesis?.seal ? new GoFuncFieldCapture() : undefined;
-    const edges = pass.name === EMITTER_PASS && emitterPartitions
-      ? await eventEmitterEdges(queries, ctx, yieldToLoop, partition => emitterPartitions.push(partition))
-      : await pass.run(queries, ctx, yieldToLoop, subProgress, capture);
+    let edges: Edge[];
+    if (pass.name === EMITTER_PASS && emitterPartitions) {
+      edges = await eventEmitterEdges(queries, ctx, yieldToLoop, partition => emitterPartitions.push(partition));
+    } else if (pass.name === TIER_PASS && goSynthesis?.sealProposals) {
+      tier = await captureTierSynthesis(ctx, yieldToLoop, true);
+      edges = tier.edges;
+    } else {
+      edges = await pass.run(queries, ctx, yieldToLoop, subProgress, capture);
+    }
     passEdges[i] = edges;
     const proof = capture?.proof();
     if (proof) {
@@ -5634,7 +5643,7 @@ export async function synthesizeCallbackEdges(
       const pass = SYNTH_PASSES[i]!;
       // The sealed base needs the same partition reads as scoped replay, even
       // for channels that produce no edges. Workers currently return edges only.
-      if (pass.name === EMITTER_PASS && emitterPartitions) {
+      if ((pass.name === EMITTER_PASS || pass.name === TIER_PASS) && goSynthesis?.sealProposals) {
         await runPassOnMain(i);
         return;
       }
@@ -5723,6 +5732,7 @@ export async function synthesizeCallbackEdges(
       goImplements: goImpl,
       goFuncFieldProof,
       emitterPartitions,
+      tier,
       goOwnershipReads,
     }, async () => {
       await yieldToLoop();

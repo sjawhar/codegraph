@@ -15,6 +15,8 @@ import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_S
 import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
+import { sealBaseUnownedInputOperations } from './resolution-dependencies';
+import { BASE_SOURCE_PATHS } from './replay-source-order';
 import { openBaseBuildMemory } from './base-build-progress';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
@@ -134,10 +136,15 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       let files: BaseManifest['files'];
       try {
         sealBaseSynthesisEdgeSpan(db);
+        sealBaseUnownedInputOperations(db, resolutionInputs, configInputs);
         await sealReferenceSourceReceipts(db, source, new Map(before.inputs), admitSourceReads(source, before.inputs));
         after = snapshot(source);
         const changed = firstDifferentInput(before.inputs, after.inputs);
         if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
+        if (before.sourcePaths.length !== after.sourcePaths.length ||
+            before.sourcePaths.some((file, index) => file !== after.sourcePaths[index])) {
+          throw new Error('Private base source discovery order changed during its build');
+        }
         for (const witness of resolutionInputs) {
           if (!replayInput(source, witness)) throw new Error(`Resolver input changed during the base build: ${witness.op.path}`);
         }
@@ -146,6 +153,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
           put.run(META.repo, repo, Date.now());
           put.run(META.generation, generation, Date.now());
           put.run(META.engine, engineId, Date.now());
+          put.run(BASE_SOURCE_PATHS, JSON.stringify(after.sourcePaths), Date.now());
         })();
         const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
         if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {

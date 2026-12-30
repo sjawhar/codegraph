@@ -1,6 +1,9 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { DEPENDENCY_BATCHES, DEPENDENCY_FILES, readBaseDependencySchedule } from './replay-dependency-schedule';
+import { DEPENDENCY_BATCHES, DEPENDENCY_FILES, readBaseDependencySchedule } from './replay-base-schedule';
+import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import type { ReferencePhase } from './resolution-producers';
+
+export const FRAMEWORK_REFERENCE_ORDER_POSTING = 'framework-reference-order';
 
 export interface ReferenceCounts {
   readonly raw: number;
@@ -11,7 +14,7 @@ export interface ReferenceOrderTotals extends ReferenceCounts {
   readonly dependent: number;
 }
 
-interface BaseReferenceFile extends ReferenceCounts {
+export interface BaseReferenceFile extends ReferenceCounts {
   readonly path: string;
   readonly firstRawId: number;
 }
@@ -26,8 +29,18 @@ export interface BaseReferenceOccurrence extends ReferenceOccurrencePosition {
   readonly path: string;
 }
 
+export interface BaseFrameworkReference {
+  readonly id: number;
+  readonly ownerId: string;
+  readonly path: string;
+  readonly coordinate: string;
+  readonly phase: 'dependent';
+}
+
 export interface BaseReferenceOrder {
   readonly totals: ReferenceOrderTotals;
+  /** Dense extraction IDs precede the post-extract suffix in the sealed schedule. */
+  readonly extractionRaw: number;
   readonly batchSize: number;
   /** Zero-reference files have no run in the sealed schedule. */
   file(path: string): BaseReferenceFile | undefined;
@@ -35,6 +48,8 @@ export interface BaseReferenceOrder {
   /** Counts strictly before the physical raw ID. The end sentinel is totals.raw + 1. */
   prefix(rawId: number): ReferenceOrderTotals;
   occurrence(rawId: number): BaseReferenceOccurrence | undefined;
+  framework(rawId: number): BaseFrameworkReference | undefined;
+  frameworkByOwner(ownerId: string): readonly BaseFrameworkReference[];
 }
 
 export interface ReplayReferenceCoordinate {
@@ -92,7 +107,7 @@ function counts(raw: number, prerequisite: number): ReferenceOrderTotals {
   return { raw, prerequisite, dependent: raw - prerequisite };
 }
 
-function lowerBound(lo: number, hi: number, found: (index: number) => boolean): number {
+export function lowerBound(lo: number, hi: number, found: (index: number) => boolean): number {
   while (lo < hi) {
     const mid = lo + Math.floor((hi - lo) / 2);
     if (found(mid)) hi = mid;
@@ -101,12 +116,90 @@ function lowerBound(lo: number, hi: number, found: (index: number) => boolean): 
   return lo;
 }
 
+function baseExtractionExtent(db: SqliteDatabase, population: number): number {
+  const last = db.prepare('SELECT rowid AS physical, id FROM base.raw_unresolved_refs ORDER BY rowid DESC LIMIT 1').get();
+  const raw = last?.id ?? 0;
+  requireOrder(size(raw) && raw <= population && (!last || last.physical === raw && raw > 0),
+    'Invalid base extraction extent');
+  return raw;
+}
+
+export function isFrameworkReferenceCoordinate(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && !/[^0-9a-f]/.test(value);
+}
+
+function baseFrameworkReferences(db: SqliteDatabase, first: number, last: number) {
+  if (first > last) return {
+    byOwner: (_ownerId: string): readonly BaseFrameworkReference[] => [],
+    byId: (_id: number): BaseFrameworkReference | undefined => undefined,
+    byCoordinate: (_ownerId: string, _coordinate: string): BaseFrameworkReference | undefined => undefined,
+  };
+  requireOrder(dependencyReceipt(db, 'base') === 'sealed', 'Unsealed base framework reference order');
+  const fields = `d.producer AS id, d.key AS coordinate, d.empty, r.from_node_id AS ownerId,
+    r.file_path AS path, r.reference_kind AS kind, p.phase`;
+  const joins = `LEFT JOIN base.resolution_post_extract_refs r ON r.id = d.producer
+    LEFT JOIN base.resolution_reference_producers p ON p.raw_id = d.producer`;
+  const atId = db.prepare(`SELECT ${fields}
+    FROM base.${DEPENDENCY_POSTINGS} d INDEXED BY resolution_dependency_by_producer ${joins}
+    WHERE d.producer = ? AND d.kind = ? LIMIT 2`);
+  const atCoordinate = db.prepare(`SELECT ${fields}
+    FROM base.${DEPENDENCY_POSTINGS} d ${joins} WHERE d.kind = ? AND d.key = ? LIMIT 2`);
+  const rowsByOwner = db.prepare(`SELECT d.producer AS id FROM base.${DEPENDENCY_POSTINGS} d
+    CROSS JOIN base.resolution_post_extract_refs r ON r.id = d.producer AND r.from_node_id = d.key
+    WHERE d.kind = 'node' AND d.key = ? AND d.producer >= ? AND d.producer <= ? ORDER BY d.producer`);
+  const byId = new Map<number, BaseFrameworkReference>();
+  function checked(rows: Record<string, unknown>[]): BaseFrameworkReference | undefined {
+    requireOrder(rows.length <= 1, 'Duplicate base framework reference order posting');
+    const row = rows[0];
+    if (!row) return;
+    const { id, coordinate, ownerId, path, kind, phase, empty } = row;
+    requireOrder(typeof id === 'number' && size(id) && id >= first && id <= last &&
+      isFrameworkReferenceCoordinate(coordinate) && typeof ownerId === 'string' && typeof path === 'string' &&
+      kind === 'references' && phase === 'dependent' && empty === 0, 'Invalid base framework reference order posting');
+    return { id, ownerId, path, coordinate, phase };
+  }
+  function at(id: number): BaseFrameworkReference | undefined {
+    if (id < first || id > last) return;
+    const cached = byId.get(id);
+    if (cached) return cached;
+    const row = checked(atId.all(id, FRAMEWORK_REFERENCE_ORDER_POSTING));
+    requireOrder(row, 'Missing base framework reference order posting');
+    byId.set(id, row);
+    return row;
+  }
+  return {
+    byId: at,
+    byCoordinate(ownerId: string, coordinate: string): BaseFrameworkReference | undefined {
+      requireOrder(isFrameworkReferenceCoordinate(coordinate), 'Invalid requested framework reference coordinate');
+      const row = checked(atCoordinate.all(FRAMEWORK_REFERENCE_ORDER_POSTING, coordinate));
+      requireOrder(!row || row.ownerId === ownerId, 'Wrong owner for base framework reference coordinate');
+      return row;
+    },
+    byOwner(ownerId: string): readonly BaseFrameworkReference[] {
+      return rowsByOwner.all(ownerId, first, last).map(({ id }) => {
+        const row = at(id);
+        requireOrder(row?.ownerId === ownerId, 'Wrong owner for base framework reference ID');
+        return row;
+      });
+    },
+  };
+}
+
+/** Seek a sealed base occurrence by its coordinate and check its React owner. */
+export function seekBaseFrameworkReference(db: SqliteDatabase, ownerId: string, coordinate: string): BaseFrameworkReference | undefined {
+  const receipt = readBaseDependencySchedule(db);
+  if (!receipt) return;
+  const first = baseExtractionExtent(db, receipt.population) + 1;
+  return baseFrameworkReferences(db, first, receipt.population).byCoordinate(ownerId, coordinate);
+}
+
 /** Seek the ordinary resolution schedule using only indices already present in the sealed base. */
 export function openBaseReferenceOrder(db: SqliteDatabase, batchSize: number): BaseReferenceOrder | undefined {
   const receipt = readBaseDependencySchedule(db);
   if (!receipt) return undefined;
   requireOrder(size(batchSize) && batchSize > 0 && size(receipt.population + 1), 'Invalid base reference schedule size');
   const rawTotal = receipt.population;
+  const extractionRaw = baseExtractionExtent(db, rawTotal);
   const batches = `base.${DEPENDENCY_BATCHES}`;
   const last = db.prepare(`SELECT batch FROM ${batches} ORDER BY batch DESC LIMIT 1`).get() as Pick<SealedBatch, 'batch'> | undefined;
   const endBatch = (last?.batch ?? -1) + 1;
@@ -131,6 +224,8 @@ export function openBaseReferenceOrder(db: SqliteDatabase, batchSize: number): B
   const dependentTotal = firstDependent < endBatch ? batchCountAtEnd(readBatch(endBatch - 1)) : 0;
   requireOrder(prerequisiteTotal + dependentTotal === rawTotal, 'Sealed reference batch geometry differs');
   const totals = counts(rawTotal, prerequisiteTotal);
+  requireOrder(prerequisiteTotal <= extractionRaw, 'Appended React references occupy the dependent suffix');
+  const framework = baseFrameworkReferences(db, extractionRaw + 1, rawTotal);
 
   const files = `SELECT f.path, f.first_raw AS firstRawId, c.population AS raw, c.prerequisites AS prerequisite
     FROM base.${DEPENDENCY_FILES} f LEFT JOIN base.raw_reference_file_counts c ON c.path = f.path`;
@@ -139,12 +234,12 @@ export function openBaseReferenceOrder(db: SqliteDatabase, batchSize: number): B
   const fileCache = new Map<string, BaseReferenceFile | null>();
   const ensureFile = (file: BaseReferenceFile | undefined) => {
     if (file) requireOrder(size(file.firstRawId) && file.firstRawId > 0 && size(file.raw) && file.raw > 0 &&
-      file.firstRawId + file.raw - 1 <= rawTotal && size(file.prerequisite) && file.prerequisite <= file.raw,
+      file.firstRawId + file.raw - 1 <= extractionRaw && size(file.prerequisite) && file.prerequisite <= file.raw,
       'Invalid sealed reference file run');
     return file;
   };
   const fileAt = (rawId: number) => {
-    if (!size(rawId) || rawId === 0 || rawId > rawTotal) return undefined;
+    if (!size(rawId) || rawId === 0 || rawId > extractionRaw) return undefined;
     const file = ensureFile(fileByRaw.get(rawId));
     requireOrder(file && rawId - file.firstRawId < file.raw, 'Missing sealed reference file run');
     fileCache.set(file.path, file);
@@ -183,7 +278,7 @@ export function openBaseReferenceOrder(db: SqliteDatabase, batchSize: number): B
     return result;
   };
   return {
-    totals, batchSize, prefix, fileAt,
+    totals, extractionRaw, batchSize, prefix, fileAt, framework: framework.byId, frameworkByOwner: framework.byOwner,
     file(path) {
       const cached = fileCache.get(path);
       if (cached !== undefined) return cached ?? undefined;
@@ -246,9 +341,10 @@ export function createReplayReferenceOrder(base: BaseReferenceOrder, options: Re
   const inserted = cumulative(added);
   const removedTotal = countsBefore(withdrawn, Infinity);
   const addedTotal = countsBefore(inserted, Infinity);
-  const retainedRaw = base.totals.raw - removedTotal.raw;
-  const totals = counts(retainedRaw + addedTotal.raw, base.totals.prerequisite - removedTotal.prerequisite + addedTotal.prerequisite);
-  const end = base.totals.raw + 1;
+  const retainedRaw = base.extractionRaw - removedTotal.raw;
+  const totals = counts(base.totals.raw - removedTotal.raw + addedTotal.raw,
+    base.totals.prerequisite - removedTotal.prerequisite + addedTotal.prerequisite);
+  const end = base.extractionRaw + 1;
 
   // Binary search positions among retained raw rows. Withdrawn file runs are
   // holes in that sequence. Consecutive holes have the same retained position.
@@ -437,15 +533,31 @@ export class ReferenceOrderTree {
     return offset + 1 + removed;
   }
 
+  /** Find an inserted file by its zero-based prerequisite offset in this tree. */
+  prerequisiteFileAt(offset: number): ReferenceOrderRun | undefined {
+    requireOrder(size(offset), 'Invalid inserted prerequisite offset');
+    let node = this.rooted();
+    while (node) {
+      const { left, right } = this.checked(node);
+      const before = left?.subtreePrerequisite ?? 0;
+      if (offset < before) node = left;
+      else if (offset < before + node.prerequisite) return node;
+      else {
+        offset -= before + node.prerequisite;
+        node = right;
+      }
+    }
+    return undefined;
+  }
+
   prefixAtPath(path: string): ReferenceOrderTotals | undefined {
-    let node = this.load(path);
-    if (!node) return;
-    node = this.at(path)!;
+    if (!this.load(path)) return;
+    let node: ReferenceOrderNode = this.at(path)!;
     const { left } = this.checked(node);
     let raw = left?.subtreeRaw ?? 0;
     let prerequisite = left?.subtreePrerequisite ?? 0;
     while (node.parent !== null) {
-      const parent = this.at(node.parent)!;
+      const parent: ReferenceOrderNode = this.at(node.parent)!;
       const children = this.checked(parent);
       if (parent.right === node.path) {
         raw += parent.raw + (children.left?.subtreeRaw ?? 0);

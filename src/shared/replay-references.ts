@@ -1,7 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { referenceNameTail } from '../db/reference-tail';
 import type { Language, UnresolvedReference, EdgeKind, Edge } from '../types';
-import type { UnresolvedRef } from '../resolution/types';
+import type { ResolutionContext, ResolutionResult, UnresolvedRef } from '../resolution/types';
 import { LRUCache } from '../resolution/lru-cache';
 import { safeJsonParse } from '../utils';
 import { columns, PREREQUISITE_REFERENCES, type ReplayWork } from './replay-facts';
@@ -10,6 +10,9 @@ import type { OverlayReferenceInput } from './overlay-reference-dependencies';
 import type { AffectedExecution } from './replay-affected-references';
 import type { DeferredReferencePhase, ReferencePhase } from './resolution-producers';
 import { captureGoEdgeCandidates, prepareCarriedGoCallAdmission, prepareGoEdgeReceipts } from './go-affected-edge-receipts';
+import { REFERENCE_FIELDS } from './replay-row-fields';
+
+export { REFERENCE_FIELDS } from './replay-row-fields';
 
 export interface ReplayReferenceWindow {
   rows: UnresolvedReference[];
@@ -28,6 +31,11 @@ export interface ReplayReferenceWrites {
   retainedFailed: number;
 }
 
+export type ReplayDeferredPersistence = (
+  phase: DeferredReferencePhase, result: ResolutionResult, edges: readonly Edge[],
+  ordinals: readonly (number | undefined)[],
+) => number;
+
 export interface ReplayReferenceFeed {
   total: number;
   postExtractStart?: number;
@@ -41,7 +49,9 @@ export interface ReplayReferenceFeed {
     afterLink(phase: ReferencePhase): void;
   };
   afterDeferred?(phase: DeferredReferencePhase): void;
-  settleSynthesis?(): Promise<number>;
+  persistDeferred?: ReplayDeferredPersistence;
+  settleSynthesis?(context: ResolutionContext): Promise<number>;
+  settleParameterFlow?(context: ResolutionContext): Promise<void>;
   persist(unresolved: readonly UnresolvedRef[], deferredIds: ReadonlySet<number>): number;
   writes: ReplayReferenceWrites;
 }
@@ -54,8 +64,6 @@ interface ReferenceFileRun {
   prerequisites: number;
   rawFirst: number;
 }
-
-export const REFERENCE_FIELDS = 'from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language';
 
 export function referenceFromRow(row: Record<string, unknown>): UnresolvedReference {
   return {

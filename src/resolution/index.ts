@@ -58,6 +58,7 @@ import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClas
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
+import { clearCodeIgniterControllerFiles, codeigniterResolver, isCodeIgniterRouteReference } from './frameworks/codeigniter';
 import { expressResolveIsNoop, expressResolver } from './frameworks/express';
 import { goResolver } from './frameworks/go';
 import { reactResolveIsNoop, reactResolver } from './frameworks/react';
@@ -72,7 +73,11 @@ import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
 import { openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
-import { contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat, isNpmPackageName, lastWorkspaceDiscovery, readResolverSource, type ContextReads, type InputReader } from './input-reader';
+import {
+  captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat,
+  isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
+  type ContextReads, type InputReader,
+} from './input-reader';
 import type { SharedPhaseObserver } from '../shared/phases';
 import type { BaseBuildProgress } from '../shared/base-build-progress';
 import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
@@ -699,6 +704,7 @@ export class ReferenceResolver {
     producer: (ref: UnresolvedRef) => number | undefined;
     outcomes: ReplayDependencyOutcomes;
     exact: () => boolean;
+    captureDeferred?: boolean;
     rejectDerivedReplay?: (phase: 'synthesis' | 'parameter-flow', error: unknown) => never;
   };
   private dependencyContext?: { capture: ResolutionDependencyCapture; context: ResolutionContext };
@@ -714,6 +720,7 @@ export class ReferenceResolver {
     const recording = replayChecks ? undefined : openInputRecording(projectRoot, admitSourceReads);
     this.input = createInputReader(projectRoot, replayChecks?.record ?? recording?.record, {
       probe: replayChecks?.probe, verifyText: replayChecks?.verifyText ?? recording?.verifyText,
+      dependencies: () => this.resolutionProducers?.dependencies ?? this.referenceDependencies?.capture,
     });
     this.diskReads = contextReads(this.input);
 
@@ -790,7 +797,8 @@ export class ReferenceResolver {
       if (!framework.claimsReference) return false;
       const claim = framework.claimsReference(ref.referenceName);
       const routerDeclines = ref.language === 'typescript' && framework === reactRouterResolver && !claim;
-      if (this.activeDependencyCapture && !hasWitnessedFrameworkReads(framework) && !routerDeclines) {
+      if (this.activeDependencyCapture && framework !== codeigniterResolver &&
+          !hasWitnessedFrameworkReads(framework) && !routerDeclines) {
         this.activeDependencyCapture.read('scope', 'project');
       }
       if (!hasWitnessedFrameworkReads(framework) && !routerDeclines) this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
@@ -1058,6 +1066,7 @@ export class ReferenceResolver {
     // The import-resolver's and name-matcher's per-context memos assume the
     // same stable window as the caches above — drop them together.
     if (this.context) {
+      clearCodeIgniterControllerFiles(this.context);
       clearImportResolverMemos(this.context);
       clearNameMatcherMemos(this.context);
       clearRubyConstantPathMemos(this.context);
@@ -1091,7 +1100,8 @@ export class ReferenceResolver {
       found = this.goModuleByDir.get(dir);
       if (found !== undefined) break;
       walked.push(dir);
-      found = loadGoModule(path.join(this.projectRoot, dir), absolute => this.input.readText(absolute));
+      found = unownedInputReads(this.input, () =>
+        loadGoModule(path.join(this.projectRoot, dir), absolute => this.input.readText(absolute)));
       if (found) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'go.mod'));
       if (found || dir === '') break;
       dir = goDirOf(dir);
@@ -1138,21 +1148,23 @@ export class ReferenceResolver {
     // default import asks whether the module's file says `module.exports`,
     // and a file that does not was read to its end for each such reference.
     const key = `${filePath}\0${needle}`;
-    const known = this.fileContainsMemo.get(key);
-    if (known !== undefined) return known;
-    const contains = this.fileContainsNow(filePath, needle);
-    this.fileContainsMemo.set(key, contains);
-    return contains;
+    return readInputMemo(this.input, this.fileContainsMemo, key, () => this.fileContainsNow(filePath, needle));
   }
 
   private fileContainsNow(filePath: string, needle: string): boolean {
-    if (this.fileCache.has(filePath)) return this.fileCache.get(filePath)?.includes(needle) ?? false;
+    if (this.fileCache.has(filePath)) {
+      replayInputMemo(this.input, this.fileCache, filePath);
+      return this.fileCache.get(filePath)?.includes(needle) ?? false;
+    }
     return readResolverSource(this.input, filePath, MAX_SOURCE_FILE_SIZE_BYTES).bytes?.includes(needle) ?? false;
   }
 
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */
   private scanFile(filePath: string): string | null {
-    if (this.fileCache.has(filePath)) return this.fileCache.get(filePath) ?? null;
+    if (this.fileCache.has(filePath)) {
+      replayInputMemo(this.input, this.fileCache, filePath);
+      return this.fileCache.get(filePath) ?? null;
+    }
     const { bytes } = readResolverSource(this.input, filePath, MAX_SOURCE_FILE_SIZE_BYTES);
     return bytes === null ? null : withoutLongRuns(bytes.toString('latin1'));
   }
@@ -1169,6 +1181,12 @@ export class ReferenceResolver {
     if (mode === 'nearest' && !['tsconfig.json', 'jsconfig.json'].some(name =>
       reader.exists(path.join(root, name), 'entry'))) return null;
     return loadProjectAliases(root, this.moduleConfigFiles, reader);
+  }
+
+  private nearestAliases(dir: string): AliasMap | null {
+    if (!dir || dir === '.' || dir === '/') return null;
+    return readInputMemo(this.input, this.dirAliases, dir, () =>
+      this.readAliases(dir, 'nearest') ?? this.nearestAliases(path.posix.dirname(dir)));
   }
 
 
@@ -1369,12 +1387,17 @@ export class ReferenceResolver {
 
       getFileLines: (filePath: string) => {
         const cached = this.fileLinesCache.get(filePath);
-        if (cached !== undefined) return cached;
-        const source = this.readFileCached(filePath);
-        const lines = source === null ? null : source.split(/\r?\n/);
-        if (lines && this.referenceWitnesses) Object.freeze(lines);
-        this.fileLinesCache.set(filePath, lines);
-        return lines;
+        if (cached !== undefined) {
+          replayInputMemo(this.input, this.fileLinesCache, filePath);
+          return cached;
+        }
+        return captureInputMemo(this.input, this.fileLinesCache, filePath, () => {
+          const source = this.readFileCached(filePath);
+          const lines = source === null ? null : source.split(/\r?\n/);
+          if (lines && this.referenceWitnesses) Object.freeze(lines);
+          this.fileLinesCache.set(filePath, lines);
+          return lines;
+        });
       },
 
       getProjectRoot: () => this.projectRoot,
@@ -1469,48 +1492,33 @@ export class ReferenceResolver {
       },
 
       getImportMappings: (filePath: string, language) => {
-        const cacheKey = filePath;
-        const cached = this.importMappingCache.get(cacheKey);
-        if (cached) return cached;
-
-        const content = this.context.readFile(filePath);
-        const mappings = content ? extractImportMappings(filePath, content, language) : [];
-        if (language === 'python' && this.referenceWitnesses) {
-          for (const mapping of mappings) Object.freeze(mapping);
-          Object.freeze(mappings);
+        const cached = this.importMappingCache.get(filePath);
+        if (cached) {
+          replayInputMemo(this.input, this.importMappingCache, filePath);
+          return cached;
         }
-        this.importMappingCache.set(cacheKey, mappings);
-        return mappings;
+        return captureInputMemo(this.input, this.importMappingCache, filePath, () => {
+          const content = this.context.readFile(filePath);
+          const mappings = content ? extractImportMappings(filePath, content, language) : [];
+          if (language === 'python' && this.referenceWitnesses) {
+            for (const mapping of mappings) Object.freeze(mapping);
+            Object.freeze(mappings);
+          }
+          this.importMappingCache.set(filePath, mappings);
+          return mappings;
+        });
       },
 
       getProjectAliases: () => {
         if (this.projectAliases === undefined) {
-          this.projectAliases = this.readAliases('', '');
+          this.projectAliases = captureInputMemo(this.input, this, 'projectAliases', () => this.readAliases('', ''));
+        } else {
+          replayInputMemo(this.input, this, 'projectAliases');
         }
         return this.projectAliases;
       },
 
-      getNearestAliases: (fromFile: string) => {
-        let dir = path.posix.dirname(fromFile.replace(/\\/g, '/'));
-        const walked: string[] = [];
-        let found: AliasMap | null = null;
-        while (dir && dir !== '.' && dir !== '/') {
-          const hit = this.dirAliases.get(dir);
-          if (hit !== undefined) {
-            found = hit;
-            break;
-          }
-          walked.push(dir);
-          const aliases = this.readAliases(dir, 'nearest');
-          if (aliases) {
-            found = aliases;
-            break;
-          }
-          dir = path.posix.dirname(dir);
-        }
-        for (const d of walked) this.dirAliases.set(d, found);
-        return found;
-      },
+      getNearestAliases: (fromFile: string) => this.nearestAliases(path.posix.dirname(fromFile.replace(/\\/g, '/'))),
 
       getPhpWebRoot: (fromFile: string) => this.phpWebRootOf(fromFile),
 
@@ -1527,35 +1535,51 @@ export class ReferenceResolver {
 
       getWorkspacePackages: () => {
         if (this.workspacePackages === undefined) {
-          this.workspacePackages = this.input.derived('workspace-fingerprint', '.');
+          this.workspacePackages = captureInputMemo(this.input, this, 'workspacePackages', () =>
+            this.input.derived('workspace-fingerprint', '.'));
           this.workspaceDiscovery = lastWorkspaceDiscovery(this.input);
+        } else {
+          replayInputMemo(this.input, this, 'workspacePackages');
         }
         return this.workspacePackages;
       },
 
       getReExports: (filePath: string, language) => {
         const cached = this.reExportCache.get(filePath);
-        if (cached) return cached;
-        const content = this.context.readFile(filePath);
-        // What matters is the BARREL file's own language — not the consuming
-        // reference's. A `.svelte`/`.vue` consumer threads its own language
-        // down the re-export chase, which would make extractReExports() bail
-        // on a `.ts` index barrel and silently break the chain (#629). Re-key
-        // the parse on the barrel's extension so the chase works no matter
-        // what kind of file imports through it. Python re-exports through its
-        // imports (a package `__init__.py`), so a `.py` barrel parses as Python.
-        const isJsFamily = /\.(?:d\.ts|[cm]?tsx?|[cm]?jsx?|ets)$/i.test(filePath);
-        const barrelLanguage = isJsFamily ? 'typescript' : /\.py$/i.test(filePath) ? 'python' : language;
-        const reExports = content ? extractReExports(content, barrelLanguage) : [];
-        if (barrelLanguage === 'python' && this.referenceWitnesses) {
-          for (const reExport of reExports) Object.freeze(reExport);
-          Object.freeze(reExports);
+        if (cached) {
+          replayInputMemo(this.input, this.reExportCache, filePath);
+          return cached;
         }
-        this.reExportCache.set(filePath, reExports);
-        return reExports;
+        return captureInputMemo(this.input, this.reExportCache, filePath, () => {
+          const content = this.context.readFile(filePath);
+          // What matters is the BARREL file's own language — not the consuming
+          // reference's. A `.svelte`/`.vue` consumer threads its own language
+          // down the re-export chase, which would make extractReExports() bail
+          // on a `.ts` index barrel and silently break the chain (#629). Re-key
+          // the parse on the barrel's extension so the chase works no matter
+          // what kind of file imports through it. Python re-exports through its
+          // imports (a package `__init__.py`), so a `.py` barrel parses as Python.
+          const isJsFamily = /\.(?:d\.ts|[cm]?tsx?|[cm]?jsx?|ets)$/i.test(filePath);
+          const barrelLanguage = isJsFamily ? 'typescript' : /\.py$/i.test(filePath) ? 'python' : language;
+          const reExports = content ? extractReExports(content, barrelLanguage) : [];
+          if (barrelLanguage === 'python' && this.referenceWitnesses) {
+            for (const reExport of reExports) Object.freeze(reExport);
+            Object.freeze(reExports);
+          }
+          this.reExportCache.set(filePath, reExports);
+          return reExports;
+        });
       },
 
-      getCppIncludeDirs: () => this.cppIncludeDirs ??= this.input.derived('cpp-include-dirs', '.'),
+      getCppIncludeDirs: () => {
+        if (this.cppIncludeDirs === undefined) {
+          this.cppIncludeDirs = captureInputMemo(this.input, this, 'cppIncludeDirs', () =>
+            this.input.derived('cpp-include-dirs', '.'));
+        } else {
+          replayInputMemo(this.input, this, 'cppIncludeDirs');
+        }
+        return this.cppIncludeDirs;
+      },
 
       getCargoCrates: () => this.readCargoCrates(),
 
@@ -2330,7 +2354,8 @@ export class ReferenceResolver {
       const witness = this.referenceWitnesses;
       const noop = witness?.observing && frameworkNoop(framework, ref, this.context);
       if (!noop && !hasWitnessedFrameworkReads(framework)) witness?.invalidate(`framework:${framework.name}`);
-      if (this.activeDependencyCapture && !noop && !hasWitnessedFrameworkReads(framework)) {
+      const keyedCodeIgniter = framework === codeigniterResolver && isCodeIgniterRouteReference(ref.referenceName);
+      if (this.activeDependencyCapture && !noop && !keyedCodeIgniter && !hasWitnessedFrameworkReads(framework)) {
         this.activeDependencyCapture.read('scope', 'project');
       }
       const candidate = framework.resolve(ref, this.context);
@@ -2771,12 +2796,13 @@ export class ReferenceResolver {
   }
 
   private async persistResolutionResult(result: ResolutionResult, maybeYield: MaybeYield,
-    phase?: DeferredReferencePhase): Promise<number> {
+    phase?: DeferredReferencePhase, replay?: ReplayReferenceFeed['persistDeferred']): Promise<number> {
     const PERSIST_CHUNK = 1000;
     const producers = phase === undefined ? undefined : this.resolutionProducers;
     const outcomes = phase === undefined ? undefined : this.referenceDependencies?.outcomes;
-    const ordinals: (number | undefined)[] | undefined = producers || outcomes?.observesDeferred() ? [] : undefined;
+    const ordinals: (number | undefined)[] | undefined = producers || replay || outcomes?.observesDeferred() ? [] : undefined;
     const edges = this.createEdges(result.resolved, ordinals);
+    if (phase && replay && ordinals) return replay(phase, result, edges, ordinals);
     if (phase && ordinals) outcomes?.verifyDeferred(phase, result, edges, ordinals);
     for (let i = 0; i < edges.length; i += PERSIST_CHUNK) {
       const stop = i + PERSIST_CHUNK;
@@ -2811,7 +2837,7 @@ export class ReferenceResolver {
 
   /** Finalize the durable queue only AFTER its edges have been inserted. */
   private async persistDeferredReferences(phase: DeferredReferencePhase,
-    deferred: UnresolvedRef[], resolved: ResolvedRef[]): Promise<number> {
+    deferred: UnresolvedRef[], resolved: ResolvedRef[], replay?: ReplayReferenceFeed['persistDeferred']): Promise<number> {
     for (const ref of deferred) if (ref.rowId != null) this.deferredRowIds.delete(ref.rowId);
     const matched = new Set(resolved.map((ref) => ref.original));
     const unresolved = deferred.filter((ref) => !matched.has(ref));
@@ -2819,7 +2845,7 @@ export class ReferenceResolver {
       resolved,
       unresolved,
       stats: { total: deferred.length, resolved: resolved.length, unresolved: unresolved.length, byMethod: {} },
-    }, createYielder(), phase);
+    }, createYielder(), phase, replay);
     const producers = this.resolutionProducers;
     if (producers) {
       producers.recordDeferred(phase, deferred.map(ref => ref.rowId),
@@ -2833,7 +2859,7 @@ export class ReferenceResolver {
   private observeDeferred<T>(ref: UnresolvedRef, settle: () => T): T {
     const dependencies = this.referenceDependencies;
     const capture = this.resolutionProducers?.dependencies ??
-      (dependencies?.outcomes.observesDeferred() ? dependencies.capture : undefined);
+      (dependencies?.captureDeferred || dependencies?.outcomes.observesDeferred() ? dependencies?.capture : undefined);
     if (!capture) return settle();
     const original = this.context;
     if (this.dependencyContext?.capture !== capture) {
@@ -2889,7 +2915,7 @@ export class ReferenceResolver {
    * (re-resolving an already-resolved ref is a no-op since it's been deleted).
    * Returns the number of newly-created edges.
    */
-  async resolveChainedCallsViaConformance(): Promise<number> {
+  async resolveChainedCallsViaConformance(replay?: ReplayReferenceFeed['persistDeferred']): Promise<number> {
     const deferred = this.deferredChainRefs;
     this.deferredChainRefs = [];
     if (deferred.length === 0) return 0;
@@ -2922,7 +2948,7 @@ export class ReferenceResolver {
       if (match) resolved.push(match);
       await maybeYield();
     }
-    return this.persistDeferredReferences('conformance', deferred, resolved);
+    return this.persistDeferredReferences('conformance', deferred, resolved, replay);
   }
 
   private readGoMethodWitness(typeName: string, methodName: string, dir: string, context: ResolutionContext) {
@@ -3417,33 +3443,16 @@ export class ReferenceResolver {
     phases?: SharedPhaseObserver,
     prepareReferences?: (canStream: boolean, appended: readonly UnresolvedReference[],
       postExtractUnchanged: boolean) => ReplayReferenceFeed | undefined,
+    scopedPostExtract?: (frameworks: readonly FrameworkResolver[], context: ResolutionContext, invalidate: () => void) => void,
   ): Promise<void> {
     phases?.enter('post-extract');
     // Some framework detectors need the indexed files (for example the Swift
     // and Objective-C bridge). Detection at open can't see them on a fresh DB.
     const tReinit = Date.now();
     this.initialize();
-    // These hooks read source and graph nodes. Only React's table reconciliation
-    // appends pending inputs; a node deletion can also remove raw pending rows.
-    let canStream = prepareReferences !== undefined && !this.frameworks.some((framework) =>
-      (framework.crossFileNodes && framework !== reactResolver) ||
-      (framework.postExtract && framework !== reactResolver && framework !== expressResolver));
-    const appended: UnresolvedReference[] = [];
-    if (!canStream) prepareReferences?.(false, appended, false);
-    const fallback: { failure?: { error: unknown } } = {};
-    const spillBeforeDelete = () => {
-      if (!canStream) return;
-      canStream = false;
-      try { prepareReferences?.(false, appended, false); }
-      catch (error) { fallback.failure = { error }; throw error; }
-    };
-    let hookFailed = false;
-    const updates = this.runPostExtract(canStream ? spillBeforeDelete : undefined, canStream ? (refs) => {
-      if (canStream) for (const ref of refs) appended.push(ref);
-      else this.queries.insertUnresolvedRefsBatch(refs);
-    } : undefined, () => { hookFailed = true; });
-    if (fallback.failure) throw fallback.failure.error;
-    const feed = canStream ? prepareReferences?.(true, appended, updates === 0 && !hookFailed) : undefined;
+    const feed = scopedPostExtract
+      ? this.resolveScopedExtraction(scopedPostExtract, prepareReferences)
+      : this.resolveFullExtraction(prepareReferences);
     phases?.checkpoint('post-extract');
     phases?.enter('resolve-and-link');
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolver-reinit: ${Date.now() - tReinit}ms`);
@@ -3469,20 +3478,59 @@ export class ReferenceResolver {
     // the batched pass (#750, #808). Parameter flow also needs its persisted call edges.
     const tChained = Date.now();
     const conformance = this.baseBuildProgress?.('deferred-conformance');
-    await this.resolveChainedCallsViaConformance();
+    await this.resolveChainedCallsViaConformance(feed?.persistDeferred);
     feed?.afterDeferred?.('conformance');
     conformance?.();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] chainedConformance: ${Date.now() - tChained}ms`);
     const tDeferred = Date.now();
     const deferredMembers = this.baseBuildProgress?.('deferred-this-members');
-    await this.resolveDeferredThisMemberRefs();
+    await this.resolveDeferredThisMemberRefs(feed?.persistDeferred);
     feed?.afterDeferred?.('this-member');
     deferredMembers?.();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[synth-timing] deferredThisMember: ${Date.now() - tDeferred}ms`);
+    if (this.baseDerivedDb && this.queries.hasFilesOfLanguage('ruby')) this.resolutionProducers?.captureOrdinaryBoundary();
     const parameterFlow = this.baseBuildProgress?.('parameter-flow');
-    await this.resolveParameterFlows();
+    if (feed?.settleParameterFlow) await feed.settleParameterFlow(this.context);
+    else await this.resolveParameterFlows();
     parameterFlow?.();
     phases?.checkpoint('final');
+  }
+
+  private resolveScopedExtraction(
+    run: (frameworks: readonly FrameworkResolver[], context: ResolutionContext, invalidate: () => void) => void,
+    prepare: ((canStream: boolean, appended: readonly UnresolvedReference[],
+      postExtractUnchanged: boolean) => ReplayReferenceFeed | undefined) | undefined,
+  ): ReplayReferenceFeed | undefined {
+    run(this.frameworks, this.context, () => this.clearCaches());
+    this.clearCaches();
+    return prepare?.(true, [], true);
+  }
+
+  private resolveFullExtraction(
+    prepare: ((canStream: boolean, appended: readonly UnresolvedReference[],
+      postExtractUnchanged: boolean) => ReplayReferenceFeed | undefined) | undefined,
+  ): ReplayReferenceFeed | undefined {
+    // React's table reconciliation can append pending inputs or delete a node
+    // whose references still live in the raw input stream.
+    let canStream = prepare !== undefined && !this.frameworks.some(framework =>
+      (framework.crossFileNodes && framework !== reactResolver) ||
+      (framework.postExtract && framework !== reactResolver && framework !== expressResolver));
+    const appended: UnresolvedReference[] = [];
+    if (!canStream) prepare?.(false, appended, false);
+    const fallback: { failure?: { error: unknown } } = {};
+    const spillBeforeDelete = () => {
+      if (!canStream) return;
+      canStream = false;
+      try { prepare?.(false, appended, false); }
+      catch (error) { fallback.failure = { error }; throw error; }
+    };
+    let hookFailed = false;
+    const updates = this.runPostExtract(canStream ? spillBeforeDelete : undefined, canStream ? refs => {
+      if (canStream) for (const ref of refs) appended.push(ref);
+      else this.queries.insertUnresolvedRefsBatch(refs);
+    } : undefined, () => { hookFailed = true; });
+    if (fallback.failure) throw fallback.failure.error;
+    return canStream ? prepare?.(true, appended, updates === 0 && !hookFailed) : undefined;
   }
 
   /**
@@ -4089,7 +4137,7 @@ export class ReferenceResolver {
     const synthesis = synthesize ? this.baseBuildProgress?.('callback-synthesis') : undefined;
     try {
       if (synthesize) aggregateStats.byMethod['callback-synthesis'] = referenceFeed?.settleSynthesis
-        ? await referenceFeed.settleSynthesis() : await synthesizeCallbackEdges(
+        ? await referenceFeed.settleSynthesis(this.context) : await synthesizeCallbackEdges(
         this.queries,
         this.context,
         onSynthesisProgress,
@@ -4100,6 +4148,7 @@ export class ReferenceResolver {
       );
     } catch (error) {
       this.referenceDependencies?.rejectDerivedReplay?.('synthesis', error);
+      if (referenceFeed?.settleSynthesis) throw error;
       // synthesis is additive and optional; ignore failures
     }
     synthesis?.();
@@ -4293,8 +4342,10 @@ export class ReferenceResolver {
   /** The Cargo workspace's crates, read from disk the first time; every member's manifest joins the snapshot. */
   private readCargoCrates(): Map<string, string> {
     if (!this.cargoCrates) {
-      this.cargoCrates = this.input.derived('cargo-aliases', '.');
+      this.cargoCrates = captureInputMemo(this.input, this, 'cargoCrates', () => this.input.derived('cargo-aliases', '.'));
       for (const dir of this.cargoCrates.values()) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'Cargo.toml'));
+    } else {
+      replayInputMemo(this.input, this, 'cargoCrates');
     }
     return this.cargoCrates;
   }
@@ -4343,7 +4394,7 @@ export class ReferenceResolver {
         .map((row) => ({ filePath: row.filePath, written: row.name.slice(prefix.length) }));
       this.phpWebRoots = includes.length === 0
         ? new Map()
-        : inferPhpWebRoots(includes, (relPath) => this.context.fileExists(relPath));
+        : unownedInputReads(this.input, () => inferPhpWebRoots(includes, relPath => this.context.fileExists(relPath)));
     }
     return this.phpWebRoots;
   }
@@ -5198,7 +5249,7 @@ export class ReferenceResolver {
    * Mirrors resolveChainedCallsViaConformance's lifecycle. Returns the number
    * of newly-created edges.
    */
-  async resolveDeferredThisMemberRefs(): Promise<number> {
+  async resolveDeferredThisMemberRefs(replay?: ReplayReferenceFeed['persistDeferred']): Promise<number> {
     const deferred = this.deferredThisMemberRefs;
     this.deferredThisMemberRefs = [];
     if (deferred.length === 0) return 0;
@@ -5221,6 +5272,7 @@ export class ReferenceResolver {
         supertypeEdges.set(id, edges);
       }
       this.activeDependencyCapture?.read('hierarchy', id, edges.length === 0);
+      this.activeDependencyCapture?.readHierarchy('supertype', id, edges.length === 0);
       return edges;
     };
     const callableMembersOf = (owner: Node): Map<string, Node[]> => {
@@ -5316,7 +5368,7 @@ export class ReferenceResolver {
       const match = this.observeDeferred(ref, () => settle(ref));
       if (match) resolved.push(match);
     }
-    return this.persistDeferredReferences('this-member', deferred, resolved);
+    return this.persistDeferredReferences('this-member', deferred, resolved, replay);
   }
 
   /**
@@ -5785,11 +5837,8 @@ export class ReferenceResolver {
     const scope = this.manifestScope(fromDir);
     if (scope.own.has(name) || this.context.getWorkspacePackages?.()?.byName.has(name)) return false;
     const key = `${fromDir}\0${name}`;
-    let packageLocation = this.installedPackages.get(key);
-    if (packageLocation === undefined) {
-      packageLocation = this.input.derived('package-location', normalized, { packageName: name });
-      this.installedPackages.set(key, packageLocation);
-    }
+    const packageLocation = readInputMemo(this.input, this.installedPackages, key, () =>
+      this.input.derived('package-location', normalized, { packageName: name }));
     if (packageLocation === null) return false;
     const own = this.projectPackageNames();
     return !own.has(name) && (packageLocation === '' || !own.has(packageLocation));
@@ -5820,7 +5869,8 @@ export class ReferenceResolver {
     }
     for (const dir of dirs) {
       // Read directly: a sweep of every directory would push source text out of the read cache.
-      const json = readPackageJson(this.input.readText(path.join(dir, 'package.json'), { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES }));
+      const json = readPackageJson(unownedInputReads(this.input, () =>
+        this.input.readText(path.join(dir, 'package.json'), { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES })));
       if (!json) continue;
       if (typeof json.name === 'string') names.add(json.name);
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
@@ -5836,42 +5886,41 @@ export class ReferenceResolver {
   }
 
   private manifestScope(dir: string): { own: Set<string>; deps: Set<string> } {
-    const memo = this.manifestScopes.get(dir);
-    if (memo) return memo;
-    const parent = dir === '' ? null : this.manifestScope(dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '');
-    let scope = parent ?? { own: new Set<string>(), deps: new Set<string>() };
-    try {
-      const json = JSON.parse(this.context.readFile(dir ? `${dir}/package.json` : 'package.json') ?? 'null') as Record<string, unknown> | null;
-      if (json && typeof json === 'object') {
-        scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
-        if (typeof json.name === 'string' && json.name.length > 0) scope.own.add(json.name);
-        for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
-          const deps = json[field];
-          if (!deps || typeof deps !== 'object') continue;
-          for (const [dep, version] of Object.entries(deps)) {
-            // `workspace:*`, `file:../shared`, `link:…`: a package in this repository.
-            if (typeof version === 'string' && /^(?:workspace|file|link|portal):/.test(version)) scope.own.add(dep);
-            else scope.deps.add(dep);
+    return readInputMemo(this.input, this.manifestScopes, dir, () => {
+      const parent = dir === '' ? null : this.manifestScope(dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '');
+      let scope = parent ?? { own: new Set<string>(), deps: new Set<string>() };
+      try {
+        const json = JSON.parse(this.context.readFile(dir ? `${dir}/package.json` : 'package.json') ?? 'null') as Record<string, unknown> | null;
+        if (json && typeof json === 'object') {
+          scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
+          if (typeof json.name === 'string' && json.name.length > 0) scope.own.add(json.name);
+          for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+            const deps = json[field];
+            if (!deps || typeof deps !== 'object') continue;
+            for (const [dep, version] of Object.entries(deps)) {
+              // `workspace:*`, `file:../shared`, `link:…`: a package in this repository.
+              if (typeof version === 'string' && /^(?:workspace|file|link|portal):/.test(version)) scope.own.add(dep);
+              else scope.deps.add(dep);
+            }
           }
         }
+      } catch { /* no or unreadable package.json */ }
+      // A Deno import map names packages the same way — an entry that maps to a
+      // registry or a URL, not one that maps to a path in the repository.
+      for (const file of ['deno.json', 'deno.jsonc']) {
+        const raw = this.context.readFile(dir ? `${dir}/${file}` : file);
+        if (!raw) continue;
+        const json = parseJsonc(raw) as { imports?: Record<string, unknown> } | undefined;
+        const imports = json && typeof json === 'object' ? json.imports : undefined;
+        if (!imports || typeof imports !== 'object') continue;
+        for (const [key, target] of Object.entries(imports)) {
+          if (typeof target !== 'string' || !/^(?:jsr|npm|https?):/.test(target)) continue;
+          if (scope === parent) scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
+          scope.deps.add(key.replace(/\/$/, ''));
+        }
       }
-    } catch { /* no or unreadable package.json */ }
-    // A Deno import map names packages the same way — an entry that maps to a
-    // registry or a URL, not one that maps to a path in the repository.
-    for (const file of ['deno.json', 'deno.jsonc']) {
-      const raw = this.context.readFile(dir ? `${dir}/${file}` : file);
-      if (!raw) continue;
-      const json = parseJsonc(raw) as { imports?: Record<string, unknown> } | undefined;
-      const imports = json && typeof json === 'object' ? json.imports : undefined;
-      if (!imports || typeof imports !== 'object') continue;
-      for (const [key, target] of Object.entries(imports)) {
-        if (typeof target !== 'string' || !/^(?:jsr|npm|https?):/.test(target)) continue;
-        if (scope === parent) scope = { own: new Set(scope.own), deps: new Set(scope.deps) };
-        scope.deps.add(key.replace(/\/$/, ''));
-      }
-    }
-    this.manifestScopes.set(dir, scope);
-    return scope;
+      return scope;
+    });
   }
 
   /** The one supertype-kind node a TypeScript value shares its name and file with. */

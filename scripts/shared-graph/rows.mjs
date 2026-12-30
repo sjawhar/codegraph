@@ -139,8 +139,12 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
   const counts = { searchRowsByShard: {} };
   const shards = schema === 'temp' ? ['main', 'base'] : ['main'];
   const membership = shards.map(shard => `in_${shard}`);
-  const visibleOwner = (shard, owner) => shard === 'base'
-    ? `WHERE NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = ${owner})` : '';
+  const renamed = schema === 'temp' && actual.prepare(`SELECT 1 FROM main.sqlite_schema
+    WHERE name = 'overlay_post_extract_nodes' AND type = 'table'`).get();
+  const visibleOwner = (shard, owner, relation) => shard === 'base'
+    ? `WHERE NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = ${owner})${
+      renamed && relation === 'nodes'
+        ? ` AND NOT EXISTS (SELECT 1 FROM main.overlay_post_extract_nodes WHERE node_id = ${owner})` : ''}` : '';
   const visibleVocabulary = (source, nodes, flags) => `SELECT v.segment, v.name${flags ? `, ${flags}` : ''}
     FROM ${source}.name_segment_vocab v
     WHERE EXISTS (SELECT 1 FROM ${nodes}.nodes n WHERE n.name = v.name AND n.kind NOT IN ('file', 'import'))`;
@@ -151,7 +155,7 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
     }
     const relation = table === 'nodes_fts' ? 'nodes' : 'object_members';
     return actual.prepare(`SELECT 1 FROM ${shard}.${relation} AS backing
-      ${visibleOwner(shard, table === 'nodes_fts' ? 'backing.id' : 'backing.owner')} LIMIT 1`).get() !== undefined;
+      ${visibleOwner(shard, table === 'nodes_fts' ? 'backing.id' : 'backing.owner', relation)} LIMIT 1`).get() !== undefined;
   };
   const compare = (table, left, right, names, mayBeEmpty) => {
     const populations = { fresh: 0, ...Object.fromEntries(shards.map(shard => [shard, 0])) };
@@ -195,7 +199,7 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
     temporary.push([db, vocabulary]);
     return `SELECT r.${ownerId} AS owner, v.term, v.col, v.offset, ${sourceColumns(shard).join(', ')}
       FROM temp.${vocabulary} v LEFT JOIN ${shard}.${relation} r ON r.${rowId} = v.doc
-      ${visibleOwner(shard, `r.${ownerId}`)}`;
+      ${visibleOwner(shard, `r.${ownerId}`, relation)}`;
   };
   try {
     for (const table of ['nodes_fts', 'object_members_fts', 'object_members', 'name_segment_vocab']) {

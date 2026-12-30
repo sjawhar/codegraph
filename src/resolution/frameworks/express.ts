@@ -367,16 +367,14 @@ export const expressResolver: FrameworkResolver = {
 
     // Check for common Express patterns
     const allFiles = context.getAllFiles();
+    const contains = context.fileContains ?? ((path, text) => context.readFile(path)?.includes(text) ?? false);
     for (const file of allFiles) {
       if (
         file.includes('routes') ||
         file.includes('controllers') ||
         file.includes('middleware')
       ) {
-        const content = context.readFile(file);
-        if (content && (content.includes('express') || content.includes('app.get') || content.includes('router.get'))) {
-          return true;
-        }
+        if (contains(file, 'express') || contains(file, 'app.get') || contains(file, 'router.get')) return true;
       }
     }
 

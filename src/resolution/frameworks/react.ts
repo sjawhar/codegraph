@@ -6,7 +6,7 @@
  */
 
 import { Language, Node } from '../../types';
-import { CrossFileNodes, FrameworkExtractionResult, FrameworkResolver, UnresolvedRef, ResolvedRef, ResolutionContext } from '../types';
+import { CrossFileNodes, FrameworkResolver, UnresolvedRef, ResolvedRef, ResolutionContext } from '../types';
 import { dependsOn } from './package-deps';
 import { resolveImportPath } from '../import-resolver';
 import { defaultExportBinding, extractLocalExportAliases } from '../alias-binding';
@@ -19,6 +19,8 @@ import { inReferencingFolder } from './component-folder';
 import { nodesNamed } from '../nodes-around';
 import { importsBoundTo } from '../import-lookup';
 import type { PostExtractPartitions } from './post-extract-partitions';
+import { planReactTables, type ReactTableEntry as TableEntry, type ReactTableOutput as TableEntryOutput,
+  type ReactTableSeed } from './react-table-order';
 
 /** The languages React components, hooks and contexts are written and used in. */
 const REACT_SCRIPT_LANGUAGES: ReadonlySet<string> = new Set(['typescript', 'javascript', 'tsx', 'jsx']);
@@ -2001,9 +2003,6 @@ function objectEntries(text: string): { props: Map<string, string>; spreads: str
 /** The packages React Router's components and hooks are imported from. */
 const ROUTER_PACKAGES = ['react-router-dom', 'react-router', 'react-router-native'];
 
-/** At most this many tables are read from one project's consumers — a bound, not a budget anyone reaches. */
-const MAX_TABLES = 512;
-
 /** What a file that hands the router a table has to say: `useRoutes`, a data router, or a `<Route>` to map into. */
 const CONSUMER_HINT = /\buseRoutes\b|\bcreate(?:Browser|Hash|Memory)Router\b|<Route\b/;
 const CONSUMER_WORDS = ['useRoutes', 'createBrowserRouter', 'createHashRouter', 'createMemoryRouter', '<Route'];
@@ -2018,8 +2017,18 @@ export function readsReactRouteTable(file: string, context: ResolutionContext): 
   return false;
 }
 
-export function reactRouteTableNodes(context: ResolutionContext, active = true): CrossFileNodes {
-  return { kind: 'route', owns: isTableRoute, ...(active ? tableRoutes(context) : { nodes: [], references: [] }) };
+export function reactRouteTableNodes(context: ResolutionContext, active = true,
+  partitions?: PostExtractPartitions): CrossFileNodes {
+  return { kind: 'route', owns: isTableRoute, ...planReactRouteTables(context, active, partitions).result };
+}
+
+export function planReactRouteTables(context: ResolutionContext, active: boolean, partitions?: PostExtractPartitions) {
+  return planReactTables(context, {
+    consumers: routeTableConsumers,
+    readsTables: readsReactRouteTable,
+    seeds: consumerSeeds,
+    table: evaluateTableEntry,
+  }, active, partitions);
 }
 
 /** True for a route the table pass made — `route:<file>:<line>:table:<path>` — and for no route extraction makes. */
@@ -2061,53 +2070,49 @@ function routeReferences(route: RouteDeclaration, fromNodeId: string, filePath: 
  * its route objects read when it was extracted; only the tables it names are
  * new here.
  */
-function tableRoutes(context: ResolutionContext): FrameworkExtractionResult {
+function routeTableConsumers(context: ResolutionContext): Set<string> {
+  const files = new Set<string>();
+  for (const pkg of ROUTER_PACKAGES) {
+    for (const node of context.getNodesByName(pkg)) {
+      if (node.kind === 'import' && !isTestPath(node.filePath)) files.add(node.filePath);
+    }
+  }
+  return files;
+}
+
+function tableEntries(tables: readonly TableLiteral[], prefix: string[], from: string, layouts: string[]): TableEntry[] {
+  // The route resolver can bind layout references in its own file.
+  return tables.map(table => ({ ...table, prefix, layouts: table.file === from ? layouts : [] }));
+}
+
+function consumerSeeds(file: string, context: ResolutionContext): ReactTableSeed[] {
+  if (context.fileContains && !CONSUMER_WORDS.some(word => context.fileContains!(file, word))) return [];
+  const source = context.readFile(file);
+  if (!source || !CONSUMER_HINT.test(source)) return [];
+  const scan = scanRoutes(source, allowsJsx(file), { objects: ROUTER_CALL.test(source), uses: true });
+  const seeds: ReactTableSeed[] = [];
+  for (const [siteIndex, use] of scan.uses.entries()) {
+    const tables = use.literal !== undefined ? [{ file, at: use.literal }] : tableNamed(use.name!, file, context);
+    const entries = tableEntries(tables, pathValues(use.prefix, file, context), file, use.layouts);
+    for (const [resultIndex, entry] of entries.entries()) seeds.push({ entry, siteIndex, resultIndex });
+  }
+  return seeds;
+}
+
+function evaluateTableEntry(entry: TableEntry, context: ResolutionContext, now: number): TableEntryOutput {
+  const { file, at, prefix, layouts } = entry;
   const nodes: Node[] = [];
   const references: UnresolvedRef[] = [];
-  const consumers = new Set<string>();
-  for (const pkg of ROUTER_PACKAGES) {
-    for (const n of context.getNodesByName(pkg)) {
-      if (n.kind === 'import' && !isTestPath(n.filePath)) consumers.add(n.filePath);
-    }
+  const seeds: ReactTableSeed[] = [];
+  const source = context.readFile(file);
+  if (!source) return { nodes, references, seeds };
+  const scan = scanRoutes(source, allowsJsx(file), { table: { at, prefix: prefix.map(lit => ({ lit })), layouts } });
+  for (const [siteIndex, named] of scan.names.entries()) {
+    const entries = tableEntries(tableNamed(named, file, context), pathValues(named.prefix, file, context), file, named.layouts);
+    for (const [resultIndex, child] of entries.entries()) seeds.push({ entry: child, siteIndex, resultIndex });
   }
-  if (consumers.size === 0) return { nodes, references };
-  const queue: Array<{ file: string; at: number; prefix: string[]; layouts: string[] }> = [];
-  const queued = new Set<string>();
-  // A table renders inside the layouts around the place that names it. A
-  // route's `layout:` reference is resolved in the route's own file, so they
-  // go along only when that place is in the table's file.
-  const enqueue = (table: { file: string; at: number } | null, prefix: string[], from: string, layouts: string[]): void => {
-    if (!table || queued.size >= MAX_TABLES) return;
-    const key = `${table.file}\0${table.at}\0${prefix.join('\0')}`;
-    if (queued.has(key)) return;
-    context.observeDependency?.('table-order', JSON.stringify([queue.length, key]));
-    queued.add(key);
-    queue.push({ ...table, prefix, layouts: table.file === from ? layouts : [] });
-  };
-  for (const file of [...consumers].sort()) {
-    if (context.fileContains && !CONSUMER_WORDS.some(word => context.fileContains!(file, word))) continue;
-    const source = context.readFile(file);
-    // Most of the files that import React Router only link or navigate.
-    if (!source || !CONSUMER_HINT.test(source)) continue;
-    const scan = scanRoutes(source, allowsJsx(file), { objects: ROUTER_CALL.test(source), uses: true });
-    for (const use of scan.uses) {
-      const tables = use.literal !== undefined ? [{ file, at: use.literal }] : tableNamed(use.name!, file, context);
-      const prefix = pathValues(use.prefix, file, context);
-      for (const table of tables) enqueue(table, prefix, file, use.layouts);
-    }
-  }
+  if (ROUTER_CALL.test(source)) return { nodes, references, seeds };
   const made = new Set<string>();
-  const now = Date.now();
-  for (let cursor = 0; cursor < queue.length; cursor++) {
-    const { file, at, prefix, layouts } = queue[cursor]!;
-    const source = context.readFile(file);
-    if (!source) continue;
-    const scan = scanRoutes(source, allowsJsx(file), { table: { at, prefix: prefix.map((lit) => ({ lit })), layouts } });
-    for (const named of scan.names) {
-      const prefix = pathValues(named.prefix, file, context);
-      for (const table of tableNamed(named, file, context)) enqueue(table, prefix, file, named.layouts);
-    }
-    if (ROUTER_CALL.test(source)) continue;
     const lineAt = makeLineAt(source, 1);
     for (const route of scan.routes) {
       const line = lineAt(route.at);
@@ -2128,10 +2133,9 @@ function tableRoutes(context: ResolutionContext): FrameworkExtractionResult {
         language: file.endsWith('.tsx') ? 'tsx' : 'jsx',
         updatedAt: now,
       });
-      references.push(...routeReferences(route, id, file, line));
+      for (const ref of routeReferences(route, id, file, line)) references.push(ref);
     }
-  }
-  return { nodes, references };
+  return { nodes, references, seeds };
 }
 
 /** Path parts as text: a constant read from where it is declared, or shown as `{expr}` when it cannot be. */

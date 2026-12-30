@@ -6,6 +6,7 @@ import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { attachBase, attachImmutableBase, initializeMasks } from '../src/shared/attachment';
+import { openBundleReferenceOrder } from '../src/shared/replay-bundle-coordinates';
 import { prepareBundleSettlement } from '../src/shared/replay-bundle-settlement';
 import { planDependencyFeed, UnprovedDependencyFeed } from '../src/shared/replay-dependency-feed';
 import { dependencyPublication } from '../src/shared/replay-dependency-publication';
@@ -308,7 +309,7 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
     expect(settled.oldAttemptsRead).toBe(1);
     expect(settled.exactProducers).toBe(1);
     const apply = dependencyPublication(db, [file], new Map(), patchWork(0, 'in-place'), {
-      bundles: settled.bundles, derivedPartitions: [], settledEdges: settled.settledEdges,
+      bundles: settled.bundles, orderPatch: settled.orderPatch, derivedPartitions: [], settledEdges: settled.settledEdges,
     });
     db.exec('DETACH DATABASE prior_overlay');
     const { db: writer } = createDatabase(priorPath);
@@ -323,6 +324,9 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
       expect(graph(reopened)).toEqual(fresh);
       expect(reopened.prepare('SELECT id, reference_name FROM temp.unresolved_refs').all())
         .toEqual([{ id: 3, reference_name: 'newMissing' }]);
+      const ranks = openBundleReferenceOrder(reopened, 5000, 'main');
+      expect(ranks?.coordinate(3).coordinate.rawOrdinal).toBe(1);
+      expect(ranks?.coordinate(2).coordinate.rawOrdinal).toBe(2);
     } finally { reopened.close(); }
   } finally {
     stage.close();

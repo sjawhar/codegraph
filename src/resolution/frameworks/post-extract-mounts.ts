@@ -104,7 +104,8 @@ export function evaluateRouteMounts(context: ResolutionContext, pass: MountPass,
       for (const file of next) {
         if (propagated.has(file)) continue;
         propagated.add(file);
-        if (pass.accepts(file)) routeFiles.add(file);
+        // Any resolved destination may own routes, even if it cannot declare a mount.
+        routeFiles.add(file);
         const mounts = readMounts(file);
         if (distance === ROUNDS) continue;
         for (const target of destinations(file)) wave.add(pass.fileOf(target));

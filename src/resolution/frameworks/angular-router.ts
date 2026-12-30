@@ -49,6 +49,7 @@ import { stripCommentsForRegex } from '../strip-comments';
 import { escapeRegExp } from '../../utils';
 import { matchBracket, readFields, skipString, topLevelObjects } from './object-literal';
 import { dependsOn } from './package-deps';
+import { compareSourcePaths, reconcileRouteNames, type PostExtractPartitions } from './post-extract-partitions';
 import {
   addRouteTo,
   appRootFor,
@@ -406,17 +407,17 @@ function lazyComponent(spec: string, member: string | null, fromFile: string, co
 }
 
 /** A path's segments with each `{expr}` read from the constant it names, as seen from `file` — where the route (or the mount) is written. */
-function resolvedSegments(pathText: string, file: string, context: ResolutionContext): string[] {
+function resolvedSegments(pathText: string, file: string, context: ResolutionContext, memo?: Map<string, string | null>): string[] {
   return pathText
     .split('/')
     .filter((seg) => seg.length > 0)
     .flatMap((seg) => {
       if (seg.startsWith('{') && seg.endsWith('}') && seg.indexOf('{', 1) < 0) {
-        const value = constantValue(seg.slice(1, -1), file, context);
+        const value = constantValue(seg.slice(1, -1), file, context, memo);
         return value === null ? [seg] : value.split('/').filter((v) => v.length > 0);
       }
       // `:{ProjectConst.IssueId}` — a constant inside a segment.
-      return [seg.replace(/\{([^{}]+)\}/g, (all, expr: string) => constantValue(expr, file, context) ?? all)];
+      return [seg.replace(/\{([^{}]+)\}/g, (all, expr: string) => constantValue(expr, file, context, memo) ?? all)];
     });
 }
 
@@ -438,7 +439,7 @@ function routeComponent(encoded: string, fromFile: string, context: ResolutionCo
  * its alias (`@angular-spotify/web/home/feature`), which names the library's
  * `src/index.ts`, whose `export * from './lib/home.module'` names the module.
  */
-function routeFilesLoadedBy(spec: string, fromFile: string, context: ResolutionContext, routeFiles: ReadonlySet<string>, mountFiles: ReadonlySet<string>): string[] {
+function routeFilesLoadedBy(spec: string, fromFile: string, context: ResolutionContext, bearsRoutes: (file: string) => boolean): string[] {
   const target = resolveImportPath(spec, fromFile, 'typescript', context);
   const seen = new Set<string>();
   const out: string[] = [];
@@ -449,7 +450,7 @@ function routeFilesLoadedBy(spec: string, fromFile: string, context: ResolutionC
     for (const file of barrels) {
       if (seen.has(file)) continue;
       seen.add(file);
-      if (routeFiles.has(file) || mountFiles.has(file)) {
+      if (bearsRoutes(file)) {
         out.push(file);
         continue;
       }
@@ -462,7 +463,7 @@ function routeFilesLoadedBy(spec: string, fromFile: string, context: ResolutionC
         let m: RegExpExecArray | null;
         while ((m = imports.exec(content)) !== null) {
           const imported = resolveImportPath(m[2]!, file, 'typescript', context);
-          if (imported && (routeFiles.has(imported) || mountFiles.has(imported)) && !out.includes(imported)) out.push(imported);
+          if (imported && bearsRoutes(imported) && !out.includes(imported)) out.push(imported);
         }
         continue;
       }
@@ -490,14 +491,17 @@ export function constantText(expr: string, fromFile: string, context: Resolution
   const source = context.getNodesByKind('route');
   let entry = constantTexts.get(context);
   if (!entry || entry.source !== source) constantTexts.set(context, (entry = { source, memo: new Map() }));
-  const memo = entry.memo;
+  return readConstantText(expr, fromFile, context, entry.memo);
+}
+
+function readConstantText(expr: string, fromFile: string, context: ResolutionContext, memo: Map<string, string | null>): string | null {
   const key = `${fromFile}\0${expr}`;
   if (memo.has(key)) return memo.get(key)!;
   // `const { create } = internalRoutes.accounts.subRoutes;` / `const accounts = internalRoutes.accounts;`
   // make `create.path` a chain rooted at the import.
   const aliased = localAlias(expr, fromFile, context);
   if (aliased !== null && aliased !== expr) {
-    const value = constantText(aliased, fromFile, context);
+    const value = readConstantText(aliased, fromFile, context, memo);
     memo.set(key, value);
     return value;
   }
@@ -585,8 +589,8 @@ function localAlias(expr: string, fromFile: string, context: ResolutionContext):
 }
 
 /** A constant path's value: `internalRoutes.account.path` → `account`. */
-function constantValue(expr: string, fromFile: string, context: ResolutionContext): string | null {
-  const text = constantText(expr, fromFile, context);
+function constantValue(expr: string, fromFile: string, context: ResolutionContext, memo?: Map<string, string | null>): string | null {
+  const text = memo ? readConstantText(expr, fromFile, context, memo) : constantText(expr, fromFile, context);
   return text === null ? null : staticString(text);
 }
 
@@ -628,24 +632,35 @@ function angularMounts(context: ResolutionContext, routes: readonly Node[]): Ang
   const cached = mountMemo.get(context);
   if (cached && cached.source === source) return cached.mounts;
   const routeFiles = new Set(routes.map((r) => r.filePath));
-  const mountsByFile = new Map<string, AngularMount[]>();
+  const mountsByFile = new Map<string, readonly AngularMount[]>();
   for (const file of context.getAllFiles()) {
-    if (!/\.[cm]?ts$/.test(file) || !(context.fileContains?.(file, 'loadChildren') ?? context.readFile(file)?.includes('loadChildren'))) continue;
-    const content = context.readFile(file);
-    if (!content) continue;
-    const { mounts } = parseAngularRoutes(content);
-    if (mounts.length > 0) mountsByFile.set(file, mounts);
+    const mounts = angularMountsInFile(file, context);
+    if (mounts.length) mountsByFile.set(file, mounts);
   }
   const mountFiles = new Set(mountsByFile.keys());
   const loadedBy = new Map<string, { parent: string; prefix: string }>();
   for (const [file, mounts] of mountsByFile) {
     for (const mount of mounts) {
-      for (const target of routeFilesLoadedBy(mount.spec, file, context, routeFiles, mountFiles)) {
+      for (const target of routeFilesLoadedBy(mount.spec, file, context, f => routeFiles.has(f) || mountFiles.has(f))) {
         // A file mounted from two places keeps its first mount.
         if (target !== file && !loadedBy.has(target)) loadedBy.set(target, { parent: file, prefix: mount.prefix });
       }
     }
   }
+  const prefixOf = angularPrefixes(loadedBy, mount => resolvedSegments(mount.prefix, mount.parent, context));
+  const mounts: AngularMounts = { mountFiles, prefixOf };
+  mountMemo.set(context, { source, mounts });
+  return mounts;
+}
+
+function angularMountsInFile(file: string, context: ResolutionContext): readonly AngularMount[] {
+  if (!/\.[cm]?ts$/.test(file) || !(context.fileContains?.(file, 'loadChildren') ?? context.readFile(file)?.includes('loadChildren'))) return [];
+  const content = context.readFile(file);
+  return content ? parseAngularRoutes(content).mounts : [];
+}
+
+function angularPrefixes<Prefix>(loadedBy: ReadonlyMap<string, { parent: string; prefix: Prefix }>,
+  segments: (mount: { parent: string; prefix: Prefix }) => string[]): (file: string) => string[] {
   const memo = new Map<string, string[]>();
   const prefixOf = (file: string, seen: Set<string> = new Set()): string[] => {
     const hit = memo.get(file);
@@ -654,14 +669,132 @@ function angularMounts(context: ResolutionContext, routes: readonly Node[]): Ang
     let prefix: string[] = [];
     if (mount && !seen.has(file)) {
       seen.add(file);
-      prefix = [...prefixOf(mount.parent, seen), ...resolvedSegments(mount.prefix, mount.parent, context)];
+      prefix = [...prefixOf(mount.parent, seen), ...segments(mount)];
     }
     memo.set(file, prefix);
     return prefix;
   };
-  const mounts: AngularMounts = { mountFiles, prefixOf: (file) => prefixOf(file) };
-  mountMemo.set(context, { source, mounts });
-  return mounts;
+  return file => prefixOf(file);
+}
+
+const MOUNT_PARTITION = 'mount\0';
+type AngularMountOutput = { parent: string; target: string; prefix: string[] };
+
+export function angularRouteNames(context: ResolutionContext, partitions?: PostExtractPartitions, active = true): Node[] {
+  if (!partitions) {
+    const routes = context.getNodesByKind('route').filter(isAngularRoute);
+    if (!routes.length) return [];
+    return nameAngularRoutes(routes, angularMounts(context, routes).prefixOf, context);
+  }
+  const scope = partitions.scope;
+  const full = !scope || active && !scope.previousFrameworks.includes(partitions.pass);
+  const routesByFile = new Map<string, Node[]>();
+  if (full) {
+    for (const route of context.getNodesByKind('route')) {
+      if (!isAngularRoute(route)) continue;
+      const bucket = routesByFile.get(route.filePath);
+      if (bucket) bucket.push(route);
+      else routesByFile.set(route.filePath, [route]);
+    }
+  }
+  const dirtyRoutes = new Set<string>(routesByFile.keys());
+  const dirtyMounts = new Set<string>();
+  if (full) {
+    for (const file of context.getAllFiles()) if (/\.[cm]?ts$/.test(file)) dirtyMounts.add(file);
+  } else if (active) {
+    for (const partition of partitions.dirtyPaths(file => /\.[cm]?ts$/.test(file))) {
+      if (partition.startsWith(MOUNT_PARTITION)) dirtyMounts.add(partition.slice(MOUNT_PARTITION.length));
+      else {
+        dirtyMounts.add(partition);
+        dirtyRoutes.add(partition);
+      }
+    }
+  } else {
+    for (const read of partitions.lookup('mount-source', '')) dirtyMounts.add(read.partition.slice(MOUNT_PARTITION.length));
+    for (const read of partitions.lookup('written-routes', '')) dirtyRoutes.add(read.partition);
+  }
+
+  const previous = new Map<string, AngularMountOutput[]>();
+  const outputs = new Map<string, AngularMountOutput[]>();
+  const mountsByFile = new Map<string, readonly AngularMount[]>();
+  function readMounts(file: string, view: ResolutionContext): readonly AngularMount[] {
+    const cached = mountsByFile.get(file);
+    if (cached) {
+      view.observeDependency?.('path', file, cached.length === 0);
+      return cached;
+    }
+    const mounts = angularMountsInFile(file, view);
+    mountsByFile.set(file, mounts);
+    view.observeDependency?.('path', file, mounts.length === 0);
+    return mounts;
+  }
+  function priorMounts(file: string): AngularMountOutput[] {
+    let mounts = previous.get(file);
+    if (!mounts) {
+      const read = [...partitions!.prior(MOUNT_PARTITION + file)].find(row => row.lookupKind === 'mount-output');
+      previous.set(file, (mounts = read ? JSON.parse(read.lookupKey) as AngularMountOutput[] : []));
+    }
+    return mounts;
+  }
+  for (const file of dirtyMounts) {
+    const partition = MOUNT_PARTITION + file;
+    const mounts = partitions.evaluate(partition, view => {
+      if (!active) return [];
+      const result: AngularMountOutput[] = [];
+      const constants = new Map<string, string | null>();
+      for (const mount of readMounts(file, view)) {
+        const targets = routeFilesLoadedBy(mount.spec, file, view, target => {
+          view.observeDependency?.('path', target);
+          return (full ? routesByFile.has(target) : view.getNodesInFile(target).some(isAngularRoute)) ||
+            readMounts(target, view).length > 0;
+        });
+        const prefix = resolvedSegments(mount.prefix, file, view, constants);
+        for (const target of targets) if (target !== file) result.push({ parent: file, target, prefix });
+      }
+      return result;
+    });
+    if (mounts.length) {
+      partitions.record(partition, 'mount-source', '');
+      partitions.record(partition, 'mount-output', JSON.stringify(mounts));
+      for (const mount of mounts) partitions.record(partition, 'mount-target', mount.target);
+    }
+    outputs.set(file, mounts);
+    if (!full) for (const mount of [...priorMounts(file), ...mounts]) dirtyRoutes.add(mount.target);
+  }
+  if (!full && active) {
+    // A cycle's first route in file order can seed the cached prefix for every
+    // route in the cycle. Follow both ways so that seed still runs first.
+    for (const file of dirtyRoutes) {
+      if (!outputs.has(file)) outputs.set(file, priorMounts(file));
+      for (const mount of outputs.get(file)!) dirtyRoutes.add(mount.target);
+      for (const read of partitions.lookup('mount-target', file)) {
+        dirtyRoutes.add(read.partition.slice(MOUNT_PARTITION.length));
+      }
+    }
+  }
+  const loadedBy = new Map<string, AngularMountOutput>();
+  for (const file of [...outputs.keys()].sort(compareSourcePaths)) {
+    for (const mount of outputs.get(file)!) if (!loadedBy.has(mount.target)) loadedBy.set(mount.target, mount);
+  }
+  const prefixOf = angularPrefixes(loadedBy, mount => mount.prefix);
+  const result: Node[] = [];
+  for (const file of [...dirtyRoutes].sort(compareSourcePaths)) {
+    const routes = routesByFile.get(file) ?? (full ? [] : context.getNodesInFile(file).filter(isAngularRoute));
+    for (const route of reconcileRouteNames(partitions, file, routes,
+      (original, view) => active ? nameAngularRoutes(original, prefixOf, view, new Map()) : [])) result.push(route);
+  }
+  return result;
+}
+
+function nameAngularRoutes(routes: readonly Node[], prefixOf: (file: string) => string[],
+  context: ResolutionContext, constants?: Map<string, string | null>): Node[] {
+  const changed: Node[] = [];
+  for (const route of routes) {
+    const file = route.filePath;
+    const name = joinPath([...prefixOf(file), ...resolvedSegments(inFilePath(route), file, context, constants)]);
+    if (name !== route.name) changed.push({ ...route, name });
+  }
+  return changed;
 }
 
 /** Per context, renewed with the route list. */
@@ -1052,18 +1185,7 @@ export const angularRouterResolver: FrameworkResolver = {
    * constant path segments. Recomputed from each route's in-file path (its
    * qualified name), so a second run changes nothing.
    */
-  postExtract(context: ResolutionContext): Node[] {
-    const routes = context.getNodesByKind('route').filter(isAngularRoute);
-    if (routes.length === 0) return [];
-    const { prefixOf } = angularMounts(context, routes);
-    const resolved = (pathText: string, file: string): string[] => resolvedSegments(pathText, file, context);
-    const changed: Node[] = [];
-    for (const route of routes) {
-      const name = joinPath([...prefixOf(route.filePath), ...resolved(inFilePath(route), route.filePath)]);
-      if (name !== route.name) changed.push({ ...route, name });
-    }
-    return changed;
-  },
+  postExtract: angularRouteNames,
 
   resolve(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
     const layout = LAYOUT_REF.exec(ref.referenceName);

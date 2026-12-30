@@ -29,6 +29,7 @@ import { isMinifiedContent } from '../extraction/generated-detection';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
+import { readInputMemo, unownedInputReads } from './input-reader';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
 import { createHash } from 'node:crypto';
@@ -9056,12 +9057,11 @@ function csharpSupertypesOf(typeName: string, context: ResolutionContext): strin
 function csharpStaticUsings(file: string, context: ResolutionContext): Set<string> {
   let memo = CSHARP_STATIC_USINGS.get(context);
   if (!memo) CSHARP_STATIC_USINGS.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const owners = new Set<string>(csharpProjectStaticUsings(path.posix.dirname(file), context, memo));
-  for (const m of (context.readFile(file) ?? '').matchAll(/^\s*(?:global\s+)?using\s+static\s+([\w.]+)\s*;/gm)) owners.add(m[1]!.split('.').pop()!);
-  memo.set(file, owners);
-  return owners;
+  return readInputMemo(context.input, memo, file, () => {
+    const owners = new Set<string>(csharpProjectStaticUsings(path.posix.dirname(file), context, memo));
+    for (const m of (context.readFile(file) ?? '').matchAll(/^\s*(?:global\s+)?using\s+static\s+([\w.]+)\s*;/gm)) owners.add(m[1]!.split('.').pop()!);
+    return owners;
+  });
 }
 
 
@@ -9082,24 +9082,22 @@ export function csharpProjectSettings(text: string): { staticUsings: string[]; u
 
 /** Static usings that apply to every file under `dir`: project files on the way up, and every `global using static`. */
 function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo: Map<string, Set<string>>): Set<string> {
-  const key = `dir:${dir}`;
-  const hit = memo.get(key);
-  if (hit) return hit;
-  let owners: Set<string>;
-  if (dir === '.' || dir === '' || dir === '/') {
-    owners = new Set();
-    for (const f of context.getAllFiles()) {
-      if (!f.endsWith('.cs')) continue;
-      const text = context.readFile(f) ?? '';
-      if (!text.includes('global using static')) continue;
-      for (const m of text.matchAll(/^\s*global\s+using\s+static\s+([\w.]+)\s*;/gm)) owners.add(m[1]!.split('.').pop()!);
-    }
-  } else {
-    owners = new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
-  }
-  for (const owner of context.readCSharpProjectFiles(dir).staticUsings) owners.add(owner);
-  memo.set(key, owners);
-  return owners;
+  return readInputMemo(context.input, memo, `dir:${dir}`, () => {
+    const owners = dir === '.' || dir === '' || dir === '/'
+      ? unownedInputReads(context.input, () => {
+        const globals = new Set<string>();
+        for (const f of context.getAllFiles()) {
+          if (!f.endsWith('.cs')) continue;
+          const text = context.readFile(f) ?? '';
+          if (!text.includes('global using static')) continue;
+          for (const m of text.matchAll(/^\s*global\s+using\s+static\s+([\w.]+)\s*;/gm)) globals.add(m[1]!.split('.').pop()!);
+        }
+        return globals;
+      })
+      : new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
+    for (const owner of context.readCSharpProjectFiles(dir).staticUsings) owners.add(owner);
+    return owners;
+  });
 }
 
 const CSHARP_NAMESPACE_SCOPES = new WeakMap<ResolutionContext, Map<string, { namespaces: string[]; usings: Set<string>; aliases: Map<string, string> }>>();
@@ -9114,23 +9112,21 @@ const CSHARP_PROJECT_USINGS = new WeakMap<ResolutionContext, Map<string, { using
 function csharpNamespaceScope(file: string, context: ResolutionContext): { namespaces: string[]; usings: Set<string>; aliases: Map<string, string> } {
   let memo = CSHARP_NAMESPACE_SCOPES.get(context);
   if (!memo) CSHARP_NAMESPACE_SCOPES.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const text = stripCommentsForRegex(context.readFile(file) ?? '', 'java');
-  const namespaces = [...text.matchAll(/^\s*namespace\s+([\w.]+)/gm)].map((m) => m[1]!);
-  let projectMemo = CSHARP_PROJECT_USINGS.get(context);
-  if (!projectMemo) CSHARP_PROJECT_USINGS.set(context, (projectMemo = new Map()));
-  const project = csharpProjectUsings(path.posix.dirname(file), context, projectMemo);
-  const usings = new Set<string>(project.usings);
-  if (!project.project) for (const u of csharpGlobalUsings('.', context)) usings.add(u);
-  const aliases = new Map<string, string>();
-  for (const m of text.matchAll(/^\s*(?:global\s+)?using\s+(?!static\b)(?:([A-Za-z_]\w*)\s*=\s*)?([\w.]+)\s*;/gm)) {
-    if (m[1]) aliases.set(m[1], m[2]!);
-    else usings.add(m[2]!);
-  }
-  const scope = { namespaces, usings, aliases };
-  memo.set(file, scope);
-  return scope;
+  return readInputMemo(context.input, memo, file, () => {
+    const text = stripCommentsForRegex(context.readFile(file) ?? '', 'java');
+    const namespaces = [...text.matchAll(/^\s*namespace\s+([\w.]+)/gm)].map((m) => m[1]!);
+    let projectMemo = CSHARP_PROJECT_USINGS.get(context);
+    if (!projectMemo) CSHARP_PROJECT_USINGS.set(context, (projectMemo = new Map()));
+    const project = csharpProjectUsings(path.posix.dirname(file), context, projectMemo);
+    const usings = new Set<string>(project.usings);
+    if (!project.project) for (const u of csharpGlobalUsings('.', context)) usings.add(u);
+    const aliases = new Map<string, string>();
+    for (const m of text.matchAll(/^\s*(?:global\s+)?using\s+(?!static\b)(?:([A-Za-z_]\w*)\s*=\s*)?([\w.]+)\s*;/gm)) {
+      if (m[1]) aliases.set(m[1], m[2]!);
+      else usings.add(m[2]!);
+    }
+    return { namespaces, usings, aliases };
+  });
 }
 
 /**
@@ -9141,26 +9137,23 @@ function csharpNamespaceScope(file: string, context: ResolutionContext): { names
  * `project` says whether a `.csproj` sits at `dir` or above it.
  */
 function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<string, { usings: Set<string>; project: boolean }>): { usings: Set<string>; project: boolean } {
-  const key = dir;
-  const hit = memo.get(key);
-  if (hit) return hit;
-  const root = dir === '.' || dir === '' || dir === '/';
-  const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
-  const usings = new Set<string>(parent?.usings ?? []);
-  let project = parent?.project ?? false;
-  const settings = context.readCSharpProjectFiles(dir);
-  if (settings.project && !project) {
-    project = true;
-    for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
-  }
-  for (const u of settings.usings) usings.add(u);
-  // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
-  if (settings.implicitUsings) {
-    for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
-  }
-  const result = { usings, project };
-  memo.set(key, result);
-  return result;
+  return readInputMemo(context.input, memo, dir, () => {
+    const root = dir === '.' || dir === '' || dir === '/';
+    const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
+    const usings = new Set<string>(parent?.usings ?? []);
+    let project = parent?.project ?? false;
+    const settings = context.readCSharpProjectFiles(dir);
+    if (settings.project && !project) {
+      project = true;
+      for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
+    }
+    for (const u of settings.usings) usings.add(u);
+    // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
+    if (settings.implicitUsings) {
+      for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
+    }
+    return { usings, project };
+  });
 }
 
 const CSHARP_GLOBAL_USINGS = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
@@ -9171,14 +9164,16 @@ function csharpGlobalUsings(dir: string, context: ResolutionContext): Set<string
   if (!memo) CSHARP_GLOBAL_USINGS.set(context, (memo = new Map()));
   const hit = memo.get(dir);
   if (hit) return hit;
-  const usings = new Set<string>();
-  const prefix = dir === '.' ? '' : `${dir}/`;
-  for (const f of context.getAllFiles()) {
-    if (!f.endsWith('.cs') || !f.startsWith(prefix) || (context.fileContains && !context.fileContains(f, 'global using'))) continue;
-    for (const m of (context.readFile(f) ?? '').matchAll(/^\s*global\s+using\s+(?!static\b)([\w.]+)\s*;/gm)) usings.add(m[1]!);
-  }
-  memo.set(dir, usings);
-  return usings;
+  return unownedInputReads(context.input, () => {
+    const usings = new Set<string>();
+    const prefix = dir === '.' ? '' : `${dir}/`;
+    for (const f of context.getAllFiles()) {
+      if (!f.endsWith('.cs') || !f.startsWith(prefix) || (context.fileContains && !context.fileContains(f, 'global using'))) continue;
+      for (const m of (context.readFile(f) ?? '').matchAll(/^\s*global\s+using\s+(?!static\b)([\w.]+)\s*;/gm)) usings.add(m[1]!);
+    }
+    memo.set(dir, usings);
+    return usings;
+  });
 }
 
 /** The namespaces `<ImplicitUsings>enable</ImplicitUsings>` imports into every file (Microsoft.NET.Sdk). */

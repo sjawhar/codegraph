@@ -1,6 +1,7 @@
 import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import { getPythonModuleLayout } from './import-resolver';
 import { observeInputText } from './input-reader';
+import type { Node } from '../types';
 import type { ResolutionContext } from './types';
 
 /** Observe capability answers after the capability's cache, not just its SQL. */
@@ -82,9 +83,15 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       }
       case 'getAllFiles': capture.read('source-order', ''); break;
       case 'getProjectRoot': break;
-      case 'getSuperclassNodes': capture.read('extends', first, empty); break;
-      case 'getSupertypeNodes': capture.read('supertype', first, empty); break;
-      case 'getSupertypes': capture.read('supertype-name', first, empty); break;
+      case 'getSuperclassNodes':
+      case 'getSupertypeNodes':
+        capture.readHierarchy(method === 'getSuperclassNodes' ? 'extends' : 'supertype', first, empty);
+        for (const node of (answer ?? []) as readonly Node[]) capture.read('node', node.id, false);
+        break;
+      case 'getSupertypes':
+        capture.readHierarchy('supertype-name', first, empty, String(args[1] ?? ''));
+        for (const name of (answer ?? []) as readonly string[]) capture.read('name', name, false);
+        break;
       case 'getAmbientDeclaration': capture.read('ambient', 'declaration-files', empty); break;
       case 'getGoPackageDir': capture.read('go-module-layout', '', empty); break;
       case 'getWorkspacePackages': capture.read('workspace-set', '', empty); break;

@@ -13,10 +13,10 @@ export interface DerivedPartitionUpdate {
 }
 
 /** Read the last published partition, including an explicit empty replacement. */
-export function priorDerivedReads(db: SqliteDatabase) {
-  const hasReplacements = db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?`)
+export function priorDerivedReads(db: SqliteDatabase, overlay: 'main' | 'prior_overlay' = 'prior_overlay') {
+  const hasReplacements = db.prepare(`SELECT 1 FROM ${overlay}.sqlite_schema WHERE type = 'table' AND name = ?`)
     .get(REPLACED_PARTITIONS);
-  const replaced = hasReplacements ? db.prepare(`SELECT 1 FROM prior_overlay.${REPLACED_PARTITIONS}
+  const replaced = hasReplacements ? db.prepare(`SELECT 1 FROM ${overlay}.${REPLACED_PARTITIONS}
     WHERE boundary = ? AND pass = ? AND partition = ?`) : undefined;
   const work = { postingRowsRead: 0, maskReads: 0 };
   function isReplaced(boundary: string, pass: string, partition: string): boolean {
@@ -27,7 +27,7 @@ export function priorDerivedReads(db: SqliteDatabase) {
   return {
     work,
     *byLookup(boundary: string, pass: string, lookupKind: string, lookupKey: string): IterableIterator<DerivedRead> {
-      for (const read of seekDerivedReadsByLookup(db, 'prior_overlay', boundary, pass, lookupKind, lookupKey)) {
+      for (const read of seekDerivedReadsByLookup(db, overlay, boundary, pass, lookupKind, lookupKey)) {
         work.postingRowsRead++;
         yield read;
       }
@@ -37,7 +37,7 @@ export function priorDerivedReads(db: SqliteDatabase) {
       }
     },
     *byPartition(boundary: string, pass: string, partition: string): IterableIterator<DerivedRead> {
-      const schema = isReplaced(boundary, pass, partition) ? 'prior_overlay' : 'base';
+      const schema = isReplaced(boundary, pass, partition) ? overlay : 'base';
       for (const read of seekDerivedReadsByPartition(db, schema, boundary, pass, partition)) {
         work.postingRowsRead++;
         yield read;

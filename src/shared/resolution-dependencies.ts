@@ -1,4 +1,6 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { InputOperation, InputWitness } from '../resolution/input-reader';
+import { inputOperationKey } from './witnesses';
 
 export type ResolutionDependency = readonly [kind: string, key: string, empty: boolean];
 
@@ -12,8 +14,17 @@ export type DerivedRead = {
 };
 
 export const DEPENDENCY_POSTINGS = 'resolution_dependency_posting';
+export const INPUT_OPERATION_POSTING_KIND = 'input-operation';
 export const DERIVED_LOOKUP_POSTING_KIND = 'derived-lookup';
 export const DERIVED_PARTITION_POSTING_KIND = 'derived-partition';
+export const HIERARCHY_VISIBILITY_KIND = 'hierarchy-visibility';
+export const HIERARCHY_LOOKUP_SEPARATOR = '\x1f';
+export type HierarchyReadKind = 'extends' | 'supertype' | 'supertype-name';
+
+/** JSON escapes control characters in lookup keys, leaving the separator unambiguous. */
+export function hierarchyLookupKey(kind: HierarchyReadKind, key: string, language?: string): string {
+  return JSON.stringify(kind === 'supertype-name' ? [kind, key, language] : [kind, key]);
+}
 const DEPENDENCY_SEAL = 'resolution_dependency_seal';
 
 type DependencySchema = 'main' | 'base' | 'prior_overlay';
@@ -25,6 +36,25 @@ export function dependencyReceipt(db: SqliteDatabase, schema: DependencySchema):
   if (tables.length === 0) return 'legacy';
   if (tables.length !== 2) return 'damaged';
   return db.prepare(`SELECT 1 FROM ${schema}.${DEPENDENCY_SEAL} WHERE version = 1`).get() ? 'sealed' : 'damaged';
+}
+
+/** Add witnesses recorded outside the resolver before publishing the private base. */
+export function sealBaseUnownedInputOperations(
+  db: SqliteDatabase, witnesses: readonly InputWitness[], unowned: readonly InputWitness[],
+): void {
+  const unownedKeys = new Set(unowned.map(({ op }) => inputOperationKey(op)));
+  db.transaction(() => {
+    if (dependencyReceipt(db, 'main') !== 'sealed') throw new Error('Missing base dependency seal for resolver inputs');
+    const put = db.prepare(`INSERT OR IGNORE INTO main.${DEPENDENCY_POSTINGS} (kind, key, producer, empty)
+      SELECT @kind, @key, 0, 0
+      WHERE @unowned OR NOT EXISTS (SELECT 1 FROM main.${DEPENDENCY_POSTINGS} WHERE kind = @kind AND key = @key)`);
+    for (const { op } of witnesses) {
+      const key = inputOperationKey(op);
+      put.run({ kind: INPUT_OPERATION_POSTING_KIND, key, unowned: Number(op.profile === 'detection' || unownedKeys.has(key)) });
+    }
+    // Inserting a posting invalidates the existing seal through its trigger.
+    db.exec(`INSERT OR IGNORE INTO main.${DEPENDENCY_SEAL} VALUES (1)`);
+  })();
 }
 
 // Each field has a decimal code-unit count, a colon, UTF-16LE hex, and a
@@ -167,6 +197,10 @@ export function replaceDerivedReadsByPartition(
 export class ResolutionDependencyCapture {
   private active: { producer: number; deferred: boolean; dependencies: Map<string, ResolutionDependency> } | undefined;
   private readonly memoReads = new WeakMap<object, Map<string, readonly ResolutionDependency[]>>();
+  private readonly inputMemoReads = new WeakMap<object, Map<string, { keys: ReadonlySet<string>; complete: boolean }>>();
+  private inputMemo?: { keys: Set<string>; complete: boolean };
+  private unownedInputDepth = 0;
+  private readonly unownedInputOperations = new Set<string>();
   private pending: Array<NonNullable<ResolutionDependencyCapture['active']>> = [];
 
   constructor(private readonly db: SqliteDatabase, private readonly compareBase?: () => boolean) {
@@ -187,8 +221,67 @@ export class ResolutionDependencyCapture {
   read(kind: string, key: string, empty = false): void {
     const reads = this.active?.dependencies;
     if (!reads) return;
+    if (kind === INPUT_OPERATION_POSTING_KIND) this.inputMemo?.keys.add(key);
     const address = `${kind}\0${key}`;
     if (empty || !reads.has(address)) reads.set(address, [kind, key, empty]);
+  }
+
+  readInputOperation(operation: InputOperation): void {
+    this.readInputKey(inputOperationKey(operation), operation.profile === 'detection');
+  }
+
+  private readInputKey(key: string, unowned = false): void {
+    if (unowned || this.unownedInputDepth || !this.active ||
+        !Number.isSafeInteger(this.active.producer) || this.active.producer <= 0) {
+      this.unownedInputOperations.add(key);
+    } else {
+      this.read(INPUT_OPERATION_POSTING_KIND, key);
+    }
+  }
+
+  unownedInputReads<T>(read: () => T): T {
+    this.unownedInputDepth++;
+    try {
+      return read();
+    } finally {
+      this.unownedInputDepth--;
+    }
+  }
+
+  captureInputMemo<T>(memo: object, key: string, read: () => T): T {
+    const previous = this.inputMemo;
+    const current = { keys: new Set<string>(), complete: true };
+    this.inputMemo = current;
+    try {
+      const answer = read();
+      let entries = this.inputMemoReads.get(memo);
+      if (!entries) this.inputMemoReads.set(memo, (entries = new Map()));
+      entries.set(key, current);
+      return answer;
+    } finally {
+      this.inputMemo = previous;
+      if (previous) {
+        for (const operation of current.keys) previous.keys.add(operation);
+        previous.complete &&= current.complete;
+      }
+      if (!current.complete) {
+        for (const operation of current.keys) this.unownedInputOperations.add(operation);
+      }
+    }
+  }
+
+  replayInputMemo(memo: object, key: string): void {
+    const saved = this.inputMemoReads.get(memo)?.get(key);
+    if (!saved?.complete && this.inputMemo) this.inputMemo.complete = false;
+    if (saved) {
+      for (const operation of saved.keys) this.readInputKey(operation, !saved.complete);
+    }
+  }
+
+  readHierarchy(kind: HierarchyReadKind, key: string, empty: boolean, language?: string): void {
+    this.read(kind, key, empty);
+    if (!this.active) return;
+    this.read(HIERARCHY_VISIBILITY_KIND, hierarchyLookupKey(kind, key, language), empty);
   }
 
   end(executed: boolean): void {
@@ -214,35 +307,49 @@ export class ResolutionDependencyCapture {
   }
 
   replayMemo(memo: object, key: string): void {
-    if (!this.active) return;
     const reads = this.memoReads.get(memo)?.get(key);
     if (!reads) {
-      // An earlier pass warmed the memo outside an observed occurrence.
+      // The memo was warmed outside an observed occurrence.
+      if (this.inputMemo) this.inputMemo.complete = false;
       this.read('scope', 'project');
       return;
     }
-    for (const dependency of reads) this.read(...dependency);
+    for (const dependency of reads) {
+      if (dependency[0] === INPUT_OPERATION_POSTING_KIND) this.readInputKey(dependency[1]);
+      else this.read(...dependency);
+    }
   }
 
   flush(): void {
-    if (this.pending.length === 0) return;
+    if (this.pending.length === 0 && this.unownedInputOperations.size === 0) return;
     const put = this.db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES (?, ?, ?, ?)`);
     const extend = this.db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES (?, ?, ?, ?)
       ON CONFLICT (kind, key, producer) DO UPDATE SET empty = 1 WHERE excluded.empty = 1`);
     const base = this.compareBase?.() && this.db.prepare(`SELECT kind, key, empty
-      FROM base.${DEPENDENCY_POSTINGS} INDEXED BY resolution_dependency_by_producer WHERE producer = ?`);
+      FROM base.${DEPENDENCY_POSTINGS} INDEXED BY resolution_dependency_by_producer WHERE producer = ?
+      AND NOT (kind = '${HIERARCHY_VISIBILITY_KIND}' AND substr(key, -2) = char(31) || 'd')`);
     this.db.transaction(() => {
+      for (const key of this.unownedInputOperations) extend.run(INPUT_OPERATION_POSTING_KIND, key, 0, 0);
       for (const { producer, deferred, dependencies } of this.pending) {
+        // A memo may have recorded the same read in a different phase. Bind
+        // the role to the occurrence doing the read or replaying the memo.
+        const visibilitySuffix = `${HIERARCHY_LOOKUP_SEPARATOR}${deferred ? 'd' : 'r'}`;
         if (base && !deferred) {
           const stored = base.all(producer);
-          if (stored.length === dependencies.size && stored.every(({ kind, key, empty }) =>
-            dependencies.get(`${kind}\0${key}`)?.[2] === Boolean(empty))) continue;
+          if (stored.length === dependencies.size && stored.every(({ kind, key, empty }) => {
+            const lookup = kind === HIERARCHY_VISIBILITY_KIND ? key.slice(0, -visibilitySuffix.length) : key;
+            return dependencies.get(`${kind}\0${lookup}`)?.[2] === Boolean(empty);
+          })) continue;
         }
         const write = deferred ? extend : put;
-        for (const [kind, key, empty] of dependencies.values()) write.run(kind, key, producer, Number(empty));
+        for (const [kind, key, empty] of dependencies.values()) {
+          const posting = kind === HIERARCHY_VISIBILITY_KIND ? key + visibilitySuffix : key;
+          write.run(kind, posting, producer, Number(empty));
+        }
       }
     })();
     this.pending = [];
+    this.unownedInputOperations.clear();
   }
 
   seal(tables: readonly string[] = []): void {

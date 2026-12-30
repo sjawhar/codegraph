@@ -1,0 +1,218 @@
+import type { QueryBuilder } from '../db/queries';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { SYNTH_PASSES } from '../resolution/callback-synthesizer';
+import type { MaybeYield } from '../resolution/cooperative-yield';
+import { GO_OWNERSHIP_PASS } from '../resolution/go-method-contains-synthesizer';
+import { TIER_PASS } from '../resolution/tier-synthesizer';
+import type { ResolutionContext } from '../resolution/types';
+import type { Node } from '../types';
+import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
+import { openPriorSynthesisProposals, type PriorSynthesisProposals } from './replay-synthesis-proposals';
+import {
+  activeUnscopedSynthesisPasses, planScopedEmitterSynthesis, planScopedGoOwnership,
+  synthesisRegistryWinnerProposal, type ScopedEmitterSynthesis, type ScopedGoOwnership, type ScopedSynthesisInput,
+  type SynthesisPair, type SynthesisRegistryDelta,
+} from './scoped-synthesis';
+import { planGoFuncFieldSynthesis, type GoFuncFieldChangedInputs } from './synthesis-dependencies';
+import type { SynthesisProposal, SynthesisProposalReplacement } from './synthesis-proposals';
+
+export { publishSynthesisProposalReplacements } from './replay-synthesis-proposals';
+
+export type BundleSynthesisPhase = 'goMethodContains' | 'goImplements' | 'registry';
+export type SynthesisChangedLookup = Readonly<{ kind: string; key: string }>;
+
+export interface BundleSynthesisStageResult {
+  writes: number;
+  changedLookups?: Iterable<SynthesisChangedLookup>;
+  competingPairs?: Iterable<SynthesisPair>;
+}
+
+interface ProviderInputs {
+  queries: QueryBuilder;
+  context: ResolutionContext;
+  prior: PriorSynthesisProposals;
+  priorReads: ScopedSynthesisInput['prior'];
+  changedFiles: readonly string[];
+  changedNodes: readonly Node[];
+  changedLookups: readonly SynthesisChangedLookup[];
+  competingPairs: readonly SynthesisPair[];
+  activePasses: ReadonlySet<string>;
+  onYield: MaybeYield;
+}
+
+interface ProviderOutput {
+  derivedPartitions: readonly DerivedPartitionUpdate[];
+  proposalReplacements: readonly SynthesisProposalReplacement[];
+  /** A global read is tracked separately from a missing settlement. */
+  globalPasses?: readonly string[];
+}
+
+export interface BundleSynthesisInput {
+  changedFiles: Iterable<string>;
+  changedNodes: Iterable<Node>;
+  changedLookups: Iterable<SynthesisChangedLookup>;
+  /** Include earlier edge-identity changes, even when all synthesis inputs for the pair stayed equal. */
+  competingPairs?: Iterable<SynthesisPair>;
+  previousContext: ScopedSynthesisInput['previousContext'];
+  previousLanguages: ReadonlySet<string>;
+  nextLanguages: ReadonlySet<string>;
+  /** Settle SQLite edge identities and advance the stage, even if the pair list is empty. */
+  apply(phase: BundleSynthesisPhase, pairs: readonly SynthesisRegistryDelta[]): BundleSynthesisStageResult | Promise<BundleSynthesisStageResult>;
+  onYield: MaybeYield;
+  settleGoImplements?(input: ProviderInputs): Promise<ProviderOutput & { pairs: readonly SynthesisRegistryDelta[] }>;
+  /** Complete changed Go function-field addresses relative to the immutable base, after both structural phases. */
+  goFuncFieldChangesFromBase?(input: ProviderInputs): GoFuncFieldChangedInputs | Promise<GoFuncFieldChangedInputs>;
+  settleRegistry?(input: ProviderInputs): Promise<ProviderOutput & {
+    settledPasses: readonly string[];
+    registryUpdates: NonNullable<ScopedSynthesisInput['registryUpdates']>;
+  }>;
+}
+
+export interface BundleSynthesisResult {
+  derivedPartitions: DerivedPartitionUpdate[];
+  proposalReplacements: SynthesisProposalReplacement[];
+  writes: number;
+  work: {
+    priorProposals: PriorSynthesisProposals['work'];
+    derivedPostings: { postingRowsRead: number; maskReads: number };
+    goOwnership: ScopedGoOwnership['work'];
+    emitter: ScopedEmitterSynthesis['work'];
+    goFuncFieldReuse: 'not-checked' | 'overlay-replaced' | 'affected' | 'unavailable' | 'unaffected';
+  };
+  unscopedPasses: string[];
+  globalPasses: string[];
+}
+
+export interface BundleSynthesisPredecessor extends PriorSynthesisProposals {
+  /** Null is a proven miss. Undefined is an unproved pair lookup. */
+  seekRegistryWinner(source: string, target: string): SynthesisProposal | null | undefined;
+}
+
+const registry = SYNTH_PASSES.map(({ name }) => name);
+const GO_FUNC_FIELD_PASS = 'goFuncFieldEdges';
+
+/** Undefined means the receipt cannot prove this pair. Null is a proven absence of a registry winner. */
+export function openBundleSynthesisPredecessor(
+  db: SqliteDatabase, previousContext: ScopedSynthesisInput['previousContext'],
+): BundleSynthesisPredecessor | undefined {
+  const prior = openPriorSynthesisProposals(db, registry);
+  if (!prior) return undefined;
+  return {
+    ...prior,
+    seekRegistryWinner(source: string, target: string) {
+      const candidates = prior.seek(source, target);
+      return candidates === undefined ? undefined : synthesisRegistryWinnerProposal(candidates, previousContext) ?? null;
+    },
+  };
+}
+
+/** Starts at post-resolution, before the first Go structural pass. */
+export async function settleBundleSynthesis(
+  db: SqliteDatabase, queries: QueryBuilder, context: ResolutionContext, input: BundleSynthesisInput,
+): Promise<BundleSynthesisResult> {
+  const prior = openBundleSynthesisPredecessor(db, input.previousContext);
+  if (!prior) throw new Error('Cannot settle callback synthesis without a compatible predecessor proposal receipt');
+  const priorReads = priorDerivedReads(db);
+  const remaining = new Set(activeUnscopedSynthesisPasses(input.previousLanguages, input.nextLanguages));
+  const globalPasses = new Set<string>();
+  const changedFiles = [...new Set(input.changedFiles)];
+  const changedNodes = [...input.changedNodes];
+  const changedLookups: SynthesisChangedLookup[] = [];
+  const changedAddresses = new Set<string>();
+  const competingPairs = new Map<string, SynthesisPair>();
+  const derivedPartitions: DerivedPartitionUpdate[] = [];
+  const proposalReplacements: SynthesisProposalReplacement[] = [];
+  let writes = 0;
+
+  function affect(lookups: Iterable<SynthesisChangedLookup>, pairs: Iterable<SynthesisPair>): void {
+    for (const lookup of lookups) {
+      const key = JSON.stringify([lookup.kind, lookup.key]);
+      if (changedAddresses.has(key)) continue;
+      changedAddresses.add(key);
+      changedLookups.push(lookup);
+    }
+    for (const pair of pairs) competingPairs.set(JSON.stringify([pair.source, pair.target]), { source: pair.source, target: pair.target });
+  }
+  affect(input.changedLookups, input.competingPairs ?? []);
+
+  const providerInputs = (): ProviderInputs => ({
+    queries, context, prior, priorReads, changedFiles, changedNodes, changedLookups,
+    competingPairs: [...competingPairs.values()], activePasses: new Set(remaining), onYield: input.onYield,
+  });
+
+  async function apply(phase: BundleSynthesisPhase, pairs: readonly SynthesisRegistryDelta[]): Promise<void> {
+    const result = await input.apply(phase, pairs);
+    writes += result.writes;
+    affect(result.changedLookups ?? [], result.competingPairs ?? []);
+  }
+
+  function record(output: ProviderOutput, passes: ReadonlySet<string>, allowPassiveTierMembership = false): void {
+    for (const pass of passes) if (!remaining.has(pass)) throw new Error('Synthesis provider settled an inactive or duplicate pass');
+    for (const pass of output.globalPasses ?? []) {
+      if (!passes.has(pass)) throw new Error('Synthesis provider reported a global read in a pass it did not settle');
+      globalPasses.add(pass);
+    }
+    for (const partition of output.derivedPartitions) {
+      if (!passes.has(partition.pass) && !(allowPassiveTierMembership && partition.pass === TIER_PASS)) {
+        throw new Error('Synthesis provider wrote a partition in a pass it did not settle');
+      }
+      derivedPartitions.push(partition);
+    }
+    for (const replacement of output.proposalReplacements) {
+      if (!passes.has(replacement.pass)) throw new Error('Synthesis provider wrote a proposal in a pass it did not settle');
+      proposalReplacements.push(replacement);
+    }
+    for (const pass of passes) remaining.delete(pass);
+  }
+
+  const ownership = await planScopedGoOwnership(queries, {
+    changedNodes, changedLookups, competingPairs: competingPairs.values(), prior: priorReads,
+    seekStructuralProposals: prior.seekGoStructural,
+  }, input.onYield);
+  for (const update of ownership.updates) derivedPartitions.push(update);
+  for (const replacement of ownership.proposals) proposalReplacements.push(replacement);
+  await apply(GO_OWNERSHIP_PASS, ownership.pairs);
+
+  const goImplements = remaining.has('goImplements') ? await input.settleGoImplements?.(providerInputs()) : undefined;
+  if (goImplements) record(goImplements, new Set(['goImplements']));
+  await apply('goImplements', goImplements?.pairs ?? []);
+
+  let goFuncFieldReuse: BundleSynthesisResult['work']['goFuncFieldReuse'] = 'not-checked';
+  if (remaining.has(GO_FUNC_FIELD_PASS) && input.goFuncFieldChangesFromBase) {
+    if (remaining.has('goImplements')) {
+      goFuncFieldReuse = 'unavailable';
+    } else if (prior.hasReplacement(GO_FUNC_FIELD_PASS)) {
+      goFuncFieldReuse = 'overlay-replaced';
+    } else {
+      const changes = await input.goFuncFieldChangesFromBase(providerInputs());
+      goFuncFieldReuse = planGoFuncFieldSynthesis(db, changes).result;
+      if (goFuncFieldReuse === 'unaffected') remaining.delete(GO_FUNC_FIELD_PASS);
+    }
+  }
+
+  const registryOutput = await input.settleRegistry?.(providerInputs());
+  let registryUpdates: ScopedSynthesisInput['registryUpdates'] = undefined;
+  if (registryOutput) {
+    const passes = new Set(registryOutput.settledPasses);
+    if (passes.has('goImplements')) throw new Error('Registry synthesis cannot settle the earlier Go interfaces pass');
+    const updates = [...registryOutput.registryUpdates];
+    if (updates.some(update => !passes.has(update.pass))) throw new Error('Synthesis provider returned a pair in a pass it did not settle');
+    // Keep route membership current while both views have the tier pass gated off.
+    const passiveTier = prior.scopedTier === true && !remaining.has(TIER_PASS);
+    record(registryOutput, passes, passiveTier);
+    registryUpdates = updates;
+  }
+  const emitter = await planScopedEmitterSynthesis(queries, context, {
+    changedFiles, changedLookups, competingPairs: competingPairs.values(), prior: priorReads,
+    seekProposals: prior.seek, previousContext: input.previousContext, registryUpdates,
+  }, input.onYield);
+  for (const update of emitter.updates) derivedPartitions.push(update);
+  for (const replacement of emitter.proposals) proposalReplacements.push(replacement);
+  if (emitter.work.wholeFileInventoryReaders) globalPasses.add('emitterEdges');
+  await apply('registry', emitter.pairs);
+
+  return {
+    derivedPartitions, proposalReplacements, writes, unscopedPasses: [...remaining], globalPasses: [...globalPasses],
+    work: { priorProposals: prior.work, derivedPostings: priorReads.work, goOwnership: ownership.work, emitter: emitter.work, goFuncFieldReuse },
+  };
+}

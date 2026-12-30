@@ -33,8 +33,12 @@ export function replaceReferenceBundles(db: SqliteDatabase, paths: readonly stri
     coalesce((SELECT max(raw_id) FROM base.resolution_reference_producers), 0)) AS id`).get().id as number;
   const overlayMax = db.prepare('SELECT coalesce(max(id), 0) AS id FROM prior_overlay.raw_unresolved_refs').get().id as number;
   const freshMax = db.prepare('SELECT coalesce(max(id), 0) AS id FROM main.raw_unresolved_refs').get().id as number;
+  const finalMax = (schema: 'base' | 'prior_overlay') => {
+    const present = db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = 'unresolved_refs'`).get();
+    return present ? db.prepare(`SELECT coalesce(max(id), 0) AS id FROM ${schema}.unresolved_refs`).get().id as number : 0;
+  };
   const previous = previousHighWater === undefined ? 0 : Number(previousHighWater);
-  const offset = Math.max(previous, baseMax, overlayMax, freshMax);
+  const offset = Math.max(previous, baseMax, overlayMax, freshMax, finalMax('base'), finalMax('prior_overlay'));
   const highWaterMark = offset + freshMax;
   requirePatch(Number.isSafeInteger(previous) && previous >= 0 && Number.isSafeInteger(highWaterMark),
     'invalid-reference-bundle-storage-key');

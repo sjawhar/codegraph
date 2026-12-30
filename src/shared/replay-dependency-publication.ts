@@ -2,14 +2,22 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { splitIdentifierSegments } from '../search/identifier-segments';
 import { OVERLAY_EDGE_ORDINAL } from './attachment';
 import { GO_BATCH } from './go-overlay-patch-proof';
+import { BUNDLE_REFERENCE_ORDER_TABLES, publishBundleOrder, type BundleReferenceOrderPatch } from './replay-bundle-coordinates';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
-import { DEPENDENCY_BATCH_DELTA, readBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
-import { DEPENDENCY_STAGE_EDGES } from './replay-dependency-stage';
+import { DEPENDENCY_BATCH_DELTA, DEPENDENCY_COVERAGE, dependencySourceOrder, readBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
+import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES } from './replay-dependency-stage';
 import { publishDerivedPartitions, type DerivedPartitionUpdate } from './replay-derived-dependencies';
+import type { ReplayEdgeOwner } from './replay-edge-arbitration';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
+import { REPLAY_FLOW_ORDER_KEY } from './replay-flow-output-order';
+import { initializeReplayDerivedReferenceOrder, initializeReplayEdgeOrder,
+  REPLAY_DERIVED_REFERENCE_ORDER, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT,
+  REPLAY_EDGE_ORDER_WINNERS, sealReplayEdgeOrder } from './replay-logical-order';
 import { PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
 import { writeReferenceHighWaterMark, type ReferenceBundlePatch } from './replay-reference-bundles';
-import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
+import { OVERLAY_POST_EXTRACT_NODES } from './replay-storage-names';
+import { DEFERRED_PRODUCERS } from './resolution-producers';
+import { DEPENDENCY_POSTINGS, dependencyReceipt, HIERARCHY_VISIBILITY_KIND, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
 
 type Row = Record<string, string | number | null>;
 type Producer = { raw_id: number; phase: string; batch: number; outcome: string };
@@ -21,8 +29,14 @@ export function dependencyPublication(
   work: SparsePublicationWork,
   replacements?: {
     bundles: ReferenceBundlePatch;
+    orderPatch: BundleReferenceOrderPatch;
     derivedPartitions: readonly DerivedPartitionUpdate[];
     settledEdges: ReadonlySet<number>;
+    retiredContributionKeys?: ReadonlySet<string>;
+    sourcePaths?: readonly string[];
+    referenceHighWaterMark?: number;
+    derivedFlowEdges?: ReadonlySet<number>;
+    logicalEdges?: { owners: ReadonlyMap<number, ReplayEdgeOwner>; complete: boolean };
   },
 ): (db: SqliteDatabase) => void {
   const local = (table: string): Row[] => stage.prepare(`SELECT * FROM main.${table}`).all();
@@ -37,16 +51,26 @@ export function dependencyPublication(
   const failures = local('unresolved_refs');
   const metadata = local('project_metadata');
   const producers = local('resolution_reference_producers') as Producer[];
-  const attempts = local('resolution_edge_attempts');
+  const attempts = stage.prepare('SELECT * FROM main.resolution_edge_attempts ORDER BY phase, batch, attempt').all() as Row[];
+  const deferred = replacements ? local(DEFERRED_PRODUCERS) : [];
   const postings = local(DEPENDENCY_POSTINGS);
   const receipts = local(EXTRACTION_RECEIPT) as PatchExtractionReceipt[];
   const withdrawn = stage.prepare('SELECT id FROM temp.dependency_withdrawn_edge').all().map(row => row.id as number);
+  const withdrawnRefs = replacements ? stage.prepare('SELECT id FROM temp.dependency_withdrawn_ref').all() : [];
+  const derivedOrder = replacements && stage.prepare(`SELECT 1 FROM main.sqlite_schema
+    WHERE type = 'table' AND name = ?`).get(REPLAY_DERIVED_REFERENCE_ORDER) ? local(REPLAY_DERIVED_REFERENCE_ORDER) : [];
   const oldNodes = stage.prepare('SELECT id FROM temp.dependency_touched_node').all().map(row => row.id as string);
+  const renamedNodes = new Set<string>(stage.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id));
   const freshEdges = local(DEPENDENCY_STAGE_EDGES);
   if (replacements) {
     const settled = replacements.settledEdges;
     requirePatch(freshEdges.length === settled.size && freshEdges.every(edge => settled.has(Number(edge.id))),
       'unsettled-staged-edge-output');
+    const owners = replacements.logicalEdges?.owners;
+    if (owners) {
+      requirePatch(freshEdges.every(edge => owners.has(Number(edge.id)) || replacements.derivedFlowEdges?.has(Number(edge.id))),
+        'unproved-staged-edge-order');
+    }
   } else {
     const owned = new Set([...rawEdges, ...attempts].map(key));
     requirePatch(freshEdges.length === owned.size && freshEdges.every(e => owned.has(key(e))), 'changed-derived-edge-output');
@@ -113,9 +137,20 @@ export function dependencyPublication(
   const addedSynth = [...nextSynth].filter(file => !previousSynth.has(file));
   return db => {
     requirePatch(dependencyReceipt(db, 'main') === 'sealed', 'changed-publication-predecessor');
-    if (replacements?.derivedPartitions.length) db.exec('DELETE FROM main.resolution_dependency_seal');
+    if (replacements) db.exec('DELETE FROM main.resolution_dependency_seal');
+    if (replacements) db.exec(`CREATE TABLE IF NOT EXISTS main.${DEFERRED_PRODUCERS} (
+      raw_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, outcome TEXT NOT NULL
+    )`);
+    if (replacements) initializeReplayDerivedReferenceOrder(db);
+    if (replacements?.logicalEdges) initializeReplayEdgeOrder(db);
+    const hasNodeOverrides = renamedNodes.size > 0 || db.prepare(`SELECT 1 FROM main.sqlite_schema
+      WHERE type = 'table' AND name = ?`).get(OVERLAY_POST_EXTRACT_NODES);
+    if (hasNodeOverrides) db.exec(`CREATE TABLE IF NOT EXISTS main.${OVERLAY_POST_EXTRACT_NODES}
+      (node_id TEXT PRIMARY KEY) WITHOUT ROWID`);
     const rows = new PatchRows(db, work);
     for (const id of withdrawn) {
+      if (replacements?.logicalEdges) rows.run(REPLAY_EDGE_ORDER_WINNERS,
+        `DELETE FROM main.${REPLAY_EDGE_ORDER_WINNERS} WHERE edge_id = ?`, id);
       if (id < 0) rows.run('mask_edge', 'INSERT OR IGNORE INTO main.mask_edge VALUES (?)', -id);
       else {
         rows.run(OVERLAY_EDGE_ORDINAL, `DELETE FROM main.${OVERLAY_EDGE_ORDINAL} WHERE edge_id = ?`, id);
@@ -150,6 +185,8 @@ export function dependencyPublication(
       rows.run('nodes', 'DELETE FROM main.nodes WHERE file_path = ?', path);
       rows.run('raw_files', 'DELETE FROM main.raw_files WHERE path = ?', path);
       rows.run(EXTRACTION_RECEIPT, `DELETE FROM main.${EXTRACTION_RECEIPT} WHERE path = ?`, path);
+      if (hasNodeOverrides) rows.run(OVERLAY_POST_EXTRACT_NODES,
+        `DELETE FROM main.${OVERLAY_POST_EXTRACT_NODES} WHERE node_id IN (SELECT id FROM base.nodes WHERE file_path = ?)`, path);
       rows.run('mask_path', 'INSERT OR IGNORE INTO main.mask_path VALUES (?)', path);
       rows.run('mask_node', 'INSERT OR IGNORE INTO main.mask_node SELECT id FROM base.nodes WHERE file_path = ?', path);
     }
@@ -160,6 +197,12 @@ export function dependencyPublication(
         ...Object.values(file));
     }
     for (const node of nodes) {
+      if (renamedNodes.has(String(node.id))) {
+        rows.run('nodes', 'DELETE FROM main.nodes WHERE id = ?', node.id);
+        rows.run(OVERLAY_POST_EXTRACT_NODES, `INSERT OR IGNORE INTO main.${OVERLAY_POST_EXTRACT_NODES}
+          SELECT id FROM base.nodes b WHERE b.id = ?
+          AND NOT EXISTS (SELECT 1 FROM main.mask_node m WHERE m.node_id = b.id)`, node.id);
+      }
       rows.insert('nodes', node);
       if (typeof node.name !== 'string' || node.kind === 'file' || node.kind === 'import') continue;
       for (const segment of splitIdentifierSegments(node.name)) {
@@ -184,19 +227,45 @@ export function dependencyPublication(
       rows.insert(EXTRACTION_RECEIPT, shifted);
     }
     for (const edge of freshEdges) rows.insert('edges', edge);
+    for (const [edge_id, owner] of replacements?.logicalEdges?.owners ?? []) {
+      rows.insert(REPLAY_EDGE_ORDER_WINNERS, owner.phase === 'raw'
+        ? { edge_id, phase: owner.phase, raw_id: null, owner: owner.file, attempt: owner.attempt }
+        : { edge_id, phase: owner.phase, raw_id: owner.rawId, owner: null, attempt: owner.attempt });
+    }
     for (const [edge_id, visible_id] of projectedOrdinals) rows.insert(OVERLAY_EDGE_ORDINAL, { edge_id, visible_id });
     const removedProducers = new Set(producers.map(producer => producer.raw_id));
     for (const id of replacements?.bundles.withdrawn ?? []) removedProducers.add(id);
     for (const id of removedProducers) {
       rows.run('resolution_reference_producers', 'DELETE FROM main.resolution_reference_producers WHERE raw_id = ?', id);
       rows.run('resolution_edge_attempts', 'DELETE FROM main.resolution_edge_attempts WHERE raw_id = ?', id);
+      if (replacements) rows.run(DEFERRED_PRODUCERS, `DELETE FROM main.${DEFERRED_PRODUCERS} WHERE raw_id = ?`, id);
       rows.run(DEPENDENCY_POSTINGS, `DELETE FROM main.${DEPENDENCY_POSTINGS} WHERE producer = ?`, id);
       rows.run('unresolved_refs', 'DELETE FROM main.unresolved_refs WHERE id = ?', id);
       rows.run('mask_ref', 'INSERT OR IGNORE INTO main.mask_ref SELECT id FROM base.unresolved_refs WHERE id = ?', id);
     }
+    for (const { id } of withdrawnRefs) {
+      if (id > 0) rows.run('unresolved_refs', 'DELETE FROM main.unresolved_refs WHERE id = ?', id);
+      else rows.run('mask_ref', 'INSERT OR IGNORE INTO main.mask_ref SELECT id FROM base.unresolved_refs WHERE id = ?', -id);
+      rows.run(REPLAY_DERIVED_REFERENCE_ORDER, `DELETE FROM main.${REPLAY_DERIVED_REFERENCE_ORDER} WHERE ref_id = ?`, id);
+    }
+    for (const receipt of derivedOrder) rows.insert(REPLAY_DERIVED_REFERENCE_ORDER, receipt);
+    for (const key of replacements?.retiredContributionKeys ?? []) {
+      requirePatch(rows.run(DEPENDENCY_POSTINGS, `DELETE FROM main.${DEPENDENCY_POSTINGS}
+        WHERE kind = ? AND key = ? AND producer = 0`, HIERARCHY_VISIBILITY_KIND, key) === 1,
+      'changed-hierarchy-contribution-predecessor');
+    }
     for (const producer of producers) rows.insert('resolution_reference_producers', producer);
+    for (const row of deferred) rows.insert(DEFERRED_PRODUCERS, row);
     for (const row of failures) rows.insert('unresolved_refs', row);
-    for (const row of postings) rows.insert(DEPENDENCY_POSTINGS, row);
+    for (const row of postings) {
+      if (row.kind === INPUT_OPERATION_POSTING_KIND && row.producer === 0) {
+        // Repeated unowned reads record presence, with no occurrence to replace.
+        rows.run(DEPENDENCY_POSTINGS, `INSERT INTO main.${DEPENDENCY_POSTINGS} (kind, key, producer, empty)
+          VALUES (?, ?, 0, 0) ON CONFLICT (kind, key, producer) DO NOTHING`, row.kind, row.key);
+      } else {
+        rows.insert(DEPENDENCY_POSTINGS, row);
+      }
+    }
     for (const attempt of attempts) {
       const next = db.prepare(`SELECT coalesce(max(attempt), -1) + 1 AS id FROM main.resolution_edge_attempts
         WHERE phase = ? AND batch = ?`).get(attempt.phase, attempt.batch).id;
@@ -219,8 +288,40 @@ export function dependencyPublication(
     for (const row of metadata) rows.run('project_metadata', 'INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)',
       row.key, row.value, row.updated_at);
     if (replacements) {
-      writeReferenceHighWaterMark(db, replacements.bundles.highWaterMark);
+      writeReferenceHighWaterMark(db, replacements.referenceHighWaterMark ?? replacements.bundles.highWaterMark);
+      publishBundleOrder(db, replacements.orderPatch);
+      if (replacements.sourcePaths) {
+        const digest = dependencySourceOrder(replacements.sourcePaths);
+        rows.run(DEPENDENCY_COVERAGE, `UPDATE main.${DEPENDENCY_COVERAGE} SET source_order = ?, source_paths = ?
+          WHERE version = 1 AND source_order <> ?`, digest, JSON.stringify(replacements.sourcePaths), digest);
+      }
+      const graphReceipts = [DEFERRED_PRODUCERS, REPLAY_DERIVED_REFERENCE_ORDER];
+      if (hasNodeOverrides) graphReceipts.push(OVERLAY_POST_EXTRACT_NODES);
+      if (replacements.logicalEdges) {
+        graphReceipts.push(REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS);
+        if (replacements.logicalEdges.complete) {
+          sealReplayEdgeOrder(db);
+          graphReceipts.push(REPLAY_EDGE_ORDER_RECEIPT);
+        }
+      }
+      for (const table of [...BUNDLE_REFERENCE_ORDER_TABLES, ...graphReceipts]) {
+        for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+          db.exec(`CREATE TRIGGER IF NOT EXISTS main.dependency_${table}_${operation.toLowerCase()}
+            AFTER ${operation} ON ${table} BEGIN DELETE FROM resolution_dependency_seal; END`);
+        }
+      }
       publishDerivedPartitions(db, replacements.derivedPartitions);
+      if (replacements.derivedFlowEdges) {
+        rows.run('project_metadata', 'INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)',
+          REPLAY_FLOW_ORDER_KEY, '1', Date.now());
+        for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+          const matched = (side: 'OLD' | 'NEW') => `${side}.key = '${REPLAY_FLOW_ORDER_KEY}'`;
+          const when = operation === 'UPDATE' ? `${matched('OLD')} OR ${matched('NEW')}` :
+            matched(operation === 'DELETE' ? 'OLD' : 'NEW');
+          db.exec(`CREATE TRIGGER IF NOT EXISTS main.dependency_flow_order_${operation.toLowerCase()}
+            AFTER ${operation} ON project_metadata WHEN ${when} BEGIN DELETE FROM resolution_dependency_seal; END`);
+        }
+      }
     }
     if (db.prepare('SELECT 1 FROM main.sqlite_schema WHERE name = ?').get(GO_BATCH)) {
       rows.run(GO_BATCH, `DELETE FROM main.${GO_BATCH}`);

@@ -16,30 +16,49 @@ export interface RankedReference {
 }
 
 export interface BundleFeedHooks {
+  beforeBatch?(phase: ReferencePhase, batch: number): void;
   settle(phase: ReferencePhase, batch: number, edges: readonly Edge[]): void;
-  afterBatch(batch: number): void;
+  persistDeferred?: ReplayReferenceFeed['persistDeferred'];
+  settleParameterFlow?: ReplayReferenceFeed['settleParameterFlow'];
+  afterBatch(phase: ReferencePhase, batch: number, rows: readonly RankedReference[]): void;
   linked(): void;
   afterDeferred: NonNullable<ReplayReferenceFeed['afterDeferred']>;
   settleSynthesis?: ReplayReferenceFeed['settleSynthesis'];
 }
 
+export interface BundleReferenceFeed extends ReplayReferenceFeed {
+  add(ref: RankedReference): void;
+}
+
 /** Present the affected inputs in the fresh batch order while retaining their storage keys. */
 export function bundleReferenceFeed(
   db: SqliteDatabase, ranked: readonly RankedReference[], writes: ReplayReferenceWrites, hooks: BundleFeedHooks,
-): ReplayReferenceFeed {
+): BundleReferenceFeed {
   type Batch = { index: number; rows: RankedReference[] };
   const batches: Record<ReferencePhase, Batch[]> = { prerequisite: [], dependent: [] };
   const payloads = new Map<number, RawReference>();
-  for (const ref of [...ranked].sort((left, right) => left.batch - right.batch || left.rawOrdinal - right.rawOrdinal)) {
-    requirePatch(ref.row.id > 0 && !payloads.has(ref.row.id), 'invalid-bundle-reference-producer');
+  const positions: Record<ReferencePhase, number> = { prerequisite: 0, dependent: 0 };
+  const completed: Record<ReferencePhase, number> = { prerequisite: -1, dependent: -1 };
+  let startedDependents = false;
+  const add = (ref: RankedReference) => {
+    if (payloads.has(ref.row.id)) return;
+    requirePatch(ref.row.id > 0 && ref.batch > completed[ref.phase] && !(startedDependents && ref.phase === 'prerequisite'),
+      'late-bundle-reference-producer');
     payloads.set(ref.row.id, ref.row);
     const list = batches[ref.phase];
-    const previous = list.at(-1);
-    if (previous?.index === ref.batch) previous.rows.push(ref);
-    else list.push({ index: ref.batch, rows: [ref] });
-  }
-  const positions: Record<ReferencePhase, number> = { prerequisite: 0, dependent: 0 };
-  let active: { phase: ReferencePhase; batch: number } | undefined;
+    let first = positions[ref.phase];
+    let last = list.length;
+    while (first < last) {
+      const mid = first + Math.floor((last - first) / 2);
+      if (list[mid]!.index < ref.batch) first = mid + 1;
+      else last = mid;
+    }
+    const batch = list[first];
+    if (batch?.index === ref.batch) batch.rows.push(ref);
+    else list.splice(first, 0, { index: ref.batch, rows: [ref] });
+  };
+  for (const ref of ranked) add(ref);
+  let active: { phase: ReferencePhase; window: Batch } | undefined;
   let linked = false;
   const named = db.prepare('SELECT 1 FROM temp.nodes WHERE name = ? LIMIT 1');
   const insertFailure = db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
@@ -47,6 +66,7 @@ export function bundleReferenceFeed(
   const fields = REFERENCE_FIELDS.split(', ');
   const readWindow: NonNullable<ReplayReferenceFeed['readWindow']> = (after, _limit, prerequisites) => {
     const phase = prerequisites ? 'prerequisite' : 'dependent';
+    if (!prerequisites) startedDependents = true;
     const position = positions[phase];
     requirePatch(!active && after === position, 'invalid-bundle-reference-cursor');
     const batch = batches[phase][position];
@@ -57,13 +77,17 @@ export function bundleReferenceFeed(
       }
       return { rows: [], groups: [], population: 0, cursor: after };
     }
-    active = { phase, batch: batch.index };
+    active = { phase, window: batch };
     positions[phase]++;
+    completed[phase] = batch.index;
+    hooks.beforeBatch?.(phase, batch.index);
+    batch.rows.sort((a, b) => a.rawOrdinal - b.rawOrdinal);
     return { rows: batch.rows.map(ref => referenceFromRow(ref.row)), groups: [],
       population: batch.rows.length, cursor: position + 1, batch: batch.index };
   };
   return {
-    total: ranked.length,
+    get total() { return payloads.size; },
+    add,
     writes,
     readWindow,
     read: (after, limit, prerequisites) => readWindow(after, limit, prerequisites).rows,
@@ -71,16 +95,18 @@ export function bundleReferenceFeed(
     phaseBarrier: {
       beforeLink(phase, edges) {
         requirePatch(active?.phase === phase, 'invalid-bundle-reference-barrier');
-        hooks.settle(phase, active.batch, edges);
+        hooks.settle(phase, active.window.index, edges);
         return false;
       },
       afterLink(phase) {
         requirePatch(active?.phase === phase, 'invalid-bundle-reference-barrier');
-        hooks.afterBatch(active.batch);
+        hooks.afterBatch(phase, active.window.index, active.window.rows);
         active = undefined;
       },
     },
     afterDeferred: hooks.afterDeferred,
+    persistDeferred: hooks.persistDeferred,
+    settleParameterFlow: hooks.settleParameterFlow,
     settleSynthesis: hooks.settleSynthesis,
     persist(unresolved, deferredIds) {
       const inserted = db.transaction(() => {

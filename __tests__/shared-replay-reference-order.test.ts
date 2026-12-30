@@ -2,13 +2,16 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { DatabaseConnection } from '../src/db';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { scanDirectory } from '../src/extraction';
 import { attachImmutableBase } from '../src/shared/attachment';
-import { bundleCoordinates, openBundleReferenceOrder, publishBundleOrder } from '../src/shared/replay-bundle-coordinates';
+import {
+  bundleCoordinates, openBundleReferenceOrder, publishBundleOrder, seedBundleOrder, type BundleReferenceOrderPatch,
+} from '../src/shared/replay-bundle-coordinates';
+import { EXTRACTION_RECEIPT } from '../src/shared/replay-extraction';
 import { captureBaseFacts } from '../src/shared/replay-facts';
 import type { ReferenceBundlePatch } from '../src/shared/replay-reference-bundles';
 import { createReplayReferenceOrder, openBaseReferenceOrder, type ReplayReferenceOrder } from '../src/shared/replay-reference-order';
@@ -44,12 +47,53 @@ function onOrderDatabase<T>(
   }
 }
 
-function publishOrder(basePath: string, overlayPath: string, patch: Parameters<typeof publishBundleOrder>[1]): void {
+function publishOrder(basePath: string, overlayPath: string, patch: BundleReferenceOrderPatch): void {
   onOrderDatabase(basePath, overlayPath, 'main', db => db.transaction(() => publishBundleOrder(db, patch))());
 }
 
 function sourcePositions(paths: readonly string[]): ReadonlyMap<string, number> {
   return new Map(paths.map((file, index) => [file, index] as const));
+}
+
+function observeOrderReads<T>(db: SqliteDatabase, forcePredecessorScan: boolean, use: () => T) {
+  const prepare = db.prepare.bind(db);
+  let rows = 0;
+  let scanned = false;
+  const spy = vi.spyOn(db, 'prepare').mockImplementation(sql => {
+    const statement = prepare(sql);
+    if (!/\bFROM\s+prior_overlay\.overlay_reference_(?:order_\w+|file_counts)\b/i.test(sql)) return statement;
+    if (forcePredecessorScan && !scanned && /\bFROM\s+prior_overlay\.overlay_reference_order_files WHERE path = \?/i.test(sql)) {
+      scanned = true;
+      for (const row of db.prepare('SELECT path, raw, prerequisite FROM prior_overlay.overlay_reference_order_files').iterate()) {
+        expect(row.path).toBeTypeOf('string');
+      }
+    }
+    return {
+      ...statement,
+      get(...params: unknown[]) {
+        const row = statement.get(...params);
+        if (row) rows++;
+        return row;
+      },
+      all(...params: unknown[]) {
+        const result = statement.all(...params);
+        rows += result.length;
+        return result;
+      },
+      *iterate(...params: unknown[]) {
+        for (const row of statement.iterate(...params)) {
+          rows++;
+          yield row;
+        }
+      },
+    };
+  });
+  try {
+    const result = use();
+    return { result, rows };
+  } finally {
+    spy.mockRestore();
+  }
 }
 
 function sealFixture(basePath: string, files: Files, batchSize: number): void {
@@ -191,6 +235,61 @@ test('matches a full sort after insertions, deletions, phase changes, moves, and
   }
 });
 
+test('seeks crossed prerequisite ordinals within stable base and overlay file allocations', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-reference-cut-ranges-'));
+  try {
+    const basePath = path.join(root, 'base.db');
+    const overlayPath = path.join(root, 'overlay.db');
+    const batchSize = 3;
+    const base: Files = new Map([
+      ['head.ts', [prerequisite(1), dependent(2)]],
+      ['insert.ts', [dependent(3)]],
+      ['mixed.ts', [prerequisite(4), dependent(5), prerequisite(6), dependent(7), prerequisite(8), dependent(9)]],
+      ['tail.ts', [prerequisite(10), prerequisite(11)]],
+    ]);
+    sealFixture(basePath, base, batchSize);
+    const first = new Map(base);
+    first.set('insert.ts', [prerequisite(100), dependent(101)]);
+    first.set('overlay.ts', [prerequisite(200), dependent(201), prerequisite(202), dependent(203), prerequisite(204)]);
+    const firstPaths = ['head.ts', 'insert.ts', 'mixed.ts', 'overlay.ts', 'tail.ts'];
+    const initial = onOrderDatabase(basePath, overlayPath, 'prior_overlay', db => {
+      const plan = bundleCoordinates(db, bundlePatch(base, first, ['insert.ts', 'overlay.ts']), sourcePositions(firstPaths), batchSize);
+      expect([...plan.prerequisiteCutRanges()]).toEqual([
+        { firstRawId: 6, lastRawId: 6 }, { firstRawId: 10, lastRawId: 11 },
+      ]);
+      return plan.orderPatch;
+    });
+    publishOrder(basePath, overlayPath, initial);
+    onOrderDatabase(basePath, overlayPath, 'main', db => {
+      db.exec(`CREATE TABLE ${EXTRACTION_RECEIPT} (
+        path TEXT PRIMARY KEY, unresolved_refs_after INTEGER, unresolved_refs_through INTEGER
+      )`);
+      const put = db.prepare(`INSERT INTO ${EXTRACTION_RECEIPT} VALUES (?, ?, ?)`);
+      put.run('insert.ts', 99, 101);
+      put.run('overlay.ts', 199, 204);
+    });
+
+    onOrderDatabase(basePath, overlayPath, 'prior_overlay', db => {
+      const deleted = new Map(first);
+      deleted.set('insert.ts', [dependent(310)]);
+      const plan = bundleCoordinates(db, bundlePatch(first, deleted, ['insert.ts']), sourcePositions(firstPaths), batchSize);
+      expect([...plan.prerequisiteCutRanges()]).toEqual([
+        { firstRawId: 6, lastRawId: 6 }, { firstRawId: 202, lastRawId: 202 }, { firstRawId: 11, lastRawId: 11 },
+      ]);
+      expect(plan.work.cutAllocationSeeks).toBe(1);
+    });
+    onOrderDatabase(basePath, overlayPath, 'prior_overlay', db => {
+      const moved = ['head.ts', 'insert.ts', 'overlay.ts', 'mixed.ts', 'tail.ts'];
+      const plan = bundleCoordinates(db, bundlePatch(first, first, []), sourcePositions(moved), batchSize, new Set(['overlay.ts']));
+      expect([...plan.prerequisiteCutRanges()]).toEqual([
+        { firstRawId: 4, lastRawId: 8 }, { firstRawId: 200, lastRawId: 204 },
+      ]);
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('seeks both phase tails when one phase spans most of the raw order', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-reference-ranks-phase-tail-'));
   const db = createDatabase(':memory:').db;
@@ -312,6 +411,54 @@ test('uses real extraction order for non-BMP paths and a byte-identical Git prom
       expect([3, 30, 2].map(id => coords.coordinate(id).coordinate.rawOrdinal)).toEqual([1, 2, 3]);
       expect(() => coords.coordinate(1)).toThrow();
     });
+
+    const freshRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-reference-ranks-fresh-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: freshRoot });
+      for (const file of next) fs.copyFileSync(path.join(root, file), path.join(freshRoot, file));
+      execFileSync('git', ['add', '--', ...next], { cwd: freshRoot });
+      expect(scanDirectory(freshRoot)).toEqual(next);
+      const fresh = await CodeGraph.init(freshRoot);
+      try {
+        expect(await fresh.indexAll({ captureRawFacts: true })).toMatchObject({ success: true, filesIndexed: 3 });
+      } finally {
+        fresh.close();
+      }
+      db.prepare('ATTACH DATABASE ? AS fresh').run(getDatabasePath(freshRoot));
+      try {
+        const expected = db.prepare('SELECT id AS ordinal, file_path FROM fresh.raw_unresolved_refs ORDER BY id').all();
+        onOrderDatabase(basePath, overlayPath, 'main', reopened => {
+          const coords = openBundleReferenceOrder(reopened, 5000, 'main')!;
+          expect([[untracked, 3], [added, 30], [nonBmp, 2]].map(([file_path, id]) =>
+            ({ file_path, ordinal: coords.coordinate(Number(id)).coordinate.rawOrdinal }))).toEqual(expected);
+        });
+      } finally {
+        db.exec('DETACH DATABASE fresh');
+      }
+    } finally {
+      fs.rmSync(freshRoot, { recursive: true, force: true });
+    }
+
+    git('rm', '-f', '--', added);
+    git('rm', '--cached', '-f', '--', untracked);
+    fs.writeFileSync(path.join(root, bmp), 'export function caller0() { return missing0(); }\n');
+    git('add', '--', bmp);
+    const restoredOrder = scanDirectory(root);
+    expect(restoredOrder).toEqual(before);
+    const restored = new Map(original);
+    restored.set(bmp, [dependent(31)]);
+    const reversal = onOrderDatabase(basePath, overlayPath, 'prior_overlay', stage => {
+      const coords = bundleCoordinates(stage, bundlePatch(edited, restored, [added, bmp]),
+        sourcePositions(restoredOrder), 5000, new Set([untracked]));
+      expect([31, 2, 3].map(id => coords.coordinate(id).coordinate.rawOrdinal)).toEqual([1, 2, 3]);
+      expect(() => coords.coordinate(30)).toThrow();
+      return coords.orderPatch;
+    });
+    publishOrder(basePath, overlayPath, reversal);
+    onOrderDatabase(basePath, overlayPath, 'main', reopened => {
+      const coords = openBundleReferenceOrder(reopened, 5000, 'main')!;
+      expect([31, 2, 3].map(id => coords.coordinate(id).coordinate.rawOrdinal)).toEqual([1, 2, 3]);
+    });
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -328,6 +475,7 @@ test('seeks and updates a fixed closure as prior overlay file runs grow', () => 
     ]);
     sealFixture(basePath, base, batchSize);
     const populations: number[] = [];
+    const forcedScanReads: number[] = [];
     for (const population of [13, 97, 521]) {
       const overlayPath = path.join(root, `overlay-${population}.db`);
       const background = Array.from({ length: population }, (_, i) => `noise-${i}.ts`);
@@ -335,8 +483,8 @@ test('seeks and updates a fixed closure as prior overlay file runs grow', () => 
       background.forEach((file, i) => files.set(file, [dependent(100 + i)]));
       files.set('pivot.ts', [prerequisite(50)]);
       const firstOrder = ['head.ts', ...background, 'pivot.ts', 'tail.ts'];
-      const seed = onOrderDatabase(basePath, overlayPath, 'prior_overlay', stage =>
-        bundleCoordinates(stage, bundlePatch(base, files, ['pivot.ts', ...background]), sourcePositions(firstOrder), batchSize).orderPatch);
+      const seed = onOrderDatabase(basePath, overlayPath, 'main', db =>
+        seedBundleOrder(db, bundlePatch(base, files, ['pivot.ts', ...background]), sourcePositions(firstOrder), batchSize));
       publishOrder(basePath, overlayPath, seed);
       const work = onOrderDatabase(basePath, overlayPath, 'prior_overlay', stage => {
         const predecessor = openBundleReferenceOrder(stage, batchSize, 'prior_overlay')!;
@@ -346,17 +494,25 @@ test('seeks and updates a fixed closure as prior overlay file runs grow', () => 
         });
         const second = new Map(files);
         second.set('pivot.ts', [dependent(51), prerequisite(52)]);
-        const coords = bundleCoordinates(stage, bundlePatch(files, second, ['pivot.ts']), sourcePositions(firstOrder), batchSize);
-        expect(coords.coordinate(52).coordinate).toEqual({
-          rawOrdinal: population + 3, phaseOrdinal: 0, phaseTotal: 1, batch: 0,
+        const observe = (forceScan: boolean) => observeOrderReads(stage, forceScan, () => {
+          const coords = bundleCoordinates(stage, bundlePatch(files, second, ['pivot.ts']), sourcePositions(firstOrder), batchSize);
+          expect(coords.coordinate(52).coordinate).toEqual({
+            rawOrdinal: population + 3, phaseOrdinal: 0, phaseTotal: 1, batch: 0,
+          });
+          expect(coords.coordinate(4).coordinate).toEqual({
+            rawOrdinal: population + 4, phaseOrdinal: population + 2, phaseTotal: population + 3,
+            batch: 1 + Math.floor((population + 2) / batchSize),
+          });
+          expect(coords.coordinate(100 + population - 1).coordinate.rawOrdinal).toBe(population + 1);
+          expect(() => coords.coordinate(50)).toThrow();
+          return coords;
         });
-        expect(coords.coordinate(4).coordinate).toEqual({
-          rawOrdinal: population + 4, phaseOrdinal: population + 2, phaseTotal: population + 3,
-          batch: 1 + Math.floor((population + 2) / batchSize),
-        });
-        expect(coords.coordinate(100 + population - 1).coordinate.rawOrdinal).toBe(population + 1);
-        expect(() => coords.coordinate(50)).toThrow();
-        return { second, patch: coords.orderPatch, read: coords.work.indexRowsRead, written: coords.work.indexRowsWritten };
+        const forced = observe(true);
+        const bounded = observe(false);
+        expect(forced.rows - bounded.rows).toBe(population + 1);
+        expect(bounded.rows).toBe(bounded.result.work.indexRowsRead);
+        forcedScanReads.push(forced.rows);
+        return { second, patch: bounded.result.orderPatch, read: bounded.rows, written: bounded.result.work.indexRowsWritten };
       });
       expect(work.read).toBeGreaterThan(0);
       expect(work.read).toBeLessThanOrEqual(100);
@@ -383,6 +539,52 @@ test('seeks and updates a fixed closure as prior overlay file runs grow', () => 
       });
     }
     expect(populations).toEqual([16, 100, 524]);
+    expect(forcedScanReads[0]).toBeLessThan(forcedScanReads[1]!);
+    expect(forcedScanReads[1]).toBeLessThan(forcedScanReads[2]!);
+    expect(forcedScanReads[2]).toBeGreaterThan(100);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('requires a new receipt for a legacy overlay and checks the touched rows at publication', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-reference-rank-receipt-'));
+  try {
+    const basePath = path.join(root, 'base.db');
+    const overlayPath = path.join(root, 'overlay.db');
+    const base: Files = new Map([['base.ts', [dependent(1)]]]);
+    sealFixture(basePath, base, 3);
+    const seed: Files = new Map([...base, ['overlay.ts', [dependent(10)]]]);
+    const paths = sourcePositions([...seed.keys()]);
+    onOrderDatabase(basePath, overlayPath, 'main', db => {
+      db.exec(`CREATE TABLE overlay_reference_file_counts (path TEXT PRIMARY KEY, raw INTEGER, prerequisite INTEGER);
+        INSERT INTO overlay_reference_file_counts VALUES ('overlay.ts', 1, 0)`);
+    });
+    onOrderDatabase(basePath, overlayPath, 'prior_overlay', db => {
+      expect(() => bundleCoordinates(db, bundlePatch(seed, seed, []), paths, 3))
+        .toThrow('missing-predecessor-bundle-reference-order');
+    });
+    onOrderDatabase(basePath, overlayPath, 'main', db => {
+      const aliased = new Map(seed);
+      aliased.set('overlay.ts', [dependent(1)]);
+      expect(() => seedBundleOrder(db, bundlePatch(base, aliased, ['overlay.ts']), paths, 3))
+        .toThrow('invalid-inserted-bundle-reference');
+      const initial = seedBundleOrder(db, bundlePatch(base, seed, ['overlay.ts']), paths, 3);
+      db.transaction(() => publishBundleOrder(db, initial))();
+    });
+    const edited = new Map(seed);
+    edited.set('overlay.ts', [dependent(11), prerequisite(12)]);
+    const patch = onOrderDatabase(basePath, overlayPath, 'prior_overlay', db =>
+      bundleCoordinates(db, bundlePatch(seed, edited, ['overlay.ts']), paths, 3).orderPatch);
+    onOrderDatabase(basePath, overlayPath, 'main', db => {
+      db.prepare('UPDATE overlay_reference_order_occurrences SET phaseOffset = ? WHERE id = ?').run(1, 10);
+      expect(() => db.transaction(() => publishBundleOrder(db, patch))()).toThrow('changed-bundle-order-row');
+      expect(db.prepare('SELECT raw FROM overlay_reference_order_files WHERE path = ?').get('overlay.ts')?.raw).toBe(1);
+      db.prepare('UPDATE overlay_reference_order_occurrences SET phaseOffset = ? WHERE id = ?').run(0, 10);
+      db.transaction(() => publishBundleOrder(db, patch))();
+      expect(openBundleReferenceOrder(db, 3, 'main')!.coordinate(12).coordinate)
+        .toEqual({ rawOrdinal: 3, phaseOrdinal: 0, phaseTotal: 1, batch: 0 });
+    });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

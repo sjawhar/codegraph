@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { CallSiteRow, ParameterFlowQueries } from '../db/parameter-flow-queries';
 import type { QueryBuilder } from '../db/queries';
 import { referenceNameTail } from '../db/reference-tail';
@@ -6,16 +7,21 @@ import { detectLanguage } from '../extraction/grammars';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { createYielder } from '../resolution/cooperative-yield';
 import {
-  evaluateParameterFlowPartition, type FlowLookupObserver, type FlowPartitionQueries, type ParameterFlowPlan,
+  evaluateParameterFlowPartition, type FlowLookupObserver, type FlowPartitionQueries, type ParameterFlowDecision, type ParameterFlowPlan,
 } from '../resolution/parameter-flow';
 import { countRubyFlowWrites, createRubyFlowSources } from '../resolution/ruby-parameter-flow';
-import type { ResolutionContext } from '../resolution/types';
-import type { Node, UnresolvedReference } from '../types';
+import type { ResolutionContext, ResolvedRef } from '../resolution/types';
+import type { Edge, Node, UnresolvedReference } from '../types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
+import type { ReplayEdgeOwner } from './replay-edge-arbitration';
+import { RUBY_FLOW_BOUNDARY as boundary, RUBY_FLOW_OUTPUT_PASS as outputPass,
+  type SharedFlowOutput, type SharedFlowOutputOrder } from './replay-flow-output-order';
+import { requirePatch } from './replay-patch-storage';
 import type { DerivedRead } from './resolution-dependencies';
 import { prepareResolutionEdgeCandidateLookup } from './resolution-producers';
 
-const boundary = 'pre-parameter-flow';
+export { readSharedFlowOutputOrders, type SharedFlowOutput, type SharedFlowOutputOrder } from './replay-flow-output-order';
+
 const flowPass = 'ruby-parameter-flow';
 const writesPass = 'ruby-parameter-flow-writes';
 const inputPass = 'ruby-parameter-flow-input';
@@ -30,16 +36,36 @@ export interface SharedFlowCallInput {
   refName: string;
   targetId: string | null;
   targetName?: string;
+  /** A before row retires one predecessor outcome. An untagged row marks a fully replaced site. */
+  phase?: 'before' | 'after';
+  /** Original candidates of a retired failed occurrence. */
+  failedCandidates?: string | null;
+  /** Positive raw producer key of a single failed occurrence. */
+  producerId?: number;
 }
 
 interface FlowMemberships {
   byLookup(boundary: string, pass: string, kind: string, key: string): Iterable<DerivedRead>;
 }
 
+export type SharedFlowOrdinaryEdgeOwner = Extract<ReplayEdgeOwner, { rawId: number }>;
+const ordinaryPhaseOrder = { prerequisite: 0, dependent: 1, conformance: 2, 'this-member': 3 };
+
+function ordinaryOwner(rawId: unknown, phase: unknown, attempt: unknown): SharedFlowOrdinaryEdgeOwner {
+  requirePatch(typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId > 0 &&
+    typeof phase === 'string' && Object.hasOwn(ordinaryPhaseOrder, phase) &&
+    typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt >= 0, 'invalid-ruby-ordinary-edge-owner');
+  return { rawId, phase: phase as SharedFlowOrdinaryEdgeOwner['phase'], attempt };
+}
+
 export interface SharedParameterFlowScope {
   prior: FlowMemberships;
   changedFiles: readonly string[];
   changedCalls: Iterable<SharedFlowCallInput>;
+  /** Proof for a visible ordinary edge before the flow consumes it. */
+  ordinaryEdgeOwner?(id: number): SharedFlowOrdinaryEdgeOwner;
+  /** Current full raw reference order, addressed by positive producer key. */
+  rawOrdinal?(id: number): number;
 }
 
 interface FlowWork {
@@ -50,10 +76,25 @@ interface FlowWork {
   ordinaryOutcomesRead: number;
 }
 
+export interface SharedParameterFlowApplication {
+  /** Exact IDs as exposed by the before-flow stage views. Apply all withdrawals first. */
+  withdrawEdgeIds: number[];
+  withdrawRefIds: number[];
+  retarget: ResolvedRef[];
+  retargetOrder: SharedFlowOutputOrder[];
+  drop: UnresolvedReference[];
+  dropOrder: SharedFlowOutputOrder[];
+  restore: UnresolvedReference[];
+  restoreEdges: Edge[];
+  restoreEdgeOwners: SharedFlowOrdinaryEdgeOwner[];
+  restoreFailed: Array<{ reference: UnresolvedReference; candidates: string | null; producerId: number }>;
+}
+
 export interface SharedParameterFlowPlan {
   plan: Omit<ParameterFlowPlan, 'drop'> & {
     drop: Array<{ edgeId?: number; reference: UnresolvedReference }>;
   };
+  application: SharedParameterFlowApplication;
   partitions: DerivedPartitionUpdate[];
   work: FlowWork;
 }
@@ -64,8 +105,25 @@ function update(pass: string, partition: string, keys: ReadonlyArray<readonly [s
   })) };
 }
 
+function outputUpdate(callerId: string, outputs: readonly SharedFlowOutput[]): DerivedPartitionUpdate {
+  return update(outputPass, callerId, outputs.map(({ kind, line, column, value, order }) =>
+    ['order', JSON.stringify([kind, line, column, value, order[1]])]));
+}
+
 /** Site identity is independent of the row number and of what kind of row currently holds the call. */
 const siteAddress = (site: SharedFlowCallInput): string => JSON.stringify([site.callerId, site.line, site.column, site.refName]);
+const outcomeAddress = (site: SharedFlowCallInput): string =>
+  JSON.stringify([siteAddress(site), site.targetId, site.targetId === null ? site.failedCandidates ?? null : null]);
+type FlowEdgePayload = NonNullable<CallSiteRow['edgePayload']>;
+type OrdinaryEdge = FlowEdgePayload & { owner: SharedFlowOrdinaryEdgeOwner };
+type OrdinaryCallSite = CallSiteRow & { edgeOwner?: SharedFlowOrdinaryEdgeOwner };
+
+function payloadFingerprint(payload: FlowEdgePayload): string {
+  return createHash('sha256').update(JSON.stringify([payload.metadata, payload.provenance])).digest('hex');
+}
+
+const inputAddress = (site: FlowInputReceipt): string =>
+  JSON.stringify([outcomeAddress(site), site.confidence, site.fingerprint]);
 
 function referenceAt(site: SharedFlowCallInput): UnresolvedReference {
   return {
@@ -76,24 +134,46 @@ function referenceAt(site: SharedFlowCallInput): UnresolvedReference {
 
 interface FlowInputReceipt extends SharedFlowCallInput {
   confidence: number;
+  fingerprint: string | null;
+  failedCandidates: string | null;
+  edgeOwner?: SharedFlowOrdinaryEdgeOwner;
 }
 
-function inputUpdate(site: CallSiteRow, queries: ParameterFlowQueries): DerivedPartitionUpdate {
+function inputUpdate(
+  site: FlowInputReceipt, count: number, producerIds: readonly number[], queries: ParameterFlowQueries,
+): DerivedPartitionUpdate {
   const targetName = site.targetId === null ? undefined : queries.getNodeOutline(site.targetId)?.name;
   const keys: Array<[string, string]> = [['caller', site.callerId], ['name', targetName ?? referenceNameTail(site.refName, 'calls')]];
   if (site.targetId !== null) keys.push(['target', site.targetId]);
-  const partition = JSON.stringify([site.callerId, site.filePath, site.line, site.column, site.refName, site.targetId, site.confidence]);
+  const owner = site.edgeOwner;
+  const fields = [site.callerId, site.filePath, site.line, site.column, site.refName, site.targetId,
+    site.confidence, count, site.fingerprint, site.failedCandidates, producerIds];
+  const partition = JSON.stringify(owner ? [...fields, [owner.rawId, owner.phase, owner.attempt]] : fields);
   return update(inputPass, partition, keys);
 }
 
-function receiptInput(partition: string): FlowInputReceipt {
-  const [callerId, filePath, line, column, refName, targetId, confidence] = JSON.parse(partition) as unknown[];
+interface RetainedFlowInput extends FlowInputReceipt {
+  count: number;
+  producerIds: number[];
+}
+
+function receiptInput(partition: string): RetainedFlowInput {
+  const [callerId, filePath, line, column, refName, targetId, confidence, count, fingerprint, failedCandidates, producerIds, owner] =
+    JSON.parse(partition) as unknown[];
   if (typeof callerId !== 'string' || typeof filePath !== 'string' || typeof line !== 'number' ||
     typeof column !== 'number' || typeof refName !== 'string' || (targetId !== null && typeof targetId !== 'string') ||
-    typeof confidence !== 'number' || !Number.isFinite(confidence)) {
+    typeof confidence !== 'number' || !Number.isFinite(confidence) ||
+    typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 ||
+    (targetId === null ? fingerprint !== null : typeof fingerprint !== 'string') ||
+    (failedCandidates !== null && typeof failedCandidates !== 'string') ||
+    !Array.isArray(producerIds) || !producerIds.every(id => Number.isSafeInteger(id) && id > 0) ||
+    producerIds.length !== (targetId === null ? count : 0) || new Set(producerIds).size !== producerIds.length) {
     throw new Error('Invalid Ruby parameter-flow input receipt');
   }
-  return { callerId, filePath, line, column, refName, targetId, confidence };
+  requirePatch(owner == null || targetId !== null && Array.isArray(owner) && owner.length === 3, 'invalid-ruby-flow-input-owner');
+  const edgeOwner = Array.isArray(owner) ? ordinaryOwner(owner[0], owner[1], owner[2]) : undefined;
+  return { callerId, filePath, line, column, refName, targetId, confidence, count, fingerprint: fingerprint as string | null,
+    failedCandidates, producerIds, edgeOwner };
 }
 
 function receiptWord(partition: string): [file: string, word: string, count: number] {
@@ -104,29 +184,42 @@ function receiptWord(partition: string): [file: string, word: string, count: num
   return [file, word, count];
 }
 
-/** Verify the retained input against an existing admitted edge or prior replacement attempt. */
-function retainedOrdinaryCalls(db: SqliteDatabase): (site: FlowInputReceipt) => void {
+/** Recover the exact original winner, including an overlay winner that lost in the base. */
+function retainedOrdinaryCalls(db: SqliteDatabase): (site: FlowInputReceipt) => OrdinaryEdge {
   const base = prepareResolutionEdgeCandidateLookup(db);
-  const prior = db.prepare(`SELECT 1 FROM prior_overlay.resolution_edge_attempts INDEXED BY resolution_attempts_identity
-    WHERE source = @source AND target = @target AND kind = 'calls'
-      AND ifnull(line, -1) = @line AND ifnull(col, -1) = @column
-      AND json_extract(metadata, '$.refName') = @refName
-      AND coalesce(json_extract(metadata, '$.confidence'), 0) = @confidence
-    LIMIT 1`);
+  const baseAttempt = base && db.prepare(`SELECT count(*) AS ordinal
+    FROM base.resolution_edge_admission INDEXED BY resolution_admission_reference
+    WHERE raw_id = ? AND phase = ? AND batch = ? AND attempt < ?`);
+  const hasPrior = db.prepare(`SELECT 1 FROM pragma_database_list WHERE name = 'prior_overlay'`).get() &&
+    db.prepare(`SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = 'resolution_edge_attempts'`).get();
+  const priorProducer = hasPrior && db.prepare(`SELECT 1 FROM prior_overlay.resolution_reference_producers WHERE raw_id = ?`);
+  const prior = hasPrior && db.prepare(`SELECT source, target, kind, line, col, metadata, provenance
+    FROM prior_overlay.resolution_edge_attempts INDEXED BY resolution_attempts_producer
+    WHERE raw_id = ? AND phase = ? ORDER BY batch, attempt LIMIT 1 OFFSET ?`);
   return site => {
-    if (site.targetId === null) return;
+    const owner = site.edgeOwner;
+    requirePatch(site.targetId !== null, 'failed-ruby-call-has-ordinary-edge');
     const identity = { source: site.callerId, target: site.targetId, kind: 'calls' as const, line: site.line, column: site.column };
-    const overlay = prior.get({
-      source: identity.source, target: identity.target, line: identity.line, column: identity.column,
-      refName: site.refName, confidence: site.confidence,
-    });
-    if (overlay) return;
-    const found = base?.(identity).some(candidate => {
-      if (candidate.outcome !== 'inserted' || candidate.metadata === null) return false;
-      const metadata = JSON.parse(candidate.metadata) as { confidence?: number; refName?: string };
-      return metadata.refName === site.refName && (metadata.confidence ?? 0) === site.confidence;
-    });
-    if (!found) throw new Error('Ruby parameter-flow input receipt has no ordinary edge payload');
+    if (owner && prior && priorProducer && priorProducer.get(owner.rawId)) {
+      const row = prior.get(owner.rawId, owner.phase, owner.attempt);
+      requirePatch(row && row.metadata !== null && row.source === identity.source && row.target === identity.target &&
+        row.kind === identity.kind && row.line === identity.line && (row.col ?? 0) === identity.column &&
+        payloadFingerprint(row as FlowEdgePayload) === site.fingerprint, 'missing-ruby-overlay-ordinary-winner');
+      return { metadata: row.metadata, provenance: row.provenance, owner };
+    }
+    const matches: OrdinaryEdge[] = [];
+    for (const candidate of base?.(identity) ?? []) {
+      if (candidate.rawId === null || candidate.metadata === null) continue;
+      if (owner ? candidate.rawId !== owner.rawId || candidate.phase !== owner.phase : candidate.outcome !== 'inserted') continue;
+      const attempt = baseAttempt!.get(candidate.rawId, candidate.phase, candidate.batch, candidate.attempt).ordinal;
+      if (owner && attempt !== owner.attempt) continue;
+      const payload = { metadata: candidate.metadata, provenance: candidate.provenance };
+      if (payloadFingerprint(payload) === site.fingerprint) {
+        matches.push({ ...payload, owner: ordinaryOwner(candidate.rawId, candidate.phase, attempt) });
+      }
+    }
+    requirePatch(matches.length === 1, 'missing-or-ambiguous-ruby-base-ordinary-winner');
+    return matches[0]!;
   };
 }
 
@@ -138,14 +231,15 @@ class PreFlowCalls {
   private readonly sourceFailures = new Map<string, CallSiteRow[]>();
   private readonly ordinaryEdges = new Map<string, CallSiteRow[]>();
   private readonly ordinaryFailures = new Map<string, CallSiteRow[]>();
-  private readonly liveByCaller = new Map<string, Map<string, CallSiteRow>>();
-  private readonly corrections = new Map<string, Array<{ partition: string; input: FlowInputReceipt }>>();
+  private readonly corrections = new Map<string, Array<{ partition: string; input: RetainedFlowInput }>>();
   private readonly callerOutlines = new Map<string, { filePath: string } | undefined>();
-  private readonly checkedInputs = new Set<string>();
+  private readonly retainedEdges = new Map<string, OrdinaryEdge>();
+  private readonly liveOwners = new Map<number, SharedFlowOrdinaryEdgeOwner>();
   private readonly callers: Callers;
 
-  constructor(private readonly queries: ParameterFlowQueries, private readonly prior: FlowMemberships | undefined,
-    private readonly changedSites: ReadonlySet<string>, private readonly checkOrdinary: ((site: FlowInputReceipt) => void) | undefined,
+  constructor(private readonly queries: ParameterFlowQueries, private readonly scope: SharedParameterFlowScope | undefined,
+    private readonly retained: (input: RetainedFlowInput) => { count: number; producerIds: readonly number[] },
+    private readonly readOrdinary: ((site: FlowInputReceipt) => OrdinaryEdge) | undefined,
     private readonly work: FlowWork) {
     this.callers = { get: id => {
       if (!this.callerOutlines.has(id)) {
@@ -168,25 +262,16 @@ class PreFlowCalls {
     return rows;
   }
 
-  liveSites(caller: string): Map<string, CallSiteRow> {
-    let sites = this.liveByCaller.get(caller);
-    if (sites) return sites;
-    sites = new Map();
-    for (const row of [...this.edgesFrom(caller), ...this.failedFrom(caller)]) {
-      const address = siteAddress(row);
-      if (sites.has(address)) throw new Error('Ruby parameter flow has multiple live rows for one call site');
-      sites.set(address, row);
-    }
-    this.liveByCaller.set(caller, sites);
-    return sites;
+  liveSites(caller: string): CallSiteRow[] {
+    return [...this.edgesFrom(caller), ...this.failedFrom(caller)];
   }
 
-  priorInputs(kind: string, key: string): Array<{ partition: string; input: FlowInputReceipt }> {
+  priorInputs(kind: string, key: string): Array<{ partition: string; input: RetainedFlowInput }> {
     const address = JSON.stringify([kind, key]);
     let found = this.corrections.get(address);
     if (found) return found;
     found = [];
-    for (const { partition } of this.prior?.byLookup(boundary, inputPass, kind, key) ?? []) {
+    for (const { partition } of this.scope?.prior.byLookup(boundary, inputPass, kind, key) ?? []) {
       this.work.postingRows++;
       found.push({ partition, input: receiptInput(partition) });
     }
@@ -194,24 +279,39 @@ class PreFlowCalls {
     return found;
   }
 
-  private corrected(kind: string, key: string, failed: boolean): CallSiteRow[] {
-    const rows: CallSiteRow[] = [];
+  ordinaryEdge(input: FlowInputReceipt): OrdinaryEdge {
+    const address = inputAddress(input);
+    let edge = this.retainedEdges.get(address);
+    if (!edge) {
+      requirePatch(input.targetId !== null && this.queries.getNodeOutline(input.targetId), 'missing-ruby-ordinary-target');
+      edge = this.readOrdinary!(input);
+      this.work.ordinaryOutcomesRead++;
+      this.retainedEdges.set(address, edge);
+    }
+    return edge;
+  }
+
+  owner(site: OrdinaryCallSite): SharedFlowOrdinaryEdgeOwner | undefined {
+    const id = site.edgeId;
+    if (site.edgeOwner || id === undefined || !this.scope?.ordinaryEdgeOwner) return site.edgeOwner;
+    let owner = this.liveOwners.get(id);
+    if (!owner) {
+      owner = this.scope.ordinaryEdgeOwner(id);
+      this.liveOwners.set(id, owner);
+    }
+    return owner;
+  }
+
+  private corrected(kind: string, key: string, failed: boolean): OrdinaryCallSite[] {
+    const rows: OrdinaryCallSite[] = [];
     for (const { input } of this.priorInputs(kind, key)) {
       if ((input.targetId === null) !== failed) continue;
-      const address = siteAddress(input);
-      if (this.changedSites.has(address)) continue;
-      if (!this.callers.get(input.callerId)) continue;
-      const live = this.liveSites(input.callerId).get(address);
-      if (live && !live.viaFlow) continue;
-      if (input.targetId !== null && !this.checkedInputs.has(address)) {
-        if (!this.queries.getNodeOutline(input.targetId)) {
-          throw new Error('Ruby parameter-flow ordinary target vanished without a changed call outcome');
-        }
-        this.checkOrdinary!(input);
-        this.work.ordinaryOutcomesRead++;
-        this.checkedInputs.add(address);
-      }
-      rows.push({ ...input, viaFlow: false });
+      const { count, producerIds } = this.retained(input);
+      if (!count || !this.callers.get(input.callerId)) continue;
+      const ordinary = input.targetId === null ? undefined : this.ordinaryEdge(input);
+      for (let i = 0; i < count; i++) rows.push({
+        ...input, edgePayload: ordinary, edgeOwner: ordinary?.owner, ordinaryProducerId: producerIds[i], viaFlow: false,
+      });
     }
     return rows;
   }
@@ -224,6 +324,21 @@ class PreFlowCalls {
     if (!rows) {
       const live = 'source' in of ? this.edgesFrom(of.source) : this.queries.getCallEdges(of, this.callers);
       rows = [...live.filter(row => !row.viaFlow), ...this.corrected(kind, key, false)];
+      const rawOrdinal = this.scope?.rawOrdinal;
+      if ('source' in of && rawOrdinal && rows.length > 1) {
+        // The full source index visits ordinary winners in edge insertion order.
+        // Stage row IDs can reflect replay time instead of producer order.
+        const ranked = rows.map(row => {
+          if (row.confidence >= 0.85) return { row, phase: Infinity, rank: 0, attempt: 0 };
+          const owner = this.owner(row);
+          requirePatch(owner, 'missing-ruby-ordinary-source-order');
+          return { row, phase: ordinaryPhaseOrder[owner.phase], rank: rawOrdinal(owner.rawId), attempt: owner.attempt };
+        });
+        ranked.sort((a, b) => a.phase - b.phase || a.rank - b.rank || a.attempt - b.attempt);
+        rows = ranked.map(({ row }) => row);
+      } else if ('source' in of && !this.scope) {
+        rows.sort((a, b) => a.edgeId! - b.edgeId!);
+      }
       this.ordinaryEdges.set(address, rows);
     }
     return rows;
@@ -236,6 +351,16 @@ class PreFlowCalls {
     if (!rows) {
       const live = 'callerId' in of ? this.failedFrom(of.callerId) : this.queries.getFailedCallSites(language, of);
       rows = [...live.filter(row => !row.viaFlow), ...this.corrected(kind, key, true)];
+      const rawOrdinal = this.scope?.rawOrdinal;
+      if ('callerId' in of && rawOrdinal && rows.length > 1) {
+        const ranked = rows.map(row => ({
+          row, rank: rawOrdinal(row.ordinaryProducerId ?? Math.abs(row.rowId!)),
+        }));
+        ranked.sort((a, b) => a.rank - b.rank);
+        rows = ranked.map(({ row }) => row);
+      } else if ('callerId' in of && !this.scope) {
+        rows.sort((a, b) => a.rowId! - b.rowId!);
+      }
       this.ordinaryFailures.set(address, rows);
     }
     return rows;
@@ -316,6 +441,91 @@ function observedQueries(queries: ParameterFlowQueries, calls: PreFlowCalls, obs
   };
 }
 
+/** Edge insertion arbitrates at caller, target and location. Failed rows retain occurrence multiplicity. */
+function settleFlowOutputs(
+  callerId: string, live: readonly CallSiteRow[], decisions: readonly ParameterFlowDecision[], ordinaryRestoreStart: number,
+  application: SharedParameterFlowApplication, plan: SharedParameterFlowPlan['plan'], scoped: boolean,
+): SharedFlowOutput[] {
+  const edgeKey = (site: CallSiteRow, target: string) => JSON.stringify([site.callerId, site.line, site.column, target]);
+  const wantedEdges = new Map<string, { decision: Extract<ParameterFlowDecision, { kind: 'retarget' }>; output: SharedFlowOutput }>();
+  const failures: Array<{ key: string; reference: UnresolvedReference; output: SharedFlowOutput }> = [];
+  const wantedFailures = new Map<string, number>();
+  const retargetedInputs = new Set<string>();
+  const droppedInputs = new Set<string>();
+  for (const [index, decision] of decisions.entries()) {
+    const { site } = decision;
+    const { edgeId, rowId, line, column } = site;
+    const order: SharedFlowOutputOrder = [callerId, index];
+    if (edgeId !== undefined) application.withdrawEdgeIds.push(edgeId);
+    if (rowId !== undefined) application.withdrawRefIds.push(rowId);
+    if (decision.kind === 'retarget') {
+      if (site.targetId !== null) retargetedInputs.add(edgeKey(site, site.targetId));
+      const value = decision.resolved.targetNodeId;
+      const key = edgeKey(site, value);
+      if (!wantedEdges.has(key)) wantedEdges.set(key, { decision, output: { kind: 'edge', line, column, value, order } });
+      if (!scoped) plan.retarget.push({ resolved: decision.resolved, edgeId, rowId });
+    } else {
+      if (site.targetId !== null) droppedInputs.add(edgeKey(site, site.targetId));
+      const key = siteAddress(site);
+      const reference = referenceAt(site);
+      failures.push({ key, reference, output: { kind: 'failure', line, column, value: site.refName, order } });
+      wantedFailures.set(key, (wantedFailures.get(key) ?? 0) + 1);
+      if (!scoped) plan.drop.push({ edgeId, reference });
+    }
+  }
+  for (const row of live) {
+    if (!row.viaFlow && row.edgeId !== undefined && row.targetId !== null) {
+      const key = edgeKey(row, row.targetId);
+      if (!retargetedInputs.has(key)) wantedEdges.delete(key);
+    }
+  }
+  // The full pass inserts retargets before it removes dropped ordinary edges.
+  for (const key of droppedInputs) if (!retargetedInputs.has(key)) wantedEdges.delete(key);
+  for (let i = ordinaryRestoreStart; i < application.restoreEdges.length; i++) {
+    const edge = application.restoreEdges[i]!;
+    wantedEdges.delete(JSON.stringify([edge.source, edge.line, edge.column, edge.target]));
+  }
+  const outputs = [...wantedEdges.values()].map(({ output }) => output).concat(failures.map(({ output }) => output));
+  const retainedFailures = new Map<string, number>();
+  for (const row of live) {
+    if (!row.viaFlow) continue;
+    if (row.edgeId === undefined || row.targetId === null) continue;
+    const key = edgeKey(row, row.targetId);
+    const wanted = wantedEdges.get(key)?.decision;
+    if (wanted && row.refName === wanted.site.refName && row.confidence === wanted.resolved.confidence &&
+      row.flowParameter === wanted.resolved.metadata?.parameterFlow) wantedEdges.delete(key);
+    else application.withdrawEdgeIds.push(row.edgeId);
+  }
+  // Keep the earliest occurrences for each identical failure. New occurrences of a key append to its prefix.
+  const marked = live.filter(row => row.viaFlow && row.rowId !== undefined)
+    .sort((a, b) => Number(a.rowId! > 0) - Number(b.rowId! > 0) || Math.abs(a.rowId!) - Math.abs(b.rowId!));
+  for (const row of marked) {
+    const key = siteAddress(row);
+    const count = retainedFailures.get(key) ?? 0;
+    if (count < (wantedFailures.get(key) ?? 0)) retainedFailures.set(key, count + 1);
+    else application.withdrawRefIds.push(row.rowId!);
+  }
+  for (const { decision: { site, resolved }, output } of wantedEdges.values()) {
+    application.retarget.push(resolved);
+    application.retargetOrder.push(output.order);
+    if (scoped) plan.retarget.push({ resolved });
+    if (site.targetId === null) plan.stats.added++;
+    else plan.stats.moved++;
+  }
+  for (const { key, reference, output } of failures) {
+    const retained = retainedFailures.get(key) ?? 0;
+    if (retained > 0) {
+      retainedFailures.set(key, retained - 1);
+      continue;
+    }
+    application.drop.push(reference);
+    application.dropOrder.push(output.order);
+    if (scoped) plan.drop.push({ reference });
+    plan.stats.dropped++;
+  }
+  return outputs;
+}
+
 /** Base sealing and scoped replay evaluate methods against the same ordinary graph boundary. */
 export async function planSharedParameterFlows(
   queries: QueryBuilder, context: ResolutionContext, db: SqliteDatabase, scope?: SharedParameterFlowScope,
@@ -327,7 +537,9 @@ export async function planSharedParameterFlows(
   const partitions: DerivedPartitionUpdate[] = [];
   const selected = new Set<string>();
   const invalidated = new Set<string>();
-  const changedSites = new Set<string>();
+  const replacedSites = new Set<string>();
+  const retiredOutcomes = new Map<string, number>();
+  const retiredFailedIds = new Set<number>();
   const countDeltas = new Map<string, number>();
   const counts = new Map<string, number>();
   const maybeYield = createYielder();
@@ -384,7 +596,14 @@ export async function planSharedParameterFlows(
   for (const [name, delta] of countDeltas) if (delta) invalidate('write-count', name);
   for (const call of scope?.changedCalls ?? []) {
     if (detectLanguage(call.filePath) !== language) continue;
-    changedSites.add(siteAddress(call));
+    if (call.phase === 'before' && call.targetId === null && call.producerId !== undefined) {
+      retiredFailedIds.add(call.producerId);
+    } else if (call.phase === 'before') {
+      const outcome = outcomeAddress(call);
+      retiredOutcomes.set(outcome, (retiredOutcomes.get(outcome) ?? 0) + 1);
+    } else if (call.phase === undefined) {
+      replacedSites.add(siteAddress(call));
+    }
     invalidate('outgoing', call.callerId);
     invalidate('call-name', referenceNameTail(call.refName, 'calls'));
     if (call.targetId !== null) {
@@ -398,12 +617,23 @@ export async function planSharedParameterFlows(
   if (!scope && files.length !== 0) {
     for (const method of flow.getReachedMethods(language)) if (method.kind === 'method') selected.add(method.id);
   }
-  let checkOrdinary: ((site: FlowInputReceipt) => void) | undefined;
-  const calls = new PreFlowCalls(flow, prior, changedSites,
-    scope ? site => (checkOrdinary ??= retainedOrdinaryCalls(db))(site) : undefined, work);
+  const retained = (input: RetainedFlowInput): { count: number; producerIds: readonly number[] } => {
+    if (changed.has(input.filePath) || replacedSites.has(siteAddress(input))) return { count: 0, producerIds: [] };
+    const retired = retiredOutcomes.get(outcomeAddress(input)) ?? 0;
+    if (input.targetId !== null) return { count: Math.max(0, input.count - retired), producerIds: [] };
+    const producerIds = input.producerIds.filter(id => !retiredFailedIds.has(id)).slice(retired);
+    return { count: producerIds.length, producerIds };
+  };
+  let readOrdinary: ((site: FlowInputReceipt) => OrdinaryEdge) | undefined;
+  const calls = new PreFlowCalls(flow, scope, retained,
+    scope ? site => (readOrdinary ??= retainedOrdinaryCalls(db))(site) : undefined, work);
   const stats = { typed: 0, calls: 0, moved: 0, added: 0, confirmed: 0, noMethod: 0, dropped: 0, restored: 0,
     abstained: {} as Record<string, number>, ...(scope ? { looked: selected.size } : {}) };
   const plan: SharedParameterFlowPlan['plan'] = { retarget: [], drop: [], restore: [], stats, language, record: '' };
+  const application: SharedParameterFlowApplication = {
+    withdrawEdgeIds: [], withdrawRefIds: [], retarget: [], retargetOrder: [], drop: [], dropOrder: [],
+    restore: [], restoreEdges: [], restoreEdgeOwners: [], restoreFailed: [],
+  };
   for (const partition of [...selected].sort()) {
     work.partitionsEvaluated++;
     const reads = new Map<string, DerivedRead>();
@@ -432,42 +662,60 @@ export async function planSharedParameterFlows(
     const previousInputs = calls.priorInputs('caller', partition);
     if (!previousInputs.length && !decisions.length) continue;
     const previous = new Set(previousInputs.map(input => input.partition));
-    const previousSites = new Set(previousInputs.map(({ input }) => siteAddress(input)));
-    const live = new Map(calls.liveSites(partition));
-    for (const decision of decisions) {
-      const address = siteAddress(decision.site);
-      const visible = live.get(address);
-      if (!visible && !previousSites.has(address)) {
-        throw new Error('Ruby parameter-flow input has no live call site or earlier input receipt');
+    const transformed = new Map<string, { site: FlowInputReceipt; count: number; retained: number; producerIds: number[] }>();
+    for (const { site } of decisions) {
+      const evidence = { ...site,
+        fingerprint: site.edgePayload ? payloadFingerprint(site.edgePayload) : null,
+        failedCandidates: site.failedCandidates ?? null,
+        edgeOwner: site.targetId === null ? undefined : calls.owner(site),
+      };
+      const address = inputAddress(evidence);
+      let input = transformed.get(address);
+      if (!input) transformed.set(address, (input = { site: evidence, count: 0, retained: 0, producerIds: [] }));
+      if (site.targetId === null) {
+        const producerId = site.ordinaryProducerId ?? Math.abs(site.rowId ?? 0);
+        if (!Number.isSafeInteger(producerId) || producerId === 0) throw new Error('Ruby flow lost an ordinary failed producer key');
+        input.producerIds.push(producerId);
       }
-      live.delete(address);
-      const receipt = inputUpdate(decision.site, flow);
+      input.count++;
+      if (site.edgeId === undefined && site.rowId === undefined) input.retained++;
+    }
+    for (const { site, count, producerIds } of transformed.values()) {
+      const receipt = inputUpdate(site, count, producerIds.sort((a, b) => a - b), flow);
       if (!previous.delete(receipt.partition)) partitions.push(receipt);
-      if (decision.kind === 'drop') {
-        if (!visible?.viaFlow || visible.edgeId !== undefined) {
-          stats.dropped++;
-          plan.drop.push({ edgeId: visible?.edgeId, reference: referenceAt(decision.site) });
-        }
-      } else if (!visible?.viaFlow || visible.targetId !== decision.resolved.targetNodeId) {
-        if (decision.site.targetId === null) stats.added++;
-        else stats.moved++;
-        plan.retarget.push({ resolved: decision.resolved, edgeId: visible?.edgeId, rowId: visible?.rowId });
-      }
     }
+    const ordinaryRestoreStart = application.restoreEdges.length;
     for (const { partition: inputPartition, input } of previousInputs) {
-      if (!previous.has(inputPartition)) continue;
-      partitions.push(update(inputPass, inputPartition, []));
-      const address = siteAddress(input);
-      if (caller && !live.has(address) && !changedSites.has(address)) {
-        stats.restored++;
-        plan.restore.push({ reference: referenceAt(input) });
+      if (previous.has(inputPartition)) partitions.push(update(inputPass, inputPartition, []));
+      if (!caller) continue;
+      const next = transformed.get(inputAddress(input));
+      const remaining = retained(input);
+      const nextIds = new Set(next?.producerIds);
+      const restoredIds = remaining.producerIds.filter(id => !nextIds.has(id));
+      const restored = input.targetId === null ? restoredIds.length : remaining.count - (next?.retained ?? 0);
+      if (restored <= 0) continue;
+      const reference = referenceAt(input);
+      if (input.targetId !== null) {
+        const payload = calls.ordinaryEdge(input);
+        application.restoreEdges.push({
+          source: input.callerId, target: input.targetId, kind: 'calls', line: input.line, column: input.column,
+          metadata: JSON.parse(payload.metadata) as Edge['metadata'], provenance: payload.provenance ?? undefined,
+        });
+        application.restoreEdgeOwners.push(payload.owner);
+      }
+      for (let i = 0; i < restored; i++) {
+        plan.stats.restored++;
+        plan.restore.push({ reference });
+        application.restore.push(reference);
+        if (input.targetId === null) application.restoreFailed.push({
+          reference, candidates: input.failedCandidates, producerId: restoredIds[i]!,
+        });
       }
     }
-    for (const site of live.values()) {
-      if (!site.viaFlow) continue;
-      stats.restored++;
-      plan.restore.push({ edgeId: site.edgeId, rowId: site.rowId, reference: referenceAt(site) });
-    }
+    const outputs = settleFlowOutputs(partition, calls.liveSites(partition), decisions, ordinaryRestoreStart, application, plan, scope !== undefined);
+    if (scope || outputs.length) partitions.push(outputUpdate(partition, outputs));
   }
-  return { plan, partitions, work };
+  application.withdrawEdgeIds = [...new Set(application.withdrawEdgeIds)];
+  application.withdrawRefIds = [...new Set(application.withdrawRefIds)];
+  return { plan, application, partitions, work };
 }

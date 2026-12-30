@@ -1,21 +1,31 @@
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { expect, test } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
-import { seekChangedReferenceDependencies, type LookupAddress } from '../src/shared/replay-dependency-selection';
+import { createInputReader, type InputWitness } from '../src/resolution/input-reader';
+import {
+  classifyInheritedInputChanges, INPUT_OPERATION_POSTING_KIND, seekChangedReferenceDependencies,
+  type LookupAddress, type UnprovedInputOperation,
+} from '../src/shared/replay-dependency-selection';
 import { EXTRACTION_RECEIPT } from '../src/shared/replay-extraction';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
+import { inputOperationKey } from '../src/shared/witnesses';
 
 type Declaration = readonly [id: string, name: string, line: number, signature?: string];
 type FileRows = Record<string, readonly Declaration[]>;
 
 function select({
-  before, after, reads, rawAfter, inputPaths = Object.keys(after),
+  before, after, reads, rawAfter, inputPaths = Object.keys(after), changedInputOperations, onUnprovedInputOperation,
+  unownedInputOperation,
 }: {
   before: FileRows;
   after: Record<string, readonly Declaration[] | null>;
   reads: readonly LookupAddress[];
   rawAfter?: FileRows;
   inputPaths?: string[];
+  changedInputOperations?: readonly string[];
+  onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
+  unownedInputOperation?: string;
 }) {
   const { db } = createDatabase(':memory:');
   try {
@@ -48,13 +58,13 @@ function select({
       CREATE TEMP VIEW files AS SELECT path FROM main.files UNION ALL
         SELECT f.path FROM base.files f WHERE NOT EXISTS (SELECT 1 FROM main.mask_path p WHERE p.path = f.path);`);
     for (const [schema, graph, raw] of [['base', before, undefined], ['main', after, rawAfter]] as const) {
-      const addNode = db.prepare(`INSERT INTO ${schema}.nodes
-        (id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column, end_column,
-         signature, is_exported, updated_at) VALUES (?, 'function', ?, ?, ?, 'typescript', ?, ?, 0, 1, ?, 1, 0)`);
-      const addRaw = db.prepare(`INSERT INTO ${schema}.raw_nodes
-        (raw_order, id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column,
-         end_column, signature, is_exported, updated_at)
-        VALUES (?, ?, 'function', ?, ?, ?, 'typescript', ?, ?, 0, 1, ?, 1, 0)`);
+      // The fixture's CREATE TABLE AS SELECT copies have no column defaults.
+      // Write the same explicit flags that QueryBuilder stores on every node.
+      const fields = `id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column,
+        end_column, signature, is_exported, is_async, is_static, is_abstract, updated_at`;
+      const values = `?, 'function', ?, ?, ?, 'typescript', ?, ?, 0, 1, ?, 1, 0, 0, 0, 0`;
+      const addNode = db.prepare(`INSERT INTO ${schema}.nodes (${fields}) VALUES (${values})`);
+      const addRaw = db.prepare(`INSERT INTO ${schema}.raw_nodes (raw_order, ${fields}) VALUES (?, ${values})`);
       let order = 0;
       for (const [file, nodes] of Object.entries(graph)) {
         if (schema === 'main') db.prepare('INSERT INTO main.mask_path VALUES (?)').run(file);
@@ -80,11 +90,16 @@ function select({
       capture.read(kind, key, true);
       capture.end(true);
     }
+    if (unownedInputOperation !== undefined) {
+      db.prepare('INSERT INTO main.resolution_dependency_posting VALUES (?, ?, 0, 0)')
+        .run(INPUT_OPERATION_POSTING_KIND, unownedInputOperation);
+    }
     capture.seal();
     db.exec(`CREATE TABLE base.resolution_dependency_posting AS SELECT * FROM main.resolution_dependency_posting;
       CREATE TABLE base.resolution_dependency_seal AS SELECT * FROM main.resolution_dependency_seal;`);
     return seekChangedReferenceDependencies(db, Object.keys(after), false, {
-      inputPaths, bundles: { changes: [], inserted: [], withdrawn: new Set(), highWaterMark: reads.length },
+      inputPaths, changedInputOperations, onUnprovedInputOperation,
+      bundles: { changes: [], inserted: [], withdrawn: new Set(), highWaterMark: reads.length },
     });
   } finally {
     db.close();
@@ -108,6 +123,59 @@ test('suppresses readers of unchanged staged answers after extraction facts chan
   expect(result?.producers).toEqual([10, 11]);
   expect(result?.changedNodes).toEqual(new Set(['decl']));
   expect(result?.candidateRows).toBeGreaterThan(0);
+});
+
+test('selects the complete inherited operation and retains its sibling operations', () => {
+  const root = fileURLToPath(new URL('../src/db/', import.meta.url));
+  const before = fileURLToPath(new URL('../src/shared/', import.meta.url));
+  const inherited: InputWitness[] = [];
+  const previous = createInputReader(before, witness => inherited.push(witness));
+  const current = createInputReader(root, witness => inherited.push(witness));
+  expect(previous.kind('schema.sql')).toBe('absent');
+  expect(current.kind('schema.sql')).toBe('file');
+  expect(current.kind('schema.sql', { profile: 'detection' })).toBe('file');
+  expect(current.readText('schema.sql', { maxBytes: 1 })).toBeNull();
+  const keys = inherited.map(witness => inputOperationKey(witness.op));
+  const result = classifyInheritedInputChanges(root, inherited);
+  expect(result.changedOperations).toEqual([keys[0]]);
+  expect(result.changedDetectionOperations).toEqual([]);
+  expect(result.unchanged).toEqual(inherited.slice(2));
+  const selection = select({
+    before: {}, after: {}, changedInputOperations: result.changedOperations,
+    reads: [
+      [INPUT_OPERATION_POSTING_KIND, keys[2]!], [INPUT_OPERATION_POSTING_KIND, keys[0]!],
+      [INPUT_OPERATION_POSTING_KIND, keys[3]!], ['scope', 'project'],
+    ],
+  });
+  expect(selection?.producers).toEqual([2]);
+  expect(selection?.changedLookups).toEqual([[INPUT_OPERATION_POSTING_KIND, keys[0]]]);
+  expect(selection?.basePostings).toBe(1);
+});
+
+test('reports changed detection operations separately from ordinary readers', () => {
+  const root = fileURLToPath(new URL('../src/db/', import.meta.url));
+  const before = fileURLToPath(new URL('../src/shared/', import.meta.url));
+  const inherited: InputWitness[] = [];
+  expect(createInputReader(before, witness => inherited.push(witness))
+    .kind('schema.sql', { profile: 'detection' })).toBe('absent');
+  expect(classifyInheritedInputChanges(root, inherited)).toEqual({
+    changedDetectionOperations: [inputOperationKey(inherited[0]!.op)], changedOperations: [], unchanged: [],
+  });
+});
+
+test.each([
+  { unowned: false, reason: 'missing-input-operation-reader' },
+  { unowned: true, reason: 'unowned-input-operation-reader' },
+])('refuses changed operations with $reason', ({ unowned, reason }) => {
+  const operation = inputOperationKey({ op: 'kind', path: 'not-indexed.ts', profile: 'resolver' });
+  const failures: [UnprovedInputOperation, string][] = [];
+  expect(select({
+    before: {}, after: {}, changedInputOperations: [operation, operation],
+    reads: unowned ? [[INPUT_OPERATION_POSTING_KIND, operation]] : [],
+    unownedInputOperation: unowned ? operation : undefined,
+    onUnprovedInputOperation: (failure, key) => failures.push([failure, key]),
+  })).toBeUndefined();
+  expect(failures).toEqual([[reason, operation]]);
 });
 
 test('selects the reader of a third-file miss that gains a candidate', () => {

@@ -58,13 +58,34 @@ interface ClassTable {
   source: Node[];
   /** Lower-cased class name → the models and libraries of that name. */
   loadable: Map<string, Node[]>;
-  /** The lower-cased URI a controller answers at, with no leading slash → its classes, one per app. */
-  controllers: Map<string, Node[]>;
   /** File → property → the class a load in that file gave that name to. */
   aliases: Map<string, Map<string, string>>;
 }
 
 const tables = new WeakMap<ResolutionContext, ClassTable>();
+const controllerFiles = new WeakMap<ResolutionContext, Map<string, string[]>>();
+
+export function clearCodeIgniterControllerFiles(context: ResolutionContext): void {
+  controllerFiles.delete(context);
+}
+
+function filesByController(context: ResolutionContext): ReadonlyMap<string, readonly string[]> {
+  const cached = controllerFiles.get(context);
+  if (cached) {
+    context.observeDependency?.('source-order', '');
+    return cached;
+  }
+  const ordered = new Map<string, string[]>();
+  for (const file of context.getAllFiles()) {
+    const url = controllerUrl(file)?.slice(1);
+    if (url === undefined) continue;
+    const files = ordered.get(url);
+    if (files) files.push(file);
+    else ordered.set(url, [file]);
+  }
+  controllerFiles.set(context, ordered);
+  return ordered;
+}
 
 function add(map: Map<string, Node[]>, key: string, node: Node): void {
   const list = map.get(key);
@@ -76,12 +97,10 @@ function classTable(context: ResolutionContext): ClassTable {
   const all = context.getNodesByKind('class');
   const cached = tables.get(context);
   if (cached && cached.source === all) return cached;
-  const table: ClassTable = { source: all, loadable: new Map(), controllers: new Map(), aliases: new Map() };
+  const table: ClassTable = { source: all, loadable: new Map(), aliases: new Map() };
   for (const node of all) {
     if (node.language !== 'php') continue;
-    const url = controllerUrl(node.filePath);
-    if (url !== null) add(table.controllers, url.slice(1), node);
-    else if (LOADABLE_FILE.test(node.filePath)) add(table.loadable, node.name.toLowerCase(), node);
+    if (controllerUrl(node.filePath) === null && LOADABLE_FILE.test(node.filePath)) add(table.loadable, node.name.toLowerCase(), node);
   }
   tables.set(context, table);
   return table;
@@ -217,16 +236,26 @@ function handlerIn(cls: Node, segments: readonly string[], at: number, context: 
   return (segment.includes('$') ? null : methodOf(cls, segment, context)) ?? cls;
 }
 
+export function isCodeIgniterRouteReference(name: string): boolean {
+  return name.startsWith(ROUTE_REF);
+}
+
 /** What `controller/method/$1` serves: the first run of segments that names a controller, then the method after it. */
 function routeHandler(root: string, uri: string, context: ResolutionContext): Node | null {
-  const { controllers } = classTable(context);
+  const controllers = filesByController(context);
   const segments = uri.split('/').filter(Boolean);
   const lower = segments.map((segment) => segment.toLowerCase());
   for (let i = lower.length; i > 0; i--) {
-    const classes = controllers.get(lower.slice(0, i).join('/'));
-    if (!classes) continue;
-    const cls = classes.find((c) => c.filePath.startsWith(root)) ?? classes[0]!;
-    return handlerIn(cls, segments, i, context);
+    const files = controllers.get(lower.slice(0, i).join('/'));
+    if (!files) continue;
+    let fallback: Node | undefined;
+    for (const file of files) {
+      const cls = context.getNodesInFile(file).find(node => node.kind === 'class' && node.language === 'php');
+      if (!cls) continue;
+      if (file.startsWith(root)) return handlerIn(cls, segments, i, context);
+      fallback ??= cls;
+    }
+    if (fallback) return handlerIn(fallback, segments, i, context);
   }
   return null;
 }

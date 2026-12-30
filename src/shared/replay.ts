@@ -27,13 +27,14 @@ import { OverlayReferenceCapture } from './overlay-reference-dependencies';
 import { planAffectedExecution, sealAffectedExecution, type AffectedExecution, type PriorInputDiscovery } from './replay-affected-references';
 import { planTransitiveExecution, UnprovedPhaseReplay, type TransitiveReplayPlan } from './replay-transitive-references';
 import { sealGoOverlayPatchProof, tryPatchOverlay, type PatchPublication } from './replay-patch';
-import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
+import { DEPENDENCY_POSTINGS, dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
 import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
-  sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+  readBaseDependencySchedule, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
+import { prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 
 class UnprovedDependencyReplay extends Error {}
 
@@ -279,17 +280,19 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false, overlayCapture);
     let captureBaseSlots = false;
+    let captureInitialOrder = false;
+    const initialOrderEligible = !hasPrior && baseDependencyReceipt === 'sealed' && readBaseDependencySchedule(db)?.version === 1;
     const basePopulation = !hasPrior && work.grouped && options.onlyAddedInputs &&
       options.changed.length === 0 && options.deleted.length === 0 && !extractionChangedOutsideDiscovery &&
       changed.size === differing.size ? matchingBaseReferencePopulation(logicalDb, scanned) : undefined;
     const baseFrameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
     const referenceScopeHeld = () => !resolver.hasPostExtractFrameworkHooks() &&
       JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks;
-    const dependencyCapture = work.grouped && baseDependencyReceipt === 'sealed'
+    const dependencyCapture = (work.grouped || initialOrderEligible) && baseDependencyReceipt === 'sealed'
       ? new ResolutionDependencyCapture(logicalDb, () => captureBaseSlots) : undefined;
-    const mightProveOutcomes = basePopulation !== undefined || dependencyFeed !== undefined;
+    const mightProveOutcomes = basePopulation !== undefined || dependencyFeed !== undefined || initialOrderEligible;
     if (dependencyCapture) {
-      const exact = () => captureBaseSlots || dependencyFeed !== undefined;
+      const exact = () => captureBaseSlots || captureInitialOrder || dependencyFeed !== undefined;
       const producer = (ref: Parameters<ReplayReferences['overlayInput']>[0]) => {
         if (exact()) return ref.rowId;
         const input = references.overlayInput(ref);
@@ -307,6 +310,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     }
     const finishReferences = startSharedPhase('reference-replay');
     let referenceBatchPopulation: number | undefined;
+    let initialSynthesisEmpty = false;
     await resolver.resolveFullIndex(
       undefined,
       async (resolve, link, feed, pendingPopulation) => {
@@ -314,11 +318,17 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
         const result = await resolver.resolveAndPersistBatched(resolve, undefined, link, undefined, true, feed, references.writes);
         if (options.forceExactReplay) referenceWitnesses.stats.resolved = result.stats.total;
         if (work.dependencyExecution?.route === 'fallback') work.dependencyExecution.exactAttempts = referenceWitnesses.stats.resolved;
+        if (captureInitialOrder) {
+          initialSynthesisEmpty = result.stats.byMethod['callback-synthesis'] === 0;
+          const stats = work.dependencyExecution ??= { route: 'fallback', reason: 'initial-exact-replay',
+            producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
+          stats.producerVisits = stats.exactAttempts = result.stats.total;
+        }
         return result;
       },
       undefined,
       phases,
-      (canStream, appended) => {
+      (canStream, appended, postExtractUnchanged) => {
         if (dependencyFeed) {
           if (!canStream || appended.length || !referenceScopeHeld()) throw new UnprovedDependencyFeed('changed-post-extract-scope');
           const feed = dependencyFeed.prepare();
@@ -347,6 +357,14 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
           } else {
             work.affectedExecution = { result: 'fallback', reason: 'post-extract-or-resolver-scope' };
           }
+        }
+        if (!captureBaseSlots && initialOrderEligible && canStream && !appended.length && postExtractUnchanged &&
+            JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks) {
+          captureInitialOrder = true;
+          // Every producer needs its exact outcome and reads to seed a predecessor.
+          const feed = references.prepare(true);
+          postExtractReferencesStreamed = feed !== undefined;
+          return feed;
         }
         // Keep the exact control physical when a hook mutates the pending set.
         const stream = canStream && !(options.forceExactReplay && appended.length > 0);
@@ -417,18 +435,32 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const witnesses = checks.observed();
     verifyReplayWitnesses(checkoutRoot, witnesses);
     phases?.enter('seal-replay');
+    let initialOrder: InitialReferenceOrder | undefined;
+    if (captureInitialOrder && dependencyCapture) {
+      dependencyCapture.flush();
+      // Full synthesis can write a payload equal to a retired ordinary edge.
+      // Its output still needs a producer receipt before it can seed keyed replay.
+      if (initialSynthesisEmpty && referenceBatchPopulation !== undefined) {
+        initialOrder = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation);
+      }
+    }
     sealReplay(logicalDb, work, groups);
     if (dependencyCapture) {
       const covered = captureBaseSlots && referenceBatchPopulation === basePopulation &&
         resolver.referenceDependencies?.outcomes.coversDeferredPopulation();
+      const initialTables = initialOrder?.publish();
+      if (captureInitialOrder && !initialTables) db.exec(`DELETE FROM main.${DEPENDENCY_POSTINGS}`);
       const tables: string[] = [...DEPENDENCY_OVERLAY_EXTRACTION];
-      if (covered || dependencyFeed) {
+      if (covered || dependencyFeed || initialTables) {
         tables.push(...DEPENDENCY_OVERLAY_OUTCOMES);
       } else if (mightProveOutcomes) {
         for (const table of DEPENDENCY_OVERLAY_OUTCOMES) db.exec(`DROP TABLE main.${table}`);
       }
       if (covered) {
         sealInitialOverlayDependencySchedule(db, scanned);
+      }
+      if (covered || initialTables) {
+        if (initialTables) tables.push(...initialTables);
         tables.push(...DEPENDENCY_OVERLAY_GRAPH);
         if (db.prepare('SELECT 1 FROM main.sqlite_schema WHERE type = ? AND name = ?')
           .get('table', OVERLAY_BASE_EDGE_ORDER)) tables.push(OVERLAY_BASE_EDGE_ORDER);

@@ -12,6 +12,8 @@ export interface PostExtractReads {
 export interface PostExtractScope {
   previous: PostExtractReads;
   changedPaths: readonly string[];
+  changedNodePaths?: ReadonlySet<string>;
+  changedNodeIds?: ReadonlySet<string>;
   changedInputPaths?: readonly string[];
   previousFrameworks: readonly string[];
   orderedPaths?: readonly string[];
@@ -117,8 +119,9 @@ export class PostExtractPartitions {
   }
 
   dirtyPaths(accepts: (file: string) => boolean): Set<string> {
-    const selected = new Set(this.scope?.changedPaths.filter(accepts));
-    const paths = new Set([...(this.scope?.changedPaths ?? []), ...(this.scope?.changedInputPaths ?? [])]);
+    const files = [...(this.scope?.changedPaths ?? []), ...(this.scope?.changedNodePaths ?? [])];
+    const selected = new Set(files.filter(accepts));
+    const paths = new Set([...files, ...(this.scope?.changedInputPaths ?? [])]);
     const directories = new Set<string>();
     for (const file of paths) {
       for (const read of this.lookup('path', file)) selected.add(read.partition);
@@ -165,9 +168,50 @@ export class PostExtractPartitions {
     }));
   }
 
+  /** Replace the predecessor partition with an empty receipt. */
+  clear(partition: string): void {
+    this.reads.set(partition, new Map());
+  }
+
   updates(): DerivedPartitionUpdate[] {
     return [...this.reads].map(([partition, reads]) => ({
       boundary: BOUNDARY, pass: this.pass, partition, reads: [...reads.values()],
     }));
   }
+}
+
+/** Match the binary order of SQLite's file and node queries. */
+export function compareSourcePaths(a: string, b: string): number {
+  return a === b ? 0 : Buffer.compare(Buffer.from(a), Buffer.from(b));
+}
+
+type RouteNameChange = [id: string, before: string, after: string];
+
+/** Rebuild one writer's route names from the payload it received before its previous write. */
+export function reconcileRouteNames(partitions: PostExtractPartitions, file: string, routes: readonly Node[],
+  evaluate: (original: Node[], context: ResolutionContext) => readonly Node[]): Node[] {
+  const previous = new Map<string, RouteNameChange>();
+  for (const read of partitions.prior(file)) {
+    if (read.lookupKind !== 'route-name') continue;
+    const entry = JSON.parse(read.lookupKey) as RouteNameChange;
+    previous.set(entry[0], entry);
+  }
+  const replaced = partitions.scope?.changedPaths.includes(file);
+  const original = routes.map(route => {
+    const record = previous.get(route.id);
+    if (!record || replaced || partitions.scope?.changedNodeIds?.has(route.id) || route.name !== record[2]) return route;
+    return { ...route, name: record[1] };
+  });
+  const wanted = partitions.evaluate(file, view => evaluate(original, view));
+  const byId = new Map(wanted.map(node => [node.id, node]));
+  const changed: Node[] = [];
+  for (const [index, node] of original.entries()) {
+    const next = byId.get(node.id) ?? node;
+    if (next.name !== node.name) {
+      partitions.record(file, 'route-name', JSON.stringify([node.id, node.name, next.name]));
+      partitions.record(file, 'written-routes', '');
+    }
+    if (next.name !== routes[index]!.name) changed.push(next);
+  }
+  return changed;
 }

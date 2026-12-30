@@ -14,9 +14,13 @@ interface GoSlot {
   local: boolean;
 }
 
+export interface StagedGoReferenceReceipts {
+  seal(): (rows: PatchRows) => void;
+}
+
 /** Keep the older Go lookup in sync with the same slots the dependency feed settles. */
 export function stageGoReferenceReceipts(db: SqliteDatabase, selected: readonly number[], discovery: PriorInputDiscovery,
-  work: ReplayWork, hasPrior: boolean): { seal(): (rows: PatchRows) => void } | undefined {
+  work: ReplayWork, hasPrior: boolean): StagedGoReferenceReceipts | undefined {
   const readSlot = db.prepare(`SELECT b.file_path AS path, b.id - f.first_raw + 1 AS ordinal,
       coalesce(c.unresolved_refs_through - c.unresolved_refs_after,
         p.unresolved_refs_through - p.unresolved_refs_after) AS local_population

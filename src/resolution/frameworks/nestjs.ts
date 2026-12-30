@@ -31,6 +31,7 @@ import {
 } from '../types';
 import { stripCommentsForRegex } from '../strip-comments';
 import { declaredDependencies } from './package-deps';
+import { compareSourcePaths, reconcileRouteNames, type PostExtractPartitions } from './post-extract-partitions';
 import { lineAt } from '../synth-utils';
 
 // ---------------------------------------------------------------------------
@@ -219,25 +220,95 @@ export const nestjsResolver: FrameworkResolver = {
    * `method:path` — which keeps this pass idempotent (a second run recovers
    * the same input regardless of how many times it has already prefixed).
    */
-  postExtract(context: ResolutionContext): Node[] {
+  postExtract: nestRouteNames,
+};
+
+const NEST_SCRIPT = /\.(m?[jt]s|cjs)$/;
+const SOURCE_PREFIX = 'nest-source\0';
+const ROOT_PREFIX = 'nest-root\0';
+
+interface NestSource {
+  prefixes: Array<[string, string]>;
+  controllers: Array<[string, string]>;
+  bootstrap: NestBootstrap | null;
+}
+
+function readNestSource(file: string, context: ResolutionContext): NestSource {
+  const prefixes = new Map<string, string>();
+  const controllers = new Map<string, string>();
+  const isModule = /\.module\.(m?[jt]s|cjs)$/.test(file);
+  const content = isModule || (context.fileContains?.(file, 'NestFactory') ?? true) ? context.readFile(file) : null;
+  let bootstrap: NestBootstrap | null = null;
+  if (content) {
+    const safe = stripCommentsForRegex(content, detectLanguage(file));
+    if (isModule) {
+      collectRouterModuleRegistrations(safe, prefixes);
+      collectModuleControllers(safe, controllers);
+    }
+    if (/\bNestFactory\s*\.\s*create/.test(safe)) bootstrap = { root: appRootOf(file), config: readBootstrap(safe) };
+  }
+  return { prefixes: [...prefixes], controllers: [...controllers], bootstrap };
+}
+
+interface NestRoutePlan {
+  route: Node;
+  modulePrefix: string;
+  config: NestAppConfig | null;
+  version: string | null | undefined;
+}
+
+function planControllerRoutes(plan: Map<string, NestRoutePlan>, cls: Node, prefix: string, nodes: readonly Node[]): void {
+  for (const route of nodes) {
+    if (route.kind !== 'route' || route.startLine < cls.startLine || route.startLine > cls.endLine) continue;
+    plan.set(route.id, { route, modulePrefix: prefix, config: null, version: undefined });
+  }
+}
+
+function planBootstrapRoutes(plan: Map<string, NestRoutePlan>, file: string, config: NestAppConfig,
+  nodes: readonly Node[], context: ResolutionContext): void {
+  const routes = nodes.filter(n => n.kind === 'route' && HTTP_ROUTE_QN.test(n.qualifiedName));
+  if (!routes.length) return;
+  const content = context.readFile(file);
+  if (!content) return;
+  const safe = stripCommentsForRegex(content, detectLanguage(file));
+  const scopes = buildClassScopes(safe);
+  const hits = new Map<number, DecoratorHit>();
+  for (const hit of findDecorators(safe, HTTP_METHODS)) {
+    const line = lineAt(safe, hit.index);
+    if (!hits.has(line)) hits.set(line, hit);
+  }
+  for (const route of routes) {
+    const hit = hits.get(route.startLine);
+    const scope = hit ? scopeFor(scopes, hit.index) : null;
+    if (!hit || !scope || scope.kind !== 'controller') continue;
+    const planned = plan.get(route.id);
+    plan.set(route.id, { route, modulePrefix: planned?.modulePrefix ?? '', config, version: routeVersion(safe, hit, scope) });
+  }
+}
+
+function updatedNestRoutes(plan: Map<string, NestRoutePlan>): Node[] {
+  const updates: Node[] = [];
+  for (const { route, modulePrefix, config, version } of plan.values()) {
+    const updated = applyAppConfig(route, modulePrefix, config, version);
+    if (updated && updated.name !== route.name) updates.push(updated);
+  }
+  return updates;
+}
+
+function addsConfig(config: NestAppConfig): boolean {
+  return config.prefix !== '' || config.uri;
+}
+
+function stockNestRouteNames(context: ResolutionContext): Node[] {
     const moduleToPrefix = new Map<string, string>();
     const controllerToModule = new Map<string, string>();
     const bootstraps: NestBootstrap[] = [];
-
     for (const filePath of context.getAllFiles()) {
-      if (!/\.(m?[jt]s|cjs)$/.test(filePath)) continue;
-      const isModule = /\.module\.(m?[jt]s|cjs)$/.test(filePath);
-      if (!isModule && !(context.fileContains?.(filePath, 'NestFactory') ?? true)) continue;
-      const content = context.readFile(filePath);
-      if (!content) continue;
-      const safe = stripCommentsForRegex(content, detectLanguage(filePath));
-      if (isModule) {
-        collectRouterModuleRegistrations(safe, moduleToPrefix);
-        collectModuleControllers(safe, controllerToModule);
-      }
-      // Every app counts, even one that adds nothing: its routes must not
-      // borrow another app's prefix.
-      if (/\bNestFactory\s*\.\s*create/.test(safe)) bootstraps.push({ root: appRootOf(filePath), config: readBootstrap(safe) });
+      if (!NEST_SCRIPT.test(filePath)) continue;
+      const source = readNestSource(filePath, context);
+      for (const [module, prefix] of source.prefixes) if (!moduleToPrefix.has(module)) moduleToPrefix.set(module, prefix);
+      for (const [controller, module] of source.controllers) if (!controllerToModule.has(controller)) controllerToModule.set(controller, module);
+      if (source.bootstrap) bootstraps.push(source.bootstrap);
     }
 
     const controllerToPrefix = new Map<string, string>();
@@ -250,53 +321,209 @@ export const nestjsResolver: FrameworkResolver = {
       }
     }
 
-    const adds = bootstraps.some((b) => b.config.prefix !== '' || b.config.uri);
+    const adds = bootstraps.some(b => addsConfig(b.config));
     if (controllerToPrefix.size === 0 && !adds) return [];
 
     // Route → what the app adds to it. A RouterModule prefix binds through the
     // controller class's line range; the bootstrap's prefix and versioning
     // only to a route its source shows is in a `@Controller` — an Express
     // route has the same qualified-name shape.
-    const plan = new Map<string, { route: Node; modulePrefix: string; config: NestAppConfig | null; version: string | null | undefined }>();
+    const plan = new Map<string, NestRoutePlan>();
     for (const [controllerName, prefix] of controllerToPrefix) {
       for (const cls of context.getNodesByName(controllerName).filter((n) => n.kind === 'class')) {
-        for (const route of context.getNodesInFile(cls.filePath)) {
-          if (route.kind !== 'route' || route.startLine < cls.startLine || route.startLine > cls.endLine) continue;
-          plan.set(route.id, { route, modulePrefix: prefix, config: null, version: undefined });
-        }
+        planControllerRoutes(plan, cls, prefix, context.getNodesInFile(cls.filePath));
       }
     }
     if (adds) {
       for (const filePath of context.getAllFiles()) {
-        if (!/\.(m?[jt]s|cjs)$/.test(filePath)) continue;
+        if (!NEST_SCRIPT.test(filePath)) continue;
         if (!(context.fileContains?.(filePath, '@Controller') ?? true)) continue;
         const config = bootstrapFor(bootstraps, filePath);
-        if (!config || (config.prefix === '' && !config.uri)) continue;
-        const routes = context.getNodesInFile(filePath).filter((n) => n.kind === 'route' && HTTP_ROUTE_QN.test(n.qualifiedName));
-        if (routes.length === 0) continue;
-        const content = context.readFile(filePath);
-        if (!content) continue;
-        const safe = stripCommentsForRegex(content, detectLanguage(filePath));
-        const scopes = buildClassScopes(safe);
-        const hits = findDecorators(safe, HTTP_METHODS);
-        for (const route of routes) {
-          const hit = hits.find((h) => lineAt(safe, h.index) === route.startLine);
-          const scope = hit ? scopeFor(scopes, hit.index) : null;
-          if (!hit || !scope || scope.kind !== 'controller') continue;
-          const planned = plan.get(route.id);
-          plan.set(route.id, { route, modulePrefix: planned?.modulePrefix ?? '', config, version: routeVersion(safe, hit, scope) });
-        }
+        if (config && addsConfig(config)) planBootstrapRoutes(plan, filePath, config, context.getNodesInFile(filePath), context);
       }
     }
 
-    const updates: Node[] = [];
-    for (const { route, modulePrefix, config, version } of plan.values()) {
-      const updated = applyAppConfig(route, modulePrefix, config, version);
-      if (updated && updated.name !== route.name) updates.push(updated);
+    return updatedNestRoutes(plan);
+}
+
+export function nestRouteNames(context: ResolutionContext, partitions?: PostExtractPartitions, active = true): Node[] {
+  if (!partitions) return stockNestRouteNames(context);
+  const scope = partitions.scope;
+  const full = !scope || active && !scope.previousFrameworks.includes(partitions.pass);
+  const files = new Set<string>();
+  const inputs = new Set<string>();
+  if (full) {
+    for (const file of context.getAllFiles()) {
+      if (!NEST_SCRIPT.test(file)) continue;
+      inputs.add(file);
+      files.add(file);
     }
-    return updates;
-  },
-};
+    for (const node of context.getNodesByKind('route')) files.add(node.filePath);
+  } else if (active) {
+    for (const partition of partitions.dirtyPaths(file => NEST_SCRIPT.test(file))) {
+      if (partition.startsWith(SOURCE_PREFIX)) inputs.add(partition.slice(SOURCE_PREFIX.length));
+      else if (!partition.startsWith(ROOT_PREFIX)) files.add(partition);
+    }
+    for (const file of scope.changedPaths) if (NEST_SCRIPT.test(file)) inputs.add(file);
+  } else {
+    for (const read of partitions.lookup('nest-source', '')) {
+      partitions.evaluate(read.partition, () => {});
+    }
+    for (const read of partitions.lookup('nest-root', '')) {
+      partitions.evaluate(read.partition, () => {});
+    }
+    for (const read of partitions.lookup('written-routes', '')) files.add(read.partition);
+  }
+
+  const sources = new Map<string, NestSource>();
+  const localByLookup = new Map<string, Set<string>>();
+  const dirtyRoots = new Set<string>();
+  function record(sourceFile: string, kind: string, key: string): void {
+    partitions!.record(SOURCE_PREFIX + sourceFile, kind, key);
+    const compound = JSON.stringify([kind, key]);
+    let bucket = localByLookup.get(compound);
+    if (!bucket) localByLookup.set(compound, (bucket = new Set()));
+    bucket.add(sourceFile);
+  }
+  function sourceCandidates(kind: string, key: string): string[] {
+    const result = new Set(localByLookup.get(JSON.stringify([kind, key])));
+    if (!full) {
+      for (const read of partitions!.lookup(kind, key)) {
+        const file = read.partition.slice(SOURCE_PREFIX.length);
+        if (!inputs.has(file)) result.add(file);
+      }
+    }
+    return [...result].sort(compareSourcePaths);
+  }
+  function previousSource(file: string): NestSource | undefined {
+    const row = [...partitions!.prior(SOURCE_PREFIX + file)].find(read => read.lookupKind === 'nest-source-value');
+    return row ? JSON.parse(row.lookupKey) as NestSource : undefined;
+  }
+  function currentSource(file: string): NestSource {
+    let source = sources.get(file);
+    if (!source) {
+      source = previousSource(file)!;
+      sources.set(file, source);
+    }
+    return source;
+  }
+  for (const file of inputs) {
+    const partition = SOURCE_PREFIX + file;
+    const before = previousSource(file);
+    const source = partitions.evaluate(partition, view => readNestSource(file, view));
+    sources.set(file, source);
+    if (source.controllers.length || source.prefixes.length || source.bootstrap) {
+      partitions.record(partition, 'nest-source', '');
+      partitions.record(partition, 'nest-source-value', JSON.stringify(source));
+    }
+    for (const [name] of source.controllers) record(file, 'controller-declaration', name);
+    for (const [name] of source.prefixes) record(file, 'module-registration', name);
+    if (source.bootstrap) record(file, 'bootstrap-source', source.bootstrap.root);
+    if (before?.bootstrap) dirtyRoots.add(before.bootstrap.root);
+    if (source.bootstrap) dirtyRoots.add(source.bootstrap.root);
+    if (full) continue;
+    const names = new Set([...(before?.controllers ?? []), ...source.controllers].map(([name]) => name));
+    for (const name of names) for (const read of partitions.lookup('nest-controller', name)) files.add(read.partition);
+    const modules = new Set([...(before?.prefixes ?? []), ...source.prefixes].map(([name]) => name));
+    for (const name of modules) for (const read of partitions.lookup('nest-module', name)) files.add(read.partition);
+  }
+
+  const roots = new Map<string, NestAppConfig | null>();
+  function configFor(root: string): NestAppConfig | null {
+    if (!roots.has(root)) {
+      const configs = sourceCandidates('bootstrap-source', root).map(file => currentSource(file).bootstrap!.config);
+      roots.set(root, configs.find(addsConfig) ?? configs[0] ?? null);
+    }
+    return roots.get(root)!;
+  }
+  function soleRoot(after: boolean): string | undefined {
+    const found = new Set<string>();
+    if (after) for (const root of dirtyRoots) {
+      if (configFor(root)) found.add(root);
+      if (found.size > 1) return undefined;
+    }
+    for (const read of partitions!.lookup('nest-root', '')) {
+      const root = read.partition.slice(ROOT_PREFIX.length);
+      if (!after || !dirtyRoots.has(root)) found.add(root);
+      if (found.size > 1) return undefined;
+    }
+    return found.values().next().value;
+  }
+  let sole: string | undefined;
+  let soleKnown = false;
+  if (active && dirtyRoots.size) {
+    sole = soleRoot(true);
+    soleKnown = true;
+    const previous = soleRoot(false);
+    if (sole !== previous || sole !== undefined && dirtyRoots.has(sole)) {
+      for (const read of partitions.lookup('sole-bootstrap', '')) files.add(read.partition);
+    }
+    for (const root of dirtyRoots) {
+      partitions.evaluate(ROOT_PREFIX + root, () => {});
+      if (configFor(root)) partitions.record(ROOT_PREFIX + root, 'nest-root', '');
+      if (!full) for (const read of partitions.lookup('nest-bootstrap', root)) files.add(read.partition);
+    }
+  }
+
+  const controllers = new Map<string, { file: string; ordinal: number; module: string } | null>();
+  function controllerFor(name: string) {
+    if (!controllers.has(name)) {
+      const file = sourceCandidates('controller-declaration', name)[0];
+      const ordinal = file === undefined ? -1 : currentSource(file).controllers.findIndex(([entry]) => entry === name);
+      controllers.set(name, file !== undefined && ordinal >= 0
+        ? { file, ordinal, module: currentSource(file).controllers[ordinal]![1] } : null);
+    }
+    return controllers.get(name)!;
+  }
+  const prefixes = new Map<string, string>();
+  function prefixFor(module: string): string {
+    if (!prefixes.has(module)) {
+      const file = sourceCandidates('module-registration', module)[0];
+      prefixes.set(module, file === undefined ? '' : currentSource(file).prefixes.find(([name]) => name === module)?.[1] ?? '');
+    }
+    return prefixes.get(module)!;
+  }
+  const changed: Node[] = [];
+  for (const file of [...files].sort(compareSourcePaths)) {
+    const nodes = context.getNodesInFile(file);
+    const rows = reconcileRouteNames(partitions, file, nodes.filter(node => node.kind === 'route'), (routes, view) => {
+      if (!active || !routes.length) return [];
+      const plan = new Map<string, NestRoutePlan>();
+      const eligible = nodes.flatMap(cls => {
+        if (cls.kind !== 'class') return [];
+        partitions.record(file, 'nest-controller', cls.name);
+        const declaration = controllerFor(cls.name);
+        return declaration ? [{ cls, ...declaration }] : [];
+      }).sort((a, b) => compareSourcePaths(a.file, b.file) || a.ordinal - b.ordinal);
+      for (const { cls, module } of eligible) {
+        partitions.record(file, 'nest-module', module);
+        const prefix = prefixFor(module);
+        if (prefix && prefix !== '/') planControllerRoutes(plan, cls, prefix, routes);
+      }
+      if (NEST_SCRIPT.test(file) && (view.fileContains?.(file, '@Controller') ?? true)) {
+        let config: NestAppConfig | null = null;
+        for (let end = file.lastIndexOf('/') + 1; ; end = file.lastIndexOf('/', end - 2) + 1) {
+          const root = file.slice(0, end);
+          partitions.record(file, 'nest-bootstrap', root);
+          config = configFor(root);
+          if (config || end === 0) break;
+        }
+        if (!config) {
+          partitions.record(file, 'sole-bootstrap', '');
+          if (!soleKnown) {
+            sole = soleRoot(true);
+            soleKnown = true;
+          }
+          if (sole !== undefined) config = configFor(sole);
+        }
+        if (config && addsConfig(config)) planBootstrapRoutes(plan, file, config, routes, view);
+      }
+      return updatedNestRoutes(plan);
+    });
+    for (const row of rows) changed.push(row);
+  }
+  return changed;
+}
 
 // ---------------------------------------------------------------------------
 // The app's bootstrap: global prefix and URI versioning

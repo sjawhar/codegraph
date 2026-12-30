@@ -5,7 +5,7 @@
  */
 
 import * as crypto from 'crypto';
-import { createInputReader, readAbsoluteInputKind, type InputReader } from './input-reader';
+import { createInputReader, readAbsoluteInputKind, unownedInputReads, type InputReader } from './input-reader';
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
@@ -740,7 +740,9 @@ export function getPythonModuleLayout(context: ResolutionContext): PythonModuleL
   let rootsFingerprint: string | undefined;
   let fingerprint: string | undefined;
   layout = {
-    get index() { return index ??= buildPythonModuleIndex(context); },
+    // Concrete Python lookups own their path probes. The project-wide root
+    // discovery has no per-reference proof for its external configuration.
+    get index() { return index ??= unownedInputReads(context.input, () => buildPythonModuleIndex(context)); },
     get folderSuffixes() { return folderSuffixes ??= buildProjectFolderSuffixes(context); },
     get rootsFingerprint() {
       const { projectRoots, localRoots } = this.index;

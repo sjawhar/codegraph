@@ -2,7 +2,7 @@ import type { QueryBuilder } from '../db/queries';
 import { admitSynthesisProposal, SYNTH_PASSES } from '../resolution/callback-synthesizer';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import {
-  compareSynthesisPaths, EMITTER_BOUNDARY, EMITTER_FILE, EMITTER_PAIR, EMITTER_PASS,
+  EMITTER_BOUNDARY, EMITTER_FILE, EMITTER_PAIR, EMITTER_PASS,
   eventEmitterEdges, eventEmitterLiterals, type EventEmitterPartition,
 } from '../resolution/event-emitter-synthesizer';
 import {
@@ -12,15 +12,18 @@ import { isManualMockPath } from '../resolution/name-matcher';
 import type { ResolutionContext } from '../resolution/types';
 import type { Edge, Node } from '../types';
 import type { DerivedRead } from './resolution-dependencies';
-import type { SynthesisProposal } from './synthesis-proposals';
+import { compareSynthesisProposalOrders, type SynthesisProposal, type SynthesisProposalReplacement } from './synthesis-proposals';
 
 type Lookup = { kind: string; key: string };
 type NodeContext = Pick<ResolutionContext, 'getNodeById'>;
 type Pair = [source: string, target: string];
+export type SynthesisPair = Readonly<{ source: string; target: string }>;
 
 export interface ScopedSynthesisInput {
   changedFiles: Iterable<string>;
   changedLookups: Iterable<Lookup>;
+  /** Earlier graph phases touched an identity at this pair. */
+  competingPairs?: Iterable<SynthesisPair>;
   prior: {
     byLookup(boundary: string, pass: string, kind: string, key: string): Iterable<DerivedRead>;
     byPartition(boundary: string, pass: string, partition: string): Iterable<DerivedRead>;
@@ -45,7 +48,7 @@ export interface SynthesisRegistryDelta {
 
 export interface ScopedEmitterSynthesis {
   updates: { boundary: string; pass: string; partition: string; reads: readonly DerivedRead[] }[];
-  proposals: { pass: string; partition: string; proposals: readonly SynthesisProposal[] }[];
+  proposals: SynthesisProposalReplacement[];
   pairs: SynthesisRegistryDelta[];
   work: { partitions: number; files: number; postingRows: number; wholeFileInventoryReaders: number };
 }
@@ -78,13 +81,13 @@ export function compareSynthesisProposals(a: SynthesisProposal, b: SynthesisProp
   if (aPass === undefined || bPass === undefined) throw new Error('Unknown synthesis proposal pass');
   if (aPass !== bPass) return aPass - bPass;
   if (a.order && b.order) {
-    return compareSynthesisPaths(a.order.file, b.order.file) || a.order.offset - b.order.offset || a.order.ordinal - b.order.ordinal;
+    return compareSynthesisProposalOrders(a.order, b.order);
   }
   if (a.order || b.order) throw new Error('Mixed scoped and unscoped proposals in a synthesis pass');
   return a.ordinal - b.ordinal;
 }
 
-function admittedProposal(proposals: readonly SynthesisProposal[], ctx: NodeContext): SynthesisProposal | undefined {
+export function synthesisRegistryWinnerProposal(proposals: readonly SynthesisProposal[], ctx: NodeContext): SynthesisProposal | undefined {
   let first: SynthesisProposal | undefined;
   for (const proposal of proposals) {
     if (!first || compareSynthesisProposals(proposal, first) < 0) first = proposal;
@@ -96,7 +99,7 @@ function admittedProposal(proposals: readonly SynthesisProposal[], ctx: NodeCont
 }
 
 export function synthesisRegistryWinner(proposals: readonly SynthesisProposal[], ctx: NodeContext): Edge | undefined {
-  return admittedProposal(proposals, ctx)?.edge;
+  return synthesisRegistryWinnerProposal(proposals, ctx)?.edge;
 }
 
 /** Rebuild only an event's old and new member files. The caller supplies pre-callback graph views. */
@@ -134,6 +137,7 @@ export async function planScopedEmitterSynthesis(
 
   const evaluated = new Map<string, EventEmitterPartition>();
   const touchedPairs = new Map<string, Pair>();
+  for (const { source, target } of input.competingPairs ?? []) touchedPairs.set(JSON.stringify([source, target]), [source, target]);
   for (const partition of selected) {
     await onYield();
     evaluated.set(partition, { partition, reads: [], proposals: [] });
@@ -195,8 +199,8 @@ export async function planScopedEmitterSynthesis(
       return !selected.has(proposal.order.partition);
     });
     for (const proposal of nextByPair.get(key) ?? []) next.push(proposal);
-    const beforeProposal = admittedProposal(prior, input.previousContext);
-    const afterProposal = admittedProposal(next, ctx);
+    const beforeProposal = synthesisRegistryWinnerProposal(prior, input.previousContext);
+    const afterProposal = synthesisRegistryWinnerProposal(next, ctx);
     pairs.push({ source, target, before: beforeProposal?.edge, after: afterProposal?.edge, beforeProposal, afterProposal });
     await onYield();
   }
@@ -207,12 +211,14 @@ export interface ScopedGoOwnershipInput {
   /** Both sides of changed bundles. Removed receivers can expose another declaration. */
   changedNodes: Iterable<Node>;
   changedLookups: Iterable<Lookup>;
+  competingPairs?: Iterable<SynthesisPair>;
   prior: ScopedSynthesisInput['prior'];
   seekStructuralProposals(source: string, target: string): readonly SynthesisProposal[] | undefined;
 }
 
 export interface ScopedGoOwnership {
   updates: ScopedEmitterSynthesis['updates'];
+  proposals: SynthesisProposalReplacement[];
   pairs: SynthesisRegistryDelta[];
   work: { partitions: number; members: number; postingRows: number };
 }
@@ -239,6 +245,7 @@ export async function planScopedGoOwnership(
     }
   }
   const pairs = new Map<string, SynthesisRegistryDelta>();
+  const proposals: SynthesisProposalReplacement[] = [];
   for (const [partition, ids] of scope) {
     for (const row of input.prior.byPartition(GO_OWNERSHIP_BOUNDARY, GO_OWNERSHIP_PASS, partition)) {
       work.postingRows++;
@@ -246,24 +253,44 @@ export async function planScopedGoOwnership(
       if (row.lookupKind !== EMITTER_PAIR) continue;
       const [source, target] = readPair(row.lookupKey);
       const prior = input.seekStructuralProposals(source, target);
-      const before = prior?.find(candidate => candidate.pass === GO_OWNERSHIP_PASS)?.edge;
-      if (!before) throw new Error('Unavailable prior Go method ownership proposal');
-      pairs.set(row.lookupKey, { source, target, before });
+      const beforeProposal = prior?.find(candidate => candidate.pass === GO_OWNERSHIP_PASS);
+      if (!beforeProposal) throw new Error('Unavailable prior Go method ownership proposal');
+      pairs.set(row.lookupKey, { source, target, before: beforeProposal.edge, beforeProposal });
     }
     work.members += ids.size;
     await onYield();
   }
   work.partitions = scope.size;
+  for (const { source, target } of input.competingPairs ?? []) {
+    const key = JSON.stringify([source, target]);
+    if (pairs.has(key)) continue;
+    const prior = input.seekStructuralProposals(source, target);
+    if (!prior) throw new Error('Unavailable prior structural candidates at a competing edge');
+    const retained = prior.find(candidate => candidate.pass === GO_OWNERSHIP_PASS);
+    if (retained) pairs.set(key, { source, target, before: retained.edge, after: retained.edge, beforeProposal: retained, afterProposal: retained });
+  }
   const updates: ScopedGoOwnership['updates'] = [];
   await goCrossFileMethodContainsEdges(queries, onYield, ({ partition, reads, edges }) => {
     updates.push({ boundary: GO_OWNERSHIP_BOUNDARY, pass: GO_OWNERSHIP_PASS, partition, reads });
+    const replacement: SynthesisProposal[] = [];
     for (const edge of edges) {
       const { source, target } = edge;
       const key = JSON.stringify([source, target]);
+      const method = queries.getNodeById(target);
+      if (!method || edge.line === undefined) throw new Error('Missing Go method position for a synthesized owner');
+      const afterProposal: SynthesisProposal = {
+        pass: GO_OWNERSHIP_PASS, ordinal: 0, edge, order: { partition, file: method.filePath, offset: edge.line, ordinal: 0 },
+      };
+      replacement.push(afterProposal);
       const prior = pairs.get(key);
-      if (prior) prior.after = edge;
-      else pairs.set(key, { source, target, after: edge });
+      if (prior) {
+        prior.after = edge;
+        prior.afterProposal = afterProposal;
+      } else {
+        pairs.set(key, { source, target, after: edge, afterProposal });
+      }
     }
+    proposals.push({ pass: GO_OWNERSHIP_PASS, partition, proposals: replacement });
   }, scope);
-  return { updates, pairs: [...pairs.values()], work };
+  return { updates, proposals, pairs: [...pairs.values()], work };
 }

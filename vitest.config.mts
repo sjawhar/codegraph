@@ -86,6 +86,10 @@ export default defineConfig({
               find: /^\.\/lazy-frameworks$/,
               replacement: fileURLToPath(new URL('./__tests__/lazy-frameworks-eager.ts', import.meta.url)),
             },
+            {
+              find: /^\.\/lazy-replay-order$/,
+              replacement: fileURLToPath(new URL('./__tests__/lazy-replay-order-eager.ts', import.meta.url)),
+            },
           ],
           exclude: ['**/node_modules/**', '**/dist/**', '__tests__/ui-package.test.ts'],
         },

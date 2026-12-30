@@ -1,14 +1,17 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
+import { replayInput, type InputWitness } from '../resolution/input-reader';
 import { isManualMockPath } from '../resolution/name-matcher';
 import { isObjectDataMember, OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { parseListedMemberId } from '../search/object-member-names';
+import { overlayNodeMasks } from './attachment';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { columns } from './replay-facts';
 import type { ReferenceBundlePatch } from './replay-reference-bundles';
 import { REFERENCE_FIELDS } from './replay-references';
+import { inputOperationKey } from './witnesses';
 
 // The extraction marks named class expressions with a signature. A change
 // within one can affect CommonJS export binding even if the node is unchanged.
@@ -18,6 +21,39 @@ function hasClassExpression(nodes: readonly Record<string, unknown>[]): boolean 
 }
 
 export type LookupAddress = readonly [kind: string, key: string];
+
+export const INPUT_OPERATION_POSTING_KIND = 'input-operation';
+export type UnprovedInputOperation = 'missing-input-operation-reader' | 'unowned-input-operation-reader';
+
+export interface InheritedInputChanges {
+  unchanged: InputWitness[];
+  changedOperations: string[];
+  changedDetectionOperations: string[];
+}
+
+/** Compare one current operation against all answers retained for that operation. */
+export function classifyInheritedInputChanges(root: string, inherited: readonly InputWitness[]): InheritedInputChanges {
+  const groups = new Map<string, InputWitness[]>();
+  for (const witness of inherited) {
+    const key = inputOperationKey(witness.op);
+    const group = groups.get(key);
+    if (group) group.push(witness);
+    else groups.set(key, [witness]);
+  }
+  const result: InheritedInputChanges = { unchanged: [], changedOperations: [], changedDetectionOperations: [] };
+  for (const [key, group] of groups) {
+    const first = group[0]!;
+    // One current answer cannot agree with two different inherited digests.
+    if (group.every(witness => witness.digest === first.digest) && replayInput(root, first)) {
+      result.unchanged.push(first);
+    } else if (first.op.profile === 'resolver') {
+      result.changedOperations.push(key);
+    } else {
+      result.changedDetectionOperations.push(key);
+    }
+  }
+  return result;
+}
 
 export interface DependencySelection {
   keys: number;
@@ -67,8 +103,14 @@ type Bundle = {
  * predecessor can inherit a base bundle or have its own raw receipt.
  */
 export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: readonly string[],
-  hasPrior: boolean, { alignTouchedSlots = false, bundles, inputPaths = paths }: {
-    alignTouchedSlots?: boolean; bundles?: ReferenceBundlePatch; inputPaths?: readonly string[];
+  hasPrior: boolean, {
+    alignTouchedSlots = false, bundles, inputPaths = paths, sourceOrderChanged = false,
+    changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [],
+  }: {
+    alignTouchedSlots?: boolean; bundles?: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
+    changedInputOperations?: readonly string[];
+    postExtractIds?: readonly string[];
+    onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
   } = {}): DependencySelection | undefined {
   if (dependencyReceipt(db, 'base') !== 'sealed' || hasPrior && dependencyReceipt(db, 'prior_overlay') !== 'sealed') return undefined;
   if (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'index' AND name = 'raw_unresolved_refs_file'`).get()) return undefined;
@@ -140,6 +182,12 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   let aligned = alignTouchedSlots;
   let changedOccurrences = 0;
   let existingFiles = true;
+  if (sourceOrderChanged) add('source-order', '');
+  const operationReaders = new Map<string, UnprovedInputOperation | null>();
+  for (const operation of changedInputOperations) {
+    operationReaders.set(operation, 'missing-input-operation-reader');
+    add(INPUT_OPERATION_POSTING_KIND, operation);
+  }
   for (const file of inputPaths) {
     add('source', file);
     if (bundles) add('path-exists', file);
@@ -201,6 +249,27 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       changedOccurrences++;
     }
   }
+  const comparedPaths = new Set(paths);
+  if (postExtractIds.length) {
+    const priorMasks = overlayNodeMasks(db, 'prior_overlay');
+    const previousNode = db.prepare(`SELECT ${nodes} FROM prior_overlay.nodes WHERE id = @id
+      UNION ALL SELECT ${nodes} FROM base.nodes WHERE id = @id
+        AND NOT EXISTS (SELECT 1 FROM ${priorMasks} m WHERE m.node_id = @id) LIMIT 1`);
+    const currentNode = db.prepare(`SELECT ${nodes} FROM temp.nodes WHERE id = ?`);
+    for (const id of postExtractIds) {
+      const old = previousNode.get({ id });
+      const current = currentNode.get(id);
+      if (old && current && fields.every(field => old[field] === current[field])) continue;
+      if (old) {
+        putNode(old);
+        comparedPaths.add(old.file_path);
+      }
+      if (current) {
+        putNode(current);
+        comparedPaths.add(current.file_path);
+      }
+    }
+  }
   // A declaration outside an expression can also change whether the name
   // is visible globally. Probe only names whose effective node facts changed.
   if (!contacts.has('class-expressions\0') && changedNames.size > 0) {
@@ -216,7 +285,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   }
   if (paths.length || inputPaths.length) add('scope', 'project');
   const candidateRows = bundles
-    ? retainChangedCandidateAnswers(db, fields, contacts, paths, membershipChanges, hasPrior)
+    ? retainChangedCandidateAnswers(db, fields, contacts, [...comparedPaths], membershipChanges, hasPrior)
     : undefined;
   const priorResult = hasPrior && bundles ? db.prepare(`SELECT 1 FROM prior_overlay.${DEPENDENCY_POSTINGS}
     INDEXED BY resolution_dependency_by_producer WHERE producer = ? LIMIT 1`) : undefined;
@@ -230,6 +299,14 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     for (const address of contacts.values()) {
       for (const { producer } of read.iterate(...address)) {
         rows++;
+        if (address[0] === INPUT_OPERATION_POSTING_KIND) {
+          const operation = address[1];
+          if (!Number.isSafeInteger(producer) || producer <= 0) {
+            operationReaders.set(operation, 'unowned-input-operation-reader');
+          } else if (operationReaders.get(operation) === 'missing-input-operation-reader') {
+            operationReaders.set(operation, null);
+          }
+        }
         if (producer <= 0 || bundles?.withdrawn.has(producer)) continue;
         if (schema === 'base' && bundles) {
           let live = liveBase.get(producer);
@@ -247,6 +324,13 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   };
   const basePostings = seek('base');
   const overlayPostings = hasPrior ? seek('prior_overlay') : 0;
+  let unprovedOperation = false;
+  for (const [operation, reason] of operationReaders) {
+    if (reason === null) continue;
+    unprovedOperation = true;
+    onUnprovedInputOperation?.(reason, operation);
+  }
+  if (unprovedOperation) return undefined;
   return { keys: contacts.size, basePostings, overlayPostings, producers: [...producers].sort((a, b) => a - b),
     changedNodes, changedLookups: [...contacts.values()], changedOccurrences, existingFiles,
     candidateRows, ...(aligned ? { alignedSlots } : {}) };
@@ -261,11 +345,12 @@ function retainChangedCandidateAnswers(
   paths: readonly string[], membershipChanges: ReadonlyMap<string, boolean>, hasPrior: boolean,
 ): number {
   let visited = 0;
+  const priorMasks = hasPrior && overlayNodeMasks(db, 'prior_overlay');
   const select = (columns: string, filter: string, order = '', limit = '') => {
     const old = hasPrior
       ? `SELECT ${columns} FROM prior_overlay.nodes WHERE ${filter}
         UNION ALL SELECT ${columns} FROM base.nodes n WHERE ${filter}
-        AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = n.id)`
+        AND NOT EXISTS (SELECT 1 FROM ${priorMasks} m WHERE m.node_id = n.id)`
       : `SELECT ${columns} FROM base.nodes WHERE ${filter}`;
     return [db.prepare(`${old} ${order} ${limit}`),
       db.prepare(`SELECT ${columns} FROM temp.nodes WHERE ${filter} ${order} ${limit}`)] as const;

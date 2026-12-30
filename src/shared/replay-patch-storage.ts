@@ -2,18 +2,17 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { GO_EDGE_RECEIPT } from './go-affected-edge-receipts';
 import { GO_BATCH, GO_PATCH_PROOF } from './go-overlay-patch-proof';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
+import { requirePatch } from './replay-patch-proof';
+import { EDGE_PAYLOAD } from './replay-row-fields';
+
+export { PATCH_EDGE_FIELDS } from './replay-row-fields';
+export { requirePatch, UnprovedOverlayPatch } from './replay-patch-proof';
 
 export interface SparsePublicationWork {
   donorBytes: number;
   clone: 'copy' | 'in-place' | 'new';
   source: { verifiedReads: number; verifiedBytes: number; predecessorInputs: number; filePathVisits: number; witnesses: number };
   tables: Record<string, { read: number; copied: number; written: number }>;
-}
-
-export class UnprovedOverlayPatch extends Error {}
-
-export function requirePatch(proven: unknown, reason: string): asserts proven {
-  if (!proven) throw new UnprovedOverlayPatch(reason);
 }
 
 export function patchWork(donorBytes: number, clone: SparsePublicationWork['clone'] = 'copy'): SparsePublicationWork {
@@ -60,9 +59,6 @@ export class PatchRows {
     if (copied) this.count(table, 'copied', changes);
   }
 }
-
-const EDGE_PAYLOAD = ['source', 'target', 'kind', 'metadata', 'line', 'col', 'provenance'];
-export const PATCH_EDGE_FIELDS = EDGE_PAYLOAD.join(', ');
 
 interface RelocatedEdge {
   id: number;
