@@ -18,9 +18,9 @@ import { startSharedPhase } from './phases';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
-import { checkBaseForRelease, checkLocalBase, checkStoredBaseMetadata, engine, engineId, generationDirectory,
-  generationName, hasWithdrawalTombstone, META, newest, NEWEST_PENDING, readManifest, readPendingNewest, SharedIndexError,
-  type BaseManifest, type PendingNewest } from './store';
+import { canRecoverPendingNewest, checkBaseForRelease, checkLocalBase, checkStoredBaseMetadata, engine, engineId,
+  generationDirectory, generationName, hasWithdrawalTombstone, META, newest, NEWEST_PENDING, readManifest,
+  readPendingNewest, SharedIndexError, type BaseManifest, type PendingNewest } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
@@ -59,8 +59,9 @@ function holdRollbackBase(checkout: SharedCheckout, generation: string | null): 
 
 function restoreNewest(checkout: SharedCheckout, recovery: PublicationRecovery): void {
   const { repoDir } = checkout;
-  const { pending: { generation, previous }, fetchLockRoot, previousLease } = recovery;
-  if (newest(repoDir) !== generation) return;
+  const { pending, fetchLockRoot, previousLease } = recovery;
+  const { previous } = pending;
+  if (!canRecoverPendingNewest(repoDir, pending, newest(repoDir))) return;
   let fallback: string | null = null;
   if (previous && previousLease) {
     try {
@@ -77,7 +78,8 @@ function restoreNewest(checkout: SharedCheckout, recovery: PublicationRecovery):
   }
   const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, checkout.repository.repo);
   try {
-    if (newest(repoDir) !== generation) return;
+    const pointed = newest(repoDir);
+    if (!canRecoverPendingNewest(repoDir, pending, pointed)) return;
     if (fallback) {
       try {
         previousLease?.revalidate();
@@ -89,7 +91,7 @@ function restoreNewest(checkout: SharedCheckout, recovery: PublicationRecovery):
     const filename = path.join(repoDir, 'newest');
     if (fallback) {
       atomicWrite(filename, `${fallback}\n`);
-    } else {
+    } else if (pointed !== null) {
       fs.unlinkSync(filename);
       fsyncPath(repoDir);
     }
@@ -266,11 +268,17 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
     for (const directory of directories.slice(1)) ownedDirectory(directory);
     const pending = readPendingNewest(repoDir);
     if (pending) {
-      if (newest(repoDir) === pending.generation) {
-        const previousLease = holdRollbackBase(checkout, pending.previous);
-        try { await reportBuiltBase(checkout, pending.generation, undefined, { pending, fetchLockRoot, previousLease }); }
-        finally { previousLease?.(); }
-      } else clearPendingNewest(repoDir);
+      const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, repo);
+      let recovery: PublicationRecovery | undefined;
+      try {
+        if (canRecoverPendingNewest(repoDir, pending, newest(repoDir))) {
+          recovery = { pending, fetchLockRoot, previousLease: holdRollbackBase(checkout, pending.previous) };
+        } else clearPendingNewest(repoDir);
+      } finally { releaseFetch(); }
+      if (recovery) {
+        try { await reportBuiltBase(checkout, pending.generation, undefined, recovery); }
+        finally { recovery.previousLease?.(); }
+      }
     }
     removeAbandonedBuildDirs(bases);
 

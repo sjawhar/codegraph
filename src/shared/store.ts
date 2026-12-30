@@ -117,6 +117,11 @@ export function hasWithdrawalTombstone(repoDir: string, generation: string): boo
   } catch (error) { if (missing(error)) return false; throw error; }
 }
 
+export function canRecoverPendingNewest(repoDir: string, pending: PendingNewest, pointed: string | null): boolean {
+  // Collection can remove the withdrawn candidate and durably clear newest before recovery.
+  return pointed === pending.generation || (pointed === null && hasWithdrawalTombstone(repoDir, pending.generation));
+}
+
 export function readManifest(repoDir: string, generation: string, purpose: 'read' | 'update-parent' = 'read'): BaseManifest {
   const dir = generationDirectory(repoDir, generation);
   checkWithdrawalMarker(path.join(repoDir, 'withdrawn', generation), generation);

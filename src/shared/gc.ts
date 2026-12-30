@@ -3,7 +3,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { resolveSharedStore, validRepo } from './config';
 import { atomicWrite, fsyncPath, holdRepositoryFetchLock, missing, ownedDirectory, ownedEntry, tryHoldExistingLease } from './files';
-import { generationDirectory, generationName, hasWithdrawalTombstone, newest, readPendingNewest } from './store';
+import { canRecoverPendingNewest, generationDirectory, generationName, hasWithdrawalTombstone, newest,
+  readPendingNewest } from './store';
 
 const RECENT_MS = 7 * 24 * 60 * 60 * 1000;
 const REMOVED_GENERATION = /^\.deleting-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -69,7 +70,7 @@ function collectUnusedBases(repoDir: string, bases: string): void {
   const pointed = newest(repoDir);
   const pending = readPendingNewest(repoDir);
   // The pending record protects the rollback generation after a dead writer's lease closes.
-  const predecessor = pending && pending.generation === pointed ? pending.previous : null;
+  const predecessor = pending && canRecoverPendingNewest(repoDir, pending, pointed) ? pending.previous : null;
   if (pointed && !isOwnedEntry(generationDirectory(repoDir, pointed), true)) clearNewest(repoDir);
   if (!isOwnedEntry(bases, true)) return;
   for (const name of fs.readdirSync(bases)) {
