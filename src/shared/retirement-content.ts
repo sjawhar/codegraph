@@ -4,6 +4,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp } from '../file-limits';
 import { readOverlayPublicationRevision } from './attachment';
 
 const POPULATION_KEY = 'shared_retirement_content_count';
+export const RETIREMENT_GIT_IGNORE_SCOPE_KEY = 'shared_retirement_git_ignore_scope_v1';
 const HEX_DIGEST = /^[a-f0-9]{64}$/;
 
 export interface RetirementContent {
@@ -102,6 +103,7 @@ function validRecord(row: PublishedRetirementRecord): boolean {
 
 export interface RetirementSnapshot {
   publicationRevision: number;
+  gitIgnoreScope?: string;
   records: RetirementRecord[];
 }
 
@@ -126,7 +128,11 @@ export function readRetirementSnapshot(db: SqliteDatabase, differenceCount: numb
     const indexed = db.prepare('SELECT COUNT(*) AS count FROM base.files').get().count;
     if (!indexed || rows.filter(row => row.kind !== 'excluded').length !== indexed) return null;
     const records = rows.map(({ fileSize: _size, fileLanguage: _language, ...record }) => record);
-    return { publicationRevision, records };
+    const policy = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?')
+      .get(RETIREMENT_GIT_IGNORE_SCOPE_KEY)?.value;
+    const prefix = `${publicationRevision}:`;
+    const digest = typeof policy === 'string' && policy.startsWith(prefix) ? policy.slice(prefix.length) : '';
+    return { publicationRevision, records, gitIgnoreScope: HEX_DIGEST.test(digest) ? digest : undefined };
   };
   return db.inTransaction ? read() : db.transaction(read)();
 }

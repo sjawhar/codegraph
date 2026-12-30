@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { decodeGitignorePatterns } from '../extraction';
 import { normalizeOrigin } from './config';
+import { defaultGitIgnore } from './retirement-git-policy';
 import { capturePodPolicy, podPolicyOwners, policyDigest, type PolicyFileReceipt } from './retirement-pod-policy';
 import { O_PATH, openScopeAt, readPinnedPolicyBytes, sourceVersion } from './source-witness-linux';
 
@@ -88,6 +89,7 @@ function configList(args: string[], cwd: string, input?: Buffer | string, global
 }
 
 function parseConfig(bytes: Buffer | undefined, source: ConfigSource): Setting[] {
+  // Git parses the config bytes itself. Include paths remain data here.
   if (bytes === undefined) return [];
   return configList(['--no-includes', '--file', '-'], '/', bytes).map(row => {
     const separator = row.indexOf('\n');
@@ -105,6 +107,7 @@ function gitBoolean(value: string | null): boolean {
 }
 
 function expandHome(value: string, home: string): string {
+  if (!home && value.startsWith('~')) throw new Error('Git policy references an unavailable home directory');
   if (value === '~') return home;
   if (value.startsWith('~/')) return `${home}/${value.slice(2)}`;
   if (value.startsWith('~') || value.startsWith('%(prefix)')) throw new Error('Unsupported Git policy path expansion');
@@ -140,7 +143,6 @@ function matchingConditions(conditions: string[], urls: string[]): Set<string> {
     const inputs = path.join(dir, 'config');
     let text = `[remote "retirement"]\n${urls.map(url => `url = ${quoteGitValue(url)}\n`).join('')}`;
     for (const [index, condition] of conditions.entries()) {
-      if (condition.includes('\n') || condition.includes('\r')) throw new Error('Invalid Git include condition');
       fs.writeFileSync(path.join(dir, `match-${index}`), `[retirement]\n matched = ${index}\n`, { mode: 0o600 });
       text += `[includeIf ${quoteGitValue(condition)}]\n path = match-${index}\n`;
     }
@@ -154,8 +156,12 @@ function matchingConditions(conditions: string[], urls: string[]): Set<string> {
 }
 
 function configuredOrigins(settings: Setting[]): string[] {
-  const raw = settings.find(({ key }) => key === 'remote.origin.url')?.value;
-  if (raw === undefined || raw === null) return [];
+  const declarations = settings.filter(({ key }) => key === 'remote.origin.url').map(({ value }) => value);
+  if (declarations.includes(null)) throw new Error('Git origin URL has no value');
+  const raw = declarations[0] ?? '';
+  // The reader prefers Git's effective fetch URL, with the first configured
+  // URL as a fallback for transports rewritten to local cache paths.
+  const fetch = declarations[declarations.lastIndexOf('') + 1] ?? '';
   const rewrites = new Map<string, string[]>();
   for (const { key, value } of settings) {
     const match = key.match(/^url\.(.*)\.insteadof$/);
@@ -165,12 +171,12 @@ function configuredOrigins(settings: Setting[]): string[] {
     prefixes.push(value);
     rewrites.set(base, prefixes);
   }
-  let effective = raw;
+  let effective = fetch;
   let longest = -1;
   for (const [base, prefixes] of rewrites) {
     for (const prefix of prefixes) {
-      if (prefix.length <= longest || !raw.startsWith(prefix)) continue;
-      effective = base + raw.slice(prefix.length);
+      if (!fetch || prefix.length <= longest || !fetch.startsWith(prefix)) continue;
+      effective = base + fetch.slice(prefix.length);
       longest = prefix.length;
     }
   }
@@ -188,8 +194,8 @@ export function readNativeGitScope(view: NativeRetirementView) {
   const env = process.env;
   if (['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS']
     .some(key => env[key] !== undefined)) throw new Error('Git environment overrides the retirement checkout');
-  const home = os.homedir();
-  const xdg = env.XDG_CONFIG_HOME || `${home}/.config`;
+  const home = env.HOME ?? '';
+  const xdg = env.XDG_CONFIG_HOME || (home ? `${home}/.config` : '');
   const owners = podPolicyOwners();
   const { indexDir, commonDir } = gitDirectories(view);
   const receipt = {
@@ -234,32 +240,48 @@ export function readNativeGitScope(view: NativeRetirementView) {
   }
 
   const system = gitBoolean(env.GIT_CONFIG_NOSYSTEM ?? '') ? [] : [env.GIT_CONFIG_SYSTEM ?? '/etc/gitconfig'];
-  const global = env.GIT_CONFIG_GLOBAL === undefined ? [`${xdg}/git/config`, `${home}/.gitconfig`] : [env.GIT_CONFIG_GLOBAL];
+  const global = env.GIT_CONFIG_GLOBAL === undefined
+    ? [xdg && `${xdg}/git/config`, home && `${home}/.gitconfig`] : [env.GIT_CONFIG_GLOBAL];
   const direct = (file: string) => readConfig({ authority: 'checkout', file: `${view.root}/${file}` });
   const local = direct(`${commonDir}/config`);
   const useWorktree = local.filter(row => row.key === 'extensions.worktreeconfig').at(-1);
   const worktree = useWorktree && gitBoolean(useWorktree.value) ? direct(`${indexDir}/config.worktree`) : [];
   const environment = settingsFromEnvironment(env);
   receipt.settings = environment.map(({ key, value }) => ({ key, sha256: policyDigest(value!) }));
-  let settings = expandPlain([
+  const inputs = expandPlain([
     ...[...system, ...global].flatMap(file => file ? readConfig({ authority: 'pod', file: absolutePath(file, view.root) }) : []),
     ...local, ...worktree, ...environment,
   ]);
-  const urls = settings.flatMap(({ key, value }) => remoteURL.test(key) && value !== null ? [value] : []);
-  while (settings.some(row => includesCondition(row.key))) {
-    const conditions = [...new Set(settings.filter(row => includesCondition(row.key)).map(conditionOf))];
-    if (conditions.some(condition => !condition.startsWith(hasconfig))) {
-      throw new Error('Git include condition requires the live repository context');
+  const urls = inputs.flatMap(({ key, value }) => {
+    if (!remoteURL.test(key)) return [];
+    if (value === null) throw new Error('Git remote URL has no value');
+    return [value];
+  });
+  const conditional = new Map<Setting, Setting[]>();
+  function captureConditions(rows: Setting[]): void {
+    for (const row of rows) {
+      if (!includesCondition(row.key)) continue;
+      const condition = conditionOf(row);
+      if (!condition.startsWith(hasconfig) || /[\u0000-\u001f\u007f]/.test(condition)) {
+        throw new Error('Cannot qualify the Git include condition');
+      }
+      // Git's remote-URL pre-scan checks even inactive hasconfig includes.
+      const included = include(row, depths.get(row)!);
+      if (included.some(({ key }) => remoteURL.test(key))) throw new Error('Remote URL in a hasconfig include');
+      conditional.set(row, included);
+      captureConditions(included);
     }
-    const matching = matchingConditions(conditions, urls);
-    settings = settings.flatMap(row => {
-      if (!includesCondition(row.key)) return [row];
-      if (!matching.has(conditionOf(row))) return [];
-      const rows = include(row, depths.get(row)!);
-      if (rows.some(({ key }) => remoteURL.test(key))) throw new Error('Remote URL in a hasconfig include');
-      return rows;
+  }
+  captureConditions(inputs);
+  const conditions = matchingConditions([...new Set([...conditional.keys()].map(conditionOf))], urls);
+  function applyConditions(rows: Setting[]): Setting[] {
+    return rows.flatMap(row => {
+      const included = conditional.get(row);
+      if (!included) return [row];
+      return conditions.has(conditionOf(row)) ? applyConditions(included) : [];
     });
   }
+  const settings = applyConditions(inputs);
 
   const effective = new Map(settings.map(row => [row.key, row]));
   for (const { key } of settings) {
@@ -275,20 +297,23 @@ export function readNativeGitScope(view: NativeRetirementView) {
   // isolated index decoder also does not execute the configured fsmonitor or hooks.
   const configured = effective.get('core.excludesfile');
   if (configured?.value === null) throw new Error('Git excludesFile has no value');
-  const defaultIgnore = absolutePath(`${xdg}/git/ignore`, view.root);
+  const defaultFile = defaultGitIgnore();
+  const defaultIgnore = defaultFile && absolutePath(defaultFile, view.root);
   let excludes = '';
   if (!configured) {
-    excludes = checkedPatterns(podFile(defaultIgnore).bytes, defaultIgnore);
+    if (defaultIgnore) excludes = checkedPatterns(podFile(defaultIgnore).bytes, defaultIgnore);
   } else if (configured.value && (configured.value !== '/dev/null' || configured.source.authority === 'checkout')) {
     const file = absolutePath(expandHome(configured.value, home), view.root);
     if (configured.source.authority === 'checkout' || file.startsWith(`${view.root}/`)) {
       excludes = checkedPatterns(checkoutFile(checkoutPath(view, file)), file);
-    } else {
+    } else if (defaultIgnore) {
       const captured = podFile(defaultIgnore);
       if (file !== defaultIgnore && file !== captured.receipt.final?.path) {
         throw new Error('Configured Git excludesFile is outside authorized pod policy');
       }
       excludes = checkedPatterns(captured.bytes, file);
+    } else {
+      throw new Error('Configured Git excludesFile is outside authorized pod policy');
     }
   }
   const origins = configuredOrigins(settings);
