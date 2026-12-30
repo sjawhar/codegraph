@@ -1,5 +1,7 @@
+import * as fs from 'node:fs';
 import { resolve } from 'node:path';
 import { getSystemErrorName } from 'node:util';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 
 export const O_PATH = 0o10000000;
 
@@ -30,6 +32,9 @@ interface NativeSourceWitness {
   seekSourceExtent?(fd: number, offset: number, data: boolean): number | null | undefined;
   sourceVersion?(fd: number): SourceVersion | null;
   openSourceAt?(rootFd: number, filename: string, flags: number): number;
+  openScopeAt?(rootFd: number, filename: string, flags: number): number;
+  openPodPolicyAt?(rootFd: number, filename: string, flags: number): number;
+  readPodPolicyLink?(fd: number): string | null;
 }
 
 function loadNative(): NativeSourceWitness | null {
@@ -70,6 +75,55 @@ export function sourceVersion(fd: number): SourceVersion | null {
 /** Open beneath the authenticated checkout without crossing a mount or resolving an absolute target. */
 export function openSourceAt(rootFd: number, filename: string, flags: number): number {
   const fd = native?.openSourceAt?.(rootFd, filename, flags);
+  return checkedCheckoutOpen(fd, filename);
+}
+
+/** Scope inputs and directory walking also disallow relative symbolic links. */
+export function openScopeAt(rootFd: number, filename: string, flags: number): number {
+  return checkedCheckoutOpen(native?.openScopeAt?.(rootFd, filename, flags), filename);
+}
+
+/** Open one component of a pod-authorized policy path, with no implicit link traversal. */
+export function openPodPolicyAt(rootFd: number, component: string): number {
+  if (!component || component.includes('/') || component === '.' || component === '..') {
+    throw new Error('Expected a single pod policy path component');
+  }
+  return checkedCheckoutOpen(native?.openPodPolicyAt?.(rootFd, component, O_PATH | fs.constants.O_NOFOLLOW), component);
+}
+
+export function readPodPolicyLink(fd: number): string | null {
+  return native?.readPodPolicyLink?.(fd) ?? null;
+}
+
+/** Read an already pinned regular file, without opening a substitute or an oversized payload. */
+export function readPinnedPolicyBytes(pin: number, version: SourceVersion): Buffer {
+  if (!fs.fstatSync(pin).isFile() || version.size > MAX_SOURCE_FILE_SIZE_BYTES) {
+    throw new Error('Unsupported retirement policy file');
+  }
+  const fd = fs.openSync(`/proc/self/fd/${pin}`, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    if (sourceVersion(fd)?.key !== version.key) throw new Error('Retirement policy changed before the read');
+    const bytes = readPolicyBytes(fd, version.size);
+    if (sourceVersion(fd)?.key !== version.key) throw new Error('Retirement policy changed during the read');
+    return bytes;
+  } finally { fs.closeSync(fd); }
+}
+
+/** Read a regular file with a hard upper bound even if it grows. */
+export function readPolicyBytes(fd: number, size: bigint): Buffer {
+  if (!fs.fstatSync(fd).isFile() || size > MAX_SOURCE_FILE_SIZE_BYTES) throw new Error('Unsupported retirement policy file');
+  const buffer = Buffer.allocUnsafe(Number(size) + 1);
+  let length = 0;
+  while (length < buffer.length) {
+    const count = fs.readSync(fd, buffer, length, buffer.length - length, length);
+    if (count === 0) break;
+    length += count;
+  }
+  if (length !== Number(size)) throw new Error('Retirement policy changed size during discovery');
+  return buffer.subarray(0, length);
+}
+
+function checkedCheckoutOpen(fd: number | undefined, filename: string): number {
   if (fd === undefined) throw new Error('Descriptor-relative source opens are unavailable');
   if (fd >= 0) return fd;
   const code = getSystemErrorName(fd);

@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CodeGraph } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
+import { detectLanguage } from '../src/extraction/grammars';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
@@ -132,27 +133,139 @@ describe.runIf(process.platform === 'linux')('shared retirement publication', ()
     return opened;
   }
 
-  function runNative(authorized: string, preload?: string) {
+  function runNative(authorized: string, preload?: string, requestRoot = root, env?: NodeJS.ProcessEnv) {
     const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
-    const request = JSON.stringify({ checkout: root, directory: '.codegraph', budgetMS: 30_000 });
+    const request = JSON.stringify({ checkout: requestRoot, directory: '.codegraph', budgetMS: 30_000 });
     const fd = fs.openSync(authorized, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
     try {
       const result = spawnSync(process.execPath, [
         ...WASM_RUNTIME_FLAGS, ...(preload ? ['--require', preload] : []), cli, 'retirement-verifier', '--native-root-fd', '3',
       ], {
-        cwd: root, encoding: 'utf8', input: `${request}\n`, stdio: ['pipe', 'pipe', 'pipe', fd], timeout: 40_000,
-        env: { ...process.env, CODEGRAPH_TELEMETRY: '0' },
+        cwd: requestRoot, encoding: 'utf8', input: `${request}\n`, stdio: ['pipe', 'pipe', 'pipe', fd], timeout: 40_000,
+        env: { ...process.env, CODEGRAPH_TELEMETRY: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...env },
       });
       expect(result.error).toBeUndefined();
       return result;
     } finally { fs.closeSync(fd); }
   }
 
-  function nativeStatus(authorized: string, preload?: string) {
-    const result = runNative(authorized, preload);
+  function nativeStatus(authorized: string, preload?: string, requestRoot = root) {
+    const result = runNative(authorized, preload, requestRoot);
     expect(result.status, result.stderr).toBe(0);
     return JSON.parse(result.stdout);
   }
+
+  it('applies the ordered pod Git includes and effective global ignore', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    const pod = fs.mkdtempSync(path.join(temp, 'pod-policy-'));
+    const config = path.join(pod, 'actual-config');
+    const included = path.join(pod, 'included-config');
+    const ignored = path.join(root, 'pod-ignored.ts');
+    const ignore = path.join(pod, 'rules');
+    const defaultIgnore = path.join(pod, 'git/ignore');
+    fs.mkdirSync(path.dirname(defaultIgnore));
+    fs.symlinkSync('actual-config', path.join(pod, '.gitconfig'));
+    fs.symlinkSync('../rules', defaultIgnore);
+    fs.writeFileSync(config, `[core]\n excludesFile = /dev/null\n[include]\n path = included-config\n` +
+      `[includeIf "hasconfig:remote.*.url:https://unmatched.example/**"]\n path = /proc/self/cwd/unsafe-config\n`);
+    fs.writeFileSync(included, `[includeIf "hasconfig:remote.*.url:https://github.com/example/**"]\n path = active-config\n`);
+    fs.writeFileSync(path.join(pod, 'active-config'), `[core]\n excludesFile = "${ignore}"\n`);
+    fs.writeFileSync(ignore, 'pod-ignored.ts\n');
+    fs.writeFileSync(ignored, 'export const podIgnored = 1;\n');
+    const env = { HOME: pod, XDG_CONFIG_HOME: pod, GIT_CONFIG_GLOBAL: undefined };
+    try {
+      expect(execFileSync('/usr/bin/git', ['check-ignore', 'pod-ignored.ts'], {
+        cwd: root, env: { ...process.env, ...env, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8',
+      }).trim()).toBe('pod-ignored.ts');
+      const live = runNative(root, undefined, root, env);
+      expect(live.status, live.stderr).toBe(0);
+      expect(JSON.parse(live.stdout), live.stderr).toMatchObject(match);
+      const defaults = runNative(root, undefined, root, { ...env, GIT_CONFIG_GLOBAL: '/dev/null' });
+      expect(JSON.parse(defaults.stdout), defaults.stderr).toMatchObject(match);
+      const overridden = runNative(root, undefined, root, {
+        ...env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.excludesFile', GIT_CONFIG_VALUE_0: '/dev/null',
+      });
+      expect(JSON.parse(overridden.stdout), overridden.stderr).toMatchObject({
+        contentCheck: 'mismatch', mismatched: ['pod-ignored.ts'], unreadable: [],
+      });
+
+      const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+      const native = path.resolve(path.dirname(cli), '../shared/retirement-native-check.js');
+      const preload = path.join(pod, 'change-policy-at-release.cjs');
+      fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const native = require(${JSON.stringify(native)});
+const verify = native.verifyNativeRetirementContent;
+native.verifyNativeRetirementContent = (...args) => {
+  const result = verify(...args);
+  if (result.contentCheck === 'match') fs.appendFileSync(${JSON.stringify(ignore)}, '# Change the policy receipt, but not the paths\\n');
+  return result;
+};
+`);
+      const late = runNative(root, preload, root, env);
+      expect(fs.readFileSync(ignore, 'utf8')).toContain('# Change the policy receipt');
+      expect(JSON.parse(late.stdout), late.stderr).toMatchObject({ contentCheck: 'unknown', unreadable: ['.'] });
+
+      fs.writeFileSync(ignore, '# A source previously excluded is now in the census\n');
+      const changed = runNative(root, undefined, root, env);
+      expect(JSON.parse(changed.stdout), changed.stderr).toMatchObject({
+        contentCheck: 'mismatch', mismatched: ['pod-ignored.ts'], unreadable: [],
+      });
+    } finally { fs.unlinkSync(ignored); }
+  }, 120_000);
+
+  it('refuses unsafe pod policy files before opening their payload', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    const pod = fs.mkdtempSync(path.join(temp, 'unsafe-pod-policy-'));
+    const config = path.join(pod, 'gitconfig');
+    const outside = path.join(pod, 'policy-target');
+    const inside = path.join(root, '.git', 'policy-target');
+    const preload = path.join(pod, 'trace-policy.cjs');
+    const opens = path.join(pod, 'policy-opens');
+    fs.writeFileSync(outside, '# Only the clean arm may read these bytes\n');
+    fs.writeFileSync(inside, '# A fixed pod link cannot reach this checkout file\n');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const open = fs.openSync;
+fs.openSync = (...args) => {
+  const fd = open(...args);
+  const filename = fs.readlinkSync('/proc/self/fd/' + fd);
+  if ([${JSON.stringify(outside)}, ${JSON.stringify(inside)}].includes(filename)
+      && (Number(args[1]) & 0o10000000) === 0) {
+    fs.appendFileSync(${JSON.stringify(opens)}, filename + '\\n');
+  }
+  return fd;
+};
+`);
+    const env = { GIT_CONFIG_SYSTEM: config, GIT_CONFIG_NOSYSTEM: '0' };
+    fs.symlinkSync(outside, config);
+    try {
+      const clean = runNative(root, preload, root, env);
+      expect(JSON.parse(clean.stdout), clean.stderr).toMatchObject(match);
+      expect(fs.readFileSync(opens, 'utf8').trim().split('\n')).toContain(outside);
+      fs.unlinkSync(opens);
+      fs.chmodSync(outside, 0o664);
+      const writable = runNative(root, preload, root, env);
+      expect(JSON.parse(writable.stdout), writable.stderr).toMatchObject({ contentCheck: 'unknown' });
+      expect(fs.existsSync(opens)).toBe(false);
+      expect(writable.stderr).toContain('Unsafe ownership or permissions on pod Git policy');
+      fs.chmodSync(outside, 0o644);
+      fs.unlinkSync(config);
+      fs.symlinkSync(inside, config);
+      const linked = runNative(root, preload, root, env);
+      expect(JSON.parse(linked.stdout), linked.stderr).toMatchObject({ contentCheck: 'unknown' });
+      expect(fs.existsSync(opens)).toBe(false);
+      expect(linked.stderr).toContain('Pod Git policy enters the held checkout');
+      fs.unlinkSync(config);
+      fs.symlinkSync(`/proc/self/cwd/../${path.basename(pod)}/${path.basename(outside)}`, config);
+      const magic = runNative(root, preload, root, env);
+      expect(JSON.parse(magic.stdout), magic.stderr).toMatchObject({ contentCheck: 'unknown' });
+      expect(fs.existsSync(opens)).toBe(false);
+      expect(magic.stderr).toContain('Unqualified pod Git policy link');
+    } finally { fs.unlinkSync(inside); }
+  }, 120_000);
 
   it('serves the owner’s native retirement command using its inherited checkout directory', async () => {
     await initShared(checkout);
@@ -284,6 +397,35 @@ process.once('exit', () => fs.writeFileSync(${JSON.stringify(receipt)}, JSON.str
     }
   }, 120_000);
 
+  it('refuses an external ignore policy before reading any of its bytes', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    const ignore = path.join(root, '.gitignore');
+    const outside = path.join(temp, 'outside-dot-gitignore');
+    const preload = path.join(temp, 'outside-dot-gitignore.cjs');
+    const reads = path.join(temp, 'outside-dot-gitignore-reads');
+    fs.writeFileSync(outside, '# Discardable policy sentinel\n');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const read = fs.readFileSync;
+fs.readFileSync = (input, ...args) => {
+  if (typeof input === 'number' && fs.readlinkSync('/proc/self/fd/' + input) === ${JSON.stringify(outside)}) {
+    fs.appendFileSync(${JSON.stringify(reads)}, 'read\\n');
+  }
+  return read(input, ...args);
+};
+require('node:module').syncBuiltinESMExports();
+`);
+    expect(nativeStatus(root, preload)).toMatchObject(match);
+    expect(fs.existsSync(reads)).toBe(false);
+    fs.symlinkSync(outside, ignore);
+    try {
+      const response = nativeStatus(root, preload);
+      expect(fs.existsSync(reads), 'the verifier read a file outside the inherited directory').toBe(false);
+      expect(response.contentCheck).toBe('unknown');
+    } finally { fs.unlinkSync(ignore); }
+  }, 60_000);
+
   it('refuses an oversized alias outside the checkout without opening its payload', async () => {
     if (fs.statfsSync(root).type !== 0xef53) return;
     await initShared(checkout);
@@ -325,6 +467,115 @@ native.openSourceAt = (rootFd, name, flags) => {
       fs.renameSync(`${local}.held`, local);
     }
   }, 60_000);
+
+  it('never opens the payload of an oversized replacement after source metadata was observed', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    await initShared(checkout);
+    const file = path.join(root, 'target.ts');
+    const saved = `${file}.held`;
+    const replaced = path.join(temp, 'oversize-replacement');
+    const opens = path.join(temp, 'oversize-replacement-opens');
+    const preload = path.join(temp, 'oversize-replacement.cjs');
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const sourceWitness = path.resolve(path.dirname(cli), '../shared/source-witness-linux.js');
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const native = require(${JSON.stringify(sourceWitness)});
+const read = native.readWithSourceWitness;
+for (const [module, method] of [[native, 'openSourceAt'], [fs, 'openSync']]) {
+  const original = module[method];
+  module[method] = (...args) => {
+    const fd = original(...args);
+    const flags = args[method === 'openSourceAt' ? 2 : 1];
+    if ((flags & native.O_PATH) === 0 && fs.readlinkSync('/proc/self/fd/' + fd) === ${JSON.stringify(file)}
+        && fs.fstatSync(fd).size === 5_000_000) {
+      fs.appendFileSync(${JSON.stringify(opens)}, 'oversized replacement opened\\n');
+    }
+    return fd;
+  };
+}
+native.readWithSourceWitness = (fd, callback) => {
+  const answer = read(fd, callback);
+  if (process.env.REPLACE_AFTER_INITIAL_CENSUS === '1' && !fs.existsSync(${JSON.stringify(replaced)})
+      && fs.readlinkSync('/proc/self/fd/' + fd) === ${JSON.stringify(path.join(root, 'video.ts'))}) {
+    fs.renameSync(${JSON.stringify(file)}, ${JSON.stringify(saved)});
+    fs.writeFileSync(${JSON.stringify(file)}, '');
+    fs.truncateSync(${JSON.stringify(file)}, 5_000_000);
+    fs.writeFileSync(${JSON.stringify(replaced)}, 'oversized replacement installed\\n');
+  }
+  return answer;
+};
+require('node:module').syncBuiltinESMExports();
+`);
+    expect(nativeStatus(root, preload)).toMatchObject(match);
+    process.env.REPLACE_AFTER_INITIAL_CENSUS = '1';
+    try {
+      const result = nativeStatus(root, preload);
+      expect(fs.readFileSync(replaced, 'utf8')).toBe('oversized replacement installed\n');
+      expect(fs.existsSync(opens), 'the verifier opened the oversized replacement for reading').toBe(false);
+      expect(result.contentCheck).toBe('unknown');
+    } finally {
+      delete process.env.REPLACE_AFTER_INITIAL_CENSUS;
+      if (fs.existsSync(saved)) fs.renameSync(saved, file);
+    }
+  }, 90_000);
+
+  it('revalidates language when an excluded Shopify marker disappears during verification', async () => {
+    if (fs.statfsSync(root).type !== 0xef53) return;
+    const theme = path.join(temp, 'theme');
+    const themeStore = path.join(temp, 'theme-store');
+    const themeConfig = path.join(temp, 'theme-shared.json');
+    const input = 'templates/index.json';
+    const template = path.join(theme, input);
+    const marker = path.join(theme, 'layout/theme.liquid');
+    const preload = path.join(temp, 'shopify-marker.cjs');
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    fs.mkdirSync(path.dirname(template), { recursive: true });
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(template, '{"sections":{}}');
+    fs.writeFileSync(marker, '{{ content_for_layout }}');
+    fs.writeFileSync(path.join(theme, 'codegraph.json'), JSON.stringify({ extensions: { '.json': 'javascript' }, exclude: ['layout/'] }));
+    fs.writeFileSync(themeConfig, JSON.stringify({ store: themeStore, repositories: [{ repo, defaultBranch: 'main', sourceClone: theme }] }));
+    git(theme, ['init', '-q', '--initial-branch=main']);
+    git(theme, ['remote', 'add', 'origin', `https://${repo}.git`]);
+    git(theme, ['add', '.']);
+    git(theme, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Theme']);
+    const previousConfig = process.env.CODEGRAPH_SHARED_CONFIG;
+    process.env.CODEGRAPH_SHARED_CONFIG = themeConfig;
+    try {
+      const { generation } = await buildBase(repo);
+      await initShared(sharedCheckout(theme)!);
+      withDatabase(path.join(themeStore, repo, 'bases', generation, 'codegraph.db'), db => {
+        expect(db.prepare('SELECT language FROM files WHERE path = ?').get(input)).toEqual({ language: 'liquid' });
+        expect(db.prepare("SELECT path FROM files WHERE path = 'layout/theme.liquid'").get()).toBeUndefined();
+      });
+      await delay(1100);
+      const overrides = { '.json': 'javascript' } as const;
+      expect(detectLanguage(input, undefined, overrides, theme)).toBe('liquid');
+      expect(nativeStatus(theme, undefined, theme)).toMatchObject(match);
+      fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const native = require(${JSON.stringify(path.resolve(path.dirname(cli), '../shared/source-witness-linux.js'))});
+const read = native.readWithSourceWitness;
+native.readWithSourceWitness = (fd, callback) => {
+  const answer = read(fd, callback);
+  if (fs.readlinkSync('/proc/self/fd/' + fd) === ${JSON.stringify(template)}) {
+    fs.unlinkSync(${JSON.stringify(marker)});
+  }
+  return answer;
+};
+`);
+      const before = fs.statSync(template, { bigint: true });
+      const result = nativeStatus(theme, preload, theme);
+      const after = fs.statSync(template, { bigint: true });
+      expect([after.ino, after.size, after.mtimeNs, after.ctimeNs]).toEqual([before.ino, before.size, before.mtimeNs, before.ctimeNs]);
+      expect(detectLanguage(input, undefined, overrides, theme)).toBe('javascript');
+      expect(result).toMatchObject({ contentCheck: 'mismatch', mismatched: [input], unreadable: [] });
+    } finally {
+      if (previousConfig === undefined) delete process.env.CODEGRAPH_SHARED_CONFIG;
+      else process.env.CODEGRAPH_SHARED_CONFIG = previousConfig;
+    }
+  }, 120_000);
 
   it('rejects a same-size source edited after its lease closed and before a later read', async () => {
     if (fs.statfsSync(root).type !== 0xef53) return;

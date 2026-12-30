@@ -234,6 +234,8 @@ export function hasMpegTsExtension(filePath: string): boolean {
   return filePath.length > 3 && filePath.slice(-3).toLowerCase() === '.ts';
 }
 
+type SourceMarkerView = string | ((relativePath: string) => boolean);
+
 /**
  * Whether a file is one CodeGraph can parse, based purely on its extension.
  * This is the single source of truth for "should we index this file" — derived
@@ -247,7 +249,7 @@ export function hasMpegTsExtension(filePath: string): boolean {
  * JSON templates count only when it is given, since telling a theme apart takes
  * a look at the files beside them (see `isShopifyLiquidJson`).
  */
-export function isSourceFile(filePath: string, overrides?: Record<string, Language>, rootDir?: string): boolean {
+export function isSourceFile(filePath: string, overrides?: Record<string, Language>, rootDir?: SourceMarkerView): boolean {
   if (isPlayRoutesFile(filePath)) return true; // Play `conf/routes` is extensionless
   if (isShopifyLiquidJson(filePath, rootDir)) return true; // Shopify OS 2.0 JSON templates / section groups
   if (isErlangAppFile(filePath)) return true; // OTP `.app`/`.app.src` resource files
@@ -300,11 +302,13 @@ export function shopifyThemeRoot(
  * and it is not Liquid. The theme is looked for under `rootDir`, the project
  * root `filePath` is relative to; without one there is no theme to find.
  */
-export function isShopifyLiquidJson(filePath: string, rootDir?: string): boolean {
+export function isShopifyLiquidJson(filePath: string, rootDir?: SourceMarkerView): boolean {
   // Allow nested template dirs (`templates/customers/login.json`), not just
   // top-level (`templates/product.json`).
   if (rootDir === undefined || !/(^|\/)(templates|sections)\/.+\.json$/i.test(filePath)) return false;
-  const exists = (relativePath: string): boolean => fs.existsSync(path.join(rootDir, relativePath));
+  const exists = typeof rootDir === 'string'
+    ? (relativePath: string) => fs.existsSync(path.join(rootDir, relativePath))
+    : rootDir;
   return shopifyThemeRoot(filePath, exists, /^(templates|sections)$/i) !== undefined;
 }
 
@@ -611,7 +615,7 @@ export function languageNeedsSource(filePath: string, language: Language, overri
  * `rootDir` is the project root `filePath` is relative to, as for
  * `isSourceFile`: a Shopify theme's JSON templates are Liquid only with it.
  */
-export function detectLanguage(filePath: string, source?: string, overrides?: Record<string, Language>, rootDir?: string): Language {
+export function detectLanguage(filePath: string, source?: string, overrides?: Record<string, Language>, rootDir?: SourceMarkerView): Language {
   // Play `conf/routes` has no grammar — route through the no-symbol path; the
   // Play framework resolver extracts route nodes from it.
   if (isPlayRoutesFile(filePath)) return 'yaml';

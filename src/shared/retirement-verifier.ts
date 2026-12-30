@@ -8,8 +8,11 @@ import { PROJECT_CONFIG_FILENAME, withObservedProjectConfig } from '../project-c
 import { matchesTextInput } from '../resolution/input-reader';
 import { isMissingPathError } from '../utils';
 import { sharedCheckout, type SharedCheckout } from './config';
-import { verifyNativeRetirementContent, type NativeRetirementView } from './retirement-native-check';
-import { O_PATH, openSourceAt, readWithSourceWitness, retirementReadWasStable, sourceVersion } from './source-witness-linux';
+import { verifyNativeRetirementContent } from './retirement-native-check';
+import { readNativeGitScope, type NativeRetirementView } from './retirement-native-git';
+import {
+  O_PATH, openScopeAt, openSourceAt, readPolicyBytes, readWithSourceWitness, retirementReadWasStable, sourceVersion,
+} from './source-witness-linux';
 import { readManifest, type SharedIndex } from './store';
 
 const maxReadBudgetMS = 50 * 60 * 1000;
@@ -23,7 +26,7 @@ interface RetirementReplyBase {
 }
 
 export class RetirementSourcesChanged extends Error {
-  constructor(readonly unreadable: string[], readonly pathStats: number) {
+  constructor(readonly unreadable: string[], readonly mismatched: string[], readonly pathStats: number) {
     super('A source changed during retirement verification');
   }
 }
@@ -70,9 +73,8 @@ function openQualifiedView(fd: number | undefined, root: string): NativeRetireme
   };
   verify();
   return {
+    root,
     rootFd: fd,
-    // Git's child processes need the same directory descriptor as the scanner.
-    discoveryRoot: `/proc/${process.pid}/fd/${fd}`,
     mountId: mount,
     verify,
   };
@@ -110,7 +112,7 @@ function directoryIdentity(view: NativeRetirementView, directory: string): strin
 function policyVersion(view: NativeRetirementView) {
   let fd: number;
   try {
-    fd = openSourceAt(view.rootFd, PROJECT_CONFIG_FILENAME, O_PATH | fs.constants.O_NOFOLLOW);
+    fd = openScopeAt(view.rootFd, PROJECT_CONFIG_FILENAME, O_PATH | fs.constants.O_NOFOLLOW);
   } catch (error) {
     if (isMissingPathError(error)) return null;
     throw error;
@@ -125,7 +127,7 @@ function policyVersion(view: NativeRetirementView) {
 function readConfig(view: NativeRetirementView) {
   let descriptor: number;
   try {
-    descriptor = openSourceAt(view.rootFd, PROJECT_CONFIG_FILENAME,
+    descriptor = openScopeAt(view.rootFd, PROJECT_CONFIG_FILENAME,
       fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
   } catch (error) {
     if (isMissingPathError(error)) return { bytes: null, version: null };
@@ -135,7 +137,7 @@ function readConfig(view: NativeRetirementView) {
     const observed = readWithSourceWitness(descriptor, () => {
       const version = sourceVersion(descriptor);
       if (!version || version.mountId !== view.mountId) throw new Error('Cannot identify the retirement policy');
-      const bytes = fs.readFileSync(descriptor);
+      const bytes = readPolicyBytes(descriptor, version.size);
       if (sourceVersion(descriptor)?.key !== version.key || policyVersion(view)?.key !== version.key) {
         throw new Error('Retirement policy changed while it was read');
       }
@@ -169,7 +171,8 @@ export async function runNativeRetirementVerifier(
     let reply: RetirementReplyBase | undefined;
     try {
       const view = openQualifiedView(rootFd, request.checkout);
-      const shared = sharedCheckout(request.checkout);
+      const gitScope = readNativeGitScope(view);
+      const shared = sharedCheckout(request.checkout, { observedOrigins: gitScope.origins });
       if (!shared || shared.root !== request.checkout) throw new Error('Cannot authenticate the shared checkout');
       indexPath = getCodeGraphDir(shared.root);
       const indexDirectory = path.relative(shared.root, indexPath);
@@ -179,13 +182,14 @@ export async function runNativeRetirementVerifier(
       graph = opened.graph;
       result = { indexPath, ...status, ...unavailable };
       if (graph && status.state === 'ready' && status.generation) {
-        let finalValidation: (() => void) | undefined;
+        let finalValidation: (() => RetirementSourcesChanged | undefined) | undefined;
         const verifyView = () => {
-          finalValidation?.();
+          const changes = finalValidation?.();
           if (directoryIdentity(view, indexDirectory) !== indexIdentity) {
             throw new Error('Retirement index directory changed during verification');
           }
           view.verify();
+          if (changes) throw changes;
         };
         const expected = graph.getRetirementSnapshot();
         if (expected) {
@@ -203,17 +207,20 @@ export async function runNativeRetirementVerifier(
               verified = { contentCheck: 'mismatch', mismatched: [PROJECT_CONFIG_FILENAME], unreadable: [] };
             } else {
               const configText = config.bytes?.toString('utf8') ?? null;
-              const { validate, ...checked } = withObservedProjectConfig(view.discoveryRoot, configText,
-                () => verifyNativeRetirementContent(expected, view, request.cursor, () => performance.now() >= deadline));
+              const { validate, ...checked } = withObservedProjectConfig(view.root, configText,
+                () => verifyNativeRetirementContent(expected, view, gitScope, request.cursor, () => performance.now() >= deadline));
               verified = checked;
               if (validate) finalValidation = () => {
-                const { unreadable, pathStats } = withObservedProjectConfig(view.discoveryRoot, configText, validate);
+                const { unreadable, mismatched = [], pathStats } = withObservedProjectConfig(view.root, configText, validate);
                 try {
                   if (policyVersion(view)?.key !== config.version?.key) unreadable.push(PROJECT_CONFIG_FILENAME);
                 } catch {
                   unreadable.push(PROJECT_CONFIG_FILENAME);
                 }
-                if (unreadable.length) throw new RetirementSourcesChanged(unreadable.sort(), pathStats);
+                if (unreadable.length || mismatched.length) {
+                  return new RetirementSourcesChanged(unreadable.sort(), mismatched, pathStats);
+                }
+                return undefined;
               };
             }
           }

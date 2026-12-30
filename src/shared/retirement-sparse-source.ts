@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { isMpegTransportStream, MPEG_TS_SNIFF_BYTES } from '../extraction/grammars';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { seekSourceExtent } from './source-witness-linux';
 
 const nul = Buffer.from([0]);
@@ -74,6 +75,9 @@ export function readSparseRetirementContent(fd: number, size: number, sniffTrans
   transportStream: boolean;
   sourceText?: string;
 } {
+  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_SOURCE_FILE_SIZE_BYTES) {
+    throw new Error('Source exceeds the retirement read limit');
+  }
   const observation = new TextObservation(observeText);
   const prefix = sniffTransport ? Buffer.alloc(Math.min(size, MPEG_TS_SNIFF_BYTES)) : null;
   const chunk = Buffer.allocUnsafe(Math.min(size, readChunkBytes));
@@ -95,6 +99,9 @@ export function readSparseRetirementContent(fd: number, size: number, sniffTrans
       observation.bytes(chunk.subarray(0, read));
       position += read;
     }
+  }
+  if (fs.readSync(fd, Buffer.allocUnsafe(1), 0, 1, size) !== 0) {
+    throw new Error('Source grew during retirement verification');
   }
   return { ...observation.finish(), transportStream: prefix !== null && isMpegTransportStream(prefix) };
 }

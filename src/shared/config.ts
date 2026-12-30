@@ -245,6 +245,8 @@ function checkOverlay<T>(
 
 export function sharedCheckout(location: string, options: {
   refresh?: boolean; checkUnlistedOverlay?: boolean; rebuildLegacy?: boolean; newestHeld?: boolean;
+  /** Origins captured from the launcher-authorized native checkout. */
+  observedOrigins?: readonly string[];
 } = {}): SharedCheckout | null {
   const filename = consumerConfigPath();
   if (!filename) return null;
@@ -256,25 +258,28 @@ export function sharedCheckout(location: string, options: {
   // A verified list for the configured pair supersedes that evidence, at any revision.
   const unverified = options.newestHeld && !config ? installed?.repositories : undefined;
   if (!config?.repositories.length && !unverified?.length && !options.refresh && !options.checkUnlistedOverlay) return null;
-  let root: string;
-  try {
-    root = realpathSync(git(location, ['rev-parse', '--show-toplevel']).trimEnd());
-  } catch (error) {
-    if (error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128)) {
-      return options.checkUnlistedOverlay ? checkOverlay({ root: path.resolve(location) }, () => null) : null;
+  let root = location;
+  let origins = options.observedOrigins;
+  if (origins === undefined) {
+    try {
+      root = realpathSync(git(location, ['rev-parse', '--show-toplevel']).trimEnd());
+    } catch (error) {
+      if (error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128)) {
+        return options.checkUnlistedOverlay ? checkOverlay({ root: path.resolve(location) }, () => null) : null;
+      }
+      throw error;
     }
-    throw error;
-  }
-  let origins: string[];
-  try { origins = checkoutOrigins(root); } catch (error) {
-    if (!(error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128))) throw error;
-    origins = [];
+    try { origins = checkoutOrigins(root); } catch (error) {
+      if (!(error && typeof error === 'object' && 'status' in error && (error.status === 1 || error.status === 128))) throw error;
+      origins = [];
+    }
   }
   if (!origins.length) return options.checkUnlistedOverlay ? checkOverlay({ root }, () => null) : null;
+  const normalizedOrigins = origins;
   const consumerRoot = path.dirname(filename);
   const currentStore = () => config?.store ?? absoluteSetting(process.env.CODEGRAPH_SHARED_DIR || path.join(consumerRoot, engineHash));
   const select = (repositories: readonly SharedRepository[] = []) => {
-    const origin = matchingOrigin(origins, repositories.map(entry => entry.repo));
+    const origin = matchingOrigin(normalizedOrigins, repositories.map(entry => entry.repo));
     return origin === undefined ? undefined : repositories.find(entry => repositoryMatchKey(entry.repo) === repositoryMatchKey(origin));
   };
   let repository = select(config?.repositories);

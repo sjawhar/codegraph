@@ -475,6 +475,11 @@ function readGitignorePatterns(giPath: string): string {
   } catch {
     return ''; // unreadable (permissions / race), or no regular file — treat as absent
   }
+  return decodeGitignorePatterns(buf, giPath);
+}
+
+/** Parse ignore rules whose bytes the caller already opened under its authority. */
+export function decodeGitignorePatterns(buf: Buffer, giPath: string): string {
   // A NUL byte never appears in real gitignore text, and a fatal UTF-8 decode
   // catches the rest. Such a file isn't ignore patterns at all.
   if (buf.includes(0) || !isValidUtf8(buf)) {
@@ -663,18 +668,23 @@ function listGitIgnoredDirectories(rootDir: string, sink?: string[]): string[] {
  * opt-in).
  */
 export function buildDefaultIgnore(rootDir: string): Ignore {
-  const ig = ignore().add(DEFAULT_IGNORE_PATTERNS);
-  const projectRules = ignore();
+  const patterns: string[] = [];
   const rootGitignore = path.join(rootDir, '.gitignore');
   if (fs.existsSync(rootGitignore)) {
-    const patterns = readGitignorePatterns(rootGitignore);
-    ig.add(patterns);
-    projectRules.add(patterns);
+    patterns.push(readGitignorePatterns(rootGitignore));
   }
   const extra = readGitExcludeExtraPatterns(rootDir);
-  if (extra) {
-    ig.add(extra);
-    projectRules.add(extra);
+  if (extra) patterns.push(extra);
+  return buildDefaultIgnoreFromPatterns(patterns);
+}
+
+/** Apply the default scope and the producer's root rules in the same order. */
+export function buildDefaultIgnoreFromPatterns(patterns: readonly string[]): Ignore {
+  const ig = ignore().add(DEFAULT_IGNORE_PATTERNS);
+  const projectRules = ignore();
+  for (const rules of patterns) {
+    ig.add(rules);
+    projectRules.add(rules);
   }
   return excludeBuildOutputUnderSrc(ig, projectRules);
 }
@@ -744,7 +754,7 @@ const GLOB_META = /[*?[\]{}!]/;
  * `''`, meaning "no static root — walk the whole tree". Duplicates and roots
  * nested under a broader root are collapsed so each subtree is walked once.
  */
-function includeStaticRoots(patterns: string[]): string[] {
+export function includeStaticRoots(patterns: string[]): string[] {
   const roots = new Set<string>();
   for (const pattern of patterns) {
     let p = pattern.replace(/^\/+/, '');
