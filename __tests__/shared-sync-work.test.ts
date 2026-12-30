@@ -601,7 +601,31 @@ test.runIf(process.platform === 'linux')('seeks the new target dependency of a p
     await expectFreshRows(checkout, graphRows(priorDb));
 
     write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
-    const { work, calls } = await syncWithReferenceCalls(checkout, generation);
+    const nodePostingReads: number[][] = [];
+    const adapter = Object.getPrototypeOf(priorDb) as SqliteDatabase;
+    const prepare = adapter.prepare;
+    const postingSql = `SELECT producer FROM prior_overlay.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`;
+    const observe = vi.spyOn(adapter, 'prepare').mockImplementation(function (this: SqliteDatabase, sql) {
+      const statement = prepare.call(this, sql);
+      if (sql !== postingSql) return statement;
+      return {
+        ...statement,
+        *iterate(...params: unknown[]) {
+          if (params[0] !== key[0] || params[1] !== key[1]) {
+            yield* statement.iterate(...params);
+            return;
+          }
+          const producers: number[] = [];
+          nodePostingReads.push(producers);
+          for (const row of statement.iterate(...params)) {
+            producers.push(row.producer);
+            yield row;
+          }
+        },
+      };
+    });
+    const { work, calls } = await syncWithReferenceCalls(checkout, generation).finally(() => observe.mockRestore());
+    expect(nodePostingReads, 'prior-overlay node posting reads and returned producer IDs').toEqual([[rawId]]);
     expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
     expect(work.dependencySelection?.overlayPostings).toBeGreaterThan(0);
     expect(work.dependencySelection?.producers).toContain(rawId);
@@ -612,6 +636,8 @@ test.runIf(process.platform === 'linux')('seeks the new target dependency of a p
       expect(db.prepare(`SELECT status FROM unresolved_refs
         WHERE file_path = 'client.go' AND reference_name = 'editedTarget'`).all()).toEqual([{ status: 'failed' }]);
       expect(publishedProducers(db, ...key)).toEqual([]);
+      expect(db.prepare(`SELECT producer FROM main.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`).all(...key))
+        .toEqual([]);
       return graphRows(db);
     }));
   } finally { prior.close(); }
