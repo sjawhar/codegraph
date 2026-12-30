@@ -341,7 +341,7 @@ test.runIf(process.platform === 'linux').each([
     expect(exact.some(row => row.path === 'background.ts')).toBe(false);
     expect(edgeReads.some(row => row.fromEdgeReader && row.kinds?.includes('extends'))).toBe(true);
     expect(result.replayWork.dependencyExecution).toMatchObject({
-      route: 'keyed', producerVisits: 7, postingReads: 13, exactAttempts: 7, donorBytes: 0,
+      route: 'keyed', producerVisits: 7, postingReads: 9, exactAttempts: 7, donorBytes: 0,
     });
     expect(result.publication?.work.clone).toBe('in-place');
   } finally { prior.close(); }
