@@ -4,10 +4,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
-import { checkoutOrigin } from '../src/shared/config';
+import { checkoutOrigin, normalizeOrigin, sharedCheckout } from '../src/shared/config';
 import { holdLock } from '../src/shared/files';
 
 const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
@@ -689,6 +689,64 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
       extraction: fs.readFileSync(f.trace, 'utf8'),
     }, output).toEqual({ status: 1, invalidList: true, extraction: '' });
   });
+
+  test('rejects store-reserved hosts before shared checkout admission or base installation', () => {
+    const f = fixture();
+    const { store, engine } = prepared(f);
+    f.success(['init', '--force', '--yes']);
+    const regularEntries = (directory: string) => fs.readdirSync(directory, { withFileTypes: true })
+      .filter(entry => entry.isFile()).map(entry => entry.name);
+    const forkEntries = new Set([...regularEntries(path.join(f.root, `build-${engine}-0`)), ...regularEntries(store)]);
+    expect([...forkEntries].sort()).toEqual(['build.lock', 'rebuild.lock']);
+    // The Go store's updateMarksRead publishes this receipt under the engine root
+    // with the adjacent lock. The fork's release guard reads the same receipt.
+    const marks = path.join(store, 'marks-read');
+    fs.writeFileSync(marks, '{}');
+    fs.writeFileSync(`${marks}.lock`, '');
+    const occupied = regularEntries(store).sort();
+    expect(occupied).toEqual(['marks-read', 'marks-read.lock', 'rebuild.lock']);
+    const reservedHosts = [
+      ...new Set([...forkEntries, ...occupied]),
+      // The remaining names in Legion's ValidateRepo share the wider store namespace.
+      'list', 'grant-probe', 'gc.lock', 'shared.json', 'sources.lock', 'pending-index-deletions', '.engine-locks', engine,
+    ];
+    const selectOnly = (host: string) => {
+      const id = `${host}/team/demo`;
+      const origin = `https://${id}.git`;
+      git(f.source, 'remote', 'set-url', 'origin', origin);
+      jsonFile(f.shared, { store, repositories: [{ repo: id, sourceClone: f.source, defaultBranch: 'main' }] });
+      return { id, origin };
+    };
+    vi.stubEnv('CODEGRAPH_SHARED_CONFIG', f.shared);
+    vi.stubEnv('CODEGRAPH_SHARED_DIR', undefined);
+    vi.stubEnv('CODEGRAPH_BASES_BUCKETS', undefined);
+    try {
+      const { id } = selectOnly('mirror.lock');
+      expect(sharedCheckout(f.source)?.repoDir).toBe(path.join(store, id));
+      for (const host of reservedHosts) {
+        for (const spelling of [host, host.toUpperCase()]) {
+          const { origin } = selectOnly(spelling);
+          expect.soft(normalizeOrigin(origin), spelling).toBeNull();
+          expect.soft(() => sharedCheckout(f.source, { checkUnlistedOverlay: true }), spelling)
+            .toThrow('Invalid or repeated repository');
+        }
+      }
+    } finally { vi.unstubAllEnvs(); }
+
+    const { id } = selectOnly('marks-read');
+    const traceEnv = { CODEGRAPH_TRACE_PARSE: f.trace };
+    fs.writeFileSync(f.trace, '');
+    const commands = f.log();
+    for (const args of [['query', 'sharedConsumerFixture', '--json'], ['base', 'build', '--repo', id]]) {
+      const result = f.run(args, traceEnv);
+      expect.soft(result.status).toBe(1);
+      expect.soft(result.stderr + result.stdout).toContain('Invalid or repeated repository');
+    }
+    expect(f.log()).toEqual(commands);
+    expect(fs.readFileSync(f.trace, 'utf8')).toBe('');
+    expect(regularEntries(store).sort()).toEqual(occupied);
+    expect(fs.readFileSync(marks, 'utf8')).toBe('{}');
+  }, 120_000);
 
   test('builds a base under its listed name after a GitHub fetch rewrite', () => {
     const f = fixture();
