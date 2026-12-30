@@ -509,7 +509,7 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     const f = fixture();
     const identity = engineIdentity(f);
     expect(identity.hash).toBe(hash(JSON.stringify(identity.engine)));
-    expect(identity.engine).toMatchObject({ overlay: expect.any(Number) });
+    expect(identity.engine).toMatchObject({ overlay: expect.any(Number), baseFormat: 2 });
     expect(engineIdentity(f)).toEqual(identity);
     expect(engineIdentity(f, { CODEGRAPH_PARSE_TIMEOUT_MS: 'invalid' })).toEqual(identity);
     expect(engineIdentity(f, { CODEGRAPH_PARSE_TIMEOUT_MS: '10000', CODEGRAPH_VALUE_REFS: '1' })).toEqual(identity);

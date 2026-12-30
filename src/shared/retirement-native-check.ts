@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { detectLanguage, hasMpegTsExtension, languageNeedsSource } from '../extraction/grammars';
@@ -7,17 +8,69 @@ import type { Language } from '../types';
 import { isMissingPathError } from '../utils';
 import type { RetirementRecord, RetirementSnapshot } from './retirement-content';
 import { readNativeGitScope, type NativeGitScope, type NativeRetirementView } from './retirement-native-git';
-import { scanNativeRetirementScope } from './retirement-native-scope';
-import { readSparseRetirementContent } from './retirement-sparse-source';
 import {
-  O_PATH, openSourceAt, readWithSourceWitness, retirementReadWasStable, sourceVersion, type SourceVersion,
+  isSandboxOnlyPath, needsSandboxView, scanNativeRetirementScope, type NativeRetirementScope, type NativeScopeView,
+} from './retirement-native-scope';
+import { readRetirementContent } from './retirement-sparse-source';
+import {
+  O_PATH, openPayloadAt, openScopeAt, openSourceAt, openTrackedSourceLinkAt, openWalkedSourceAt, readWithRetirementClock,
+  readWithSourceWitness, retirementClockNs, retirementReadWasStable, sourceVersion, type RetirementReadMode, type SourceVersion,
 } from './source-witness-linux';
+
+/** Whose view the reader reads: the gVisor sandbox's, the caller's own native kernel's, or another pod's ext4 claim. */
+export type RetirementRoute = 'sandbox' | 'microvm' | 'native-runc';
+
+/** One path a native first pass proved; the owner sends it back unchanged with the final pass. */
+export interface RetirementPassRecord {
+  path: string;
+  version: string;
+  language: string;
+  link?: { key: string; text: string };
+  readStartNs: string;
+  stable: boolean;
+}
+
+/** The base and overlay a reader checked. S7 compares it across the readers of one retirement. */
+export interface RetirementPublication {
+  baseGeneration: string;
+  overlayRevision: number;
+  overlayDigest: string;
+  scopeDigest: string;
+}
+
+function sortedBytewise(paths: Iterable<string>): Buffer[] {
+  return [...paths].map(name => Buffer.from(name)).sort(Buffer.compare);
+}
+
+/** SHA-256 of the paths in UTF-8 byte order, each followed by one NUL byte. */
+export function retirementScopeDigest(paths: Iterable<string>): string {
+  const hash = createHash('sha256');
+  for (const name of sortedBytewise(paths)) hash.update(name).update(Buffer.from([0]));
+  return hash.digest('hex');
+}
+
+export function retirementPublication(baseGeneration: string, snapshot: RetirementSnapshot): RetirementPublication {
+  const byPath = new Map(snapshot.records.map(row => [row.path, row]));
+  const rows = sortedBytewise(byPath.keys()).map(name => byPath.get(name.toString())!);
+  // Equality is the only use of this digest, so any canonical form both readers share will do.
+  const canonical = JSON.stringify([snapshot.publicationRevision, snapshot.gitIgnoreScope ?? null,
+    rows.map(row => [row.path, row.kind, row.size, row.value, row.language, row.contentHash])]);
+  return {
+    baseGeneration,
+    overlayRevision: snapshot.publicationRevision,
+    overlayDigest: createHash('sha256').update(canonical).digest('hex'),
+    scopeDigest: retirementScopeDigest(snapshot.records.map(row => row.path)),
+  };
+}
 
 interface SourcePath {
   name: string;
   language: Language;
   needsText: boolean;
   expected: RetirementRecord;
+  link?: SourceLinkVersion;
+  /** The walk receipt of a path that only the kernel-like walk reaches. */
+  walk?: string;
 }
 
 interface SourceGroup {
@@ -25,181 +78,473 @@ interface SourceGroup {
   sources: [SourcePath, ...SourcePath[]];
 }
 
-function pathVersion(view: NativeRetirementView, filename: string): SourceVersion {
-  const fd = openSourceAt(view.rootFd, filename, O_PATH);
-  try {
-    const version = sourceVersion(fd);
-    if (!version || version.mountId !== view.mountId) throw new Error('Cannot identify the indexed source');
-    return version;
-  } finally { fs.closeSync(fd); }
+interface SourceLinkVersion {
+  key: string;
+  text: Buffer;
 }
 
-function readGroup(group: SourceGroup, view: NativeRetirementView) {
-  const pin = openSourceAt(view.rootFd, group.sources[0].name, O_PATH);
-  try {
-    if (sourceVersion(pin)?.key !== group.version.key) throw new Error('Source entry changed before opening its payload');
-    // Reopen only the kernel reference we just checked. Following the procfs
-    // descriptor here avoids resolving the checkout name a second time.
-    const fd = fs.openSync(`/proc/self/fd/${pin}`, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+interface OpenedSource {
+  fd: number;
+  version: SourceVersion;
+  link?: SourceLinkVersion;
+  walk?: { receipt: string; parentFd: number; name: string };
+}
+
+/** `never` keeps to the confined walk; `fallback` follows a link or mount it refuses; `only` re-walks a walked path. */
+type WalkPolicy = 'never' | 'fallback' | 'only';
+
+function openSourcePath(view: NativeRetirementView, filename: string, trackedLink: boolean, walk: WalkPolicy): OpenedSource {
+  if (walk !== 'only') {
     try {
-      const opened = fs.fstatSync(fd, { bigint: true });
-      if (!opened.isFile() || opened.size > MAX_SOURCE_FILE_SIZE_BYTES) throw new Error('Unsupported opened retirement source');
+      const link = trackedLink ? openTrackedSourceLinkAt(view.rootFd, filename) : undefined;
+      const fd = link?.fd ?? openSourceAt(view.rootFd, filename, O_PATH);
+      try {
+        const version = sourceVersion(fd);
+        if (!version || version.mountId !== view.mountId) throw new Error('Cannot identify the indexed source');
+        return { fd, version, link: link && { key: link.linkVersion.key, text: link.linkText } };
+      } catch (error) {
+        fs.closeSync(fd);
+        throw error;
+      }
+    } catch (error) {
+      if (walk === 'never' || !needsSandboxView(error)) throw error;
+    }
+  }
+  const walked = openWalkedSourceAt(view.rootFd, filename);
+  const version = sourceVersion(walked.fd);
+  if (!version) {
+    fs.closeSync(walked.fd);
+    fs.closeSync(walked.parentFd);
+    throw new Error('Cannot identify the walked source');
+  }
+  return { fd: walked.fd, version, walk: { receipt: walked.receipt, parentFd: walked.parentFd, name: walked.name } };
+}
+
+function closeSource(opened: OpenedSource): void {
+  fs.closeSync(opened.fd);
+  if (opened.walk) fs.closeSync(opened.walk.parentFd);
+}
+
+function pathVersion(view: NativeRetirementView, filename: string, trackedLink: boolean, walk: WalkPolicy) {
+  const opened = openSourcePath(view, filename, trackedLink, walk);
+  closeSource(opened);
+  return { version: opened.version, link: opened.link, walk: opened.walk?.receipt };
+}
+
+function sameLink(expected: SourceLinkVersion | undefined, current: SourceLinkVersion | undefined): boolean {
+  return expected === undefined ? current === undefined :
+    current !== undefined && expected.key === current.key && expected.text.equals(current.text);
+}
+
+function readGroup(group: SourceGroup, view: NativeRetirementView, readMode: RetirementReadMode) {
+  const first = group.sources[0];
+  const opened = openSourcePath(view, first.name, first.link !== undefined, first.walk === undefined ? 'never' : 'only');
+  try {
+    if (opened.version.key !== group.version.key || opened.version.size > MAX_SOURCE_FILE_SIZE_BYTES ||
+        !sameLink(first.link, opened.link) || opened.walk?.receipt !== first.walk) {
+      throw new Error('Source entry changed before opening its payload');
+    }
+    // A walked entry is opened by name in its held parent. A confined entry
+    // is reopened through procfs, so its checkout name is not resolved again.
+    const fd = opened.walk
+      ? openPayloadAt(opened.walk.parentFd, opened.walk.name)
+      : fs.openSync(`/proc/self/fd/${opened.fd}`, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      const stats = fs.fstatSync(fd, { bigint: true });
+      if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) throw new Error('Unsupported opened retirement source');
       const sniff = group.sources.some(({ name }) => hasMpegTsExtension(name));
       const needsText = group.sources.some(source => source.needsText);
-      const observed = readWithSourceWitness(fd, () => {
+      // A walk can end on any mount the reader's kernel shows; only fd 3's own mount is qualified for extents.
+      const mode = opened.walk ? 'dense' : readMode;
+      const observe = () => {
         const version = sourceVersion(fd);
         if (!version || version.key !== group.version.key) {
           throw new Error('Cannot identify the source descriptor before reading');
         }
-        const result = readSparseRetirementContent(fd, Number(version.size), sniff, needsText);
+        const result = readRetirementContent(fd, Number(version.size), sniff, needsText, mode);
         if (sourceVersion(fd)?.key !== version.key) throw new Error('Source descriptor changed during retirement verification');
         return { ...result, version };
-      });
-      return { ...observed.value, stable: retirementReadWasStable(observed.value.version, observed.witness) };
+      };
+      const observed = mode === 'extents' ? readWithSourceWitness(fd, observe) : readWithRetirementClock(observe);
+      return {
+        ...observed.value,
+        readStartNs: observed.witness?.startRealtimeNs ?? 0n,
+        stable: retirementReadWasStable(observed.value.version, observed.witness),
+      };
     } finally { fs.closeSync(fd); }
-  } finally { fs.closeSync(pin); }
+  } finally { closeSource(opened); }
 }
 
-function recordUnindexedPaths(view: NativeRetirementView, paths: Iterable<string>, present: Set<string>, unreadable: Set<string>): void {
-  for (const name of paths) {
+/**
+ * Compare one group with its snapshot rows. Without `requireStable`, a racy
+ * read still compares its bytes; the caller records it for a later reread.
+ */
+function checkGroup(
+  group: SourceGroup, view: NativeRetirementView, readMode: RetirementReadMode, overrides: Record<string, Language>,
+  exists: (file: string) => boolean, requireStable: boolean, mismatched: Set<string>, unreadable: Set<string>,
+): { readStartNs: bigint; stable: boolean } | undefined {
+  try {
+    const size = Number(group.version.size);
+    if (group.version.size > MAX_SOURCE_FILE_SIZE_BYTES) {
+      // The stamp depends on the size alone, which the held descriptor gives without opening the payload.
+      const stamp = oversizeStamp(size);
+      for (const { name, expected: row, language } of group.sources) {
+        if (row.kind !== 'oversize' || row.size !== size || row.value !== stamp || row.language !== language) mismatched.add(name);
+      }
+      return { readStartNs: retirementClockNs(), stable: true };
+    }
+    const read = readGroup(group, view, readMode);
+    for (const { name, expected: row, needsText, language } of group.sources) {
+      const excluded = read.transportStream && hasMpegTsExtension(name);
+      const matches = row.size === size && (excluded
+        ? row.kind === 'excluded' && row.value === 'mpeg-ts'
+        : row.kind === 'text' && row.value === read.canonicalDigest);
+      if (!matches) {
+        mismatched.add(name);
+      } else if ((requireStable && !read.stable) || (!excluded && needsText && read.sourceText === undefined)) {
+        unreadable.add(name);
+      } else if (!excluded) {
+        const detected = needsText ? detectLanguage(name, read.sourceText, overrides, exists) : language;
+        if (row.language !== detected) mismatched.add(name);
+      }
+    }
+    return { readStartNs: read.readStartNs, stable: read.stable };
+  } catch {
+    for (const { name } of group.sources) unreadable.add(name);
+    return undefined;
+  }
+}
+
+/**
+ * Report candidates no snapshot row claimed. A native reader leaves what it
+ * cannot reach to the sandbox; a filtered reader leaves ordinary candidates
+ * to the native reader and reports only what its own view adds.
+ */
+function recordUnindexedPaths(
+  view: NativeRetirementView, scope: NativeRetirementScope, scopeView: NativeScopeView, filtered: boolean,
+  present: Set<string>, unreadable: Set<string>, forced: string[],
+): void {
+  const native = scopeView.kind === 'native';
+  for (const name of scope.candidates.keys()) {
+    const tracked = scope.trackedLinks.has(name);
     try {
-      fs.closeSync(openSourceAt(view.rootFd, name, O_PATH));
+      if (filtered && !scope.viewOnly.has(name)) {
+        try {
+          closeSource(openSourcePath(view, name, tracked, 'never'));
+          continue;
+        } catch (error) {
+          // A file mounted over this entry is this view's own.
+          if (!needsSandboxView(error)) throw error;
+        }
+      }
+      closeSource(openSourcePath(view, name, tracked, native ? 'never' : 'fallback'));
       present.add(name);
     } catch (error) {
-      if (!isMissingPathError(error)) unreadable.add(name);
+      if (native && needsSandboxView(error)) forced.push(name);
+      else if (!isMissingPathError(error)) unreadable.add(name);
     }
   }
 }
 
-export interface NativeRetirementResult {
-  contentCheck: 'match' | 'mismatch' | 'unknown' | 'pending';
-  mismatched: string[];
-  unreadable: string[];
-  verificationCheckpoint?: { cursor: string; checkedFiles: number; reason: 'time-cap' };
-  verificationStats?: { finalPathStats: number };
+interface Discovery {
+  groups: SourceGroup[];
+  /** Snapshot paths only the sandbox can read. */
+  sandboxOnly: Set<string>;
+  /** Census entries the native reader cannot resolve that are no snapshot path. */
+  forced: string[];
+  mismatched: Set<string>;
+  unreadable: Set<string>;
 }
 
-export function verifyNativeRetirementContent(
-  expected: RetirementSnapshot, view: NativeRetirementView, gitScope: NativeGitScope, cursor?: string, timeExpired?: () => boolean,
-): NativeRetirementResult & { validate?: () => { unreadable: string[]; mismatched?: string[]; pathStats: number } } {
-  const overrides = loadExtensionOverrides(view.root);
+function discover(
+  expected: RetirementSnapshot, view: NativeRetirementView, scope: NativeRetirementScope, scopeView: NativeScopeView,
+  overrides: Record<string, Language>, filter: ReadonlySet<string> | undefined,
+): Discovery {
+  const native = scopeView.kind === 'native';
   const mismatched = new Set<string>();
-  const { candidates, exists, unreadable } = scanNativeRetirementScope(view, gitScope, overrides, timeExpired);
-  if (unreadable.size) {
-    return { contentCheck: 'unknown', mismatched: [], unreadable: [...unreadable].sort() };
-  }
-  const groups = new Map<bigint, SourceGroup>();
+  const unreadable = new Set<string>();
+  const sandboxOnly = new Set<string>();
+  const groups = new Map<string, SourceGroup>();
   for (const row of expected.records) {
     const name = row.path;
-    const language = candidates.get(name);
+    const language = scope.candidates.get(name);
+    scope.candidates.delete(name);
+    if (filter && !filter.has(name)) continue;
+    if (isSandboxOnlyPath(scope, scopeView, name)) {
+      sandboxOnly.add(name);
+      continue;
+    }
     if (language === undefined) {
       mismatched.add(name);
       continue;
     }
-    candidates.delete(name);
     try {
-      const version = pathVersion(view, name);
-      const entry = { name, language, needsText: row.kind === 'text' && languageNeedsSource(name, language, overrides), expected: row };
-      const group = groups.get(version.inode);
+      const { version, link, walk } = pathVersion(view, name, scope.trackedLinks.has(name), native ? 'never' : 'fallback');
+      const entry = {
+        name, language, link, walk, needsText: row.kind === 'text' && languageNeedsSource(name, language, overrides), expected: row,
+      };
+      // Walked paths can reach other file systems, where an inode alone names nothing.
+      const key = walk === undefined ? `confined:${version.inode}` : `walked:${version.key.split(':', 4).join(':')}`;
+      const group = groups.get(key);
       if (group) {
         if (group.version.key !== version.key) throw new Error('Source alias changed during discovery');
         group.sources.push(entry);
       } else {
-        groups.set(version.inode, { version, sources: [entry] });
+        groups.set(key, { version, sources: [entry] });
       }
     } catch (error) {
-      (isMissingPathError(error) ? mismatched : unreadable).add(name);
+      if (native && needsSandboxView(error)) sandboxOnly.add(name);
+      else (isMissingPathError(error) ? mismatched : unreadable).add(name);
     }
   }
-  recordUnindexedPaths(view, candidates.keys(), mismatched, unreadable);
-  if (mismatched.size || unreadable.size) {
-    return { contentCheck: mismatched.size ? 'mismatch' : 'unknown', mismatched: [...mismatched].sort(), unreadable: [...unreadable].sort() };
-  }
+  const manifest = new Set(expected.records.map(row => row.path));
+  const forced = [...scope.sandboxOnly].filter(name => !manifest.has(name));
+  recordUnindexedPaths(view, scope, scopeView, filter !== undefined, mismatched, unreadable, forced);
   const ordered = [...groups.values()].sort((a, b) =>
     path.dirname(a.sources[0].name).localeCompare(path.dirname(b.sources[0].name)) ||
     (a.version.inode < b.version.inode ? -1 : a.version.inode > b.version.inode ? 1 : 0));
-  const requested = Number(cursor);
+  return { groups: ordered, sandboxOnly, forced, mismatched, unreadable };
+}
+
+export interface NativeRetirementResult {
+  contentCheck: 'match' | 'mismatch' | 'unknown' | 'sandbox-required';
+  mismatched: string[];
+  unreadable: string[];
+  sandboxOnly?: string[];
+  records?: RetirementPassRecord[];
+  verificationCheckpoint?: { cursor: string; checkedFiles: number; reason: 'time-cap' };
+  verificationStats?: { finalPathStats: number };
+}
+
+export interface RetirementCheckOptions {
+  route: RetirementRoute;
+  /** Native view only: mount points inside the checkout that only the role's own view has. */
+  roleMounts: readonly string[];
+  /** Sandbox and microVM views only: check these snapshot paths and no others. */
+  paths?: readonly string[];
+  /** Native final pass only: the first pass's records, sent back unchanged. */
+  records?: readonly RetirementPassRecord[];
+  cursor?: string;
+  timeExpired?: () => boolean;
+}
+
+type FinalValidation = () => { unreadable: string[]; mismatched?: string[]; pathStats: number };
+
+function verdict(mismatched: Set<string>, unreadable: Set<string>): NativeRetirementResult {
+  return { contentCheck: mismatched.size ? 'mismatch' : 'unknown', mismatched: [...mismatched].sort(), unreadable: [...unreadable].sort() };
+}
+
+export function verifyNativeRetirementContent(
+  expected: RetirementSnapshot, view: NativeRetirementView, gitScope: NativeGitScope, readMode: RetirementReadMode,
+  options: RetirementCheckOptions,
+): NativeRetirementResult & { validate?: FinalValidation } {
+  const { timeExpired } = options;
+  const overrides = loadExtensionOverrides(view.root);
+  const scopeView: NativeScopeView = options.route === 'native-runc'
+    ? { kind: 'native', roleMounts: options.roleMounts } : { kind: 'walk' };
+  const filter = options.paths && new Set(options.paths);
+  const scope = scanNativeRetirementScope(view, gitScope, overrides, scopeView, timeExpired);
+  if (scope.unreadable.size) return verdict(new Set(), scope.unreadable);
+  const baseline = { indexVersion: scope.indexVersion, walkedDirectories: scope.walkedDirectories, sandboxOnly: scope.sandboxOnly };
+  const found = discover(expected, view, scope, scopeView, overrides, filter);
+  const { groups: ordered, mismatched, unreadable } = found;
+  if (mismatched.size || unreadable.size) return verdict(mismatched, unreadable);
+  const validation = () => finalValidation(view, gitScope, overrides, scopeView, filter !== undefined, expected, ordered, baseline,
+    timeExpired);
+  if (options.records) {
+    return nativeFinalPass(view, readMode, scope, overrides, found, options.records, validation, timeExpired);
+  }
+
+  const sandboxRequired = found.sandboxOnly.size > 0 || found.forced.length > 0;
+  const records: RetirementPassRecord[] = [];
+  const requested = Number(options.cursor);
   const start = Number.isSafeInteger(requested) && requested > 0 && requested < ordered.length ? requested : 0;
   let checkedFiles = 0;
   for (let offset = 0; offset < ordered.length; offset++) {
     const position = (start + offset) % ordered.length;
     if (offset > 0 && timeExpired?.()) {
       if (mismatched.size || unreadable.size) break;
-      return { contentCheck: 'pending', mismatched: [], unreadable: [],
+      return { contentCheck: 'unknown', mismatched: [], unreadable: [],
         verificationCheckpoint: { cursor: String(position), checkedFiles, reason: 'time-cap' } };
     }
     const group = ordered[position];
     if (!group) return { contentCheck: 'unknown', mismatched: [], unreadable: ['.'] };
-    try {
-      const size = Number(group.version.size);
-      if (group.version.size > MAX_SOURCE_FILE_SIZE_BYTES) {
-        const stamp = oversizeStamp(size);
-        for (const { name, expected: row, language } of group.sources) {
-          if (row.kind !== 'oversize' || row.size !== size || row.value !== stamp ||
-              row.language !== language) mismatched.add(name);
-        }
-      } else {
-        const read = readGroup(group, view);
-        for (const { name, expected: row, needsText, language } of group.sources) {
-          const excluded = read.transportStream && hasMpegTsExtension(name);
-          const matches = row.size === size && (excluded
-            ? row.kind === 'excluded' && row.value === 'mpeg-ts'
-            : row.kind === 'text' && row.value === read.canonicalDigest);
-          if (!matches) {
-            mismatched.add(name);
-          } else if (!read.stable || (!excluded && needsText && read.sourceText === undefined)) {
-            unreadable.add(name);
-          } else if (!excluded) {
-            const detected = needsText ? detectLanguage(name, read.sourceText, overrides, exists) : language;
-            if (row.language !== detected) mismatched.add(name);
-          }
-        }
+    // With sandbox paths pending, a racily clean file is not refused here: the native final pass reads it again.
+    const read = checkGroup(group, view, readMode, overrides, scope.exists, !sandboxRequired, mismatched, unreadable);
+    if (read && sandboxRequired) {
+      for (const { name, language, link } of group.sources) {
+        records.push({
+          path: name, version: group.version.key, language, readStartNs: String(read.readStartNs), stable: read.stable,
+          ...(link ? { link: { key: link.key, text: link.text.toString('hex') } } : {}),
+        });
       }
-    } catch {
-      for (const { name } of group.sources) unreadable.add(name);
     }
     checkedFiles += group.sources.length;
   }
-  if (checkedFiles === 0) unreadable.add('.');
-  if (mismatched.size || unreadable.size) {
-    return { contentCheck: mismatched.size ? 'mismatch' : 'unknown',
-      mismatched: [...mismatched].sort(), unreadable: [...unreadable].sort() };
+  // An empty filter asks only for this view's census duty; otherwise a check that read nothing proved nothing.
+  if (checkedFiles === 0 && filter === undefined && !sandboxRequired) unreadable.add('.');
+  if (mismatched.size || unreadable.size) return verdict(mismatched, unreadable);
+  if (sandboxRequired) {
+    return {
+      contentCheck: 'sandbox-required', mismatched: [], unreadable: [], sandboxOnly: [...found.sandboxOnly].sort(),
+      records: records.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+    };
   }
   return {
     contentCheck: 'match', mismatched: [], unreadable: [],
     verificationStats: { finalPathStats: checkedFiles },
-    validate: () => {
-      const changed = new Set<string>();
-      const changedLanguages: string[] = [];
-      let pathStats = 0;
-      if (timeExpired?.()) return { unreadable: ['.'], pathStats };
-      // A path added since discovery has no recorded descriptor version to recheck.
-      let currentPaths: Map<string, Language>;
-      try {
-        const currentGit = readNativeGitScope(view);
-        if (JSON.stringify(currentGit.receipt) !== JSON.stringify(gitScope.receipt)) return { unreadable: ['.'], pathStats };
-        const current = scanNativeRetirementScope(view, currentGit, overrides, timeExpired);
-        currentPaths = current.candidates;
-        for (const name of current.unreadable) changed.add(name);
-      } catch {
+    validate: validation(),
+  };
+}
+
+function ctimeNs(version: SourceVersion): bigint {
+  return version.ctimeSeconds * 1_000_000_000n + BigInt(version.ctimeNanoseconds);
+}
+
+const sleeper = new Int32Array(new SharedArrayBuffer(4));
+
+/** Block until the file's ctime is more than one timestamp tick old, so a new read can be stable. */
+function waitPastTimestampTick(version: SourceVersion): void {
+  const ready = ctimeNs(version) + 1_000_000_001n;
+  for (let now = retirementClockNs(); now < ready; now = retirementClockNs()) {
+    // A ctime this far ahead means a clock step, which no wait resolves.
+    if (ready - now > 2_000_000_000n) throw new Error('Source ctime is ahead of the retirement clock');
+    Atomics.wait(sleeper, 0, 0, Number((ready - now) / 1_000_000n) + 1);
+  }
+}
+
+/** The ctime of a census entry, read from its held parent without following the entry. */
+function entryCtimeNs(view: NativeRetirementView, name: string): bigint | undefined {
+  const slash = name.lastIndexOf('/');
+  let parent = view.rootFd;
+  try {
+    if (slash >= 0) {
+      parent = openScopeAt(view.rootFd, name.slice(0, slash), O_PATH | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    }
+    return fs.lstatSync(`/proc/self/fd/${parent}/${name.slice(slash + 1)}`, { bigint: true }).ctimeNs;
+  } catch {
+    return undefined;
+  } finally {
+    if (parent !== view.rootFd) fs.closeSync(parent);
+  }
+}
+
+/**
+ * The native final pass (ruling 185c): the same census must prove the same
+ * paths at the versions the first pass read, and a racily clean record is
+ * read again once a full timestamp tick has passed.
+ */
+function nativeFinalPass(
+  view: NativeRetirementView, readMode: RetirementReadMode, scope: NativeRetirementScope, overrides: Record<string, Language>,
+  found: Discovery, records: readonly RetirementPassRecord[], validation: () => FinalValidation, timeExpired?: () => boolean,
+): NativeRetirementResult & { validate?: FinalValidation } {
+  const mismatched = new Set<string>();
+  const unreadable = new Set<string>();
+  const byPath = new Map(records.map(record => [record.path, record]));
+  const proven = new Set(found.groups.flatMap(group => group.sources.map(source => source.name)));
+  if (byPath.size !== records.length) unreadable.add('.');
+  for (const name of proven) if (!byPath.has(name)) unreadable.add(name);
+  for (const name of byPath.keys()) if (!proven.has(name)) unreadable.add(name);
+  if (unreadable.size) return verdict(mismatched, unreadable);
+  // The sandbox read covered a census entry only if the entry predates every first-pass read.
+  let firstRead: bigint | undefined;
+  for (const record of records) {
+    const start = BigInt(record.readStartNs);
+    if (firstRead === undefined || start < firstRead) firstRead = start;
+  }
+  for (const name of found.forced) {
+    const ctime = entryCtimeNs(view, name);
+    if (ctime === undefined || firstRead === undefined || ctime >= firstRead) unreadable.add(name);
+  }
+  const racy: SourceGroup[] = [];
+  for (const group of found.groups) {
+    let reread = false;
+    for (const source of group.sources) {
+      const record = byPath.get(source.name)!;
+      const link = source.link && { key: source.link.key, text: source.link.text.toString('hex') };
+      if (record.version !== group.version.key || record.link?.key !== link?.key || record.link?.text !== link?.text) {
+        unreadable.add(source.name);
+      } else if (record.language !== source.language || (!source.needsText && record.language !== source.expected.language)) {
+        mismatched.add(source.name);
+      } else if (!record.stable || BigInt(record.readStartNs) - ctimeNs(group.version) <= 1_000_000_000n) {
+        reread = true;
+      }
+    }
+    if (reread) racy.push(group);
+  }
+  if (mismatched.size || unreadable.size) return verdict(mismatched, unreadable);
+  for (const group of racy) {
+    if (timeExpired?.()) return { contentCheck: 'unknown', mismatched: [], unreadable: ['.'] };
+    try { waitPastTimestampTick(group.version); }
+    catch {
+      for (const { name } of group.sources) unreadable.add(name);
+      continue;
+    }
+    checkGroup(group, view, readMode, overrides, scope.exists, true, mismatched, unreadable);
+  }
+  if (mismatched.size || unreadable.size) return verdict(mismatched, unreadable);
+  return {
+    contentCheck: 'match', mismatched: [], unreadable: [],
+    verificationStats: { finalPathStats: proven.size },
+    validate: validation(),
+  };
+}
+
+function finalValidation(
+  view: NativeRetirementView, gitScope: NativeGitScope, overrides: Record<string, Language>, scopeView: NativeScopeView,
+  filtered: boolean, expected: RetirementSnapshot, ordered: readonly SourceGroup[],
+  baseline: { indexVersion: string; walkedDirectories: ReadonlyMap<string, string>; sandboxOnly: ReadonlySet<string> },
+  timeExpired?: () => boolean,
+): FinalValidation {
+  return () => {
+    const changed = new Set<string>();
+    const changedLanguages: string[] = [];
+    let pathStats = 0;
+    if (timeExpired?.()) return { unreadable: ['.'], pathStats };
+    // A path added since discovery has no recorded descriptor version to recheck.
+    let current: NativeRetirementScope;
+    try {
+      const currentGit = readNativeGitScope(view);
+      if (currentGit.index !== gitScope.index || JSON.stringify(currentGit.receipt) !== JSON.stringify(gitScope.receipt)) {
         return { unreadable: ['.'], pathStats };
       }
-      for (const { sources, version } of ordered) {
-        for (const { name, language } of sources) {
-          if (timeExpired?.()) return { unreadable: [...changed.add('.')].sort(), pathStats };
-          const currentLanguage = currentPaths.get(name);
-          currentPaths.delete(name);
-          pathStats++;
-          try {
-            if (currentLanguage === undefined || pathVersion(view, name).key !== version.key) changed.add(name);
-            else if (currentLanguage !== language) changedLanguages.push(name);
-          } catch {
+      current = scanNativeRetirementScope(view, currentGit, overrides, scopeView, timeExpired);
+      if (current.indexVersion !== baseline.indexVersion) return { unreadable: ['.'], pathStats };
+      for (const name of current.unreadable) changed.add(name);
+      // A remount or retarget on the way to a walked directory changes its receipt (185b item 3).
+      for (const prefix of new Set([...baseline.walkedDirectories.keys(), ...current.walkedDirectories.keys()])) {
+        if (baseline.walkedDirectories.get(prefix) !== current.walkedDirectories.get(prefix)) changed.add(prefix.slice(0, -1));
+      }
+      for (const name of new Set([...baseline.sandboxOnly, ...current.sandboxOnly])) {
+        if (baseline.sandboxOnly.has(name) !== current.sandboxOnly.has(name)) changed.add(name);
+      }
+    } catch {
+      return { unreadable: ['.'], pathStats };
+    }
+    for (const { sources, version } of ordered) {
+      for (const { name, language, link, walk } of sources) {
+        if (timeExpired?.()) return { unreadable: [...changed.add('.')].sort(), pathStats };
+        const currentLanguage = current.candidates.get(name);
+        current.candidates.delete(name);
+        pathStats++;
+        try {
+          if (currentLanguage === undefined) {
             changed.add(name);
+            continue;
           }
+          // A changed link text or mount on a walked path is refused without a new read.
+          const observed = pathVersion(view, name, current.trackedLinks.has(name), walk === undefined ? 'never' : 'only');
+          if (observed.version.key !== version.key || !sameLink(link, observed.link) || observed.walk !== walk) changed.add(name);
+          else if (currentLanguage !== language) changedLanguages.push(name);
+        } catch {
+          changed.add(name);
         }
       }
-      recordUnindexedPaths(view, currentPaths.keys(), changed, changed);
-      return { unreadable: [...changed].sort(), mismatched: changedLanguages.sort(), pathStats };
-    },
+    }
+    for (const row of expected.records) current.candidates.delete(row.path);
+    const forced: string[] = [];
+    recordUnindexedPaths(view, current, scopeView, filtered, changed, changed, forced);
+    for (const name of forced) changed.add(name);
+    return { unreadable: [...changed].sort(), mismatched: changedLanguages.sort(), pathStats };
   };
 }

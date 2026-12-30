@@ -6,7 +6,7 @@ import { decodeGitignorePatterns } from '../extraction';
 import { normalizeOrigin } from './config';
 import { defaultGitIgnore } from './retirement-git-policy';
 import { capturePodPolicy, podPolicyOwners, policyDigest, type PolicyFileReceipt } from './retirement-pod-policy';
-import { O_PATH, openScopeAt, readPinnedPolicyBytes, sourceVersion } from './source-witness-linux';
+import { isRetirementRelativePath, O_PATH, openScopeAt, readPinnedPolicyBytes, sourceVersion } from './source-witness-linux';
 
 export interface NativeRetirementView {
   root: string;
@@ -16,11 +16,12 @@ export interface NativeRetirementView {
 
 export const nativeGit = '/usr/bin/git';
 export const nativeGitEnv = { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+export const nativeGitNoHooks = ['-c', 'core.fsmonitor=', '-c', 'core.hooksPath=/dev/null'] as const;
 export const nativeGitOptions = { env: nativeGitEnv, encoding: 'utf8' as const, timeout: 5000, maxBuffer: 32 * 1024 * 1024 };
 const pinFlags = O_PATH | fs.constants.O_NOFOLLOW;
 
-// Preserve dot-dot components for openat2 to check. Lexical normalization
-// before the open could otherwise skip a symlink that Git would follow.
+// Preserve dot-dot components so the descriptor walk can reject them before
+// opening anything. Lexical normalization could skip a symlink.
 function absolutePath(file: string, directory: string): string {
   return path.isAbsolute(file) ? file : `${directory}/${file}`;
 }
@@ -78,7 +79,7 @@ interface ConfigSource {
 function configList(args: string[], cwd: string, input?: Buffer | string, global?: string): string[] {
   try {
     const env = global ? { ...nativeGitEnv, GIT_CONFIG_GLOBAL: global, GIT_CEILING_DIRECTORIES: path.dirname(cwd) } : nativeGitEnv;
-    const output = execFileSync(nativeGit, ['config', '--null', '--list', ...args], {
+    const output = execFileSync(nativeGit, [...nativeGitNoHooks, 'config', '--null', '--list', ...args], {
       ...nativeGitOptions, env, cwd, input, stdio: ['pipe', 'pipe', 'pipe'],
     });
     if (output.includes('\ufffd')) throw new Error('Invalid Git config encoding');
@@ -125,9 +126,10 @@ function settingsFromEnvironment(env: NodeJS.ProcessEnv): Setting[] {
   });
 }
 
-const remoteURL = /^remote\..+\.url$/;
+const remoteURL = /^remote\..*\.url$/s;
 const conditionPrefix = 'includeif.';
 const hasconfig = 'hasconfig:remote.*.url:';
+const onbranch = 'onbranch:';
 const includesCondition = (key: string) => key.startsWith(conditionPrefix) && key.endsWith('.path');
 const conditionOf = (setting: Setting) => setting.key.slice(conditionPrefix.length, -'.path'.length);
 
@@ -135,11 +137,31 @@ function quoteGitValue(value: string): string {
   return `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n').replaceAll('\t', '\\t').replaceAll('\b', '\\b')}"`;
 }
 
-/** Ask Git to match URLs against conditions using only captured values and fixture includes. */
-function matchingConditions(conditions: string[], urls: string[]): Set<string> {
-  if (!conditions.length || !urls.length) return new Set();
+function conditionKind(condition: string): 'hasconfig' | 'onbranch' {
+  if (/[\u0000-\u001f\u007f]/.test(condition)) throw new Error('Cannot qualify the Git include condition');
+  if (condition.startsWith(hasconfig)) return 'hasconfig';
+  if (condition.startsWith(onbranch)) return 'onbranch';
+  // Git matches gitdir against the real path of the Git directory, which
+  // depends on links outside the descriptor-rooted checkout. Git skips a kind
+  // it does not know, and another Git version may know it.
+  const kind = /^(gitdir|gitdir\/i):/.exec(condition)?.[1] ?? 'unrecognized';
+  throw new Error(`Cannot qualify the Git include condition kind ${kind}`);
+}
+
+/**
+ * Ask Git to match conditions using only captured remote URLs, the checkout's
+ * HEAD and fixture includes. Git decides onbranch from the HEAD of the
+ * repository it runs in, so a HEAD makes the scratch directory a repository.
+ */
+function matchingConditions(conditions: string[], urls: string[], head?: string): Set<string> {
+  if (!conditions.length) return new Set();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-retirement-config-'));
   try {
+    if (head !== undefined) {
+      fs.mkdirSync(path.join(dir, '.git', 'objects'), { recursive: true });
+      fs.mkdirSync(path.join(dir, '.git', 'refs'));
+      fs.writeFileSync(path.join(dir, '.git', 'HEAD'), head, { mode: 0o600 });
+    }
     const inputs = path.join(dir, 'config');
     let text = `[remote "retirement"]\n${urls.map(url => `url = ${quoteGitValue(url)}\n`).join('')}`;
     for (const [index, condition] of conditions.entries()) {
@@ -156,27 +178,26 @@ function matchingConditions(conditions: string[], urls: string[]): Set<string> {
 }
 
 function configuredOrigins(settings: Setting[]): string[] {
-  const declarations = settings.filter(({ key }) => key === 'remote.origin.url').map(({ value }) => value);
-  if (declarations.includes(null)) throw new Error('Git origin URL has no value');
-  const raw = declarations[0] ?? '';
-  // The reader prefers Git's effective fetch URL, with the first configured
-  // URL as a fallback for transports rewritten to local cache paths.
-  const fetch = declarations[declarations.lastIndexOf('') + 1] ?? '';
+  const raw = settings.find(({ key }) => key === 'remote.origin.url')?.value;
+  if (!raw) return [];
+  // Keep the first fetch URL as a fallback when Git's effective URL points
+  // at a transport cache. Equal-length rewrites keep Git's first base.
   const rewrites = new Map<string, string[]>();
   for (const { key, value } of settings) {
-    const match = key.match(/^url\.(.*)\.insteadof$/);
-    if (!match || value === null) continue;
+    const match = key.match(/^url\.(.*)\.insteadof$/s);
+    if (!match) continue;
+    if (value === null) throw new Error('Git URL rewrite has no value');
     const base = match[1]!;
     const prefixes = rewrites.get(base) ?? [];
     prefixes.push(value);
     rewrites.set(base, prefixes);
   }
-  let effective = fetch;
+  let effective = raw;
   let longest = -1;
   for (const [base, prefixes] of rewrites) {
     for (const prefix of prefixes) {
-      if (!fetch || prefix.length <= longest || !fetch.startsWith(prefix)) continue;
-      effective = base + fetch.slice(prefix.length);
+      if (prefix.length <= longest || !raw.startsWith(prefix)) continue;
+      effective = base + raw.slice(prefix.length);
       longest = prefix.length;
     }
   }
@@ -255,30 +276,71 @@ export function readNativeGitScope(view: NativeRetirementView) {
   const urls = inputs.flatMap(({ key, value }) => {
     if (!remoteURL.test(key)) return [];
     if (value === null) throw new Error('Git remote URL has no value');
+    if (value === '') throw new Error('Empty Git remote URL has version-dependent semantics');
     return [value];
   });
+  let head: string | undefined;
+  function checkoutHead(): string {
+    if (head !== undefined) return head;
+    const text = checkoutFile(`${indexDir}/HEAD`)?.toString('utf8') ?? '';
+    const branch = /^ref: (refs\/[^\x00-\x20\x7f]+)\n$/.exec(text)?.[1];
+    if (branch === undefined ? !/^[0-9a-f]{40}(?:[0-9a-f]{24})?\n$/.test(text) : !isRetirementRelativePath(branch)) {
+      throw new Error('Cannot qualify the checkout HEAD for a Git onbranch include');
+    }
+    // A reftable repository leaves the placeholder refs/heads/.invalid in its
+    // HEAD file and keeps the real HEAD in the table. No branch name has a
+    // component that starts with a dot, so the scratch repository could
+    // only misread such a HEAD.
+    if (branch?.split('/').some(part => part.startsWith('.'))) {
+      throw new Error('Cannot qualify the checkout HEAD for a Git onbranch include');
+    }
+    // Git follows HEAD through any chain of symbolic refs before it matches
+    // a branch. The scratch repository has no refs to follow, so a chain
+    // stays unknown. A per-worktree ref is in the worktree's Git directory.
+    const symbolic = (dir: string) => checkoutFile(`${dir}/${branch}`)?.toString('utf8').startsWith('ref:');
+    if (branch !== undefined && (symbolic(indexDir) || (commonDir !== indexDir && symbolic(commonDir)))) {
+      throw new Error('Cannot qualify a symbolic branch behind the checkout HEAD');
+    }
+    head = text;
+    return head;
+  }
+  const branchMatches = new Map<string, boolean>();
+  function matchesBranch(condition: string): boolean {
+    let matched = branchMatches.get(condition);
+    if (matched === undefined) {
+      matched = matchingConditions([condition], [], checkoutHead()).has(condition);
+      branchMatches.set(condition, matched);
+    }
+    return matched;
+  }
+
   const conditional = new Map<Setting, Setting[]>();
   function captureConditions(rows: Setting[]): void {
     for (const row of rows) {
       if (!includesCondition(row.key)) continue;
       const condition = conditionOf(row);
-      if (!condition.startsWith(hasconfig) || /[\u0000-\u001f\u007f]/.test(condition)) {
-        throw new Error('Cannot qualify the Git include condition');
-      }
-      // Git's remote-URL pre-scan checks even inactive hasconfig includes.
+      // Git reads an onbranch target only when the branch matches. Its
+      // remote-URL pre-scan reads every hasconfig target, active or not.
+      if (conditionKind(condition) === 'onbranch' && !matchesBranch(condition)) continue;
       const included = include(row, depths.get(row)!);
-      if (included.some(({ key }) => remoteURL.test(key))) throw new Error('Remote URL in a hasconfig include');
+      // Git fails on a remote URL in an active conditional include when a
+      // hasconfig include starts its pre-scan, and applies the URL otherwise.
+      // The URL list used here models neither case.
+      if (included.some(({ key }) => remoteURL.test(key))) throw new Error('Remote URL in a conditional Git include');
       conditional.set(row, included);
       captureConditions(included);
     }
   }
   captureConditions(inputs);
-  const conditions = matchingConditions([...new Set([...conditional.keys()].map(conditionOf))], urls);
+  const remoteConditions = [...conditional.keys()].map(conditionOf).filter(condition => condition.startsWith(hasconfig));
+  const conditions = matchingConditions([...new Set(remoteConditions)], urls);
   function applyConditions(rows: Setting[]): Setting[] {
     return rows.flatMap(row => {
+      if (!includesCondition(row.key)) return [row];
+      // Only an onbranch include whose branch matches was captured.
       const included = conditional.get(row);
-      if (!included) return [row];
-      return conditions.has(conditionOf(row)) ? applyConditions(included) : [];
+      const condition = conditionOf(row);
+      return included && (condition.startsWith(onbranch) || conditions.has(condition)) ? applyConditions(included) : [];
     });
   }
   const settings = applyConditions(inputs);

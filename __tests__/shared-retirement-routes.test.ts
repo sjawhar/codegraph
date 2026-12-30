@@ -1,0 +1,1110 @@
+import { execFileSync, spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi, type TestContext } from 'vitest';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
+import { buildBase } from '../src/shared/build';
+import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
+import { initShared } from '../src/shared/init';
+import { retirementScopeDigest } from '../src/shared/retirement-native-check';
+
+// Only the source test's ranking loader differs from the packaged CLI.
+vi.mock('../src/db/fts-scorer', () => ({
+  ...require('../dist/db/fts-scorer'),
+  loadFtsScorer: (db: { enableLoadExtension(enabled: boolean): void }) => db.enableLoadExtension(false),
+}));
+
+const repo = 'github.com/example/retirement-routes';
+const shmRepo = 'github.com/example/retirement-routes-shm';
+const gVisorVersion = '#1 SMP Sun Jan 10 15:06:54 PST 2016';
+const extFilesystem = 0xef53;
+const tmpfsFilesystem = 0x01021994;
+const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+const distShared = path.resolve(path.dirname(cli), '../shared');
+const distIndex = path.resolve(path.dirname(cli), '../index.js');
+const sources: Record<string, string> = {
+  'alpha.ts': 'export function alphaWitness() { return 1; }\n',
+  'beta.ts': 'export function betaWitness() { return 2; }\n',
+  'linked.ts': 'export function linkedWitness() { return 3; }\n',
+  'sub/role.ts': 'export const roleWitness = 4;\n',
+  'mnt/inner.ts': 'export const innerWitness = 5;\n',
+};
+const oversize = 5_000_000;
+/** A source with a hole well past one page, so a dense read and an extent read differ in bytes read. */
+const sparseHead = '/*';
+const sparseTail = '*/\nexport const sparseWitness = 1;\n';
+const sparseTailOffset = 1_048_578;
+
+/** A host without user namespaces reports the mount controls as skipped, not passed. */
+function canBindInNamespace(): boolean {
+  if (process.platform !== 'linux') return false;
+  const probe = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-routes-probe-'));
+  try {
+    fs.mkdirSync(path.join(probe, 'a'));
+    fs.mkdirSync(path.join(probe, 'b'));
+    fs.writeFileSync(path.join(probe, 'b', 'f'), 'x');
+    const result = spawnSync('unshare', ['-Urm', 'sh', '-c', 'mount --bind "$1/b" "$1/a" && test -f "$1/a/f"', 'probe', probe]);
+    return result.status === 0;
+  } catch {
+    return false;
+  } finally { fs.rmSync(probe, { recursive: true, force: true }); }
+}
+
+const bindMounts = canBindInNamespace();
+const shmIsTmpfs = process.platform === 'linux' && fs.existsSync('/dev/shm') && fs.statfsSync('/dev/shm').type === tmpfsFilesystem;
+
+function sortBytewise(paths: Iterable<string>): string[] {
+  return [...paths].map(name => Buffer.from(name)).sort(Buffer.compare).map(name => name.toString());
+}
+
+function s7ScopeDigest(paths: Iterable<string>): string {
+  const hash = createHash('sha256');
+  for (const name of sortBytewise(paths)) hash.update(name).update(Buffer.from([0]));
+  return hash.digest('hex');
+}
+
+function hex(text: string): string {
+  return Buffer.from(text).toString('hex');
+}
+
+function writeFixture(directory: string, origin: string, withSparse = false) {
+  fs.mkdirSync(directory, { recursive: true });
+  if (withSparse) {
+    const sparse = fs.openSync(path.join(directory, 'sparse.ts'), 'w');
+    try {
+      fs.writeSync(sparse, sparseHead);
+      fs.writeSync(sparse, sparseTail, sparseTailOffset);
+    } finally { fs.closeSync(sparse); }
+  }
+  for (const [name, text] of Object.entries(sources)) {
+    fs.mkdirSync(path.dirname(path.join(directory, name)), { recursive: true });
+    fs.writeFileSync(path.join(directory, name), text);
+  }
+  fs.writeFileSync(path.join(directory, 'big.ts'), '');
+  fs.truncateSync(path.join(directory, 'big.ts'), oversize);
+  fs.mkdirSync(path.join(directory, 'extra'));
+  fs.writeFileSync(path.join(directory, 'extra', '.keep'), '');
+  fs.symlinkSync('alpha.ts', path.join(directory, 'alias.ts'));
+  git(directory, ['init', '-q', '--initial-branch=main']);
+  git(directory, ['remote', 'add', 'origin', `https://${origin}.git`]);
+  git(directory, ['add', '.']);
+  git(directory, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+  if (withSparse) {
+    // Git hashes through mmap, which fills tmpfs holes. Punch them again and keep
+    // the indexed size and mtime; without the ctime check Git still sees a clean entry.
+    git(directory, ['config', 'core.trustctime', 'false']);
+    const file = path.join(directory, 'sparse.ts');
+    const times = path.join(directory, '.git', 'sparse-times');
+    execFileSync('touch', ['-r', file, times]);
+    execFileSync('fallocate', ['--punch-hole', '--offset', '4096', '--length', String(Math.floor(sparseTailOffset / 4096) * 4096 - 4096), file]);
+    execFileSync('touch', ['-r', times, file]);
+  }
+}
+
+function withDatabase<T>(file: string, read: (db: SqliteDatabase) => T): T {
+  const { db } = createDatabase(file, { readOnly: true, mustExist: true });
+  try { return read(db); } finally { db.close(); }
+}
+
+interface Reply {
+  contentCheck: string;
+  mismatched: string[];
+  unreadable: string[];
+  route?: string;
+  sandboxOnly?: string[];
+  records?: Array<{ path: string; version: string; language: string; link?: { key: string; text: string };
+    readStartNs: string; stable: boolean }>;
+  publication?: { baseGeneration: string; overlayRevision: number; overlayDigest: string; scopeDigest: string };
+  verificationCheckpoint?: { cursor: string; checkedFiles: number; reason: string };
+  [key: string]: unknown;
+}
+
+interface SpyEvent {
+  read?: string;
+  bytes?: number;
+  payload?: string;
+  via?: string;
+  walk?: string;
+  receipt?: string;
+  crossed?: boolean;
+  rootMount?: string;
+  seek?: boolean;
+  lease?: boolean;
+}
+
+describe.runIf(process.platform === 'linux')('shared retirement routes', () => {
+  let temp = '';
+  let root: string;
+  let outside: string;
+  let held: string;
+  let base: string;
+  let spy: string;
+  let checkout: SharedCheckout;
+  let shmTemp = '';
+  let shmRoot = '';
+  let shmCheckout: SharedCheckout | null = null;
+
+  beforeAll(async () => {
+    temp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-retirement-routes-'));
+    root = path.join(temp, 'checkout');
+    outside = path.join(temp, 'outside');
+    held = path.join(temp, 'held');
+    const store = path.join(temp, 'store');
+    const config = path.join(temp, 'shared.json');
+    fs.mkdirSync(outside);
+    fs.mkdirSync(held);
+    writeFixture(root, repo);
+    const repositories = [{ repo, defaultBranch: 'main', sourceClone: root }];
+    if (shmIsTmpfs) {
+      shmTemp = fs.mkdtempSync('/dev/shm/codegraph-retirement-routes-');
+      shmRoot = path.join(shmTemp, 'checkout');
+      writeFixture(shmRoot, shmRepo, true);
+      repositories.push({ repo: shmRepo, defaultBranch: 'main', sourceClone: shmRoot });
+    }
+    vi.stubEnv('CODEGRAPH_SHARED_CONFIG', config);
+    vi.stubEnv('CODEGRAPH_SHARED_DIR', undefined);
+    vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+    fs.writeFileSync(config, JSON.stringify({ store, repositories }));
+    const { generation } = await buildBase(repo);
+    base = path.join(store, repo, 'bases', generation, 'codegraph.db');
+    const configured = sharedCheckout(root);
+    if (!configured) throw new Error('Missing shared retirement routes fixture');
+    checkout = configured;
+    if (shmIsTmpfs) {
+      await buildBase(shmRepo);
+      shmCheckout = sharedCheckout(shmRoot);
+    }
+    for (const [name, text] of Object.entries(sources)) {
+      fs.mkdirSync(path.dirname(path.join(outside, name)), { recursive: true });
+      fs.writeFileSync(path.join(outside, name), text);
+    }
+    spy = path.join(temp, 'spy.cjs');
+    fs.writeFileSync(spy, `
+const fs = require('node:fs');
+const os = require('node:os');
+const native = require(${JSON.stringify(path.join(distShared, 'source-witness-linux.js'))});
+const log = process.env.SPY_LOG;
+const roots = JSON.parse(process.env.SPY_ROOTS || '[]');
+const write = event => { if (log) fs.appendFileSync(log, JSON.stringify(event) + '\\n'); };
+const resolved = fd => { try { return fs.readlinkSync('/proc/self/fd/' + fd); } catch { return ''; } };
+const watched = name => roots.some(prefix => name.startsWith(prefix + '/')) && !/\\/(\\.git|\\.codegraph)(\\/|$)/.test(name);
+if (process.env.SPY_GVISOR === '1') {
+  os.version = () => ${JSON.stringify(gVisorVersion)};
+  os.release = () => '4.19.0-gvisor';
+}
+const openSync = fs.openSync;
+fs.openSync = (name, flags, ...rest) => {
+  const fd = openSync(name, flags, ...rest);
+  if ((Number(flags || 0) & (native.O_PATH | fs.constants.O_DIRECTORY)) === 0) {
+    const target = resolved(fd);
+    if (watched(target)) write({ payload: target, via: 'openSync' });
+  }
+  return fd;
+};
+const readSync = fs.readSync;
+fs.readSync = (fd, ...rest) => {
+  const count = readSync(fd, ...rest);
+  const target = resolved(fd);
+  if (count > 0 && watched(target)) write({ read: target, bytes: count });
+  return count;
+};
+require('node:module').syncBuiltinESMExports();
+if (typeof native.openPayloadAt === 'function') {
+  const original = native.openPayloadAt;
+  native.openPayloadAt = (...args) => {
+    const fd = original(...args);
+    write({ payload: resolved(fd), via: 'openPayloadAt' });
+    return fd;
+  };
+}
+for (const method of ['openWalkedSourceAt', 'openWalkedDirectoryAt']) {
+  const original = native[method];
+  if (typeof original !== 'function') continue;
+  native[method] = (...args) => {
+    const opened = original(...args);
+    write({ walk: args[1], receipt: opened.receipt, crossed: opened.crossed, rootMount: native.sourceMountId(args[0]) });
+    return opened;
+  };
+}
+const seek = native.seekSourceExtent;
+native.seekSourceExtent = (...args) => { write({ seek: true }); return seek(...args); };
+const lease = native.readWithSourceWitness;
+native.readWithSourceWitness = (...args) => { write({ lease: true }); return lease(...args); };
+`);
+  });
+
+  beforeEach(async () => {
+    await initShared(checkout);
+    await settle();
+  });
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+    if (temp) {
+      for (const name of fs.readdirSync(outside, { recursive: true }) as string[]) {
+        try { fs.chmodSync(path.join(outside, name), 0o700); } catch { /* best effort */ }
+      }
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+    if (shmTemp) fs.rmSync(shmTemp, { recursive: true, force: true });
+  });
+
+  function requireExt4(ctx: TestContext) {
+    if (fs.statfsSync(root).type !== extFilesystem) ctx.skip();
+  }
+
+  /** The verifier refuses reads in the ctime tick of a file; let fixture edits age past it. */
+  async function settle(...extra: string[]) {
+    const times: number[] = [];
+    const visit = (directory: string) => {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        if (entry.name === '.git' || entry.name === '.codegraph') continue;
+        const filename = path.join(directory, entry.name);
+        times.push(fs.lstatSync(filename).ctimeMs);
+        if (entry.isDirectory()) visit(filename);
+      }
+    };
+    for (const directory of [root, outside, ...extra]) visit(directory);
+    const waitMs = Math.ceil(Math.max(...times) + 1100 - Date.now());
+    if (waitMs > 0) await delay(waitMs);
+  }
+
+  /** Replace a checkout entry with a symbolic link for one test; the original inode is kept and restored. */
+  function linkInPlace(name: string, target: string): () => void {
+    const filename = path.join(root, name);
+    const saved = path.join(held, name.replaceAll('/', '__'));
+    fs.renameSync(filename, saved);
+    fs.symlinkSync(target, filename);
+    return () => {
+      fs.rmSync(filename, { force: true });
+      fs.renameSync(saved, filename);
+    };
+  }
+
+  interface RunOptions {
+    preload?: string[];
+    env?: NodeJS.ProcessEnv;
+    checkout?: string;
+    /** Shell commands run in a new user and mount namespace before the verifier starts there. */
+    namespace?: string;
+    /** The process ID of a held namespace (see `holdNamespace`); the verifier runs in its user and mount namespace. */
+    enter?: number;
+    log?: string;
+  }
+
+  function runVerifier(request: Record<string, unknown>, options: RunOptions = {}) {
+    const requestRoot = options.checkout ?? root;
+    const body = JSON.stringify({ checkout: requestRoot, directory: '.codegraph', budgetMS: 30_000, ...request });
+    const node = [...WASM_RUNTIME_FLAGS, ...(options.preload ?? []).flatMap(file => ['--require', file]),
+      cli, 'retirement-verifier', '--native-root-fd', '3'];
+    const env = {
+      ...process.env, CODEGRAPH_TELEMETRY: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      SPY_ROOTS: JSON.stringify([requestRoot, outside]), ...(options.log ? { SPY_LOG: options.log } : {}), ...options.env,
+    };
+    let result: SpawnSyncReturns<string>;
+    if (options.namespace !== undefined || options.enter !== undefined) {
+      const enter = options.enter === undefined
+        ? ['unshare', '-Urm'] : ['nsenter', '-t', String(options.enter), '-U', '-m', '--preserve-credentials'];
+      result = spawnSync(enter[0]!, [...enter.slice(1), 'sh', '-ec', `${options.namespace ?? ''}\nexec "$0" "$@" 3<"$ROUTES_ROOT"`,
+        process.execPath, ...node], {
+        cwd: requestRoot, encoding: 'utf8', input: `${body}\n`, timeout: 60_000, env: { ...env, ROUTES_ROOT: requestRoot },
+      });
+    } else {
+      const fd = fs.openSync(requestRoot, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+      try {
+        result = spawnSync(process.execPath, node, {
+          cwd: requestRoot, encoding: 'utf8', input: `${body}\n`, stdio: ['pipe', 'pipe', 'pipe', fd], timeout: 60_000, env,
+        });
+      } finally { fs.closeSync(fd); }
+    }
+    expect(result.error).toBeUndefined();
+    expect(result.status, String(result.stderr)).toBe(0);
+    return { reply: JSON.parse(String(result.stdout)) as Reply, stderr: String(result.stderr) };
+  }
+
+  function spyLog(name: string): { file: string; events: () => SpyEvent[] } {
+    const file = path.join(temp, `${name}-${Date.now()}-${Math.random().toString(16).slice(2)}.log`);
+    return {
+      file,
+      events: () => fs.existsSync(file)
+        ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as SpyEvent) : [],
+    };
+  }
+
+  function manifestPaths(): string[] {
+    return withDatabase(base, db => db.prepare('SELECT path FROM retirement_content').all().map(row => String(row.path)));
+  }
+
+  /** Run `action` inside the final validation, right before the reply is released. */
+  function finalValidationHook(name: string, action: string): string {
+    const file = path.join(temp, `${name}.cjs`);
+    fs.writeFileSync(file, `
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const check = require(${JSON.stringify(path.join(distShared, 'retirement-native-check.js'))});
+const verify = check.verifyNativeRetirementContent;
+check.verifyNativeRetirementContent = (...args) => {
+  const result = verify(...args);
+  const validate = result.validate;
+  if (validate) result.validate = (...rest) => {
+    ${action}
+    return validate(...rest);
+  };
+  return result;
+};
+`);
+    return file;
+  }
+
+  it('computes the scope digest with the S7 formula', () => {
+    expect(retirementScopeDigest(['linked/outside.go', 'indexed.go']))
+      .toBe('3ea1704f850d38db2a13c3c87cec2a402f4e0454375d83465e57a5846a67e9f9');
+    expect(retirementScopeDigest(['linked/outside.go', 'indexed.go'])).toBe(s7ScopeDigest(['indexed.go', 'linked/outside.go']));
+  });
+
+  it('microvm: a manifest path that is an untracked link to a file outside the checkout gives match with the walk recorded', async ctx => {
+    requireExt4(ctx);
+    const target = path.join(outside, 'linked.ts');
+    const restore = linkInPlace('linked.ts', target);
+    try {
+      const log = spyLog('microvm-link');
+      const { reply } = runVerifier({ route: 'microvm' }, { preload: [spy], log: log.file });
+      expect(reply).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [], route: 'microvm' });
+      expect(reply.sandboxOnly).toBeUndefined();
+      const walks = log.events().filter(event => event.walk === 'linked.ts');
+      expect(walks.length).toBeGreaterThan(0);
+      expect(walks.every(event => event.crossed && event.receipt?.includes(hex(target)))).toBe(true);
+      expect(log.events().filter(event => event.payload === target).map(event => event.via)).toContain('openPayloadAt');
+    } finally { restore(); }
+  }, 120_000);
+
+  it('native-runc: the same link gives sandbox-required naming exactly that path, with records for every other manifest path', async ctx => {
+    requireExt4(ctx);
+    const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+    try {
+      const { reply } = runVerifier({ route: 'native-runc', roleMounts: [] });
+      expect(reply).toMatchObject({ contentCheck: 'sandbox-required', sandboxOnly: ['linked.ts'], mismatched: [], unreadable: [],
+        route: 'native-runc' });
+      const manifest = manifestPaths();
+      const recorded = reply.records!.map(record => record.path);
+      expect(new Set(recorded).size).toBe(recorded.length);
+      expect(recorded.filter(name => reply.sandboxOnly!.includes(name))).toEqual([]);
+      expect(sortBytewise([...recorded, ...reply.sandboxOnly!])).toEqual(sortBytewise(manifest));
+      expect(reply.publication).toMatchObject({ scopeDigest: s7ScopeDigest(manifest), overlayRevision: expect.any(Number) });
+      expect(reply.publication!.overlayDigest).toMatch(/^[0-9a-f]{64}$/);
+      for (const record of reply.records!) {
+        expect(record).toMatchObject({ version: expect.any(String), language: expect.any(String), readStartNs: expect.stringMatching(/^[0-9]+$/),
+          stable: expect.any(Boolean) });
+      }
+      expect(reply.records!.find(record => record.path === 'alias.ts')?.link).toMatchObject({ key: expect.any(String), text: hex('alpha.ts') });
+    } finally { restore(); }
+  }, 120_000);
+
+  it('native-runc: a directory role mount puts its manifest file in sandboxOnly', async ctx => {
+    requireExt4(ctx);
+    const { reply } = runVerifier({ route: 'native-runc', roleMounts: ['sub'] });
+    expect(reply).toMatchObject({ contentCheck: 'sandbox-required', sandboxOnly: ['sub/role.ts'] });
+    expect(reply.records!.map(record => record.path)).not.toContain('sub/role.ts');
+  }, 120_000);
+
+  it('native-runc: a file role mount puts that manifest file in sandboxOnly', async ctx => {
+    requireExt4(ctx);
+    const { reply } = runVerifier({ route: 'native-runc', roleMounts: ['sub/role.ts'] });
+    expect(reply).toMatchObject({ contentCheck: 'sandbox-required', sandboxOnly: ['sub/role.ts'] });
+  }, 120_000);
+
+  it('native-runc: a request without roleMounts gives unknown', async ctx => {
+    requireExt4(ctx);
+    expect(runVerifier({ route: 'native-runc', roleMounts: [] }).reply.contentCheck).toBe('match');
+    expect(runVerifier({ route: 'native-runc' }).reply).toMatchObject({ contentCheck: 'unknown' });
+  }, 120_000);
+
+  it.for([
+    [['not-in-manifest.ts'], ['not-in-manifest.ts']],
+    [['../x'], ['../x']],
+    [['alpha.ts', 'alpha.ts'], ['alpha.ts']],
+  ])('filter %j outside the scope gives unknown before any source payload open', async ([paths, bad], ctx) => {
+    requireExt4(ctx);
+    const log = spyLog('filter-outside');
+    const { reply } = runVerifier({ route: 'microvm', paths }, { preload: [spy], log: log.file });
+    expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: bad });
+    expect(log.events().filter(event => event.payload)).toEqual([]);
+  }, 120_000);
+
+  it('microvm: a filter [p] opens only p for payload and still matches', async ctx => {
+    requireExt4(ctx);
+    const log = spyLog('filter-one');
+    const { reply } = runVerifier({ route: 'microvm', paths: ['beta.ts'] }, { preload: [spy], log: log.file });
+    expect(reply).toMatchObject({ contentCheck: 'match', route: 'microvm' });
+    const opened = new Set(log.events().filter(event => event.payload).map(event => event.payload));
+    expect([...opened]).toEqual([path.join(root, 'beta.ts')]);
+    const empty = spyLog('filter-empty');
+    expect(runVerifier({ route: 'microvm', paths: [] }, { preload: [spy], log: empty.file }).reply.contentCheck).toBe('match');
+    expect(empty.events().filter(event => event.payload)).toEqual([]);
+  }, 120_000);
+
+  describe('native-runc final pass', () => {
+    function firstPass() {
+      const { reply } = runVerifier({ route: 'native-runc', roleMounts: [] });
+      expect(reply.contentCheck).toBe('sandbox-required');
+      return reply;
+    }
+
+    function finalPass(first: Reply, overrides: Record<string, unknown> = {}, options: RunOptions = {}) {
+      return runVerifier({
+        route: 'native-runc', roleMounts: [], finalPass: true, records: first.records, publication: first.publication, ...overrides,
+      }, options).reply;
+    }
+
+    it('native-runc final pass: first-pass records give match', async ctx => {
+      requireExt4(ctx);
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      try {
+        const reply = finalPass(firstPass());
+        expect(reply).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [], route: 'native-runc' });
+        expect(reply.sandboxOnly).toBeUndefined();
+        expect(reply.records).toBeUndefined();
+      } finally { restore(); }
+    }, 120_000);
+
+    it('native-runc final pass: a recorded file edited between the passes is not match', async ctx => {
+      requireExt4(ctx);
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      const beta = path.join(root, 'beta.ts');
+      try {
+        const first = firstPass();
+        fs.writeFileSync(beta, sources['beta.ts']!.replace('2', '7'));
+        await settle();
+        expect(finalPass(first)).toMatchObject({ contentCheck: 'unknown', unreadable: ['beta.ts'], route: 'native-runc' });
+      } finally {
+        fs.writeFileSync(beta, sources['beta.ts']!);
+        restore();
+      }
+    }, 120_000);
+
+    it('native-runc final pass: a different publication gives unknown', async ctx => {
+      requireExt4(ctx);
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      try {
+        const first = firstPass();
+        const publication = { ...first.publication!, overlayRevision: first.publication!.overlayRevision + 1 };
+        expect(finalPass(first, { publication })).toMatchObject({ contentCheck: 'unknown' });
+        expect(finalPass(first, { publication: undefined })).toMatchObject({ contentCheck: 'unknown' });
+      } finally { restore(); }
+    }, 120_000);
+
+    it('native-runc final pass: a new symlink gives unknown, never sandbox-required', async ctx => {
+      requireExt4(ctx);
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      try {
+        const first = firstPass();
+        const restoreBeta = linkInPlace('beta.ts', path.join(outside, 'beta.ts'));
+        try {
+          await settle();
+          expect(finalPass(first)).toMatchObject({ contentCheck: 'unknown' });
+        } finally { restoreBeta(); }
+        const added = path.join(root, 'added.ts');
+        fs.symlinkSync(path.join(outside, 'beta.ts'), added);
+        try {
+          await settle();
+          expect(finalPass(first)).toMatchObject({ contentCheck: 'unknown' });
+        } finally { fs.rmSync(added); }
+      } finally { restore(); }
+    }, 120_000);
+
+    it('native-runc final pass: a racily clean record is read again after the timestamp tick', async ctx => {
+      requireExt4(ctx);
+      const subject = path.join(root, 'alpha.ts');
+      const racy = path.join(temp, 'racy-alpha.cjs');
+      fs.writeFileSync(racy, `
+const fs = require('node:fs');
+const native = require(${JSON.stringify(path.join(distShared, 'source-witness-linux.js'))});
+const observe = native.readWithSourceWitness;
+native.readWithSourceWitness = (fd, read) => {
+  const result = observe(fd, read);
+  if (result.witness && fs.readlinkSync('/proc/self/fd/' + fd) === ${JSON.stringify(subject)}) {
+    result.witness.startRealtimeNs = fs.fstatSync(fd, { bigint: true }).ctimeNs + 1n;
+  }
+  return result;
+};
+`);
+      const wrongDigest = path.join(temp, 'wrong-alpha-digest.cjs');
+      fs.writeFileSync(wrongDigest, `
+const fs = require('node:fs');
+const sparse = require(${JSON.stringify(path.join(distShared, 'retirement-sparse-source.js'))});
+const read = sparse.readRetirementContent;
+sparse.readRetirementContent = (fd, ...rest) => {
+  const result = read(fd, ...rest);
+  if (fs.readlinkSync('/proc/self/fd/' + fd) === ${JSON.stringify(subject)}) {
+    fs.appendFileSync(${JSON.stringify(path.join(temp, 'alpha-reads.log'))}, 'read\\n');
+    return { ...result, canonicalDigest: '0'.repeat(64) };
+  }
+  return result;
+};
+`);
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      try {
+        const { reply: first } = runVerifier({ route: 'native-runc', roleMounts: [] }, { preload: [racy] });
+        expect(first.contentCheck).toBe('sandbox-required');
+        expect(first.records!.filter(record => !record.stable).map(record => record.path)).toEqual(['alias.ts', 'alpha.ts']);
+        expect(finalPass(first)).toMatchObject({ contentCheck: 'match' });
+        fs.rmSync(path.join(temp, 'alpha-reads.log'), { force: true });
+        expect(finalPass(first, {}, { preload: [wrongDigest] })).toMatchObject({ contentCheck: 'mismatch', mismatched: ['alias.ts', 'alpha.ts'] });
+        expect(fs.readFileSync(path.join(temp, 'alpha-reads.log'), 'utf8')).toBe('read\n');
+        expect(finalPass(first, {}, { preload: [racy] })).toMatchObject({ contentCheck: 'unknown', unreadable: ['alias.ts', 'alpha.ts'] });
+      } finally { restore(); }
+    }, 180_000);
+
+    const roundTrips: Array<[string, string, 'match' | 'unknown']> = [
+      ['nothing changes', '', 'match'],
+      ['a native-proven file changes its bytes', 'fs.writeFileSync(beta, changed);', 'unknown'],
+      ['a native-proven file is replaced by a new inode with the same bytes',
+        'fs.writeFileSync(staged, same); fs.renameSync(staged, beta);', 'unknown'],
+    ];
+
+    it.for(roundTrips)('records round trip: native-runc first pass, microvm stand-in for paths = sandboxOnly while %s, native-runc final pass',
+      async ([, action, outcome], ctx) => {
+        requireExt4(ctx);
+        const beta = path.join(root, 'beta.ts');
+        const original = fs.readFileSync(beta);
+        const marker = path.join(temp, `stand-in-${Date.now()}.log`);
+        const hook = path.join(temp, `stand-in-${Date.now()}.cjs`);
+        // The change lands while the stand-in reader reads the sandbox-only path, after the native first pass.
+        fs.writeFileSync(hook, `
+const fs = require('node:fs');
+const sparse = require(${JSON.stringify(path.join(distShared, 'retirement-sparse-source.js'))});
+const beta = ${JSON.stringify(beta)};
+const staged = ${JSON.stringify(path.join(root, '.beta-staged'))};
+const same = ${JSON.stringify(sources['beta.ts'])};
+const changed = ${JSON.stringify(sources['beta.ts']!.replace('2', '7'))};
+const read = sparse.readRetirementContent;
+let done = false;
+sparse.readRetirementContent = (...args) => {
+  const result = read(...args);
+  if (!done) {
+    done = true;
+    ${action}
+    fs.appendFileSync(${JSON.stringify(marker)}, 'read\\n');
+  }
+  return result;
+};
+`);
+        const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+        try {
+          await settle();
+          const first = firstPass();
+          const recorded = first.records!.map(record => record.path);
+          expect(first.sandboxOnly).toEqual(['linked.ts']);
+          expect(recorded.filter(name => first.sandboxOnly!.includes(name))).toEqual([]);
+          expect(sortBytewise([...recorded, ...first.sandboxOnly!])).toEqual(sortBytewise(manifestPaths()));
+          const { reply: standIn } = runVerifier(
+            { route: 'microvm', paths: first.sandboxOnly, publication: first.publication }, { preload: [hook] });
+          expect(standIn).toMatchObject({ contentCheck: 'match', route: 'microvm', publication: first.publication });
+          expect(fs.readFileSync(marker, 'utf8')).toBe('read\n');
+          const final = finalPass(first);
+          if (outcome === 'match') expect(final).toMatchObject({ contentCheck: 'match', route: 'native-runc', publication: first.publication });
+          else expect(final).toMatchObject({ contentCheck: 'unknown', unreadable: ['beta.ts'], route: 'native-runc' });
+        } finally {
+          fs.writeFileSync(beta, original);
+          restore();
+        }
+      }, 180_000);
+
+    it('records round trip: a native-runc final pass without records gives unknown as a contract fault', async ctx => {
+      requireExt4(ctx);
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      try {
+        const first = firstPass();
+        const { reply, stderr } = runVerifier({
+          route: 'native-runc', roleMounts: [], finalPass: true, publication: first.publication,
+        });
+        expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: ['.'] });
+        expect(stderr).toMatch(/Invalid retirement verification request/);
+      } finally { restore(); }
+    }, 120_000);
+
+    it('native-runc final pass: a tracked link target replaced by a hard link to equal bytes is never match', async ctx => {
+      requireExt4(ctx);
+      const alpha = path.join(root, 'alpha.ts');
+      const copy = path.join(outside, 'alpha.ts');
+      const original = path.join(held, 'alpha.original');
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      fs.linkSync(alpha, original);
+      try {
+        await settle();
+        const first = firstPass();
+        const staged = path.join(root, '.alpha-replacement');
+        fs.linkSync(copy, staged);
+        fs.renameSync(staged, alpha);
+        await settle();
+        expect(fs.statSync(alpha).ino).toBe(fs.statSync(copy).ino);
+        expect(finalPass(first).contentCheck).toBe('unknown');
+      } finally {
+        fs.renameSync(original, alpha);
+        restore();
+      }
+    }, 120_000);
+  });
+
+  it('microvm: a same-content retarget of a link between the first read and the final pass gives unknown', async ctx => {
+    requireExt4(ctx);
+    const second = path.join(outside, 'linked-copy.ts');
+    fs.writeFileSync(second, sources['linked.ts']!);
+    const filename = path.join(root, 'linked.ts');
+    const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+    try {
+      await settle();
+      const hook = finalValidationHook('retarget-same-content', `
+fs.unlinkSync(${JSON.stringify(filename)});
+fs.symlinkSync(${JSON.stringify(second)}, ${JSON.stringify(filename)});`);
+      const { reply } = runVerifier({ route: 'microvm' }, { preload: [hook] });
+      expect(fs.readlinkSync(filename)).toBe(second);
+      expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: ['linked.ts'] });
+    } finally {
+      restore();
+      fs.rmSync(second, { force: true });
+    }
+  }, 120_000);
+
+  it('microvm: changed link text that reaches the same file between the first read and the final pass gives unknown', async ctx => {
+    requireExt4(ctx);
+    const target = path.join(outside, 'linked.ts');
+    const filename = path.join(root, 'linked.ts');
+    const restore = linkInPlace('linked.ts', target);
+    try {
+      await settle();
+      const hook = finalValidationHook('retarget-same-file', `
+fs.unlinkSync(${JSON.stringify(filename)});
+fs.symlinkSync(${JSON.stringify(`${outside}/./sub/../linked.ts`)}, ${JSON.stringify(filename)});`);
+      const { reply } = runVerifier({ route: 'microvm' }, { preload: [hook] });
+      expect(fs.realpathSync(filename)).toBe(target);
+      expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: ['linked.ts'] });
+    } finally { restore(); }
+  }, 120_000);
+
+  it('microvm: an oversize mode-000 file reached through a link outside the checkout gets its stamp from statx alone', async ctx => {
+    requireExt4(ctx);
+    expect(process.getuid?.()).not.toBe(0);
+    const target = path.join(outside, 'big.ts');
+    fs.writeFileSync(target, '');
+    fs.truncateSync(target, oversize);
+    fs.chmodSync(target, 0o000);
+    const restore = linkInPlace('big.ts', target);
+    try {
+      await settle();
+      expect(() => fs.openSync(target, 'r')).toThrow(/EACCES/);
+      const log = spyLog('oversize-walk');
+      const { reply } = runVerifier({ route: 'microvm' }, { preload: [spy], log: log.file });
+      expect(reply).toMatchObject({ contentCheck: 'match', route: 'microvm' });
+      expect(log.events().some(event => event.walk === 'big.ts' && event.receipt?.includes(hex(target)))).toBe(true);
+      expect(log.events().filter(event => event.payload === target)).toEqual([]);
+    } finally {
+      restore();
+      fs.chmodSync(target, 0o600);
+      fs.rmSync(target);
+    }
+  }, 120_000);
+
+  describe('route and view gate', () => {
+    it('route gate: the sandbox route on a native ext4 view gives unknown', async ctx => {
+      requireExt4(ctx);
+      const { reply, stderr } = runVerifier({ route: 'sandbox' });
+      expect(reply).toMatchObject({ contentCheck: 'unknown' });
+      expect(stderr).toMatch(/sandbox.*native.*0xef53/);
+    }, 60_000);
+
+    it('route gate: the microvm route under a gVisor kernel gives unknown', async ctx => {
+      requireExt4(ctx);
+      const { reply, stderr } = runVerifier({ route: 'microvm' }, { preload: [spy], env: { SPY_GVISOR: '1' } });
+      expect(reply).toMatchObject({ contentCheck: 'unknown' });
+      expect(stderr).toMatch(/microvm.*gVisor.*0xef53/);
+    }, 60_000);
+
+    it('route gate: the native-runc route under a gVisor kernel gives unknown', async ctx => {
+      requireExt4(ctx);
+      const { reply, stderr } = runVerifier({ route: 'native-runc', roleMounts: [] }, { preload: [spy], env: { SPY_GVISOR: '1' } });
+      expect(reply).toMatchObject({ contentCheck: 'unknown' });
+      expect(stderr).toMatch(/native-runc.*gVisor.*0xef53/);
+    }, 60_000);
+
+    it('route gate: a missing or unknown route gives unknown', async ctx => {
+      requireExt4(ctx);
+      expect(runVerifier({}).reply).toMatchObject({ contentCheck: 'unknown' });
+      expect(runVerifier({ route: 'pod' }).reply).toMatchObject({ contentCheck: 'unknown' });
+    }, 60_000);
+
+    it('route gate: microvm on tmpfs reads every logical byte, without extents, and gives match', async ctx => {
+      if (!shmIsTmpfs || !shmCheckout) ctx.skip();
+      await initShared(shmCheckout!);
+      await settle(shmRoot);
+      const sparse = path.join(shmRoot, 'sparse.ts');
+      const { size, blocks } = fs.statSync(sparse);
+      expect(size).toBe(sparseTailOffset + Buffer.byteLength(sparseTail));
+      // The fixture really has a hole on tmpfs, so an extent read would skip bytes.
+      expect(blocks * 512).toBeLessThan(size);
+      const log = spyLog('tmpfs-dense');
+      const { reply } = runVerifier({ route: 'microvm' }, { preload: [spy], log: log.file, checkout: shmRoot });
+      expect(reply).toMatchObject({ contentCheck: 'match', route: 'microvm' });
+      expect(log.events().filter(event => event.seek || event.lease)).toEqual([]);
+      const bytes = log.events().filter(event => event.read === sparse).reduce((sum, event) => sum + event.bytes!, 0);
+      expect(bytes).toBe(size);
+    }, 120_000);
+
+    it('route gate: native-runc on tmpfs gives unknown before any payload open', async ctx => {
+      if (!shmIsTmpfs || !shmCheckout) ctx.skip();
+      await initShared(shmCheckout!);
+      await settle(shmRoot);
+      const log = spyLog('tmpfs-native-runc');
+      const { reply, stderr } = runVerifier({ route: 'native-runc', roleMounts: [] },
+        { preload: [spy], log: log.file, checkout: shmRoot });
+      expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: ['.'], route: 'native-runc' });
+      expect(stderr).toMatch(/native-runc.*native.*0x1021994/);
+      expect(log.events().filter(event => event.payload || event.read)).toEqual([]);
+    }, 120_000);
+
+    it('route gate: microvm on ext4 reads extents and gives match', async ctx => {
+      requireExt4(ctx);
+      const log = spyLog('ext4-extents');
+      const { reply } = runVerifier({ route: 'microvm' }, { preload: [spy], log: log.file });
+      expect(reply).toMatchObject({ contentCheck: 'match', route: 'microvm' });
+      expect(log.events().some(event => event.seek)).toBe(true);
+      expect(log.events().some(event => event.lease)).toBe(true);
+    }, 60_000);
+  });
+
+  it('the time cap gives unknown with a checkpoint, never pending', async ctx => {
+    requireExt4(ctx);
+    const expire = path.join(temp, 'expire-after-first-read.cjs');
+    fs.writeFileSync(expire, `
+const { performance } = require('node:perf_hooks');
+const sparse = require(${JSON.stringify(path.join(distShared, 'retirement-sparse-source.js'))});
+const read = sparse.readRetirementContent;
+sparse.readRetirementContent = (...args) => {
+  const result = read(...args);
+  performance.now = () => Number.MAX_SAFE_INTEGER;
+  return result;
+};
+`);
+    const { reply } = runVerifier({ route: 'microvm' }, { preload: [expire] });
+    expect(reply).toMatchObject({ contentCheck: 'unknown', verificationCheckpoint: { reason: 'time-cap', checkedFiles: expect.any(Number) } });
+  }, 60_000);
+
+  it('microvm: a chain of more than 40 links gives unknown', async ctx => {
+    requireExt4(ctx);
+    const chain = path.join(outside, 'chain');
+    fs.mkdirSync(chain);
+    for (let i = 0; i < 41; i++) fs.symlinkSync(`l${i + 1}`, path.join(chain, `l${i}`));
+    fs.symlinkSync('../linked.ts', path.join(chain, 'l41'));
+    const restore = linkInPlace('linked.ts', path.join(chain, 'l0'));
+    try {
+      await settle();
+      expect(runVerifier({ route: 'microvm' }).reply).toMatchObject({ contentCheck: 'unknown' });
+    } finally {
+      restore();
+      fs.rmSync(chain, { recursive: true });
+    }
+  }, 120_000);
+
+  it('microvm: a link into /proc gives unknown with no payload open', async ctx => {
+    requireExt4(ctx);
+    const restore = linkInPlace('linked.ts', `/proc/self/root${path.join(outside, 'linked.ts')}`);
+    try {
+      await settle();
+      const log = spyLog('proc-link');
+      expect(runVerifier({ route: 'microvm' }, { preload: [spy], log: log.file }).reply).toMatchObject({ contentCheck: 'unknown' });
+      expect(log.events().filter(event => event.payload?.endsWith('/linked.ts'))).toEqual([]);
+    } finally { restore(); }
+  }, 120_000);
+
+  it('refuses an invalid manifest path before codegraph.json is opened', async ctx => {
+    requireExt4(ctx);
+    const policy = path.join(root, 'codegraph.json');
+    const inject = path.join(temp, 'invalid-manifest-path.cjs');
+    fs.writeFileSync(inject, `
+const CodeGraph = require(${JSON.stringify(distIndex)}).default;
+const open = CodeGraph.openShared;
+CodeGraph.openShared = function (...args) {
+  const opened = open.apply(this, args);
+  const graph = opened.graph;
+  if (graph) {
+    const snapshot = graph.getRetirementSnapshot;
+    graph.getRetirementSnapshot = function () {
+      const expected = snapshot.call(this);
+      if (expected) expected.records.push({ ...expected.records[0], path: 'sub/../alpha.ts' });
+      return expected;
+    };
+  }
+  return opened;
+};
+`);
+    fs.writeFileSync(policy, '{}');
+    try {
+      await settle();
+      const log = spyLog('invalid-manifest-path');
+      const { reply } = runVerifier({ route: 'microvm' }, { preload: [spy, inject], log: log.file });
+      expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: ['sub/../alpha.ts'] });
+      expect(log.events().filter(event => event.payload)).toEqual([]);
+    } finally { fs.rmSync(policy, { force: true }); }
+  }, 60_000);
+
+  describe('tracked links', () => {
+    it('microvm: a tracked link target replaced by a hard link to equal bytes between the passes is never match', async ctx => {
+      requireExt4(ctx);
+      const alpha = path.join(root, 'alpha.ts');
+      const copy = path.join(outside, 'alpha.ts');
+      const original = path.join(held, 'alpha.original');
+      fs.linkSync(alpha, original);
+      try {
+        // The extra link changes the ctime; a racy first read would refuse before the hook runs.
+        await settle();
+        const hook = finalValidationHook('hard-link-target', `
+fs.linkSync(${JSON.stringify(copy)}, ${JSON.stringify(`${alpha}.staged`)});
+fs.renameSync(${JSON.stringify(`${alpha}.staged`)}, ${JSON.stringify(alpha)});`);
+        const { reply } = runVerifier({ route: 'microvm' }, { preload: [hook] });
+        expect(fs.statSync(alpha).ino).toBe(fs.statSync(copy).ino);
+        expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: ['alias.ts', 'alpha.ts'], route: 'microvm' });
+      } finally { fs.renameSync(original, alpha); }
+    }, 120_000);
+
+    const retargets: Array<[string, (outsideDir: string, checkoutDir: string) => string, string[]]> = [
+      ['link text with a .. component', () => 'sub/../alpha.ts', []],
+      ['absolute link text', (_outside, checkoutDir) => path.join(checkoutDir, 'alpha.ts'), []],
+      ['a link to a link', () => 'hop.lnk', ['hop.lnk']],
+    ];
+
+    it.for(retargets)('native-runc: a tracked link with %s is sandbox-required, never match', async ([, text, hops], ctx) => {
+      requireExt4(ctx);
+      for (const hop of hops) fs.symlinkSync('alpha.ts', path.join(root, hop));
+      const restore = linkInPlace('alias.ts', text(outside, root));
+      try {
+        await settle();
+        const { reply } = runVerifier({ route: 'native-runc', roleMounts: [] });
+        expect(reply).toMatchObject({ contentCheck: 'sandbox-required', sandboxOnly: ['alias.ts'], route: 'native-runc' });
+      } finally {
+        restore();
+        for (const hop of hops) fs.rmSync(path.join(root, hop));
+      }
+    }, 120_000);
+
+    it.for(retargets)('microvm: a tracked link with %s resolves as the kernel does and gives match with the walk recorded',
+      async ([, text, hops], ctx) => {
+        requireExt4(ctx);
+        for (const hop of hops) fs.symlinkSync('alpha.ts', path.join(root, hop));
+        const linkText = text(outside, root);
+        const restore = linkInPlace('alias.ts', linkText);
+        try {
+          await settle();
+          const log = spyLog('tracked-retarget');
+          const { reply } = runVerifier({ route: 'microvm' }, { preload: [spy], log: log.file });
+          expect(reply).toMatchObject({ contentCheck: 'match' });
+          const walks = log.events().filter(event => event.walk === 'alias.ts');
+          expect(walks.length).toBeGreaterThan(0);
+          expect(walks.every(event => event.receipt?.includes(hex(linkText)))).toBe(true);
+          if (hops.length > 0) expect(walks.every(event => event.receipt?.includes(hex('alpha.ts')))).toBe(true);
+        } finally {
+          restore();
+          for (const hop of hops) fs.rmSync(path.join(root, hop));
+        }
+      }, 120_000);
+
+    it('native-runc: a tracked link to a directory gives unknown', async ctx => {
+      requireExt4(ctx);
+      const restore = linkInPlace('alias.ts', 'sub');
+      try {
+        await settle();
+        expect(runVerifier({ route: 'native-runc', roleMounts: [] }).reply).toMatchObject({ contentCheck: 'unknown', route: 'native-runc' });
+      } finally { restore(); }
+    }, 120_000);
+
+    it('microvm: a tracked link to a directory is never match', async ctx => {
+      requireExt4(ctx);
+      const restore = linkInPlace('alias.ts', 'sub');
+      try {
+        await settle();
+        const { reply } = runVerifier({ route: 'microvm' });
+        expect(reply.route).toBe('microvm');
+        expect(reply.contentCheck).not.toBe('match');
+        expect(reply.contentCheck).not.toBe('sandbox-required');
+      } finally { restore(); }
+    }, 120_000);
+
+    it('microvm: a same-content retarget of the second link in a chain between the passes gives unknown', async ctx => {
+      requireExt4(ctx);
+      const hop = path.join(root, 'hop.lnk');
+      fs.symlinkSync('alpha.ts', hop);
+      const restore = linkInPlace('alias.ts', 'hop.lnk');
+      try {
+        await settle();
+        const hook = finalValidationHook('retarget-chain', `
+fs.unlinkSync(${JSON.stringify(hop)});
+fs.symlinkSync('./alpha.ts', ${JSON.stringify(hop)});`);
+        const { reply } = runVerifier({ route: 'microvm' }, { preload: [hook] });
+        expect(fs.readlinkSync(hop)).toBe('./alpha.ts');
+        expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: ['alias.ts'] });
+      } finally {
+        restore();
+        fs.rmSync(hop, { force: true });
+      }
+    }, 120_000);
+  });
+
+  describe('mount views', () => {
+    function copyOf(name: string): string {
+      const directory = fs.mkdtempSync(path.join(temp, `${name}-copy-`));
+      for (const [file, text] of Object.entries(sources)) {
+        if (file.startsWith(`${name}/`)) fs.writeFileSync(path.join(directory, file.slice(name.length + 1)), text);
+      }
+      return directory;
+    }
+
+    it.runIf(bindMounts)('native-runc: a bind-mounted directory inside the checkout puts its manifest paths in sandboxOnly', async ctx => {
+      requireExt4(ctx);
+      const copy = copyOf('mnt');
+      await settle(copy);
+      const { reply } = runVerifier({ route: 'native-runc', roleMounts: [] }, {
+        namespace: `mount --bind ${JSON.stringify(copy)} ${JSON.stringify(path.join(root, 'mnt'))}`,
+      });
+      expect(reply).toMatchObject({ contentCheck: 'sandbox-required', sandboxOnly: ['mnt/inner.ts'] });
+    }, 120_000);
+
+    it.runIf(bindMounts)('native-runc: a census directory on another mount with no manifest path gives sandbox-required with no paths', async ctx => {
+      requireExt4(ctx);
+      const empty = fs.mkdtempSync(path.join(temp, 'extra-copy-'));
+      await settle(empty);
+      const { reply } = runVerifier({ route: 'native-runc', roleMounts: [] }, {
+        namespace: `mount --bind ${JSON.stringify(empty)} ${JSON.stringify(path.join(root, 'extra'))}`,
+      });
+      expect(reply).toMatchObject({ contentCheck: 'sandbox-required', sandboxOnly: [] });
+      expect(reply.records!.length).toBe(manifestPaths().length);
+    }, 120_000);
+
+    /** A native-runc first pass in a held namespace with `source` bind-mounted on the census directory `extra`. */
+    async function censusMount(source: string) {
+      const extra = path.join(root, 'extra');
+      const held = await holdNamespace(`mount --bind ${JSON.stringify(source)} ${JSON.stringify(extra)}`);
+      const first = runVerifier({ route: 'native-runc', roleMounts: [] }, { enter: held.pid }).reply;
+      expect(first).toMatchObject({ contentCheck: 'sandbox-required', sandboxOnly: [] });
+      return {
+        remount: (next: string) => held.run(`umount ${JSON.stringify(extra)} && mount --bind ${JSON.stringify(next)} ${JSON.stringify(extra)}`),
+        finalPass: () => runVerifier({
+          route: 'native-runc', roleMounts: [], finalPass: true, records: first.records, publication: first.publication,
+        }, { enter: held.pid }).reply,
+        close: held.close,
+      };
+    }
+
+    it.runIf(bindMounts)('native-runc final pass: a census mount older than the first read is tolerated, a mount of a newer directory gives unknown', async ctx => {
+      requireExt4(ctx);
+      const old = fs.mkdtempSync(path.join(temp, 'extra-copy-'));
+      await settle(old);
+      const census = await censusMount(old);
+      try {
+        expect(census.finalPass()).toMatchObject({ contentCheck: 'match', route: 'native-runc' });
+        const late = fs.mkdtempSync(path.join(temp, 'extra-late-'));
+        await settle(late);
+        census.remount(late);
+        expect(census.finalPass()).toMatchObject({ contentCheck: 'unknown', unreadable: ['extra'], route: 'native-runc' });
+      } finally { census.close(); }
+    }, 120_000);
+
+    it.runIf(bindMounts)('native-runc final pass: a directory made before the first read and mounted between the passes gives unknown', async ctx => {
+      requireExt4(ctx);
+      const old = fs.mkdtempSync(path.join(temp, 'extra-copy-'));
+      const other = fs.mkdtempSync(path.join(temp, 'extra-other-'));
+      await settle(old, other);
+      const census = await censusMount(old);
+      try {
+        // Its ctime predates the first read, so only the entry's identity tells it from the mount the sandbox read.
+        census.remount(other);
+        expect(census.finalPass()).toMatchObject({ contentCheck: 'unknown', unreadable: ['extra'], route: 'native-runc' });
+      } finally { census.close(); }
+    }, 120_000);
+
+    it.runIf(bindMounts)('native-runc final pass: a census mount whose directory changes after the first read gives unknown', async ctx => {
+      requireExt4(ctx);
+      const old = fs.mkdtempSync(path.join(temp, 'extra-copy-'));
+      await settle(old);
+      const census = await censusMount(old);
+      try {
+        // The same mount and inode; only the directory's ctime shows the entry the sandbox may not have seen.
+        fs.writeFileSync(path.join(old, 'added.ts'), 'export const added = 1;\n');
+        await settle(old);
+        expect(census.finalPass()).toMatchObject({ contentCheck: 'unknown', unreadable: ['extra'], route: 'native-runc' });
+      } finally { census.close(); }
+    }, 120_000);
+
+    it.runIf(bindMounts)('microvm: a manifest path across a bind mount gives match with the mount recorded', async ctx => {
+      requireExt4(ctx);
+      const copy = copyOf('mnt');
+      await settle(copy);
+      const log = spyLog('microvm-mount');
+      const { reply } = runVerifier({ route: 'microvm' }, {
+        namespace: `mount --bind ${JSON.stringify(copy)} ${JSON.stringify(path.join(root, 'mnt'))}`, preload: [spy], log: log.file,
+      });
+      expect(reply).toMatchObject({ contentCheck: 'match', route: 'microvm' });
+      const walk = log.events().find(event => event.walk === 'mnt/inner.ts');
+      expect(walk?.crossed).toBe(true);
+      const mounts = new Set([...walk!.receipt!.matchAll(/m(\d+)/g)].map(found => found[1]));
+      expect(mounts.size).toBeGreaterThan(1);
+      expect(mounts.has(walk!.rootMount)).toBe(true);
+    }, 120_000);
+
+    it.runIf(bindMounts)('microvm: a remount of a same-content copy between the first read and the final pass gives unknown', async ctx => {
+      requireExt4(ctx);
+      const copy = copyOf('mnt');
+      const second = copyOf('mnt');
+      await settle(copy, second);
+      const mountPoint = path.join(root, 'mnt');
+      const hook = finalValidationHook('remount', `
+const remount = spawnSync('sh', ['-ec', 'umount "$1" && mount --bind "$2" "$1"', 'remount', ${JSON.stringify(mountPoint)}, ${JSON.stringify(second)}]);
+if (remount.status !== 0) throw new Error('remount failed: ' + remount.stderr);`);
+      const { reply } = runVerifier({ route: 'microvm' }, {
+        namespace: `mount --bind ${JSON.stringify(copy)} ${JSON.stringify(mountPoint)}`, preload: [hook],
+      });
+      expect(reply).toMatchObject({ contentCheck: 'unknown' });
+      expect(reply.unreadable).toContain('mnt/inner.ts');
+    }, 120_000);
+
+    /** A user and mount namespace that outlives one verifier run, so several runs see the same mounts. */
+    async function holdNamespace(setup: string) {
+      const child = spawn('unshare', ['-Urm', 'sh', '-ec', `${setup}\necho ready\nexec sleep 300`],
+        { stdio: ['ignore', 'pipe', 'pipe'] });
+      const ready = Promise.withResolvers<void>();
+      child.stdout!.on('data', (data: Buffer) => { if (data.toString().includes('ready')) ready.resolve(); });
+      child.once('exit', code => ready.reject(new Error(`held namespace exited with ${code}`)));
+      await ready.promise;
+      return {
+        pid: child.pid!,
+        run(script: string) {
+          const result = spawnSync('nsenter', ['-t', String(child.pid), '-U', '-m', '--preserve-credentials', 'sh', '-ec', script],
+            { encoding: 'utf8' });
+          if (result.status !== 0) throw new Error(`held namespace command failed: ${result.stderr}`);
+        },
+        close: () => child.kill('SIGKILL'),
+      };
+    }
+
+    it.runIf(bindMounts)('native-runc: file-only and directory-only role binds that only the role sees go to sandboxOnly', async ctx => {
+      requireExt4(ctx);
+      const directory = copyOf('sub');
+      const file = path.join(directory, 'role.ts');
+      await settle(directory);
+      for (const [target, source, roleMounts] of [
+        [path.join(root, 'sub'), directory, ['sub']],
+        [path.join(root, 'sub', 'role.ts'), file, ['sub/role.ts']],
+      ] as Array<[string, string, string[]]>) {
+        const role = await holdNamespace(`mount --bind ${JSON.stringify(source)} ${JSON.stringify(target)}`);
+        try {
+          expect(runVerifier({ route: 'native-runc', roleMounts: [] }).reply.contentCheck).toBe('match');
+          expect(runVerifier({ route: 'native-runc', roleMounts }).reply).toMatchObject({
+            contentCheck: 'sandbox-required', sandboxOnly: ['sub/role.ts'],
+          });
+        } finally { role.close(); }
+      }
+    }, 120_000);
+  });
+});

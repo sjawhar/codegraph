@@ -56,7 +56,7 @@ export function capturePodPolicy(input: string, checkout: string, checkoutFd: nu
   const held = fs.fstatSync(checkoutFd, { bigint: true });
   const receipt: PolicyFileReceipt = { input, links: [] };
   let pending = components(input);
-  const dirs = [{ fd: fs.openSync('/', O_PATH | fs.constants.O_DIRECTORY), name: '/' }];
+  const dirs = [{ fd: fs.openSync('/', O_PATH | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW), name: '/' }];
   try {
     checkOwner(fs.fstatSync(dirs[0]!.fd, { bigint: true }), owners, '/');
     while (pending.length) {
@@ -81,10 +81,11 @@ export function capturePodPolicy(input: string, checkout: string, checkoutFd: nu
         checkOwner(st, owners, name);
         if (st.isSymbolicLink()) {
           if (receipt.links.length === 8) throw new Error('Pod Git policy exceeds eight symbolic links');
-          const version = `${st.dev}:${st.ino}:${st.ctimeNs}`;
+          const version = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
           const target = readPodPolicyLink(fd);
           const current = fs.fstatSync(fd, { bigint: true });
-          if (!target || current.ctimeNs !== st.ctimeNs || current.uid !== st.uid) {
+          if (!target || current.size !== st.size || current.mtimeNs !== st.mtimeNs ||
+              current.ctimeNs !== st.ctimeNs || current.uid !== st.uid) {
             throw new Error('Unqualified pod Git policy link');
           }
           receipt.links.push({ path: name, target, uid: Number(st.uid), version });

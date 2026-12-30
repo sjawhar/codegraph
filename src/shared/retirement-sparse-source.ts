@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { isMpegTransportStream, MPEG_TS_SNIFF_BYTES } from '../extraction/grammars';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
-import { seekSourceExtent } from './source-witness-linux';
+import { seekSourceExtent, type RetirementReadMode } from './source-witness-linux';
 
 const nul = Buffer.from([0]);
 const endOfText = Buffer.from([0, 0]);
@@ -70,7 +70,9 @@ class TextObservation {
 }
 
 /** The caller qualifies the mount and holds the same regular-file descriptor throughout the observation. */
-export function readSparseRetirementContent(fd: number, size: number, sniffTransport: boolean, observeText: boolean): {
+export function readRetirementContent(
+  fd: number, size: number, sniffTransport: boolean, observeText: boolean, mode: RetirementReadMode,
+): {
   canonicalDigest: string;
   transportStream: boolean;
   sourceText?: string;
@@ -83,18 +85,22 @@ export function readSparseRetirementContent(fd: number, size: number, sniffTrans
   const chunk = Buffer.allocUnsafe(Math.min(size, readChunkBytes));
   let position = 0;
   while (position < size) {
-    const start = seekSourceExtent(fd, position, 'data');
-    if (start === undefined || (start !== null && (start < position || start >= size))) {
-      throw new Error('Cannot verify the next source data range');
+    let end = size;
+    if (mode === 'extents') {
+      const start = seekSourceExtent(fd, position, 'data');
+      if (start === undefined || (start !== null && (start < position || start >= size))) {
+        throw new Error('Cannot verify the next source data range');
+      }
+      observation.hole((start ?? size) - position);
+      if (start === null) break;
+      const hole = seekSourceExtent(fd, start, 'hole');
+      if (hole == null || hole <= start || hole > size) throw new Error('Cannot verify the next source hole');
+      position = start;
+      end = hole;
     }
-    observation.hole((start ?? size) - position);
-    if (start === null) break;
-    const end = seekSourceExtent(fd, start, 'hole');
-    if (end == null || end <= start || end > size) throw new Error('Cannot verify the next source hole');
-    position = start;
     while (position < end) {
       const read = fs.readSync(fd, chunk, 0, Math.min(chunk.length, end - position), position);
-      if (read === 0) throw new Error('Source ended inside an allocated range');
+      if (read === 0) throw new Error('Source ended before its observed size');
       if (prefix && position < prefix.length) chunk.copy(prefix, position, 0, Math.min(read, prefix.length - position));
       observation.bytes(chunk.subarray(0, read));
       position += read;
