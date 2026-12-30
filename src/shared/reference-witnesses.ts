@@ -90,6 +90,7 @@ interface SnapshotBudget {
   remainingBytes: number;
 }
 const NOT_PLAIN = Symbol('not a plain graph answer');
+const isRawJSON = (JSON as JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON;
 
 function graphProbe(method: string): boolean {
   if (method.startsWith('base:')) method = method.slice(5);
@@ -101,6 +102,8 @@ function graphProbe(method: string): boolean {
 function plainGraphObject(value: object): boolean {
   if (types.isProxy(value) || types.isBoxedPrimitive(value)) return false;
   const prototype = Object.getPrototypeOf(value);
+  // Raw JSON has a null prototype and data properties, but serializes as a literal.
+  if (prototype === null && isRawJSON?.(value)) return false;
   return (Array.isArray(value) ? prototype === Array.prototype : prototype === Object.prototype || prototype === null)
     && !('toJSON' in value);
 }

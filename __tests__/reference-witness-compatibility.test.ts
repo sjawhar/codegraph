@@ -255,6 +255,38 @@ it('uses the original witness serializer for accessors, boxed values and mutatio
   expect(stored.map(row => JSON.parse(String(row.probes)))).toEqual(expected);
 });
 
+const rawJSON = (JSON as JSON & { rawJSON?: (text: string) => object }).rawJSON;
+
+it.runIf(typeof rawJSON === 'function').each(['plain first', 'raw first'])(
+  'rejects an unstable witness when a graph answer switches raw JSON representation (%s)',
+  (order) => {
+    const recorder = new ReferenceWitnesses(base, 'capture', 2);
+    const context = new ReferenceResolver(root, new QueryBuilder(base)).getResolutionContext();
+    const plain = { ...witnessNode('alpha'), extra: { rawJSON: '123' } };
+    const raw = { ...witnessNode('alpha'), extra: rawJSON!('123') };
+    const [first, next] = order === 'plain first' ? [plain, raw] : [raw, plain];
+    expect(JSON.stringify(plain.extra)).toBe('{"rawJSON":"123"}');
+    expect(JSON.stringify(raw.extra)).toBe('123');
+
+    let answer = first;
+    context.getNodeById = () => answer;
+    recorder.capture(ref, undefined, context, () => undefined, (view) => {
+      expect(view.getNodeById?.(first.id)).toBe(first);
+      return { result: null };
+    });
+    recorder.capture({ ...ref, column: 2 }, undefined, context, () => undefined, (view) => {
+      expect(view.getNodeById?.(first.id)).toBe(first);
+      answer = next;
+      expect(view.getNodeById?.(first.id)).toBe(next);
+      return { result: null };
+    });
+    recorder.flush();
+
+    const stored = base.prepare("SELECT json_extract(key, '$[6]') AS col FROM reference_witness ORDER BY col").all();
+    expect(stored.map(({ col }) => col)).toEqual([ref.column]);
+  },
+);
+
 it('scans ambient declarations once while preserving each occurrence’s dependencies', () => {
   const declaration = 'types.d.ts';
   fs.writeFileSync(path.join(root, declaration), `declare module 'example' {\n  export const item: number;\n}\n`);
