@@ -17,6 +17,10 @@ const razorClasses = {
 };
 const razorChange = { 'Pages/_Imports.razor': '@using App.Data\n' };
 const luaChange = { 'helper.lua': 'local H = {}\nreturn H\n' };
+const cobolRecord = (name: string) => `       01 ${name}-REC.\n          05 ${name}-ID PIC 9(5).\n`;
+const cobolMain = (copies: string) => '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. MAIN.\n       DATA DIVISION.\n' +
+  `       WORKING-STORAGE SECTION.\n${copies}       PROCEDURE DIVISION.\n           STOP RUN.\n`;
+const cobolChange = { 'NEWREC.cpy': cobolRecord('NEW') };
 const ambientBefore = "declare module 'x' {\n  export {};\n  class Other {}\n  class Helper {}\n}\n";
 const ambientChange = { 'pkg/types.d.ts': "declare module 'x' {\n  export {};\n  class Other {}\n} class Helper {}\n\n" };
 
@@ -35,7 +39,8 @@ const cases: Record<string, Case> = {
       change: razorChange,
     },
     control: {
-      before: { ...razorClasses, 'Pages/List.razor': '@using App.Models\n<h1>List</h1>\n@code {\n  private Kind _k = new Kind();\n}\n' },
+      // One reference: a field type with no `new`, which would read the cache again.
+      before: { ...razorClasses, 'Pages/List.razor': '@using App.Models\n<h1>List</h1>\n@code {\n  private Kind _k;\n}\n' },
       change: razorChange,
     },
     options: { disabledPasses: ['mediatrEdges'] },
@@ -54,6 +59,22 @@ const cases: Record<string, Case> = {
     control: {
       before: { 'util.lua': 'local U = {}\nreturn U\n', 'main.lua': 'local h = require("helper")\nreturn h\n' },
       change: luaChange,
+    },
+  },
+  // import-resolver cobolCopybookIndexes (resolveCobolCopybook): `COPY UTILREC`
+  // fills the stem index from the file nodes; `COPY NEWREC` takes it and finds
+  // no NEWREC.cpy. The change adds NEWREC.cpy. Today both readers also post
+  // ('scope', 'project') from the COBOL framework pass, which selects the later
+  // reader for any change, so this holds; once D4 deletes that key it fails
+  // unless the index posts node-kind `file` for every reader.
+  'import-resolver cobolCopybookIndexes': {
+    spec: {
+      before: { 'UTILREC.cpy': cobolRecord('UTIL'), 'MAIN.cbl': cobolMain('       COPY UTILREC.\n       COPY NEWREC.\n') },
+      change: cobolChange,
+    },
+    control: {
+      before: { 'UTILREC.cpy': cobolRecord('UTIL'), 'MAIN.cbl': cobolMain('       COPY NEWREC.\n') },
+      change: cobolChange,
     },
   },
   // ambient-modules memo `declarationIds` (ambientModuleDeclarations), keyed by
