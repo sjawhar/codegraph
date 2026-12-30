@@ -281,7 +281,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false, overlayCapture);
     let captureBaseSlots = false;
     let captureInitialOrder = false;
-    const initialOrderEligible = !hasPrior && baseDependencyReceipt === 'sealed' && readBaseDependencySchedule(db)?.version === 1;
+    const initialOrderEligible = !hasPrior && options.discovery !== undefined &&
+      baseDependencyReceipt === 'sealed' && readBaseDependencySchedule(db)?.version === 1;
     const basePopulation = !hasPrior && work.grouped && options.onlyAddedInputs &&
       options.changed.length === 0 && options.deleted.length === 0 && !extractionChangedOutsideDiscovery &&
       changed.size === differing.size ? matchingBaseReferencePopulation(logicalDb, scanned) : undefined;
