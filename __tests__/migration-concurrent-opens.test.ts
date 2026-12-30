@@ -66,6 +66,18 @@ db.exec('ROLLBACK');
 db.close();
 `;
 
+/** A rollback-journal writer that prevents SQLite from loading the schema. */
+const HOLD_SCHEMA_LOCK = `
+const fs = require('node:fs');
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[1]);
+db.exec('PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE');
+process.stdout.write('HOLDING\\n');
+fs.readSync(0, Buffer.alloc(1), 0, 1, null);
+// Keep the real lock held after native open so SQLite must wait during prepare.
+setTimeout(() => { db.exec('ROLLBACK'); db.close(); }, 500);
+`;
+
 interface Child {
   child: ChildProcess;
   output: () => string;
@@ -151,6 +163,23 @@ describe('opening an index with a pending migration from several processes (#298
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
+
+  it.runIf(process.platform === 'linux')('waits for a schema lock during the guarded open', async () => {
+    const writer = run(['-e', HOLD_SCHEMA_LOCK, dbPath]);
+    await says(writer, 'HOLDING');
+
+    const { db } = createDatabase(dbPath, {
+      mustExist: true,
+      afterOpen: () => { writer.child.stdin!.write('g'); },
+    });
+    try {
+      expect(db.hasMovedFromPath?.()).toBe(false);
+      expect(getCurrentVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+    } finally {
+      db.close();
+    }
+    expect(await writer.exited).toBe(0);
+  });
 
   it('waits for a process already migrating, then skips the migration it applied', async () => {
     pendingV16();

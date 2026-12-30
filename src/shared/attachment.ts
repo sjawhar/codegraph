@@ -2,6 +2,7 @@ import { pathToFileURL } from 'node:url';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 
 export const SHARED_DIFFERENCES_KEY = 'shared_differences';
+export const SHARED_GENERATION_KEY = 'shared_generation';
 export const SHARED_HAS_DELTA_KEY = 'shared_has_delta';
 export const OVERLAY_EDGE_ORDINAL = 'overlay_edge_ordinal';
 export const OVERLAY_BASE_EDGE_ORDER = 'overlay_base_edge_order';

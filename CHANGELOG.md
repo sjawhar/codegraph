@@ -16,10 +16,13 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - This fork's `codegraph query --json` leaves out each symbol's index write time (`updatedAt`) in shared and standalone checkouts, so two indexes of the same code print the same results.
 - On Linux, `npm run build` requires a C compiler to build the SQLite scorer for shared indexes.
+- On Linux, CodeGraph requires the `flock` command to open per-checkout indexes.
+- On Linux with shared indexing configured, CodeGraph refuses a standalone index whose `codegraph.db` is a symlink, has multiple hard links, or is bind-mounted.
 
 ### New Features
 
 - Configured repositories share a read-only CodeGraph index across clones and worktrees, with each checkout storing only its own graph changes.
+- Fork releases include an `ENGINE` file so you can inspect the default settings and format versions for shared indexes.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
@@ -34,6 +37,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Reordering equally specific `exports` entries in a workspace package now updates resolution on the next `codegraph sync`.
 - Editing a C# or VB.NET project or props file now updates resolution on the next `codegraph sync`.
 - `codegraph query --json` omits each symbol's index write time so rebuilding the same tree does not change its search results.
+- Linux release libraries use the same glibc baseline as the bundled Node runtime so they can load on older supported distributions.
+- On Linux, opening a per-checkout index waits for brief SQLite recovery locks instead of failing immediately.
 
 ## [1.6.7] - 2026-11-30
 

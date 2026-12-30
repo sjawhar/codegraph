@@ -15,6 +15,7 @@ import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { pathToFileURL } from 'node:url';
 import CodeGraph from '../src/index';
 import { DatabaseConnection, DatabaseOpenError, NodeSqliteUnavailableError, getDatabasePath } from '../src/db';
 import { toDatabaseOpenError } from '../src/db/open-error';
@@ -85,7 +86,9 @@ function holdExclusively(file: string): void {
  * exclusive locking mode, inside a write transaction.
  */
 function lockDatabase(dbPath: string): void {
-  const holder = new DatabaseSync(dbPath);
+  const filename = pathToFileURL(dbPath);
+  if (process.platform === 'linux') filename.searchParams.set('vfs', 'unix');
+  const holder = new DatabaseSync(filename.href);
   holder.exec('PRAGMA locking_mode = EXCLUSIVE');
   holder.exec('BEGIN EXCLUSIVE');
   holder.exec('CREATE TABLE IF NOT EXISTS hold_2795 (x)');

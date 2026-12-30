@@ -24,7 +24,7 @@
 import { parentPort, workerData } from 'worker_threads';
 import type { ToolResult } from './tools';
 import { collectBeforeExit } from '../worker-teardown';
-import { isMcpSharedCheckout } from './project-root';
+import { isMcpSharedCheckout, McpSharedCheckoutError, requirePerCheckoutGraph } from './project-root';
 
 interface WorkerInit {
   root: string | null;
@@ -77,8 +77,15 @@ if (parentPort) {
   let handler: InstanceType<typeof import('./tools').ToolHandler> | null = null;
   let initError: string | null = null;
   try {
-    const shared = root !== null && isMcpSharedCheckout(root);
-    cg = root && !shared ? openToRead(root) : null;
+    let shared = root !== null && isMcpSharedCheckout(root);
+    if (root && !shared) {
+      try {
+        cg = requirePerCheckoutGraph(openToRead(root), root);
+      } catch (err) {
+        if (!(err instanceof McpSharedCheckoutError)) throw err;
+        shared = true;
+      }
+    }
     handler = new (loadToolHandler())(cg, { allowSharedIndex: false });
     handler.setDefaultSharedCheckout(shared);
     handler.setProjectLifecycle({

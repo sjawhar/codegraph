@@ -11,17 +11,22 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { spawnSync } from 'child_process';
-import * as fs from 'fs';
+import type * as FileSystem from 'node:fs';
 import * as os from 'os';
 import * as path from 'path';
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const { DatabaseSync } = require('node:sqlite');
-import { CodeGraph } from '../src';
-import { isInitialized, findNearestCodeGraphRoot, resolveServerRoot, planFrontload, hasSchemalessDb, hasForeignDbFile } from '../src/directory';
-import { ToolHandler } from '../src/mcp/tools';
+import type * as Library from '../src';
+import type * as Adapter from '../src/db/sqlite-adapter';
+import type * as Directory from '../src/directory';
+import type * as Tools from '../src/mcp/tools';
 
-// A configurable `fs`, so a test can watch which files the probe opens.
-vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
+// Use the compiled CommonJS modules, where Node resolves the lazy schema adapter.
+const fs: typeof FileSystem = require('node:fs');
+const { DatabaseSync } = require('node:sqlite');
+const { CodeGraph }: typeof Library = require('../dist');
+const { createDatabase }: typeof Adapter = require('../dist/db/sqlite-adapter');
+const { isInitialized, findNearestCodeGraphRoot, resolveServerRoot, planFrontload, hasSchemalessDb, hasForeignDbFile }:
+  typeof Directory = require('../dist/directory');
+const { ToolHandler }: typeof Tools = require('../dist/mcp/tools');
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
@@ -45,9 +50,14 @@ function plantBrokenDb(dir: string, kind: 'empty' | 'no-tables' | 'garbage'): st
     fs.writeFileSync(dbPath, 'x'.repeat(4096));
   } else {
     // A valid SQLite file with zero tables — what an interrupted init leaves.
-    const db = new DatabaseSync(dbPath);
-    db.exec('CREATE TABLE t(x); DROP TABLE t;');
-    db.close();
+    const seed = path.join(cgDir, 'schemaless-fixture.db');
+    const db = new DatabaseSync(seed);
+    try {
+      db.exec('CREATE TABLE t(x); DROP TABLE t;');
+    } finally {
+      db.close();
+    }
+    fs.renameSync(seed, dbPath);
   }
   return dbPath;
 }
@@ -83,6 +93,30 @@ describe('a schema-less codegraph.db is not an initialized project (#1895)', () 
     expect(planFrontload(child, 'how does alpha call beta').exploreRoot).toBeNull();
   });
 
+  it.each(['no-tables', 'garbage'] as const)('keeps a %s candidate if the compiled schema probe cannot load', kind => {
+    const file = plantBrokenDb(parent, kind);
+    const before = fs.readFileSync(file);
+    const directory = path.resolve(__dirname, '../dist/directory.js');
+    const result = spawnSync(process.execPath, ['-e', `
+      const [directory, root] = process.argv.slice(1);
+      const Module = require('node:module');
+      const load = Module._load;
+      let failures = 0;
+      Module._load = function (name, parent, ...args) {
+        if (name === './db/sqlite-adapter' && parent?.filename === directory) {
+          failures++;
+          throw Object.assign(new Error('Fixture module load failed'), { code: 'MODULE_NOT_FOUND' });
+        }
+        return Reflect.apply(load, this, [name, parent, ...args]);
+      };
+      const initialized = require(directory).isInitialized(root);
+      console.log(JSON.stringify({ initialized, failures }));
+    `, directory, parent], { encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ initialized: true, failures: 1 });
+    expect(fs.readFileSync(file)).toEqual(before);
+  });
+
   // Root ignores mode bits and Windows has no chmod-based directory permissions.
   const canDenyWrite = process.platform !== 'win32' && process.getuid?.() !== 0;
   it.runIf(canDenyWrite)('fails OPEN: a WAL db in a directory we cannot open read-only is still initialized', async () => {
@@ -109,23 +143,32 @@ describe('a schema-less codegraph.db is not an initialized project (#1895)', () 
     // process holds on it, including an open connection's (the MCP server
     // resolves projects through isInitialized on every call, as the writer).
     await indexProject(parent);
-    const live = await CodeGraph.open(parent);
+    const dbPath = path.join(parent, '.codegraph', 'codegraph.db');
+    const sqliteFiles = new Set([dbPath, `${dbPath}-wal`, `${dbPath}-shm`]);
     const opened: string[] = [];
     const real = fs.openSync;
-    const spy = vi.spyOn(fs, 'openSync').mockImplementation(((file: fs.PathLike, ...rest: unknown[]) => {
+    const spy = vi.spyOn(fs, 'openSync').mockImplementation(((file: FileSystem.PathLike, ...rest: unknown[]) => {
       opened.push(String(file));
       return (real as (...args: unknown[]) => number)(file, ...rest);
     }) as typeof fs.openSync);
     try {
-      expect(isInitialized(parent)).toBe(true);
-      expect(hasSchemalessDb(parent)).toBe(false);
-      expect(hasForeignDbFile(parent)).toBe(false);
-      expect(live.getNodesByKind('function').map((n) => n.name).sort()).toEqual(['alpha', 'beta']);
+      fs.closeSync(fs.openSync(dbPath, 'r'));
+      expect(opened.filter(file => sqliteFiles.has(file))).toEqual([dbPath]);
+      opened.length = 0;
+
+      const live = await CodeGraph.open(parent);
+      try {
+        expect(isInitialized(parent)).toBe(true);
+        expect(hasSchemalessDb(parent)).toBe(false);
+        expect(hasForeignDbFile(parent)).toBe(false);
+        expect(live.getNodesByKind('function').map((n) => n.name).sort()).toEqual(['alpha', 'beta']);
+      } finally {
+        live.close();
+      }
+      expect(opened.filter(file => sqliteFiles.has(file))).toEqual([]);
     } finally {
       spy.mockRestore();
-      live.close();
     }
-    expect(opened.filter((f) => path.basename(f).startsWith('codegraph.db'))).toEqual([]);
   });
 
   it('a real index still resolves upward from a subdirectory', async () => {
@@ -200,7 +243,7 @@ describe('a schema-less codegraph.db is not an initialized project (#1895)', () 
     expect(r.out).toContain('without the codegraph schema');
     expect(r.out).not.toContain('Already initialized');
     expect(isInitialized(parent)).toBe(true);
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const { db } = createDatabase(dbPath, { readOnly: true });
     const row = db.prepare("SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get() as { c: number };
     db.close();
     expect(row.c).toBe(1);
