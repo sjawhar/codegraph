@@ -184,6 +184,8 @@ function resolveCacheLimit(): number {
 }
 
 const NODE_LIST_CACHE_BUDGET = { max: 32_768, measure: (nodes: Node[]) => nodes.length };
+// Project-wide names can return many rows and recur across unrelated files.
+const NAME_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 131_072 };
 const SOURCE_CACHE_WEIGHT_LIMIT = 32 * 1024 * 1024;
 
 // Re-export types
@@ -724,8 +726,8 @@ export class ReferenceResolver {
     });
     this.importMappingCache = new LRUCache(limit);
     this.reExportCache = new LRUCache(limit);
-    this.nameCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
-    this.lowerNameCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
+    this.nameCache = new LRUCache(limit, NAME_CACHE_BUDGET);
+    this.lowerNameCache = new LRUCache(limit, NAME_CACHE_BUDGET);
     this.qualifiedNameCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
     // Split-lines arrays are heavier than content strings; refs arrive
     // file-ordered, so a small cache still hits nearly always.
