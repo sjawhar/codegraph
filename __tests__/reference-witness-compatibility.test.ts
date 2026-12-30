@@ -150,7 +150,7 @@ it('scans ambient declarations once while preserving each occurrence’s depende
   expect(scans).toBe(2);
 });
 
-it.each(['exact', 'class-expression'] as const)(
+it.each(['exact', 'class-expression', 'manual-mocks'] as const)(
   'replays ambient declaration dependencies on a cache hit in the %s resolver',
   async mode => {
     const checkout = path.join(root, 'checkout');
@@ -165,6 +165,12 @@ it.each(['exact', 'class-expression'] as const)(
       'export function second() { return ping(); }',
     ].join('\n'));
     write('unrelated.ts', 'export const independent = 0;\n');
+    if (mode === 'manual-mocks') {
+      fs.mkdirSync(path.join(checkout, '__mocks__'));
+      const mock = '__mocks__/example.ts';
+      write(mock, 'export function ping() { return -1; }\n');
+      sources.push(mock);
+    }
     const graph = await CodeGraph.init(checkout);
     try { expect((await graph.indexAll({ captureRawFacts: true })).success).toBe(true); }
     finally { graph.close(); }
@@ -182,7 +188,7 @@ it.each(['exact', 'class-expression'] as const)(
       const producer = (at: UnresolvedRef) => at.rowId;
       resolver.referenceDependencies = { capture, producer, exact: () => mode === 'exact',
         outcomes: new ReplayDependencyOutcomes(db, producer, () => false) };
-      if (mode === 'class-expression') resolver.referenceWitnesses = new ReferenceWitnesses(db, 'capture');
+      if (mode !== 'exact') resolver.referenceWitnesses = new ReferenceWitnesses(db, 'capture');
       const result: ResolutionResult = await resolver['resolveBatchYielding'](refs, () => undefined);
       const declarations = db.prepare(`SELECT id FROM nodes
         WHERE file_path = 'types.d.ts' AND kind = 'function' AND name = 'ping'`).all();
