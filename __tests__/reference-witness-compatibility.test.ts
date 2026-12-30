@@ -164,9 +164,11 @@ it.each(['exact', 'class-expression'] as const)(
         outcomes: new ReplayDependencyOutcomes(db, producer, () => false) };
       if (mode === 'class-expression') resolver.referenceWitnesses = new ReferenceWitnesses(db, 'capture');
       const result: ResolutionResult = await resolver['resolveBatchYielding'](refs, () => undefined);
-      expect(result.resolved).toHaveLength(2);
-      expect(result.resolved.map(at => resolver.getResolutionContext().getNodeById?.(at.targetNodeId)?.filePath))
-        .toEqual(['types.d.ts', 'types.d.ts']);
+      const declarations = db.prepare(`SELECT id FROM nodes
+        WHERE file_path = 'types.d.ts' AND kind = 'function' AND name = 'ping'`).all();
+      expect(declarations).toHaveLength(1);
+      const [{ id }] = declarations;
+      expect(result.resolved.map(at => at.targetNodeId)).toEqual([id, id]);
       capture.seal();
       expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toEqual({ journal_mode: 'delete' });
     } finally { db.close(); }
