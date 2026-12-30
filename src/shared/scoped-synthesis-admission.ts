@@ -3,6 +3,7 @@ import type { MaybeYield } from '../resolution/cooperative-yield';
 import { routePathForFile } from '../resolution/frameworks/expo-router';
 import { GOFRAME_ROUTE_MARKER } from '../resolution/frameworks/goframe';
 import { nextRouteForFile } from '../resolution/frameworks/nextjs';
+import { hasTestRequestPattern, isTestRequestFile } from '../resolution/tier-synthesizer';
 import type { ResolutionContext } from '../resolution/types';
 import type { Node } from '../types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
@@ -14,6 +15,8 @@ const COMPLETE = 'complete';
 const CANDIDATE = 'candidate-file';
 
 export const GIN_DISPATCH_RE = /\.handlers\s*\[[^\]]*\]\s*\(/;
+export const LARAVEL_PHP_EXT = /\.php$/;
+export const LARAVEL_EVENT_DISPATCH = 'event(';
 
 const STORE_FILE = /\.(?:ts|tsx|js|jsx|mjs|cjs|vue)$/;
 const SOURCE_WITNESSES = {
@@ -33,6 +36,11 @@ const SOURCE_WITNESSES = {
     (source === null || source.includes('.delay(') || source.includes('.apply_async(')),
   angularTemplateEdges: (file: string, source: string | null) => /\.[cm]?ts$/.test(file) &&
     (source === null || source.includes('@Component')),
+  testRequestEdges: (file: string, source: string | null) =>
+    source === null ? isTestRequestFile(file) : hasTestRequestPattern(file, source),
+  // Both listener mechanisms need a site that passes the dispatcher's source gate.
+  laravelEdges: (file: string, source: string | null) =>
+    LARAVEL_PHP_EXT.test(file) && (source === null || source.includes(LARAVEL_EVENT_DISPATCH)),
 };
 const SOURCE_PASSES = Object.keys(SOURCE_WITNESSES) as (keyof typeof SOURCE_WITNESSES)[];
 const FILE_PASSES = ['pascalEdges', 'rnEventEdgesList'] as const;

@@ -1002,8 +1002,12 @@ const PEST_HELPERS = /Pest\\Laravel/;
 const PEST_REQUEST = new RegExp(String.raw`(?<![\w$>:\\])(${TEST_VERBS})(Json)?\s*\(`, 'g');
 const TEST_REQUEST_GATE = /[mM]ockMvc|[wW]ebTestClient\b|[rR]estTemplate\b|\bRestAssured\b|\.\s*when\s*\(\s*\)|\$this\s*->|Pest\\Laravel/;
 
+export function isTestRequestFile(filePath: string): boolean {
+  return TEST_REQUEST_FILE.test(filePath) && isTestPath(filePath);
+}
+
 export function hasTestRequestPattern(filePath: string, content: string): boolean {
-  return TEST_REQUEST_FILE.test(filePath) && isTestPath(filePath) && TEST_REQUEST_GATE.test(content);
+  return isTestRequestFile(filePath) && TEST_REQUEST_GATE.test(content);
 }
 
 interface TestSite {
@@ -1247,7 +1251,7 @@ export async function testRequestEdges(ctx: ResolutionContext, onYield: MaybeYie
   const helpers = new Map<string, boolean>();
   let scanned = 0;
   for (const file of ctx.getAllFiles()) {
-    if (!TEST_REQUEST_FILE.test(file) || !isTestPath(file)) continue;
+    if (!isTestRequestFile(file)) continue;
     if ((++scanned & 63) === 0) await onYield();
     collectTestRequests(ctx, file, sites, helpers);
   }
