@@ -3,7 +3,7 @@ const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const { parseArgs } = require('node:util');
 
-function privateAcceptanceRoute(args) {
+function privateAcceptanceRoute(args, requiresRepositoryId) {
   const { values, tokens } = parseArgs({
     args,
     options: {
@@ -14,10 +14,15 @@ function privateAcceptanceRoute(args) {
     },
     tokens: true,
   });
-  assert(tokens.length === (values['repository-id'] === undefined ? 3 : 4) &&
+  const suppliedId = values['repository-id'];
+  assert(tokens.length === (suppliedId === undefined ? 3 : 4) &&
     new Set(tokens.map(({ name }) => name)).size === tokens.length &&
     values['service-account'] && values.input && values.output,
-  'agent-infra requires one each of --service-account, --input and --output, with optional --repository-id');
+    'agent-infra requires one each of --service-account, --input and --output');
+  if (requiresRepositoryId || suppliedId !== undefined) {
+    assert(/^[1-9][0-9]*$/.test(suppliedId ?? '') && Number.isSafeInteger(Number(suppliedId)),
+      'Agent Infrastructure requires a positive safe integer for --repository-id');
+  }
 
   const serviceAccountName = 'codegraph-bases-acceptance';
   assert(values['service-account'] === serviceAccountName,
@@ -26,11 +31,12 @@ function privateAcceptanceRoute(args) {
   const sourcePrefix = 'gs://theorem-codegraph-source/acceptance/';
   const runId = values.input?.slice(sourcePrefix.length, -1) ?? '';
   const input = `${sourcePrefix}${runId}/`;
-  assert(/^[a-z0-9][a-z0-9-]*$/.test(runId) && values.input === input,
+  const validRunId = requiresRepositoryId ? /^[A-Za-z0-9][A-Za-z0-9_-]*$/ : /^[a-z0-9][a-z0-9-]*$/;
+  assert(validRunId.test(runId) && values.input === input,
     `Agent Infrastructure requires --input ${sourcePrefix}<run-id>/`);
   const repositoryId = privateRepositoryId('theorem-labs/agent-infra');
-  if (values['repository-id'] !== undefined) {
-    assert.equal(values['repository-id'], String(repositoryId), '--repository-id must match GitHub repository metadata');
+  if (suppliedId !== undefined) {
+    assert.equal(suppliedId, String(repositoryId), '--repository-id must match GitHub repository metadata');
   }
   const output = `gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/repositories/${repositoryId}/${runId}/`;
   assert(values.output === output, `Agent Infrastructure requires --output ${output}`);
@@ -55,7 +61,7 @@ assert.match(scratchGiB, /^[1-9][0-9]*$/, 'size the private volume for source ob
 const privateRoute = target === 'agent-infra' && !publicMode;
 if (!privateRoute) assert.equal(routeArgs.length, 0, 'private routing flags are only for agent-infra full runs');
 const run = `6812-${slice}-${head.slice(0, 8)}`;
-const { input, output, serviceAccountName, repositoryId } = privateRoute ? privateAcceptanceRoute(routeArgs) : {
+const { input, output, serviceAccountName, repositoryId } = privateRoute ? privateAcceptanceRoute(routeArgs, chain || parity) : {
   input: `gs://theorem-build-io/in/infra/${run}/`,
   output: `gs://theorem-build-io/out/infra/${run}/${target}-${mode}/`,
 };

@@ -230,9 +230,11 @@ For full Agent Infrastructure jobs (`update-chain`, `parity`, `graph`,
 `performance` and `measure-first`), get the numeric GitHub repository ID from
 an authenticated `gh api repos/theorem-labs/agent-infra --jq '.id'` lookup.
 Use the lookup to form the output prefix. The renderer checks the private
-repository’s identity in GitHub and requires `--repository-id` to match when
-supplied. Choose a distinct lowercase `run_id` for each job, starting with a
-letter or digit and containing only lowercase letters, digits or hyphens.
+repository's identity in GitHub and verifies any supplied `--repository-id`.
+Pass the ID for `update-chain` and `parity`. Use a distinct run ID per job,
+starting with a letter or digit. `update-chain` and `parity` accept letters,
+digits, underscores and hyphens. The other modes accept lowercase letters,
+digits and hyphens.
 The renderer checks both exact prefixes, with the same run ID and a trailing
 slash on each, and sets the pod's service account to `codegraph-bases-acceptance`.
 The worker uses that ID in the builder configuration and checks it in the
@@ -273,7 +275,7 @@ out of archives, manifests and job arguments.
 
 ```sh
 node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" \
-  | node scripts/shared-graph/cluster-job.cjs "$target" "$mode" "$head" "$sha256" "$scratch_gib" "${route[@]}" \
+  | node scripts/shared-graph/cluster-job.cjs "$target" "$mode" "$head" "$sha256" "$scratch_gib" \
   > "$job_file"
 ```
 

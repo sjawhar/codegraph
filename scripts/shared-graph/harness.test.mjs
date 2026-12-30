@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -177,10 +177,21 @@ function renderClusterJob(target, mode, flags = []) {
       containers: [{ name: 'build', command: ['/bin/bash', '-c'] }],
     } } },
   };
-  const rendered = spawnSync(process.execPath, [renderer, target, mode, head, '2'.repeat(64), '10', ...flags],
-    { input: JSON.stringify(template), encoding: 'utf8' });
-  assert.ifError(rendered.error);
-  return rendered;
+  const fixtureBin = mkdtempSync(join(tmpdir(), 'codegraph-renderer-gh-'));
+  try {
+    writeFileSync(join(fixtureBin, 'gh'), `#!/bin/sh
+[ "$#" -eq 6 ] && [ "$1" = api ] && [ "$2" = --hostname ] && [ "$3" = github.com ] &&
+  [ "$4" = repos/theorem-labs/agent-infra ] && [ "$5" = --jq ] && [ "$6" = '{id,full_name,private}' ] || exit 1
+printf '%s\\n' '{"id":123456789,"full_name":"theorem-labs/agent-infra","private":true}'
+`, { mode: 0o700 });
+    const rendered = spawnSync(process.execPath, [renderer, target, mode, head, '2'.repeat(64), '10', ...flags], {
+      input: JSON.stringify(template),
+      encoding: 'utf8',
+      env: { ...process.env, PATH: [fixtureBin, process.env.PATH].filter(Boolean).join(delimiter) },
+    });
+    assert.ifError(rendered.error);
+    return rendered;
+  } finally { rmSync(fixtureBin, { recursive: true }); }
 }
 
 test('Agent Infrastructure archive modes require explicit private routing', () => {
