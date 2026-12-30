@@ -53,11 +53,8 @@ function build(part: BuildPart, root: string): void {
     execFileSync(process.execPath, [compiler], { cwd: root, stdio: 'inherit' });
     execSync('npm run copy-assets', { cwd: root, stdio: 'inherit' });
     if (process.platform === 'linux' && (process.arch === 'x64' || process.arch === 'arm64')) {
-      execFileSync('bash', ['scripts/build-fts-scorer.sh', `linux-${process.arch}`, 'dist/db'], {
-        cwd: root,
-        env: { ...process.env, CODEGRAPH_LINUX_BUNDLE_CC: process.env.CODEGRAPH_LINUX_BUNDLE_CC || 'cc' },
-        stdio: 'inherit',
-      });
+      execFileSync(process.execPath, ['scripts/build-source-fts-scorer.cjs'], { cwd: root, stdio: 'inherit' });
+      execFileSync(process.execPath, ['scripts/build-retirement-source-witness.cjs'], { cwd: root, stdio: 'inherit' });
     }
   } else {
     execSync('npm run build:ui', { cwd: root, stdio: 'inherit' });

@@ -72,6 +72,7 @@ import { ResolutionProducers } from './shared/resolution-producers';
 import { sealReferenceGroups } from './shared/reference-groups';
 import { openBaseBuildProgress } from './shared/base-build-progress';
 import { captureGoFuncFieldSynthesis } from './shared/go-func-field-replay';
+import { readRetirementSnapshot, type RetirementSnapshot } from './shared/retirement-content';
 
 // Re-export types for consumers
 export * from './types';
@@ -648,8 +649,10 @@ export class CodeGraph {
     throw new Error(`CodeGraph not initialized in ${root}. Run init() first.`);
   }
 
-  static openShared(checkout: SharedCheckout): { status: SharedIndex; graph: CodeGraph | null } {
-    const { status, connection } = openSharedIndex(checkout);
+  static openShared(checkout: SharedCheckout, { observe = false }: { observe?: boolean } = {}): {
+    status: SharedIndex; graph: CodeGraph | null;
+  } {
+    const { status, connection } = openSharedIndex(checkout, observe);
     if (!connection) return { status, graph: null };
     try {
       return { status, graph: new CodeGraph(connection, new QueryBuilder(connection.getDb(), true), checkout.root, undefined, status) };
@@ -3135,6 +3138,18 @@ export class CodeGraph {
    */
   getFiles(): FileRecord[] {
     return this.queries.getAllFiles();
+  }
+
+  /** Read retirement evidence through the open, leased shared index. */
+  getRetirementSnapshot(): RetirementSnapshot | null {
+    const revision = this.sharedStatus?.publicationRevision;
+    if (revision == null) return null;
+    try {
+      const snapshot = readRetirementSnapshot(this.db.getDb(), this.db.sharedDifferenceCount);
+      return snapshot?.publicationRevision === revision ? snapshot : null;
+    } catch {
+      return null;
+    }
   }
 
   /**

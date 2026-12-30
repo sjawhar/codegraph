@@ -185,6 +185,10 @@ function answerDigest(operation: InputOperation, answer: unknown): string {
   return createHash('sha256').update(encoded).digest('hex');
 }
 
+export function matchesTextInput(witness: InputWitness, bytes: Buffer | null): boolean {
+  return witness.op.op === 'readText' && answerDigest(witness.op, bytes) === witness.digest;
+}
+
 /** A single open provides the bytes delivered to both the consumer and the snapshot verifier. */
 function readTextBytes(file: string, limit: number | undefined): TextRead {
   try {

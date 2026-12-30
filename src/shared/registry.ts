@@ -268,13 +268,15 @@ function writeRegistration(
   atomicWrite(filename, JSON.stringify({ checkout: checkout.root, generation, engine, lastCommand: Date.now(), directory }));
 }
 
-export function holdPublicationRegistration(checkout: SharedCheckout, owner: string, generation: string, engineHash: string): () => void {
+export function holdPublicationRegistration(
+  checkout: SharedCheckout, owner: string, generation: string, engineHash: string, directory: string,
+): () => void {
   // Prepare renews and removes its own records independently of the checkout lock.
   const filename = reservationPath(checkout, generation, 'publication', owner);
   const previous = readRegistration(filename);
   const restore = () => restoreRegistration(filename, previous);
   try {
-    writeRegistration(checkout, filename, generation, engineHash);
+    writeRegistration(checkout, filename, generation, engineHash, directory);
   } catch (error) {
     try { restore(); } catch (restoreError) {
       console.warn(`Could not restore publication reservation ${filename}: ${String(restoreError)}`);
@@ -286,6 +288,20 @@ export function holdPublicationRegistration(checkout: SharedCheckout, owner: str
 
 export function readOverlayRegistration(checkout: Pick<SharedCheckout, 'repoDir'>, owner: string): string | undefined {
   return readRegistration(overlayRegistrationPath(checkout, owner));
+}
+
+export function hasInterruptedOverlayPublication(
+  checkout: SharedCheckout, owner: string, generation: string, previousGeneration: string, engine: string, directory: string,
+): boolean {
+  const pending = readRegistration(reservationPath(checkout, generation, 'publication', owner));
+  const prior = readOverlayRegistration(checkout, owner);
+  if (pending === undefined || prior === undefined) return false;
+  const expected: { checkout?: unknown; generation?: unknown; engine?: unknown; directory?: unknown } | null = JSON.parse(pending);
+  const current: typeof expected = JSON.parse(prior);
+  return expected?.checkout === checkout.root && expected.generation === generation && expected.engine === engine &&
+    (expected.directory === undefined || expected.directory === directory) &&
+    current?.checkout === checkout.root && current.generation === previousGeneration && current.engine === engine &&
+    current.directory === directory;
 }
 
 export function relocateOverlayRegistration(checkout: SharedCheckout, owner: string, directory: string): void {

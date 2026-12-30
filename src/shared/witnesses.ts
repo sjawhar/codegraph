@@ -18,7 +18,7 @@ const DERIVED_NAMES = {
   'cpp-include-dirs': true,
 } satisfies Record<DerivedInput, true>;
 
-/** Existing reference receipts use their own encoding and are independent of the input witness format. */
+/** Existing reference receipts use this encoding independently of input witnesses. */
 export function digestText(text: string | null): string {
   return text === null ? 'absent' : createHash('sha256').update(text).digest('hex');
 }

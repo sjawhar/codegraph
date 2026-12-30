@@ -80,6 +80,13 @@ else
   echo "[bundle] no native kernel for ${TARGET} — bundle uses the wasm extraction path"
 fi
 
+if [[ "$TARGET" == linux-* ]]; then
+  if [[ -z "${CODEGRAPH_LINUX_BUNDLE_CC:-}" ]]; then
+    CODEGRAPH_LINUX_BUNDLE_CC=$(bash "$ROOT/scripts/setup-linux-bundle-cc.sh" "$WORK/toolchain")
+  fi
+  export CODEGRAPH_LINUX_BUNDLE_CC
+  node "$ROOT/scripts/build-retirement-source-witness.cjs" "$STAGE/lib/dist/shared" "$WORK/$NODE_DIST/include/node"
+fi
 bash "$ROOT/scripts/build-fts-scorer.sh" "$TARGET" "$STAGE/lib/dist/db"
 
 # 4. Vendored Node + launcher (the launcher uses the bundled Node by relative

@@ -26,6 +26,7 @@ const floor = highestGlibcImport(join(bundle, 'node'));
 assert(floor, 'Bundled Node has no versioned glibc imports');
 console.log(`node requires GLIBC_${floor.version} (${floor.symbol})`);
 assert(statSync(join(bundle, 'lib', 'dist', 'db', 'codegraph-fts-scorer.so')).isFile());
+assert(statSync(join(bundle, 'lib', 'dist', 'shared', 'source-witness-linux.node')).isFile());
 
 for (const entry of readdirSync(bundle, { recursive: true, withFileTypes: true })) {
   if (!(entry.isFile() || entry.isSymbolicLink()) || !/\.(?:node|so(?:\.[^/]+)?)$/.test(entry.name)) continue;

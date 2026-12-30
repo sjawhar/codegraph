@@ -6,13 +6,15 @@ import CodeGraph from '../index';
 import { createDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
-import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
+import { loadExtensionOverrides, PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
+import { detectLanguage, hashContent, sourceOrStamp } from '../extraction';
 import { checkoutHasOrigin, consumerConfigPath, git, readSharedConfig, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { admitSourceReads, firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, checkBaseForRelease, checkLocalBase, checkStoredBaseMetadata, engine, engineId,
   generationDirectory, META, newest, readManifest } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
+import { publishRetirementContent, retirementContent, type RetirementRecord } from './retirement-content';
 import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
@@ -151,7 +153,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
   if (!config || !filename || !entry) throw new Error(`Repository is not configured for shared CodeGraph: ${repo}`);
   const { sourceClone, defaultBranch } = entry;
   if (!sourceClone) throw new Error(`A configured sourceClone is required to build a base for ${repo}`);
-  if (!checkoutHasOrigin(sourceClone, repo)) throw new Error(`Configured source does not have origin ${repo}`);
+  if (!checkoutHasOrigin(sourceClone, repo, config.repositories)) throw new Error(`Configured source does not have origin ${repo}`);
   git(sourceClone, ['check-ref-format', `refs/heads/${defaultBranch}`]);
   ownedDirectory(config.store);
   const release = holdLock(path.join(config.store, 'build.lock'), 'try-exclusive');
@@ -191,7 +193,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
     ownedEntry(path.join(source, '.git'));
     const gitDir = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
     const sourceGitDir = git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
-    if (gitDir !== sourceGitDir || !checkoutHasOrigin(source, repo) ||
+    if (gitDir !== sourceGitDir || !checkoutHasOrigin(source, repo, config.repositories) ||
       fs.realpathSync(git(source, ['rev-parse', '--show-toplevel']).trimEnd()) !== fs.realpathSync(source)) {
       throw new Error(`Base source is not a worktree of the configured source clone: ${source}`);
     }
@@ -225,7 +227,10 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
       let configBytes: Buffer | null = null;
       const configText = createInputReader(source, witness => { configInputs.push(witness); }, {
         observe: (_operation, answer) => { configBytes = Buffer.isBuffer(answer) ? answer : null; },
-      }).readText(PROJECT_CONFIG_FILENAME);
+      }).readText(PROJECT_CONFIG_FILENAME, { profile: 'detection' });
+      if (configText === null && fs.lstatSync(path.join(source, PROJECT_CONFIG_FILENAME), { throwIfNoEntry: false })) {
+        throw new Error(`Cannot read ${PROJECT_CONFIG_FILENAME} for the base build`);
+      }
       releaseConfig = useSealedProjectConfig(source, configText);
       const before = snapshot(source, { path: PROJECT_CONFIG_FILENAME, bytes: configBytes });
       prepareInputRecording(buildState, before.inputs);
@@ -257,10 +262,23 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
       try {
         sealBaseSynthesisEdgeSpan(db);
         await sealReferenceSourceReceipts(db, source, new Map(before.inputs), admitSourceReads(source, before.inputs));
-        after = snapshot(source);
+        const retirement = new Map<string, Omit<RetirementRecord, 'path'>>();
+        const overrides = loadExtensionOverrides(source);
+        after = snapshot(source, undefined, (file, observed) => {
+          const content = sourceOrStamp(file, observed, true);
+          retirement.set(file, {
+            ...retirementContent(observed.stats.size, content),
+            contentHash: content === null ? null : hashContent(content),
+            language: content === null ? null : detectLanguage(file, content, overrides, source),
+          });
+        });
         const changed = firstDifferentInput(before.inputs, after.inputs);
         if (changed !== undefined) throw new Error(`Private base source changed during its build: ${changed}`);
         for (const witness of resolutionInputs) {
+          // The policy was captured before either scope scan. An ignored
+          // policy can change on disk without changing the captured build.
+          if (witness.op.op === 'readText' && witness.op.path === PROJECT_CONFIG_FILENAME &&
+              witness.op.profile === 'detection' && witness.op.maxBytes === undefined) continue;
           if (!replayInput(source, witness)) throw new Error(`Resolver input changed during the base build: ${witness.op.path}`);
         }
         const put = db.prepare('INSERT INTO project_metadata(key,value,updated_at) VALUES (?,?,?)');
@@ -268,6 +286,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
           put.run(META.repo, repo, Date.now());
           put.run(META.generation, generation, Date.now());
           put.run(META.engine, engineId, Date.now());
+          publishRetirementContent(db, retirement);
         })();
         const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
         if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
