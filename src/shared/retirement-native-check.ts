@@ -471,6 +471,10 @@ export function forcedCensusDigest(view: NativeRetirementView, names: readonly s
  * The native final pass (ruling 185c): the same census must prove the same
  * paths at the versions the first pass read, and a racily clean record is
  * read again once a full timestamp tick has passed.
+ *
+ * Known limit: it trusts that `records` are its first pass's own. The owner
+ * holds them between the passes, also in a saved checkpoint that a later
+ * attempt resumes in another verifier process, so no process key binds them.
  */
 function nativeFinalPass(
   view: NativeRetirementView, readMode: RetirementReadMode, scope: NativeRetirementScope, overrides: Record<string, Language>,
