@@ -94,6 +94,7 @@ function fixture(): Fixture {
     env: {
       ...process.env, XDG_CONFIG_HOME: xdg, CODEGRAPH_SHARED_CONFIG: '', CODEGRAPH_SHARED_DIR: '',
       CODEGRAPH_FETCH_LOCK_FD: undefined, CODEGRAPH_DIR: '.codegraph', CODEGRAPH_TRACE_PARSE: '', CODEGRAPH_TRACE_SHARED_PHASES: '',
+      CODEGRAPH_TRACE_RESOLVE: '',
       CODEGRAPH_SHARED_PHASE_SNAPSHOTS: '', CODEGRAPH_TELEMETRY: '0', NODE_OPTIONS: '', NO_COLOR: '1', ...env,
     },
   });
@@ -397,6 +398,45 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(updated.generation);
   });
 
+  test('writes a complete resolver trace for a shared base update', () => {
+    const f = fixture();
+    const parent = legacyBuild(f);
+    const target = advance(f.source);
+    const trace = path.join(f.tmp, 'resolved-files.log');
+    const updated = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], {
+      CODEGRAPH_TRACE_RESOLVE: trace,
+    }));
+    expect(updated.commit).toBe(target);
+    expect(fs.existsSync(trace)).toBe(true);
+    const text = fs.readFileSync(trace, 'utf8');
+    expect(text.endsWith('\n')).toBe(true);
+    const lines = text.trimEnd().split('\n');
+    const completion = lines.pop();
+    const paths = new Set(lines);
+    expect(paths.has('caller.ts')).toBe(true);
+    expect(paths.has('added.ts')).toBe(true);
+    expect(paths.has('obsolete.ts')).toBe(false);
+    expect(completion).toBe(`#complete ${paths.size}`);
+  });
+
+  test('fails a shared base update whose resolver trace already exists and keeps the old trace', () => {
+    const f = fixture();
+    const parent = legacyBuild(f);
+    advance(f.source);
+    const trace = path.join(f.tmp, 'resolved-files.log');
+    const stale = Buffer.from('stale.ts\n#complete 1\n');
+    fs.writeFileSync(trace, stale);
+    const result = f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], {
+      CODEGRAPH_TRACE_RESOLVE: trace,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stdout + result.stderr).not.toBe(0);
+    expect(result.stderr).toContain('CODEGRAPH_TRACE_RESOLVE');
+    expect(result.stderr).toContain(trace);
+    expect(fs.readFileSync(trace)).toEqual(stale);
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
+  });
+
   test('uses an updated generation as the parent of another update and as an overlay base', () => {
     const f = fixture();
     const parent = legacyBuild(f);
@@ -470,14 +510,18 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     const target = commit(f.source, 'Exclude the last source file');
     expect(git(f.source, 'diff', '--name-only', parent.commit, target)).toBe('.gitignore');
     const trace = path.join(f.tmp, 'parse.log');
+    const resolutionTrace = path.join(f.tmp, 'resolved-files.log');
     fs.writeFileSync(trace, '');
     const updated = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], {
       CODEGRAPH_TRACE_PARSE: trace,
+      CODEGRAPH_TRACE_RESOLVE: resolutionTrace,
     }));
     const oracle = freshTarget(f, target);
     expect(updated).toMatchObject({ parent: parent.generation, commit: target, files: [] });
     expect(oracle.manifest.files).toEqual([]);
     expect(fs.readFileSync(trace, 'utf8')).toBe('');
+    expect(fs.existsSync(resolutionTrace)).toBe(true);
+    expect(fs.readFileSync(resolutionTrace, 'utf8')).toBe('#complete 0\n');
     expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(updated.generation);
     expect(fs.readdirSync(path.dirname(f.database(updated.generation))).sort()).toEqual(['codegraph.db', 'lease', 'manifest.json']);
     expect(fs.statSync(f.database(updated.generation)).mode & 0o777).toBe(0o400);

@@ -86,7 +86,7 @@ function collectProfile(run, scratch, label, cli, arm, shared, traceWitnesses = 
   const writeBytes = Number(/^write_bytes: (\d+)$/m.exec(readFileSync(io, 'utf8'))?.[1]);
   const text = readFileSync(trace, 'utf8');
   assert(text && text.endsWith('\n'), `UNKNOWN: ${label} produced no complete phase trace`);
-  const phases = text.trimEnd().split('\n').map(line => JSON.parse(line));
+  const phases = text.trimEnd().split('\n').map(line => JSON.parse(line)).filter(({ event }) => event !== 'start');
   assert(phases.every(({ phase, wallMs, cpuMicros }) => typeof phase === 'string' &&
     Number.isFinite(wallMs) && wallMs >= 0 && Number.isFinite(cpuMicros) && cpuMicros >= 0), `${label}: malformed phase timings`);
   for (const name of shared ? ['hashing', 'parse', 'resolve-and-link', 'publication'] : ['hashing', 'stock-total']) {
