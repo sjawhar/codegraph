@@ -81,6 +81,7 @@ jobs:
           shared-key: codegraph-linux-x64
           save-if: 'false'
       - run: bash scripts/build-kernel.sh
+      - run: npm run build
       - run: npm test
 
   scorer:
