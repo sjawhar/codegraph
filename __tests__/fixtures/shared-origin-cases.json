@@ -22,6 +22,7 @@
     {"name":"pushInsteadOf leaves the fetch URL listed","urls":["https://github.com/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer","rewrite":["url.https://git.example.test/.pushInsteadOf","https://github.com/"]},
     {"name":"unsupported file URL","urls":["file:///example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":null,"standalone":true,"sources":[]},
     {"name":"local path with a colon","urls":["github.com/owner:widget"],"listedRepo":"github.com/owner/widget","normalized":null,"standalone":true},
+    {"name":"slash in the user part","urls":["a/b@github.com:owner/widget.git"],"listedRepo":"github.com/owner/widget","normalized":null,"standalone":true},
     {"name":"no origin","urls":[],"listedRepo":"github.com/example/shared-consumer","normalized":null,"standalone":true,"sources":[]},
     {"name":"unlisted repository","urls":["https://github.com/example/unlisted.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/unlisted","standalone":true},
     {"name":"leading slash in an SCP fetch path","urls":["git@github.com:/example/shared-consumer.git"],"listedRepo":"github.com/example/shared-consumer","normalized":"github.com/example/shared-consumer"},
