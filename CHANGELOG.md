@@ -31,6 +31,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `codegraph query --json` omits each symbol's index write time so rebuilding the same tree does not change its search results.
 - Linux release libraries use the same glibc baseline as the bundled Node runtime so they can load on older supported distributions.
+- On Linux, opening a per-checkout index waits for brief SQLite recovery locks instead of failing immediately.
 
 ## [1.6.7] - 2026-11-30
 

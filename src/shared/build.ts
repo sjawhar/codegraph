@@ -115,8 +115,8 @@ async function reportBuiltBase(
     const manifest = readManifest(checkout.repoDir, generation);
     if (manifest.repo !== checkout.repository.repo) throw new Error('Published base belongs to another repository');
     checkBaseForRelease(checkout, generation);
+    // The reporter guards each write and owns the delivery boundary.
     if (report) await report(manifest, checkout);
-    checkBaseForRelease(checkout, generation);
     if (pending) {
       try {
         clearPendingNewest(repoDir);

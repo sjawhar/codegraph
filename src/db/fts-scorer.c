@@ -456,6 +456,13 @@ __attribute__((visibility("default")))
 int sqlite3_codegraph_provenance_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
   (void)error;
   sqlite3_api = api;
+  const char *filename = sqlite3_db_filename(db, "main");
+  if (filename && *filename) {
+    // The identity query can encounter WAL recovery before configureConnection runs.
+    // Set the same timeout here without issuing SQL before that query.
+    const int rc = sqlite3_busy_timeout(db, 5000);
+    if (rc != SQLITE_OK) return rc;
+  }
   int rc = sqlite3_create_function(db, "codegraph_legacy_file_has_moved", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY,
                                    NULL, legacy_file_has_moved, NULL, NULL);
   if (rc != SQLITE_OK) return rc;

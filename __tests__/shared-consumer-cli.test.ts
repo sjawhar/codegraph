@@ -116,6 +116,33 @@ if (killOnOverlay || failRegistration || failRollback || failFsync || failOverla
     }
   };
 }
+const cleanup = process.env.FIXTURE_OLDER_OVERLAY_CLEANUP;
+if (cleanup) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { index, overlay, trace, fail } = JSON.parse(cleanup);
+  const directory = fs.statSync(index, { bigint: true });
+  const fsync = fs.fsyncSync;
+  fs.fsyncSync = fd => {
+    const held = fs.fstatSync(fd, { bigint: true });
+    if (held.dev === directory.dev && held.ino === directory.ino) {
+      fs.appendFileSync(trace, 'fsync\\n');
+      if (fail === 'fsync') throw new Error('fixture refused the index directory fsync');
+    }
+    return fsync(fd);
+  };
+  const unlink = fs.unlinkSync;
+  fs.unlinkSync = file => {
+    const name = path.basename(file);
+    const old = path.basename(overlay);
+    if (name.startsWith(old) && fs.realpathSync.native(path.dirname(file)) === index) {
+      const suffix = name.slice(old.length);
+      fs.appendFileSync(trace, 'unlink:' + suffix + '\\n');
+      if (fail === 'sidecar' && suffix === '-shm') throw new Error('fixture refused a predecessor sidecar unlink');
+    }
+    return unlink(file);
+  };
+}
 const sidecarFault = process.env.FIXTURE_SIDECAR_PARTIAL_WRITE;
 if (sidecarFault) {
   const fs = require('node:fs');
@@ -127,6 +154,30 @@ if (sidecarFault) {
       throw new Error('fixture sidecar write failed after a prefix');
     }
     return write(destination, data, options);
+  };
+}
+const baseReport = process.env.FIXTURE_BASE_REPORT;
+if (baseReport) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { arm, repoDir, witness } = JSON.parse(baseReport);
+  const write = fs.writeSync;
+  fs.writeSync = (fd, data, offset, length, ...rest) => {
+    if (fd !== 1 || !Buffer.isBuffer(data) || !data.subarray(offset, offset + length).toString().includes('Shared base ')) {
+      return write(fd, data, offset, length, ...rest);
+    }
+    const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
+    if (arm === 'failed write') {
+      fs.writeFileSync(witness, JSON.stringify({ generation, accepted: 0 }));
+      throw Object.assign(new Error('fixture refused the base report write'), { code: 'EIO' });
+    }
+    const accepted = write(fd, data, offset, length, ...rest);
+    if (accepted !== length) throw new Error('fixture requires a complete regular-file write');
+    fs.writeFileSync(witness, JSON.stringify({ generation, accepted }));
+    const withdrawn = path.join(repoDir, 'withdrawn');
+    fs.mkdirSync(withdrawn, { recursive: true });
+    fs.writeFileSync(path.join(withdrawn, generation), '');
+    return accepted;
   };
 }
 if (process.env.FIXTURE_FLOCK_PATH) {
@@ -629,6 +680,41 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.readFileSync(f.trace, 'utf8').trim().split('\n')).toContain('main.ts');
   });
 
+  test.each([
+    ['init', '--yes', '--local-only'], ['index', '--quiet'], ['sync', '--quiet'],
+  ])('refuses %s when the only list naming the checkout lacks bucket provenance', (command, ...args) => {
+    const f = fixture();
+    const database = path.join(f.index, 'codegraph.db');
+    if (command !== 'init') {
+      f.success(['init', '--yes', '--local-only'], { CODEGRAPH_SHARED_CONFIG: undefined });
+      fs.writeFileSync(path.join(f.source, 'main.ts'), 'export function shouldNeverParse() { return 2; }\n');
+    }
+    const before = command === 'init' ? null : fs.readFileSync(database);
+    jsonFile(f.shared, f.listed(path.join(f.consumer, olderEngine), 4));
+
+    const result = f.run([command, ...args], { ...managedEnv, CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout + result.stderr).toMatch(/base-missing:.*bucket provenance/);
+    expect(f.log()).toEqual(['sources']);
+    expect(fs.existsSync(f.trace)).toBe(false);
+    if (before) expect(fs.readFileSync(database).equals(before)).toBe(true);
+    else expect(fs.existsSync(database)).toBe(false);
+  });
+
+  test.each(['published', 'image'])('uses a verified %s list to establish absence despite missing bucket provenance', (kind) => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, f.listed(store, 4));
+    // Revision 4 is from an unknown pair. It cannot outrank verified revision 3.
+    if (kind === 'published') jsonFile(f.latest, { ...f.listed(store, 3, false), buckets });
+    else jsonFile(f.imageList, { buckets, revision: 3, sources: [] });
+
+    f.success(['init', '--yes', '--local-only'], { ...managedEnv, CODEGRAPH_TRACE_PARSE: f.trace });
+    expect(f.log()).toEqual(['sources']);
+    expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(true);
+    expect(fs.readFileSync(f.trace, 'utf8').trim().split('\n')).toContain('main.ts');
+  });
+
   test('refuses to build a base with consumer config and no source clone', () => {
     const f = fixture();
     const store = path.join(f.consumer, olderEngine);
@@ -638,6 +724,42 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(result.stderr).toContain('sourceClone');
     expect(fs.existsSync(store)).toBe(false);
   });
+
+  test.each(['withdrawal after write', 'failed write'])('base build report keeps its delivery outcome after %s', arm => {
+    const f = fixture();
+    const store = path.join(f.consumer, 'build-store');
+    const repoDir = path.join(store, repo);
+    jsonFile(f.shared, { store, repositories: [{ repo, defaultBranch: 'main', sourceClone: f.source }] });
+    const stdout = path.join(f.root, 'report.out');
+    const witness = path.join(f.root, 'report-write.json');
+    const fd = fs.openSync(stdout, 'w');
+    let result: ReturnType<typeof f.run>;
+    try {
+      result = spawnSync(process.execPath, cliArgs(f.preload, ['base', 'build', '--repo', repo]), {
+        cwd: f.source,
+        env: { ...f.env, FIXTURE_BASE_REPORT: JSON.stringify({ arm, repoDir, witness }) },
+        encoding: 'utf8', stdio: ['ignore', fd, 'pipe'], timeout: 40_000,
+      });
+    } finally { fs.closeSync(fd); }
+
+    expect(result.error, result.stderr).toBeUndefined();
+    const { generation, accepted } = JSON.parse(fs.readFileSync(witness, 'utf8'));
+    const output = fs.readFileSync(stdout);
+    const newest = path.join(repoDir, 'newest');
+    expect(output.length).toBe(accepted);
+    expect(fs.existsSync(path.join(repoDir, 'newest.pending'))).toBe(false);
+    if (arm === 'withdrawal after write') {
+      expect(output.toString()).toContain(`Shared base ${generation}`);
+      expect(fs.existsSync(path.join(repoDir, 'withdrawn', generation))).toBe(true);
+      expect(result.status, result.stderr).toBe(0);
+      expect(fs.readFileSync(newest, 'utf8').trim()).toBe(generation);
+    } else {
+      expect(accepted).toBe(0);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('fixture refused the base report write');
+      expect(fs.existsSync(newest)).toBe(false);
+    }
+  }, 60_000);
 
   test('refuses an explicit generation when the checkout is no longer listed', () => {
     const f = fixture();
@@ -803,21 +925,54 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(JSON.parse(secondary.stdout).state).toBe('ready');
   }, 60_000);
 
-  test.skipIf(process.getuid?.() === 0)('refuses a second index while the original index is inaccessible', () => {
+  test.skipIf(process.getuid?.() === 0).each(['missing', 'empty'])('refuses a second index while the original index is inaccessible (alternate=%s)', async alternateState => {
     const f = fixture();
-    prepared(f);
+    const { repoDir, store, generations: [generation] } = prepared(f);
     f.success(['init', '--yes']);
     const token = path.join(f.source, '.codegraph-directory-id');
     const checkoutToken = fs.readFileSync(token);
     const owner = path.join(f.index, '.shared-overlay-owner');
     const mode = fs.statSync(f.index).mode & 0o777;
     const alternate = { CODEGRAPH_DIR: '.codegraph-alt' };
-    const init = (() => {
+    const alternatePath = path.join(f.source, alternate.CODEGRAPH_DIR);
+    const existing = alternateState === 'empty';
+    if (existing) fs.mkdirSync(alternatePath);
+    fs.writeFileSync(path.join(repoDir, 'bases', generation!, 'source-bucket'), 'test-fallback');
+    const marksWrite = path.join(store, 'forbidden-marks-write');
+    const watched = [f.source, ...(existing ? [alternatePath] : []), store];
+    const events: string[] = [];
+    // Receive a creation and a removal on each watch. Repeating this after
+    // init also drains events queued by the child before it exited.
+    const sentinel = 'watch-sentinel';
+    const drain = async () => {
+      for (const directory of watched) {
+        const filename = path.join(directory, sentinel);
+        const rename = `rename ${path.relative(f.root, filename)}`;
+        const count = () => events.filter(event => event === rename).length;
+        const before = count();
+        fs.writeFileSync(filename, '');
+        await expect.poll(count).toBe(before + 1);
+        fs.unlinkSync(filename);
+        await expect.poll(count).toBe(before + 2);
+      }
+    };
+    const init = await (async () => {
+      const watchers: fs.FSWatcher[] = [];
       fs.chmodSync(f.index, 0o000);
       try {
+        for (const directory of watched) {
+          watchers.push(fs.watch(directory, (event, name) => {
+            events.push(`${event} ${path.relative(f.root, path.join(directory, name ?? ''))}`);
+          }));
+        }
+        await drain();
         expect(() => fs.lstatSync(owner)).toThrow(expect.objectContaining({ code: 'EACCES' }));
-        return f.run(['init', '--yes'], alternate);
+        events.length = 0;
+        const result = f.run(['init', '--yes'], { ...alternate, FIXTURE_WITHDRAW: marksWrite });
+        await drain();
+        return result;
       } finally {
+        for (const watcher of watchers) watcher.close();
         fs.chmodSync(f.index, mode);
       }
     })();
@@ -834,6 +989,32 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(init.stderr).toContain(f.index);
     expect(init.stderr).toContain('checkout ownership is unknown');
     expect(original.stdout).toContain('sharedConsumerFixture');
+    expect.soft(events.filter(event => !event.endsWith(`/${sentinel}`)), 'writes observed before ownership refusal').toEqual([]);
+    expect(fs.existsSync(marksWrite)).toBe(false);
+    expect(fs.existsSync(alternatePath)).toBe(existing);
+    if (existing) expect(fs.readdirSync(alternatePath)).toEqual([]);
+  }, 60_000);
+
+  test.skipIf(process.getuid?.() === 0)('keeps a readable sibling owner after an earlier inaccessible sibling', () => {
+    const f = fixture();
+    prepared(f);
+    const candidates = ['.codegraph-one', '.codegraph-two'];
+    const alternate = '.codegraph-alt';
+    for (const directory of [...candidates, alternate]) fs.mkdirSync(path.join(f.source, directory));
+    const [blocked, original] = fs.readdirSync(f.source).filter(name => candidates.includes(name));
+    f.success(['init', '--yes'], { CODEGRAPH_DIR: original });
+    expect(fs.readdirSync(f.source).filter(name => candidates.includes(name))).toEqual([blocked, original]);
+    const unreadable = path.join(f.source, blocked!);
+    const token = path.join(f.source, '.codegraph-directory-id');
+    const before = fs.readFileSync(token);
+    fs.chmodSync(unreadable, 0o000);
+    try {
+      expect(() => fs.lstatSync(path.join(unreadable, '.shared-overlay-owner'))).toThrow(expect.objectContaining({ code: 'EACCES' }));
+      f.success(['init', '--yes'], { CODEGRAPH_DIR: alternate });
+      expect(fs.readFileSync(token)).toEqual(before);
+    } finally {
+      fs.chmodSync(unreadable, 0o755);
+    }
   }, 60_000);
 
   test.each([
@@ -1197,6 +1378,51 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
     expect(fs.readFileSync(foreign)).toEqual(foreignContents);
     for (const file of oldFiles) expect(fs.existsSync(file), file).toBe(false);
+  }, 60_000);
+
+  test('sync makes an interrupted v3 replacement durable before deleting its predecessor', () => {
+    const f = fixture();
+    const previous = legacyOverlay(f, { CODEGRAPH_PARSE_TIMEOUT_MS: '12345' });
+    const next = prepared(f);
+    expect(next.overlay).not.toBe(previous.overlay);
+    const marker = `${previous.overlay}.refusal`;
+    fs.writeFileSync(marker, 'previous refusal');
+    const files = [...writeLegacyJournal(previous.overlay), marker];
+    const original = files.map(file => fs.readFileSync(file));
+    const stopped = f.run(['init', '--yes', '--force'], { FIXTURE_KILL_ON_OVERLAY_RENAME: next.overlay });
+    expect(stopped.signal, stopped.stderr + stopped.stdout).toBe('SIGKILL');
+    expect(fs.existsSync(next.overlay)).toBe(true);
+    expect(files.map(file => fs.readFileSync(file))).toEqual(original);
+
+    const trace = path.join(f.root, 'overlay-cleanup-trace');
+    const syncWithFault = (fail: 'fsync' | 'sidecar') => {
+      fs.writeFileSync(trace, '');
+      const synced = f.run(['sync'], {
+        FIXTURE_OLDER_OVERLAY_CLEANUP: JSON.stringify({
+          index: fs.realpathSync(f.index), overlay: previous.overlay, trace, fail,
+        }),
+      });
+      expect(synced.status, synced.stderr).toBe(0);
+      return { stderr: synced.stderr, events: fs.readFileSync(trace, 'utf8').trim().split('\n') };
+    };
+
+    const unsealed = syncWithFault('fsync');
+    expect(unsealed.events, 'predecessor unlink before a successful index directory fsync').toEqual(['fsync']);
+    expect(unsealed.stderr).toContain('fixture refused the index directory fsync');
+    expect(files.map(file => fs.readFileSync(file))).toEqual(original);
+
+    const partial = syncWithFault('sidecar');
+    expect(partial.stderr).toContain('fixture refused a predecessor sidecar unlink');
+    expect(partial.events).toContain('unlink:-shm');
+    expect(partial.events).not.toContain('unlink:');
+    expect(fs.existsSync(`${previous.overlay}-wal`)).toBe(false);
+    for (const [i, file] of files.entries()) {
+      if (file !== `${previous.overlay}-wal`) expect(fs.readFileSync(file)).toEqual(original[i]);
+    }
+
+    f.success(['sync']);
+    for (const file of files) expect(fs.existsSync(file), file).toBe(false);
+    expect(f.success(['query', 'sharedConsumerFixture', '--json'])).toContain('sharedConsumerFixture');
   }, 60_000);
 
   test.each([false, true])('refreshes a stale source list for a local token left by failed initialization (staged=%s)', staged => {
