@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
+const { createHash } = require('node:crypto');
+const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { after, before, test } = require('node:test');
@@ -30,6 +31,9 @@ const repository = { id: 123456789, full_name: 'theorem-labs/agent-infra', priva
 const input = 'gs://theorem-codegraph-source/acceptance/run-1/';
 const output = 'gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/repositories/123456789/run-1/';
 const account = 'codegraph-bases-acceptance';
+const archiveInput = 'synthetic archive bytes';
+const archiveDigest = createHash('sha256').update(archiveInput).digest('hex');
+const privateSetupError = 'synthetic private source path: /fixture/problem.ts';
 const route = ['--service-account', account, '--input', input, '--output', output];
 
 let fakeBin;
@@ -41,28 +45,11 @@ before(() => {
   [ -n "$FIXTURE_REPOSITORY" ] || exit 1
 printf '%s\\n' "$FIXTURE_REPOSITORY"
 `, { mode: 0o700 });
-  for (const tool of ['find', 'gzip', 'tar', 'tee']) {
-    symlinkSync(`/bin/${tool}`, join(fakeBin, tool));
-  }
-  writeFileSync(join(fakeBin, 'gcloud'), `#!/bin/sh
-[ "$#" -eq 4 ] && [ "$1" = storage ] && [ "$2" = cp ] || exit 91
-case "$3" in
-  ./results/run.log)
-    printf '%s\\n' "$4" > log-object
-    /bin/cp "$3" uploaded.log
-    ;;
-  -)
-    printf '%s\\n' "$4" >> archive-objects
-    /bin/cat > /dev/null
-    ;;
-  *) exit 92 ;;
-esac
-`, { mode: 0o700 });
 });
 after(() => rmSync(fakeBin, { recursive: true, force: true }));
 
 function generate(target, mode, args = [], metadata = repository) {
-  const result = spawnSync(process.execPath, [generator, target, mode, head, 'a'.repeat(64), '16', ...args], {
+  const result = spawnSync(process.execPath, [generator, target, mode, head, archiveDigest, '16', ...args], {
     input: JSON.stringify(template),
     encoding: 'utf8',
     env: { PATH: fakeBin, FIXTURE_REPOSITORY: metadata ? JSON.stringify(metadata) : '' },
@@ -108,6 +95,7 @@ for (const mode of ['graph', 'performance', 'measure-first']) {
       ...(mode === 'performance' ? [`${input}agent-infra.edits-v1.json`, `${input}agent-infra.old-edits-v1.json`] : []),
       `${output}run.log`, `${output}observations.tgz`,
       ...(mode === 'graph' ? [`${output}phase-snapshots.tgz`] : []),
+      `${output}worker.log`,
     ]);
   });
 
@@ -155,39 +143,140 @@ test('private route refuses an unavailable or mismatched GitHub identity', () =>
   reject('graph', route, /GitHub/, { ...repository, id: '123456789' });
 });
 
+const pidNamespace = ['--user', '--map-root-user', '--pid', '--fork', '--'];
+
+function executeWorker(t, target, args, { failPrivateArchive = false, blockWorkerLog = false,
+  harnessExit = 73, failUpload = '', signalDuringHarness = false } = {}) {
+  const scratch = mkdtempSync(join(tmpdir(), 'codegraph-harness-streams-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const work = join(scratch, 'work');
+  const bin = join(scratch, 'commands');
+  mkdirSync(bin);
+  mkdirSync(join(work, 'codegraph-linux-x64'), { recursive: true });
+  if (blockWorkerLog) mkdirSync(join(scratch, 'results', 'worker.log'), { recursive: true });
+  writeFileSync(join(work, 'codegraph-linux-x64', 'node'), `#!/bin/sh
+printf '%s\\n' 'synthetic harness stdout'
+printf '%s\\n' 'synthetic harness stderr' >&2
+if [ "$SIGNAL_DURING_HARNESS" = 1 ]; then kill -TERM 1; fi
+exit "$HARNESS_EXIT"
+`, { mode: 0o700 });
+  writeFileSync(join(bin, 'tar'), `#!/bin/sh
+if [ "$1" = -xzf ]; then
+  if [ -n "$PRIVATE_SETUP_ERROR" ] && [ "$2" = agent-infra.git.tgz ]; then
+    printf '%s\\n' "$PRIVATE_SETUP_ERROR" >&2
+    exit 74
+  fi
+  exit 0
+fi
+exec /bin/tar "$@"
+`, { mode: 0o700 });
+  writeFileSync(join(bin, 'gcloud'), `#!/bin/sh
+[ "$#" -eq 4 ] && [ "$1" = storage ] && [ "$2" = cp ] || exit 91
+case "$3" in
+  gs://*)
+    if [ "$4" = . ]; then printf '%s' "$ARCHIVE_INPUT" > "\${3##*/}"
+    else printf '%s' "$ARCHIVE_INPUT" > "$4"; fi
+    ;;
+  */results/run.log|*/results/worker.log)
+    leaf=\${3##*/}
+    if [ "$FAIL_UPLOAD" = "$leaf" ]; then
+      printf 'synthetic upload denied for %s\\n' "$leaf" >&2
+      exit 75
+    fi
+    printf '%s\\n' "$4" > "$FIXTURE_SCRATCH/work/$leaf.object"
+    /bin/cp "$3" "$FIXTURE_SCRATCH/work/uploaded-$leaf"
+    ;;
+  -)
+    printf '%s\\n' "$4" >> archive-objects
+    /bin/cat > /dev/null
+    ;;
+  *) exit 92 ;;
+esac
+`, { mode: 0o700 });
+  const build = manifest(target, 'graph', args, repository).containers[0];
+  const command = build.args[0].replaceAll('/scratch', '"$FIXTURE_SCRATCH"');
+  const bash = [...build.command, command];
+  const worker = signalDuringHarness ? ['unshare', ...pidNamespace, ...bash] : bash;
+  const result = spawnSync(worker[0], worker.slice(1), {
+    cwd: scratch, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000,
+    env: {
+      PATH: `${bin}:${process.env.PATH}`, ARCHIVE_INPUT: archiveInput, FIXTURE_SCRATCH: scratch,
+      PRIVATE_SETUP_ERROR: failPrivateArchive ? privateSetupError : '',
+      HARNESS_EXIT: String(harnessExit), FAIL_UPLOAD: failUpload,
+      SIGNAL_DURING_HARNESS: signalDuringHarness ? '1' : '0',
+    },
+  });
+  assert.ifError(result.error);
+  return { result, uploaded: name => readFileSync(join(work, name), 'utf8') };
+}
+
 for (const [target, args, prefix] of [
   ['agent-infra', route, output],
   ['legion', [], 'gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-graph/'],
 ]) {
   test(`harness stream confinement for ${target}`, t => {
-    const work = mkdtempSync(join(tmpdir(), 'codegraph-harness-streams-'));
-    t.after(() => rmSync(work, { recursive: true, force: true }));
-    mkdirSync(join(work, 'results'));
-    mkdirSync(join(work, 'codegraph-linux-x64'));
-    writeFileSync(join(work, 'codegraph-linux-x64', 'node'), `#!/bin/sh
-printf '%s\\n' 'synthetic harness stdout'
-printf '%s\\n' 'synthetic harness stderr' >&2
-exit 73
-`, { mode: 0o700 });
-
-    const build = manifest(target, 'graph', args, repository).containers[0];
-    const script = build.args[0];
-    const harness = script.indexOf('\nstatus=0\n');
-    assert.notEqual(harness, -1, 'missing harness and receipt commands in generated job');
-    // Run the emitted harness and receipts with local fixtures in place of the archive setup.
-    const command = script.slice(0, script.indexOf('\n') + 1)
-      + script.slice(harness + 1).replaceAll('/scratch/results', './results');
-    const result = spawnSync(build.command[0], [...build.command.slice(1), command], {
-      cwd: work, env: { PATH: fakeBin }, encoding: 'utf8',
-    });
-    assert.ifError(result.error);
+    const { result, uploaded } = executeWorker(t, target, args);
     assert.equal(result.status, 73, result.stderr);
     const log = 'synthetic harness stdout\nsynthetic harness stderr\n';
-    assert.equal(readFileSync(join(work, 'uploaded.log'), 'utf8'), log);
-    assert.equal(readFileSync(join(work, 'log-object'), 'utf8'), `${prefix}run.log\n`);
-    assert.equal(readFileSync(join(work, 'archive-objects'), 'utf8'),
-      `${prefix}observations.tgz\n${prefix}phase-snapshots.tgz\n`);
+    assert.equal(uploaded('uploaded-run.log'), log);
+    assert.equal(uploaded('run.log.object'), `${prefix}run.log\n`);
+    assert.equal(uploaded('archive-objects'), `${prefix}observations.tgz\n${prefix}phase-snapshots.tgz\n`);
     assert.equal(result.stderr, '');
-    assert.equal(result.stdout, `${target === 'legion' ? log : ''}Harness exit: 73\n`);
+    if (target === 'legion') {
+      const checksumLine = 'codegraph-linux-x64.tar.gz: OK\n';
+      assert.equal(result.stdout.split(checksumLine).length, 2);
+      assert.equal(result.stdout.split(checksumLine)[1], `${log}Harness exit: 73\n`);
+    } else {
+      assert.equal(result.stdout, '', 'private worker printed startup or exit data to Pod stdout');
+      assert.equal(uploaded('worker.log.object'), `${prefix}worker.log\n`);
+      assert.match(uploaded('uploaded-worker.log'), /Harness exit: 73/);
+    }
   });
 }
+
+test('private archive errors appear only in the dedicated worker log', t => {
+  const { result, uploaded } = executeWorker(t, 'agent-infra', route, { failPrivateArchive: true });
+  assert.equal(result.status, 74);
+  assert.equal(result.stderr, '', 'private archive error escaped to Pod stderr');
+  assert.equal(result.stdout, '');
+  assert.equal(uploaded('worker.log.object'), `${output}worker.log\n`);
+  assert.ok(uploaded('uploaded-worker.log').includes(privateSetupError));
+});
+
+test('an unopened private worker log keeps bootstrap stderr off the Pod stream', t => {
+  const { result } = executeWorker(t, 'agent-infra', route, { blockWorkerLog: true });
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, '', 'the failed log open reached Pod stderr');
+  assert.equal(result.stdout, '');
+});
+
+for (const harnessExit of [0, 73]) {
+  test(`private diagnostics upload failure preserves harness exit ${harnessExit}`, t => {
+    const { result, uploaded } = executeWorker(t, 'agent-infra', route, { harnessExit, failUpload: 'worker.log' });
+    assert.equal(result.status, harnessExit);
+    assert.equal(result.stderr, '');
+    assert.equal(result.stdout, '');
+    assert.equal(uploaded('run.log.object'), `${output}run.log\n`);
+    assert.throws(() => uploaded('worker.log.object'), { code: 'ENOENT' });
+  });
+}
+
+test('private diagnostics retain the original run log upload failure and status', t => {
+  const { result, uploaded } = executeWorker(t, 'agent-infra', route, { failUpload: 'run.log' });
+  assert.equal(result.status, 75);
+  assert.equal(result.stderr, '');
+  assert.equal(result.stdout, '');
+  assert.equal(uploaded('worker.log.object'), `${output}worker.log\n`);
+  assert.match(uploaded('uploaded-worker.log'), /synthetic upload denied for run\.log/);
+});
+
+test('private PID 1 preserves harness artifacts when it receives TERM during the run', t => {
+  const namespace = spawnSync('unshare', [...pidNamespace, 'true']);
+  if (namespace.status !== 0) return t.skip('requires an unprivileged PID namespace');
+  const { result, uploaded } = executeWorker(t, 'agent-infra', route, { signalDuringHarness: true });
+  assert.equal(result.status, 73);
+  assert.equal(result.stderr, '');
+  assert.equal(result.stdout, '');
+  assert.equal(uploaded('run.log.object'), `${output}run.log\n`);
+  assert.equal(uploaded('worker.log.object'), `${output}worker.log\n`);
+});

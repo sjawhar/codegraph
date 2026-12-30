@@ -103,11 +103,11 @@ if (privateSample) modeArgs.push('--edit-sample ./agent-infra.edits-v1.json', '-
 const harnessOutput = privateRoute
   ? '> /scratch/results/run.log 2>&1'
   : '2>&1 | tee /scratch/results/run.log';
+const makeScratchDirectories = 'mkdir -p /scratch/work /scratch/tmp /scratch/results';
+const shellOptions = 'set -euo pipefail';
 const build = pod.spec.containers.find(({ name }) => name === 'build');
 assert.deepEqual(build.command, ['/bin/bash', '-c']);
-build.args = [`set -euo pipefail
-mkdir -p /scratch/work /scratch/tmp /scratch/results
-cd /scratch/work
+const workerBody = `cd /scratch/work
 export TMPDIR=/scratch/tmp HOME=/scratch/work
 for tool in git tar flock du sha256sum findmnt; do command -v "$tool"; done
 ${publicMode
@@ -118,8 +118,7 @@ for archive in "\${archives[@]}"; do gcloud storage cp '${input}'"$archive" .; d
 printf '%s  %s\\n' '${archiveSha256}' codegraph-linux-x64.tar.gz | sha256sum -c -
 for archive in "\${archives[@]}"; do tar -xzf "$archive"; done
 ${scenario ? `gcloud storage cp '${input}${target}.scenario.json' ./scenario.json` : ''}
-${privateSample ? `umask 077
-gcloud storage cp '${input}agent-infra.edits-v1.json' ./agent-infra.edits-v1.json
+${privateSample ? `gcloud storage cp '${input}agent-infra.edits-v1.json' ./agent-infra.edits-v1.json
 gcloud storage cp '${input}agent-infra.old-edits-v1.json' ./agent-infra.old-edits-v1.json` : ''}
 status=0
 ./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\
@@ -133,7 +132,22 @@ find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.
 ${phaseSnapshots ? `find /scratch/results -type f -path '*-phases/*.db' -print0 \\
   | tar -cf - --null -T - | gzip -1 | gcloud storage cp - '${output}phase-snapshots.tgz'` : ''}
 exit "$status"
-`];
+`;
+build.args = [privateRoute ? `${shellOptions}
+umask 077
+exec >/dev/null 2>&1
+${makeScratchDirectories}
+exec > /scratch/results/worker.log 2>&1
+cat > /scratch/tmp/codegraph-worker.sh <<'CODEGRAPH_WORKER'
+${shellOptions}
+${workerBody}CODEGRAPH_WORKER
+status=0
+/bin/bash /scratch/tmp/codegraph-worker.sh || status=$?
+gcloud storage cp /scratch/results/worker.log '${output}worker.log' >/dev/null 2>&1 || true
+exit "$status"
+` : `${shellOptions}
+${makeScratchDirectories}
+${workerBody}`];
 console.log(JSON.stringify(job));
 
 function privateRepositoryId(repo) {

@@ -299,6 +299,9 @@ within the admitted deadline, submit with
 `kubectl --context "$manager_context" -n builds create -f "$job_file"`.
 The job writes `run.log`, `observations.tgz` and, for
 `graph` and `parity`, `phase-snapshots.tgz` under its output prefix.
+For full Agent Infrastructure runs, setup and publication diagnostics go to
+`worker.log` under the protected output prefix. If that upload fails, the
+worker retains the original exit status.
 
 ## Class checks (t7b root fixes)
 
