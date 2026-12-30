@@ -184,6 +184,8 @@ function resolveCacheLimit(): number {
 }
 
 const NODE_LIST_CACHE_BUDGET = { max: 32_768, measure: (nodes: Node[]) => nodes.length };
+// Keep per-file lookup indexes usable for large generated source files.
+const FILE_NODE_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 65_536 };
 // Project-wide names can return many rows and recur across unrelated files.
 const NAME_CACHE_BUDGET = { ...NODE_LIST_CACHE_BUDGET, max: 131_072 };
 const SOURCE_CACHE_WEIGHT_LIMIT = 32 * 1024 * 1024;
@@ -719,7 +721,7 @@ export class ReferenceResolver {
     // The content cache is heavier (full file text), so we give it a
     // smaller budget than the metadata caches.
     const contentLimit = Math.max(64, Math.floor(limit / 5));
-    this.nodeCache = new LRUCache(limit, NODE_LIST_CACHE_BUDGET);
+    this.nodeCache = new LRUCache(limit, FILE_NODE_CACHE_BUDGET);
     this.fileCache = new LRUCache(contentLimit, {
       max: SOURCE_CACHE_WEIGHT_LIMIT,
       measure: source => 2 * (source?.length ?? 0),
@@ -1239,7 +1241,7 @@ export class ReferenceResolver {
           }
           this.namedLookups.delete(filePath);
           cached = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
-          if (cached.length > NODE_LIST_CACHE_BUDGET.max) {
+          if (cached.length > FILE_NODE_CACHE_BUDGET.max) {
             this.namedLookups.set(filePath, -1);
             return withoutObjectDataMembers(this.queries.getNodesByFileAndName(filePath, name));
           }
