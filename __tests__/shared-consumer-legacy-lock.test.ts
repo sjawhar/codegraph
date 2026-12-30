@@ -210,7 +210,7 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
     expect(lockProbe(lock, '-x')).toBe(0);
   });
 
-  test.each(['probe', 'open'] as const)('a waiting %s rechecks the index after exclusive deletion', async operation => {
+  test.each(['probe', 'open'] as const)('a waiting %s treats post-lock disappearance as unknown', async operation => {
     const fixture = checkout();
     const { root, dbPath, lock } = fixture;
     const read = operation === 'probe'
@@ -232,10 +232,15 @@ describe.runIf(process.platform === 'linux')('consumer legacy database flock', (
       const { code, stdout, stderr } = await reader.done;
       if (operation === 'probe') {
         expect(code, stderr).toBe(0);
-        expect(stdout.trim()).toBe('false');
+        // Discovery keeps an unknown database as a candidate.
+        expect(stdout.trim()).toBe('true');
+        const absent = await spawnNode(root, fixture.env, ['-e', read, command]).done;
+        expect(absent.code, absent.stderr).toBe(0);
+        expect(absent.stdout.trim()).toBe('false');
       } else {
         expect(code, stdout + stderr).toBe(1);
-        expect(stderr).toContain('base-missing');
+        expect(stderr).toContain('disappeared while acquiring the retirement lock');
+        expect(JSON.parse(fs.readFileSync(fixture.env.CODEGRAPH_SHARED_CONFIG!, 'utf8')).listRevision).toBe(1);
         expect(fs.existsSync(dbPath)).toBe(false);
       }
     } finally {

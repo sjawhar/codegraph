@@ -357,7 +357,7 @@ export class DatabaseConnection {
       return connection;
     } catch (error) {
       lease?.release();
-      if (!create && missing(error) && !fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
+      if (!lease && !create && missing(error) && !fs.existsSync(dbPath)) throw new DatabaseNotFoundError(dbPath);
       throw error;
     }
   }

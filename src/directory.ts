@@ -171,15 +171,19 @@ export function acquireLegacyDatabaseLease(dbPath: string, create = false): Lega
   let identity = initial && fileIdentity(initial);
   const releaseSidecar = holdLegacySidecar(`${filename}.flock`);
   const revalidate = (): void => {
-    releaseSidecar.revalidate();
-    if (canonicalLegacyFilename(dbPath) !== filename ||
-        fileIdentity(fs.statSync(directory, { bigint: true })) !== directoryIdentity) {
-      throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
+    try {
+      releaseSidecar.revalidate();
+      if (canonicalLegacyFilename(dbPath) !== filename ||
+          fileIdentity(fs.statSync(directory, { bigint: true })) !== directoryIdentity) {
+        throw new Error('The database path or directory changed');
+      }
+    } catch (error) {
+      throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`, { cause: error });
     }
     const current = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
     if (!current) {
       if (create && identity === undefined) return;
-      throw Object.assign(new Error(`Database is missing at ${dbPath}`), { code: 'ENOENT' });
+      throw new Error(`The database at ${dbPath} disappeared while acquiring the retirement lock`);
     }
     if (!current.isFile() || (identity !== undefined && fileIdentity(current) !== identity)) {
       throw new Error(`Cannot verify the per-checkout CodeGraph database at ${dbPath}`);
@@ -329,7 +333,7 @@ function probeSchema(
   let db: SqliteDatabase | undefined;
   try {
     const filename = lease?.filename ?? dbPath;
-    if (!fs.lstatSync(filename, { throwIfNoEntry: false })) return 'missing';
+    if (!fs.lstatSync(filename, { throwIfNoEntry: false })) return lease ? 'unknown' : 'missing';
     lease?.revalidate();
     // A runtime without node:sqlite can't inspect the file: `unknown`, so the
     // command goes on to open it and reports why that is impossible.
@@ -340,7 +344,7 @@ function probeSchema(
     const row = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get();
     return row !== undefined ? 'schema' : 'no-schema';
   } catch (error) {
-    if (missing(error) && !fs.lstatSync(dbPath, { throwIfNoEntry: false })) return 'missing';
+    if (!lease && missing(error) && !fs.lstatSync(dbPath, { throwIfNoEntry: false })) return 'missing';
     return error && typeof error === 'object' && 'errcode' in error && error.errcode === SQLITE_NOTADB
       ? 'not-sqlite' : 'unknown';
   } finally {
