@@ -15,6 +15,12 @@ export function readBaseDependencySchedule(db: SqliteDatabase) {
       row.prerequisite_visibility !== undefined && row.prerequisite_visibility !== 0 && row.prerequisite_visibility !== 1) {
     return undefined;
   }
+  const producers = db.prepare('PRAGMA base.table_info(resolution_reference_producers)').all();
+  if (producers.map(column => column.name).join(',') !== 'raw_id,phase,batch,outcome') return undefined;
+  const versionColumns = db.prepare('PRAGMA base.table_info(resolution_producer_version)').all();
+  if (versionColumns.length !== 1 || versionColumns[0]!.name !== 'version') return undefined;
+  const versions = db.prepare('SELECT version FROM base.resolution_producer_version LIMIT 2').all();
+  if (versions.length !== 1 || versions[0]!.version !== 2) return undefined;
   return { version: row.version, population: row.population as number, visibility: row.prerequisite_visibility === 1 };
 }
 
