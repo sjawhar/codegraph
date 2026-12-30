@@ -7,10 +7,11 @@ import { createDatabase } from '../db/sqlite-adapter';
 import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
-import { checkoutOrigin, git, readSharedConfig } from './config';
-import { atomicWrite, fsyncPath, holdLock, ownedDirectory, ownedEntry } from './files';
+import { checkoutHasOrigin, consumerConfigPath, git, readSharedConfig, type SharedCheckout } from './config';
+import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { admitSourceReads, firstDifferentInput, snapshot } from './snapshot';
-import { type BaseManifest, engine, engineId, generationDirectory, META, newest, readPublishedBuildManifest } from './store';
+import { type BaseManifest, checkBaseForRelease, checkLocalBase, checkStoredBaseMetadata, engine, engineId,
+  generationDirectory, META, newest, readManifest, readPublishedBuildManifest } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
@@ -30,12 +31,128 @@ function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
 const BUILD_STATE_NAME = /^\.codegraph-build-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
 
-export async function buildBase(repo: string): Promise<BaseManifest> {
+type ReportBase = (manifest: BaseManifest, checkout: SharedCheckout) => Promise<void>;
+
+const NEWEST_PENDING = 'newest.pending';
+
+interface PendingNewest {
+  generation: string;
+  previous: string | null;
+}
+
+function readPendingNewest(repoDir: string): PendingNewest | null {
+  const filename = path.join(repoDir, NEWEST_PENDING);
+  let text: string;
+  try {
+    if (ownedEntry(filename).size > 128) throw new Error(`Invalid base publication record: ${filename}`);
+    text = fs.readFileSync(filename, 'utf8');
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
+  const record: Partial<PendingNewest> | null = JSON.parse(text);
+  if (typeof record?.generation !== 'string' || (record.previous !== null && typeof record.previous !== 'string') ||
+      record.previous === record.generation) throw new Error(`Invalid base publication record: ${filename}`);
+  generationDirectory(repoDir, record.generation);
+  if (record.previous !== null) generationDirectory(repoDir, record.previous);
+  return { generation: record.generation, previous: record.previous };
+}
+
+function clearPendingNewest(repoDir: string): void {
+  fs.rmSync(path.join(repoDir, NEWEST_PENDING), { force: true });
+  fsyncPath(repoDir);
+}
+
+function restoreNewest(checkout: SharedCheckout, { generation, previous }: PendingNewest): void {
+  const { repoDir } = checkout;
+  if (newest(repoDir) !== generation) return;
+  let release: (() => void) | undefined;
+  let fallback = previous;
+  try {
+    if (previous) {
+      try {
+        checkLocalBase(checkout, previous);
+        release = holdLock(path.join(generationDirectory(repoDir, previous), 'lease'), 'shared', { verifyEntry: true });
+        checkBaseForRelease(checkout, previous);
+        if (readManifest(repoDir, previous).repo !== checkout.repository.repo) fallback = null;
+        if (fallback) {
+          const filename = path.join(generationDirectory(repoDir, previous), 'codegraph.db');
+          const { db } = createDatabase(filename, { readOnly: true });
+          try { checkStoredBaseMetadata(db, checkout.repository.repo, previous); } finally { db.close(); }
+          checkLocalBase(checkout, previous);
+        }
+      } catch {
+        // An unverified predecessor cannot become newest.
+        fallback = null;
+      }
+    }
+    if (newest(repoDir) !== generation) return;
+    const filename = path.join(repoDir, 'newest');
+    if (fallback) {
+      atomicWrite(filename, `${fallback}\n`);
+    } else {
+      fs.unlinkSync(filename);
+      fsyncPath(repoDir);
+    }
+  } finally {
+    release?.();
+  }
+}
+
+async function reportBuiltBase(
+  checkout: SharedCheckout, generation: string, report?: ReportBase,
+  publication?: { previous: string | null; install: boolean },
+): Promise<BaseManifest> {
+  const { repoDir } = checkout;
+  const newestPath = path.join(repoDir, 'newest');
+  const pending = publication && { generation, previous: publication.previous };
+  let release: (() => void) | undefined;
+  try {
+    if (pending && publication?.install) {
+      // Keep the rollback record through release so a killed publisher can be recovered under build.lock.
+      atomicWrite(path.join(repoDir, NEWEST_PENDING), JSON.stringify(pending));
+      atomicWrite(newestPath, `${generation}\n`);
+    }
+    checkBaseForRelease(checkout, generation);
+    release = holdLock(path.join(generationDirectory(checkout.repoDir, generation), 'lease'), 'shared', { verifyEntry: true });
+    checkLocalBase(checkout, generation);
+    const manifest = readManifest(checkout.repoDir, generation);
+    if (manifest.repo !== checkout.repository.repo) throw new Error('Published base belongs to another repository');
+    checkBaseForRelease(checkout, generation);
+    // The reporter guards each write and owns the delivery boundary.
+    if (report) await report(manifest, checkout);
+    if (pending) {
+      try {
+        clearPendingNewest(repoDir);
+      } catch (error) {
+        console.warn(`Could not clear pending publication for ${newestPath}: ${String(error)}`);
+      }
+    }
+    return manifest;
+  } catch (error) {
+    if (pending) {
+      try {
+        // atomicWrite can throw after renaming newest. Keep the record if rollback fails.
+        restoreNewest(checkout, pending);
+        clearPendingNewest(repoDir);
+      } catch (rollbackError) {
+        console.warn(`Could not restore ${newestPath}: ${String(rollbackError)}`);
+      }
+    }
+    throw error;
+  } finally {
+    release?.();
+  }
+}
+
+export async function buildBase(repo: string, report?: ReportBase): Promise<BaseManifest> {
   const config = readSharedConfig();
+  const filename = consumerConfigPath();
   const entry = config?.repositories.find((repository) => repository.repo === repo);
-  if (!config || !entry) throw new Error(`Repository is not configured for shared CodeGraph: ${repo}`);
+  if (!config || !filename || !entry) throw new Error(`Repository is not configured for shared CodeGraph: ${repo}`);
   const { sourceClone, defaultBranch } = entry;
-  if (checkoutOrigin(sourceClone) !== repo) throw new Error(`Configured source does not have origin ${repo}`);
+  if (!sourceClone) throw new Error(`A configured sourceClone is required to build a base for ${repo}`);
+  if (!checkoutHasOrigin(sourceClone, repo)) throw new Error(`Configured source does not have origin ${repo}`);
   git(sourceClone, ['check-ref-format', `refs/heads/${defaultBranch}`]);
   ownedDirectory(config.store);
   const release = holdLock(path.join(config.store, 'build.lock'), 'try-exclusive');
@@ -47,10 +164,18 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
     const ownerDir = path.join(hostDir, owner);
     const repoDir = path.join(ownerDir, name);
     for (const dir of [hostDir, ownerDir, repoDir]) ownedDirectory(dir);
+    const checkout: SharedCheckout = { root: sourceClone, store: config.store, repository: entry, repoDir,
+      buckets: config.buckets, consumerRoot: path.dirname(filename), buildingBase: true };
     const published = newest(repoDir);
-    if (published) {
-      const manifest = readPublishedBuildManifest(repoDir, published, repo);
-      if (manifest) return manifest;
+    const pending = readPendingNewest(repoDir);
+    if (pending) {
+      if (published === pending.generation) {
+        return await reportBuiltBase(checkout, published, report, { previous: pending.previous, install: false });
+      }
+      clearPendingNewest(repoDir);
+    }
+    if (published && readPublishedBuildManifest(repoDir, published, repo)) {
+      return await reportBuiltBase(checkout, published, report);
     }
 
     const source = path.join(repoDir, 'source');
@@ -69,7 +194,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
     ownedEntry(path.join(source, '.git'));
     const gitDir = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
     const sourceGitDir = git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
-    if (gitDir !== sourceGitDir || checkoutOrigin(source) !== repo ||
+    if (gitDir !== sourceGitDir || !checkoutHasOrigin(source, repo) ||
       fs.realpathSync(git(source, ['rev-parse', '--show-toplevel']).trimEnd()) !== fs.realpathSync(source)) {
       throw new Error(`Base source is not a worktree of the configured source clone: ${source}`);
     }
@@ -178,8 +303,8 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
       ownedDirectory(path.join(repoDir, 'overlays'));
       fs.renameSync(staged, generationDirectory(repoDir, generation));
       fsyncPath(bases);
-      atomicWrite(path.join(repoDir, 'newest'), `${generation}\n`);
-      return manifest;
+      checkBaseForRelease(checkout, generation);
+      return await reportBuiltBase(checkout, generation, report, { previous: newest(repoDir), install: true });
     } finally {
       releaseConfig?.();
       if (dirSetting === undefined) delete process.env.CODEGRAPH_DIR;

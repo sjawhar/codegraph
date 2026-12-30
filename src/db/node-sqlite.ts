@@ -4,6 +4,7 @@
  * Node.js 22.5+, or its own bundled runtime. Any other failure to open a
  * database is SQLite's own, and is reported as such (see ./open-error.ts).
  */
+import { loadGuardedVfs } from './fts-scorer';
 
 /** The parts of `node:sqlite` CodeGraph uses. */
 export interface NodeSqliteModule {
@@ -27,10 +28,13 @@ export class NodeSqliteUnavailableError extends Error {
 
 /** Load `node:sqlite`, or throw {@link NodeSqliteUnavailableError}. */
 export function loadNodeSqlite(): NodeSqliteModule {
+  let sqlite: NodeSqliteModule;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return require('node:sqlite') as NodeSqliteModule;
+    sqlite = require('node:sqlite') as NodeSqliteModule;
   } catch (err) {
     throw new NodeSqliteUnavailableError(err);
   }
+  loadGuardedVfs(sqlite.DatabaseSync);
+  return sqlite;
 }

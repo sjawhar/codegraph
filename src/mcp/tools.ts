@@ -8,6 +8,7 @@ import type CodeGraph from '../index';
 import type { QueryPool } from './query-pool';
 import { findNearestCodeGraphRoot, isSameIndexRoot } from '../directory';
 import { isMcpSharedCheckout, McpSharedCheckoutError } from './project-root';
+import { isPerCheckoutGraph } from '../shared/read-provenance';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
 import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
@@ -70,7 +71,7 @@ import {
 import { getUpdateNotice } from '../upgrade/update-check';
 import { measurePendingChanges } from './index-freshness';
 import { validateAnswerFiles, type AnswerFile } from './answer-freshness';
-import { ExploreDiagnostics } from './explore-diagnostics';
+import { ExploreDiagnostics, type ExploreDiagnosticWriter } from './explore-diagnostics';
 import {
   IndexVersionWarningState,
   formatIndexBuildVersion,
@@ -2331,7 +2332,7 @@ export class ToolHandler {
 
   constructor(
     private cg: CodeGraph | null,
-    private readonly options: { allowSharedIndex?: boolean } = {},
+    private readonly options: { allowSharedIndex?: boolean; writeExploreDiagnostic?: ExploreDiagnosticWriter } = {},
   ) {}
 
   /**
@@ -2545,6 +2546,9 @@ export class ToolHandler {
     if (!this.cg) return withRequiredProjectPath(visible);
 
     try {
+      if (this.options.allowSharedIndex === false && !isPerCheckoutGraph(this.cg, this.cg.getProjectRoot())) {
+        return withRequiredProjectPath(visible);
+      }
       const stats = this.cg.getStats();
       const budget = getExploreBudget(stats.fileCount);
 
@@ -2753,6 +2757,11 @@ export class ToolHandler {
     // before the project is served (awaitIndexRecovery, #1887).
     const open = () => loadCodeGraph().openSync(canonicalRoot, { deferIndexRecovery: true });
     const cg = this.projectLifecycle?.open(canonicalRoot, open) ?? open();
+    if (this.options.allowSharedIndex === false && !isPerCheckoutGraph(cg, canonicalRoot)) {
+      if (this.projectLifecycle) void this.projectLifecycle.release(cg);
+      else cg.close();
+      throw new McpSharedCheckoutError();
+    }
     this.projectCache.set(canonicalRoot, cg);
     this.projectUsedAt.set(canonicalRoot, Date.now());
     this.trimProjects();
@@ -2879,9 +2888,8 @@ export class ToolHandler {
    * before handing it to a tool. Otherwise the daemon keeps serving the
    * pre-removal snapshot from its now-unlinked file handle until restart — and
    * because the daemon registry is keyed by path, a same-path recreate routes
-   * new clients straight back to this same stale daemon (#925). The check is one
-   * stat() and a no-op unless the inode actually changed; it never throws into a
-   * tool call.
+   * new clients straight back to this same stale daemon (#925). When a reopen
+   * fails, check that the old connection is still eligible before serving it.
    */
   private freshen(cg: CodeGraph): CodeGraph {
     try {
@@ -2893,10 +2901,17 @@ export class ToolHandler {
         this.onDatabaseReopened?.(cg);
       }
     } catch {
-      // Best-effort self-heal — a failed reopen must never break the tool call;
-      // the (still stale) handle keeps serving and the next call retries.
+      // A transient reopen failure leaves the connection in place for the
+      // next attempt.
     }
+    this.requireReadableProject(cg);
     return cg;
+  }
+
+  private requireReadableProject(cg: CodeGraph): void {
+    if (this.options.allowSharedIndex === false && !isPerCheckoutGraph(cg, cg.getProjectRoot())) {
+      throw new McpSharedCheckoutError();
+    }
   }
 
   /**
@@ -3315,6 +3330,7 @@ export class ToolHandler {
       // auto-banner wrapper to avoid duplicating its own pending-files section.
       if (toolName === 'codegraph_status') {
         const result = await this.handleStatus(args);
+        this.requireReadableProject(project);
         return this.withIndexVersionNotice(
           result,
           args.projectPath as string | undefined,
@@ -3379,9 +3395,11 @@ export class ToolHandler {
           // Text only: Claude Code shows the model a result's structuredContent
           // in place of its text (#2088). The text names every stale file and
           // the first unchecked ones; the rest only need a narrower query.
+          this.requireReadableProject(project);
           return this.textResult(lines.join('\n'));
         }
       }
+      this.requireReadableProject(project);
       // Record + STRIP before anything else touches the result: the emission is
       // internal bookkeeping and must never reach the client, whether or not a
       // caller passed session state.
@@ -4760,7 +4778,7 @@ export class ToolHandler {
     // Per-file allocation diagnostic (CG-4). `null` unless CODEGRAPH_EXPLORE_DEBUG
     // is set — every `diag?.` below is then a no-op and the response is
     // byte-identical. It only OBSERVES: it must never feed back into rendering.
-    const diag = ExploreDiagnostics.start(query, projectRoot, budget, maxFiles, indexedFileCount);
+    const diag = ExploreDiagnostics.start(query, projectRoot, budget, maxFiles, indexedFileCount, this.options.writeExploreDiagnostic);
 
     // What this session has already been served for THIS project (CG-17), and
     // whether this call may act on it (CG-18). Dedup is off on the session's
@@ -8514,7 +8532,7 @@ export class ToolHandler {
       return null; // never fail an explore call: the general path answers instead
     }
     if (!answer) return null;
-    ExploreDiagnostics.start(query, projectRoot, budget, maxFiles, indexedFileCount)
+    ExploreDiagnostics.start(query, projectRoot, budget, maxFiles, indexedFileCount, this.options.writeExploreDiagnostic)
       ?.finishDirect('one-symbol answer (#3407)', answer.text, budget.maxOutputChars);
 
     const result = this.answerResult(cg, answer.text, answer.files);

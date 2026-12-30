@@ -124,6 +124,9 @@ LAUNCH
 chmod +x "$STAGE/bin/codegraph"
 
 # 5. Archive.
+if [[ "$TARGET" == linux-* ]]; then
+  node "$ROOT/scripts/check-bundle-glibc.mjs" "$STAGE"
+fi
 mkdir -p "$OUT"
 ARCHIVE="$OUT/codegraph-${TARGET}.tar.gz"
 # --no-xattrs: don't embed macOS xattrs that make GNU tar warn on Linux.

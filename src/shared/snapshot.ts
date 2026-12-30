@@ -1,8 +1,8 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
 import { createHash, type Hash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { incompleteGitListingWarning, scanDirectory, tryGitFileListings, type OrderedSourceScan, type ScanSkipStats } from '../extraction';
+import { gitDirectoryWarnings, sameGitListingWithoutDirectories, scanDirectory, tryGitFileListings, type OrderedSourceScan, type ScanSkipStats } from '../extraction';
 import { isCodeGraphDataDir } from '../directory';
 import { hasMpegTsExtension, isMpegTransportStream, MPEG_TS_SNIFF_BYTES } from '../extraction/grammars';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
@@ -15,6 +15,9 @@ export type InputFile = readonly [path: string, digest: string];
 export type InputDifference = readonly [path: string, digest: string | null];
 
 export function firstDifferentInput(base: readonly InputFile[], checkout: readonly InputFile[]): string | undefined {
+  if (!base.length && !checkout.length) {
+    throw new SharedIndexError('incompatible', 'Cannot compare empty extraction input lists');
+  }
   for (let i = 0; i < Math.max(base.length, checkout.length); i++) {
     const before = base[i];
     const after = checkout[i];
@@ -31,6 +34,27 @@ export interface Snapshot {
   blobs: Map<string, string>;
   paths: string[];
   sourcePaths: readonly string[];
+}
+
+function untrackedInputs(root: string): string[] {
+  // Git may return a partial listing with exit zero. Source exclusions do not
+  // apply here because even files skipped by the index can affect extraction.
+  const args = ['--no-optional-locks', '-C', root, 'ls-files', '--others', '--exclude-standard', '-z'];
+  const options: SpawnSyncOptionsWithStringEncoding = {
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true, env: { ...process.env, LC_ALL: 'C' },
+  };
+  const listing = spawnSync('git', args, options);
+  if (!listing.error && listing.status === 0) {
+    if (!listing.stderr) return listing.stdout.split('\0');
+    const directories = gitDirectoryWarnings(root, listing.stderr);
+    if (directories?.every(({ relative }) => relative.split('/').some(isCodeGraphDataDir)) &&
+        sameGitListingWithoutDirectories(args, options, directories.map(({ gitPath }) => gitPath), listing.stdout)) {
+      return listing.stdout.split('\0');
+    }
+  }
+  const detail = listing.error?.message || listing.stderr?.trim() || `Git exit ${listing.status}`;
+  throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs: ${detail}`);
 }
 
 // Bind each reusable scan to the exact, immutable hash inputs that it scoped.
@@ -199,21 +223,6 @@ type PriorTextRead = { path: string; bytes: Buffer | null };
 
 export function snapshot(root: string, priorTextRead?: PriorTextRead): Snapshot {
   return readSnapshot(root, undefined, priorTextRead);
-}
-
-function untrackedInputs(root: string): string[] {
-  const args = ['--no-optional-locks', '-C', root, 'ls-files', '--others', '--exclude-standard', '-z'];
-  const listing = spawnSync('git', args, {
-    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-    env: { ...process.env, LC_ALL: 'C' },
-  });
-  if (listing.error) throw listing.error;
-  const warning = incompleteGitListingWarning(listing.stderr);
-  if (listing.status !== 0 || warning) {
-    const detail = warning || listing.stderr.trim() || `Git exit ${listing.status}`;
-    throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs: ${detail}`);
-  }
-  return listing.stdout.split('\0');
 }
 
 function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead?: PriorTextRead): Snapshot {

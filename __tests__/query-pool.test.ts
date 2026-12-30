@@ -17,6 +17,7 @@ import { CodeGraph } from '../src';
 import { ExploreSessionState, EXPLORE_EMISSION_KEY } from '../src/mcp/explore-session-state';
 import type { MCPEngine } from '../src/mcp/engine';
 import { QueryPool, resolvePoolSize, type PoolWorker } from '../src/mcp/query-pool';
+import { createDatabase } from '../src/db/sqlite-adapter';
 import type { ToolHandler, ToolResult } from '../src/mcp/tools';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -911,9 +912,8 @@ describe('MCP query pool with real projects (#1465)', () => {
   it('a real worker reads without repairing: the search triggers a bulk load dropped stay dropped (#3286)', async () => {
     const alpha = await indexProject('alpha', 'alphaSymbol');
     const beta = await indexProject('beta', 'betaSymbol');
-    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
     const triggers = (root: string): number => {
-      const db = new DatabaseSync(path.join(root, '.codegraph', 'codegraph.db'), { readOnly: true });
+      const { db } = createDatabase(path.join(root, '.codegraph', 'codegraph.db'), { readOnly: true });
       try {
         return Number((db.prepare(`SELECT count(*) AS c FROM sqlite_master WHERE type = 'trigger' AND name IN ('nodes_ai','nodes_ad','nodes_au')`).get() as { c: number }).c);
       } finally { db.close(); }
@@ -923,7 +923,7 @@ describe('MCP query pool with real projects (#1465)', () => {
     // that for a crash and rebuilds the search table to put them back.
     for (const root of [alpha, beta]) {
       expect(triggers(root)).toBe(3);
-      const db = new DatabaseSync(path.join(root, '.codegraph', 'codegraph.db'));
+      const { db } = createDatabase(path.join(root, '.codegraph', 'codegraph.db'));
       try { db.exec('DROP TRIGGER nodes_ai; DROP TRIGGER nodes_ad; DROP TRIGGER nodes_au;'); } finally { db.close(); }
       expect(triggers(root)).toBe(0);
     }
