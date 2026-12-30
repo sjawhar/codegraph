@@ -835,6 +835,7 @@ test.runIf(process.platform === 'linux').each([
   { scenario: 'missing after publication', reason: 'unproved-predecessor-derived-output',
     mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
   { scenario: 'masked after publication', reason: 'damaged-prior-dependency-receipt', mutation: null },
+  { scenario: 'masked without a source edit', reason: 'damaged-prior-dependency-receipt', mutation: null },
   { scenario: 'unreadable receipt', reason: 'unproved-predecessor-derived-output',
     mutation: 'INSERT INTO synthesis_edge_span VALUES (2, 0, 9007199254740992, 0)' },
   { scenario: 'incompatible proposal receipt', reason: 'unproved-synthesis-proposal-receipt',
@@ -844,6 +845,8 @@ test.runIf(process.platform === 'linux').each([
   { scenario: 'appended reference edge', reason: null, mutation: null },
 ] as const)('keeps unchanged synthesis edges at the canonical barrier and order ($scenario)', async ({ scenario, reason, mutation }) => {
   const appendsReferenceEdge = scenario === 'appended reference edge' || scenario === 'substituted receipt';
+  const noEdit = scenario === 'masked without a source edit';
+  const maskAfterPublication = noEdit || scenario === 'masked after publication';
   const { checkout, generation, directory, base } = await fixture(0, false, {
     [providerPath]: `${provider}\ndef alternate_action():\n    return 2\n\ndef intermediate_action():\n    return 3\n`,
     [readerPath]: appendsReferenceEdge ? reader : reader.replace(callName, 'changing_provider.existing_action'),
@@ -856,7 +859,7 @@ test.runIf(process.platform === 'linux').each([
     { source: 'Alpha', target: 'Firster', kind: 'implements', synthesizedBy: 'go-implements' },
     { source: 'Firster::First', target: 'Alpha::First', kind: 'calls', synthesizedBy: 'interface-impl' },
   ];
-  if (scenario === 'missing after publication' || scenario === 'masked after publication') {
+  if (scenario === 'missing after publication' || maskAfterPublication) {
     write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.intermediate_action'));
     const first = await observeSync(checkout);
     expect(first.runs).toHaveLength(1);
@@ -886,7 +889,7 @@ test.runIf(process.platform === 'linux').each([
         } finally { db.close(); }
       } finally { fs.chmodSync(base, mode); }
     }
-    if (scenario === 'masked after publication') {
+    if (maskAfterPublication) {
       const masked = held.getDb().prepare(`SELECT e.id FROM base.edges e
         JOIN base.nodes s ON s.id = e.source JOIN base.nodes t ON t.id = e.target
         WHERE e.kind = 'contains' AND s.qualified_name = 'Alpha' AND t.qualified_name = 'Alpha::First'
@@ -899,8 +902,13 @@ test.runIf(process.platform === 'linux').each([
           INSERT INTO mask_edge SELECT base_id FROM former_mask_edge`);
         expect(db.prepare('INSERT INTO mask_edge VALUES (?)').run(masked[0].id).changes).toBe(1);
       } finally { db.close(); }
+      const damaged = openPublished(checkout, generation);
+      try {
+        expect(orderedGoSynthesis(damaged.getDb()).map(({ payload }) => payload))
+          .not.toContainEqual(priorPayload[0]);
+      } finally { damaged.close(); }
     }
-    write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.alternate_action'));
+    if (!noEdit) write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.alternate_action'));
     if (scenario === 'changed output') {
       write(checkout.root, 'methods.go', 'package background\n\nfunc (*Alpha) First() {}\nfunc (*Beta) Second() {}\n');
     }
@@ -938,7 +946,7 @@ test.runIf(process.platform === 'linux').each([
       if (scenario === 'changed output') expect(current[0]!.line).toBe(priorPayload[0]!.line + 1);
       else expect(current).toEqual(priorPayload);
       await expectFresh(checkout.root, directory, latest.getDb(), actualPhases, [
-        { name: 'alternate_action', path: providerPath, kind: 'function' },
+        { name: noEdit ? 'intermediate_action' : 'alternate_action', path: providerPath, kind: 'function' },
       ]);
     } finally { latest.close(); }
     expect(orderedGoSynthesis(held.getDb())).toEqual(inherited);
