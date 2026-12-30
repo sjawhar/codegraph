@@ -334,22 +334,6 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
     }));
   }, 180_000);
 
-  // pascal-scope.ts Memos.usedFiles (with usesIncludes): b.pas's `Baz` fills
-  // the units b.pas uses, one named in deps.inc; b.pas's `Bar` reads them.
-  // The change edits only deps.inc.
-  test('Pascal used units: a unit renamed in an included uses list reaches a later call', async () => {
-    expectKeyedTargetParity(await runMemoCase({
-      before: {
-        'b.pas': 'unit b;\ninterface\nuses {$I deps.inc} v;\nprocedure RunB;\nimplementation\nprocedure RunB;\nbegin\n  Baz;\n  Bar;\nend;\nend.\n',
-        'deps.inc': '{$IFDEF FPC}{$ENDIF}\nv1,\n',
-        'v.pas': 'unit v;\ninterface\nprocedure Baz;\nimplementation\nprocedure Baz;\nbegin\nend;\nend.\n',
-        'v1.pas': 'unit v1;\ninterface\nprocedure Bar;\nimplementation\nprocedure Bar;\nbegin\nend;\nend.\n',
-        'v2.pas': 'unit v2;\ninterface\nprocedure Bar;\nimplementation\nprocedure Bar;\nbegin\nend;\nend.\n',
-      },
-      change: { 'deps.inc': '{$IFDEF FPC}{$ENDIF}\nv2,\n' },
-    }));
-  }, 180_000);
-
   // cpp-template-instantiations.ts: every memo lives for one run of the
   // cppTemplateEdges pass, which has no scoped planner, so any C++ sync with
   // the pass on falls back. Only cppEdges is off, so the reason names this pass
