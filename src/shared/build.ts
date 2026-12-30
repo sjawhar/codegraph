@@ -8,7 +8,7 @@ import { getCodeGraphDir } from '../directory';
 import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME } from '../project-config';
 import { readRegularFileSync } from '../file-limits';
-import { checkoutOrigin, consumerConfigPath, git, readSharedConfig, type SharedCheckout } from './config';
+import { checkoutHasOrigin, consumerConfigPath, git, readSharedConfig, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { firstDifferentInput, snapshot } from './snapshot';
 import { type BaseManifest, checkBaseForRelease, checkLocalBase, checkStoredBaseMetadata, engine, engineId,
@@ -148,7 +148,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
   if (!config || !filename || !entry) throw new Error(`Repository is not configured for shared CodeGraph: ${repo}`);
   const { sourceClone, defaultBranch } = entry;
   if (!sourceClone) throw new Error(`A configured sourceClone is required to build a base for ${repo}`);
-  if (checkoutOrigin(sourceClone) !== repo) throw new Error(`Configured source does not have origin ${repo}`);
+  if (!checkoutHasOrigin(sourceClone, repo)) throw new Error(`Configured source does not have origin ${repo}`);
   git(sourceClone, ['check-ref-format', `refs/heads/${defaultBranch}`]);
   ownedDirectory(config.store);
   const release = holdLock(path.join(config.store, 'build.lock'), 'try-exclusive');
@@ -187,7 +187,7 @@ export async function buildBase(repo: string, report?: ReportBase): Promise<Base
     ownedEntry(path.join(source, '.git'));
     const gitDir = git(sourceClone, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
     const sourceGitDir = git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trimEnd();
-    if (gitDir !== sourceGitDir || checkoutOrigin(source) !== repo ||
+    if (gitDir !== sourceGitDir || !checkoutHasOrigin(source, repo) ||
       fs.realpathSync(git(source, ['rev-parse', '--show-toplevel']).trimEnd()) !== fs.realpathSync(source)) {
       throw new Error(`Base source is not a worktree of the configured source clone: ${source}`);
     }

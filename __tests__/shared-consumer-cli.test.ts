@@ -573,6 +573,125 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(JSON.parse(f.success(['status', '--json']))).not.toHaveProperty('mode');
   }, 50_000);
 
+  const canonicalOrigin = 'https://github.com/example/shared-consumer.git';
+  const otherOrigin = 'https://git.example.test/example/other.git';
+  const originCases: Array<{
+    name: string;
+    urls: string[];
+    listedRepo?: string;
+    rewrite?: [string, string];
+    standalone?: boolean;
+    sources?: string[];
+  }> = [
+    { name: 'canonical origin', urls: [canonicalOrigin] },
+    { name: 'listed first fetch URL', urls: [canonicalOrigin, otherOrigin] },
+    { name: 'listed secondary fetch URL alone', urls: [otherOrigin, canonicalOrigin], standalone: true },
+    { name: 'mixed-case GitHub fetch URL', urls: ['git@GitHub.COM:Example/Shared-Consumer.git'] },
+    { name: 'mixed-case GitHub entry from sources', urls: [canonicalOrigin], listedRepo: 'github.com/Example/Shared-Consumer' },
+    { name: 'GitHub SSH endpoint in the fetch URL', urls: ['ssh://git@ssh.github.com:443/example/shared-consumer.git'] },
+    { name: 'GitHub SSH endpoint in sources', urls: [canonicalOrigin], listedRepo: 'ssh.github.com/Example/Shared-Consumer' },
+    {
+      name: 'exact path at another forge',
+      urls: ['https://git.example.test/Example/Shared-Consumer.git'],
+      listedRepo: 'git.example.test/Example/Shared-Consumer',
+    },
+    {
+      name: 'case mismatch at another forge',
+      urls: ['https://git.example.test/Example/Shared-Consumer.git'],
+      listedRepo: 'git.example.test/example/shared-consumer',
+      standalone: true,
+    },
+    {
+      name: 'insteadOf expands the fetch URL to a listed repository',
+      urls: ['fixture:example/shared-consumer.git'],
+      rewrite: ['url.https://github.com/.insteadOf', 'fixture:'],
+    },
+    {
+      name: 'insteadOf expands the fetch URL away from a listed repository',
+      urls: [canonicalOrigin],
+      rewrite: ['url.https://git.example.test/.insteadOf', 'https://github.com/'],
+      standalone: true,
+    },
+    {
+      name: 'pushInsteadOf leaves the fetch URL listed',
+      urls: [canonicalOrigin],
+      rewrite: ['url.https://git.example.test/.pushInsteadOf', 'https://github.com/'],
+    },
+    { name: 'unsupported file URL', urls: ['file:///example/shared-consumer.git'], standalone: true, sources: [] },
+    { name: 'no origin', urls: [], standalone: true, sources: [] },
+  ];
+
+  test.each(originCases)('classifies origin before extraction: $name', ({
+    urls, listedRepo = repo, rewrite, standalone = false, sources = ['sources'],
+  }) => {
+    const f = fixture();
+    git(f.source, 'config', '--local', '--unset-all', 'remote.origin.url');
+    for (const url of urls) git(f.source, 'config', '--local', '--add', 'remote.origin.url', url);
+    if (rewrite) git(f.source, 'config', '--local', ...rewrite);
+    const store = path.join(f.consumer, olderEngine);
+    jsonFile(f.shared, f.listed(store, 4, false));
+    jsonFile(f.latest, {
+      ...f.listed(store, 5, false),
+      repositories: [{ repo: listedRepo, defaultBranch: 'main' }],
+    });
+    fs.writeFileSync(f.trace, '');
+
+    const result = f.run(['init', '--yes', '--local-only'], { CODEGRAPH_TRACE_PARSE: f.trace });
+    const output = result.stderr + result.stdout;
+    expect({
+      status: result.status,
+      baseMissing: /base-missing:.*codegraph-bases prepare/.test(output),
+      sources: f.log(),
+      extraction: fs.readFileSync(f.trace, 'utf8').trim().split('\n').filter(Boolean),
+      standaloneDatabase: fs.existsSync(path.join(f.index, 'codegraph.db')),
+    }, output).toEqual({
+      status: standalone ? 0 : 1,
+      baseMissing: !standalone,
+      sources,
+      extraction: standalone ? ['main.ts'] : [],
+      standaloneDatabase: standalone,
+    });
+  }, 50_000);
+
+  test('classifies origin before extraction: duplicate GitHub aliases refuse', () => {
+    const f = fixture();
+    const store = path.join(f.consumer, olderEngine);
+    const config = f.listed(store, 5);
+    config.repositories.push({ repo: 'ssh.github.com/Example/Shared-Consumer', defaultBranch: 'main' });
+    jsonFile(f.shared, config);
+    fs.writeFileSync(f.trace, '');
+
+    const result = f.run(['init', '--yes', '--local-only'], { CODEGRAPH_TRACE_PARSE: f.trace });
+    const output = result.stderr + result.stdout;
+    expect({
+      status: result.status,
+      invalidList: output.includes('Invalid or repeated repository'),
+      extraction: fs.readFileSync(f.trace, 'utf8'),
+    }, output).toEqual({ status: 1, invalidList: true, extraction: '' });
+  });
+
+  test('builds a base under its listed name after a GitHub fetch rewrite', () => {
+    const f = fixture();
+    const listedRepo = 'github.com/Example/Shared-Consumer';
+    const store = path.join(f.consumer, olderEngine);
+    git(f.source, 'remote', 'set-url', 'origin', `https://${listedRepo}.git`);
+    git(f.source, 'config', '--local', 'url.ssh://git@ssh.github.com:443/.insteadOf', 'https://github.com/');
+    jsonFile(f.shared, { store, repositories: [{ repo: listedRepo, defaultBranch: 'main', sourceClone: f.source }] });
+    fs.writeFileSync(f.trace, '');
+
+    const result = f.run(['base', 'build', '--repo', listedRepo], { CODEGRAPH_TRACE_PARSE: f.trace });
+    const repoDir = path.join(store, listedRepo);
+    const newest = path.join(repoDir, 'newest');
+    const manifest = fs.existsSync(newest) ? JSON.parse(fs.readFileSync(path.join(
+      repoDir, 'bases', fs.readFileSync(newest, 'utf8').trim(), 'manifest.json',
+    ), 'utf8')) : undefined;
+    expect({
+      status: result.status,
+      publishedRepo: manifest?.repo,
+      extraction: fs.readFileSync(f.trace, 'utf8').trim().split('\n').filter(Boolean),
+    }, result.stderr + result.stdout).toEqual({ status: 0, publishedRepo: listedRepo, extraction: ['main.ts'] });
+  }, 50_000);
+
   const buckets = { 'us-west1': 'fixture-west', 'us-central1': 'fixture-central' };
   const managedEnv = { CODEGRAPH_BASES_BUCKETS: 'us-west1=fixture-west,us-central1=fixture-central' };
   const sourceRow = { repo, defaultBranch: 'main', repositoryId: 12345 };
