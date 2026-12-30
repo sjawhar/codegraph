@@ -31,6 +31,7 @@ import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInne
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
+import { LRUCache } from './lru-cache';
 import { createHash } from 'node:crypto';
 
 /**
@@ -25263,7 +25264,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   DYNAMIC_IMPORT_SCANS.delete(context);
   SELECTOR_NAMES.delete(context);
   GET_STATE_FILES.delete(context);
-  DESTRUCTURED_FILES.delete(context);
+  DESTRUCTURED_FILES.clear();
   JS_FN_LOCAL_MEMO.delete(context);
   JS_CODE_BINDS.delete(context);
   JS_FILE_BRACES.delete(context);
@@ -37361,7 +37362,7 @@ function matchDestructuredStoreCall(ref: UnresolvedRef, context: ResolutionConte
 function matchDestructuredCallResult(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const source = context.readFile(ref.filePath);
   if (!source) return null;
-  const file = destructuredBindings(ref.filePath, source, context);
+  const file = destructuredBindings(source);
   if (!file) return null;
   const cut = destructuredCallOffset(file, source, ref);
   if (cut < 0) return matchDestructuredCallAbove(ref, source, context);
@@ -37407,18 +37408,26 @@ interface DestructuredFile {
 }
 
 const DESTRUCTURED_BINDING = /\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*(?:await\s+)?([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?\s*\(/g;
-/** Per context: the files matchDestructuredCallResult read last (calls arrive file by file); null for one without destructuring. */
-const DESTRUCTURED_FILES = new WeakMap<ResolutionContext, Map<string, DestructuredFile | null>>();
-const DESTRUCTURED_FILES_KEEP = 16;
+// Each reference observes the source above. The parse that follows is a pure
+// function of that text, even when the witness uses a new context.
+const DESTRUCTURED_FILES = new LRUCache<string, { file: DestructuredFile | null; weight: number }>(16, {
+  max: 32 * 1024 * 1024,
+  measure: entry => entry.weight,
+});
 
-function destructuredBindings(filePath: string, source: string, context: ResolutionContext): DestructuredFile | null {
-  let files = DESTRUCTURED_FILES.get(context);
-  if (!files) DESTRUCTURED_FILES.set(context, (files = new Map()));
-  let file = files.get(filePath);
-  if (file !== undefined) return file;
-  file = /\b(?:const|let|var)\s*\{/.test(source) ? readDestructuredBindings(source) : null;
-  if (files.size >= DESTRUCTURED_FILES_KEEP) files.delete(files.keys().next().value!);
-  files.set(filePath, file);
+function destructuredBindings(source: string): DestructuredFile | null {
+  const cached = DESTRUCTURED_FILES.get(source);
+  if (cached !== undefined) return cached.file;
+  const file = /\b(?:const|let|var)\s*\{/.test(source) ? readDestructuredBindings(source) : null;
+  let weight = 2 * source.length;
+  if (file) {
+    weight += 2 * file.code.length + 8 * (file.lineStarts.length + file.literals.length + file.literalDepths.length);
+    for (const [name, bindings] of file.byName) {
+      weight += 64 + 2 * name.length;
+      for (const { binding, key } of bindings) weight += 96 + 2 * (binding.callee.length + key.length);
+    }
+  }
+  DESTRUCTURED_FILES.set(source, { file, weight });
   return file;
 }
 
