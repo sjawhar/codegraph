@@ -125,12 +125,18 @@ const overlayOwnerName = '.shared-overlay-owner';
 const unknownOverlayOwner = 'checkout ownership is unknown because the index ownership record does not match this checkout. ' +
   'If the index path is a link, replace the link with a fresh directory inside this checkout. Then run "codegraph init --force"';
 
-function hasSharedIndexEntries(directory: string): boolean {
-  return fs.readdirSync(directory).some(name =>
-    name === overlayOwnerName || name === DIRECTORY_TOKEN_NAME ||
-    (name.startsWith(`${DIRECTORY_TOKEN_NAME}.`) && name.endsWith('.tmp')) ||
+function isDirectoryTokenEntry(name: string): boolean {
+  return name === DIRECTORY_TOKEN_NAME || (name.startsWith(`${DIRECTORY_TOKEN_NAME}.`) && name.endsWith('.tmp'));
+}
+
+function isSharedOverlayEntry(name: string): boolean {
+  return name === overlayOwnerName ||
     /^overlay-[a-f0-9]{64}\.db(?:-wal|-shm|-journal|\.refusal)?$/.test(name) ||
-    /^\.overlay-[a-zA-Z0-9]{6}$/.test(name));
+    /^\.overlay-[a-zA-Z0-9]{6}$/.test(name);
+}
+
+function hasSharedIndexEntries(directory: string): boolean {
+  return fs.readdirSync(directory).some(name => isSharedOverlayEntry(name) || isDirectoryTokenEntry(name));
 }
 
 function unsafeOverlayDirectory(directory: string, reason: string): never {
@@ -500,7 +506,11 @@ export function withUnlistedOverlay<T>(checkout: OverlayCheckout, proceed: (migr
   const directory = getCodeGraphDir(root);
   let hasEntries: boolean;
   try {
-    hasEntries = hasSharedIndexEntries(directory);
+    const entries = fs.readdirSync(directory);
+    // The retiree can publish a directory token for a still-legacy database.
+    // A token paired with the shared lock can instead be an interrupted init.
+    hasEntries = entries.some(isSharedOverlayEntry) ||
+      (entries.includes('shared-init.lock') && entries.some(isDirectoryTokenEntry));
   } catch (error) {
     if (!missing(error) && (error as NodeJS.ErrnoException).code !== 'ENOTDIR') throw error;
     hasEntries = false;
@@ -525,8 +535,7 @@ export function withUnlistedOverlay<T>(checkout: OverlayCheckout, proceed: (migr
       return proceed(false);
     }
     if (rebuildLegacy) {
-      const tokenOnly = record === undefined && !fs.readdirSync(path.dirname(overlay.filename)).some(name =>
-        /^overlay-[a-f0-9]{64}\.db(?:-wal|-shm|-journal|\.refusal)?$|^\.overlay-[a-zA-Z0-9]{6}$/.test(name));
+      const tokenOnly = record === undefined && !fs.readdirSync(path.dirname(overlay.filename)).some(isSharedOverlayEntry);
       if (tokenOnly) {
         requireLocalOverlayForRebuild(root, overlay);
         overlay.verifyUnboundToken();

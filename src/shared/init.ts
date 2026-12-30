@@ -224,15 +224,26 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
       }
     }
     cleanReadyOverlay(checkout, locked, owner.id);
+    cleanPublicationReservations(checkout, locked, owner.id, generation, explicit, previousGeneration);
+  } finally {
+    release();
+  }
+}
+
+function cleanPublicationReservations(checkout: SharedCheckout, locked: LockedOverlay, owner: string,
+  generation: string, explicit: boolean, previousGeneration: string | null = null,
+): void {
+  try {
     withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
-      releasePublicationRegistration(checkout, owner.id, generation);
+      releasePublicationRegistration(checkout, owner, generation);
       if (previousGeneration && previousGeneration !== generation) {
-        releasePublicationRegistration(checkout, owner.id, previousGeneration);
+        releasePublicationRegistration(checkout, owner, previousGeneration);
       }
       if (explicit) consumePrepareRegistration(checkout, generation);
     });
-  } finally {
-    release();
+  } catch (error) {
+    // The new publication is already visible. Retain reservations for a later cleanup.
+    console.warn(`Could not finish cleaning overlay publication reservations: ${String(error)}`);
   }
 }
 
@@ -967,10 +978,7 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
     throw error;
   }
   cleanReadyOverlay(checkout, locked, owner, status.publicationRevision ?? 0);
-  withOverlayRegistrationLock(checkout, locked.verifyDirectory, () => {
-    releasePublicationRegistration(checkout, owner, generation);
-    if (explicit) consumePrepareRegistration(checkout, generation);
-  });
+  cleanPublicationReservations(checkout, locked, owner, generation, explicit);
   return generation;
 }
 

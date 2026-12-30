@@ -121,12 +121,19 @@ const cleanup = process.env.FIXTURE_OLDER_OVERLAY_CLEANUP;
 if (cleanup) {
   const fs = require('node:fs');
   const path = require('node:path');
-  const { index, overlay, trace, fail } = JSON.parse(cleanup);
+  const { index, overlay, registration, trace, fail } = JSON.parse(cleanup);
   const directory = fs.statSync(index, { bigint: true });
+  const rename = fs.renameSync;
+  let registrationRenamed = false;
+  fs.renameSync = (from, to) => {
+    rename(from, to);
+    // Sync renames the ready registration after creating and clearing the pending marker.
+    if (to === registration) registrationRenamed = true;
+  };
   const fsync = fs.fsyncSync;
   fs.fsyncSync = fd => {
     const held = fs.fstatSync(fd, { bigint: true });
-    if (held.dev === directory.dev && held.ino === directory.ino) {
+    if (registrationRenamed && held.dev === directory.dev && held.ino === directory.ino) {
       fs.appendFileSync(trace, 'fsync\\n');
       if (fail === 'fsync') throw new Error('fixture refused the index directory fsync');
     }
@@ -1527,6 +1534,23 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.readdirSync(f.index)).toEqual([token]);
   }, 60_000);
 
+  test('keeps an unlisted checkout legacy after its retirement directory token appears', () => {
+    const f = fixture();
+    jsonFile(f.shared, f.listed(path.join(f.root, 'store'), 4, false));
+    f.success(['init', '--yes']);
+    expect(fs.statSync(path.join(f.index, 'codegraph.db')).isFile()).toBe(true);
+    const args = ['query', 'sharedConsumerFixture', '--json'];
+    const answer = f.success(args);
+    expect(answer).toContain('sharedConsumerFixture');
+    fs.writeFileSync(path.join(f.index, '.codegraph-directory-id'), '1'.repeat(32), { mode: 0o600 });
+    expect(f.success(args)).toBe(answer);
+
+    fs.writeFileSync(path.join(f.index, `overlay-${'b'.repeat(64)}.db`), '');
+    const refused = f.run(args);
+    expect(refused).toMatchObject({ status: 1, stdout: '' });
+    expect(refused.stderr).toContain('checkout ownership is unknown');
+  }, 60_000);
+
   test('migrates a local v3 overlay only through forced init on a listed checkout', () => {
     const f = fixture();
     const { overlay, owner, record, store } = legacyOverlay(f);
@@ -1594,12 +1618,13 @@ describe.runIf(process.platform === 'linux')('shared consumer CLI', () => {
     expect(fs.existsSync(next.overlay)).toBe(true);
     expect(files.map(file => fs.readFileSync(file))).toEqual(original);
 
+    const registration = readyRegistration(f.index, next.repoDir);
     const trace = path.join(f.root, 'overlay-cleanup-trace');
     const syncWithFault = (fail: 'fsync' | 'sidecar') => {
       fs.writeFileSync(trace, '');
       const synced = f.run(['sync'], {
         FIXTURE_OLDER_OVERLAY_CLEANUP: JSON.stringify({
-          index: fs.realpathSync(f.index), overlay: previous.overlay, trace, fail,
+          index: fs.realpathSync(f.index), overlay: previous.overlay, registration, trace, fail,
         }),
       });
       expect(synced.status, synced.stderr).toBe(0);
@@ -2127,6 +2152,10 @@ process.exit(0);
     const foreignBytes = fs.readFileSync(foreign);
     const emptyStage = fs.mkdtempSync(path.join(f.index, '.overlay-'));
     const abandonedStage = fs.mkdtempSync(path.join(f.index, '.overlay-'));
+    const stageOwner = JSON.stringify({
+      owner: ownerOf(f.index), directoryToken: fs.readFileSync(path.join(f.index, '.codegraph-directory-id'), 'utf8'),
+    });
+    for (const stage of [emptyStage, abandonedStage]) fs.writeFileSync(path.join(stage, 'stage-owner'), stageOwner);
     fs.copyFileSync(overlay, path.join(abandonedStage, 'previous.db'));
     const mixedStage = fs.mkdtempSync(path.join(f.index, '.overlay-'));
     fs.copyFileSync(overlay, path.join(mixedStage, 'overlay.db'));

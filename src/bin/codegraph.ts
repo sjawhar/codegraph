@@ -514,9 +514,9 @@ class GraphReply {
     // The store loads the SQLite reader. Leave it lazy for commands that need no graph.
     const { checkBaseForRelease, checkSharedReadForRelease } = await import('../shared/store');
     const check = () => {
+      this.verifyView?.();
       if (status) checkSharedReadForRelease(checkout, status);
       else checkBaseForRelease(checkout, generation);
-      this.verifyView?.();
     };
     if (!this.output.length && !this.diagnostics.length) check();
     if (this.output.length) await this.releaseTo(1, process.stdout.isTTY, this.output, check);
