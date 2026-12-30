@@ -8,7 +8,7 @@ import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY,
 import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { reportVerificationWindow, startSharedPhase } from './phases';
-import { replayOverlay, verifyReplayWitnesses } from './replay';
+import { replayOverlay, verifyReplayWitnesses, type ReplayOverlayOptions } from './replay';
 import type { PatchPublication } from './replay-patch';
 import { inputOperationKey, isInputWitness, type InputWitness } from './witnesses';
 import { git, type SharedCheckout } from './config';
@@ -550,16 +550,25 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
     const added = new Set(delta.added);
     const priorWitnesses = donor ? readReplayInputWitnesses(donor) : [];
     const inherited = priorWitnesses && [...manifest.resolutionInputs, ...priorWitnesses];
-    const fallback = inherited === undefined ? 'missing-replay-input-witnesses'
+    let fallback = inherited === undefined ? 'missing-replay-input-witnesses'
       : inherited.every(witness => replayInput(checkout.root, witness)) ? undefined : 'changed-inherited-resolver-input';
-    const result = await replayOverlay({
+    const replayOptions: ReplayOverlayOptions = {
       checkoutRoot: checkout.root, baseDbPath: base, added: delta.added, changed: delta.changed,
       deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs, reuseSourceScan: true,
       previousOverlayPath: donor ? locked.filename : undefined,
       basePredecessor: previous && !donor ? manifest.resolutionInputs : undefined,
       discovery: receipt.discovery, onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
       ...(fallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback: fallback }),
-    });
+    };
+    let result = await replayOverlay(replayOptions);
+    if (result.publication?.apply) {
+      // A live WAL plan contains provisional records and requires its apply
+      // callback. Only a complete replay database can replace this overlay.
+      result.publication.discardSnapshots();
+      fallback = 'private-swap-requires-complete-stage';
+      result = await replayOverlay({ ...replayOptions, forceExactReplay: true, sparsePublicationFallback: fallback });
+      if (result.publication?.apply) throw new Error('Exact replay did not produce a complete overlay database');
+    }
     stagedOverlay.filename = result.stageDbPath;
     stagedOverlay.paths = result.sourcePaths;
     stagedOverlay.witnesses = fallback === undefined && inherited
@@ -568,7 +577,7 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
     differences = result.effectiveDifferences ?? differences;
   }
   const initialized = prepared.replay ? null : DatabaseConnection.initialize(stagedOverlay.filename);
-  const db = initialized?.getDb() ?? createDatabase(stagedOverlay.filename).db;
+  const db = initialized?.getDb() ?? createDatabase(stagedOverlay.filename, { mustExist: true }).db;
   try {
     if (!prepared.replay) initializeMasks(db);
     attachImmutableBase(db, base);
