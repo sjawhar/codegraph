@@ -35,6 +35,8 @@ npm run dev                          # recompile TypeScript on every save
 
 ## Test your change
 
+On Linux, run `npm run build` before the tests so they can load the SQLite scorer. See the [source build requirements](README.md#contributing).
+
 ```bash
 npx vitest run __tests__/extraction.test.ts                   # one file
 npx vitest run __tests__/extraction.test.ts -t "TypeScript"   # tests matching a name

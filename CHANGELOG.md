@@ -15,6 +15,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking Changes
 
 - This fork's `codegraph query --json` leaves out each symbol's index write time (`updatedAt`) in shared and standalone checkouts, so two indexes of the same code print the same results.
+- On Linux, `npm run build` requires a C compiler to build the SQLite scorer for shared indexes.
 
 ### New Features
 

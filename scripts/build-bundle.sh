@@ -53,15 +53,13 @@ NODE_BIN="$WORK/${NODE_DIST}/bin/node"
 
 # 2. Build the app (compiled JS + copied wasm/schema assets).
 echo "[bundle] building app"
-( cd "$ROOT" && npm run build >/dev/null )
+( cd "$ROOT" && npm run build:app >/dev/null )
 
 # 3. Stage: app + production-only deps (pure JS/wasm → portable across platforms).
 STAGE="$WORK/codegraph-${TARGET}"
 mkdir -p "$STAGE/lib" "$STAGE/bin"
 cp -R "$ROOT/dist" "$STAGE/lib/dist"
-# The browser viewer rides along inside dist/viewer (built by `npm run build`
-# above). Fail here rather than shipping a bundle whose `codegraph ui` serves
-# a 404 — the copy is verified, not assumed.
+# Verify the compiled viewer in the staged release.
 node "$ROOT/scripts/check-ui-build.mjs" --root "$STAGE/lib"
 cp "$ROOT/package.json" "$ROOT/package-lock.json" "$STAGE/lib/"
 echo "[bundle] installing production dependencies"

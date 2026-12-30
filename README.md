@@ -973,6 +973,8 @@ Framework routing is validated the same way, on a canonical app per framework: E
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to build from source, test a change and prepare a pull request. The [documentation index](docs/README.md) links to the project's guides and design notes.
 
+On Linux, `npm run build` uses a C compiler (`cc` by default, or set `CC`) to build the SQLite scorer for shared indexes. This build needs `curl`, `shasum`, and `unzip` for the SQLite headers.
+
 ## License
 
 MIT
