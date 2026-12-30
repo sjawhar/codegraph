@@ -667,8 +667,8 @@ export function ambientDeclarationFileIndex(context: ResolutionContext): Ambient
 function scanDeclarationFiles(context: ResolutionContext): AmbientDeclarationFileIndex {
   const byFile = new Map<string, AmbientModule[]>();
   const bySpecifier = new Map<string, AmbientModule[]>();
-  for (const file of [...context.getAllFiles()].sort()) {
-    if (!DECLARATION_FILE.test(file)) continue;
+  const files = context.getDeclarationFiles?.() ?? context.getAllFiles().filter(isDeclarationFile);
+  for (const file of [...files].sort()) {
     if (context.fileContains && !context.fileContains(file, 'declare')) continue;
     const source = context.readFile(file);
     if (!source || !/\bdeclare\s+module\s*['"]/.test(source)) continue;

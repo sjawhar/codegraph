@@ -194,6 +194,8 @@ export interface ResolutionContext {
   getProjectRoot(): string;
   /** Get all files */
   getAllFiles(): string[];
+  /** List the indexed TypeScript declaration files for ambient module lookup. */
+  getDeclarationFiles?(): readonly string[];
   /** Share the file-only ambient scan across reference witnesses. */
   getWitnessedAmbientModuleScan?(): AmbientDeclarationFileIndex;
   /** Share the exact Python layout while witnessing only the lookups an attempt makes. */

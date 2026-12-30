@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
+import { ambientDeclarationFileIndex } from '../src/resolution/ambient-modules';
+import { observeResolutionContext } from '../src/resolution/dependency-reads';
 import { createInputReader, type InputWitness } from '../src/resolution/input-reader';
+import type { ResolutionContext } from '../src/resolution/types';
 import {
   classifyInheritedInputChanges, INPUT_OPERATION_POSTING_KIND, seekChangedReferenceDependencies,
   type LookupAddress, type UnprovedInputOperation,
@@ -10,6 +13,7 @@ import {
 import { EXTRACTION_RECEIPT } from '../src/shared/replay-extraction';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 import { inputOperationKey } from '../src/shared/witnesses';
+import { testContextReads } from './resolution-context-input';
 
 type Declaration = readonly [id: string, name: string, line: number, signature?: string];
 type FileRows = Record<string, readonly Declaration[]>;
@@ -107,6 +111,62 @@ function select({
 }
 
 const inFile = (file: string, name: string) => JSON.stringify([file, name]);
+
+test('selects declaration membership changes without treating the ambient scan as source order', () => {
+  const files: Record<string, string> = {
+    'types.d.mts': 'declare module "scoped-module" { export function method(): void; }',
+    'augmentation.d.cts': 'export {}; declare module "scoped-module" { export function more(): void; }',
+    'ordinary.ts': 'declare module "outside-the-declaration-list" { export function ignored(): void; }',
+  };
+  const { db } = createDatabase(':memory:');
+  let membership: LookupAddress[];
+  try {
+    const capture = new ResolutionDependencyCapture(db);
+    const context = observeResolutionContext({
+      ...testContextReads({ readFile: file => files[file] ?? null }),
+      getAllFiles: () => Object.keys(files),
+    } as ResolutionContext, capture);
+    capture.begin(1, 'first-reader');
+    const first = ambientDeclarationFileIndex(context);
+    capture.end(true);
+    capture.begin(2, 'cached-reader');
+    expect(ambientDeclarationFileIndex(context)).toBe(first);
+    capture.end(true);
+    capture.begin(3, 'source-order-reader');
+    expect(context.getAllFiles()).toEqual(Object.keys(files));
+    capture.end(true);
+    capture.seal();
+
+    expect(first.bySpecifier.get('scoped-module')?.map(({ file, script }) => ({ file, script }))).toEqual([
+      { file: 'augmentation.d.cts', script: false },
+      { file: 'types.d.mts', script: true },
+    ]);
+    expect(first.bySpecifier.has('outside-the-declaration-list')).toBe(false);
+    const posting = db.prepare(`SELECT kind, key FROM main.resolution_dependency_posting
+      WHERE producer = ? AND kind IN ('ambient', 'source-order', 'source') ORDER BY kind, key`);
+    const contacts = (id: number): LookupAddress[] => posting.all(id).map(({ kind, key }) => [kind, key]);
+    expect(contacts(1)).toEqual([
+      ['ambient', 'declaration-files'], ['source', 'augmentation.d.cts'], ['source', 'types.d.mts'],
+    ]);
+    expect(contacts(2)).toEqual(contacts(1));
+    expect(contacts(3)).toEqual([['source-order', '']]);
+    membership = [...contacts(1).filter(([kind]) => kind === 'ambient' || kind === 'source-order'), ...contacts(3)];
+  } finally { db.close(); }
+
+  for (const { file, existed, exists, ambient, expected } of [
+    { file: 'added.d.ts', existed: false, exists: true, ambient: true, expected: [1, 2] },
+    { file: 'types.d.mts', existed: true, exists: true, ambient: true, expected: [1] },
+    { file: 'augmentation.d.cts', existed: true, exists: false, ambient: true, expected: [1, 2] },
+    { file: 'ordinary.ts', existed: false, exists: true, ambient: false, expected: [2] },
+  ]) {
+    const selection = select({
+      before: existed ? { [file]: [] } : {}, after: { [file]: exists ? [] : null }, reads: membership,
+    });
+    expect(selection?.changedLookups.some(([kind, key]) => kind === 'ambient' && key === 'declaration-files'), file)
+      .toBe(ambient);
+    expect(selection?.producers, file).toEqual(expected);
+  }
+});
 
 test('suppresses readers of unchanged staged answers after extraction facts change', () => {
   const file = 'pkg/third.ts';

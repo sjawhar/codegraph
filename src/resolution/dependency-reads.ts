@@ -1,4 +1,5 @@
 import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
+import { isDeclarationFile } from './ambient-modules';
 import { getPythonModuleLayout } from './import-resolver';
 import { observeInputText } from './input-reader';
 import type { Node } from '../types';
@@ -11,6 +12,11 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
   const captureMemo = capture.captureMemo.bind(capture);
   const replayMemo = capture.replayMemo.bind(capture);
   const pythonLayout = () => getPythonModuleLayout(context);
+  const declarationFiles = () => {
+    const files = context.getDeclarationFiles?.() ?? context.getAllFiles().filter(isDeclarationFile);
+    capture.read('ambient', 'declaration-files');
+    return files;
+  };
   const input = observeInputText(context.input, (file, answer) => capture.read('source', file, answer === null));
   const isOutOfRepoImport = context.isOutOfRepoImport;
   const classifyImport: ResolutionContext['isOutOfRepoImport'] = isOutOfRepoImport &&
@@ -22,6 +28,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       if (property === 'captureDependencyMemo') return captureMemo;
       if (property === 'replayDependencyMemo') return replayMemo;
       if (property === 'getPythonModuleLayout') return pythonLayout;
+      if (property === 'getDeclarationFiles') return declarationFiles;
       if (property === 'observePythonLookup') return observePythonLookup;
       if (property === 'isOutOfRepoImport') return classifyImport;
       const method = property as keyof ResolutionContext;

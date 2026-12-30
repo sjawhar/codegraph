@@ -131,11 +131,11 @@ it('scans ambient declarations once while preserving each occurrence’s depende
   dependencies.flush();
 
   expect(base.prepare(`SELECT producer, kind, key, empty FROM resolution_dependency_posting
-    WHERE kind IN ('source-order', 'source') ORDER BY producer, kind`).all()).toEqual([
+    WHERE kind IN ('ambient', 'source-order', 'source') ORDER BY producer, kind`).all()).toEqual([
+    { producer: 1, kind: 'ambient', key: 'declaration-files', empty: 0 },
     { producer: 1, kind: 'source', key: declaration, empty: 0 },
-    { producer: 1, kind: 'source-order', key: '', empty: 0 },
+    { producer: 2, kind: 'ambient', key: 'declaration-files', empty: 0 },
     { producer: 2, kind: 'source', key: declaration, empty: 0 },
-    { producer: 2, kind: 'source-order', key: '', empty: 0 },
   ]);
   expect(base.prepare('SELECT count(*) AS n FROM reference_witness').get()?.n).toBe(0);
   expect(scans).toBe(1);
@@ -216,11 +216,13 @@ it.each(['exact', 'class-expression'] as const)(
       seedReplay(sql, sources, new Set([unrelated]), new Set(), work, new ReplayGroupAdmission(work));
       const selection = seekChangedReferenceDependencies(sql, [unrelated], false);
       expect(selection).toMatchObject({ existingFiles: true, changedOccurrences: 0, producers: [] });
-      expect(sql.prepare(`SELECT producer, kind, key, empty FROM base.resolution_dependency_posting
-        WHERE (kind = 'source' AND key = 'types.d.ts') OR kind = 'source-order' ORDER BY producer, kind`).all())
+      expect(sql.prepare(`SELECT producer, kind, key, CASE WHEN kind = 'source' THEN empty END AS empty
+        FROM base.resolution_dependency_posting
+        WHERE (kind = 'source' AND key = 'types.d.ts') OR (kind = 'ambient' AND key = 'declaration-files')
+          OR kind = 'source-order' ORDER BY producer, kind`).all())
         .toEqual(sql.prepare(`SELECT id AS producer, 'source' AS kind, 'types.d.ts' AS key, 0 AS empty
           FROM base.raw_unresolved_refs WHERE reference_kind = 'calls' AND reference_name = 'ping'
-          UNION ALL SELECT id, 'source-order', '', 0
+          UNION ALL SELECT id, 'ambient', 'declaration-files', NULL
           FROM base.raw_unresolved_refs WHERE reference_kind = 'calls' AND reference_name = 'ping' ORDER BY producer, kind`).all());
     } finally { selectionDb.close(); }
   },
