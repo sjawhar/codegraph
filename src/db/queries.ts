@@ -642,6 +642,7 @@ export class QueryBuilder {
     getUnresolvedPrerequisitesAfter?: SqliteStatement;
     getUnresolvedDependentsAfter?: SqliteStatement;
     deleteRefsByRowIdsFull?: SqliteStatement;
+    hasIndexedFiles?: SqliteStatement;
     getAllFilePaths?: SqliteStatement;
     getAllNodeNames?: SqliteStatement;
     getCppIncludeNodes?: SqliteStatement;
@@ -5254,6 +5255,11 @@ export class QueryBuilder {
       language: row.language as Language,
       rowId: row.id,
     }));
+  }
+
+  hasIndexedFiles(): boolean {
+    this.stmts.hasIndexedFiles ??= this.db.prepare('SELECT 1 FROM files LIMIT 1');
+    return this.stmts.hasIndexedFiles.get() !== undefined;
   }
 
   /**

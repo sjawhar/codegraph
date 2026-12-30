@@ -6,6 +6,7 @@ import type { OverlayReferenceSeekWork } from './overlay-reference-dependencies'
 import type { AffectedExecutionWork } from './replay-affected-references';
 import type { TransitiveExecutionWork } from './replay-transitive-references';
 import type { DependencySelection } from './replay-dependency-selection';
+import type { CFnPtrReplayWork } from './scoped-c-fnptr-synthesis';
 
 export const EXTRACTION_CONTEXT = 'raw_extraction_context';
 export const PREREQUISITE_REFERENCES = "'imports', 'extends', 'implements'";
@@ -39,6 +40,7 @@ export interface ReplayWork {
   transitiveExecution?: TransitiveExecutionWork | { result: 'fallback'; reason: string };
   dependencyExecution?: DependencyExecutionWork;
   dependencySelection?: DependencySelection;
+  cFnPtr?: CFnPtrReplayWork;
   rawEdgeGroupsAdmitted: number;
   rawReferencePopulation: number;
   rawReferencesVisited: number;

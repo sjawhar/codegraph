@@ -41,6 +41,8 @@ export interface ReplayReferenceFeed {
   postExtractStart?: number;
   read(after: number, limit: number, prerequisites: boolean): UnresolvedReference[];
   hasNodeName?(name: string): boolean;
+  /** Membership by JavaScript-lowercased name. Undefined delegates to the resolver's full lookup. */
+  hasFoldedNodeName?(name: string): boolean | undefined;
   readWindow?(after: number, limit: number, prerequisites: boolean): ReplayReferenceWindow;
   admit?(group: ReplayReferenceGroup): void;
   phaseBarrier?: {

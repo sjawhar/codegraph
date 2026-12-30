@@ -347,7 +347,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
               const cFnPtr = await planScopedCFnPtrSynthesis({
                 ...provider, cFnPtrActive: inputs.nextLanguages.has('c') || inputs.nextLanguages.has('cpp'),
                 changedFilesFromBase: [...options.added, ...options.changed, ...options.deleted],
+                changedSourcePaths: changed,
               });
+              work.cFnPtr = cFnPtr.work;
               const writers = [tier, registry, overrides, goFuncField, jsx, constAlias, fieldChannel, vuex, render, cFnPtr];
               const settledPasses = new Set([...writers.flatMap(writer => writer.settledPasses), ...admission.settledPasses]);
               if (jsxActive && hasJsFamily(inputs.previousLanguages) && provider.activePasses.has(REACT_ROUTER_LINK_PASS) &&
@@ -473,7 +475,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       } : {}),
       ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
-    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length);
+    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
+      scan.paths.filter(file => file.endsWith('.py')));
     const owners = new Map(bundle?.edgeOwners);
     const settledEdges = new Set(bundle?.settledEdges);
     const derivedFlowEdges = flowWrites && new Set<number>();

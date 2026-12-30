@@ -661,6 +661,7 @@ export class ReferenceResolver {
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private replayNodeName?: (name: string) => boolean;
+  private replayFoldedNodeName?: ReplayReferenceFeed['hasFoldedNodeName'];
   private cachesWarmed = false;
   // tsconfig/jsconfig path-alias map. `undefined` = not yet computed,
   // `null` = computed and absent. Treated as immutable for the
@@ -1061,6 +1062,7 @@ export class ReferenceResolver {
     this.knownLowerNames = null;
     this.knownFiles = null;
     this.replayNodeName = undefined;
+    this.replayFoldedNodeName = undefined;
     this.goModules = null;
     this.goPackageDirs.clear();
     this.cachesWarmed = false;
@@ -1234,12 +1236,14 @@ export class ReferenceResolver {
       // `node_modules`, topcoder's `config` package on its `config/` folder.
       isOutOfRepoImport: (source, fromFile, language, observed) => {
         const view = observed ?? this.context;
+        // Direct resolver calls use the active view for the nested reads too.
+        const observedReads = observed ?? (view.observeDependency ? view : undefined);
         if (!isExternalImport(source, language, view, { aliasPrefixes: false, fromFile })) return false;
         const resolved = resolveImportPath(source, fromFile, language, view);
-        if (resolved !== null && (observed?.isIndexedFile?.(resolved) ?? this.isIndexedFile(resolved))) return false;
-        if (this.isDeclaredOutsidePackage(source, fromFile, observed)) return true;
+        if (resolved !== null && (observedReads?.isIndexedFile?.(resolved) ?? this.isIndexedFile(resolved))) return false;
+        if (this.isDeclaredOutsidePackage(source, fromFile, observedReads)) return true;
         if (!ESM_IMPORT_LANGUAGES.has(language)) return false;
-        return this.isInstalledPackage(source, fromFile, observed);
+        return this.isInstalledPackage(source, fromFile, observedReads);
       },
       resolveModuleFile: (source, fromFile, language) =>
         resolveImportPath(source, fromFile, language, this.context),
@@ -1677,17 +1681,16 @@ export class ReferenceResolver {
 
   /** `hasAnyPossibleMatch` for a language whose names ignore case: the name, or any `.`/`::`/`->` part of it. */
   private hasAnyPossibleMatchIgnoringCase(name: string): boolean {
-    if (!this.knownNames) {
-      if (!this.replayNodeName) return true;
-      this.knownNames = new Set(this.queries.getAllNodeNames());
-    }
-    if (!this.knownLowerNames || this.knownLowerNames.size === 0) {
-      this.knownLowerNames = new Set();
-      for (const known of this.knownNames) this.knownLowerNames.add(known.toLowerCase());
-    }
+    if (!this.knownNames && !this.replayNodeName) return true;
     const lower = name.toLowerCase();
     const known = (part: string) => {
-      const present = this.knownLowerNames!.has(part);
+      let present = this.knownLowerNames?.has(part) ?? this.replayFoldedNodeName?.(part);
+      if (present === undefined) {
+        this.knownNames ??= new Set(this.queries.getAllNodeNames());
+        this.knownLowerNames = new Set();
+        for (const name of this.knownNames) this.knownLowerNames.add(name.toLowerCase());
+        present = this.knownLowerNames.has(part);
+      }
       this.activeDependencyCapture?.read('folded-name', part, !present);
       return present;
     };
@@ -3621,6 +3624,7 @@ export class ReferenceResolver {
     let tLp = 0;
 
     this.replayNodeName = referenceFeed?.hasNodeName;
+    this.replayFoldedNodeName = referenceFeed?.hasFoldedNodeName;
     await this.warmCachesYielding(maybeYield);
 
     const total = referenceFeed?.total ?? this.queries.getUnresolvedReferencesCount();
@@ -4272,8 +4276,17 @@ export class ReferenceResolver {
    * the file cache, so a sync after an edit sees the edit. Empty for a
    * project with no Python.
    */
-  getPythonRootFingerprint(): string {
-    return pythonRootFingerprint(this.diskContext());
+  getPythonRootFingerprint(discoveredPythonFiles?: readonly string[]): string {
+    const context = this.diskContext();
+    if (discoveredPythonFiles) {
+      // Disjoint claims on the same root keep the first reach. Match SQLite's BINARY path order.
+      context.getAllFiles = () => discoveredPythonFiles
+        .filter(file => this.isIndexedFile(file))
+        .map(file => ({ file, bytes: Buffer.from(file, 'utf8') }))
+        .sort((a, b) => a.bytes.compare(b.bytes))
+        .map(({ file }) => file);
+    }
+    return pythonRootFingerprint(context);
   }
 
   /**

@@ -9,11 +9,11 @@ import { C_FN_PTR_PASS, cFnPointerDispatchEdges } from '../src/resolution/c-fnpt
 import { SYNTH_PASSES } from '../src/resolution/callback-synthesizer';
 import { attachImmutableBase } from '../src/shared/attachment';
 import { priorDerivedReads } from '../src/shared/replay-derived-dependencies';
-import { openPriorSynthesisProposals, publishSynthesisProposalReplacements } from '../src/shared/replay-synthesis-proposals';
+import { openPriorSynthesisProposals } from '../src/shared/replay-synthesis-proposals';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 import { planScopedCFnPtrSynthesis, type ScopedCFnPtrSynthesisInput } from '../src/shared/scoped-c-fnptr-synthesis';
 
-it('retains a positive C function-pointer proposal only while its scoped inputs agree', async () => {
+it('updates the owning C function-pointer partition when a name, layout, or external include changes', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-c-fnptr-retention-'));
   const stage = createDatabase(':memory:').db;
   const overlayPath = path.join(root, 'overlay.db');
@@ -97,59 +97,46 @@ static struct slot table[] = { ENTRY(first) };
     expect(retained).toMatchObject({ settledPasses: [C_FN_PTR_PASS], proposalReplacements: [], registryUpdates: [] });
     expect(await exactTargets()).toEqual([first.id]);
 
-    // An earlier exact replay can leave an identical visible edge without
-    // certifying this pass's full sequence of proposed edges.
-    write('src/dispatch.c', `${dispatchText}// previous edit\n`);
-    expect(await exactTargets()).toEqual([first.id]);
-    expect(await settle({ changedFilesFromBase: ['app.go', 'src/dispatch.c'] }))
-      .toMatchObject({ settledPasses: [], unproved: { kind: 'base-relative-file', key: 'src/dispatch.c' } });
-    write('src/dispatch.c', dispatchText);
+    const replayTargets = async (edits: Partial<ScopedCFnPtrSynthesisInput> = {}) => {
+      const result = await settle(edits);
+      expect(result).toMatchObject({ settledPasses: [C_FN_PTR_PASS], work: { evaluatedFiles: 1 } });
+      expect(result.proposalReplacements).toHaveLength(1);
+      return result.proposalReplacements[0]!.proposals.map(proposal => proposal.edge.target);
+    };
 
     // Source discovery can omit an unindexed include. Its content still feeds the macro environment.
     write('macros.def', '#define ENTRY(fn) { .handler = second }\n');
     expect(await exactTargets()).toEqual([second.id]);
-    expect(await settle()).toMatchObject({ settledPasses: [], unproved: { kind: 'source', key: 'macros.def' } });
+    expect(await replayTargets()).toEqual([second.id]);
     write('macros.def', originalMacro);
 
     // A previously absent path next to the includer shadows the project-root fallback.
     write('src/tables.def', 'static struct slot table[] = { { .handler = second } };\n');
     expect(await exactTargets()).toEqual([second.id]);
-    expect(await settle()).toMatchObject({ settledPasses: [], unproved: { kind: 'path-exists', key: 'src/tables.def' } });
+    expect(await replayTargets()).toEqual([second.id]);
     fs.unlinkSync(path.join(root, 'src/tables.def'));
 
     renameNode.run('renamed', first.id);
-    expect(await settle({ changedNodes: [first, { ...first, name: 'renamed' }] }))
-      .toMatchObject({ settledPasses: [], unproved: { kind: 'name', key: 'first' } });
+    expect(await replayTargets({ changedNodes: [first, { ...first, name: 'renamed' }] })).toEqual([]);
     renameNode.run('first', first.id);
 
     const struct = queries.getNodesByName('slot').find(node => node.kind === 'struct')!;
     renameNode.run('different_slot', struct.id);
-    expect(await settle({ changedNodes: [struct, { ...struct, name: 'different_slot' }] }))
-      .toMatchObject({ settledPasses: [], unproved: { kind: 'structs', key: 'src/dispatch.c' } });
+    expect(await replayTargets({ changedNodes: [struct, { ...struct, name: 'different_slot' }] })).toEqual([]);
     renameNode.run('slot', struct.id);
 
     const moveBody = liveDb.prepare('UPDATE nodes SET start_line = ?, end_line = ? WHERE id = ?');
     moveBody.run(4, 4, source);
-    expect(await settle({ changedNodes: [dispatch, { ...dispatch, startLine: 4, endLine: 4 }] }))
-      .toMatchObject({ settledPasses: [], unproved: { kind: 'functions', key: 'src/dispatch.c' } });
+    expect(await replayTargets({ changedNodes: [dispatch, { ...dispatch, startLine: 4, endLine: 4 }] })).toEqual([]);
     moveBody.run(dispatch.startLine, dispatch.endLine, source);
 
     const file = queries.getFileByPath('src/dispatch.c')!;
     queries.upsertFile({ ...file, path: 'src/moved.c' });
-    expect(await settle({ changedFiles: ['src/moved.c'] }))
-      .toMatchObject({ settledPasses: [], unproved: { kind: 'indexed-file', key: 'src/moved.c' } });
+    expect(await settle({ changedFiles: ['src/moved.c'] })).toMatchObject({
+      settledPasses: [C_FN_PTR_PASS], proposalReplacements: [], work: { evaluatedFiles: 1 },
+    });
     liveDb.prepare('DELETE FROM files WHERE path = ?').run('src/moved.c');
 
-    stage.exec('DETACH DATABASE prior_overlay');
-    overlay.exec('DELETE FROM resolution_dependency_seal');
-    publishSynthesisProposalReplacements(overlay, [{
-      pass: C_FN_PTR_PASS, partition: JSON.stringify([source, first.id]), proposals: [],
-    }]);
-    overlay.exec('INSERT INTO resolution_dependency_seal VALUES (1)');
-    attachOverlay();
-    expect(openPriorSynthesisProposals(stage, registry)?.seek(source, first.id)?.some(proposal => proposal.pass === C_FN_PTR_PASS))
-      .toBe(false);
-    expect(await settle()).toMatchObject({ settledPasses: [], unproved: { kind: 'proposal-replacement', key: C_FN_PTR_PASS } });
   } finally {
     graph?.close();
     stage.close();

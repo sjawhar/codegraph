@@ -56,6 +56,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'rememberNode':
       case 'resolveImport':
       case 'resolveModuleFile':
+      case 'isOutOfRepoImport':
       case 'noteModuleConfigFile': break;
       case 'getNodesByName': capture.read('name', first, empty); break;
       case 'isAbsentName': capture.read('name', first, answer === true); break;

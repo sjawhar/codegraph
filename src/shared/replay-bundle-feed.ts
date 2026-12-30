@@ -1,5 +1,5 @@
 import { referenceNameTail } from '../db/reference-tail';
-import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { Edge } from '../types';
 import type { RawReference } from './replay-reference-bundles';
 import { requirePatch } from './replay-patch-storage';
@@ -61,6 +61,8 @@ export function bundleReferenceFeed(
   let active: { phase: ReferencePhase; window: Batch } | undefined;
   let linked = false;
   const named = db.prepare('SELECT 1 FROM temp.nodes WHERE name = ? LIMIT 1');
+  let folded: SqliteStatement | undefined;
+  let foldedPrefix: SqliteStatement | undefined;
   const insertFailure = db.prepare(`INSERT INTO main.unresolved_refs (id, ${REFERENCE_FIELDS}, status, name_tail)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const fields = REFERENCE_FIELDS.split(', ');
@@ -92,6 +94,35 @@ export function bundleReferenceFeed(
     readWindow,
     read: (after, limit, prerequisites) => readWindow(after, limit, prerequisites).rows,
     hasNodeName: name => named.get(name) !== undefined,
+    hasFoldedNodeName(name) {
+      // The staged view pushes lower(name) into each arm's index and applies the masks.
+      const exact = folded ??= db.prepare('SELECT name FROM temp.nodes WHERE lower(name) = ? LIMIT 1');
+      if (exact.get(name)?.name.toLowerCase() === name) return true;
+      if (/[^\x00-\x7f]/.test(name)) return undefined;
+      // The Kelvin sign is the one non-ASCII character that lowercases to ASCII.
+      // Visit a possible spelling only while the view holds a matching prefix.
+      const parts = name.split('k');
+      if (parts.length === 1) return false;
+      const pending = [{ prefix: parts[0]!, index: 1 }];
+      while (pending.length) {
+        const { prefix, index } = pending.pop()!;
+        for (const letter of ['k', '\u212a']) {
+          const key = prefix + letter + parts[index]!;
+          if (index === parts.length - 1) {
+            if (key !== name && exact.get(key) !== undefined) return true;
+          } else {
+            const seek = foldedPrefix ??= db.prepare(
+              'SELECT 1 FROM temp.nodes WHERE lower(name) >= ? AND lower(name) < ? LIMIT 1',
+            );
+            // These prefixes use ASCII and U+212A. Incrementing the last
+            // character gives the exclusive bound in SQLite's binary order.
+            const end = key.slice(0, -1) + String.fromCharCode(key.charCodeAt(key.length - 1) + 1);
+            if (seek.get(key, end) !== undefined) pending.push({ prefix: key, index: index + 1 });
+          }
+        }
+      }
+      return false;
+    },
     phaseBarrier: {
       beforeLink(phase, edges) {
         requirePatch(active?.phase === phase, 'invalid-bundle-reference-barrier');
