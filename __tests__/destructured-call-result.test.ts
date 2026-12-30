@@ -52,6 +52,7 @@ export function go() {
 }
 `,
   };
+  files['src/pages/other.ts'] = files['src/pages/index.ts'];
   for (const [rel, content] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
     fs.writeFileSync(path.join(root, rel), content);
@@ -75,18 +76,23 @@ describe('names destructured from a call', () => {
     expect(targets).toContain('src/hooks/useAuth.ts:login');
   });
 
-  it.each([0, 3_000_000])('reads destructured bindings once across witnessed calls with %i trailing line feeds', (padding) => {
-    const filePath = 'src/pages/index.ts';
+  it.each([
+    { fileCount: 1, padding: 0 },
+    { fileCount: 1, padding: 3_000_000 },
+    { fileCount: 2, padding: 3_000_000 },
+  ])('reads destructured bindings once per file across witnessed calls ($fileCount files, $padding trailing line feeds)', ({ fileCount, padding }) => {
+    const filePaths = ['src/pages/index.ts', 'src/pages/other.ts'].slice(0, fileCount);
     const name = 'getDefaultActivityRoute';
-    const caller = cg.getNodesInFile(filePath).find(node => node.name === 'go')!;
     const target = cg.getNodesInFile('src/composables/use-default-activity.ts').find(node => node.name === name)!;
-    const filename = path.join(root, filePath);
-    const source = fs.readFileSync(filename, 'utf8');
-    const calls = source.split('\n').flatMap((line, offset) => {
-      const column = line.indexOf(`${name}(`);
-      return column < 0 ? [] : [{ line: offset + 1, column }];
+    const files = filePaths.map(filePath => {
+      const filename = path.join(root, filePath);
+      return {
+        filePath, filename, source: fs.readFileSync(filename, 'utf8'),
+        caller: cg.getNodesInFile(filePath).find(node => node.name === 'go')!,
+      };
     });
-    expect(calls).toHaveLength(2);
+    const calls = [{ line: 8, column: 2 }, { line: 9, column: 9 }].flatMap(position =>
+      files.map(({ filePath, caller }) => ({ ...position, filePath, fromNodeId: caller.id })));
 
     const { db } = createDatabase(':memory:');
     const resolver = new ReferenceResolver(root, cg.queries);
@@ -101,12 +107,16 @@ describe('names destructured from a call', () => {
       return matchAll.call(this, pattern);
     });
     try {
-      if (padding) fs.writeFileSync(filename, source + '\n'.repeat(padding));
+      if (padding) {
+        for (const [index, { filename, source }] of files.entries()) {
+          fs.writeFileSync(filename, source + '\n'.repeat(padding + index));
+        }
+      }
       for (const [index, call] of calls.entries()) {
         const ref: UnresolvedRef = {
-          ...call, fromNodeId: caller.id, referenceName: name, referenceKind: 'calls', filePath, language: 'typescript',
+          ...call, referenceName: name, referenceKind: 'calls', language: 'typescript',
         };
-        dependencies.begin(index + 1, caller.id);
+        dependencies.begin(index + 1, call.fromNodeId);
         const outcome = witnesses.capture(ref, undefined, observed, () => undefined, view => ({
           result: resolver.resolveOne(ref, view),
         }));
@@ -114,12 +124,14 @@ describe('names destructured from a call', () => {
         dependencies.end(true);
       }
       dependencies.flush();
-      expect(db.prepare("SELECT producer, empty FROM resolution_dependency_posting WHERE kind = 'source' AND key = ? ORDER BY producer")
-        .all(filePath)).toEqual([{ producer: 1, empty: 0 }, { producer: 2, empty: 0 }]);
-      expect(scans).toBe(1);
+      expect(db.prepare("SELECT producer, key, empty FROM resolution_dependency_posting WHERE kind = 'source' AND key IN (?, ?) ORDER BY producer")
+        .all('src/pages/index.ts', 'src/pages/other.ts')).toEqual(calls.map(({ filePath }, index) => ({
+        producer: index + 1, key: filePath, empty: 0,
+      })));
+      expect(scans).toBe(fileCount);
     } finally {
       scan.mockRestore();
-      if (padding) fs.writeFileSync(filename, source);
+      if (padding) for (const { filename, source } of files) fs.writeFileSync(filename, source);
       db.close();
     }
   });

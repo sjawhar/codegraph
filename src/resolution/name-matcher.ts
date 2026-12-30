@@ -31,7 +31,7 @@ import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInne
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
-import { LRUCache } from './lru-cache';
+import { inputReaderIdentity } from './input-reader';
 import { createHash } from 'node:crypto';
 
 /**
@@ -25264,8 +25264,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   DYNAMIC_IMPORT_SCANS.delete(context);
   SELECTOR_NAMES.delete(context);
   GET_STATE_FILES.delete(context);
-  DESTRUCTURED_FILES.clear();
-  OVERSIZED_DESTRUCTURED_FILE.delete(context.input);
+  DESTRUCTURED_FILES.delete(inputReaderIdentity(context.input));
   JS_FN_LOCAL_MEMO.delete(context);
   JS_CODE_BINDS.delete(context);
   JS_FILE_BRACES.delete(context);
@@ -37363,7 +37362,7 @@ function matchDestructuredStoreCall(ref: UnresolvedRef, context: ResolutionConte
 function matchDestructuredCallResult(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const source = context.readFile(ref.filePath);
   if (!source) return null;
-  const file = destructuredBindings(source, context);
+  const file = destructuredBindings(ref.filePath, source, context);
   if (!file) return null;
   const cut = destructuredCallOffset(file, source, ref);
   if (cut < 0) return matchDestructuredCallAbove(ref, source, context);
@@ -37409,37 +37408,20 @@ interface DestructuredFile {
 }
 
 const DESTRUCTURED_BINDING = /\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*(?:await\s+)?([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?\s*\(/g;
-const DESTRUCTURED_FILE_CACHE_BYTES = 32 * 1024 * 1024;
-// Each reference observes the source above. The parse that follows is a pure
-// function of that text, even when the witness uses a new context.
-const DESTRUCTURED_FILES = new LRUCache<string, { file: DestructuredFile | null; weight: number }>(16, {
-  max: DESTRUCTURED_FILE_CACHE_BYTES,
-  measure: entry => entry.weight,
-});
-// A dense line index can exceed the shared budget even for an accepted source.
-// Keep one such parse per reader so consecutive calls can still reuse it.
-const OVERSIZED_DESTRUCTURED_FILE = new WeakMap<ResolutionContext['input'], { source: string; file: DestructuredFile }>();
+// Keep the last 16 files per reader, shared across occurrence-specific views.
+// Each reference reads through its own view before checking the exact text.
+const DESTRUCTURED_FILES = new WeakMap<object, Map<string, { source: string; file: DestructuredFile | null }>>();
+const DESTRUCTURED_FILES_KEEP = 16;
 
-function destructuredBindings(source: string, context: ResolutionContext): DestructuredFile | null {
-  const cached = DESTRUCTURED_FILES.get(source);
-  if (cached !== undefined) return cached.file;
-  const reader = context.input;
-  const oversized = OVERSIZED_DESTRUCTURED_FILE.get(reader);
-  if (oversized?.source === source) return oversized.file;
+function destructuredBindings(filePath: string, source: string, context: ResolutionContext): DestructuredFile | null {
+  const reader = inputReaderIdentity(context.input);
+  let files = DESTRUCTURED_FILES.get(reader);
+  if (!files) DESTRUCTURED_FILES.set(reader, (files = new Map()));
+  const cached = files.get(filePath);
+  if (cached?.source === source) return cached.file;
   const file = /\b(?:const|let|var)\s*\{/.test(source) ? readDestructuredBindings(source) : null;
-  let weight = 2 * source.length;
-  if (file) {
-    weight += 2 * file.code.length + 8 * (file.lineStarts.length + file.literals.length + file.literalDepths.length);
-    for (const [name, bindings] of file.byName) {
-      weight += 64 + 2 * name.length;
-      for (const { binding, key } of bindings) weight += 96 + 2 * (binding.callee.length + key.length);
-    }
-  }
-  if (file && weight > DESTRUCTURED_FILE_CACHE_BYTES) {
-    OVERSIZED_DESTRUCTURED_FILE.set(reader, { source, file });
-  } else {
-    DESTRUCTURED_FILES.set(source, { file, weight });
-  }
+  if (!cached && files.size >= DESTRUCTURED_FILES_KEEP) files.delete(files.keys().next().value!);
+  files.set(filePath, { source, file });
   return file;
 }
 
