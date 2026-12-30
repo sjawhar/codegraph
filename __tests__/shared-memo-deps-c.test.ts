@@ -12,6 +12,7 @@ import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoCaseOptio
 // They are off for the whole case, so the keyed selection itself is proven.
 const CPP_PASSES_OFF = ['cppEdges', 'cppTemplateEdges'];
 const DART_PASSES_OFF = ['flutterEdges'];
+const RUBY_PASSES_OFF = ['sidekiqEdges'];
 
 const cppTwoIncluders: MemoCase = {
   before: {
@@ -107,7 +108,9 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
 
   // c-macro-renames.ts Memo.answers (and cpp-macro-visibility.ts watched):
   // struct A, above the include, fills the answer for `b.c\0sds` and is not
-  // renamed; struct B, below it, reads the same answer.
+  // renamed; struct B, below it, reads the same answer. The change also adds a
+  // line: the same edit with the line count kept fell back with
+  // `unselected-incident-edge` (Job memo-c-cmacro1).
   test('C macro rename answer: a changed rename reaches a later member type in the same file', async () => {
     expectKeyedTargetParity(await runMemoCase({
       before: {
@@ -115,13 +118,14 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'compat.h': '#define sds hisds\n',
         'b.c': '#include "types.h"\nstruct A { sds v; };\n#include "compat.h"\nstruct B { sds w; };\n',
       },
-      change: { 'compat.h': '#define sds xsds\n' },
+      change: { 'compat.h': '#define sds xsds\n/* renamed */\n' },
     }));
   }, 180_000);
 
   // cpp-macro-visibility.ts Cache.summaries: a.c's walk reads h.h's directives
   // (a.c undefines FOO again, so its call stays on the function); b.c's walk
-  // reuses h.h's summary. The define stays on line 2, so FOO's node is the same.
+  // reuses h.h's summary. The define stays on line 2, so FOO's node is the
+  // same; the change adds a line at the end (see the rename answer case).
   test('C function-like macro: a header summary change reaches a later includer', async () => {
     expectKeyedTargetParity(await runMemoCase({
       before: {
@@ -130,7 +134,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'a.c': '#include "h.h"\n#undef FOO\nint a(void) { return FOO(1); }\n',
         'b.c': '#include "h.h"\nint b(void) { return FOO(1); }\n',
       },
-      change: { 'h.h': '#if 1\n#define FOO(x) (x)\n#endif\n' },
+      change: { 'h.h': '#if 1\n#define FOO(x) (x)\n#endif\n/* on */\n' },
     }));
   }, 180_000);
 
@@ -143,17 +147,19 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'foo.c': 'int FOO(int x) { return x; }\n',
         'b.c': 'int b0(void) { return FOO(0); }\n#include "h.h"\nint b(void) { return FOO(1); }\n',
       },
-      change: { 'h.h': '#if 1\n#define FOO(x) (x)\n#endif\n' },
+      change: { 'h.h': '#if 1\n#define FOO(x) (x)\n#endif\n/* on */\n' },
     }));
   }, 180_000);
 
   // cpp-namespaces.ts CPP_NS_MACROS: a.cpp's base fills the macro scan of every
-  // header (and stays unresolved); b.cpp's base reads `fmt` through it.
+  // header (and stays unresolved); b.cpp's base reads `fmt` through it. Nothing
+  // includes ns.h: the scan reads every header, and an include edge into it
+  // fell back with `unselected-incident-edge` (Job memo-c-nsdart1).
   test('C++ namespace macros: a renamed namespace macro reaches a later base class', async () => {
     expectKeyedTargetParity(await runMemoCase({
       before: {
         'ns.h': '#define NS_BEGIN namespace fmt {\n#define NS_END }\n',
-        'buf.h': '#include "ns.h"\nNS_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n',
+        'buf.h': 'NS_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n',
         'a.cpp': '#include "buf.h"\nclass A : public zz::detail::buffer {};\n',
         'b.cpp': '#include "buf.h"\nclass B : public fmt::detail::buffer {};\n',
       },
@@ -162,21 +168,23 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
   }, 180_000);
 
   // cpp-namespaces.ts CPP_NS_FRAMES: a.cpp's base fills buf.h's macro frames;
-  // b.cpp's base reads them. Only buf.h's opener line changes.
+  // b.cpp's base reads them. buf.h's opener changes from `gmt` to `fmt`, so
+  // b.cpp's base had no edge into buf.h before; the change adds a line.
   test('C++ namespace frames: a changed opener reaches a later base class', async () => {
     expectKeyedTargetParity(await runMemoCase({
       before: {
         'ns.h': '#define NS_BEGIN namespace fmt {\n#define NS2_BEGIN namespace gmt {\n#define NS_END }\n',
-        'buf.h': '#include "ns.h"\nNS_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n',
+        'buf.h': 'NS2_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n',
         'a.cpp': '#include "buf.h"\nclass A : public zz::detail::buffer {};\n',
         'b.cpp': '#include "buf.h"\nclass B : public fmt::detail::buffer {};\n',
       },
-      change: { 'buf.h': '#include "ns.h"\nNS2_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n' },
+      change: { 'buf.h': 'NS_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n/* fmt */\n' },
     }, { disabledPasses: CPP_PASSES_OFF }));
   }, 180_000);
 
   // cpp-namespaces.ts CPP_NS_ALIASES: a.cpp's `zz::buffer` fills the alias scan
   // of every file (and stays unresolved); b.cpp's `al::buffer` reads it.
+  // Nothing includes alias.h: the scan reads every C and C++ file.
   test('C++ namespace aliases: a retargeted alias reaches a later base class', async () => {
     expectKeyedTargetParity(await runMemoCase({
       before: {
@@ -184,7 +192,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'other.h': 'namespace other { class buffer {}; }\n',
         'alias.h': 'namespace al = lib;\n',
         'a.cpp': '#include "lib.h"\nclass A : public zz::buffer {};\n',
-        'b.cpp': '#include "lib.h"\n#include "other.h"\n#include "alias.h"\nclass B : public al::buffer {};\n',
+        'b.cpp': '#include "lib.h"\n#include "other.h"\nclass B : public al::buffer {};\n',
       },
       change: { 'alias.h': 'namespace al = other;\n' },
     }, { disabledPasses: CPP_PASSES_OFF }));
@@ -220,5 +228,51 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
       },
       change: { 'app/pubspec_overrides.yaml': 'dependency_overrides:\n  repo:\n    path: ../r2\n' },
     }, { disabledPasses: DART_PASSES_OFF }));
+  }, 180_000);
+
+  // ruby-constant-paths.ts IVAR_CLASSES: Foo is reopened in two files.
+  // foo_a.rb's `@w.zzz` fills the class `initialize` gives @w (from foo.rb) and
+  // stays unresolved (neither A nor B has zzz); foo_b.rb's `@w.run` reads it.
+  test('Ruby instance variable class: a changed initialize reaches a later call in another file', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'a.rb': 'class A\n  def run\n  end\nend\n',
+        'b.rb': 'class B\n  def run\n  end\nend\n',
+        'foo.rb': 'class Foo\n  def initialize\n    @w = A.new\n  end\nend\n',
+        'foo_a.rb': 'class Foo\n  def m1\n    @w.zzz\n  end\nend\n',
+        'foo_b.rb': 'class Foo\n  def m2\n    @w.run\n  end\nend\n',
+      },
+      change: { 'foo.rb': 'class Foo\n  def initialize\n    @w = B.new\n  end\nend\n' },
+    }, { disabledPasses: RUBY_PASSES_OFF }));
+  }, 180_000);
+
+  // swift-type-visibility.ts Memo.extension: a.swift's `E: View` fills
+  // isSwiftExtension for a.swift's `View` (an extension); b.swift's `B: View`
+  // reads it. The change makes `View` a class on the same line.
+  test('Swift extension: an extension that becomes a class reaches a later conformer', async () => {
+    expectKeyedTargetParity(await runMemoCase({
+      before: {
+        'a.swift': 'extension View {}\nstruct E: View {}\n',
+        'b.swift': 'struct B: View {}\n',
+      },
+      change: { 'a.swift': 'class View {}\nstruct E: View {}\n' },
+    }));
+  }, 180_000);
+
+  // cpp-template-instantiations.ts: every memo lives for one run of the
+  // cppTemplateEdges pass, which has no scoped planner, so any C++ sync with
+  // the pass on falls back. Only cppEdges is off, so the reason names this pass.
+  test('refusal: the C++ template argument pass falls back', async () => {
+    const run = await runMemoCase({
+      before: {
+        't.hpp': 'template <typename T> struct Box {\n  static void run() { T::Go(); }\n};\n',
+        'x.hpp': 'struct X { static void Go(); };\n',
+        'y.hpp': 'struct Y { static void Go(); };\n',
+        'use.cpp': '#include "t.hpp"\n#include "x.hpp"\n#include "y.hpp"\nvoid use() { Box<X>::run(); }\n',
+      },
+      change: { 'use.cpp': '#include "t.hpp"\n#include "x.hpp"\n#include "y.hpp"\nvoid use() { Box<Y>::run(); }\n' },
+    }, { disabledPasses: ['cppEdges'] });
+    expect(run.routes).toEqual([{ route: 'fallback', reason: 'unproved-synthesis-passes: cppTemplateEdges' }]);
+    expect(run.synced).toEqual(run.target);
   }, 180_000);
 });
