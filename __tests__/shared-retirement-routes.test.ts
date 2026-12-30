@@ -117,7 +117,7 @@ interface Reply {
   route?: string;
   sandboxOnly?: string[];
   records?: Array<{ path: string; version: string; language: string; link?: { key: string; text: string };
-    readStartNs: string; stable: boolean }>;
+    readStartNs: string; stable: boolean; census: string }>;
   publication?: { baseGeneration: string; overlayRevision: number; overlayDigest: string; scopeDigest: string };
   verificationCheckpoint?: { cursor: string; checkedFiles: number; reason: string };
   [key: string]: unknown;
@@ -398,8 +398,9 @@ check.verifyNativeRetirementContent = (...args) => {
       expect(reply.publication!.overlayDigest).toMatch(/^[0-9a-f]{64}$/);
       for (const record of reply.records!) {
         expect(record).toMatchObject({ version: expect.any(String), language: expect.any(String), readStartNs: expect.stringMatching(/^[0-9]+$/),
-          stable: expect.any(Boolean) });
+          stable: expect.any(Boolean), census: expect.stringMatching(/^[0-9a-f]{64}$/) });
       }
+      expect(new Set(reply.records!.map(record => record.census)).size).toBe(1);
       expect(reply.records!.find(record => record.path === 'alias.ts')?.link).toMatchObject({ key: expect.any(String), text: hex('alpha.ts') });
     } finally { restore(); }
   }, 120_000);
@@ -494,6 +495,22 @@ check.verifyNativeRetirementContent = (...args) => {
         const publication = { ...first.publication!, overlayRevision: first.publication!.overlayRevision + 1 };
         expect(finalPass(first, { publication })).toMatchObject({ contentCheck: 'unknown' });
         expect(finalPass(first, { publication: undefined })).toMatchObject({ contentCheck: 'unknown' });
+      } finally { restore(); }
+    }, 120_000);
+
+    it('native-runc final pass: a record whose census is missing or not the first pass\'s gives unknown', async ctx => {
+      requireExt4(ctx);
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      try {
+        const first = firstPass();
+        const forged = first.records!.map(record => ({ ...record, census: '0'.repeat(64) }));
+        expect(finalPass(first, { records: forged })).toMatchObject({ contentCheck: 'unknown', unreadable: ['.'], route: 'native-runc' });
+        const bare = first.records!.map(({ census: _census, ...record }) => record);
+        // A record without a census is refused as an invalid request, before the checkout is opened.
+        const refused = finalPass(first, { records: bare });
+        expect(refused).toMatchObject({ contentCheck: 'unknown' });
+        expect(refused.route).toBeUndefined();
+        expect(finalPass(first)).toMatchObject({ contentCheck: 'match', route: 'native-runc' });
       } finally { restore(); }
     }, 120_000);
 

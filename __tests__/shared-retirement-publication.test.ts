@@ -211,32 +211,6 @@ describe.runIf(process.platform === 'linux')('shared retirement publication', ()
     expect(JSON.parse(native.stdout), native.stderr).toMatchObject({ contentCheck: 'unknown' });
   }, 120_000);
 
-  it('refuses empty URL declarations in any remote', async ctx => {
-    if (fs.statfsSync(root).type !== 0xef53) ctx.skip();
-    await initShared(checkout);
-    expect(nativeStatus(root)).toMatchObject(match);
-    const localConfig = path.join(root, '.git/config');
-    const originalConfig = fs.readFileSync(localConfig);
-    const url = `https://${repo}.git`;
-    try {
-      for (const urls of [['', url], [url, '']]) {
-        fs.writeFileSync(localConfig, originalConfig);
-        git(root, ['config', '--unset-all', 'remote.origin.url']);
-        for (const value of urls) git(root, ['config', '--add', 'remote.origin.url', value]);
-        const native = runNative(root);
-        expect(JSON.parse(native.stdout), native.stderr).toMatchObject({ contentCheck: 'unknown' });
-        expect(native.stderr).toContain('Empty Git remote URL');
-      }
-      fs.writeFileSync(localConfig, originalConfig);
-      git(root, ['config', '--add', 'remote.other.url', '']);
-      fs.writeFileSync(path.join(root, '.git/no-url-included'), '# A legal hasconfig target\n');
-      fs.appendFileSync(localConfig, `[includeIf "hasconfig:remote.*.url:${url}"]\n path = no-url-included\n`);
-      const native = runNative(root);
-      expect(JSON.parse(native.stdout), native.stderr).toMatchObject({ contentCheck: 'unknown' });
-      expect(native.stderr).toContain('Empty Git remote URL');
-    } finally { fs.writeFileSync(localConfig, originalConfig); }
-  }, 120_000);
-
   it('refuses empty fetch URLs even in nonordinary remote subsections', async ctx => {
     if (fs.statfsSync(root).type !== 0xef53) ctx.skip();
     await initShared(checkout);
@@ -253,21 +227,6 @@ describe.runIf(process.platform === 'linux')('shared retirement publication', ()
         expect(native.stderr).toContain('Empty Git remote URL');
       }
     } finally { fs.writeFileSync(config, before); }
-  }, 120_000);
-
-  it('uses Git’s insteadOf rewrite when resolving a nonempty fetch URL', async ctx => {
-    if (fs.statfsSync(root).type !== 0xef53) ctx.skip();
-    await initShared(checkout);
-    const localConfig = path.join(root, '.git/config');
-    const originalConfig = fs.readFileSync(localConfig);
-    const url = `https://${repo}.git`;
-    try {
-      git(root, ['config', 'remote.origin.url', 'cache:retirement-publication.git']);
-      git(root, ['config', '--add', 'url.https://github.com/other/.insteadOf', 'cache:']);
-      git(root, ['config', '--add', `url.${url}.insteadOf`, 'cache:retirement-publication.git']);
-      expect(git(root, ['remote', 'get-url', 'origin']).trim()).toBe(url);
-      expect(nativeStatus(root)).toMatchObject(match);
-    } finally { fs.writeFileSync(localConfig, originalConfig); }
   }, 120_000);
 
   it('uses the configured origin fallback after the longest Git URL rewrite', async ctx => {

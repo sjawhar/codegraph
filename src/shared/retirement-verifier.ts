@@ -145,6 +145,7 @@ function isPassRecord(value: unknown): value is RetirementPassRecord {
   return typeof record === 'object' && record !== null && typeof record.path === 'string' &&
     isRetirementRelativePath(record.path) && typeof record.version === 'string' && typeof record.language === 'string' &&
     typeof record.readStartNs === 'string' && /^[0-9]{1,20}$/.test(record.readStartNs) && typeof record.stable === 'boolean' &&
+    typeof record.census === 'string' && /^[0-9a-f]{64}$/.test(record.census) &&
     (record.link === undefined || (typeof record.link === 'object' && record.link !== null &&
       typeof record.link.key === 'string' && typeof record.link.text === 'string' && /^(?:[0-9a-f]{2})+$/.test(record.link.text)));
 }
