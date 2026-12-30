@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { createInterface } from 'node:readline';
 import { getCodeGraphDir } from '../directory';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import CodeGraph from '../index';
 import { PROJECT_CONFIG_FILENAME, withObservedProjectConfig } from '../project-config';
 import { matchesTextInput } from '../resolution/input-reader';
@@ -10,6 +11,7 @@ import { isMissingPathError } from '../utils';
 import { sharedCheckout, type SharedCheckout } from './config';
 import { verifyNativeRetirementContent } from './retirement-native-check';
 import { readNativeGitScope, type NativeRetirementView } from './retirement-native-git';
+import { gitIgnoreScopeDigest } from './retirement-git-policy';
 import {
   O_PATH, openScopeAt, openSourceAt, readPolicyBytes, readWithSourceWitness, retirementReadWasStable, sourceVersion,
 } from './source-witness-linux';
@@ -51,8 +53,8 @@ function coveringMounts(root: string): string[] {
 }
 
 function openQualifiedView(fd: number | undefined, root: string): NativeRetirementView & { verify(): void } {
-  if (process.platform !== 'linux' || fd === undefined || !Number.isSafeInteger(fd) || fd < 3) {
-    throw new Error('An authorized checkout directory descriptor is required');
+  if (process.platform !== 'linux' || fd !== 3) {
+    throw new Error('An authorized checkout directory on fd 3 is required');
   }
   const anchor = `/proc/self/fd/${fd}`;
   const held = fs.fstatSync(fd, { bigint: true });
@@ -125,31 +127,34 @@ function policyVersion(view: NativeRetirementView) {
 }
 
 function readConfig(view: NativeRetirementView) {
-  let descriptor: number;
+  let pin: number;
   try {
-    descriptor = openScopeAt(view.rootFd, PROJECT_CONFIG_FILENAME,
-      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    pin = openScopeAt(view.rootFd, PROJECT_CONFIG_FILENAME, O_PATH | fs.constants.O_NOFOLLOW);
   } catch (error) {
     if (isMissingPathError(error)) return { bytes: null, version: null };
     throw error;
   }
   try {
-    const observed = readWithSourceWitness(descriptor, () => {
-      const version = sourceVersion(descriptor);
-      if (!version || version.mountId !== view.mountId) throw new Error('Cannot identify the retirement policy');
-      const bytes = readPolicyBytes(descriptor, version.size);
-      if (sourceVersion(descriptor)?.key !== version.key || policyVersion(view)?.key !== version.key) {
-        throw new Error('Retirement policy changed while it was read');
-      }
-      return { bytes, version };
-    });
-    if (!retirementReadWasStable(observed.value.version, observed.witness)) {
-      throw new Error('Retirement policy has no stable source witness');
+    const pinnedVersion = sourceVersion(pin);
+    if (!pinnedVersion || pinnedVersion.mountId !== view.mountId || pinnedVersion.size > MAX_SOURCE_FILE_SIZE_BYTES) {
+      throw new Error('Cannot identify the retirement policy');
     }
-    return observed.value;
-  } finally {
-    fs.closeSync(descriptor);
-  }
+    const descriptor = fs.openSync(`/proc/self/fd/${pin}`, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      const observed = readWithSourceWitness(descriptor, () => {
+        if (sourceVersion(descriptor)?.key !== pinnedVersion.key) throw new Error('Retirement policy changed before the read');
+        const bytes = readPolicyBytes(descriptor, pinnedVersion.size);
+        if (sourceVersion(descriptor)?.key !== pinnedVersion.key || policyVersion(view)?.key !== pinnedVersion.key) {
+          throw new Error('Retirement policy changed while it was read');
+        }
+        return { bytes, version: pinnedVersion };
+      });
+      if (!retirementReadWasStable(observed.value.version, observed.witness)) {
+        throw new Error('Retirement policy has no stable source witness');
+      }
+      return observed.value;
+    } finally { fs.closeSync(descriptor); }
+  } finally { fs.closeSync(pin); }
 }
 
 /** Serve the owner on a launcher-authorized native view, with guarded replies. */
@@ -192,7 +197,7 @@ export async function runNativeRetirementVerifier(
           if (changes) throw changes;
         };
         const expected = graph.getRetirementSnapshot();
-        if (expected) {
+        if (expected?.gitIgnoreScope === gitIgnoreScopeDigest(gitScope.excludes, gitScope.projectExcludes)) {
           const manifest = readManifest(shared.repoDir, status.generation);
           const witnesses = manifest.resolutionInputs.filter(input =>
             input.op.op === 'readText' && input.op.path === PROJECT_CONFIG_FILENAME &&

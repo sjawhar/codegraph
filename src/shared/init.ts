@@ -14,6 +14,8 @@ import { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { inputOperationKey, isInputWitness, type InputWitness } from './witnesses';
+import { RETIREMENT_GIT_IGNORE_SCOPE_KEY } from './retirement-content';
+import { observeProducerGitIgnore, type ProducerGitIgnore } from './retirement-git-policy';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fileIdentity, fsyncPath, holdLock, missing, openOwnedDirectory, ownedEntry, type HeldFileLock } from './files';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
@@ -646,6 +648,7 @@ function writePublication(
   db: SqliteDatabase, manifest: BaseManifest, differences: number, receipt: OverlayInputReceipt | false,
   witnesses: readonly InputWitness[] | undefined, owner: string, revision: number,
   publication?: PatchPublication, fromPrior = false, walVerification?: string,
+  retirementGitIgnore?: string,
 ): void {
   const identity = checkDonorMetadata(db, manifest.repo, manifest.generation);
   if (!receipt) {
@@ -662,6 +665,11 @@ function writePublication(
   metadataWritten += put.run(META.overlayOwner, owner, now).changes;
   metadataWritten += db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(META.refusal).changes;
   metadataWritten += put.run(SHARED_OVERLAY_PUBLICATION_REVISION, String(revision), now).changes;
+  if (differences === 0 && retirementGitIgnore !== undefined) {
+    metadataWritten += put.run(RETIREMENT_GIT_IGNORE_SCOPE_KEY, `${revision}:${retirementGitIgnore}`, now).changes;
+  } else if (fromPrior) {
+    metadataWritten += db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(RETIREMENT_GIT_IGNORE_SCOPE_KEY).changes;
+  }
   if (walVerification === undefined) {
     metadataWritten += db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(SHARED_OVERLAY_WAL_VERIFICATION).changes;
   } else {
@@ -689,15 +697,25 @@ function writePublication(
 }
 
 function verifyPublicationInputs(
-  root: string, delta: CheckoutDelta, replayPaths?: readonly string[],
+  root: string, delta: CheckoutDelta, replayPaths?: readonly string[], ignoreScope?: ProducerGitIgnore,
 ): void {
+  const verifyIgnoreScope = () => {
+    if (!ignoreScope) return;
+    const current = observeProducerGitIgnore(root);
+    if (current?.digest !== ignoreScope.digest || current.observation !== ignoreScope.observation) {
+      throw new SharedIndexError('needs-rebase', 'Git ignore policy changed during overlay build');
+    }
+  };
+  verifyIgnoreScope();
   const stop = startSharedPhase('hashing');
   const current = snapshot(root);
   const changed = firstDifferentInput(delta.snapshot.inputs, current.inputs);
   stop();
+  verifyIgnoreScope();
   if (changed !== undefined) throw new SharedIndexError('needs-rebase', `Checkout changed during overlay build: ${changed}`);
-  if (replayPaths && (replayPaths.length !== current.sourcePaths.length ||
-      replayPaths.some((file, index) => file !== current.sourcePaths[index]))) {
+  const sourcePaths = replayPaths ?? (ignoreScope && delta.snapshot.sourcePaths);
+  if (sourcePaths && (sourcePaths.length !== current.sourcePaths.length ||
+      sourcePaths.some((file, index) => file !== current.sourcePaths[index]))) {
     throw new SharedIndexError('needs-rebase', 'Checkout changed during overlay build: source discovery order');
   }
 }
@@ -707,6 +725,7 @@ interface StagedOverlay {
   paths?: readonly string[];
   witnesses?: readonly InputWitness[];
   publication?: PatchPublication;
+  retirementGitIgnore?: ProducerGitIgnore;
 }
 
 interface LiveOverlay {
@@ -725,6 +744,7 @@ function publishWalOverlay(
 ): void {
   const { generation } = prepared.manifest;
   const overlay = locked.filename;
+  const ignoreScope = prepared.differences === 0 ? observeProducerGitIgnore(checkout.root) : undefined;
   const verifyDestination = () => {
     const binding = readOverlayBinding(checkout, locked);
     if (binding?.id !== owner || binding.index.token !== live.directoryToken) refuseOverlayOwnership(locked);
@@ -761,12 +781,12 @@ function publishWalOverlay(
           retainOverlayPublicationRevision(checkout, locked, owner, revision);
           requireSynchronous(apply(db));
           writePublication(db, prepared.manifest, prepared.differences, receipt, replay.witnesses, owner, revision,
-            replay.publication, true, walVerificationReceipt(marker, owner, live.directoryToken));
+            replay.publication, true, walVerificationReceipt(marker, owner, live.directoryToken), ignoreScope?.digest);
           reportVerificationWindow('late-revalidation', 'wal', 'start', 'commit');
           requireSynchronous(replay.publication.validate(db));
           reportVerificationWindow('late-revalidation', 'wal', 'end', 'commit');
           reportVerificationWindow('publication', 'wal', 'start', 'commit');
-          verifyPublicationInputs(checkout.root, prepared.delta, replay.paths);
+          verifyPublicationInputs(checkout.root, prepared.delta, replay.paths, ignoreScope);
           verifyReplayWitnesses(checkout.root, replay.witnesses);
           verifyBase();
           if (readOverlayRegistration(checkout, owner) !== registration) refuseOverlayOwnership(locked);
@@ -854,6 +874,7 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
     stagedOverlay.publication = result.publication;
     differences = result.effectiveDifferences ?? differences;
   }
+  if (differences === 0) stagedOverlay.retirementGitIgnore = observeProducerGitIgnore(checkout.root);
   const revision = advancePublicationRevision(Math.max(predecessor.revisionFloor,
     predecessorPublicationRevision(locked, owner.id, predecessor.current)));
   const initialized = prepared.replay ? null : DatabaseConnection.initialize(stagedOverlay.filename, { pageSize: walPageSize });
@@ -862,7 +883,7 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
     if (!prepared.replay) initializeMasks(db);
     attachImmutableBase(db, base);
     db.transaction(() => writePublication(db, manifest, differences, receipt, stagedOverlay.witnesses,
-      owner.id, revision, stagedOverlay.publication))();
+      owner.id, revision, stagedOverlay.publication, false, undefined, stagedOverlay.retirementGitIgnore?.digest))();
     db.exec('DETACH DATABASE base');
     const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
     if (checkpoint?.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get()?.journal_mode !== 'delete') {
@@ -887,7 +908,7 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
 
 function verifyStagedInputs(root: string, prepared: PreparedOverlay, base: string, staged: StagedOverlay): void {
   reportVerificationWindow('late-revalidation', 'private-swap', 'start', 'rename');
-  verifyPublicationInputs(root, prepared.delta, staged.paths);
+  verifyPublicationInputs(root, prepared.delta, staged.paths, staged.retirementGitIgnore);
   if (staged.witnesses) {
     const { db } = createDatabase(staged.filename, { readOnly: true, immutable: true, mustExist: true });
     try {
