@@ -89,6 +89,11 @@ interface CaseOptions {
    * `routes` and `schema` stay empty and `published` is undefined.
    */
   parentBaseOnly?: boolean;
+  /**
+   * After arm S's first sync publishes its overlay, write these files and sync again: the second
+   * sync selects over a prior overlay. Arm U's target T holds both changes.
+   */
+  secondChange?: Record<string, string | null>;
 }
 
 interface CaseRun {
@@ -467,7 +472,13 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       : undefined;
     try {
       if (options.parentBaseOnly) baseDbPath = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
-      else expect(await syncShared(checkout)).toBe(generation);
+      else {
+        expect(await syncShared(checkout)).toBe(generation);
+        if (options.secondChange) {
+          writeFiles(root, options.secondChange);
+          expect(await syncShared(checkout)).toBe(generation);
+        }
+      }
     } catch (error) {
       // A sync error ends the case before arm U runs (b1's strict mode throws at an edit-shape
       // exit). Name the resolver inputs that no longer replayed and P's postings of the named
@@ -504,8 +515,9 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     git(directory, ['clone', '-q', '--no-hardlinks', root, targetRoot]);
     git(targetRoot, ['checkout', '-q', parentCommit]);
     writeFiles(targetRoot, spec.change);
+    if (options.secondChange) writeFiles(targetRoot, options.secondChange);
     vi.stubEnv('CODEGRAPH_SHARED_DIR', path.join(directory, 'unused-store'));
-    const written = Object.keys(spec.change);
+    const written = [...new Set([...Object.keys(spec.change), ...Object.keys(options.secondChange ?? {})])];
     // T3's input: inputPaths are every changed path; changedPaths are those indexed in P or T;
     // targetFrameworks are the frameworks a resolver detected over T.
     const parentBaseArm = (db: SqliteDatabase, targetFrameworks: readonly string[]): Arm => {
@@ -882,6 +894,91 @@ describe.runIf(process.platform === 'linux')('the alias-config contact needs a J
       expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
     }, 180_000);
   }
+});
+
+// ---- C2Lead's F1: an edit beside a package import selects no unchanged importer ----
+
+/**
+ * C2Lead's F1 (growth case `memo angularRouteTable`): the selected producers grew with the number of
+ * files that import a package the edited file also imports. Each importer's import posts the
+ * package's `lower-name` read in P, and the edited file's import node has that name, so
+ * retainChangedCandidateAnswers touches the key and keeps it unless both sides answer the same. Here
+ * the edit is a trailing comment: no node fact changes and a fresh index of T has P's graph, so no
+ * importer's answer changes. The importers' paths sort before the edited file's, so the edited file's
+ * import node is not the first row of the read in P.
+ */
+function packageImporters(size: number): SelectionCase {
+  const imports = "import { shared } from 'pkg';\n";
+  const before: Record<string, string> = {
+    'package.json': '{"dependencies":{"pkg":"*"}}\n',
+    'src/m.ts': `${imports}export function main() { return shared(); }\n`,
+  };
+  for (let i = 0; i < size; i++) before[`src/a${i}.ts`] = `${imports}export function use${i}() { return shared(); }\n`;
+  return {
+    before,
+    change: { 'src/m.ts': `${before['src/m.ts']}/* edit 1 */\n` },
+    // The unchanged importers, named to read their postings in P; they must not be selected.
+    readers: Array.from({ length: size }, (_, i) => ({ file: `src/a${i}.ts`, kind: 'imports', name: 'pkg' })),
+  };
+}
+const IMPORTER_SIZES = [2, 6] as const;
+
+interface ImporterSelection { size: number; producers: string[]; importers: string[]; postingRows: number; keys: string[] }
+
+/** One selection at one population size: its producers, and the importers' references among them with the addresses that selected each. */
+function importerSelection(run: CaseRun, arm: Arm, size: number): ImporterSelection {
+  const result = arm.result;
+  if (result.route !== 'keyed') throw new Error(`size ${size}: route ${result.route}: ${String(result.refusal)}`);
+  const importers = result.producers.filter(id => /^src\/a\d+\.ts:/.test(run.references.get(id) ?? ''))
+    .map(id => `${id} ${run.references.get(id)} through ${JSON.stringify(arm.selectors.get(id))}`);
+  return { size, producers: describeProducers(run, result), importers, postingRows: result.work.postingRows, keys: keyText(result.touchedKeys) };
+}
+
+/** No unchanged importer is selected, and the selected producers and posting reads are the same at every size. */
+function expectNoImporterGrowth(arm: string, selections: readonly ImporterSelection[]): void {
+  const text = JSON.stringify(selections);
+  expect(selections.flatMap(entry => entry.importers), `arm ${arm}: unchanged importers selected: ${text}`).toEqual([]);
+  expect(new Set(selections.map(entry => entry.producers.length)).size, `arm ${arm}: selected producers by size: ${text}`).toBe(1);
+  expect(new Set(selections.map(entry => entry.postingRows)).size, `arm ${arm}: posting rows by size: ${text}`).toBe(1);
+}
+
+describe.runIf(process.platform === 'linux')('an edit beside a package import selects no unchanged importer', () => {
+  test('importer growth: first sync', async () => {
+    const runs: CaseRun[] = [];
+    const seen: Record<string, ImporterSelection[]> = { S: [], U: [], 'U pre-seal': [] };
+    for (const size of IMPORTER_SIZES) {
+      const run = await runCase(packageImporters(size));
+      runs.push(run);
+      expectNamedPostings(run, 'lower-name');
+      expect(run.fresh, `size ${size}: a fresh index of T against P`).toEqual(run.parent);
+      if (run.schema.length !== 1) throw new Error(`size ${size}: arm S selections ${run.schema.length}, sync routes ${JSON.stringify(run.routes)}`);
+      for (const [arm, chosen] of [['S', run.schema[0]!], ['U', run.parentBase], ['U pre-seal', run.preSeal]] as const) {
+        seen[arm]!.push(importerSelection(run, chosen, size));
+      }
+    }
+    for (const [arm, selections] of Object.entries(seen)) expectNoImporterGrowth(arm, selections);
+    for (const run of runs) {
+      expectSameSelection(run);
+      expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+    }
+  }, 400_000);
+
+  test('importer growth: second sync over a prior overlay', async () => {
+    const seen: ImporterSelection[] = [];
+    for (const size of IMPORTER_SIZES) {
+      const spec = packageImporters(size);
+      const run = await runCase(spec, { secondChange: { 'src/m.ts': `${spec.change['src/m.ts']}/* edit 2 */\n` } });
+      expectNamedPostings(run, 'lower-name');
+      expect(run.fresh, `size ${size}: a fresh index of T against P`).toEqual(run.parent);
+      const routes = JSON.stringify(run.routes);
+      if (routes !== JSON.stringify([{ route: 'keyed' }, { route: 'keyed' }]) || run.schema.length !== 2) {
+        throw new Error(`size ${size}: both syncs must select through the keyed patch: routes ${routes}, arm S selections ${run.schema.length}`);
+      }
+      seen.push(importerSelection(run, run.schema[1]!, size));
+      expect(run.published, `size ${size}: the published graph against a fresh index of T`).toEqual(run.fresh);
+    }
+    expectNoImporterGrowth('S, second sync', seen);
+  }, 400_000);
 });
 
 /**
