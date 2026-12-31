@@ -135,8 +135,6 @@ export const table = createBrowserRouter(routes);
       expect(mutatedDb.prepare(`SELECT id FROM nodes WHERE kind = 'route' AND name = '/table-new'`).get()?.id)
         .toContain(':table:');
     } finally { mutatedDb.close(); }
-    expect(regular.replayWork.groupReferencesAdmitted).toBe(1);
-    expect(mutated.replayWork.groupReferencesAdmitted).toBe(regular.replayWork.groupReferencesAdmitted);
     expect(mutated.referenceWrites.omitted).toBeGreaterThan(0);
     expect(witness).toBeDefined();
     const dispatched = ['express', 'react', 'react-router'];

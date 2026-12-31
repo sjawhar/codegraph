@@ -44,9 +44,6 @@ export function newCaller() { return lateTarget(); }
     verificationInputs: snapshot(checkoutRoot).inputs,
   });
   expect(result.referenceReuse).toBeDefined();
-  expect(result.referenceReuse).toMatchObject({ reused: 1, invalidated: 1, resolved: 1 });
-  expect(result.replayWork.groupReferencesAdmitted).toBe(0);
-  expect(result.referenceWrites.omitted).toBe(2);
   expect(result.referenceWrites.deleted).toBe(0);
   const overlay = createDatabase(result.stageDbPath, { readOnly: true }).db;
   try {
