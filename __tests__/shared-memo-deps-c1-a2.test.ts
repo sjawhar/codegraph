@@ -12,10 +12,8 @@ import { expectKeyedTargetParity, expectSecondReaderPostings, type MemoCase, run
 {
   // A Python framework in the project (flask) makes every Python reference share
   // the stable dependency view (plainPythonScope is false), so the memos keyed by
-  // the view are shared between readers. ReferenceResolver itself posts
-  // ('scope','project') for such a reader (resolution/index.ts, c2's file), which
-  // hides a hit that posts nothing; the posting check skips only that clause
-  // (resolverScopeProject 'c2') and still needs each later reader's own keys.
+  // the view are shared between readers. The posting check needs each later
+  // reader's own keys.
   const flask = { 'requirements.txt': 'flask\n' };
 
   // PY_ATTR_CALL_MEMO (pythonAttrCallOn, key owner id + attribute + method): two
@@ -96,19 +94,19 @@ import { expectKeyedTargetParity, expectSecondReaderPostings, type MemoCase, run
     test('Python PY_ATTR_CALL_MEMO: a factory change reaches a later framework-scope call in another file', async () => {
       const run = await runMemoCase(pyAttrCallFlask);
       expectKeyedTargetParity(run);
-      expectSecondReaderPostings(run, pyAttrCallFlask, [], { resolverScopeProject: 'c2' });
+      expectSecondReaderPostings(run, pyAttrCallFlask, []);
     }, 120_000);
 
     test('Python PY_ATTR_MEMO: a factory change reaches a later framework-scope call of another method in another file', async () => {
       const run = await runMemoCase(pyAttrFlask);
       expectKeyedTargetParity(run);
-      expectSecondReaderPostings(run, pyAttrFlask, [], { resolverScopeProject: 'c2' });
+      expectSecondReaderPostings(run, pyAttrFlask, []);
     }, 120_000);
 
     test('Python PY_STATEMENTS_MEMO: a base body change reaches a later framework-scope subclass call in another file', async () => {
       const run = await runMemoCase(pyStatementsFlask);
       expectKeyedTargetParity(run);
-      expectSecondReaderPostings(run, pyStatementsFlask, [], { resolverScopeProject: 'c2' });
+      expectSecondReaderPostings(run, pyStatementsFlask, []);
     }, 120_000);
 
     test('Python PY_BASES_MEMO: a changed base list reaches a later call in another file through the memoized class bases', async () => {

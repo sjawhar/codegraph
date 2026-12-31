@@ -40,15 +40,7 @@ interface A1Case {
   memoHit?: 'same-file-producer';
   /** The memo's input keys the change selects when they name no file: a qualified name, a node kind, the file list. */
   inputKeys?: ReadonlyArray<PostingKey>;
-  /**
-   * Where the readers' ('scope','project') comes from when it is not this memo:
-   * a site c2 deletes (plan 1.4, D4). The posting check then skips only its
-   * scope clause; the H2 control removes every such site.
-   */
-  catchAllC2?: string;
 }
-
-const cargoFramework = 'the Rust framework resolver (resolution/index.ts:2377)';
 
 const plainComment = `// ${'x'.repeat(4200)}\n`;
 const denseComment = `// ${';'.repeat(4200)}\n`;
@@ -957,7 +949,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'src/b_second.rs',
-    catchAllC2: cargoFramework,
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: tauriEdges`.
     options: { disabledPasses: ['tauriEdges'] },
   },
@@ -980,7 +971,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'src/b_second.rs',
-    catchAllC2: cargoFramework,
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: tauriEdges`.
     options: { disabledPasses: ['tauriEdges'] },
   },
@@ -1297,7 +1287,7 @@ describe.runIf(process.platform === 'linux')('name-matcher memos, group A1: ever
       const run = await runMemoCase(c.spec, c.options);
       expectKeyedTargetParity(run);
       expectSecondReaderPostings(run, c.spec, c.inputKeys, {
-        ...(c.catchAllC2 ? { resolverScopeProject: 'c2' as const } : {}), ...(c.memoHit ? { memoHit: c.memoHit } : {}),
+        ...(c.memoHit ? { memoHit: c.memoHit } : {}),
       });
     }, 120_000);
 
