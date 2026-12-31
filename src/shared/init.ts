@@ -913,8 +913,11 @@ async function stageOverlay(checkout: SharedCheckout, locked: LockedOverlay, sta
   try {
     if (!prepared.replay) initializeMasks(db);
     attachImmutableBase(db, base);
+    // Only a sparse patch of the previous overlay stages a copy of the donor, which
+    // already holds the donor's input receipt. Every other stage is a fresh database.
+    const fromPrior = stagedOverlay.publication !== undefined && donor !== undefined;
     db.transaction(() => writePublication(db, manifest, differences, receipt, stagedOverlay.witnesses,
-      owner.id, revision, stagedOverlay.publication, false, undefined, stagedOverlay.retirementGitIgnore?.digest))();
+      owner.id, revision, stagedOverlay.publication, fromPrior, undefined, stagedOverlay.retirementGitIgnore?.digest))();
     db.exec('DETACH DATABASE base');
     const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
     if (checkpoint?.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get()?.journal_mode !== 'delete') {
