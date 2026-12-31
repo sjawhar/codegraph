@@ -10,7 +10,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { DEPENDENCY_COVERAGE } from '../src/shared/replay-dependency-schedule';
-import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
+import * as refusals from '../src/shared/replay-refusals';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 
 // One predecessor proof (repair plan 1.2 items 5 and 6; reviewer section 3;
@@ -20,8 +20,9 @@ import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared
 // - the unchanged-sync shortcut (no edit),
 // - keyed replay (an edit),
 // - tryPatchOverlay, the Go patch (a rename of one plain Go file).
-// The damage rows are generated from the triggers that seal created in the
-// fixture's own database, not from a list in this file.
+// The damage rows are every guard that removes the seal row in each published
+// overlay, read from that overlay's own schema at run time, whichever code
+// created the guard. No list in this file or in the code under test decides them.
 
 type SqliteDatabase = sqliteAdapter.SqliteDatabase;
 const { createDatabase } = sqliteAdapter;
@@ -63,7 +64,12 @@ function write(root: string, file: string, source: string): void {
   fs.writeFileSync(path.join(root, file), source);
 }
 
-async function sharedFixture(files: Record<string, string>) {
+/**
+ * A shared checkout on a fresh base. With `edit`, the edit is in the checkout
+ * before the first init, so the first init replays it from the base with no
+ * prior overlay.
+ */
+async function sharedFixture(files: Record<string, string>, edit?: (root: string) => void) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-predecessor-proof-'));
   directories.push(directory);
   const root = path.join(directory, 'checkout');
@@ -86,6 +92,7 @@ async function sharedFixture(files: Record<string, string>) {
   const checkout = sharedCheckout(root);
   if (!checkout) throw new Error('Shared fixture was not configured');
   const { generation } = await buildBase(repo);
+  edit?.(root);
   expect(await initShared(checkout)).toBe(generation);
   return { checkout, generation, directory, base: path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db') };
 }
@@ -130,22 +137,53 @@ function triggersOf(db: SqliteDatabase): Map<string, Trigger> {
     .all().map(row => [row.name as string, row as Trigger]));
 }
 
-/** The triggers that ResolutionDependencyCapture.seal created while `run` ran, read from sqlite_schema. */
-async function recordSealTriggers<T>(run: () => Promise<T>): Promise<{ value: T; triggers: Trigger[] }> {
-  const created: Trigger[] = [];
-  const seal = ResolutionDependencyCapture.prototype.seal;
-  const spy = vi.spyOn(ResolutionDependencyCapture.prototype, 'seal').mockImplementation(function (
-    this: ResolutionDependencyCapture, ...args: Parameters<ResolutionDependencyCapture['seal']>
-  ) {
-    const db = (this as unknown as { db: SqliteDatabase }).db;
-    const before = triggersOf(db);
-    const sealed = seal.apply(this, args);
-    if (!((sealed as unknown) instanceof Promise)) {
-      for (const [name, trigger] of triggersOf(db)) if (!before.has(name)) created.push(trigger);
+/** A guard whose body removes the seal row, so a write past it cannot go unrecorded. */
+const SEAL_GUARD = /\bDELETE\s+FROM\s+(?:main\.)?"?resolution_dependency_seal"?\s*;/i;
+
+/**
+ * Every guard in the published overlay that removes the seal row, whichever
+ * code created it, read from the overlay's own schema: the population every
+ * damage row comes from. `covered`: the overlay has dependency coverage, the
+ * only overlay whose rows the predecessor proof can vouch for.
+ */
+function publishedGuards(checkout: SharedCheckout, label: string): { covered: boolean; guards: Trigger[] } {
+  const { db } = createDatabase(overlayPath(checkout));
+  try {
+    const covered = db.prepare('SELECT 1 FROM main.sqlite_schema WHERE type = ? AND name = ?')
+      .get('table', DEPENDENCY_COVERAGE) !== undefined;
+    const guards = [...triggersOf(db).values()].filter(trigger => SEAL_GUARD.test(trigger.sql))
+      .sort((left, right) => left.name.localeCompare(right.name));
+    if (covered) {
+      expect(guards.map(trigger => trigger.name), `${label}: the overlay guards mask_node`).toContain('dependency_mask_node_delete');
     }
-    return sealed;
-  });
-  try { return { value: await run(), triggers: created }; } finally { spy.mockRestore(); }
+    return { covered, guards };
+  } finally { db.close(); }
+}
+
+/**
+ * The IncompatibleOrDamaged reasons raised while `run` runs. requireIntact is
+ * the only code that raises the class (src/shared/replay-refusals.ts).
+ */
+async function typedRefusals<T>(run: () => Promise<T>): Promise<{ value: T; reasons: string[] }> {
+  const reasons: string[] = [];
+  const original: (held: unknown, reason: refusals.IntactReason) => void = refusals.requireIntact;
+  const spy = vi.spyOn(refusals, 'requireIntact').mockImplementation(((held: unknown, reason: refusals.IntactReason) => {
+    if (!held) reasons.push(reason);
+    original(held, reason);
+  }) as typeof refusals.requireIntact);
+  try { return { value: await run(), reasons }; } finally { spy.mockRestore(); }
+}
+
+type Observed = Awaited<ReturnType<typeof observeSync>>;
+
+/** A sync in one word, with the typed refusals it raised: kept, replayed, or the error that escaped. */
+function cell({ value, reasons }: { value: Observed; reasons: readonly string[] }): string {
+  const typed = [...new Set(reasons)].sort().join(', ') || 'none';
+  if (value.error !== undefined) {
+    const error = value.error;
+    return `error ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}; typed: ${typed}`;
+  }
+  return `${value.runs.length ? 'replayed' : 'kept'}; typed: ${typed}`;
 }
 
 function sidecars(file: string): string[] {
@@ -164,23 +202,6 @@ function keepPristine(checkout: SharedCheckout, directory: string): () => void {
     for (const sidecar of sidecars(overlay)) fs.unlinkSync(sidecar);
     fs.copyFileSync(copy, overlay);
   };
-}
-
-/** The seal's triggers, checked against the published overlay; the population every damage row comes from. */
-function sealedPopulation(checkout: SharedCheckout, created: readonly Trigger[]): Trigger[] {
-  const { db } = createDatabase(overlayPath(checkout));
-  try {
-    expect(db.prepare('SELECT 1 FROM main.sqlite_schema WHERE type = ? AND name = ?').get('table', DEPENDENCY_COVERAGE),
-      'the overlay has dependency coverage').toBeDefined();
-    const published = triggersOf(db);
-    const rows = created.filter(trigger => /\bDELETE FROM resolution_dependency_seal\b/.test(trigger.sql));
-    expect(rows.length, 'seal created triggers that remove the seal row').toBeGreaterThan(0);
-    expect(rows.map(trigger => trigger.name)).toContain('dependency_mask_node_delete');
-    // Every trigger that seal created is still on its table in the published overlay.
-    expect(rows.map(trigger => [trigger.name, published.get(trigger.name)?.table]))
-      .toEqual(rows.map(trigger => [trigger.name, trigger.table]));
-    return rows;
-  } finally { db.close(); }
 }
 
 function quote(name: string): string {
@@ -319,16 +340,31 @@ function mutateBase(base: string, mutate: (db: SqliteDatabase) => void): void {
   } finally { fs.chmodSync(base, mode); }
 }
 
+/** Drop one guard and write nothing. */
+function dropGuard(overlay: string, trigger: Trigger): void {
+  const { db } = createDatabase(overlay);
+  try { db.exec(`DROP TRIGGER main.${quote(trigger.name)}`); } finally { db.close(); }
+}
+
+/** Whether the guard's table holds a row that a write past the dropped guard can rewrite. */
+function hasRow(overlay: string, trigger: Trigger): boolean {
+  const { db } = createDatabase(overlay);
+  try { return db.prepare(`SELECT 1 FROM main.${quote(trigger.table)} LIMIT 1`).get() !== undefined; } finally { db.close(); }
+}
+
+function expectJournal(checkout: SharedCheckout, mode: 'delete' | 'wal'): void {
+  const { db } = createDatabase(overlayPath(checkout));
+  try { expect(db.pragma('journal_mode', { simple: true })).toBe(mode); } finally { db.close(); }
+}
+
 /** A covered Go-only overlay published without WAL, as a runtime without SQLite backup publishes it (M8). */
 async function nonWalFixture() {
   vi.spyOn(sqliteAdapter, 'canBackupDatabase').mockReturnValue(false);
   const fixture = await sharedFixture(goFiles);
   write(fixture.checkout.root, 'provider.go', goProvider);
-  const { value: first, triggers } = await recordSealTriggers(() => observeSync(fixture.checkout));
-  expect(outcome(first), 'the first edit is keyed from the base').toBe('keyed');
-  const { db } = createDatabase(overlayPath(fixture.checkout));
-  try { expect(db.pragma('journal_mode', { simple: true })).toBe('delete'); } finally { db.close(); }
-  return { ...fixture, triggers: sealedPopulation(fixture.checkout, triggers) };
+  expect(outcome(await observeSync(fixture.checkout)), 'the first edit is keyed from the base').toBe('keyed');
+  expectJournal(fixture.checkout, 'delete');
+  return fixture;
 }
 
 const renameProvider = (root: string) => {
@@ -340,77 +376,160 @@ const renameProvider = (root: string) => {
   };
 };
 
-test.runIf(process.platform === 'linux')('predecessor proof: shortcut and keyed replay', async () => {
-  const { checkout, generation, directory } = await sharedFixture(synthesisFiles);
-  write(checkout.root, readerPath, reader('intermediate_action'));
-  const { value: first, triggers: created } = await recordSealTriggers(() => observeSync(checkout));
-  expect(outcome(first), 'the first edit is keyed from the base').toBe('keyed');
-  const triggers = sealedPopulation(checkout, created);
-  const overlay = overlayPath(checkout);
-  const restore = keepPristine(checkout, directory);
-  const cells: Record<string, string> = {};
-  const expected: Record<string, string> = {};
-  const damage: Record<string, { written: number; sealed: boolean }> = {};
-  const parities: Record<string, string> = {};
-  const attempt = async (route: 'shortcut' | 'keyed', name: string, apply: () => void, want: string) => {
-    restore();
-    apply();
-    if (route === 'keyed') write(checkout.root, readerPath, reader('alternate_action'));
-    try {
-      cells[`${route}: ${name}`] = outcome(await observeSync(checkout));
-      if (name === 'dependency_mask_node_delete dropped') {
-        parities[`${route}: ${name}`] = await parity(checkout, directory, generation, `${route} after ${name}`);
+const WITNESS_RECEIPT = 'shared_replay_input_witnesses';
+
+/**
+ * Delete the overlay's replay-input witnesses. The next sync cannot inherit
+ * resolution from it and rebuilds by exact replay with that prior overlay
+ * (the route of __tests__/shared-reader-edge-order.test.ts).
+ */
+async function exactReplayWithPrior(checkout: SharedCheckout): Promise<void> {
+  const { db } = createDatabase(overlayPath(checkout));
+  try {
+    expect(db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(WITNESS_RECEIPT).changes,
+      'the overlay held its replay-input witnesses').toBe(1);
+  } finally { db.close(); }
+  const runs: Array<{ forced: boolean; previous: boolean }> = [];
+  const original = replay.replayOverlay;
+  const spy = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    runs.push({ forced: Boolean(options.forceExactReplay), previous: options.previousOverlayPath !== undefined });
+    return original(options);
+  });
+  try { await syncShared(checkout); } finally { spy.mockRestore(); }
+  expect(runs, 'one exact replay with the prior overlay').toEqual([{ forced: true, previous: true }]);
+}
+
+type Route = 'shortcut' | 'keyed' | 'go patch';
+type Published = { checkout: SharedCheckout; generation: string; directory: string };
+
+async function keyedSynthesis(target = 'intermediate_action'): Promise<Published> {
+  const fixture = await sharedFixture(synthesisFiles);
+  write(fixture.checkout.root, readerPath, reader(target));
+  expect(outcome(await observeSync(fixture.checkout)), 'the first edit is keyed from the base').toBe('keyed');
+  return fixture;
+}
+
+/**
+ * Each way an overlay with prior rows is published, the routes that may keep
+ * its rows, and whether it has dependency coverage. Exact replay writes
+ * coverage only when it captured the base's reference slots or published an
+ * initial reference order, and does neither with a prior overlay or with
+ * synthesis output (src/shared/replay.ts, the seal at the end of the replay).
+ * No route keeps an overlay without coverage: the proof gives the shortcut
+ * and keyed replay nothing to keep, and the Go patch needs its own receipt,
+ * which a forced exact replay does not write. So for such an overlay every
+ * cell must rebuild, and the rebuild must equal a fresh index.
+ */
+const guardFixtures: Array<{ label: string; routes: readonly Route[]; covered: boolean; build: () => Promise<Published> }> = [
+  { label: 'keyed publication, first edit from the base', routes: ['shortcut', 'keyed'], covered: true, build: () => keyedSynthesis() },
+  { label: 'keyed publication, second edit on a prior overlay', routes: ['shortcut', 'keyed'], covered: true, build: async () => {
+    const fixture = await keyedSynthesis('alternate_action');
+    write(fixture.checkout.root, readerPath, reader('intermediate_action'));
+    expect(outcome(await observeSync(fixture.checkout)), 'the second edit is keyed from the prior overlay').toBe('keyed');
+    return fixture;
+  } },
+  { label: 'exact replay, first init with an edit and no prior overlay', routes: ['shortcut', 'keyed'], covered: false,
+    build: () => sharedFixture(synthesisFiles, root => write(root, readerPath, reader('intermediate_action'))) },
+  { label: 'exact replay with a prior overlay', routes: ['shortcut', 'keyed'], covered: false, build: async () => {
+    const fixture = await keyedSynthesis();
+    await exactReplayWithPrior(fixture.checkout);
+    return fixture;
+  } },
+  { label: 'Go keyed publication without WAL', routes: ['go patch'], covered: true, build: () => nonWalFixture() },
+  { label: 'Go exact replay, first init with an edit and no prior overlay, without WAL', routes: ['go patch'], covered: true,
+    build: async () => {
+    vi.spyOn(sqliteAdapter, 'canBackupDatabase').mockReturnValue(false);
+    const fixture = await sharedFixture(goFiles, root => write(root, 'provider.go', goProvider));
+    expectJournal(fixture.checkout, 'delete');
+    return fixture;
+  } },
+  { label: 'Go exact replay with a prior overlay, without WAL', routes: ['go patch'], covered: false, build: async () => {
+    const fixture = await nonWalFixture();
+    await exactReplayWithPrior(fixture.checkout);
+    expectJournal(fixture.checkout, 'delete');
+    return fixture;
+  } },
+];
+
+/** The checkout change a route needs; returns the function that undoes it. */
+function editFor(route: Route, root: string): () => void {
+  if (route === 'shortcut') return () => undefined;
+  if (route === 'go patch') return renameProvider(root);
+  const file = path.join(root, readerPath);
+  const before = fs.readFileSync(file, 'utf8');
+  write(root, readerPath, reader(before.includes('alternate_action') ? 'existing_action' : 'alternate_action'));
+  return () => write(root, readerPath, before);
+}
+
+const TYPED_GUARD = `replayed; typed: ${GUARD}`;
+/** A DELETE past each of these guards made the overlay's open fail with an untyped error before the fix. */
+const OPEN_FAILURES = ['dependency_overlay_reference_order_nodes_delete', 'dependency_overlay_reference_order_receipt_delete',
+  'dependency_overlay_edge_order_receipt_delete'];
+/** A route's outcome when it kept no prior row: a rebuild, after any refused patch and keyed attempt. */
+const REBUILT = /^(?:patch [a-z-]+, )?fallback [a-z-]+$/;
+
+for (const fixture of guardFixtures) {
+  test.runIf(process.platform === 'linux')(`predecessor proof: every seal guard (${fixture.label})`, async () => {
+    const { checkout, generation, directory } = await fixture.build();
+    const { covered, guards } = publishedGuards(checkout, fixture.label);
+    expect(covered, `${fixture.label}: dependency coverage`).toBe(fixture.covered);
+    const overlay = overlayPath(checkout);
+    const restore = keepPristine(checkout, directory);
+    const withRows = new Set(guards.filter(guard => hasRow(overlay, guard)).map(guard => guard.name));
+    // A rebuild after damage must equal a fresh index. Checked on the first
+    // damage with a write on each route, on each damage that made the open
+    // itself fail before the fix, and, for an overlay no route may keep, on
+    // the intact overlay too.
+    const firstWritten = guards.find(guard => withRows.has(guard.name))?.name;
+    const checkParity = (name: string) => (!covered && name === 'intact') ||
+      [firstWritten, 'dependency_mask_node_delete', ...OPEN_FAILURES]
+        .some(guard => guard !== undefined && name === `${guard} dropped, then a write`);
+    const cells: Record<string, string> = {};
+    const expected: Record<string, string> = {};
+    const routes: Record<string, string> = {};
+    const damage: Record<string, { written: number; sealed: boolean }> = {};
+    const parities: Record<string, string> = {};
+    const attempt = async (route: Route, name: string, apply: () => void, want: string) => {
+      restore();
+      apply();
+      const revert = editFor(route, checkout.root);
+      try {
+        const observed = await typedRefusals(() => observeSync(checkout));
+        cells[`${route}: ${name}`] = cell(observed);
+        routes[`${route}: ${name}`] = outcome(observed.value);
+        if (checkParity(name)) parities[`${route}: ${name}`] = await parity(checkout, directory, generation, `${route} after ${name}`);
+      } finally { revert(); }
+      expected[`${route}: ${name}`] = want;
+    };
+
+    for (const route of fixture.routes) {
+      const intact = !covered || route !== 'shortcut' ? 'replayed; typed: none' : 'kept; typed: none';
+      const damaged = covered ? TYPED_GUARD : 'replayed; typed: none';
+      await attempt(route, 'intact', () => undefined, intact);
+      for (const guard of guards) {
+        await attempt(route, `${guard.name} dropped`, () => dropGuard(overlay, guard), damaged);
+        if (!withRows.has(guard.name)) continue;
+        await attempt(route, `${guard.name} dropped, then a write`, () => {
+          damage[`${route}: ${guard.name}`] = dropGuardAndWrite(overlay, guard);
+        }, damaged);
       }
-    } finally { write(checkout.root, readerPath, reader('intermediate_action')); }
-    expected[`${route}: ${name}`] = want;
-  };
-
-  for (const route of ['shortcut', 'keyed'] as const) {
-    await attempt(route, 'intact', () => undefined, route === 'shortcut' ? 'kept' : 'keyed');
-    for (const trigger of triggers) {
-      await attempt(route, `${trigger.name} dropped`, () => {
-        damage[trigger.name] = dropGuardAndWrite(overlay, trigger);
-      }, `fallback ${GUARD}`);
+      if (covered) await attempt(route, 'K1 source paths', () => breakSourceOrder(overlay), `replayed; typed: ${SOURCE_ORDER}`);
     }
-    await attempt(route, 'K1 source paths', () => breakSourceOrder(overlay), `fallback ${SOURCE_ORDER}`);
-  }
-  console.log(JSON.stringify({ check: 'predecessor-proof-cells', overlay: 'wal', triggers: triggers.length, damage, cells,
-    parities }));
-  expect(Object.values(damage).every(({ sealed }) => sealed), JSON.stringify(damage)).toBe(true);
-  expect(cells).toEqual(expected);
-  expect(parities).toEqual({ 'shortcut: dependency_mask_node_delete dropped': 'equal',
-    'keyed: dependency_mask_node_delete dropped': 'equal' });
-}, 900_000);
-
-test.runIf(process.platform === 'linux')('predecessor proof: Go patch route', async () => {
-  const { checkout, directory, triggers } = await nonWalFixture();
-  const overlay = overlayPath(checkout);
-  const restore = keepPristine(checkout, directory);
-  const cells: Record<string, string> = {};
-  const expected: Record<string, string> = {};
-  const damage: Record<string, { written: number; sealed: boolean }> = {};
-  const refused = (reason: string) => `patch ${reason}, fallback ${reason}`;
-  const attempt = async (name: string, apply: () => void) => {
     restore();
-    apply();
-    const revert = renameProvider(checkout.root);
-    try { cells[name] = outcome(await observeSync(checkout)); } finally { revert(); }
-  };
-
-  await attempt('intact', () => undefined);
-  for (const trigger of triggers) {
-    await attempt(`${trigger.name} dropped`, () => { damage[trigger.name] = dropGuardAndWrite(overlay, trigger); });
-    expected[`${trigger.name} dropped`] = refused(GUARD);
-  }
-  await attempt('K1 source paths', () => breakSourceOrder(overlay));
-  expected['K1 source paths'] = refused(SOURCE_ORDER);
-  console.log(JSON.stringify({ check: 'predecessor-proof-cells', overlay: 'non-wal', triggers: triggers.length, damage, cells }));
-  // The proof does not refuse the intact donor; the Go patch decides by its own receipt.
-  expect(cells.intact).not.toMatch(/damaged|unproved-predecessor|unrecorded-predecessor/);
-  delete cells.intact;
-  expect(Object.values(damage).every(({ sealed }) => sealed), JSON.stringify(damage)).toBe(true);
-  expect(cells).toEqual(expected);
-}, 900_000);
+    const tables: Record<string, number> = {};
+    for (const guard of guards) tables[guard.table] = (tables[guard.table] ?? 0) + 1;
+    console.log(JSON.stringify({ check: 'predecessor-guard-cells', fixture: fixture.label, covered, guards: guards.length, tables,
+      withRows: withRows.size, damage, cells, routes, parities }));
+    expect(Object.values(damage).every(({ written, sealed }) => written > 0 && sealed), JSON.stringify(damage)).toBe(true);
+    expect(cells).toEqual(expected);
+    if (!covered) {
+      // No route kept a row of an overlay the proof cannot vouch for.
+      expect(Object.entries(routes).filter(([, route]) => !REBUILT.test(route)), 'routes that kept prior rows').toEqual([]);
+    }
+    expect(Object.keys(parities).length, 'a rebuilt overlay was compared with a fresh index').toBeGreaterThan(0);
+    expect(parities).toEqual(Object.fromEntries(Object.keys(parities).map(name => [name, 'equal'])));
+  }, 1_200_000);
+}
 
 test.runIf(process.platform === 'linux')('M8: unchanged sync keeps a covered non-WAL overlay', async () => {
   const { checkout, generation, directory } = await nonWalFixture();
