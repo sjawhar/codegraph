@@ -2115,7 +2115,7 @@ process.exit(0);
     expect(fs.readFileSync(newest, 'utf8')).toBe(`${noDatabase}\n`);
   }, 120_000);
 
-  test.each(['withdrawn in the store', 'withdrawn in its directory', 'of another engine'])(
+  test.each(['withdrawn in the store', 'withdrawn in its directory', 'of another engine', 'one whose manifest does not parse'])(
     'reports base-missing when newest has no database and the only other generation is %s', arm => {
       const f = fixture();
       let foreign: { generation: string; dir: string } | undefined;
@@ -2137,6 +2137,8 @@ process.exit(0);
       } else if (arm === 'withdrawn in the store') {
         fs.mkdirSync(path.join(repoDir, 'withdrawn'));
         fs.writeFileSync(path.join(repoDir, 'withdrawn', other), '');
+      } else if (arm === 'one whose manifest does not parse') {
+        corruptManifest(repoDir, other);
       } else {
         fs.writeFileSync(path.join(repoDir, 'bases', other, 'withdrawn'), '');
       }
@@ -2195,6 +2197,69 @@ process.exit(0);
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: older });
     expect(fs.readFileSync(newest)).toEqual(pointer);
   }, 60_000);
+
+  /** The index entry that `codegraph-bases prepare` keeps beside a base it installs. */
+  function indexEntry(repoDir: string, generation: string, publishedAt: string): void {
+    const { commit, tree } = JSON.parse(fs.readFileSync(path.join(repoDir, 'bases', generation, 'manifest.json'), 'utf8'));
+    jsonFile(path.join(repoDir, 'bases', generation, 'selection.json'), {
+      repositoryId: 0, generation, parent: null, commit, tree, created: '2026-12-31T09:00:00Z', publishedAt,
+      run: `run-${generation}`, runSequence: 1, kind: 'full', manifest: {}, database: {}, raw: {}, withdrawn: false,
+    });
+  }
+
+  function corruptManifest(repoDir: string, generation: string, kind = 'is not JSON'): void {
+    const manifest = path.join(repoDir, 'bases', generation, 'manifest.json');
+    if (kind === 'is not JSON') {
+      fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').slice(0, 20));
+      expect(() => JSON.parse(fs.readFileSync(manifest, 'utf8'))).toThrow(SyntaxError);
+    } else {
+      fs.writeFileSync(manifest, 'null');
+    }
+  }
+
+  test.each(['is not JSON'])('passes over a newer generation whose manifest %s to an older complete one', kind => {
+    const f = fixture();
+    const { repoDir, generations: [complete, corrupt, noDatabase], newest, overlay } = prepared(f, 3);
+    removeDatabase(f, repoDir, noDatabase!);
+    // In index order the generation with the corrupt manifest comes right after newest.
+    indexEntry(repoDir, complete!, '2026-12-31T10:00:00Z');
+    indexEntry(repoDir, corrupt!, '2026-12-31T11:00:00Z');
+    corruptManifest(repoDir, corrupt!, kind);
+    expect(fs.existsSync(path.join(repoDir, 'bases', corrupt!, 'codegraph.db'))).toBe(true);
+    const pointer = fs.readFileSync(newest);
+    const before = f.run(['status', '--json']);
+    const init = f.run(['init', '--yes']);
+    expect(init.status, init.stdout + init.stderr).toBe(0);
+    expect(fs.existsSync(overlay)).toBe(true);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: complete });
+    expect(before.status, before.stderr).toBe(0);
+    expect(JSON.parse(before.stdout)).toMatchObject({ state: 'not-initialized', generation: complete });
+    expect(fs.readFileSync(newest)).toEqual(pointer);
+  }, 120_000);
+
+  test.each(['its manifest', 'its directory'])(
+    'refuses when newest has no database and %s in the next generation is a link out of the store', arm => {
+      const f = fixture();
+      const { repoDir, generations: [complete, linked, noDatabase], newest, overlay } = prepared(f, 3);
+      removeDatabase(f, repoDir, noDatabase!);
+      indexEntry(repoDir, complete!, '2026-12-31T10:00:00Z');
+      indexEntry(repoDir, linked!, '2026-12-31T11:00:00Z');
+      const outside = path.join(f.root, 'outside');
+      fs.mkdirSync(outside);
+      const entry = path.join(repoDir, 'bases', linked!, ...(arm === 'its manifest' ? ['manifest.json'] : []));
+      const target = path.join(outside, path.basename(entry));
+      fs.renameSync(entry, target);
+      fs.symlinkSync(target, entry);
+      expect(fs.lstatSync(entry).isSymbolicLink()).toBe(true);
+      expect(fs.statSync(entry).isFile()).toBe(arm === 'its manifest');
+      const pointer = fs.readFileSync(newest);
+      const init = f.run(['init', '--yes']);
+      expect(init.status, init.stdout + init.stderr).toBe(1);
+      expect(init.stderr).toContain(entry);
+      expect(init.stderr).not.toContain('base-missing');
+      expect(fs.existsSync(overlay)).toBe(false);
+      expect(fs.readFileSync(newest)).toEqual(pointer);
+    }, 120_000);
 
   test('keeps the previous database when writing its replacement registration fails', () => {
     const f = fixture();

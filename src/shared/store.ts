@@ -919,14 +919,16 @@ function storedGenerations(repoDir: string): string[] {
 /**
  * The test the store applies to a base it opens: complete, with no withdrawal
  * mark that the store holds ({@link checkLocalBase}), and a manifest of this
- * engine ({@link readManifest}) for this repository.
+ * engine ({@link readManifest}) for this repository. A manifest that is not
+ * JSON fails that test as one of the wrong shape does (spec line 943). An
+ * unsafe path still throws.
  */
 function usableBase(checkout: SharedCheckout, generation: string): boolean {
   try {
     checkLocalBase(checkout, generation);
     return readManifest(checkout.repoDir, generation).repo === checkout.repository.repo;
   } catch (error) {
-    if (missing(error) ||
+    if (missing(error) || error instanceof SyntaxError ||
         (error instanceof SharedIndexError && (error.state === 'base-withdrawn' || error.state === 'incompatible'))) {
       return false;
     }
