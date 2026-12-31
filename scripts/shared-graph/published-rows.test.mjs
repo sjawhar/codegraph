@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { isCheckFailure } from './check-failure.mjs';
-import { comparePhaseSnapshots, compareRows, compareSealedReceipts } from './rows.mjs';
+import { checkSealedReceiptControls, comparePhaseSnapshots, compareRows, compareSealedReceipts } from './rows.mjs';
 
 const schema = readFileSync(new URL('../../src/db/schema.sql', import.meta.url), 'utf8');
 
@@ -241,13 +241,143 @@ test('sealed receipt parity compares derived memberships without a reference occ
       ('derived-lookup', '5:final7:emitter7:channel1:x1:a', 0, 1),
       ('derived-partition', '5:final7:emitter1:a7:channel1:x', 0, 1);
   `);
-  assert.equal(compare().resolution_dependency_posting, 4);
+  const counts = compare();
+  assert.equal(counts.resolution_dependency_posting, 2);
+  assert.equal(counts['resolution_dependency_posting (producer 0)'], 2);
   published.db.exec("DELETE FROM resolution_dependency_posting WHERE kind = 'derived-partition'");
   assert.throws(compare, mismatch('rows.sealed-receipts', 'resolution_dependency_posting'));
   published.db.exec(`INSERT INTO resolution_dependency_posting VALUES
     ('derived-partition', '5:final7:emitter1:a7:channel1:x', 1, 1);`);
   assert.throws(compare, mismatch('rows.sealed-receipts', 'resolution_dependency_posting'));
 });
+
+const unit = '\x1f';
+const operation = JSON.stringify(['kind', 'config.json', 'resolver']);
+const lookup = JSON.stringify(['supertype', 'b']);
+const contender = (producer, target = 'a') =>
+  `${lookup}${unit}c${JSON.stringify([producer, 'b', target, 'extends', 1, 0])}`;
+const producerless = 'resolution_dependency_posting (producer 0)';
+
+// Producer 0 marks a posting that no reference occurrence owns: a derived
+// membership (ruling 138), the hierarchy-visibility format marker and a
+// prerequisite contender (ruling 142), and a resolver input operation read
+// outside any reference. A reader of a hierarchy key keeps its producer.
+function producerlessFixture(t) {
+  const fixture = sealedFixture(t);
+  const put = fixture.db.prepare('INSERT INTO resolution_dependency_posting VALUES (?, ?, ?, ?)');
+  for (const row of [
+    ['input-operation', operation, 0, 0],
+    ['hierarchy-visibility', '1', 0, 0],
+    ['hierarchy-visibility', contender(1), 0, 0],
+    ['hierarchy-visibility', `${lookup}${unit}r`, 2, 0],
+  ]) put.run(...row);
+  return fixture;
+}
+
+const compareProducerless = (fresh, published, label) =>
+  compareSealedReceipts(fresh.db, published.db, [fresh.manifest, published.manifest], label);
+
+const rejects = pattern => error =>
+  mismatch('rows.sealed-receipts', 'resolution_dependency_posting')(error) && pattern.test(error.message);
+
+test('sealed receipt parity compares producer-0 input-operation and hierarchy-visibility postings', t => {
+  const fresh = producerlessFixture(t), published = producerlessFixture(t);
+  const counts = compareProducerless(fresh, published, 'producer-0 postings');
+  assert.equal(counts.resolution_dependency_posting, 3);
+  assert.equal(counts[producerless], 3);
+});
+
+// The harness plants each control in a file copy of one real base, which the
+// harness keeps read-only.
+function sealedFile(t, fixture) {
+  const dir = mkdtempSync(join(tmpdir(), 'sealed-receipt-controls-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const path = join(dir, 'base.db');
+  fixture.db.prepare('VACUUM INTO ?').run(path);
+  chmodSync(path, 0o444);
+  return { dir, path };
+}
+
+test('sealed receipt controls each fail the comparison of two bases with producer-0 postings', t => {
+  const fresh = producerlessFixture(t), published = producerlessFixture(t);
+  const { dir, path } = sealedFile(t, published);
+  assert.deepEqual(checkSealedReceiptControls(fresh.db, path, [fresh.manifest, published.manifest], dir), [
+    'planted producer-0 input-operation posting', 'changed producer-0 hierarchy-visibility marker',
+    'planted negative producer']);
+});
+
+test('sealed receipt controls refuse a copy that differs before any control', t => {
+  const fresh = producerlessFixture(t), published = producerlessFixture(t);
+  published.db.prepare(`INSERT INTO resolution_dependency_posting VALUES ('input-operation', ?, 0, 0)`)
+    .run(JSON.stringify(['kind', 'other.json', 'resolver']));
+  const { dir, path } = sealedFile(t, published);
+  assert.throws(() => checkSealedReceiptControls(fresh.db, path, [fresh.manifest, published.manifest], dir),
+    error => mismatch('rows.sealed-receipts', 'resolution_dependency_posting')(error) && error.detail.subject === undefined);
+});
+
+test('sealed receipt controls are UNKNOWN on a base without a hierarchy-visibility marker', t => {
+  const fresh = sealedFixture(t), published = sealedFixture(t);
+  const { dir, path } = sealedFile(t, published);
+  assert.throws(() => checkSealedReceiptControls(fresh.db, path, [fresh.manifest, published.manifest], dir),
+    /^AssertionError.*UNKNOWN: changed producer-0 hierarchy-visibility marker control did not change exactly one row/s);
+});
+
+for (const [label, change] of [
+  ['changed input-operation key', db => db.exec(`UPDATE resolution_dependency_posting SET key = key || ' '
+    WHERE kind = 'input-operation' AND producer = 0`)],
+  ['missing input-operation posting', db => db.exec(`DELETE FROM resolution_dependency_posting
+    WHERE kind = 'input-operation' AND producer = 0`)],
+  ['planted input-operation posting', db => db.prepare(`INSERT INTO resolution_dependency_posting VALUES
+    ('input-operation', ?, 0, 0)`).run(JSON.stringify(['kind', 'other.json', 'resolver']))],
+  ['changed hierarchy-visibility marker', db => db.exec(`UPDATE resolution_dependency_posting SET empty = 1
+    WHERE kind = 'hierarchy-visibility' AND key = '1'`)],
+  ['missing hierarchy-visibility contender', db => db.prepare(`DELETE FROM resolution_dependency_posting
+    WHERE kind = 'hierarchy-visibility' AND key = ?`).run(contender(1))],
+  ['hierarchy-visibility contender of another occurrence', db => db.prepare(`UPDATE resolution_dependency_posting
+    SET key = ? WHERE kind = 'hierarchy-visibility' AND key = ?`).run(contender(2), contender(1))],
+  ['hierarchy-visibility contender with another target', db => db.prepare(`UPDATE resolution_dependency_posting
+    SET key = ? WHERE kind = 'hierarchy-visibility' AND key = ?`).run(contender(1, 'b'), contender(1))],
+]) {
+  test(`sealed receipt parity rejects a ${label} in one base`, t => {
+    const fresh = producerlessFixture(t), published = producerlessFixture(t);
+    assert.equal(compareProducerless(fresh, published, label)[producerless], 3);
+    change(published.db);
+    assert.throws(() => compareProducerless(fresh, published, label), rejects(/payload mismatch/));
+  });
+}
+
+test('sealed receipt parity follows a hierarchy-visibility contender across a change of physical reference IDs', t => {
+  const fresh = producerlessFixture(t), published = producerlessFixture(t);
+  published.db.prepare(`UPDATE resolution_dependency_posting SET key = ?
+    WHERE kind = 'hierarchy-visibility' AND key = ?`).run(contender(101), contender(1));
+  published.db.exec(`
+    UPDATE raw_unresolved_refs SET id = id + 100;
+    UPDATE resolution_dependency_posting SET producer = producer + 100 WHERE producer > 0;
+  `);
+  const counts = compareProducerless(fresh, published, 'renumbered contender producers');
+  assert.equal(counts.resolution_dependency_posting, 3);
+  assert.equal(counts[producerless], 3);
+});
+
+for (const [label, row, pattern] of [
+  ['negative producer', ['input-operation', operation, -1, 0], /invalid producer/],
+  ['negative producer of a reference posting', ['name', 'missing_new', -1, 1], /invalid producer/],
+  ['reference posting without a producer', ['name', 'missing_new', 0, 1], /invalid producer/],
+  ['hierarchy-visibility reader without a producer', ['hierarchy-visibility', `${lookup}${unit}d`, 0, 0], /invalid producer/],
+  ['hierarchy-visibility contender with a producer', ['hierarchy-visibility', contender(2), 2, 0], /invalid producer/],
+  ['hierarchy-visibility marker with a producer', ['hierarchy-visibility', '1', 1, 0], /invalid producer/],
+  ['malformed hierarchy-visibility contender', ['hierarchy-visibility', `${lookup}${unit}c[`, 0, 0], /invalid producer/],
+  ['derived membership with a producer', ['derived-lookup', '5:final7:emitter7:channel1:x1:a', 1, 1], /invalid producer/],
+  ['hierarchy-visibility contender of no occurrence', ['hierarchy-visibility', contender(99), 0, 0], /no input occurrence/],
+]) {
+  test(`sealed receipt parity rejects a ${label} in both bases`, t => {
+    const fresh = producerlessFixture(t), published = producerlessFixture(t);
+    for (const { db } of [fresh, published]) {
+      db.prepare('INSERT INTO resolution_dependency_posting VALUES (?, ?, ?, ?)').run(...row);
+    }
+    assert.throws(() => compareProducerless(fresh, published, label), rejects(pattern));
+  });
+}
 
 test('sealed receipt parity distinguishes empty from unread dependency evidence', t => {
   const fresh = sealedFixture(t), published = sealedFixture(t);
