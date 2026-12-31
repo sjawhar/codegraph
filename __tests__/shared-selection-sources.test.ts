@@ -190,31 +190,7 @@ const EXPECTED_RED: ExpectedRedTable = {
   // The same exit: the parent's include search probed the missing src/util.h (R2 `:124`, B6).
   'same readers: cpp include header in an earlier search directory': {
     pr: 'b3',
-    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"initial-exact-replay"[^\]]*\]; failed resolver inputs \[[^\]]*src\/util\.h/,
-  },
-  // The dropped reader's edge targets `one` in the replaced bundle, so the stage refuses
-  // (replay-dependency-publication.ts:85-90). b2's D3 carries that unchanged edge instead; then the
-  // fresh index rejects the published graph. Remove this entry when D3 joins b2 (integration).
-  // `throughRows.source` covers the kind with a control that this refusal does not hide.
-  'kind source control: without its postings a fresh index rejects the sync': {
-    pr: 'b2',
-    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
-  },
-  // The body edit replaces b.ts. c.ts's import and extends references to B keep their answer and
-  // their edges into b.ts and are not selected, so the stage refuses (replay-dependency-publication.ts:85-90;
-  // b2-iface4-body-red-1). b2's D3 carries those edges. The reason is reached only after the selection
-  // checks pass. Remove this entry when D3 joins b2 (integration).
-  'hierarchy body edit beside an unchanged extends clause selects no hierarchy reader': {
-    pr: 'b2',
-    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
-  },
-  // The C++ supertype row: the reader is selected through supertype alone in both arms, but
-  // c.cpp's unselected references to B keep their edges into the replaced b.h, so the stage
-  // refuses (replay-dependency-publication.ts:85-90; b2-iface4-rows-m-1). b2's D3 carries those
-  // edges. Remove this entry when D3 joins b2 (integration).
-  'kind supertype alone, visibility plan withheld': {
-    pr: 'b2',
-    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
+    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"changed-inherited-resolver-input"[^\]]*\]; failed resolver inputs \[[^\]]*src\/util\.h/,
   },
   // The C++ supertype row: the unselected reader's edge reaches the replaced b.h, so the stage
   // refuses (replay-dependency-publication.ts:85-90) before the fresh index can see the miss
