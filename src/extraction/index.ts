@@ -2827,8 +2827,10 @@ export class ExtractionOrchestrator {
 
     // A re-index over an existing DB skips unchanged-hash files at the store,
     // which would preserve wiped zero-node rows (#1541) — drop them first so
-    // this run stores their files fresh. No-op on a fresh DB.
-    this.healZeroNodeRows();
+    // this run stores their files fresh. No-op on a fresh DB. A run told which
+    // files to extract (a shared replay stage) heals only those, below: they
+    // are the rows it stores, and its scan of every row grew with the project.
+    if (!selection?.selectFiles) this.healZeroNodeRows();
 
     // Detect frameworks once per indexAll run using the scanned file list.
     // Names are passed to each parse call so framework-specific extractors
@@ -2841,6 +2843,7 @@ export class ExtractionOrchestrator {
     const tFw = Date.now();
     const frameworkNames = this.ensureDetectedFrameworks(scanned);
     const files = selection?.selectFiles?.(scanned) ?? scanned;
+    if (selection?.selectFiles) this.healZeroNodeRows(files);
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] framework-detect: ${Date.now() - tFw}ms`);
 
     if (signal?.aborted) {
@@ -3660,9 +3663,13 @@ export class ExtractionOrchestrator {
    * deleting the row lets the normal add path repair it. File-level-only
    * languages (yaml, twig, properties) are left alone. Deleting a zero-node
    * row cascades nothing: it has no nodes, so no edges or refs either.
+   * Given `paths`, it reads only those rows, one primary-key probe each.
    */
-  private healZeroNodeRows(): void {
-    for (const f of this.queries.getAllFiles()) {
+  private healZeroNodeRows(paths?: readonly string[]): void {
+    const rows = paths
+      ? paths.flatMap(file => this.queries.getFileByPath(file) ?? [])
+      : this.queries.getAllFiles();
+    for (const f of rows) {
       // A zero-node row WITH recorded errors is a deliberate skip marker
       // (#1557: oversized / repeatedly-unparseable files are persisted with
       // their reason so syncs stop retrying them) — leave those alone. The
