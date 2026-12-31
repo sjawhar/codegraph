@@ -916,7 +916,7 @@ export function refusalMarkerPath(overlay: string): string {
 /** The refusal a sync stores before it reads any input, until every input check has passed. */
 export const VERIFICATION_PENDING = 'verification did not finish';
 
-type RefusalMarker = { generation: string; reason: string } & (
+type RefusalMarker = { generation: string; reason: string; revision?: number } & (
   { pending: false; head: string; attempt?: undefined } |
   { pending: true; head?: undefined; attempt?: undefined } |
   WalVerificationMarker
@@ -928,6 +928,39 @@ interface WalVerificationMarker {
   pending: true;
   attempt: string;
   identity: string;
+  revision?: number;
+}
+
+type MarkerRecord = {
+  generation?: unknown; head?: unknown; reason?: unknown; pending?: unknown; attempt?: unknown; revision?: unknown;
+} | null;
+
+type MarkerFields = { generation: string; reason: string; revision?: number } & (
+  { pending: false; head: string; attempt?: undefined } |
+  { pending: true; head?: undefined; attempt?: undefined } |
+  { pending: true; head?: undefined; attempt: string }
+);
+
+/** The marker's own fields when the record is valid, otherwise null. */
+function validRefusalMarker(marker: MarkerRecord): MarkerFields | null {
+  const pending = marker?.pending === true && marker.head === undefined && marker.reason === VERIFICATION_PENDING;
+  const concrete = marker?.pending === undefined &&
+    typeof marker?.head === 'string' && /^(?:[\da-f]{40}|[\da-f]{64})$/.test(marker.head) &&
+    typeof marker.reason === 'string' && marker.reason !== '';
+  const generation = marker?.generation;
+  const attempt = marker?.attempt;
+  const revision = marker?.revision;
+  if (!marker || !generationName(generation) || !(pending || concrete) ||
+      (attempt !== undefined && (!pending || !generationName(attempt) || attempt.length !== 36)) ||
+      (revision !== undefined && (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0))) {
+    return null;
+  }
+  const reason = marker.reason as string;
+  const bound = revision === undefined ? {} : { revision };
+  if (typeof attempt === 'string') return { generation, reason, pending: true, attempt, ...bound };
+  return pending
+    ? { generation, reason, pending: true, ...bound }
+    : { generation, head: marker.head as string, reason, pending: false, ...bound };
 }
 
 /**
@@ -935,35 +968,43 @@ interface WalVerificationMarker {
  * the pending record, `{generation, pending: true, reason: VERIFICATION_PENDING}`.
  * The pending record has no `head`. A WAL publication can add an `attempt`
  * after the generic marker has refused reads during the initial input scan.
+ * A publication that replaces a refused overlay first adds `revision`, the
+ * publication revision of the database the marker refuses (0 for none); see
+ * {@link bindRefusalMarker}.
  */
 export function readRefusalMarker(overlay: string): RefusalMarker | null {
   const filename = refusalMarkerPath(overlay);
   try {
     const identity = overlayFileIdentity(filename);
-    const marker = JSON.parse(fs.readFileSync(filename, 'utf8')) as
-      { generation?: unknown; head?: unknown; reason?: unknown; pending?: unknown; attempt?: unknown } | null;
-    const pending = marker?.pending === true && marker.head === undefined && marker.reason === VERIFICATION_PENDING;
-    const concrete = marker?.pending === undefined &&
-      typeof marker?.head === 'string' && /^(?:[\da-f]{40}|[\da-f]{64})$/.test(marker.head) &&
-      typeof marker.reason === 'string' && marker.reason !== '';
-    const generation = marker?.generation;
-    const attempt = marker?.attempt;
-    if (!marker || !generationName(generation) || !(pending || concrete) ||
-        (attempt !== undefined && (!pending || !generationName(attempt) || attempt.length !== 36))) {
-      throw new SharedIndexError('incompatible', 'Invalid shared refusal marker');
-    }
-    const reason = marker.reason as string;
-    if (typeof attempt === 'string') {
-      if (overlayFileIdentity(filename) !== identity) throw new Error(`Verification marker changed while reading ${filename}`);
-      return { generation, reason, pending: true, attempt, identity };
-    }
-    return pending
-      ? { generation, reason, pending: true }
-      : { generation, head: marker.head as string, reason, pending: false };
+    const marker = validRefusalMarker(JSON.parse(fs.readFileSync(filename, 'utf8')) as MarkerRecord);
+    if (!marker) throw new SharedIndexError('incompatible', 'Invalid shared refusal marker');
+    if (marker.attempt === undefined) return marker;
+    if (overlayFileIdentity(filename) !== identity) throw new Error(`Verification marker changed while reading ${filename}`);
+    return { ...marker, identity };
   } catch (error) {
     if (missing(error)) return null;
     throw error;
   }
+}
+
+/**
+ * Binds a refusal marker's text to the publication revision of the database it
+ * refuses. A reader applies a bound marker only to the database with that
+ * revision, so a writer stopped after renaming a replacement over that
+ * database leaves the replacement readable. Returns undefined when the text is
+ * already bound or is not a valid marker; that text keeps its old meaning.
+ */
+export function bindRefusalMarker(text: string, revision: number | null): string | undefined {
+  let record: MarkerRecord;
+  try {
+    record = JSON.parse(text) as MarkerRecord;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+  const marker = validRefusalMarker(record);
+  if (!marker || marker.revision !== undefined) return undefined;
+  return JSON.stringify({ ...record, revision: revision ?? 0 });
 }
 
 /**
@@ -1194,22 +1235,22 @@ export function openLockedSharedIndex(
     };
     const refreshMarks = purpose !== 'observe';
     try { checkBaseForRelease(checkout, generation, supplier, refreshMarks); } finally { validate(); }
-    const marker = readRefusalMarker(filename);
+    const found = readRefusalMarker(filename);
     validate();
     const verifyingExclusively = purpose === 'verify' &&
       (overlay.mode === 'wait-exclusive' || overlay.mode === 'try-exclusive');
-    if (marker && marker.generation !== generation) {
-      const recoverable = verifyingExclusively &&
-        withOverlayRegistrationLock(checkout, validate, () => hasInterruptedOverlayPublication(
-          checkout, verifiedOwner, generation, marker.generation, engineHash, overlay.location.directory));
-      if (!recoverable) {
-        status.state = 'incompatible';
-        return { status, connection: null };
-      }
+    const refusesGeneration = (marker: NonNullable<typeof found>) => marker.generation !== generation &&
+      !(verifyingExclusively && withOverlayRegistrationLock(checkout, validate, () => hasInterruptedOverlayPublication(
+        checkout, verifiedOwner, generation, marker.generation, engineHash, overlay.location.directory)));
+    // A marker bound to a publication revision applies only once that revision is read below.
+    const unbound = found?.revision === undefined ? found : null;
+    if (unbound && refusesGeneration(unbound)) {
+      status.state = 'incompatible';
+      return { status, connection: null };
     }
-    if (purpose !== 'verify' && marker && marker.attempt === undefined) {
+    if (purpose !== 'verify' && unbound && unbound.attempt === undefined) {
       status.state = 'needs-rebase';
-      status.refusal = marker.reason;
+      status.refusal = unbound.reason;
       return { status, connection: null };
     }
     const authenticate = (db: SqliteDatabase) => {
@@ -1240,6 +1281,13 @@ export function openLockedSharedIndex(
     const db = connection.getDb();
     const overlayRefusal = authenticate(db).get(META.refusal);
     const publicationRevision = readOverlayPublicationRevision(db);
+    // A bound marker refuses only the database it was bound to. The rename of
+    // a replacement leaves it behind until the writer removes it.
+    const marker = unbound ?? (found && found.revision === (publicationRevision ?? 0) ? found : null);
+    if (!unbound && marker && refusesGeneration(marker)) {
+      status.state = 'incompatible';
+      return { status, connection: null };
+    }
     const committedMarker = marker?.attempt !== undefined && marker.generation === generation &&
       publicationRevision !== null &&
       db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(SHARED_OVERLAY_WAL_VERIFICATION)?.value ===

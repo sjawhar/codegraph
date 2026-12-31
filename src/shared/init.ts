@@ -19,7 +19,7 @@ import { observeProducerGitIgnore, type ProducerGitIgnore } from './retirement-g
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fileIdentity, fsyncPath, holdLock, missing, openOwnedDirectory, ownedEntry, type HeldFileLock } from './files';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { beginVerification, beginWalVerification, checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration,
+import { beginVerification, beginWalVerification, bindRefusalMarker, checkBaseForRelease, checkDonorMetadata, checkInterruptedMigration,
   checkLocalBase, checkOverlayEntry, checkOverlayHandle, checkOverlayOwner, checkWalVerificationMarker,
   classifyNewOverlayOwner, clearCommittedWalVerification, engineHash, generationDirectory, legacyOverlayOwnerForRebuild,
   lockOverlay, missingBaseState, newOverlayOwner, newest, openLockedSharedIndex, openSharedIndex, META, overlayFileIdentity,
@@ -177,9 +177,12 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
   previousOwner?: string;
   previousOwnerRecord?: string;
   previousRefusalMarker?: string;
+  /** The predecessor's publication revision as its verified open read it; undefined when unknown. */
+  previousRevision?: number | null;
   legacyOwner?: string;
 }, prior?: DatabaseConnection): Promise<void> {
-  const { generation, previousGeneration, explicit, owner, previousOwner, previousOwnerRecord, previousRefusalMarker, legacyOwner } = options;
+  const { generation, previousGeneration, explicit, owner, previousOwner, previousOwnerRecord, previousRefusalMarker,
+    previousRevision, legacyOwner } = options;
   const overlay = locked.filename;
   const release = lockBase(checkout, generation);
   try {
@@ -216,7 +219,16 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
           if (readOverlayBinding(checkout, locked, owner.record)?.id !== owner.id) refuseOverlayOwnership(locked);
           owner.verify?.();
           verifyStagedInputs(checkout.root, prepared, base, preparedDb);
-          if (prior) clearRefusalMarker(overlay);
+          if (prior) {
+            if (previousRefusalMarker === undefined) clearRefusalMarker(overlay);
+            else {
+              // The pending record replaced this refusal. Hand it back bound to the predecessor's
+              // revision: a writer stopped before the rename leaves the predecessor refused, and
+              // one stopped after it leaves the replacement readable.
+              const bound = previousRevision === undefined ? undefined : bindRefusalMarker(previousRefusalMarker, previousRevision);
+              atomicWrite(refusalMarkerPath(overlay), bound ?? previousRefusalMarker);
+            }
+          }
           publishOverlay(checkout, locked, generation, staged, preparedDb.filename, owner, preparedDb.revision, previousOwner,
             previousOwnerRecord, previousRefusalMarker, legacyOwner);
         });
@@ -979,7 +991,8 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
       if (prepared.replay || hasDelta || boundScope !== expectedScope) {
         const previousOwnerRecord = readOverlayOwnerRecord(overlay);
         await buildOverlay(checkout, locked, { generation, previousGeneration: generation, explicit, prepared,
-          owner: { id: owner }, previousOwner: owner, previousOwnerRecord, previousRefusalMarker: refusal?.marker }, connection);
+          owner: { id: owner }, previousOwner: owner, previousOwnerRecord, previousRefusalMarker: refusal?.marker,
+          previousRevision: status.publicationRevision }, connection);
         return generation;
       }
       connection.close();

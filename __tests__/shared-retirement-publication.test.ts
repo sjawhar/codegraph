@@ -1464,6 +1464,91 @@ fs.renameSync = (from, to) => {
     });
   }, 120_000);
 
+  it('keeps a refused predecessor refused until a killed private publication renames its replacement', async () => {
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const xdg = fs.mkdtempSync(path.join(temp, 'refused-publication-'));
+    const rules = path.join(xdg, 'git/ignore');
+    fs.mkdirSync(path.dirname(rules));
+    fs.writeFileSync(rules, '# Published policy\n');
+    const policy = { XDG_CONFIG_HOME: xdg, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    const stops = path.join(xdg, 'stops.log');
+    const preload = path.join(xdg, 'stop-publication.cjs');
+    // Each seam ends the writer with SIGKILL, so no exception handler or rollback runs.
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const seam = process.env.FIXTURE_STOP_AT;
+const stop = where => {
+  fs.appendFileSync(${JSON.stringify(stops)}, where + '\\n');
+  process.kill(process.pid, 'SIGKILL');
+};
+globalThis[Symbol.for('codegraph.harness.verification-window')] = ({ window, route, edge }) => {
+  if (seam === 'verified' && window === 'late-revalidation' && route === 'private-swap' && edge === 'end') stop(seam);
+};
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  const swap = String(from).endsWith('/overlay.db') && /\\/overlay-[a-f0-9]{64}\\.db$/.test(String(to));
+  if (swap && seam === 'before-rename') stop(seam);
+  const result = rename(from, to);
+  if (swap && seam === 'after-rename') stop(seam);
+  return result;
+};`);
+    const run = (args: string[], seam = '') => spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, '--require', preload, cli, ...args], {
+      cwd: root, encoding: 'utf8', timeout: 60_000,
+      env: {
+        ...process.env, ...policy, CODEGRAPH_TELEMETRY: '0', FIXTURE_STOP_AT: seam,
+        CODEGRAPH_HARNESS_FAULT: JSON.stringify({ receipts: path.join(xdg, 'windows.jsonl') }),
+      },
+    });
+    const state = () => {
+      const result = run(['status', '--json']);
+      expect(result.status, result.stderr).toBe(0);
+      return JSON.parse(result.stdout);
+    };
+    const query = () => run(['query', 'retireTarget', '--json']);
+    const reason = 'planted predecessor refusal';
+    const marker = `${overlayPath(checkout)}.refusal`;
+    try {
+      await publishWithGitPolicy(policy);
+      const published = state();
+      expect(published).toMatchObject({ state: 'ready' });
+      expect(published.publicationRevision).toEqual(expect.any(Number));
+      expect(query().status).toBe(0);
+      const head = git(root, ['rev-parse', 'HEAD']).trim();
+      for (const [seam, replaced] of [['verified', false], ['before-rename', false], ['after-rename', true]] as const) {
+        fs.writeFileSync(marker, JSON.stringify({ generation: published.generation, head, reason }), { mode: 0o600 });
+        expect(query(), `${seam}: the planted refusal refuses reads`).toMatchObject({ status: 1, stdout: '' });
+        expect(state()).toMatchObject({ state: 'needs-rebase', refusal: reason });
+        // A policy-only edit makes sync replace the overlay through the private rename.
+        fs.writeFileSync(rules, `# Policy-only edit before ${seam}\n`);
+        fs.rmSync(stops, { force: true });
+        const stopped = run(['sync'], seam);
+        expect(stopped.signal, stopped.stderr + stopped.stdout).toBe('SIGKILL');
+        expect(fs.readFileSync(stops, 'utf8'), seam).toBe(`${seam}\n`);
+        const current = state();
+        const read = query();
+        if (replaced) {
+          expect(read.status, `${seam}: ${read.stderr}`).toBe(0);
+          expect(read.stdout).toContain('"name": "retireTarget"');
+          expect(current).toMatchObject({ state: 'ready', generation: published.generation });
+          expect(current.refusal).toBeUndefined();
+          expect(current.publicationRevision).toBeGreaterThan(published.publicationRevision);
+        } else {
+          expect(read, `${seam}: the refused predecessor became readable`).toMatchObject({ status: 1, stdout: '' });
+          expect(current, seam).toMatchObject({ state: 'needs-rebase', refusal: expect.any(String) });
+          // Late verification has ended at both seams. Only the second has handed the planted refusal back.
+          if (seam === 'before-rename') {
+            expect(read.stderr).toContain(reason);
+            expect(current.refusal).toBe(reason);
+          }
+        }
+      }
+      const settled = run(['sync']);
+      expect(settled.status, settled.stderr + settled.stdout).toBe(0);
+      expect(state()).toMatchObject({ state: 'ready' });
+      expect(fs.existsSync(marker)).toBe(false);
+    } finally { await initShared(checkout, { force: true }); }
+  }, 240_000);
+
   it('publishes distinct kinds for the stamp text, real oversize file, and MPEG exclusion', () => {
     expect(Buffer.byteLength(stamp)).toBe(26);
     withDatabase(base, db => {
