@@ -9,6 +9,7 @@ import { resolveParseTimeoutMs } from '../extraction/parse-budget';
 import { CodeGraphPackageVersion } from '../mcp/version';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import type { SharedCheckout } from './config';
+import { isRefusal } from './edit-shape-exit';
 import { atomicWrite, fsyncPath, holdLock, ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY } from './replay-storage-names';
 import { isInputWitness, type InputWitness } from './witnesses';
@@ -216,9 +217,14 @@ function metadata(connection: DatabaseConnection, schema: 'main' | 'base'): Map<
     .all(META.repo, META.generation, META.engine, META.refusal).map((row) => [row.key, row.value]));
 }
 
+/**
+ * Open the checkout's overlay on its base. `rebuild` opens it without the
+ * published logical order, for a sync whose `verify` open refused the
+ * overlay's receipts (init.ts).
+ */
 export function openSharedIndex(
   checkout: SharedCheckout,
-  purpose: 'read' | 'verify' = 'read',
+  purpose: 'read' | 'verify' | 'rebuild' = 'read',
 ): { status: SharedIndex; connection: DatabaseConnection | null } {
   const overlay = overlayPath(checkout);
   let release: (() => void) | undefined;
@@ -243,7 +249,7 @@ export function openSharedIndex(
 }
 
 function inspectSharedIndex(
-  checkout: SharedCheckout, purpose: 'read' | 'verify', overlay: string,
+  checkout: SharedCheckout, purpose: 'read' | 'verify' | 'rebuild', overlay: string,
   checkOverlay: () => void, unlock: () => void,
 ): { status: SharedIndex; connection: DatabaseConnection | null } {
   const { repoDir, store, repository: { repo } } = checkout;
@@ -298,7 +304,18 @@ function inspectSharedIndex(
   // A legacy overlay can be migrated between the two opens. A writer
   // installs the lease before publishing a WAL database at this path.
   checkOverlay();
-  const connection = DatabaseConnection.openShared(overlay, base, purpose, unlock);
+  let connection: DatabaseConnection;
+  try {
+    connection = DatabaseConnection.openShared(overlay, base, purpose, unlock);
+  } catch (error) {
+    // B1Lead decision D-b: the published overlay's receipts refused the open.
+    // A sync routes the refusal and rebuilds (init.ts); a read gets no answer
+    // from the overlay and is told which check refused and how to repair it.
+    if (purpose !== 'read' || !isRefusal(error)) throw error;
+    status.state = 'incompatible';
+    status.refusal = `Published overlay refused (${error.message}); run "codegraph sync" to rebuild it`;
+    return { status, connection: null };
+  }
   try {
     const donor = metadata(connection, 'base');
     // Read overlay metadata again on the attached handle: a writer may have

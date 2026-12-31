@@ -8,7 +8,7 @@ import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY,
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
-import { leaveKeyedRoute, noteEditShapeExit } from './edit-shape-exit';
+import { leaveKeyedRoute, noteEditShapeExit, type KeyedRouteExit } from './edit-shape-exit';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { reportVerificationWindow, startSharedPhase } from './phases';
@@ -120,6 +120,8 @@ interface PriorOverlay {
   db: SqliteDatabase;
   hasDelta: boolean;
   walPageSize?: number;
+  /** The reason the overlay's receipts refused its open: it is no donor, and the sync rebuilds it from the base. */
+  rebuild?: string;
 }
 
 function readReplayInputWitnesses(db: SqliteDatabase): InputWitness[] | undefined {
@@ -245,7 +247,7 @@ async function publishOverlay(
   // A re-entry after an unproved patch verifies again before it publishes.
   if (sparsePublicationFallback !== undefined) reportVerificationWindow('initial-verification', null, 'start');
   const stopDiscovery = startSharedPhase('overlay-input-discovery');
-  const donor = prior?.hasDelta && sparsePublicationFallback === undefined ? prior.db : undefined;
+  const donor = prior?.hasDelta && sparsePublicationFallback === undefined && prior.rebuild === undefined ? prior.db : undefined;
   const receipt = replay && prepareOverlayInputReceipt(manifest.extractionInputs, delta.snapshot.inputs, donor);
   if (receipt) stopDiscovery(undefined, {
     baseInputs: manifest.extractionInputs.length,
@@ -257,7 +259,7 @@ async function publishOverlay(
   });
   const priorWitnesses = receipt && (donor ? readReplayInputWitnesses(donor) : []);
   const inherited = priorWitnesses && [...manifest.resolutionInputs, ...priorWitnesses];
-  const fallback = sparsePublicationFallback ??
+  const fallback = sparsePublicationFallback ?? prior?.rebuild ??
     (receipt ? keyedReplayFallback(checkout.root, receipt, inherited || undefined) : undefined);
   // The base-relative delta stays nonempty after publishing an edit. Skip
   // replay only when the prior receipt proves the checkout is already current.
@@ -503,6 +505,25 @@ function removeOverlay(overlay: string): void {
   } finally { release(); }
 }
 
+/**
+ * Open the published overlay for a sync (B1Lead decision D-b). A refusal its
+ * receipts raise on the open (attachBase, openPublishedReplayLogicalOrder) is
+ * an exit at sync start: the sync reopens the overlay without its published
+ * order, and rebuilds it from the base as it does for a damaged prior overlay
+ * on the keyed route, or refuses an unreadable one (syncLocked). Any other
+ * error propagates (M5).
+ */
+function openForSync(checkout: SharedCheckout): ReturnType<typeof openSharedIndex> & {
+  refused?: { exit: KeyedRouteExit; error: unknown };
+} {
+  try {
+    return openSharedIndex(checkout, 'verify');
+  } catch (error) {
+    const exit = leaveKeyedRoute(error);
+    return { ...openSharedIndex(checkout, 'rebuild'), refused: { exit, error } };
+  }
+}
+
 async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<string> {
   if (overlaySidecars(overlay).includes(`${overlay}-journal`) && hasOverlay(overlay)) {
     // A killed refusal transaction can leave SQLite needing a rollback.
@@ -513,7 +534,7 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(META.generation);
     } finally { db.close(); }
   }
-  const { status, connection } = openSharedIndex(checkout, 'verify');
+  const { status, connection, refused } = openForSync(checkout);
   if (!connection) throw readFailure(status);
   const { generation } = status;
   if (generation === null) {
@@ -527,15 +548,18 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
       // Fresh readers refuse from here until every input check has passed.
       // The generation is the attached pair's, already validated above.
       beginVerification(overlay, generation);
+      // An overlay whose receipts could not be read refuses below, as any unreadable input does.
+      if (refused?.exit.kind === 'RetryOrRefuse') throw refused.error;
       reportVerificationWindow('initial-verification', null, 'start');
       const prepared = prepareOverlay(checkout, generation, base);
       const db = connection.getDb();
       const hasDelta = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?')
         .get(SHARED_HAS_DELTA_KEY) !== undefined;
-      if (prepared.replay || hasDelta) {
+      const rebuild = refused?.exit.reason;
+      if (prepared.replay || hasDelta || rebuild !== undefined) {
         const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'
           ? db.pragma('main.page_size', { simple: true }) as number : undefined;
-        await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize });
+        await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize, rebuild });
         return generation;
       }
       storedRefusal = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) !== undefined;
