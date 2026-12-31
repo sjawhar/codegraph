@@ -99,7 +99,12 @@ export interface ExtractionSelection {
   verifyRead?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
   // Reuse only after the same bounded source read and verification as parsing.
   reuseFile?: (filePath: string, language: Language, stats: fs.Stats) => (() => { nodes: number; edges: number }) | undefined;
-  onFileStored?: (filePath: string, language: Language, clean: boolean) => void;
+  /**
+   * A file's facts were stored, as one run in file order. Not called for a
+   * failed parse's marker (no nodes and an error, counted as errored): the
+   * retry pass may store that file again after every other file.
+   */
+  onFileStored?: (filePath: string, language: Language) => void;
   /** A file over MAX_SOURCE_FILE_SIZE_BYTES was stored as its size marker: no graph rows, possibly inside another file's run. */
   onOversizeStored?: (filePath: string, language: Language) => void;
   onParse?: (filePath: string) => void;
@@ -3051,11 +3056,13 @@ export class ExtractionOrchestrator {
         const materialized = materializeKernelResult(result, filePath, language);
         await this.storeExtractionResult(filePath, content, language, stats, materialized, commitYield);
         // Oversize markers can be stored while the ordered parse writer is
-        // yielding. They have no graph rows and do not end a file's run.
-        if (stats.size <= MAX_SOURCE_FILE_SIZE_BYTES) {
-          selection?.onFileStored?.(filePath, language, result.errors.length === 0);
-        } else {
+        // yielding. They have no graph rows and do not end a file's run. A
+        // warning, or an error beside the nodes it kept, is part of the run.
+        const failed = nodeCount === 0 && result.errors.some((e) => e.severity === 'error');
+        if (stats.size > MAX_SOURCE_FILE_SIZE_BYTES) {
           selection?.onOversizeStored?.(filePath, language);
+        } else if (!failed) {
+          selection?.onFileStored?.(filePath, language);
         }
       }
 
