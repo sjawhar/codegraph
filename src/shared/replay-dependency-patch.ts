@@ -450,7 +450,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
-      scan.paths.filter(file => file.endsWith('.py')));
+      scan.paths.filter(file => file.endsWith('.py')), scan.paths);
     const owners = new Map(bundle?.edgeOwners);
     const settledEdges = new Set(bundle?.settledEdges);
     const derivedFlowEdges = flowWrites && new Set<number>();

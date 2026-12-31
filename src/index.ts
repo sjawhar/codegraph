@@ -1056,22 +1056,30 @@ export class CodeGraph {
     resolver: ReferenceResolver,
     discovered: number,
     pythonCandidates?: readonly string[],
+    sourcePaths?: readonly string[],
   ): void {
     const graph = new CodeGraph(db, queries, checkoutRoot, undefined, undefined, resolver);
-    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates);
+    // A replay that extracted no file (a config-only edit) detected no
+    // frameworks: detect them over the checkout's source paths, as a full
+    // index of the same tree does, rather than leave the keys unwritten or
+    // keep what the base or a prior overlay detected.
+    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates, extraction.detectFrameworkNames(sourcePaths));
     graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
     queries.setMetadata('index_state', 'complete');
     queries.setMetadata('index_files_discovered', String(discovered));
     queries.setMetadata('index_files_accounted', String(discovered));
   }
 
-  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[]): void {
+  private stampFullExtraction(
+    extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[],
+    frameworkNames = extraction.getDetectedFrameworkNames(),
+  ): void {
     this.stampPythonRootFingerprint(this.resolver.getPythonRootFingerprint(pythonCandidates));
     this.stampPhpWebRoots();
     this.stampWorkspaceFingerprint();
     this.stampWorkspaceManifests(extraction.takeManifestEvidence());
     this.stampModuleConfigSnapshot();
-    this.stampIndexedFrameworks(extraction.getDetectedFrameworkNames());
+    this.stampIndexedFrameworks(frameworkNames);
     if (hasFiles) {
       try {
         this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);
