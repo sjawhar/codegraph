@@ -1201,6 +1201,9 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
 const unrelatedFile = { 'unrelated.ts': 'function isolated() {}\nexport function reader() { isolated(); }\n' };
 const provider = 'function leaf() {}\nfunction twig() {}\nexport function oldName() { leaf(); }\n';
 const providerReader = "import { oldName } from './provider';\nexport function read() { oldName(); }\n";
+const hierarchyBase = 'export class Base {\n  greet() { return 1; }\n}\n';
+const hierarchyDerived = "import { Base } from './base';\nimport { Other } from './other';\nexport class Derived extends Base {}\nexport const keep = Other;\n";
+const hierarchyUser = "import { Derived } from './derived';\nexport function use() { return new Derived().greet(); }\n";
 const aliasMap = (directory: string) => JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@lib/*': [`${directory}/*`] } } });
 const aliasTree = {
   'tsconfig.json': aliasMap('lib1'),
@@ -1339,6 +1342,25 @@ describe.runIf(process.platform === 'linux')('scoped resolution in base update',
       filesChanged: Object.keys(change).sort(), resolutionInputs: inputs ?? [],
       expectedFiles: expected, resolvedFiles: expected, inScopeFileCount: inScope,
     });
+  }, SCOPED_TIMEOUT);
+
+  // Section 6's hierarchy kinds (`extends`, `supertype`, `supertype-name`, `hierarchy-visibility`):
+  // user.ts reaches greet only through Derived's supertype, in a file it does not import.
+  test.each([
+    { name: 'a renamed superclass member', change: { 'base.ts': hierarchyBase.replace('greet', 'wave') }, callee: [] },
+    { name: 'a changed extends clause', change: { 'derived.ts': hierarchyDerived.replace('extends Base', 'extends Other') },
+      callee: [{ path: 'other.ts' }] },
+  ])('re-resolves a reader that reaches the change only through a supertype: $name', ({ change, callee }) => {
+    const run = scopedUpdate({
+      ...unrelatedFile, 'base.ts': hierarchyBase, 'other.ts': hierarchyBase.replace('Base', 'Other').replace('1', '2'),
+      'derived.ts': hierarchyDerived, 'user.ts': hierarchyUser,
+    }, change);
+    // The shape is live: the parent resolves greet to Base's member, and the change moves that answer.
+    expect(readValue(run.f.database(run.parent.generation), db => calleesNamed(db, 'use', 'greet'))).toEqual([{ path: 'base.ts' }]);
+    expect(readValue(run.fresh.database, db => calleesNamed(db, 'use', 'greet'))).toEqual(callee);
+    expectFreshGraph(run);
+    expect(run.resolved).toContain('user.ts');
+    expect(run.resolved).not.toContain('unrelated.ts');
   }, SCOPED_TIMEOUT);
 
   test('a body-only edit selects no reader whose answer facts are unchanged (S-f)', () => {
