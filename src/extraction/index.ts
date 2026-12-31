@@ -100,9 +100,9 @@ export interface ExtractionSelection {
   // Reuse only after the same bounded source read and verification as parsing.
   reuseFile?: (filePath: string, language: Language, stats: fs.Stats) => (() => { nodes: number; edges: number }) | undefined;
   /**
-   * A file's facts were stored, as one run in file order. Not called for a
-   * failed parse's marker (no nodes and an error, counted as errored): the
-   * retry pass may store that file again after every other file.
+   * A file's facts were stored as one run: in file order, or by a retry pass
+   * after every other file. Not called for a failed parse's marker (no nodes
+   * and an error, counted as errored): a retry pass may store it again.
    */
   onFileStored?: (filePath: string, language: Language) => void;
   /** A file over MAX_SOURCE_FILE_SIZE_BYTES was stored as its size marker: no graph rows, possibly inside another file's run. */
@@ -3410,6 +3410,9 @@ export class ExtractionOrchestrator {
         if (result.nodes.length > 0 || result.errors.length === 0) {
           const stats = await fsp.stat(path.join(this.rootDir, filePath));
           await this.storeExtractionResult(filePath, content, language, stats, result, commitYield);
+          // One file at a time, after every ordered store: its rows are the
+          // newest, so the selection reads its run from the last boundary.
+          selection?.onFileStored?.(filePath, language);
 
           const idx = errors.indexOf(errEntry);
           if (idx >= 0) errors.splice(idx, 1);
@@ -3470,6 +3473,7 @@ export class ExtractionOrchestrator {
           if (result.nodes.length > 0 || result.errors.length === 0) {
             const stats = await fsp.stat(path.join(this.rootDir, filePath));
             await this.storeExtractionResult(filePath, fullContent, language, stats, result, commitYield);
+            selection?.onFileStored?.(filePath, language);
 
             // Salvaged from comment-stripped source: keep a visible trace in
             // the summary instead of erasing the failure outright — the
