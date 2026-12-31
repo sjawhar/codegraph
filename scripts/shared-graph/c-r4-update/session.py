@@ -445,6 +445,10 @@ def relay(args, state_dir, cluster):
 
 
 def base_outputs(state_dir, cluster, label):
+    pinned = state_dir / label / 'base.json'
+    if pinned.exists():
+        # Read once when its Job was Complete: the Job may since be gone (TTL), its outputs stay pinned by generation.
+        return 'Complete', load(pinned)
     record = load(state_dir / label / 'launch.json')
     state = job_state(cluster, record)
     prefix, objects = outputs(record)
@@ -458,6 +462,7 @@ def base_outputs(state_dir, cluster, label):
     data = 'base.tar.gz.enc' if record['target'] == 'agent-infra' else 'base.tar.gz'
     base['uri'] = gcs_pin(f'{prefix}{pod_dir}/{data}')['uri']
     base.update({'job': record['job'], 'uid': record['uid'], 'label': label})
+    dump(pinned, base)
     return state, base
 
 
@@ -483,8 +488,9 @@ def parents(args, state_dir, cluster):
                     raise SystemExit(f'{" ".join(states)}: every base Job of {repo} {commit[:8]} ended without a base')
                 else:
                     waiting.append(' '.join(states))
+        # Pinned entries never change (base.json is kept beside the launch), so a partial set is written as well.
+        dump(state_dir / f'parents-{cli["head"][:8]}.json', result)
         if not waiting:
-            dump(state_dir / f'parents-{cli["head"][:8]}.json', result)
             print(json.dumps({repo: {c[:8]: b['generation'] for c, b in v.items()} for repo, v in result.items()}))
             return result
         print(now(), 'waiting', ' '.join(waiting), flush=True)
@@ -502,9 +508,12 @@ def updates(args, state_dir, cluster):
     for repo in args.repos.split(','):
         chain = [sh('git', '-C', str(Path(load(args.clones)[repo])), 'rev-parse', f'{c}^{{commit}}').decode().strip() for c in REPOS[repo]['chain']]
         for index in range(1, 4):
-            parent, target = parent_set[repo][chain[index - 1]], chain[index]
+            target = chain[index]
             update = f'{repo}:{target[:8]}'
-            assert update in named, f'no named file for {update}'
+            if chain[index - 1] not in parent_set.get(repo, {}) or update not in named:
+                print(update, 'skipped: parent base not pinned or no named file yet', flush=True)
+                continue
+            parent = parent_set[repo][chain[index - 1]]
             env = {'CR4_PARENT_GEN': parent['generation'], 'CR4_UPDATE_DEADLINE': str(UPDATE_DEADLINE),
                    'CODEGRAPH_TRACE_PARSE': '1', 'CODEGRAPH_TRACE_RESOLVE': '1', 'CODEGRAPH_TRACE_SHARED_PHASES': '1'}
             if repo == 'legion':
@@ -565,6 +574,9 @@ def scope(args, state_dir):
         chain = [sh('git', '-C', clones[repo], 'rev-parse', f'{c}^{{commit}}').decode().strip() for c in REPOS[repo]['chain']]
         for index in range(1, 4):
             a, b = chain[index - 1], chain[index]
+            if not {a, b} <= set(parent_set.get(repo, {})):
+                print(f'{repo}:{b[:8]} skipped: its parent or target base is not pinned yet', flush=True)
+                continue
             out = private_dir(state_dir) / 'scope' / f'{repo}-{b[:8]}'
             if (out / 'reasons.json').exists() and (out / 'far.json').exists():
                 result = load(out / 'reasons.json')
@@ -702,6 +714,9 @@ def name_files(args, state_dir):
             if update in named:
                 # A named file is fixed before its control runs and never chosen again.
                 print(update, 'already named', named[update]['sha256'], flush=True)
+                continue
+            if not (private_dir(state_dir) / 'scope' / f'{repo}-{b[:8]}' / 'far.json').exists():
+                print(update, 'skipped: no expected scope yet', flush=True)
                 continue
             result = load(private_dir(state_dir) / 'scope' / f'{repo}-{b[:8]}' / 'reasons.json')
             facts = load(private_dir(state_dir) / 'scope' / f'{repo}-{b[:8]}' / 'far.json')
