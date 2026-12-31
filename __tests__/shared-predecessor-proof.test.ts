@@ -10,6 +10,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { DEPENDENCY_COVERAGE } from '../src/shared/replay-dependency-schedule';
+import * as proof from '../src/shared/replay-predecessor-proof';
 import * as refusals from '../src/shared/replay-refusals';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 
@@ -601,3 +602,58 @@ test.runIf(process.platform === 'linux')('proposal receipt pin', async () => {
   expect(outcome(edited), 'next edit').toBe('fallback unproved-synthesis-proposal-receipt');
   await expectFresh(checkout, directory, generation, 'rebuilt overlay');
 }, 120_000);
+
+/** What the shortcut's proof calls raised while `run` ran: function, schema, class and message. */
+async function proofRaises<T>(run: () => Promise<T>): Promise<{ value: T; raised: string[] }> {
+  const raised: string[] = [];
+  const names = ['readProvenBaseSchedule', 'requireProvenPriorReceipts', 'readProvenPriorCoverage'] as const;
+  const spies = names.map(name => {
+    const original = proof[name] as (...args: unknown[]) => unknown;
+    return vi.spyOn(proof, name).mockImplementation(((...args: unknown[]) => {
+      try { return original(...args); } catch (error) {
+        const failure = error instanceof Error ? `${error.constructor.name} ${error.message}` : String(error);
+        raised.push(`${name}(${typeof args[1] === 'string' ? args[1] : 'base'}): ${failure}`);
+        throw error;
+      }
+    }) as never);
+  });
+  try { return { value: await run(), raised }; } finally { for (const spy of spies) spy.mockRestore(); }
+}
+
+// M1 (review of PR #18): the unchanged-sync shortcut (src/shared/init.ts,
+// isCurrentOverlay) turns only a typed refusal into the replay route (repair
+// plan 1.3 D1, every sink; 7.2 R1). Any other error is a defect and propagates.
+test.runIf(process.platform === 'linux')('shortcut: an error that is not a typed refusal propagates', async () => {
+  const { checkout } = await keyedSynthesis();
+  const original = proof.requireProvenPriorReceipts;
+  let injected = 0;
+  const spy = vi.spyOn(proof, 'requireProvenPriorReceipts').mockImplementation((db, prior, options) => {
+    if (prior === 'main') { injected++; throw new TypeError('injected TypeError in the shortcut proof'); }
+    return original(db, prior, options);
+  });
+  let unchanged: string;
+  try { unchanged = outcome(await observeSync(checkout)); } finally { spy.mockRestore(); }
+  console.log(JSON.stringify({ check: 'shortcut-sink', injected, unchanged }));
+  expect(injected, 'UNKNOWN: the shortcut did not call the proof').toBeGreaterThan(0);
+  expect(unchanged).toBe('error: injected TypeError in the shortcut proof');
+}, 300_000);
+
+// The documented behaviour the narrowed catch keeps: an older or damaged
+// overlay takes the replay path, which rebuilds from the base.
+test.runIf(process.platform === 'linux').each([
+  { overlay: 'older format: a coverage row written before edge order was recorded',
+    change: 'ALTER TABLE main.resolution_dependency_schedule_coverage DROP COLUMN edge_order',
+    reason: 'unproved-predecessor-edge-order' },
+  { overlay: 'damaged: the seal row is gone', change: 'DELETE FROM main.resolution_dependency_seal',
+    reason: 'damaged-prior-dependency-receipt' },
+] as const)('shortcut: an overlay that is $overlay still rebuilds', async ({ overlay, change, reason }) => {
+  const { checkout, generation, directory } = await keyedSynthesis();
+  const { db } = createDatabase(overlayPath(checkout));
+  try { db.exec(change); } finally { db.close(); }
+  const { value, raised } = await proofRaises(() => observeSync(checkout));
+  const unchanged = outcome(value);
+  console.log(JSON.stringify({ check: 'shortcut-fallback', overlay, unchanged, raised }));
+  expect(unchanged, overlay).toBe(`fallback ${reason}`);
+  expect(raised.filter(line => line.includes('(main)')).length, 'UNKNOWN: the shortcut raised nothing').toBeGreaterThan(0);
+  await expectFresh(checkout, directory, generation, `${overlay} after an unchanged sync`);
+}, 300_000);
