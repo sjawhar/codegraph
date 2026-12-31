@@ -82,9 +82,10 @@ function provenSourcePaths(row: { source_order?: unknown; source_paths?: unknown
  * record the edge order that the overlay stores.
  */
 export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) {
-  // Exact replay can still check each retained extraction proof independently.
-  requirePatch(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema
-    WHERE type = 'table' AND name = 'raw_files'`).get(), 'unproved-predecessor-raw-files');
+  // requireProvenPriorReceipts, which every caller runs first, required a seal trigger on raw_files: a miss is a defect.
+  if (!db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'raw_files'`).get()) {
+    throw new Error('A proven predecessor has no raw_files table');
+  }
   // A sealed suffix can supply positions, but the staged feed must also
   // expose and mask those occurrences before it can resolve their readers.
   requirePatch(!db.prepare('SELECT 1 FROM base.resolution_post_extract_refs LIMIT 1').get(),
