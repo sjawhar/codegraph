@@ -348,7 +348,8 @@ test.runIf(process.platform === 'linux')('shared discovery sees a hidden edit an
     calls.push(call);
     try {
       const result = await replayOverlay(options);
-      call.outcome = result.replayWork.dependencyExecution?.route ?? 'no route';
+      const execution = result.replayWork.dependencyExecution;
+      call.outcome = execution ? [execution.route, execution.reason].filter(Boolean).join(': ') : 'no route';
       return result;
     } catch (error) {
       call.outcome = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
@@ -372,11 +373,12 @@ test.runIf(process.platform === 'linux')('shared discovery sees a hidden edit an
     expect(await syncShared(checkout)).toBe(generation);
     // The damaged input receipt leaves no discovery against the prior overlay, so the keyed route
     // refuses it and the sync rebuilds from the base on the keyed route (repair plan D2, ruling 136
-    // section 5). The rebuild reads only the paths that differ from the base.
+    // section 5). The rebuild reports the fallback with the refusal that caused it, and reads only
+    // the paths that differ from the base.
     expect(calls.slice(1)).toEqual([
       { paths: undefined, from: 'prior', rebuildReason: undefined, outcome: expect.stringContaining('missing-input-discovery') },
       { paths: ['added.ts', 'barrel.ts', 'first.ts', 'second.ts'], from: 'base', rebuildReason: 'missing-input-discovery',
-        outcome: 'keyed' },
+        outcome: 'fallback: missing-input-discovery' },
     ]);
     const rows = inspectOverlay(checkout, generation, 4, graphRows);
     await expectFreshRows(checkout, rows);
