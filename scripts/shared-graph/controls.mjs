@@ -250,6 +250,7 @@ export async function runPublicControls(ctx) {
   git('sparse-checkout', 'set', '--cone', 'src');
   run(cli, ['sync'], shared);
   assert(!hit(run(cli, queries('sparseMarker'), shared), 'sparseMarker'), 'sparse exclusion left a symbol visible');
+  parity('sparse exclusion');
   git('sparse-checkout', 'disable');
   run(cli, ['sync'], shared);
   parity('reverted sparse exclusion');
