@@ -31,7 +31,7 @@ import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWor
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
 import { readInputMemo, unownedInputReads } from './input-reader';
-import { contentClassMembers } from './content-classes';
+import { contentClassMembers, isManualMockPath } from './content-classes';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
 import { createHash } from 'node:crypto';
@@ -2761,10 +2761,8 @@ export function isTestSuitePath(filePath: string): boolean {
   return /(?:^|\/)(?:tests?|__tests__|specs?|e2e|unittests|[\w.]+[-_]unittests?)\//.test(lower) || /(?:^|\/)[A-Za-z0-9]*(?:Test|Tests|Spec)\//.test(filePath);
 }
 
-/** A Jest or Vitest manual mock: a file under a `__mocks__/` directory. */
-export function isManualMockPath(filePath: string): boolean {
-  return /(?:^|\/)__mocks__\//.test(filePath.replace(/\\/g, '/').toLowerCase());
-}
+/** A Jest or Vitest manual mock (content-classes.ts, beside the class it decides). */
+export { isManualMockPath };
 
 /**
  * Whether a definition in `candidatePath` is a manual mock that a reference
