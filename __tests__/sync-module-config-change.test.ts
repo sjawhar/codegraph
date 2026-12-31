@@ -686,6 +686,27 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
     expect(stateOf(root, graph)).toEqual(full);
   }, 120_000);
 
+  it.runIf(process.platform === 'linux' && process.getuid?.() !== 0)('a permission-only edit changes which props files resolution can read', async () => {
+    const root = tempRoot();
+    ignoredProject(root, CS_SOURCES, CS_PROJECT);
+    const graph = await index(root);
+    const props = path.join(root, 'src/Directory.Build.props');
+    const original = fs.statSync(props, { bigint: true });
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+    fs.chmodSync(props, 0);
+    try {
+      const unreadable = fs.statSync(props, { bigint: true });
+      expect([unreadable.mtimeNs, unreadable.size]).toEqual([original.mtimeNs, original.size]);
+      expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+      await graph.sync();
+      expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual([]);
+    } finally {
+      fs.chmodSync(props, Number(original.mode & 0o777n));
+    }
+    await graph.sync();
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+  }, 120_000);
+
   it('a project root namespace changes, then the project file is removed', async () => {
     const { root, graph, full } = await syncIgnoredEdit(VB_SOURCES, VB_PROJECTS, { 'lib/Lib.vbproj': vbproj('OtherRoot') });
     expect(callsOf(graph, 'app/Main.vb', 'RunQualified')).toEqual([]);

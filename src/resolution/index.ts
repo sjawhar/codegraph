@@ -373,6 +373,12 @@ function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, prev
   return snapshot;
 }
 
+// A permission change can alter the resolver's answer without changing file
+// bytes or directory entries. Such a change leaves mtime and size untouched.
+function projectInputStamp(stat: fs.Stats): string {
+  return `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.mode}`;
+}
+
 /**
  * One folder's listing entry: a digest of the project file names resolution
  * reads there (C#: every `.csproj` and `.props`, as a set; VB.NET: the first
@@ -388,7 +394,7 @@ function projectListingEntry(dir: string, csharp: boolean, previous: string | un
     stat = fs.statSync(dir, { throwIfNoEntry: false });
   } catch { /* a folder that can't be looked at lists nothing */ }
   if (!stat?.isDirectory()) return { entry: 'absent', names: [] };
-  const stamp = `${stat.mtimeMs}:${stat.size}`;
+  const stamp = projectInputStamp(stat);
   if (previous?.endsWith(`@${stamp}`)) return { entry: previous, names: [] };
   const names = csharp ? csharpProjectFileNames(dir).sort() : [firstVbProjectFile(dir)].filter((name): name is string => name !== null);
   const digest = names.length === 0 ? 'absent' : createHash('sha256').update(JSON.stringify(names)).digest('hex').slice(0, 16);
@@ -408,7 +414,7 @@ function moduleConfigEntry(abs: string, previous: string | undefined, projectRoo
   } catch { /* a file that can't be looked at is not there */ }
   // (A FIFO under one of these names would park the read.)
   if (!stat?.isFile()) return 'absent';
-  const stamp = `${stat.mtimeMs}:${stat.size}`;
+  const stamp = PROJECT_INPUT.test(abs) ? projectInputStamp(stat) : `${stat.mtimeMs}:${stat.size}`;
   return previous?.endsWith(`@${stamp}`) ? previous : `${moduleConfigDigest(abs, projectRoot)}@${stamp}`;
 }
 
