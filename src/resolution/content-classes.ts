@@ -21,6 +21,7 @@
  * ('content-class', id) for each class a changed file is in now.
  */
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
+import { isDeclarationFile } from './ambient-modules';
 import { isManualMockPath } from './name-matcher';
 
 export interface ContentClass {
@@ -82,6 +83,15 @@ export const SPRING_MARKED_JAVA = 'spring-marked-java';
 
 /** ReferenceResolver.manualMockNames: the project's Jest or Vitest manual mocks. */
 export const MANUAL_MOCKS_CLASS = 'manual-mocks';
+/** The ambient-module scan (ambient-modules.ts scanDeclarationFiles): the TypeScript declaration files. */
+export const DECLARATION_FILES_CLASS = 'declaration-files';
+
+/** Every spelling of each ending in upper and lower case letters, as a case-blind name test matches them. */
+function inAnyCase(endings: readonly string[]): string[] {
+  const spellings = (text: string): string[] => text === '' ? [''] : spellings(text.slice(1)).flatMap(rest =>
+    [...new Set([text[0]!.toLowerCase(), text[0]!.toUpperCase()])].map(first => first + rest));
+  return endings.flatMap(spellings);
+}
 
 export const CONTENT_CLASSES: readonly ContentClass[] = [
   {
@@ -90,6 +100,13 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     id: MANUAL_MOCKS_CLASS,
     extensions: [''],
     named: file => isManualMockPath(file),
+  },
+  {
+    // `.d.ts`, `.d.mts` and `.d.cts`, in any letter case as isDeclarationFile
+    // reads them; the path alone decides, and no file is read.
+    id: DECLARATION_FILES_CLASS,
+    extensions: inAnyCase(['.ts', '.mts', '.cts']),
+    named: file => isDeclarationFile(file),
   },
   {
     // name-matcher scalaPackageObjects: every `package object X extends Y`, comments included.
