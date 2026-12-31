@@ -1,4 +1,9 @@
 const assert = require('node:assert/strict');
+if (process.argv[2] === 'c-r4-update') {
+  // t3s acceptance Jobs (c-r4-update): scripts/shared-graph/c-r4-update/render.cjs.
+  require('./c-r4-update/render.cjs');
+  return;
+}
 const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const { parseArgs } = require('node:util');
