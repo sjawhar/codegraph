@@ -178,21 +178,33 @@ test.runIf(process.platform === 'linux')('every shared sync opens its sync scope
 
 test.runIf(process.platform === 'linux')('the record names each exit route and lets the first exit decide', async () => {
   const { checkout, directory, root } = await sharedFixture('routes', goFiles);
+  // Counts made outside a sync are dropped: the next sync, unchanged since init, starts from zero.
+  record.countSyncWork('replayRuns', 5);
+  expect(record.syncRecordState()).toBeUndefined();
+  const unchanged = readRecord(await recordedSync(checkout, directory, 'after-dropped'));
+  expect(unchanged).toMatchObject({ route: 'unchanged', reason: null });
+  expect(unchanged.counters.replayRuns).toBe(0);
+
+  const original = replay.replayOverlay;
+  let notes: () => void = () => undefined;
+  vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    notes();
+    return original(options);
+  });
+  // With no exit, the first route note stands against the keyed note this keyed edit's sync makes later.
+  notes = () => record.noteSyncRoute('unchanged');
+  fs.writeFileSync(path.join(root, goEdit[0]), goEdit[1]);
+  expect(readRecord(await recordedSync(checkout, directory, 'first-note'))).toMatchObject({ route: 'unchanged', reason: null });
+
   const exits: Array<[record.SyncExit, string]> = [
     [{ kind: 'edit-shape', reason: 'unproved-overlay-patch' }, 'edit-shape-fallback'],
     [{ kind: 'IncompatibleOrDamaged', reason: 'damaged-dependency-receipt' }, 'rebuild:damaged-dependency-receipt'],
     [{ kind: 'RetryOrRefuse', reason: 'overlay-lock-unavailable' }, 'refused:overlay-lock-unavailable'],
   ];
   expect(exits).toHaveLength(3);
-  const original = replay.replayOverlay;
-  let notes: () => void = () => undefined;
-  const spy = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
-    notes();
-    return original(options);
-  });
   for (const [index, [exit, route]] of exits.entries()) {
     notes = () => {
-      // A route note before the exit, a second exit after it, and the sync's own keyed note later.
+      // A route note before the exit, a second exit after it, and whatever the sync notes later.
       record.noteSyncRoute('keyed');
       record.noteSyncExit(exit);
       record.noteSyncExit({ kind: 'RetryOrRefuse', reason: 'unreadable-required-input' });
@@ -201,17 +213,6 @@ test.runIf(process.platform === 'linux')('the record names each exit route and l
     const noted = readRecord(await recordedSync(checkout, directory, `exit-${index}`));
     expect(noted, route).toMatchObject({ route, reason: exit.reason, complete: true });
   }
-  // With no exit, the first route note stands against the sync's later keyed note.
-  notes = () => record.noteSyncRoute('unchanged');
-  fs.appendFileSync(path.join(root, 'dispatch.go'), 'func firstNote() {}\n');
-  expect(readRecord(await recordedSync(checkout, directory, 'first-note'))).toMatchObject({ route: 'unchanged', reason: null });
-  spy.mockRestore();
-  // Counts made outside a sync are dropped.
-  record.countSyncWork('replayRuns', 5);
-  expect(record.syncRecordState()).toBeUndefined();
-  const unchanged = readRecord(await recordedSync(checkout, directory, 'after-dropped'));
-  expect(unchanged).toMatchObject({ route: 'unchanged', reason: null });
-  expect(unchanged.counters.replayRuns).toBe(0);
 }, 120_000);
 
 test.runIf(process.platform === 'linux')('each whole scan counts while resolution runs in a sync and not outside it', async () => {
