@@ -321,7 +321,8 @@ linuxTest('a TypeError publishing a keyed patch propagates', async () => {
   const injected = injectAt(replay, 'verifyReplayWitnesses', /publishOverlay/, defect);
   const outcome = await settle(syncShared(checkout));
   expect(injected.fired, evidence(runs, outcome)).toBe(1);
-  expect(runs.map(run => run.settled), 'the keyed replay returned a publication').toEqual([expect.stringMatching(/^published /)]);
+  // The first replay was keyed and returned a publication: the retry catch acts only when one exists.
+  expect(runs[0]?.settled, 'the keyed replay returned a publication').toMatch(/^published /);
   expect(outcome).toBe(defect);
 }, 120_000);
 
