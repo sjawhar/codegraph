@@ -1,0 +1,686 @@
+import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
+import { isDeclarationFile } from '../resolution/ambient-modules';
+import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
+import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
+import { isManualMockPath } from '../resolution/name-matcher';
+import { isObjectDataMember, OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
+import { parseListedMemberId } from '../search/object-member-names';
+import { columns } from './replay-facts';
+import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
+import { REFERENCE_FIELDS } from './replay-row-fields';
+import { BASE_SOURCE_PATHS, decodeSourcePaths, movedSourcePaths } from './replay-source-order';
+import { DEPENDENCY_POSTINGS, dependencyReceipt, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
+
+// Ruling 136 item 2 selects the readers whose answer at a touched lookup
+// changed. One derivation (selectChangedReaders) reads two sources through the
+// same interface: the keyed sync's staged database (schemaSelectionSource in
+// replay-dependency-selection.ts) and T3's base update (parentBaseSelectionSource
+// below). This module imports no replay driver module, so a base update can
+// load it without the overlay replay code.
+
+export type LookupAddress = readonly [kind: string, key: string];
+/** A reader: a positive base raw_unresolved_refs rowid, or a negative local overlay occurrence id. */
+export type ProducerId = number;
+
+/**
+ * The node fields that decide a lookup's answer (scoring and visibility). One
+ * list, read by D3's carry rule and by answer comparison (R6). Each member is
+ * read by the resolver when it ranks or admits a candidate:
+ * - language: name-matcher.ts:207-224 (per-language visibility of a candidate)
+ * - start_line: name-matcher.ts:370, 646 (nearest and enclosing declaration)
+ * - end_line: name-matcher.ts:646, 16149 (enclosing range of a reference)
+ * - start_column: name-matcher.ts:2249, 2483 (same-line order, global words)
+ * - end_column: name-matcher.ts:16149, js-class-expressions.ts:64 (range end on the reference's line)
+ * - docstring: name-matcher.ts:3320 (implicit record accessor)
+ * - signature: name-matcher.ts:638, 21952 (receiver type, C++ free function)
+ * - visibility: name-matcher.ts:4839 (private definitions are file-local)
+ * - is_exported: import-resolver.ts:324-325, index.ts:1266-1271 (exported names of a file)
+ * - is_static: js-super-calls.ts:58, vbnet-receivers.ts:1415 (static against instance members)
+ * - is_abstract: name-matcher.ts:16688-16690 (`super` skips abstract members)
+ * - decorators: name-matcher.ts:5633, import-resolver.ts:3182 (pytest fixtures, Kotlin expect/actual)
+ * - return_type: name-matcher.ts:6817, 17418 (receiver type of a call result)
+ * Not listed: `type_parameters` and `is_async` (written by the extractor, read by no
+ * resolver code) and `updated_at`. __tests__/shared-selection-sources.test.ts derives
+ * this split from resolver answers.
+ */
+export const ANSWER_FIELDS = [
+  'language', 'start_line', 'end_line', 'start_column', 'end_column', 'docstring', 'signature',
+  'visibility', 'is_exported', 'is_static', 'is_abstract', 'decorators', 'return_type',
+] as const;
+/** The node facts that name a declaration (spec item S-f): ID, kind, name, qualified name and file. */
+export const IDENTITY_FIELDS = ['id', 'kind', 'name', 'qualified_name', 'file_path'] as const;
+/** Every fact whose change makes a declaration changed (S-f): the identity facts and ANSWER_FIELDS. */
+export const ANSWER_FACT_FIELDS: readonly string[] = [...IDENTITY_FIELDS, ...ANSWER_FIELDS];
+
+export type NodeFacts = Readonly<{ id: string; kind: string; name: string; file_path: string } & Record<(typeof ANSWER_FIELDS)[number], string | number | null>>;
+export type ReferenceFacts = Readonly<{ id: number } & Record<string, string | number | null>>; // REFERENCE_FIELDS
+
+/** Whether two node rows (SQLite column names) agree on every answer fact. */
+export function answerFactsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
+  return ANSWER_FACT_FIELDS.every(field => a[field] === b[field]);
+}
+
+export interface ExtractionBundle { readonly exists: boolean; readonly nodes: readonly NodeFacts[]; readonly refs: readonly ReferenceFacts[] }
+
+export type CandidateLookup =
+  | { kind: 'name' | 'qualified' | 'lower-name' | 'graph-file' | 'node' | 'folded-name' | 'node-kind'; key: string }
+  | { kind: 'language-kind'; language: string; nodeKind: string }
+  | { kind: 'extends' | 'supertype'; node: string }
+  | { kind: 'supertype-name'; node: string; language: string }
+  | { kind: 'file-name'; file: string; name: string }
+  | { kind: 'export-name'; file: string; name: string; members: boolean; python: boolean };
+
+/** One side of the change: the predecessor graph ('before') or the target graph ('after'). */
+export interface SelectionView {
+  bundle(path: string): ExtractionBundle;
+  /** Effective rows for one lookup, in the order the resolver reads them. */
+  candidates(lookup: CandidateLookup): Iterable<NodeFacts>;
+  fileIndexed(path: string): boolean;
+  anyFileUnder(directory: string, filter: 'any' | 'python'): boolean;
+  classExpressionNamed(name: string): boolean;
+  /** Added for today's derivation: the name of every effective node in `path`, in any order (the folded-name and lower-name probes). */
+  namesInFile(path: string): Iterable<string>;
+  /**
+   * Added for today's derivation: a predecessor overlay's publication does not keep the
+   * order of the unordered lower-name read past its first row, so only that row is compared.
+   */
+  readonly firstLowerNameOnly?: boolean;
+}
+
+/** Reverse postings of the predecessor. */
+export interface PostingLookup {
+  readonly sealed: boolean;   // every predecessor schema's dependency receipt is sealed; false is IncompatibleOrDamaged, raised by part a's proof module (R6)
+  readers(address: LookupAddress): Iterable<ProducerId>;      // live producers only
+  /**
+   * Added: the typed reason the predecessor's receipts cannot be read (an unsealed
+   * dependency receipt, or a base without the raw reference bundle index).
+   * selectChangedReaders returns it as the refused route.
+   */
+  readonly refusal?: IncompatibleOrDamaged;
+}
+
+export interface ChangeSet {
+  readonly changedPaths: readonly string[];                   // replaced bundles: added, changed, deleted
+  readonly inputPaths: readonly string[];                     // changed non-source inputs
+  readonly changedInputOperations: readonly string[];
+  readonly sourceOrderChanged: boolean;
+  readonly postExtractChanges: Iterable<{ before?: NodeFacts; after?: NodeFacts }>;
+  readonly withdrawn: ReadonlySet<ProducerId>;                // producers of replaced bundles; always re-resolved
+  /** Added: the node columns whose change makes a node changed. Today every extracted column; D3 narrows it to ANSWER_FACT_FIELDS. */
+  readonly nodeFields: readonly string[];
+  /**
+   * Added for the two callers without reference bundles (the aligned route and the
+   * old-builder feed, removed by D3 and D2): no answer comparison, and no
+   * `path-exists` or `python-root-set` contact from an input path.
+   */
+  readonly legacyUncompared?: boolean;
+}
+
+export type SelectionResult =
+  | { route: 'keyed'; producers: readonly ProducerId[]; touchedKeys: readonly LookupAddress[];
+      changedNodes: ReadonlySet<string>; changedOccurrences: number;
+      work: { keys: number; postingRows: number; candidateRows: number } }
+  | { route: 'refused'; refusal: IncompatibleOrDamaged | RetryOrRefuse };   // D1, replay-refusals.ts
+
+export interface SelectionSource { readonly views: { readonly before: SelectionView; readonly after: SelectionView }; readonly postings: PostingLookup; readonly change: ChangeSet }
+
+export interface ParentBaseInput { readonly changedPaths: readonly string[]; readonly inputPaths?: readonly string[]; readonly changedInputOperations?: readonly string[] }
+
+// The extraction marks named class expressions with a signature. A change
+// within one can affect CommonJS export binding even if the node is unchanged.
+export function hasClassExpression(nodes: Iterable<Readonly<Record<string, unknown>>>): boolean {
+  for (const node of nodes) {
+    if (node.kind === 'class' && node.signature &&
+      typeof node.language === 'string' && CLASS_EXPRESSION_REF_LANGUAGES.has(node.language)) return true;
+  }
+  return false;
+}
+
+/**
+ * Select the readers whose answers the change can alter: the touched lookup
+ * addresses (ruling 136 item 2), less those whose ordered candidate answers
+ * are equal on both sides, and the live readers posted at what remains.
+ * A typed refusal from either source is the refused route; the derivation has
+ * no edit-shape exit.
+ */
+export function selectChangedReaders(
+  views: { before: SelectionView; after: SelectionView }, postings: PostingLookup, change: ChangeSet,
+): SelectionResult {
+  if (postings.refusal) return { route: 'refused', refusal: postings.refusal };
+  if (!postings.sealed) return { route: 'refused', refusal: new IncompatibleOrDamaged('damaged-dependency-receipt') };
+  try {
+    return deriveChangedReaders(views, postings, change);
+  } catch (error) {
+    if (error instanceof IncompatibleOrDamaged || error instanceof RetryOrRefuse) return { route: 'refused', refusal: error };
+    throw error;
+  }
+}
+
+function deriveChangedReaders(
+  { before, after }: { before: SelectionView; after: SelectionView }, postings: PostingLookup, change: ChangeSet,
+): SelectionResult {
+  const fields = change.nodeFields;
+  const compare = !change.legacyUncompared;
+  const contacts = new Map<string, LookupAddress>();
+  const changedNodes = new Set<string>();
+  const membershipChanges = new Map<string, boolean>();
+  const changedNames = new Set<string>();
+  const add = (kind: string, key: string) => contacts.set(`${kind}\0${key}`, [kind, key]);
+  const putNode = (node: Readonly<Record<string, unknown>>) => {
+    const { id, language, kind, name, qualified_name: qualified, file_path: file } = node as Record<string, string>;
+    changedNodes.add(id!);
+    changedNames.add(name!);
+    add('node', id!);
+    add('hierarchy', id!);
+    add('graph-file', file!);
+    if (isDeclarationFile(file!)) add('ambient', 'declaration-files');
+    add('name', name!);
+    add('folded-name', name!.toLowerCase());
+    add('lower-name', name!.replace(/[A-Z]/g, letter => letter.toLowerCase()));
+    add('qualified', qualified!);
+    const inFile = JSON.stringify([file, name]);
+    add('file-name', inFile);
+    add('export-name', inFile);
+    add('node-kind', kind!);
+    add('language-kind', JSON.stringify([language, kind]));
+  };
+  let changedOccurrences = 0;
+  if (change.sourceOrderChanged) add('source-order', '');
+  for (const operation of change.changedInputOperations) add(INPUT_OPERATION_POSTING_KIND, operation);
+  for (const file of change.inputPaths) {
+    add('source', file);
+    if (isDeclarationFile(file)) add('ambient', 'declaration-files');
+    if (compare) add('path-exists', file);
+    const basename = file.slice(file.lastIndexOf('/') + 1);
+    if (compare && (PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg')) {
+      add('python-root-set', '');
+    }
+    if (isManualMockPath(file)) add('manual-mocks', '');
+    if (/(?:^|\/)package\.json$/.test(file)) {
+      add('workspace-set', '');
+      add('declared-package', '');
+    }
+    if (/\.jsonc?$/i.test(file)) add('alias-config', '');
+    if (/(?:^|\/)go\.mod$/.test(file)) add('go-module-layout', '');
+  }
+  const inputs = new Set(change.inputPaths);
+  for (const file of change.changedPaths) {
+    const old = before.bundle(file);
+    const current = after.bundle(file);
+    if (old.exists !== current.exists) {
+      add('path-exists', file);
+      membershipChanges.set(file, current.exists);
+      add('graph-file', file);
+      add('source-order', '');
+    }
+    if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
+    if (!inputs.has(file)) {
+      add('source', file);
+      if (isDeclarationFile(file)) add('ambient', 'declaration-files');
+    }
+    add('deferred-member-file', file);
+    const nextNodes = new Map<unknown, Readonly<Record<string, unknown>>>(current.nodes.map(node => [node.id, node]));
+    for (const node of old.nodes as readonly Readonly<Record<string, unknown>>[]) {
+      const next = nextNodes.get(node.id);
+      nextNodes.delete(node.id);
+      if (next && fields.every(field => node[field] === next[field])) continue;
+      putNode(node);
+      if (next) putNode(next);
+    }
+    for (const node of nextNodes.values()) putNode(node);
+    const count = Math.max(old.refs.length, current.refs.length);
+    for (let i = 0; i < count; i++) {
+      const previous = old.refs[i];
+      const next = current.refs[i];
+      if (previous && next && Object.keys(previous).every(field => field === 'id' || previous[field] === next[field])) continue;
+      changedOccurrences++;
+    }
+  }
+  const comparedPaths = new Set(change.changedPaths);
+  for (const { before: old, after: current } of change.postExtractChanges) {
+    if (old && current && fields.every(field => (old as Record<string, unknown>)[field] === (current as Record<string, unknown>)[field])) continue;
+    if (old) {
+      putNode(old);
+      comparedPaths.add(old.file_path);
+    }
+    if (current) {
+      putNode(current);
+      comparedPaths.add(current.file_path);
+    }
+  }
+  // A declaration outside an expression can also change whether the name
+  // is visible globally. Probe only names whose effective node facts changed.
+  if (!contacts.has('class-expressions\0') && changedNames.size > 0) {
+    for (const name of changedNames) {
+      if (before.classExpressionNamed(name)) {
+        add('class-expressions', '');
+        break;
+      }
+    }
+  }
+  // Prior receipts and resolvers with unkeyed reads still rely on this contact.
+  if (change.changedPaths.length || change.inputPaths.length) add('scope', 'project');
+  const candidateRows = compare
+    ? retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges)
+    : 0;
+  const producers = new Set<ProducerId>();
+  let postingRows = 0;
+  for (const address of contacts.values()) {
+    for (const producer of postings.readers(address)) {
+      postingRows++;
+      if (change.withdrawn.has(producer)) continue;
+      producers.add(producer);
+    }
+  }
+  return {
+    route: 'keyed', producers: [...producers].sort((a, b) => a - b), touchedKeys: [...contacts.values()],
+    changedNodes, changedOccurrences, work: { keys: contacts.size, postingRows, candidateRows },
+  };
+}
+
+function first<T>(rows: Iterable<T>): T | undefined {
+  const iterator = rows[Symbol.iterator]();
+  try {
+    const row = iterator.next();
+    return row.done ? undefined : row.value;
+  } finally {
+    iterator.return?.();
+  }
+}
+
+/**
+ * The stage and predecessor share all nodes outside the edited bundles.
+ * Read the effective graph, including masks and post-extraction changes.
+ */
+function retainChangedCandidateAnswers(
+  { before, after }: { before: SelectionView; after: SelectionView }, fields: readonly string[],
+  contacts: Map<string, LookupAddress>, paths: readonly string[], membershipChanges: ReadonlyMap<string, boolean>,
+): number {
+  let visited = 0;
+  // Scope the JavaScript fold to the edited files. SQLite's lower() is ASCII
+  // only. It can supply an extra positive witness, but cannot prove a miss.
+  const folded = new Map<string, number>();
+  for (const [side, view] of [before, after].entries()) {
+    for (const file of paths) {
+      for (const name of view.namesInFile(file)) {
+        visited++;
+        const key = name.toLowerCase();
+        folded.set(key, (folded.get(key) ?? 0) | (1 << side));
+        // The unordered lower-name read can change when re-extraction moves
+        // an unchanged declaration to the first arm of the staged view.
+        const lower = name.replace(/[A-Z]/g, letter => letter.toLowerCase());
+        contacts.set(`lower-name\0${lower}`, ['lower-name', lower]);
+      }
+    }
+  }
+  const indexed = (file: string) => [before.fileIndexed(file), after.fileIndexed(file)] as const;
+  visited += addPythonMembershipContacts({ before, after }, contacts, membershipChanges);
+  const equal = (
+    lookup: CandidateLookup, { single = false, requireHit = false, excludeFields = false } = {},
+  ): boolean => {
+    const old = before.candidates(lookup)[Symbol.iterator]();
+    const next = after.candidates(lookup)[Symbol.iterator]();
+    let seen = false;
+    try {
+      // The lower-name query returns raw rows in physical order. Skip the
+      // same TypeScript/JavaScript fields the resolver filters after reading.
+      const read = (rows: Iterator<NodeFacts>) => {
+        while (true) {
+          const row = rows.next();
+          if (row.done) return row;
+          visited++;
+          if (!excludeFields || !isObjectDataMember(row.value as unknown as Parameters<typeof isObjectDataMember>[0])) return row;
+        }
+      };
+      while (true) {
+        const a = read(old);
+        const b = read(next);
+        if (a.done && b.done) return seen || !requireHit;
+        if (a.done || b.done || single && seen ||
+          fields.some(field => (a.value as Record<string, unknown>)[field] !== (b.value as Record<string, unknown>)[field])) return false;
+        seen = true;
+      }
+    } finally {
+      old.return?.();
+      next.return?.();
+    }
+  };
+  for (const [address, [kind, key]] of contacts) {
+    switch (kind) {
+      case 'folded-name': {
+        const present = folded.get(key) ?? 0;
+        if (present === 0 || present === 3 || [before, after].every(view => {
+          const row = first(view.candidates({ kind: 'folded-name', key }));
+          visited += Number(row !== undefined);
+          return typeof row?.name === 'string' && row.name.toLowerCase() === key;
+        })) contacts.delete(address);
+        break;
+      }
+      case 'path-exists': {
+        const [old, current] = indexed(key.replace(/\\/g, '/'));
+        visited += Number(old) + Number(current);
+        // fileExists may also see unindexed files, directories or symlinks.
+        // Neither a missing file row nor equal bytes establish disk presence.
+        if (old && current) contacts.delete(address);
+        break;
+      }
+      case 'graph-file': {
+        const [old, current] = indexed(key.replace(/\\/g, '/'));
+        visited += Number(old) + Number(current);
+        if (old === current && equal({ kind, key })) contacts.delete(address);
+        break;
+      }
+      case 'file-name':
+      case 'export-name': {
+        const [file, name] = JSON.parse(key) as [string, string];
+        if (kind === 'file-name' ? equal({ kind, file, name })
+          : equal({ kind, file, name, members: !isJsFamilyFile(file), python: file.endsWith('.py') },
+            { requireHit: true })) contacts.delete(address);
+        break;
+      }
+      case 'node':
+        // A listed object member can be returned without a nodes row.
+        if (!parseListedMemberId(key) && equal({ kind, key })) contacts.delete(address);
+        break;
+      case 'lower-name':
+        if (equal({ kind, key }, { single: before.firstLowerNameOnly ?? false, excludeFields: true })) contacts.delete(address);
+        break;
+      case 'name':
+      case 'qualified':
+        if (equal({ kind, key })) contacts.delete(address);
+        break;
+    }
+  }
+  return visited;
+}
+
+/** The Python import memo records the concrete probes made from its importer. */
+function addPythonMembershipContacts(
+  { before, after }: { before: SelectionView; after: SelectionView }, contacts: Map<string, LookupAddress>,
+  changes: ReadonlyMap<string, boolean>,
+): number {
+  if (changes.size === 0) return 0;
+  let visited = 0;
+  const directories = new Set<string>();
+  const suffixes = new Map<string, { sides: number; paths: Set<string> }>();
+  for (const [path, added] of changes) {
+    const python = path.endsWith('.py');
+    if (python) {
+      contacts.set(`python-module-file\0${path}`, ['python-module-file', path]);
+      const basename = path.slice(path.lastIndexOf('/') + 1);
+      const head = basename.slice(0, -3);
+      contacts.set(`python-root-head\0${head}`, ['python-root-head', head]);
+      if (basename === '__init__.py' || basename === 'setup.py') {
+        // Regular packages affect local roots. setup.py makes a service root.
+        contacts.set('python-root-set\0', ['python-root-set', '']);
+      }
+    }
+    for (let end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) {
+      const directory = path.slice(0, end);
+      if (python) directories.add(directory);
+      for (let start = 0; start < directory.length;) {
+        const suffix = directory.slice(start);
+        let seen = suffixes.get(suffix);
+        if (!seen) suffixes.set(suffix, seen = { sides: 0, paths: new Set() });
+        seen.sides |= added ? 2 : 1;
+        seen.paths.add(directory);
+        const slash = directory.indexOf('/', start);
+        if (slash < 0) break;
+        start = slash + 1;
+      }
+    }
+  }
+  // A directory's path range is indexed on both views. A suffix only admits
+  // a positive witness from a concrete directory above a changed file.
+  const presence = (filter: 'any' | 'python', dir: string) => {
+    const old = before.anyFileUnder(dir, filter);
+    const current = after.anyFileUnder(dir, filter);
+    visited += Number(old) + Number(current);
+    return [old, current] as const;
+  };
+  for (const dir of directories) {
+    const [old, current] = presence('python', dir);
+    if (old === current) continue;
+    contacts.set(`python-module-dir\0${dir}`, ['python-module-dir', dir]);
+    const head = dir.slice(dir.lastIndexOf('/') + 1);
+    contacts.set(`python-root-head\0${head}`, ['python-root-head', head]);
+    // A namespace directory can expose a configured root.
+    contacts.set('python-root-set\0', ['python-root-set', '']);
+  }
+  for (const [suffix, { sides, paths }] of suffixes) {
+    if (sides === 3 || [...paths].some(dir => presence('any', dir).every(Boolean))) continue;
+    contacts.set(`python-folder-suffix\0${suffix}`, ['python-folder-suffix', suffix]);
+  }
+  return visited;
+}
+
+/** The SQL relations of one side; sqlSelectionView reads every lookup through them. */
+export interface SqlSelectionSide {
+  /** A SELECT of `projection` from this side's effective nodes where `filter` holds, without ORDER BY. */
+  nodes(projection: string, filter: string): string;
+  /** A statement that returns a row when one of this side's effective files matches `filter`. */
+  files(filter: string): string;
+  /** A SELECT of kind, signature and language of the class rows named @name that the class-expression probe reads. */
+  readonly classRows: string;
+  bundle(path: string): ExtractionBundle;
+  readonly firstLowerNameOnly?: boolean;
+}
+
+const ACROSS_FILES = 'ORDER BY file_path, start_line, id';
+const BY_FILE = 'ORDER BY start_line, id';
+
+/** A SelectionView over SQL relations, with statements prepared on first use. */
+export function sqlSelectionView(db: SqliteDatabase, side: SqlSelectionSide, fields: readonly string[]): SelectionView {
+  const projection = fields.join(', ');
+  const statements = new Map<string, SqliteStatement>();
+  const prepared = (name: string, sql: () => string) => {
+    let statement = statements.get(name);
+    if (!statement) statements.set(name, statement = db.prepare(sql()));
+    return statement;
+  };
+  const rows = (statement: SqliteStatement, args: Record<string, string | number>): Iterable<NodeFacts> =>
+    ({ [Symbol.iterator]: () => statement.iterate(args) as Iterator<NodeFacts> });
+  const nodes = (name: string, select: string, filter: string, order = '', limit = '') =>
+    prepared(name, () => `${side.nodes(select, filter)} ${order} ${limit}`);
+  const range = 'path >= @start AND path < @end';
+  return {
+    bundle: path => side.bundle(path),
+    candidates(lookup) {
+      switch (lookup.kind) {
+        case 'name':
+          return rows(nodes('name', projection, 'name = @key', ACROSS_FILES), { key: lookup.key });
+        case 'qualified':
+          return rows(nodes('qualified', projection, `qualified_name = @key AND NOT ${OBJECT_DATA_MEMBER_SQL}`, ACROSS_FILES),
+            { key: lookup.key });
+        // Keep QueryBuilder.getNodesByLowerName's native order. A predecessor
+        // overlay's publication does not preserve the stage's union-arm order.
+        case 'lower-name':
+          return rows(nodes('lower-name', '*', 'lower(name) = lower(@key)'), { key: lookup.key });
+        case 'folded-name':
+          return rows(nodes('folded-name', 'name', 'lower(name) = @key', '', 'LIMIT 1'), { key: lookup.key });
+        case 'file-name':
+          return rows(nodes('file-name', projection,
+            `file_path = @file AND name = @key AND NOT ${OBJECT_DATA_MEMBER_SQL}`, BY_FILE), { file: lookup.file, key: lookup.name });
+        case 'graph-file':
+          return rows(nodes('graph-file', projection,
+            `file_path = @key AND (NOT ${OBJECT_DATA_MEMBER_SQL} OR is_exported = 1)`, BY_FILE), { key: lookup.key });
+        case 'node':
+          return rows(nodes('node', projection, 'id = @key'), { key: lookup.key });
+        // exportedByName takes the first eligible declaration before reading an
+        // export clause. Its alias branch has independent source and graph reads.
+        case 'export-name':
+          return rows(nodes('export-name', projection, `file_path = @file AND name = @key
+            AND (@members = 1 OR qualified_name = name)
+            AND (is_exported = 1 OR (@python = 1 AND kind IN ('function', 'class', 'variable', 'constant')
+              AND instr(qualified_name, '::') = 0))`, BY_FILE, 'LIMIT 1'),
+          { file: lookup.file, key: lookup.name, members: Number(lookup.members), python: Number(lookup.python) });
+        default:
+          // The derivation compares no answer of these kinds: every reader posted at them re-runs.
+          throw new Error(`No candidate read for lookup kind ${lookup.kind}`);
+      }
+    },
+    fileIndexed: path => prepared('file', () => side.files('path = @file')).get({ file: path }) !== undefined,
+    anyFileUnder: (directory, filter) => prepared(`under-${filter}`, () =>
+      side.files(filter === 'python' ? `${range} AND substr(path, -3) = '.py'` : range))
+      .get({ start: `${directory}/`, end: `${directory}0` }) !== undefined,
+    classExpressionNamed: name => hasClassExpression(prepared('class-expression', () => side.classRows).all({ name })),
+    *namesInFile(path) {
+      for (const { name } of nodes('names', 'name', 'file_path = @file').iterate({ file: path })) yield name as string;
+    },
+    ...(side.firstLowerNameOnly ? { firstLowerNameOnly: true } : {}),
+  };
+}
+
+/** A view whose reads are never made: the derivation refuses before it reads a side. */
+const UNREAD_VIEW: SelectionView = {
+  bundle: () => { throw new Error('Selection view read after a refusal'); },
+  candidates: () => { throw new Error('Selection view read after a refusal'); },
+  fileIndexed: () => { throw new Error('Selection view read after a refusal'); },
+  anyFileUnder: () => { throw new Error('Selection view read after a refusal'); },
+  classExpressionNamed: () => { throw new Error('Selection view read after a refusal'); },
+  namesInFile: () => { throw new Error('Selection view read after a refusal'); },
+};
+
+/** The source of a predecessor whose receipts cannot be read. */
+export function refusedSelectionSource(refusal: IncompatibleOrDamaged, changedPaths: readonly string[] = []): SelectionSource {
+  return {
+    views: { before: UNREAD_VIEW, after: UNREAD_VIEW },
+    postings: { sealed: false, refusal, readers: () => [] },
+    change: { changedPaths, inputPaths: [], changedInputOperations: [], sourceOrderChanged: false,
+      postExtractChanges: [], withdrawn: new Set(), nodeFields: [] },
+  };
+}
+
+function hasTable(db: SqliteDatabase, schema: string, name: string, type: 'table' | 'index' = 'table'): boolean {
+  return db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = ? AND name = ?`).get(type, name) !== undefined;
+}
+
+/** The raw (pre-post-extract) node rows of `schema`, in extraction order, as a sealed base stores them. */
+export function sealedRawNodesSql(schema: 'base' | 'main', projection: string, prefixed: string): string {
+  return `SELECT ${projection} FROM (
+    SELECT b.rowid AS raw_order, ${prefixed} FROM ${schema}.nodes b
+    WHERE b.file_path = @file AND b.rowid <= (SELECT max_order FROM ${schema}.raw_nodes_scope)
+      AND NOT EXISTS (SELECT 1 FROM ${schema}.raw_nodes_mask m WHERE m.id = b.id)
+      AND NOT EXISTS (SELECT 1 FROM ${schema}.raw_nodes r WHERE r.id = b.id)
+    UNION ALL SELECT raw_order, ${projection} FROM ${schema}.raw_nodes WHERE file_path = @file
+  ) ORDER BY raw_order`;
+}
+
+/** The node IDs post-extract added, changed or removed in a sealed graph. */
+function sealedPostExtractIds(schema: 'base' | 'main'): string {
+  return `SELECT id FROM ${schema}.raw_nodes UNION SELECT id FROM ${schema}.raw_nodes_mask
+    UNION SELECT id FROM ${schema}.nodes WHERE rowid > (SELECT max_order FROM ${schema}.raw_nodes_scope)`;
+}
+
+/**
+ * T3's base update: the target working database is `main` (after extraction and
+ * post-extract) and the sealed parent base is attached as `base`; there is no
+ * prior overlay. Before = the parent's raw bundles and nodes; after = the
+ * target's raw bundles and nodes; postings = the parent's
+ * resolution_dependency_posting; withdrawn = the parent producers of the changed
+ * paths.
+ *
+ * The target's raw nodes are read in the form `main` holds: sealed
+ * (raw_nodes, raw_nodes_scope, raw_nodes_mask, as sealBaseFacts writes them) or,
+ * before that seal, the temp.before_nodes snapshot that captureBaseFacts takes.
+ * Every changed path is also an input path, as the keyed sync's discovery lists it.
+ */
+export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseInput): SelectionSource {
+  const changedPaths = [...input.changedPaths];
+  if (dependencyReceipt(db, 'base') !== 'sealed') {
+    return refusedSelectionSource(new IncompatibleOrDamaged('damaged-dependency-receipt'), changedPaths);
+  }
+  if (!hasTable(db, 'base', 'raw_unresolved_refs_file', 'index')) {
+    return refusedSelectionSource(new IncompatibleOrDamaged('missing-base-reference-bundle-index'), changedPaths);
+  }
+  if (!hasTable(db, 'main', 'raw_unresolved_refs_file', 'index')) {
+    throw new Error('The target working database has no raw reference bundles: index it with captureRawFacts');
+  }
+  const sealedTarget = hasTable(db, 'main', 'raw_nodes_scope');
+  if (!sealedTarget && !hasTable(db, 'temp', 'before_nodes')) {
+    throw new Error('The target working database has no raw node facts: index it with captureRawFacts');
+  }
+  const fields = columns(db, 'nodes').filter(field => field !== 'updated_at');
+  const projection = fields.join(', ');
+  const prefixed = fields.map(field => `b.${field}`).join(', ');
+  const refsOf = (schema: 'base' | 'main') => db.prepare(`SELECT id, ${REFERENCE_FIELDS} FROM ${schema}.raw_unresolved_refs
+    INDEXED BY raw_unresolved_refs_file WHERE file_path = ? ORDER BY id`);
+  const bundles = (schema: 'base' | 'main', rawNodes: SqliteStatement) => {
+    const refs = refsOf(schema);
+    const file = db.prepare(`SELECT 1 FROM ${schema}.files WHERE path = ?`);
+    const seen = new Map<string, ExtractionBundle>();
+    return (path: string): ExtractionBundle => {
+      let bundle = seen.get(path);
+      if (!bundle) {
+        seen.set(path, bundle = {
+          exists: file.get(path) !== undefined, nodes: rawNodes.all({ file: path }), refs: refs.all(path),
+        });
+      }
+      return bundle;
+    };
+  };
+  const side = (schema: 'base' | 'main', rawNodes: SqliteStatement): SqlSelectionSide => ({
+    nodes: (select, filter) => `SELECT ${select} FROM ${schema}.nodes WHERE ${filter}`,
+    files: filter => `SELECT 1 FROM ${schema}.files WHERE ${filter} LIMIT 1`,
+    classRows: `SELECT kind, signature, language FROM ${schema}.nodes
+      INDEXED BY idx_nodes_name WHERE name = @name AND kind = 'class' AND signature <> ''`,
+    bundle: bundles(schema, rawNodes),
+  });
+  const before = sqlSelectionView(db, side('base', db.prepare(sealedRawNodesSql('base', projection, prefixed))), fields);
+  const after = sqlSelectionView(db, side('main', db.prepare(sealedTarget
+    ? sealedRawNodesSql('main', projection, prefixed)
+    : `SELECT ${projection} FROM temp.before_nodes WHERE file_path = @file ORDER BY raw_order`)), fields);
+
+  const withdrawn = new Set<ProducerId>();
+  const baseRefs = refsOf('base');
+  for (const path of changedPaths) for (const ref of baseRefs.iterate(path)) withdrawn.add(ref.id as number);
+
+  const sourcePaths = (schema: 'base' | 'main'): readonly string[] | undefined => {
+    if (!hasTable(db, schema, 'project_metadata')) return undefined;
+    const row = db.prepare(`SELECT value FROM ${schema}.project_metadata WHERE key = ?`).get(BASE_SOURCE_PATHS);
+    return row && decodeSourcePaths(row.value);
+  };
+  // Without the target's recorded scan order, only a membership change moves a
+  // path, and the derivation adds source-order for each added or deleted path.
+  const previousOrder = sourcePaths('base');
+  const targetOrder = sourcePaths('main');
+  const sourceOrderChanged = !!previousOrder && !!targetOrder && movedSourcePaths(previousOrder,
+    new Map(targetOrder.map((path, order) => [path, order])), new Set(changedPaths)).size > 0;
+
+  const postExtractChanges: Iterable<{ before?: NodeFacts; after?: NodeFacts }> = {
+    *[Symbol.iterator]() {
+      const ids = db.prepare(`${sealedPostExtractIds('base')} UNION ${sealedTarget ? sealedPostExtractIds('main') : `
+        SELECT n.id FROM main.nodes n WHERE NOT EXISTS (SELECT 1 FROM temp.before_nodes b WHERE b.id = n.id
+          AND ${fields.map(field => `b.${field} IS n.${field}`).join(' AND ')})
+        UNION SELECT b.id FROM temp.before_nodes b WHERE NOT EXISTS (SELECT 1 FROM main.nodes n WHERE n.id = b.id)`}`);
+      const parent = db.prepare(`SELECT ${projection} FROM base.nodes WHERE id = ?`);
+      const target = db.prepare(`SELECT ${projection} FROM main.nodes WHERE id = ?`);
+      for (const { id } of ids.all()) yield { before: parent.get(id), after: target.get(id) };
+    },
+  };
+
+  const posted = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
+  const ownerRow = db.prepare('SELECT 1 FROM base.raw_unresolved_refs WHERE rowid = ?');
+  const live = new Map<ProducerId, boolean>();
+  const postings: PostingLookup = {
+    sealed: true,
+    *readers(address) {
+      for (const { producer } of posted.iterate(...address)) {
+        if (!Number.isSafeInteger(producer) || producer <= 0) continue;
+        let alive = live.get(producer);
+        if (alive === undefined) live.set(producer, alive = ownerRow.get(producer) !== undefined);
+        if (alive) yield producer as ProducerId;
+      }
+    },
+  };
+  return {
+    views: { before, after },
+    postings,
+    change: {
+      changedPaths,
+      inputPaths: [...new Set([...changedPaths, ...(input.inputPaths ?? [])])],
+      changedInputOperations: [...(input.changedInputOperations ?? [])],
+      sourceOrderChanged, postExtractChanges, withdrawn, nodeFields: fields,
+    },
+  };
+}

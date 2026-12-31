@@ -58,6 +58,8 @@ const INTACT_REASONS = {
   'incompatible-bundle-reference-order': 'receipt-format',
   /** A sealed base or overlay lacks a table, index or column that its format has (SQLite "no such ..."). */
   'damaged-sealed-schema': 'verified-corruption',
+  /** The base has no raw reference bundle index (`raw_unresolved_refs_file`), so no bundle can be replaced (S-e). */
+  'missing-base-reference-bundle-index': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
