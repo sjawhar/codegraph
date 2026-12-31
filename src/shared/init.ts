@@ -58,7 +58,12 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
   ownedDirectory(local);
   const unlock = holdCheckoutLock(overlay);
   try {
-    if (hasOverlay(overlay)) return await syncLocked(checkout, overlay);
+    if (hasOverlay(overlay)) {
+      // Another init published the overlay first, so this one syncs it: a
+      // shared sync, with the sync scope and record `syncShared` opens.
+      const finishRecord = startSyncRecord();
+      try { return await syncLocked(checkout, overlay); } finally { finishRecord(); }
+    }
     const finish = holdLock(lease, 'shared');
     try {
       makeGitignoreLocalOnly(checkout.root);
