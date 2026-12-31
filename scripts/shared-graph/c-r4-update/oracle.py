@@ -56,6 +56,12 @@ def git_diff(repo, a, b):
     return rows
 
 
+def git_tree(repo, commit):
+    out = subprocess.run(['git', '-C', repo, 'ls-tree', '-r', '--name-only', '-z', commit],
+                         check=True, capture_output=True).stdout.decode('utf8', 'surrogateescape')
+    return {p for p in out.split('\0') if p}
+
+
 class Graph:
     def __init__(self, path):
         self.db = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
@@ -64,10 +70,21 @@ class Graph:
         self.order = [r[0] for r in self.db.execute('SELECT path FROM files ORDER BY rowid')]
         self.files = set(self.order)
         self.has_refs = {r[0] for r in self.db.execute('SELECT DISTINCT file_path FROM raw_unresolved_refs')}
+        self.ref_path = None
 
     def facts(self, where, args):
         sql = f'SELECT {", ".join(self.fields)} FROM nodes WHERE {where} ORDER BY id'
         return [tuple(r) for r in self.db.execute(sql, args)]
+
+    def readers(self, kind, key):
+        """The files whose raw references read (kind, key): producers are raw_unresolved_refs ids."""
+        if self.ref_path is None:
+            interned = {}
+            self.ref_path = {}
+            for ref, path in self.db.execute('SELECT id, file_path FROM raw_unresolved_refs'):
+                self.ref_path[ref] = interned.setdefault(path, path)
+        return {self.ref_path[p] for (p,) in self.db.execute(
+            'SELECT producer FROM resolution_dependency_posting WHERE kind = ? AND key = ?', (kind, key)) if p in self.ref_path}
 
     def nodes_in(self, paths):
         rows = {}
@@ -77,7 +94,7 @@ class Graph:
         return rows
 
 
-def compute(parent_path, target_path, diff, plant_drop=None):
+def compute(parent_path, target_path, diff, plant_drop=None, trees=None):
     P, T = Graph(parent_path), Graph(target_path)
     removed = {path for status, path in diff if status == 'D'}
     changed = {path for status, path in diff if status != 'D'}
@@ -130,108 +147,117 @@ def compute(parent_path, target_path, diff, plant_drop=None):
     def name_answer(kind, key):
         return maps_before[kind].get(key) != maps_after[kind].get(key)
 
+    # Paths and directories present on disk at each commit (the Git trees): fileExists and the Python layout
+    # lookups read the checkout, not the index.
+    paths_a, paths_b = trees if trees else (P.files, T.files)
+    dirs = lambda paths: {p[:i] for p in paths for i in range(len(p)) if p[i] == '/'}
+    dirs_a, dirs_b = dirs(paths_a), dirs(paths_b)
+    changed_dirs = dirs_a ^ dirs_b
+    dir_suffixes = {d[i + 1:] for d in changed_dirs for i in range(-1, len(d)) if i == -1 or d[i] == '/'}
+    arrived_or_left = (paths_a ^ paths_b)
+    heads = set()
+    for p in arrived_or_left:
+        for segment in p.split('/'):
+            heads.add(segment)
+            if segment.endswith('.py'):
+                heads.add(segment[:-3])
+    indexed_touched = bool(touched_paths & (P.files | T.files))
+    changed_pairs = {((before.get(i) or after.get(i))[index['language']], (before.get(i) or after.get(i))[index['kind']])
+                     for i in changed_ids} if 'language' in index else set()
+    touched_ids = before.keys() | after.keys()
+
+    def pair(key):
+        try:
+            value = json.loads(key)
+        except (ValueError, TypeError):
+            return None, None
+        return (value[0], value[1]) if isinstance(value, list) and len(value) == 2 else (None, None)
+
+    def classify(kind, key):
+        """(touched, reason): touched is a key the differences reach before any answer comparison (used only to keep
+        the control's named file far from them); reason is set when the key's readers enter the expected scope."""
+        if kind in NAME_KINDS:
+            touched = key in keys[kind]
+            return touched, f'{kind}-answer' if touched and name_answer(kind, key) else None
+        if kind in ('node', 'hierarchy'):
+            return key in touched_ids, f'{kind}-answer' if key in changed_ids else None
+        if kind == 'graph-file':
+            touched = key in graph_files
+            return touched, 'graph-file-answer' if touched and P.facts('file_path = ?', (key,)) != T.facts('file_path = ?', (key,)) else None
+        if kind in ('export-name', 'file-name'):
+            path, name = pair(key)
+            touched = path in graph_files
+            return touched, f'{kind}-answer' if touched and (P.facts('file_path = ? AND name = ?', (path, name)) !=
+                                                            T.facts('file_path = ? AND name = ?', (path, name))) else None
+        if kind == 'path-exists':
+            touched = key in touched_paths or key in changed_dirs
+            exists = lambda paths, ds: key in paths or key.rstrip('/') in ds
+            return touched, 'path-exists-answer' if touched and exists(paths_a, dirs_a) != exists(paths_b, dirs_b) else None
+        if kind == 'python-module-file':
+            touched = key in touched_paths
+            return touched, 'python-module-file-answer' if (key in paths_a) != (key in paths_b) else None
+        if kind == 'python-module-dir':
+            touched = key in changed_dirs
+            return touched, 'python-module-dir-answer' if touched else None
+        if kind == 'python-folder-suffix':
+            touched = key in dir_suffixes
+            return touched, 'python-folder-suffix-rerun' if touched else None
+        if kind == 'python-root-head':
+            touched = key in heads
+            return touched, 'python-root-head-rerun' if touched else None
+        if kind == 'source':
+            touched = key in touched_paths
+            return touched, 'source-rerun' if touched else None
+        if kind == 'ambient':
+            return declaration_files_changed, 'ambient-rerun' if declaration_files_changed else None
+        if kind == 'source-order':
+            return source_order_changed, 'source-order-rerun' if source_order_changed else None
+        if kind == 'class-expressions':
+            return class_changed, 'class-expressions-rerun' if class_changed else None
+        if kind == 'input-operation':
+            touched = any(path in key for path in touched_paths)
+            return touched, 'input-operation-rerun' if touched else None
+        if kind == 'deferred-member-file':
+            touched = key in touched_paths or (key == '' and bool(changed))
+            return touched, 'deferred-member-file-rerun' if touched else None
+        if kind in CONFIG_INPUTS:
+            return inputs_changed[kind], f'{kind}-rerun' if inputs_changed[kind] else None
+        if kind == 'scope':
+            # A read the capture could not classify depends on the whole project.
+            return indexed_touched, 'scope-rerun' if indexed_touched else None
+        if kind == 'node-kind':
+            return key in changed_kinds, 'node-kind-touched' if key in changed_kinds else None
+        if kind == 'language-kind':
+            touched = pair(key) in changed_pairs
+            return touched, 'language-kind-touched' if touched else None
+        if kind in ('extends', 'supertype'):
+            touched = key in touched_ids or key in names
+            return touched, f'{kind}-touched' if touched else None
+        if kind in ('supertype-name', 'hierarchy-visibility'):
+            touched = key in names
+            return touched, f'{kind}-touched' if touched else None
+        unknown_kinds[kind] = unknown_kinds.get(kind, 0) + 1
+        touched = key in touched_paths or key in names or any(path in key for path in touched_paths)
+        return touched, f'{kind}-touched-unknown-kind' if touched else None
+
     unknown_kinds = {}
     selected = {}
-    near_pairs = []
-
-    def near_key(kind, key):
-        # A key the differences touch, before any answer comparison: used only to name a control file far from them.
-        if kind in NAME_KINDS:
-            return key in keys[kind]
-        if kind in ('node', 'hierarchy'):
-            return key in before or key in after
-        if kind == 'export-name':
-            return any(path in key for path in graph_files)
-        if kind == 'ambient':
-            return declaration_files_changed
-        if kind == 'source-order':
-            return source_order_changed
-        if kind == 'class-expressions':
-            return class_changed
-        if kind in CONFIG_INPUTS:
-            return inputs_changed[kind]
-        if kind == 'node-kind':
-            return key in changed_kinds
-        if kind == 'language-kind':
-            return key in changed_languages
-        return any(path in key for path in touched_paths) or key in names
+    near = set()
     posting_kinds = [r[0] for r in P.db.execute('SELECT DISTINCT kind FROM resolution_dependency_posting')]
     for kind in posting_kinds:
         for (key,) in P.db.execute('SELECT DISTINCT key FROM resolution_dependency_posting WHERE kind = ?', (kind,)):
-            reason = None
-            if near_key(kind, key):
-                near_pairs.append((kind, key))
-            if kind in NAME_KINDS:
-                if key in keys[kind] and name_answer(kind, key):
-                    reason = f'{kind}-answer'
-            elif kind in ('node', 'hierarchy'):
-                if key in changed_ids:
-                    reason = f'{kind}-answer'
-            elif kind == 'graph-file':
-                if key in graph_files and P.facts('file_path = ?', (key,)) != T.facts('file_path = ?', (key,)):
-                    reason = 'graph-file-answer'
-            elif kind == 'export-name':
-                try:
-                    path, name = json.loads(key)
-                except (ValueError, TypeError):
-                    path, name = None, None
-                if path in graph_files and (P.facts('file_path = ? AND name = ?', (path, name)) !=
-                                            T.facts('file_path = ? AND name = ?', (path, name))):
-                    reason = 'export-name-answer'
-            elif kind == 'file-name':
-                hits = {p for p in touched_paths if p.rsplit('/', 1)[-1] == key or p == key}
-                if hits and ({p for p in P.files if p.rsplit('/', 1)[-1] == key} != {p for p in T.files if p.rsplit('/', 1)[-1] == key}):
-                    reason = 'file-name-answer'
-            elif kind == 'path-exists':
-                under = lambda files: key in files or any(p.startswith(key.rstrip('/') + '/') for p in files)
-                if any(p == key or p.startswith(key.rstrip('/') + '/') for p in touched_paths) and under(P.files) != under(T.files):
-                    reason = 'path-exists-answer'
-            elif kind in ('node-kind', 'language-kind'):
-                if key in (changed_kinds if kind == 'node-kind' else changed_languages):
-                    reason = f'{kind}-touched'
-            elif kind in ('extends', 'supertype', 'supertype-name', 'hierarchy-visibility'):
-                if any(token in key for token in changed_ids) or key in names:
-                    reason = f'{kind}-touched'
-            elif kind == 'source':
-                if key in touched_paths:
-                    reason = 'source-rerun'
-            elif kind == 'ambient':
-                if declaration_files_changed:
-                    reason = 'ambient-rerun'
-            elif kind == 'source-order':
-                if source_order_changed:
-                    reason = 'source-order-rerun'
-            elif kind == 'input-operation':
-                if any(path in key for path in touched_paths):
-                    reason = 'input-operation-rerun'
-            elif kind == 'class-expressions':
-                if class_changed:
-                    reason = 'class-expressions-rerun'
-            elif kind == 'deferred-member-file':
-                if key in touched_paths or (key == '' and changed):
-                    reason = 'deferred-member-file-rerun'
-            elif kind in CONFIG_INPUTS:
-                if inputs_changed[kind]:
-                    reason = f'{kind}-rerun'
-            else:
-                unknown_kinds[kind] = unknown_kinds.get(kind, 0) + 1
-                if any(path in key for path in touched_paths) or key in names:
-                    reason = f'{kind}-touched-unknown-kind'
+            touched, reason = classify(kind, key)
+            if not touched and not reason:
+                continue
+            readers = P.readers(kind, key)
+            if touched:
+                near |= readers
             if reason:
                 selected.setdefault(reason, []).append((kind, key))
+                for path in readers:
+                    if path in retained:
+                        add(path, reason)
 
-    for reason, pairs in selected.items():
-        for kind, key in pairs:
-            for (path,) in P.db.execute('''SELECT DISTINCT r.file_path FROM resolution_dependency_posting p
-                                           JOIN raw_unresolved_refs r ON r.id = p.producer WHERE p.kind = ? AND p.key = ?''', (kind, key)):
-                if path in retained:
-                    add(path, reason)
-
-    near = set()
-    for kind, key in near_pairs:
-        for (path,) in P.db.execute('''SELECT DISTINCT r.file_path FROM resolution_dependency_posting p
-                                       JOIN raw_unresolved_refs r ON r.id = p.producer WHERE p.kind = ? AND p.key = ?''', (kind, key)):
-            near.add(path)
     touched_dirs = {path.rsplit('/', 1)[0] if '/' in path else '' for path in touched_paths}
     far = sorted(p for p in (retained & T.has_refs) - near - set(reasons)
                  if (p.rsplit('/', 1)[0] if '/' in p else '') not in touched_dirs)
@@ -265,7 +291,7 @@ def main():
     parser.add_argument('--plant-drop')
     args = parser.parse_args()
     diff = git_diff(args.repo, args.a, args.b)
-    result = compute(args.parent, args.target, diff, args.plant_drop)
+    result = compute(args.parent, args.target, diff, args.plant_drop, (git_tree(args.repo, args.a), git_tree(args.repo, args.b)))
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / 'diff.tsv').write_text(''.join(f'{s}\t{p}\n' for s, p in diff))
     (args.out / 'expected.json').write_text(json.dumps(result['expected'], indent=0) + '\n')

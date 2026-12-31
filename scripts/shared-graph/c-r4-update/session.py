@@ -527,6 +527,23 @@ def local_db(state_dir, base):
     return db
 
 
+
+def far_facts(parent_db, target_db, result):
+    """For each far candidate: the parent's first raw reference id, and the counts the named-file rule checks."""
+    import sqlite3
+    parent = sqlite3.connect(f'file:{parent_db}?mode=ro', uri=True)
+    target = sqlite3.connect(f'file:{target_db}?mode=ro', uri=True)
+    first = dict(parent.execute('SELECT file_path, min(id) FROM raw_unresolved_refs GROUP BY file_path'))
+    order = sorted(set(first.values()))
+    position = {v: i for i, v in enumerate(order)}
+    facts = {}
+    for path in result['far_candidates']:
+        facts[path] = {'parentFirstRefId': first.get(path), 'parentFilesBefore': position.get(first.get(path)),
+                       'targetRefs': target.execute('SELECT count(*) FROM raw_unresolved_refs WHERE file_path = ?', (path,)).fetchone()[0],
+                       'parentHeld': parent.execute('SELECT count(*) FROM files WHERE path = ?', (path,)).fetchone()[0],
+                       'targetHeld': target.execute('SELECT count(*) FROM files WHERE path = ?', (path,)).fetchone()[0]}
+    return {'parentFilesWithRefs': len(first), 'candidates': facts}
+
 def scope(args, state_dir):
     """The expected scope of each update, from the Git difference list, the parent base and the fresh target base
     (oracle.py), with the far candidates for the control's named file. Writes private/scope/<repo>-<target8>/."""
@@ -540,17 +557,26 @@ def scope(args, state_dir):
         for index in range(1, 4):
             a, b = chain[index - 1], chain[index]
             out = private_dir(state_dir) / 'scope' / f'{repo}-{b[:8]}'
-            if (out / 'reasons.json').exists():
+            if (out / 'reasons.json').exists() and (out / 'far.json').exists():
                 result = load(out / 'reasons.json')
             else:
+                started = time.monotonic()
                 parent_db, target_db = local_db(state_dir, parent_set[repo][a]), local_db(state_dir, parent_set[repo][b])
                 diff = oracle.git_diff(clones[repo], a, b)
-                result = oracle.compute(str(parent_db), str(target_db), diff)
+                result = oracle.compute(str(parent_db), str(target_db), diff,
+                                        trees=(oracle.git_tree(clones[repo], a), oracle.git_tree(clones[repo], b)))
+                result['seconds'] = round(time.monotonic() - started, 1)
                 out.mkdir(parents=True, exist_ok=True)
                 (out / 'diff.tsv').write_text(''.join(f'{s}\t{p}\n' for s, p in diff))
                 (out / 'expected.json').write_text(json.dumps(result['expected'], indent=0) + '\n')
                 dump(out / 'reasons.json', result)
-            summary[f'{repo}:{b[:8]}'] = {'diff': len(load(out / 'reasons.json')['changed']) + len(result['removed']),
+                dump(out / 'far.json', far_facts(parent_db, target_db, result))
+            # Two 14 GB databases at a time: the parent of this update is not read again.
+            for done in [a] + ([b] if index == 3 and args.drop_last else []):
+                drop = private_dir(state_dir) / 'dbs' / parent_set[repo][done]['label']
+                if drop.is_dir():
+                    shutil.rmtree(drop)
+            summary[f'{repo}:{b[:8]}'] = {'diff': len((out / 'diff.tsv').read_text().splitlines()),
                                           'removed': len(result['removed']), 'expected': len(result['expected']),
                                           'far': len(result['far_candidates']), 'unknownKinds': result['unknown_kinds'],
                                           'touchedKeys': result['touched_keys'], 'inScope': result['target_in_scope_files']}
@@ -650,6 +676,39 @@ def score(args, state_dir, cluster):
         print(json.dumps({k: row[k] for k in ('label', 'state', 'comparison', 'resolveAndLinkSeconds', 'lastStartedPhase')}), flush=True)
     dump(private_dir(state_dir) / 'score' / f'summary-{args.arm}.json', rows)
 
+
+def name_files(args, state_dir):
+    """Name, for each update, one retained file of the target that the expected scope excludes and that holds
+    references of its own: of the oracle's far candidates, the one whose first raw reference comes earliest in the
+    parent's reference order (the order an unscoped update copies and resolves references in), so the control
+    reaches it well before its deadline. Adds to private/named.json; an update already named keeps its file."""
+    target_file = private_dir(state_dir) / 'named.json'
+    named = load(target_file) if target_file.exists() else {}
+    clones = load(args.clones)
+    for repo in args.repos.split(','):
+        chain = [sh('git', '-C', clones[repo], 'rev-parse', f'{c}^{{commit}}').decode().strip() for c in REPOS[repo]['chain']]
+        for index in range(1, 4):
+            a, b = chain[index - 1], chain[index]
+            update = f'{repo}:{b[:8]}'
+            if update in named:
+                # A named file is fixed before its control runs and never chosen again.
+                print(update, 'already named', named[update]['sha256'], flush=True)
+                continue
+            result = load(private_dir(state_dir) / 'scope' / f'{repo}-{b[:8]}' / 'reasons.json')
+            facts = load(private_dir(state_dir) / 'scope' / f'{repo}-{b[:8]}' / 'far.json')
+            expected = set(result['expected'])
+            far = {p: f for p, f in facts['candidates'].items() if p not in expected and f['parentFirstRefId'] is not None
+                   and f['targetRefs'] > 0 and f['parentHeld'] == 1 and f['targetHeld'] == 1}
+            if not far:
+                raise SystemExit(f'{update}: no far candidate')
+            path = min(far, key=lambda p: (far[p]['parentFirstRefId'], p))
+            assert path not in expected and path not in result['changed'] and path not in result['removed'], update
+            named[update] = {'path': path, 'sha256': hashlib.sha256(path.encode()).hexdigest(), **far[path],
+                             'parentFilesWithRefs': facts['parentFilesWithRefs'], 'farCandidates': len(far)}
+            print(update, json.dumps({k: v for k, v in named[update].items() if k != 'path'}), flush=True)
+    dump(target_file, named)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--state', type=Path, required=True, help='private state directory (mode 0700)')
@@ -658,7 +717,7 @@ def main():
     p = sub.add_parser('build-cli')
     p.add_argument('commit')
     p.add_argument('--clone', default=str(REPO_ROOT))
-    for name in ('stage-sources', 'bases', 'parents', 'updates', 'relay', 'scope', 'score'):
+    for name in ('stage-sources', 'bases', 'parents', 'updates', 'relay', 'scope', 'name', 'score'):
         p = sub.add_parser(name)
         p.add_argument('--repos', default='legion,agent-infra')
         p.add_argument('--clones', type=Path, help='JSON: repo name -> shallow clone holding refs/heads/c0..c3')
@@ -670,6 +729,8 @@ def main():
             p.add_argument('--parents', type=Path, required=True, help='parents-<cli>.json of the pinned parent bases')
         if name in ('parents', 'relay'):
             p.add_argument('--once', action='store_true')
+        if name == 'scope':
+            p.add_argument('--drop-last', action='store_true', help='also delete the last target database')
     sub.add_parser('status')
     args = parser.parse_args()
     os.umask(0o077)
@@ -691,6 +752,8 @@ def main():
         scope(args, args.state)
     elif args.command == 'score':
         score(args, args.state, cluster)
+    elif args.command == 'name':
+        name_files(args, args.state)
     else:
         for launch in sorted(args.state.glob('*/launch.json')):
             record = load(launch)
