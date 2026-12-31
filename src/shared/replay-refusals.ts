@@ -37,6 +37,8 @@ const INTACT_REASONS = {
   'damaged-prior-dependency-guard': 'verified-corruption',
   /** The prior overlay's recorded source order does not match its own recorded source paths. */
   'unproved-predecessor-source-order': 'verified-corruption',
+  /** The base has no raw reference bundle index (`raw_unresolved_refs_file`), so no bundle can be replaced (S-e). */
+  'missing-base-reference-bundle-index': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
