@@ -115,6 +115,8 @@ interface CaseRun {
   /** The graph the sync published, and a fresh index of T. */
   published: GraphRows;
   fresh: GraphRows;
+  /** P's graph. */
+  parent: GraphRows;
   /** With `withholdVisibilityReaders`: the readers planHierarchyVisibility found and the sync did not re-run. */
   withheld: number[];
 }
@@ -268,16 +270,18 @@ function disablePasses(names: readonly string[]): () => void {
 }
 
 // Contains edges carry no resolution.
-const EDGES = `SELECT s.file_path || ':' || coalesce(s.name, '') AS source, e.kind,
+const EDGES = (at: string) => `SELECT s.file_path || ':' || coalesce(s.name, '') AS source, e.kind,
   t.file_path || ':' || coalesce(t.name, '') AS target, e.line, e.col, e.provenance, e.metadata
-  FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+  FROM ${at}edges e JOIN ${at}nodes s ON s.id = e.source JOIN ${at}nodes t ON t.id = e.target
   WHERE e.kind <> 'contains' ORDER BY 1, 2, 3, 4, 5, 6, 7`;
-const REFS = `SELECT file_path, line, col, reference_name, reference_kind, status
-  FROM unresolved_refs ORDER BY 1, 2, 3, 4, 5, 6`;
+const REFS = (at: string) => `SELECT file_path, line, col, reference_name, reference_kind, status
+  FROM ${at}unresolved_refs ORDER BY 1, 2, 3, 4, 5, 6`;
 
-function readRows(db: SqliteDatabase): GraphRows {
+/** The graph rows of `db`, or of its attached `schema`. */
+function readRows(db: SqliteDatabase, schema?: 'base'): GraphRows {
+  const at = schema ? `${schema}.` : '';
   const rows = (sql: string) => db.prepare(sql).all().map(row => JSON.stringify(Object.values(row)));
-  return { edges: rows(EDGES), refs: rows(REFS) };
+  return { edges: rows(EDGES(at)), refs: rows(REFS(at)) };
 }
 
 /**
@@ -533,7 +537,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       const { references, appended, named, postings } = readParent(db, spec.readers);
       return {
         routes, schema, parentBase, preSeal, references, appended, appendedTargets: readAppendedTargets(db), named, postings,
-        failedInputs, published, fresh: readRows(db), withheld,
+        failedInputs, published, fresh: readRows(db), parent: readRows(db, 'base'), withheld,
       };
     } finally { db.close(); }
   } finally {
@@ -801,6 +805,67 @@ describe.runIf(process.platform === 'linux')('each posting kind selects its read
     const run = await runCase(cases['dart two readers']!, { dropParentBaseKind: 'source' });
     expect(() => expectSameSelection(run)).toThrow(/producers of parentBaseSelectionSource against schemaSelectionSource/);
   }, 180_000);
+});
+
+// ---- The alias-config contact: only a JSON file a resolver read can change an alias map ----
+
+/**
+ * T3's Medium 11 (review of t3s 9a6282cd; precision request at dependency-selection.ts:217): an
+ * edit to a JSON file that no resolver reads re-resolved every alias importer, because every changed
+ * `.json` path touched `alias-config`. The alias loader reads its configuration files through the
+ * resolver's input reader, the `extends` chain included, so a configuration file is a JSON file P
+ * read. The rows here are controls: an alias configuration edit must still select its importers
+ * through `alias-config` alone, as the kind table's `alias-config` row does for tsconfig.json.
+ */
+const aliasRow = kindRows['alias-config']!;
+const aliasConfigRows: Record<string, KindRow> = {
+  // tsconfig.json extends a JSON file with another name; the edit moves that file's path alias.
+  'extends target': {
+    kind: 'alias-config',
+    before: {
+      ...aliasRow.before,
+      'tsconfig.json': '{"extends":"./config/paths.json"}\n',
+      'config/paths.json': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["one/*"]}}}\n',
+    },
+    change: { 'config/paths.json': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["two/*"]}}}\n' },
+    readers: aliasRow.readers,
+  },
+};
+
+describe.runIf(process.platform === 'linux')('the alias-config contact needs a JSON file a resolver read', () => {
+  test('an inert JSON edit selects no alias importer', async () => {
+    const run = await runCase({
+      before: { ...aliasRow.before, 'data.json': '{"x":1}\n' },
+      change: { 'data.json': '{"x":2}\n' },
+      readers: aliasRow.readers,
+    });
+    // The named readers are alias importers: P posted their alias map reads.
+    expectNamedPostings(run, 'alias-config');
+    // The edit changes no answer: a fresh index of T has P's graph.
+    expect(run.fresh, 'a fresh index of T against P').toEqual(run.parent);
+    expectSameSelection(run);
+    for (const [arm, chosen] of [['S', run.schema[0]!], ['U', run.parentBase], ['U pre-seal', run.preSeal]] as const) {
+      const result = chosen.result;
+      const producers = new Set(result.route === 'keyed' ? result.producers : []);
+      for (const ids of run.named.values()) {
+        for (const id of ids) {
+          expect(producers.has(id), `arm ${arm}: alias importer ${id} ${run.references.get(id)} selected through ` +
+            `${JSON.stringify(chosen.selectors.get(id))}`).toBe(false);
+        }
+      }
+    }
+    expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+  }, 180_000);
+
+  for (const [name, row] of Object.entries(aliasConfigRows)) {
+    test(`an alias configuration edit selects its importers: ${name}`, async () => {
+      const run = await runCase(row);
+      expectSameSelection(run);
+      expectNamedReaders(run);
+      expectSelectedOnlyThrough(run, row.kind);
+      expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+    }, 180_000);
+  }
 });
 
 /**
