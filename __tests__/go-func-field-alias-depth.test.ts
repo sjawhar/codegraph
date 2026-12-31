@@ -29,7 +29,10 @@ import {
   type GoFuncFieldEvaluator,
 } from '../src/resolution/go-func-field-synthesizer';
 
-/** The chain of aliases, in order: each names the next, and the last names `Handler`. */
+/**
+ * The chain of aliases, in order: each names the next, and the last names `Handler`.
+ * It must stay longer than the resolver's alias depth; the guard in the evaluator test checks that.
+ */
 const CHAIN = ['A', 'B', 'C', 'D'];
 const TYPES = 'chain/types.go';
 const USE = 'chain/use.go';
@@ -138,6 +141,7 @@ function passSetup(cg: CodeGraph): PassSetup {
 /** The calls through func fields that one evaluator finds in `files`, read in that order, as `<function> <field>`. */
 function dispatches(setup: PassSetup, evaluator: GoFuncFieldEvaluator, files: readonly string[]): string[] {
   const fields = new Set<string>();
+  // The pass's `literals` step is left out: struct literals give direct and copy facts, not dispatch facts.
   for (const owner of setup.owners) for (const field of evaluator.fieldNames(owner)) fields.add(field);
   const found: string[] = [];
   for (const file of files) {
@@ -180,9 +184,10 @@ describe('a Go alias chain gives the same func-field result in any read order', 
     const backward = [...setup.files].reverse();
     const shared = (order: readonly string[]) => dispatches(setup, createGoFuncFieldEvaluator(setup.inputs), order);
     // What scoped synthesis computes: no memo outlives one file.
-    const fresh = setup.files
-      .flatMap((file) => dispatches(setup, createGoFuncFieldEvaluator(setup.inputs), [file]))
-      .sort();
+    const perFile = Object.fromEntries(
+      setup.files.map((file) => [file, dispatches(setup, createGoFuncFieldEvaluator(setup.inputs), [file])]),
+    );
+    const fresh = Object.values(perFile).flat().sort();
     expect({
       [`one evaluator, ${forward[0]} first`]: shared(forward),
       [`one evaluator, ${backward[0]} first`]: shared(backward),
@@ -191,6 +196,13 @@ describe('a Go alias chain gives the same func-field result in any read order', 
       [`one evaluator, ${backward[0]} first`]: fresh,
     });
     expect(fresh.length).toBeGreaterThan(0);
+    // The assertions above can fail only while the two sites, each read alone, resolve differently.
+    expect(
+      new Set(Object.values(perFile).map((found) => found.length > 0)).size,
+      `Each site read alone with a fresh evaluator links its call: ${JSON.stringify(perFile)}. ` +
+        `The chain no longer runs past the resolver's alias depth, so no memo key can change which sites link. ` +
+        `Lengthen CHAIN until the alias site alone links nothing, or drop this test if the resolver no longer bounds alias depth.`,
+    ).toBe(2);
   });
 
   it('links the same calls in the index whichever site the file holds first', () => {
