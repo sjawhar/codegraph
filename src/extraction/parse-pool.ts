@@ -209,6 +209,8 @@ export interface ParseWorkerPoolOptions {
    * the worker's own disk read.
    */
   grammarBuffers?: Record<string, Uint8Array>;
+  /** The file each worker appends its parse trace to (parse-trace.ts), or none. */
+  traceFile?: string | null;
 }
 
 export class ParseWorkerPool {
@@ -240,10 +242,12 @@ export class ParseWorkerPool {
   private readonly loadSettleMs: number;
   private readonly log: (msg: string) => void;
   private readonly grammarBuffers?: Record<string, Uint8Array>;
+  private readonly traceFile: string | null;
 
   constructor(opts: ParseWorkerPoolOptions) {
     this.languages = opts.languages;
     this.grammarBuffers = opts.grammarBuffers;
+    this.traceFile = opts.traceFile ?? null;
     this.maxSize = Math.max(1, Math.min(opts.size, MAX_PARSE_POOL_SIZE));
     this.expectedParses = opts.expectedParses;
     this.recycleInterval = opts.recycleInterval ?? DEFAULT_RECYCLE_INTERVAL;
@@ -336,7 +340,7 @@ export class ParseWorkerPool {
     // Load grammars; the worker replies 'grammars-loaded' and only then is idle.
     // Pre-read WASM bytes (when the orchestrator provided them) make this a
     // memory load instead of a per-spawn disk read.
-    w.postMessage({ type: 'load-grammars', languages: this.languages, grammarBuffers: this.grammarBuffers });
+    w.postMessage({ type: 'load-grammars', languages: this.languages, grammarBuffers: this.grammarBuffers, traceFile: this.traceFile });
   }
 
   private onMessage(w: ParsePoolWorker, m: ParseWorkerMessage): void {

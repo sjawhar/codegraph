@@ -21,6 +21,7 @@ import {
 } from '../types';
 import { QueryBuilder, NodeIdentity } from '../db/queries';
 import { extractFromSource } from './tree-sitter';
+import { createParseTraceOnce, parseTraceFile } from './parse-trace';
 import { ParseWorkerPool, parseWindowSize, resolveParsePoolSize, resolveParseTimeoutMs } from './parse-pool';
 import { StoreWriter } from './store-writer';
 import { finalizeFileFacts } from './file-facts';
@@ -2878,6 +2879,8 @@ export class ExtractionOrchestrator {
     // worker is unavailable (e.g. running from source in tests).
     const parseWorkerPath = path.join(__dirname, 'parse-worker.js');
     const useWorker = fs.existsSync(parseWorkerPath);
+    // CODEGRAPH_TRACE_PARSE, unless it names a file in this project (parse-trace.ts).
+    const traceFile = parseTraceFile(this.rootDir);
 
     let pool: ParseWorkerPool | null = null;
     if (useWorker) {
@@ -2907,6 +2910,7 @@ export class ExtractionOrchestrator {
         parseTimeoutMs: PARSE_TIMEOUT_MS,
         log,
         grammarBuffers,
+        traceFile,
       });
       log(`Parse worker pool: up to ${poolSize} worker(s)`);
       // Bulk index: spawn the workers this many files need now, so worker boot
@@ -2948,7 +2952,7 @@ export class ExtractionOrchestrator {
       selection?.onParse?.(filePath);
       const language = detectLanguage(filePath, content, overrides, this.rootDir);
       const names = this.frameworksForFile(filePath, frameworkNames);
-      if (!pool) return Promise.resolve(extractFromSource(filePath, content, language, names));
+      if (!pool) return Promise.resolve(extractFromSource(filePath, content, language, names, createParseTraceOnce(filePath, traceFile)));
       return pool.requestParse({ filePath, content, language, frameworkNames: names });
     };
 
@@ -3638,7 +3642,8 @@ export class ExtractionOrchestrator {
     // otherwise detect on the spot so single-file re-index paths still emit
     // route nodes / middleware / etc.
     const frameworkNames = this.frameworksForFile(relativePath, this.ensureDetectedFrameworks());
-    const result = extractFromSource(relativePath, content, language, frameworkNames);
+    const onParse = createParseTraceOnce(relativePath, parseTraceFile(this.rootDir));
+    const result = extractFromSource(relativePath, content, language, frameworkNames, onParse);
 
     // Store in database
     await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder());

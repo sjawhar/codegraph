@@ -49,9 +49,12 @@ function runCodegraph(args: string[], cwd: string, env?: NodeJS.ProcessEnv): Run
 
 describe('codegraph install --init / init --yes (#1578)', () => {
   let tempDir: string;
+  // Parse traces go here, outside the project: CodeGraph refuses a trace inside it.
+  let traceDir: string;
 
   beforeEach(() => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-install-init-'));
+    traceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-install-init-trace-'));
     fs.writeFileSync(
       path.join(tempDir, 'a.ts'),
       `export function greet(name: string) { return hello(name); }\n` +
@@ -61,6 +64,7 @@ describe('codegraph install --init / init --yes (#1578)', () => {
 
   afterEach(() => {
     fs.rmSync(tempDir, { recursive: true, force: true });
+    fs.rmSync(traceDir, { recursive: true, force: true });
   });
 
   it('install --yes --target none --init builds the current project\'s index in one command', () => {
@@ -101,7 +105,7 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     fs.mkdirSync(path.join(tempDir, 'nested'));
     fs.writeFileSync(path.join(tempDir, 'nested', 'b.ts'), 'export const b = 2;\n');
     fs.writeFileSync(path.join(tempDir, 'view.twig'), '<p>Hello</p>\n');
-    const trace = path.join(tempDir, 'parse.log');
+    const trace = path.join(traceDir, 'parse.log');
     const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
       CODEGRAPH_TRACE_PARSE: trace,
     });
@@ -133,7 +137,7 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     fs.writeFileSync(path.join(tempDir, 'src', 'Plugin', 'Block', 'A.php'),
       "<?php\n#[Block(id: 'a')]\nclass A {}\n");
 
-    const trace = path.join(tempDir, 'parse.log');
+    const trace = path.join(traceDir, 'parse.log');
     const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
       CODEGRAPH_TRACE_PARSE: trace,
     });
@@ -156,10 +160,10 @@ describe('codegraph install --init / init --yes (#1578)', () => {
 
   it('preserves parsed symbols when the trace cannot be written', () => {
     const r = runCodegraph(['init', '--yes', '--local-only'], tempDir, {
-      CODEGRAPH_TRACE_PARSE: tempDir,
+      CODEGRAPH_TRACE_PARSE: traceDir,
     });
     expect(r.status, r.stdout + r.stderr).toBe(0);
-    expect(r.stderr).toContain('CODEGRAPH_TRACE_PARSE is incomplete');
+    expect(r.stderr).toContain('CODEGRAPH_TRACE_PARSE is incomplete: EISDIR');
     const node = runCodegraph(['node', 'greet'], tempDir);
     expect(node.stdout).toContain('return hello(name)');
   });
@@ -168,6 +172,21 @@ describe('codegraph install --init / init --yes (#1578)', () => {
     const r = runCodegraph(['upgrade', '1.6.7', '--check'], tempDir);
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('sjawhar/dotfiles');
+  });
+
+  it('refuses a trace file inside the project, so the trace never becomes part of the graph', () => {
+    // Written there, the trace is a TypeScript file the next sync would index.
+    const trace = path.join(tempDir, 'trace.ts');
+    const init = runCodegraph(['init', '--yes', '--local-only'], tempDir, { CODEGRAPH_TRACE_PARSE: trace });
+    expect(init.status, init.stdout + init.stderr).toBe(0);
+    const sync = runCodegraph(['sync'], tempDir, { CODEGRAPH_TRACE_PARSE: trace });
+    expect(sync.status, sync.stdout + sync.stderr).toBe(0);
+
+    const files = runCodegraph(['files', '--json'], tempDir);
+    expect(files.status, files.stdout + files.stderr).toBe(0);
+    expect(JSON.parse(files.stdout).map((entry: { path: string }) => entry.path)).toEqual(['a.ts']);
+    expect(fs.existsSync(trace)).toBe(false);
+    expect(init.stderr).toContain(`CODEGRAPH_TRACE_PARSE is incomplete: ${trace} is inside the project`);
   });
 
   it('documents the new flags in --help', () => {

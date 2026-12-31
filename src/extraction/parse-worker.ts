@@ -65,8 +65,12 @@ import type { Language, ExtractionResult } from '../types';
 const PARSER_RESET_INTERVAL = 5000;
 const parseCounts = new Map<Language, number>();
 
-parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: string; content?: string; languages?: Language[]; frameworkNames?: string[]; language?: Language; grammarBuffers?: Record<string, Uint8Array> }) => {
+// The file this worker appends its parse trace to, from 'load-grammars' (parse-trace.ts).
+let traceFile: string | null = null;
+
+parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: string; content?: string; languages?: Language[]; frameworkNames?: string[]; language?: Language; grammarBuffers?: Record<string, Uint8Array>; traceFile?: string | null }) => {
   if (msg.type === 'load-grammars') {
+    traceFile = msg.traceFile ?? null;
     // Grammar WASM bytes pre-read by the main thread (when provided) make this
     // a memory load instead of a per-spawn disk read — see issue #1231.
     await loadGrammarsForLanguages(msg.languages!, msg.grammarBuffers);
@@ -82,7 +86,7 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
       // codegraph.json extension overrides) and sends it; fall back to detection
       // for older callers / safety.
       const language = msg.language ?? detectLanguage(filePath!, content);
-      const onParse = createParseTraceOnce(filePath!);
+      const onParse = createParseTraceOnce(filePath!, traceFile);
 
       // Kernel deferred-decode fast path: ship the file's tables as flat
       // buffers and decode at the STORE boundary, so the main thread never
