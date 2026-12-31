@@ -142,7 +142,9 @@ test('rejects a base commit that is not an object ID', () => {
   expect(() => discovery.compareSnapshot(root, { ...base, commit: 'HEAD' })).toThrow(/base commit/i);
 });
 
-test('retains the oversize marker until the file crosses the parse limit', () => {
+// The stored row of an oversized file holds only its size, but Go's unread-file
+// witness reads its bytes, so a same-size rewrite is a change.
+test('a same-size rewrite of an oversized file is a change', () => {
   const base = baseAt('main.ts');
   const file = path.join(root, 'main.ts');
   const size = MAX_SOURCE_FILE_SIZE_BYTES + 1;
@@ -158,7 +160,7 @@ test('retains the oversize marker until the file crosses the parse limit', () =>
   };
   write('main.ts', modified);
   fs.truncateSync(file, size);
-  expect(delta(base)).toMatchObject({ added: [], changed: [], deleted: [], nonIndexed: [] });
+  expect(delta(base)).toMatchObject({ added: [], changed: ['main.ts'], deleted: [], nonIndexed: [] });
   write('main.ts', modified);
   expect(delta(base).changed).toEqual(['main.ts']);
 });
