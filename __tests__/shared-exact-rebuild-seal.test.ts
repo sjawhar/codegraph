@@ -27,7 +27,15 @@ import * as replay from '../src/shared/replay';
 import { generationDirectory, openSharedIndex } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
-const EXPECTED_RED: ExpectedRedTable = {};
+// Families the exact replay seed does not seal yet (planner's eighteenth change log: deferred producers b2;
+// synthesis c3 or b2; post-extract b3 or b2). B2Lead4 renames the PR when the owners confirm.
+const EXPECTED_RED: ExpectedRedTable = {
+  '4.3 exact rebuild seals keyed receipts: callback synthesis (EventEmitter)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  '4.3 exact rebuild seals keyed receipts: JSX synthesis (React)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  '4.3 exact rebuild seals keyed receipts: deferred producers in the base': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  '4.3 exact rebuild seals keyed receipts: a deferred producer added by the edit': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
@@ -237,6 +245,33 @@ test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('4.3 exact rebu
   expect({ runs: unchanged.runs.length, attempts: unchanged.attempts },
     `the unchanged sync after the exact rebuild did not keep the overlay: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
   await expectFreshParity(checkout, generation, directory, `${name}: next edit`);
+}, 180_000);
+
+// Until a family's seed lands, its exact rebuild records why it is no keyed predecessor, and the next edit
+// reports that cause, not `missing-prior-dependency-coverage` (an older receipt format, which this engine
+// did not write). Census mode, as production: the next edit's exit is recorded and the sync continues.
+test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('an unsealed exact rebuild records its cause: %s', async name => {
+  const row = ROWS[name]!;
+  const { checkout, generation, directory } = await fixture(row.files);
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
+  write(checkout.root, ...row.keyed);
+  await observeSync(checkout);
+  write(checkout.root, ...row.rebuilt);
+  const rebuilt = await observeSync(checkout, true);
+  const published = publishedReceipts(checkout, generation);
+  write(checkout.root, ...row.next);
+  const next = await observeSync(checkout);
+  const evidence = JSON.stringify({ name, rebuilt, published, next });
+  console.log(`R9_B2_EXACT_CAUSE ${evidence}`);
+  expect(rebuilt.runs, evidence).toMatchObject([{ prior: true, route: { route: 'fallback', reason: 'edit-shape-exit' } }]);
+  if (published.receipts.length === KEYED_RECEIPTS.length) {
+    // Sealed: a keyed predecessor records no cause.
+    expect(published.recordedReason, evidence).toBeNull();
+    return;
+  }
+  expect(published.recordedReason, `the exact rebuild published no keyed receipts and recorded no cause: ${evidence}`).not.toBeNull();
+  expect(next.runs.map(run => run.route?.reason), `the next edit does not report the recorded cause: ${evidence}`)
+    .toEqual([published.recordedReason]);
 }, 180_000);
 
 // S-e (repair plan 1.3 D3): a base without the raw reference bundle index has an older format. The
