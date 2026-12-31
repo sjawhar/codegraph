@@ -16,6 +16,7 @@ import { interfaceOverrideGate } from '../resolution/interface-override-synthesi
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { replayInput } from '../resolution/input-reader';
 import { attachImmutableBase, initializeMasks } from './attachment';
+import { contentClassReader, stageReplayContentClasses } from './content-class-stage';
 import { detectionStale, parseDetectionRecord, SHARED_FRAMEWORK_DETECTION_KEY, type DetectionChanges,
   type DetectionPart } from './framework-detection';
 import { observeSharedPhases, startSharedPhase } from './phases';
@@ -230,11 +231,12 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const stage = installDependencyStage(db, changed, useBundles ? indexedReplacements : undefined);
     db.exec('DETACH DATABASE extracted');
+    const contentClassesOf = contentClassReader(checkoutRoot, verify);
     const writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
     let plan: DependencyFeedPlan | undefined;
     let goReceipts: StagedGoReferenceReceipts | undefined;
     if (!stage.bundles) {
-      const selection = seekChangedReferenceDependencies(db, changed, !fromBase, { alignTouchedSlots: true });
+      const selection = seekChangedReferenceDependencies(db, changed, !fromBase, { alignTouchedSlots: true, contentClassesOf });
       requirePatch(selection, 'missing-touched-dependency-reads');
       requirePatch(selection.alignedSlots, 'changed-dependency-slot-shape');
       work.dependencySelection = selection;
@@ -249,6 +251,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
     if (detection.resolver) resolver.useDetection(detection.resolver);
+    // Content-class members from the base's row and the files changed since it, not a scan (ruling 199).
+    const contentClasses = stageReplayContentClasses(db, contentClassesOf);
+    if (contentClasses) resolver.setReplayContentClasses(contentClasses);
     if (!stage.bundles) resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
@@ -302,7 +307,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
       if (!stage.bundles || !ranks) return plan?.prepare();
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
-        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0,
+        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, contentClassesOf,
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, 'missing-touched-dependency-reads');
       work.dependencySelection = selection;
