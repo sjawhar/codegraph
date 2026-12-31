@@ -1,9 +1,14 @@
-import { describe, expect, test } from 'vitest';
+import { posix } from 'node:path';
+import { describe, expect, test, vi } from 'vitest';
+import { createDatabase } from '../src/db/sqlite-adapter';
+import { contentClass, contentClassMembersAmong, MANUAL_MOCKS_CLASS, SPRING_MARKED_JAVA } from '../src/resolution/content-classes';
+import { observeResolutionContext } from '../src/resolution/dependency-reads';
 import { PostExtractPartitions, type PostExtractReads, type PostExtractScope } from '../src/resolution/frameworks/post-extract-partitions';
 import type { InputReader } from '../src/resolution/input-reader';
-import type { ResolutionContext } from '../src/resolution/types';
-import type { DerivedRead } from '../src/shared/resolution-dependencies';
+import type { ResolutionContext, StagedPythonRoots } from '../src/resolution/types';
+import { ResolutionDependencyCapture, type DerivedRead } from '../src/shared/resolution-dependencies';
 import type { Node } from '../src/types';
+import { testContextReads } from './resolution-context-input';
 import { expectKeyedTargetParity, runMemoCase, type MemoCase } from './shared-memo-fixture';
 
 // PR c2 (INFRA-6812 R9 repair plan, D4 the read boundary) in post-extract-partitions.ts: every
@@ -198,5 +203,177 @@ describe.runIf(process.platform === 'linux')('post-extract reads: a real pass th
     const run = await runMemoCase(fastapiServiceRoot);
     expect(run.target.edges.filter(edge => edge.includes('GET /api/items')), 'a fresh index names the mounted route').not.toEqual([]);
     expectKeyedTargetParity(run);
+  }, 120_000);
+});
+
+// C2IntegPE (c2 integration): the reads the content-class and Python-roots work added to the context
+// (rulings 199, 202). filesInContentClass and getFilesInDirectory list indexed files; stagedPythonRoots
+// hands over the Python root set a keyed sync proved unchanged. Each case evaluates every partition's
+// reader afresh on the tree before and after the change, and the partitions dirtyPaths selects must
+// include every one whose answer differs: a selected one runs again, and one left out keeps an answer a
+// fresh evaluation still gives.
+
+type Reader = (view: ResolutionContext) => unknown;
+
+/** The partitions whose answer differs between a fresh evaluation before and after the change. */
+function changedAnswers(before: ResolutionContext, after: ResolutionContext, readers: Record<string, Reader>): string[] {
+  return Object.entries(readers)
+    .filter(([, read]) => JSON.stringify(read(before)) !== JSON.stringify(read(after)))
+    .map(([partition]) => partition).sort();
+}
+
+/** A tree whose content classes and directory listings are computed from its files, as the index answers them. */
+function tree(files: Record<string, string>, extra: Partial<ResolutionContext> = {}): ResolutionContext {
+  const paths = Object.keys(files);
+  return graph([], files, {
+    filesInContentClass: (id: string) => contentClassMembersAmong(contentClass(id), paths, file => files[file] ?? null),
+    getFilesInDirectory: (dir: string) => paths.filter(file => posix.dirname(file) === (dir === '' ? '.' : dir)).sort(),
+    ...extra,
+  });
+}
+
+function without(files: Record<string, string>, file: string): Record<string, string> {
+  const rest = { ...files };
+  delete rest[file];
+  return rest;
+}
+
+/** A source that entered or left the indexed list. */
+const enteredOrLeft = (file: string): Partial<PostExtractScope> =>
+  ({ ...changedFile(file), enteredOrLeftPaths: [file], sourceOrderChanged: true });
+
+describe('post-extract reads: content classes, directory listings and the staged Python roots', () => {
+  test('a content-class read selects its reader when a file joins or leaves the class, or a member is added or removed', () => {
+    const java = {
+      'src/Svc.java': '@Service\nclass Svc {}\n',
+      'src/Plain.java': 'class Plain {}\n',
+      'web/app.ts': 'export {};\n',
+    };
+    // Spring's detector reads members until one is marked; this reader reads every member's text.
+    const readers: Record<string, Reader> = {
+      spring: view => view.filesInContentClass?.(SPRING_MARKED_JAVA).map(file => [file, view.readFile(file)]),
+      mocks: view => view.filesInContentClass?.(MANUAL_MOCKS_CLASS),
+      web: view => view.readFile('web/app.ts'),
+    };
+    const reads = recorded(tree(java), readers);
+    const cases: Array<[label: string, after: Record<string, string>, change: Partial<PostExtractScope>, expected: string[]]> = [
+      ['src/Plain.java gains @Service and joins', { ...java, 'src/Plain.java': '@Service\nclass Plain {}\n' }, changedFile('src/Plain.java'), ['spring']],
+      ['src/Svc.java loses its marker and leaves', { ...java, 'src/Svc.java': 'class Svc {}\n' }, changedFile('src/Svc.java'), ['spring']],
+      ['a marked file is added', { ...java, 'src/New.java': '@Repository\nclass New {}\n' }, enteredOrLeft('src/New.java'), ['spring']],
+      ['a member is removed', without(java, 'src/Svc.java'), enteredOrLeft('src/Svc.java'), ['spring']],
+      ['a manual mock is added', { ...java, 'web/__mocks__/api.ts': 'export {};\n' }, enteredOrLeft('web/__mocks__/api.ts'), ['mocks']],
+      ['a file outside every class is edited', { ...java, 'src/Plain.java': 'class Plain { int x; }\n' }, changedFile('src/Plain.java'), []],
+    ];
+    for (const [label, after, change, expected] of cases) {
+      expect(changedAnswers(tree(java), tree(after), readers), `${label}: fresh answers`).toEqual(expected);
+      expect(select(tree(after), reads, change), label).toEqual(expected);
+    }
+  });
+
+  // getFilesInDirectory is keyed as the indexed list's order, as getAllFiles is and as the resolver
+  // view posts it ('source-order',''): every listing is selected when a source enters or leaves the
+  // list or moves in it, and none by an edit in place. C2Lead (c2 integration) kept the existing key;
+  // a narrower per-directory key waits on R9Lead-4.
+  test('a directory-listing read selects its reader when the source order changes, and not on an edit in place', () => {
+    const files = { 'README.md': '', 'src/a.ts': '', 'src/b.ts': '', 'src/deep/c.ts': '' };
+    const readers: Record<string, Reader> = {
+      root: view => view.getFilesInDirectory?.(''),
+      src: view => view.getFilesInDirectory?.('src'),
+      deep: view => view.getFilesInDirectory?.('src/deep'),
+      text: view => view.readFile('README.md'),
+    };
+    const listings = ['deep', 'root', 'src'];
+    const reads = recorded(tree(files), readers);
+    const cases: Array<[label: string, after: Record<string, string>, change: Partial<PostExtractScope>, fresh: string[], expected: string[]]> = [
+      ['a file is added to src', { ...files, 'src/e.ts': '' }, enteredOrLeft('src/e.ts'), ['src'], listings],
+      ['a file is removed from src/deep', without(files, 'src/deep/c.ts'), enteredOrLeft('src/deep/c.ts'), ['deep'], listings],
+      ['a file is added at the root', { ...files, 'LICENSE': '' }, enteredOrLeft('LICENSE'), ['root'], listings],
+      ['a file in src is edited', { ...files, 'src/a.ts': 'export {};\n' }, changedFile('src/a.ts'), [], []],
+    ];
+    for (const [label, after, change, fresh, expected] of cases) {
+      // Every reader whose fresh answer differs is among those selected.
+      expect(changedAnswers(tree(files), tree(after), readers), `${label}: fresh answers`).toEqual(fresh);
+      expect(select(tree(after), reads, change), label).toEqual(expected);
+    }
+  });
+
+  test('a staged Python roots read selects its reader when a change can move a root, and only then', () => {
+    const roots: StagedPythonRoots = { projectRoots: [''], localRoots: [], hasFile: () => true, hasPythonFileUnder: () => true };
+    const files = { 'app/main.py': 'import items\n', 'svc/items.py': 'router = None\n' };
+    const reads = recorded(tree(files, { stagedPythonRoots: () => roots }), {
+      roots: view => view.stagedPythonRoots?.(),
+      main: view => view.readFile('app/main.py'),
+    });
+    const after = tree(files, { stagedPythonRoots: () => roots });
+    // Ruling 202's root inputs: a build or tool config, setup.py, __init__.py, and a folder that
+    // gains or loses its first Python file. An edit to a module in place moves no root.
+    const cases: Array<[label: string, change: Partial<PostExtractScope>, expected: string[]]> = [
+      ['pyproject.toml changes', { changedInputPaths: ['pyproject.toml'] }, ['roots']],
+      ['a service\'s pytest.ini changes', { changedInputPaths: ['svc/pytest.ini'] }, ['roots']],
+      ['svc/setup.py is added', enteredOrLeft('svc/setup.py'), ['roots']],
+      ['an __init__.py is edited', changedFile('svc/__init__.py'), ['roots']],
+      ['a folder gains its first Python file', enteredOrLeft('jobs/run.py'), ['roots']],
+      ['svc loses its only Python file', enteredOrLeft('svc/items.py'), ['roots']],
+      ['a module is edited in place', changedFile('svc/items.py'), []],
+      ['the reader\'s own source is edited', changedFile('app/main.py'), ['main']],
+      ['a TypeScript file is added', enteredOrLeft('web/app.ts'), []],
+      ['a TypeScript config changes', { changedInputPaths: ['tsconfig.json'] }, []],
+    ];
+    for (const [label, change, expected] of cases) expect(select(after, reads, change), label).toEqual(expected);
+  });
+});
+
+describe('resolver view: the staged Python roots', () => {
+  test('a stagedPythonRoots read posts the root set, the key a change that can move a root touches', () => {
+    const { db } = createDatabase(':memory:');
+    try {
+      const roots: StagedPythonRoots = { projectRoots: [''], localRoots: [], hasFile: () => true, hasPythonFileUnder: () => true };
+      const capture = new ResolutionDependencyCapture(db);
+      const view = observeResolutionContext({ ...testContextReads(), stagedPythonRoots: () => roots } as unknown as ResolutionContext, capture);
+      capture.begin(1, 'roots-reader');
+      expect(view.stagedPythonRoots?.()).toBe(roots);
+      capture.end(true);
+      capture.seal();
+      // seekChangedReferenceDependencies touches ('python-root-set','') for each change that can move
+      // a root, and the keyed patch then builds the whole index (shared-keyed-scan-paths.test.ts).
+      // begin posts the reader's own node; the rest is what the read posted.
+      const postings = db.prepare(`SELECT kind, key FROM main.resolution_dependency_posting
+        WHERE producer = 1 AND kind <> 'node' ORDER BY kind, key`).all().map(({ kind, key }) => [kind, key]);
+      expect(postings).toEqual([['python-root-set', '']]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+// The keyed patch hands dirtyPaths what it computed: the content classes of each changed source
+// indexed now, and the sources that entered or left the indexed list. app/__mocks__/items.py is a
+// manual mock (a content class the path decides), and svc/setup.py a new Python service root.
+const fastapiMockAndRoot: MemoCase = {
+  before: fastapiServiceRoot.before,
+  change: { ...fastapiServiceRoot.change, 'app/__mocks__/items.py': 'router = None\n' },
+};
+
+describe.runIf(process.platform === 'linux')('post-extract reads: the keyed patch\'s scope', () => {
+  test('dirtyPaths gets the changed content classes and the sources that entered the list', async () => {
+    const scopes: PostExtractScope[] = [];
+    const dirtyPaths = PostExtractPartitions.prototype.dirtyPaths;
+    const spy = vi.spyOn(PostExtractPartitions.prototype, 'dirtyPaths').mockImplementation(function (
+      this: PostExtractPartitions, accepts: (file: string) => boolean,
+    ) {
+      if (this.scope) scopes.push(this.scope);
+      return dirtyPaths.call(this, accepts);
+    });
+    try {
+      const run = await runMemoCase(fastapiMockAndRoot);
+      expectKeyedTargetParity(run);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(scopes.length, 'keyed post-extract partitions asked').toBeGreaterThan(0);
+    for (const scope of scopes) {
+      expect([...scope.enteredOrLeftPaths ?? []].sort()).toEqual(['app/__mocks__/items.py', 'svc/setup.py']);
+      expect(scope.changedContentClasses).toEqual([MANUAL_MOCKS_CLASS]);
+    }
   }, 120_000);
 });
