@@ -12,7 +12,7 @@ import { leaveKeyedRoute, noteEditShapeExit } from './edit-shape-exit';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { reportVerificationWindow, startSharedPhase } from './phases';
-import { replayOverlay, verifyReplayWitnesses } from './replay';
+import { PriorOverlayRefused, replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
@@ -240,6 +240,7 @@ async function publishOverlay(
   checkout: SharedCheckout, overlay: string, base: string, prepared: PreparedOverlay,
   prior?: PriorOverlay,
   sparsePublicationFallback?: string,
+  rebuildReason?: string,
 ): Promise<void> {
   const { manifest, delta, replay } = prepared;
   // A re-entry after an unproved patch verifies again before it publishes.
@@ -273,7 +274,8 @@ async function publishOverlay(
   const local = path.dirname(overlay);
   const staged = fs.mkdtempSync(path.join(local, '.overlay-'));
   let publication: PatchPublication | undefined;
-  let failedPatch: string;
+  let failedPatch: string | undefined;
+  let refusedPrior: string | undefined;
   try {
     fs.writeFileSync(path.join(staged, STAGING_OWNER), path.basename(overlay), { flag: 'wx', mode: 0o600 });
     let stagedDb = path.join(staged, 'overlay.db');
@@ -294,6 +296,7 @@ async function publishOverlay(
         discovery: receipt.discovery,
         onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
         ...(fallback === undefined ? {} : { forceExactReplay: true, sparsePublicationFallback: fallback }),
+        ...(rebuildReason === undefined ? {} : { rebuildReason }),
       });
       stagedDb = result.stageDbPath;
       // Patch paths can be relative to the predecessor. Keep the prepared
@@ -413,10 +416,14 @@ async function publishOverlay(
     return;
   } catch (error) {
     publication?.discardSnapshots();
-    if (!publication || !(error instanceof UnprovedOverlayPatch) || sparsePublicationFallback !== undefined) throw error;
+    if (error instanceof PriorOverlayRefused && prior?.hasDelta) refusedPrior = error.reason;
+    else if (!publication || !(error instanceof UnprovedOverlayPatch) || sparsePublicationFallback !== undefined) throw error;
     // A publication refusal re-enters with exact replay; any other error is a defect (M5).
-    failedPatch = leaveKeyedRoute(error).reason;
+    else failedPatch = leaveKeyedRoute(error).reason;
   } finally { fs.rmSync(staged, { recursive: true, force: true }); }
+  // Nothing was published: rebuild from the base as a checkout with no published delta does,
+  // on the keyed route, so the new overlay is a keyed predecessor (ruling 136 section 5).
+  if (refusedPrior !== undefined) return publishOverlay(checkout, overlay, base, prepared, { ...prior!, hasDelta: false }, undefined, refusedPrior);
   // The private-swap route verifies its inputs again: refuse fresh reads first.
   // A first init has no published overlay for a reader to see.
   if (prior) beginVerification(overlay, prepared.manifest.generation);
