@@ -291,15 +291,13 @@ describe.runIf(process.platform === 'linux')('a shared sync of a file over the s
   }, 300_000);
 
   // Go's resolver reads the bytes of a package file over the limit
-  // (`witnessGoUnreadMethod`) and posts no dependency on them, so the keyed
-  // route cannot select the calls they move (plan 2.4: c2 posts it). Until
-  // then such a change takes the edit-shape exit; on the keyed route it
-  // published the parent's edges for these calls.
+  // (`witnessGoUnreadMethod`), and every caller posts that file (c2), so the
+  // keyed route selects the calls a change to it moves.
   for (const [name, spec] of goChanges) {
     test(`oversize: ${name}`, async () => {
       const run = await runCase(spec);
       expect(run.target.edges, 'the unread bytes reach a fresh graph').not.toEqual(run.parent.edges);
-      expectParity(run, { route: 'fallback', reason: 'unproved-go-unread-file-change' });
+      expectParity(run);
     }, 300_000);
   }
 
