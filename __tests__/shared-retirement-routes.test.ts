@@ -660,20 +660,23 @@ sparse.readRetirementContent = (...args) => {
         expect(first.records!.filter(record => !record.stable).map(record => record.path))
           .toEqual(['alias.ts', 'alpha.ts', 'sub/role.ts']);
 
+        // Every final-pass request compares every record, so each of its checkpoints counts them all.
+        const compared = first.records!.length;
+        expect(compared).toBe(fixturePaths.length - first.sandboxOnly!.length);
         const capped = (stage: string, cursor?: string) =>
           finalPass(first, { cursor }, { preload: [cap], env: { FIXTURE_CAP: stage } });
         const initial = progressCheckpoint(capped('before-reread'));
-        expect(initial).toMatchObject({ cursor: '1', checkedFiles: 2 });
+        expect(initial).toMatchObject({ cursor: '1', checkedFiles: compared });
         const cursor = initial.cursor;
-        expect(progressCheckpoint(capped('before-reread', cursor))).toMatchObject({ cursor: '2', checkedFiles: 1 });
-        expect(progressCheckpoint(capped('validation-scan', cursor))).toMatchObject({ cursor: '2', checkedFiles: 1 });
+        expect(progressCheckpoint(capped('before-reread', cursor))).toMatchObject({ cursor: '2', checkedFiles: compared });
+        expect(progressCheckpoint(capped('validation-scan', cursor))).toMatchObject({ cursor: '2', checkedFiles: compared });
         // The initial scope scan cannot count a reread until it finishes.
         expect(capped('initial-scan', cursor)).toMatchObject({
           contentCheck: 'unknown', mismatched: [], unreadable: [],
           verificationCheckpoint: { cursor: '1', checkedFiles: 0, reason: 'time-cap' },
         });
         for (const invalid of ['-1', '1.5', '3', 'bad']) {
-          expect(progressCheckpoint(capped('after-reread', invalid)), invalid).toMatchObject({ cursor: '1', checkedFiles: 2 });
+          expect(progressCheckpoint(capped('after-reread', invalid)), invalid).toMatchObject({ cursor: '1', checkedFiles: compared });
         }
 
         const log = spyLog('resume-racy');
@@ -687,23 +690,53 @@ sparse.readRetirementContent = (...args) => {
       } finally { restore(); }
     }, 180_000);
 
-    it('native-runc final pass completes validation after resuming at the end of the rereads', async ctx => {
+    it('native-runc final pass resumed at the end of the rereads still validates within the time cap', async ctx => {
       requireExt4(ctx);
       const { racy, cap } = racyCheckpointPreloads();
       const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
       try {
         const first = firstPass({ preload: [racy] });
+        const compared = first.records!.length;
         const validationCap = { preload: [cap], env: { FIXTURE_CAP: 'validation-scan' } };
         const saved = progressCheckpoint(finalPass(first, {}, validationCap));
-        expect(saved).toMatchObject({ cursor: '2', checkedFiles: 3 });
+        expect(saved).toMatchObject({ cursor: '2', checkedFiles: compared });
 
+        // Only validation is left at this cursor, and a cap before or during its scan saves the same checkpoint.
         for (const stage of ['before-reread', 'validation-scan']) {
           const resumed = finalPass(first, { cursor: saved.cursor }, { preload: [cap], env: { FIXTURE_CAP: stage } });
-          expect(resumed, stage).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [] });
-          expect(resumed.verificationCheckpoint, stage).toBeUndefined();
+          expect(progressCheckpoint(resumed), stage).toMatchObject({ cursor: saved.cursor, checkedFiles: compared });
         }
+        const log = spyLog('resume-at-end');
+        const resumed = finalPass(first, { cursor: saved.cursor }, { preload: [spy], log: log.file });
+        expect(resumed).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [] });
+        expect(resumed.verificationCheckpoint).toBeUndefined();
+        // No reread is left, so the resume opens no payload.
+        expect(log.events().filter(event => event.payload || event.read)).toEqual([]);
       } finally { restore(); }
     }, 180_000);
+
+    it('native-runc final pass with only stable records: validation at the time cap gives a checkpoint, and its resume gives match', async ctx => {
+      requireExt4(ctx);
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      try {
+        await settle();
+        const first = firstPass();
+        expect(first.records!.length).toBeGreaterThan(0);
+        expect(first.records!.filter(record => !record.stable)).toEqual([]);
+        // With no racy record the final pass rereads nothing: all its work is validation.
+        const log = spyLog('stable-final');
+        expect(finalPass(first, {}, { preload: [spy], log: log.file })).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [] });
+        expect(log.events().filter(event => event.payload || event.read)).toEqual([]);
+        const expire = finalValidationHook('stable-final-cap', `
+const { performance } = require('node:perf_hooks');
+performance.now = () => Number.MAX_SAFE_INTEGER;`);
+        const saved = progressCheckpoint(finalPass(first, {}, { preload: [expire] }));
+        expect(saved).toMatchObject({ cursor: '0', checkedFiles: first.records!.length });
+        const resumed = finalPass(first, { cursor: saved.cursor });
+        expect(resumed).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [] });
+        expect(resumed.verificationCheckpoint).toBeUndefined();
+      } finally { restore(); }
+    }, 120_000);
 
     const roundTrips: Array<[string, string, 'match' | 'unknown']> = [
       ['nothing changes', '', 'match'],
