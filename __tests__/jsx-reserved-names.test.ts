@@ -348,7 +348,7 @@ describe('a file with reserved words as JSX names is read by both engines', () =
       fs.writeFileSync(trace, '');
       // A binary that would store a stand-in hands the file to the wasm extractor after it parsed it.
       withOlderContract(() => {
-        const onParse = createParseTraceOnce(file);
+        const onParse = createParseTraceOnce(file, trace);
         expect(tryKernelExtractRaw(file, IN_STORED_TEXT, 'jsx', undefined, onParse)).toBeNull();
         expect(takeDeferredPreParse(file, IN_STORED_TEXT, 'jsx')).toBe(renameReservedJsxNames(IN_STORED_TEXT));
         expect(fs.readFileSync(trace, 'utf8')).toBe(`${file}\n`);
@@ -362,7 +362,7 @@ describe('a file with reserved words as JSX names is read by both engines', () =
       const brokenFile = 'src/trace-broken.jsx';
       const broken = 'const present = 42; // caf\u00e9\nconst broken = ;\n';
       expect(() => getKernel()!.extractFile(brokenFile, broken, 'jsx')).toThrow(/^defer:/);
-      const onBrokenParse = createParseTraceOnce(brokenFile);
+      const onBrokenParse = createParseTraceOnce(brokenFile, trace);
       expect(tryKernelExtractRaw(brokenFile, broken, 'jsx', undefined, onBrokenParse)).toBeNull();
       expect(fs.readFileSync(trace, 'utf8')).toBe(`${file}\n${brokenFile}\n`);
       const recovered = extractFromSource(brokenFile, broken, 'jsx', undefined, onBrokenParse);

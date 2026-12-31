@@ -16,7 +16,6 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
-import { createParseTraceOnce } from './parse-trace';
 import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
@@ -11319,7 +11318,9 @@ export function extractFromSource(
   source: string,
   language?: Language,
   frameworkNames?: string[],
-  onParse = createParseTraceOnce(filePath)
+  // Called where a parser starts on the file, for the parse trace that indexing
+  // keeps (parse-trace.ts); none otherwise.
+  onParse: (() => void) | null = null
 ): ExtractionResult {
   const detectedLanguage = language || detectLanguage(filePath, source);
   const fileLevelOnly = isFileLevelOnlyLanguage(detectedLanguage);

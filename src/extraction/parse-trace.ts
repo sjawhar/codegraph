@@ -1,24 +1,66 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, realpathSync } from 'node:fs';
+import * as path from 'node:path';
 
 let failedTrace: string | undefined;
 
-function traceParse(filePath: string): void {
-  const trace = process.env.CODEGRAPH_TRACE_PARSE;
-  if (!trace || trace === failedTrace) return;
+function reportIncomplete(trace: string, reason: string): void {
+  failedTrace = trace;
+  process.stderr.write(`CODEGRAPH_TRACE_PARSE is incomplete: ${reason}\n`);
+}
+
+function traceParse(trace: string, filePath: string): void {
+  if (trace === failedTrace) return;
   try {
     appendFileSync(trace, `${filePath.replace(/[%\r\n]/g, encodeURIComponent)}\n`);
   } catch (error) {
-    failedTrace = trace;
-    process.stderr.write(`CODEGRAPH_TRACE_PARSE is incomplete: ${error instanceof Error ? error.message : String(error)}\n`);
+    reportIncomplete(trace, error instanceof Error ? error.message : String(error));
   }
 }
 
-export function createParseTraceOnce(filePath: string): (() => void) | null {
-  if (!process.env.CODEGRAPH_TRACE_PARSE) return null;
+/** `file` with every link on its path resolved, as far as the path exists: the file itself may not yet. */
+function resolveLinks(file: string): string {
+  const missing: string[] = [];
+  let existing = path.resolve(file);
+  for (;;) {
+    try {
+      return path.join(realpathSync.native(existing), ...missing.reverse());
+    } catch {
+      const parent = path.dirname(existing);
+      if (parent === existing) return path.resolve(file);
+      missing.push(path.basename(existing));
+      existing = parent;
+    }
+  }
+}
+
+/**
+ * The file that indexing the project at `projectRoot` appends its parse trace
+ * to: CODEGRAPH_TRACE_PARSE, or null when that is unset or names the project
+ * or a path inside it. A trace there would be a file of the project, which the
+ * next sync could index, so writing it would change the graph it records; it
+ * is refused, reported as incomplete, and indexing goes on.
+ */
+export function parseTraceFile(projectRoot: string): string | null {
+  const trace = process.env.CODEGRAPH_TRACE_PARSE;
+  if (!trace) return null;
+  const relative = path.relative(resolveLinks(projectRoot), resolveLinks(trace));
+  if (path.isAbsolute(relative) || relative.split(path.sep)[0] === '..') return trace;
+  if (trace !== failedTrace) {
+    reportIncomplete(trace, `${trace} is inside the project being indexed (${projectRoot}); write the trace to a file outside it`);
+  }
+  return null;
+}
+
+/**
+ * A callback that appends `filePath` to `trace` the first time it is called,
+ * or null without a trace file (parseTraceFile).
+ */
+export function createParseTraceOnce(filePath: string, trace: string | null): (() => void) | null {
+  if (!trace) return null;
   let traced = false;
   return () => {
     if (traced) return;
     traced = true;
-    traceParse(filePath);
+    traceParse(trace, filePath);
   };
 }

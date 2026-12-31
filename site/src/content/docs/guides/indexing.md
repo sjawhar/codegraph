@@ -117,10 +117,10 @@ Reports node/edge/file counts, the active SQLite backend, and the journal mode. 
 ## Trace which files are parsed
 
 ```bash
-CODEGRAPH_TRACE_PARSE="$PWD/parse.log" codegraph sync
+CODEGRAPH_TRACE_PARSE=/tmp/codegraph-parse.log codegraph sync
 ```
 
-Set `CODEGRAPH_TRACE_PARSE` to an absolute file path before `codegraph init`, `index` or `sync`. Each parser entry appends one project-relative path, followed by a newline. This includes files parsed only by a framework, such as route and Spring configuration files, but not files that CodeGraph tracks without parsing. Percent signs and line breaks in a path are percent-encoded. Clear the file before a new measurement if you only want that run's entries. If a trace write fails, CodeGraph reports the incomplete trace on standard error and continues indexing; do not use that trace to count parses. Unset, CodeGraph writes no trace.
+Set `CODEGRAPH_TRACE_PARSE` to the absolute path of a file outside the project before `codegraph init`, `index` or `sync`. A trace file inside the project would itself be indexed, so CodeGraph refuses one there and writes nothing to it. Each parser entry appends one project-relative path, followed by a newline. This includes files parsed only by a framework, such as route and Spring configuration files, but not files that CodeGraph tracks without parsing. Percent signs and line breaks in a path are percent-encoded. Clear the file before a new measurement if you only want that run's entries. If CodeGraph refuses the trace file or a write to it fails, it reports the incomplete trace on standard error and continues indexing; do not use that trace to count parses. Unset, CodeGraph writes no trace.
 
 ## What gets indexed
 
