@@ -41,6 +41,8 @@ const INTACT_REASONS = {
   'missing-base-reference-bundle-index': 'receipt-format',
   /** The prior overlay holds a raw file with no raw extraction receipt, as an older engine published it. */
   'missing-prior-extraction-receipt': 'receipt-format',
+  /** The prior overlay has no bundle reference order, as an older engine published it; bundle replacement needs it (S-e, D3). */
+  'missing-predecessor-bundle-order': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {

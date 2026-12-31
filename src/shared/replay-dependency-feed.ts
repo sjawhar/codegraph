@@ -193,7 +193,8 @@ function plan(
 ): DependencyFeedPlan {
   const { hasPrior, batchSize, retainedInPlace } = options;
   proved(options.complete && options.changedPaths.length &&
-    (retainedInPlace ? hasPrior && selection.existingFiles && selection.alignedSlots : selection.changedOccurrences === 0) &&
+    // The in-place mode (retainedInPlace) lost its only caller when D3 removed the aligned route (B2D2c deletes it).
+    (retainedInPlace ? false : selection.changedOccurrences === 0) &&
     Number.isSafeInteger(batchSize) && batchSize > 0, 'unproved-dependency-inputs');
   proved(dependencyReceipt(db, 'base') === 'sealed', 'missing-base-dependency-receipt');
   const { total, batches, visibility } = readSchedule(db, stats, options);
