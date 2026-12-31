@@ -203,9 +203,46 @@ function ownedString(text: string): string {
   return (' ' + text).slice(1);
 }
 
+/**
+ * One occurrence's reads, in the order it first made them, found by kind and
+ * then key. A base build makes millions of reads: a lookup by one string joined
+ * from kind and key built and hashed that string again on every read.
+ */
+class OccurrenceReads {
+  private readonly byKind = new Map<string, Map<string, number>>();
+  private readonly reads: ResolutionDependency[] = [];
+
+  get size(): number {
+    return this.reads.length;
+  }
+
+  /** Keep a read the first time; a later empty answer marks it empty. */
+  add(kind: string, key: string, empty: boolean): void {
+    let keys = this.byKind.get(kind);
+    if (!keys) this.byKind.set(kind, (keys = new Map()));
+    const at = keys.get(key);
+    if (at === undefined) {
+      const owned = ownedString(key);
+      keys.set(owned, this.reads.length);
+      this.reads.push([kind, owned, empty]);
+    } else if (empty && !this.reads[at]![2]) {
+      this.reads[at] = [kind, this.reads[at]![1], true];
+    }
+  }
+
+  get(kind: string, key: string): ResolutionDependency | undefined {
+    const at = this.byKind.get(kind)?.get(key);
+    return at === undefined ? undefined : this.reads[at];
+  }
+
+  values(): IterableIterator<ResolutionDependency> {
+    return this.reads.values();
+  }
+}
+
 /** One occurrence's observations include empty answers and cached reads. */
 export class ResolutionDependencyCapture {
-  private active: { producer: number; deferred: boolean; dependencies: Map<string, ResolutionDependency> } | undefined;
+  private active: { producer: number; deferred: boolean; dependencies: OccurrenceReads } | undefined;
   private readonly memoReads = new WeakMap<object, Map<string, readonly ResolutionDependency[]>>();
   private readonly inputMemoReads = new WeakMap<object, Map<string, { keys: ReadonlySet<string>; complete: boolean }>>();
   private inputMemo?: { keys: Set<string>; complete: boolean };
@@ -224,7 +261,7 @@ export class ResolutionDependencyCapture {
 
   begin(producer: number | undefined, from: string, deferred = false): void {
     if (producer === undefined) return;
-    this.active = { producer, deferred, dependencies: new Map() };
+    this.active = { producer, deferred, dependencies: new OccurrenceReads() };
     this.read('node', from);
   }
 
@@ -232,11 +269,7 @@ export class ResolutionDependencyCapture {
     const reads = this.active?.dependencies;
     if (!reads) return;
     if (kind === INPUT_OPERATION_POSTING_KIND) this.inputMemo?.keys.add(key);
-    const address = `${kind}\0${key}`;
-    if (empty || !reads.has(address)) {
-      const owned = ownedString(key);
-      reads.set(`${kind}\0${owned}`, [kind, owned, empty]);
-    }
+    reads.add(kind, key, empty);
   }
 
   readInputOperation(operation: InputOperation): void {
@@ -305,7 +338,7 @@ export class ResolutionDependencyCapture {
   captureMemo<T>(memo: object, key: string, read: () => T): T {
     const previous = this.active;
     if (!previous) return read();
-    const current = { ...previous, dependencies: new Map<string, ResolutionDependency>() };
+    const current = { ...previous, dependencies: new OccurrenceReads() };
     this.active = current;
     try {
       const answer = read();
@@ -351,7 +384,7 @@ export class ResolutionDependencyCapture {
           const stored = base.all(producer);
           if (stored.length === dependencies.size && stored.every(({ kind, key, empty }) => {
             const lookup = kind === HIERARCHY_VISIBILITY_KIND ? key.slice(0, -visibilitySuffix.length) : key;
-            return dependencies.get(`${kind}\0${lookup}`)?.[2] === Boolean(empty);
+            return dependencies.get(kind, lookup)?.[2] === Boolean(empty);
           })) continue;
         }
         const write = deferred ? extend : put;
