@@ -36246,16 +36246,17 @@ interface TsClassDecl {
 const TS_CLASS_LINES = new WeakMap<ResolutionContext, Map<string, TsClassDecl | null>>();
 const TS_CLASS_LINES_KEEP = 32;
 
-function tsClassDecl(cls: Node, context: ResolutionContext): TsClassDecl | null {
+function tsClassDeclOf(cls: Node, context: ResolutionContext): TsClassDecl | null {
   let cache = TS_CLASS_LINES.get(context);
   if (!cache) {
     cache = new Map();
     TS_CLASS_LINES.set(context, cache);
   }
-  return readDependencyMemo(context, cache, cls.id, () => tsClassDeclRead(cls, cache, context));
+  return readDependencyMemo(context, cache, cls.id, () => tsClassDecl(cls, cache, context));
 }
 
-function tsClassDeclRead(cls: Node, cache: Map<string, TsClassDecl | null>, context: ResolutionContext): TsClassDecl | null {
+/** Reads a class's declaration lines (the memo fill of tsClassDeclOf). */
+function tsClassDecl(cls: Node, cache: Map<string, TsClassDecl | null>, context: ResolutionContext): TsClassDecl | null {
   const source = context.readFile(cls.filePath);
   // Witnessed views share the declaration read from the same text and span.
   const shared = witnessedJsSource(cls.filePath, context, source);
@@ -36482,7 +36483,7 @@ function tsFieldDeclaration(
 
 function tsFieldDeclarationRead(cls: Node, field: string, context: ResolutionContext): TsFieldDecl | null {
   let found: TsFieldDecl | null = null;
-  const decl = tsClassDecl(cls, context);
+  const decl = tsClassDeclOf(cls, context);
   if (decl && TS_FIELD_TOKEN.test(field)) {
     // Every pattern needs the field as a whole `[\w$#]` run — the lookbehind
     // bars one before it, and nothing after it but `\s`, `?`, `!`, `:` or `=`
