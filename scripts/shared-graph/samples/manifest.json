@@ -12,7 +12,12 @@
     },
     "github.com/cybermonklabs/legion": {
       "base": "629b2dfbb7c3309774e30eceecefb4d4df1e81eb",
-      "historySha256": "d79d6c688a7adfc348dcd9d68eac97cb5f2c5b8174b9922687e5eb7cc7691fef"
+      "historySha256": "d79d6c688a7adfc348dcd9d68eac97cb5f2c5b8174b9922687e5eb7cc7691fef",
+      "sha256": "cd230f82648f17e0f551e6e5e5f0f56f5b5d4180bf0ee89df0f5c75548f67a45",
+      "old": {
+        "base": "e510ed744f7863d9071ee15a1a0fb583b58e7cac",
+        "sha256": "dc3b33b5e1f2c45ee68410d2794d87cf26777fb839c700ef927f183451277af8"
+      }
     }
   }
 }

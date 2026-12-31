@@ -1,0 +1,2526 @@
+{
+  "version": 1,
+  "repo": "github.com/cybermonklabs/legion",
+  "base": "629b2dfbb7c3309774e30eceecefb4d4df1e81eb",
+  "historySha256": "d79d6c688a7adfc348dcd9d68eac97cb5f2c5b8174b9922687e5eb7cc7691fef",
+  "edits": [
+    {
+      "number": 11785,
+      "mergedAt": "2026-12-22T11:09:56Z",
+      "merge": "d712c6f5fd552bdb9a8ee3edaf015ee066ee77e3",
+      "parent": "c7e2aae86ad13451ab2639a8d85ed46e1d64f4b7",
+      "changedFiles": 10,
+      "pullRequestPaths": [
+        "packages/envoy-client/.changes/unreleased/exact-topic-removal-Fixed-20261222-001731.yaml",
+        "packages/envoy-client/src/transport.ts",
+        "packages/pi-envoy/.changes/unreleased/subagent-topics-Fixed-20261222-000921.yaml",
+        "packages/pi-envoy/ARCHITECTURE.md",
+        "packages/pi-envoy/README.md",
+        "packages/pi-envoy/extensions/card-delivery-omp.test.ts",
+        "packages/pi-envoy/extensions/envoy.test.ts",
+        "packages/pi-envoy/extensions/envoy.ts",
+        "packages/pi-envoy/src/envoy-session.ts",
+        "packages/pi-envoy/src/listener-reads.ts"
+      ],
+      "paths": [
+        "packages/envoy-client/.changes/unreleased/exact-topic-removal-Fixed-20261222-001731.yaml",
+        "packages/envoy-client/src/transport.ts",
+        "packages/pi-envoy/.changes/unreleased/subagent-topics-Fixed-20261222-000921.yaml",
+        "packages/pi-envoy/ARCHITECTURE.md",
+        "packages/pi-envoy/README.md",
+        "packages/pi-envoy/extensions/card-delivery-omp.test.ts",
+        "packages/pi-envoy/extensions/envoy.test.ts",
+        "packages/pi-envoy/extensions/envoy.ts",
+        "packages/pi-envoy/src/envoy-session.ts",
+        "packages/pi-envoy/src/listener-reads.ts"
+      ],
+      "differenceCount": 8,
+      "differences": [
+        [
+          "packages/envoy-client/.changes/unreleased/exact-topic-removal-Fixed-20261222-001731.yaml",
+          "D"
+        ],
+        [
+          "packages/envoy-client/src/transport.ts",
+          "M"
+        ],
+        [
+          "packages/pi-envoy/.changes/unreleased/subagent-topics-Fixed-20261222-000921.yaml",
+          "D"
+        ],
+        [
+          "packages/pi-envoy/extensions/card-delivery-omp.test.ts",
+          "M"
+        ],
+        [
+          "packages/pi-envoy/extensions/envoy.test.ts",
+          "M"
+        ],
+        [
+          "packages/pi-envoy/extensions/envoy.ts",
+          "M"
+        ],
+        [
+          "packages/pi-envoy/src/envoy-session.ts",
+          "M"
+        ],
+        [
+          "packages/pi-envoy/src/listener-reads.ts",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11778,
+      "mergedAt": "2026-12-22T11:09:34Z",
+      "merge": "c7e2aae86ad13451ab2639a8d85ed46e1d64f4b7",
+      "parent": "288fab66f7109298a17e1626347234d6c78c6ada",
+      "changedFiles": 10,
+      "pullRequestPaths": [
+        "packages/dispatch/BUILD.bazel",
+        "packages/dispatch/e2e/README.md",
+        "packages/dispatch/e2e/harness-postgres.ts",
+        "packages/dispatch/e2e/harness-start.ts",
+        "packages/dispatch/e2e/name-files.hosts",
+        "packages/dispatch/e2e/name-files.resolv.conf",
+        "packages/dispatch/e2e/name-files.sh",
+        "packages/dispatch/e2e/playwright.config.ts",
+        "packages/dispatch/e2e/run-server.sh",
+        "packages/dispatch/e2e/sealed-browser-run.sh"
+      ],
+      "paths": [
+        "packages/dispatch/BUILD.bazel",
+        "packages/dispatch/e2e/README.md",
+        "packages/dispatch/e2e/harness-postgres.ts",
+        "packages/dispatch/e2e/harness-start.ts",
+        "packages/dispatch/e2e/name-files.hosts",
+        "packages/dispatch/e2e/name-files.resolv.conf",
+        "packages/dispatch/e2e/name-files.sh",
+        "packages/dispatch/e2e/playwright.config.ts",
+        "packages/dispatch/e2e/run-server.sh",
+        "packages/dispatch/e2e/sealed-browser-run.sh"
+      ],
+      "differenceCount": 3,
+      "differences": [
+        [
+          "packages/dispatch/e2e/harness-postgres.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/harness-start.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/playwright.config.ts",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11755,
+      "mergedAt": "2026-12-22T10:42:10Z",
+      "merge": "11243f901ca6c9b4590d0219fa3a73cbf915ad53",
+      "parent": "c5d28225b70c5de818162bb3ec156cab6a39dfa1",
+      "changedFiles": 10,
+      "pullRequestPaths": [
+        ".github/e2e-scripts.json",
+        ".github/scripts/select-e2e-proofs.test.sh",
+        "packages/daemon/internal/daemon/RIG.md",
+        "packages/daemon/internal/daemon/first_message_completion_live_test.go",
+        "packages/daemon/internal/daemon/first_message_phase_live_test.go",
+        "packages/daemon/internal/daemon/missed_turn_end_live_test.go",
+        "packages/daemon/internal/daemon/rig_runtime_live_test.go",
+        "scripts/e2e/docs/github-hosted-runner.md",
+        "scripts/e2e/docs/missed-turn-end.md",
+        "scripts/e2e/missed-turn-end.sh"
+      ],
+      "paths": [
+        ".github/e2e-scripts.json",
+        ".github/scripts/select-e2e-proofs.test.sh",
+        "packages/daemon/internal/daemon/RIG.md",
+        "packages/daemon/internal/daemon/first_message_completion_live_test.go",
+        "packages/daemon/internal/daemon/first_message_phase_live_test.go",
+        "packages/daemon/internal/daemon/missed_turn_end_live_test.go",
+        "packages/daemon/internal/daemon/rig_runtime_live_test.go",
+        "scripts/e2e/docs/github-hosted-runner.md",
+        "scripts/e2e/docs/missed-turn-end.md",
+        "scripts/e2e/missed-turn-end.sh"
+      ],
+      "differenceCount": 4,
+      "differences": [
+        [
+          "packages/daemon/internal/daemon/first_message_completion_live_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/first_message_phase_live_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/missed_turn_end_live_test.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/daemon/rig_runtime_live_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11821,
+      "mergedAt": "2026-12-22T10:38:12Z",
+      "merge": "616d6d80c3a23b13d5afcd5b9860b7c51897d522",
+      "parent": "4bff831a7ae5d41d674d3692d48547c58e495b3b",
+      "changedFiles": 10,
+      "pullRequestPaths": [
+        "packages/daemon/.changes/unreleased/project-rules-retirement-Added-20261222-023229.yaml",
+        "packages/daemon/internal/daemon/kubernetes.go",
+        "packages/daemon/internal/daemon/kubernetes_test.go",
+        "packages/daemon/internal/runtime/sandbox/BUILD.bazel",
+        "packages/daemon/internal/runtime/sandbox/cleanup_test.go",
+        "packages/daemon/internal/runtime/sandbox/controller_test.go",
+        "packages/daemon/internal/runtime/sandbox/retire_rules.go",
+        "packages/daemon/internal/runtime/sandbox/retire_rules_test.go",
+        "packages/daemon/internal/runtime/sandbox/sandbox.go",
+        "packages/daemon/internal/runtime/sandbox/types.go"
+      ],
+      "paths": [
+        "packages/daemon/.changes/unreleased/project-rules-retirement-Added-20261222-023229.yaml",
+        "packages/daemon/internal/daemon/kubernetes.go",
+        "packages/daemon/internal/daemon/kubernetes_test.go",
+        "packages/daemon/internal/runtime/sandbox/BUILD.bazel",
+        "packages/daemon/internal/runtime/sandbox/cleanup_test.go",
+        "packages/daemon/internal/runtime/sandbox/controller_test.go",
+        "packages/daemon/internal/runtime/sandbox/retire_rules.go",
+        "packages/daemon/internal/runtime/sandbox/retire_rules_test.go",
+        "packages/daemon/internal/runtime/sandbox/sandbox.go",
+        "packages/daemon/internal/runtime/sandbox/types.go"
+      ],
+      "differenceCount": 9,
+      "differences": [
+        [
+          "packages/daemon/.changes/unreleased/project-rules-retirement-Added-20261222-023229.yaml",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/daemon/kubernetes.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/kubernetes_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/cleanup_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/controller_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/retire_rules.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/retire_rules_test.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/sandbox.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/types.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11811,
+      "mergedAt": "2026-12-22T10:36:33Z",
+      "merge": "67a6af5fbb53396ad151aebdf8d7aa75395f813b",
+      "parent": "3dcf7e648fdbc2717325890bdb4919112c59f4c5",
+      "changedFiles": 10,
+      "pullRequestPaths": [
+        "docs/site/src/content/docs/legion/concepts.md",
+        "packages/daemon/.changes/unreleased/INFRA-3570-Fixed-20261222-023046.yaml",
+        "packages/daemon/internal/daemon/owner_steps_live_test.go",
+        "packages/daemon/internal/daemon/owner_steps_rig_test.go",
+        "packages/daemon/internal/daemon/step_records_rig_test.go",
+        "packages/daemon/internal/workflow/attestation_test.go",
+        "packages/daemon/internal/workflow/engine_backward.go",
+        "packages/daemon/internal/workflow/request.go",
+        "scripts/e2e/docs/owner-steps.md",
+        "scripts/e2e/owner-steps.sh"
+      ],
+      "paths": [
+        "docs/site/src/content/docs/legion/concepts.md",
+        "packages/daemon/.changes/unreleased/INFRA-3570-Fixed-20261222-023046.yaml",
+        "packages/daemon/internal/daemon/owner_steps_live_test.go",
+        "packages/daemon/internal/daemon/owner_steps_rig_test.go",
+        "packages/daemon/internal/daemon/step_records_rig_test.go",
+        "packages/daemon/internal/workflow/attestation_test.go",
+        "packages/daemon/internal/workflow/engine_backward.go",
+        "packages/daemon/internal/workflow/request.go",
+        "scripts/e2e/docs/owner-steps.md",
+        "scripts/e2e/owner-steps.sh"
+      ],
+      "differenceCount": 7,
+      "differences": [
+        [
+          "packages/daemon/.changes/unreleased/INFRA-3570-Fixed-20261222-023046.yaml",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/daemon/owner_steps_live_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/owner_steps_rig_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/step_records_rig_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/workflow/attestation_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/workflow/engine_backward.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/workflow/request.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 10939,
+      "mergedAt": "2026-12-22T08:20:04Z",
+      "merge": "8904523b4f11465a36d5c491f919dddf1df267d0",
+      "parent": "65805bec6d820fc745d0590091bda5da2246ec09",
+      "changedFiles": 30,
+      "pullRequestPaths": [
+        "docs/kubernetes/the-dispatch-identity-the-broker-can-issue.md",
+        "docs/site/src/content/docs/broker/concepts.md",
+        "docs/site/src/content/docs/broker/guides/troubleshooting.md",
+        "docs/site/src/content/docs/broker/operate.md",
+        "packages/cipher-client/src/__tests__/device-login.test.ts",
+        "packages/cipher-client/src/__tests__/refusal-corpus.test.ts",
+        "packages/cipher-client/src/environment.ts",
+        "packages/cipher-client/src/refusal-text.ts",
+        "packages/envoy-client/README.md",
+        "packages/envoy/.changes/unreleased/INFRA-9313-Fixed-20261219-172830.yaml",
+        "packages/envoy/cmd/cipherd/session_handover_test.go",
+        "packages/envoy/internal/cipher/answer/answer.go",
+        "packages/envoy/internal/cipher/enroll/session_name_holder_test.go",
+        "packages/envoy/internal/cipher/exchange/exchange.go",
+        "packages/envoy/internal/cipher/oauth/BUILD.bazel",
+        "packages/envoy/internal/cipher/oauth/approve.go",
+        "packages/envoy/internal/cipher/oauth/enrolled_key_test.go",
+        "packages/envoy/internal/cipher/oauth/exchange.go",
+        "packages/envoy/internal/cipher/oauth/exchange_test.go",
+        "packages/envoy/internal/cipher/oauth/grant_refusal_test.go",
+        "packages/envoy/internal/cipher/oauth/held_name_hint_test.go",
+        "packages/envoy/internal/cipher/oauth/provider.go",
+        "packages/envoy/internal/cipher/oauth/refusal_corpus_test.go",
+        "packages/envoy/internal/cipher/oauth/session_admit_test.go",
+        "packages/envoy/internal/cipher/oauth/testdata/refusal-descriptions.json",
+        "packages/envoy/internal/cipher/oauthstore/BUILD.bazel",
+        "packages/envoy/internal/cipher/oauthstore/exchange.go",
+        "packages/envoy/internal/cipher/oauthstore/session_actor_test.go",
+        "packages/envoy/internal/cipher/oauthstore/session_bindings.go",
+        "packages/envoy/internal/cipherclient/signinauthority.go"
+      ],
+      "paths": [
+        "docs/kubernetes/the-dispatch-identity-the-broker-can-issue.md",
+        "docs/site/src/content/docs/broker/concepts.md",
+        "docs/site/src/content/docs/broker/guides/troubleshooting.md",
+        "docs/site/src/content/docs/broker/operate.md",
+        "packages/cipher-client/src/__tests__/device-login.test.ts",
+        "packages/cipher-client/src/__tests__/refusal-corpus.test.ts",
+        "packages/cipher-client/src/environment.ts",
+        "packages/cipher-client/src/refusal-text.ts",
+        "packages/envoy-client/README.md",
+        "packages/envoy/.changes/unreleased/INFRA-9313-Fixed-20261219-172830.yaml",
+        "packages/envoy/cmd/cipherd/session_handover_test.go",
+        "packages/envoy/internal/cipher/answer/answer.go",
+        "packages/envoy/internal/cipher/enroll/session_name_holder_test.go",
+        "packages/envoy/internal/cipher/exchange/exchange.go",
+        "packages/envoy/internal/cipher/oauth/BUILD.bazel",
+        "packages/envoy/internal/cipher/oauth/approve.go",
+        "packages/envoy/internal/cipher/oauth/enrolled_key_test.go",
+        "packages/envoy/internal/cipher/oauth/exchange.go",
+        "packages/envoy/internal/cipher/oauth/exchange_test.go",
+        "packages/envoy/internal/cipher/oauth/grant_refusal_test.go",
+        "packages/envoy/internal/cipher/oauth/held_name_hint_test.go",
+        "packages/envoy/internal/cipher/oauth/provider.go",
+        "packages/envoy/internal/cipher/oauth/refusal_corpus_test.go",
+        "packages/envoy/internal/cipher/oauth/session_admit_test.go",
+        "packages/envoy/internal/cipher/oauth/testdata/refusal-descriptions.json",
+        "packages/envoy/internal/cipher/oauthstore/BUILD.bazel",
+        "packages/envoy/internal/cipher/oauthstore/exchange.go",
+        "packages/envoy/internal/cipher/oauthstore/session_actor_test.go",
+        "packages/envoy/internal/cipher/oauthstore/session_bindings.go",
+        "packages/envoy/internal/cipherclient/signinauthority.go"
+      ],
+      "differenceCount": 22,
+      "differences": [
+        [
+          "packages/cipher-client/src/__tests__/device-login.test.ts",
+          "M"
+        ],
+        [
+          "packages/cipher-client/src/__tests__/refusal-corpus.test.ts",
+          "M"
+        ],
+        [
+          "packages/cipher-client/src/environment.ts",
+          "M"
+        ],
+        [
+          "packages/cipher-client/src/refusal-text.ts",
+          "M"
+        ],
+        [
+          "packages/envoy/.changes/unreleased/INFRA-9313-Fixed-20261219-172830.yaml",
+          "D"
+        ],
+        [
+          "packages/envoy/cmd/cipherd/session_handover_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/answer/answer.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/enroll/session_name_holder_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/exchange/exchange.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauth/approve.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauth/enrolled_key_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauth/exchange.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauth/exchange_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauth/grant_refusal_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauth/held_name_hint_test.go",
+          "D"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauth/provider.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauth/refusal_corpus_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauth/session_admit_test.go",
+          "D"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauthstore/exchange.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauthstore/session_actor_test.go",
+          "D"
+        ],
+        [
+          "packages/envoy/internal/cipher/oauthstore/session_bindings.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/cipherclient/signinauthority.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11734,
+      "mergedAt": "2026-12-22T06:43:15Z",
+      "merge": "4094860cce7634cd6073fbc050d69d3ac4d2c674",
+      "parent": "11ecdcc6fe8461926a2a05a05c5789984d5caea0",
+      "changedFiles": 1,
+      "pullRequestPaths": [
+        "packages/envoy/internal/cipher/requests/project_repositories_test.go"
+      ],
+      "paths": [
+        "packages/envoy/internal/cipher/requests/project_repositories_test.go"
+      ],
+      "differenceCount": 1,
+      "differences": [
+        [
+          "packages/envoy/internal/cipher/requests/project_repositories_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11769,
+      "mergedAt": "2026-12-22T03:43:57Z",
+      "merge": "80191586a297b468ed1c26c415ceaa432fe6b5ae",
+      "parent": "0d47f472850afd8a23771d538b4d7ab8955e1d75",
+      "changedFiles": 1,
+      "pullRequestPaths": [
+        "packages/dispatch/e2e/inbox-window.ts"
+      ],
+      "paths": [
+        "packages/dispatch/e2e/inbox-window.ts"
+      ],
+      "differenceCount": 1,
+      "differences": [
+        [
+          "packages/dispatch/e2e/inbox-window.ts",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11656,
+      "mergedAt": "2026-12-22T00:41:07Z",
+      "merge": "4cabf572553715ce76db72bd262f4dbc11a5343a",
+      "parent": "b1e59b2d4fa3825b94dc3f6f8440af613c70a6c3",
+      "changedFiles": 1,
+      "pullRequestPaths": [
+        "packages/dispatch/e2e/issue-page-h.e2e.ts"
+      ],
+      "paths": [
+        "packages/dispatch/e2e/issue-page-h.e2e.ts"
+      ],
+      "differenceCount": 1,
+      "differences": [
+        [
+          "packages/dispatch/e2e/issue-page-h.e2e.ts",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11425,
+      "mergedAt": "2026-12-22T00:40:58Z",
+      "merge": "b1e59b2d4fa3825b94dc3f6f8440af613c70a6c3",
+      "parent": "ac04bcee2c5c87bfa66db98bc39850b4a78e40eb",
+      "changedFiles": 1,
+      "pullRequestPaths": [
+        "packages/envoy/internal/dispatch/delivery/intake_lapse_timer_test.go"
+      ],
+      "paths": [
+        "packages/envoy/internal/dispatch/delivery/intake_lapse_timer_test.go"
+      ],
+      "differenceCount": 1,
+      "differences": [
+        [
+          "packages/envoy/internal/dispatch/delivery/intake_lapse_timer_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11682,
+      "mergedAt": "2026-12-22T00:40:49Z",
+      "merge": "ac04bcee2c5c87bfa66db98bc39850b4a78e40eb",
+      "parent": "1570e4254d65960ce3b50b617a7399a777e925e5",
+      "changedFiles": 1,
+      "pullRequestPaths": [
+        "packages/envoy/cmd/dispatch/multiprocess_test.go"
+      ],
+      "paths": [
+        "packages/envoy/cmd/dispatch/multiprocess_test.go"
+      ],
+      "differenceCount": 1,
+      "differences": [
+        [
+          "packages/envoy/cmd/dispatch/multiprocess_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 10984,
+      "mergedAt": "2026-12-22T00:40:39Z",
+      "merge": "1570e4254d65960ce3b50b617a7399a777e925e5",
+      "parent": "57eec3887a5056b1aa810f2b3e5e6827d928894d",
+      "changedFiles": 1,
+      "pullRequestPaths": [
+        "packages/envoy/internal/dispatch/api/server_test.go"
+      ],
+      "paths": [
+        "packages/envoy/internal/dispatch/api/server_test.go"
+      ],
+      "differenceCount": 1,
+      "differences": [
+        [
+          "packages/envoy/internal/dispatch/api/server_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11689,
+      "mergedAt": "2026-12-22T00:40:30Z",
+      "merge": "57eec3887a5056b1aa810f2b3e5e6827d928894d",
+      "parent": "3bf39512b9f41f6a62eb5cec3fe56dcab7f31918",
+      "changedFiles": 1,
+      "pullRequestPaths": [
+        "packages/daemon/internal/daemon/wake_wave_test.go"
+      ],
+      "paths": [
+        "packages/daemon/internal/daemon/wake_wave_test.go"
+      ],
+      "differenceCount": 1,
+      "differences": [
+        [
+          "packages/daemon/internal/daemon/wake_wave_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11722,
+      "mergedAt": "2026-12-22T00:40:21Z",
+      "merge": "3bf39512b9f41f6a62eb5cec3fe56dcab7f31918",
+      "parent": "605ef370a68d762db5888d1266c4a174033a2c9b",
+      "changedFiles": 1,
+      "pullRequestPaths": [
+        "packages/daemon/internal/runtime/sandbox/busy_test.go"
+      ],
+      "paths": [
+        "packages/daemon/internal/runtime/sandbox/busy_test.go"
+      ],
+      "differenceCount": 1,
+      "differences": [
+        [
+          "packages/daemon/internal/runtime/sandbox/busy_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11680,
+      "mergedAt": "2026-12-22T00:34:45Z",
+      "merge": "19211b83c9d41be0cc6cde06a9d9b8b05030f937",
+      "parent": "ca48a30d03655d28386c6c80982b1a14db31ef64",
+      "changedFiles": 10,
+      "pullRequestPaths": [
+        "packages/daemon/.changes/unreleased/pr11680-Fixed-20261221-154330.yaml",
+        "packages/daemon/internal/launcher/roleinit_linux.go",
+        "packages/daemon/internal/launcher/workspaceread.go",
+        "packages/daemon/internal/launcher/workspaceread_test.go",
+        "packages/daemon/internal/runtime/sandbox/origin_held_test.go",
+        "packages/daemon/internal/shim/workspace_work.go",
+        "packages/daemon/internal/workspace/merged_heads_test.go",
+        "packages/daemon/internal/workspace/start_at_branch_test.go",
+        "packages/daemon/internal/workspace/work.go",
+        "packages/daemon/internal/workspace/work_test.go"
+      ],
+      "paths": [
+        "packages/daemon/.changes/unreleased/pr11680-Fixed-20261221-154330.yaml",
+        "packages/daemon/internal/launcher/roleinit_linux.go",
+        "packages/daemon/internal/launcher/workspaceread.go",
+        "packages/daemon/internal/launcher/workspaceread_test.go",
+        "packages/daemon/internal/runtime/sandbox/origin_held_test.go",
+        "packages/daemon/internal/shim/workspace_work.go",
+        "packages/daemon/internal/workspace/merged_heads_test.go",
+        "packages/daemon/internal/workspace/start_at_branch_test.go",
+        "packages/daemon/internal/workspace/work.go",
+        "packages/daemon/internal/workspace/work_test.go"
+      ],
+      "differenceCount": 10,
+      "differences": [
+        [
+          "packages/daemon/.changes/unreleased/pr11680-Fixed-20261221-154330.yaml",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/launcher/roleinit_linux.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/launcher/workspaceread.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/launcher/workspaceread_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/origin_held_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/shim/workspace_work.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/workspace/merged_heads_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/workspace/start_at_branch_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/workspace/work.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/workspace/work_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 9195,
+      "mergedAt": "2026-12-22T00:34:08Z",
+      "merge": "1110a0f3b38863e2424f7ec5e03aa8ba5c4eec17",
+      "parent": "12f0d871869cf4908f59c4814eea9e301147190b",
+      "changedFiles": 10,
+      "pullRequestPaths": [
+        "packages/daemon/.changes/unreleased/INFRA-8387-Changed-20261212064340.yaml",
+        "packages/daemon/internal/intake/durable_names.go",
+        "packages/daemon/internal/intake/facts.go",
+        "packages/daemon/internal/intake/position.go",
+        "packages/daemon/internal/record/BUILD.bazel",
+        "packages/daemon/internal/record/intake_failures.go",
+        "packages/daemon/internal/record/intake_sql.go",
+        "packages/daemon/internal/record/store.go",
+        "packages/daemon/internal/textcheck/BUILD.bazel",
+        "packages/daemon/internal/textcheck/intake_sql_test.go"
+      ],
+      "paths": [
+        "packages/daemon/.changes/unreleased/INFRA-8387-Changed-20261212064340.yaml",
+        "packages/daemon/internal/intake/durable_names.go",
+        "packages/daemon/internal/intake/facts.go",
+        "packages/daemon/internal/intake/position.go",
+        "packages/daemon/internal/record/BUILD.bazel",
+        "packages/daemon/internal/record/intake_failures.go",
+        "packages/daemon/internal/record/intake_sql.go",
+        "packages/daemon/internal/record/store.go",
+        "packages/daemon/internal/textcheck/BUILD.bazel",
+        "packages/daemon/internal/textcheck/intake_sql_test.go"
+      ],
+      "differenceCount": 8,
+      "differences": [
+        [
+          "packages/daemon/.changes/unreleased/INFRA-8387-Changed-20261212064340.yaml",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/intake/durable_names.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/intake/facts.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/intake/position.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/record/intake_failures.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/record/intake_sql.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/record/store.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/textcheck/intake_sql_test.go",
+          "D"
+        ]
+      ]
+    },
+    {
+      "number": 11670,
+      "mergedAt": "2026-12-22T00:33:05Z",
+      "merge": "499f82f18ad80dd844c6b77d64d8cb040b984cf7",
+      "parent": "36b42fe6041abe510f41a8d2385754ab8f43d311",
+      "changedFiles": 1,
+      "pullRequestPaths": [
+        "packages/envoy/cmd/dispatch/merge_bot_runtime_test.go"
+      ],
+      "paths": [
+        "packages/envoy/cmd/dispatch/merge_bot_runtime_test.go"
+      ],
+      "differenceCount": 1,
+      "differences": [
+        [
+          "packages/envoy/cmd/dispatch/merge_bot_runtime_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11671,
+      "mergedAt": "2026-12-22T00:32:56Z",
+      "merge": "36b42fe6041abe510f41a8d2385754ab8f43d311",
+      "parent": "d69f8fa40ae81775dbf695bd8b15f2f0d1efb5a9",
+      "changedFiles": 1,
+      "pullRequestPaths": [
+        "packages/envoy/cmd/dispatch/twobuild_excerpts_test.go"
+      ],
+      "paths": [
+        "packages/envoy/cmd/dispatch/twobuild_excerpts_test.go"
+      ],
+      "differenceCount": 1,
+      "differences": [
+        [
+          "packages/envoy/cmd/dispatch/twobuild_excerpts_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11477,
+      "mergedAt": "2026-12-22T00:07:38Z",
+      "merge": "8301d3e634e0871ca7b8418c6b2da902933f91b7",
+      "parent": "a79c386e78c529ad758d94ea3d32a875cea00876",
+      "changedFiles": 10,
+      "pullRequestPaths": [
+        ".github/ci-notes/release-envoy-listener.md",
+        ".github/ci-notes/release.md",
+        ".github/scripts/mirror-ci-images.sh",
+        ".github/scripts/mirror-ci-images.test.sh",
+        ".github/scripts/mirror-ci-tools.sh",
+        ".github/scripts/mirror-ci-tools.test.sh",
+        ".github/scripts/release-push.sh",
+        ".github/scripts/release-push.test.sh",
+        ".github/workflows/release-envoy-listener.yaml",
+        ".github/workflows/release.yaml"
+      ],
+      "paths": [
+        ".github/ci-notes/release-envoy-listener.md",
+        ".github/ci-notes/release.md",
+        ".github/scripts/mirror-ci-images.sh",
+        ".github/scripts/mirror-ci-images.test.sh",
+        ".github/scripts/mirror-ci-tools.sh",
+        ".github/scripts/mirror-ci-tools.test.sh",
+        ".github/scripts/release-push.sh",
+        ".github/scripts/release-push.test.sh",
+        ".github/workflows/release-envoy-listener.yaml",
+        ".github/workflows/release.yaml"
+      ],
+      "differenceCount": 2,
+      "differences": [
+        [
+          ".github/workflows/release-envoy-listener.yaml",
+          "M"
+        ],
+        [
+          ".github/workflows/release.yaml",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11127,
+      "mergedAt": "2026-12-22T00:07:02Z",
+      "merge": "39f9cc93e6a3690514d48e8bd0e996a1a94fc017",
+      "parent": "0014829356fe0b510161caaf81e9152cd8d31be3",
+      "changedFiles": 30,
+      "pullRequestPaths": [
+        "docs/site/src/content/docs/legion/running-legion.md",
+        "docs/testing/the-fixtures-a-test-takes-rather-than-copies.md",
+        "packages/daemon/.changes/unreleased/INFRA-3663-keyed-writes-Fixed-20261220-064741.yaml",
+        "packages/daemon/cmd/legion/BUILD.bazel",
+        "packages/daemon/cmd/legion/gh_relay_keys.go",
+        "packages/daemon/internal/daemon/outbox_close_comment.go",
+        "packages/daemon/internal/daemon/outbox_close_comment_test.go",
+        "packages/daemon/internal/daemon/outbox_close_pull_requests.go",
+        "packages/daemon/internal/daemon/outbox_close_pull_requests_test.go",
+        "packages/daemon/internal/daemon/outbox_task_branch.go",
+        "packages/daemon/internal/daemon/outbox_task_branch_test.go",
+        "packages/daemon/internal/daemon/outbox_task_join_head_test.go",
+        "packages/daemon/internal/daemon/rename_pass_test.go",
+        "packages/daemon/internal/ghbranch/pull.go",
+        "packages/daemon/internal/ghbranch/pull_test.go",
+        "packages/daemon/internal/githubtest/BUILD.bazel",
+        "packages/daemon/internal/githubtest/lost.go",
+        "packages/daemon/internal/githubtest/lost_test.go",
+        "packages/daemon/internal/record/BUILD.bazel",
+        "packages/daemon/internal/record/close_comments.go",
+        "packages/daemon/internal/record/close_comments_test.go",
+        "packages/daemon/internal/record/outbox_lifecycle.go",
+        "packages/daemon/internal/record/outbox_task_pull_requests_close.go",
+        "packages/daemon/internal/record/outbox_validate.go",
+        "packages/daemon/internal/record/record_store.go",
+        "packages/daemon/internal/record/rename.go",
+        "packages/daemon/internal/record/rename_test.go",
+        "packages/daemon/internal/store/migration_20261221033520_test.go",
+        "packages/daemon/internal/store/migrations/20261221033520_close_comments.up.sql",
+        "packages/daemon/internal/store/task_branch_heads.go"
+      ],
+      "paths": [
+        "docs/site/src/content/docs/legion/running-legion.md",
+        "docs/testing/the-fixtures-a-test-takes-rather-than-copies.md",
+        "packages/daemon/.changes/unreleased/INFRA-3663-keyed-writes-Fixed-20261220-064741.yaml",
+        "packages/daemon/cmd/legion/BUILD.bazel",
+        "packages/daemon/cmd/legion/gh_relay_keys.go",
+        "packages/daemon/internal/daemon/outbox_close_comment.go",
+        "packages/daemon/internal/daemon/outbox_close_comment_test.go",
+        "packages/daemon/internal/daemon/outbox_close_pull_requests.go",
+        "packages/daemon/internal/daemon/outbox_close_pull_requests_test.go",
+        "packages/daemon/internal/daemon/outbox_task_branch.go",
+        "packages/daemon/internal/daemon/outbox_task_branch_test.go",
+        "packages/daemon/internal/daemon/outbox_task_join_head_test.go",
+        "packages/daemon/internal/daemon/rename_pass_test.go",
+        "packages/daemon/internal/ghbranch/pull.go",
+        "packages/daemon/internal/ghbranch/pull_test.go",
+        "packages/daemon/internal/githubtest/BUILD.bazel",
+        "packages/daemon/internal/githubtest/lost.go",
+        "packages/daemon/internal/githubtest/lost_test.go",
+        "packages/daemon/internal/record/BUILD.bazel",
+        "packages/daemon/internal/record/close_comments.go",
+        "packages/daemon/internal/record/close_comments_test.go",
+        "packages/daemon/internal/record/outbox_lifecycle.go",
+        "packages/daemon/internal/record/outbox_task_pull_requests_close.go",
+        "packages/daemon/internal/record/outbox_validate.go",
+        "packages/daemon/internal/record/record_store.go",
+        "packages/daemon/internal/record/rename.go",
+        "packages/daemon/internal/record/rename_test.go",
+        "packages/daemon/internal/store/migration_20261221033520_test.go",
+        "packages/daemon/internal/store/migrations/20261221033520_close_comments.up.sql",
+        "packages/daemon/internal/store/task_branch_heads.go"
+      ],
+      "differenceCount": 24,
+      "differences": [
+        [
+          "packages/daemon/.changes/unreleased/INFRA-3663-keyed-writes-Fixed-20261220-064741.yaml",
+          "D"
+        ],
+        [
+          "packages/daemon/cmd/legion/gh_relay_keys.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/outbox_close_comment.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/daemon/outbox_close_comment_test.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/daemon/outbox_close_pull_requests.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/outbox_close_pull_requests_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/outbox_task_branch.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/outbox_task_branch_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/outbox_task_join_head_test.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/daemon/rename_pass_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/ghbranch/pull.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/ghbranch/pull_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/githubtest/lost.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/githubtest/lost_test.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/record/close_comments.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/record/close_comments_test.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/record/outbox_lifecycle.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/record/outbox_task_pull_requests_close.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/record/outbox_validate.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/record/record_store.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/record/rename.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/record/rename_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/store/migration_20261221033520_test.go",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/store/task_branch_heads.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 10652,
+      "mergedAt": "2026-12-21T23:50:23Z",
+      "merge": "75d652b3a4894204826face83f51a9a5db1a9c66",
+      "parent": "c7eafb0d27a658c2cfd6823aaafb8f2c136a8f53",
+      "changedFiles": 30,
+      "pullRequestPaths": [
+        "packages/envoy/.changes/unreleased/INFRA-6168-Fixed-20261219-001256.yaml",
+        "packages/envoy/internal/dispatch/api/answer_agreements.go",
+        "packages/envoy/internal/dispatch/api/apicode/codes.go",
+        "packages/envoy/internal/dispatch/api/approve_policy.go",
+        "packages/envoy/internal/dispatch/api/artifacts.go",
+        "packages/envoy/internal/dispatch/api/ask_followers.go",
+        "packages/envoy/internal/dispatch/api/ask_snooze.go",
+        "packages/envoy/internal/dispatch/api/ask_transitions.go",
+        "packages/envoy/internal/dispatch/api/asks.go",
+        "packages/envoy/internal/dispatch/api/definitions.go",
+        "packages/envoy/internal/dispatch/api/document_project.go",
+        "packages/envoy/internal/dispatch/api/expert_press_trace_test.go",
+        "packages/envoy/internal/dispatch/api/id_prefix.go",
+        "packages/envoy/internal/dispatch/api/inbox_dismiss.go",
+        "packages/envoy/internal/dispatch/api/inbox_dismiss_handlers.go",
+        "packages/envoy/internal/dispatch/api/private_project_ask_writes_test.go",
+        "packages/envoy/internal/dispatch/api/private_project_document_credentials_test.go",
+        "packages/envoy/internal/dispatch/api/private_project_document_reads_trace_test.go",
+        "packages/envoy/internal/dispatch/api/project_scope.go",
+        "packages/envoy/internal/dispatch/api/reference_targets.go",
+        "packages/envoy/internal/dispatch/api/replies.go",
+        "packages/envoy/internal/dispatch/api/seen_target.go",
+        "packages/envoy/internal/dispatch/api/seen_target_test.go",
+        "packages/envoy/internal/dispatch/api/server.go",
+        "packages/envoy/internal/dispatch/api/v2_asks.go",
+        "packages/envoy/internal/dispatch/api/v2_me.go",
+        "packages/envoy/internal/dispatch/api/v2_threads.go",
+        "packages/envoy/internal/dispatch/api/write_path_statements_test.go",
+        "packages/envoy/internal/dispatch/refs/prefix.go",
+        "packages/envoy/internal/dispatch/refs/target_prefixes.go"
+      ],
+      "paths": [
+        "packages/envoy/.changes/unreleased/INFRA-6168-Fixed-20261219-001256.yaml",
+        "packages/envoy/internal/dispatch/api/answer_agreements.go",
+        "packages/envoy/internal/dispatch/api/apicode/codes.go",
+        "packages/envoy/internal/dispatch/api/approve_policy.go",
+        "packages/envoy/internal/dispatch/api/artifacts.go",
+        "packages/envoy/internal/dispatch/api/ask_followers.go",
+        "packages/envoy/internal/dispatch/api/ask_snooze.go",
+        "packages/envoy/internal/dispatch/api/ask_transitions.go",
+        "packages/envoy/internal/dispatch/api/asks.go",
+        "packages/envoy/internal/dispatch/api/definitions.go",
+        "packages/envoy/internal/dispatch/api/document_project.go",
+        "packages/envoy/internal/dispatch/api/expert_press_trace_test.go",
+        "packages/envoy/internal/dispatch/api/id_prefix.go",
+        "packages/envoy/internal/dispatch/api/inbox_dismiss.go",
+        "packages/envoy/internal/dispatch/api/inbox_dismiss_handlers.go",
+        "packages/envoy/internal/dispatch/api/private_project_ask_writes_test.go",
+        "packages/envoy/internal/dispatch/api/private_project_document_credentials_test.go",
+        "packages/envoy/internal/dispatch/api/private_project_document_reads_trace_test.go",
+        "packages/envoy/internal/dispatch/api/project_scope.go",
+        "packages/envoy/internal/dispatch/api/reference_targets.go",
+        "packages/envoy/internal/dispatch/api/replies.go",
+        "packages/envoy/internal/dispatch/api/seen_target.go",
+        "packages/envoy/internal/dispatch/api/seen_target_test.go",
+        "packages/envoy/internal/dispatch/api/server.go",
+        "packages/envoy/internal/dispatch/api/v2_asks.go",
+        "packages/envoy/internal/dispatch/api/v2_me.go",
+        "packages/envoy/internal/dispatch/api/v2_threads.go",
+        "packages/envoy/internal/dispatch/api/write_path_statements_test.go",
+        "packages/envoy/internal/dispatch/refs/prefix.go",
+        "packages/envoy/internal/dispatch/refs/target_prefixes.go"
+      ],
+      "differenceCount": 30,
+      "differences": [
+        [
+          "packages/envoy/.changes/unreleased/INFRA-6168-Fixed-20261219-001256.yaml",
+          "D"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/answer_agreements.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/apicode/codes.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/approve_policy.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/artifacts.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/ask_followers.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/ask_snooze.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/ask_transitions.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/asks.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/definitions.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/document_project.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/expert_press_trace_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/id_prefix.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/inbox_dismiss.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/inbox_dismiss_handlers.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/private_project_ask_writes_test.go",
+          "D"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/private_project_document_credentials_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/private_project_document_reads_trace_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/project_scope.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/reference_targets.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/replies.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/seen_target.go",
+          "D"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/seen_target_test.go",
+          "D"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/server.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/v2_asks.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/v2_me.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/v2_threads.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/write_path_statements_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/refs/prefix.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/refs/target_prefixes.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 10608,
+      "mergedAt": "2026-12-21T15:01:28Z",
+      "merge": "18c96990d238301b915862afe3b2dd00494a179e",
+      "parent": "862c4b7ac46ef066d8682baf063127e077203477",
+      "changedFiles": 10,
+      "pullRequestPaths": [
+        "docs/kubernetes/idle-release.md",
+        "packages/claude-envoy/.changes/unreleased/INFRA-7852-Fixed-20261218-220010.yaml",
+        "packages/claude-envoy/scripts/build.ts",
+        "packages/claude-envoy/src/background-tasks.ts",
+        "packages/claude-envoy/src/legion-phase-hook.ts",
+        "packages/claude-envoy/tests/legion-phase-hook-claude.test.ts",
+        "packages/claude-envoy/tests/legion-phase-hook.test.ts",
+        "packages/pi-legion/.changes/unreleased/INFRA-7852-Fixed-20261218-220010.yaml",
+        "packages/pi-shared/src/session-activity.test.ts",
+        "packages/pi-shared/src/session-activity.ts"
+      ],
+      "paths": [
+        "docs/kubernetes/idle-release.md",
+        "packages/claude-envoy/.changes/unreleased/INFRA-7852-Fixed-20261218-220010.yaml",
+        "packages/claude-envoy/scripts/build.ts",
+        "packages/claude-envoy/src/background-tasks.ts",
+        "packages/claude-envoy/src/legion-phase-hook.ts",
+        "packages/claude-envoy/tests/legion-phase-hook-claude.test.ts",
+        "packages/claude-envoy/tests/legion-phase-hook.test.ts",
+        "packages/pi-legion/.changes/unreleased/INFRA-7852-Fixed-20261218-220010.yaml",
+        "packages/pi-shared/src/session-activity.test.ts",
+        "packages/pi-shared/src/session-activity.ts"
+      ],
+      "differenceCount": 9,
+      "differences": [
+        [
+          "packages/claude-envoy/.changes/unreleased/INFRA-7852-Fixed-20261218-220010.yaml",
+          "D"
+        ],
+        [
+          "packages/claude-envoy/scripts/build.ts",
+          "M"
+        ],
+        [
+          "packages/claude-envoy/src/background-tasks.ts",
+          "D"
+        ],
+        [
+          "packages/claude-envoy/src/legion-phase-hook.ts",
+          "M"
+        ],
+        [
+          "packages/claude-envoy/tests/legion-phase-hook-claude.test.ts",
+          "M"
+        ],
+        [
+          "packages/claude-envoy/tests/legion-phase-hook.test.ts",
+          "M"
+        ],
+        [
+          "packages/pi-legion/.changes/unreleased/INFRA-7852-Fixed-20261218-220010.yaml",
+          "D"
+        ],
+        [
+          "packages/pi-shared/src/session-activity.test.ts",
+          "M"
+        ],
+        [
+          "packages/pi-shared/src/session-activity.ts",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 11498,
+      "mergedAt": "2026-12-21T14:56:42Z",
+      "merge": "a11e8bcd60b4f584449cc9434a1c08f7e81f2c6d",
+      "parent": "55b560bf82aa886726cb47b9a2c87df0a3f14843",
+      "changedFiles": 10,
+      "pullRequestPaths": [
+        "packages/envoy/cmd/dispatch-modules/BUILD.bazel",
+        "packages/envoy/cmd/dispatch-modules/baseline_test.go",
+        "packages/envoy/cmd/dispatch-modules/patterns_test.go",
+        "packages/envoy/cmd/dispatch-modules/policy_test.go",
+        "packages/envoy/cmd/dispatch-modules/prove_test.go",
+        "packages/envoy/cmd/dispatch-modules/write_test.go",
+        "packages/envoy/internal/dispatch/tables/BUILD.bazel",
+        "packages/envoy/internal/dispatch/tables/inventory_test.go",
+        "packages/envoy/internal/textcheck/BUILD.bazel",
+        "packages/pi-legion/BUILD.bazel"
+      ],
+      "paths": [
+        "packages/envoy/cmd/dispatch-modules/BUILD.bazel",
+        "packages/envoy/cmd/dispatch-modules/baseline_test.go",
+        "packages/envoy/cmd/dispatch-modules/patterns_test.go",
+        "packages/envoy/cmd/dispatch-modules/policy_test.go",
+        "packages/envoy/cmd/dispatch-modules/prove_test.go",
+        "packages/envoy/cmd/dispatch-modules/write_test.go",
+        "packages/envoy/internal/dispatch/tables/BUILD.bazel",
+        "packages/envoy/internal/dispatch/tables/inventory_test.go",
+        "packages/envoy/internal/textcheck/BUILD.bazel",
+        "packages/pi-legion/BUILD.bazel"
+      ],
+      "differenceCount": 6,
+      "differences": [
+        [
+          "packages/envoy/cmd/dispatch-modules/baseline_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/cmd/dispatch-modules/patterns_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/cmd/dispatch-modules/policy_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/cmd/dispatch-modules/prove_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/cmd/dispatch-modules/write_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/tables/inventory_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 10796,
+      "mergedAt": "2026-12-21T10:31:02Z",
+      "merge": "2dbc857d7b54230a005721d90d1f6dec3c708a2d",
+      "parent": "ddfa756cb723ae604e59731b8d81d75d1291f72c",
+      "changedFiles": 30,
+      "pullRequestPaths": [
+        "docs/site/src/content/docs/dispatch/server/search.md",
+        "packages/contracts/.changes/unreleased/INFRA-8556-Changed-20261219-070921.yaml",
+        "packages/contracts/.changes/unreleased/pr8065-Changed-20261208-073838.yaml",
+        "packages/contracts/schemas/dispatch-openapi-v2/paths/%2Fapi%2Fv2%2Fsearch-records.json",
+        "packages/contracts/schemas/dispatch-openapi/paths/%2Fapi%2Fv1%2Fsearch%2Fresults.json",
+        "packages/contracts/schemas/dispatch-openapi/paths/%2Fapi%2Fv1%2Fsearch-records.json",
+        "packages/contracts/schemas/dispatch-openapi/paths/%2Fapi%2Fv1%2Fsearch.json",
+        "packages/contracts/src/dispatch-api-constants.ts",
+        "packages/contracts/src/dispatch-tools.ts",
+        "packages/dispatch/web/src/__tests__/search-fixture.ts",
+        "packages/dispatch/web/src/features/search/SearchPalette.test.tsx",
+        "packages/dispatch/web/src/features/search/SearchPalette.tsx",
+        "packages/envoy-client/.changes/unreleased/INFRA-8556-Changed-20261219-100158.yaml",
+        "packages/envoy-client/.changes/unreleased/pr8065-Changed-20261208-073838.yaml",
+        "packages/envoy-client/src/__tests__/as-of-stand-in.ts",
+        "packages/envoy-client/src/__tests__/dispatch-as-of.test.ts",
+        "packages/envoy-client/src/__tests__/search-answer.test.ts",
+        "packages/envoy-client/src/search-answer.ts",
+        "packages/envoy/.changes/unreleased/INFRA-8556-Changed-20261219-070921.yaml",
+        "packages/envoy/.changes/unreleased/pr8065-Changed-20261208-073838.yaml",
+        "packages/envoy/internal/dispatch/api/route_api_v2_search-records+get.go",
+        "packages/envoy/internal/dispatch/api/routes_table.go",
+        "packages/envoy/internal/dispatch/api/search.go",
+        "packages/envoy/internal/dispatch/api/search_bm25.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_test.go",
+        "packages/envoy/internal/dispatch/api/search_condition_fallback_test.go",
+        "packages/envoy/internal/dispatch/api/search_record.go",
+        "packages/envoy/internal/dispatch/api/search_request.go",
+        "packages/envoy/internal/dispatch/model/model.go",
+        "packages/envoy/internal/dispatch/toolspec/dispatch_tool_dispatch_search_generated.go"
+      ],
+      "paths": [
+        "docs/site/src/content/docs/dispatch/server/search.md",
+        "packages/contracts/.changes/unreleased/INFRA-8556-Changed-20261219-070921.yaml",
+        "packages/contracts/.changes/unreleased/pr8065-Changed-20261208-073838.yaml",
+        "packages/contracts/schemas/dispatch-openapi-v2/paths/%2Fapi%2Fv2%2Fsearch-records.json",
+        "packages/contracts/schemas/dispatch-openapi/paths/%2Fapi%2Fv1%2Fsearch%2Fresults.json",
+        "packages/contracts/schemas/dispatch-openapi/paths/%2Fapi%2Fv1%2Fsearch-records.json",
+        "packages/contracts/schemas/dispatch-openapi/paths/%2Fapi%2Fv1%2Fsearch.json",
+        "packages/contracts/src/dispatch-api-constants.ts",
+        "packages/contracts/src/dispatch-tools.ts",
+        "packages/dispatch/web/src/__tests__/search-fixture.ts",
+        "packages/dispatch/web/src/features/search/SearchPalette.test.tsx",
+        "packages/dispatch/web/src/features/search/SearchPalette.tsx",
+        "packages/envoy-client/.changes/unreleased/INFRA-8556-Changed-20261219-100158.yaml",
+        "packages/envoy-client/.changes/unreleased/pr8065-Changed-20261208-073838.yaml",
+        "packages/envoy-client/src/__tests__/as-of-stand-in.ts",
+        "packages/envoy-client/src/__tests__/dispatch-as-of.test.ts",
+        "packages/envoy-client/src/__tests__/search-answer.test.ts",
+        "packages/envoy-client/src/search-answer.ts",
+        "packages/envoy/.changes/unreleased/INFRA-8556-Changed-20261219-070921.yaml",
+        "packages/envoy/.changes/unreleased/pr8065-Changed-20261208-073838.yaml",
+        "packages/envoy/internal/dispatch/api/route_api_v2_search-records+get.go",
+        "packages/envoy/internal/dispatch/api/routes_table.go",
+        "packages/envoy/internal/dispatch/api/search.go",
+        "packages/envoy/internal/dispatch/api/search_bm25.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_test.go",
+        "packages/envoy/internal/dispatch/api/search_condition_fallback_test.go",
+        "packages/envoy/internal/dispatch/api/search_record.go",
+        "packages/envoy/internal/dispatch/api/search_request.go",
+        "packages/envoy/internal/dispatch/model/model.go",
+        "packages/envoy/internal/dispatch/toolspec/dispatch_tool_dispatch_search_generated.go"
+      ],
+      "differenceCount": 25,
+      "differences": [
+        [
+          "packages/contracts/.changes/unreleased/INFRA-8556-Changed-20261219-070921.yaml",
+          "D"
+        ],
+        [
+          "packages/contracts/.changes/unreleased/pr8065-Changed-20261208-073838.yaml",
+          "M"
+        ],
+        [
+          "packages/contracts/src/dispatch-api-constants.ts",
+          "M"
+        ],
+        [
+          "packages/contracts/src/dispatch-tools.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/web/src/__tests__/search-fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/web/src/features/search/SearchPalette.test.tsx",
+          "M"
+        ],
+        [
+          "packages/dispatch/web/src/features/search/SearchPalette.tsx",
+          "M"
+        ],
+        [
+          "packages/envoy-client/.changes/unreleased/INFRA-8556-Changed-20261219-100158.yaml",
+          "D"
+        ],
+        [
+          "packages/envoy-client/.changes/unreleased/pr8065-Changed-20261208-073838.yaml",
+          "M"
+        ],
+        [
+          "packages/envoy-client/src/__tests__/as-of-stand-in.ts",
+          "M"
+        ],
+        [
+          "packages/envoy-client/src/__tests__/dispatch-as-of.test.ts",
+          "M"
+        ],
+        [
+          "packages/envoy-client/src/__tests__/search-answer.test.ts",
+          "M"
+        ],
+        [
+          "packages/envoy-client/src/search-answer.ts",
+          "M"
+        ],
+        [
+          "packages/envoy/.changes/unreleased/INFRA-8556-Changed-20261219-070921.yaml",
+          "D"
+        ],
+        [
+          "packages/envoy/.changes/unreleased/pr8065-Changed-20261208-073838.yaml",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/route_api_v2_search-records+get.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/routes_table.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_condition_fallback_test.go",
+          "D"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_record.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_request.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/model/model.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/toolspec/dispatch_tool_dispatch_search_generated.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 10258,
+      "mergedAt": "2026-12-20T13:03:19Z",
+      "merge": "f0b3c095faba17f36b2a7a345b1309c46d527d36",
+      "parent": "601dfcdc5d4f13a6c474116f48afe5286fd7c5d1",
+      "changedFiles": 30,
+      "pullRequestPaths": [
+        "packages/dispatch/README.md",
+        "packages/dispatch/e2e/__tests__/census-base.test.ts",
+        "packages/dispatch/e2e/__tests__/census-command.ts",
+        "packages/dispatch/e2e/__tests__/census-scripts.test.ts",
+        "packages/dispatch/e2e/__tests__/census-spec-choices.test.ts",
+        "packages/dispatch/e2e/__tests__/census.test.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/browser-row.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/compiler-options.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/cross-file-row-shape.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/fixed-waits.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/named-callback-fixtures.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/no-browser-row.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/row-callee-spellings.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/row-callees.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/shadowed-names.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/unread-row-shapes.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/unresolved-row-shape.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/zero-wait-probes.fixture.ts",
+        "packages/dispatch/e2e/census-baselines/spec-choices.txt",
+        "packages/dispatch/e2e/configurations.ts",
+        "packages/dispatch/e2e/no-browser-rows.ts",
+        "packages/dispatch/e2e/playwright.config.ts",
+        "packages/dispatch/e2e/stub/stack-declaration.ts",
+        "packages/dispatch/e2e/tools/census/base.ts",
+        "packages/dispatch/e2e/tools/census/census.ts",
+        "packages/dispatch/e2e/tools/census/files.ts",
+        "packages/dispatch/e2e/tools/census/items.ts",
+        "packages/dispatch/e2e/tools/census/rule.ts",
+        "packages/dispatch/e2e/tools/census/rules/spec-choices.ts",
+        "packages/dispatch/package.json"
+      ],
+      "paths": [
+        "packages/dispatch/README.md",
+        "packages/dispatch/e2e/__tests__/census-base.test.ts",
+        "packages/dispatch/e2e/__tests__/census-command.ts",
+        "packages/dispatch/e2e/__tests__/census-scripts.test.ts",
+        "packages/dispatch/e2e/__tests__/census-spec-choices.test.ts",
+        "packages/dispatch/e2e/__tests__/census.test.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/browser-row.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/compiler-options.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/cross-file-row-shape.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/fixed-waits.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/named-callback-fixtures.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/no-browser-row.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/row-callee-spellings.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/row-callees.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/shadowed-names.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/unread-row-shapes.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/unresolved-row-shape.fixture.ts",
+        "packages/dispatch/e2e/__tests__/fixtures/zero-wait-probes.fixture.ts",
+        "packages/dispatch/e2e/census-baselines/spec-choices.txt",
+        "packages/dispatch/e2e/configurations.ts",
+        "packages/dispatch/e2e/no-browser-rows.ts",
+        "packages/dispatch/e2e/playwright.config.ts",
+        "packages/dispatch/e2e/stub/stack-declaration.ts",
+        "packages/dispatch/e2e/tools/census/base.ts",
+        "packages/dispatch/e2e/tools/census/census.ts",
+        "packages/dispatch/e2e/tools/census/files.ts",
+        "packages/dispatch/e2e/tools/census/items.ts",
+        "packages/dispatch/e2e/tools/census/rule.ts",
+        "packages/dispatch/e2e/tools/census/rules/spec-choices.ts",
+        "packages/dispatch/package.json"
+      ],
+      "differenceCount": 27,
+      "differences": [
+        [
+          "packages/dispatch/e2e/__tests__/census-base.test.ts",
+          "D"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/census-command.ts",
+          "D"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/census-scripts.test.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/census-spec-choices.test.ts",
+          "D"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/census.test.ts",
+          "D"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/browser-row.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/compiler-options.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/cross-file-row-shape.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/fixed-waits.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/named-callback-fixtures.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/no-browser-row.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/row-callee-spellings.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/row-callees.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/shadowed-names.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/unread-row-shapes.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/unresolved-row-shape.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/__tests__/fixtures/zero-wait-probes.fixture.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/configurations.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/no-browser-rows.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/playwright.config.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/stub/stack-declaration.ts",
+          "M"
+        ],
+        [
+          "packages/dispatch/e2e/tools/census/base.ts",
+          "D"
+        ],
+        [
+          "packages/dispatch/e2e/tools/census/census.ts",
+          "D"
+        ],
+        [
+          "packages/dispatch/e2e/tools/census/files.ts",
+          "D"
+        ],
+        [
+          "packages/dispatch/e2e/tools/census/items.ts",
+          "D"
+        ],
+        [
+          "packages/dispatch/e2e/tools/census/rule.ts",
+          "D"
+        ],
+        [
+          "packages/dispatch/e2e/tools/census/rules/spec-choices.ts",
+          "D"
+        ]
+      ]
+    },
+    {
+      "number": 10054,
+      "mergedAt": "2026-12-19T06:41:39Z",
+      "merge": "e8fb4b4fbda11d485581dbb84be111ac0a3b8c84",
+      "parent": "9c5c02745897ce54d87c50251581f36dc358d4c8",
+      "changedFiles": 30,
+      "pullRequestPaths": [
+        "packages/contracts/.changes/unreleased/INFRA-8556-Added-20261217-111754.yaml",
+        "packages/contracts/schemas/dispatch-openapi-v2/components/schemas/SearchStep.json",
+        "packages/contracts/schemas/dispatch-openapi-v2/paths/%2Fapi%2Fv2%2Fsearch-records.json",
+        "packages/contracts/schemas/dispatch-openapi/components/schemas/SearchStep.json",
+        "packages/contracts/schemas/dispatch-openapi/paths/%2Fapi%2Fv1%2Fsearch-records.json",
+        "packages/envoy/.changes/unreleased/INFRA-8556-Changed-20261217-065254.yaml",
+        "packages/envoy/cmd/dispatch/README.md",
+        "packages/envoy/internal/dispatch/api/BUILD.bazel",
+        "packages/envoy/internal/dispatch/api/node_visibility_test.go",
+        "packages/envoy/internal/dispatch/api/route_api_v2_search-records+get.go",
+        "packages/envoy/internal/dispatch/api/search.go",
+        "packages/envoy/internal/dispatch/api/search_bm25.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_access_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_count_label_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_label_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_newest_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_path_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_score_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_titles_test.go",
+        "packages/envoy/internal/dispatch/api/search_index_test.go",
+        "packages/envoy/internal/dispatch/api/search_kind_test.go",
+        "packages/envoy/internal/dispatch/api/search_meaning_bound_test.go",
+        "packages/envoy/internal/dispatch/api/search_project_access_plan_test.go",
+        "packages/envoy/internal/dispatch/api/search_record.go",
+        "packages/envoy/internal/dispatch/api/search_record_test.go",
+        "packages/envoy/internal/dispatch/api/search_scan_work_mem_test.go",
+        "packages/envoy/internal/dispatch/api/statement_timing_test.go",
+        "packages/envoy/internal/dispatch/api/test_groups.bzl",
+        "packages/envoy/internal/dispatch/store/search_indexes.go"
+      ],
+      "paths": [
+        "packages/contracts/.changes/unreleased/INFRA-8556-Added-20261217-111754.yaml",
+        "packages/contracts/schemas/dispatch-openapi-v2/components/schemas/SearchStep.json",
+        "packages/contracts/schemas/dispatch-openapi-v2/paths/%2Fapi%2Fv2%2Fsearch-records.json",
+        "packages/contracts/schemas/dispatch-openapi/components/schemas/SearchStep.json",
+        "packages/contracts/schemas/dispatch-openapi/paths/%2Fapi%2Fv1%2Fsearch-records.json",
+        "packages/envoy/.changes/unreleased/INFRA-8556-Changed-20261217-065254.yaml",
+        "packages/envoy/cmd/dispatch/README.md",
+        "packages/envoy/internal/dispatch/api/BUILD.bazel",
+        "packages/envoy/internal/dispatch/api/node_visibility_test.go",
+        "packages/envoy/internal/dispatch/api/route_api_v2_search-records+get.go",
+        "packages/envoy/internal/dispatch/api/search.go",
+        "packages/envoy/internal/dispatch/api/search_bm25.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_access_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_count_label_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_label_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_newest_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_path_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_score_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_test.go",
+        "packages/envoy/internal/dispatch/api/search_bm25_titles_test.go",
+        "packages/envoy/internal/dispatch/api/search_index_test.go",
+        "packages/envoy/internal/dispatch/api/search_kind_test.go",
+        "packages/envoy/internal/dispatch/api/search_meaning_bound_test.go",
+        "packages/envoy/internal/dispatch/api/search_project_access_plan_test.go",
+        "packages/envoy/internal/dispatch/api/search_record.go",
+        "packages/envoy/internal/dispatch/api/search_record_test.go",
+        "packages/envoy/internal/dispatch/api/search_scan_work_mem_test.go",
+        "packages/envoy/internal/dispatch/api/statement_timing_test.go",
+        "packages/envoy/internal/dispatch/api/test_groups.bzl",
+        "packages/envoy/internal/dispatch/store/search_indexes.go"
+      ],
+      "differenceCount": 23,
+      "differences": [
+        [
+          "packages/contracts/.changes/unreleased/INFRA-8556-Added-20261217-111754.yaml",
+          "D"
+        ],
+        [
+          "packages/envoy/.changes/unreleased/INFRA-8556-Changed-20261217-065254.yaml",
+          "D"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/node_visibility_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/route_api_v2_search-records+get.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25_access_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25_count_label_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25_label_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25_newest_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25_path_test.go",
+          "D"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25_score_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_bm25_titles_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_index_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_kind_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_meaning_bound_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_project_access_plan_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_record.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_record_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/search_scan_work_mem_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/api/statement_timing_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/store/search_indexes.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 8478,
+      "mergedAt": "2026-12-18T23:57:42Z",
+      "merge": "08b377c8d86b79a5046e28de4d79d201faa38d02",
+      "parent": "55c6c1726ac505bf621f567a88caeddd895bc50e",
+      "changedFiles": 32,
+      "pullRequestPaths": [
+        "BUILD.bazel",
+        "packages/envoy-client/.changes/unreleased/pr8478-Fixed-20261218-090000.yaml",
+        "packages/envoy-client/README.md",
+        "packages/envoy-client/src/__tests__/consumer-delivery.test.ts",
+        "packages/envoy-client/src/consumer-delivery.ts",
+        "packages/envoy/.changes/unreleased/resume-recovery-gap-Fixed-20261209-192918.yaml",
+        "packages/envoy/.golangci-boundaries.yml",
+        "packages/envoy/BUILD.bazel",
+        "packages/envoy/cmd/listener/api.go",
+        "packages/envoy/cmd/listener/session_delivery.go",
+        "packages/envoy/cmd/listener/session_delivery_test.go",
+        "packages/envoy/cmd/listener/session_resume_past_end_test.go",
+        "packages/envoy/cmd/listener/session_resume_test.go",
+        "packages/envoy/internal/bus/session_consumer_past_end_test.go",
+        "packages/envoy/internal/bus/session_consumer_went_back_test.go",
+        "packages/envoy/internal/bus/session_consumers.go",
+        "packages/envoy/internal/testnats/BUILD.bazel",
+        "packages/envoy/internal/testnats/server_version_test.go",
+        "packages/envoy/listenerwire/listenerwire.go",
+        "packages/envoy/loadtest/natsmem/BUILD.bazel",
+        "packages/envoy/loadtest/natsmem/main.go",
+        "packages/envoy/loadtest/natsmem/natsmem_test.go",
+        "packages/envoy/loadtest/natsmem/parallel_rule_test.go",
+        "packages/envoy/loadtest/natsmem/read.go",
+        "packages/envoy/loadtest/natsmem/result.go",
+        "packages/envoy/loadtest/natsmem/rig.go",
+        "packages/envoy/loadtest/natsmem/write.go",
+        "packages/envoy/startgate/BUILD.bazel",
+        "packages/envoy/startgate/parallel_rule_test.go",
+        "packages/envoy/startgate/startgate.go",
+        "packages/envoy/startgate/startgate_live_test.go",
+        "packages/envoy/startgate/startgate_test.go"
+      ],
+      "paths": [
+        "BUILD.bazel",
+        "packages/envoy-client/.changes/unreleased/pr8478-Fixed-20261218-090000.yaml",
+        "packages/envoy-client/README.md",
+        "packages/envoy-client/src/__tests__/consumer-delivery.test.ts",
+        "packages/envoy-client/src/consumer-delivery.ts",
+        "packages/envoy/.changes/unreleased/resume-recovery-gap-Fixed-20261209-192918.yaml",
+        "packages/envoy/.golangci-boundaries.yml",
+        "packages/envoy/BUILD.bazel",
+        "packages/envoy/cmd/listener/api.go",
+        "packages/envoy/cmd/listener/session_delivery.go",
+        "packages/envoy/cmd/listener/session_delivery_test.go",
+        "packages/envoy/cmd/listener/session_resume_past_end_test.go",
+        "packages/envoy/cmd/listener/session_resume_test.go",
+        "packages/envoy/internal/bus/session_consumer_past_end_test.go",
+        "packages/envoy/internal/bus/session_consumer_went_back_test.go",
+        "packages/envoy/internal/bus/session_consumers.go",
+        "packages/envoy/internal/testnats/BUILD.bazel",
+        "packages/envoy/internal/testnats/server_version_test.go",
+        "packages/envoy/listenerwire/listenerwire.go",
+        "packages/envoy/loadtest/natsmem/BUILD.bazel",
+        "packages/envoy/loadtest/natsmem/main.go",
+        "packages/envoy/loadtest/natsmem/natsmem_test.go",
+        "packages/envoy/loadtest/natsmem/read.go",
+        "packages/envoy/loadtest/natsmem/result.go",
+        "packages/envoy/loadtest/natsmem/rig.go",
+        "packages/envoy/loadtest/natsmem/write.go",
+        "packages/envoy/startgate/BUILD.bazel",
+        "packages/envoy/startgate/startgate.go",
+        "packages/envoy/startgate/startgate_live_test.go",
+        "packages/envoy/startgate/startgate_test.go"
+      ],
+      "differenceCount": 24,
+      "differences": [
+        [
+          "packages/envoy-client/.changes/unreleased/pr8478-Fixed-20261218-090000.yaml",
+          "D"
+        ],
+        [
+          "packages/envoy-client/src/__tests__/consumer-delivery.test.ts",
+          "M"
+        ],
+        [
+          "packages/envoy-client/src/consumer-delivery.ts",
+          "M"
+        ],
+        [
+          "packages/envoy/.changes/unreleased/resume-recovery-gap-Fixed-20261209-192918.yaml",
+          "D"
+        ],
+        [
+          "packages/envoy/.golangci-boundaries.yml",
+          "M"
+        ],
+        [
+          "packages/envoy/cmd/listener/api.go",
+          "M"
+        ],
+        [
+          "packages/envoy/cmd/listener/session_delivery.go",
+          "M"
+        ],
+        [
+          "packages/envoy/cmd/listener/session_delivery_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/cmd/listener/session_resume_past_end_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/cmd/listener/session_resume_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/bus/session_consumer_past_end_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/bus/session_consumer_went_back_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/bus/session_consumers.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/testnats/server_version_test.go",
+          "D"
+        ],
+        [
+          "packages/envoy/listenerwire/listenerwire.go",
+          "M"
+        ],
+        [
+          "packages/envoy/loadtest/natsmem/main.go",
+          "D"
+        ],
+        [
+          "packages/envoy/loadtest/natsmem/natsmem_test.go",
+          "D"
+        ],
+        [
+          "packages/envoy/loadtest/natsmem/read.go",
+          "D"
+        ],
+        [
+          "packages/envoy/loadtest/natsmem/result.go",
+          "D"
+        ],
+        [
+          "packages/envoy/loadtest/natsmem/rig.go",
+          "D"
+        ],
+        [
+          "packages/envoy/loadtest/natsmem/write.go",
+          "D"
+        ],
+        [
+          "packages/envoy/startgate/startgate.go",
+          "D"
+        ],
+        [
+          "packages/envoy/startgate/startgate_live_test.go",
+          "D"
+        ],
+        [
+          "packages/envoy/startgate/startgate_test.go",
+          "D"
+        ]
+      ]
+    },
+    {
+      "number": 9575,
+      "mergedAt": "2026-12-15T08:40:56Z",
+      "merge": "2253d5ca9a8831f879a01122746254ff333d17c0",
+      "parent": "2361efa41788df8ea6457352dc3e1cb3eb5ae9ce",
+      "changedFiles": 38,
+      "pullRequestPaths": [
+        ".github/ci-notes/ci-job-pi-legion.md",
+        ".github/scripts/ci-bazel-jobs.test.sh",
+        ".github/scripts/go_name_lists.py",
+        ".github/workflows/ci-job-pi-legion.yaml",
+        "bazel/bazel_patterns.py",
+        "bazel/bun/runner.sh",
+        "bazel/coverage-list.py",
+        "bazel/coverage-list.test.sh",
+        "bazel/testdata/coverage-list/graph/manual/bazel",
+        "bazel/testdata/coverage-list/graph/manual/bep/bazel-bep-text-checks-wildcard-1/bep.json",
+        "bazel/testdata/coverage-list/graph/manual/query.jsonl",
+        "bazel/testdata/coverage-list/graph/manual/units.json",
+        "bazel/testdata/coverage-list/graph/wrapper/bazel",
+        "bazel/testdata/coverage-list/graph/wrapper/bep/bazel-bep-text-checks-tools-1/bep.json",
+        "bazel/testdata/coverage-list/graph/wrapper/query.jsonl",
+        "bazel/testdata/coverage-list/graph/wrapper/units.json",
+        "packages/daemon/BUILD.bazel",
+        "packages/daemon/internal/api/BUILD.bazel",
+        "packages/daemon/internal/daemon/BUILD.bazel",
+        "packages/daemon/internal/workflow/BUILD.bazel",
+        "packages/daemon/rig_binaries.bzl",
+        "packages/envoy/internal/dispatch/store/cmd/connections/BUILD.bazel",
+        "packages/envoy/internal/testnats/cmd/fixturebuckets/BUILD.bazel",
+        "packages/envoy/internal/testnats/cmd/loopbackhost/BUILD.bazel",
+        "packages/pi-legion/BUILD.bazel",
+        "packages/pi-legion/extensions/controller-start-omp-handover.test.ts",
+        "packages/pi-legion/extensions/controller-start-omp-records.test.ts",
+        "packages/pi-legion/extensions/controller-start-omp.test.ts",
+        "packages/pi-legion/scripts/skill-scenarios/controller-p0-run.test.ts",
+        "packages/pi-legion/scripts/skill-scenarios/dispatch-start.test.ts",
+        "packages/pi-legion/scripts/skill-scenarios/label-texts.sh",
+        "packages/pi-legion/scripts/skill-scenarios/label-texts.test.ts",
+        "packages/pi-legion/scripts/skill-scenarios/rig.sh",
+        "packages/pi-legion/scripts/skill-scenarios/rig.test.ts",
+        "packages/pi-legion/test-timings.json",
+        "packages/pi-legion/test/controller-start-omp-records-support.ts",
+        "packages/pi-legion/test/controller-start-omp-support.ts",
+        "packages/pi-legion/tsconfig.json"
+      ],
+      "paths": [
+        ".github/ci-notes/ci-job-pi-legion.md",
+        ".github/scripts/ci-bazel-jobs.test.sh",
+        ".github/scripts/go_name_lists.py",
+        ".github/workflows/ci-job-pi-legion.yaml",
+        "bazel/bazel_patterns.py",
+        "bazel/bun/runner.sh",
+        "bazel/coverage-list.py",
+        "bazel/coverage-list.test.sh",
+        "packages/daemon/BUILD.bazel",
+        "packages/daemon/internal/api/BUILD.bazel",
+        "packages/daemon/internal/daemon/BUILD.bazel",
+        "packages/daemon/internal/workflow/BUILD.bazel",
+        "packages/daemon/rig_binaries.bzl",
+        "packages/envoy/internal/dispatch/store/cmd/connections/BUILD.bazel",
+        "packages/envoy/internal/testnats/cmd/fixturebuckets/BUILD.bazel",
+        "packages/envoy/internal/testnats/cmd/loopbackhost/BUILD.bazel",
+        "packages/pi-legion/BUILD.bazel",
+        "packages/pi-legion/extensions/controller-start-omp-handover.test.ts",
+        "packages/pi-legion/extensions/controller-start-omp-records.test.ts",
+        "packages/pi-legion/extensions/controller-start-omp.test.ts",
+        "packages/pi-legion/scripts/skill-scenarios/controller-p0-run.test.ts",
+        "packages/pi-legion/scripts/skill-scenarios/dispatch-start.test.ts",
+        "packages/pi-legion/scripts/skill-scenarios/label-texts.sh",
+        "packages/pi-legion/scripts/skill-scenarios/label-texts.test.ts",
+        "packages/pi-legion/scripts/skill-scenarios/rig.sh",
+        "packages/pi-legion/scripts/skill-scenarios/rig.test.ts",
+        "packages/pi-legion/test-timings.json",
+        "packages/pi-legion/test/controller-start-omp-records-support.ts",
+        "packages/pi-legion/test/controller-start-omp-support.ts",
+        "packages/pi-legion/tsconfig.json"
+      ],
+      "differenceCount": 13,
+      "differences": [
+        [
+          ".github/scripts/go_name_lists.py",
+          "M"
+        ],
+        [
+          ".github/workflows/ci-job-pi-legion.yaml",
+          "A"
+        ],
+        [
+          "bazel/bazel_patterns.py",
+          "M"
+        ],
+        [
+          "bazel/coverage-list.py",
+          "M"
+        ],
+        [
+          "packages/pi-legion/extensions/controller-start-omp-handover.test.ts",
+          "D"
+        ],
+        [
+          "packages/pi-legion/extensions/controller-start-omp-records.test.ts",
+          "D"
+        ],
+        [
+          "packages/pi-legion/extensions/controller-start-omp.test.ts",
+          "M"
+        ],
+        [
+          "packages/pi-legion/scripts/skill-scenarios/controller-p0-run.test.ts",
+          "M"
+        ],
+        [
+          "packages/pi-legion/scripts/skill-scenarios/dispatch-start.test.ts",
+          "M"
+        ],
+        [
+          "packages/pi-legion/scripts/skill-scenarios/label-texts.test.ts",
+          "M"
+        ],
+        [
+          "packages/pi-legion/scripts/skill-scenarios/rig.test.ts",
+          "M"
+        ],
+        [
+          "packages/pi-legion/test/controller-start-omp-records-support.ts",
+          "D"
+        ],
+        [
+          "packages/pi-legion/test/controller-start-omp-support.ts",
+          "D"
+        ]
+      ]
+    },
+    {
+      "number": 9601,
+      "mergedAt": "2026-12-15T07:54:09Z",
+      "merge": "46ca9466f8aabfdd2827514ae0a238b86ee34e07",
+      "parent": "9ce8ea228799c1efdd5670184035668c3f5e95e9",
+      "changedFiles": 47,
+      "pullRequestPaths": [
+        ".github/ci-notes/ci-caches.md",
+        ".github/ci-notes/ci-job-daemon-go.md",
+        ".github/ci/configurations.json",
+        "packages/daemon/.changes/unreleased/pr9601-Fixed-20261215-053415.yaml",
+        "packages/daemon/internal/admit/admit.go",
+        "packages/daemon/internal/admit/owed_pass.go",
+        "packages/daemon/internal/api/operator.go",
+        "packages/daemon/internal/api/operator_test.go",
+        "packages/daemon/internal/daemon/BUILD.bazel",
+        "packages/daemon/internal/daemon/blockers_scratch_dispatch_test.go",
+        "packages/daemon/internal/daemon/done_by_checks_rig_test.go",
+        "packages/daemon/internal/daemon/done_by_checks_test.go",
+        "packages/daemon/internal/daemon/idle_rig_agent_test.go",
+        "packages/daemon/internal/daemon/idle_rig_test.go",
+        "packages/daemon/internal/daemon/main_test.go",
+        "packages/daemon/internal/daemon/outbox.go",
+        "packages/daemon/internal/daemon/outbox_scratch_dispatch_test.go",
+        "packages/daemon/internal/daemon/outbox_tree_cleanup_test.go",
+        "packages/daemon/internal/daemon/owed_pass.go",
+        "packages/daemon/internal/daemon/pause_checks_test.go",
+        "packages/daemon/internal/daemon/pause_hold_whole_test.go",
+        "packages/daemon/internal/daemon/pause_test.go",
+        "packages/daemon/internal/daemon/plan_experiment_test.go",
+        "packages/daemon/internal/daemon/step_models_test.go",
+        "packages/daemon/internal/intake/settle.go",
+        "packages/daemon/internal/runtime/sandbox/launcher.go",
+        "packages/daemon/internal/runtime/sandbox/sandbox.go",
+        "packages/daemon/internal/runtime/sandbox/types.go",
+        "packages/daemon/internal/runtime/sandbox/watch.go",
+        "packages/daemon/internal/runtime/sandbox/watch_test.go"
+      ],
+      "paths": [
+        ".github/ci-notes/ci-caches.md",
+        ".github/ci-notes/ci-job-daemon-go.md",
+        ".github/ci/configurations.json",
+        "packages/daemon/.changes/unreleased/pr9601-Fixed-20261215-053415.yaml",
+        "packages/daemon/internal/admit/admit.go",
+        "packages/daemon/internal/admit/owed_pass.go",
+        "packages/daemon/internal/api/operator.go",
+        "packages/daemon/internal/api/operator_test.go",
+        "packages/daemon/internal/daemon/BUILD.bazel",
+        "packages/daemon/internal/daemon/blockers_scratch_dispatch_test.go",
+        "packages/daemon/internal/daemon/done_by_checks_rig_test.go",
+        "packages/daemon/internal/daemon/done_by_checks_test.go",
+        "packages/daemon/internal/daemon/idle_rig_agent_test.go",
+        "packages/daemon/internal/daemon/idle_rig_test.go",
+        "packages/daemon/internal/daemon/main_test.go",
+        "packages/daemon/internal/daemon/outbox.go",
+        "packages/daemon/internal/daemon/outbox_scratch_dispatch_test.go",
+        "packages/daemon/internal/daemon/outbox_tree_cleanup_test.go",
+        "packages/daemon/internal/daemon/owed_pass.go",
+        "packages/daemon/internal/daemon/pause_checks_test.go",
+        "packages/daemon/internal/daemon/pause_hold_whole_test.go",
+        "packages/daemon/internal/daemon/pause_test.go",
+        "packages/daemon/internal/daemon/plan_experiment_test.go",
+        "packages/daemon/internal/daemon/step_models_test.go",
+        "packages/daemon/internal/intake/settle.go",
+        "packages/daemon/internal/runtime/sandbox/launcher.go",
+        "packages/daemon/internal/runtime/sandbox/sandbox.go",
+        "packages/daemon/internal/runtime/sandbox/types.go",
+        "packages/daemon/internal/runtime/sandbox/watch.go",
+        "packages/daemon/internal/runtime/sandbox/watch_test.go"
+      ],
+      "differenceCount": 26,
+      "differences": [
+        [
+          "packages/daemon/.changes/unreleased/pr9601-Fixed-20261215-053415.yaml",
+          "D"
+        ],
+        [
+          "packages/daemon/internal/admit/admit.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/admit/owed_pass.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/api/operator.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/api/operator_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/blockers_scratch_dispatch_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/done_by_checks_rig_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/done_by_checks_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/idle_rig_agent_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/idle_rig_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/main_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/outbox.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/outbox_scratch_dispatch_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/outbox_tree_cleanup_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/owed_pass.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/pause_checks_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/pause_hold_whole_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/pause_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/plan_experiment_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/daemon/step_models_test.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/intake/settle.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/launcher.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/sandbox.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/types.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/watch.go",
+          "M"
+        ],
+        [
+          "packages/daemon/internal/runtime/sandbox/watch_test.go",
+          "M"
+        ]
+      ]
+    },
+    {
+      "number": 8904,
+      "mergedAt": "2026-12-11T23:58:21Z",
+      "merge": "4b5da5bd3df9df819e060ff11fb061a552e09a2b",
+      "parent": "a0c862e81caacca87db177014ec32a266bfa64ea",
+      "changedFiles": 30,
+      "pullRequestPaths": [
+        "packages/envoy/.changes/unreleased/INFRA-8800-Changed-20261211-075713.yaml",
+        "packages/envoy/README.md",
+        "packages/envoy/cmd/dispatch/README.md",
+        "packages/envoy/cmd/dispatch/window_off_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_facts.go",
+        "packages/envoy/internal/dispatch/delivery/window_facts_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_pace_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_reconcile.go",
+        "packages/envoy/internal/dispatch/delivery/window_reconcile_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_refresh_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_reviews_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_snapshot.go",
+        "packages/envoy/internal/dispatch/delivery/window_snapshot_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/BUILD.bazel",
+        "packages/envoy/internal/dispatch/mergewindow/approval_source_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/carry_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/conflict_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/conflicts/client.go",
+        "packages/envoy/internal/dispatch/mergewindow/conflicts/gitrepo.go",
+        "packages/envoy/internal/dispatch/mergewindow/conflicts/gitrepo_argv_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/conflicts/worker.go",
+        "packages/envoy/internal/dispatch/mergewindow/evaluator.go",
+        "packages/envoy/internal/dispatch/mergewindow/evaluator_requests_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/evaluator_state.go",
+        "packages/envoy/internal/dispatch/mergewindow/evaluator_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/mergewindowtest/harness.go",
+        "packages/envoy/internal/dispatch/mergewindow/model.go",
+        "packages/envoy/internal/dispatch/mergewindow/ready.go",
+        "packages/envoy/internal/dispatch/mergewindow/ready_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/window_test.go"
+      ],
+      "paths": [
+        "packages/envoy/.changes/unreleased/INFRA-8800-Changed-20261211-075713.yaml",
+        "packages/envoy/README.md",
+        "packages/envoy/cmd/dispatch/README.md",
+        "packages/envoy/cmd/dispatch/window_off_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_facts.go",
+        "packages/envoy/internal/dispatch/delivery/window_facts_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_pace_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_reconcile.go",
+        "packages/envoy/internal/dispatch/delivery/window_reconcile_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_refresh_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_reviews_test.go",
+        "packages/envoy/internal/dispatch/delivery/window_snapshot.go",
+        "packages/envoy/internal/dispatch/delivery/window_snapshot_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/BUILD.bazel",
+        "packages/envoy/internal/dispatch/mergewindow/approval_source_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/carry_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/conflict_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/conflicts/client.go",
+        "packages/envoy/internal/dispatch/mergewindow/conflicts/gitrepo.go",
+        "packages/envoy/internal/dispatch/mergewindow/conflicts/gitrepo_argv_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/conflicts/worker.go",
+        "packages/envoy/internal/dispatch/mergewindow/evaluator.go",
+        "packages/envoy/internal/dispatch/mergewindow/evaluator_requests_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/evaluator_state.go",
+        "packages/envoy/internal/dispatch/mergewindow/evaluator_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/mergewindowtest/harness.go",
+        "packages/envoy/internal/dispatch/mergewindow/model.go",
+        "packages/envoy/internal/dispatch/mergewindow/ready.go",
+        "packages/envoy/internal/dispatch/mergewindow/ready_test.go",
+        "packages/envoy/internal/dispatch/mergewindow/window_test.go"
+      ],
+      "differenceCount": 27,
+      "differences": [
+        [
+          "packages/envoy/.changes/unreleased/INFRA-8800-Changed-20261211-075713.yaml",
+          "D"
+        ],
+        [
+          "packages/envoy/cmd/dispatch/window_off_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/delivery/window_facts.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/delivery/window_facts_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/delivery/window_pace_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/delivery/window_reconcile.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/delivery/window_reconcile_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/delivery/window_refresh_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/delivery/window_reviews_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/delivery/window_snapshot.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/delivery/window_snapshot_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/approval_source_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/carry_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/conflict_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/conflicts/client.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/conflicts/gitrepo.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/conflicts/gitrepo_argv_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/conflicts/worker.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/evaluator.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/evaluator_requests_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/evaluator_state.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/evaluator_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/mergewindowtest/harness.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/model.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/ready.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/ready_test.go",
+          "M"
+        ],
+        [
+          "packages/envoy/internal/dispatch/mergewindow/window_test.go",
+          "M"
+        ]
+      ]
+    }
+  ]
+}
