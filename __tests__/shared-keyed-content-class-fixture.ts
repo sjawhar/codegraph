@@ -318,7 +318,7 @@ async function chainedRun(before: Record<string, string>, first: Record<string, 
   }
 }
 
-/** The six boundaries of the member's class membership (ruling 199 condition 4), with the members after each. */
+/** The boundaries of the member's class membership (ruling 199 condition 4, ruling 203), with the members after each. */
 function boundaries(c: ClassCase): Array<[name: string, spec: MemoCase, members: string[]]> {
   return [
     ['an edit makes a file match', { before: { ...c.fixed, [c.member]: c.notMatching }, change: { [c.member]: c.matching } }, [c.member]],
@@ -334,6 +334,15 @@ function boundaries(c: ClassCase): Array<[name: string, spec: MemoCase, members:
     ['the member leaves the indexed set', {
       before: { ...c.fixed, [c.member]: c.matching, 'codegraph.json': '{}\n' },
       change: { 'codegraph.json': `${JSON.stringify({ exclude: [c.member] })}\n` },
+    }, []],
+    // The same two through an ignore rule: git commits no ignored file, so the change writes the member for the oracles' clones.
+    ['an ignore rule stops ignoring a file that matches', {
+      before: { ...c.fixed, [c.member]: c.matching, '.gitignore': `/${c.member}\n` },
+      change: { '.gitignore': '# none\n', [c.member]: c.matching },
+    }, [c.member]],
+    ['an ignore rule comes to ignore the member', {
+      before: { ...c.fixed, [c.member]: c.matching, '.gitignore': '# none\n' },
+      change: { '.gitignore': `/${c.member}\n` },
     }, []],
   ];
 }
@@ -400,6 +409,21 @@ export function describeContentClass(c: ClassCase): void {
       expect(keys, 'readers posting more than three content-class keys').toEqual([]);
     }, 300_000);
 
+    test(`each ${c.language} reader posts ('content-class', ${c.classId}) and no other key of its family`, async () => {
+      const { run } = await unrelatedRun();
+      const references = baseReferences(run).filter(reference => c.readers.includes(reference.file));
+      const posting = new Set(references.filter(reference => reference.postings
+        .some(posting => posting.kind === 'content-class' && posting.key === c.classId)).map(reference => reference.file));
+      expect(c.readers.filter(file => !posting.has(file)), `readers with no reference posting ('content-class', ${c.classId})`).toEqual([]);
+      // Ruling 203: a reader posts the one key it reads, never one key per name of the family.
+      const colon = c.classId.indexOf(':');
+      const family = colon > 0 ? c.classId.slice(0, colon + 1) : undefined;
+      const keys = references.flatMap(reference => reference.postings
+        .filter(posting => posting.kind === 'content-class' && family !== undefined && posting.key.startsWith(family))
+        .map(posting => posting.key));
+      expect([...new Set(keys)].filter(key => key !== c.classId), `other keys of the ${family ?? 'class'} family the readers post`).toEqual([]);
+    }, 300_000);
+
     test(`an unrelated ${c.language} edit publishes a fresh index's graph`, async () => {
       const { run } = await unrelatedRun();
       expect(keyed(run), `the sync took the keyed route: ${JSON.stringify(run.routes)}`).toBe(true);
@@ -434,16 +458,23 @@ export function describeContentClass(c: ClassCase): void {
       expect(run.synced.refs, 'published references against a fresh index of the target').toEqual(run.target.refs);
     }, 300_000);
 
+    // ('scope','project') is dropped too: it selects every reader for every change, and d4core deletes it.
     test(`control: without ('content-class', ${c.classId}) postings an edit that makes a file match leaves the readers stale`, async () => {
       const read = ResolutionDependencyCapture.prototype.read;
       vi.spyOn(ResolutionDependencyCapture.prototype, 'read').mockImplementation(function (this: ResolutionDependencyCapture, kind, key, empty) {
-        if (kind === 'content-class') return;
+        if (kind === 'content-class' || (kind === 'scope' && key === 'project')) return;
         return read.call(this, kind, key, empty);
       });
+      const lookups = captureSelections();
       const [, spec] = boundaries(c)[0]!;
       const run = await runMemoCase(spec, options);
       expect(keyed(run), `the sync took the keyed route: ${JSON.stringify(run.routes)}`).toBe(true);
-      expect(() => expectKeyedTargetParity(run), 'parity without the content-class postings').toThrow();
+      const changed = new Set(lookups.flat().map(([kind, key]) => `${kind}\0${key}`));
+      const selecting = baseReferences(run).filter(reference => c.readers.includes(reference.file))
+        .flatMap(reference => reference.postings.filter(posting => changed.has(`${posting.kind}\0${posting.key}`))
+          .map(posting => `${reference.file}:${reference.line}:${reference.column} ${reference.referenceName} <- ${posting.kind} ${posting.key}`));
+      expect(() => expectKeyedTargetParity(run),
+        `parity without the content-class postings (reader postings the change selected: ${JSON.stringify(selecting)})`).toThrow();
     }, 300_000);
 
     test.each(boundaries(c).filter((_, i) => i === 0 || i === 4))(
