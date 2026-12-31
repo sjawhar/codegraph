@@ -339,7 +339,9 @@ test.runIf(process.platform === 'linux')('4.3: after each section 5 rebuild the 
     let rebuilt: Observed;
     if (rebuild === 'withdrawn-base') {
       // The checkout's base is withdrawn for a newer one; the checkout rebases with a new init over its local edit.
+      // buildBase returns the published base while the newest pointer names one, so the pointer is withdrawn first.
       commit(checkout.root);
+      fs.rmSync(path.join(checkout.repoDir, 'newest'));
       const next = await buildBase(repo);
       expect(next.generation).not.toBe(generation);
       fs.rmSync(generationDirectory(checkout.repoDir, generation), { recursive: true });
