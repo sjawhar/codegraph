@@ -2,6 +2,7 @@ import { posix } from 'node:path';
 import type { DerivedPartitionUpdate } from '../../shared/replay-derived-dependencies';
 import type { DerivedRead } from '../../shared/resolution-dependencies';
 import type { Node } from '../../types';
+import { observeInputText, type InputReader } from '../input-reader';
 import type { ResolutionContext } from '../types';
 
 export interface PostExtractReads {
@@ -26,72 +27,236 @@ export interface PostExtractWork {
 }
 
 const BOUNDARY = 'post-extract';
-const PATH_METHODS: Partial<Record<keyof ResolutionContext, true>> = {
-  fileContains: true, fileExists: true, fileHasExportedNode: true, getExportedNodesInFile: true,
-  getFileLines: true, getImportMappings: true, getNodesInFile: true, getNodesInFileNamed: true,
-  getReExports: true, isIndexedFile: true, noteModuleConfigFile: true, readFile: true, scanFile: true,
-};
-const OTHER_METHODS: Partial<Record<keyof ResolutionContext, string>> = {
-  getNodesByName: 'name', getNodesByLowerName: 'name-folded', getNodesByQualifiedName: 'qualified-name',
-  getNodeById: 'node', getNodesByKind: 'kind', getAllFiles: 'file-order', listDirectories: 'directory',
-};
+
+type Recorder = (kind: string, key: string, empty?: boolean) => void;
+
+/** Context properties the post-extract view answers itself; every other method goes through `recordRead`. */
+type ViewAnswered = 'input' | 'observeDependency' | 'observePythonLookup' | 'captureDependencyMemo' |
+  'replayDependencyMemo' | 'isOutOfRepoImport';
+
+/**
+ * Every ResolutionContext method a post-extract pass reads through the observed view. `recordRead`
+ * has a case for each, so a method added to the context does not compile until it records a key
+ * that `dirtyPaths` looks up or throws. dependency-reads.ts's ObservedContextMethod has the same
+ * shape over that view's own answered set.
+ */
+export type PostExtractContextMethod = Exclude<keyof ResolutionContext, ViewAnswered>;
 
 function empty(answer: unknown): boolean {
   return answer === null || answer === undefined || answer === false ||
     (Array.isArray(answer) && answer.length === 0);
 }
 
+/** A read no lookup can select: its partition would keep a stale answer, so the pass stops instead. */
+function unkeyed(read: string): never {
+  throw new Error(`post-extract read ${read} is unkeyed: no dirtyPaths lookup selects its partition when the answer changes`);
+}
+
+/** Record the keys one call read, each a key `dirtyPaths` looks up when the answer can change. */
+function recordRead(method: PostExtractContextMethod, args: readonly unknown[], answer: unknown,
+  target: ResolutionContext, record: Recorder): void {
+  const first = typeof args[0] === 'string' ? args[0] : '';
+  const missing = empty(answer);
+  // A by-name answer also records each answer node's file, so a change that removes the node
+  // selects the reader without the predecessor's names.
+  const answerFiles = (nodes: readonly Node[] | null | undefined) => {
+    for (const node of nodes ?? []) record('path', node.filePath);
+  };
+  switch (method) {
+    case 'fileContains':
+      record(answer === false ? 'file-content-hint' : 'path', first, missing);
+      break;
+    case 'fileExists':
+    case 'fileHasExportedNode':
+    case 'getExportedNodesInFile':
+    case 'getFileLines':
+    case 'getImportMappings':
+    case 'getNodesInFile':
+    case 'getNodesInFileNamed':
+    case 'getReExports':
+    case 'isIndexedFile':
+    case 'noteModuleConfigFile':
+    case 'readFile':
+    case 'scanFile':
+      record('path', first, missing);
+      break;
+    case 'getNodesByName':
+      record('name', first, missing);
+      answerFiles(answer as Node[]);
+      break;
+    case 'getMethodMatches': {
+      // A filter of getNodesByName(methodName).
+      record('name', typeof args[1] === 'string' ? args[1] : '', missing);
+      answerFiles(answer as Node[]);
+      break;
+    }
+    case 'isAbsentName':
+      record('name', first, answer === true);
+      if (answer === false) answerFiles(target.getNodesByName(first));
+      break;
+    case 'getNodesByLowerName':
+      record('name-folded', first.toLowerCase(), missing);
+      answerFiles(answer as Node[]);
+      break;
+    case 'getNodesByQualifiedName':
+      record('qualified-name', first, missing);
+      answerFiles(answer as Node[]);
+      break;
+    case 'getNodeById':
+      record('node', first, missing);
+      break;
+    case 'getNodesByKind':
+    case 'iterateNodesByKind':
+      record('kind', first, missing);
+      break;
+    case 'getNodeNamesOfKinds':
+      for (const kind of (args[1] ?? []) as readonly string[]) record('kind', kind, missing);
+      break;
+    case 'getCppIncludeNodes':
+      record('kind', 'import', missing);
+      break;
+    case 'getAllFiles':
+      record('file-order', '', missing);
+      break;
+    case 'listDirectories':
+      record('directory', first, missing);
+      break;
+    case 'getAmbientDeclaration':
+      record('node', first);
+      record('ambient', '', missing);
+      break;
+    case 'getDeclarationFiles':
+    case 'getWitnessedAmbientModuleScan':
+      record('ambient', '', missing);
+      break;
+    case 'getPythonModuleLayout':
+      // Its index is built from the file list and the services' config files.
+      record('file-order', '');
+      record('module-config', '', missing);
+      break;
+    case 'getNearestAliases':
+    case 'getProjectAliases':
+    case 'getWorkspacePackages':
+    case 'resolveModuleFile':
+    case 'isDeclaredPackage': {
+      if (method === 'getNearestAliases' || method === 'isDeclaredPackage' || method === 'resolveModuleFile') {
+        const from = method === 'getNearestAliases' ? args[0] : args[1];
+        if (typeof from === 'string') {
+          for (let dir = posix.dirname(from); ; dir = posix.dirname(dir)) {
+            for (const config of ['package.json', 'tsconfig.json', 'jsconfig.json']) {
+              record('path', posix.join(dir, config));
+            }
+            if (dir === '.' || dir === '/') break;
+          }
+        }
+        if (method === 'resolveModuleFile' && typeof answer === 'string') record('path', answer);
+      }
+      // pnpm lists its workspace packages in YAML, which the module-config lookup does not match.
+      if (method === 'getWorkspacePackages') record('path', 'pnpm-workspace.yaml');
+      if (method !== 'isDeclaredPackage') record('module-config', '', missing);
+      break;
+    }
+    case 'getProjectRoot':
+    case 'rememberNode':
+      // A constant and a cache write: neither reads the graph.
+      break;
+    case 'resolveImport':
+    case 'getSupertypes':
+    case 'getSupertypeNodes':
+    case 'getSuperclassNodes':
+    case 'getGoPackageDir':
+    case 'goUnreadMethod':
+    case 'getPhpWebRoot':
+    case 'readCSharpProjectFiles':
+    case 'readVbProjectInfo':
+    case 'getCppIncludeDirs':
+    case 'getCargoCrates':
+      // Resolution edges, module layouts and derived project inputs: no post-extract lookup
+      // vocabulary covers them, and no post-extract pass reads them.
+      return unkeyed(method);
+    default: {
+      const unhandled: never = method;
+      unkeyed(String(unhandled));
+    }
+  }
+}
+
+/** Direct input reads, keyed as the paths and directories they name. */
+function observeInput(input: InputReader, root: string, record: Recorder): InputReader {
+  const relative = (file: string) => file === root ? '.' : file.startsWith(`${root}/`) ? file.slice(root.length + 1) : file;
+  const reader = observeInputText(input, (file, answer) => record('path', relative(file), answer === null));
+  return Object.assign(reader, {
+    kind(file: string, options?: Parameters<InputReader['kind']>[1]) {
+      const answer = input.kind(file, options);
+      record('path', relative(file), answer === 'absent');
+      return answer;
+    },
+    list(directory: string, options: Parameters<InputReader['list']>[1]) {
+      const answer = input.list(directory, options);
+      record('directory', relative(directory), answer.length === 0);
+      return answer;
+    },
+    derived(name: string): never {
+      return unkeyed(`input.derived(${name})`);
+    },
+  });
+}
+
 /** Record the keys read by one invocation without replacing the underlying source witnesses. */
-export function observePostExtract(context: ResolutionContext,
-  record: (kind: string, key: string, empty?: boolean) => void): ResolutionContext {
+export function observePostExtract(context: ResolutionContext, record: Recorder): ResolutionContext {
   const methods = new Map<PropertyKey, unknown>();
   return new Proxy(context, {
     get(target, property, receiver) {
       if (methods.has(property)) return methods.get(property);
       const value: unknown = Reflect.get(target, property, receiver);
-      if (property === 'observeDependency' && typeof value !== 'function') return record;
-      if (property === 'observePythonLookup') {
-        const observe: ResolutionContext['observePythonLookup'] = (probe, args, answer) => {
-          if (typeof value === 'function') Reflect.apply(value, target, [probe, args, answer]);
-          const kind = probe === 'pythonModuleFile' || probe === 'pythonPackageInit' ? 'path' :
-            probe === 'pythonModuleDirectory' ? 'directory' : probe;
-          record(kind, args[0] ?? '', answer === false);
-        };
-        methods.set(property, observe);
-        return observe;
+      let answered: unknown;
+      switch (property) {
+        case 'input':
+          if (value === undefined) return value;
+          answered = observeInput(value as InputReader, target.getProjectRoot(), record);
+          break;
+        case 'captureDependencyMemo':
+        case 'replayDependencyMemo':
+          return value;
+        case 'observeDependency': {
+          const observe: NonNullable<ResolutionContext['observeDependency']> = (kind, key, missing) => {
+            if (typeof value === 'function') Reflect.apply(value, target, [kind, key, missing]);
+            record(kind, key, missing === true);
+          };
+          answered = observe;
+          break;
+        }
+        case 'observePythonLookup': {
+          const observe: ResolutionContext['observePythonLookup'] = (probe, args, answer) => {
+            if (typeof value === 'function') Reflect.apply(value, target, [probe, args, answer]);
+            const kind = probe === 'pythonModuleFile' || probe === 'pythonPackageInit' ? 'path' :
+              probe === 'pythonModuleDirectory' ? 'directory' : probe;
+            record(kind, args[0] ?? '', answer === false);
+          };
+          answered = observe;
+          break;
+        }
+        case 'isOutOfRepoImport': {
+          if (typeof value !== 'function') return value;
+          // Its reads go through the view it is handed.
+          const classify: NonNullable<ResolutionContext['isOutOfRepoImport']> = (source, fromFile, language, observed) =>
+            Reflect.apply(value, target, [source, fromFile, language, observed ?? receiver]) as boolean;
+          answered = classify;
+          break;
+        }
+        default: {
+          // Object's own methods (toString, hasOwnProperty) read nothing.
+          if (typeof value !== 'function' || typeof property === 'symbol' || Object.hasOwn(Object.prototype, property)) return value;
+          const method = property as PostExtractContextMethod;
+          answered = (...args: unknown[]) => {
+            const answer: unknown = Reflect.apply(value, target, args);
+            recordRead(method, args, answer, target, record);
+            return answer;
+          };
+        }
       }
-      if (typeof value !== 'function') return value;
-      const method = property as keyof ResolutionContext;
-      const call = (...args: unknown[]) => {
-        const answer: unknown = Reflect.apply(value, target, args);
-        const key = args[0];
-        if (PATH_METHODS[method] && typeof key === 'string') {
-          const kind = method === 'fileContains' && answer === false ? 'file-content-hint' : 'path';
-          record(kind, key, empty(answer));
-        }
-        const kind = OTHER_METHODS[method];
-        if (kind) record(kind, typeof key === 'string' ? key : '', empty(answer));
-        if (method === 'getNearestAliases' || method === 'isDeclaredPackage' || method === 'resolveModuleFile') {
-          const from = method === 'getNearestAliases' ? key : args[1];
-          if (typeof from === 'string') {
-            for (let dir = posix.dirname(from); ; dir = posix.dirname(dir)) {
-              for (const config of ['package.json', 'tsconfig.json', 'jsconfig.json']) {
-                record('path', posix.join(dir, config));
-              }
-              if (dir === '.' || dir === '/') break;
-            }
-          }
-          if (method === 'resolveModuleFile' && typeof answer === 'string') record('path', answer);
-        }
-        if (method === 'getNearestAliases' || method === 'getProjectAliases' || method === 'getWorkspacePackages' ||
-          method === 'resolveModuleFile' || method === 'getPythonModuleLayout') record('module-config', '', empty(answer));
-        if (method === 'observeDependency' && typeof key === 'string' && typeof args[1] === 'string') {
-          record(key, args[1], args[2] === true);
-        }
-        return answer;
-      };
-      methods.set(property, call);
-      return call;
+      methods.set(property, answered);
+      return answered;
     },
   });
 }
