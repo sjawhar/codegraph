@@ -127,13 +127,15 @@ const angularConstant: MemoCase = {
   },
 };
 
-// react-native.ts:83 `nativeMethodMaps` (buildRNMaps). a.js fills the maps first and stays unresolved
-// (no module Nope); an appended comment in notes.js binds `geo` a second time, so b.js's geo.locate
+// react-native.ts:83 `nativeMethodMaps` (buildRNMaps). a.js's NativeModules.Other.ping() fills the
+// maps first and keeps its edge to ios/Aother.m: the resolver claims no name (react-native.ts
+// claimsReference), so only a name some node has reaches buildRNMaps, and `ping` is one. An appended
+// comment in notes.js binds `geo` a second time, so b.js's geo.locate
 // loses its alias and moves from ios/Zgeo.m to ios/Aother.m. rnEventEdgesList and rnXPlatEdges are
 // off: neither has a planner and both get candidates here (scoped-synthesis-admission.ts:78, 118).
 const rnAliases: MemoCase = {
   before: {
-    "a.js": "export function first() {\n  NativeModules.Nope.zap();\n}\n",
+    "a.js": "export function first() {\n  NativeModules.Other.ping();\n}\n",
     "b.js": "export function second(cb) {\n  geo.locate(cb);\n}\n",
     "ios/Aother.m": "#import <React/RCTBridgeModule.h>\n\n@interface Other : NSObject <RCTBridgeModule>\n@end\n\n@implementation Other\nRCT_EXPORT_MODULE(Other)\nRCT_EXPORT_METHOD(locate:(RCTResponseSenderBlock)callback) {}\nRCT_EXPORT_METHOD(ping) {}\n@end\n",
     "ios/Zgeo.m": "#import <React/RCTBridgeModule.h>\n\n@interface Geo : NSObject <RCTBridgeModule>\n@end\n\n@implementation Geo\nRCT_EXPORT_MODULE(Geo)\nRCT_EXPORT_METHOD(locate:(RCTResponseSenderBlock)callback) {}\n@end\n",
