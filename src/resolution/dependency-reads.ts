@@ -110,7 +110,7 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'getProjectAliases':
       case 'getNearestAliases': capture.read('alias-config', '', empty); break;
       case 'isDeclaredPackage': capture.read('declared-package', '', empty); break;
-      default: capture.read('scope', 'project'); break;
+      default: break;
     }
   }
 }
