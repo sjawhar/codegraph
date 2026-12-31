@@ -31,6 +31,7 @@ import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWor
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
 import { readInputMemo, unownedInputReads } from './input-reader';
+import { contentClass, hasContentClassExtension, inContentClass } from './content-classes';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
 import { createHash } from 'node:crypto';
@@ -1498,6 +1499,19 @@ function readDependencyMemo<T>(context: ResolutionContext, memo: Map<string, T>,
   const answer = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, read) : read();
   memo.set(key, answer);
   return answer;
+}
+
+/**
+ * The members of a content class (content-classes.ts, ruling 199): through
+ * the context, which posts ('content-class', id), so a file that starts to
+ * match selects the reader and an edit to any other file of the language
+ * does not. A context without the capability (external or test) scans.
+ */
+function contentClassMembers(context: ResolutionContext, id: string): readonly string[] {
+  if (context.filesInContentClass) return context.filesInContentClass(id);
+  const named = contentClass(id);
+  return context.getAllFiles().filter(file => hasContentClassExtension(named, file) &&
+    (!named.matches || inContentClass(named, context.readFile(file))));
 }
 
 const PYTHON_NAME_SCANS = new WeakMap<ResolutionContext, Map<string, unknown>>();
@@ -8902,8 +8916,8 @@ function scalaPackageObjects(context: ResolutionContext): Map<string, string[]> 
   if (!holder) SCALA_PACKAGE_OBJECTS.set(context, (holder = new Map()));
   return readDependencyMemo(context, holder, 'objects', () => {
     const out = new Map<string, string[]>();
-    for (const file of context.getAllFiles()) {
-      if (!file.endsWith('.scala') || (context.fileContains && !context.fileContains(file, 'package object'))) continue;
+    // Only the files that declare one, each read through its source.
+    for (const file of contentClassMembers(context, 'scala-package-objects')) {
       const source = context.readFile(file) ?? '';
       for (const m of source.matchAll(/\bpackage\s+object\s+([\w$]+)\s+extends\s+([^{\n]+)/g)) {
         const names = m[2]!.replace(/\[[^\]]*\]/g, '').split(/\bwith\b/).map((t) => t.trim().split('.').pop()!.replace(/\(.*$/, '').trim()).filter(Boolean);
