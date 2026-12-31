@@ -93,6 +93,8 @@ interface CaseRun {
   preSeal: Arm;
   /** P's raw references by rowid: `file:line:kind:name`. */
   references: Map<number, string>;
+  /** P's references a framework appended after extraction (resolution_post_extract_refs), by id: `file:line:kind:name`. */
+  appended: Map<number, string>;
   /** The named readers, resolved to P's rowids. */
   named: Map<string, number[]>;
   /** P's postings (`kind|key`) of each named reader. */
@@ -313,12 +315,19 @@ function admitNamed(
 }
 
 /** P's raw references by rowid (`file:line:kind:name`), the named readers' rowids and their postings, read from `base`. */
-function readParent(db: SqliteDatabase, readers: readonly NamedReader[]): Pick<CaseRun, 'references' | 'named' | 'postings'> {
+function readParent(
+  db: SqliteDatabase, readers: readonly NamedReader[],
+): Pick<CaseRun, 'references' | 'appended' | 'named' | 'postings'> {
   const references = new Map<number, string>();
   const rows = db.prepare(`SELECT rowid AS producer, file_path, line, reference_kind, reference_name
     FROM base.raw_unresolved_refs ORDER BY rowid`).all() as Array<Record<string, string | number>>;
   for (const row of rows) {
     references.set(Number(row.producer), `${row.file_path}:${row.line}:${row.reference_kind}:${row.reference_name}`);
+  }
+  const appended = new Map<number, string>();
+  for (const row of db.prepare(`SELECT id, file_path, line, reference_kind, reference_name
+    FROM base.resolution_post_extract_refs ORDER BY id`).all() as Array<Record<string, string | number>>) {
+    appended.set(Number(row.id), `${row.file_path}:${row.line}:${row.reference_kind}:${row.reference_name}`);
   }
   const named = new Map<string, number[]>();
   for (const reader of readers) {
@@ -331,7 +340,7 @@ function readParent(db: SqliteDatabase, readers: readonly NamedReader[]): Pick<C
   for (const ids of named.values()) {
     for (const id of ids) postings.set(id, posted.all(id).map(row => String(row.address)));
   }
-  return { references, named, postings };
+  return { references, appended, named, postings };
 }
 
 /** Build P, sync T over it (arm S), then select over P and a fresh index of T (arm U). */
@@ -489,8 +498,10 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     try {
       attachImmutableBase(db, basePath);
       const parentBase = parentBaseArm(db);
-      const { references, named, postings } = readParent(db, spec.readers);
-      return { routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db), withheld };
+      const { references, appended, named, postings } = readParent(db, spec.readers);
+      return {
+        routes, schema, parentBase, preSeal, references, appended, named, postings, failedInputs, published, fresh: readRows(db), withheld,
+      };
     } finally { db.close(); }
   } finally {
     scorer.mockRestore();
@@ -553,6 +564,39 @@ describe.runIf(process.platform === 'linux')('both selection sources select the 
       expectNamedReaders(run);
     }, 180_000);
   }
+});
+
+// Ruling 190 item 6 and repair plan section 6: T3's base update selects through the parent base
+// source alone, so its liveness check must know a reader a framework appends after extraction
+// (base.resolution_post_extract_refs), as well as a raw extraction reference.
+describe.runIf(process.platform === 'linux')('the parent base source selects appended readers', () => {
+  test('parent base readers include a reference a framework appended after extraction', async () => {
+    const screen = 'export function Screen() { return null; }\n';
+    const run = await runCase({
+      before: {
+        'package.json': JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^7.0.0' } }),
+        'screen.tsx': screen,
+        // routes.tsx names Screen without importing it: the route's appended reference is its only reader.
+        'routes.tsx': "export const routes = [{ path: '/new', Component: Screen }];\n",
+        'router.tsx': "import { createBrowserRouter } from 'react-router-dom';\nimport { routes } from './routes';\n" +
+          'export const router = createBrowserRouter(routes);\n',
+      },
+      // Screen moves down a line: its node ID changes, so the route's reference must re-resolve.
+      change: { 'screen.tsx': `\n${screen}` },
+      readers: [],
+    });
+    const appended = [...run.appended].filter(([, reference]) => /^routes\.tsx:\d+:\w+:Screen$/.test(reference));
+    expect(appended, JSON.stringify([...run.appended])).toHaveLength(1);
+    const [id, reference] = appended[0]!;
+    for (const [form, arm] of [['sealed', run.parentBase], ['pre-seal', run.preSeal]] as const) {
+      const result = arm.result;
+      expect(result.route, `${form} route`).toBe('keyed');
+      if (result.route !== 'keyed') continue;
+      expect(result.producers, `${form}: ${id} ${reference} among ${JSON.stringify(describeProducers(run, result))}`).toContain(id);
+      // Selected through the keys its own reads posted, not only through the catch-all scope contact.
+      expect((arm.selectors.get(id) ?? []).filter(address => address !== 'scope|project'), `${form} addresses of ${id}`).not.toEqual([]);
+    }
+  }, 180_000);
 });
 
 // ---- Section 6 kind table: a row per posting kind whose reader's answer can change ----
