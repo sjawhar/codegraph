@@ -8,8 +8,10 @@
  *   the published graph equal to a fresh index of the target;
  * - a forced exact sync of the same edit, which must show the site's scan
  *   (the counter's control);
- * - the six boundaries of class membership, each compared with a fresh index
- *   of the target, with the members the keyed sync staged;
+ * - the boundaries of class membership (an edit, a new file, a rename in and
+ *   out, a delete, a path entering and leaving the indexed set), each
+ *   compared with a fresh index of the target, with the members the keyed
+ *   sync staged; and an overlay chain (ruling 203 item 4);
  * - controls: with ('content-class', id) postings dropped, an edit that makes
  *   a file match must leave the published graph wrong; with an unusable base
  *   row, the same answers through the scan.
@@ -18,6 +20,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import CodeGraph, { getDatabasePath } from '../src';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { openSharedIndex } from '../src/shared/store';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { QueryBuilder } from '../src/db/queries';
 import { ReferenceResolver } from '../src/resolution';
@@ -103,15 +108,31 @@ function captureSelections(): Array<readonly (readonly [string, string])[]> {
   return lookups;
 }
 
-/** The members each keyed stage gave its resolver. */
-function captureStagedClasses(): Array<Map<string, readonly string[]>> {
-  const staged: Array<Map<string, readonly string[]>> = [];
+/** The members each keyed stage gave its resolver, by class, as the resolver asked for them. */
+function captureStagedClasses(): Array<Map<string, readonly string[] | undefined>> {
+  const staged: Array<Map<string, readonly string[] | undefined>> = [];
   const set = ReferenceResolver.prototype.setReplayContentClasses;
   vi.spyOn(ReferenceResolver.prototype, 'setReplayContentClasses').mockImplementation(function (this: ReferenceResolver, classes) {
-    staged.push(new Map(classes));
-    return set.call(this, classes);
+    const asked = new Map<string, readonly string[] | undefined>();
+    staged.push(asked);
+    return set.call(this, {
+      members(id) {
+        const members = classes.members(id);
+        asked.set(id, members && [...members]);
+        return members;
+      },
+    });
   });
   return staged;
+}
+
+/** Each keyed stage was asked for the class and gave exactly these members. */
+function expectStagedMembers(staged: Array<Map<string, readonly string[] | undefined>>, id: string, members: readonly string[]): void {
+  expect(staged.length, 'the keyed stage gave its resolver the members').toBeGreaterThan(0);
+  for (const asked of staged) {
+    expect(asked.has(id), `the keyed sync asked for ${id} (asked: ${JSON.stringify([...asked.keys()])})`).toBe(true);
+    expect(asked.get(id), `members of ${id} the keyed stage derived`).toEqual(members);
+  }
 }
 
 /** The published graph equals a fresh index of the target, which differs from the parent's; the route is reported, not required. */
@@ -193,6 +214,110 @@ async function forcedExactScans(spec: MemoCase, sites: readonly string[], disabl
   }
 }
 
+const EDGES = `SELECT s.file_path || ':' || coalesce(s.name, '') AS source, e.kind,
+  t.file_path || ':' || coalesce(t.name, '') AS target, e.line, e.col, e.provenance, e.metadata
+  FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+  WHERE e.kind <> 'contains' ORDER BY 1, 2, 3, 4, 5, 6, 7`;
+const REFS = `SELECT file_path, line, col, reference_name, reference_kind, status
+  FROM unresolved_refs ORDER BY 1, 2, 3, 4, 5, 6`;
+
+function readGraph(db: SqliteDatabase): { edges: string[]; refs: string[] } {
+  const rows = (sql: string) => (db.prepare(sql).all() as Array<Record<string, unknown>>).map(row => JSON.stringify(Object.values(row)));
+  return { edges: rows(EDGES), refs: rows(REFS) };
+}
+
+function writeTree(root: string, files: Record<string, string | null>): void {
+  for (const [file, text] of Object.entries(files)) {
+    if (text === null) { fs.rmSync(path.join(root, file), { force: true }); continue; }
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+}
+
+const commitAll = (root: string) => git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qam', 'Fixture']);
+
+/**
+ * Ruling 203 item 4: an overlay chain. Publish `first` as an overlay, then
+ * sync `second` on it, recording the routes and the members the second
+ * sync's stage derived; compare with fresh indexes of before+first+second
+ * (the target) and of before+first (the parent).
+ */
+async function chainedRun(before: Record<string, string>, first: Record<string, string | null>,
+  second: Record<string, string | null>, disabledPasses: readonly string[]) {
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  const restore: Array<() => void> = [];
+  for (const name of disabledPasses) {
+    const pass = callbackSynthesis.SYNTH_PASSES.find(candidate => candidate.name === name);
+    if (!pass) throw new Error(`No synthesis pass named ${name}`);
+    const gate = pass.gate;
+    pass.gate = () => false;
+    restore.push(() => { pass.gate = gate; });
+  }
+  try {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-content-class-chain-'));
+    directories.push(directory);
+    const repo = 'github.com/example/content-class-chain';
+    const root = path.join(directory, 'checkout');
+    const store = path.join(directory, 'store');
+    const config = path.join(directory, 'config');
+    fs.mkdirSync(root);
+    fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+    vi.stubEnv('XDG_CONFIG_HOME', config);
+    vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+    vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+    fs.writeFileSync(path.join(config, 'codegraph', 'shared.json'), JSON.stringify({
+      store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+    }));
+    git(root, ['init', '-q', '--initial-branch=main']);
+    git(root, ['config', 'core.autocrlf', 'false']);
+    git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
+    writeTree(root, before);
+    git(root, ['add', '.']);
+    commitAll(root);
+    const checkout = sharedCheckout(root);
+    if (!checkout) throw new Error('The fixture was not configured for shared CodeGraph');
+    const { generation } = await buildBase(repo);
+    expect(await init.initShared(checkout)).toBe(generation);
+    writeTree(root, first);
+    expect(await init.syncShared(checkout)).toBe(generation);
+    const staged = captureStagedClasses();
+    const routes: Array<{ route?: string; reason?: string }> = [];
+    const original = replay.replayOverlay;
+    const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+      const result = await original({ ...options, measureReplayWork: true });
+      const work = result.replayWork as typeof result.replayWork & { dependencyExecution?: { route?: string; reason?: string } };
+      routes.push({ route: work.dependencyExecution?.route, reason: work.dependencyExecution?.reason });
+      return result;
+    });
+    writeTree(root, second);
+    try { expect(await init.syncShared(checkout)).toBe(generation); } finally { observed.mockRestore(); }
+    const { connection, status } = openSharedIndex(checkout);
+    if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
+    let synced: { edges: string[]; refs: string[] };
+    try { synced = readGraph(connection.getDb()); } finally { connection.close(); }
+    const fresh = async (which: string, changes: Array<Record<string, string | null>>) => {
+      const oracle = path.join(directory, `oracle-${which}`);
+      fs.mkdirSync(oracle);
+      git(oracle, ['init', '-q', '--initial-branch=main']);
+      git(oracle, ['config', 'core.autocrlf', 'false']);
+      writeTree(oracle, before);
+      git(oracle, ['add', '.']);
+      commitAll(oracle);
+      for (const change of changes) writeTree(oracle, change);
+      vi.stubEnv('CODEGRAPH_SHARED_DIR', path.join(directory, `unused-store-${which}`));
+      const graph = await CodeGraph.init(oracle);
+      try {
+        expect(await graph.indexAll()).toMatchObject({ success: true, filesErrored: 0 });
+      } finally { graph.close(); }
+      const db = createDatabase(getDatabasePath(oracle), { readOnly: true }).db;
+      try { return readGraph(db); } finally { db.close(); }
+    };
+    return { routes, staged, synced, target: await fresh('target', [first, second]), parent: await fresh('parent', [first]) };
+  } finally {
+    for (const undo of restore) undo();
+  }
+}
+
 /** The six boundaries of the member's class membership (ruling 199 condition 4), with the members after each. */
 function boundaries(c: ClassCase): Array<[name: string, spec: MemoCase, members: string[]]> {
   return [
@@ -205,6 +330,11 @@ function boundaries(c: ClassCase): Array<[name: string, spec: MemoCase, members:
     }, [c.member]],
     ['an edit makes the member stop matching', { before: { ...c.fixed, [c.member]: c.matching }, change: { [c.member]: c.notMatching } }, []],
     ['the member is deleted', { before: { ...c.fixed, [c.member]: c.matching }, change: { [c.member]: null } }, []],
+    ['the member is renamed out of the extensions', { before: { ...c.fixed, [c.member]: c.matching }, change: { [c.member]: null, [c.outside]: c.matching } }, []],
+    ['the member leaves the indexed set', {
+      before: { ...c.fixed, [c.member]: c.matching, 'codegraph.json': '{}\n' },
+      change: { 'codegraph.json': `${JSON.stringify({ exclude: [c.member] })}\n` },
+    }, []],
   ];
 }
 
@@ -263,6 +393,11 @@ export function describeContentClass(c: ClassCase): void {
         .filter(posting => posting.kind === 'source' && posting.key !== reference.file && unrelatedFiles.has(posting.key))
         .map(posting => `${reference.file}:${reference.line}:${reference.column} ${reference.referenceName} -> source ${posting.key}`));
       expect(rows, 'source postings of other background readers or of a file in no class').toEqual([]);
+      // A reader asks the classes it needs, never one key per name of a family (ruling 203).
+      const keys = readers.filter(reference => reference.postings.filter(posting => posting.kind === 'content-class').length > 3)
+        .map(reference => `${reference.file}:${reference.line}:${reference.column} ${reference.referenceName}: ${
+          reference.postings.filter(posting => posting.kind === 'content-class').map(posting => posting.key).join(', ')}`);
+      expect(keys, 'readers posting more than three content-class keys').toEqual([]);
     }, 300_000);
 
     test(`an unrelated ${c.language} edit publishes a fresh index's graph`, async () => {
@@ -282,12 +417,21 @@ export function describeContentClass(c: ClassCase): void {
       const staged = captureStagedClasses();
       const run = await runMemoCase(spec, options);
       console.log(JSON.stringify({ check: 'content-class-boundary', classId: c.classId, case: _name, routes: run.routes,
-        staged: staged.map(classes => classes.get(c.classId)) }));
+        staged: staged.map(asked => Object.fromEntries(asked)) }));
       expectTargetParity(run);
-      if (keyed(run)) {
-        expect(staged.length, 'the keyed stage gave its resolver the members').toBeGreaterThan(0);
-        for (const classes of staged) expect(classes.get(c.classId), 'members the keyed stage derived').toEqual(members);
-      }
+      if (keyed(run) && staged.length) expectStagedMembers(staged, c.classId, members);
+    }, 300_000);
+
+    test(`${c.language}: on an overlay that made a file match, an unrelated edit stages the member (ruling 203 item 4)`, async () => {
+      const edit = unrelatedEdit(c);
+      const run = await chainedRun({ ...c.fixed, [c.member]: c.notMatching }, { [c.member]: c.matching }, edit.change, c.disabledPasses);
+      console.log(JSON.stringify({ check: 'content-class-chain', classId: c.classId, routes: run.routes,
+        staged: run.staged.map(asked => Object.fromEntries(asked)) }));
+      expect(run.routes.length > 0 && run.routes.every(route => route.route === 'keyed' && route.reason === undefined),
+        `the second sync took the keyed route: ${JSON.stringify(run.routes)}`).toBe(true);
+      expectStagedMembers(run.staged, c.classId, [c.member]);
+      expect(run.synced.edges, 'published edges against a fresh index of the target').toEqual(run.target.edges);
+      expect(run.synced.refs, 'published references against a fresh index of the target').toEqual(run.target.refs);
     }, 300_000);
 
     test(`control: without ('content-class', ${c.classId}) postings an edit that makes a file match leaves the readers stale`, async () => {
@@ -304,7 +448,7 @@ export function describeContentClass(c: ClassCase): void {
 
     test.each(boundaries(c).filter((_, i) => i === 0 || i === 4))(
       `control: ${c.language} with an unusable base row, %s: the same answers through the scan`, async (_name, spec) => {
-        vi.spyOn(contentClassStage, 'baseContentClasses').mockImplementation(() => '{}');
+        vi.spyOn(contentClassStage, 'sealBaseContentClasses').mockImplementation(() => '{}');
         const staged = captureStagedClasses();
         const counted = countSiteScans(c.sites);
         const run = await runMemoCase(spec, options);
