@@ -20,9 +20,8 @@ test('loading the built resolver worker does not load the replay driver', () => 
   const loaded = (JSON.parse(execFileSync(process.execPath, [...WASM_RUNTIME_FLAGS, '-e', script], {
     encoding: 'utf8', env: { ...process.env, CODEGRAPH_WASM_RELAUNCHED: '1' }, stdio: ['ignore', 'pipe', 'ignore'],
   })) as string[]).filter(file => file.startsWith(DIST)).map(file => path.relative(DIST, file).split(path.sep).join('/'));
-  // The chain to the old link was loaded, so the check below can see the driver if it loads.
-  expect(loaded).toEqual(expect.arrayContaining([
-    'resolution/resolver-worker.js', 'resolution/index.js', 'shared/go-overlay-patch-proof.js',
-  ]));
+  // The chain to the old link was loaded, so the check below can see the driver if it loads. (Node drops
+  // the worker module itself from require.cache because it threw; the modules it imported stay.)
+  expect(loaded).toEqual(expect.arrayContaining(['resolution/index.js', 'shared/go-overlay-patch-proof.js']));
   expect(loaded).not.toContain('shared/replay.js');
 });
