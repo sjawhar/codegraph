@@ -8,6 +8,7 @@ import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
 import { replayInput } from '../resolution/input-reader';
+import type { PythonRoots } from '../resolution/types';
 import type { Language } from '../types';
 import { attachImmutableBase, OVERLAY_BASE_EDGE_ORDER } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
@@ -29,6 +30,7 @@ import { planTransitiveExecution, UnprovedPhaseReplay, type TransitiveReplayPlan
 import { sealGoOverlayPatchProof, tryPatchOverlay, type PatchPublication } from './replay-patch';
 import { DEPENDENCY_POSTINGS, dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
 import { contentClassReader } from './content-class-stage';
+import { encodePythonRoots, PYTHON_ROOTS_ROW } from './python-roots-stage';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
@@ -433,7 +435,12 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
       goFuncFieldNodeSeeks: work.goFuncField.nodeSeeks,
       goFuncFieldProposals: work.goFuncField.proposals,
     });
-    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length);
+    // The stamp's Python root set, kept for the next keyed sync to stage
+    // (ruling 202), as the keyed route keeps the set it publishes.
+    let pythonRoots: PythonRoots | undefined;
+    const pythonFingerprint = resolver.getPythonRootFingerprint(undefined, roots => { pythonRoots = roots; });
+    CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scanned.length, undefined, pythonFingerprint);
+    if (pythonRoots) queries.setMetadata(PYTHON_ROOTS_ROW, encodePythonRoots(pythonRoots));
     phases?.enter('verify-replay-inputs');
     const witnesses = checks.observed();
     verifyReplayWitnesses(checkoutRoot, witnesses);
