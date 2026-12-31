@@ -66,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Reordering equally specific `exports` entries in a workspace package now updates resolution on the next `codegraph sync`.
 - C and C++ files with many unclosed macro calls no longer stall indexing.
 - C files with deeply nested macro calls index faster.
 - C files with many unmatched brackets inside macro arguments no longer stall indexing.
