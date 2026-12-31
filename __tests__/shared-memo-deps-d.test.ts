@@ -148,33 +148,28 @@ const rnAliases: MemoCase = {
   },
 };
 
-// The posting check (expectSecondReaderPostings) reads each later reader's own postings from the base.
-// ReferenceResolver itself posts ('scope','project') for these framework readers before claimsReference
-// and resolve (src/resolution/index.ts:810-813, 2376-2378); that file is PR c2's, so these calls skip only
-// the "no ('scope','project')" clause. The key clause and the memo clause stay.
-const resolverScopeProjectIsC2 = { resolverScopeProject: 'c2' } as const;
+// The posting check (expectSecondReaderPostings) reads each later reader's own postings from the base:
+// its own keys, the memo's reads, and no ('scope','project').
 
 describe.runIf(process.platform === 'linux')("group D framework memos shared across references", () => {
   test("cics.ts:32 transidIndexes: a nested TRAN item's VALUE reaches a later TRANSID", async () => {
     const run = await runMemoCase(cicsTransid);
     expectKeyedTargetParity(run);
-    // c2: the resolver's own ('scope','project') (index.ts:810-813, 2376-2378).
-    expectSecondReaderPostings(run, cicsTransid, [], resolverScopeProjectIsC2);
+    expectSecondReaderPostings(run, cicsTransid, []);
   }, 120_000);
 
   test("swift-objc.ts:54 objcByCandidateSwiftBase: an ObjC rename reaches a later Swift call", async () => {
     const run = await runMemoCase(swiftBridge, { disabledPasses: ['closureCollEdges', 'rnEventEdgesList', 'rnXPlatEdges'] });
     expectKeyedTargetParity(run);
     // The map's fill reads only getNodesByKind('method') (swift-objc.ts buildObjcMap), so its input key
-    // is node-kind:method, not a key naming Store.m. c2: the resolver's own ('scope','project').
-    expectSecondReaderPostings(run, swiftBridge, [['node-kind', 'method']], resolverScopeProjectIsC2);
+    // is node-kind:method, not a key naming Store.m.
+    expectSecondReaderPostings(run, swiftBridge, [['node-kind', 'method']]);
   }, 120_000);
 
   test("vue-router.ts:252 vueRouteTable: a renamed route reaches a later .vue router.push({ name })", async () => {
     const run = await runMemoCase(vueSfcRouteNames, { disabledPasses: ['vueRouterLinkEdges', 'vueEdges'] });
     expectKeyedTargetParity(run);
-    // c2: the resolver's own ('scope','project') (index.ts:810-813, 2376-2378).
-    expectSecondReaderPostings(run, vueSfcRouteNames, [], resolverScopeProjectIsC2);
+    expectSecondReaderPostings(run, vueSfcRouteNames, []);
   }, 120_000);
 });
 

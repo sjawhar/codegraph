@@ -14,15 +14,10 @@ import { expectKeyedTargetParity, expectSecondReaderPostings, runMemoCase, type 
 // shape that cannot share.
 //
 // In each case the first reader in path order fills the memo, the change edits only an input the
-// fill read, and a later reader's outcome changes. ReferenceResolver posts ('scope','project') for
-// these framework readers itself (src/resolution/index.ts:810-813, 2376-2378), so before c2 deletes
-// that posting a stale hit is still selected; the posting check and the run with that posting
-// removed show the defect. The posting check skips only its "no ('scope','project')" clause for that
-// resolver posting, which is c2's file; its key clause and memo clause stay.
+// fill read, and a later reader's outcome changes. The posting check needs each later reader's own
+// keys and no ('scope','project'), which would select a stale hit that posts nothing for every change.
 
 const manualMock = { '__mocks__/analytics.ts': 'export function track() {}\n' };
-
-const resolverScopeProjectIsC2 = { resolverScopeProject: 'c2' } as const;
 
 // angular-router.ts:483 `constantTexts`. Nav.first fills the text of links.start.routerLink first;
 // Nav.second reads the same key (same file, same chain) and hits. The change edits only
@@ -88,19 +83,19 @@ describe.runIf(process.platform === 'linux')("group d view-keyed framework memos
     expectKeyedTargetParity(run);
     // memoHit 'same-file-producer': the memo key holds the reader's own file (readConstantText keys by
     // `${fromFile}\0${expr}`, and resolve passes ref.filePath as fromFile), so only another producer in
-    // nav.ts can hit it; the fill reads src/app/links.ts. c2: the resolver's own ('scope','project').
-    expectSecondReaderPostings(run, angularConstantShared, [], { ...resolverScopeProjectIsC2, memoHit: 'same-file-producer' });
+    // nav.ts can hit it; the fill reads src/app/links.ts.
+    expectSecondReaderPostings(run, angularConstantShared, [], { memoHit: 'same-file-producer' });
   }, 120_000);
 
   test("angular-router.ts:840 angularRouteTable with a manual mock: a changed redirect reaches a later navigate(['/'])", async () => {
     const run = await runMemoCase(angularRedirectShared);
     expectKeyedTargetParity(run);
-    expectSecondReaderPostings(run, angularRedirectShared, [], resolverScopeProjectIsC2);
+    expectSecondReaderPostings(run, angularRedirectShared, []);
   }, 120_000);
 
   test("react-native.ts:83 nativeMethodMaps with a manual mock: an ambiguous alias reaches a later geo.locate", async () => {
     const run = await runMemoCase(rnAliasesShared, { disabledPasses: ['rnEventEdgesList', 'rnXPlatEdges'] });
     expectKeyedTargetParity(run);
-    expectSecondReaderPostings(run, rnAliasesShared, [], resolverScopeProjectIsC2);
+    expectSecondReaderPostings(run, rnAliasesShared, []);
   }, 120_000);
 });
