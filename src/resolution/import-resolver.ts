@@ -9,7 +9,7 @@ import { createInputReader, readAbsoluteInputKind, unownedInputReads, type Input
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
-import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport, type ObservePythonLookup, type PythonLookupProbe, resolutionViewOwner, witnessedResolutionViewOwner } from './types';
+import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport, type ObservePythonLookup, type PythonLookupProbe, type PythonRoots, type StagedPythonRoots, resolutionViewOwner, witnessedResolutionViewOwner } from './types';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
 import { extractLocalExportAliases } from './alias-binding';
@@ -578,18 +578,31 @@ const cobolCopybookIndexes = new WeakMap<ResolutionContext, Map<string, string[]
  */
 const luaFileBasenameIndexes = new WeakMap<ResolutionContext, Map<string, string[]>>();
 
+/**
+ * Every reader of the index posts the file list it was built from: the fill
+ * captures its reads under the index itself and each later use replays them
+ * (ruling 190), so a file added under a basename reaches every require.
+ */
 function luaBasenameIndex(context: ResolutionContext): Map<string, string[]> {
-  let index = luaFileBasenameIndexes.get(context);
-  if (!index) {
-    index = new Map();
+  const key = 'basenames';
+  const cached = luaFileBasenameIndexes.get(context);
+  if (cached) {
+    context.replayDependencyMemo?.(cached, key);
+    return cached;
+  }
+  const index = new Map<string, string[]>();
+  const fill = (): Map<string, string[]> => {
     for (const f of context.getAllFiles()) {
       const base = f.split('/').pop() ?? '';
       const paths = index.get(base);
       if (paths) paths.push(f);
       else index.set(base, [f]);
     }
-    luaFileBasenameIndexes.set(context, index);
-  }
+    return index;
+  };
+  if (context.captureDependencyMemo) context.captureDependencyMemo(index, key, fill);
+  else fill();
+  luaFileBasenameIndexes.set(context, index);
   return index;
 }
 
@@ -598,19 +611,30 @@ function resolveCobolCopybook(
   fromFile: string,
   context: ResolutionContext
 ): string | null {
+  // Every reader posts the file nodes the index was built from: the fill
+  // captures its reads under the index and each later use replays them
+  // (ruling 190), so a copybook added under a stem reaches every COPY.
+  const key = 'stems';
   let index = cobolCopybookIndexes.get(context);
-  if (!index) {
-    index = new Map();
-    for (const fileNode of context.getNodesByKind('file')) {
-      const normalized = fileNode.filePath.replace(/\\/g, '/');
-      const base = normalized.split('/').pop() ?? '';
-      const dot = base.lastIndexOf('.');
-      const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
-      const paths = index.get(stem);
-      if (paths) paths.push(fileNode.filePath);
-      else index.set(stem, [fileNode.filePath]);
-    }
-    cobolCopybookIndexes.set(context, index);
+  if (index) {
+    context.replayDependencyMemo?.(index, key);
+  } else {
+    const stems = new Map<string, string[]>();
+    const fill = (): Map<string, string[]> => {
+      for (const fileNode of context.getNodesByKind('file')) {
+        const normalized = fileNode.filePath.replace(/\\/g, '/');
+        const base = normalized.split('/').pop() ?? '';
+        const dot = base.lastIndexOf('.');
+        const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
+        const paths = stems.get(stem);
+        if (paths) paths.push(fileNode.filePath);
+        else stems.set(stem, [fileNode.filePath]);
+      }
+      return stems;
+    };
+    if (context.captureDependencyMemo) context.captureDependencyMemo(stems, key, fill);
+    else fill();
+    cobolCopybookIndexes.set(context, (index = stems));
   }
 
   const candidates = index.get(member.toLowerCase());
@@ -665,12 +689,17 @@ function resolveCobolCopybook(
  * otherwise exactly one root within reach must provide the module. Only
  * indexed files count — a module the index doesn't hold has no node to link to.
  */
+/** A path set the module search asks one member at a time. */
+interface PathProbe {
+  has(path: string): boolean;
+}
+
 interface PythonModuleIndex {
-  files: Set<string>;
+  files: PathProbe;
   /** Directories holding an `__init__.py` — regular packages. */
-  packageDirs: Set<string>;
+  packageDirs: PathProbe;
   /** Every directory that holds a `.py` file at any depth — namespace candidates. */
-  dirs: Set<string>;
+  dirs: PathProbe;
   projectRoots: Set<string>;
   /** Local roots, each with the directory whose importers it may answer. */
   localRoots: Map<string, string>;
@@ -680,6 +709,13 @@ interface PythonModuleIndex {
    * large monorepo pays for the scan once per name, not once per reference.
    */
   headsByName: Map<string, PythonRootHeads>;
+}
+
+/** The index built from every indexed file: its sets can be listed. */
+interface FullPythonModuleIndex extends PythonModuleIndex {
+  files: Set<string>;
+  packageDirs: Set<string>;
+  dirs: Set<string>;
 }
 
 interface PythonRootHeads {
@@ -777,13 +813,20 @@ export function getPythonModuleLayout(context: ResolutionContext): PythonModuleL
   let layout = pythonModuleLayouts.get(context);
   if (layout) return layout;
   let index: PythonModuleIndex | undefined;
+  let full: FullPythonModuleIndex | undefined;
   let folderSuffixes: ReadonlySet<string> | undefined;
   let rootsFingerprint: string | undefined;
   let fingerprint: string | undefined;
+  // Concrete Python lookups own their path probes. The project-wide root
+  // discovery has no per-reference proof for its external configuration.
+  const fullIndex = () => full ??= unownedInputReads(context.input, () => buildPythonModuleIndex(context));
   layout = {
-    // Concrete Python lookups own their path probes. The project-wide root
-    // discovery has no per-reference proof for its external configuration.
-    get index() { return index ??= unownedInputReads(context.input, () => buildPythonModuleIndex(context)); },
+    // A keyed sync whose root set held hands over the roots; the rest is probed.
+    get index() {
+      if (index) return index;
+      const staged = context.stagedPythonRoots?.();
+      return (index = staged ? stagedPythonModuleIndex(staged) : fullIndex());
+    },
     get folderSuffixes() { return folderSuffixes ??= buildProjectFolderSuffixes(context); },
     get rootsFingerprint() {
       const { projectRoots, localRoots } = this.index;
@@ -793,7 +836,7 @@ export function getPythonModuleLayout(context: ResolutionContext): PythonModuleL
     },
     get fingerprint() {
       if (fingerprint !== undefined) return fingerprint;
-      const { files, packageDirs, dirs, projectRoots, localRoots } = this.index;
+      const { files, packageDirs, dirs, projectRoots, localRoots } = fullIndex();
       const hash = crypto.createHash('sha256');
       for (const entries of [
         [...files].sort(), [...packageDirs].sort(), [...dirs].sort(), [...projectRoots].sort(),
@@ -849,7 +892,37 @@ function pythonModuleDirectory(dir: string, index: PythonModuleIndex, observe?: 
   return present;
 }
 
-function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
+/**
+ * The module index of a keyed sync whose root set held since its predecessor
+ * (shared/python-roots-stage.ts): the roots as the predecessor stored them,
+ * and each file and folder answered by one probe of the index, so a lookup
+ * reads no more than the paths it names. Answers equal the full index's: a
+ * module is an indexed `.py` file, a package a folder with an indexed
+ * `__init__.py`, a namespace candidate a folder with an indexed `.py` below it.
+ */
+function stagedPythonModuleIndex(staged: StagedPythonRoots): PythonModuleIndex {
+  const probe = (answer: (path: string) => boolean): PathProbe => {
+    const seen = new Map<string, boolean>();
+    return {
+      has(path) {
+        let present = seen.get(path);
+        if (present === undefined) seen.set(path, present = answer(path));
+        return present;
+      },
+    };
+  };
+  const files = probe(file => PYTHON_MODULE_FILE.test(file) && staged.hasFile(file));
+  return {
+    files,
+    packageDirs: probe(dir => files.has(joinRel(dir, '__init__.py'))),
+    dirs: probe(dir => dir === '' || staged.hasPythonFileUnder(dir)),
+    projectRoots: new Set(staged.projectRoots),
+    localRoots: new Map(staged.localRoots),
+    headsByName: new Map(),
+  };
+}
+
+function buildPythonModuleIndex(context: ResolutionContext): FullPythonModuleIndex {
   const files = new Set<string>();
   const packageDirs = new Set<string>();
   const dirs = new Set<string>(['']);
@@ -894,7 +967,17 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
   // The directories that hold another directory of Python.
   const withSubdirs = new Set<string>();
   for (const dir of dirs) if (dir) withSubdirs.add(parentDir(dir));
-  for (const service of dirs) {
+  // Disjoint claims on one root keep the first reach, so the folders go in an
+  // order the set of folders alone decides: the top, then by UTF-8 path with
+  // each folder before the folders inside it (SQLite's BINARY order of the
+  // files below them). In the order their files came, a file added beside a
+  // folder could put that folder before one inside it and move a reach while
+  // every input of the roots held.
+  const services = ['', ...[...dirs].filter(Boolean)
+    .map(dir => ({ dir, key: Buffer.from(`${dir}/`, 'utf8') }))
+    .sort((a, b) => Buffer.compare(a.key, b.key))
+    .map(({ dir }) => dir)];
+  for (const service of services) {
     const hasConfig =
       files.has(joinRel(service, 'setup.py')) ||
       context.fileExists(joinRel(service, 'pyproject.toml')) ||
@@ -1410,13 +1493,22 @@ function pythonModuleOfScript(
  * or package added or removed) only move answers for the module names they
  * touch; see {@link pythonReopenScope}. Built fresh, not from the memo.
  */
-export function pythonRootFingerprint(context: ResolutionContext): string {
+export function pythonRootFingerprint(context: ResolutionContext, onRoots?: (roots: PythonRoots) => void): string {
   const index = buildPythonModuleIndex(context);
-  if (index.files.size === 0) return '';
+  const roots: PythonRoots = {
+    projectRoots: [...index.projectRoots].sort(),
+    localRoots: [...index.localRoots].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  };
+  onRoots?.(roots);
+  return index.files.size === 0 ? '' : pythonRootsDigest(roots);
+}
+
+/** The digest `pythonRootFingerprint` stamps for a root set with Python files. */
+export function pythonRootsDigest(roots: PythonRoots): string {
   const hash = crypto.createHash('sha1');
-  hash.update([...index.projectRoots].sort().join('\n'));
+  hash.update([...roots.projectRoots].sort().join('\n'));
   hash.update('\0');
-  hash.update([...index.localRoots].map(([root, reach]) => `${root}\t${reach}`).sort().join('\n'));
+  hash.update(roots.localRoots.map(([root, reach]) => `${root}\t${reach}`).sort().join('\n'));
   return hash.digest('hex');
 }
 

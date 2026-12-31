@@ -114,11 +114,23 @@ const GENERIC_NAMES = new Set([
   'autorelease',
 ]);
 
+/** Memo key of the map: each reader that uses it posts what building it read (ruling 190). */
+const OBJC_MAP_MEMO = 'swift-objc-bridge-map';
+
 function buildObjcMap(context: ResolutionContext): Map<string, Node[]> {
   const cached = objcByCandidateSwiftBase.get(context);
-  if (cached) return cached;
-
+  if (cached) {
+    context.replayDependencyMemo?.(cached, OBJC_MAP_MEMO);
+    return cached;
+  }
   const map = new Map<string, Node[]>();
+  if (context.captureDependencyMemo) context.captureDependencyMemo(map, OBJC_MAP_MEMO, () => fillObjcMap(map, context));
+  else fillObjcMap(map, context);
+  objcByCandidateSwiftBase.set(context, map);
+  return map;
+}
+
+function fillObjcMap(map: Map<string, Node[]>, context: ResolutionContext): void {
   const objcMethods = context
     .getNodesByKind('method')
     .filter((n) => n.language === 'objc');
@@ -138,8 +150,6 @@ function buildObjcMap(context: ResolutionContext): Map<string, Node[]> {
       else map.set(c, [node]);
     }
   }
-  objcByCandidateSwiftBase.set(context, map);
-  return map;
 }
 
 /**

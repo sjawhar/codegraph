@@ -15,7 +15,11 @@ import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { replayInput } from '../resolution/input-reader';
+import { pythonRootsDigest } from '../resolution/import-resolver';
+import type { PythonRoots } from '../resolution/types';
 import { attachImmutableBase, initializeMasks } from './attachment';
+import { contentClassReader, stageReplayContentClasses } from './content-class-stage';
+import { encodePythonRoots, isPythonRootInput, PYTHON_ROOTS_ROW, stageReplayPythonRoots } from './python-roots-stage';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder } from './replay-bundle-coordinates';
 import { settleReplayParameterFlow } from './replay-bundle-parameter-flow';
@@ -249,11 +253,12 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const stage = installDependencyStage(db, changed, useBundles ? indexedReplacements : undefined);
     db.exec('DETACH DATABASE extracted');
+    const contentClassesOf = contentClassReader(checkoutRoot, verify);
     const writes: ReplayReferenceWrites = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
     let plan: DependencyFeedPlan | undefined;
     let goReceipts: StagedGoReferenceReceipts | undefined;
     if (!stage.bundles) {
-      const selection = seekChangedReferenceDependencies(db, changed, !fromBase, { alignTouchedSlots: true });
+      const selection = seekChangedReferenceDependencies(db, changed, !fromBase, { alignTouchedSlots: true, contentClassesOf });
       requirePatch(selection, 'missing-touched-dependency-reads');
       requirePatch(selection.alignedSlots, 'changed-dependency-slot-shape');
       work.dependencySelection = selection;
@@ -267,6 +272,19 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
+    // Content-class members from the base's row and the files changed since it, not a scan (ruling 199).
+    const contentClasses = stageReplayContentClasses(db, contentClassesOf);
+    if (contentClasses) resolver.setReplayContentClasses(contentClasses);
+    // The Python root set (ruling 202), staged when the selection shows this
+    // change cannot move a root, before any reference is resolved.
+    let pythonRoots: PythonRoots | undefined;
+    const stagePythonRoots = (selection: NonNullable<typeof work.dependencySelection>) => {
+      if (selection.changedLookups.some(([kind]) => kind === 'python-root-set') ||
+          changed.some(isPythonRootInput) || inputPaths.some(isPythonRootInput)) return;
+      pythonRoots = stageReplayPythonRoots(db, fromBase ? 'base' : 'prior_overlay');
+      if (pythonRoots) resolver.setReplayPythonRoots(pythonRoots);
+    };
+    if (!stage.bundles && work.dependencySelection) stagePythonRoots(work.dependencySelection);
     if (!stage.bundles) resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
@@ -317,10 +335,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
       if (!stage.bundles || !ranks) return plan?.prepare();
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
-        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0,
+        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, contentClassesOf,
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, 'missing-touched-dependency-reads');
       work.dependencySelection = selection;
+      stagePythonRoots(selection);
       const visibility = planHierarchyVisibility(db, {
         ranks, predecessor: openBundleReferenceOrder(db, BATCH_SIZE, 'prior_overlay'),
         withdrawn: stage.bundles.withdrawn,
@@ -512,8 +531,19 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       } : {}),
       ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
+    // M2: the root digest is a digest of the root set (pythonRootFingerprint),
+    // and computing it reads every Python file. With the set staged from a
+    // row that digests to the predecessor's stamp, the digest is that stamp,
+    // or '' when no Python file is left. Otherwise it is computed once, as a
+    // fresh index does. The overlay keeps the set for the next sync.
+    const pythonFiles = scan.paths.filter(file => file.endsWith('.py'));
+    let publishedRoots = pythonRoots;
+    const pythonFingerprint = publishedRoots
+      ? (pythonFiles.length ? pythonRootsDigest(publishedRoots) : '')
+      : resolver.getPythonRootFingerprint(pythonFiles, roots => { publishedRoots = roots; });
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
-      scan.paths.filter(file => file.endsWith('.py')));
+      pythonFiles, pythonFingerprint);
+    if (publishedRoots) queries.setMetadata(PYTHON_ROOTS_ROW, encodePythonRoots(publishedRoots));
     const owners = new Map(bundle?.edgeOwners);
     const settledEdges = new Set(bundle?.settledEdges);
     const derivedFlowEdges = flowWrites && new Set<number>();

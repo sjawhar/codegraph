@@ -49,6 +49,7 @@ import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { csharpProjectSettings, goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
+import { contentClass, contentClassesOfBytes, DECLARATION_FILES_CLASS, hasContentClassExtension, MANUAL_MOCKS_CLASS } from './content-classes';
 import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
@@ -123,7 +124,7 @@ import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule 
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 import { logDebug } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
-import type { CrossFileNodes, ReExport } from './types';
+import type { CrossFileNodes, PythonRoots, ReExport, StagedPythonRoots } from './types';
 import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
 import { LRUCache } from './lru-cache';
@@ -665,6 +666,12 @@ export class ReferenceResolver {
   private fileExistsMemo = new Map<string, boolean>();
   /** By file and needle, whether the file holds the needle (fileContains); dropped with the content cache. */
   private fileContainsMemo = new Map<string, boolean>();
+  /** By content class, its members as a scan of the indexed files found them; dropped with the content cache. */
+  private contentClassMembers = new Map<string, readonly string[]>();
+  /** By content class, its members as a keyed sync staged them (setReplayContentClasses); never scanned. */
+  private replayContentClasses?: ReadonlyMap<string, readonly string[]>;
+  /** The Python root set a keyed sync proved unchanged (setReplayPythonRoots); the module index is then probed. */
+  private replayPythonRoots?: StagedPythonRoots;
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private replayNodeName?: (name: string) => boolean;
@@ -1062,6 +1069,7 @@ export class ReferenceResolver {
     this.nodesByKindCache.clear();
     this.fileExistsMemo.clear();
     this.fileContainsMemo.clear();
+    this.contentClassMembers.clear();
     this.manifestScopes.clear();
     this.installedPackages.clear();
     this.ownPackageNames = null;
@@ -1171,6 +1179,47 @@ export class ReferenceResolver {
       return this.fileCache.get(filePath)?.includes(needle) ?? false;
     }
     return readResolverSource(this.input, filePath, MAX_SOURCE_FILE_SIZE_BYTES).bytes?.includes(needle) ?? false;
+  }
+
+  /**
+   * The members of a content class (content-classes.ts), in path order. A
+   * keyed sync stages them from the base's row and its changed files; else
+   * one scan of the indexed files of the class's extensions, whose raw reads
+   * are no reader's: the reader that asks posts ('content-class', id), and
+   * the source of each member it then reads.
+   */
+  private filesInContentClass(id: string): readonly string[] {
+    const staged = this.replayContentClasses?.get(id);
+    if (staged) return staged;
+    let members = this.contentClassMembers.get(id);
+    if (!members) {
+      const named = contentClass(id);
+      members = unownedInputReads(this.input, () => this.queries.getAllFilePaths().filter(file =>
+        hasContentClassExtension(named, file) && (!named.matches ||
+          contentClassesOfBytes(file, readResolverSource(this.input, file, MAX_SOURCE_FILE_SIZE_BYTES).bytes).includes(id))));
+      this.contentClassMembers.set(id, members);
+    }
+    return members;
+  }
+
+  /** The members of each content class as a keyed sync derived them, so resolution reads no other file of the class's extensions. */
+  setReplayContentClasses(classes: ReadonlyMap<string, readonly string[]>): void {
+    this.replayContentClasses = classes;
+  }
+
+  /**
+   * The Python root set a keyed sync proved unchanged since its predecessor
+   * (shared/python-roots-stage.ts). The module search then probes the index
+   * for each path it names (one primary-key seek, or one range under a
+   * folder) instead of building the index from every file.
+   */
+  setReplayPythonRoots(roots: PythonRoots): void {
+    this.replayPythonRoots = {
+      projectRoots: roots.projectRoots,
+      localRoots: roots.localRoots,
+      hasFile: file => this.isIndexedFile(file),
+      hasPythonFileUnder: dir => this.queries.hasPythonFilesUnder(dir),
+    };
   }
 
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */
@@ -1420,6 +1469,11 @@ export class ReferenceResolver {
       getAllFiles: () => {
         return this.queries.getAllFilePaths();
       },
+      filesInContentClass: (id) => this.filesInContentClass(id),
+      stagedPythonRoots: () => this.replayPythonRoots,
+      // The ambient-module scan's list (DECLARATION_FILES_CLASS); its readers post ('ambient', 'declaration-files').
+      getDeclarationFiles: () => this.filesInContentClass(DECLARATION_FILES_CLASS),
+      getFilesInDirectory: (dir) => this.queries.getFilesInDirectory(dir),
 
 
       getNodesByLowerName: (lowerName: string) => {
@@ -4318,9 +4372,9 @@ export class ReferenceResolver {
    * Digest of the package roots Python import resolution rests on (see
    * `pythonRootFingerprint`). Build configs are read from disk rather than
    * the file cache, so a sync after an edit sees the edit. Empty for a
-   * project with no Python.
+   * project with no Python. `onRoots` receives the root set it digests.
    */
-  getPythonRootFingerprint(discoveredPythonFiles?: readonly string[]): string {
+  getPythonRootFingerprint(discoveredPythonFiles?: readonly string[], onRoots?: (roots: PythonRoots) => void): string {
     // A pass over the whole discovered Python list, or the whole index (M2).
     if (!discoveredPythonFiles || discoveredPythonFiles.length > 0) countSyncWork('wholeProjectPythonFingerprints');
     const context = this.diskContext();
@@ -4332,7 +4386,7 @@ export class ReferenceResolver {
         .sort((a, b) => a.bytes.compare(b.bytes))
         .map(({ file }) => file);
     }
-    return pythonRootFingerprint(context);
+    return pythonRootFingerprint(context, onRoots);
   }
 
   /**
@@ -5687,22 +5741,34 @@ export class ReferenceResolver {
   /** Built on first use from `mocklessBase`; clearCaches drops it, and the memos keyed by it go with it. */
   private mocklessContext: ResolutionContext | null = null;
   private mocklessBase: ResolutionContext | null = null;
-  /** The names the project's manual mocks declare, null when it has none; read once per cache window. */
+  /** The names the project's manual mocks declare, null when they hold no node; read once per cache window. */
   private manualMocks: { names: Set<string>; lowerNames: Set<string> } | null | undefined;
 
+  /**
+   * The mock files are a content class (MANUAL_MOCKS_CLASS): a keyed sync
+   * stages them, never scanning every path. No reader posts a read of this
+   * set, because no answer depends on it. Through mocklessContextFor a
+   * production reference sees the graph without mock nodes whatever the
+   * set holds: the qualified-name and kind lookups drop every mock path; the
+   * name, lower-name and method lookups drop mock nodes under the names
+   * listed here, and a name enters or leaves the list only when a mock node
+   * of that name changes, which touches the name keys a lookup of it
+   * posted. With no mock node the view is off and the graph holds no mock
+   * node to drop. Test code never asks, and the scope checks that read the
+   * set (plainPythonScope and the like, the scoped "manual mock view" exit)
+   * choose a route or a proof, not an answer.
+   */
   private manualMockNames(): { names: Set<string>; lowerNames: Set<string> } | null {
-    this.activeDependencyCapture?.read('manual-mocks', '');
     if (this.manualMocks !== undefined) return this.manualMocks;
-    const files = [...(this.knownFiles ?? this.queries.getAllFilePaths())].filter(isManualMockPath);
+    const files = this.filesInContentClass(MANUAL_MOCKS_CLASS);
+    const nodes = files.length > 0 ? this.queries.getNodesByFiles(files) : [];
     const names = new Set<string>();
     const lowerNames = new Set<string>();
-    if (files.length > 0) {
-      for (const n of withoutObjectDataMembers(this.queries.getNodesByFiles(files))) {
-        names.add(n.name);
-        lowerNames.add(n.name.toLowerCase());
-      }
+    for (const n of withoutObjectDataMembers(nodes)) {
+      names.add(n.name);
+      lowerNames.add(n.name.toLowerCase());
     }
-    this.manualMocks = names.size > 0 ? { names, lowerNames } : null;
+    this.manualMocks = nodes.length > 0 ? { names, lowerNames } : null;
     return this.manualMocks;
   }
 

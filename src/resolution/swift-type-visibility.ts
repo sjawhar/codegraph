@@ -54,6 +54,20 @@ function memoFor(context: ResolutionContext): Memo {
   return memo;
 }
 
+/**
+ * Ruling 190: a memo hit posts, for the reader that hits it, the reads that
+ * filled the entry; a fill records its reads under (memo, key).
+ */
+function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: string, fill: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  memo.set(key, value);
+  return value;
+}
+
 /** Drop the memos (see ReferenceResolver.clearCaches). */
 export function clearSwiftTypeVisibility(context: ResolutionContext): void {
   memos.delete(context);
@@ -63,13 +77,10 @@ export function clearSwiftTypeVisibility(context: ResolutionContext): void {
 export function isSwiftExtension(node: Node, context: ResolutionContext): boolean {
   // Extraction classifies an extension as a class (it is neither struct nor enum).
   if (node.language !== 'swift' || node.kind !== 'class') return false;
-  const memo = memoFor(context).extension;
-  const hit = memo.get(node.id);
-  if (hit !== undefined) return hit;
-  const lines = linesOf(node.filePath, context);
-  const extension = !!lines && declaresExtension(lines, node);
-  memo.set(node.id, extension);
-  return extension;
+  return memoized(context, memoFor(context).extension, node.id, () => {
+    const lines = linesOf(node.filePath, context);
+    return !!lines && declaresExtension(lines, node);
+  });
 }
 
 /** Does the class_declaration at `node`'s position open with `extension`? From the file's lines. */
@@ -150,27 +161,25 @@ function blankSwiftCommentsAndStrings(text: string): string {
 
 /** The supertypes a Swift type node's own declaration names: `View`, `Sendable` for `struct HomeView: View, Sendable {`. */
 function declaredSupertypes(node: Node, context: ResolutionContext): string[] {
-  const memo = memoFor(context).clauses;
-  const hit = memo.get(node.id);
-  if (hit) return hit;
-  let names: string[] = [];
-  const lines = linesOf(node.filePath, context);
-  if (lines) {
-    const head = blankSwiftCommentsAndStrings(
-      [(lines[node.startLine - 1] ?? '').slice(node.startColumn), ...lines.slice(node.startLine, Math.min(node.endLine, node.startLine + 6))].join('\n'),
-    ).replace(/\s+/g, ' ');
-    // The declaration's keyword comes after its attributes and modifiers.
-    const keyword = DECLARATION_KEYWORD.exec(head);
-    const clause = keyword ? INHERITANCE_CLAUSE.exec(head.slice(keyword.index))?.[1] : undefined;
-    if (clause) {
-      names = clause
-        .split(',')
-        .map((part) => part.replace(GENERIC_ARGS, '').trim().split('.').pop()!.trim())
-        .filter((name) => /^[A-Za-z_]\w*$/.test(name));
+  return memoized(context, memoFor(context).clauses, node.id, () => {
+    let names: string[] = [];
+    const lines = linesOf(node.filePath, context);
+    if (lines) {
+      const head = blankSwiftCommentsAndStrings(
+        [(lines[node.startLine - 1] ?? '').slice(node.startColumn), ...lines.slice(node.startLine, Math.min(node.endLine, node.startLine + 6))].join('\n'),
+      ).replace(/\s+/g, ' ');
+      // The declaration's keyword comes after its attributes and modifiers.
+      const keyword = DECLARATION_KEYWORD.exec(head);
+      const clause = keyword ? INHERITANCE_CLAUSE.exec(head.slice(keyword.index))?.[1] : undefined;
+      if (clause) {
+        names = clause
+          .split(',')
+          .map((part) => part.replace(GENERIC_ARGS, '').trim().split('.').pop()!.trim())
+          .filter((name) => /^[A-Za-z_]\w*$/.test(name));
+      }
     }
-  }
-  memo.set(node.id, names);
-  return names;
+    return names;
+  });
 }
 
 /**
@@ -183,40 +192,33 @@ function declaredSupertypes(node: Node, context: ResolutionContext): string[] {
  */
 export function swiftExtendedConformances(node: Node, context: ResolutionContext): string[] {
   if (node.language !== 'swift') return [];
-  const memo = memoFor(context).conformances;
-  const hit = memo.get(node.id);
-  if (hit) return hit;
-  const names = declaredSupertypes(node, context).filter((name) => {
+  return memoized(context, memoFor(context).conformances, node.id, () => declaredSupertypes(node, context).filter((name) => {
     const typed = context.getNodesByName(name).filter((n) => n.language === 'swift' && TYPE_KINDS.has(n.kind));
     return typed.length > 0 && typed.every((n) => isSwiftExtension(n, context));
-  });
-  memo.set(node.id, names);
-  return names;
+  }));
 }
 
 /** Every type a Swift type inherits from or conforms to, as declared in the project — transitively, a few levels. */
 function inheritedTypeNames(typeName: string, context: ResolutionContext): ReadonlySet<string> {
-  const memo = memoFor(context).inherited;
-  const hit = memo.get(typeName);
-  if (hit) return hit;
-  const found = new Set<string>();
-  let frontier = [typeName];
-  for (let depth = 0; depth < 4 && frontier.length > 0; depth++) {
-    const next: string[] = [];
-    for (const name of frontier) {
-      for (const node of context.getNodesByName(name)) {
-        if (node.language !== 'swift' || !TYPE_KINDS.has(node.kind)) continue;
-        for (const sup of declaredSupertypes(node, context)) {
-          if (sup === typeName || found.has(sup)) continue;
-          found.add(sup);
-          next.push(sup);
+  return memoized(context, memoFor(context).inherited, typeName, () => {
+    const found = new Set<string>();
+    let frontier = [typeName];
+    for (let depth = 0; depth < 4 && frontier.length > 0; depth++) {
+      const next: string[] = [];
+      for (const name of frontier) {
+        for (const node of context.getNodesByName(name)) {
+          if (node.language !== 'swift' || !TYPE_KINDS.has(node.kind)) continue;
+          for (const sup of declaredSupertypes(node, context)) {
+            if (sup === typeName || found.has(sup)) continue;
+            found.add(sup);
+            next.push(sup);
+          }
         }
       }
+      frontier = next;
     }
-    frontier = next;
-  }
-  memo.set(typeName, found);
-  return found;
+    return found;
+  });
 }
 
 /** The type path a nested type is declared in (`AccountsListViewModel` for `AccountsListViewModel::State`), or null at the top level. */
@@ -340,48 +342,46 @@ function sharedDirs(a: string, b: string): number {
 
 /** The project's own declaration of the type a site names, when exactly one fits. */
 function declarationFor(name: string, written: string, ref: UnresolvedRef, from: Node | null, context: ResolutionContext): Node | null {
-  const memo = memoFor(context).declaration;
   const key = `${ref.filePath}\0${from?.qualifiedName ?? ''}\0${written}\0${name}`;
-  if (memo.has(key)) return memo.get(key)!;
-
-  const bare = !written.includes('.');
-  const path = bare ? null : writtenPath(written, name);
-  const scored: Array<{ node: Node; depth: number }> = [];
-  for (const node of context.getNodesByName(name)) {
-    if (node.language !== 'swift' || !TYPE_KINDS.has(node.kind) || isSwiftExtension(node, context)) continue;
-    if (path !== null) {
-      if (fitsPath(node, path, context)) scored.push({ node, depth: 0 });
-      continue;
+  return memoized(context, memoFor(context).declaration, key, () => {
+    const bare = !written.includes('.');
+    const path = bare ? null : writtenPath(written, name);
+    const scored: Array<{ node: Node; depth: number }> = [];
+    for (const node of context.getNodesByName(name)) {
+      if (node.language !== 'swift' || !TYPE_KINDS.has(node.kind) || isSwiftExtension(node, context)) continue;
+      if (path !== null) {
+        if (fitsPath(node, path, context)) scored.push({ node, depth: 0 });
+        continue;
+      }
+      const depth = bare ? bareScopeDepth(node, from, context) : 0;
+      if (depth !== null) scored.push({ node, depth });
     }
-    const depth = bare ? bareScopeDepth(node, from, context) : 0;
-    if (depth !== null) scored.push({ node, depth });
-  }
-  // Swift looks a bare name up innermost scope first.
-  const deepest = Math.max(-1, ...scored.map((s) => s.depth));
-  // One declaration per file: a framework resolver's one-line twin of a
-  // declaration (`@main struct App`) is the same type.
-  const byFile = new Map<string, Node>();
-  for (const { node, depth } of scored) {
-    if (depth !== deepest) continue;
-    const had = byFile.get(node.filePath);
-    if (!had || node.endLine - node.startLine > had.endLine - had.startLine) byFile.set(node.filePath, node);
-  }
-  const declarations = [...byFile.values()];
-  let found: Node | null = null;
-  if (declarations.length === 1) {
-    found = declarations[0]!;
-  } else if (declarations.length > 1) {
-    // The same file's, else the nearest by directory — a package's own type
-    // over another package's. A tie is left unresolved.
-    found = declarations.find((n) => n.filePath === ref.filePath) ?? null;
-    if (!found) {
-      const near = maxOf(declarations.map((n) => sharedDirs(n.filePath, ref.filePath)));
-      const nearest = declarations.filter((n) => sharedDirs(n.filePath, ref.filePath) === near);
-      found = nearest.length === 1 ? nearest[0]! : null;
+    // Swift looks a bare name up innermost scope first.
+    const deepest = Math.max(-1, ...scored.map((s) => s.depth));
+    // One declaration per file: a framework resolver's one-line twin of a
+    // declaration (`@main struct App`) is the same type.
+    const byFile = new Map<string, Node>();
+    for (const { node, depth } of scored) {
+      if (depth !== deepest) continue;
+      const had = byFile.get(node.filePath);
+      if (!had || node.endLine - node.startLine > had.endLine - had.startLine) byFile.set(node.filePath, node);
     }
-  }
-  memo.set(key, found);
-  return found;
+    const declarations = [...byFile.values()];
+    let found: Node | null = null;
+    if (declarations.length === 1) {
+      found = declarations[0]!;
+    } else if (declarations.length > 1) {
+      // The same file's, else the nearest by directory — a package's own type
+      // over another package's. A tie is left unresolved.
+      found = declarations.find((n) => n.filePath === ref.filePath) ?? null;
+      if (!found) {
+        const near = maxOf(declarations.map((n) => sharedDirs(n.filePath, ref.filePath)));
+        const nearest = declarations.filter((n) => sharedDirs(n.filePath, ref.filePath) === near);
+        found = nearest.length === 1 ? nearest[0]! : null;
+      }
+    }
+    return found;
+  });
 }
 
 /**
@@ -495,21 +495,19 @@ function moduleQualified(owner: string, path: string, context: ResolutionContext
  * top-level function.
  */
 function ownerPath(member: Node, context: ResolutionContext): string | null {
-  const memo = memoFor(context).owners;
-  const hit = memo.get(member.id);
-  if (hit !== undefined) return hit;
-  const cut = member.qualifiedName.lastIndexOf('::');
-  let path: string | null = cut < 0 ? null : member.qualifiedName.slice(0, cut);
-  if (path !== null) {
-    const first = path.split('::')[0]!;
-    const outer = nodesAroundLine(context, member.filePath, member.startLine)
-      .filter((t) => t.name === first && TYPE_KINDS.has(t.kind) && t.startLine <= member.startLine && t.endLine >= member.endLine)
-      .reduce<Node | null>((out, t) => (!out || t.startLine < out.startLine ? t : out), null);
-    const extended = outer ? extendedPath(outer, context) : null;
-    if (extended) path = extended + path.slice(first.length);
-  }
-  memo.set(member.id, path);
-  return path;
+  return memoized(context, memoFor(context).owners, member.id, () => {
+    const cut = member.qualifiedName.lastIndexOf('::');
+    let path: string | null = cut < 0 ? null : member.qualifiedName.slice(0, cut);
+    if (path !== null) {
+      const first = path.split('::')[0]!;
+      const outer = nodesAroundLine(context, member.filePath, member.startLine)
+        .filter((t) => t.name === first && TYPE_KINDS.has(t.kind) && t.startLine <= member.startLine && t.endLine >= member.endLine)
+        .reduce<Node | null>((out, t) => (!out || t.startLine < out.startLine ? t : out), null);
+      const extended = outer ? extendedPath(outer, context) : null;
+      if (extended) path = extended + path.slice(first.length);
+    }
+    return path;
+  });
 }
 
 /** `extension API.PackageController {` → `API::PackageController`; null for anything but an extension of a nested type. */
