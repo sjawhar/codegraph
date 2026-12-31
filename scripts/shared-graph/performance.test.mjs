@@ -279,7 +279,21 @@ function oldPinnedFixture(t) {
   t.after(() => { delete pinned[repo]; });
 
   const readStatus = target => JSON.parse(run(cli, ['status', '--json'], target).stdout.toString());
-  const benchmark = async ({ allowTiming = true } = {}) => {
+  const observeNewestInit = (observer, init, target) => {
+    const { store: targetStore } = JSON.parse(readFileSync(target.env.CODEGRAPH_SHARED_CONFIG, 'utf8'));
+    const pointer = join(targetStore, repo, 'newest');
+    observer.before?.(join(targetStore, repo));
+    observer.newestBefore = readFileSync(pointer);
+    try {
+      return init();
+    } finally {
+      observer.newestAfter = readFileSync(pointer);
+      try { observer.status = readStatus(target); } catch (error) { observer.status = { error }; }
+    }
+  };
+  // `newestInit` observes the newer checkout's init: `before(repoDir)` runs first with the store's
+  // repository directory, then the observer records `newest` around init and the status init left.
+  const benchmark = async ({ allowTiming = true, newestInit } = {}) => {
     const argv = process.argv;
     const sqliteTmp = process.env.SQLITE_TMPDIR;
     const firstPair = new Error('old-pinned completed the first timing pair');
@@ -316,7 +330,9 @@ function oldPinnedFixture(t) {
         run(program, args, target, flags) {
           const sync = target.cwd === checkout && args[0] === 'sync' && [cli, stockCli].includes(program);
           assert(!sync || allowTiming, 'timed sync started before the newer generation was verified');
-          const result = run(program, args, target, flags);
+          const observed = newestInit && program === cli && args[0] === 'init' && target.cwd !== checkout;
+          const result = observed ? observeNewestInit(newestInit, () => run(program, args, target, flags), target)
+            : run(program, args, target, flags);
           if (program === cli && args[0] === 'init') initialized.push(target);
           if (sync) {
             sampled.push(program);
@@ -360,22 +376,53 @@ function oldPinnedFixture(t) {
     assert.equal(readFileSync(join(oldRepoDir, 'sealed-receipt.json'), 'utf8'), oldReceipt);
     assert.deepEqual(readdirSync(join(oldRepoDir, 'bases')), [old.manifest.generation]);
   };
-  return { benchmark, checkGenerations, checkSealedOld, database, newManifestPath, manifestBytes, repoDir, newReceipt };
+  return { benchmark, checkGenerations, checkSealedOld, database, newManifestPath, manifestBytes, repoDir, newReceipt,
+    oldGeneration: old.manifest.generation, newGeneration };
 }
 
+// Architect ruling 205: `init` with no `--base` falls back from a `newest` generation with no
+// database to the newest usable one, and reports `base-missing` only when none is usable.
 test('old-pinned preflight rejects a published newer generation with a missing database', async t => {
-  const { benchmark, checkGenerations, database, newManifestPath, manifestBytes, repoDir, newReceipt } = oldPinnedFixture(t);
+  const { benchmark, checkGenerations, database, newManifestPath, manifestBytes, repoDir, newReceipt, oldGeneration,
+    newGeneration } = oldPinnedFixture(t);
   const backup = `${database}.saved`;
   renameSync(database, backup);
+  // A withdrawal mark leaves the older generation unusable, so the newer checkout has no base to use.
+  const newestInit = {
+    before(targetRepoDir) {
+      mkdirSync(join(targetRepoDir, 'withdrawn'), { recursive: true });
+      writeFileSync(join(targetRepoDir, 'withdrawn', oldGeneration), '');
+    },
+  };
   try {
     assert(!existsSync(database));
     assert.deepEqual(readFileSync(newManifestPath), manifestBytes);
     assert.equal(readFileSync(join(repoDir, 'sealed-receipt.json'), 'utf8'), newReceipt);
-    await assert.rejects(() => benchmark({ allowTiming: false }), /(?:ENOENT|missing|not found)[^\n]*codegraph\.db/i);
+    // The checkout state of spec v32 line 345, in the CLI's `<state>: <detail>` form, for the generation `newest` names.
+    await assert.rejects(() => benchmark({ allowTiming: false, newestInit }),
+      new RegExp(`\\bbase-missing: [^\\n]*\\b${newGeneration}\\b`));
+    assert(newestInit.newestBefore, 'UNKNOWN: the newer checkout never ran init');
+    assert.equal(newestInit.newestBefore.toString(), `${newGeneration}\n`);
+    assert.deepEqual(newestInit.newestAfter, newestInit.newestBefore);
+    assert.equal(newestInit.status.state, 'base-missing');
   } finally {
     renameSync(backup, database);
   }
   checkGenerations(await benchmark());
+});
+
+test('old-pinned preflight rejects a newer checkout that init moved to the older generation', async t => {
+  const { benchmark, database, oldGeneration, newGeneration } = oldPinnedFixture(t);
+  renameSync(database, `${database}.saved`);
+  const newestInit = {};
+  await assert.rejects(() => benchmark({ allowTiming: false, newestInit }),
+    /newer checkout did not open the published generation/);
+  // The newer checkout's init used the older usable generation and left `newest` as it was.
+  assert(newestInit.newestBefore, 'UNKNOWN: the newer checkout never ran init');
+  assert.equal(newestInit.newestBefore.toString(), `${newGeneration}\n`);
+  assert.deepEqual(newestInit.newestAfter, newestInit.newestBefore);
+  assert.equal(newestInit.status.state, 'ready');
+  assert.equal(newestInit.status.generation, oldGeneration);
 });
 
 test('old-pinned preflight is repeatable with the same sealed input stores', async t => {
