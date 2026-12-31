@@ -27,7 +27,8 @@ import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVE
   readBaseDependencySchedule } from './replay-dependency-schedule';
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 import { IncompatibleOrDamaged } from './replay-refusals';
-import { prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
+import { hasRubyFile, prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
+import { UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER } from './replay-predecessor-proof';
 
 /**
  * The prior overlay cannot be the keyed predecessor of this edit. The sync drops it and
@@ -309,6 +310,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         initialOrder = prepareInitialReferenceOrder(db, scanned, batchSize, referenceBatchPopulation);
       }
     }
+    // The seed orders no checkout with a Ruby file until b3: the overlay records why it has no keyed receipts.
+    const unordered = dependencyCapture !== undefined && hasRubyFile(db);
     sealReplay(logicalDb, work);
     if (dependencyCapture) {
       const initialTables = initialOrder?.publish();
@@ -322,6 +325,10 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
         for (const table of DEPENDENCY_OVERLAY_OUTCOMES) db.exec(`DROP TABLE main.${table}`);
       }
       dependencyCapture.seal(tables);
+      if (!initialTables && unordered) {
+        db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)')
+          .run(UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER, Date.now());
+      }
     }
     connection.endBulkNodeLoad();
     if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {

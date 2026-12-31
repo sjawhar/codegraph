@@ -11,6 +11,15 @@ import { DEFERRED_PRODUCERS } from './resolution-producers';
 
 type PriorSchema = 'main' | 'prior_overlay';
 
+/**
+ * Exact replay records this key in an overlay it publishes without keyed receipts because
+ * the order seed does not order a checkout with a Ruby file (`hasRubyFile` in
+ * replay-initial-reference-order.ts). Repair plan D2 says the seed seals or ends in a typed
+ * class; for Ruby that waits for b3 (ruby-flow), so the next edit names this reason.
+ */
+export const UNORDERED_PREDECESSOR_KEY = 'overlay_unordered_reason';
+export const UNSUPPORTED_RUBY_REFERENCE_ORDER = 'unsupported-ruby-reference-order';
+
 const EDGE_MASK_GUARDS = ['dependency_mask_edge_insert', 'dependency_mask_edge_update', 'dependency_mask_edge_delete'];
 
 /** Read the attached base's schedule. A version 1 schedule with deferred producers proves nothing. */
@@ -32,6 +41,10 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
  * predecessor is not live.
  */
 export function requireProvenPriorReceipts(db: SqliteDatabase, prior: PriorSchema, live: boolean): void {
+  const unordered = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'`).get() &&
+    db.prepare(`SELECT 1 FROM ${prior}.project_metadata WHERE key = ? AND value = ?`)
+      .get(UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER);
+  requirePatch(!unordered, UNSUPPORTED_RUBY_REFERENCE_ORDER);
   requireIntact(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
     .get('table', DEPENDENCY_COVERAGE), 'missing-prior-dependency-coverage');
   requireIntact(!live || db.prepare(`PRAGMA ${prior}.journal_mode`).get().journal_mode === 'wal', 'prior-overlay-not-wal');
