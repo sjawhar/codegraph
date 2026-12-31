@@ -124,9 +124,12 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   // A prior overlay that the keyed route refuses is dropped: publishOverlay rebuilds from the
   // base on the keyed route, which seals a keyed predecessor (ruling 136 section 5).
   if (options.previousOverlayPath) throw new PriorOverlayRefused(refusal.reason);
-  // From the base, the keyed route refused the edit itself. Exact replay seals what it can.
+  // From the base, the keyed route refused the edit itself. Exact replay seals what it can. The
+  // sync reports the refusal that took it off the keyed edit: a dropped prior overlay's reason
+  // when this is its rebuild, not the later refusal from the base.
   return buildReplayOverlay({ ...options, forceExactReplay: true }, {
-    sparsePublicationFallback, dependencyFallback: refusal.reason, verifiedExtractionPath: refusal.verifiedExtractionPath,
+    sparsePublicationFallback, dependencyFallback: options.rebuildReason ?? refusal.reason,
+    verifiedExtractionPath: refusal.verifiedExtractionPath,
   });
 }
 
