@@ -1,0 +1,602 @@
+/**
+ * Repair plan section 6: one reader selection over two sources. The keyed sync
+ * reads its staged database through schemaSelectionSource; T3's base update reads
+ * a sealed parent base and a fresh index of the target through
+ * parentBaseSelectionSource. Both feed selectChangedReaders, so for one parent P
+ * and one target tree T both must return the same route, the same producers (P's
+ * raw reference rowids) and the same touched keys, and the producers must hold
+ * the readers whose answer the fixture's change alters.
+ *
+ * ANSWER_FIELDS is checked against the resolver, not against a list: every
+ * `nodes` column outside the identity facts is mutated in turn, and the columns
+ * whose mutation changes a resolver answer must be exactly ANSWER_FIELDS.
+ */
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { describe, expect, test, vi } from 'vitest';
+import CodeGraph, { DatabaseConnection, getDatabasePath } from '../src';
+import * as ftsScorer from '../src/db/fts-scorer';
+import { QueryBuilder } from '../src/db/queries';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { ReferenceResolver } from '../src/resolution';
+import * as callbackSynthesis from '../src/resolution/callback-synthesizer';
+import * as inputReader from '../src/resolution/input-reader';
+import { clearNameMatcherMemos } from '../src/resolution/name-matcher';
+import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
+import { attachImmutableBase } from '../src/shared/attachment';
+import { buildBase } from '../src/shared/build';
+import { sharedCheckout } from '../src/shared/config';
+import * as selection from '../src/shared/dependency-selection';
+import { initShared, syncShared } from '../src/shared/init';
+import * as replay from '../src/shared/replay';
+import { openSharedIndex } from '../src/shared/store';
+
+const repo = 'github.com/example/selection-sources';
+// A base with no reference refuses before selection (repair plan 2.5 row 1).
+const unrelated = { 'unrelated.ts': 'function isolated() {}\nexport function isolatedCaller() { isolated(); }\n' };
+
+/** A reader the fixture text names: the reference `name` of `kind` written in `file`. */
+interface NamedReader { file: string; kind: string; name: string }
+
+interface SelectionCase {
+  /** Files committed in the parent P. */
+  before: Record<string, string>;
+  /** The target T: these writes over P; null deletes a file. */
+  change: Record<string, string | null>;
+  /** Readers whose answer the change alters: each must be among the producers. */
+  readers: NamedReader[];
+  /** Synthesis passes whose language gate is off for the whole case. */
+  disabledPasses?: readonly string[];
+}
+
+interface Arm {
+  result: selection.SelectionResult;
+  changedPaths: readonly string[];
+  inputPaths: readonly string[];
+  /** For each producer, the touched addresses (`kind|key`) whose posting lookup yielded it. */
+  selectors: Map<number, string[]>;
+}
+
+/** Edges and references of a graph, named so a failure shows which symbols differ. */
+interface GraphRows { edges: string[]; refs: string[] }
+
+interface CaseOptions {
+  /** A posting kind that arm S's lookup leaves out: the selector control. */
+  dropSchemaKind?: string;
+  /** A posting kind that arm U's lookup leaves out. */
+  dropParentBaseKind?: string;
+}
+
+interface CaseRun {
+  routes: Array<{ route?: string; reason?: string }>;
+  schema: Arm[];
+  parentBase: Arm;
+  /** P's raw references by rowid: `file:line:kind:name`. */
+  references: Map<number, string>;
+  /** The named readers, resolved to P's rowids. */
+  named: Map<string, number[]>;
+  /** P's postings (`kind|key`) of each named reader. */
+  postings: Map<number, string[]>;
+  /** Resolver inputs whose recorded answer no longer replays during the sync (`op path`). */
+  failedInputs: string[];
+  /** The graph the sync published, and a fresh index of T. */
+  published: GraphRows;
+  fresh: GraphRows;
+}
+
+const cases: Record<string, SelectionCase> = {
+  // Same line count and columns: no declaration fact changes (ruling 136 item 2), so
+  // no reader in another file is named; the sources must still agree.
+  'body edit': {
+    before: {
+      'provider.ts': 'export function target() {\n  return 1;\n}\n',
+      'reader.ts': "import { target } from './provider';\nexport function read() { return target(); }\n",
+    },
+    change: { 'provider.ts': 'export function target() {\n  return 2;\n}\n' },
+    readers: [],
+  },
+  'declaration rename': {
+    before: {
+      'provider.ts': 'function leaf() {}\nexport function oldName() { leaf(); }\n',
+      'reader.ts': "import { oldName } from './provider';\nexport function read() { oldName(); }\n",
+    },
+    change: { 'provider.ts': 'function leaf() {}\nexport function newName() { leaf(); }\n' },
+    readers: [{ file: 'reader.ts', kind: 'calls', name: 'oldName' }],
+  },
+  // A script's global declaration: the reader probes no file, so no base resolver input changes.
+  'file addition': {
+    before: { 'main.ts': 'export function main() { return helper(); }\n' },
+    change: { 'helper.ts': 'function helper() { return 1; }\n' },
+    readers: [{ file: 'main.ts', kind: 'calls', name: 'helper' }],
+  },
+  // The parent's import probed the missing file, a base resolver input the addition changes.
+  'file addition through an import': {
+    before: { 'main.ts': "import { helper } from './helper';\nexport function main() { helper(); }\n" },
+    change: { 'helper.ts': 'export function helper() {}\n' },
+    readers: [{ file: 'main.ts', kind: 'calls', name: 'helper' }],
+  },
+  'file deletion': {
+    before: {
+      'main.ts': "import { helper } from './helper';\nexport function main() { helper(); }\n",
+      'helper.ts': 'export function helper() {}\n',
+    },
+    change: { 'helper.ts': null },
+    readers: [{ file: 'main.ts', kind: 'calls', name: 'helper' }],
+  },
+  // Ruling 190: lib/b.dart fills the package memo and lib/c.dart reads through it.
+  // The flutterEdges guard is off so the keyed selection itself is compared.
+  'dart two readers': {
+    before: {
+      'pubspec.yaml': 'name: app1\n', 'lib/a.dart': 'void foo() {}\n',
+      'lib/b.dart': "import 'package:app1/a.dart';\nvoid bar() { foo(); }\n",
+      'lib/c.dart': "import 'package:app1/a.dart';\nvoid baz() { foo(); }\n",
+    },
+    change: { 'pubspec.yaml': 'name: app2\n' },
+    readers: [
+      { file: 'lib/b.dart', kind: 'imports', name: 'package:app1/a.dart' },
+      { file: 'lib/c.dart', kind: 'imports', name: 'package:app1/a.dart' },
+    ],
+    disabledPasses: ['flutterEdges'],
+  },
+};
+
+/**
+ * Expected failures, in the form of repair plan 1 "Test files land first": the
+ * case's named-reader check must fail with this reason until the named PR lands.
+ */
+const EXPECTED_RED: Record<string, { pr: string; reason: RegExp; scope: 'named readers' | 'case' }> = {
+  // Ruling 190: dart-libraries.ts posts no memoized pubspec read for its second reader.
+  // Only the named-reader check is expected to fail: both sources still agree.
+  'dart two readers': {
+    pr: 'c1', scope: 'named readers',
+    reason: /named readers missing from producers: \[[^\]]*lib\/c\.dart:\d+:imports:package:app1\/a\.dart/,
+  },
+  // Repair plan 1.3 R2 `:124` baseInputsMatch (B6): a changed base resolver input leaves the keyed
+  // patch before selection, so arm S never selects. Closed by b3's resolver-inputs port (D5).
+  'file addition through an import': {
+    pr: 'b3', scope: 'case',
+    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"initial-exact-replay"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
+  },
+};
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', ...args],
+    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function writeFiles(root: string, files: Record<string, string | null>): void {
+  for (const [file, text] of Object.entries(files)) {
+    const target = path.join(root, file);
+    if (text === null) {
+      fs.rmSync(target);
+      continue;
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, text);
+  }
+}
+
+function disablePasses(names: readonly string[]): () => void {
+  const restore: Array<() => void> = [];
+  for (const name of names) {
+    const pass = callbackSynthesis.SYNTH_PASSES.find(candidate => candidate.name === name);
+    if (!pass) throw new Error(`No synthesis pass named ${name}`);
+    const gate = pass.gate;
+    pass.gate = () => false;
+    restore.push(() => { pass.gate = gate; });
+  }
+  return () => { for (const undo of restore) undo(); };
+}
+
+// Contains edges carry no resolution.
+const EDGES = `SELECT s.file_path || ':' || coalesce(s.name, '') AS source, e.kind,
+  t.file_path || ':' || coalesce(t.name, '') AS target, e.line, e.col, e.provenance, e.metadata
+  FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+  WHERE e.kind <> 'contains' ORDER BY 1, 2, 3, 4, 5, 6, 7`;
+const REFS = `SELECT file_path, line, col, reference_name, reference_kind, status
+  FROM unresolved_refs ORDER BY 1, 2, 3, 4, 5, 6`;
+
+function readRows(db: SqliteDatabase): GraphRows {
+  const rows = (sql: string) => db.prepare(sql).all().map(row => JSON.stringify(Object.values(row)));
+  return { edges: rows(EDGES), refs: rows(REFS) };
+}
+
+/** A posting lookup that records which address yielded each producer, less the postings of `drop`. */
+function observedPostings(postings: selection.PostingLookup, selectors: Map<number, string[]>, drop?: string): selection.PostingLookup {
+  return {
+    sealed: postings.sealed,
+    ...(postings.refusal ? { refusal: postings.refusal } : {}),
+    *readers(address) {
+      if (address[0] === drop) return;
+      for (const producer of postings.readers(address)) {
+        const addresses = selectors.get(producer) ?? [];
+        addresses.push(`${address[0]}|${address[1]}`);
+        selectors.set(producer, addresses);
+        yield producer;
+      }
+    },
+  };
+}
+
+/** Build P, sync T over it (arm S), then select over P and a fresh index of T (arm U). */
+async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<CaseRun> {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-selection-sources-'));
+  const restorePasses = disablePasses(spec.disabledPasses ?? []);
+  const scorer = vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  try {
+    const root = path.join(directory, 'checkout');
+    const store = path.join(directory, 'store');
+    const config = path.join(directory, 'config');
+    fs.mkdirSync(root);
+    fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+    vi.stubEnv('XDG_CONFIG_HOME', config);
+    vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+    vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+    fs.writeFileSync(path.join(config, 'codegraph', 'shared.json'), JSON.stringify({
+      store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+    }));
+    git(root, ['init', '-q', '--initial-branch=main']);
+    git(root, ['config', 'core.autocrlf', 'false']);
+    git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
+    writeFiles(root, { ...unrelated, ...spec.before });
+    git(root, ['add', '--all']);
+    git(root, ['commit', '-qm', 'parent']);
+    const parentCommit = git(root, ['rev-parse', 'HEAD']);
+    const checkout = sharedCheckout(root);
+    if (!checkout) throw new Error('The shared fixture was not configured');
+    const { generation } = await buildBase(repo);
+    expect(await initShared(checkout)).toBe(generation);
+
+    // Arm S: the keyed sync's own call, through schemaSelectionSource over its stage.
+    writeFiles(root, spec.change);
+    const routes: CaseRun['routes'] = [];
+    const schema: Arm[] = [];
+    let baseDbPath: string | undefined;
+    const replayOverlay = replay.replayOverlay;
+    const overlay = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+      baseDbPath = options.baseDbPath;
+      const result = await replayOverlay({ ...options, measureReplayWork: true });
+      const work = result.replayWork as typeof result.replayWork & { dependencyExecution?: { route?: string; reason?: string } };
+      routes.push({ route: work.dependencyExecution?.route, reason: work.dependencyExecution?.reason });
+      return result;
+    });
+    const failedInputs: string[] = [];
+    const replayInput = inputReader.replayInput;
+    const replayed = vi.spyOn(inputReader, 'replayInput').mockImplementation((at, witness) => {
+      const held = replayInput(at, witness);
+      if (!held) failedInputs.push(`${witness.op.op} ${witness.op.path}`);
+      return held;
+    });
+    const selectChangedReaders = selection.selectChangedReaders;
+    const selected = vi.spyOn(selection, 'selectChangedReaders').mockImplementation((views, postings, change) => {
+      // The aligned route and the old-builder feed carry no bundles and compare no answer.
+      if (change.legacyUncompared) return selectChangedReaders(views, postings, change);
+      const selectors = new Map<number, string[]>();
+      const result = selectChangedReaders(views, observedPostings(postings, selectors, options.dropSchemaKind), change);
+      schema.push({ result, changedPaths: [...change.changedPaths], inputPaths: [...change.inputPaths], selectors });
+      return result;
+    });
+    try {
+      expect(await syncShared(checkout)).toBe(generation);
+    } finally {
+      selected.mockRestore();
+      replayed.mockRestore();
+      overlay.mockRestore();
+    }
+    if (!baseDbPath) throw new Error('The sync made no overlay replay');
+    const { connection, status } = openSharedIndex(checkout);
+    if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
+    let published: GraphRows;
+    try { published = readRows(connection.getDb()); } finally { connection.close(); }
+
+    // Arm U: a fresh index of T with P attached as `base`, as T3's base update holds them.
+    const targetRoot = path.join(directory, 'target');
+    git(directory, ['clone', '-q', '--no-hardlinks', root, targetRoot]);
+    git(targetRoot, ['checkout', '-q', parentCommit]);
+    writeFiles(targetRoot, spec.change);
+    vi.stubEnv('CODEGRAPH_SHARED_DIR', path.join(directory, 'unused-store'));
+    const graph = await CodeGraph.init(targetRoot);
+    try {
+      expect(await graph.indexAll({ captureRawFacts: true, captureReferenceWitnesses: true }))
+        .toMatchObject({ success: true, filesErrored: 0 });
+    } finally { graph.close(); }
+    const db = createDatabase(getDatabasePath(targetRoot)).db;
+    try {
+      attachImmutableBase(db, baseDbPath);
+      const indexed = db.prepare(`SELECT 1 FROM base.files WHERE path = @file
+        UNION ALL SELECT 1 FROM main.files WHERE path = @file LIMIT 1`);
+      const written = Object.keys(spec.change);
+      const changedPaths = written.filter(file => indexed.get({ file }) !== undefined);
+      const source = selection.parentBaseSelectionSource(db, { changedPaths, inputPaths: written });
+      const selectors = new Map<number, string[]>();
+      const parentBase: Arm = {
+        result: selection.selectChangedReaders(source.views,
+          observedPostings(source.postings, selectors, options.dropParentBaseKind), source.change),
+        changedPaths: [...source.change.changedPaths], inputPaths: [...source.change.inputPaths], selectors,
+      };
+      const references = new Map<number, string>();
+      const rows = db.prepare(`SELECT rowid AS producer, file_path, line, reference_kind, reference_name
+        FROM base.raw_unresolved_refs ORDER BY rowid`).all() as Array<Record<string, string | number>>;
+      for (const row of rows) {
+        references.set(Number(row.producer), `${row.file_path}:${row.line}:${row.reference_kind}:${row.reference_name}`);
+      }
+      const named = new Map<string, number[]>();
+      for (const reader of spec.readers) {
+        named.set(`${reader.file}:${reader.kind}:${reader.name}`, rows.filter(row => row.file_path === reader.file &&
+          row.reference_kind === reader.kind && row.reference_name === reader.name).map(row => Number(row.producer)));
+      }
+      const posted = db.prepare(`SELECT kind || '|' || key AS address FROM base.resolution_dependency_posting
+        WHERE producer = ? ORDER BY kind, key`);
+      const postings = new Map<number, string[]>();
+      for (const ids of named.values()) {
+        for (const id of ids) postings.set(id, posted.all(id).map(row => String(row.address)));
+      }
+      return { routes, schema, parentBase, references, named, postings, failedInputs, published, fresh: readRows(db) };
+    } finally { db.close(); }
+  } finally {
+    scorer.mockRestore();
+    restorePasses();
+    vi.unstubAllEnvs();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+const keyText = (keys: readonly selection.LookupAddress[]) => [...new Set(keys.map(([kind, key]) => `${kind}|${key}`))].sort();
+
+function describeProducers(run: CaseRun, result: selection.SelectionResult): string[] {
+  return result.route === 'keyed' ? result.producers.map(id => `${id} ${run.references.get(id) ?? '(not a P reference)'}`) : [];
+}
+
+/** Both arms return the same route, producers and touched keys. */
+function expectSameSelection(run: CaseRun): void {
+  if (run.schema.length === 0) {
+    throw new Error(`arm S made no bundle-route selection: sync routes ${JSON.stringify(run.routes)}; ` +
+      `failed resolver inputs ${JSON.stringify(run.failedInputs)}`);
+  }
+  expect(run.schema.length, `arm S selections with bundles (sync routes ${JSON.stringify(run.routes)})`).toBe(1);
+  const schema = run.schema[0]!;
+  const parentBase = run.parentBase;
+  expect(new Set(parentBase.changedPaths), 'changed paths given to each source').toEqual(new Set(schema.changedPaths));
+  expect(new Set(parentBase.inputPaths), 'input paths given to each source').toEqual(new Set(schema.inputPaths));
+  const s = schema.result;
+  const u = parentBase.result;
+  const refusal = (result: selection.SelectionResult) => result.route === 'refused' ? String(result.refusal) : '';
+  expect(u.route, `route of parentBaseSelectionSource ${refusal(u)} against schemaSelectionSource ${refusal(s)}`).toBe(s.route);
+  expect(s.route, `route ${refusal(s)}`).toBe('keyed');
+  if (s.route !== 'keyed' || u.route !== 'keyed') return;
+  expect(describeProducers(run, u), 'producers of parentBaseSelectionSource against schemaSelectionSource')
+    .toEqual(describeProducers(run, s));
+  expect(keyText(u.touchedKeys), 'touched keys of parentBaseSelectionSource against schemaSelectionSource')
+    .toEqual(keyText(s.touchedKeys));
+}
+
+/** Every reader the fixture names is one of P's references and is selected. */
+function expectNamedReaders(run: CaseRun): void {
+  const s = run.schema[0]!.result;
+  const producers = new Set(s.route === 'keyed' ? s.producers : []);
+  const missing: string[] = [];
+  for (const [reader, ids] of run.named) {
+    if (ids.length === 0) {
+      throw new Error(`the fixture names ${reader}, which is not a reference of P: ${JSON.stringify([...run.references.values()])}`);
+    }
+    for (const id of ids) if (!producers.has(id)) missing.push(`${id} ${run.references.get(id)}`);
+  }
+  if (missing.length) {
+    throw new Error(`named readers missing from producers: ${JSON.stringify(missing)}; producers ${JSON.stringify(describeProducers(run, s))}`);
+  }
+}
+
+/** Repair plan 1: a listed case must fail for its reason; an early green or another error fails. */
+function expectedRed(name: string, meta: Record<string, unknown>, body: () => void): void {
+  const entry = EXPECTED_RED[name];
+  if (!entry) {
+    body();
+    return;
+  }
+  try {
+    body();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const matched = entry.reason.exec(message);
+    if (!matched) throw error;
+    meta.expectedRed = { pr: entry.pr, matched: matched[0] };
+    return;
+  }
+  throw new Error(`turned green, remove the entry in ${entry.pr}: ${name}`);
+}
+
+describe.runIf(process.platform === 'linux')('both selection sources select the same readers', () => {
+  test('every expected-red entry names a case', () => {
+    expect(Object.keys(EXPECTED_RED).filter(name => !(name in cases))).toEqual([]);
+  });
+
+  for (const name of Object.keys(cases)) {
+    test(`same readers: ${name}`, async ({ task }) => {
+      const meta = task.meta as Record<string, unknown>;
+      if (EXPECTED_RED[name]?.scope === 'case') {
+        const run = await runCase(cases[name]!);
+        expectedRed(name, meta, () => {
+          expectSameSelection(run);
+          expectNamedReaders(run);
+        });
+        return;
+      }
+      const run = await runCase(cases[name]!);
+      expectSameSelection(run);
+      expectedRed(name, meta, () => expectNamedReaders(run));
+    }, 180_000);
+  }
+});
+
+// ---- ANSWER_FIELDS, derived from resolver answers ----
+
+/** Spec item S-f: the facts that name a declaration. A change to one makes it a different declaration. */
+const IDENTITY = new Set(['id', 'kind', 'name', 'qualified_name', 'file_path']);
+
+/** The columns of the `nodes` table this engine creates. */
+function nodeColumns(): Array<{ name: string; type: string; notnull: boolean }> {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-node-columns-'));
+  try {
+    const connection = DatabaseConnection.initialize(path.join(directory, 'columns.db'));
+    try {
+      return (connection.getDb().prepare('PRAGMA table_info(nodes)').all() as Array<Record<string, unknown>>)
+        .map(row => ({ name: String(row.name), type: String(row.type).toUpperCase(), notnull: Number(row.notnull) === 1 }));
+    } finally { connection.close(); }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+}
+const NODE_COLUMNS = nodeColumns();
+
+/**
+ * One project, one fixture per resolver read that a node fact decides. Names are
+ * distinct per language, so one answer stands for one read.
+ */
+const corpus: Record<string, string> = {
+  // Nested and top-level declarations of one name: the enclosing range decides.
+  'ts/shadow.ts': 'export function tsShadow() { return 0; }\nexport function tsOuter() {\n  function tsShadow() { return 1; }\n  return tsShadow();\n}\nexport function tsOther() {\n  return tsShadow();\n}\n',
+  // The same on one line: the columns decide.
+  'ts/oneline.ts': 'export function tsLineOuter() { function tsLineHelper() { return 1; } return tsLineHelper(); } export function tsLineHelper() { return 2; } export function tsLineOther() { return tsLineHelper(); }\n',
+  // The receiver's declared type, read from the caller's signature.
+  'ts/receiver.ts': 'export class TsFoo { tsBar() { return 1; } }\nexport class TsBaz { tsBar() { return 2; } }\nexport function tsUse(x: TsFoo) { return x.tsBar(); }\n',
+  // An import of a name its module does not export.
+  'ts/hidden.ts': 'function tsHidden() { return 1; }\nexport function tsShown() { return 2; }\n',
+  'ts/importer.ts': "import { tsHidden, tsShown } from './hidden';\nexport function tsImporter() { return tsHidden() + tsShown(); }\n",
+  // A super call from a static and from an instance member.
+  'ts/statics.ts': 'export class TsA {\n  static tsM() { return 1; }\n  tsM() { return 2; }\n}\nexport class TsB extends TsA {\n  static tsS() { return super.tsM(); }\n  tsI() { return super.tsM(); }\n}\n',
+  // A super call skips an abstract declaration.
+  'ts/abstract.ts': 'export class TsGrand { tsRun() { return 1; } }\nexport abstract class TsParent extends TsGrand { abstract tsRun(): number; }\nexport class TsChild extends TsParent { tsRun() { return super.tsRun(); } }\n',
+  // A script's global declaration, seen from a module.
+  'ts/global-script.ts': 'function tsGlobalWord() { return 1; }\n',
+  'ts/global-user.ts': 'export function tsGlobalUser() { return tsGlobalWord(); }\n',
+  'java/JGrand.java': 'class JGrand { int jRun() { return 1; } }\n',
+  'java/JParent.java': 'abstract class JParent extends JGrand { abstract int jRun(); }\n',
+  'java/JChild.java': 'class JChild extends JParent { int jRun() { return super.jRun(); } }\n',
+  // A record's implicit accessor is not reached by a name-only guess from another file.
+  'java/jp/JPoint.java': 'package jp;\n\npublic record JPoint(int jx, int jy) {}\n',
+  'java/jp/JOther.java': 'package jp;\n\nimport java.util.List;\nimport org.lib.Result;\n\npublic class JOther {\n  void jGuess(List<Object> points) { points.forEach(point -> point.jx()); }\n  int jLibrary(Result result) { return result.jy(); }\n  int jBare() { return jx(); }\n}\n',
+  // A parameter that shadows an import, on one line: the column range decides which call it encloses.
+  'ts/sdk.ts': 'export function sdkCheck() { return 1; }\n',
+  'ts/import-shadow.ts': "import { sdkCheck } from './sdk';\nexport function shadowA(sdkCheck: () => number) { return sdkCheck(); } export function shadowB() { return sdkCheck(); }\n",
+  // A private Kotlin function is local to its file.
+  'kt/a.kt': 'package kt\n\nprivate fun ktHelper(): Int = 1\n',
+  'kt/b.kt': 'package kt\n\nfun ktCaller(): Int = ktHelper()\n',
+  // Kotlin Multiplatform: a reference equally near to each declaration takes the `expect`.
+  'kmp/src/androidMain/kotlin/kmp/Plant.kt': 'package kmp\n\nactual fun kmpPlant(): Int = 1\n',
+  'kmp/src/commonMain/kotlin/kmp/Plant.kt': 'package kmp\n\nexpect fun kmpPlant(): Int\n',
+  'kmp/src/iosMain/kotlin/kmp/Plant.kt': 'package kmp\n\nactual fun kmpPlant(): Int = 2\n',
+  'kmp/Use.kt': 'package use\n\nimport kmp.kmpPlant\n\nfun kmpUse(): Int = kmpPlant()\n',
+  // The receiver of a call's result is the callee's return type.
+  'dart/lib/ret.dart': 'class DartFoo { int dartBar() => 1; }\nclass DartBaz { int dartBar() => 2; }\nDartFoo dartMake() => DartFoo();\nint dartUse() => dartMake().dartBar();\n',
+  'py/mod.py': 'py_value = 1\n\n\ndef py_reader():\n    return py_value\n\n\nclass PyBox:\n    py_value = 2\n\n    def py_get(self):\n        return py_value\n',
+  'go/main.go': 'package main\n\nfunc goHelper() int { return 1 }\n\nfunc main() { goHelper() }\n',
+};
+
+interface AnswerCorpus {
+  db: SqliteDatabase;
+  references: UnresolvedRef[];
+  baseline: string[];
+  /** The answers after one mutation of `column`, rolled back. */
+  mutate(column: string, update: string): string[];
+  close(): void;
+}
+
+let answerCorpus: Promise<AnswerCorpus> | undefined;
+
+function openAnswerCorpus(): Promise<AnswerCorpus> {
+  answerCorpus ??= (async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-answer-fields-'));
+    writeFiles(root, corpus);
+    const graph = await CodeGraph.init(root);
+    // Resolution deletes the references it resolves; the raw facts keep every one.
+    expect(await graph.indexAll({ captureRawFacts: true })).toMatchObject({ success: true, filesErrored: 0 });
+    const db = (graph as unknown as { db: DatabaseConnection }).db.getDb();
+    const references = (db.prepare('SELECT * FROM raw_unresolved_refs ORDER BY id').all() as Array<Record<string, unknown>>)
+      .map(row => ({
+        fromNodeId: String(row.from_node_id), referenceName: String(row.reference_name),
+        referenceKind: row.reference_kind as UnresolvedRef['referenceKind'], line: Number(row.line), column: Number(row.col),
+        candidates: typeof row.candidates === 'string' ? JSON.parse(row.candidates) as string[] : undefined,
+        filePath: String(row.file_path), language: row.language as UnresolvedRef['language'], rowId: Number(row.id),
+      }));
+    // Every answer from a fresh query builder and resolver, so no cache outlives a mutation.
+    const answers = (): string[] => {
+      const resolver = new ReferenceResolver(root, new QueryBuilder(db));
+      resolver.initialize([]);
+      clearNameMatcherMemos((resolver as unknown as { context: ResolutionContext }).context);
+      return references.map(ref => {
+        try {
+          const resolved = resolver.resolveOne(ref);
+          return JSON.stringify(resolved && [resolved.targetNodeId, resolved.resolvedBy, resolved.edgeKind ?? null, resolved.confidence]);
+        } catch (error) {
+          return `throws ${error instanceof Error ? error.message : String(error)}`;
+        }
+      });
+    };
+    return {
+      db, references, baseline: answers(),
+      mutate(column, update) {
+        db.exec('SAVEPOINT answer_field');
+        try {
+          db.exec(`CREATE TEMP TABLE IF NOT EXISTS answer_field_values (r INTEGER PRIMARY KEY, v);
+            DELETE FROM answer_field_values;
+            INSERT INTO answer_field_values SELECT rowid, ${column} FROM nodes;`);
+          db.exec(`UPDATE nodes SET ${column} = ${update}`);
+          return answers();
+        } finally {
+          db.exec('ROLLBACK TO answer_field; RELEASE answer_field');
+        }
+      },
+      close() {
+        graph.close();
+        fs.rmSync(root, { recursive: true, force: true });
+      },
+    };
+  })();
+  return answerCorpus;
+}
+
+/** Mutations that need no knowledge of the column: by declared type only. */
+function mutations(column: { name: string; type: string; notnull: boolean }): string[] {
+  const rotate = `(SELECT v FROM answer_field_values WHERE r = coalesce(
+    (SELECT min(r) FROM answer_field_values WHERE r > nodes.rowid), (SELECT min(r) FROM answer_field_values)))`;
+  const own = column.type.includes('INT')
+    ? [`${column.name} + 7`, '0', '1']
+    : ["'mutated'", "''"];
+  return [rotate, ...own, ...(column.notnull ? [] : ['NULL'])];
+}
+
+/** The references whose answer differs from the baseline, named for a reader. */
+function changedAnswers(corpusRun: AnswerCorpus, answers: readonly string[]): string[] {
+  return corpusRun.references.flatMap((ref, i) => answers[i] === corpusRun.baseline[i] ? []
+    : [`${ref.filePath}:${ref.line}:${ref.referenceKind}:${ref.referenceName} ${corpusRun.baseline[i]} -> ${answers[i]}`]);
+}
+
+describe('ANSWER_FIELDS are the node facts that decide a resolver answer', () => {
+  test('control: answers are stable, and an identity mutation changes them', async () => {
+    const run = await openAnswerCorpus();
+    expect(run.references.length, 'references in the corpus').toBeGreaterThan(20);
+    const resolved = run.baseline.filter(answer => answer !== 'null').length;
+    expect(resolved, `resolved references: ${JSON.stringify(run.baseline)}`).toBeGreaterThan(10);
+    expect(run.mutate('updated_at', 'updated_at'), 'an identical update keeps every answer').toEqual(run.baseline);
+    expect(changedAnswers(run, run.mutate('name', "name || '_mutated'")).length, 'renaming every node').toBeGreaterThan(0);
+  }, 180_000);
+
+  test('every ANSWER_FIELDS member is a nodes column outside the identity facts', () => {
+    const columns = new Set(NODE_COLUMNS.map(column => column.name));
+    expect(selection.ANSWER_FIELDS.filter(field => !columns.has(field) || IDENTITY.has(field))).toEqual([]);
+  });
+
+  test.each(NODE_COLUMNS.filter(column => !IDENTITY.has(column.name)).map(column => [column.name, column] as const))(
+    'column %s is listed exactly when it decides an answer', async (_name, column) => {
+      const run = await openAnswerCorpus();
+      const changed: Record<string, string[]> = {};
+      for (const update of mutations(column)) {
+        const differences = changedAnswers(run, run.mutate(column.name, update));
+        if (differences.length) changed[update.replace(/\s+/g, ' ')] = differences.slice(0, 4);
+      }
+      const decides = Object.keys(changed).length > 0;
+      const listed = (selection.ANSWER_FIELDS as readonly string[]).includes(column.name);
+      expect(decides, `${column.name}: listed in ANSWER_FIELDS ${listed}; answers changed by mutation ${JSON.stringify(changed)}`)
+        .toBe(listed);
+    }, 180_000);
+});

@@ -1,0 +1,86 @@
+// Ruling 136 §5 names the only routes on which a shared sync may leave the
+// keyed route. Each is one of two kinds:
+// - IncompatibleOrDamaged: the base is missing or withdrawn, the engine or a
+//   receipt has an incompatible format, or corruption was verified. The sync
+//   rebuilds the overlay from the base or rebases.
+// - RetryOrRefuse: the checkout changed during the sync, a lock failed, or a
+//   required input could not be read. The sync retries or refuses and
+//   publishes nothing.
+// Every other exit from the keyed route is an edit-shape exit, which ruling
+// 136 §5 does not allow on a healthy, compatible base.
+//
+// Each class takes a reason from its own closed list. Each list maps every
+// reason to the §5 condition it is an instance of, so a reason cannot be
+// added without saying which condition it is. A reason names the check that
+// failed, not the route the caller takes next.
+//
+// This module is a leaf: it imports nothing, so any module can raise these
+// refusals without loading the replay driver.
+
+/** Conditions under which ruling 136 §5 rebuilds or rebases. */
+export type IntactCondition =
+  | 'missing-base'
+  | 'withdrawn-base'
+  | 'engine-format'
+  | 'receipt-format'
+  | 'verified-corruption';
+
+/** Conditions under which ruling 136 §5 retries or refuses without publishing. */
+export type StableCondition = 'concurrent-change' | 'lock-failure' | 'unreadable-input';
+
+const INTACT_REASONS = {
+  /** The base's dependency postings or seal row are missing or invalid. */
+  'damaged-dependency-receipt': 'verified-corruption',
+  /** The prior overlay's dependency postings or seal row are missing or invalid. */
+  'damaged-prior-dependency-receipt': 'verified-corruption',
+  /** A trigger that the prior overlay's seal created is missing. */
+  'damaged-prior-dependency-guard': 'verified-corruption',
+  /** The prior overlay's recorded source order does not match its own recorded source paths. */
+  'unproved-predecessor-source-order': 'verified-corruption',
+  /** The base has no raw reference bundle index (`raw_unresolved_refs_file`), so no bundle can be replaced (S-e). */
+  'missing-base-reference-bundle-index': 'receipt-format',
+  /** The prior overlay holds a raw file with no raw extraction receipt, as an older engine published it. */
+  'missing-prior-extraction-receipt': 'receipt-format',
+} as const satisfies Record<string, IntactCondition>;
+
+const STABLE_REASONS = {
+  /** The checkout's inputs changed between discovery and publication. */
+  'checkout-changed-during-sync': 'concurrent-change',
+  /** Another process holds the overlay's lock. */
+  'overlay-lock-unavailable': 'lock-failure',
+  /** An I/O or SQLite error stopped the read of an input the sync requires. */
+  'unreadable-required-input': 'unreadable-input',
+} as const satisfies Record<string, StableCondition>;
+
+export type IntactReason = keyof typeof INTACT_REASONS;
+export type StableReason = keyof typeof STABLE_REASONS;
+
+/** The base or the prior overlay cannot be kept: rebuild from the base, or rebase. */
+export class IncompatibleOrDamaged extends Error {
+  override readonly name = 'IncompatibleOrDamaged';
+  readonly condition: IntactCondition;
+  constructor(readonly reason: IntactReason) {
+    super(reason);
+    this.condition = INTACT_REASONS[reason];
+  }
+}
+
+/** The sync cannot finish now: retry, or refuse without publishing. */
+export class RetryOrRefuse extends Error {
+  override readonly name = 'RetryOrRefuse';
+  readonly condition: StableCondition;
+  constructor(readonly reason: StableReason) {
+    super(reason);
+    this.condition = STABLE_REASONS[reason];
+  }
+}
+
+/** Raise IncompatibleOrDamaged with `reason` unless `held` is truthy. */
+export function requireIntact(held: unknown, reason: IntactReason): asserts held {
+  if (!held) throw new IncompatibleOrDamaged(reason);
+}
+
+/** Raise RetryOrRefuse with `reason` unless `held` is truthy. */
+export function requireStable(held: unknown, reason: StableReason): asserts held {
+  if (!held) throw new RetryOrRefuse(reason);
+}
