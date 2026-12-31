@@ -151,32 +151,71 @@ const zeroWholePopulation = {
   ...Object.fromEntries(WHOLE_SCANS.map(scan => [scan, 0])),
 };
 
-test('the record module names each exit route and lets the first exit decide', () => {
+test.runIf(process.platform === 'linux')('every shared sync opens its sync scope, with or without a record file', async () => {
+  const { checkout, root } = await sharedFixture('scope', goFiles);
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', '');
+  // A direct call outside a sync.
+  expect(record.inSharedSync()).toBe(false);
+  const original = replay.replayOverlay;
+  const seen: Array<{ inside: boolean; replayRuns: number | undefined }> = [];
+  vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original(options);
+    seen.push({ inside: record.inSharedSync(), replayRuns: record.syncRecordState()?.counters.replayRuns });
+    return result;
+  });
+  fs.writeFileSync(path.join(root, goEdit[0]), goEdit[1]);
+  await syncShared(checkout);
+  // Inside the sync the scope is open and keeps its counts, though no record file is written.
+  expect(seen).toEqual([{ inside: true, replayRuns: 1 }]);
+  expect(record.inSharedSync()).toBe(false);
+  expect(record.syncRecordState()).toBeUndefined();
+
+  vi.spyOn(replay, 'replayOverlay').mockRejectedValue(new Error('injected replay failure'));
+  fs.writeFileSync(path.join(root, 'dispatch.go'), `${goFiles['dispatch.go']}func later() {}\n`);
+  await expect(syncShared(checkout)).rejects.toThrow('injected replay failure');
+  expect(record.inSharedSync()).toBe(false);
+}, 120_000);
+
+test.runIf(process.platform === 'linux')('the record names each exit route and lets the first exit decide', async () => {
+  const { checkout, directory, root } = await sharedFixture('routes', goFiles);
   const exits: Array<[record.SyncExit, string]> = [
     [{ kind: 'edit-shape', reason: 'unproved-overlay-patch' }, 'edit-shape-fallback'],
     [{ kind: 'IncompatibleOrDamaged', reason: 'damaged-dependency-receipt' }, 'rebuild:damaged-dependency-receipt'],
     [{ kind: 'RetryOrRefuse', reason: 'overlay-lock-unavailable' }, 'refused:overlay-lock-unavailable'],
   ];
   expect(exits).toHaveLength(3);
-  for (const [exit, route] of exits) {
-    expect(record.openSyncRecord()).toBe(true);
-    record.noteSyncRoute('keyed');
-    record.noteSyncExit(exit);
-    record.noteSyncExit({ kind: 'RetryOrRefuse', reason: 'unreadable-required-input' });
-    expect(record.closeSyncRecord()).toMatchObject({ route, reason: exit.reason });
+  const original = replay.replayOverlay;
+  let notes: () => void = () => undefined;
+  const spy = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    notes();
+    return original(options);
+  });
+  for (const [index, [exit, route]] of exits.entries()) {
+    notes = () => {
+      // A route note before the exit, a second exit after it, and the sync's own keyed note later.
+      record.noteSyncRoute('keyed');
+      record.noteSyncExit(exit);
+      record.noteSyncExit({ kind: 'RetryOrRefuse', reason: 'unreadable-required-input' });
+    };
+    fs.appendFileSync(path.join(root, 'dispatch.go'), `func exit${index}() {}\n`);
+    const noted = readRecord(await recordedSync(checkout, directory, `exit-${index}`));
+    expect(noted, route).toMatchObject({ route, reason: exit.reason, complete: true });
   }
-  expect(record.openSyncRecord()).toBe(true);
-  expect(record.openSyncRecord()).toBe(false);
-  record.noteSyncRoute('unchanged');
-  record.noteSyncRoute('keyed');
-  expect(record.closeSyncRecord()).toBeUndefined();
-  expect(record.closeSyncRecord()).toMatchObject({ route: 'unchanged', reason: null });
-  record.countSyncWork('replayRuns');
+  // With no exit, the first route note stands against the sync's later keyed note.
+  notes = () => record.noteSyncRoute('unchanged');
+  fs.appendFileSync(path.join(root, 'dispatch.go'), 'func firstNote() {}\n');
+  expect(readRecord(await recordedSync(checkout, directory, 'first-note'))).toMatchObject({ route: 'unchanged', reason: null });
+  spy.mockRestore();
+  // Counts made outside a sync are dropped.
+  record.countSyncWork('replayRuns', 5);
   expect(record.syncRecordState()).toBeUndefined();
-});
+  const unchanged = readRecord(await recordedSync(checkout, directory, 'after-dropped'));
+  expect(unchanged).toMatchObject({ route: 'unchanged', reason: null });
+  expect(unchanged.counters.replayRuns).toBe(0);
+}, 120_000);
 
-test('each whole scan counts while resolution runs and not outside it', () => {
-  const directory = scratch('scans');
+test.runIf(process.platform === 'linux')('each whole scan counts while resolution runs in a sync and not outside it', async () => {
+  const { checkout, directory, root } = await sharedFixture('scans', goFiles);
   const connection = DatabaseConnection.initialize(path.join(directory, 'scans.db'));
   try {
     const queries = new QueryBuilder(connection.getDb());
@@ -188,26 +227,49 @@ test('each whole scan counts while resolution runs and not outside it', () => {
       getAllFiles: () => queries.getAllFiles(),
     };
     expect(Object.keys(scans)).toHaveLength(WHOLE_SCANS.length);
+    // Inside the sync, scan i runs i + 1 times in the resolve window and once on each side of it,
+    // so a hook that counts under another scan's name, or outside the window, fails.
+    vi.spyOn(replay, 'replayOverlay').mockImplementation(async () => {
+      WHOLE_SCANS.forEach((scan, index) => {
+        scans[scan]();
+        const leave = record.enterSyncResolve();
+        for (let n = 0; n <= index; n++) scans[scan]();
+        leave();
+        scans[scan]();
+      });
+      throw new Error('scans done');
+    });
+    fs.appendFileSync(path.join(root, 'dispatch.go'), 'func later() {}\n');
+    await expect(recordedSync(checkout, directory, 'scans')).rejects.toThrow('scans done');
+    const scanned = readRecord(path.join(directory, 'record-scans.json'));
+    expect(scanned.counters.wholeScansDuringResolve).toEqual(
+      Object.fromEntries(WHOLE_SCANS.map((scan, index) => [scan, index + 1])));
+    // In a resolve window outside any sync, nothing is counted.
     for (const scan of WHOLE_SCANS) {
-      record.openSyncRecord();
-      scans[scan]();
       const leave = record.enterSyncResolve();
       scans[scan]();
       leave();
-      scans[scan]();
-      const state = record.closeSyncRecord();
-      expect(state?.counters.wholeScansDuringResolve, scan).toEqual({
-        ...Object.fromEntries(WHOLE_SCANS.map(name => [name, 0])), [scan]: 1,
-      });
     }
+    expect(record.syncRecordState()).toBeUndefined();
   } finally { connection.close(); }
-});
+}, 120_000);
 
 test.runIf(process.platform === 'linux')('a keyed sync records the keyed route and no whole-population work', async () => {
   const { checkout, directory, root } = await sharedFixture('keyed', goFiles);
+  // Each whole scan the record counts, with the calls that reached it (a nonzero count is an R9 finding).
+  const countWholeScan = record.countWholeScan;
+  const counted: string[] = [];
+  vi.spyOn(record, 'countWholeScan').mockImplementation(scan => {
+    const before = record.syncRecordState()?.counters.wholeScansDuringResolve[scan] ?? 0;
+    countWholeScan(scan);
+    if ((record.syncRecordState()?.counters.wholeScansDuringResolve[scan] ?? 0) > before) {
+      counted.push(`${scan} < ${(new Error().stack ?? '').split('\n').slice(2, 16).map(line => line.trim()).join(' < ')}`);
+    }
+  });
   fs.writeFileSync(path.join(root, goEdit[0]), goEdit[1]);
   const keyed = readRecord(await recordedSync(checkout, directory, 'keyed-1'));
   console.log(JSON.stringify({ check: 'keyed-sync-record', record: keyed }));
+  console.log(JSON.stringify({ check: 'keyed-whole-scan-calls', counted }));
   expect(keyed).toMatchObject({ invocation: 'keyed-1', pid: process.pid, route: 'keyed', reason: null, complete: true });
   expect(Number.isSafeInteger(keyed.version) && keyed.version > 0).toBe(true);
   expect(wholePopulation(keyed)).toEqual(zeroWholePopulation);
@@ -325,18 +387,20 @@ const { ResolverPool } = require(path.join(dist, 'resolution/resolver-pool.js'))
   db.close();
   const refs = nodes.map((node, i) => ({ fromNodeId: node.id, referenceName: 'helper0', referenceKind: 'calls',
     line: 1, column: i, filePath: node.file_path, language: node.language }));
-  record.openSyncRecord();
+  const finish = record.startSyncRecord();
   const pool = ResolverPool.tryCreate(dbPath, root);
   if (!pool) throw new Error('no resolver pool');
   let out;
   try { await pool.ready(); out = await pool.resolveBatch(refs); } finally { await pool.destroy(); }
-  const state = record.closeSyncRecord();
+  finish();
+  const state = JSON.parse(require('node:fs').readFileSync(process.env.CODEGRAPH_SYNC_RECORD, 'utf8'));
   process.stdout.write(JSON.stringify({ refs: refs.length, results: out.resolved.length + out.unresolved.length, counters: state.counters }));
 })().catch((error) => { console.error(error); process.exit(1); });
 `;
   const child = spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, '-e', script, path.join(repoRoot, 'dist'),
     path.join(root, '.codegraph', 'codegraph.db'), root], {
-    cwd: root, encoding: 'utf8', timeout: 120_000, env: { ...env, CODEGRAPH_RESOLVE_WORKERS: '2' },
+    cwd: root, encoding: 'utf8', timeout: 120_000,
+    env: { ...env, CODEGRAPH_RESOLVE_WORKERS: '2', CODEGRAPH_SYNC_RECORD: path.join(directory, 'worker-record.json') },
   });
   expect(child.status, child.stderr).toBe(0);
   const result = JSON.parse(child.stdout) as { refs: number; results: number; counters: record.SyncWorkCounters };
@@ -347,8 +411,8 @@ const { ResolverPool } = require(path.join(dist, 'resolution/resolver-pool.js'))
   expect(result.counters.resolveOneCalls).toBeGreaterThanOrEqual(result.refs);
 }, 180_000);
 
-/** A shared checkout of the Go fixture, built and initialized by the CLI. */
-function cliFixture(name: string) {
+/** A shared checkout of the Go fixture, built and (unless `initialize` is false) initialized by the CLI. */
+function cliFixture(name: string, initialize = true) {
   const directory = scratch(name);
   const root = path.join(directory, 'checkout');
   const store = path.join(directory, 'store');
@@ -371,7 +435,7 @@ function cliFixture(name: string) {
   const run = (args: string[], extra: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, argv(args), {
     cwd: root, encoding: 'utf8', timeout: 120_000, env: { ...env, ...extra },
   });
-  for (const args of [['base', 'build', '--repo', repo], ['init', '--yes']]) {
+  for (const args of [['base', 'build', '--repo', repo], ...(initialize ? [['init', '--yes']] : [])]) {
     const result = run(args);
     expect(result.status, `${args.join(' ')}: ${result.stdout}${result.stderr}`).toBe(0);
   }
@@ -428,4 +492,38 @@ test.runIf(process.platform === 'linux')('a sync killed mid-way leaves a record 
   }
   expect(await exited).toBe('SIGKILL');
   expect(isCompleteRecord(fs.readFileSync(file, 'utf8'))).toBe(false);
+}, 240_000);
+
+test.runIf(process.platform === 'linux')('an init that finds the overlay another init published syncs it inside a sync scope', async () => {
+  const { directory, root, env, argv, run } = cliFixture('raced', false);
+  const file = path.join(directory, 'raced.json');
+  const ready = path.join(directory, 'paused');
+  const release = path.join(directory, 'release');
+  const late = spawn(process.execPath, argv(['init', '--yes']), {
+    cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...env, CODEGRAPH_SYNC_RECORD: file, CODEGRAPH_SYNC_RECORD_ID: 'raced', NODE_OPTIONS: `--require=${faults}`,
+      CODEGRAPH_HARNESS_FAULT: '{}', CODEGRAPH_FAULT_PLAN: JSON.stringify({
+        mode: 'pause', window: 'initial-verification', at: 'start', ready, release, timeoutMs: 60_000,
+      }) },
+  });
+  let output = '';
+  late.stdout.on('data', chunk => { output += chunk; });
+  late.stderr.on('data', chunk => { output += chunk; });
+  const exited = new Promise<number | null>(resolve => late.on('exit', code => resolve(code)));
+  const deadline = Date.now() + 60_000;
+  while (!fs.existsSync(ready) && late.exitCode === null && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  try {
+    // The late init holds after its first overlay check, before it takes the checkout lock.
+    expect(fs.existsSync(ready), output).toBe(true);
+    const first = run(['init', '--yes']);
+    expect(first.status, first.stdout + first.stderr).toBe(0);
+    expect(fs.existsSync(file)).toBe(false);
+  } finally {
+    fs.writeFileSync(release, '');
+  }
+  expect(await exited, output).toBe(0);
+  // It finds the overlay under the checkout lock and syncs it: the sync scope's record is written.
+  expect(readRecord(file)).toMatchObject({ invocation: 'raced', route: 'unchanged', reason: null, complete: true });
 }, 240_000);
