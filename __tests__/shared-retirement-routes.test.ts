@@ -1205,6 +1205,33 @@ fs.symlinkSync('./alpha.ts', ${JSON.stringify(hop)});`);
       } finally { census.close(); }
     }, 120_000);
 
+    it.runIf(bindMounts)('native-runc final pass: an older directory mounted on the census entry during release validation gives unknown', async ctx => {
+      requireExt4(ctx);
+      const old = fs.mkdtempSync(path.join(temp, 'extra-copy-'));
+      const other = fs.mkdtempSync(path.join(temp, 'extra-other-'));
+      await settle(old, other);
+      const census = await censusMount(old);
+      try {
+        expect(census.finalPass()).toMatchObject({ contentCheck: 'match', route: 'native-runc' });
+        // Its ctime predates every first read, so only the entry's identity tells it from the mount the sandbox read.
+        const earliest = census.first.records!.map(record => BigInt(record.readStartNs)).reduce((a, b) => (a < b ? a : b));
+        expect(fs.statSync(other, { bigint: true }).ctimeNs).toBeLessThan(earliest);
+        const extra = path.join(root, 'extra');
+        const marker = path.join(temp, `census-release-${Date.now()}.log`);
+        const hook = finalValidationHook(`census-release-${Date.now()}`, `
+const before = String(fs.statSync(${JSON.stringify(extra)}).ino);
+const remount = spawnSync('sh', ['-ec', 'umount "$1" && mount --bind "$2" "$1"', 'remount', ${JSON.stringify(extra)}, ${JSON.stringify(other)}]);
+if (remount.status !== 0) throw new Error('remount failed: ' + remount.stderr);
+fs.appendFileSync(${JSON.stringify(marker)}, JSON.stringify({ before, after: String(fs.statSync(${JSON.stringify(extra)}).ino) }) + '\\n');`);
+        const reply = census.finalPass({ preload: [hook] });
+        const moved = fs.readFileSync(marker, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { before: string; after: string });
+        expect(moved).toHaveLength(1);
+        expect(moved[0]!.after).not.toBe(moved[0]!.before);
+        expect(moved[0]!.after).toBe(String(fs.statSync(other).ino));
+        expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: ['extra'], route: 'native-runc' });
+      } finally { census.close(); }
+    }, 120_000);
+
     it.runIf(bindMounts)('native-runc final pass: a census mount older than the first read is tolerated, a mount of a newer directory gives unknown', async ctx => {
       requireExt4(ctx);
       const old = fs.mkdtempSync(path.join(temp, 'extra-copy-'));
