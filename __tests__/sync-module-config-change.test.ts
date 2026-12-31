@@ -722,4 +722,53 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
     await index(root);
     expect(Object.keys(storedSnapshot(root)).filter((rel) => /proj|props/i.test(rel))).toEqual([]);
   }, 120_000);
+
+  it('a tsconfig that extends a file named like a props file stays a TypeScript config', async () => {
+    const tracked = { ...TS_BEFORE, 'tsconfig.json': JSON.stringify({ extends: './ts-base.props' }) };
+    const root = tempRoot();
+    ignoredProject(root, tracked, { 'ts-base.props': tsconfig('lib1') });
+    let graph = await index(root);
+    expect(callTargets(graph, 'bar')).toEqual(['lib1/u.ts::foo']);
+    write(root, { 'ts-base.props': tsconfig('lib2') });
+    expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+    graph.close();
+    graphs.splice(graphs.indexOf(graph), 1);
+    graph = await CodeGraph.open(root);
+    graphs.push(graph);
+    await graph.sync();
+    expect(callTargets(graph, 'bar')).toEqual(['lib2/u.ts::foo']);
+    const fullRoot = tempRoot();
+    ignoredProject(fullRoot, tracked, { 'ts-base.props': tsconfig('lib2') });
+    expect(stateOf(root, graph)).toEqual(stateOf(fullRoot, await index(fullRoot)));
+  }, 120_000);
+
+  it('a VB.NET project file no longer first in its folder re-opens nothing when edited', async () => {
+    const root = tempRoot();
+    ignoredProject(root, VB_SOURCES, VB_PROJECTS, ['lib/*.vbproj']);
+    const graph = await index(root);
+    expect(callsOf(graph, 'app/Main.vb', 'RunQualified')).toEqual(['lib/Worker.vb::DoWork']);
+    // A new project file listed first in directory order, as this filesystem lists them, displaces Lib.vbproj.
+    const firstListed = () => fs.readdirSync(path.join(root, 'lib')).find((name) => name.endsWith('.vbproj'));
+    let first: string | undefined;
+    for (const name of [...'ABCDEFGHIJKLMNOP'].map((letter) => `${letter}.vbproj`)) {
+      write(root, { [`lib/${name}`]: vbproj('NewRoot') });
+      if (firstListed() === name) {
+        first = name;
+        break;
+      }
+      fs.rmSync(path.join(root, 'lib', name));
+    }
+    expect(first).toBeDefined();
+    await graph.sync();
+    expect(callsOf(graph, 'app/Main.vb', 'RunQualified')).toEqual([]);
+    const reopen = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage');
+    try {
+      write(root, { 'lib/Lib.vbproj': vbproj('UnusedRoot') });
+      await graph.sync();
+      expect(reopen).not.toHaveBeenCalled();
+    } finally {
+      reopen.mockRestore();
+    }
+    expect(callsOf(graph, 'app/Main.vb', 'RunQualified')).toEqual([]);
+  }, 120_000);
 });

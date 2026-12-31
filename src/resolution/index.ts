@@ -368,19 +368,21 @@ const MODULE_CONFIG_ROOT_FILES = ['tsconfig.json', 'jsconfig.json', 'tsconfig.ba
  * it was read from (see `moduleConfigEntry`), 'absent' for one not there. An
  * older engine wrote the digest alone. A key ending in one of the listings
  * below stands for the C# or VB.NET project files of its folder (see
- * `projectListingEntry`).
+ * `projectListingEntry`); a file's own key is only ever a module config, so a
+ * tsconfig that extends `base.props` stays a tsconfig.
  */
 export type ModuleConfigSnapshot = Record<string, string>;
 
 /**
  * The snapshot key of a folder's C# project files (`src/*.{csproj,props}`) and
- * of its VB.NET project files (`src/*.{vbproj}`). No file either listing names
+ * of its VB.NET project file (`src/*.{vbproj}`). No file either listing names
  * ends in `}`, so no file's key is one of these.
  */
 const CSHARP_PROJECT_LISTING = '*.{csproj,props}';
 const VB_PROJECT_LISTING = '*.{vbproj}';
-/** A C# or VB.NET project file, or a folder's listing of them. */
-const PROJECT_INPUT = /(?:\.(?:csproj|props|vbproj)|\*\.\{(?:csproj,props|vbproj)\})$/i;
+/** A folder's listing of its C# or VB.NET project files. */
+const PROJECT_LISTING = /(?:^|\/)\*\.\{(?:csproj,props|vbproj)\}$/;
+
 
 /** A stored snapshot's files (see `getModuleConfigSnapshot`); an index without one, or one an older engine wrote, has none. */
 export function parseModuleConfigSnapshot(stored: string | null): ModuleConfigSnapshot {
@@ -396,53 +398,59 @@ export function parseModuleConfigSnapshot(stored: string | null): ModuleConfigSn
 
 /**
  * Each of `files` (absolute) as the project sees it now, keyed by its
- * project-relative path, and the project files each listing among them names.
+ * project-relative path.
  */
 function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, previous: ModuleConfigSnapshot): ModuleConfigSnapshot {
   const snapshot: ModuleConfigSnapshot = {};
-  const pending = [...files];
-  for (let i = 0; i < pending.length; i++) {
-    const abs = pending[i]!;
+  for (const abs of files) {
     const rel = path.relative(projectRoot, abs).replace(/\\/g, '/');
-    if (rel in snapshot) continue;
     const listing = path.basename(abs);
-    if (listing === CSHARP_PROJECT_LISTING || listing === VB_PROJECT_LISTING) {
-      const { entry, names } = projectListingEntry(path.dirname(abs), listing === CSHARP_PROJECT_LISTING, previous[rel]);
-      snapshot[rel] = entry;
-      for (const name of names) pending.push(path.join(path.dirname(abs), name));
-      continue;
-    }
-    // A config outside the project (an `extends` into node_modules or a parent
-    // folder) is read where it is; the key stays relative so the index moves.
-    snapshot[rel] = moduleConfigEntry(abs, previous[rel], projectRoot);
+    snapshot[rel] = listing === CSHARP_PROJECT_LISTING || listing === VB_PROJECT_LISTING
+      ? projectListingEntry(path.dirname(abs), listing === CSHARP_PROJECT_LISTING, previous[rel])
+      // A config outside the project (an `extends` into node_modules or a parent
+      // folder) is read where it is; the key stays relative so the index moves.
+      : moduleConfigEntry(abs, previous[rel], projectRoot);
   }
   return snapshot;
 }
 
-// A permission change can alter the resolver's answer without changing file
-// bytes or directory entries. Such a change leaves mtime and size untouched.
-function projectInputStamp(stat: { mtimeMs: number; size: number; ctimeMs: number; mode: number }): string {
-  return `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.mode}`;
+/**
+ * A project folder's or file's stamp, 'absent' for none. A permission change
+ * leaves the modified time and size alone but can make a file unreadable, so
+ * the change time and mode count too.
+ */
+function projectInputStamp(stat: ReturnType<typeof inputStat>): string {
+  return stat ? `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.mode}` : 'absent';
 }
 
 /**
- * One folder's listing entry: a digest of the project file names resolution
- * reads there (C#: every `.csproj` and `.props`, as a set; VB.NET: the first
- * `.vbproj` in directory order) and the folder's stamp, 'absent' for none.
- * Adding, removing or renaming a file moves a folder's stamp, so a folder
- * whose stamp hasn't moved isn't listed again, and its project files carry on
- * from the snapshot before; otherwise the names come back for their files to
- * join this one.
+ * One folder's listing entry, 'absent' for no folder: a digest of what
+ * resolution reads from the folder's project files (C#: every `.csproj` and
+ * `.props`, as a set; VB.NET: the first `.vbproj` in directory order), and a
+ * stamp of the folder and of each of those files by name. Adding, removing or
+ * renaming a file moves the folder's stamp, so a folder whose stamp hasn't
+ * moved isn't listed again; when no stamp moved, the digest carries on
+ * unread. A file resolution doesn't read, such as a `.vbproj` after the first,
+ * counts for nothing.
  */
-function projectListingEntry(dir: string, csharp: boolean, previous: string | undefined): { entry: string; names: string[] } {
+function projectListingEntry(dir: string, csharp: boolean, previous: string | undefined): string {
   const stat = inputStat(dir);
-  if (!stat?.isDirectory()) return { entry: 'absent', names: [] };
-  const stamp = projectInputStamp(stat);
-  if (previous?.endsWith(`@${stamp}`)) return { entry: previous, names: [] };
-  const input = createInputReader(dir, undefined, { trace: false });
-  const names = csharp ? csharpProjectFileNames(input, '.').sort() : [firstVbProjectFile(input, '.')].filter((name): name is string => name !== null);
-  const digest = names.length === 0 ? 'absent' : createHash('sha256').update(JSON.stringify(names)).digest('hex').slice(0, 16);
-  return { entry: `${digest}@${stamp}`, names };
+  if (!stat?.isDirectory()) return 'absent';
+  const folder = projectInputStamp(stat);
+  let listed: string[] | undefined;
+  try {
+    const was: unknown = previous ? JSON.parse(previous.slice(previous.indexOf('@') + 1)) : undefined;
+    if (Array.isArray(was) && was[0] === folder) listed = was.slice(1).map((file: unknown) => (file as [string])[0]);
+  } catch { /* an entry an older engine wrote lists the folder again */ }
+  const input = () => createInputReader(dir, undefined, { trace: false });
+  const names = listed?.every((name) => typeof name === 'string') ? listed
+    : csharp ? csharpProjectFileNames(input(), '.').sort()
+    : [firstVbProjectFile(input(), '.')].filter((name): name is string => name !== null);
+  const stamp = JSON.stringify([folder, ...names.map((name) => [name, projectInputStamp(inputStat(path.join(dir, name)))])]);
+  if (previous?.endsWith(`@${stamp}`)) return previous;
+  const read = names.map((name) => [name, (csharp ? csharpProjectDigestText : vbProjectDigestText)(path.join(dir, name))]);
+  const digest = names.length === 0 ? 'absent' : createHash('sha256').update(JSON.stringify(read)).digest('hex').slice(0, 16);
+  return `${digest}@${stamp}`;
 }
 
 /**
@@ -455,7 +463,7 @@ function moduleConfigEntry(abs: string, previous: string | undefined, projectRoo
   const stat = inputStat(abs);
   // (A FIFO under one of these names would park the read.)
   if (!stat?.isFile()) return 'absent';
-  const stamp = PROJECT_INPUT.test(abs) ? projectInputStamp(stat) : `${stat.mtimeMs}:${stat.size}`;
+  const stamp = `${stat.mtimeMs}:${stat.size}`;
   return previous?.endsWith(`@${stamp}`) ? previous : `${moduleConfigDigest(abs, projectRoot)}@${stamp}`;
 }
 
@@ -481,8 +489,6 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
-    : /\.(?:csproj|props)$/i.test(file) ? csharpProjectDigestText(abs)
-    : /\.vbproj$/i.test(file) ? vbProjectDigestText(abs)
     : aliasConfigFields(abs) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
 }
@@ -546,7 +552,7 @@ export function changedModuleConfigs(was: ModuleConfigSnapshot | null, now: Modu
     (buildFilesKnown || !/(?:^|\/)(?:Cargo\.toml|compile_commands\.json)$/.test(rel)) &&
     // A known listing tracks additions. A newly indexed folder already
     // resolves its own sources, so its new entries do not reopen the language.
-    (rel in was || !PROJECT_INPUT.test(rel)) &&
+    (rel in was || !PROJECT_LISTING.test(rel)) &&
     digest(was[rel] ?? 'absent') !== digest(now[rel]!)));
 }
 
@@ -562,8 +568,8 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     else if (rel === PROJECT_CONFIG_FILENAME) languages.add('php');
     else if (/(?:^|\/)Cargo\.toml$/.test(rel)) languages.add('rust');
     else if (/(?:^|\/)compile_commands\.json$/.test(rel)) for (const language of ['c', 'cpp'] as const) languages.add(language);
-    else if (/(?:\.(?:csproj|props)|\*\.\{csproj,props\})$/i.test(rel)) languages.add('csharp');
-    else if (/(?:\.vbproj|\*\.\{vbproj\})$/i.test(rel)) languages.add('vbnet');
+    else if (path.posix.basename(rel) === CSHARP_PROJECT_LISTING) languages.add('csharp');
+    else if (path.posix.basename(rel) === VB_PROJECT_LISTING) languages.add('vbnet');
     else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }
   return languages;
@@ -4343,7 +4349,8 @@ export class ReferenceResolver {
     }
     const files = new Set<string>(this.moduleConfigFiles);
     for (const name of MODULE_CONFIG_ROOT_FILES) files.add(path.join(this.projectRoot, name));
-    for (const rel of Object.keys(was)) files.add(path.join(this.projectRoot, rel));
+    // A listing counts only while its folder holds or is above a file of its language.
+    for (const rel of Object.keys(was)) if (!PROJECT_LISTING.test(rel)) files.add(path.join(this.projectRoot, rel));
     for (const listing of this.projectFileListings()) files.add(listing);
     return moduleConfigSnapshot(this.projectRoot, files, was);
   }
