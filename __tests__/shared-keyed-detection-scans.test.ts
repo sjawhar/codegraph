@@ -351,12 +351,12 @@ describe.runIf(process.platform === 'linux')('a keyed sync outside every detecti
 });
 
 describe.runIf(process.platform === 'linux')('control: forced exact replay reaches the counters', () => {
-  test.each(Object.keys(unrelated))('control: a forced exact %s sync counts detection and heal work', async name => {
+  test.each(Object.keys(unrelated))('control: a forced exact %s sync counts detection work', async name => {
     const run = await runCase(unrelated[name]!, 'forced-exact');
     log('forced-exact-detection-scans', name, run);
     expect(run.work.syncs).toBe(1);
     expect(detectionScans(run.work, 'detection').length, 'detection getAllFilePaths and getAllFiles').toBeGreaterThan(0);
-    expect(run.work.scans.filter(scan => scan.origin === 'heal').length, 'healZeroNodeRows scans').toBeGreaterThan(0);
+    // healZeroNodeRows no longer scans on any selectFiles stage; its instrument control is the orchestrator-level test below.
     expect(new Set(run.work.detects.map(d => d.side)), 'detectors ran on both sides').toEqual(new Set(['extraction', 'resolver']));
     expect(run.work.detectFrameworks).toEqual(expect.arrayContaining(['extraction', 'resolver']));
     expect(run.work.declared).toContain('extraction');
