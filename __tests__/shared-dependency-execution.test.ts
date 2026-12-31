@@ -1106,8 +1106,11 @@ test.runIf(process.platform === 'linux')('preserves raw order when the first edi
   finally { latest.close(); }
 });
 
-test.runIf(process.platform === 'linux')('replays the first edit when an optional base slot index is unavailable', async () => {
-  const { checkout, generation, directory, base } = await fixture(0, false, {}, 'clean');
+// S-e (repair plan 1.3 D3): the raw reference bundle index is not optional. Every base this engine seals
+// has it; on a base without it the keyed route refuses and the exact rebuild cannot order bundles, so
+// the sync refuses as an incompatible base and publishes nothing.
+test.runIf(process.platform === 'linux')('refuses the first edit when the base lacks the raw reference bundle index', async () => {
+  const { checkout, generation, base } = await fixture(0, false, {}, 'clean');
   const mode = fs.statSync(base).mode & 0o777;
   fs.chmodSync(base, mode | 0o200);
   try {
@@ -1122,14 +1125,19 @@ test.runIf(process.platform === 'linux')('replays the first edit when an optiona
 
   write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.existing_action'));
   const measured = await observeSync(checkout);
-  if (measured.outcome.kind === 'refused') throw measured.outcome.error;
-  expect(dependencyExecution(measured.runs[0]!.result)).toMatchObject({ route: 'fallback' });
-  const latest = openPublished(checkout, generation);
-  try {
-    await expectFresh(checkout.root, directory, latest.getDb(), undefined, [
-      { name: 'existing_action', path: providerPath, kind: 'function' },
-    ]);
-  } finally { latest.close(); }
+  const published = measured.outcome.kind === 'refused' ? null : (() => {
+    const latest = openPublished(checkout, generation);
+    try {
+      return latest.getDb().prepare(`SELECT name FROM sqlite_schema WHERE type = 'table'
+        AND name IN ('overlay_reference_order_receipt', 'resolution_dependency_schedule_coverage') ORDER BY name`).all();
+    } finally { latest.close(); }
+  })();
+  expect(measured.outcome.kind, `the sync published on a base without the bundle index: ${JSON.stringify({ published,
+    route: measured.runs.map(run => dependencyExecution(run.result)) })}`).toBe('refused');
+  const error = measured.outcome.kind === 'refused' ? measured.outcome.error : undefined;
+  expect(error).toBeInstanceOf(SharedIndexError);
+  expect((error as SharedIndexError).state).toBe('needs-rebase');
+  expect((error as Error).message).toMatch(/The base cannot be rebuilt from \(missing-base-reference-bundle-index\)/);
 });
 
 test.runIf(process.platform === 'linux')('rechecks inherited resolver inputs before reusing a clean base', async () => {
