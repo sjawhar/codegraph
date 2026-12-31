@@ -4,7 +4,7 @@ import { FIELD_CHANNEL_BOUNDARY, FIELD_CHANNEL_PAIR, FIELD_CHANNEL_PASS, FIELD_C
   fieldChannelFile } from '../resolution/field-channel-synthesizer';
 import type { ResolutionContext } from '../resolution/types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
-import { requirePatch } from './replay-patch-proof';
+import { parseIntact, requireIntact, requireStable } from './replay-refusals';
 import type { ScopedSynthesisInput } from './scoped-synthesis';
 import type { SynthesisProposal, SynthesisProposalReplacement } from './synthesis-proposals';
 
@@ -73,20 +73,20 @@ export async function planScopedFieldChannelSynthesis(input: ScopedFieldChannelI
   for (const file of files) {
     const pause = onYield();
     if (pause) await pause;
-    requirePatch(file !== FIELD_CHANNEL_RECEIPT.partition, 'invalid-field-channel-file-partition');
+    if (file === FIELD_CHANNEL_RECEIPT.partition) throw new Error('A field-channel file path equals the receipt partition');
     const previous = [...priorReads.byPartition(boundary, pass, file)];
     let hadProposals = false;
     for (const row of previous) {
       if (row.lookupKind !== FIELD_CHANNEL_PAIR) continue;
-      const pair: unknown = JSON.parse(row.lookupKey);
-      requirePatch(Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' &&
-        typeof pair[1] === 'string' && !row.empty, 'invalid-field-channel-proposal-pair');
+      const pair = parseIntact(row.lookupKey, 'damaged-synthesis-derived-read');
+      requireIntact(Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' &&
+        typeof pair[1] === 'string' && !row.empty, 'damaged-synthesis-derived-read');
       touch(pair[0], pair[1]);
       hadProposals = true;
     }
     const current = await fieldChannelFile(queries, context, file, onYield);
     if (!current && previous.length === 0) continue;
-    requirePatch(!current?.reads.some(row => row.lookupKind === 'source' && row.empty), 'unreadable-field-channel-source');
+    requireStable(!current?.reads.some(row => row.lookupKind === 'source' && row.empty), 'unreadable-required-input');
     const proposals = current?.proposals ?? [];
     result.derivedPartitions.push({ boundary, pass, partition: file, reads: current?.reads ?? [] });
     if (hadProposals || proposals.length) result.proposalReplacements.push({ pass, partition: file, proposals });

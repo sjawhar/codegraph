@@ -1,5 +1,6 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { InputOperation, InputWitness } from '../resolution/input-reader';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import { inputOperationKey } from './witnesses';
 
 export type ResolutionDependency = readonly [kind: string, key: string, empty: boolean];
@@ -82,17 +83,19 @@ function encodeDerivedFields(...fields: string[]): string {
   return fields.map(field => `${field.length}:${Buffer.from(field, 'utf16le').toString('hex')}:`).join('');
 }
 
+// `insertDerivedReads` is the only writer of these keys, so a key it would not
+// write is a damaged posting (IncompatibleOrDamaged), not an edit shape.
 function decodeDerivedField(key: string, offset: number): [value: string, next: number] {
   const separator = key.indexOf(':', offset);
   const count = key.slice(offset, separator);
   const units = Number(count);
   if (separator < offset || !Number.isSafeInteger(units) || units < 0 || count !== String(units)) {
-    throw new Error('Invalid derived dependency posting key length');
+    throw new IncompatibleOrDamaged('damaged-derived-dependency-posting');
   }
   const end = separator + 1 + units * 4;
-  if (key[end] !== ':') throw new Error('Invalid derived dependency posting key length');
+  if (key[end] !== ':') throw new IncompatibleOrDamaged('damaged-derived-dependency-posting');
   const hex = key.slice(separator + 1, end);
-  if (/[^0-9a-f]/.test(hex)) throw new Error('Invalid derived dependency posting key data');
+  if (/[^0-9a-f]/.test(hex)) throw new IncompatibleOrDamaged('damaged-derived-dependency-posting');
   return [Buffer.from(hex, 'hex').toString('utf16le'), end + 1];
 }
 
@@ -119,7 +122,7 @@ export function* seekDerivedReadsByLookup(
   const prefix = encodeDerivedFields(boundary, pass, lookupKind, lookupKey);
   for (const { key, empty } of derivedPostingRows(db, schema, DERIVED_LOOKUP_POSTING_KIND, prefix)) {
     const [partition, end] = decodeDerivedField(key, prefix.length);
-    if (end !== key.length) throw new Error('Invalid derived dependency lookup posting');
+    if (end !== key.length) throw new IncompatibleOrDamaged('damaged-derived-dependency-posting');
     yield { boundary, pass, lookupKind, lookupKey, partition, empty: Boolean(empty) };
   }
 }
@@ -132,7 +135,7 @@ export function* seekDerivedReadsByPartition(
   for (const { key, empty } of derivedPostingRows(db, schema, DERIVED_PARTITION_POSTING_KIND, prefix)) {
     const [lookupKind, next] = decodeDerivedField(key, prefix.length);
     const [lookupKey, end] = decodeDerivedField(key, next);
-    if (end !== key.length) throw new Error('Invalid derived dependency partition posting');
+    if (end !== key.length) throw new IncompatibleOrDamaged('damaged-derived-dependency-posting');
     yield { boundary, pass, lookupKind, lookupKey, partition, empty: Boolean(empty) };
   }
 }

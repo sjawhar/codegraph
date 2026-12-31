@@ -4,6 +4,7 @@ import type { MaybeYield } from '../resolution/cooperative-yield';
 import type { ResolutionContext } from '../resolution/types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { requirePatch } from './replay-patch-proof';
+import { requireStable } from './replay-refusals';
 import type { ScopedSynthesisInput } from './scoped-synthesis';
 import type { DerivedRead } from './resolution-dependencies';
 
@@ -80,7 +81,7 @@ export async function planScopedSynthesisMembership(
     // A file over the source size limit reads as null by design; the full pass
     // reads it as no content and takes no member and no read from it.
     if (row && (source !== null || !isStoredOverSourceLimit(row))) {
-      requirePatch(source !== null, 'unreadable-synthesis-input');
+      requireStable(source !== null, 'unreadable-required-input');
       current = evaluate(file, source);
       requirePatch(!current.reads.some(read => read.lookupKind === 'source-order' ||
         read.lookupKind === 'workspace-manifest-inventory' || read.lookupKind === 'project-package-inventory'),

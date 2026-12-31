@@ -14,6 +14,7 @@ import { initializeReplayDerivedReferenceOrder, initializeReplayEdgeOrder,
   REPLAY_DERIVED_REFERENCE_ORDER, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT,
   REPLAY_EDGE_ORDER_WINNERS, sealReplayEdgeOrder } from './replay-logical-order';
 import { PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
+import { requireStable } from './replay-refusals';
 import { writeReferenceHighWaterMark, type ReferenceBundlePatch } from './replay-reference-bundles';
 import { OVERLAY_POST_EXTRACT_NODES } from './replay-storage-names';
 import { publishSynthesisProposalReplacements } from './replay-synthesis-proposals';
@@ -159,7 +160,7 @@ export function dependencyPublication(
     for (const file of next) if (!previous.has(file)) addedSynth.push(file);
   }
   return db => {
-    requirePatch(dependencyReceipt(db, 'main') === 'sealed', 'changed-publication-predecessor');
+    requireStable(dependencyReceipt(db, 'main') === 'sealed', 'predecessor-changed-during-sync');
     if (replacements) db.exec('DELETE FROM main.resolution_dependency_seal');
     if (replacements) db.exec(`CREATE TABLE IF NOT EXISTS main.${DEFERRED_PRODUCERS} (
       raw_id INTEGER PRIMARY KEY, phase TEXT NOT NULL, outcome TEXT NOT NULL
@@ -177,7 +178,8 @@ export function dependencyPublication(
       if (id < 0) rows.run('mask_edge', 'INSERT OR IGNORE INTO main.mask_edge VALUES (?)', -id);
       else {
         rows.run(OVERLAY_EDGE_ORDINAL, `DELETE FROM main.${OVERLAY_EDGE_ORDINAL} WHERE edge_id = ?`, id);
-        requirePatch(rows.run('edges', 'DELETE FROM main.edges WHERE id = ?', id) === 1, 'missing-previous-edge');
+        // The seal this apply proved first guards every edge row this sync read: a miss is a defect.
+        if (rows.run('edges', 'DELETE FROM main.edges WHERE id = ?', id) !== 1) throw new Error('A withdrawn overlay edge is missing from the sealed predecessor');
       }
     }
     const nodeOffset = db.prepare('SELECT coalesce(max(raw_order), 0) AS id FROM main.raw_nodes').get().id as number;
@@ -283,9 +285,10 @@ export function dependencyPublication(
     }
     for (const receipt of derivedOrder) rows.insert(REPLAY_DERIVED_REFERENCE_ORDER, receipt);
     for (const key of replacements?.retiredContributionKeys ?? []) {
-      requirePatch(rows.run(DEPENDENCY_POSTINGS, `DELETE FROM main.${DEPENDENCY_POSTINGS}
-        WHERE kind = ? AND key = ? AND producer = 0`, HIERARCHY_VISIBILITY_KIND, key) === 1,
-      'changed-hierarchy-contribution-predecessor');
+      if (rows.run(DEPENDENCY_POSTINGS, `DELETE FROM main.${DEPENDENCY_POSTINGS}
+        WHERE kind = ? AND key = ? AND producer = 0`, HIERARCHY_VISIBILITY_KIND, key) !== 1) {
+        throw new Error('A retired hierarchy contribution is missing from the sealed predecessor');
+      }
     }
     for (const producer of producers) rows.insert('resolution_reference_producers', producer);
     for (const row of deferred) rows.insert(DEFERRED_PRODUCERS, row);

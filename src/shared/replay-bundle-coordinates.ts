@@ -456,12 +456,12 @@ function* storedPrerequisiteRanges(db: SqliteDatabase, base: BaseReferenceOrder,
   const retainedFileAt = (offset: number) => {
     previous.work.baseFileSeeks++;
     const file = base.fileAt(previous.withdrawn.retainedRawId(offset));
-    requirePatch(file && !previous.files.get(file.path), 'missing-predecessor-retained-reference-run');
+    requireIntact(file && !previous.files.get(file.path), 'damaged-predecessor-reference-order');
     return file;
   };
   const retainedRank = (file: BaseReferenceFile) => {
     const location = ranks.fileLocation(file.path);
-    requirePatch(location, 'missing-predecessor-retained-reference-rank');
+    requireIntact(location, 'damaged-predecessor-reference-order');
     return location.start.prerequisite;
   };
   let overlayAllocation: SqliteStatement | undefined;
@@ -496,13 +496,13 @@ function* storedPrerequisiteRanges(db: SqliteDatabase, base: BaseReferenceOrder,
         FROM prior_overlay.${EXTRACTION_RECEIPT} WHERE path = ?`);
       previous.work.cutAllocationSeeks++;
       const allocation = overlayAllocation.get(run.path);
-      requirePatch(allocation && Number.isSafeInteger(allocation.first) && Number.isSafeInteger(allocation.last) &&
+      requireIntact(allocation && Number.isSafeInteger(allocation.first) && Number.isSafeInteger(allocation.last) &&
         allocation.first > base.totals.raw && allocation.last - allocation.first + 1 === run.raw,
-      'wrong-predecessor-reference-allocation');
+      'damaged-predecessor-reference-order');
       firstRawId = allocation.first;
     } else {
       const original = base.file(run.path);
-      requirePatch(original && original.raw === run.raw, 'wrong-predecessor-moved-reference-allocation');
+      requireIntact(original && original.raw === run.raw, 'damaged-predecessor-reference-order');
       firstRawId = original.firstRawId;
     }
     const start = location.start.prerequisite;
@@ -519,12 +519,12 @@ function* storedPrerequisiteRanges(db: SqliteDatabase, base: BaseReferenceOrder,
       const id = file.firstRawId + after;
       if (!file.overlay) return base.prefix(id).prerequisite - base.prefix(file.firstRawId).prerequisite > local;
       const occurrence = previous.occurrences.get(id);
-      requirePatch(occurrence?.path === file.path && occurrence.rawOffset === after, 'missing-predecessor-cut-occurrence');
+      requireIntact(occurrence?.path === file.path && occurrence.rawOffset === after, 'damaged-predecessor-reference-order');
       // A dependent offset counts the other phase among the preceding slots.
       const count = occurrence.phase === 'prerequisite' ? occurrence.phaseOffset : after - occurrence.phaseOffset;
       return count > local;
     });
-    requirePatch(rawOffset < file.raw, 'missing-predecessor-prerequisite-raw-id');
+    requireIntact(rawOffset < file.raw, 'damaged-predecessor-reference-order');
     return file.firstRawId + rawOffset;
   }
 

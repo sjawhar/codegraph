@@ -6,6 +6,7 @@ import { DEPENDENCY_FILES } from './replay-dependency-schedule';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import type { ReplayWork } from './replay-facts';
 import { type PatchRows, requirePatch } from './replay-patch-storage';
+import { requireIntact } from './replay-refusals';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 
 interface GoSlot {
@@ -48,7 +49,7 @@ export function stageGoReferenceReceipts(db: SqliteDatabase, selected: readonly 
   if (hasPrior) {
     const { count } = db.prepare(`SELECT count(*) AS count FROM prior_overlay.sqlite_schema
       WHERE type = 'table' AND name IN ('overlay_reference_proof', 'overlay_reference_producers', 'overlay_reference_posting')`).get();
-    requirePatch(count === 0 || priorProof, 'unproved-go-receipt-storage');
+    requireIntact(count === 0 || priorProof, 'damaged-overlay-reference-proof');
   }
   return {
     seal() {

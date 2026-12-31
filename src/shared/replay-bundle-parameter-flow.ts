@@ -8,6 +8,7 @@ import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived
 import type { ReplayEdgeOwner } from './replay-edge-arbitration';
 import { REPLAY_EDGE_ORDER_WINNERS } from './replay-logical-order';
 import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
+import { requireIntact } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-references';
 import { DEFERRED_PRODUCERS, prepareResolutionEdgeCandidateLookup } from './resolution-producers';
 import {
@@ -138,10 +139,10 @@ function changedRubyCalls(db: SqliteDatabase, scope: ReplayParameterFlowScope): 
     // Producer rows may have moved into an overlay while their raw input still lives in the base.
     const overlay = oldOverlayOutcome.get(id);
     const before = overlay ?? oldBaseOutcome.get(id);
-    requirePatch(before, 'missing-ruby-predecessor-ordinary-outcome');
+    requireIntact(before, 'damaged-predecessor-reference-outcome');
     const deferred = overlay ? oldOverlayDeferred : oldBaseDeferred;
     const settled = before.outcome === 'deferred' ? deferred?.get(id)?.outcome : before.outcome;
-    requirePatch(settled === 'failed' || settled === 'resolved', 'unsettled-ruby-predecessor-ordinary-outcome');
+    requireIntact(settled === 'failed' || settled === 'resolved', 'damaged-predecessor-reference-outcome');
     if (settled === 'failed') result.push(failedInput(call, 'before'));
     else for (const row of (overlay ? oldOverlayAttempts : oldBaseAttempts).iterate(id) as Iterable<CallAttempt>) markIdentity(row);
   }
@@ -159,7 +160,7 @@ function changedRubyCalls(db: SqliteDatabase, scope: ReplayParameterFlowScope): 
   if (!identities.size) return result;
 
   const seekBase = prepareResolutionEdgeCandidateLookup(db);
-  requirePatch(seekBase, 'missing-ruby-base-ordinary-edge-attempts');
+  requireIntact(seekBase, 'missing-base-dependency-schedule');
   const priorAttempts = db.prepare(`SELECT ${PATCH_EDGE_FIELDS}, raw_id AS rawId
     FROM prior_overlay.resolution_edge_attempts INDEXED BY resolution_attempts_identity WHERE ${identityWhere}`);
   const nextVisible = db.prepare(`SELECT ${PATCH_EDGE_FIELDS} FROM temp.edges WHERE ${identityWhere}

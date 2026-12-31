@@ -2,7 +2,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { Edge } from '../types';
 import type { BundleReferenceRanks } from './replay-bundle-coordinates';
 import { requirePatch } from './replay-patch-storage';
-import { requireIntact } from './replay-refusals';
+import { IncompatibleOrDamaged, requireIntact } from './replay-refusals';
 import {
   DEPENDENCY_POSTINGS, HIERARCHY_LOOKUP_SEPARATOR as separator, HIERARCHY_VISIBILITY_KIND as kind, hierarchyLookupKey,
 } from './resolution-dependencies';
@@ -119,7 +119,7 @@ function decodeContender(key: string): { producer: number; identity: string } {
   const start = key.indexOf(separator) + 3;
   const end = key.indexOf(',', start);
   const producer = Number(key.slice(start, end));
-  requirePatch(end > start && Number.isSafeInteger(producer) && producer > 0, 'invalid-hierarchy-contender-owner');
+  requireIntact(end > start && Number.isSafeInteger(producer) && producer > 0, 'damaged-hierarchy-visibility-receipt');
   return { producer, identity: `[${key.slice(end + 1)}` };
 }
 
@@ -153,7 +153,8 @@ export function planHierarchyVisibility(db: SqliteDatabase, inputs: VisibilityIn
     const cached = previousBatches.get(id);
     if (cached !== undefined) return cached;
     const batch = predecessor ? predecessor.coordinate(id).coordinate.batch : baseBatch.get(id)?.batch;
-    requirePatch(typeof batch === 'number' && Number.isSafeInteger(batch) && batch >= 0, 'missing-predecessor-hierarchy-batch');
+    // A predecessor's batch is computed from its order; only the base's producer row is read here.
+    requireIntact(typeof batch === 'number' && Number.isSafeInteger(batch) && batch >= 0, 'damaged-base-reference-schedule');
     previousBatches.set(id, batch);
     return batch;
   }
@@ -325,7 +326,7 @@ export function planHierarchyVisibility(db: SqliteDatabase, inputs: VisibilityIn
       const role = postingRole(post.key);
       if (role === 'c' && post.producer === 0) contributions.push({ ...post, ...decodeContender(post.key) });
       else if ((role === 'r' || role === 'd') && post.producer > 0) readers.push(post);
-      else requirePatch(false, 'invalid-hierarchy-visibility-posting');
+      else throw new IncompatibleOrDamaged('damaged-hierarchy-visibility-receipt');
     }
     compare(readerSubset ?? readers, contributions, lookup, selected, afterBatch);
   }
