@@ -384,20 +384,44 @@ function inspect<T>(file: string, run: (db: DatabaseSync) => T): T {
   try { return run(db); } finally { db.close(); }
 }
 
-// The 02:47Z driver's ordered stream: rows in numeric ID order on both sides.
-function orderedRows(db: WitnessDb, namespace: string, table: string, fields: string): Row[] {
-  return db.prepare(`SELECT ${fields} FROM ${namespace}.${table} ORDER BY abs(id), id DESC`).all().map(row => {
-    const payload: Row = { ...row };
-    for (const key of ['metadata', 'candidates']) {
-      if (typeof payload[key] === 'string') payload[key] = JSON.parse(payload[key] as string);
+function payloadRow(row: Row): Row {
+  const payload: Row = { ...row };
+  for (const key of ['metadata', 'candidates']) {
+    if (typeof payload[key] === 'string') payload[key] = JSON.parse(payload[key] as string);
+  }
+  return payload;
+}
+
+// The 02:47Z driver's stream in numeric ID order (storage order). Ruling 136
+// item 6 replaced it as the oracle; the matrix only logs it for edges.
+function storageRows(db: WitnessDb, namespace: string, table: string, fields: string): Row[] {
+  return db.prepare(`SELECT ${fields} FROM ${namespace}.${table} ORDER BY abs(id), id DESC`).all().map(payloadRow);
+}
+
+// Logical order (ruling 136 item 6) with the keys of part a's rows check
+// (`rows.mjs`, compareOrderedPayloads): the order view of a published overlay
+// or the order table of a phase snapshot when the database has one, otherwise
+// the native ID order of a fresh index; ties by ID descending. Every ordinal
+// must be an integer above the one before it.
+function logicalRows(db: WitnessDb, namespace: string, table: 'edges' | 'unresolved_refs', fields: string): Row[] {
+  const view = table === 'edges' ? 'logical_edge_order' : 'logical_reference_order';
+  const ordered = db.prepare(`SELECT 1 AS present FROM ${namespace}.sqlite_schema WHERE name = ?`).get(view);
+  const rows = db.prepare(`SELECT ${ordered ? 'o.ordinal' : 'abs(r.id)'} AS ordinal, ${fields} FROM ${namespace}.${table} r
+    ${ordered ? `LEFT JOIN ${namespace}.${view} o ON o.id = r.id` : ''} ORDER BY ordinal, r.id DESC`).all();
+  let previous = 0;
+  return rows.map(({ ordinal, ...row }) => {
+    if (typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal <= previous) {
+      throw new Error(`invalid or repeated ${table} ordinal ${String(ordinal)} after ${previous} in ${namespace}`);
     }
-    return payload;
+    previous = ordinal;
+    return payloadRow(row);
   });
 }
 
-function compareOrdered(wanted: WitnessDb, observed: WitnessDb, schema: string, table: string, fields: string): number {
-  const expected = orderedRows(wanted, 'main', table, fields);
-  const actual = orderedRows(observed, schema, table, fields);
+function compareOrdered(wanted: WitnessDb, observed: WitnessDb, schema: string, table: string, fields: string,
+  rows: (db: WitnessDb, namespace: string, fields: string) => Row[]): number {
+  const expected = rows(wanted, 'main', fields);
+  const actual = rows(observed, schema, fields);
   const first = expected.findIndex((value, i) => !isDeepStrictEqual(value, actual[i]));
   if (expected.length !== actual.length || first !== -1) {
     throw new Error(`Ordered payload streams differ: ${expected.length}/${actual.length} rows; first index ${first}, `
@@ -450,9 +474,11 @@ class StepChecks {
         () => compareRows(wanted, observed, schema, event, { only: [table], zero: ['unresolved_refs'] }));
     }
     this.record('parity', `${event} ordered-payload/unresolved_refs`, () => compareOrdered(wanted, observed, schema, 'unresolved_refs',
-      'file_path,from_node_id,reference_name,reference_kind,language,line,col,status,json(candidates) AS candidates'));
+      'r.file_path,r.from_node_id,r.reference_name,r.reference_kind,r.language,r.line,r.col,r.status,json(r.candidates) AS candidates',
+      (db, namespace, fields) => logicalRows(db, namespace, 'unresolved_refs', fields)));
     this.diagnostic(`${event} ordered-payload/edges (numeric ID order)`, () => compareOrdered(wanted, observed, schema, 'edges',
-      'source,target,kind,line,col,provenance,json(metadata) AS metadata'));
+      'source,target,kind,line,col,provenance,json(metadata) AS metadata',
+      (db, namespace, fields) => storageRows(db, namespace, 'edges', fields)));
     if (schema === 'temp') {
       this.record('parity', `${event} search-and-object-members`, () => compareSearch(wanted, observed, schema, event));
     } else {

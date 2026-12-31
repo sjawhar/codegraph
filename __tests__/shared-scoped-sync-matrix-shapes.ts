@@ -52,9 +52,25 @@ const body = (actions: string[]) => `def invoke():\n${actions.map(value => `    
 const callBody = (names: string[]) => body(names.map(name => `${name}()`));
 const a = 'alpha_target', b = 'bravo_target', c = 'charlie_target';
 const defs = `${def(a)}\n${def(b)}\n${def(c)}\n`;
-const occurrences = (db: WitnessDb, file: string, kinds: string[], names?: string[]) => db.prepare(`SELECT reference_kind AS kind, reference_name AS name
-  FROM unresolved_refs WHERE file_path = ? ORDER BY abs(id), id DESC`).all(file)
-  .filter(r => kinds.includes(String(r.kind)) && (!names || names.includes(String(r.name)))).map(r => r.name);
+/**
+ * Reference order for a witness: logical order (ruling 136 item 6), with the
+ * keys of part a's rows check. A published overlay has the temp view and a
+ * phase snapshot the table `logical_reference_order`; a fresh index has
+ * neither, and its native ID order is its logical order.
+ */
+export function referenceOrder(db: WitnessDb, alias: string): { join: string; order: string } {
+  const ordered = db.prepare(`SELECT 1 AS present FROM sqlite_temp_schema WHERE name = 'logical_reference_order'
+    UNION ALL SELECT 1 FROM sqlite_schema WHERE name = 'logical_reference_order'`).get();
+  return ordered
+    ? { join: `LEFT JOIN logical_reference_order ${alias}_order ON ${alias}_order.id = ${alias}.id`, order: `${alias}_order.ordinal, ${alias}.id DESC` }
+    : { join: '', order: `abs(${alias}.id), ${alias}.id DESC` };
+}
+const occurrences = (db: WitnessDb, file: string, kinds: string[], names?: string[]) => {
+  const { join, order } = referenceOrder(db, 'r');
+  return db.prepare(`SELECT r.reference_kind AS kind, r.reference_name AS name
+    FROM unresolved_refs r ${join} WHERE r.file_path = ? ORDER BY ${order}`).all(file)
+    .filter(r => kinds.includes(String(r.kind)) && (!names || names.includes(String(r.name)))).map(r => r.name);
+};
 const callOrder = (db: WitnessDb, name: string) => db.prepare(`SELECT t.name FROM edges e JOIN nodes s ON s.id=e.source
   JOIN nodes t ON t.id=e.target WHERE s.name=? AND e.kind='calls' ORDER BY abs(e.id),e.id DESC`).all(name).map(r => r.name);
 const files = (db: WitnessDb, file: string) => db.prepare('SELECT path FROM files WHERE path=?').all(file).map(r => r.path);
@@ -135,8 +151,9 @@ for (let start = 0; start < 4998; start += 200) {
 // Each row names its reference, so a boundary reference that changes places
 // with the include it serves does not read as the same two ranks.
 function batchPosition(db: WitnessDb) {
-  return db.prepare(`SELECT reference_kind AS ref, rank FROM (SELECT file_path,reference_kind,reference_name,
-      row_number() OVER (ORDER BY abs(id),id DESC) AS rank FROM unresolved_refs WHERE reference_kind IN ('imports','extends','implements'))
+  const { join, order } = referenceOrder(db, 'r');
+  return db.prepare(`SELECT reference_kind AS ref, rank FROM (SELECT r.file_path,r.reference_kind,r.reference_name,
+      row_number() OVER (ORDER BY ${order}) AS rank FROM unresolved_refs r ${join} WHERE r.reference_kind IN ('imports','extends','implements'))
     WHERE (file_path=? AND reference_kind='extends' AND reference_name='VisibilityParent')
        OR (file_path=? AND reference_kind='imports' AND reference_name=?) ORDER BY rank`)
     .all(hierarchy, routeReader, routeRef).map(r => ({ ref: r.ref, rank: r.rank, batch: Math.floor((Number(r.rank) - 1) / 5000) }));
