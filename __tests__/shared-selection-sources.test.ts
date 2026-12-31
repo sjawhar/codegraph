@@ -82,6 +82,12 @@ interface CaseOptions {
    * only selectChangedReaders, so this is the sync it can make.
    */
   withholdVisibilityReaders?: boolean;
+  /**
+   * Arm U alone: build P and select over P and a fresh index of T without a keyed sync. For a
+   * base the keyed sync cannot yet select on (its predecessor proof exits first), so the test
+   * reaches parentBaseSelectionSource without that exit. `routes`, `schema` and `published` stay empty.
+   */
+  parentBaseOnly?: boolean;
 }
 
 interface CaseRun {
@@ -93,6 +99,13 @@ interface CaseRun {
   preSeal: Arm;
   /** P's raw references by rowid: `file:line:kind:name`. */
   references: Map<number, string>;
+  /** P's references a framework appended after extraction (resolution_post_extract_refs), by id: `file:line:kind:name`. */
+  appended: Map<number, string>;
+  /**
+   * For each appended reference of P, the IDs of the nodes its file's edges of its kind reach under
+   * its name, in P (`parent`) and in the fresh index of T (`target`): the reference's answer on each side.
+   */
+  appendedTargets: Map<number, { parent: string[]; target: string[] }>;
   /** The named readers, resolved to P's rowids. */
   named: Map<string, number[]>;
   /** P's postings (`kind|key`) of each named reader. */
@@ -313,12 +326,19 @@ function admitNamed(
 }
 
 /** P's raw references by rowid (`file:line:kind:name`), the named readers' rowids and their postings, read from `base`. */
-function readParent(db: SqliteDatabase, readers: readonly NamedReader[]): Pick<CaseRun, 'references' | 'named' | 'postings'> {
+function readParent(
+  db: SqliteDatabase, readers: readonly NamedReader[],
+): Pick<CaseRun, 'references' | 'appended' | 'named' | 'postings'> {
   const references = new Map<number, string>();
   const rows = db.prepare(`SELECT rowid AS producer, file_path, line, reference_kind, reference_name
     FROM base.raw_unresolved_refs ORDER BY rowid`).all() as Array<Record<string, string | number>>;
   for (const row of rows) {
     references.set(Number(row.producer), `${row.file_path}:${row.line}:${row.reference_kind}:${row.reference_name}`);
+  }
+  const appended = new Map<number, string>();
+  for (const row of db.prepare(`SELECT id, file_path, line, reference_kind, reference_name
+    FROM base.resolution_post_extract_refs ORDER BY id`).all() as Array<Record<string, string | number>>) {
+    appended.set(Number(row.id), `${row.file_path}:${row.line}:${row.reference_kind}:${row.reference_name}`);
   }
   const named = new Map<string, number[]>();
   for (const reader of readers) {
@@ -331,7 +351,25 @@ function readParent(db: SqliteDatabase, readers: readonly NamedReader[]): Pick<C
   for (const ids of named.values()) {
     for (const id of ids) postings.set(id, posted.all(id).map(row => String(row.address)));
   }
-  return { references, named, postings };
+  return { references, appended, named, postings };
+}
+
+/** For each appended reference of P, the node IDs its file's edges of its kind reach under its name, in P and in `main`. */
+function readAppendedTargets(db: SqliteDatabase): CaseRun['appendedTargets'] {
+  const targets = (schema: 'base' | 'main') => db.prepare(`SELECT DISTINCT t.id FROM ${schema}.edges e
+    JOIN ${schema}.nodes s ON s.id = e.source JOIN ${schema}.nodes t ON t.id = e.target
+    WHERE s.file_path = ? AND e.kind = ? AND t.name = ? ORDER BY t.id`);
+  const parent = targets('base');
+  const target = targets('main');
+  const result: CaseRun['appendedTargets'] = new Map();
+  for (const row of db.prepare(`SELECT id, file_path, reference_kind, reference_name
+    FROM base.resolution_post_extract_refs ORDER BY id`).all() as Array<Record<string, string | number>>) {
+    const args = [row.file_path, row.reference_kind, row.reference_name] as const;
+    result.set(Number(row.id), {
+      parent: parent.all(...args).map(edge => String(edge.id)), target: target.all(...args).map(edge => String(edge.id)),
+    });
+  }
+  return result;
 }
 
 /** Build P, sync T over it (arm S), then select over P and a fresh index of T (arm U). */
@@ -414,7 +452,8 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       })
       : undefined;
     try {
-      expect(await syncShared(checkout)).toBe(generation);
+      if (options.parentBaseOnly) baseDbPath = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+      else expect(await syncShared(checkout)).toBe(generation);
     } catch (error) {
       // A sync error ends the case before arm U runs (b1's strict mode throws at an edit-shape
       // exit). Name the resolver inputs that no longer replayed and P's postings of the named
@@ -438,10 +477,12 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       overlay.mockRestore();
     }
     if (!baseDbPath) throw new Error('The sync made no overlay replay');
-    const { connection, status } = openSharedIndex(checkout);
-    if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
-    let published: GraphRows;
-    try { published = readRows(connection.getDb()); } finally { connection.close(); }
+    let published: GraphRows = { edges: [], refs: [] };
+    if (!options.parentBaseOnly) {
+      const { connection, status } = openSharedIndex(checkout);
+      if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
+      try { published = readRows(connection.getDb()); } finally { connection.close(); }
+    }
 
     // Arm U: a fresh index of T with P attached as `base`, as T3's base update holds them.
     const basePath = baseDbPath;
@@ -489,8 +530,11 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     try {
       attachImmutableBase(db, basePath);
       const parentBase = parentBaseArm(db);
-      const { references, named, postings } = readParent(db, spec.readers);
-      return { routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db), withheld };
+      const { references, appended, named, postings } = readParent(db, spec.readers);
+      return {
+        routes, schema, parentBase, preSeal, references, appended, appendedTargets: readAppendedTargets(db), named, postings,
+        failedInputs, published, fresh: readRows(db), withheld,
+      };
     } finally { db.close(); }
   } finally {
     scorer.mockRestore();
@@ -553,6 +597,48 @@ describe.runIf(process.platform === 'linux')('both selection sources select the 
       expectNamedReaders(run);
     }, 180_000);
   }
+});
+
+// Ruling 190 item 6 and repair plan section 6: T3's base update selects through the parent base
+// source alone, so its liveness check must know a reader a framework appends after extraction
+// (base.resolution_post_extract_refs), as well as a raw extraction reference. Arm U alone: the keyed
+// sync on a base with appended references exits at its predecessor proof until b3's framework-suffix
+// port (D5, `B4:` of shared-r9-review-controls.test.ts), and this test reads no keyed sync.
+// Test by T3 (R9 branch infra-6812/r9-b2-post-extract-owner, 8075d3e52).
+describe.runIf(process.platform === 'linux')('the parent base source selects appended readers', () => {
+  test('parent base readers include a reference a framework appended after extraction', async () => {
+    const screen = 'export function Screen() { return null; }\n';
+    const run = await runCase({
+      before: {
+        'package.json': JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^7.0.0' } }),
+        'screen.tsx': screen,
+        // routes.tsx names Screen without importing it: the route's appended reference is its only reader.
+        'routes.tsx': "export const routes = [{ path: '/new', Component: Screen }];\n",
+        'router.tsx': "import { createBrowserRouter } from 'react-router-dom';\nimport { routes } from './routes';\n" +
+          'export const router = createBrowserRouter(routes);\n',
+      },
+      // Screen moves down a line: its node ID changes, so the route's reference must re-resolve.
+      change: { 'screen.tsx': `\n${screen}` },
+      readers: [],
+    }, { parentBaseOnly: true });
+    const appended = [...run.appended].filter(([, reference]) => /^routes\.tsx:\d+:\w+:Screen$/.test(reference));
+    expect(appended, JSON.stringify([...run.appended])).toHaveLength(1);
+    const [id, reference] = appended[0]!;
+    // The reader's answer changes: P and a fresh index of T resolve it to different nodes.
+    const answer = run.appendedTargets.get(id);
+    expect(answer?.parent, `${id} ${reference} in P`).toHaveLength(1);
+    expect(answer?.target, `${id} ${reference} in T`).toHaveLength(1);
+    expect(answer!.target, `${id} ${reference}: answer in T against P`).not.toEqual(answer!.parent);
+    for (const [form, arm] of [['sealed', run.parentBase], ['pre-seal', run.preSeal]] as const) {
+      const result = arm.result;
+      expect(result.route, `${form} route`).toBe('keyed');
+      if (result.route !== 'keyed') continue;
+      expect(result.producers, `${form}: appended ${id} ${reference} not among producers ${JSON.stringify(describeProducers(run, result))}`)
+        .toContain(id);
+      // Selected through the keys its own reads posted, not only through the catch-all scope contact.
+      expect((arm.selectors.get(id) ?? []).filter(address => address !== 'scope|project'), `${form} addresses of ${id}`).not.toEqual([]);
+    }
+  }, 180_000);
 });
 
 // ---- Section 6 kind table: a row per posting kind whose reader's answer can change ----
