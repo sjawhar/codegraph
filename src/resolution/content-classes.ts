@@ -19,10 +19,14 @@
  * range probe; a keyed sync derives the current members from those rows and
  * the files changed since the base, and selection touches
  * ('content-class', id) for each class a changed file is in now.
+ *
+ * The registry imports no module that imports it, directly or not: on such a
+ * cycle, a module that calls contentClass() as it loads (cpp-namespaces.ts)
+ * runs before this file's body whenever this file loads first
+ * (content-class-registry-cycle.test.ts).
  */
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { isDeclarationFile } from './ambient-modules';
-import { isManualMockPath } from './name-matcher';
 import { cppNamespaceAliasesIn, cppNamespaceMacroDefines } from './cpp-namespace-text';
 import type { ResolutionContext } from './types';
 
@@ -82,6 +86,15 @@ export function hasSpringMarker(text: string): boolean {
 
 /** The class of `.java` files whose text {@link hasSpringMarker} accepts. */
 export const SPRING_MARKED_JAVA = 'spring-marked-java';
+
+/**
+ * A Jest or Vitest manual mock: a file under a `__mocks__/` directory. The one
+ * test of the manual-mocks class and of the resolver's mock-free view
+ * (name-matcher.ts exports it too).
+ */
+export function isManualMockPath(filePath: string): boolean {
+  return /(?:^|\/)__mocks__\//.test(filePath.replace(/\\/g, '/').toLowerCase());
+}
 
 /** ReferenceResolver.manualMockNames: the project's Jest or Vitest manual mocks. */
 export const MANUAL_MOCKS_CLASS = 'manual-mocks';
