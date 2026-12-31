@@ -30,6 +30,16 @@ export function oversizeStamp(size: number): string {
 }
 
 /**
+ * Whether the index stores `row` as a file over the limit. Such a file's source
+ * reads as null by design, and a full pass reads it as a file with no content:
+ * a pass must read it the same way, never as damaged input, which a null read
+ * of any other indexed file is.
+ */
+export function isStoredOverSourceLimit(row: { size: number } | null | undefined): boolean {
+  return !!row && row.size > MAX_SOURCE_FILE_SIZE_BYTES;
+}
+
+/**
  * The text whose hash the index stores for a file of `size` bytes: its content
  * within the limit, the size stamp over it. Anything that checks a file on disk
  * against its stored `contentHash` has to hash this, or every unchanged file
