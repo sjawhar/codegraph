@@ -475,10 +475,17 @@ test.runIf(process.platform === 'linux')('proposal receipt pin', async () => {
   expect(outcome(await observeSync(checkout)), 'unchanged sync').toBe('kept');
   await expectFresh(checkout, directory, generation, 'kept overlay');
   write(checkout.root, readerPath, reader('alternate_action'));
+  // The base's proposal receipt has a version this engine does not read: a
+  // receipt-format incompatibility (ruling 136 §5), so the refusal is typed
+  // IncompatibleOrDamaged and the sync rebuilds. Only that class gives the
+  // record route rebuild:<reason>; an edit-shape exit gives edit-shape-fallback
+  // (and throws under strict mode).
+  const record = path.join(directory, 'next-edit-record.json');
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
   const edited = await observeSync(checkout);
-  // Part a pins the reason string only. Part b1 (repair plan 1.1, the
-  // replay-refusals.ts row) retypes this refusal site and tightens this
-  // assertion to the typed class (ruling 136 §5: IncompatibleOrDamaged).
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
   expect(outcome(edited), 'next edit').toBe('fallback unproved-synthesis-proposal-receipt');
+  expect(JSON.parse(fs.readFileSync(record, 'utf8')), 'next edit record').toMatchObject({
+    route: 'rebuild:unproved-synthesis-proposal-receipt', reason: 'unproved-synthesis-proposal-receipt' });
   await expectFresh(checkout, directory, generation, 'rebuilt overlay');
 }, 120_000);
