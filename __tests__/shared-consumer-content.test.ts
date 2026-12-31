@@ -61,7 +61,7 @@ describe.runIf(process.platform === 'linux')('shared overlay content verificatio
     await buildBase(repo);
     const checkout = sharedCheckout(root);
     if (!checkout) throw new Error('Fixture checkout is not configured for shared CodeGraph');
-    initShared(checkout);
+    await initShared(checkout);
     const opened = CodeGraph.openShared(checkout);
     expect(opened.status.state).toBe('ready');
     if (!opened.graph) throw new Error('Fixture overlay did not open');
