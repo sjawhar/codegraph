@@ -72,6 +72,19 @@ export function leaveKeyedRoute(error: unknown): KeyedRouteExit {
 
 const recorded = new WeakSet<Error>();
 
+/**
+ * True when `error` is the refusal `earlier` raised again: the same kind and
+ * reason, from the same site. A rebuild from the base that reaches the check
+ * the keyed route already failed raises a new error for that one exit, which
+ * its sink must not record a second time (B1Lead decision D-a).
+ */
+export function repeatsExit(error: unknown, earlier: unknown): boolean {
+  const exit = classify(error);
+  const before = classify(earlier);
+  return exit !== undefined && before !== undefined && exit.kind === before.kind && exit.reason === before.reason &&
+    throwSite(error) === throwSite(earlier);
+}
+
 /** An exit from the keyed route that no error carries (a route decided by a condition). */
 export function noteEditShapeExit(reason: string): void {
   const site = callerSite();
