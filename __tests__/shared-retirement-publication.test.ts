@@ -1549,6 +1549,113 @@ fs.renameSync = (from, to) => {
     } finally { await initShared(checkout, { force: true }); }
   }, 240_000);
 
+  it('leaves a forced replacement readable when init stops between its rename and the refusal removal', async () => {
+    const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
+    const xdg = fs.mkdtempSync(path.join(temp, 'forced-publication-'));
+    const rules = path.join(xdg, 'git/ignore');
+    fs.mkdirSync(path.dirname(rules));
+    fs.writeFileSync(rules, '# Published policy\n');
+    const policy = { XDG_CONFIG_HOME: xdg, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    const stops = path.join(xdg, 'stops.log');
+    const preload = path.join(xdg, 'stop-forced-publication.cjs');
+    // Each seam ends the writer with SIGKILL, so no exception handler or rollback runs.
+    fs.writeFileSync(preload, `
+const fs = require('node:fs');
+const seam = process.env.FIXTURE_STOP_AT;
+const stop = where => {
+  fs.appendFileSync(${JSON.stringify(stops)}, where + '\\n');
+  process.kill(process.pid, 'SIGKILL');
+};
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  const swap = String(from).endsWith('/overlay.db') && /\\/overlay-[a-f0-9]{64}\\.db$/.test(String(to));
+  if (swap && seam === 'before-rename') stop(seam);
+  const result = rename(from, to);
+  if (swap && seam === 'after-rename') stop(seam);
+  return result;
+};`);
+    const run = (args: string[], seam = '') => spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, '--require', preload, cli, ...args], {
+      cwd: root, encoding: 'utf8', timeout: 180_000,
+      env: { ...process.env, ...policy, CODEGRAPH_TELEMETRY: '0', FIXTURE_STOP_AT: seam },
+    });
+    const state = () => {
+      const result = run(['status', '--json']);
+      expect(result.status, result.stderr).toBe(0);
+      return JSON.parse(result.stdout);
+    };
+    const query = () => run(['query', 'retireTarget', '--json']);
+    const stopAt = (seam: string, args: string[]) => {
+      fs.rmSync(stops, { force: true });
+      const stopped = run(args, seam);
+      expect(stopped.signal, stopped.stderr + stopped.stdout).toBe('SIGKILL');
+      expect(fs.readFileSync(stops, 'utf8'), seam).toBe(`${seam}\n`);
+    };
+    const reason = 'planted refusal before a forced rebuild';
+    const marker = `${overlayPath(checkout)}.refusal`;
+    const initial = path.basename(path.dirname(base));
+    const refuse = (generation: string) => {
+      const head = git(root, ['rev-parse', 'HEAD']).trim();
+      fs.writeFileSync(marker, JSON.stringify({ generation, head, reason }), { mode: 0o600 });
+      expect(query(), 'the planted refusal refuses reads').toMatchObject({ status: 1, stdout: '' });
+      expect(state()).toMatchObject({ state: 'needs-rebase', generation, refusal: reason });
+    };
+    const expectReadable = (generation: string, after: number) => {
+      const read = query();
+      expect(read.status, read.stderr).toBe(0);
+      expect(read.stdout).toContain('"name": "retireTarget"');
+      const current = state();
+      expect(current).toMatchObject({ state: 'ready', generation });
+      expect(current.refusal).toBeUndefined();
+      expect(current.publicationRevision).toBeGreaterThan(after);
+      return current.publicationRevision as number;
+    };
+    try {
+      await publishWithGitPolicy(policy);
+      const published = state();
+      expect(published).toMatchObject({ state: 'ready', generation: initial });
+      expect(published.publicationRevision).toEqual(expect.any(Number));
+
+      refuse(initial);
+      stopAt('before-rename', ['init', '--yes', '--force']);
+      const kept = query();
+      expect(kept, 'before-rename: the refused predecessor became readable').toMatchObject({ status: 1, stdout: '' });
+      expect(kept.stderr).toContain(reason);
+      expect(state()).toMatchObject({ state: 'needs-rebase', generation: initial, refusal: reason });
+
+      // The same generation: the kept refusal must not refuse the forced replacement.
+      stopAt('after-rename', ['init', '--yes', '--force']);
+      const forced = expectReadable(initial, published.publicationRevision);
+
+      // Another generation: the kept refusal must not make the replacement incompatible.
+      git(root, ['checkout', '-qb', 'forced-successor']);
+      git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-q', '--allow-empty', '-m', 'Successor']);
+      const sharedConfig = process.env.CODEGRAPH_SHARED_CONFIG!;
+      const nextConfig = path.join(xdg, 'successor.json');
+      const nextStore = path.join(xdg, 'successor-store');
+      fs.writeFileSync(nextConfig, JSON.stringify({
+        store: nextStore, repositories: [{ repo, defaultBranch: 'forced-successor', sourceClone: root }],
+      }));
+      process.env.CODEGRAPH_SHARED_CONFIG = nextConfig;
+      let successor: string;
+      try { successor = (await buildBase(repo)).generation; }
+      finally { process.env.CODEGRAPH_SHARED_CONFIG = sharedConfig; }
+      expect(successor).not.toBe(initial);
+      const relative = path.join(repo, 'bases', successor);
+      fs.cpSync(path.join(nextStore, relative), path.join(checkout.store, relative), { recursive: true });
+      refuse(initial);
+      stopAt('after-rename', ['init', '--yes', '--force', '--base', successor]);
+      expectReadable(successor, forced);
+
+      const settled = run(['sync']);
+      expect(settled.status, settled.stderr + settled.stdout).toBe(0);
+      expect(state()).toMatchObject({ state: 'ready', generation: successor });
+      expect(fs.existsSync(marker)).toBe(false);
+    } finally {
+      git(root, ['checkout', '-q', 'main']);
+      await initShared(checkout, { force: true, base: initial });
+    }
+  }, 900_000);
+
   it('publishes distinct kinds for the stamp text, real oversize file, and MPEG exclusion', () => {
     expect(Buffer.byteLength(stamp)).toBe(26);
     withDatabase(base, db => {

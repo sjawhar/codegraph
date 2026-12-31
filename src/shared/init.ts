@@ -86,12 +86,14 @@ export async function initShared(checkout: SharedCheckout, options: {
     }
     let previousOwner: string | undefined;
     let previousGeneration: string | null = null;
+    let previousRevision: number | null | undefined;
     if (replacing && owner) {
       try {
         const opened = openLockedSharedIndex(checkout, locked, 'verify', owner);
         const { status, connection } = opened;
         previousOwner = owner;
         previousGeneration = status.generation;
+        if (connection) previousRevision = status.publicationRevision;
         if (connection && !options.force && (!options.base || options.base === status.generation)) {
           return await syncOpened(checkout, locked, owner, opened, options.base !== undefined);
         }
@@ -128,7 +130,7 @@ export async function initShared(checkout: SharedCheckout, options: {
         generation: selected, previousGeneration, explicit: options.base !== undefined,
         prepared,
         owner: nextOwner,
-        previousOwner, previousOwnerRecord, legacyOwner,
+        previousOwner, previousOwnerRecord, previousRevision, legacyOwner,
       });
     } finally {
       rebuild?.();
@@ -230,7 +232,7 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
             }
           }
           publishOverlay(checkout, locked, generation, staged, preparedDb.filename, owner, preparedDb.revision, previousOwner,
-            previousOwnerRecord, previousRefusalMarker, legacyOwner);
+            previousOwnerRecord, previousRefusalMarker, previousRevision, legacyOwner);
         });
       }
       committed = true;
@@ -293,6 +295,7 @@ function publishOverlay(
   checkout: SharedCheckout, locked: LockedOverlay, generation: string, staged: string, stagedDb: string,
   owner: OverlayOwner, revision: number, previousOwner: string | undefined, previousOwnerRecord: string | undefined,
   previousRefusalMarker: string | undefined,
+  previousRevision: number | null | undefined,
   legacyOwner: string | undefined,
 ): void {
   const overlay = locked.filename;
@@ -310,6 +313,12 @@ function publishOverlay(
   if (hadOverlay) fs.copyFileSync(overlay, previousDb, fs.constants.COPYFILE_FICLONE);
   if (previousRefusalMarker !== undefined) atomicWrite(previousMarker, previousRefusalMarker);
   else if (hadMarker) fs.copyFileSync(marker, previousMarker);
+  if (hadMarker && !legacyOwner && previousRevision !== undefined) {
+    // The marker stays until after the rename. Bind it to the predecessor first, so a writer
+    // stopped in between leaves the replacement readable. Rollback restores the copy above.
+    const bound = bindRefusalMarker(fs.readFileSync(marker, 'utf8'), previousRevision);
+    if (bound !== undefined) atomicWrite(marker, bound);
+  }
   for (const suffix of legacyJournals) {
     fs.copyFileSync(overlay + suffix, previousDb + suffix, fs.constants.COPYFILE_FICLONE);
   }
