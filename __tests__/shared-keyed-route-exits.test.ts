@@ -12,7 +12,7 @@ import { createDatabase } from '../src/db/sqlite-adapter';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
-import { DEPENDENCY_POSTINGS, DEPENDENCY_SEAL } from '../src/shared/resolution-dependencies';
+import { DEPENDENCY_POSTINGS } from '../src/shared/resolution-dependencies';
 import { overlayPath } from '../src/shared/store';
 
 const repo = 'github.com/example/keyed-route-exits';
@@ -23,6 +23,8 @@ const reader = 'import changing_provider\n\ndef read_provider():\n    return cha
 const withCall = `${provider}\ndef new_action():\n    return 2\n`;
 const bodyEdit = `${provider}\ndef new_action():\n    return 3\n`;
 const thisFile = '__tests__/shared-keyed-route-exits.test.ts';
+// resolution-dependencies.ts keeps the seal table's name private; the check below proves it exists.
+const DEPENDENCY_SEAL = 'resolution_dependency_seal';
 const directories: string[] = [];
 
 beforeEach(() => {
