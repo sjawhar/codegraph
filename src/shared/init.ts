@@ -136,22 +136,23 @@ function readReplayInputWitnesses(db: SqliteDatabase): InputWitness[] | undefine
 }
 
 /**
- * The reason this sync cannot replay keyed from its predecessor, routed as an
- * exit (D1): a damaged receipt rebuilds, an unreadable one refuses, a changed
+ * The exit that stops this sync from replaying keyed from its predecessor (D1):
+ * a damaged receipt rebuilds from the base, an unreadable one refuses, a changed
  * inherited resolver input is an edit shape (D5 resolver-inputs closes it).
  */
 function keyedReplayFallback(
   root: string, receipt: OverlayInputReceipt, inherited: readonly InputWitness[] | undefined,
-): string | undefined {
+): KeyedRouteExit | undefined {
   if (receipt.refusal || !inherited) {
     // Every publication with a delta writes its witnesses (writePublication).
     const refusal = receipt.refusal ?? new IncompatibleOrDamaged('missing-replay-input-witnesses');
-    if (leaveKeyedRoute(refusal).kind === 'RetryOrRefuse') throw refusal;
-    return refusal.reason;
+    const exit = leaveKeyedRoute(refusal);
+    if (exit.kind === 'RetryOrRefuse') throw refusal;
+    return exit;
   }
   if (inherited.every(witness => replayInput(root, witness))) return undefined;
   noteEditShapeExit('changed-inherited-resolver-input');
-  return 'changed-inherited-resolver-input';
+  return { kind: 'edit-shape', reason: 'changed-inherited-resolver-input' };
 }
 
 function witnessKey({ op, digest }: InputWitness): string {
@@ -258,8 +259,18 @@ async function publishOverlay(
   });
   const priorWitnesses = receipt && (donor ? readReplayInputWitnesses(donor) : []);
   const inherited = priorWitnesses && [...manifest.resolutionInputs, ...priorWitnesses];
-  const fallback = sparsePublicationFallback ?? prior?.rebuild ??
-    (receipt ? keyedReplayFallback(checkout.root, receipt, inherited || undefined) : undefined);
+  const exit = sparsePublicationFallback === undefined && prior?.rebuild === undefined && receipt
+    ? keyedReplayFallback(checkout.root, receipt, inherited || undefined) : undefined;
+  // A predecessor whose receipts refused (on the open, B1Lead decision D-b, or here) is damaged or
+  // older: the sync drops it and rebuilds from the base on the keyed route, as for a prior overlay
+  // the keyed route refuses, and the rebuild reports the refusal (repair plan D2, ruling 136 §5).
+  const refusedReceipt = prior?.rebuild ?? (exit?.kind === 'IncompatibleOrDamaged' ? exit.reason : undefined);
+  if (refusedReceipt !== undefined && rebuildReason === undefined) {
+    return publishOverlay(checkout, overlay, base, prepared, prior && { ...prior, hasDelta: false, rebuild: undefined },
+      undefined, refusedReceipt);
+  }
+  // Exact replay from the base only after an edit-shape exit, or when the rebuild from the base meets a refusal.
+  const fallback = sparsePublicationFallback ?? refusedReceipt ?? exit?.reason;
   // The base-relative delta stays nonempty after publishing an edit. Skip
   // replay only when the prior receipt proves the checkout is already current.
   if (receipt && donor && receipt.discovery?.paths.length === 0 && fallback === undefined &&
