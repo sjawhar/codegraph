@@ -17,9 +17,17 @@
 // '<n>-<project basename>'), with each arm's stdout bytes pinned and stderr and
 // exit status equal. Nothing else is ever explained: no reorder or reparse
 // exemption. Graph rows are always strict and keep their multiplicity.
-// Prints the row accounting as JSON. Exit 0 all rows strict or explained,
-// 1 STANDALONE_DIFF, 2 UNKNOWN (no parser evidence, subjects not distinct,
-// or a project with nothing to read).
+// Prints the row accounting as JSON. Exit 0 all rows strict, explained or not
+// applicable, 1 STANDALONE_DIFF, 2 UNKNOWN (no parser evidence, subjects not
+// distinct, or a dump with no nodes or files rows).
+// Admission: a graph table the dump lists with 0 rows is compared like any
+// other. In native mode a project may hold languages the kernel does not parse
+// (fewer native bundles than bundles; the built-in fixture must be all native),
+// and the arms' bundle and native counts are one compared row, 'parser
+// evidence'. A project with no function or method is read through its other
+// simply named nodes. A project with none of those gets the file reads only and
+// a 'symbol reads' row that is not applicable only when neither arm's dump
+// holds such a node.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -161,7 +169,7 @@ function graphRows(text) {
   return tables;
 }
 
-function capture({ cli, run }, arm, checkout, out, { wasm, reads, expectFiles }) {
+function capture({ cli, run }, arm, checkout, out, { wasm, reads, expectFiles, allNative }) {
   const init = cli(arm.cli, ['init', '--yes', '--local-only'], checkout, { CODEGRAPH_SYNTH_TIMINGS: '1' });
   writeFileSync(join(out, `${arm.name}.init.stdout`), init.stdout);
   writeFileSync(join(out, `${arm.name}.init.stderr`), init.stderr);
@@ -172,12 +180,16 @@ function capture({ cli, run }, arm, checkout, out, { wasm, reads, expectFiles })
   if (bundles === 0 || (expectFiles !== undefined && bundles !== expectFiles)) {
     throw new Unknown(`${arm.name} init stored ${bundles} bundles${expectFiles === undefined ? '' : `, expected ${expectFiles}`}`);
   }
-  if (kernel !== (wasm ? 0 : bundles)) throw new Unknown(`${arm.name} init used ${kernel} native bundles of ${bundles}`);
+  // The kernel leaves languages it does not parse to wasm, so a project may hold
+  // fewer native bundles than bundles; main compares the arms' counts.
+  const native = wasm ? kernel === 0 : kernel <= bundles && (!allNative || kernel === bundles);
+  if (!native) throw new Unknown(`${arm.name} init used ${kernel} native bundles of ${bundles}`);
   const dump = run(process.execPath, [dumpGraph, join(checkout, '.codegraph', 'codegraph.db')], checkout);
   if (dump.status !== 0) throw new Unknown(`${arm.name} graph dump exited ${dump.status}: ${dump.stderr}`);
   writeFileSync(join(out, `${arm.name}.graph`), dump.stdout);
   const graph = graphRows(dump.stdout.toString());
-  for (const table of TABLES) if (!graph[table]?.length) throw new Unknown(`${arm.name} graph has no ${table} rows`);
+  for (const table of TABLES) if (!graph[table]) throw new Unknown(`${arm.name} graph dump has no ${table} section`);
+  for (const table of ['nodes', 'files']) if (!graph[table].length) throw new Unknown(`${arm.name} graph has no ${table} rows`);
   const answers = (typeof reads === 'function' ? reads(graph) : reads).map((args, index) => {
     const result = cli(arm.cli, args, checkout);
     writeFileSync(join(out, `${arm.name}-${index}.stdout`), result.stdout);
@@ -188,16 +200,29 @@ function capture({ cli, run }, arm, checkout, out, { wasm, reads, expectFiles })
   return { bundles, kernel, graph, graphText: dump.stdout, answers };
 }
 
+const SIMPLE_NAME = /^[A-Za-z_$][\w$]*$/;
+
+// The nodes a symbol read can name: functions and methods with a simple name,
+// or, in a project with none, any other simply named node but a file.
+function readableNodes(graph) {
+  const named = graph.nodes.map((line) => JSON.parse(line)).filter((row) => SIMPLE_NAME.test(row.name));
+  const callable = named.filter((row) => ['function', 'method'].includes(row.kind));
+  return callable.length ? callable : named.filter((row) => row.kind !== 'file');
+}
+
 // Picks reads from the baseline's own graph for a project with no fixed reads.
 function projectReads(graph) {
-  const nodes = graph.nodes.map((line) => JSON.parse(line))
-    .filter((row) => ['function', 'method'].includes(row.kind) && /^[A-Za-z_$][\w$]*$/.test(row.name))
-    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  const nodes = readableNodes(graph).sort((a, b) => (a.id < b.id ? -1 : 1));
   const named = [];
   for (const row of nodes) if (!named.some((other) => other.name === row.name)) named.push(row);
   const picked = named.slice(0, 3);
-  if (picked.length === 0) throw new Unknown('the project graph holds no named function or method to read');
   const reads = [['files', '--format', 'flat']];
+  if (picked.length === 0) {
+    // Nothing for a symbol read to name: the file reads only (main's 'symbol reads' row).
+    const [first] = graph.files.map((line) => JSON.parse(line).path).sort();
+    reads.push(['affected', first, '--json']);
+    return reads;
+  }
   for (const row of picked) {
     reads.push(['query', row.name, '--json'], ['node', row.name, '--file', row.file_path],
       ['callers', row.name, '--file', row.file_path], ['callees', row.name, '--file', row.file_path],
@@ -205,6 +230,26 @@ function projectReads(graph) {
   }
   reads.push(['explore', picked.map((row) => row.name).join(' ')], ['affected', picked[0].file_path, '--json']);
   return reads;
+}
+
+// The arms must split their bundles between the kernel and wasm the same way.
+function parserRow(base, candidate) {
+  const [before, after] = [base, candidate].map(({ bundles, kernel }) => ({ bundles, kernel }));
+  const same = before.bundles === after.bundles && before.kernel === after.kernel;
+  return { kind: 'parser', label: 'parser evidence', status: same ? 'strict' : 'unexplained', before, after };
+}
+
+// A project whose baseline graph gives a symbol read nothing to name: the
+// symbol reads are not applicable only if the candidate's graph has nothing either.
+function symbolReadsRow(base, candidate) {
+  const readable = { before: readableNodes(base.graph).length, after: readableNodes(candidate.graph).length };
+  if (readable.before !== 0) return null;
+  const nodes = { before: base.graph.nodes.length, after: candidate.graph.nodes.length };
+  return readable.after === 0
+    ? { kind: 'read', label: 'symbol reads', status: 'not-applicable', nodes, readable,
+      reason: 'neither dump holds a simply named node but a file' }
+    : { kind: 'read', label: 'symbol reads', status: 'unexplained', nodes, readable,
+      reason: `the after dump holds ${readable.after} simply named node(s) the before dump lacks` };
 }
 
 // Counts each distinct row on each arm, so a duplicated or dropped copy of a
@@ -343,7 +388,7 @@ function main(argv) {
   const report = { scratch, wasm: Boolean(values.wasm), updatedAt: values['updated-at'], forkRows: forkRows.map(({ name }) => name), subjects: [] };
   const print = (result) => {
     const rows = report.subjects.flatMap((entry) => entry.rows ?? []);
-    report.totals = ['strict', 'explained', 'unexplained'].reduce((totals, status) =>
+    report.totals = ['strict', 'explained', 'not-applicable', 'unexplained'].reduce((totals, status) =>
       ({ ...totals, [status]: rows.filter((row) => row.status === status).length }), {});
     report.result = result;
     writeFileSync(join(scratch, 'accounting.json'), `${JSON.stringify(report, null, 2)}\n`);
@@ -370,13 +415,15 @@ function main(argv) {
       } else {
         gitFixture(tools.run, checkout, FIXTURE);
       }
-      const captureOptions = { wasm: values.wasm, reads: FIXTURE_READS, expectFiles: entry.project ? undefined : 3 };
+      const captureOptions = { wasm: values.wasm, reads: FIXTURE_READS, expectFiles: entry.project ? undefined : 3, allNative: !entry.project };
       const base = capture(tools, arms[0], checkout, out, entry.project ? { ...captureOptions, reads: projectReads } : captureOptions);
       const reads = base.answers.map(({ args }) => args);
       const candidate = capture(tools, arms[1], checkout, out, { ...captureOptions, reads });
       const result = { name: entry.name, project: entry.project ?? null,
         arms: { before: { bundles: base.bundles, kernel: base.kernel }, after: { bundles: candidate.bundles, kernel: candidate.kernel } },
-        rows: account(base, candidate, { ...options, caseName: entry.name }) };
+        rows: [parserRow(base, candidate), ...account(base, candidate, { ...options, caseName: entry.name })] };
+      const symbolReads = entry.project ? symbolReadsRow(base, candidate) : null;
+      if (symbolReads) result.rows.push(symbolReads);
       if (!entry.project) result.controls = negativeControls(tools, arms, checkout, out, { ...options, ...captureOptions }, base, candidate);
       report.subjects.push(result);
     }

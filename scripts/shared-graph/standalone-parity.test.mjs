@@ -1,0 +1,266 @@
+// Admission guards of standalone-parity.mjs, on real CLIs and small generated
+// projects. Each guard has a clean case, which the tool must compare (exit 0),
+// and a planted one-row difference in the --after arm's index, which the tool
+// must fail with STANDALONE_DIFF and name. One more case pins a rule that did
+// not change: native mode needs every bundle of the built-in fixture native.
+//
+//   STANDALONE_PARITY_BEFORE=<a>/bin/codegraph STANDALONE_PARITY_AFTER=<b>/bin/codegraph \
+//     [STANDALONE_PARITY_UPDATED_AT=raw|project|fork] node --test scripts/shared-graph/standalone-parity.test.mjs
+//
+// Without both CLIs every case is skipped. A skip is not a pass.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const tool = fileURLToPath(new URL('./standalone-parity.mjs', import.meta.url));
+const BEFORE = process.env.STANDALONE_PARITY_BEFORE;
+const AFTER = process.env.STANDALONE_PARITY_AFTER;
+const UPDATED_AT = process.env.STANDALONE_PARITY_UPDATED_AT || 'fork';
+const skip = BEFORE && AFTER ? false
+  : 'set STANDALONE_PARITY_BEFORE and STANDALONE_PARITY_AFTER to two built CLIs (<archive>/bin/codegraph)';
+
+const cells = [];
+const cell = () => {
+  const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'standalone-parity-test-'));
+  cells.push(dir);
+  return dir;
+};
+after(() => {
+  if (process.env.CHECK_TOOLS_KEEP !== '1') for (const dir of cells) rmSync(dir, { recursive: true, force: true });
+});
+
+const PROJECTS = {
+  // A function that calls nothing: the dump lists `== refs (0)`.
+  zeroRefs: { 'src/lonely.ts': 'export function lonely(value: number) {\n  return value + 1;\n}\n' },
+  // Go, which the native kernel does not parse; missingCall stays a ref.
+  go: { 'main.go': 'package main\n\nfunc handler(x int) int {\n\treturn x + 1\n}\n\nfunc main() {\n\thandler(2)\n\tmissingCall()\n}\n' },
+  // TypeScript, which the native kernel parses; missingTarget stays a ref.
+  tsCalls: { 'src/caller.ts': 'export function caller() {\n  return missingTarget();\n}\n' },
+  // No function or method, and a ref from the class body.
+  noFunction: { 'src/big.ts': 'export class Big {\n  value = missingFactory();\n}\nexport enum Color { Red, Green }\n' },
+  // gate__other__aspnet-minimal in small: route nodes only, none with a simple name.
+  routesOnly: {
+    'Big.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"></Project>\n',
+    'Program.cs': [
+      'var builder = WebApplication.CreateBuilder(args);',
+      'var app = builder.Build();',
+      'static string Helper(int x) { return "" + x; }',
+      '',
+      'app.MapGet("/x1", () => Helper(1));',
+      'app.MapGet("/x2", () => Helper(2));',
+      'app.Run();',
+      '',
+    ].join('\n'),
+  },
+};
+
+function project(name, files) {
+  const root = join(cell(), name);
+  for (const [path, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), body);
+  }
+  return root;
+}
+
+// A CLI that runs the real one (--after unless `cli` names another) and, after
+// `init`, changes exactly one row of the new index with `sql` (or exits 70).
+// `env` applies to `init` only. Every other command's stdout, stderr and
+// status pass through unchanged.
+function planted({ cli = AFTER, sql, env = {} }) {
+  const file = join(cell(), 'planted-cli.js');
+  writeFileSync(file, `'use strict';
+const { spawnSync } = require('node:child_process');
+const { join } = require('node:path');
+const plan = ${JSON.stringify({ cli, sql, env })};
+const args = process.argv.slice(2);
+const command = plan.cli.endsWith('.js') ? [process.execPath, [plan.cli, ...args]] : [plan.cli, args];
+const run = spawnSync(...command, { env: { ...process.env, ...(args[0] === 'init' ? plan.env : {}) }, maxBuffer: 1 << 30 });
+if (run.error) throw run.error;
+if (args[0] === 'init' && run.status === 0 && plan.sql) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(join(process.cwd(), '.codegraph', 'codegraph.db'));
+  const { changes } = db.prepare(plan.sql).run();
+  db.close();
+  if (changes !== 1) {
+    process.stderr.write('planted SQL changed ' + changes + ' rows\\n');
+    process.exit(70);
+  }
+}
+process.stdout.write(run.stdout);
+process.stderr.write(run.stderr);
+process.exitCode = run.status ?? 1;
+`);
+  return file;
+}
+
+// Reads a dump-graph.mjs file: each section's header count and its rows.
+function sections(file) {
+  const tables = {};
+  let current = null;
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    const header = /^== (\w+) \((\d+)\)$/.exec(line);
+    if (header) {
+      current = { declared: Number(header[2]), rows: [] };
+      tables[header[1]] = current;
+    } else if (line) {
+      current.rows.push(JSON.parse(line));
+    }
+  }
+  return tables;
+}
+
+// Runs the tool on one project, or on its built-in fixture when `root` is null.
+function parity(t, root, { wasm = false, before: beforeCli = BEFORE, after: afterCli = AFTER } = {}) {
+  const scratch = join(cell(), 'scratch');
+  const args = [tool, '--before', beforeCli, '--after', afterCli, '--updated-at', UPDATED_AT,
+    ...(root ? ['--project', root] : []), '--scratch', scratch, ...(wasm ? ['--wasm'] : [])];
+  const run = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 1 << 28 });
+  let report;
+  try {
+    report = JSON.parse(run.stdout);
+  } catch {
+    assert.fail(`exit ${run.status}, no JSON report: ${run.stderr.slice(0, 2000)}`);
+  }
+  const rows = report.subjects[0]?.rows ?? [];
+  const first = rows.find((row) => row.status === 'unexplained');
+  t.diagnostic(`${root ? basename(root) : 'fixture'}${wasm ? ' --wasm' : ''}: exit ${run.status}, result ${JSON.stringify(report.result)}` +
+    (first ? `, first unexplained ${JSON.stringify(first).slice(0, 600)}` : ''));
+  const out = join(scratch, root ? `0-${basename(resolve(root))}` : 'fixture');
+  const dump = (arm) => {
+    const file = join(out, `${arm}.graph`);
+    assert(existsSync(file), `no ${arm} dump: exit ${run.status}, result ${JSON.stringify(report.result)}`);
+    return sections(file);
+  };
+  return { status: run.status, report, rows, first, dump };
+}
+
+const graphRow = (run, table) => run.rows.find((row) => row.kind === 'graph' && row.label === table);
+
+function compared(run) {
+  assert.equal(run.status, 0, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
+  assert.equal(run.report.result, 'pass');
+  for (const table of ['nodes', 'edges', 'refs', 'files']) {
+    const row = graphRow(run, table);
+    assert.equal(row?.status, 'strict', `graph ${table}: ${JSON.stringify(row)}`);
+    for (const arm of ['before', 'after']) assert.equal(row.rows, run.dump(arm)[table].rows.length, `${arm} ${table}`);
+  }
+  assert.equal(run.rows.filter((row) => row.status === 'unexplained').length, 0);
+}
+
+// The planted row is the first unexplained row, under the tool's difference code.
+function plantedFails(run, label) {
+  assert.equal(run.status, 1, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
+  assert.equal(run.report.result.code, 'STANDALONE_DIFF');
+  assert.equal(run.first?.label, label, JSON.stringify(run.first));
+  return run.first;
+}
+
+const plantedLines = (row, side) => row[side].map(({ line }) => JSON.parse(line));
+
+test('a refs table the dump lists with 0 rows is compared', { skip }, (t) => {
+  const run = parity(t, project('zero-refs', PROJECTS.zeroRefs));
+  for (const arm of ['before', 'after']) assert.deepEqual(run.dump(arm).refs, { declared: 0, rows: [] }, arm);
+  compared(run);
+  assert.equal(graphRow(run, 'refs').rows, 0);
+});
+
+test('a planted ref fails a project whose refs table is empty', { skip }, (t) => {
+  const sql = "INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, file_path, language) " +
+    "SELECT id, 'plantedRef', 'calls', start_line, 0, file_path, language FROM nodes WHERE kind = 'function' AND name = 'lonely'";
+  const run = parity(t, project('zero-refs', PROJECTS.zeroRefs), { after: planted({ sql }) });
+  const row = plantedFails(run, 'refs');
+  assert.deepEqual(row.rows, { before: 0, after: 1 });
+  assert.deepEqual(row.counts, { missing: 0, extra: 1 });
+  assert.equal(plantedLines(row, 'extra')[0].reference_name, 'plantedRef');
+});
+
+test('native mode compares a project in a language the kernel does not parse', { skip }, (t) => {
+  const run = parity(t, project('go-routes', PROJECTS.go));
+  compared(run);
+  // The premise: no bundle of this project is native on either arm.
+  assert.deepEqual(run.report.subjects[0].arms, { before: { bundles: 1, kernel: 0 }, after: { bundles: 1, kernel: 0 } });
+  assert(graphRow(run, 'refs').rows > 0, 'missingCall leaves a ref');
+});
+
+test('a planted node fails a project the kernel does not parse', { skip }, (t) => {
+  const sql = "UPDATE nodes SET name = 'handlerX' WHERE kind = 'function' AND name = 'handler'";
+  const run = parity(t, project('go-routes', PROJECTS.go), { after: planted({ sql }) });
+  const row = plantedFails(run, 'nodes');
+  assert.deepEqual(row.counts, { missing: 1, extra: 1 });
+  assert.equal(plantedLines(row, 'missing')[0].name, 'handler');
+  assert.equal(plantedLines(row, 'extra')[0].name, 'handlerX');
+});
+
+test('native mode fails when the arms parse a different number of bundles natively', { skip }, (t) => {
+  // The --after arm indexes with the kernel off; every other byte of the run is real.
+  const run = parity(t, project('ts-calls', PROJECTS.tsCalls), { after: planted({ env: { CODEGRAPH_KERNEL: '0' } }) });
+  const row = plantedFails(run, 'parser evidence');
+  assert.deepEqual({ before: row.before, after: row.after }, { before: { bundles: 1, kernel: 1 }, after: { bundles: 1, kernel: 0 } });
+});
+
+// Unchanged behavior, pinned: the TypeScript fixture attests that the kernel
+// ran. Both arms index it with the kernel off, so their counts agree.
+test('native mode still requires every bundle of the built-in fixture to be native', { skip }, (t) => {
+  const off = (cli) => planted({ cli, env: { CODEGRAPH_KERNEL: '0' } });
+  const run = parity(t, null, { before: off(BEFORE), after: off(AFTER) });
+  assert.equal(run.status, 2, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
+  assert.equal(typeof run.report.result.unknown, 'string');
+  assert.deepEqual(run.report.subjects, []);
+});
+
+test('a project with no function or method is read through its other named nodes', { skip }, (t) => {
+  const run = parity(t, project('no-function', PROJECTS.noFunction));
+  for (const arm of ['before', 'after']) {
+    assert(!run.dump(arm).nodes.rows.some(({ kind }) => kind === 'function' || kind === 'method'), `${arm} premise`);
+  }
+  compared(run);
+  const queried = run.rows.filter((row) => row.kind === 'read' && /^query \S+ --json$/.test(row.label)).map((row) => row.label.split(' ')[1]);
+  assert(queried.length > 0, 'no symbol was queried');
+  for (const name of queried) assert(['Big', 'value', 'Color', 'Red', 'Green'].includes(name), name);
+  assert(run.rows.some((row) => row.kind === 'read' && row.label.startsWith('node ')), 'no node read');
+});
+
+test('a planted node fails a project with no function or method', { skip }, (t) => {
+  const sql = "UPDATE nodes SET name = 'BigX' WHERE kind = 'class' AND name = 'Big'";
+  const run = parity(t, project('no-function', PROJECTS.noFunction), { after: planted({ sql }) });
+  const row = plantedFails(run, 'nodes');
+  assert.deepEqual(plantedLines(row, 'extra').map(({ name }) => name), ['BigX']);
+});
+
+for (const wasm of [false, true]) {
+  test(`a project with no simply named node compares its graph${wasm ? ' (wasm)' : ''}`, { skip }, (t) => {
+    const run = parity(t, project('routes-only', PROJECTS.routesOnly), { wasm });
+    for (const arm of ['before', 'after']) {
+      const kinds = [...new Set(run.dump(arm).nodes.rows.map(({ kind }) => kind))].sort();
+      assert.deepEqual(kinds, ['file', 'route'], `${arm} premise: only the file and its routes`);
+    }
+    compared(run);
+    const symbols = run.rows.find((row) => row.label === 'symbol reads');
+    assert.equal(symbols?.status, 'not-applicable', JSON.stringify(symbols));
+    const reads = run.rows.filter((row) => row.kind === 'read' && row !== symbols).map((row) => row.label.split(' ')[0]);
+    assert.deepEqual(reads, ['files', 'affected']);
+  });
+}
+
+test('a planted route fails a project with no simply named node', { skip }, (t) => {
+  const sql = "UPDATE nodes SET name = 'GET /x1X' WHERE kind = 'route' AND name = 'GET /x1'";
+  const run = parity(t, project('routes-only', PROJECTS.routesOnly), { wasm: true, after: planted({ sql }) });
+  const row = plantedFails(run, 'nodes');
+  assert.deepEqual(plantedLines(row, 'extra').map(({ name }) => name), ['GET /x1X']);
+});
+
+test('symbol reads are not applicable only when neither arm holds a simply named node', { skip }, (t) => {
+  const sql = 'INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column, ' +
+    "end_column, updated_at) VALUES ('function:Program.cs:plantedName', 'function', 'plantedName', 'plantedName', " +
+    "'Program.cs', 'csharp', 3, 3, 0, 1, 0)";
+  const run = parity(t, project('routes-only', PROJECTS.routesOnly), { wasm: true, after: planted({ sql }) });
+  const row = plantedFails(run, 'nodes');
+  assert.deepEqual(plantedLines(row, 'extra').map(({ name }) => name), ['plantedName']);
+  const symbols = run.rows.find((entry) => entry.label === 'symbol reads');
+  assert.equal(symbols?.status, 'unexplained', JSON.stringify(symbols));
+});
