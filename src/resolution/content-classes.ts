@@ -21,6 +21,7 @@
  * ('content-class', id) for each class a changed file is in now.
  */
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
+import { isManualMockPath } from './name-matcher';
 
 export interface ContentClass {
   readonly id: string;
@@ -79,7 +80,17 @@ export function hasSpringMarker(text: string): boolean {
 /** The class of `.java` files whose text {@link hasSpringMarker} accepts. */
 export const SPRING_MARKED_JAVA = 'spring-marked-java';
 
+/** ReferenceResolver.manualMockNames: the project's Jest or Vitest manual mocks. */
+export const MANUAL_MOCKS_CLASS = 'manual-mocks';
+
 export const CONTENT_CLASSES: readonly ContentClass[] = [
+  {
+    // Every indexed file under a `__mocks__/` directory, whatever its
+    // language, so the empty ending: the path alone decides, and no file is read.
+    id: MANUAL_MOCKS_CLASS,
+    extensions: [''],
+    named: file => isManualMockPath(file),
+  },
   {
     // name-matcher scalaPackageObjects: every `package object X extends Y`, comments included.
     id: 'scala-package-objects',
