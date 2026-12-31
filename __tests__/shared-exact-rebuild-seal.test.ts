@@ -1,0 +1,262 @@
+/**
+ * D2 of the R9 repair plan (INFRA-6812, PR b2; plan 1.3 "the order seed either seals or ends in a
+ * typed class", 4.3; review MEDIUM-3): every exact rebuild a sync publishes is a keyed predecessor,
+ * or the sync ends in a typed class. Each row drives real shared syncs: one edit on the keyed
+ * route, one edit that the sync rebuilds through exact replay (`buildReplayOverlay`), then an edit
+ * that no reader of an existing node sees and an unchanged sync. It reads the route the sync
+ * reports (`dependencyExecution`), the work (replay runs, `resolveOne` calls) and parity of the
+ * published graph with a fresh index of the same tree.
+ *
+ * The exact rebuild is the route a sync takes after an edit-shape exit (replay.ts `replayOverlay`).
+ * Each row takes it by passing `forceExactReplay` to that one sync's `replayOverlay`, so the row
+ * does not depend on which exit a later pull request closes. Helpers are copies of those in
+ * shared-keyed-predecessor.test.ts.
+ */
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, expect, vi } from 'vitest';
+import CodeGraph, { getDatabasePath } from '../src';
+import * as ftsScorer from '../src/db/fts-scorer';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { ReferenceResolver } from '../src/resolution';
+import { buildBase } from '../src/shared/build';
+import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
+import { initShared, syncShared } from '../src/shared/init';
+import * as replay from '../src/shared/replay';
+import { generationDirectory, openSharedIndex } from '../src/shared/store';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+const EXPECTED_RED: ExpectedRedTable = {};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
+
+const repo = 'github.com/example/exact-rebuild-seal';
+const directories: string[] = [];
+const KEYED_RECEIPTS = ['overlay_reference_order_receipt', 'resolution_dependency_schedule_coverage', 'resolution_dependency_seal'];
+
+beforeEach(() => {
+  // The native scorer is built by the bundle tests. Traversal uses real SQLite without FTS ranking.
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+function write(root: string, file: string, source: string): void {
+  fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+  fs.writeFileSync(path.join(root, file), source);
+}
+
+function commit(root: string): void {
+  git(root, ['add', '-A', '.']);
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+}
+
+async function fixture(files: Record<string, string>) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-exact-rebuild-seal-'));
+  directories.push(directory);
+  const root = path.join(directory, 'checkout');
+  const store = path.join(directory, 'store');
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(root);
+  fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+  vi.stubEnv('XDG_CONFIG_HOME', config);
+  vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+  vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+  write(path.join(config, 'codegraph'), 'shared.json', JSON.stringify({
+    store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+  }));
+  git(root, ['init', '-q', '--initial-branch=main']);
+  git(root, ['config', 'core.autocrlf', 'false']);
+  git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
+  for (const [file, source] of Object.entries(files)) write(root, file, source);
+  commit(root);
+  const checkout = sharedCheckout(root);
+  if (!checkout) throw new Error('Shared fixture was not configured');
+  const { generation } = await buildBase(repo);
+  expect(await initShared(checkout)).toBe(generation);
+  return { checkout, generation, directory };
+}
+
+interface DependencyExecution { route: 'keyed' | 'fallback'; reason?: string }
+
+/** One sync: every replay it runs, every exact resolver attempt, and its outcome. `exact` takes the exact rebuild. */
+async function observeSync(checkout: SharedCheckout, exact = false) {
+  const runs: { route: DependencyExecution | null; prior: boolean }[] = [];
+  const replayOverlay = replay.replayOverlay;
+  const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await replayOverlay({ ...options, measureReplayWork: true,
+      ...(exact ? { forceExactReplay: true, sparsePublicationFallback: 'edit-shape-exit' } : {}) });
+    const work: typeof result.replayWork & { dependencyExecution?: DependencyExecution } = result.replayWork;
+    runs.push({ route: work.dependencyExecution ?? null, prior: options.previousOverlayPath !== undefined });
+    return result;
+  });
+  const resolve = vi.spyOn(ReferenceResolver.prototype, 'resolveOne');
+  try {
+    const outcome = await syncShared(checkout).then(
+      generation => ({ kind: 'ready' as const, generation }),
+      (error: unknown) => ({ kind: 'refused' as const, error: String(error instanceof Error ? error.message : error) }),
+    );
+    return { outcome, runs, attempts: resolve.mock.calls.length };
+  } finally { resolve.mockRestore(); observed.mockRestore(); }
+}
+
+function openPublished(checkout: SharedCheckout, generation: string) {
+  const { connection, status } = openSharedIndex(checkout);
+  if (!connection) throw new Error(`The published fixture did not open (${status.state}: ${status.refusal ?? ''})`);
+  expect(status).toMatchObject({ state: 'ready', generation });
+  return connection;
+}
+
+/** The keyed receipts the published overlay holds, and the reason it records for having none. */
+function publishedReceipts(checkout: SharedCheckout, generation: string) {
+  const published = openPublished(checkout, generation);
+  try {
+    const db = published.getDb();
+    return {
+      receipts: db.prepare(`SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name IN (${KEYED_RECEIPTS.map(() => '?').join(', ')})
+        ORDER BY name`).all(...KEYED_RECEIPTS).map(row => row.name as string),
+      recordedReason: db.prepare(`SELECT value FROM main.project_metadata WHERE key = 'overlay_unordered_reason'`).get()?.value ?? null,
+    };
+  } finally { published.close(); }
+}
+
+function graphRows(db: SqliteDatabase) {
+  return Object.fromEntries(Object.entries({
+    files: ['modified_at', 'indexed_at'], nodes: ['rowid', 'updated_at'], edges: ['id'],
+    unresolved_refs: ['id'], object_members: ['id'], synthesis_inputs: [],
+  }).map(([table, omit]) => {
+    const columns = db.prepare(`PRAGMA main.table_info(${table})`).all()
+      .map(({ name }) => name as string).filter(name => !(omit as string[]).includes(name)).join(', ');
+    return [table, db.prepare(`SELECT ${columns} FROM ${table} ORDER BY ${columns}`).all()];
+  }));
+}
+
+/** Parity: the published graph equals a fresh standalone index of a copy of the same working tree. */
+async function expectFreshParity(checkout: SharedCheckout, generation: string, directory: string, label: string) {
+  const published = openPublished(checkout, generation);
+  let actual: ReturnType<typeof graphRows>;
+  try { actual = graphRows(published.getDb()); } finally { published.close(); }
+  const freshRoot = fs.mkdtempSync(path.join(directory, 'fresh-'));
+  fs.rmSync(freshRoot, { recursive: true });
+  git(directory, ['clone', '-q', '--no-hardlinks', checkout.root, freshRoot]);
+  const tracked = (root: string) => fs.readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => path.relative(root, path.join(entry.parentPath, entry.name)))
+    .filter(file => !file.split(path.sep).some(part => part === '.git' || part === '.codegraph'));
+  const current = new Set(tracked(checkout.root));
+  for (const file of tracked(freshRoot)) if (!current.has(file)) fs.rmSync(path.join(freshRoot, file));
+  for (const file of current) {
+    fs.mkdirSync(path.dirname(path.join(freshRoot, file)), { recursive: true });
+    fs.copyFileSync(path.join(checkout.root, file), path.join(freshRoot, file));
+  }
+  const fresh = await CodeGraph.init(freshRoot);
+  try { expect(await fresh.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); }
+  finally { fresh.close(); }
+  const oracle = createDatabase(getDatabasePath(freshRoot), { readOnly: true }).db;
+  try { expect(actual, `${label}: published graph against a fresh index`).toEqual(graphRows(oracle)); }
+  finally { oracle.close(); }
+}
+
+type Edit = readonly [file: string, source: string];
+interface Row { files: Record<string, string>; keyed: Edit; rebuilt: Edit; next: Edit }
+
+const pyGo = {
+  'reader.py': 'import provider\n\ndef read():\n    return provider.action()\n', 'provider.py': 'def action():\n    return 1\n',
+  'go.mod': 'module example.com/p\n\ngo 1.22\n', 'a.go': 'package p\nfunc a() { b() }\nfunc b() {}\n',
+};
+const listeners = "import { EventEmitter } from 'events';\nexport const notifications = new EventEmitter();\n" +
+  "export function onDraftCreated() {}\nexport function onDraftUpdated() {}\n" +
+  "notifications.on('draft-created', onDraftCreated);\nnotifications.on('draft-updated', onDraftUpdated);\n";
+const publish = (body: string) => `import { notifications } from './listeners';\n${body}`;
+const app = (child: string) => `import React from 'react';\nexport function App() { return <Child />; }\nfunction Child() { return ${child}; }\n`;
+const fastapi = (value: number) => 'from fastapi import FastAPI\napp = FastAPI()\n\n@app.get("/")\ndef root():\n' +
+  `    return helper()\n\ndef helper():\n    return ${value}\n`;
+const subjectFiles = {
+  'decoy0.ts': 'export class Decoy0 { draw0(): void {} }\n', 'base0.ts': 'export class Base0 {}\n',
+  'subject0.ts': "import { Base0 } from './base0';\nexport class Subject0 extends Base0 {}\n",
+  'other.ts': 'export function other(): number { return 1; }\n',
+};
+// The conformance pass defers `new Subject0().draw0()`: draw0 is on no supertype of Subject0.
+const deferredReader = "import { Subject0 } from './subject0';\nexport function cold0() { new Subject0().draw0(); }\n";
+const extraTs: Edit = ['extra.ts', 'export function extra(): number { return 1; }\n'];
+const extraPy: Edit = ['extra.py', 'def extra():\n    return 1\n'];
+
+const ROWS: Record<string, Row> = {
+  'python and go': { files: pyGo, keyed: ['provider.py', 'def action():\n    return 2\n'],
+    rebuilt: ['provider.py', 'def action():\n    return 3\n\ndef other():\n    return 4\n'], next: extraPy },
+  'callback synthesis (EventEmitter)': {
+    files: { 'listeners.ts': listeners, 'publish.ts': publish("export function publish() { notifications.emit('draft-created'); }\n") },
+    keyed: ['publish.ts', publish("export function publish() { notifications.emit('draft-updated'); }\n")],
+    rebuilt: ['publish.ts', publish("export function publish() { notifications.emit('draft-updated'); }\n" +
+      "export function again() { notifications.emit('draft-created'); }\n")],
+    next: extraTs },
+  'JSX synthesis (React)': {
+    files: { 'package.json': JSON.stringify({ dependencies: { react: '18.0.0' } }), 'app.tsx': app('null') },
+    keyed: ['app.tsx', app('<span />')], rebuilt: ['app.tsx', app('<div />')], next: extraTs },
+  'framework post-extract (FastAPI)': {
+    files: { 'requirements.txt': 'fastapi\n', 'main.py': fastapi(1) },
+    keyed: ['main.py', fastapi(2)], rebuilt: ['main.py', fastapi(3)], next: extraPy },
+  'deferred producers in the base': {
+    files: { ...subjectFiles, 'reader0.ts': deferredReader },
+    keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
+    rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'], next: extraTs },
+  'a deferred producer added by the edit': {
+    files: subjectFiles,
+    keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
+    rebuilt: ['reader0.ts', deferredReader], next: extraTs },
+};
+
+// Repair plan 4.3 through exact replay: the exact rebuild seals the keyed receipts, the next edit is
+// keyed and the next unchanged sync keeps the overlay (zero replay runs, zero resolveOne calls).
+test.runIf(process.platform === 'linux').each(Object.keys(ROWS))('4.3 exact rebuild seals keyed receipts: %s', async name => {
+  const row = ROWS[name]!;
+  const { checkout, generation, directory } = await fixture(row.files);
+  write(checkout.root, ...row.keyed);
+  const keyed = await observeSync(checkout);
+  write(checkout.root, ...row.rebuilt);
+  const rebuilt = await observeSync(checkout, true);
+  const published = publishedReceipts(checkout, generation);
+  await expectFreshParity(checkout, generation, directory, `${name}: exact rebuild`);
+  write(checkout.root, ...row.next);
+  const next = await observeSync(checkout);
+  const unchanged = await observeSync(checkout);
+  const record = { keyed, rebuilt, published, next, unchanged };
+  const evidence = JSON.stringify(record);
+  console.log(`R9_B2_EXACT_SEAL ${JSON.stringify({ name, ...record })}`);
+  // Live-route control: the rebuild ran exact replay with the established overlay as its prior.
+  expect(rebuilt.runs, evidence).toMatchObject([{ prior: true, route: { route: 'fallback', reason: 'edit-shape-exit' } }]);
+  expect(rebuilt.attempts, evidence).toBeGreaterThan(0);
+  expect(published, `the exact rebuild published no keyed receipts: ${evidence}`).toEqual({ receipts: KEYED_RECEIPTS, recordedReason: null });
+  expect(next.runs.map(run => run.route), `the next edit after the exact rebuild is not keyed: ${evidence}`)
+    .toMatchObject([{ route: 'keyed' }]);
+  expect({ runs: unchanged.runs.length, attempts: unchanged.attempts },
+    `the unchanged sync after the exact rebuild did not keep the overlay: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
+  await expectFreshParity(checkout, generation, directory, `${name}: next edit`);
+}, 180_000);
+
+// S-e (repair plan 1.3 D3): a base without the raw reference bundle index has an older format. The
+// keyed route refuses it (`missing-base-reference-bundle-index`); the exact rebuild cannot order
+// bundles on it either, so the sync refuses as an incompatible base and publishes nothing.
+test.runIf(process.platform === 'linux')('S-e: the exact rebuild refuses a base without the raw reference bundle index', async () => {
+  const { checkout, generation } = await fixture(pyGo);
+  write(checkout.root, 'provider.py', 'def action():\n    return 2\n');
+  expect((await observeSync(checkout)).runs.map(run => run.route)).toMatchObject([{ route: 'keyed' }]);
+  const before = publishedReceipts(checkout, generation);
+  const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  const mode = fs.statSync(base).mode & 0o777;
+  fs.chmodSync(base, mode | 0o200);
+  try {
+    const db = createDatabase(base).db;
+    try { db.exec('DROP INDEX raw_unresolved_refs_file'); } finally { db.close(); }
+  } finally { fs.chmodSync(base, mode); }
+  write(checkout.root, 'provider.py', 'def action():\n    return 3\n');
+  const step = await observeSync(checkout);
+  const evidence = JSON.stringify({ step, before, after: step.outcome.kind === 'ready' ? publishedReceipts(checkout, generation) : null });
+  expect(step.outcome, `the sync published on a base without the raw reference bundle index: ${evidence}`)
+    .toMatchObject({ kind: 'refused', error: expect.stringMatching(/missing-base-reference-bundle-index/) });
+}, 120_000);
