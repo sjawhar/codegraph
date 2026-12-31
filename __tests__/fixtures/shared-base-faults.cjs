@@ -11,6 +11,7 @@ const {
   BASE_TEST_REGISTRATION: registration,
   BASE_TEST_IO_REPORT: ioReport, BASE_TEST_IO_UNAVAILABLE: unavailable,
   BASE_TEST_SOURCE_EDIT: sourceEdit,
+  BASE_TEST_STAGE_MARK: stageMark,
   BASE_TEST_WITHDRAWAL: withdrawalJson,
   CODEGRAPH_TRACE_SHARED_PHASES: phases,
 } = process.env;
@@ -20,6 +21,17 @@ if (isMainThread && sourceEdit) {
   fs.mkdtempSync = function (prefix, ...args) {
     if (path.dirname(prefix) === bases && path.basename(prefix) === '.building-') {
       fs.appendFileSync(sourceEdit, 'export const concurrentFixtureEdit = 1;\n');
+    }
+    return mkdtemp.call(this, prefix, ...args);
+  };
+}
+
+if (isMainThread && stageMark) {
+  // A generation-local withdrawal mark that appears after the update opened its parent.
+  const mkdtemp = fs.mkdtempSync;
+  fs.mkdtempSync = function (prefix, ...args) {
+    if (path.dirname(prefix) === bases && path.basename(prefix) === '.building-') {
+      fs.writeFileSync(stageMark, '', { flag: 'wx' });
     }
     return mkdtemp.call(this, prefix, ...args);
   };

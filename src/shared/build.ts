@@ -117,6 +117,19 @@ function requireDefaultBranchOrDetached(source: string, defaultBranch: string): 
   }
 }
 
+// gc collects a generation whose own directory holds a `withdrawn` mark even with no repository
+// tombstone (a restored or standalone store), so an update treats either mark as a withdrawal.
+function parentWithdrawn(repoDir: string, parentId: string): boolean {
+  if (hasWithdrawalTombstone(repoDir, parentId)) return true;
+  try {
+    ownedEntry(path.join(generationDirectory(repoDir, parentId), 'withdrawn'));
+    return true;
+  } catch (error) {
+    if (missing(error)) return false;
+    throw error;
+  }
+}
+
 export function buildBase(repo: string, options: BuildOptions = {}): Promise<BaseManifest> {
   return buildGeneration(repo, options);
 }
@@ -165,7 +178,7 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
     });
     let parent: { manifest: BaseManifest; database: string } | undefined;
     if (parentId !== undefined) {
-      if (hasWithdrawalTombstone(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
+      if (parentWithdrawn(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
       const parentDir = generationDirectory(repoDir, parentId);
       ownedEntry(parentDir, true);
       releaseParent = holdLock(path.join(parentDir, 'lease'), 'shared');
@@ -216,7 +229,7 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
         const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, repo);
         try {
           if (hasWithdrawalTombstone(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
-          if (parentId !== undefined && hasWithdrawalTombstone(repoDir, parentId)) {
+          if (parentId !== undefined && parentWithdrawn(repoDir, parentId)) {
             throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
           }
           fs.renameSync(staged, destination);
