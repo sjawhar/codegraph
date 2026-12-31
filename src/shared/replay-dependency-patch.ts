@@ -181,7 +181,10 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           },
         });
         if (inputError !== undefined) throw inputError;
-        requirePatch(result.success && result.filesErrored === 0 && result.filesIndexed === extractedFiles.length, 'unproved-touched-extraction');
+        // A file over the source limit is stored with no facts and counts as
+        // skipped; the stage still proves each touched file's receipt.
+        requirePatch(result.success && result.filesErrored === 0 &&
+          result.filesIndexed + result.filesSkipped === extractedFiles.length, 'unproved-touched-extraction');
       }
       requirePatch(extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete', 'unsealed-touched-extraction');
       verifiedExtractionPath = extractedPath;
