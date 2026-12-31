@@ -44,6 +44,7 @@
 import * as path from 'path';
 import type { Node } from '../../types';
 import type { FrameworkExtractionResult, FrameworkResolver, ResolutionContext, ResolvedRef, UnresolvedRef } from '../types';
+import { contentClassMembers } from '../content-classes';
 import { resolveImportPath } from '../import-resolver';
 import { stripCommentsForRegex } from '../strip-comments';
 import { escapeRegExp } from '../../utils';
@@ -644,7 +645,8 @@ function angularMounts(context: ResolutionContext, routes: readonly Node[]): Ang
   if (cached && cached.source === source) return cached.mounts;
   const routeFiles = new Set(routes.map((r) => r.filePath));
   const mountsByFile = new Map<string, readonly AngularMount[]>();
-  for (const file of context.getAllFiles()) {
+  // Only a file whose text says loadChildren mounts (ruling 199), in path order as before.
+  for (const file of contentClassMembers(context, 'angular-route-mounts')) {
     const mounts = angularMountsInFile(file, context);
     if (mounts.length) mountsByFile.set(file, mounts);
   }
@@ -854,6 +856,9 @@ const tables = new WeakMap<ResolutionContext, AngularRouteTable>();
  * (ruling 190), so a later navigation that only hit the table sees an edit of
  * a redirect, a mount or a workspace marker. The fills of the mounts, the
  * workspace roots and the constant texts run inside this one and merge into it.
+ * It reads the text of the files that mount or redirect only (the content
+ * classes angular-route-mounts and angular-route-redirects, ruling 199), so an
+ * edit to any other file selects none of its readers.
  */
 const ANGULAR_TABLE_MEMO = 'angular-route-table';
 
@@ -898,7 +903,10 @@ function fillAngularRouteTable(byRoot: Map<string, RouteTable>, all: readonly No
   for (const file of mounts?.mountFiles ?? []) {
     if (!redirectFiles.has(file)) redirectFiles.set(file, mounts!.prefixOf(file));
   }
+  // Only a file whose text says redirectTo can redirect (ruling 199): no other routes file is read.
+  const redirecting = new Set(redirectFiles.size > 0 ? contentClassMembers(context, 'angular-route-redirects') : []);
   for (const [file, prefix] of redirectFiles) {
+    if (!redirecting.has(file)) continue;
     const content = context.readFile(file);
     if (!content || !content.includes('redirectTo')) continue;
     const table = byRoot.get(angularAppRoot(file, context)) ?? (byRoot.size === 1 ? [...byRoot.values()][0]! : undefined);
