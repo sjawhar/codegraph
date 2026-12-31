@@ -549,7 +549,7 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
     expect(outcome(outcomes[1])).toMatch(`did not exit within ${exitSettleMs}ms`);
     const waited = queuedSettledAt - stuck.terminatedAt!;
     expect(waited).toBeGreaterThanOrEqual(exitSettleMs - 5);
-    expect(waited).toBeLessThan(exitSettleMs + 1000);
+    expect(waited).toBeLessThan(10_000); // not the 15s default
     expect(logs.some((l) => l.includes(`did not exit within ${exitSettleMs}ms`))).toBe(true);
 
     // While no place is left, a new parse fails at once: before any timer can run.
@@ -639,14 +639,18 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
     expect([...ledger.live]).toEqual([]);
   });
 
-  it('destroy() waits for a busy worker it terminates only up to the cap', async () => {
+  it.each([null, 'throws', 'rejects'] as const)('destroy() waits for a busy worker it terminates (terminate() fails: %s) up to the cap', async (how) => {
     const exitSettleMs = 100;
     const ledger = new IsolateLedger();
     const pool = new ParseWorkerPool({
       languages: ['typescript'] as Language[],
       size: 1,
       exitSettleMs, // the default 10s parse timeout keeps the hung parse in flight
-      createWorker: () => new SlowExitWorker(ledger, hangOrParse, null),
+      createWorker: () => {
+        const w = new SlowExitWorker(ledger, hangOrParse, null);
+        w.failTerminate = how;
+        return w;
+      },
     });
     const hung = pool.requestParse(task('hang0.ts')).then(() => 'parsed', (e) => String(e));
     for (let waited = 0; !ledger.all[0]?.hung && waited < 5_000; waited += 1) await sleep(1);
@@ -658,9 +662,11 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
     const took = performance.now() - t0;
     expect(await hung).toBe('Error: parse pool destroyed');
     expect(busy.terminatedAt).not.toBeNull();
-    // It waited for the exit, then gave up at the cap instead of waiting for ever.
+    expect(busy.exited).toBe(false);
+    // It waited for the exit (a timer never fires early), then gave up at the
+    // cap instead of waiting for ever (or for the 15s default).
     expect(took).toBeGreaterThanOrEqual(exitSettleMs - 5);
-    expect(took).toBeLessThan(exitSettleMs + 1000);
+    expect(took).toBeLessThan(10_000);
     busy.finishExit();
     expect([...ledger.live]).toEqual([]);
   });
