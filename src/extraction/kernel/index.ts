@@ -125,6 +125,7 @@ import * as path from 'path';
 import type { ExtractionResult, Language } from '../../types';
 import { commonJsRequireRefs } from '../commonjs-requires';
 import { indexParseBudgetMs, parseTimeoutResult, resolveParseTimeoutMs } from '../parse-budget';
+import { traceParserEntry } from '../parse-trace';
 import { EXTRACTORS } from '../languages';
 import { isGrammarLoaded } from '../grammars';
 import {
@@ -1118,6 +1119,7 @@ export function tryKernelExtract(
   const budgetMs = indexParseBudgetMs((pre ?? source).length);
   const mint = macroMethodsMintedByKernel(mintCppMacroMethods, pre, language);
   try {
+    traceParserEntry();
     const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind, mint);
     if (pre !== undefined && storesStandIn(source, pre, language, buffers.arena)) {
       deferSlot = { filePath, source, language, kind, pre };

@@ -64,3 +64,29 @@ export function createParseTraceOnce(filePath: string, trace: string | null): ((
     traceParse(trace, filePath);
   };
 }
+
+let current: (() => void) | null = null;
+
+/**
+ * Run `extract`, one file's extraction, with `onParse` as the callback that
+ * traceParserEntry calls until it returns.
+ */
+export function withParseTrace<T>(onParse: (() => void) | null, extract: () => T): T {
+  const previous = current;
+  current = onParse;
+  try {
+    return extract();
+  } finally {
+    current = previous;
+  }
+}
+
+/**
+ * Called where a parser starts on the text of the file being extracted: a
+ * WebAssembly grammar, the native kernel, or a reader of a markup or form
+ * format. A file whose parser is not available reaches none of them, so the
+ * trace leaves it out.
+ */
+export function traceParserEntry(): void {
+  current?.();
+}

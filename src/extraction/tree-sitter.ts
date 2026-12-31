@@ -16,6 +16,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
+import { traceParserEntry, withParseTrace } from './parse-trace';
 import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
@@ -11322,9 +11323,23 @@ export function extractFromSource(
   // keeps (parse-trace.ts); none otherwise.
   onParse: (() => void) | null = null
 ): ExtractionResult {
+  return withParseTrace(onParse, () => extractSource(filePath, source, language, frameworkNames, onParse));
+}
+
+/** A reader of a markup or form file's whole text, which is no one grammar's: a parser entry (parse-trace.ts). */
+function readText<T>(read: () => T): T {
+  traceParserEntry();
+  return read();
+}
+
+function extractSource(
+  filePath: string,
+  source: string,
+  language: Language | undefined,
+  frameworkNames: string[] | undefined,
+  onParse: (() => void) | null
+): ExtractionResult {
   const detectedLanguage = language || detectLanguage(filePath, source);
-  const fileLevelOnly = isFileLevelOnlyLanguage(detectedLanguage);
-  if (detectedLanguage !== 'unknown' && !fileLevelOnly) onParse?.();
   const fileExtension = path.extname(filePath).toLowerCase();
 
   let result: ExtractionResult;
@@ -11333,34 +11348,34 @@ export function extractFromSource(
   // document, kernel/index.ts), and by the SvelteExtractor otherwise, the
   // reference and the fallback when the kernel defers.
   if (detectedLanguage === 'svelte') {
-    result = tryKernelExtract(filePath, source, 'svelte') ?? new SvelteExtractor(filePath, source).extract();
+    result = tryKernelExtract(filePath, source, 'svelte') ?? readText(() => new SvelteExtractor(filePath, source).extract());
   } else if (detectedLanguage === 'vue') {
     // A Vue component: read whole by the native kernel where it routes, and
     // by the VueExtractor otherwise, the reference and the fallback.
-    result = tryKernelExtract(filePath, source, 'vue') ?? new VueExtractor(filePath, source).extract();
+    result = tryKernelExtract(filePath, source, 'vue') ?? readText(() => new VueExtractor(filePath, source).extract());
   } else if (detectedLanguage === 'astro') {
     // An Astro component: read whole by the native kernel where it routes,
     // and by the AstroExtractor (frontmatter + template delegation) otherwise,
     // the reference and the fallback when the kernel defers.
-    result = tryKernelExtract(filePath, source, 'astro') ?? new AstroExtractor(filePath, source).extract();
+    result = tryKernelExtract(filePath, source, 'astro') ?? readText(() => new AstroExtractor(filePath, source).extract());
   } else if (detectedLanguage === 'liquid') {
     // A Liquid template or a Shopify theme's JSON file: read whole by the
     // native kernel where it routes (a document, kernel/index.ts), and by the
     // LiquidExtractor otherwise, the reference and the fallback when the
     // kernel defers.
-    result = tryKernelExtract(filePath, source, 'liquid') ?? new LiquidExtractor(filePath, source).extract();
+    result = tryKernelExtract(filePath, source, 'liquid') ?? readText(() => new LiquidExtractor(filePath, source).extract());
   } else if (detectedLanguage === 'razor') {
     // ASP.NET Razor (.cshtml) / Blazor (.razor) markup: read whole by the
     // native kernel where it routes (a document, kernel/index.ts), and by the
     // RazorExtractor otherwise, the reference and the fallback when it defers.
-    result = tryKernelExtract(filePath, source, 'razor') ?? new RazorExtractor(filePath, source).extract();
+    result = tryKernelExtract(filePath, source, 'razor') ?? readText(() => new RazorExtractor(filePath, source).extract());
   } else if (detectedLanguage === 'xml') {
     // Custom extractor for MyBatis mapper XML. Non-mapper XML returns just a
     // file node so the watcher tracks it without emitting symbols. Read whole
     // by the native kernel where it routes (a document of kind `mybatis`,
     // kernel/index.ts), and by the MyBatisExtractor otherwise, the reference
     // and the fallback when the kernel defers.
-    result = tryKernelExtract(filePath, source, 'xml') ?? new MyBatisExtractor(filePath, source).extract();
+    result = tryKernelExtract(filePath, source, 'xml') ?? readText(() => new MyBatisExtractor(filePath, source).extract());
   } else if (detectedLanguage === 'cfml' || detectedLanguage === 'cfscript') {
     // Custom extractor for CFML (.cfc/.cfm) — dialect-switches between the
     // tag-based cfml grammar and the bare-script cfscript grammar. Standalone
@@ -11379,7 +11394,7 @@ export function extractFromSource(
       tryKernelExtract(filePath, source, detectedLanguage, 'cfml') ??
       new CfmlExtractor(filePath, source, detectedLanguage,
         (text, language) => extractWithGrammar(filePath, text, language)).extract();
-  } else if (fileLevelOnly) {
+  } else if (isFileLevelOnlyLanguage(detectedLanguage)) {
     // No symbol extraction at this stage — files are tracked at the file-record
     // level only. Framework extractors (Drupal routing yml, Spring `@Value`
     // resolution against application.yml/application.properties) run later and
@@ -11393,7 +11408,7 @@ export function extractFromSource(
     // document of kind `dfm` in a `pascal` file, kernel/index.ts), and by the
     // DfmExtractor otherwise, the reference and the fallback when the kernel
     // defers. It never reaches the Pascal walker.
-    result = tryKernelExtract(filePath, source, 'pascal') ?? new DfmExtractor(filePath, source).extract();
+    result = tryKernelExtract(filePath, source, 'pascal') ?? readText(() => new DfmExtractor(filePath, source).extract());
   } else {
     // An Objective-C++ file's C++ is read with the C++ grammar and the rest
     // with the Objective-C one (objcpp-extractor.ts); null when it has no C++
