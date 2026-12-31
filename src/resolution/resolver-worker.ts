@@ -25,12 +25,18 @@ import { SYNTH_PASSES } from './callback-synthesizer';
 import { createYielder } from './cooperative-yield';
 import { collectBeforeExit } from '../worker-teardown';
 import type { ProjectScans } from './project-scans';
+import { drainSyncWork, enterSyncResolve, openSyncRecord } from '../shared/sync-record';
 import type { UnresolvedReference } from '../types';
 
 if (!parentPort) {
   throw new Error('resolver-worker must be run as a worker thread');
 }
 const port = parentPort;
+// Ruling 191a: this thread only resolves, so it counts all of its work and
+// sends the counts with each result; the pool adds them to the main thread's
+// sync record.
+openSyncRecord();
+enterSyncResolve();
 
 let db: SqliteDatabase | null = null;
 let queries: QueryBuilder | null = null;
@@ -92,7 +98,7 @@ port.on('message', (msg: InMessage) => {
         const tRes = Date.now();
         const out = resolver.resolveListForAdmission(msg.refs);
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] worker resolve: ${msg.refs.length} refs in ${Date.now() - tRes}ms`);
-        port.postMessage({ type: 'result', id: msg.id, ...out });
+        port.postMessage({ type: 'result', id: msg.id, ...out, syncWork: drainSyncWork() });
         break;
       }
       case 'synth': {
@@ -110,7 +116,7 @@ port.on('message', (msg: InMessage) => {
           const t0 = Date.now();
           try {
             const edges = await pass.run(q, r.getResolutionContext(), createYielder());
-            port.postMessage({ type: 'synth-result', id: msg.id, edges, ms: Date.now() - t0 });
+            port.postMessage({ type: 'synth-result', id: msg.id, edges, ms: Date.now() - t0, syncWork: drainSyncWork() });
           } catch (err) {
             port.postMessage({
               type: 'error',
