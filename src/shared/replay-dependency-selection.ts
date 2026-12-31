@@ -2,8 +2,9 @@ import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
 import { overlayNodeMasks } from './attachment';
 import {
-  refusedSelectionSource, selectChangedReaders, sealedRawNodesSql, sqlSelectionView,
-  type ExtractionBundle, type LookupAddress, type NodeFacts, type PostingLookup, type SelectionSource, type SqlSelectionSide,
+  hierarchyFeed, refusedSelectionSource, selectChangedReaders, sealedRawNodesSql, sqlSelectionView,
+  type ExtractionBundle, type LookupAddress, type NodeFacts, type PostingLookup, type ProducerId, type SelectionSource,
+  type SqlSelectionSide,
 } from './dependency-selection';
 import { readBaseDependencySchedule } from './replay-base-schedule';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
@@ -231,8 +232,21 @@ function openSchemaSelection(db: SqliteDatabase, {
   const readBase = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
   const readPrior = hasPrior ? db.prepare(`SELECT producer FROM prior_overlay.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`) : undefined;
   const liveBase = new Map<number, boolean>();
+  // The hierarchy feed reads both predecessor schemas; a producer that the prior
+  // overlay re-ran wired the edges of its recorded attempts.
+  const baseHierarchy = hierarchyFeed(db, 'base');
+  const priorHierarchy = hasPrior ? hierarchyFeed(db, 'prior_overlay') : undefined;
+  let priorProducer: SqliteStatement | undefined;
+  const reranInPrior = (producer: ProducerId) => (priorProducer ??=
+    db.prepare('SELECT 1 FROM prior_overlay.resolution_reference_producers WHERE raw_id = ?')).get(producer) !== undefined;
   const postings: PostingLookup = {
     sealed: true,
+    *subtypes(node) {
+      yield* baseHierarchy.subtypes(node);
+      if (priorHierarchy) yield* priorHierarchy.subtypes(node);
+    },
+    wiredSubtypes: producer => priorHierarchy && reranInPrior(producer)
+      ? priorHierarchy.attemptWiring(producer) : baseHierarchy.basalWiring(producer),
     *readers(address) {
       for (const { producer } of readBase.iterate(...address)) {
         rows.base++;

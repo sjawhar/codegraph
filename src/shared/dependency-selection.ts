@@ -9,7 +9,10 @@ import { columns } from './replay-facts';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-row-fields';
 import { BASE_SOURCE_PATHS, decodeSourcePaths, movedSourcePaths } from './replay-source-order';
-import { DEPENDENCY_POSTINGS, dependencyReceipt, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
+import {
+  DEPENDENCY_POSTINGS, dependencyReceipt, HIERARCHY_LOOKUP_SEPARATOR, HIERARCHY_VISIBILITY_KIND, hierarchyLookupKey,
+  INPUT_OPERATION_POSTING_KIND,
+} from './resolution-dependencies';
 
 // Ruling 136 item 2 selects the readers whose answer at a touched lookup
 // changed. One derivation (selectChangedReaders) reads two sources through the
@@ -97,6 +100,14 @@ export interface PostingLookup {
    * selectChangedReaders returns it as the refused route.
    */
   readonly refusal?: IncompatibleOrDamaged;
+  /**
+   * Added: the predecessor's hierarchy feed (section 6 kind table, `extends`, `supertype`,
+   * `supertype-name`, `hierarchy-visibility`): the sources of its `extends` and `implements`
+   * edges into `node`.
+   */
+  subtypes(node: string): Iterable<string>;
+  /** Added: the sources of the `extends` and `implements` edges `producer` wired as a prerequisite in the predecessor. */
+  wiredSubtypes(producer: ProducerId): Iterable<string>;
 }
 
 export interface ChangeSet {
@@ -184,6 +195,9 @@ function deriveChangedReaders(
     add('node-kind', kind!);
     add('language-kind', JSON.stringify([language, kind]));
   };
+  // Types whose supertype answer can change because a replaced bundle holds their
+  // extends or implements reference (the reference may now resolve elsewhere).
+  const hierarchyOwners = new Set<string>();
   let changedOccurrences = 0;
   if (change.sourceOrderChanged) add('source-order', '');
   for (const operation of change.changedInputOperations) add(INPUT_OPERATION_POSTING_KIND, operation);
@@ -228,6 +242,9 @@ function deriveChangedReaders(
       if (next) putNode(next);
     }
     for (const node of nextNodes.values()) putNode(node);
+    for (const ref of [...old.refs, ...current.refs]) {
+      if (HIERARCHY_REFERENCE_KINDS.has(String(ref.reference_kind))) hierarchyOwners.add(String(ref.from_node_id));
+    }
     const count = Math.max(old.refs.length, current.refs.length);
     for (let i = 0; i < count; i++) {
       const previous = old.refs[i];
@@ -263,13 +280,40 @@ function deriveChangedReaders(
   const candidateRows = compare
     ? retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges)
     : 0;
+  // Hierarchy reads (section 6 kind table; the feed of replay-dependency-feed.ts
+  // hierarchyReaders). A type's supertype answer can change when it extends or
+  // implements a changed node, when a replaced bundle holds its extends or implements
+  // reference, or when a selected prerequisite producer wired its edge. Every reader
+  // of that type's hierarchy re-runs: before resolution the target's edges are not known.
+  const hierarchySources = new Set<string>();
+  const addHierarchy = (id: string) => {
+    if (hierarchySources.has(id)) return;
+    hierarchySources.add(id);
+    add('hierarchy', id);
+    for (const kind of ['extends', 'supertype'] as const) {
+      add(kind, id);
+      add(HIERARCHY_VISIBILITY_KIND, hierarchyLookupKey(kind, id) + HIERARCHY_READER);
+    }
+    for (const view of [before, after]) {
+      const node = first(view.candidates({ kind: 'node', key: id }));
+      if (!node) continue;
+      add('supertype-name', node.name);
+      add(HIERARCHY_VISIBILITY_KIND, hierarchyLookupKey('supertype-name', node.name, String(node.language)) + HIERARCHY_READER);
+    }
+  };
+  if (compare) {
+    for (const id of changedNodes) for (const source of postings.subtypes(id)) addHierarchy(source);
+    for (const id of hierarchyOwners) addHierarchy(id);
+  }
   const producers = new Set<ProducerId>();
   let postingRows = 0;
+  // A Map's iterator also visits the contacts a selected prerequisite adds below.
   for (const address of contacts.values()) {
     for (const producer of postings.readers(address)) {
       postingRows++;
-      if (change.withdrawn.has(producer)) continue;
+      if (change.withdrawn.has(producer) || producers.has(producer)) continue;
       producers.add(producer);
+      if (compare) for (const source of postings.wiredSubtypes(producer)) addHierarchy(source);
     }
   }
   return {
@@ -277,6 +321,10 @@ function deriveChangedReaders(
     changedNodes, changedOccurrences, work: { keys: contacts.size, postingRows, candidateRows },
   };
 }
+
+const HIERARCHY_REFERENCE_KINDS: ReadonlySet<string> = new Set(['extends', 'implements']);
+/** The suffix of a live reader's `hierarchy-visibility` posting (resolution-dependencies.ts readHierarchy). */
+const HIERARCHY_READER = `${HIERARCHY_LOOKUP_SEPARATOR}r`;
 
 function first<T>(rows: Iterable<T>): T | undefined {
   const iterator = rows[Symbol.iterator]();
@@ -545,7 +593,7 @@ const UNREAD_VIEW: SelectionView = {
 export function refusedSelectionSource(refusal: IncompatibleOrDamaged, changedPaths: readonly string[] = []): SelectionSource {
   return {
     views: { before: UNREAD_VIEW, after: UNREAD_VIEW },
-    postings: { sealed: false, refusal, readers: () => [] },
+    postings: { sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [] },
     change: { changedPaths, inputPaths: [], changedInputOperations: [], sourceOrderChanged: false,
       postExtractChanges: [], withdrawn: new Set(), nodeFields: [] },
   };
@@ -585,6 +633,32 @@ function sealedPostExtractIds(schema: 'base' | 'main'): string {
  * before that seal, the temp.before_nodes snapshot that captureBaseFacts takes.
  * Every changed path is also an input path, as the keyed sync's discovery lists it.
  */
+/** The hierarchy feed reads of one predecessor schema (replay-dependency-feed.ts hierarchyReaders). */
+export function hierarchyFeed(db: SqliteDatabase, schema: 'base' | 'prior_overlay'): {
+  subtypes(node: string): Iterable<string>;
+  basalWiring(producer: ProducerId): Iterable<string>;
+  attemptWiring(producer: ProducerId): Iterable<string>;
+} {
+  const statements = new Map<string, SqliteStatement>();
+  const sources = (name: string, sql: () => string) => function* (key: string | number): Generator<string> {
+    let statement = statements.get(name);
+    if (!statement) statements.set(name, statement = db.prepare(sql()));
+    for (const { source } of statement.iterate(key) as Iterable<{ source: string }>) yield source;
+  };
+  return {
+    subtypes: sources('subtypes', () => `SELECT source FROM ${schema}.edges INDEXED BY idx_edges_target_kind
+      WHERE target = ? AND kind IN ('extends', 'implements')`),
+    // A base producer's admitted prerequisite edges.
+    basalWiring: sources('basal', () => `SELECT e.source FROM ${schema}.resolution_edge_admission a
+      INDEXED BY resolution_admission_reference CROSS JOIN ${schema}.edges e ON e.id = a.edge_id
+      WHERE a.raw_id = ? AND a.phase = 'prerequisite' AND e.kind IN ('extends', 'implements')`),
+    // An overlay's recorded prerequisite attempts.
+    attemptWiring: sources('attempts', () => `SELECT source FROM ${schema}.resolution_edge_attempts
+      INDEXED BY resolution_attempts_producer
+      WHERE raw_id = ? AND phase = 'prerequisite' AND kind IN ('extends', 'implements')`),
+  };
+}
+
 export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseInput): SelectionSource {
   const changedPaths = [...input.changedPaths];
   if (dependencyReceipt(db, 'base') !== 'sealed') {
@@ -662,6 +736,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
   const posted = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
   const ownerRow = db.prepare('SELECT 1 FROM base.raw_unresolved_refs WHERE rowid = ?');
   const live = new Map<ProducerId, boolean>();
+  const hierarchy = hierarchyFeed(db, 'base');
   const postings: PostingLookup = {
     sealed: true,
     *readers(address) {
@@ -672,6 +747,8 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
         if (alive) yield producer as ProducerId;
       }
     },
+    subtypes: hierarchy.subtypes,
+    wiredSubtypes: hierarchy.basalWiring,
   };
   return {
     views: { before, after },
