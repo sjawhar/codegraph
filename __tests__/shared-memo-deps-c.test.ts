@@ -97,7 +97,9 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
 
   // c-feature-variants.ts Memo.answers/defines/cFiles: a.c fills the answer for
   // v.h's vinit (key: function, caller's directory) and keeps its outcome (its
-  // call is compiled only with USE_X); b.c reads the same answer.
+  // call is compiled only with USE_X); b.c reads the same answer. The fill asks
+  // the files that define USE_X (the c-define family, ruling 203): flags.h is
+  // not one at the parent, so b.c posts ('content-class', 'c-define:USE_X').
   test('C feature variant: a flag defined in a header reaches a later caller', async () => {
     await expectSecondReader({
       before: {
@@ -108,7 +110,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.c': '#include "v.h"\nvoid b(void) { vinit(); }\n',
       },
       change: { 'flags.h': '#define USE_X 1\n' },
-    }, {}, [], C2_CATCH_ALL);
+    }, {}, [['content-class', 'c-define:USE_X']], C2_CATCH_ALL);
   }, 180_000);
 
   // cpp-includers.ts Memo.includers: a.c fills cppIncluders('v.h') and keeps
