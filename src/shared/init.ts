@@ -1017,7 +1017,8 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
       if (connection.isOpen()) connection.close();
     }
   } catch (error) {
-    if (error instanceof SharedIndexError && error.state === 'needs-rebase' && status.refusal !== error.detail) {
+    if (error instanceof SharedIndexError && error.state === 'needs-rebase') {
+      // The pending marker replaced the previous refusal, even when the reason repeats.
       persistRefusal(checkout, locked, owner, generation, error.detail);
     }
     throw error;
