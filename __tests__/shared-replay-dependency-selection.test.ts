@@ -6,8 +6,9 @@ import { ambientDeclarationFileIndex } from '../src/resolution/ambient-modules';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
 import { createInputReader, type InputWitness } from '../src/resolution/input-reader';
 import type { ResolutionContext } from '../src/resolution/types';
+import { selectChangedReaders } from '../src/shared/dependency-selection';
 import {
-  classifyInheritedInputChanges, INPUT_OPERATION_POSTING_KIND, seekChangedReferenceDependencies,
+  classifyInheritedInputChanges, INPUT_OPERATION_POSTING_KIND, schemaSelectionSource, seekChangedReferenceDependencies,
   type LookupAddress, type UnprovedInputOperation,
 } from '../src/shared/replay-dependency-selection';
 import { EXTRACTION_RECEIPT } from '../src/shared/replay-extraction';
@@ -308,4 +309,67 @@ test('preserves a byte-identical move as removal and addition while folded prese
   });
   expect(result?.producers).toEqual([1, 2, 3]);
   expect(result?.changedNodes).toEqual(new Set(['decl']));
+});
+
+// A prior overlay that an older engine published can hold a raw file with no raw
+// extraction receipt (a file stored with a parse warning). Its bundle cannot be
+// read, which is an older receipt format: ruling 136 section 5, a typed refusal.
+function selectOverPriorFile(receipt: boolean) {
+  const { db } = createDatabase(':memory:');
+  try {
+    db.exec(readFileSync(new URL('../src/db/schema.sql', import.meta.url), 'utf8'));
+    new ResolutionDependencyCapture(db).seal();
+    db.exec(`ATTACH ':memory:' AS base; ATTACH ':memory:' AS prior_overlay;`);
+    for (const schema of ['base', 'prior_overlay']) {
+      db.exec(`CREATE TABLE ${schema}.nodes AS SELECT * FROM main.nodes WHERE 0;
+        CREATE INDEX ${schema}.idx_nodes_name ON nodes(name);
+        CREATE TABLE ${schema}.files (path TEXT PRIMARY KEY);
+        CREATE TABLE ${schema}.raw_unresolved_refs AS SELECT * FROM main.unresolved_refs WHERE 0;
+        CREATE TABLE ${schema}.raw_nodes AS SELECT rowid AS raw_order, * FROM main.nodes WHERE 0;
+        CREATE TABLE ${schema}.resolution_dependency_posting AS SELECT * FROM main.resolution_dependency_posting;
+        CREATE INDEX ${schema}.resolution_dependency_by_producer ON resolution_dependency_posting(producer);
+        CREATE TABLE ${schema}.resolution_dependency_seal AS SELECT * FROM main.resolution_dependency_seal;`);
+    }
+    db.exec(`CREATE INDEX base.raw_unresolved_refs_file ON raw_unresolved_refs(file_path, id);
+      CREATE TABLE base.raw_nodes_scope (max_order INTEGER);
+      INSERT INTO base.raw_nodes_scope VALUES (0);
+      CREATE TABLE base.raw_nodes_mask (id TEXT PRIMARY KEY);
+      CREATE TABLE prior_overlay.mask_node (node_id TEXT PRIMARY KEY);
+      CREATE TABLE main.raw_nodes AS SELECT rowid AS raw_order, * FROM main.nodes WHERE 0;
+      CREATE TABLE main.raw_unresolved_refs AS SELECT * FROM main.unresolved_refs WHERE 0;
+      CREATE TEMP VIEW nodes AS SELECT * FROM main.nodes;
+      CREATE TEMP VIEW files AS SELECT path FROM main.files;`);
+    for (const schema of ['main', 'prior_overlay']) {
+      db.exec(`CREATE TABLE ${schema}.raw_files (path TEXT PRIMARY KEY);
+        CREATE TABLE ${schema}.mask_path (path TEXT PRIMARY KEY);
+        CREATE TABLE ${schema}.${EXTRACTION_RECEIPT}
+          (path TEXT PRIMARY KEY, nodes_after INTEGER, nodes_through INTEGER,
+           unresolved_refs_after INTEGER, unresolved_refs_through INTEGER);`);
+    }
+    // The prior overlay stored the file: a raw_files row, with or without its receipt.
+    db.prepare('INSERT INTO prior_overlay.raw_files VALUES (?)').run('stored.ts');
+    if (receipt) db.prepare(`INSERT INTO prior_overlay.${EXTRACTION_RECEIPT} VALUES (?, 0, 0, 0, 0)`).run('stored.ts');
+    const bundles = { changes: [], inserted: [], withdrawn: new Set<number>(), highWaterMark: 0 };
+    const source = schemaSelectionSource(db, { hasPrior: true, paths: ['stored.ts'], bundles });
+    const result = selectChangedReaders(source.views, source.postings, source.change);
+    return {
+      result: result.route === 'refused' ? {
+        route: result.route, kind: result.refusal.name, reason: result.refusal.reason, condition: result.refusal.condition,
+      } : { route: result.route },
+      wrapper: seekChangedReferenceDependencies(db, ['stored.ts'], true, { bundles }) === undefined ? 'no selection' : 'selection',
+    };
+  } finally {
+    db.close();
+  }
+}
+
+test('control: a prior overlay file with its raw extraction receipt is selected on the keyed route', () => {
+  expect(selectOverPriorFile(true)).toEqual({ result: { route: 'keyed' }, wrapper: 'selection' });
+});
+
+test('a prior overlay file with no raw extraction receipt is a typed receipt-format refusal', () => {
+  expect(selectOverPriorFile(false)).toEqual({
+    result: { route: 'refused', kind: 'IncompatibleOrDamaged', reason: 'missing-prior-extraction-receipt', condition: 'receipt-format' },
+    wrapper: 'no selection',
+  });
 });
