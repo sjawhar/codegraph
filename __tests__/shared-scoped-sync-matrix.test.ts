@@ -57,6 +57,13 @@ const PHASES = ['0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-fin
 const STEPS = ['before', 'first', 'second', 'revert-second', 'revert-first'] as const;
 const VERSIONS = [0, 1, 2, 1, 0];
 const STEP_TIMEOUT = 600_000;
+// Files every matrix fixture holds besides its shape's own: the CLI anchor and
+// the object whose members fill the search tables the snapshot checks read.
+const FIXTURE_FILES: Record<string, string> = {
+  '.gitignore': '.codegraph*/\n', 'fixture_anchor.py': 'def fixtureAnchor():\n    return 9\n',
+  'fixture_object.ts': `export const fixtureObject = {\n${Array.from({ length: 12 }, (_, i) => `  fixtureMember${i}: ${i},`).join('\n')}\n};\n`,
+  'overlay_anchor.py': 'def overlayBefore():\n    return 8\n',
+};
 
 type Environment = Record<string, string | undefined>;
 
@@ -274,9 +281,7 @@ async function createFixture(id: string, source: Record<string, string>): Promis
   fs.mkdirSync(store);
   const environment: Environment = { XDG_CONFIG_HOME: config, CODEGRAPH_SHARED_DIR: store, CODEGRAPH_DIR: '.codegraph',
     CODEGRAPH_TRACE_SHARED_PHASES: undefined, CODEGRAPH_SHARED_PHASE_SNAPSHOTS: undefined };
-  writeFiles(root, { '.gitignore': '.codegraph*/\n', 'fixture_anchor.py': 'def fixtureAnchor():\n    return 9\n',
-    'fixture_object.ts': `export const fixtureObject = {\n${Array.from({ length: 12 }, (_, i) => `  fixtureMember${i}: ${i},`).join('\n')}\n};\n`,
-    'overlay_anchor.py': 'def overlayBefore():\n    return 8\n', ...source });
+  writeFiles(root, { ...FIXTURE_FILES, ...source });
   const runGit = (...args: string[]) => git(root, ['-c', 'core.hooksPath=/dev/null', ...args]).trim();
   runGit('init', '-q', '--initial-branch=main');
   runGit('remote', 'add', 'origin', `https://${repo}.git`);
@@ -778,7 +783,8 @@ describe.runIf(process.platform === 'linux')('prerequisite-batch-boundary logica
     const root = path.join(directory, 'checkout');
     const phases = path.join(directory, 'phases');
     fs.mkdirSync(phases);
-    writeFiles(root, { ...shape.initial, ...shape.edits[0] });
+    // The matrix fixture's own files too, so the snapshot's search checks see the populations they see in the matrix.
+    writeFiles(root, { ...FIXTURE_FILES, ...shape.initial, ...shape.edits[0] });
     await withEnv({ XDG_CONFIG_HOME: path.join(directory, 'config'), CODEGRAPH_SHARED_DIR: path.join(directory, 'store'),
       CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_PHASE_SNAPSHOTS: phases, CODEGRAPH_TRACE_SHARED_PHASES: undefined }, async () => {
       const graph = await CodeGraph.init(root);
