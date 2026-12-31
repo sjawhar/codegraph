@@ -279,21 +279,59 @@ const effectiveDependencyInputs = `
     WHERE NOT EXISTS (SELECT 1 FROM main.resolution_post_extract_refs x WHERE x.id = r.id)
       AND NOT EXISTS (SELECT 1 FROM main.resolution_post_extract_removed x WHERE x.id = r.id)`;
 
-const dependencyPostingRows = `(
-  WITH numbered AS (
+const numberedDependencyInputs = `numbered AS (
     SELECT *, row_number() OVER (PARTITION BY file_path ORDER BY id) AS occurrence
     FROM (${effectiveDependencyInputs})
-  )
-  SELECT r.file_path, r.occurrence, r.from_node_id, r.reference_name, r.reference_kind, r.line, r.col,
-    r.language, r.candidates, p.kind, p.key, p.empty
+  )`;
+
+const occurrenceNames = ['file_path', 'occurrence', 'from_node_id', 'reference_name', 'reference_kind', 'line', 'col',
+  'language', 'candidates'];
+const occurrenceColumns = occurrenceNames.map(name => `r.${name}`).join(', ');
+
+const dependencyPostingRows = `(
+  WITH ${numberedDependencyInputs}
+  SELECT ${occurrenceColumns}, p.kind, p.key, p.empty
   FROM main.resolution_dependency_posting p LEFT JOIN numbered r ON r.id = p.producer
   WHERE p.producer > 0
 )`;
 
+// Producer 0 marks a posting that no reference occurrence owns: a derived-pass
+// membership (ruling 138); the hierarchy-visibility format marker '1' and each
+// prerequisite contender, keyed <lookup> U+001F 'c' <JSON [producer, source,
+// target, edge kind, line, column]> (ruling 142); and a resolver input
+// operation read outside any reference (sealBaseUnownedInputOperations). Every
+// other posting names its reference occurrence, as does a hierarchy reader.
 const derivedPostingKinds = "'derived-lookup', 'derived-partition'";
+const hierarchyKind = "'hierarchy-visibility'";
+const producerlessKinds = `${derivedPostingKinds}, ${hierarchyKind}, 'input-operation'`;
+const contenderMember = 'substr(key, instr(key, char(31)) + 2)';
+const isContender = `(kind = ${hierarchyKind} AND instr(key, char(31)) > 0
+  AND substr(key, instr(key, char(31)) + 1, 1) = 'c')`;
+const validContender = `CASE WHEN json_valid(${contenderMember}) THEN json_type(${contenderMember}) = 'array'
+  AND json_array_length(${contenderMember}) = 6 AND json_type(${contenderMember}, '$[0]') = 'integer'
+  AND json_extract(${contenderMember}, '$[0]') > 0 ELSE 0 END`;
+const invalidProducer = `producer < 0
+  OR (producer = 0 AND kind NOT IN (${producerlessKinds}))
+  OR (producer <> 0 AND kind IN (${derivedPostingKinds}))
+  OR (kind = ${hierarchyKind} AND CASE
+    WHEN key = '1' THEN producer <> 0
+    WHEN ${isContender} THEN producer <> 0 OR NOT (${validContender})
+    ELSE producer = 0 END)`;
 
-const derivedPostingRows = `(SELECT kind, key, empty FROM main.resolution_dependency_posting
-  WHERE kind IN (${derivedPostingKinds}))`;
+// A contender's member names its producer. Replace that physical ID with the
+// occurrence it refers to, as for an owned posting.
+const producerlessPostingRows = `(
+  WITH ${numberedDependencyInputs},
+  zero AS (
+    SELECT kind, key, empty, CASE WHEN ${isContender} THEN ${contenderMember} END AS member
+    FROM main.resolution_dependency_posting WHERE producer = 0
+  )
+  SELECT p.kind, p.empty, p.member IS NOT NULL AS bound,
+    CASE WHEN p.member IS NULL THEN p.key ELSE substr(p.key, 1, instr(p.key, char(31))) || 'c' END AS key,
+    CASE WHEN p.member IS NOT NULL THEN json_remove(p.member, '$[0]') END AS contender,
+    ${occurrenceColumns}
+  FROM zero p LEFT JOIN numbered r ON p.member IS NOT NULL AND r.id = json_extract(p.member, '$[0]')
+)`;
 
 export function compareSealedReceipts(expected, actual, manifests, label) {
   const counts = {};
@@ -323,8 +361,7 @@ export function compareSealedReceipts(expected, actual, manifests, label) {
     }
     assert(db.prepare('SELECT 1 FROM main.resolution_dependency_seal WHERE version = 1').get(),
       `UNKNOWN: ${label} has no sealed dependency postings`);
-    sealedReceipts.assert(!db.prepare(`SELECT 1 FROM main.${posting}
-      WHERE producer < 0 OR (producer = 0) <> (kind IN (${derivedPostingKinds})) LIMIT 1`).get(),
+    sealedReceipts.assert(!db.prepare(`SELECT 1 FROM main.${posting} WHERE ${invalidProducer} LIMIT 1`).get(),
       { table: posting, subject: 'producer' }, `${label}: invalid producer for dependency posting kind`);
     sealedReceipts.assert(!db.prepare(`SELECT f.path FROM main.files f LEFT JOIN main.${context} c USING (path)
       WHERE c.signature IS NULL OR c.signature = ''
@@ -333,15 +370,20 @@ export function compareSealedReceipts(expected, actual, manifests, label) {
     mayBeEmpty = !db.prepare(`SELECT 1 FROM (${effectiveDependencyInputs}) WHERE status = 'pending' LIMIT 1`).get() && mayBeEmpty;
   }
   counts[context] = compareTable(expected, actual, 'main', context, ['path', 'signature'], [], label, sealedReceipts);
-  const postings = db => stableRows(db, dependencyPostingRows,
-    ['file_path', 'occurrence', 'from_node_id', 'reference_name', 'reference_kind', 'line', 'col',
-      'language', 'kind', 'key', 'empty', 'candidates'], ['candidates'], { observe(row) {
+  const postings = db => stableRows(db, dependencyPostingRows, [...occurrenceNames, 'kind', 'key', 'empty'],
+    ['candidates'], { observe(row) {
       sealedReceipts.assert(row.file_path !== null, { table: posting, subject: 'occurrence' },
         `${label}: posting has no input occurrence`);
     } });
   counts[posting] = compareRowStreams(postings(expected), postings(actual), posting, label, sealedReceipts, mayBeEmpty);
-  const derived = db => stableRows(db, derivedPostingRows, ['kind', 'key', 'empty'], []);
-  counts[posting] += compareRowStreams(derived(expected), derived(actual), posting, label, sealedReceipts, true);
+  // Every producer-0 posting, whatever its kind, is compared here.
+  const producerless = db => stableRows(db, producerlessPostingRows,
+    ['kind', 'key', 'contender', 'empty', 'bound', ...occurrenceNames], ['candidates'], { observe(row) {
+      sealedReceipts.assert(!row.bound || row.file_path !== null, { table: posting, subject: 'occurrence' },
+        `${label}: hierarchy-visibility contender has no input occurrence`);
+    } });
+  counts[`${posting} (producer 0)`] = compareRowStreams(producerless(expected), producerless(actual), posting, label,
+    sealedReceipts, true);
   return counts;
 }
 
