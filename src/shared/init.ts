@@ -16,6 +16,7 @@ import type { PatchPublication } from './replay-patch';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
+import { noteSyncReach, noteSyncRoute, startSyncRecord } from './sync-record';
 import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
   overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
   SharedIndexError, type BaseManifest } from './store';
@@ -237,6 +238,7 @@ async function publishOverlay(
     verifyReplayWitnesses(checkout.root, inherited);
     reportVerificationWindow('initial-verification', null, 'end');
     endVerification(overlay);
+    noteSyncRoute('unchanged');
     return;
   }
   const local = path.dirname(overlay);
@@ -270,6 +272,7 @@ async function publishOverlay(
         ? mergeReplayWitnesses(inherited, result.witnesses) : result.witnesses;
       replayPaths = result.sourcePaths;
       publication = result.publication;
+      noteSyncReach(result.replayWork.rawReferencesVisited, result.replayWork.rawReferencePopulation);
     }
     reportVerificationWindow('initial-verification', null, 'end');
     const stop = startSharedPhase('publication');
@@ -305,6 +308,7 @@ async function publishOverlay(
           reportVerificationWindow('publication', 'wal', 'start', 'commit');
         }, { immediate: true })();
         reportVerificationWindow('publication', 'wal', 'end', 'commit');
+        noteSyncRoute('keyed');
       } finally { db.close(); }
       return;
     }
@@ -374,6 +378,7 @@ async function publishOverlay(
       publishPrivateOverlay(stagedDb, overlay, publishWal);
     }
     reportVerificationWindow('publication', 'private-swap', 'end', publishStep);
+    if (publication) noteSyncRoute('keyed');
     return;
   } catch (error) {
     publication?.discardSnapshots();
@@ -411,18 +416,22 @@ function publishPrivateOverlay(stagedDb: string, overlay: string, wal: boolean):
 }
 
 export async function syncShared(checkout: SharedCheckout): Promise<string> {
-  const overlay = overlayPath(checkout);
+  // Ruling 191a: one record per invocation, written on success and on failure.
+  const finishRecord = startSyncRecord();
   try {
-    ownedEntry(path.dirname(overlay), true);
-    ownedEntry(overlay);
-  } catch (error) {
-    if (!missing(error)) throw error;
-    const { status, connection } = openSharedIndex(checkout, 'verify');
-    if (!connection) throw readFailure(status);
-    connection.close();
-  }
-  const unlock = holdCheckoutLock(overlay);
-  try { return await syncLocked(checkout, overlay); } finally { unlock(); }
+    const overlay = overlayPath(checkout);
+    try {
+      ownedEntry(path.dirname(overlay), true);
+      ownedEntry(overlay);
+    } catch (error) {
+      if (!missing(error)) throw error;
+      const { status, connection } = openSharedIndex(checkout, 'verify');
+      if (!connection) throw readFailure(status);
+      connection.close();
+    }
+    const unlock = holdCheckoutLock(overlay);
+    try { return await syncLocked(checkout, overlay); } finally { unlock(); }
+  } finally { finishRecord(); }
 }
 
 function holdCheckoutLock(overlay: string): () => void {
@@ -512,6 +521,7 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
   reportVerificationWindow('initial-verification', null, 'end');
   if (storedRefusal) writeRefusal(overlay, null);
   endVerification(overlay);
+  noteSyncRoute('unchanged');
   return generation;
 }
 

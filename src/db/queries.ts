@@ -30,6 +30,7 @@ import { ParameterFlowQueries } from './parameter-flow-queries';
 import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
 import { matchingNodes, NATIVE_NODE_BM25, NODE_SEARCH_ORDER, SHARED_SEARCH_SCHEMAS, SharedNodeSearch, visibleOwner } from '../shared/search';
 import { compareReplayEdgePositions, replayEdgePosition, replayReferenceOrderTie, type ReplayEdgePosition } from '../shared/replay-logical-order';
+import { countWholeScan } from '../shared/sync-record';
 
 // A vocabulary row proposes a name; a mask can remove its last definition.
 const VISIBLE_VOCAB_NAME = "AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import'))";
@@ -1928,6 +1929,7 @@ export class QueryBuilder {
    * Get all nodes in the database
    */
   getAllNodes(): Node[] {
+    countWholeScan('getAllNodes');
     const rows = this.db.prepare('SELECT * FROM nodes').all() as NodeRow[];
     return rows.map(rowToNode);
   }
@@ -4999,6 +5001,7 @@ export class QueryBuilder {
    * Get all tracked files
    */
   getAllFiles(): FileRecord[] {
+    countWholeScan('getAllFiles');
     if (!this.stmts.getAllFiles) {
       this.stmts.getAllFiles = this.db.prepare('SELECT * FROM files ORDER BY path');
     }
@@ -5327,6 +5330,7 @@ export class QueryBuilder {
    * Get all tracked file paths (lightweight — no full FileRecord objects)
    */
   getAllFilePaths(): string[] {
+    countWholeScan('getAllFilePaths');
     if (!this.stmts.getAllFilePaths) {
       this.stmts.getAllFilePaths = this.db.prepare('SELECT path FROM files ORDER BY path');
     }
@@ -5338,6 +5342,7 @@ export class QueryBuilder {
    * Get all distinct node names (lightweight — just name strings for pre-filtering)
    */
   getAllNodeNames(): string[] {
+    countWholeScan('getAllNodeNames');
     if (!this.stmts.getAllNodeNames) {
       this.stmts.getAllNodeNames = this.db.prepare('SELECT DISTINCT name FROM nodes ORDER BY name');
     }
@@ -5441,6 +5446,7 @@ export class QueryBuilder {
    * indexes). Fresh statement per call: the iterator holds an open cursor.
    */
   *iterateNodeNames(): IterableIterator<string> {
+    countWholeScan('iterateNodeNames');
     const stmt = this.db.prepare('SELECT DISTINCT name FROM nodes');
     for (const row of stmt.iterate()) {
       yield (row as { name: string }).name;

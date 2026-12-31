@@ -18,6 +18,7 @@ import type { ProjectScans } from './project-scans';
 import type { ResolvedRef, UnresolvedRef } from './types';
 import { memoryBudgetBytes } from './memory-budget';
 import { terminateOnceStarted, workerStarted } from '../worker-teardown';
+import { addSyncWork, type SyncWorkCounters } from '../shared/sync-record';
 
 /** One synthesis pass's output: its edge list + worker-measured wall clock. */
 export interface SynthPassResult {
@@ -279,11 +280,12 @@ export class ResolverPool {
       ready.catch(() => undefined);
       this.failStarts.push(readyReject);
       const pw: PoolWorker = { worker, ready, started, busy: 0 };
-      worker.on('message', (msg: { type: string; id?: number; message?: string; edges?: Edge[]; ms?: number } & Partial<ChunkResult>) => {
+      worker.on('message', (msg: { type: string; id?: number; message?: string; edges?: Edge[]; ms?: number; syncWork?: SyncWorkCounters } & Partial<ChunkResult>) => {
         if (msg.type === 'ready') {
           readyResolve();
         } else if (msg.type === 'result' && msg.id !== undefined) {
           pw.busy--;
+          addSyncWork(msg.syncWork);
           const waiter = this.waiters.get(msg.id);
           this.waiters.delete(msg.id);
           waiter?.resolve({
@@ -295,6 +297,7 @@ export class ResolverPool {
           });
         } else if (msg.type === 'synth-result' && msg.id !== undefined) {
           pw.busy--;
+          addSyncWork(msg.syncWork);
           const waiter = this.synthWaiters.get(msg.id);
           this.synthWaiters.delete(msg.id);
           waiter?.resolve({ edges: msg.edges ?? [], ms: msg.ms ?? 0 });
