@@ -193,13 +193,6 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'b3',
     reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*src\/util\.h/,
   },
-  // The C++ supertype row: the unselected reader's edge reaches the replaced b.h, so the stage
-  // refuses (replay-dependency-publication.ts:85-90) before the fresh index can see the miss
-  // (b2-iface4-st-red-1). b2's D3 carries that edge. Remove this entry when D3 joins b2 (integration).
-  'kind supertype alone control: visibility plan withheld, selected through no kind, a fresh index rejects the sync': {
-    pr: 'b2',
-    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
-  },
   // The path-exists and input-operation rows: the added helper.ts answers the import's file probe and
   // its resolver input, a base resolver input the keyed patch checks before selection (R2 `:124`
   // baseInputsMatch, B6), so b1's strict mode throws at that exit before arm S selects. Each reason
@@ -871,6 +864,9 @@ const hierarchyClasses = {
  * both arms, and the sync with the visibility plan's readers withheld must still equal a fresh
  * index of T.
  */
+// Java's framework synthesis passes make every Java sync fall back (c3); these cases test selection.
+const JAVA_SYNTHESIS_PASSES = ['rnEventEdgesList', 'rnXPlatEdges', 'springEdges'];
+
 const hierarchyCases: Record<string, SelectionCase> = {
   // The class a re-export names changes; b.ts, which extends it, does not change.
   'extends target through a re-export': {
@@ -899,18 +895,21 @@ const hierarchyCases: Record<string, SelectionCase> = {
 const hierarchyThroughRows: Record<string, KindRow> = {
   extends: { kind: 'extends', ...hierarchyCases['extends target through a re-export']! },
   'hierarchy-visibility': { kind: 'hierarchy-visibility', ...hierarchyCases['extends target through a re-export']! },
-  // A C++ struct's base changes in its header; the member call in a third file walks the struct's
-  // supertypes (cppMethodOf reads getSupertypeNodes). The C++ edge passes are off for the whole
-  // case: with them on, the sync leaves the keyed patch (unproved-synthesis-passes, c3).
+  // A Java class's base changes; the inherited call in a subclass in a third file walks the class's
+  // supertypes. The C++ row this replaces never changed its answer: with the C++ edge passes off
+  // (with them on the sync leaves the keyed patch, c3), its `b.m` call is a failed reference in P
+  // and in T (b2-iface4-probe8-1, b2-iface4-probe10-1), so its control could not fail.
   supertype: {
     kind: 'supertype',
     before: {
-      'a.h': 'struct A { int m() { return 1; } };\n', 'a2.h': 'struct A2 { int m() { return 2; } };\n',
-      'b.h': '#include "a.h"\nstruct B : A {};\n', 'c.cpp': '#include "b.h"\nint use(B& b) { return b.m(); }\n',
+      'p/A.java': 'package p;\n\npublic class A {\n  public int m() { return 1; }\n}\n',
+      'p/A2.java': 'package p;\n\npublic class A2 {\n  public int m() { return 2; }\n}\n',
+      'p/B.java': 'package p;\n\npublic class B extends A {}\n',
+      'p/C.java': 'package p;\n\npublic class C extends B {\n  int f() { return super.m(); }\n}\n',
     },
-    change: { 'b.h': '#include "a2.h"\nstruct B : A2 {};\n' },
-    readers: [{ file: 'c.cpp', kind: 'calls', name: 'b.m' }],
-    disabledPasses: ['cppEdges', 'cppTemplateEdges'],
+    change: { 'p/B.java': 'package p;\n\npublic class B extends A2 {}\n' },
+    readers: [{ file: 'p/C.java', kind: 'calls', name: 'm' }],
+    disabledPasses: JAVA_SYNTHESIS_PASSES,
   },
 };
 
