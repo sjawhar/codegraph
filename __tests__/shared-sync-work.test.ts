@@ -14,6 +14,7 @@ import * as referenceGroups from '../src/shared/replay-reference-groups';
 import * as replay from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
+import { openLockFreeStorageSnapshot } from './shared-storage-snapshot';
 
 const repo = 'github.com/example/sync-work';
 const temporary: string[] = [];
@@ -80,6 +81,15 @@ async function fixture(count: number, layout: 'one file' | 'independent files', 
   } finally { db.close(); }
   expect(await initShared(checkout)).toBe(generation);
   return { checkout, generation, directory, basePath };
+}
+
+// A product reader holds shared-init.lock shared, and a sync in this process
+// refuses while one is open (ruling 204). So each reader closes before the next
+// sync, and the test opens a new one to read what the sync published.
+function readPublished<T>(checkout: SharedCheckout, refusal: string, read: (db: SqliteDatabase) => T): T {
+  const reader = openSharedIndex(checkout, 'verify').connection;
+  if (!reader) throw new Error(refusal);
+  try { return read(reader.getDb()); } finally { reader.close(); }
 }
 
 function inspectOverlay<T>(checkout: SharedCheckout, generation: string, differences: number, inspect: (db: SqliteDatabase) => T): T {
@@ -276,10 +286,11 @@ test.runIf(process.platform === 'linux')('seeks affected failed producers in ord
       ...localCalls.map(name => `  ${name}()`), '}', ''].join('\n'));
     expect(await syncShared(checkout)).toBe(generation);
 
-    const prior = openSharedIndex(checkout, 'verify').connection;
-    if (!prior) throw new Error('The previously published overlay did not open');
-    try {
-      const db = prior.getDb();
+    const callsToProvider = (db: SqliteDatabase) => db.prepare(`SELECT s.name AS source, t.name AS target, e.line
+      FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+      WHERE s.file_path = 'client.go' AND t.file_path = 'provider.go' AND e.kind = 'calls'
+      ORDER BY e.id`).all();
+    const { population, covered } = readPublished(checkout, 'The previously published overlay did not open', db => {
       const population = db.prepare(`SELECT count(*) AS n FROM base.resolution_reference_producers`).get().n;
       const covered = db.prepare(`SELECT sum(population) AS n FROM base.reference_group`).get().n;
       expect(covered).toBeGreaterThanOrEqual(count + 3);
@@ -292,13 +303,16 @@ test.runIf(process.platform === 'linux')('seeks affected failed producers in ord
         WHERE file_path = 'prior.go' AND status = 'failed' ORDER BY id`).all().map(row => row.name)).toEqual(localCalls);
       expect(() => db.prepare('SELECT raw_id FROM main.resolution_reference_producers LIMIT 1').all())
         .toThrow(/no such table: main\.resolution_reference_producers/);
-
-      const callsToProvider = (db: SqliteDatabase) => db.prepare(`SELECT s.name AS source, t.name AS target, e.line
-        FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
-        WHERE s.file_path = 'client.go' AND t.file_path = 'provider.go' AND e.kind = 'calls'
-        ORDER BY e.id`).all();
       expect(callsToProvider(db)).toEqual([]);
+      return { population, covered };
+    });
 
+    // A lock-free storage snapshot, not a product reader: it keeps the state from
+    // before the syncs, to show that they leave it as it was and to seek the
+    // affected producers in that state for comparison with the sync's work.
+    const storageBeforeSync = openLockFreeStorageSnapshot(checkout, generation);
+    try {
+      const db = storageBeforeSync.getDb();
       const observed: replay.OverlayReplay[] = [];
       const run = replay.replayOverlay;
       const observe = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
@@ -383,7 +397,7 @@ test.runIf(process.platform === 'linux')('seeks affected failed producers in ord
         expect.stringMatching(/SEARCH .*INTEGER PRIMARY KEY \(rowid=\?\)/),
       ]);
       results.push({ producers, rawIds, postingsVisited: selected.postingsVisited });
-    } finally { prior.close(); }
+    } finally { storageBeforeSync.close(); }
   }
   expect(results[0]).toEqual(results[1]);
 }, 60_000);
@@ -475,27 +489,30 @@ test.runIf(process.platform === 'linux')('seeks a published local negative call 
     });
     write(checkout.root, 'reader.go', 'package contacts\nfunc reader() { laterProvider() }\n');
     expect(await syncShared(checkout)).toBe(generation);
-    const first = openSharedIndex(checkout, 'verify').connection;
-    if (!first) throw new Error('The first overlay did not open');
+    // Lock-free storage snapshots, not product readers: they keep the state after
+    // the first and second syncs, to show that later syncs leave it as it was and
+    // to seek the producers in that state for comparison with the sync's work.
+    const storageAfterFirst = openLockFreeStorageSnapshot(checkout, generation);
     try {
-      const oldDb = first.getDb();
+      const oldDb = storageAfterFirst.getDb();
       const rawId = (db: SqliteDatabase) => db.prepare(`SELECT id FROM main.raw_unresolved_refs
         WHERE file_path = 'reader.go' AND reference_name = 'laterProvider'`).get().id;
       const initialRawId = rawId(oldDb);
       const background = Array.from({ length: count }, (_, i) => `  unrelatedMissing${i}()`);
       write(checkout.root, 'a-background.go', ['package contacts', 'func background() {', ...background, '}', ''].join('\n'));
       expect(await syncShared(checkout)).toBe(generation);
-      const prior = openSharedIndex(checkout, 'verify').connection;
-      if (!prior) throw new Error('The grown overlay did not open');
-      try {
-        const priorDb = prior.getDb();
+      const grown = readPublished(checkout, 'The grown overlay did not open', priorDb => {
         expect(rawId(priorDb)).not.toBe(initialRawId);
         expect(priorDb.prepare(`SELECT count(*) AS n FROM main.raw_unresolved_refs
           WHERE file_path = 'a-background.go' AND reference_kind = 'calls'`).get().n).toBe(count);
         expect(priorDb.prepare(`SELECT status FROM unresolved_refs
           WHERE file_path = 'reader.go' AND reference_name = 'laterProvider'`).all()).toEqual([{ status: 'failed' }]);
-        await expectFreshRows(checkout, graphRows(priorDb));
-
+        return graphRows(priorDb);
+      });
+      await expectFreshRows(checkout, grown);
+      const storageAfterSecond = openLockFreeStorageSnapshot(checkout, generation);
+      try {
+        const priorDb = storageAfterSecond.getDb();
         write(checkout.root, 'provider.go', 'package contacts\nfunc laterProvider() {}\n');
         const work = await syncWithOverlayWork(checkout, generation);
         expect(goCallTargets(priorDb, 'reader.go')).toEqual([]);
@@ -516,8 +533,8 @@ test.runIf(process.platform === 'linux')('seeks a published local negative call 
         expect(referenceGroups.seekOverlayReferenceProducers(priorDb, [['name', 'neverLookedUp']]))
           .toMatchObject({ producers: [], postingsVisited: 0, fallback: 'incomplete-overlay-proof' });
         visits.push(selected.postingsVisited);
-      } finally { prior.close(); }
-    } finally { first.close(); }
+      } finally { storageAfterSecond.close(); }
+    } finally { storageAfterFirst.close(); }
   }
   expect(visits).toEqual([1, 1]);
 }, 90_000);
@@ -536,16 +553,21 @@ test.runIf(process.platform === 'linux')('seeks the new target dependency of a p
   });
   write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
   expect(await syncShared(checkout)).toBe(generation);
-  const prior = openSharedIndex(checkout, 'verify').connection;
-  if (!prior) throw new Error('The resolved overlay did not open');
-  try {
-    const priorDb = prior.getDb();
+  const { targets, key, resolved } = readPublished(checkout, 'The resolved overlay did not open', priorDb => {
     const targets = goCallTargets(priorDb, 'client.go');
     expect(targets).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
     const key = [['node', targets[0]!.id]] as const;
     expect(referenceGroups.seekAffectedReferenceProducers(priorDb, key).producers).toEqual([]);
-    await expectFreshRows(checkout, graphRows(priorDb));
+    return { targets, key, resolved: graphRows(priorDb) };
+  });
+  await expectFreshRows(checkout, resolved);
 
+  // A lock-free storage snapshot, not a product reader: it keeps the state from
+  // before the sync, to show that the sync leaves it as it was and to seek the
+  // producer in that state for comparison with the sync's work.
+  const storageBeforeSync = openLockFreeStorageSnapshot(checkout, generation);
+  try {
+    const priorDb = storageBeforeSync.getDb();
     write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
     const work = await syncWithOverlayWork(checkout, generation);
     expect(goCallTargets(priorDb, 'client.go')).toEqual(targets);
@@ -566,7 +588,7 @@ test.runIf(process.platform === 'linux')('seeks the new target dependency of a p
       expect(referenceGroups.seekOverlayReferenceProducers(db, key))
         .toMatchObject({ producers: [], postingsVisited: 0, fallback: 'incomplete-overlay-proof' });
     });
-  } finally { prior.close(); }
+  } finally { storageBeforeSync.close(); }
 });
 
 test.runIf(process.platform === 'linux')('keeps Go lookups when upgrading an older keyed predecessor', async () => {
@@ -584,17 +606,21 @@ test.runIf(process.platform === 'linux')('keeps Go lookups when upgrading an old
     donor.exec('DROP INDEX main.overlay_reference_posting_by_producer');
   } finally { donor.close(); }
 
-  const prior = openSharedIndex(checkout, 'verify').connection;
-  if (!prior) throw new Error('The overlay with the older receipt schema did not open');
-  try {
-    const previous = prior.getDb();
+  const { key, retained } = readPublished(checkout, 'The overlay with the older receipt schema did not open', previous => {
     const target = goCallTargets(previous, 'steady-reader.go');
     expect(target).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
     const key = [['node', target[0]!.id]] as const;
     const retained = referenceGroups.seekOverlayReferenceProducers(previous, key);
     expect(retained.producers).toEqual([expect.objectContaining({ targetNodeId: target[0]!.id })]);
     expect(retained.postingsVisited).toBe(1);
+    return { key, retained };
+  });
 
+  // A lock-free storage snapshot, not a product reader: it keeps the state from
+  // before the sync, to show that the upgrade leaves it as it was.
+  const storageBeforeSync = openLockFreeStorageSnapshot(checkout, generation);
+  try {
+    const previous = storageBeforeSync.getDb();
     write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
     const work = await syncWithOverlayWork(checkout, generation);
     expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
@@ -607,7 +633,7 @@ test.runIf(process.platform === 'linux')('keeps Go lookups when upgrading an old
         AND name = 'overlay_reference_posting_by_producer'`).get()).toBeDefined();
       return graphRows(db);
     }));
-  } finally { prior.close(); }
+  } finally { storageBeforeSync.close(); }
 });
 
 test.runIf(process.platform === 'linux')('keeps a Go negative receipt when an unrelated masked base name matches it', async () => {
