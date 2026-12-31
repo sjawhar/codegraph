@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
@@ -13,6 +13,18 @@ import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as initialReferenceOrder from '../src/shared/replay-initial-reference-order';
 import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } from '../src/shared/store';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+const EXPECTED_RED: ExpectedRedTable = {
+  // Repair plan D2 limit: the bundle order seed orders no checkout with a Ruby file, so the rebuild
+  // that publishes this fixture's first edit has no keyed receipts and the next edit is rebuilt too.
+  // b3 (ruby-flow) makes the Ruby flow keyed and flips this pin to keyed (plan 1.3 PR b3).
+  'does not publish a stage that could not retarget a parameter flow': {
+    pr: 'b3', reason: /"reason":"unsupported-ruby-reference-order"/,
+  },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 const repo = 'github.com/example/dependency-execution';
 const readerPath = 'reader.py';
@@ -836,8 +848,8 @@ test.runIf(process.platform === 'linux').each([
     mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
   { scenario: 'missing span without a source edit', reason: 'unproved-predecessor-derived-output',
     mutation: 'DELETE FROM synthesis_edge_span WHERE closed = 1' },
-  { scenario: 'masked after publication', reason: 'damaged-prior-dependency-receipt', mutation: null },
-  { scenario: 'masked without a source edit', reason: 'damaged-prior-dependency-receipt', mutation: null },
+  { scenario: 'masked after publication', reason: 'damaged-prior-dependency-guard', mutation: null },
+  { scenario: 'masked without a source edit', reason: 'damaged-prior-dependency-guard', mutation: null },
   { scenario: 'unreadable receipt', reason: 'unproved-predecessor-derived-output',
     mutation: 'INSERT INTO synthesis_edge_span VALUES (2, 0, 9007199254740992, 0)' },
   { scenario: 'incompatible proposal receipt', reason: 'unproved-synthesis-proposal-receipt',
@@ -1208,7 +1220,8 @@ end
     const latest = openPublished(checkout, generation);
     try { expect(targets(latest.getDb())).toEqual([{ name: 'TableDefinition::column' }]); }
     finally { latest.close(); }
-    expect(dependencyExecution(measured.runs.at(-1)!.result)).toMatchObject({
+    const route = dependencyExecution(measured.runs.at(-1)!.result);
+    expect(route, JSON.stringify(route)).toMatchObject({
       route: 'fallback', reason: 'unsupported-derived-reference-mutation',
     });
   } finally { previous.close(); }
@@ -1258,7 +1271,9 @@ test.runIf(process.platform === 'linux').each([
   expect(measured.outcome.generation).toBe(generation);
   const result = measured.runs.at(-1)?.result;
   expect(result, 'an explicit exact fallback must publish a replay receipt').toBeDefined();
-  expect(dependencyExecution(result!)).toMatchObject({ route: 'fallback', reason: expect.stringMatching(/\S/) });
+  // A base whose sealed dependency postings were changed is damaged (ruling 136 section 5): the sync rebuilds
+  // from the base and names that reason, never another fallback.
+  expect(dependencyExecution(result!)).toMatchObject({ route: 'fallback', reason: 'damaged-dependency-receipt' });
   expect(measured.attempts).toContainEqual({ path: readerPath, name: callName, kind: 'calls' });
   const latest = openPublished(checkout, generation);
   const worker = CodeGraph.openSync(checkout.root, { readOnly: true });

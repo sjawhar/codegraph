@@ -9,6 +9,7 @@ import { requirePatch, UnprovedOverlayPatch } from './replay-patch-proof';
 import { hasBaseReferenceBundleIndex, writeReferenceHighWaterMark,
   type RawReference, type ReferenceBundleReplacement } from './replay-reference-bundles';
 import { UnprovedReplayReferenceOrder } from './replay-reference-order';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { DEPENDENCY_POSTINGS, HIERARCHY_VISIBILITY_KIND } from './resolution-dependencies';
@@ -34,8 +35,20 @@ function seedHierarchyContributions(db: SqliteDatabase): void {
 }
 
 export interface InitialReferenceOrder {
-  /** Publish only after the exact graph has been sealed; return the additional tables to protect. */
-  publish(): readonly string[] | undefined;
+  /**
+   * Publish only after the exact graph has been sealed; return the additional tables to protect.
+   * A refusal raises IncompatibleOrDamaged: the overlay is never published without bundle order.
+   */
+  publish(): readonly string[];
+}
+
+/**
+ * The exact overlay does not record deferred or Ruby parameter-flow producers, so their
+ * effects cannot serve as ordinary outcomes in the next replay: the seed orders no checkout
+ * with a Ruby file (repair plan D2 limit until b3, ruby-flow).
+ */
+export function hasRubyFile(db: SqliteDatabase): boolean {
+  return db.prepare(`SELECT 1 FROM temp.files WHERE language = 'ruby' LIMIT 1`).get() !== undefined;
 }
 
 /** Use the driver’s fresh ordinal for evidence and use the sealed or allocated ID for storage. */
@@ -44,9 +57,7 @@ export function prepareInitialReferenceOrder(
 ): InitialReferenceOrder | undefined {
   const base = readBaseDependencySchedule(db);
   if (!base || base.version !== 1 || !hasBaseReferenceBundleIndex(db)) return undefined;
-  // The exact overlay does not record deferred or Ruby parameter-flow producers.
-  // Their effects cannot serve as ordinary outcomes in the next replay.
-  if (db.prepare(`SELECT 1 FROM temp.files WHERE language = 'ruby' LIMIT 1`).get()) return undefined;
+  if (hasRubyFile(db)) return undefined;
   if (db.prepare(`SELECT 1 FROM main.${ATTEMPTS}
       WHERE phase <> 'prerequisite' AND kind IN ('extends', 'implements') LIMIT 1`).get()) return undefined;
   const proof = db.prepare(`SELECT count(*) AS population,
@@ -159,7 +170,11 @@ export function prepareInitialReferenceOrder(
           return BUNDLE_REFERENCE_ORDER_TABLES;
         })();
       } catch (error) {
-        if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedReplayReferenceOrder) return undefined;
+        // The seed runs only in exact replay from a sealed version 1 base. Each check compares a
+        // sealed receipt with the facts this replay has just read, so a refusal is verified damage.
+        if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedReplayReferenceOrder) {
+          throw Object.assign(new IncompatibleOrDamaged('unproved-initial-reference-order'), { cause: error });
+        }
         throw error;
       }
     },

@@ -10,12 +10,12 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import { readBaseDependencySchedule } from '../src/shared/replay-base-schedule';
-import { openBundleReferenceOrder } from '../src/shared/replay-bundle-coordinates';
+import { BUNDLE_REFERENCE_ORDER_TABLES, openBundleReferenceOrder } from '../src/shared/replay-bundle-coordinates';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import * as referenceGroups from '../src/shared/replay-reference-groups';
 import * as replay from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
-import { DEPENDENCY_POSTINGS } from '../src/shared/resolution-dependencies';
+import { DEPENDENCY_POSTINGS, dependencyReceipt } from '../src/shared/resolution-dependencies';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 
 const repo = 'github.com/example/sync-work';
@@ -242,9 +242,8 @@ test.runIf(process.platform === 'linux')('shared sync keeps unrelated occurrence
     expect(results).toHaveLength(1);
     const { replayWork, referenceReuse } = results[0]!;
     expect(exactCalls).toEqual(['editedTarget']);
-    if (replayWork.dependencyExecution?.route !== 'keyed') {
-      expect(replayWork.groupRejections.contactChanged).toBeGreaterThan(0);
-    }
+    // An added provider on a clean predecessor is an ordinary edit: ruling 136 section 5 keeps it keyed.
+    expect(replayWork.dependencyExecution, JSON.stringify(replayWork.dependencyExecution)).toMatchObject({ route: 'keyed' });
     return { visits: replayWork.rawReferencesVisited, resolved: referenceReuse.resolved, reused: referenceReuse.reused, unrelatedClaims };
   }
 
@@ -451,9 +450,10 @@ test.runIf(process.platform === 'linux').each([
   if (compatibleSchedule) {
     expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
   } else {
-    expect(work.dependencyExecution?.route).not.toBe('keyed');
-    expect(work.affectedReferences).toEqual({ postingsVisited: 1, producers: 0, fallback: 'missing-base-proof' });
-    expect(work.groupRejections.contactChanged).toBe(1);
+    // A base whose schedule receipt cannot be proven has an older or damaged format:
+    // IncompatibleOrDamaged (ruling 136 §5; repair plan 1.3 R2 row `:121-122`, b1), so the sync
+    // rebuilds from the base (repair plan D2, the section 5 rebuild).
+    expect(work.dependencyExecution).toMatchObject({ route: 'fallback', reason: 'missing-base-dependency-schedule' });
   }
 
   await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
@@ -645,7 +645,11 @@ test.runIf(process.platform === 'linux')('seeks the new target dependency of a p
   } finally { prior.close(); }
 });
 
-test.runIf(process.platform === 'linux')('keeps Go lookups when upgrading an older keyed predecessor', async () => {
+// S-e (repair plan 1.3 D3): an overlay without the bundle reference order has an older receipt
+// format. The keyed route refuses it as IncompatibleOrDamaged, the sync rebuilds from the base on
+// the keyed route (ruling 136 section 5), and the next edit is keyed. Before D3 the in-place
+// aligned route patched such a predecessor without bundle order.
+test.runIf(process.platform === 'linux')('rebuilds an older predecessor without bundle order, then stays keyed', async () => {
   const { checkout, generation } = await fixture(0, 'independent files', {
     'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
     'client.go': 'package contacts\nfunc reader() { editedTarget() }\n',
@@ -653,47 +657,40 @@ test.runIf(process.platform === 'linux')('keeps Go lookups when upgrading an old
   });
   write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
   write(checkout.root, 'steady-provider.go', 'package contacts\nfunc steadyTarget() {}\n');
-  // This is the first-append route that produced aligned predecessors before bundled replay.
-  const replayOverlay = replay.replayOverlay;
-  const aligned = vi.spyOn(replay, 'replayOverlay').mockImplementation(options => {
-    expect(options.onlyAddedInputs).toBe(true);
-    return replayOverlay({ ...options, basePredecessor: undefined });
-  });
-  try { expect(await syncShared(checkout)).toBe(generation); } finally { aligned.mockRestore(); }
-
+  expect(await syncShared(checkout)).toBe(generation);
+  const orderReceipt = (db: SqliteDatabase) =>
+    db.prepare(`SELECT name FROM main.sqlite_schema WHERE name = 'overlay_reference_order_receipt'`).get();
+  // The older predecessor: the keyed overlay without its bundle reference order, as an engine
+  // before bundle order published it. Every publication route now seals the order (D2), so no sync
+  // writes such an overlay. Dropping a table fires none of its triggers, so the dependency seal
+  // stays and the next sync refuses the overlay for its missing order, not for a damaged seal.
   const donor = createDatabase(overlayPath(checkout)).db;
   try {
-    expect(donor.prepare(`SELECT name FROM main.sqlite_schema WHERE name = 'overlay_reference_order_receipt'`).get())
-      .toBeUndefined();
-    expect(donor.prepare(`SELECT edge_closure FROM main.resolution_dependency_schedule_coverage WHERE version = 1`).get())
-      .toEqual({ edge_closure: 1 });
-    donor.exec('DROP INDEX main.overlay_reference_posting_by_producer');
+    expect(orderReceipt(donor)).toBeDefined();
+    for (const table of BUNDLE_REFERENCE_ORDER_TABLES) donor.exec(`DROP TABLE main.${table}`);
+    expect(orderReceipt(donor)).toBeUndefined();
+    expect(dependencyReceipt(donor, 'main')).toBe('sealed');
   } finally { donor.close(); }
 
-  const prior = openSharedIndex(checkout, 'verify').connection;
-  if (!prior) throw new Error('The overlay with the older receipt schema did not open');
-  try {
-    const previous = prior.getDb();
-    const target = goCallTargets(previous, 'steady-reader.go');
-    expect(target).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
-    const key = [['node', target[0]!.id]] as const;
-    const retained = referenceGroups.seekOverlayReferenceProducers(previous, key);
-    expect(retained.producers).toEqual([expect.objectContaining({ targetNodeId: target[0]!.id })]);
-    expect(retained.postingsVisited).toBe(1);
+  write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
+  const rebuilt = await syncWithOverlayWork(checkout, generation);
+  expect(rebuilt.dependencyExecution, JSON.stringify(rebuilt.dependencyExecution))
+    .toMatchObject({ route: 'fallback', reason: 'missing-predecessor-bundle-order' });
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(goCallTargets(db, 'client.go')).toEqual([]);
+    expect(goCallTargets(db, 'steady-reader.go')).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
+    expect(orderReceipt(db)).toBeDefined();
+    return graphRows(db);
+  }));
 
-    write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
-    const work = await syncWithOverlayWork(checkout, generation);
-    expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
-    expect(goCallTargets(previous, 'client.go')).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
-    expect(referenceGroups.seekOverlayReferenceProducers(previous, key)).toEqual(retained);
-    await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
-      expect(goCallTargets(db, 'client.go')).toEqual([]);
-      expect(referenceGroups.seekOverlayReferenceProducers(db, key)).toEqual(retained);
-      expect(db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'index'
-        AND name = 'overlay_reference_posting_by_producer'`).get()).toBeDefined();
-      return graphRows(db);
-    }));
-  } finally { prior.close(); }
+  write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
+  const next = await syncWithOverlayWork(checkout, generation);
+  expect(next.dependencyExecution, JSON.stringify(next.dependencyExecution)).toMatchObject({ route: 'keyed', donorBytes: 0 });
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(goCallTargets(db, 'client.go')).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
+    expect(goCallTargets(db, 'steady-reader.go')).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
+    return graphRows(db);
+  }));
 });
 
 test.runIf(process.platform === 'linux')('keeps a Go negative receipt when an unrelated masked base name matches it', async () => {
@@ -1003,9 +1000,9 @@ test.runIf(process.platform === 'linux').each(['missing', 'competing'] as const)
     const { work, calls } = await syncWithReferenceCalls(checkout, generation);
     expect(calls.filter(({ path }) => path === 'call.js' || path?.startsWith('background'))
       .map(({ path, name }) => ({ path, name }))).toEqual([{ path: 'call.js', name: 'lateTarget' }]);
-    if (work.dependencyExecution?.route === 'keyed') {
-      expect(work.dependencySelection?.producers).toContain(calls.find(({ path }) => path === 'call.js')!.id);
-    }
+    // An added candidate is an ordinary edit: the sync stays keyed and selects the grouped call's producer.
+    expect(work.dependencyExecution, JSON.stringify(work.dependencyExecution)).toMatchObject({ route: 'keyed' });
+    expect(work.dependencySelection?.producers).toContain(calls.find(({ path }) => path === 'call.js')!.id);
     const actual = inspectOverlay(checkout, generation, 1, db => {
       if (hasTarget) {
         expect(db.prepare("SELECT file_path FROM nodes WHERE name = 'lateTarget' ORDER BY file_path").all())
@@ -1028,13 +1025,6 @@ test.runIf(process.platform === 'linux').each(['missing', 'competing'] as const)
       expect(actual).toEqual(graphRows(exactDb));
     } finally { exactDb.close(); }
     await expectFreshRows(checkout, actual);
-    const grouped = await replay.replayOverlay({ ...options, measureReplayWork: true });
-    expect(grouped.replayWork.groupRejections.contactChanged).toBeGreaterThan(0);
-    const groupedDb = createDatabase(grouped.stageDbPath, { readOnly: true }).db;
-    try {
-      attachBase(groupedDb, baseDbPath);
-      expect(graphRows(groupedDb)).toEqual(actual);
-    } finally { groupedDb.close(); }
   }, 60_000,
 );
 
@@ -1112,7 +1102,11 @@ test.runIf(process.platform === 'linux')('shared sync reparses a retained file i
   const trace = path.join(directory, 'unreadable-proof.parse');
   vi.stubEnv('CODEGRAPH_TRACE_PARSE', trace);
   try { expect(await syncShared(checkout)).toBe(generation); } finally { vi.stubEnv('CODEGRAPH_TRACE_PARSE', undefined); }
-  expect(fs.readFileSync(trace, 'utf8').trim().split('\n').sort()).toEqual(['a.js', 'barrel.ts']);
+  // The view replaces a sealed table, so its seal guards are gone: the predecessor proof refuses
+  // the overlay (damaged-prior-dependency-guard) and the sync rebuilds from the base (repair plan
+  // D2), which reuses no prior extraction: every file that differs from the base is parsed.
+  expect(fs.readFileSync(trace, 'utf8').trim().split('\n').sort())
+    .toEqual(git(checkout.root, ['diff', '--name-only', 'HEAD']).trim().split('\n').sort());
   const actual = inspectOverlay(checkout, generation, 3, db => {
     expect(callerTargets(db)).toEqual([{ path: 'second.ts' }]);
     expect(db.prepare(`SELECT file_path, reference_name FROM main.raw_unresolved_refs

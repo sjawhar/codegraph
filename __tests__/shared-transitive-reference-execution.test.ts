@@ -70,8 +70,8 @@ async function fixture(background: number, { middle = false, legacy = false, add
   const { generation } = await buildBase(repo);
   const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
   if (legacy) {
-    // Keep the phase-posting controls on their own route now that a complete
-    // common dependency schedule takes precedence.
+    // A base without a dependency schedule: repair plan D2 makes every sync on it the
+    // section 5 rebuild from the base, with parity with a fresh index.
     const mode = fs.statSync(base).mode & 0o777;
     fs.chmodSync(base, mode | 0o200);
     try {
@@ -258,12 +258,17 @@ async function measureSync(checkout: SharedCheckout, generation: string, db: Sql
   }
 }
 
-function transitiveWork({ replayWork }: replay.OverlayReplay) {
-  return replayWork.transitiveExecution;
+/**
+ * Repair plan D2: on a base without a dependency schedule the sync is the sealed rebuild from
+ * the base. The prior overlay (written by the previous rebuild) has no dependency coverage, which
+ * is the refusal that takes the sync off the keyed route; the rebuild resolves every reference.
+ */
+function expectRebuild({ replayWork, referenceReuse }: replay.OverlayReplay) {
+  expect(replayWork.dependencyExecution).toMatchObject({ route: 'fallback', reason: 'missing-prior-dependency-coverage' });
+  expect(replayWork.dependencyExecution!.exactAttempts).toBe(referenceReuse.resolved);
 }
 
-test.runIf(process.platform === 'linux')('schedules the unchanged reader from the retargeted prerequisite edge', async () => {
-  const samples = [];
+test.runIf(process.platform === 'linux')('rebuilds the unchanged reader of a retargeted prerequisite edge', async () => {
   for (const background of [4, 128]) {
     const { checkout, generation } = await fixture(background, { legacy: true });
     const prior = openPublished(checkout);
@@ -284,47 +289,22 @@ test.runIf(process.platform === 'linux')('schedules the unchanged reader from th
       expect(prerequisite!.batch).toBeLessThan(dependent!.batch);
       expect(fs.readFileSync(path.join(checkout.root, 'reader.ts'), 'utf8')).not.toContain('./barrel');
       write(checkout.root, 'barrel.ts', barrel('Right'));
-      const { result, exact, scheduledAllFiles, postingPlans } = await measureSync(checkout, generation, db);
+      const { result, exact } = await measureSync(checkout, generation, db);
       expect(targetEdges(db)).toEqual(expectedEdges('Left'));
       const latest = openPublished(checkout);
       try {
         expect(targetEdges(latest.getDb())).toEqual(expectedEdges('Right'));
         await expectFresh(checkout, latest.getDb());
       } finally { latest.close(); }
-      expect(postingPlans).toEqual([[expect.stringMatching(/SEARCH (?:base\.)?reference_phase_contact USING PRIMARY KEY \(kind=\? AND key=\?\)/)]]);
-      samples.push({ result, exact, scheduledAllFiles,
-        prerequisiteId: prerequisite!.rawId, edgeReaderId: dependent!.rawId, directReaderId: directReader!.rawId });
+      expectRebuild(result);
+      // The rebuild resolves the prerequisite and both readers again.
+      expect(exact).toEqual(expect.arrayContaining([
+        expect.objectContaining({ path: 'derived.ts', kind: 'extends' }),
+        expect.objectContaining({ path: 'derived.ts', kind: 'calls' }),
+        expect.objectContaining({ path: 'reader.ts', kind: 'calls' }),
+      ]));
     } finally { prior.close(); }
   }
-  const work = samples.map(({ result }) => {
-    const phase = transitiveWork(result);
-    return {
-      visits: result.replayWork.rawReferencesVisited, attempts: result.referenceReuse.resolved,
-      ...(phase?.result === 'used' ? {
-        directPostings: phase.directPostingsVisited, producerRows: phase.producerRowsVisited,
-        edgeQueries: phase.edgeQueries, edgeRows: phase.edgeRowsVisited,
-      } : {}),
-    };
-  });
-  const evidence = JSON.stringify(samples.map(({ result }) => transitiveWork(result)));
-  for (const { result, exact, scheduledAllFiles, prerequisiteId, edgeReaderId, directReaderId } of samples) {
-    expect(transitiveWork(result), evidence).toMatchObject({ result: 'used',
-      directProducers: expect.arrayContaining([prerequisiteId, directReaderId]), edgeProducers: [edgeReaderId],
-      edgeKeysVisited: 1, edgePostingsVisited: 1 });
-    expect(transitiveWork(result)).toMatchObject({ directProducers: expect.not.arrayContaining([edgeReaderId]) });
-    expect(scheduledAllFiles).toBe(false);
-    expect(exact.filter(row => row.path === 'background.ts')).toEqual([]);
-    expect(exact.find(row => row.path === 'derived.ts' && row.kind === 'extends')?.rowId).toBe(prerequisiteId);
-    expect(exact.find(row => row.path === 'derived.ts' && row.kind === 'calls')?.rowId).toBe(edgeReaderId);
-    expect(exact.find(row => row.path === 'reader.ts' && row.kind === 'calls')?.rowId).toBe(directReaderId);
-  }
-  expect(work[0]!.visits).toBeGreaterThanOrEqual(3);
-  expect(work[0]!.attempts).toBe(work[0]!.visits);
-  expect(work[0]!.producerRows).toBe(work[0]!.visits);
-  expect(work[0]!.directPostings).toBeGreaterThan(0);
-  expect(work[0]!.edgeRows).toBeGreaterThan(0);
-  expect(work[0]!.edgeQueries).toBeGreaterThan(0);
-  expect(work[1]).toEqual(work[0]);
 }, 90_000);
 
 test.runIf(process.platform === 'linux').each([
@@ -362,22 +342,58 @@ test.runIf(process.platform === 'linux').each([
       await expectFresh(checkout, latest.getDb());
     } finally { latest.close(); }
     expect(exact.find(row => row.path === 'derived.ts' && row.kind === 'calls')?.rowId).toBe(reader!.rawId);
-    expect(result.replayWork.dependencySelection?.producers).not.toContain(reader!.rawId);
+    // Repair plan section 6, kind table, `extends` row: the hierarchy keys come from the hierarchy feed.
+    // The selected prerequisite producer wired the retargeted `extends` edge, so the selection touches
+    // that class's hierarchy keys and selects the reader posted there (above) itself. T3's base update
+    // re-resolves only the selection's producers (section 6, t3s); a reader reached only while the
+    // batches run would keep its old answer there. D2 (1.3) removed the old builder's transitive
+    // execution, which reached this reader through an edge reader instead.
+    expect(result.replayWork.dependencySelection?.producers).toContain(reader!.rawId);
     expect(exact.some(row => row.path === 'background.ts')).toBe(false);
     expect(edgeReads.some(row => row.fromEdgeReader && row.kinds?.includes('extends'))).toBe(true);
-    expect(result.replayWork.dependencyExecution).toMatchObject({
-      route: 'keyed', producerVisits: 7, postingReads: 9, exactAttempts: 7, donorBytes: 0,
+    // R9 work bound, from the fixture's text. The edit reaches every reference of the replaced barrel
+    // (section 6 `withdrawn`; its new bundle names Right where the old one named Left), every
+    // reference of the file that imports from the barrel (their answers read it: ruling 136 item 2),
+    // and the two calls that resolve `inheritedSignal` through the retargeted class. Nothing else is
+    // re-resolved, each reference once: not the references to a class whose answer facts did not
+    // change (S-f), and nothing that grows with the background (plan 4.1). Every posting row read
+    // belongs to one of those producers; the prior overlay added only established.ts, which has no
+    // reference, so it posts nothing.
+    const importers = new Set(producers.filter(row => row.kind === 'imports' && row.name === './barrel').map(row => row.path));
+    const withdrawn = producers.filter(row => row.path === 'barrel.ts');
+    const reached = producers.filter(row => importers.has(row.path) ||
+      (row.kind === 'calls' && /(?:^|\.)inheritedSignal$/.test(row.name)));
+    const known = new Set([...withdrawn, ...reached].map(row => row.rawId));
+    const posted = db.prepare('SELECT producer FROM base.resolution_dependency_posting WHERE kind = ? AND key = ?');
+    const postingRows = (result.replayWork.dependencySelection?.changedLookups ?? [])
+      .flatMap(([kind, key]) => posted.all(kind, key).map(row => row.producer as number));
+    const attempts = withdrawn.length + reached.length;
+    expect({
+      reresolved: exact.map(row => `${row.path} ${row.kind} ${row.name}${row.path === 'barrel.ts' ? '' : ` #${row.rowId}`}`).sort(),
+      postingsOutsideReach: postingRows.filter(producer => producer > 0 && !known.has(producer)),
+      selection: result.replayWork.dependencySelection,
+      execution: result.replayWork.dependencyExecution,
+    }).toEqual({
+      reresolved: [
+        ...withdrawn.map(row => `barrel.ts ${row.kind} ${row.name.replace('left', 'right').replace('Left', 'Right')}`),
+        ...reached.map(row => `${row.path} ${row.kind} ${row.name} #${row.rawId}`),
+      ].sort(),
+      postingsOutsideReach: [],
+      selection: expect.objectContaining({ basePostings: postingRows.length, overlayPostings: 0 }),
+      execution: expect.objectContaining({
+        route: 'keyed', producerVisits: attempts, exactAttempts: attempts, postingReads: postingRows.length, donorBytes: 0,
+      }),
     });
     expect(result.publication?.work.clone).toBe('in-place');
   } finally { prior.close(); }
 }, 120_000);
 
 test.runIf(process.platform === 'linux').each([
-  { proof: 'extends', reason: 'missing-phase-proof', stages: 1 },
-  { proof: 'calls', reason: 'missing-phase-producer', stages: 2 },
-  { proof: 'posting index', reason: 'unreadable-phase-proof', stages: 1 },
-  { proof: 'edge payload', reason: 'missing-phase-proof', stages: 1 },
-])('settles the fresh graph without the sealed $proof proof', async ({ proof, reason, stages }) => {
+  { proof: 'extends', drop: false },
+  { proof: 'calls', drop: true },
+  { proof: 'posting index', drop: false },
+  { proof: 'edge payload', drop: false },
+])('settles the fresh graph without the sealed $proof proof', async ({ proof, drop }) => {
   const { checkout, generation, base } = await fixture(4, { legacy: true });
   const mode = fs.statSync(base).mode & 0o777;
   fs.chmodSync(base, mode | 0o200);
@@ -394,9 +410,8 @@ test.runIf(process.platform === 'linux').each([
             AND a.uses_final_edge = 1)`).run();
         expect(removed.changes).toBe(1);
       } else {
-        if (stages === 2) {
-          // Keep the marker to simulate a missing indexed producer detected
-          // only after admission opens the dependent phase.
+        if (drop) {
+          // Keep the marker to simulate a missing indexed producer.
           db.exec('DROP TRIGGER phase_proof_resolution_reference_producers_delete');
         }
         const removed = db.prepare(`DELETE FROM resolution_reference_producers WHERE raw_id IN (
@@ -417,7 +432,7 @@ test.runIf(process.platform === 'linux').each([
     write(checkout.root, 'barrel.ts', barrel('Right'));
     const snapshots = fs.mkdtempSync(path.join(path.dirname(checkout.root), 'snapshots-'));
     vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', snapshots);
-    const { result, scheduledAllFiles } = await measureSync(checkout, generation, prior.getDb(), stages)
+    const { result } = await measureSync(checkout, generation, prior.getDb())
       .finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
     expect(fs.readdirSync(snapshots).sort()).toEqual([
       '0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db',
@@ -428,9 +443,7 @@ test.runIf(process.platform === 'linux').each([
       expect(targetEdges(latest.getDb())).toEqual(expectedEdges('Right'));
       await expectFresh(checkout, latest.getDb());
     } finally { latest.close(); }
-    expect(transitiveWork(result)).toEqual({ result: 'fallback', reason });
-    expect(scheduledAllFiles).toBe(true);
-    expect(result.replayWork.rawReferencesVisited).toBeGreaterThanOrEqual(6);
+    expectRebuild(result);
   } finally { prior.close(); }
 });
 
@@ -450,11 +463,11 @@ test.runIf(process.platform === 'linux')('drops phase reuse when a retained meth
   write(checkout.root, 'independent.ts', 'export function independent() {}\n');
 
   const replayOverlay = replay.replayOverlay;
-  const work: Array<ReturnType<typeof transitiveWork>> = [];
+  const work: replay.OverlayReplay[] = [];
   const run = async (forceExactReplay: boolean) => {
     const executor = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
       const outcome = await replayOverlay({ ...options, forceExactReplay, measureReplayWork: true });
-      work.push(transitiveWork(outcome));
+      work.push(outcome);
       return outcome;
     });
     try { expect(await syncShared(checkout)).toBe(generation); }
@@ -467,5 +480,5 @@ test.runIf(process.platform === 'linux')('drops phase reuse when a retained meth
   const exact = await run(true);
   expect(exact.targets.find(row => row.fromName === 'runViaSuper')).toBeUndefined();
   expect(candidate).toEqual(exact);
-  expect(work[0]).toEqual({ result: 'fallback', reason: 'missing-phase-proof' });
+  expectRebuild(work[0]!);
 });

@@ -1089,6 +1089,14 @@ export class CodeGraph {
     });
   }
 
+  /**
+   * The keys {@link stampIndexedFrameworks} writes together: the frameworks the
+   * last full extraction read every file with. A replay that extracts no file
+   * detects nothing and leaves them as its predecessor recorded them.
+   */
+  static readonly indexedFrameworkKeys: readonly string[] =
+    [FRAMEWORKS_AT_INDEX_KEY, FRAMEWORKS_SINCE_INDEX_KEY, RESOLVER_FRAMEWORKS_AT_INDEX_KEY];
+
   static stampReplayMetadata(
     db: DatabaseConnection,
     queries: QueryBuilder,
@@ -1923,6 +1931,20 @@ export class CodeGraph {
             this.queries.setMetadata('synthesis_pending', '1');
           }
           if (before !== now) this.stampPhpWebRoots(now);
+        }
+
+        // Go's resolver reads the text of a package file the index holds no
+        // nodes for (over the size limit, or one that would not parse) to tell
+        // whether a type declares a method (`goUnreadFileDeclares`): when such
+        // a file comes, goes or changes, a call on any type of its package, in
+        // any file, can bind differently, and no definition delta records it.
+        // Re-open Go's references for the sweep below, as a moved PHP web root
+        // re-opens PHP's. A test file's methods are no other code's to call.
+        if (result.unreadFilePaths?.some((f) => f.endsWith('.go') && !f.endsWith('_test.go'))) {
+          this.resolver.clearCaches();
+          this.orchestrator.resurrectResolutionEdgesForLanguage('go');
+          refreshSynthesis = true;
+          this.queries.setMetadata('synthesis_pending', '1');
         }
 
         // Orphan sweep (#1187). A resolution pass that dies mid-run — the #850

@@ -1,16 +1,34 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { DEPENDENCY_COVERAGE, readBaseDependencySchedule, readBaseSynthesisEdgeSpan } from './replay-base-schedule';
+import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, dependencySourceOrder } from './replay-dependency-schedule';
 import { requirePatch } from './replay-patch-proof';
+import { requireIntact } from './replay-refusals';
 import { OVERLAY_BASE_EDGE_ORDER } from './replay-storage-names';
-import { dependencyReceipt } from './resolution-dependencies';
+import { dependencyReceipt, dependencySealTriggers } from './resolution-dependencies';
 import { DEFERRED_PRODUCERS } from './resolution-producers';
 
-// Keyed replay and an unchanged sync keep prior rows only after these checks.
-// Both callers use this module, so a check added here applies to both.
+// Every route that keeps a prior overlay's rows calls this module first: the
+// unchanged-sync shortcut and keyed replay. A check added here applies to both.
+// Damage raises IncompatibleOrDamaged with a reason that names the failed
+// check, and the caller rebuilds from the base.
 
 type PriorSchema = 'main' | 'prior_overlay';
 
-const EDGE_MASK_GUARDS = ['dependency_mask_edge_insert', 'dependency_mask_edge_update', 'dependency_mask_edge_delete'];
+export interface PriorProofOptions {
+  /** The caller patches this overlay in place, which needs its WAL transport. */
+  inPlace: boolean;
+  /** The checkout's source paths, for an older coverage row that records none. */
+  sourcePaths: readonly string[];
+}
+
+/**
+ * Exact replay records this key in an overlay it publishes without keyed receipts because
+ * the order seed does not order a checkout with a Ruby file (`hasRubyFile` in
+ * replay-initial-reference-order.ts). Repair plan D2 says the seed seals or ends in a typed
+ * class; for Ruby that waits for b3 (ruby-flow), so the next edit names this reason.
+ */
+export const UNORDERED_PREDECESSOR_KEY = 'overlay_unordered_reason';
+export const UNSUPPORTED_RUBY_REFERENCE_ORDER = 'unsupported-ruby-reference-order';
 
 /** Read the attached base's schedule. A version 1 schedule with deferred producers proves nothing. */
 export function readProvenBaseSchedule(db: SqliteDatabase) {
@@ -24,21 +42,51 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
 }
 
 /**
- * Check the dependency receipts of the base and of the prior overlay, and the
- * triggers that keep the overlay's edge masks inside those receipts. Returns
- * false for an overlay without dependency coverage, or a live overlay that is
- * not in WAL mode. A staged first predecessor is not live.
+ * Prove a prior overlay before its rows are kept. Every publication route writes
+ * dependency coverage (repair plan D2), so an overlay without it has an older
+ * receipt format. The base's and the prior overlay's dependency receipts are
+ * sealed; every trigger that `seal` creates on a keyed predecessor is on its table,
+ * so no write since the seal went unrecorded; and the coverage row's source order
+ * is the digest of the source paths it records (K1). Returns those source paths.
+ * An in-place caller patches the overlay through its WAL transport, so a proven
+ * overlay that is not in WAL mode has an engine format it cannot patch. A staged
+ * first predecessor is not patched in place.
  */
-export function requireProvenPriorReceipts(db: SqliteDatabase, prior: PriorSchema, live: boolean): boolean {
-  const coverage = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
-    .get('table', DEPENDENCY_COVERAGE);
-  if (!coverage || (live && db.prepare(`PRAGMA ${prior}.journal_mode`).get().journal_mode !== 'wal')) return false;
-  requirePatch(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
-  requirePatch(dependencyReceipt(db, prior) === 'sealed', 'damaged-prior-dependency-receipt');
-  const edgeMaskGuards = db.prepare(`SELECT name FROM ${prior}.sqlite_schema
-    WHERE type = 'trigger' AND tbl_name = 'mask_edge' AND name IN (?, ?, ?)`).all(...EDGE_MASK_GUARDS);
-  requirePatch(edgeMaskGuards.length === EDGE_MASK_GUARDS.length, 'damaged-prior-dependency-receipt');
-  return true;
+export function requireProvenPriorReceipts(
+  db: SqliteDatabase, prior: PriorSchema, { inPlace, sourcePaths }: PriorProofOptions,
+): readonly string[] {
+  const unordered = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'`).get() &&
+    db.prepare(`SELECT 1 FROM ${prior}.project_metadata WHERE key = ? AND value = ?`)
+      .get(UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER);
+  requirePatch(!unordered, UNSUPPORTED_RUBY_REFERENCE_ORDER);
+  requireIntact(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
+    .get('table', DEPENDENCY_COVERAGE), 'missing-prior-dependency-coverage');
+  requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
+  requireIntact(dependencyReceipt(db, prior) === 'sealed', 'damaged-prior-dependency-receipt');
+  const triggers = new Set(db.prepare(`SELECT name, tbl_name FROM ${prior}.sqlite_schema WHERE type = 'trigger'`).all()
+    .map(({ name, tbl_name: table }) => `${name}\0${table}`));
+  requireIntact(dependencySealTriggers([...DEPENDENCY_OVERLAY_INPUTS, ...DEPENDENCY_OVERLAY_GRAPH])
+    .every(({ name, table }) => triggers.has(`${name}\0${table}`)), 'damaged-prior-dependency-guard');
+  const row = db.prepare(`SELECT * FROM ${prior}.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
+  requireIntact(row, 'damaged-prior-dependency-receipt');
+  const paths = provenSourcePaths(row, sourcePaths);
+  requireIntact(!inPlace || db.prepare(`PRAGMA ${prior}.journal_mode`).get().journal_mode === 'wal', 'prior-overlay-not-wal');
+  return paths;
+}
+
+/** K1: the coverage row's source order is the digest of the source paths it records. */
+function provenSourcePaths(row: { source_order?: unknown; source_paths?: unknown }, current: readonly string[]): readonly string[] {
+  if (typeof row.source_paths !== 'string') {
+    // A row written before source paths were recorded proves an order only if it is the checkout's.
+    requireIntact(row.source_order === dependencySourceOrder(current), 'unrecorded-predecessor-source-paths');
+    return current;
+  }
+  let paths: unknown;
+  try { paths = JSON.parse(row.source_paths); } catch { paths = undefined; }
+  requireIntact(Array.isArray(paths) && paths.every(file => typeof file === 'string') &&
+    new Set(paths).size === paths.length && row.source_order === dependencySourceOrder(paths),
+  'unproved-predecessor-source-order');
+  return paths;
 }
 
 /**

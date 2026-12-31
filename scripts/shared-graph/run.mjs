@@ -7,8 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { ioMeasurement } from './cgroup.mjs';
-import { checkOrigins, checkPhysicalIds, checkRowControls, comparePhaseSnapshots, comparePhysicalIds, compareRows,
-  compareSealedReceipts } from './rows.mjs';
+import { checkOrigins, checkPhysicalIds, checkRowControls, checkSealedReceiptControls, comparePhaseSnapshots,
+  comparePhysicalIds, compareRows, compareSealedReceipts } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
 import { fileDifferences, freshFileDifferenceCensus, fullScenario, hasObservedManifestFiles, performanceRevisions, pinned,
   sourcePath } from './fixtures.mjs';
@@ -379,6 +379,9 @@ export async function runHarness(deps) {
           assert(count > 0, `UNKNOWN: cold and selected sealed bases enumerated zero ${table} rows`);
         }
         console.log(`Sealed base receipt parity, rows in each base: ${JSON.stringify(receipts)}`);
+        const controls = checkSealedReceiptControls(oracleReceipts, base.database,
+          [receiptOracle.manifest, base.manifest], scratch);
+        console.log(`Sealed base receipt controls rejected: ${controls.join('; ')}`);
       } finally { oracleReceipts.close(); }
     } finally { baseReceipts.close(); }
     if (parityOnly) {

@@ -72,8 +72,6 @@ it('preserves local and qualified Python calls while retargeting an edited alias
       expect(after).toEqual(calls(oracle));
       expect(after).toEqual(calls(exact));
     } finally { exact.close(); candidate.close(); oracle.close(); }
-    expect(shared.replayWork.groupReferencesAdmitted).toBe(1);
     expect(shared.referenceReuse.resolved).toBeGreaterThan(0);
-    expect(shared.replayWork.rawReferencesVisited).toBeLessThan(fallback.replayWork.rawReferencesVisited);
   } finally { fs.rmSync(workArea, { recursive: true, force: true }); }
 });

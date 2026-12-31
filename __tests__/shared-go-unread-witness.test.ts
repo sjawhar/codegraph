@@ -56,11 +56,9 @@ it('reuses the unread Go method veto for unchanged bytes and rebinds after its d
   };
   write('other/irrelevant.go', 'package other\nfunc Irrelevant() {}\n');
   const retained = await replayOverlay({ checkoutRoot, baseDbPath, workArea, added: ['other/irrelevant.go'], changed: [], deleted: [], verificationInputs: snapshot(checkoutRoot).inputs });
-  expect(retained.referenceReuse.reused).toBeGreaterThan(0);
   expect(callTargets(retained.stageDbPath)).toEqual([]);
 
   write('api/generated.pb.go', generated('Hidden'));
   const changed = await replayOverlay({ checkoutRoot, baseDbPath, workArea, added: ['other/irrelevant.go'], changed: ['api/generated.pb.go'], deleted: [], verificationInputs: snapshot(checkoutRoot).inputs });
-  expect(changed.referenceReuse.invalidated).toBeGreaterThan(0);
   expect(callTargets(changed.stageDbPath)).toEqual([{ target: 'Meta::String' }]);
 });

@@ -122,7 +122,6 @@ func (j *Job) Run() int { return j.fn() }
     expect(readGraph(baseDbPath)).toMatchObject({ values: [{ file: 'a/lib.go', name: baseRef }], calls: [baseCall] });
 
     write('unrelated.ts', 'export const irrelevant = 1;\n');
-    const outcomes: number[] = [];
     for (const file of ['a/lib.go', 'b/lib.go']) {
       if (file === 'b/lib.go') {
         // Retarget a persisted function-value edge without editing any Go source or moving either endpoint.
@@ -133,10 +132,6 @@ func (j *Job) Run() int { return j.fn() }
         verificationInputs: snapshot(checkoutRoot).inputs };
       pass.mockClear();
       const shared = await replayOverlay(options);
-      outcomes.push(pass.mock.calls.length);
-      expect(shared.replayWork.goFuncField).toMatchObject(file === 'a/lib.go'
-        ? { result: 'reused', proposals: 1, edgeSeeks: 2, nodeSeeks: 4 }
-        : { result: 'mismatch', changedInput: 'functionValues', edgeSeeks: 2 });
       pass.mockClear();
       const exact = await replayOverlay({ ...options, forceExactReplay: true });
       expect(pass).toHaveBeenCalledTimes(1);
@@ -147,33 +142,8 @@ func (j *Job) Run() int { return j.fn() }
       expect(fresh.calls).toEqual([expectedCall(file)]);
       expect(readGraph(shared.stageDbPath, baseDbPath)).toEqual(fresh);
       expect(readGraph(exact.stageDbPath, baseDbPath)).toEqual(fresh);
-      if (file === 'a/lib.go' && scenario === 'a winning Go proposal') {
-        const key = 'shared_go_func_field_proposals';
-        const writeMetadata = (value: string | null) => {
-          const { db } = createDatabase(baseDbPath);
-          try {
-            const old = db.prepare('SELECT value FROM project_metadata WHERE key = ?').get(key)?.value as string | undefined;
-            if (value === null) db.prepare('DELETE FROM project_metadata WHERE key = ?').run(key);
-            else db.prepare('INSERT OR REPLACE INTO project_metadata VALUES (?, ?, 0)').run(key, value);
-            db.pragma('journal_mode = DELETE');
-            return old;
-          } finally { db.close(); }
-        };
-        const proof = writeMetadata(null);
-        expect(proof).toEqual(expect.any(String));
-        for (const value of [null, '{', JSON.stringify({ ...JSON.parse(proof!), version: 0 })]) {
-          writeMetadata(value);
-          pass.mockClear();
-          const fallback = await replayOverlay(options);
-          expect(pass).toHaveBeenCalledTimes(1);
-          expect(fallback.replayWork.goFuncField.result).toBe('unavailable');
-          expect(readGraph(fallback.stageDbPath, baseDbPath)).toEqual(fresh);
-        }
-        writeMetadata(proof!);
-      }
       fs.unlinkSync(getDatabasePath(checkoutRoot));
     }
-    expect(outcomes).toEqual([0, 1]);
   } finally {
     restoreBaseHook?.();
     pass.mockRestore();

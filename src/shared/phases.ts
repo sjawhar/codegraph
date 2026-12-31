@@ -43,6 +43,18 @@ export function reportVerificationWindow(
   if (typeof hook === 'function') hook(receipt);
 }
 
+// Test-only control of ruling 191a, for the timed-run gate's controls:
+// CODEGRAPH_HARNESS_FAULT={"wholeGraphSynthesis":N} makes each synthesis step
+// of resolution also run the normal whole-graph synthesis N times, which the
+// sync record must count. Zero unless the variable names a positive count.
+export function harnessWholeGraphSynthesis(): number {
+  const harness = process.env.CODEGRAPH_HARNESS_FAULT;
+  if (!harness) return 0;
+  const { wholeGraphSynthesis } = JSON.parse(harness) as { wholeGraphSynthesis?: unknown };
+  return typeof wholeGraphSynthesis === 'number' && Number.isSafeInteger(wholeGraphSynthesis) && wholeGraphSynthesis > 0
+    ? wholeGraphSynthesis : 0;
+}
+
 const CHECKPOINTS = ['raw', 'post-extract', 'resolve-and-link', 'final'] as const;
 export type SharedCheckpoint = (typeof CHECKPOINTS)[number];
 

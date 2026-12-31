@@ -1,4 +1,5 @@
 import type { QueryBuilder } from '../db/queries';
+import { isStoredOverSourceLimit } from '../file-limits';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import type { ResolutionContext } from '../resolution/types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
@@ -74,8 +75,11 @@ export async function planScopedSynthesisMembership(
     const previous = [...priorReads.byPartition(boundary, pass, file)];
     for (const read of previous) if (read.lookupKind === SYNTHESIS_MEMBER) affected.add(read.lookupKey);
     let current: SynthesisInputFile | undefined;
-    if (queries.getFileByPath(file)) {
-      const source = context.readFile(file);
+    const row = queries.getFileByPath(file);
+    const source = row ? context.readFile(file) : null;
+    // A file over the source size limit reads as null by design; the full pass
+    // reads it as no content and takes no member and no read from it.
+    if (row && (source !== null || !isStoredOverSourceLimit(row))) {
       requirePatch(source !== null, 'unreadable-synthesis-input');
       current = evaluate(file, source);
       requirePatch(!current.reads.some(read => read.lookupKind === 'source-order' ||

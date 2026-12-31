@@ -2,7 +2,7 @@ import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
 import { overlayNodeMasks } from './attachment';
 import {
-  hierarchyFeed, refusedSelectionSource, selectChangedReaders, sealedRawNodesSql, sqlSelectionView,
+  ANSWER_FACT_FIELDS, hierarchyFeed, refusedSelectionSource, selectChangedReaders, sealedRawNodesSql, sqlSelectionView,
   type ExtractionBundle, type LookupAddress, type NodeFacts, type PostingLookup, type ProducerId, type SelectionSource,
   type SqlSelectionSide,
 } from './dependency-selection';
@@ -59,18 +59,7 @@ export interface DependencySelection {
   changedOccurrences: number;
   changedLookups: readonly LookupAddress[];
   existingFiles: boolean;
-  alignedSlots?: readonly AlignedReferenceSlot[];
   candidateRows?: number;
-}
-
-export interface AlignedReferenceSlot {
-  rawId: number;
-  extractedId: number;
-}
-
-function phaseOf(ref: Record<string, unknown>): 'prerequisite' | 'dependent' {
-  return ref.reference_kind === 'imports' || ref.reference_kind === 'extends' || ref.reference_kind === 'implements'
-    ? 'prerequisite' : 'dependent';
 }
 
 /** Check stable raw occurrence positions for an overlay with no local reference rows. */
@@ -81,12 +70,15 @@ export function matchingBaseReferencePopulation(db: SqliteDatabase, paths: reado
   const ordered = db.prepare('SELECT path FROM base.resolution_dependency_files ORDER BY first_raw').all().map(row => row.path);
   const rawPaths = new Set(ordered);
   const current = paths.filter(file => rawPaths.has(file));
-  return ordered.length > 0 && current.length === ordered.length && current.every((file, i) => file === ordered[i])
+  // With no reference file the order check below is vacuous, so an empty population must be
+  // proved on its own: the sealed schedule counts none and the base holds no raw reference.
+  const proved = ordered.length > 0 ||
+    (schedule.population === 0 && !db.prepare('SELECT 1 FROM base.raw_unresolved_refs LIMIT 1').get());
+  return proved && current.length === ordered.length && current.every((file, i) => file === ordered[i])
     ? schedule.population : undefined;
 }
 
-/** A bundle of this source, with the first reference ID that the aligned route checks. */
-interface SchemaBundle extends ExtractionBundle { readonly firstRef?: number }
+type SchemaBundle = ExtractionBundle;
 
 export interface SchemaSelectionOptions {
   /** The predecessor is an overlay attached as `prior_overlay`; otherwise the base is the predecessor. */
@@ -106,7 +98,6 @@ interface SchemaSelection {
   detail?: {
     before(path: string): SchemaBundle;
     after(path: string): SchemaBundle;
-    baseRefs: SqliteStatement;
     rows: { base: number; overlay: number };
   };
 }
@@ -140,7 +131,7 @@ function openSchemaSelection(db: SqliteDatabase, {
   const baseFile = db.prepare('SELECT 1 FROM base.files WHERE path = ?');
   const fromBase = (file: string): SchemaBundle => {
     const refs = baseRefs.all(file);
-    return { exists: baseFile.get(file) !== undefined, nodes: baseNodes.all({ file }), refs, firstRef: refs[0]?.id };
+    return { exists: baseFile.get(file) !== undefined, nodes: baseNodes.all({ file }), refs };
   };
   const overlayBundle = (schema: 'main' | 'prior_overlay') => {
     const receipt = db.prepare(`SELECT nodes_after, nodes_through, unresolved_refs_after, unresolved_refs_through
@@ -166,11 +157,10 @@ function openSchemaSelection(db: SqliteDatabase, {
         exists: true,
         nodes: source.all(range.nodes_after, range.nodes_through),
         refs: references.all(range.unresolved_refs_after, range.unresolved_refs_through),
-        firstRef: range.unresolved_refs_after + 1,
       };
     };
   };
-  // One read per changed path: the derivation and the aligned route share it.
+  // One read per changed path: the derivation and existingFiles share it.
   const remembered = (read: (file: string) => SchemaBundle) => {
     const seen = new Map<string, SchemaBundle>();
     return (file: string) => {
@@ -276,10 +266,10 @@ function openSchemaSelection(db: SqliteDatabase, {
       postings,
       change: {
         changedPaths: paths, inputPaths, changedInputOperations, sourceOrderChanged, postExtractChanges,
-        withdrawn: bundles?.withdrawn ?? new Set(), nodeFields: fields, ...(bundles ? {} : { legacyUncompared: true }),
+        withdrawn: bundles?.withdrawn ?? new Set(), nodeFields: ANSWER_FACT_FIELDS, ...(bundles ? {} : { legacyUncompared: true }),
       },
     },
-    detail: { before, after, baseRefs, rows },
+    detail: { before, after, rows },
   };
 }
 
@@ -287,15 +277,15 @@ function openSchemaSelection(db: SqliteDatabase, {
  * Compare the receipt ranges for just the edited extraction bundles. The
  * predecessor can inherit a base bundle or have its own raw receipt.
  * A thin wrapper over schemaSelectionSource and selectChangedReaders until its
- * last caller moves: it adds the aligned route's slots and the input-operation
- * reader checks, and keeps the DependencySelection shape its callers read.
+ * last caller moves: it adds the input-operation reader checks, and keeps the
+ * DependencySelection shape its callers read.
  */
 export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: readonly string[],
   hasPrior: boolean, {
-    alignTouchedSlots = false, bundles, inputPaths = paths, sourceOrderChanged = false,
+    bundles, inputPaths = paths, sourceOrderChanged = false,
     changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [],
   }: {
-    alignTouchedSlots?: boolean; bundles?: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
+    bundles?: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
     changedInputOperations?: readonly string[];
     postExtractIds?: readonly string[];
     onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
@@ -304,30 +294,8 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     { hasPrior, paths, bundles, inputPaths, sourceOrderChanged, changedInputOperations, postExtractIds });
   const result = selectChangedReaders(source.views, source.postings, source.change);
   if (result.route === 'refused' || !detail) return undefined;
-  const producers = new Set<number>(result.producers);
-  const alignedSlots: AlignedReferenceSlot[] = [];
-  let aligned = alignTouchedSlots;
   let existingFiles = true;
-  for (const file of paths) {
-    const old = detail.before(file);
-    const current = detail.after(file);
-    existingFiles &&= old.exists && current.exists;
-    if (!aligned) continue;
-    const basal = detail.baseRefs.all(file);
-    aligned = old.refs.length === basal.length && current.refs.length === basal.length;
-    for (const [i, ref] of basal.entries()) {
-      const next = current.refs[i];
-      const previous = old.refs[i];
-      if (!next || !previous || phaseOf(ref) !== phaseOf(previous) || phaseOf(ref) !== phaseOf(next) ||
-          next.file_path !== file || previous.file_path !== file || next.id !== Number(current.firstRef) + i ||
-          previous.id !== Number(old.firstRef) + i || !Number.isSafeInteger(next.id) || !Number.isSafeInteger(ref.id)) {
-        aligned = false;
-        break;
-      }
-      alignedSlots.push({ rawId: ref.id, extractedId: next.id as number });
-      producers.add(ref.id);
-    }
-  }
+  for (const file of paths) existingFiles &&= detail.before(file).exists && detail.after(file).exists;
   // Every changed input operation needs an owned reader in the predecessor.
   const operationReaders = new Map<string, UnprovedInputOperation | null>();
   for (const operation of changedInputOperations) operationReaders.set(operation, 'missing-input-operation-reader');
@@ -353,7 +321,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   }
   if (unprovedOperation) return undefined;
   return { keys: result.work.keys, basePostings: detail.rows.base, overlayPostings: detail.rows.overlay,
-    producers: [...producers].sort((a, b) => a - b),
+    producers: result.producers,
     changedNodes: result.changedNodes, changedLookups: result.touchedKeys, changedOccurrences: result.changedOccurrences,
-    existingFiles, candidateRows: bundles ? result.work.candidateRows : undefined, ...(aligned ? { alignedSlots } : {}) };
+    existingFiles, candidateRows: bundles ? result.work.candidateRows : undefined };
 }

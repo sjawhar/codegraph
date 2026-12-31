@@ -307,7 +307,9 @@ export function isConstAliasCandidate(node: Node): boolean {
     node.qualifiedName === node.name && node.signature?.startsWith('= ') === true && !isGeneratedFile(node.filePath);
 }
 
-function trackedConstAliasContext(context: ResolutionContext, reads: SynthesisReads, scoped: boolean): ResolutionContext {
+function trackedConstAliasContext(
+  context: ResolutionContext, reads: SynthesisReads, scoped: boolean, overSourceLimit?: (file: string) => boolean,
+): ResolutionContext {
   const view = reads.context(context);
   const inventory = (kind: ConstAliasInventory): never => { throw new ConstAliasGlobalRead(kind); };
   if (scoped) {
@@ -359,7 +361,8 @@ function trackedConstAliasContext(context: ResolutionContext, reads: SynthesisRe
   view.readFile = file => {
     const source = context.readFile(file);
     reads.read('source', file, source === null);
-    if (scoped && source === null && view.isIndexedFile?.(file)) {
+    // A file over the source size limit reads as null here and in the full pass alike.
+    if (scoped && source === null && view.isIndexedFile?.(file) && !overSourceLimit?.(file)) {
       throw new Error(`Cannot read indexed constant alias source ${file}`);
     }
     return source;
@@ -399,10 +402,15 @@ function trackedConstAliasContext(context: ResolutionContext, reads: SynthesisRe
   return view;
 }
 
-/** Collect raw links, including links to values that cannot yet reach a callable. */
-export function createConstAliasEvaluator(context: ResolutionContext, capture: boolean, scoped = false) {
+/**
+ * Collect raw links, including links to values that cannot yet reach a callable.
+ * `overSourceLimit` names the indexed files whose source reads as null by design.
+ */
+export function createConstAliasEvaluator(
+  context: ResolutionContext, capture: boolean, scoped = false, overSourceLimit?: (file: string) => boolean,
+) {
   const reads = new SynthesisReads(CONST_ALIAS_BOUNDARY, CONST_ALIAS_PASS, capture);
-  const view = capture ? trackedConstAliasContext(context, reads, scoped) : context;
+  const view = capture ? trackedConstAliasContext(context, reads, scoped, overSourceLimit) : context;
   return (file: string, nodes: Iterable<Node>): ConstAliasFile => {
     const bindings: ConstAliasBinding[] = [];
     reads.inPartition(file, () => {

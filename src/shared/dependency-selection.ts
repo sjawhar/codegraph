@@ -22,7 +22,7 @@ import {
 // load it without the overlay replay code.
 
 export type LookupAddress = readonly [kind: string, key: string];
-/** A reader: a positive base raw_unresolved_refs rowid, or a negative local overlay occurrence id. */
+/** A reader: a positive base reference id (a raw_unresolved_refs rowid, or for the parent base source also an appended resolution_post_extract_refs id), or a negative local overlay occurrence id. */
 export type ProducerId = number;
 
 /**
@@ -117,7 +117,7 @@ export interface ChangeSet {
   readonly sourceOrderChanged: boolean;
   readonly postExtractChanges: Iterable<{ before?: NodeFacts; after?: NodeFacts }>;
   readonly withdrawn: ReadonlySet<ProducerId>;                // producers of replaced bundles; always re-resolved
-  /** Added: the node columns whose change makes a node changed. Today every extracted column; D3 narrows it to ANSWER_FACT_FIELDS. */
+  /** Added: the node columns whose change makes a node changed: ANSWER_FACT_FIELDS (S-f), never a column no resolver reads. */
   readonly nodeFields: readonly string[];
   /**
    * Added for the two callers without reference bundles (the aligned route and the
@@ -750,7 +750,12 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
   };
 
   const posted = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
+  // A live reader is a raw extraction reference or one a framework appended after
+  // extraction (resolution_post_extract_refs, such as a React route's component);
+  // an appended reader posts its reads like any other.
   const ownerRow = db.prepare('SELECT 1 FROM base.raw_unresolved_refs WHERE rowid = ?');
+  const appendedRow = hasTable(db, 'base', 'resolution_post_extract_refs')
+    ? db.prepare('SELECT 1 FROM base.resolution_post_extract_refs WHERE id = ?') : undefined;
   const live = new Map<ProducerId, boolean>();
   const hierarchy = hierarchyFeed(db, 'base');
   const postings: PostingLookup = {
@@ -759,7 +764,9 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
       for (const { producer } of posted.iterate(...address)) {
         if (!Number.isSafeInteger(producer) || producer <= 0) continue;
         let alive = live.get(producer);
-        if (alive === undefined) live.set(producer, alive = ownerRow.get(producer) !== undefined);
+        if (alive === undefined) {
+          live.set(producer, alive = ownerRow.get(producer) !== undefined || appendedRow?.get(producer) !== undefined);
+        }
         if (alive) yield producer as ProducerId;
       }
     },
@@ -773,7 +780,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
       changedPaths,
       inputPaths: [...new Set([...changedPaths, ...(input.inputPaths ?? [])])],
       changedInputOperations: [...(input.changedInputOperations ?? [])],
-      sourceOrderChanged, postExtractChanges, withdrawn, nodeFields: fields,
+      sourceOrderChanged, postExtractChanges, withdrawn, nodeFields: ANSWER_FACT_FIELDS,
     },
   };
 }

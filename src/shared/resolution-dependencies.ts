@@ -39,6 +39,24 @@ export function dependencyReceipt(db: SqliteDatabase, schema: DependencySchema):
   return db.prepare(`SELECT 1 FROM ${schema}.${DEPENDENCY_SEAL} WHERE version = 1`).get() ? 'sealed' : 'damaged';
 }
 
+const SEAL_OPERATIONS = ['INSERT', 'UPDATE', 'DELETE'] as const;
+
+export interface DependencySealTrigger {
+  name: string;
+  table: string;
+  operation: typeof SEAL_OPERATIONS[number];
+}
+
+/**
+ * The triggers that `seal(tables)` creates: one per write operation on the
+ * postings and on each sealed table. Each removes the seal row, so a write
+ * after the seal cannot go unrecorded while all of them are in place.
+ */
+export function dependencySealTriggers(tables: readonly string[]): DependencySealTrigger[] {
+  return [DEPENDENCY_POSTINGS, ...tables].flatMap(table => SEAL_OPERATIONS.map(operation =>
+    ({ name: `dependency_${table}_${operation.toLowerCase()}`, table, operation })));
+}
+
 /** Add witnesses recorded outside the resolver before publishing the private base. */
 export function sealBaseUnownedInputOperations(
   db: SqliteDatabase, witnesses: readonly InputWitness[], unowned: readonly InputWitness[],
@@ -372,11 +390,9 @@ export class ResolutionDependencyCapture {
     INSERT INTO main.${DEPENDENCY_SEAL} VALUES (1);`];
     // A missing posting is otherwise indistinguishable from a lookup with
     // no consumers. Validate integrity without scanning unrelated postings.
-    for (const table of [DEPENDENCY_POSTINGS, ...tables]) {
-      for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
-        statements.push(`CREATE TRIGGER main.dependency_${table}_${operation.toLowerCase()}
+    for (const { name, table, operation } of dependencySealTriggers(tables)) {
+      statements.push(`CREATE TRIGGER main.${name}
           AFTER ${operation} ON ${table} BEGIN DELETE FROM ${DEPENDENCY_SEAL}; END;`);
-      }
     }
     if (write) return write(statements);
     this.db.transaction(() => {

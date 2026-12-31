@@ -9,12 +9,19 @@ export function visibleOwner(schema: SearchSchema, owner: string): string {
   return schema === 'base' ? ` AND NOT EXISTS (SELECT 1 FROM main.mask_node WHERE node_id = ${owner})` : '';
 }
 
+/**
+ * A base node is visible unless a shared mask hides it: `main.mask_node`, or
+ * a post-extract rename the overlay records (`temp.shared_node_masks` holds
+ * both). `visibleOwner` reads `main.mask_node` alone.
+ */
+export function visibleNode(schema: SearchSchema, id: string): string {
+  return schema === 'base' ? ` AND NOT EXISTS (SELECT 1 FROM temp.shared_node_masks WHERE node_id = ${id})` : '';
+}
+
 export function matchingNodes(schema: SearchSchema, expression: string): string {
-  const mask = schema === 'base'
-    ? ' AND NOT EXISTS (SELECT 1 FROM temp.shared_node_masks WHERE node_id = nodes.id)' : '';
   return `FROM ${schema}.nodes_fts
           CROSS JOIN ${schema}.nodes ON nodes.rowid = nodes_fts.rowid
-          WHERE nodes_fts MATCH ${expression}${mask}`;
+          WHERE nodes_fts MATCH ${expression}${visibleNode(schema, 'nodes.id')}`;
 }
 
 const WEIGHTS = '0, 20, 5, 1, 2';

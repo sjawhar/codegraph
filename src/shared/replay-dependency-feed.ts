@@ -11,12 +11,13 @@ import { EXTRACTION_RECEIPT } from './replay-extraction';
 import type { ReplayGroupAdmission, ReplayReferenceGroup } from './replay-reference-groups';
 import { referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
 import { REFERENCE_FIELDS } from './replay-row-fields';
+import { asUnreadableInput, EditShapeRefusal, leaveKeyedRoute } from './edit-shape-exit';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import { prepareResolutionEdgeCandidateLookup, type DeferredReferencePhase, type ReferencePhase } from './resolution-producers';
 
 export { DEPENDENCY_COVERAGE } from './replay-dependency-schedule';
 
-export class UnprovedDependencyFeed extends Error {}
+export class UnprovedDependencyFeed extends EditShapeRefusal {}
 
 export interface DependencyFeedOptions {
   hasPrior: boolean;
@@ -181,7 +182,11 @@ export function planDependencyFeed(
   try {
     return plan(db, selection, work, admission, writes, admit, options, stats);
   } catch (error) {
-    stats.reason = error instanceof UnprovedDependencyFeed ? error.message : 'unreadable-dependency-schedule';
+    // A refusal or an unreadable schedule leaves this route; any other error is a defect (M5).
+    const refusal = asUnreadableInput(error);
+    const exit = leaveKeyedRoute(refusal);
+    if (exit.kind !== 'edit-shape') throw refusal;
+    stats.reason = exit.reason;
     return undefined;
   }
 }
@@ -193,7 +198,8 @@ function plan(
 ): DependencyFeedPlan {
   const { hasPrior, batchSize, retainedInPlace } = options;
   proved(options.complete && options.changedPaths.length &&
-    (retainedInPlace ? hasPrior && selection.existingFiles && selection.alignedSlots : selection.changedOccurrences === 0) &&
+    // The in-place mode (retainedInPlace) lost its only caller when D3 removed the aligned route (B2D2c deletes it).
+    (retainedInPlace ? false : selection.changedOccurrences === 0) &&
     Number.isSafeInteger(batchSize) && batchSize > 0, 'unproved-dependency-inputs');
   proved(dependencyReceipt(db, 'base') === 'sealed', 'missing-base-dependency-receipt');
   const { total, batches, visibility } = readSchedule(db, stats, options);

@@ -37,10 +37,41 @@ const INTACT_REASONS = {
   'damaged-prior-dependency-guard': 'verified-corruption',
   /** The prior overlay's recorded source order does not match its own recorded source paths. */
   'unproved-predecessor-source-order': 'verified-corruption',
+  /**
+   * The prior overlay's coverage row records no source paths (a row written
+   * before they were recorded), and its source order is not the checkout's.
+   */
+  'unrecorded-predecessor-source-paths': 'receipt-format',
+  /** The base has no valid dependency schedule receipt, which every base build seals. */
+  'missing-base-dependency-schedule': 'receipt-format',
+  /** The base has no source-path receipt, which every base build writes. */
+  'missing-base-source-paths': 'receipt-format',
+  /** The base's raw reference files disagree with its own recorded source order. */
+  'damaged-base-reference-population': 'verified-corruption',
+  /** The prior overlay's input receipt has no root, or a row that is missing or does not match its digest. */
+  'damaged-overlay-input-receipt': 'verified-corruption',
+  /** The prior overlay has no readable resolver input witnesses, which every publication with a delta writes. */
+  'missing-replay-input-witnesses': 'receipt-format',
+  /** The prior overlay's bundle order receipt exists but some of its tables do not. */
+  'incomplete-bundle-reference-order': 'verified-corruption',
+  /** The prior overlay's bundle order receipt has another version, base extent or batch size. */
+  'incompatible-bundle-reference-order': 'receipt-format',
+  /** A sealed base or overlay lacks a table, index or column that its format has (SQLite "no such ..."). */
+  'damaged-sealed-schema': 'verified-corruption',
   /** The base has no raw reference bundle index (`raw_unresolved_refs_file`), so no bundle can be replaced (S-e). */
   'missing-base-reference-bundle-index': 'receipt-format',
   /** The prior overlay holds a raw file with no raw extraction receipt, as an older engine published it. */
   'missing-prior-extraction-receipt': 'receipt-format',
+  /** The keyed route was given neither a prior overlay nor the base; with no overlay, the base is the predecessor. */
+  'missing-predecessor': 'missing-base',
+  /** The prior overlay has no dependency coverage table, which every publication route writes (repair plan D2). */
+  'missing-prior-dependency-coverage': 'receipt-format',
+  /** A published prior overlay is not in WAL mode, so this runtime cannot patch it in place. */
+  'prior-overlay-not-wal': 'engine-format',
+  /** Exact replay from the base read facts that disagree with a sealed receipt the bundle order seed checks. */
+  'unproved-initial-reference-order': 'verified-corruption',
+  /** The prior overlay has no bundle reference order, as an older engine published it; bundle replacement needs it (S-e, D3). */
+  'missing-predecessor-bundle-order': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {

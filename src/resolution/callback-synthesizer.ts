@@ -80,8 +80,9 @@ import { objectRegistryEdges, OBJECT_REGISTRY_PASS } from './object-registry-syn
 import { declaredComponent, exportedComponent, lazyValueModules, wrappedComponentName } from './frameworks/react';
 import { jsxCode } from './jsx-code';
 import { isTestPath } from '../search/query-utils';
-import { withoutLongRuns } from '../file-limits';
+import { isStoredOverSourceLimit, withoutLongRuns } from '../file-limits';
 import { nodesNamed } from './nodes-around';
+import { countSyncWork } from '../shared/sync-record';
 
 export { MAX_CALLBACKS_PER_CHANNEL } from './field-channel-synthesizer';
 const EVENT_FANOUT_CAP = 6; // skip events with more handlers/dispatchers than this (too generic without type info)
@@ -2178,7 +2179,7 @@ export async function reactJsxChildEdges(
     const hasTags = content?.includes('</') || content?.includes('/>');
     const wraps = !!content && WRAPPER_CALL_RE.test(content);
     if (!content || (!hasTags && !wraps)) {
-      if (scope?.files && content === null) throw new Error(`Cannot read indexed JSX source ${file}`);
+      if (scope?.files && content === null && !scope.oversize?.has(file)) throw new Error(`Cannot read indexed JSX source ${file}`);
       if (scope && (scope.files || content === null)) {
         const boundary = JSX_SYNTHESIS_BOUNDARY;
         const pass = JSX_SYNTHESIS_PASS;
@@ -4852,6 +4853,7 @@ export async function synthesizeCallbackEdges(
   whilePoolBusy?: () => void,
   goSynthesis?: GoFuncFieldSynthesis
 ): Promise<number> {
+  countSyncWork('wholeGraphSynthesisCalls');
   // Each sub-pass below is a whole-graph scan, and there are ~30 of them, all
   // running synchronously on the indexer's main thread. Their AGGREGATE can run
   // for well over a minute on a large repo — long enough for the #850 liveness
@@ -5090,7 +5092,9 @@ export async function synthesizeCallbackEdges(
     const found = new Set<string>();
     for (const file of ctx.getAllFiles()) {
       const content = ctx.readFile(file);
-      admission?.observeFile(file, content);
+      // A file over the source size limit reads as null by design, and every pass
+      // reads it as no content: admit it as an empty file, not as an unread one.
+      admission?.observeFile(file, content ?? (isStoredOverSourceLimit(queries.getFileByPath(file)) ? '' : null));
       if (content !== null) {
         const input = evaluateSynthesisInput(file, content);
         for (const member of input.members) found.add(member);

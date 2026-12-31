@@ -1,0 +1,8 @@
+[
+  {
+    "reason": "unproved-post-extract-reference-delta",
+    "testFile": "__tests__/shared-selection-sources.test.ts",
+    "testName": "the parent base source selects appended readers parent base readers include a reference a framework appended after extraction",
+    "closedBy": "R9 PR b3"
+  }
+]

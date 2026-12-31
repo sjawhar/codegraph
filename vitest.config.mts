@@ -17,7 +17,8 @@ export default defineConfig({
     globalSetup: ['./__tests__/global-setup-dist.ts', './__tests__/global-setup-home-sandbox.ts'],
     // A throwaway home dir (and git global config) per test file, so nothing
     // the suite runs can write to the developer's real one (#2275).
-    setupFiles: ['./__tests__/setup-home-sandbox.ts'],
+    // Edit-shape exits throw under vitest unless edit-shape-pending.json lists them (R9 D1).
+    setupFiles: ['./__tests__/setup-home-sandbox.ts', './__tests__/setup-edit-shape.ts'],
     /**
      * Since Vitest 3 a synchronous test or hook fails when it outlasts its
      * timeout. Under Vitest 2 the timer could not fire until the body had

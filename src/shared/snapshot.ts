@@ -108,8 +108,9 @@ export function compareSnapshot(
     else if (!prior && size !== undefined) delta.added.push(file);
     else if (candidates.get(file)) {
       if (!prior) delta.nonIndexed.push(file);
-      // Oversize source contributes only its size marker, not parser bytes.
-      else if (size !== prior.size || size <= MAX_SOURCE_FILE_SIZE_BYTES) delta.changed.push(file);
+      // An oversized file's row holds only its size, but a resolver can read
+      // its bytes (Go's unread-file witness), so a same-size rewrite is a change.
+      else delta.changed.push(file);
     }
   }
   return delta;
