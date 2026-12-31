@@ -12,7 +12,7 @@ import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-
 import { reportVerificationWindow, startSharedPhase } from './phases';
 import { PriorOverlayRefused, replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-schedule';
-import type { PatchPublication } from './replay-patch';
+import type { PatchPublication } from './replay-patch-storage';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
@@ -194,8 +194,8 @@ function verifyPublicationInputs(
 
 function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean {
   try {
-    // Keep the overlay only when the predecessor proof that keyed replay and
-    // the Go patch also use accepts it: sealed receipts, every seal guard, K1.
+    // Keep the overlay only when the predecessor proof that keyed replay also
+    // uses accepts it: sealed receipts, every seal guard, K1.
     // Keeping writes nothing, so a proven overlay is kept in any journal mode;
     // WAL is what in-place keyed publication needs, not a property of the rows.
     readProvenBaseSchedule(db);

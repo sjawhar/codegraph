@@ -20,7 +20,7 @@ import { ReplayInputChecks, type InputWitness } from './witnesses';
 import { ReferenceWitnesses, type ReferenceReuseStats } from './reference-witnesses';
 import { ReplayReferences, type ReplayReferenceWrites } from './replay-references';
 import type { PriorInputDiscovery } from './replay-affected-references';
-import { sealGoOverlayPatchProof, tryPatchOverlay, type PatchPublication } from './replay-patch';
+import type { PatchPublication } from './replay-patch-storage';
 import { DEPENDENCY_POSTINGS, dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
@@ -85,9 +85,7 @@ export function verifyReplayWitnesses(checkoutRoot: string, witnesses: readonly 
 }
 
 export async function replayOverlay(options: ReplayOverlayOptions): Promise<OverlayReplay> {
-  const patch = await tryPatchOverlay(options);
-  if (patch && 'replay' in patch) return patch.replay;
-  const sparsePublicationFallback = patch?.fallback ?? options.sparsePublicationFallback;
+  const { sparsePublicationFallback } = options;
   // Exact replay from the base: a rebuild a sync asked for, or the test oracle. A sync always
   // names its predecessor (a published overlay or the base); only a caller outside a sync names
   // neither, and it gets the oracle.
@@ -326,7 +324,6 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       dependencyCapture.seal(tables);
     }
     connection.endBulkNodeLoad();
-    sealGoOverlayPatchProof(db, options, scanned, witnesses);
     if (db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
       throw new Error('Could not seal replay database in rollback-journal mode');
     }

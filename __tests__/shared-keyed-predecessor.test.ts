@@ -437,3 +437,24 @@ test.runIf(process.platform === 'linux').each(['file-addition', 'file-deletion']
     await expectFreshParity(checkout, generation, directory, shape);
   }, 120_000,
 );
+
+// The keyed route for shared-sparse-work.test.ts's Go growth case (repair plan D2 line 148: the
+// grouped builder that case measured is deleted). With ten times the unchanged Go population, a Go
+// edit stays keyed, equals a fresh index, and its resolver work does not grow with the population.
+test.runIf(process.platform === 'linux')('D2: a Go edit stays keyed with bounded work as an unchanged Go population grows', async () => {
+  const records: Array<ReturnType<typeof stepRecord> & { count: number }> = [];
+  for (const count of [12, 120]) {
+    const { checkout, generation, directory } = await fixture(count);
+    write(checkout.root, 'established0.go', 'package background\nfunc unrelatedTarget0() {}\nfunc addedTarget() {}\n');
+    records.push({ count, ...stepRecord(checkout, generation, ready(await observeSync(checkout))) });
+    await expectFreshParity(checkout, generation, directory, `Go edit beside ${count} Go files`);
+  }
+  console.log(`R9_D2_GO_GROWTH ${JSON.stringify(records)}`);
+  const [small, large] = records as [typeof records[number], typeof records[number]];
+  for (const record of records) expect(record.route, JSON.stringify(record)).toMatchObject({ route: 'keyed' });
+  expect(large.attempts, JSON.stringify(records)).toBeLessThanOrEqual(small.attempts + 16);
+  expect(large.goAttempts, JSON.stringify(records)).toBeLessThanOrEqual(small.goAttempts + 16);
+  for (const field of ['producerVisits', 'postingReads', 'exactAttempts'] as const) {
+    expect(large.route![field], `${field}: ${JSON.stringify(records)}`).toBeLessThanOrEqual(small.route![field] + 16);
+  }
+}, 600_000);

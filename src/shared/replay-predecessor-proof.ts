@@ -8,9 +8,9 @@ import { dependencyReceipt, dependencySealTriggers } from './resolution-dependen
 import { DEFERRED_PRODUCERS } from './resolution-producers';
 
 // Every route that keeps a prior overlay's rows calls this module first: the
-// unchanged-sync shortcut, keyed replay and the Go patch. A check added here
-// applies to all of them. Damage raises IncompatibleOrDamaged with a reason
-// that names the failed check, and the caller rebuilds from the base.
+// unchanged-sync shortcut and keyed replay. A check added here applies to both.
+// Damage raises IncompatibleOrDamaged with a reason that names the failed
+// check, and the caller rebuilds from the base.
 
 type PriorSchema = 'main' | 'prior_overlay';
 
