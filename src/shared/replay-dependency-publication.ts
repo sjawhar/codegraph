@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { splitIdentifierSegments } from '../search/identifier-segments';
 import { OVERLAY_EDGE_ORDINAL } from './attachment';
+import { ANSWER_FACT_FIELDS, answerFactsEqual, type LookupAddress } from './dependency-selection';
 import { GO_BATCH } from './go-overlay-patch-proof';
 import { BUNDLE_REFERENCE_ORDER_TABLES, publishBundleOrder, type BundleReferenceOrderPatch } from './replay-bundle-coordinates';
 import type { DependencyFeedPlan } from './replay-dependency-feed';
@@ -13,7 +14,7 @@ import { REPLAY_FLOW_ORDER_KEY } from './replay-flow-output-order';
 import { initializeReplayDerivedReferenceOrder, initializeReplayEdgeOrder,
   REPLAY_DERIVED_REFERENCE_ORDER, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT,
   REPLAY_EDGE_ORDER_WINNERS, sealReplayEdgeOrder } from './replay-logical-order';
-import { PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
+import { PATCH_EDGE_FIELDS, PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
 import { requireStable } from './replay-refusals';
 import { writeReferenceHighWaterMark, type ReferenceBundlePatch } from './replay-reference-bundles';
 import { OVERLAY_POST_EXTRACT_NODES } from './replay-storage-names';
@@ -42,6 +43,8 @@ export function dependencyPublication(
     referenceHighWaterMark?: number;
     derivedFlowEdges?: ReadonlySet<number>;
     logicalEdges?: { owners: ReadonlyMap<number, ReplayEdgeOwner>; complete: boolean };
+    /** The selection's touched keys (section 6), read by the carry rule. */
+    touchedKeys?: readonly LookupAddress[];
   },
 ): (db: SqliteDatabase) => void {
   const local = (table: string): Row[] => stage.prepare(`SELECT * FROM main.${table}`).all();
@@ -83,10 +86,13 @@ export function dependencyPublication(
   const oldIds = new Set(withdrawn);
   // Masking a node also hides base edges. Make sure every such visible link
   // already belongs to a touched extraction row or to a selected producer.
-  for (const field of ['source', 'target']) {
-    const incident = stage.prepare(`SELECT id FROM temp.dependency_old_edges WHERE ${field} = ?`);
-    for (const id of oldNodes) {
-      for (const edge of incident.iterate(id)) requirePatch(oldIds.has(edge.id), 'unselected-incident-edge');
+  const carried = replacements ? carryIncidentEdges(stage, oldNodes, oldIds, replacements.touchedKeys ?? []) : [];
+  if (!replacements) {
+    for (const field of ['source', 'target']) {
+      const incident = stage.prepare(`SELECT id FROM temp.dependency_old_edges WHERE ${field} = ?`);
+      for (const id of oldNodes) {
+        for (const edge of incident.iterate(id)) requirePatch(oldIds.has(edge.id), 'unselected-incident-edge');
+      }
     }
   }
   const oldAttempt = stage.prepare('SELECT id FROM temp.dependency_old_attempt_edge WHERE raw_id = ? ORDER BY attempt');
@@ -268,6 +274,14 @@ export function dependencyPublication(
       rows.insert(REPLAY_EDGE_ORDER_WINNERS, { edge_id, phase, raw_id, owner, attempt });
     }
     for (const [edge_id, visible_id] of projectedOrdinals) rows.insert(OVERLAY_EDGE_ORDINAL, { edge_id, visible_id });
+    // A carried base edge keeps its payload and its logical position: the
+    // winner row names the same producer, phase and local attempt.
+    const insertedEdge = db.prepare('SELECT last_insert_rowid() AS id');
+    for (const { edge, owner } of carried) {
+      rows.insert('edges', edge);
+      const edge_id = Number(insertedEdge.get().id);
+      rows.insert(REPLAY_EDGE_ORDER_WINNERS, { edge_id, phase: owner.phase, raw_id: owner.raw_id, owner: null, attempt: owner.attempt });
+    }
     const removedProducers = new Set(producers.map(producer => producer.raw_id));
     for (const id of replacements?.bundles.withdrawn ?? []) removedProducers.add(id);
     for (const id of removedProducers) {
@@ -365,4 +379,79 @@ export function dependencyPublication(
     }
     rows.run('resolution_dependency_seal', 'INSERT OR REPLACE INTO main.resolution_dependency_seal VALUES (1)');
   };
+}
+
+type CarriedEdge = { edge: Row; owner: { phase: string; raw_id: number; attempt: number } };
+
+/**
+ * D3 (ruling 191 item 2): carry the edges a replaced bundle's masks hide.
+ * Masking a touched node hides every predecessor edge into or out of it. An
+ * edge that no selected producer withdrew comes from a producer whose answer
+ * did not change, and it is carried (re-published with the same payload and
+ * the same logical position) when each touched endpoint exists after the change
+ * with the same ID, the same answer facts (section 6, `answerFactsEqual`) and
+ * its own key `('node', id)` untouched. Name, file and hierarchy keys are shared
+ * by other nodes: a producer that read one whose answer changed is selected
+ * through it, and its edge is then withdrawn, not carried. Any other incident
+ * edge is the selection's miss, an invariant failure, never an edit-shape route.
+ */
+function carryIncidentEdges(
+  stage: SqliteDatabase, oldNodes: readonly string[], withdrawn: ReadonlySet<number>, touchedKeys: readonly LookupAddress[],
+): CarriedEdge[] {
+  const touched = new Set(oldNodes);
+  const touchedNodeKeys = new Set(touchedKeys.filter(([kind]) => kind === 'node').map(([, key]) => key));
+  const facts = ANSWER_FACT_FIELDS.join(', ');
+  const before = stage.prepare(`SELECT ${facts} FROM prior_overlay.nodes WHERE id = @id
+    UNION ALL SELECT ${facts} FROM base.nodes b WHERE b.id = @id
+      AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_node m WHERE m.node_id = b.id) LIMIT 1`);
+  const after = stage.prepare(`SELECT ${facts} FROM main.nodes WHERE id = ?`);
+  const kept = new Map<string, boolean>();
+  const unchanged = (id: string): boolean => {
+    if (!touched.has(id)) return true;
+    let answer = kept.get(id);
+    if (answer === undefined) {
+      const previous = before.get({ id });
+      const next = after.get(id);
+      answer = !!previous && !!next && answerFactsEqual(previous, next) && !touchedNodeKeys.has(id);
+      kept.set(id, answer);
+    }
+    return answer;
+  };
+  const carries = (edge: Row): boolean => !withdrawn.has(Number(edge.id)) &&
+    unchanged(String(edge.source)) && unchanged(String(edge.target));
+  const baseWinner = stage.prepare(`SELECT phase, raw_id, batch, attempt
+    FROM base.resolution_edge_admission INDEXED BY resolution_admission_edge
+    WHERE edge_id = ? AND uses_final_edge = 1 AND outcome = 'inserted' LIMIT 2`);
+  const localAttempt = stage.prepare(`SELECT count(*) AS n
+    FROM base.resolution_edge_admission INDEXED BY resolution_admission_reference
+    WHERE raw_id = ? AND phase = ? AND batch = ? AND attempt < ?`);
+  const carried: CarriedEdge[] = [];
+  const seen = new Set<number>();
+  for (const field of ['source', 'target']) {
+    const incident = stage.prepare(`SELECT id, ${PATCH_EDGE_FIELDS} FROM temp.dependency_old_edges WHERE ${field} = ?`);
+    for (const node of oldNodes) {
+      for (const edge of incident.iterate(node) as Iterable<Row>) {
+        const id = Number(edge.id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        if (carries(edge)) {
+          // A prior overlay row stays in place; a base row is re-published.
+          if (id > 0) continue;
+          const winners = baseWinner.all(-id);
+          // Post-extract framework edges have no reference winner (D5, PR b3).
+          requirePatch(winners.length === 1, 'unselected-post-extract-incident-edge');
+          const winner = winners[0]!;
+          const { id: _baseId, ...payload } = edge;
+          carried.push({ edge: payload, owner: { phase: String(winner.phase), raw_id: Number(winner.raw_id),
+            attempt: Number(localAttempt.get(winner.raw_id, winner.phase, winner.batch, winner.attempt).n) } });
+          continue;
+        }
+        if (!withdrawn.has(id)) {
+          throw new Error(`Incident edge ${id} (${String(edge.source)} -> ${String(edge.target)}, ${String(edge.kind)}) ` +
+            'reaches a node whose answer changed, but no selected producer withdrew it');
+        }
+      }
+    }
+  }
+  return carried;
 }
