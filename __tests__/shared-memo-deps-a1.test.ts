@@ -48,10 +48,7 @@ interface A1Case {
   catchAllC2?: string;
 }
 
-const cppIncluders = 'cppIncluders reads context.getCppIncludeNodes (cpp-includers.ts:89), which the view does not observe (dependency-reads.ts:113 default:)';
-const csharpProjects = 'csharpProjectUsings and csharpProjectStaticUsings read context.readCSharpProjectFiles, which the view does not observe (dependency-reads.ts:113 default:)';
-const cargoCrates = 'getCargoWorkspaceCrateMap reads context.getCargoCrates (frameworks/cargo-workspace.ts:247), which the view does not observe (dependency-reads.ts:113 default:)';
-const cargoFramework = `${cargoCrates}; the Rust framework resolver (resolution/index.ts:2377)`;
+const cargoFramework = 'the Rust framework resolver (resolution/index.ts:2377)';
 
 const plainComment = `// ${'x'.repeat(4200)}\n`;
 const denseComment = `// ${';'.repeat(4200)}\n`;
@@ -131,7 +128,6 @@ const cases: Record<string, A1Case> = {
       change: { 'GlobalUsings.cs': 'global using Foo.Baz;\n' },
     },
     later: 'b_second.cs',
-    catchAllC2: csharpProjects,
     // memo-a1-red1: the route fell back with `unproved-synthesis-passes: mediatrEdges`.
     options: { disabledPasses: csharpPasses },
   },
@@ -147,7 +143,6 @@ const cases: Record<string, A1Case> = {
       change: { 'GlobalUsings.cs': 'global using Foo.Baz;\n' },
     },
     later: 'b_second.cs',
-    catchAllC2: csharpProjects,
     options: { disabledPasses: csharpPasses },
   },
   // ---- JavaScript, TypeScript and Svelte ----
@@ -438,7 +433,6 @@ const cases: Record<string, A1Case> = {
       change: { 'lib.c': 'void helper(void) { /* plain! */ }\n' },
     },
     later: 'b_second.c',
-    catchAllC2: cppIncluders,
   },
   // cppUnnamedNamespaceSpans (3507-3586) scans for braces and reads `'` as the start of a char literal that runs to the next quote or newline. tree-sitter reads 1'0 as a digit-separated number.
   // In the parent, 1'0 hides lead's `}` and 2'0 hides a block `{`, so the scanner's span is [1,5] and covers helper (line 4). In the target, 100 and 200 close the span at line 3.
@@ -455,7 +449,6 @@ const cases: Record<string, A1Case> = {
       change: { 'lib.cpp': 'namespace {\nvoid lead() { int k = 100; }\n}\nvoid helper() {}\nvoid tail() { int m = 200; {\n}\n}\n' },
     },
     later: 'b_second.cpp',
-    catchAllC2: cppIncluders,
     // memo-a1-r5b: the route fell back with `unproved-synthesis-passes: cppEdges, cppTemplateEdges`.
     options: { disabledPasses: ['cppEdges', 'cppTemplateEdges'] },
   },
@@ -474,7 +467,6 @@ const cases: Record<string, A1Case> = {
       change: { 'lib.cpp': 'namespace { void helper() {} }\n#include "a_first.hpp"\n#include "b_second.hpp"\n' },
     },
     later: 'b_second.hpp',
-    catchAllC2: `${cppIncluders}; searchCppIncludeDirs reads context.getCppIncludeDirs (import-resolver.ts:2297), likewise`,
     // memo-a1-r5b: the route fell back with `unproved-synthesis-passes: cppEdges, cppTemplateEdges`.
     options: { disabledPasses: ['cppEdges', 'cppTemplateEdges'] },
   },
@@ -496,7 +488,6 @@ const cases: Record<string, A1Case> = {
     },
     later: 'b_second.cpp',
     inputKeys: [['qualified', 'Ns']],
-    catchAllC2: cppIncluders,
     // memo-a1-r5b: the route fell back with `unproved-synthesis-passes: cppEdges, cppTemplateEdges`.
     options: { disabledPasses: ['cppEdges', 'cppTemplateEdges'] },
   },
@@ -891,7 +882,6 @@ const cases: Record<string, A1Case> = {
       change: { 'Base.cs': 'public class Base\n    // Base : Other\n{\n}\n' },
     },
     later: 'b_second.cs',
-    catchAllC2: csharpProjects,
     options: { disabledPasses: ['mediatrEdges'] },
   },
   // CSHARP_STATIC_USINGS: the types a C# file sees through `using static`; entry dir:. (csharpProjectStaticUsings 9091-9107) holds every `global using static`, read from raw text, comments included.
@@ -910,7 +900,6 @@ const cases: Record<string, A1Case> = {
       change: { 'Statics.cs': 'public class Statics\n{\n}\n/*\nglobal using static Lib.Tooly;\n*/\n' },
     },
     later: 'b_second.cs',
-    catchAllC2: csharpProjects,
     options: { disabledPasses: ['mediatrEdges'] },
   },
   // CSHARP_TYPE_ARITY: how many type parameters a C# type declares, keyed by node id; csharpTypeArityFits (9299), in the matchByExactName filter (17080), drops a type whose arity differs from the written one.
@@ -946,7 +935,6 @@ const cases: Record<string, A1Case> = {
       change: { 'Mid.cs': 'namespace App\n{\n    public class Mid\n        // : Keeper\n    {\n    }\n}\n' },
     },
     later: 'b_second.cs',
-    catchAllC2: csharpProjects,
     options: { disabledPasses: ['mediatrEdges'] },
   },
   // ---- Rust (crates, modules, paths) ----
@@ -1016,7 +1004,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'src/b_second.rs',
-    catchAllC2: cargoCrates,
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: tauriEdges`.
     options: { disabledPasses: ['tauriEdges'] },
   },
@@ -1039,7 +1026,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'src/b_second.rs',
-    catchAllC2: cargoCrates,
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: tauriEdges`.
     options: { disabledPasses: ['tauriEdges'] },
   },
@@ -1065,7 +1051,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'src/b_second.rs',
-    catchAllC2: cargoCrates,
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: tauriEdges`.
     options: { disabledPasses: ['tauriEdges'] },
   },
@@ -1089,7 +1074,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'src/b_second.rs',
-    catchAllC2: cargoCrates,
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: tauriEdges`.
     options: { disabledPasses: ['tauriEdges'] },
   },
@@ -1114,7 +1098,6 @@ const cases: Record<string, A1Case> = {
     },
     later: 'src/b_second.rs',
     inputKeys: [['source-order', '']],
-    catchAllC2: cargoCrates,
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: tauriEdges`.
     options: { disabledPasses: ['tauriEdges'] },
   },
@@ -1139,7 +1122,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'src/b_second.rs',
-    catchAllC2: cargoCrates,
     // memo-a1-r5c: the route fell back with `unproved-synthesis-passes: tauriEdges`.
     options: { disabledPasses: ['tauriEdges'] },
   },
@@ -1161,7 +1143,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'b_second.rs',
-    catchAllC2: cargoCrates,
     options: { disabledPasses: ['tauriEdges'] },
   },
   // RUST_SCOPES: per file, the blanked text and blocks of a Rust file, read with readFile (13978-13992). Reader 1 fills it for
@@ -1181,7 +1162,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'b_second.rs',
-    catchAllC2: cargoCrates,
     options: { disabledPasses: ['tauriEdges'] },
   },
   // RUST_TRAIT_IMPLS: whether the trait's file holds `impl Greet for String`, read through RUST_SCOPES (15262-15301). Reader 1
@@ -1201,7 +1181,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'b_second.rs',
-    catchAllC2: cargoCrates,
     options: { disabledPasses: ['tauriEdges'] },
   },
   // RUST_TYPE_MEMBERS: per type id and member, what `Widget::build` reaches: inherent fns first, the first by file path (13076-13098).
@@ -1224,7 +1203,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'src/b_second.rs',
-    catchAllC2: cargoCrates,
     options: { disabledPasses: ['tauriEdges'] },
   },
   // RUST_DECLARED_FIELDS: per struct id, its fields' written types, read through RUST_SCOPES of the struct's file (15111-15159).
@@ -1246,7 +1224,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'b_second.rs',
-    catchAllC2: cargoCrates,
     options: { disabledPasses: ['tauriEdges'] },
   },
   // RUST_USE_PATHS: per file, the names its `use`s bind and the block each binds in, read through RUST_SCOPES (14163-14183). Reader 1
@@ -1267,7 +1244,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'b_second.rs',
-    catchAllC2: cargoCrates,
     options: { disabledPasses: ['tauriEdges'] },
   },
   // RUST_ALIAS_IMPL_METHODS: per type and method, the inherent methods of impls of the type's aliases, read through rustAliasTarget
@@ -1289,7 +1265,6 @@ const cases: Record<string, A1Case> = {
       },
     },
     later: 'b_second.rs',
-    catchAllC2: cargoCrates,
     options: { disabledPasses: ['tauriEdges'] },
   },
   // Dropped after two tries (reasons also in the census rows):

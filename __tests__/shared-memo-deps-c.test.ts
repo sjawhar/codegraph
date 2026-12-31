@@ -2,7 +2,6 @@ import { describe, expect, vi } from 'vitest';
 import * as dependencyPatch from '../src/shared/replay-dependency-patch';
 import {
   expectKeyedTargetParity, expectSecondReaderPostings, runMemoCase, type MemoCase, type MemoCaseOptions, type PostingKey,
-  type SecondReaderOptions,
 } from './shared-memo-fixture';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
@@ -41,21 +40,11 @@ const cppTwoIncluders: MemoCase = {
  * posts what the memo's fill read, and no ('scope','project').
  */
 async function expectSecondReader(spec: MemoCase, options: MemoCaseOptions = {},
-  inputKeys: ReadonlyArray<PostingKey> = [], postings: SecondReaderOptions = {}): Promise<void> {
+  inputKeys: ReadonlyArray<PostingKey> = []): Promise<void> {
   const run = await runMemoCase(spec, options);
   expectKeyedTargetParity(run);
-  expectSecondReaderPostings(run, spec, inputKeys, postings);
+  expectSecondReaderPostings(run, spec, inputKeys);
 }
-
-/**
- * The C readers below post ('scope','project') at the fix: the C memos' fills
- * make reads that dependency-reads.ts (c2's file) maps to no key, so its
- * `default:` posts the catch-all and each hit replays it (cpp-includers.ts reads
- * context.getCppIncludeNodes). Only that clause is skipped; the key and memo
- * clauses stay, and the H2 control (every catch-all removed) checks that the
- * catch-all hides no missing route.
- */
-const C2_CATCH_ALL: SecondReaderOptions = { resolverScopeProject: 'c2' };
 
 /** The options each dependency patch attempt of the case was called with. */
 async function patchAttempts(spec: MemoCase, options: MemoCaseOptions) {
@@ -108,7 +97,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.c': '#include "v.h"\nvoid b(void) { vinit(); }\n',
       },
       change: { 'flags.h': '#define USE_X 1\n' },
-    }, {}, [], C2_CATCH_ALL);
+    });
   }, 180_000);
 
   // cpp-includers.ts Memo.includers: a.c fills cppIncluders('v.h') and keeps
@@ -124,7 +113,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.c': '#include "mid.h"\nint b(void) { return vget(); }\n',
       },
       change: { 'mid.h': '#include "v.h"\nint mid(void);\n' },
-    }, {}, [['name', 'v.h']], C2_CATCH_ALL);
+    }, {}, [['name', 'v.h']]);
   }, 180_000);
 
   // c-macro-renames.ts Memo.byName: a.c's `sds` builds the index of every
@@ -138,7 +127,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.c': '#include "types.h"\n#include "compat.h"\nstruct B { zz z; };\n',
       },
       change: { 'compat.h': '#define sds hisds\n#define zz hisds\n' },
-    }, {}, [], C2_CATCH_ALL);
+    });
   }, 180_000);
 
   // c-macro-renames.ts Memo.answers (and cpp-macro-visibility.ts watched):
@@ -170,7 +159,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.c': '#include "h.h"\nint b(void) { return FOO(1); }\n',
       },
       change: { 'h.h': '#if 1\n#define FOO(x) (x)\n#endif\n/* on */\n' },
-    }, {}, [], C2_CATCH_ALL);
+    });
   }, 180_000);
 
   // cpp-macro-visibility.ts Cache.roots: the call above the include fills b.c's
