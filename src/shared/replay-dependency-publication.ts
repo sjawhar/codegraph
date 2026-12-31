@@ -232,6 +232,14 @@ export function dependencyPublication(
         rows.run('name_segment_vocab', 'INSERT OR IGNORE INTO main.name_segment_vocab VALUES (?, ?)', segment, node.name);
       }
     }
+    // A fresh extraction writes the vocabulary of every name it extracts, also
+    // of a name a post-extract hook then renames, and keeps it after the rename.
+    for (const row of rawNodes) {
+      if (typeof row.name !== 'string' || row.kind === 'file' || row.kind === 'import') continue;
+      for (const segment of splitIdentifierSegments(row.name)) {
+        rows.run('name_segment_vocab', 'INSERT OR IGNORE INTO main.name_segment_vocab VALUES (?, ?)', segment, row.name);
+      }
+    }
     for (const row of rawFiles) rows.insert('raw_files', row);
     for (const row of rawNodes) rows.insert('raw_nodes', { ...row, raw_order: Number(row.raw_order) + nodeOffset });
     for (const row of rawEdges) rows.insert('raw_edges', { ...row, id: Number(row.id) + edgeOffset });
