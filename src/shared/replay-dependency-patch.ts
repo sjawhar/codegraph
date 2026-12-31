@@ -464,6 +464,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         previousFrameworks: JSON.parse(frameworks),
         sourceOrderChanged: moved.size > 0 || [...candidates].some(file => previousSources.has(file) !== offsets.has(file)),
         enteredOrLeftPaths: enteredOrLeft,
+        // The classes each changed source indexed now is in (ruling 199), read as the selection reads them.
+        changedContentClasses: [...new Set(changed.filter(file => offsets.has(file)).flatMap(file => contentClassesOf(file)))],
         readRawNodes: stage.readRawNodes,
       }, {
         applyNodes(nodes) {

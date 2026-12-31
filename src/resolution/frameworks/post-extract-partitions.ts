@@ -2,6 +2,7 @@ import { posix } from 'node:path';
 import type { DerivedPartitionUpdate } from '../../shared/replay-derived-dependencies';
 import type { DerivedRead } from '../../shared/resolution-dependencies';
 import { NODE_KINDS, type Node } from '../../types';
+import { contentClassesOfBytes, contentClassesReadText, mayBeInContentClass } from '../content-classes';
 import { isPythonRootInput } from '../import-resolver';
 import { observeInputText, type InputReader } from '../input-reader';
 import type { ResolutionContext } from '../types';
@@ -28,6 +29,11 @@ export interface PostExtractScope {
    * Absent: every changed path, unless sourceOrderChanged is false.
    */
   enteredOrLeftPaths?: readonly string[];
+  /**
+   * The content classes (resolution/content-classes.ts) a changed source indexed now is in, as the
+   * reference selection touches ('content-class', id). Absent: read from each changed source's text.
+   */
+  changedContentClasses?: readonly string[];
   orderedPaths?: readonly string[];
   readRawNodes?(file: string): Node[];
 }
@@ -193,8 +199,10 @@ function recordRead(method: PostExtractContextMethod, args: readonly unknown[], 
       // vocabulary covers them, and no post-extract pass reads them.
       return unkeyed(method);
     case 'filesInContentClass':
-      // The content classes (ruling 199): no lookup selects them yet.
-      return unkeyed(method);
+      // A file that joins the class is in it now, which the class's key selects; a member that
+      // leaves is selected through its own source, which its reader read (ruling 199).
+      record('content-class', first, missing);
+      break;
     case 'getFilesInDirectory':
       // The indexed files directly in the directory, a slice of the indexed list: keyed as its
       // order, as getAllFiles is and as the resolver view posts it ('source-order','').
@@ -385,6 +393,9 @@ export class PostExtractPartitions {
     if ([...paths].some(file => DECLARATION_FILE.test(file))) {
       for (const read of this.lookup('ambient', '')) selected.add(read.partition);
     }
+    for (const id of this.changedContentClasses()) {
+      for (const read of this.lookup('content-class', id)) selected.add(read.partition);
+    }
     const enteredOrLeft = this.enteredOrLeft();
     // The Python root set (ruling 202) can move when a root input changes, by its name, or when a
     // folder gains or loses its first Python file, which only a Python source entering or leaving can do.
@@ -403,6 +414,23 @@ export class PostExtractPartitions {
     const scope = this.scope;
     if (!scope) return [];
     return scope.enteredOrLeftPaths ?? (scope.sourceOrderChanged === false ? [] : scope.changedPaths);
+  }
+
+  /**
+   * The content classes a changed source is in now: the patch's, read through the checks its
+   * selection uses, else each changed source's classes from its text as the context reads it.
+   */
+  private changedContentClasses(): Iterable<string> {
+    const scope = this.scope;
+    if (!scope) return [];
+    if (scope.changedContentClasses) return scope.changedContentClasses;
+    const classes = new Set<string>();
+    for (const file of scope.changedPaths) {
+      if (!mayBeInContentClass(file)) continue;
+      const text = contentClassesReadText(file) ? this.context.readFile(file) : null;
+      for (const id of contentClassesOfBytes(file, text === null ? null : Buffer.from(text))) classes.add(id);
+    }
+    return classes;
   }
 
   /**
