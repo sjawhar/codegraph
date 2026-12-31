@@ -42,15 +42,22 @@ export interface InitialReferenceOrder {
   publish(): readonly string[];
 }
 
+/**
+ * The exact overlay does not record deferred or Ruby parameter-flow producers, so their
+ * effects cannot serve as ordinary outcomes in the next replay: the seed orders no checkout
+ * with a Ruby file (repair plan D2 limit until b3, ruby-flow).
+ */
+export function hasRubyFile(db: SqliteDatabase): boolean {
+  return db.prepare(`SELECT 1 FROM temp.files WHERE language = 'ruby' LIMIT 1`).get() !== undefined;
+}
+
 /** Use the driver’s fresh ordinal for evidence and use the sealed or allocated ID for storage. */
 export function prepareInitialReferenceOrder(
   db: SqliteDatabase, sourcePaths: readonly string[], batchSize: number, expectedPopulation: number,
 ): InitialReferenceOrder | undefined {
   const base = readBaseDependencySchedule(db);
   if (!base || base.version !== 1 || !hasBaseReferenceBundleIndex(db)) return undefined;
-  // The exact overlay does not record deferred or Ruby parameter-flow producers.
-  // Their effects cannot serve as ordinary outcomes in the next replay.
-  if (db.prepare(`SELECT 1 FROM temp.files WHERE language = 'ruby' LIMIT 1`).get()) return undefined;
+  if (hasRubyFile(db)) return undefined;
   if (db.prepare(`SELECT 1 FROM main.${ATTEMPTS}
       WHERE phase <> 'prerequisite' AND kind IN ('extends', 'implements') LIMIT 1`).get()) return undefined;
   const proof = db.prepare(`SELECT count(*) AS population,
