@@ -607,6 +607,11 @@ def score(args, state_dir, cluster):
     for launch in sorted(state_dir.glob(f'u*-{args.arm[:3]}/launch.json')):
         record, spec = load(launch), load(launch.parent / 'spec.json')
         state = job_state(cluster, record)
+        prior_path = private_dir(state_dir) / 'score' / record['label'] / 'score.json'
+        prior = load(prior_path) if prior_path.exists() else {}
+        if state == 'gone' and prior.get('state') in ('Complete', 'Failed'):
+            # The Job's TTL removed it after an earlier score read its end: keep that reading.
+            state = prior['state']
         prefix, objects = outputs(record)
         by_name = {}
         for name in objects:
@@ -656,6 +661,8 @@ def score(args, state_dir, cluster):
             import calendar
             job_deadline = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(
                 calendar.timegm(time.strptime(start, '%Y-%m-%dT%H:%M:%SZ')) + record['deadline']))
+        if job_deadline is None and prior.get('jobDeadlineEnd'):
+            job_deadline = prior['jobDeadlineEnd']
         update_deadline = load(started)['deadlineAt'] if started else None
         known = [d for d in (job_deadline, update_deadline) if d]
         deadline_end = min(known, key=compare.when) if known else None
