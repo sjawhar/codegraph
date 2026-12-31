@@ -196,8 +196,10 @@ function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean
   try {
     // Keep the overlay only when the predecessor proof that keyed replay and
     // the Go patch also use accepts it: sealed receipts, every seal guard, K1.
+    // Keeping writes nothing, so a proven overlay is kept in any journal mode;
+    // WAL is what in-place keyed publication needs, not a property of the rows.
     readProvenBaseSchedule(db);
-    if (!requireProvenPriorReceipts(db, 'main', { inPlace: true, sourcePaths: paths })) return false;
+    if (!requireProvenPriorReceipts(db, 'main', { inPlace: false, sourcePaths: paths })) return false;
     return readProvenPriorCoverage(db, 'main').source_order === dependencySourceOrder(paths) &&
       db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) === undefined;
   } catch {
