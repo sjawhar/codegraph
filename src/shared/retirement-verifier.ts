@@ -11,8 +11,8 @@ import { matchesTextInput } from '../resolution/input-reader';
 import { isMissingPathError } from '../utils';
 import { sharedCheckout, type SharedCheckout } from './config';
 import {
-  retirementPublication, verifyNativeRetirementContent, type NativeRetirementResult, type RetirementPassRecord,
-  type RetirementPublication, type RetirementRoute,
+  retirementPublication, verifyNativeRetirementContent, type NativeRetirementResult, type RetirementCensus,
+  type RetirementPassRecord, type RetirementPublication, type RetirementRoute,
 } from './retirement-native-check';
 import { readNativeGitScope, type NativeRetirementView } from './retirement-native-git';
 import { gitIgnoreScopeDigest } from './retirement-git-policy';
@@ -129,6 +129,7 @@ interface RetirementRequest {
   publication?: RetirementPublication;
   finalPass?: true;
   records?: RetirementPassRecord[];
+  census?: RetirementCensus;
   roleMounts?: string[];
 }
 
@@ -150,9 +151,14 @@ function isPassRecord(value: unknown): value is RetirementPassRecord {
   return typeof record === 'object' && record !== null && typeof record.path === 'string' &&
     isRetirementRelativePath(record.path) && typeof record.version === 'string' && typeof record.language === 'string' &&
     typeof record.readStartNs === 'string' && /^[0-9]{1,20}$/.test(record.readStartNs) && typeof record.stable === 'boolean' &&
-    typeof record.census === 'string' && /^[0-9a-f]{64}$/.test(record.census) &&
     (record.link === undefined || (typeof record.link === 'object' && record.link !== null &&
       typeof record.link.key === 'string' && typeof record.link.text === 'string' && /^(?:[0-9a-f]{2})+$/.test(record.link.text)));
+}
+
+function isCensus(value: unknown): value is RetirementCensus {
+  const census = value as Partial<RetirementCensus> | null;
+  return typeof census === 'object' && census !== null && typeof census.digest === 'string' &&
+    /^[0-9a-f]{64}$/.test(census.digest) && typeof census.startNs === 'string' && /^[0-9]{1,20}$/.test(census.startNs);
 }
 
 function parseRequest(line: string): RetirementRequest {
@@ -171,7 +177,8 @@ function parseRequest(line: string): RetirementRequest {
       (request.publication !== undefined && !isPublication(request.publication)) ||
       (native && (!isStringArray(request.roleMounts) || !request.roleMounts.every(isRetirementRelativePath))) ||
       (request.finalPass !== undefined && (request.finalPass !== true || !native || request.publication === undefined ||
-       request.records === undefined)) ||
+       request.records === undefined || !isCensus(request.census))) ||
+      (request.census !== undefined && request.finalPass !== true) ||
       (request.records !== undefined && (request.finalPass !== true || !Array.isArray(request.records) ||
        !request.records.every(isPassRecord)))) {
     throw new Error('Invalid retirement verification request');
@@ -328,7 +335,7 @@ export async function runNativeRetirementVerifier(
               const { validate, ...checked } = withObservedProjectConfig(view.root, configText,
                 () => verifyNativeRetirementContent(expected, view, gitScope, view.readMode, {
                   route, roleMounts: request.roleMounts ?? [], paths: request.paths, records: request.records,
-                  cursor: request.cursor, timeExpired: () => performance.now() >= deadline,
+                  census: request.census, cursor: request.cursor, timeExpired: () => performance.now() >= deadline,
                 }));
               verified = checked;
               if (validate) finalValidation = () => {
