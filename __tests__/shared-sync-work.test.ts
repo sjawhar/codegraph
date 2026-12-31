@@ -1111,7 +1111,10 @@ test.runIf(process.platform === 'linux')('shared sync reparses a retained file i
   const trace = path.join(directory, 'unreadable-proof.parse');
   vi.stubEnv('CODEGRAPH_TRACE_PARSE', trace);
   try { expect(await syncShared(checkout)).toBe(generation); } finally { vi.stubEnv('CODEGRAPH_TRACE_PARSE', undefined); }
-  expect(fs.readFileSync(trace, 'utf8').trim().split('\n').sort()).toEqual(['a.js', 'barrel.ts']);
+  // Repair plan D2: the keyed route cannot prove the damaged predecessor, so the sync rebuilds from
+  // the base, which reuses no prior extraction: every file that differs from the base is parsed.
+  expect(fs.readFileSync(trace, 'utf8').trim().split('\n').sort())
+    .toEqual(git(checkout.root, ['diff', '--name-only', 'HEAD']).trim().split('\n').sort());
   const actual = inspectOverlay(checkout, generation, 3, db => {
     expect(callerTargets(db)).toEqual([{ path: 'second.ts' }]);
     expect(db.prepare(`SELECT file_path, reference_name FROM main.raw_unresolved_refs
