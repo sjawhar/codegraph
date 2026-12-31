@@ -24,7 +24,7 @@ import { attachPriorOverlay, EXTRACTION_RECEIPT, replayExtractionSelection } fro
 import { createReplayWork } from './replay-facts';
 import { observePatchedPhases } from './replay-patch-phases';
 import { requireProvenPriorReceipts } from './replay-predecessor-proof';
-import { IncompatibleOrDamaged } from './replay-refusals';
+import { IncompatibleOrDamaged, requireStable } from './replay-refusals';
 import {
   PATCH_EDGE_FIELDS, PatchRows, patchProvider, patchWork, requirePatch, UnprovedOverlayPatch, validatePatch,
   type PatchExtractionReceipt, type PatchedCall, type SparsePublicationWork,
@@ -150,7 +150,10 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
       if (readError !== undefined) throw readError;
       requirePatch(result.success && result.filesIndexed === 1 && result.filesErrored === 0, 'unproved-extraction');
       orchestrator.finishGitIndexState(orchestrator.beginGitIndexState(true), true);
-      requirePatch(extractedDb.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete', 'unsealed-extraction');
+      // This sync's own private extraction database: a journal that does not settle is a defect.
+      if (extractedDb.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
+        throw new Error('Could not seal the Go patch extraction database in rollback-journal mode');
+      }
     } finally { extracted.close(); }
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const provider = patchProvider(rows, oldPath, newPath, old);
@@ -295,12 +298,16 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
     rows.insert(GO_PATCH_PROOF, { version: 1, proof: JSON.stringify({ ...proof, witnesses, inputDigest: patchInputDigest(verificationInputs) }) });
     const call: PatchedCall = { rawId, edgeId: priorEdge.id, source: priorEdge.source, target: provider.newIds[1]!, postings };
     const validate = (candidate: SqliteDatabase) => {
-      requirePatch(proof.baseFile === patchBaseFileIdentity(baseDbPath), 'changed-base-file');
+      // The donor proof's base identity held when this sync began (above); a change since is a concurrent change.
+      requireStable(proof.baseFile === patchBaseFileIdentity(baseDbPath), 'base-changed-during-sync');
       validatePatch(new PatchRows(candidate, publicationWork), provider, call);
     };
     validate(db);
     db.exec('DETACH DATABASE prior_overlay');
-    requirePatch(db.prepare('PRAGMA main.journal_mode').get().journal_mode === 'delete', 'unsealed-candidate');
+    // A copy of the sealed donor in this sync's own directory: another journal mode is a defect.
+    if (db.prepare('PRAGMA main.journal_mode').get().journal_mode !== 'delete') {
+      throw new Error('The Go patch candidate is not in rollback-journal mode');
+    }
     work.affectedExecution = { result: 'used', producers: 1, retainedProducersCopied: 0,
       retainedPostingsCopied: 0, retainedEdgePayloadsCopied: 0 };
     work.rawReferencePopulation = affected.population;
