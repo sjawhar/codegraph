@@ -646,6 +646,7 @@ export class QueryBuilder {
     getFileByPath?: SqliteStatement;
     getAllFiles?: SqliteStatement;
     hasFilesUnder?: SqliteStatement;
+    hasPythonFilesUnder?: SqliteStatement;
     firstFileFrom?: SqliteStatement;
     firstFileAfter?: SqliteStatement;
     insertUnresolved?: SqliteStatement;
@@ -5044,6 +5045,19 @@ export class QueryBuilder {
       this.stmts.hasFilesUnder = this.db.prepare('SELECT 1 FROM files WHERE path >= ? AND path < ? LIMIT 1');
     }
     return this.stmts.hasFilesUnder.get(`${dir}/`, `${dir}0`) !== undefined;
+  }
+
+  /**
+   * Whether a tracked `.py` file lives under `dir`, as the Python module
+   * index's folders are (import-resolver.ts): the same range on the `path`
+   * primary key, read up to its first `.py` path.
+   */
+  hasPythonFilesUnder(dir: string): boolean {
+    if (!this.stmts.hasPythonFilesUnder) {
+      this.stmts.hasPythonFilesUnder = this.db.prepare(
+        "SELECT 1 FROM files WHERE path >= ? AND path < ? AND substr(path, -3) = '.py' LIMIT 1");
+    }
+    return this.stmts.hasPythonFilesUnder.get(`${dir}/`, `${dir}0`) !== undefined;
   }
 
   /**

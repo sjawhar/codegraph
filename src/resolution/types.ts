@@ -34,6 +34,24 @@ export function isPythonLookupProbe(method: string): method is PythonLookupProbe
 
 export type ObservePythonLookup = (probe: PythonLookupProbe, args: [] | [string], answer: boolean | string) => void;
 
+/** The Python root set: project roots, and local roots each with its reach (import-resolver.ts). Sorted. */
+export interface PythonRoots {
+  projectRoots: string[];
+  localRoots: Array<[root: string, reach: string]>;
+}
+
+/**
+ * A keyed sync's Python root set, proved unchanged since its predecessor
+ * (shared/python-roots-stage.ts), with the probes the module search asks
+ * instead of listing the index.
+ */
+export interface StagedPythonRoots extends PythonRoots {
+  /** Whether the index holds this project-relative file. */
+  hasFile(file: string): boolean;
+  /** Whether the index holds a `.py` file below this project-relative folder. */
+  hasPythonFileUnder(dir: string): boolean;
+}
+
 /**
  * An unresolved reference from extraction
  */
@@ -211,6 +229,8 @@ export interface ResolutionContext {
   getWitnessedAmbientModuleScan?(): AmbientDeclarationFileIndex;
   /** Share the exact Python layout while witnessing only the lookups an attempt makes. */
   getPythonModuleLayout?(): PythonModuleLayout;
+  /** The Python root set a keyed sync proved unchanged; absent elsewhere, where the layout builds the whole index. */
+  stagedPythonRoots?(): StagedPythonRoots | undefined;
   observePythonLookup?: ObservePythonLookup;
   /** Internal semantic reads that take place above the graph context. */
   observeDependency?(kind: string, key: string, empty?: boolean): void;
