@@ -1,0 +1,1257 @@
+// Tests for the session side of the t2b private data route (private-route.cjs).
+// Real openssl and tar; only Cloud Storage (a local JSON API server that keeps
+// generations) and kubectl/gcloud are faked. Every test datum is generated here
+// and public; the canary is a planted random string.
+const assert = require('node:assert/strict');
+const { execFileSync, spawn } = require('node:child_process');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { after, test } = require('node:test');
+
+// The fake storage server lives in this process, so a CLI child must not block it.
+function cli(args, { env = {}, input } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [modulePath, ...args], { env: { ...process.env, ...env } });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+    child.stdin.end(input ?? '');
+  });
+}
+
+const modulePath = process.env.PRIVATE_ROUTE_MODULE ?? path.join(__dirname, 'private-route.cjs');
+const lib = () => require(modulePath);
+
+// From the contract, not from the code under test.
+const AUTH_ENVELOPED_OID = Buffer.from('060b2a864886f70d0109100117', 'hex');
+const ENVELOPED_DATA_OID = Buffer.from('06092a864886f70d010703', 'hex');
+const ROUTE = 't2b-private-route-v1';
+const RUN = 'run-1';
+const HEAD = '1deeeba5bbb88b52fd85bb03924d8ca571564f49';
+
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'private-route-test-'));
+after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+let counter = 0;
+function privateDir() {
+  const dir = path.join(scratch, `private-${++counter}`);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  return dir;
+}
+function plainDir(name) {
+  const dir = path.join(scratch, `${name}-${++counter}`);
+  fs.mkdirSync(dir);
+  return dir;
+}
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const openssl = (...args) => execFileSync('openssl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+
+function selfSigned(dir, cn) {
+  const key = path.join(dir, `${cn}.key`);
+  const cert = path.join(dir, `${cn}.pem`);
+  openssl('req', '-x509', '-newkey', 'rsa:3072', '-noenc', '-days', '2', '-subj', `/CN=${cn}`, '-keyout', key, '-out', cert);
+  return { key, cert };
+}
+
+// Fixed key pairs: RSA-3072 generation is slow, so each role gets one.
+const keys = plainDir('keys');
+const podUid = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+const otherUid = 'ffffffff-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+let podKeyCache;
+function podKey() {
+  podKeyCache ??= selfSigned(keys, podUid);
+  return podKeyCache;
+}
+
+// A canary and public input files, as the rehearsal stages them.
+function inputs() {
+  const dir = plainDir('inputs');
+  const canaryValue = `cgcanary-${randomBytes(16).toString('hex')}`;
+  const canary = path.join(dir, 'canary.txt');
+  fs.writeFileSync(canary, `${canaryValue}\n`);
+  const files = {};
+  for (const name of ['codegraph-linux-x64.tar.gz', 'harness.tgz', 'codegraph.git.tgz']) {
+    files[name] = path.join(dir, name);
+    fs.writeFileSync(files[name], Buffer.concat([Buffer.from(`${canaryValue} inside ${name}\n`), randomBytes(4096 + counter)]));
+  }
+  return { dir, canary, canaryValue, files };
+}
+
+// Cloud Storage JSON API subset with generations. Responses are pretty printed
+// as the real service prints them.
+async function fakeStorage({ token = 'fake-token' } = {}) {
+  const objects = new Map();
+  const requests = [];
+  // bareNotFound: a 404 whose reason is not notFound, which proves nothing.
+  const faults = { forbidden: new Set(), ignoreDelete: new Set(), bareNotFound: new Set() };
+  let next = 1767225600000001n;
+  const meta = (bucket, name, o) => ({
+    kind: 'storage#object', id: `${bucket}/${name}/${o.generation}`, name, bucket,
+    generation: o.generation, metageneration: '1', contentType: 'application/octet-stream',
+    size: String(o.data.length), md5Hash: createHash('md5').update(o.data).digest('base64'),
+  });
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url, 'http://storage.invalid');
+    const query = Object.fromEntries(url.searchParams);
+    requests.push({ method: req.method, path: url.pathname, query, bytes: body.length });
+    const json = (status, value) => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=UTF-8' });
+      res.end(value === undefined ? '' : JSON.stringify(value, null, 2));
+    };
+    const error = (status, reason) => json(status, { error: { code: status, message: reason, errors: [{ message: reason, domain: 'global', reason }] } });
+    if (req.headers.authorization !== `Bearer ${token}`) return error(401, 'required');
+    let match;
+    if (req.method === 'POST' && (match = /^\/upload\/storage\/v1\/b\/([^/]+)\/o$/.exec(url.pathname))) {
+      const bucket = decodeURIComponent(match[1]);
+      const name = query.name;
+      const key = `${bucket}/${name}`;
+      if (query.uploadType !== 'media' || !name) return error(400, 'invalid');
+      if (faults.forbidden.has(key) || faults.forbidden.has('*')) return error(403, 'forbidden');
+      if (query.ifGenerationMatch !== '0') return error(400, 'fake requires create-only uploads');
+      if (objects.has(key)) return error(412, 'conditionNotMet');
+      const generation = String(next++);
+      objects.set(key, { generation, data: body });
+      return json(200, meta(bucket, name, objects.get(key)));
+    }
+    if (req.method === 'GET' && (match = /^\/storage\/v1\/b\/([^/]+)\/o$/.exec(url.pathname))) {
+      const bucket = decodeURIComponent(match[1]);
+      if (faults.forbidden.has('*')) return error(403, 'forbidden');
+      const items = [...objects].filter(([key]) => key.startsWith(`${bucket}/${query.prefix ?? ''}`))
+        .map(([key, o]) => meta(bucket, key.slice(bucket.length + 1), o));
+      return json(200, { kind: 'storage#objects', items });
+    }
+    if ((match = /^\/storage\/v1\/b\/([^/]+)\/o\/([^/]+)$/.exec(url.pathname))) {
+      const bucket = decodeURIComponent(match[1]);
+      const name = decodeURIComponent(match[2]);
+      const key = `${bucket}/${name}`;
+      if (faults.forbidden.has(key) || faults.forbidden.has('*')) return error(403, 'forbidden');
+      const object = objects.get(key);
+      if (req.method === 'GET') {
+        if (!query.generation) return error(400, 'fake requires a generation on every read');
+        if (!object || object.generation !== query.generation) return error(404, faults.bareNotFound.has(key) ? 'gone' : 'notFound');
+        if (query.alt === 'media') {
+          res.writeHead(200, { 'content-type': 'application/octet-stream' });
+          return res.end(object.data);
+        }
+        return json(200, meta(bucket, name, object));
+      }
+      if (req.method === 'DELETE') {
+        if (!query.ifGenerationMatch) return error(400, 'fake requires a generation precondition');
+        if (!object) return error(404, 'notFound');
+        if (object.generation !== query.ifGenerationMatch) return error(412, 'conditionNotMet');
+        if (!faults.ignoreDelete.has(key)) objects.delete(key);
+        res.writeHead(204);
+        return res.end();
+      }
+    }
+    return error(400, 'unsupported');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  return {
+    baseUrl, token, objects, requests, faults,
+    client: () => lib().createStorage({ baseUrl, token: async () => token }),
+    put(bucket, name, data) {
+      const generation = String(next++);
+      objects.set(`${bucket}/${name}`, { generation, data });
+      return generation;
+    },
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+async function withStorage(fn) {
+  const storage = await fakeStorage();
+  try {
+    return await fn(storage);
+  } finally {
+    await storage.close();
+  }
+}
+
+// A minimal reader of the tar members, independent of the code under test.
+function tarMembers(file) {
+  const out = execFileSync('tar', ['-tvf', file], { encoding: 'utf8' }).trim().split('\n');
+  return out.map((line) => ({ type: line[0], name: line.split(/\s+/).at(-1) }));
+}
+
+// keygen ---------------------------------------------------------------------
+
+test('keygen refuses a private directory whose mode is not 0700', () => {
+  const dir = privateDir();
+  fs.chmodSync(dir, 0o750);
+  assert.throws(() => lib().keygen({ privateDir: dir, run: RUN }), /0700/);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test('keygen refuses a 0700 directory inside the repository tree, also through a link', () => {
+  const repository = path.resolve(__dirname, '..', '..');
+  const inside = fs.mkdtempSync(path.join(repository, '.private-route-test-'));
+  try {
+    fs.chmodSync(inside, 0o700);
+    assert.throws(() => lib().keygen({ privateDir: inside, run: RUN }), /repository/);
+    assert.deepEqual(fs.readdirSync(inside), []);
+    const nested = path.join(inside, 'nested');
+    fs.mkdirSync(nested, { mode: 0o700 });
+    const link = path.join(plainDir('link'), 'private');
+    fs.symlinkSync(nested, link);
+    assert.throws(() => lib().keygen({ privateDir: link, run: RUN }), /repository|link/);
+    assert.deepEqual(fs.readdirSync(nested), []);
+  } finally {
+    fs.rmSync(inside, { recursive: true, force: true });
+  }
+});
+
+test('keygen writes an RSA-3072 collector key (0600) and a certificate for collector-<run>, once', () => {
+  const dir = privateDir();
+  lib().keygen({ privateDir: dir, run: RUN });
+  const key = path.join(dir, 'collector.key');
+  const cert = path.join(dir, 'collector.pem');
+  assert.equal(fs.statSync(key).mode & 0o777, 0o600);
+  assert.equal(openssl('x509', '-in', cert, '-noout', '-subject', '-nameopt', 'RFC2253').trim(), 'subject=CN=collector-run-1');
+  assert.match(openssl('pkey', '-in', key, '-noout', '-text'), /Private-Key: \(3072 bit/);
+  const before = fs.readFileSync(key);
+  assert.throws(() => lib().keygen({ privateDir: dir, run: RUN }), /exists/);
+  assert.deepEqual(fs.readFileSync(key), before);
+});
+
+// stage ----------------------------------------------------------------------
+
+function stageArgs(storage, dir, data, overrides = {}) {
+  return {
+    privateDir: dir, profile: 'rehearsal', run: RUN, podUid, podCert: podKey().cert,
+    files: Object.values(data.files), canary: data.canary, storage: storage.client(), ...overrides,
+  };
+}
+
+test('stage uploads only ciphertext, create-only, that the pod key opens to the contract manifest', () => withStorage(async (storage) => {
+  const dir = privateDir();
+  const data = inputs();
+  const record = await lib().stage(stageArgs(storage, dir, data));
+
+  // One object, at the contract's address, uploaded with ifGenerationMatch=0.
+  assert.deepEqual([...storage.objects.keys()], [`theorem-build-io/in/infra/run-1/${podUid}/inputs.p7m`]);
+  const uploads = storage.requests.filter((r) => r.method === 'POST');
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].query.ifGenerationMatch, '0');
+  const stored = storage.objects.get(`theorem-build-io/in/infra/run-1/${podUid}/inputs.p7m`);
+  const bytes = stored.data;
+
+  // AuthEnvelopedData; neither the canary nor any input byte run is visible.
+  assert.equal(bytes[0], 0x30);
+  const lengthBytes = bytes[1] & 0x80 ? bytes[1] & 0x7f : 0;
+  assert.deepEqual(bytes.subarray(2 + lengthBytes, 2 + lengthBytes + AUTH_ENVELOPED_OID.length), AUTH_ENVELOPED_OID);
+  assert.equal(bytes.includes(Buffer.from(data.canaryValue)), false);
+  assert.equal(bytes.includes(Buffer.from(data.canaryValue.toUpperCase())), false);
+  for (const file of Object.values(data.files)) assert.equal(bytes.includes(fs.readFileSync(file).subarray(100, 164)), false);
+
+  // The pod key decrypts it to exactly manifest.json, canary.txt and the inputs.
+  const out = plainDir('opened');
+  fs.writeFileSync(path.join(out, 'inputs.p7m'), bytes);
+  execFileSync('openssl', ['cms', '-decrypt', '-binary', '-inform', 'DER', '-in', path.join(out, 'inputs.p7m'),
+    '-recip', podKey().cert, '-inkey', podKey().key, '-out', path.join(out, 'inputs.tar')]);
+  const tarBytes = fs.readFileSync(path.join(out, 'inputs.tar'));
+  const members = tarMembers(path.join(out, 'inputs.tar'));
+  assert.deepEqual(members.map((m) => m.type), members.map(() => '-'));
+  assert.deepEqual(members.map((m) => m.name).sort(),
+    ['canary.txt', 'codegraph-linux-x64.tar.gz', 'codegraph.git.tgz', 'harness.tgz', 'manifest.json']);
+  execFileSync('tar', ['-xf', path.join(out, 'inputs.tar'), '-C', out]);
+  const manifestText = fs.readFileSync(path.join(out, 'manifest.json'), 'utf8');
+  const manifest = JSON.parse(manifestText);
+  const expectedFiles = {};
+  for (const name of ['canary.txt', ...Object.keys(data.files)]) {
+    const source = name === 'canary.txt' ? data.canary : data.files[name];
+    const content = fs.readFileSync(source);
+    expectedFiles[name] = { size: content.length, sha256: sha256(content) };
+    assert.deepEqual(fs.readFileSync(path.join(out, name)), content);
+  }
+  assert.deepEqual(manifest, { route: ROUTE, run: RUN, podUid, files: expectedFiles });
+  assert.deepEqual(Object.keys(manifest), ['route', 'run', 'podUid', 'files']);
+  for (const entry of Object.values(manifest.files)) assert.deepEqual(Object.keys(entry), ['size', 'sha256']);
+
+  // The record names that exact generation and both digests.
+  const expected = {
+    object: `in/infra/run-1/${podUid}/inputs.p7m`, generation: stored.generation,
+    size: bytes.length, sha256: sha256(bytes), plainSha256: sha256(tarBytes),
+  };
+  assert.deepEqual(record, expected);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'input-record.json'), 'utf8')), expected);
+
+  // Nothing plain is left outside the private dir, and no inputs.tar stays in it.
+  assert.equal(fs.existsSync(path.join(dir, 'inputs.tar')), false);
+}));
+
+test('stage is create-only: a second stage for the same pod is refused and the first object stays', () => withStorage(async (storage) => {
+  const data = inputs();
+  await lib().stage(stageArgs(storage, privateDir(), data));
+  const first = storage.objects.get(`theorem-build-io/in/infra/run-1/${podUid}/inputs.p7m`);
+  const dir = privateDir();
+  await assert.rejects(lib().stage(stageArgs(storage, dir, data)), /exists/);
+  assert.equal(storage.objects.get(`theorem-build-io/in/infra/run-1/${podUid}/inputs.p7m`), first);
+  assert.equal(fs.existsSync(path.join(dir, 'input-record.json')), false);
+  // The same private dir cannot stage twice either, and does not reach storage.
+  const once = privateDir();
+  await lib().stage(stageArgs(storage, once, data, { podUid: otherUid, podCert: selfSigned(keys, otherUid).cert }));
+  const before = storage.requests.length;
+  await assert.rejects(lib().stage(stageArgs(storage, once, data, { podUid: otherUid, podCert: selfSigned(keys, otherUid).cert })), /input-record/);
+  assert.equal(storage.requests.length, before);
+}));
+
+test('stage refuses a pod certificate whose CN is not the pod UID, before any upload', () => withStorage(async (storage) => {
+  const data = inputs();
+  const wrong = selfSigned(keys, `x${podUid.slice(1)}`);
+  await assert.rejects(lib().stage(stageArgs(storage, privateDir(), data, { podCert: wrong.cert })), /CN/);
+  assert.equal(storage.requests.length, 0);
+}));
+
+test('stage prints nothing but its STAGED line through the CLI', () => withStorage(async (storage) => {
+  const dir = privateDir();
+  const data = inputs();
+  const bin = plainDir('bin');
+  fs.writeFileSync(path.join(bin, 'gcloud'), `#!/bin/sh\n[ "$*" = "auth print-access-token" ] || exit 9\necho ${storage.token}\n`, { mode: 0o700 });
+  const result = await cli(['stage', '--private', dir, '--profile', 'rehearsal', '--run', RUN,
+    '--pod-uid', podUid, '--pod-cert', podKey().cert, '--canary', data.canary, '--storage-url', storage.baseUrl,
+    ...Object.values(data.files)], { env: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(result.status, 0, result.stderr);
+  const object = storage.objects.get(`theorem-build-io/in/infra/run-1/${podUid}/inputs.p7m`);
+  assert.equal(result.stdout, `STAGED gs://theorem-build-io/in/infra/run-1/${podUid}/inputs.p7m ${object.generation} ${object.data.length} ${sha256(object.data)}\n`);
+  assert.equal(result.stderr, '');
+}));
+
+// pod-cert -------------------------------------------------------------------
+
+// A kubectl fake over clusters reached by context names (several names may reach
+// one cluster, as `dispatch` and its gke_ alias do). Used in process and, through a
+// `kubectl` wrapper on PATH, by the CLI.
+const fakeKubectl = path.join(scratch, 'fake-kubectl.cjs');
+fs.writeFileSync(fakeKubectl, `'use strict';
+const fs = require('node:fs');
+function handle(state, args) {
+  const fail = (stderr) => ({ status: 1, stdout: '', stderr });
+  const ok = (value) => ({ status: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
+  if (args.join(' ') === 'config get-contexts -o name') return ok([...Object.keys(state.contexts), ...(state.unreachable ?? [])].join('\\n') + '\\n');
+  const [flag, context, n, namespace, ...rest] = args;
+  if (flag !== '--context' || n !== '-n' || namespace !== 'builds') return fail('fake: unexpected arguments');
+  if ((state.unreachable ?? []).includes(context)) return fail('Unable to connect to the server: dial tcp: i/o timeout');
+  const cluster = state.clusters[state.contexts[context]];
+  if (!cluster) return fail('error: context "' + context + '" does not exist');
+  const call = rest.join(' ');
+  let match;
+  if ((match = /^get job (\\S+) -o json$/.exec(call))) {
+    const job = cluster.jobs.find((j) => j.metadata.name === match[1]);
+    return job ? ok(job) : fail('Error from server (NotFound): jobs.batch "' + match[1] + '" not found');
+  }
+  if ((match = /^get pods -l job-name=(\\S+) -o json$/.exec(call))) {
+    return ok({ kind: 'List', items: cluster.pods.filter((p) => p.metadata.labels?.['job-name'] === match[1]) });
+  }
+  if ((match = /^get pod (\\S+) -o json$/.exec(call))) {
+    const pod = cluster.pods.find((p) => p.metadata.name === match[1]);
+    return pod ? ok(pod) : fail('Error from server (NotFound): pods "' + match[1] + '" not found');
+  }
+  if ((match = /^logs (\\S+) -c build$/.exec(call))) {
+    const log = cluster.logs?.[match[1]];
+    return log === undefined ? fail('Error from server (BadRequest): container "build" is waiting to start') : ok(log);
+  }
+  return fail('fake: unsupported call ' + call);
+}
+module.exports = { handle };
+if (require.main === module) {
+  const result = handle(JSON.parse(fs.readFileSync(process.env.FAKE_KUBE_STATE, 'utf8')), process.argv.slice(2));
+  process.stdout.write(result.stdout);
+  process.stderr.write(result.stderr);
+  process.exitCode = result.status;
+}
+`);
+const kube = require(fakeKubectl);
+
+const jobName = 'infra-6812-t2b-codegraph-seal-abcde';
+const managerUid = '11111111-2222-4333-8444-555555555555';
+const workerUid = '66666666-7777-4888-9999-000000000000';
+const podName = `${jobName}-x7k2p`;
+const buildContainer = { name: 'build', image: 'registry.invalid/gcloud@sha256:0123', command: ['/bin/bash', '-c'], args: ['route script'] };
+
+function clusterState({ pods, log, workerLabels, extraJobs = [] } = {}) {
+  const manager = { kind: 'Job', metadata: { name: jobName, namespace: 'builds', uid: managerUid }, spec: { managedBy: 'kueue.x-k8s.io/multikueue', template: { spec: { containers: [buildContainer] } } } };
+  const worker = {
+    kind: 'Job',
+    metadata: { name: jobName, namespace: 'builds', uid: workerUid, labels: workerLabels ?? { 'kueue.x-k8s.io/multikueue-origin': 'theorem-multikueue' } },
+    spec: { template: { spec: { containers: [buildContainer] } } },
+  };
+  return {
+    contexts: {
+      'theorem-multikueue': 'manager', 'gke_theorem-agent-infra_us-central1_theorem-multikueue': 'manager',
+      dispatch: 'west', 'gke_theorem-agent-infra_us-west1_dispatch': 'west', 'theorem-us-central1': 'central', 'in-cluster': 'central',
+    },
+    unreachable: ['grade-us-west1'],
+    clusters: {
+      manager: { jobs: [manager], pods: [] },
+      west: { jobs: [worker, ...extraJobs], pods: pods ?? [workerPod()], logs: { [podName]: log ?? '' } },
+      central: { jobs: [], pods: [] },
+    },
+  };
+}
+
+function workerPod({ name = podName, uid = podUid, owner = workerUid, label = workerUid, ready = true } = {}) {
+  return {
+    kind: 'Pod',
+    metadata: {
+      name, namespace: 'builds', uid,
+      labels: { 'job-name': jobName, 'batch.kubernetes.io/job-name': jobName, 'controller-uid': label, 'batch.kubernetes.io/controller-uid': label },
+      ownerReferences: [{ apiVersion: 'batch/v1', kind: 'Job', name: jobName, uid: owner, controller: true, blockOwnerDeletion: true }],
+    },
+    spec: { nodeName: 'node-1', containers: [buildContainer] },
+    status: { phase: 'Running', conditions: [{ type: 'Ready', status: ready ? 'True' : 'False' }] },
+  };
+}
+
+const certLine = (cert, name = podName, uid = podUid) => `INPUT_CERT ${name} ${uid} ${fs.readFileSync(cert).toString('base64')}\n`;
+const execOf = (state) => (command, args) => (command === 'kubectl' ? kube.handle(state, args) : { status: 127, stdout: '', stderr: 'not faked' });
+
+function podCertCase(state) {
+  const certFile = path.join(plainDir('session'), 'input.pem');
+  return { certFile, call: () => lib().podCert({ job: { name: jobName, uid: managerUid }, exec: execOf(state), certFile }) };
+}
+
+test('pod-cert binds the one pod of the worker Job, seen through every context, to its INPUT_CERT certificate', () => {
+  const c = podCertCase(clusterState({ log: `starting\n${certLine(podKey().cert)}` }));
+  const result = c.call();
+  assert.equal(result.ready, true);
+  assert.deepEqual([result.job, result.jobUid, result.workerJobUid, result.pod, result.podUid], [jobName, managerUid, workerUid, podName, podUid]);
+  assert.ok(['dispatch', 'gke_theorem-agent-infra_us-west1_dispatch'].includes(result.context));
+  assert.deepEqual(result.unreachable, ['grade-us-west1']);
+  assert.deepEqual(fs.readFileSync(c.certFile), fs.readFileSync(podKey().cert));
+  assert.equal(result.certSha256, sha256(fs.readFileSync(podKey().cert)));
+});
+
+test('pod-cert refuses zero pods and two pods', () => {
+  const none = podCertCase(clusterState({ pods: [] }));
+  assert.equal(none.call().ready, false);
+  assert.equal(fs.existsSync(none.certFile), false);
+  const two = podCertCase(clusterState({ pods: [workerPod(), workerPod({ name: `${jobName}-q9w4e`, uid: otherUid })], log: certLine(podKey().cert) }));
+  assert.throws(two.call, /2 pods/);
+  assert.equal(fs.existsSync(two.certFile), false);
+});
+
+test('pod-cert refuses a pod of another Job', () => {
+  const strangerUid = '99999999-7777-4888-9999-000000000000';
+  for (const pod of [workerPod({ owner: strangerUid }), workerPod({ label: strangerUid }), workerPod({ owner: strangerUid, label: strangerUid })]) {
+    const c = podCertCase(clusterState({ pods: [pod], log: certLine(podKey().cert) }));
+    assert.throws(c.call, /another Job/);
+    assert.equal(fs.existsSync(c.certFile), false);
+  }
+  // A Job of the same name that MultiKueue did not dispatch from the manager.
+  const foreign = podCertCase(clusterState({ workerLabels: {}, log: certLine(podKey().cert) }));
+  assert.throws(foreign.call, /multikueue/i);
+});
+
+test('pod-cert refuses a certificate whose CN differs from the pod UID', () => {
+  const wrong = selfSigned(keys, otherUid);
+  const c = podCertCase(clusterState({ log: certLine(wrong.cert) }));
+  assert.throws(c.call, /CN/);
+  assert.equal(fs.existsSync(c.certFile), false);
+});
+
+test('pod-cert waits for the INPUT_CERT line and refuses two lines or a line naming another pod', () => {
+  assert.equal(podCertCase(clusterState({ log: 'starting\n' })).call().ready, false);
+  const twice = podCertCase(clusterState({ log: certLine(podKey().cert).repeat(2) }));
+  assert.throws(twice.call, /2 INPUT_CERT/);
+  const other = podCertCase(clusterState({ log: certLine(podKey().cert, podName, otherUid) }));
+  assert.throws(other.call, /another pod/);
+});
+
+test('the pod-cert CLI writes pod-cert.json and input.pem to the session dir, and refuses zero pods', async () => {
+  const bin = plainDir('bin');
+  fs.writeFileSync(path.join(bin, 'kubectl'), `#!/bin/sh\nexec "${process.execPath}" "${fakeKubectl}" "$@"\n`, { mode: 0o700 });
+  const run = async (state) => {
+    const stateFile = path.join(plainDir('state'), 'state.json');
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    const session = plainDir('session');
+    const result = await cli(['pod-cert', '--job', jobName, '--job-uid', managerUid, '--session-dir', session],
+      { env: { PATH: `${bin}:${process.env.PATH}`, FAKE_KUBE_STATE: stateFile } });
+    return { result, session };
+  };
+  const good = await run(clusterState({ log: certLine(podKey().cert) }));
+  assert.equal(good.result.status, 0, good.result.stderr);
+  assert.match(good.result.stdout, new RegExp(`^POD ${podName} ${podUid} (dispatch|gke_theorem-agent-infra_us-west1_dispatch)\\n$`));
+  const receipt = JSON.parse(fs.readFileSync(path.join(good.session, 'pod-cert.json'), 'utf8'));
+  assert.deepEqual([receipt.pod, receipt.podUid, receipt.workerJobUid], [podName, podUid, workerUid]);
+  assert.deepEqual(fs.readFileSync(path.join(good.session, 'input.pem')), fs.readFileSync(podKey().cert));
+  const none = await run(clusterState({ pods: [] }));
+  assert.equal(none.result.status, 1);
+  assert.equal(none.result.stdout, '');
+  assert.deepEqual(fs.readdirSync(none.session), []);
+});
+
+// collect-job ----------------------------------------------------------------
+
+// The template shape cluster-job.test.cjs uses.
+const jobTemplate = {
+  kind: 'Job',
+  metadata: {
+    namespace: 'builds',
+    annotations: { 'theorem.dev/head': HEAD },
+    labels: { 'theorem.dev/omp-session': '12345678-0000-0000-0000-000000000000' },
+  },
+  spec: { template: {
+    metadata: { labels: {}, annotations: {} },
+    spec: {
+      serviceAccountName: 'builds-template',
+      serviceAccount: 'builds-template',
+      containers: [{ name: 'build', command: ['/bin/bash', '-c'] }],
+      volumes: [{ name: 'scratch', ephemeral: { volumeClaimTemplate: { spec: { resources: { requests: { storage: '1Gi' } } } } } }],
+    },
+  } },
+};
+const scriptOf = (job) => job.spec.template.spec.containers[0].args[0];
+// Output objects of the contract's Profiles table for repository ID 123456789.
+const outputName = `out/infra/run-1/${podUid}/results.p7m`;
+const privateBucket = 'theorem-codegraph-bases-test';
+const privateName = `harness/v1/github.com/theorem-labs/agent-infra/repositories/123456789/run-1/${podUid}/results.p7m`;
+const collectPodUid = '77777777-8888-4999-aaaa-bbbbbbbbbbbb';
+const resultLineOf = (bucket, name, generation, bytes) => `RESULT_OBJECT ${bucket} ${name} ${generation} ${bytes.length} ${sha256(bytes)}`;
+
+function fakeGcloud(storage) {
+  const bin = plainDir('bin');
+  fs.writeFileSync(path.join(bin, 'gcloud'), `#!/bin/sh\n[ "$*" = "auth print-access-token" ] || exit 9\necho ${storage.token}\n`, { mode: 0o700 });
+  return bin;
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+// Runs a Job's bash script on this machine as its pod would, with a fake gcloud on
+// PATH. stdout is kept (and appended to logFile) as `kubectl logs` would show it.
+function startScript(job, storage, logFile) {
+  const child = spawn('bash', ['-c', scriptOf(job)], { env: { PATH: `${fakeGcloud(storage)}:${process.env.PATH}` } });
+  const run = { child, stdout: '', stderr: '', status: undefined };
+  child.stdout.on('data', (chunk) => {
+    run.stdout += chunk;
+    if (logFile) fs.appendFileSync(logFile, chunk);
+  });
+  child.stderr.on('data', (chunk) => { run.stderr += chunk; });
+  run.exited = new Promise((resolve) => child.on('close', (status) => {
+    run.status = status;
+    resolve(status);
+  }));
+  run.waitFor = async (pattern) => {
+    for (let i = 0; i < 400 && !pattern.test(run.stdout) && run.status === undefined; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return pattern.test(run.stdout);
+  };
+  // A pod that should end by itself but keeps serving fails the test instead of hanging it.
+  run.exitWithin = (ms) => Promise.race([run.exited, new Promise((resolve) => setTimeout(() => resolve('still running'), ms).unref())]);
+  run.stop = () => {
+    if (run.status === undefined) child.kill();
+    return run.exited;
+  };
+  return run;
+}
+
+// The collect Job of the rehearsal profile, pointed at the fake storage and a free port, running locally.
+async function collectPod(storage, resultLine, logFile) {
+  const port = await freePort();
+  const scratchRoot = plainDir('scratch');
+  const job = lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine, port, storageUrl: storage.baseUrl, scratch: scratchRoot });
+  return { port, scratchRoot, job, run: startScript(job, storage, logFile) };
+}
+
+test('the collect Job runs as the profile account, once, for at most an hour, without a token mount, and names only its ciphertext', () => {
+  const generation = '1767225600000009';
+  const bytes = Buffer.from('ciphertext');
+  for (const [profile, account, repositoryId, bucket, name] of [
+    ['private', 'codegraph-bases-acceptance', 123456789, privateBucket, privateName],
+    ['rehearsal', 'builds-template', undefined, 'theorem-build-io', outputName],
+  ]) {
+    const job = lib().collectJob({ template: jobTemplate, profile, run: RUN, repositoryId, podUid, resultLine: resultLineOf(bucket, name, generation, bytes) });
+    const pod = job.spec.template.spec;
+    assert.equal(pod.serviceAccountName, account, profile);
+    assert.ok(pod.serviceAccount === undefined || pod.serviceAccount === account, profile);
+    assert.equal(pod.automountServiceAccountToken, false, profile);
+    assert.equal(job.spec.backoffLimit, 0);
+    assert.equal(job.spec.activeDeadlineSeconds, 3600);
+    assert.equal(job.metadata.name, undefined);
+    assert.match(job.metadata.generateName, /^[a-z0-9-]+-$/);
+    assert.equal(job.metadata.namespace, 'builds');
+    assert.equal(job.metadata.labels['theorem.dev/omp-session'], '12345678-0000-0000-0000-000000000000');
+    assert.deepEqual(pod.containers.map((c) => [c.name, c.command]), [['build', ['/bin/bash', '-c']]]);
+    const script = scriptOf(job);
+    assert.match(script, /python3 -B /);
+    const config = JSON.parse(JSON.parse(/CONFIG = json\.loads\(("(?:[^"\\]|\\.)*")\)/.exec(script)[1]));
+    assert.deepEqual([config.api, config.bucket, config.object, config.generation, config.size, config.sha256, config.port],
+      ['https://storage.googleapis.com', bucket, name, generation, bytes.length, sha256(bytes), 18755], profile);
+    for (const plain of ['/scratch/private', '/scratch/results', 'inputs.tar', 'results.tar', 'receipt', 'canary', 'tee ', 'run.log', 'openssl']) {
+      assert.equal(script.includes(plain), false, `${profile} Job names ${plain}`);
+    }
+  }
+  assert.equal(jobTemplate.spec.template.spec.serviceAccountName, 'builds-template', 'the template is not changed');
+});
+
+test('collect-job refuses a RESULT_OBJECT line of another run, pod, bucket or member', () => {
+  const bytes = Buffer.from('ciphertext');
+  for (const line of [
+    resultLineOf('theorem-build-io', `out/infra/run-2/${podUid}/results.p7m`, '1767225600000009', bytes),
+    resultLineOf('theorem-build-io', `out/infra/run-1/${otherUid}/results.p7m`, '1767225600000009', bytes),
+    resultLineOf('other-bucket', outputName, '1767225600000009', bytes),
+    resultLineOf('theorem-build-io', `out/infra/run-1/${podUid}/run.log`, '1767225600000009', bytes),
+    `RESULT_OBJECT theorem-build-io ${outputName} 1767225600000009 10`,
+  ]) {
+    assert.throws(() => lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine: line }), /RESULT_OBJECT/, line);
+  }
+});
+
+test('the collect pod serves the exact generation on loopback, deletes only that generation, and prints only SERVING and DELETED', () => withStorage(async (storage) => {
+  const bytes = randomBytes(5000);
+  storage.put('theorem-build-io', outputName, randomBytes(10)); // an older generation, replaced
+  const generation = storage.put('theorem-build-io', outputName, bytes);
+  const pod = await collectPod(storage, resultLineOf('theorem-build-io', outputName, generation, bytes));
+  try {
+    assert.equal(await pod.run.waitFor(/^SERVING .*\n/m), true, pod.run.stdout);
+    const base = `http://127.0.0.1:${pod.port}`;
+    assert.deepEqual(Buffer.from(await (await fetch(`${base}/results.p7m`)).arrayBuffer()), bytes);
+    const ask = (body) => fetch(`${base}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const wrong = await ask({ object: outputName, generation: String(BigInt(generation) - 1n), sha256: sha256(bytes) });
+    assert.equal(wrong.status, 409);
+    await wrong.body?.cancel();
+    assert.equal(storage.objects.has(`theorem-build-io/${outputName}`), true);
+    const reply = await (await ask({ object: outputName, generation, sha256: sha256(bytes) })).json();
+    assert.deepEqual([reply.status, reply.reason], [404, 'notFound']);
+    assert.equal(storage.objects.has(`theorem-build-io/${outputName}`), false);
+    const gone = await fetch(`${base}/results.p7m`);
+    assert.equal(gone.status, 404);
+    await gone.body?.cancel();
+    await (await fetch(`${base}/stop`)).body?.cancel();
+    assert.equal(await pod.run.exited, 0);
+    assert.equal(pod.run.stdout, `SERVING theorem-build-io ${outputName} ${generation} ${sha256(bytes)}\nDELETED ${outputName} ${generation} 404\n`);
+    assert.equal(pod.run.stderr, '');
+    assert.deepEqual(storage.requests.map((r) => [r.method, r.query.alt ?? null, r.query.ifGenerationMatch ?? r.query.generation]),
+      [['GET', null, generation], ['GET', 'media', generation], ['DELETE', null, generation], ['GET', 'json', generation]]);
+    assert.deepEqual(fs.readdirSync(path.join(pod.scratchRoot, 'collect')), ['serve.py']);
+  } finally {
+    await pod.run.stop();
+  }
+}));
+
+test('the collect pod refuses metadata or bytes that differ from RESULT_OBJECT and serves nothing', () => withStorage(async (storage) => {
+  const bytes = randomBytes(5000);
+  const generation = storage.put('theorem-build-io', outputName, bytes);
+  const line = (size, digest) => `RESULT_OBJECT theorem-build-io ${outputName} ${generation} ${size} ${digest}`;
+  for (const [resultLine, expected] of [
+    [line(bytes.length, sha256(Buffer.from('other'))), 'COLLECT_FAILED download-sha256\n'],
+    [line(bytes.length + 1, sha256(bytes)), 'COLLECT_FAILED metadata\n'],
+  ]) {
+    const pod = await collectPod(storage, resultLine);
+    try {
+      assert.deepEqual([await pod.run.exitWithin(20_000), pod.run.stdout, pod.run.stderr], [1, expected, '']);
+      assert.equal(fs.existsSync(path.join(pod.scratchRoot, 'collect', 'results.p7m')), false);
+    } finally {
+      await pod.run.stop();
+    }
+  }
+  assert.equal(storage.objects.has(`theorem-build-io/${outputName}`), true);
+}));
+
+test('the collect-job CLI prints only the Job JSON and refuses a RESULT_OBJECT line of another run', async () => {
+  const bytes = Buffer.from('ciphertext');
+  const args = (line) => ['collect-job', '--profile', 'rehearsal', '--run', RUN, '--pod-uid', podUid, '--result-line', line];
+  const made = await cli(args(resultLineOf('theorem-build-io', outputName, '1767225600000009', bytes)), { input: JSON.stringify(jobTemplate) });
+  assert.equal(made.status, 0, made.stderr);
+  assert.equal(made.stdout.endsWith('}\n') && made.stdout.indexOf('\n') === made.stdout.length - 1, true);
+  assert.equal(JSON.parse(made.stdout).kind, 'Job');
+  const refused = await cli(args(resultLineOf('theorem-build-io', `out/infra/run-2/${podUid}/results.p7m`, '1767225600000009', bytes)),
+    { input: JSON.stringify(jobTemplate) });
+  assert.deepEqual([refused.status, refused.stdout], [1, '']);
+});
+
+// collect --------------------------------------------------------------------
+
+// One collector key pair, copied into each private dir (keygen has its own tests).
+let collectorCache;
+function collectorKey() {
+  collectorCache ??= selfSigned(keys, 'collector-run-1');
+  return collectorCache;
+}
+
+// The pod's end of the route (contract, Pod side 6 and 7) with real tar and openssl.
+function podResults({ receipt, cipher = '-aes-256-gcm', runLog, cert = collectorKey().cert }) {
+  const dir = plainDir('pod');
+  const members = { 'route.log': Buffer.from('route\n'), 'run.log': Buffer.from(runLog ?? 'run\n'), 'observations.tgz': randomBytes(3000) };
+  const files = {};
+  for (const [name, content] of Object.entries(members)) {
+    fs.writeFileSync(path.join(dir, name), content);
+    files[name] = { size: content.length, sha256: sha256(content) };
+  }
+  fs.writeFileSync(path.join(dir, 'receipt.json'), JSON.stringify({ ...receipt, files: receipt.files ?? files }));
+  execFileSync('tar', ['--format=gnu', '-cf', path.join(dir, 'results.tar'), '-C', dir, 'receipt.json', ...Object.keys(members)]);
+  execFileSync('openssl', ['cms', '-encrypt', '-binary', cipher, '-outform', 'DER', '-in', path.join(dir, 'results.tar'),
+    '-out', path.join(dir, 'results.p7m'), cert], { stdio: 'ignore' });
+  return { bytes: fs.readFileSync(path.join(dir, 'results.p7m')), members };
+}
+
+const staged = {
+  object: `in/infra/run-1/${podUid}/inputs.p7m`, generation: '1767225500000007', size: 5000,
+  sha256: 'a'.repeat(64), plainSha256: 'b'.repeat(64),
+};
+const identity = { head: HEAD, target: 'codegraph', mode: 'seal', pod: 'route-pod-abcde', podUid };
+
+function pinnedReceipt(overrides = {}) {
+  return {
+    route: ROUTE, run: RUN, head: HEAD, target: 'codegraph', mode: 'seal', pod: identity.pod, podUid,
+    input: { object: staged.object, generation: staged.generation, sha256: staged.sha256, plainSha256: staged.plainSha256 },
+    harnessExit: 0, failedStep: null, ...overrides,
+  };
+}
+
+// Puts the pod's output object in storage and runs the real collect Job script
+// locally; collect sees that pod through the fake kubectl (its log is the script's
+// stdout, optionally altered) and reaches it directly in place of a port-forward.
+async function collectCase(storage, { receipt = pinnedReceipt(), cipher, runLog, mutate = (b) => b, sessionSha, alterLog = (log) => log, ready = true } = {}) {
+  const dir = privateDir();
+  fs.copyFileSync(collectorKey().key, path.join(dir, 'collector.key'));
+  fs.copyFileSync(collectorKey().cert, path.join(dir, 'collector.pem'));
+  fs.writeFileSync(path.join(dir, 'input-record.json'), JSON.stringify(staged));
+  const pod = podResults({ receipt, cipher, runLog });
+  const bytes = mutate(pod.bytes);
+  const generation = storage.put('theorem-build-io', outputName, bytes);
+  const resultLine = resultLineOf('theorem-build-io', outputName, generation, bytes);
+  const server = await collectPod(storage, resultLine);
+  assert.equal(await server.run.waitFor(/^SERVING /m), true, server.run.stdout);
+  const state = clusterState({ pods: [workerPod({ uid: collectPodUid, ready })] });
+  const exec = (command, args) => {
+    if (command === 'kubectl' && args.slice(4).join(' ') === `logs ${podName} -c build`) return { status: 0, stdout: alterLog(server.run.stdout), stderr: '' };
+    return execOf(state)(command, args);
+  };
+  const forwards = [];
+  return {
+    dir, pod, bytes, generation, server, forwards, key: `theorem-build-io/${outputName}`,
+    args: {
+      privateDir: dir, profile: 'rehearsal', run: RUN, expected: identity, collectJob: { name: jobName, uid: managerUid }, exec,
+      resultLine: sessionSha ? `RESULT_OBJECT theorem-build-io ${outputName} ${generation} ${bytes.length} ${sessionSha}` : resultLine,
+      forward: async (to) => {
+        forwards.push(to);
+        return { url: `http://127.0.0.1:${server.port}`, stop: () => forwards.push('stopped') };
+      },
+      pause: () => new Promise((resolve) => setTimeout(resolve, 20)),
+    },
+  };
+}
+
+const withCollect = (options, fn) => withStorage(async (storage) => {
+  const c = await collectCase(storage, options);
+  try {
+    return await fn(c, storage);
+  } finally {
+    await c.server.run.stop();
+  }
+});
+
+// A refused readback leaves the ciphertext in place and never asks for a delete.
+function assertKept(c, storage) {
+  assert.equal(fs.existsSync(path.join(c.dir, 'results')), false);
+  assert.equal(fs.existsSync(path.join(c.dir, 'results.tar')), false);
+  assert.equal(storage.objects.has(c.key), true);
+  assert.equal(storage.requests.some((r) => r.method === 'DELETE'), false);
+}
+
+test('collect authenticates the served ciphertext, checks the receipt, then has that generation deleted with a 404 proof', () => withStorage(async (storage) => {
+  const canaryValue = `cgcanary-${randomBytes(16).toString('hex')}`;
+  const c = await collectCase(storage, { runLog: `harness printed ${canaryValue}\n` });
+  try {
+    const result = await lib().collect(c.args);
+    assert.deepEqual([c.forwards[0].pod, c.forwards[0].port, c.forwards.at(-1)], [podName, 18755, 'stopped']);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(c.dir, 'results', 'receipt.json'), 'utf8')).podUid, podUid);
+    assert.deepEqual(fs.readFileSync(path.join(c.dir, 'results', 'run.log')), c.pod.members['run.log']);
+    assert.deepEqual(fs.readFileSync(path.join(c.dir, 'results', 'observations.tgz')), c.pod.members['observations.tgz']);
+    assert.equal(fs.existsSync(path.join(c.dir, 'results.unverified')), false);
+    assert.deepEqual([result.harnessExit, result.failedStep, result.sha256, result.collectPodUid], [0, null, sha256(c.bytes), collectPodUid]);
+    assert.deepEqual(result.output, { object: `gs://${c.key}`, generation: c.generation, status: 'ABSENT', http: 404, reason: 'notFound', line: true });
+    assert.equal(storage.objects.has(c.key), false);
+    assert.equal(await c.server.run.exited, 0);
+    assert.equal(c.server.run.stdout, `SERVING theorem-build-io ${outputName} ${c.generation} ${sha256(c.bytes)}\nDELETED ${outputName} ${c.generation} 404\n`);
+    assert.equal(JSON.stringify(result).includes(canaryValue), false);
+  } finally {
+    await c.server.run.stop();
+  }
+}));
+
+test('collect refuses plain EnvelopedData before decrypting', () => withCollect({ cipher: '-aes-256-cbc' }, async (c, storage) => {
+  const lengthBytes = c.bytes[1] & 0x80 ? c.bytes[1] & 0x7f : 0;
+  assert.deepEqual(c.bytes.subarray(2 + lengthBytes, 2 + lengthBytes + ENVELOPED_DATA_OID.length), ENVELOPED_DATA_OID);
+  await assert.rejects(lib().collect(c.args), /AuthEnvelopedData/);
+  assertKept(c, storage);
+  assert.equal(c.forwards.at(-1), 'stopped');
+}));
+
+test('collect refuses a ciphertext with one flipped byte (the GCM tag fails)', () => withCollect({
+  mutate: (bytes) => {
+    const copy = Buffer.from(bytes);
+    copy[copy.length - 40] ^= 0x01;
+    return copy;
+  },
+}, async (c, storage) => {
+  await assert.rejects(lib().collect(c.args), /decrypt/);
+  assertKept(c, storage);
+}));
+
+test('collect refuses a sha256 that differs between RESULT_OBJECT, the SERVING line and the served bytes', async () => {
+  const other = sha256(Buffer.from('other'));
+  await withCollect({ sessionSha: other }, async (c, storage) => {
+    await assert.rejects(lib().collect(c.args), /sha256/);
+    assert.equal(c.forwards.length, 0);
+    assertKept(c, storage);
+  });
+  await withCollect({ alterLog: (log) => log.replace(/^(SERVING \S+ \S+ \S+ )\S+/m, `$1${other}`) }, async (c, storage) => {
+    await assert.rejects(lib().collect(c.args), /sha256/);
+    assertKept(c, storage);
+  });
+  await withCollect({}, async (c, storage) => {
+    // The served file changes after the pod checked it: same size, other bytes.
+    fs.writeFileSync(path.join(c.server.scratchRoot, 'collect', 'results.p7m'), randomBytes(c.bytes.length));
+    await assert.rejects(lib().collect(c.args), /sha256/);
+    assertKept(c, storage);
+    assert.equal(fs.existsSync(path.join(c.dir, 'results.p7m')), true);
+  });
+});
+
+test('collect refuses a receipt that names another pod UID', () => withCollect({ receipt: pinnedReceipt({ podUid: otherUid }) }, async (c, storage) => {
+  await assert.rejects(lib().collect(c.args), /receipt/);
+  assert.equal(fs.existsSync(path.join(c.dir, 'results')), false);
+  assert.equal(storage.objects.has(c.key), true);
+  assert.equal(storage.requests.some((r) => r.method === 'DELETE'), false);
+}));
+
+test('collect refuses a receipt that names another input generation', () => {
+  const receipt = pinnedReceipt();
+  receipt.input = { ...receipt.input, generation: '1767225500000008' };
+  return withCollect({ receipt }, async (c, storage) => {
+    await assert.rejects(lib().collect(c.args), /input/);
+    assert.equal(fs.existsSync(path.join(c.dir, 'results')), false);
+    assert.equal(storage.objects.has(c.key), true);
+    assert.equal(storage.requests.some((r) => r.method === 'DELETE'), false);
+  });
+});
+
+test('collect waits while the collect pod is not Ready or has not printed SERVING', async () => {
+  for (const [options, reason] of [[{ ready: false }, /Ready/], [{ alterLog: () => 'starting\n' }, /SERVING/]]) {
+    await withCollect(options, async (c, storage) => {
+      await assert.rejects(lib().collect(c.args), (error) => error.notReady === true && reason.test(error.message));
+      assert.equal(c.forwards.length, 0);
+      assert.equal(storage.objects.has(c.key), true);
+    });
+  }
+});
+
+test('collect reports PRESENT when storage keeps the object, UNKNOWN on 403 and FAILED on a 404 without notFound, never ABSENT', async () => {
+  await withCollect({}, async (c, storage) => {
+    storage.faults.ignoreDelete.add(c.key);
+    const result = await lib().collect(c.args);
+    assert.deepEqual([result.output.status, result.output.http], ['PRESENT', 200]);
+    assert.equal(storage.objects.has(c.key), true);
+    assert.equal(await c.server.run.exited, 1);
+    assert.equal(c.server.run.stdout.split('\n')[1], `DELETED ${outputName} ${c.generation} 200`);
+  });
+  await withCollect({}, async (c, storage) => {
+    storage.faults.forbidden.add(c.key);
+    const result = await lib().collect(c.args);
+    assert.deepEqual([result.output.status, result.output.http], ['UNKNOWN', 403]);
+    assert.equal(await c.server.run.exited, 1);
+  });
+  // The log the session reads claims 404; only the reply's missing notFound reason is left to refuse it.
+  await withCollect({ alterLog: (log) => log.replace(/ 404-unproven$/m, ' 404') }, async (c, storage) => {
+    storage.faults.bareNotFound.add(c.key);
+    const result = await lib().collect(c.args);
+    assert.deepEqual([result.output.status, result.output.http, result.output.reason], ['FAILED', 404, 'gone']);
+    assert.equal(await c.server.run.exited, 1);
+    assert.equal(c.server.run.stdout.split('\n')[1], `DELETED ${outputName} ${c.generation} 404-unproven`);
+  });
+});
+
+test('the collect CLI port-forwards with kubectl, writes collect.json, and prints only COLLECTED and CLEANUP', () => withStorage(async (storage) => {
+  const canaryValue = `cgcanary-${randomBytes(16).toString('hex')}`;
+  const dir = privateDir();
+  fs.copyFileSync(collectorKey().key, path.join(dir, 'collector.key'));
+  fs.copyFileSync(collectorKey().cert, path.join(dir, 'collector.pem'));
+  fs.writeFileSync(path.join(dir, 'input-record.json'), JSON.stringify(staged));
+  const { bytes } = podResults({ receipt: pinnedReceipt(), runLog: `harness printed ${canaryValue}\n` });
+  const generation = storage.put('theorem-build-io', outputName, bytes);
+  const resultLine = resultLineOf('theorem-build-io', outputName, generation, bytes);
+  const logFile = path.join(plainDir('log'), 'pod.log');
+  fs.writeFileSync(logFile, '');
+  const server = await collectPod(storage, resultLine, logFile);
+  try {
+    assert.equal(await server.run.waitFor(/^SERVING /m), true);
+    const bin = plainDir('bin');
+    fs.writeFileSync(path.join(bin, 'kubectl'), [
+      '#!/bin/sh',
+      'case " $* " in',
+      `  *" port-forward pod/${podName} :18755 --address 127.0.0.1 "*) echo "Forwarding from 127.0.0.1:${server.port} -> 18755"; exec sleep 300 ;;`,
+      `  *" logs ${podName} -c build "*) exec cat "${logFile}" ;;`,
+      'esac',
+      `exec "${process.execPath}" "${fakeKubectl}" "$@"`, ''].join('\n'), { mode: 0o700 });
+    const stateFile = path.join(plainDir('state'), 'state.json');
+    fs.writeFileSync(stateFile, JSON.stringify(clusterState({ pods: [workerPod({ uid: collectPodUid })] })));
+    const session = plainDir('session');
+    const result = await cli(['collect', '--private', dir, '--session-dir', session, '--profile', 'rehearsal', '--run', RUN,
+      '--head', HEAD, '--target', 'codegraph', '--mode', 'seal', '--pod', identity.pod, '--pod-uid', podUid,
+      '--result-line', resultLine, '--collect-job', jobName, '--collect-job-uid', managerUid],
+    { env: { PATH: `${bin}:${process.env.PATH}`, FAKE_KUBE_STATE: stateFile } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, [
+      `COLLECTED gs://theorem-build-io/${outputName} ${generation} ${sha256(bytes)} harnessExit=0`,
+      `CLEANUP gs://theorem-build-io/${outputName} ${generation} ABSENT 404`, ''].join('\n'));
+    const written = fs.readFileSync(path.join(session, 'collect.json'), 'utf8');
+    assert.equal(JSON.parse(written).output.status, 'ABSENT');
+    for (const text of [result.stdout, result.stderr, written]) assert.equal(text.includes(canaryValue), false);
+    assert.equal(storage.objects.has(`theorem-build-io/${outputName}`), false);
+    assert.equal(await server.run.exited, 0);
+  } finally {
+    await server.run.stop();
+  }
+}));
+
+// delete ---------------------------------------------------------------------
+
+function outputAndInput(storage) {
+  const output = { bucket: 'theorem-build-io', object: outputName };
+  const input = { bucket: 'theorem-build-io', object: `in/infra/run-1/${podUid}/inputs.p7m` };
+  output.generation = storage.put(output.bucket, output.object, randomBytes(100));
+  input.generation = storage.put(input.bucket, input.object, randomBytes(100));
+  return [output, input];
+}
+
+test('delete removes each generation under its precondition and proves 404 notFound on that generation', () => withStorage(async (storage) => {
+  const targets = outputAndInput(storage);
+  const cleanup = await lib().deleteObjects({ objects: targets, storage: storage.client() });
+  assert.equal(storage.objects.size, 0);
+  assert.deepEqual(cleanup.map((c) => [c.object, c.generation, c.status, c.http]), targets.map((t) =>
+    [`gs://${t.bucket}/${t.object}`, t.generation, 'ABSENT', 404]));
+  const calls = storage.requests.map((r) => [r.method, decodeURIComponent(r.path.split('/o/')[1]), r.query.ifGenerationMatch ?? r.query.generation]);
+  assert.deepEqual(calls, targets.flatMap((t) => [['DELETE', t.object, t.generation], ['GET', t.object, t.generation]]));
+}));
+
+test('delete fails when storage answers the delete but keeps the object', () => withStorage(async (storage) => {
+  const targets = outputAndInput(storage);
+  storage.faults.ignoreDelete.add(`${targets[0].bucket}/${targets[0].object}`);
+  const cleanup = await lib().deleteObjects({ objects: targets, storage: storage.client() });
+  assert.deepEqual(cleanup.map((c) => c.status), ['PRESENT', 'ABSENT']);
+  assert.equal(cleanup[0].http, 200);
+}));
+
+test('delete reports UNKNOWN, never absent, when storage answers 403', () => withStorage(async (storage) => {
+  const targets = outputAndInput(storage);
+  storage.faults.forbidden.add(`${targets[1].bucket}/${targets[1].object}`);
+  const cleanup = await lib().deleteObjects({ objects: targets, storage: storage.client() });
+  assert.deepEqual(cleanup.map((c) => c.status), ['ABSENT', 'UNKNOWN']);
+  assert.equal(cleanup[1].http, 403);
+  assert.equal(storage.objects.has(`${targets[1].bucket}/${targets[1].object}`), true);
+}));
+
+test('delete reports FAILED, never absent, for a 404 whose reason is not notFound', () => withStorage(async (storage) => {
+  const targets = outputAndInput(storage);
+  storage.faults.bareNotFound.add(`${targets[0].bucket}/${targets[0].object}`);
+  const cleanup = await lib().deleteObjects({ objects: targets, storage: storage.client() });
+  assert.deepEqual(cleanup.map((c) => [c.status, c.http]), [['FAILED', 404], ['ABSENT', 404]]);
+}));
+
+test('the delete CLI deletes the staged input, then (rehearsal) the output generation, writes cleanup.json and fails on any non-absent object', () => withStorage(async (storage) => {
+  const [output, input] = outputAndInput(storage);
+  const dir = privateDir();
+  const session = plainDir('session');
+  fs.writeFileSync(path.join(dir, 'input-record.json'), JSON.stringify({ ...staged, generation: input.generation }));
+  fs.writeFileSync(path.join(session, 'collect.json'), JSON.stringify({ result: { object: `gs://${output.bucket}/${output.object}`, generation: output.generation } }));
+  const args = ['delete', '--private', dir, '--session-dir', session, '--profile', 'rehearsal', '--run', RUN, '--storage-url', storage.baseUrl];
+  const env = { PATH: `${fakeGcloud(storage)}:${process.env.PATH}` };
+  const result = await cli(args, { env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, [
+    `CLEANUP gs://${input.bucket}/${input.object} ${input.generation} ABSENT 404`,
+    `CLEANUP gs://${output.bucket}/${output.object} ${output.generation} ABSENT 404`, ''].join('\n'));
+  const cleanup = JSON.parse(fs.readFileSync(path.join(session, 'cleanup.json'), 'utf8'));
+  assert.deepEqual(cleanup.objects.map((c) => c.status), ['ABSENT', 'ABSENT']);
+  assert.equal(storage.objects.size, 0);
+  // A second run where storage answers 403 to everything: UNKNOWN, and the command fails.
+  fs.rmSync(path.join(session, 'cleanup.json'));
+  storage.faults.forbidden.add('*');
+  const forbidden = await cli(args, { env });
+  assert.equal(forbidden.status, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(session, 'cleanup.json'), 'utf8')).objects.map((c) => c.status), ['UNKNOWN', 'UNKNOWN']);
+}));
+
+// cluster-job agreement ------------------------------------------------------
+
+// profileRoute's prefixes, fed to the real cluster-job.cjs generator beside this
+// module (fake gh only), are the ones it accepts; one wrong prefix is refused.
+test('cluster-job.cjs accepts the input and output prefixes of profileRoute for both profiles and refuses a wrong one', async () => {
+  const generator = path.join(path.dirname(modulePath), 'cluster-job.cjs');
+  const bin = plainDir('bin');
+  fs.writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\n[ -n "$FIXTURE_REPOSITORY" ] || exit 1\nprintf \'%s\\n\' "$FIXTURE_REPOSITORY"\n', { mode: 0o700 });
+  const env = {
+    PATH: `${bin}:${process.env.PATH}`,
+    FIXTURE_REPOSITORY: JSON.stringify({ id: 123456789, full_name: 'theorem-labs/agent-infra', private: true }),
+  };
+  const generate = (target, head, routeArgs) => {
+    const template = structuredClone(jobTemplate);
+    template.metadata.annotations['theorem.dev/head'] = head;
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [generator, target, 'seal', head, 'e'.repeat(64), '16', ...routeArgs], { env: { ...process.env, ...env } });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += chunk; });
+      child.stderr.on('data', (chunk) => { stderr += chunk; });
+      child.on('error', reject);
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+      child.stdin.end(JSON.stringify(template));
+    });
+  };
+  const gs = ({ bucket, prefix }) => `gs://${bucket}/${prefix}`;
+  const cert = collectorKey().cert;
+  const privateRoute = lib().profileRoute('private', RUN, 123456789);
+  const rehearsalRoute = lib().profileRoute('rehearsal', RUN);
+  const privateArgs = (output) => ['--service-account', privateRoute.account, '--input', gs(privateRoute.input), '--output', output, '--collector-cert', cert];
+  const rehearsalArgs = (output) => ['--rehearsal', '--input', gs(rehearsalRoute.input), '--output', output, '--collector-cert', cert, '--rehearsal-from', '426559e2'.padEnd(40, '0')];
+  const pinnedAgentInfraHead = '3af40b0261f54a0ce197bf202792a33acae53064';
+  for (const [target, head, args] of [
+    ['agent-infra', pinnedAgentInfraHead, privateArgs(gs(privateRoute.output))],
+    ['codegraph', HEAD, rehearsalArgs(gs(rehearsalRoute.output))],
+  ]) {
+    const made = await generate(target, head, args);
+    assert.equal(made.status, 0, `${target}: ${made.stderr}`);
+    assert.equal(JSON.parse(made.stdout).kind, 'Job');
+  }
+  for (const [target, head, args] of [
+    ['agent-infra', pinnedAgentInfraHead, privateArgs(gs(privateRoute.output).replace('/123456789/', '/123456780/'))],
+    ['codegraph', HEAD, rehearsalArgs(gs(rehearsalRoute.output).replace('/run-1/', '/run-2/'))],
+  ]) {
+    const refused = await generate(target, head, args);
+    assert.notEqual(refused.status, 0, target);
+    assert.match(refused.stderr, /--output must be/, target);
+  }
+});
+
+// run ------------------------------------------------------------------------
+
+const MULTIKUEUE = 'kueue.x-k8s.io/multikueue';
+const collectName = 'infra-6812-t2b-collect-abcde';
+const collectManagerUid = '22222222-3333-4444-8555-666666666666';
+const collectWorkerUid = '33333333-4444-4555-8666-777777777777';
+const collectPodName = `${collectName}-q9z8w`;
+
+// A fake cluster for `run`, every call recorded: MultiKueue (server dry-run, create),
+// the harness pod (its INPUT_CERT line, then the pod's end of the route with real
+// openssl and tar on what stage uploaded), and the real collect Job script running
+// here once the collect Job is created. route-canary.cjs and gcloud are faked.
+async function runWorld(storage, { dryRunPrints = MULTIKUEUE, harnessPrints = 'result' } = {}) {
+  const port = await freePort();
+  const state = clusterState({ log: certLine(podKey().cert) });
+  const { manager, west } = state.clusters;
+  const harnessJob = manager.jobs[0];
+  const world = { calls: [], port, server: null, manifest: null, ran: false, privateDir: null, canaryValue: null, podPlainSha256: null };
+  const ok = (value) => ({ status: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' });
+  const runHarnessPod = () => {
+    const record = JSON.parse(fs.readFileSync(path.join(world.privateDir, 'input-record.json'), 'utf8'));
+    // The pod opens the staged input with its own key.
+    const podDir = plainDir('harness-pod');
+    fs.writeFileSync(path.join(podDir, 'inputs.p7m'), storage.objects.get(`theorem-build-io/${record.object}`).data);
+    execFileSync('openssl', ['cms', '-decrypt', '-binary', '-inform', 'DER', '-in', path.join(podDir, 'inputs.p7m'),
+      '-recip', podKey().cert, '-inkey', podKey().key, '-out', path.join(podDir, 'inputs.tar')], { stdio: 'ignore' });
+    world.podPlainSha256 = sha256(fs.readFileSync(path.join(podDir, 'inputs.tar')));
+    const receipt = {
+      route: ROUTE, run: RUN, head: HEAD, target: 'codegraph', mode: 'seal', pod: podName, podUid,
+      input: { object: record.object, generation: record.generation, sha256: record.sha256, plainSha256: world.podPlainSha256 },
+      harnessExit: 0, failedStep: null,
+    };
+    const { bytes } = podResults({ receipt, runLog: `harness printed ${world.canaryValue}\n`, cert: path.join(world.privateDir, 'collector.pem') });
+    const generation = storage.put('theorem-build-io', outputName, bytes);
+    world.resultLine = resultLineOf('theorem-build-io', outputName, generation, bytes);
+    west.logs[podName] += harnessPrints === 'result' ? `${world.resultLine}\nHarness exit: 0\n` : 'PRIVATE_STEP_FAILED upload\nHarness exit: 1\n';
+  };
+  const startCollect = () => {
+    const job = lib().collectJob({ template: jobTemplate, profile: 'rehearsal', run: RUN, podUid, resultLine: world.resultLine, port, storageUrl: storage.baseUrl, scratch: plainDir('scratch') });
+    world.server = { run: startScript(job, storage), port };
+    manager.jobs.push({ kind: 'Job', metadata: { name: collectName, namespace: 'builds', uid: collectManagerUid }, spec: { managedBy: MULTIKUEUE, template: { spec: { containers: [buildContainer] } } } });
+    west.jobs.push({
+      kind: 'Job', metadata: { name: collectName, namespace: 'builds', uid: collectWorkerUid, labels: { 'kueue.x-k8s.io/multikueue-origin': 'theorem-multikueue' } },
+      spec: { template: { spec: { containers: [buildContainer] } } },
+    });
+    const pod = workerPod({ name: collectPodName, uid: collectPodUid, owner: collectWorkerUid, label: collectWorkerUid });
+    pod.metadata.labels['job-name'] = collectName;
+    pod.metadata.labels['batch.kubernetes.io/job-name'] = collectName;
+    pod.metadata.ownerReferences[0].name = collectName;
+    west.pods.push(pod);
+  };
+  world.exec = (command, args, { input } = {}) => {
+    const call = { command, args, input };
+    world.calls.push(call);
+    if (command === process.execPath && path.basename(args[0]) === 'cluster-job.cjs') {
+      call.kind = 'generate';
+      const job = JSON.parse(input);
+      job.metadata.generateName = 'infra-6812-t2b-codegraph-seal-';
+      return ok(job);
+    }
+    if (command === process.execPath && path.basename(args[0]) === 'route-canary.cjs') {
+      call.kind = args[1];
+      if (args[1] === 'canary-check') world.manifest = JSON.parse(fs.readFileSync(args[args.indexOf('--sources') + 1], 'utf8'));
+      fs.writeFileSync(args[args.indexOf('--out') + 1], JSON.stringify({ status: 'PASS', reasons: [] }));
+      return ok('');
+    }
+    if (command === 'gcloud') {
+      call.kind = 'logging';
+      return ok('');
+    }
+    if (command !== 'kubectl') return { status: 127, stdout: '', stderr: 'not faked' };
+    if (args[2] === 'delete') {
+      call.kind = 'delete-job';
+      call.body = JSON.parse(input);
+      return ok('');
+    }
+    const rest = args.slice(4).join(' ');
+    const file = args[args.indexOf('-f') + 1];
+    if (rest.startsWith('create --dry-run=server ')) {
+      call.kind = 'dry-run';
+      call.job = JSON.parse(fs.readFileSync(file, 'utf8')).metadata.generateName;
+      return ok(dryRunPrints);
+    }
+    if (rest.startsWith('create -f ')) {
+      call.kind = 'create';
+      call.job = JSON.parse(fs.readFileSync(file, 'utf8')).metadata.generateName;
+      if (call.job === 'infra-6812-t2b-collect-') {
+        startCollect();
+        return ok({ metadata: { name: collectName, uid: collectManagerUid }, spec: { managedBy: MULTIKUEUE } });
+      }
+      return ok({ metadata: { name: jobName, uid: managerUid }, spec: { managedBy: MULTIKUEUE } });
+    }
+    if (args[1] === 'theorem-multikueue' && rest === `get job ${jobName} -o json` && fs.existsSync(path.join(world.privateDir, 'input-record.json'))) {
+      call.kind = 'poll';
+      // The pod runs after the first poll that follows stage; the next poll sees the Job complete.
+      if (!world.ran) {
+        world.ran = true;
+        runHarnessPod();
+      } else {
+        harnessJob.status = { conditions: [{ type: 'Complete', status: 'True' }] };
+      }
+    }
+    if (rest === `logs ${collectPodName} -c build` || rest === `logs ${collectPodName} --all-containers=true`) return ok(world.server?.run.stdout ?? '');
+    if (rest === `logs ${podName} --all-containers=true`) return ok(west.logs[podName]);
+    if (rest.startsWith('get events ')) return ok({ kind: 'List', items: [] });
+    return kube.handle(state, args);
+  };
+  return world;
+}
+
+async function runCase(storage, { world: options = {}, deleteJobs = false } = {}) {
+  const world = await runWorld(storage, options);
+  const data = inputs();
+  world.privateDir = privateDir();
+  world.canaryValue = data.canaryValue;
+  const session = plainDir('session');
+  try {
+    const record = await lib().run({
+      privateDir: world.privateDir, sessionDir: session, profile: 'rehearsal', run: RUN, target: 'codegraph', mode: 'seal', head: HEAD,
+      archiveSha256: 'e'.repeat(64), scratchGiB: 16, template: jobTemplate, files: Object.values(data.files), canary: data.canary,
+      rehearsalFrom: '426559e2'.padEnd(40, '0'), deleteJobs, exec: world.exec, storage: storage.client(),
+      forward: async () => ({ url: `http://127.0.0.1:${world.port}`, stop() {} }), pause: () => new Promise((resolve) => setTimeout(resolve, 20)),
+    });
+    if (world.server) assert.equal(await world.server.run.exitWithin(20_000), record.steps.some((s) => s.step === 'collect' && s.status === 'ok') ? 0 : 1);
+    return { world, data, session, record };
+  } finally {
+    await world.server?.run.stop();
+  }
+}
+
+// Every byte under a directory, for the plaintext checks.
+const treeBytes = (dir) => fs.readdirSync(dir, { recursive: true }).map((name) => path.join(dir, name))
+  .filter((file) => fs.lstatSync(file).isFile()).map((file) => [file, fs.readFileSync(file)]);
+
+test('run goes keygen, generate, dry-run, create, pod-cert, stage, wait, collect-job, collect, delete, summary, canary-check, in that order', () => withStorage(async (storage) => {
+  const { world, record, session } = await runCase(storage);
+  assert.deepEqual(record.steps.map((s) => [s.step, s.status]), [
+    'keygen', 'generate', 'dry-run', 'create', 'pod-cert', 'stage', 'wait', 'collect-job', 'collect', 'delete', 'summary', 'canary-check',
+  ].map((step) => [step, 'ok']));
+  assert.equal(record.status, 'PASS');
+  const acts = world.calls.filter((c) => ['generate', 'dry-run', 'create', 'summary', 'canary-check', 'delete-job'].includes(c.kind)).map((c) => [c.kind, c.job ?? null]);
+  assert.deepEqual(acts, [
+    ['generate', null], ['dry-run', 'infra-6812-t2b-codegraph-seal-'], ['create', 'infra-6812-t2b-codegraph-seal-'],
+    ['dry-run', 'infra-6812-t2b-collect-'], ['create', 'infra-6812-t2b-collect-'], ['summary', null], ['canary-check', null],
+  ]);
+  // The pod opened what stage uploaded; the Job route flags are the contract's rehearsal prefixes.
+  assert.equal(world.podPlainSha256, JSON.parse(fs.readFileSync(path.join(world.privateDir, 'input-record.json'), 'utf8')).plainSha256);
+  const generate = world.calls.find((c) => c.kind === 'generate').args;
+  assert.deepEqual(generate.slice(1, 6), ['codegraph', 'seal', HEAD, 'e'.repeat(64), '16']);
+  assert.deepEqual([generate[generate.indexOf('--input') + 1], generate[generate.indexOf('--output') + 1]],
+    ['gs://theorem-build-io/in/infra/run-1/', 'gs://theorem-build-io/out/infra/run-1/']);
+  // Storage: upload, then the pod's output, then the collect pod's delete, then the session's deletes; nothing is left.
+  assert.equal(storage.objects.size, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(session, 'cleanup.json'), 'utf8')).objects.map((o) => o.status), ['ABSENT', 'ABSENT']);
+  // The canary check reads both pods' logs and Cloud Logging with their markers, the Job and pod objects, every receipt and both prefixes.
+  const sources = Object.fromEntries(world.manifest.sources.map((s) => [s.id, s]));
+  assert.deepEqual(sources['harness-pod-log'].marker, [`INPUT_CERT ${podName} ${podUid}`, 'Harness exit:']);
+  assert.deepEqual(sources['collect-cloud-logging'].marker, ['SERVING ']);
+  for (const id of ['harness-job', 'harness-pod', 'harness-pod-events', 'harness-cloud-logging', 'collect-job', 'collect-pod-log', 'receipt-collect.json', 'receipt-summary.json']) {
+    assert.ok(sources[id], id);
+  }
+  assert.deepEqual([sources['object-names-input'].allowEmpty, sources['object-names-output'].allowEmpty], [true, true]);
+  assert.deepEqual(world.calls.filter((c) => c.kind === 'logging').map((c) => c.args[2]), [podName, collectPodName].map((pod) =>
+    `resource.type="k8s_container" AND resource.labels.namespace_name="builds" AND resource.labels.pod_name="${pod}"`));
+}));
+
+test('run creates no Job when the server dry-run does not answer kueue.x-k8s.io/multikueue', () => withStorage(async (storage) => {
+  for (const prints of ['', 'kueue.x-k8s.io/multikueue-other', 'batch.kubernetes.io/job-controller']) {
+    const { world, record } = await runCase(storage, { world: { dryRunPrints: prints } });
+    assert.deepEqual(record.steps.map((s) => [s.step, s.status]), [['keygen', 'ok'], ['generate', 'ok'], ['dry-run', 'failed']], prints);
+    assert.equal(record.status, 'FAIL');
+    assert.equal(world.calls.some((c) => c.kind === 'create'), false, prints);
+    assert.equal(storage.objects.size, 0);
+  }
+}));
+
+test('run writes no canary bytes in any form to the session dir, while the private dir holds the plaintext', () => withStorage(async (storage) => {
+  const { world, data, session, record } = await runCase(storage);
+  assert.equal(record.status, 'PASS');
+  const forms = [data.canaryValue, data.canaryValue.toUpperCase(), Buffer.from(data.canaryValue).toString('base64').slice(0, 40),
+    Buffer.from(data.canaryValue).toString('hex'), Buffer.from(` ${data.canaryValue}`).toString('base64').slice(4, 40)];
+  for (const [file, bytes] of treeBytes(session)) {
+    for (const form of forms) assert.equal(bytes.includes(form), false, `${file} holds ${form === data.canaryValue ? 'the canary' : 'a canary form'}`);
+  }
+  // Control: the same scan sees the canary in the private dir (results and the pod log).
+  assert.ok(treeBytes(world.privateDir).some(([, bytes]) => bytes.includes(data.canaryValue)));
+}));
+
+test('run deletes each Job only with its UID as a precondition, and only when asked', () => withStorage(async (storage) => {
+  const kept = await runCase(storage);
+  assert.equal(kept.world.calls.some((c) => c.kind === 'delete-job'), false);
+  const removed = await runCase(storage, { deleteJobs: true });
+  assert.equal(removed.record.steps.at(-1).step, 'delete-jobs');
+  assert.deepEqual(removed.world.calls.filter((c) => c.kind === 'delete-job').map((c) => [c.args.slice(0, 5), c.body]),
+    [[jobName, managerUid], [collectName, collectManagerUid]].map(([name, uid]) => [
+      ['--context', 'theorem-multikueue', 'delete', '--raw', `/apis/batch/v1/namespaces/builds/jobs/${name}`],
+      { apiVersion: 'v1', kind: 'DeleteOptions', propagationPolicy: 'Foreground', preconditions: { uid } },
+    ]));
+}));
+
+test('run still deletes the input copy and runs the canary check when the harness pod gives no result', () => withStorage(async (storage) => {
+  const { world, record, session } = await runCase(storage, { world: { harnessPrints: 'failed' } });
+  assert.deepEqual(record.steps.map((s) => [s.step, s.status]).slice(6), [['wait', 'failed'], ['delete', 'ok'], ['canary-check', 'ok']]);
+  assert.equal(record.status, 'FAIL');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(session, 'result.json'), 'utf8')).privateStepFailed, ['upload']);
+  assert.equal([...storage.objects.keys()].some((key) => key.includes('/in/') || key.startsWith('theorem-build-io/in/')), false);
+  assert.equal(world.calls.some((c) => c.kind === 'create' && c.job === 'infra-6812-t2b-collect-'), false);
+}));
