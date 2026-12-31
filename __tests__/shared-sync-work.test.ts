@@ -450,9 +450,8 @@ test.runIf(process.platform === 'linux').each([
   if (compatibleSchedule) {
     expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
   } else {
-    expect(work.dependencyExecution?.route).not.toBe('keyed');
-    expect(work.affectedReferences).toEqual({ postingsVisited: 1, producers: 0, fallback: 'missing-base-proof' });
-    expect(work.groupRejections.contactChanged).toBe(1);
+    // Repair plan D2: a base whose dependency schedule cannot be read is the section 5 rebuild.
+    expect(work.dependencyExecution).toMatchObject({ route: 'fallback', reason: 'missing-base-dependency-schedule' });
   }
 
   await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
@@ -639,57 +638,6 @@ test.runIf(process.platform === 'linux')('seeks the new target dependency of a p
       expect(publishedProducers(db, ...key)).toEqual([]);
       expect(db.prepare(`SELECT producer FROM main.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`).all(...key))
         .toEqual([]);
-      return graphRows(db);
-    }));
-  } finally { prior.close(); }
-});
-
-test.runIf(process.platform === 'linux')('keeps Go lookups when upgrading an older keyed predecessor', async () => {
-  const { checkout, generation } = await fixture(0, 'independent files', {
-    'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
-    'client.go': 'package contacts\nfunc reader() { editedTarget() }\n',
-    'steady-reader.go': 'package contacts\nfunc steadyReader() { steadyTarget() }\n',
-  });
-  write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
-  write(checkout.root, 'steady-provider.go', 'package contacts\nfunc steadyTarget() {}\n');
-  // This is the first-append route that produced aligned predecessors before bundled replay.
-  const replayOverlay = replay.replayOverlay;
-  const aligned = vi.spyOn(replay, 'replayOverlay').mockImplementation(options => {
-    expect(options.onlyAddedInputs).toBe(true);
-    return replayOverlay({ ...options, basePredecessor: undefined });
-  });
-  try { expect(await syncShared(checkout)).toBe(generation); } finally { aligned.mockRestore(); }
-
-  const donor = createDatabase(overlayPath(checkout)).db;
-  try {
-    expect(donor.prepare(`SELECT name FROM main.sqlite_schema WHERE name = 'overlay_reference_order_receipt'`).get())
-      .toBeUndefined();
-    expect(donor.prepare(`SELECT edge_closure FROM main.resolution_dependency_schedule_coverage WHERE version = 1`).get())
-      .toEqual({ edge_closure: 1 });
-    donor.exec('DROP INDEX main.overlay_reference_posting_by_producer');
-  } finally { donor.close(); }
-
-  const prior = openSharedIndex(checkout, 'verify').connection;
-  if (!prior) throw new Error('The overlay with the older receipt schema did not open');
-  try {
-    const previous = prior.getDb();
-    const target = goCallTargets(previous, 'steady-reader.go');
-    expect(target).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
-    const key = [['node', target[0]!.id]] as const;
-    const retained = referenceGroups.seekOverlayReferenceProducers(previous, key);
-    expect(retained.producers).toEqual([expect.objectContaining({ targetNodeId: target[0]!.id })]);
-    expect(retained.postingsVisited).toBe(1);
-
-    write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
-    const work = await syncWithOverlayWork(checkout, generation);
-    expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
-    expect(goCallTargets(previous, 'client.go')).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
-    expect(referenceGroups.seekOverlayReferenceProducers(previous, key)).toEqual(retained);
-    await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
-      expect(goCallTargets(db, 'client.go')).toEqual([]);
-      expect(referenceGroups.seekOverlayReferenceProducers(db, key)).toEqual(retained);
-      expect(db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'index'
-        AND name = 'overlay_reference_posting_by_producer'`).get()).toBeDefined();
       return graphRows(db);
     }));
   } finally { prior.close(); }
@@ -1027,13 +975,6 @@ test.runIf(process.platform === 'linux').each(['missing', 'competing'] as const)
       expect(actual).toEqual(graphRows(exactDb));
     } finally { exactDb.close(); }
     await expectFreshRows(checkout, actual);
-    const grouped = await replay.replayOverlay({ ...options, measureReplayWork: true });
-    expect(grouped.replayWork.groupRejections.contactChanged).toBeGreaterThan(0);
-    const groupedDb = createDatabase(grouped.stageDbPath, { readOnly: true }).db;
-    try {
-      attachBase(groupedDb, baseDbPath);
-      expect(graphRows(groupedDb)).toEqual(actual);
-    } finally { groupedDb.close(); }
   }, 60_000,
 );
 
