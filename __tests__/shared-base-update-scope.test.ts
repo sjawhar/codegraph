@@ -323,6 +323,24 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
     await expectFreshGraph(repository, updated);
   }, 180_000);
 
+  test('reads each changed path from the target node copy by index (Medium 5)', async () => {
+    const repository = scopedRepository(aliasTree);
+    const parent = await repository.build();
+    repository.change({ 'c.ts': `\n${aliasTree['c.ts']}` });
+    // The bundle read of R9's working-database adapter (dependency-selection.ts, `temp.before_nodes`).
+    const plans: string[] = [];
+    const source = selection.parentBaseSelectionSource;
+    vi.spyOn(selection, 'parentBaseSelectionSource').mockImplementation((db, input) => {
+      plans.push(...db.prepare('EXPLAIN QUERY PLAN SELECT id FROM temp.before_nodes WHERE file_path = ? ORDER BY raw_order')
+        .all('c.ts').map(row => String(row.detail)));
+      return source(db, input);
+    });
+    const updated = await repository.update(parent);
+    vi.mocked(selection.parentBaseSelectionSource).mockRestore();
+    expect(updated.resolved).toEqual(['c.ts']);
+    expect(plans).toEqual([expect.stringMatching(/^SEARCH (?:temp\.)?before_nodes USING (?:COVERING )?INDEX \S+ \(file_path=\?\)$/)]);
+  }, 180_000);
+
   test('an unread nested go.mod selects no reader and forces nothing (Medium 6)', async () => {
     const repository = scopedRepository({ ...aliasTree, 'docs/sample/go.mod': 'module example.com/sample\n\ngo 1.21\n' });
     const parent = await repository.build();

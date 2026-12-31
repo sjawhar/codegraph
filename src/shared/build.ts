@@ -314,6 +314,10 @@ async function indexGeneration(
             attachImmutableBase(db, parent.database);
             const close = () => db.exec('DETACH DATABASE base');
             try {
+              // The selection reads each changed path's target nodes from the extraction's
+              // copy by path and order (review of 9a6282cd, Medium 5): one search per path,
+              // not a scan of every node.
+              db.exec('CREATE INDEX IF NOT EXISTS temp.before_nodes_file ON before_nodes(file_path, raw_order)');
               const postExtract = matchPostExtractReferences(db, reuse.retainedReferences);
               resolutionScope = selectBaseResolutionScope(db, {
                 filesChanged,
