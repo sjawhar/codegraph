@@ -262,8 +262,6 @@ interface Row {
     message: RegExp;
     /** The refusal class the thrown error is, or null for neither class. */
     refusal: 'IncompatibleOrDamaged' | null;
-    /** A refusal no sink routed: the site that raised it and a caller on its stack. */
-    raisedAt?: { site: SiteAnchor; caller: string };
   };
 }
 
@@ -327,11 +325,17 @@ const ROWS: Row[] = [
   {
     label: 'R2 base: a sealed table is missing', fixture: 'clean', background: 0,
     fault: ({ base }) => writeBase(base, db => db.exec('DROP TABLE resolution_dependency_files')),
-    exits: [{ class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption',
-      site: [PATCH, 'throw asUnreadableInput(error)', 'function stageBasePredecessor'] }],
+    exits: [
+      { class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption',
+        site: [PATCH, 'throw asUnreadableInput(error)', 'function stageBasePredecessor'] },
+      { class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption',
+        site: ['src/shared/replay.ts', 'const typed = asUnreadableInput(error)'] },
+    ],
+    // The exit is typed and recorded; the rebuild then reads the same damaged base, so the
+    // sync refuses with needs-rebase (B1Lead decision D-a; shared-d1-routes.test.ts).
     route: 'rebuild:damaged-sealed-schema',
-    // The exit is typed and recorded; the rebuild then reads the same damaged base and fails.
-    rejects: { message: /no such table: base\.resolution_dependency_files/, refusal: null },
+    rejects: { message: /^needs-rebase: The base cannot be rebuilt from \(damaged-sealed-schema\): no such table: base\.resolution_dependency_files$/,
+      refusal: null },
   },
   {
     // `:104` at d35bbcf9: a missing authorized scan is an invariant failure (M5), no route.
@@ -393,16 +397,15 @@ const ROWS: Row[] = [
   // replay-bundle-coordinates.ts: the prior overlay's bundle order receipt.
   {
     // Every open of the published overlay (attachBase, openPublishedReplayLogicalOrder) checks this
-    // receipt first, so the sync fails at its own open, before any sink: no exit, no rebuild.
+    // receipt first; the sync's open sink routes it and rebuilds (B1Lead decision D-b).
     label: 'bundle order: a table is missing', fixture: 'established', background: 2,
     fault: ({ overlay }) => writeOverlay(overlay, db => {
       expect(hasTable(db, ORDER_RECEIPT), 'the established overlay has a bundle order receipt').toBe(true);
       db.exec(`DROP TABLE ${ORDER_FILES}`);
     }),
-    exits: [],
-    route: null,
-    rejects: { message: /^incomplete-bundle-reference-order$/, refusal: 'IncompatibleOrDamaged',
-      raisedAt: { site: [ORDER, 'requireIntact(BUNDLE_REFERENCE_ORDER_TABLES.every('], caller: 'openSharedIndex' } },
+    exits: [{ class: 'IncompatibleOrDamaged', reason: 'incomplete-bundle-reference-order', condition: 'verified-corruption',
+      site: [ORDER, 'requireIntact(BUNDLE_REFERENCE_ORDER_TABLES.every('] }],
+    route: 'rebuild:incomplete-bundle-reference-order',
   },
   {
     // The open reads the receipt with its own batch size; the keyed route compares it with the engine's.
@@ -483,18 +486,13 @@ test.runIf(process.platform === 'linux').each(ROWS.map(row => [row.label, row] a
   if (reach) expect(reach.fired, 'the injected fault fired').toBe(1);
 
   if (row.rejects) {
-    const { message, refusal, raisedAt } = row.rejects;
+    const { message, refusal } = row.rejects;
     if (!('error' in result)) throw new Error(`the sync published ${result.value}; expected ${message}`);
     const { error } = result;
     if (!(error instanceof Error)) throw new Error(`the sync failed with a non-Error: ${String(error)}`);
     expect(error.message).toMatch(message);
     expect(error instanceof IncompatibleOrDamaged, 'IncompatibleOrDamaged').toBe(refusal === 'IncompatibleOrDamaged');
     expect(error instanceof RetryOrRefuse, 'RetryOrRefuse').toBe(false);
-    if (raisedAt) {
-      const stack = error.stack ?? '';
-      expect(stack, 'raised at the site').toMatch(new RegExp(`${siteOf(raisedAt.site).replaceAll('.', '\\.')}:\\d+`));
-      expect(stack, 'on the caller').toContain(raisedAt.caller);
-    }
   } else {
     if ('error' in result) throw result.error;
     expect(result.value).toBe(generation);
@@ -591,7 +589,7 @@ test.runIf(process.platform === 'linux')('a busy proposal receipt read refuses t
   expect(fs.statSync(overlay).ino, 'nothing was published over the overlay').toBe(before);
   expect(census(exits).map(({ class: kind, reason, condition, site }) => ({ class: kind, reason, condition, site }))).toEqual([{
     class: 'RetryOrRefuse', reason: 'unreadable-required-input', condition: 'unreadable-input',
-    site: siteOf(['src/shared/synthesis-proposals.ts', 'asUnreadableInput(error)', 'export function openSynthesisProposalReceipt']),
+    site: siteOf(['src/shared/synthesis-proposals.ts', 'const typed = asUnreadableInput(error)', 'export function openSynthesisProposalReceipt']),
   }]);
   expect(JSON.parse(fs.readFileSync(record, 'utf8'))).toMatchObject({
     route: 'refused:unreadable-required-input', reason: 'unreadable-required-input' });
