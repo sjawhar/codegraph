@@ -289,7 +289,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       requirePatch(canStream && !appended.length && postExtractUnchanged &&
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
-        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0,
+        { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0, frameworks: resolver.getDetectedFrameworks(),
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, 'missing-touched-dependency-reads');
       work.dependencySelection = selection;
