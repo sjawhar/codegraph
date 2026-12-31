@@ -342,11 +342,47 @@ test.runIf(process.platform === 'linux').each([
       await expectFresh(checkout, latest.getDb());
     } finally { latest.close(); }
     expect(exact.find(row => row.path === 'derived.ts' && row.kind === 'calls')?.rowId).toBe(reader!.rawId);
-    expect(result.replayWork.dependencySelection?.producers).not.toContain(reader!.rawId);
+    // Repair plan section 6, kind table, `extends` row: the hierarchy keys come from the hierarchy feed.
+    // The selected prerequisite producer wired the retargeted `extends` edge, so the selection touches
+    // that class's hierarchy keys and selects the reader posted there (above) itself. T3's base update
+    // re-resolves only the selection's producers (section 6, t3s); a reader reached only while the
+    // batches run would keep its old answer there. D2 (1.3) removed the old builder's transitive
+    // execution, which reached this reader through an edge reader instead.
+    expect(result.replayWork.dependencySelection?.producers).toContain(reader!.rawId);
     expect(exact.some(row => row.path === 'background.ts')).toBe(false);
     expect(edgeReads.some(row => row.fromEdgeReader && row.kinds?.includes('extends'))).toBe(true);
-    expect(result.replayWork.dependencyExecution).toMatchObject({
-      route: 'keyed', producerVisits: 7, postingReads: 9, exactAttempts: 7, donorBytes: 0,
+    // R9 work bound, from the fixture's text. The edit reaches every reference of the replaced barrel
+    // (section 6 `withdrawn`; its new bundle names Right where the old one named Left), every
+    // reference of the file that imports from the barrel (their answers read it: ruling 136 item 2),
+    // and the two calls that resolve `inheritedSignal` through the retargeted class. Nothing else is
+    // re-resolved, each reference once: not the references to a class whose answer facts did not
+    // change (S-f), and nothing that grows with the background (plan 4.1). Every posting row read
+    // belongs to one of those producers; the prior overlay added only established.ts, which has no
+    // reference, so it posts nothing.
+    const importers = new Set(producers.filter(row => row.kind === 'imports' && row.name === './barrel').map(row => row.path));
+    const withdrawn = producers.filter(row => row.path === 'barrel.ts');
+    const reached = producers.filter(row => importers.has(row.path) ||
+      (row.kind === 'calls' && /(?:^|\.)inheritedSignal$/.test(row.name)));
+    const known = new Set([...withdrawn, ...reached].map(row => row.rawId));
+    const posted = db.prepare('SELECT producer FROM base.resolution_dependency_posting WHERE kind = ? AND key = ?');
+    const postingRows = (result.replayWork.dependencySelection?.changedLookups ?? [])
+      .flatMap(([kind, key]) => posted.all(kind, key).map(row => row.producer as number));
+    const attempts = withdrawn.length + reached.length;
+    expect({
+      reresolved: exact.map(row => `${row.path} ${row.kind} ${row.name}${row.path === 'barrel.ts' ? '' : ` #${row.rowId}`}`).sort(),
+      postingsOutsideReach: postingRows.filter(producer => producer > 0 && !known.has(producer)),
+      selection: result.replayWork.dependencySelection,
+      execution: result.replayWork.dependencyExecution,
+    }).toEqual({
+      reresolved: [
+        ...withdrawn.map(row => `barrel.ts ${row.kind} ${row.name.replace('left', 'right').replace('Left', 'Right')}`),
+        ...reached.map(row => `${row.path} ${row.kind} ${row.name} #${row.rawId}`),
+      ].sort(),
+      postingsOutsideReach: [],
+      selection: expect.objectContaining({ basePostings: postingRows.length, overlayPostings: 0 }),
+      execution: expect.objectContaining({
+        route: 'keyed', producerVisits: attempts, exactAttempts: attempts, postingReads: postingRows.length, donorBytes: 0,
+      }),
     });
     expect(result.publication?.work.clone).toBe('in-place');
   } finally { prior.close(); }
