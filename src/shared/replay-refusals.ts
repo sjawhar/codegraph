@@ -60,6 +60,8 @@ const INTACT_REASONS = {
   'damaged-sealed-schema': 'verified-corruption',
   /** The base has no raw reference bundle index (`raw_unresolved_refs_file`), so no bundle can be replaced (S-e). */
   'missing-base-reference-bundle-index': 'receipt-format',
+  /** The prior overlay holds a raw file with no raw extraction receipt, as an older engine published it. */
+  'missing-prior-extraction-receipt': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
