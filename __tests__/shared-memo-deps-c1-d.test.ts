@@ -101,6 +101,8 @@ describe.runIf(process.platform === 'linux')("group d view-keyed framework memos
   test("react-native.ts:83 nativeMethodMaps with a manual mock: an ambiguous alias reaches a later geo.locate", async () => {
     const run = await runMemoCase(rnAliasesShared, { disabledPasses: ['rnEventEdgesList', 'rnXPlatEdges'] });
     expectKeyedTargetParity(run);
-    expectSecondReaderPostings(run, rnAliasesShared, [], resolverScopeProjectIsC2);
+    // The maps read the files with a bridge marker (the react-native-bridge content class, ruling 199):
+    // notes.js is not one at the parent, so b.js posts ('content-class', 'react-native-bridge').
+    expectSecondReaderPostings(run, rnAliasesShared, [['content-class', 'react-native-bridge']], resolverScopeProjectIsC2);
   }, 120_000);
 });
