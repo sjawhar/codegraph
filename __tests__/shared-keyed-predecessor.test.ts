@@ -14,6 +14,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
+import * as sqliteAdapter from '../src/db/sqlite-adapter';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import { buildBase } from '../src/shared/build';
@@ -437,6 +438,29 @@ test.runIf(process.platform === 'linux').each(['file-addition', 'file-deletion']
     await expectFreshParity(checkout, generation, directory, shape);
   }, 120_000,
 );
+
+// Part a's M8 report (R9Lead-3.PartALead): an edit on a covered non-WAL overlay crashed with
+// `UNIQUE constraint failed: resolution_dependency_posting...` on the old non-forced builder
+// (replay.ts:106 at b2f46b3b). The overlay is built the way `nonWalFixture` in
+// shared-predecessor-proof.test.ts (part a, ef5d85d8) builds it. Under D2 the keyed route refuses a
+// non-WAL predecessor as `prior-overlay-not-wal` (engine-format) and the sync rebuilds from the base.
+test.runIf(process.platform === 'linux')('D2: an edit on a covered non-WAL overlay is rebuilt from the base', async () => {
+  const { checkout, generation, directory } = await fixture(0, {
+    'reader.go': 'package background\nfunc reader() { editedTarget() }\n',
+    'background.go': 'package background\nfunc background() {\n  absentBackground0()\n}\n',
+  }, 'clean');
+  vi.spyOn(sqliteAdapter, 'canBackupDatabase').mockReturnValue(false);
+  write(checkout.root, 'provider.go', 'package background\nfunc editedTarget() {}\n');
+  const first = ready(await observeSync(checkout));
+  expect(dependencyExecution(first.runs.at(-1)!.result), 'the first edit is keyed from the base').toMatchObject({ route: 'keyed' });
+  const { db } = createDatabase(overlayPath(checkout));
+  try { expect(db.pragma('journal_mode', { simple: true })).toBe('delete'); } finally { db.close(); }
+
+  write(checkout.root, 'provider.go', 'package background\nfunc editedTarget() {}\nfunc otherTarget() {}\n');
+  const edited = ready(await observeSync(checkout));
+  expect(dependencyExecution(edited.runs.at(-1)!.result)).toMatchObject({ route: 'fallback', reason: 'prior-overlay-not-wal' });
+  await expectFreshParity(checkout, generation, directory, 'edit on a non-WAL overlay');
+}, 120_000);
 
 // The keyed route for shared-sparse-work.test.ts's Go growth case (repair plan D2 line 148: the
 // grouped builder that case measured is deleted). With ten times the unchanged Go population, a Go
