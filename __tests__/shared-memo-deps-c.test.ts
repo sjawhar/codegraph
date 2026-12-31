@@ -1,6 +1,9 @@
 import { describe, expect, vi } from 'vitest';
 import * as dependencyPatch from '../src/shared/replay-dependency-patch';
-import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoCaseOptions } from './shared-memo-fixture';
+import {
+  expectKeyedTargetParity, expectSecondReaderPostings, runMemoCase, type MemoCase, type MemoCaseOptions, type PostingKey,
+  type SecondReaderOptions,
+} from './shared-memo-fixture';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 // Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
@@ -53,6 +56,28 @@ const cppTwoIncluders: MemoCase = {
   change: { 'include/util.h': 'int util();\n' },
 };
 
+/**
+ * Parity with a fresh index of the target, then ruling 190's second-reader
+ * postings read from the base (plan 1.6): the later reader in another file
+ * posts what the memo's fill read, and no ('scope','project').
+ */
+async function expectSecondReader(spec: MemoCase, options: MemoCaseOptions = {},
+  inputKeys: ReadonlyArray<PostingKey> = [], postings: SecondReaderOptions = {}): Promise<void> {
+  const run = await runMemoCase(spec, options);
+  expectKeyedTargetParity(run);
+  expectSecondReaderPostings(run, spec, inputKeys, postings);
+}
+
+/**
+ * The C readers below post ('scope','project') at the fix: the C memos' fills
+ * make reads that dependency-reads.ts (c2's file) maps to no key, so its
+ * `default:` posts the catch-all and each hit replays it (cpp-includers.ts reads
+ * context.getCppIncludeNodes). Only that clause is skipped; the key and memo
+ * clauses stay, and the H2 control (every catch-all removed) checks that the
+ * catch-all hides no missing route.
+ */
+const C2_CATCH_ALL: SecondReaderOptions = { resolverScopeProject: 'c2' };
+
 /** The options each dependency patch attempt of the case was called with. */
 async function patchAttempts(spec: MemoCase, options: MemoCaseOptions) {
   const attempts: Array<{ forced: boolean; reason?: string; prior: boolean }> = [];
@@ -95,7 +120,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
   // v.h's vinit (key: function, caller's directory) and keeps its outcome (its
   // call is compiled only with USE_X); b.c reads the same answer.
   test('C feature variant: a flag defined in a header reaches a later caller', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'v.h': '#ifdef USE_X\nstatic inline void vinit(void) {}\n#else\nextern void vinit(void);\n#endif\n',
         'impl.c': 'void vinit(void) {}\n',
@@ -104,13 +129,14 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.c': '#include "v.h"\nvoid b(void) { vinit(); }\n',
       },
       change: { 'flags.h': '#define USE_X 1\n' },
-    }));
+    }, {}, [], C2_CATCH_ALL);
   }, 180_000);
 
   // cpp-includers.ts Memo.includers: a.c fills cppIncluders('v.h') and keeps
-  // its outcome; b.c reaches v.h only through mid.h after the change.
+  // its outcome; b.c reaches v.h only through mid.h after the change. The
+  // change adds an include node named v.h, so the input key is ('name', 'v.h').
   test('C includers: an include added to a header reaches a later caller', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'v.h': 'static inline int vget(void) { return 1; }\n',
         'impl.c': 'int vget(void) { return 2; }\n',
@@ -119,13 +145,13 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.c': '#include "mid.h"\nint b(void) { return vget(); }\n',
       },
       change: { 'mid.h': '#include "v.h"\nint mid(void);\n' },
-    }));
+    }, {}, [['name', 'v.h']], C2_CATCH_ALL);
   }, 180_000);
 
   // c-macro-renames.ts Memo.byName: a.c's `sds` builds the index of every
   // header's renames; b.c's `zz` finds no entry and reads no header.
   test('C macro rename index: a rename added to a header reaches a later member type', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'types.h': 'typedef char *hisds;\ntypedef char *zz;\n',
         'compat.h': '#define sds hisds\n',
@@ -133,7 +159,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.c': '#include "types.h"\n#include "compat.h"\nstruct B { zz z; };\n',
       },
       change: { 'compat.h': '#define sds hisds\n#define zz hisds\n' },
-    }));
+    }, {}, [], C2_CATCH_ALL);
   }, 180_000);
 
   // c-macro-renames.ts Memo.answers (and cpp-macro-visibility.ts watched):
@@ -157,7 +183,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
   // reuses h.h's summary. The define stays on line 2, so FOO's node is the
   // same; the change adds a line at the end (see the rename answer case).
   test('C function-like macro: a header summary change reaches a later includer', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'h.h': '#ifdef NEVER_SET\n#define FOO(x) (x)\n#endif\n',
         'foo.c': 'int FOO(int x) { return x; }\n',
@@ -165,7 +191,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.c': '#include "h.h"\nint b(void) { return FOO(1); }\n',
       },
       change: { 'h.h': '#if 1\n#define FOO(x) (x)\n#endif\n/* on */\n' },
-    }));
+    }, {}, [], C2_CATCH_ALL);
   }, 180_000);
 
   // cpp-macro-visibility.ts Cache.roots: the call above the include fills b.c's
@@ -186,7 +212,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
   // includes ns.h: the scan reads every header, and an include edge into it
   // fell back with `unselected-incident-edge` (Job memo-c-nsdart1).
   test('C++ namespace macros: a renamed namespace macro reaches a later base class', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'ns.h': '#define NS_BEGIN namespace fmt {\n#define NS_END }\n',
         'buf.h': 'NS_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n',
@@ -194,14 +220,14 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.cpp': '#include "buf.h"\nclass B : public fmt::detail::buffer {};\n',
       },
       change: { 'ns.h': '#define NS_BEGIN namespace gmt {\n#define NS_END }\n' },
-    }, { disabledPasses: CPP_PASSES_OFF }));
+    }, { disabledPasses: CPP_PASSES_OFF });
   }, 180_000);
 
   // cpp-namespaces.ts CPP_NS_FRAMES: a.cpp's base fills buf.h's macro frames;
   // b.cpp's base reads them. buf.h's opener changes from `gmt` to `fmt`, so
   // b.cpp's base had no edge into buf.h before; the change adds a line.
   test('C++ namespace frames: a changed opener reaches a later base class', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'ns.h': '#define NS_BEGIN namespace fmt {\n#define NS2_BEGIN namespace gmt {\n#define NS_END }\n',
         'buf.h': 'NS2_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n',
@@ -209,14 +235,14 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.cpp': '#include "buf.h"\nclass B : public fmt::detail::buffer {};\n',
       },
       change: { 'buf.h': 'NS_BEGIN\nnamespace detail { class buffer {}; }\nNS_END\n/* fmt */\n' },
-    }, { disabledPasses: CPP_PASSES_OFF }));
+    }, { disabledPasses: CPP_PASSES_OFF });
   }, 180_000);
 
   // cpp-namespaces.ts CPP_NS_ALIASES: a.cpp's `zz::buffer` fills the alias scan
   // of every file (and stays unresolved); b.cpp's `al::buffer` reads it.
   // Nothing includes alias.h: the scan reads every C and C++ file.
   test('C++ namespace aliases: a retargeted alias reaches a later base class', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'lib.h': 'namespace lib { class buffer {}; }\n',
         'other.h': 'namespace other { class buffer {}; }\n',
@@ -225,13 +251,13 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'b.cpp': '#include "lib.h"\n#include "other.h"\nclass B : public al::buffer {};\n',
       },
       change: { 'alias.h': 'namespace al = other;\n' },
-    }, { disabledPasses: CPP_PASSES_OFF }));
+    }, { disabledPasses: CPP_PASSES_OFF });
   }, 180_000);
 
   // dart-libraries.ts Memo.exports/directives: b.dart's `bar` fills a.dart's
   // export namespace and keeps its outcome; c.dart's `foo` reads it.
   test('Dart exports: a hide added to an export reaches a later importer', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'pubspec.yaml': 'name: app\n',
         'lib/src/x.dart': 'void foo() {}\nvoid bar() {}\n',
@@ -240,14 +266,14 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'lib/c.dart': "import 'a.dart';\nvoid c() { foo(); }\n",
       },
       change: { 'lib/a.dart': "export 'src/x.dart' hide foo;\n" },
-    }, { disabledPasses: DART_PASSES_OFF }));
+    }, { disabledPasses: DART_PASSES_OFF });
   }, 180_000);
 
   // dart-libraries.ts Memo.pathDependencies: two packages are named `repo`;
   // b.dart's missing import fills app's path dependencies for `repo` (it stays
   // unresolved); c.dart's import and call read them.
   test('Dart path dependencies: an override reaches a later importer', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'app/pubspec.yaml': 'name: app\n',
         'app/pubspec_overrides.yaml': 'dependency_overrides:\n  other:\n    path: ../r2\n',
@@ -257,14 +283,14 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'r2/pubspec.yaml': 'name: repo\n', 'r2/lib/x.dart': 'void foo() {}\n',
       },
       change: { 'app/pubspec_overrides.yaml': 'dependency_overrides:\n  repo:\n    path: ../r2\n' },
-    }, { disabledPasses: DART_PASSES_OFF }));
+    }, { disabledPasses: DART_PASSES_OFF });
   }, 180_000);
 
   // ruby-constant-paths.ts IVAR_CLASSES: Foo is reopened in two files.
   // foo_a.rb's `@w.zzz` fills the class `initialize` gives @w (from foo.rb) and
   // stays unresolved (neither A nor B has zzz); foo_b.rb's `@w.run` reads it.
   test('Ruby instance variable class: a changed initialize reaches a later call in another file', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'a.rb': 'class A\n  def run\n  end\nend\n',
         'b.rb': 'class B\n  def run\n  end\nend\n',
@@ -273,7 +299,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'foo_b.rb': 'class Foo\n  def m2\n    @w.run\n  end\nend\n',
       },
       change: { 'foo.rb': 'class Foo\n  def initialize\n    @w = B.new\n  end\nend\n' },
-    }, { disabledPasses: RUBY_PASSES_OFF }));
+    }, { disabledPasses: RUBY_PASSES_OFF });
   }, 180_000);
 
   // vbnet-receivers.ts VB_ANCESTRIES: `x.Own` builds Base's ancestry
@@ -316,8 +342,9 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
   // pascal-scope.ts Memos.routineNames: a.pas's `Baz` fills the names of
   // every Pascal routine; b.pas's `Bar` finds no entry and reads nothing else.
   // The change adds Bar to u.pas (and lines, so u's unit node changes too).
+  // The memo's input key is the routine names' kind key, not a file.
   test('Pascal routine names: a routine added to a unit reaches a later bare call', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'a.pas': 'unit a;\ninterface\nuses u;\nprocedure RunA;\nimplementation\nprocedure RunA;\nbegin\n  Baz;\nend;\nend.\n',
         'b.pas': 'unit b;\ninterface\nuses u;\nprocedure RunB;\nimplementation\nprocedure RunB;\nbegin\n  Bar;\nend;\nend.\n',
@@ -327,14 +354,14 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'u.pas': 'unit u;\ninterface\nprocedure Baz;\nprocedure Bar;\nimplementation\nprocedure Baz;\nbegin\nend;\n' +
           'procedure Bar;\nbegin\nend;\nend.\n',
       },
-    }));
+    }, {}, [['language-kind', '["pascal","function"]']]);
   }, 180_000);
 
   // pascal-scope.ts Memos.named: a.pas's `Foo` fills the routines named foo;
   // b.pas's `Foo` reads them and walks its used units, last first. The change
-  // adds Foo to w.pas, the last unit b.pas uses.
+  // adds Foo to w.pas, the last unit b.pas uses; the input key is ('lower-name', 'foo').
   test('Pascal named routines: a routine added to a used unit reaches a later call in another file', async () => {
-    expectKeyedTargetParity(await runMemoCase({
+    await expectSecondReader({
       before: {
         'a.pas': 'unit a;\ninterface\nuses v;\nprocedure RunA;\nimplementation\nprocedure RunA;\nbegin\n  Foo;\nend;\nend.\n',
         'b.pas': 'unit b;\ninterface\nuses v, w;\nprocedure RunB;\nimplementation\nprocedure RunB;\nbegin\n  Foo;\nend;\nend.\n',
@@ -345,7 +372,7 @@ describe.runIf(process.platform === 'linux')('group C memoized resolver reads', 
         'w.pas': 'unit w;\ninterface\nprocedure Other;\nprocedure Foo;\nimplementation\nprocedure Other;\nbegin\nend;\n' +
           'procedure Foo;\nbegin\nend;\nend.\n',
       },
-    }));
+    }, {}, [['lower-name', 'foo']]);
   }, 180_000);
 
   // pascal-scope.ts Memos.inScope (with named): it is keyed by the reading
