@@ -416,3 +416,22 @@ test.runIf(process.platform === 'linux')('R2 102: a first init on a dirty checko
   expect(next.route, JSON.stringify(next)).toMatchObject({ route: 'keyed' });
   await expectFreshParity(checkout, generation, directory, 'after the first init and an edit');
 }, 120_000);
+
+// Repair plan 2.5 row 1: the only matrix shapes whose base holds no references.
+test.runIf(process.platform === 'linux').each(['file-addition', 'file-deletion'] as const)(
+  '2.5 row 1: %s on a zero-reference base is keyed', async shape => {
+    const def = (name: string) => `def ${name}():\n    return 1\n`;
+    const { checkout, generation, directory } = await fixture(0,
+      { 'kept.py': def('kept'), 'deleted.py': def('first_removed') }, 'clean', undefined, false);
+    const base = createDatabase(path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db'), { readOnly: true }).db;
+    try {
+      expect(base.prepare('SELECT count(*) AS n FROM raw_unresolved_refs').get()!.n, 'the base holds no references').toBe(0);
+    } finally { base.close(); }
+    if (shape === 'file-addition') write(checkout.root, 'added.py', def('file_first'));
+    else fs.rmSync(path.join(checkout.root, 'deleted.py'));
+    const step = stepRecord(checkout, generation, ready(await observeSync(checkout)));
+    console.log(`R9_B2_ZERO_REFERENCES ${JSON.stringify({ shape, step })}`);
+    expect(step.route, `${shape} on a zero-reference base is not keyed: ${JSON.stringify(step)}`).toMatchObject({ route: 'keyed' });
+    await expectFreshParity(checkout, generation, directory, shape);
+  }, 120_000,
+);
