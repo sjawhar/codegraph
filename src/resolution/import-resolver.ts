@@ -18,6 +18,7 @@ import { blankStringContents, stripCommentsForRegex, templateLiteralTextAt } fro
 import { makeLineAt } from './synth-utils';
 import { dartDirectiveFile } from './dart-libraries';
 import { ambientModuleDeclares, declaringFileAnswers, findAmbientModuleExport, findAmbientModuleFile, inBlock, isDeclarationFile, isInModuleBlock, namespaceBlocks, type NamespaceBlock } from './ambient-modules';
+import { logDebug } from '../errors';
 import { isTestFile } from '../search/query-utils';
 import { moduleReferenceKeys, moduleTail } from '../db/reference-tail';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
@@ -2197,7 +2198,14 @@ export const CPP_COMPILE_DB_FILES = [
 export function loadCppIncludeDirsFromCompileDB(projectRoot: string, input = createInputReader(projectRoot)): string[] | null {
   for (const file of CPP_COMPILE_DB_FILES) {
     const dbPath = path.join(projectRoot, file);
-    if (input.kind(dbPath) === 'file') return readCompileDbIncludeDirs(dbPath, projectRoot, input);
+    const absoluteDbPath = path.resolve(dbPath);
+    const kind = input.kind(absoluteDbPath, {
+      onError(error) {
+        const detail = String(error).replace(`'${absoluteDbPath}'`, () => `'${dbPath}'`);
+        logDebug('Skipping a compile database that cannot be looked at', { file, error: detail });
+      },
+    });
+    if (kind === 'file') return readCompileDbIncludeDirs(absoluteDbPath, projectRoot, input);
   }
   return null;
 }
@@ -2205,7 +2213,7 @@ export function loadCppIncludeDirsFromCompileDB(projectRoot: string, input = cre
 /** The include directories the compilation database at `dbPath` names; null when it can't be read. */
 export function readCompileDbIncludeDirs(dbPath: string, projectRoot: string, input: InputReader = createInputReader(projectRoot)): string[] | null {
   try {
-    const content = input.readText(dbPath);
+    const content = input.readText(path.resolve(dbPath));
     if (content === null) return null;
     const entries = JSON.parse(content) as Array<{
       directory: string;
@@ -2293,13 +2301,14 @@ function shlexSplit(cmd: string): string[] {
  * Checks common convention directories and scans top-level dirs for headers.
  */
 export function loadCppIncludeDirsHeuristic(projectRoot: string, input = createInputReader(projectRoot)): string[] {
+  const absoluteRoot = path.resolve(projectRoot);
   const dirs: string[] = [];
   const conventionDirs = ['include', 'src', 'lib', 'api', 'inc'];
 
-  for (const name of input.list(projectRoot, { entries: 'directory' })) {
+  for (const name of input.list(absoluteRoot, { entries: 'directory' })) {
     // Convention directories, or any top-level directory containing a header.
     if (conventionDirs.includes(name.toLowerCase()) ||
-        input.list(path.join(projectRoot, name), { entries: 'any' }).some(f => /\.(h|hpp|hxx|hh)$/i.test(f))) {
+        input.list(path.join(absoluteRoot, name), { entries: 'any' }).some(f => /\.(h|hpp|hxx|hh)$/i.test(f))) {
       dirs.push(name);
     }
   }

@@ -241,20 +241,10 @@ function readSourceOrStamp(fullPath: string): string | null {
  * a file's size and modification time, a folder's sub-folders, or '-' when
  * nothing is there.
  */
-function diskSignature(fullPath: string, isFolder = false): string {
-  try {
-    if (isFolder) {
-      return fs.readdirSync(fullPath, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => entry.name)
-        .sort()
-        .join('/');
-    }
-    const stats = fs.statSync(fullPath, { throwIfNoEntry: false });
-    return stats ? `${stats.size}:${stats.mtimeMs}` : '-';
-  } catch {
-    return '-';
-  }
+function diskSignature(input: InputReader, file: string, isFolder = false): string {
+  if (isFolder) return input.listOrNull(file, { entries: 'directory' })?.sort().join('/') ?? '-';
+  const stats = input.stat(file);
+  return stats ? `${stats.size}:${stats.mtimeMs}` : '-';
 }
 
 /** Whether these bytes, read from `filePath`, are a `.ts` MPEG transport stream (#1910). */
@@ -2456,6 +2446,9 @@ export class ExtractionOrchestrator {
    */
   private detectionReads = new Map<string, { signature: string; content?: string | null }>();
   private detectionInput?: InputReader;
+  // Standalone cache stamps are local to this checkout. Keep their reads
+  // separate from the detector observer, which updates those stamps.
+  private readonly detectionStamps: InputReader;
   /**
    * Whether detection keeps what it read for the next detection: in a graph
    * that watches the project, which detects again as files change. A one-off
@@ -2475,6 +2468,7 @@ export class ExtractionOrchestrator {
   constructor(rootDir: string, queries: QueryBuilder, private readonly inputChecks?: ReplayInputChecks) {
     this.rootDir = rootDir;
     this.queries = queries;
+    this.detectionStamps = createInputReader(rootDir);
   }
 
   /**
@@ -2538,7 +2532,7 @@ export class ExtractionOrchestrator {
       const previous = this.detectionReads.get(rel);
       if (listed.has(rel)) inputs.sourceFiles.add(rel);
       else if (!inputs.diskPaths.has(rel)) {
-        const signature = previous?.signature ?? diskSignature(path.join(rootDir, rel));
+        const signature = previous?.signature ?? diskSignature(this.detectionStamps, rel);
         inputs.diskPaths.set(rel, signature);
         if (!previous) this.detectionReads.set(rel, { signature });
       }
@@ -2553,7 +2547,7 @@ export class ExtractionOrchestrator {
           const relative = normalizePath(path.relative(rootDir, path.resolve(rootDir, op.path))) + '/';
           const entries = answer as string[];
           if (!inputs.diskPaths.has(relative)) {
-            inputs.diskPaths.set(relative, entries.length ? [...entries].sort().join('/') : diskSignature(path.join(rootDir, relative), true));
+            inputs.diskPaths.set(relative, entries.length ? [...entries].sort().join('/') : diskSignature(this.detectionStamps, relative, true));
           }
         } else if (op.op === 'readText' || op.op === 'kind') observeFile(op.path);
       },
@@ -2677,12 +2671,11 @@ export class ExtractionOrchestrator {
   private dependenciesDeclaredIn(dir: string): Set<string> | null {
     if (this.manifestDependencies.has(dir)) return this.manifestDependencies.get(dir)!;
     let declared: Set<string> | null = null;
-    const manifest = path.join(this.rootDir, dir, 'package.json');
     // Kept until the next detection, so an edit of this manifest must bring one about.
     const rel = dir ? `${dir}/package.json` : 'package.json';
     if (!this.inputChecks && process.env[RECORD_SHARED_INPUTS] !== '1' &&
         this.detectionInputs && !this.detectionInputs.diskPaths.has(rel)) {
-      this.detectionInputs.diskPaths.set(rel, diskSignature(manifest));
+      this.detectionInputs.diskPaths.set(rel, diskSignature(this.detectionStamps, rel));
     }
     try {
       const source = this.detectionInput!.readText(rel);
@@ -2739,7 +2732,7 @@ export class ExtractionOrchestrator {
     let stale = this.detectedFrameworkNames === null || inputs === null || this.detectionFileListChanged ||
       filesToIndex.some((f) => inputs.sourceFiles.has(f));
     for (const [rel, signature] of inputs?.diskPaths ?? []) {
-      if (diskSignature(path.join(this.rootDir, rel), rel.endsWith('/')) === signature) continue;
+      if (diskSignature(this.detectionStamps, rel, rel.endsWith('/')) === signature) continue;
       stale = true;
       this.detectionReads.delete(rel);
     }

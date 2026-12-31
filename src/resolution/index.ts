@@ -75,7 +75,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
 import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
 import {
-  captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat,
+  captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile,
   isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
   type ContextReads, type InputReader,
 } from './input-reader';
@@ -398,7 +398,7 @@ export function parseModuleConfigSnapshot(stored: string | null): ModuleConfigSn
  * Each of `files` (absolute) as the project sees it now, keyed by its
  * project-relative path, and the project files each listing among them names.
  */
-function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, previous: ModuleConfigSnapshot): ModuleConfigSnapshot {
+function moduleConfigSnapshot(input: InputReader, projectRoot: string, files: Iterable<string>, previous: ModuleConfigSnapshot): ModuleConfigSnapshot {
   const snapshot: ModuleConfigSnapshot = {};
   const pending = [...files];
   for (let i = 0; i < pending.length; i++) {
@@ -407,14 +407,14 @@ function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, prev
     if (rel in snapshot) continue;
     const listing = path.basename(abs);
     if (listing === CSHARP_PROJECT_LISTING || listing === VB_PROJECT_LISTING) {
-      const { entry, names } = projectListingEntry(path.dirname(abs), listing === CSHARP_PROJECT_LISTING, previous[rel]);
+      const { entry, names } = projectListingEntry(input, path.resolve(path.dirname(abs)), listing === CSHARP_PROJECT_LISTING, previous[rel]);
       snapshot[rel] = entry;
       for (const name of names) pending.push(path.join(path.dirname(abs), name));
       continue;
     }
     // A config outside the project (an `extends` into node_modules or a parent
     // folder) is read where it is; the key stays relative so the index moves.
-    snapshot[rel] = moduleConfigEntry(abs, previous[rel], projectRoot);
+    snapshot[rel] = moduleConfigEntry(input, path.resolve(abs), previous[rel], projectRoot);
   }
   return snapshot;
 }
@@ -434,13 +434,12 @@ function projectInputStamp(stat: { mtimeMs: number; size: number; ctimeMs: numbe
  * from the snapshot before; otherwise the names come back for their files to
  * join this one.
  */
-function projectListingEntry(dir: string, csharp: boolean, previous: string | undefined): { entry: string; names: string[] } {
-  const stat = inputStat(dir);
+function projectListingEntry(input: InputReader, dir: string, csharp: boolean, previous: string | undefined): { entry: string; names: string[] } {
+  const stat = input.stat(dir);
   if (!stat?.isDirectory()) return { entry: 'absent', names: [] };
   const stamp = projectInputStamp(stat);
   if (previous?.endsWith(`@${stamp}`)) return { entry: previous, names: [] };
-  const input = createInputReader(dir, undefined, { trace: false });
-  const names = csharp ? csharpProjectFileNames(input, '.').sort() : [firstVbProjectFile(input, '.')].filter((name): name is string => name !== null);
+  const names = csharp ? csharpProjectFileNames(input, dir).sort() : [firstVbProjectFile(input, dir)].filter((name): name is string => name !== null);
   const digest = names.length === 0 ? 'absent' : createHash('sha256').update(JSON.stringify(names)).digest('hex').slice(0, 16);
   return { entry: `${digest}@${stamp}`, names };
 }
@@ -451,12 +450,12 @@ function projectListingEntry(dir: string, csharp: boolean, previous: string | un
  * a compile database runs to megabytes, and a Cargo workspace to a manifest per
  * crate.
  */
-function moduleConfigEntry(abs: string, previous: string | undefined, projectRoot: string): string {
-  const stat = inputStat(abs);
+function moduleConfigEntry(input: InputReader, abs: string, previous: string | undefined, projectRoot: string): string {
+  const stat = input.stat(abs);
   // (A FIFO under one of these names would park the read.)
   if (!stat?.isFile()) return 'absent';
   const stamp = PROJECT_INPUT.test(abs) ? projectInputStamp(stat) : `${stat.mtimeMs}:${stat.size}`;
-  return previous?.endsWith(`@${stamp}`) ? previous : `${moduleConfigDigest(abs, projectRoot)}@${stamp}`;
+  return previous?.endsWith(`@${stamp}`) ? previous : `${moduleConfigDigest(input, abs, projectRoot)}@${stamp}`;
 }
 
 /**
@@ -467,37 +466,37 @@ function moduleConfigEntry(abs: string, previous: string | undefined, projectRoo
  * or a build that writes its database again moves no import, and would re-open
  * every one.
  */
-function moduleConfigDigest(abs: string, projectRoot: string): string {
+function moduleConfigDigest(input: InputReader, abs: string, projectRoot: string): string {
   const file = path.basename(abs);
   // A codegraph.json counts for its `webRoot` alone, which places a PHP
   // include of `$_SERVER['DOCUMENT_ROOT'] . '/x.php'` (#3298). One that sets
   // none reads as no file, so writing one to `exclude` a folder, or a snapshot
   // from before it counted, re-opens nothing.
   if (file === PROJECT_CONFIG_FILENAME) {
-    const webRoot = loadWebRoot(path.dirname(abs));
+    const webRoot = loadWebRoot(path.dirname(abs), input);
     return webRoot === null ? 'absent' : createHash('sha256').update(`webRoot=${webRoot}`).digest('hex').slice(0, 16);
   }
-  const read = file === 'go.mod' ? loadGoModule(path.dirname(abs))?.modulePath ?? ''
-    : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
-    : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
-    : file === 'package.json' ? packageJsonMainOf(abs)
-    : /\.(?:csproj|props)$/i.test(file) ? csharpProjectDigestText(abs)
-    : /\.vbproj$/i.test(file) ? vbProjectDigestText(abs)
-    : aliasConfigFields(abs) ?? '';
+  const read = file === 'go.mod' ? loadGoModule(path.dirname(abs), input.readText)?.modulePath ?? ''
+    : file === 'Cargo.toml' ? cargoManifestDigestText(input, abs)
+    : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot, input) ?? []).join('\n')
+    : file === 'package.json' ? packageJsonMainOf(input, abs)
+    : /\.(?:csproj|props)$/i.test(file) ? csharpProjectDigestText(input, abs)
+    : /\.vbproj$/i.test(file) ? vbProjectDigestText(input, abs)
+    : aliasConfigFields(abs, input) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
 }
 
 /** What C# resolution reads from a project or props file (see csharpProjectSettings), each part as a set; it skips one it can't read. */
-function csharpProjectDigestText(abs: string): string {
-  const text = createInputReader(path.dirname(abs), undefined, { trace: false }).readText(path.basename(abs));
+function csharpProjectDigestText(input: InputReader, abs: string): string {
+  const text = input.readText(abs);
   if (text === null) return 'unreadable';
   const { staticUsings, usings, implicitUsings } = csharpProjectSettings(text);
   return JSON.stringify([[...new Set(staticUsings)].sort(), [...new Set(usings)].sort(), implicitUsings]);
 }
 
 /** What VB.NET resolution reads from a project file (see vbProjectSettings); one it can't read still makes its folder a project. */
-function vbProjectDigestText(abs: string): string {
-  const text = createInputReader(path.dirname(abs), undefined, { trace: false }).readText(path.basename(abs));
+function vbProjectDigestText(input: InputReader, abs: string): string {
+  const text = input.readText(abs);
   if (text === null) return 'unreadable';
   return JSON.stringify(vbProjectSettings(text, path.basename(abs)));
 }
@@ -521,13 +520,13 @@ function readPackageJson(text: string | null): Record<string, unknown> | null {
 const LOCAL_DEPENDENCY_SPEC = /^(?:(?:workspace|file|link|portal):|\.{1,2}\/|~\/|\/)/;
 
 /** A folder's `package.json` `main`, which a relative import of the folder loads (see `relativeDirectoryMain`). */
-function packageJsonMainOf(abs: string): string {
-  const text = createInputReader(path.dirname(abs), undefined, { trace: false }).readText(path.basename(abs));
+function packageJsonMainOf(input: InputReader, abs: string): string {
+  const text = input.readText(abs);
   return text === null ? '' : packageJsonMain(text) ?? '';
 }
 
-function cargoManifestDigestText(abs: string): string {
-  const text = createInputReader(path.dirname(abs), undefined, { trace: false }).readText(path.basename(abs));
+function cargoManifestDigestText(input: InputReader, abs: string): string {
+  const text = input.readText(abs);
   return text === null ? '' : cargoManifestFields(text);
 }
 
@@ -1184,7 +1183,7 @@ export class ReferenceResolver {
   private readAliases(directory: string, mode: 'nearest' | ''): AliasMap | null {
     const root = path.join(this.projectRoot, directory);
     const reader: AliasConfigReader = {
-      read: file => this.input.readText(file),
+      read: (file, onError) => this.input.readText(file, { onError }),
       exists: (file, type) => {
         const kind = this.input.kind(file);
         return type === 'entry' ? kind !== 'absent' : kind === 'file';
@@ -4345,7 +4344,7 @@ export class ReferenceResolver {
     for (const name of MODULE_CONFIG_ROOT_FILES) files.add(path.join(this.projectRoot, name));
     for (const rel of Object.keys(was)) files.add(path.join(this.projectRoot, rel));
     for (const listing of this.projectFileListings()) files.add(listing);
-    return moduleConfigSnapshot(this.projectRoot, files, was);
+    return moduleConfigSnapshot(this.input, this.projectRoot, files, was);
   }
 
   /**
@@ -4436,7 +4435,7 @@ export class ReferenceResolver {
    * for a sync to compare with the index's (#3298; see phpWebRootSnapshot).
    */
   getPhpWebRootSnapshot(): string {
-    return phpWebRootSnapshot(loadWebRoot(this.projectRoot), this.inferredPhpWebRoots());
+    return phpWebRootSnapshot(loadWebRoot(this.projectRoot, this.input), this.inferredPhpWebRoots());
   }
 
   /** Whether files a sync never touched must take another web root (see phpWebRootsMoved). */

@@ -31,9 +31,9 @@ export function prepareInputRecording(directory: string, inputs: readonly InputF
 export function inputOperationKey(op: InputOperation): string {
   const identity = [op.op, op.path, op.profile];
   switch (op.op) {
-    case 'readText': return JSON.stringify([...identity, op.maxBytes]);
+    case 'readText': return JSON.stringify([...identity, op.maxBytes, ...(op.allowSpecialFile ? [true] : [])]);
     case 'kind': return JSON.stringify(identity);
-    case 'list': return JSON.stringify([...identity, op.entries, op.skip, op.dot]);
+    case 'list': return JSON.stringify([...identity, op.entries, op.skip, op.dot, ...(op.nullOnError ? [true] : [])]);
     case 'derived': return JSON.stringify([...identity, op.name, 'packageName' in op ? op.packageName : undefined]);
   }
 }
@@ -77,10 +77,13 @@ export function isInputWitness(value: unknown): value is InputWitness {
   if (op === null || typeof op !== 'object' || !('path' in op) || typeof op.path !== 'string' ||
       !('profile' in op) || (op.profile !== 'resolver' && op.profile !== 'detection') || !('op' in op)) return false;
   switch (op.op) {
-    case 'readText': return !('maxBytes' in op) || (Number.isSafeInteger(op.maxBytes) && (op.maxBytes as number) >= 0);
+    case 'readText':
+      return (!('maxBytes' in op) || (Number.isSafeInteger(op.maxBytes) && (op.maxBytes as number) >= 0)) &&
+        (!('allowSpecialFile' in op) || op.allowSpecialFile === true);
     case 'kind': return true;
     case 'list': return 'entries' in op && (op.entries === 'directory' || op.entries === 'file' || op.entries === 'any') &&
       (!('dot' in op) || typeof op.dot === 'boolean') &&
+      (!('nullOnError' in op) || op.nullOnError === true) &&
       (!('skip' in op) || (Array.isArray(op.skip) && op.skip.every(name => typeof name === 'string')));
     case 'derived': return 'name' in op && typeof op.name === 'string' && Object.hasOwn(DERIVED_NAMES, op.name) &&
       (op.name === 'package-location'

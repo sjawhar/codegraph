@@ -32690,7 +32690,7 @@ function goUnreadFileMethods(filePath: string, context: ResolutionContext): Set<
   if (!memo) GO_UNREAD_METHODS.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
   if (hit !== undefined) return hit;
-  const text = context.input.readText(filePath, { maxBytes: GO_UNREAD_SCAN_BYTES });
+  const text = context.input.readText(filePath, { maxBytes: GO_UNREAD_SCAN_BYTES, allowSpecialFile: true });
   const methods = text === null ? null : goUnreadDeclarations(text);
   memo.set(filePath, methods);
   return methods;

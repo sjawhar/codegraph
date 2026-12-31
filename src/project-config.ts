@@ -28,6 +28,7 @@ import { Language } from './types';
 import { isLanguageSupported } from './extraction/grammars';
 import { logWarn } from './errors';
 import { readRegularFileSync, writeRegularFileSync } from './file-limits';
+import type { InputReader } from './resolution/input-reader';
 
 /** Filename of the project-scoped config, resolved relative to the project root. */
 export const PROJECT_CONFIG_FILENAME = 'codegraph.json';
@@ -121,6 +122,8 @@ interface CacheEntry {
  */
 const cache = new Map<string, CacheEntry>();
 const sealedConfigs = new Map<string, ParsedConfig>();
+type ConfigInput = Pick<InputReader, 'stat' | 'readText'>;
+let webRootCaches = new WeakMap<ConfigInput, Map<string, { mtimeMs: number; webRoot: string | null }>>();
 
 /** Shared frozen empties so the no-config path allocates nothing. */
 const EMPTY_EXTENSIONS: Record<string, Language> = Object.freeze({});
@@ -466,8 +469,24 @@ export function loadIncludePatterns(rootDir: string): string[] {
  * (the zero-config default, under which the folder is inferred from the
  * project's includes where they settle it; see resolution/php-web-root.ts).
  */
-export function loadWebRoot(rootDir: string): string | null {
-  return loadParsedConfig(rootDir).webRoot;
+export function loadWebRoot(rootDir: string, input?: ConfigInput): string | null {
+  if (!input || sealedConfigs.has(path.resolve(rootDir))) return loadParsedConfig(rootDir).webRoot;
+  const file = path.resolve(rootDir, PROJECT_CONFIG_FILENAME);
+  let entries = webRootCaches.get(input);
+  const stamp = input.stat(file)?.mtimeMs;
+  if (stamp === undefined) {
+    entries?.delete(file);
+    return null;
+  }
+  const entry = entries?.get(file);
+  if (entry?.mtimeMs === stamp) return entry.webRoot;
+  const webRoot = webRootFromText(input.readText(file), file);
+  if (!entries) {
+    entries = new Map();
+    webRootCaches.set(input, entries);
+  }
+  entries.set(file, { mtimeMs: stamp, webRoot });
+  return webRoot;
 }
 
 /** Read the PHP setting from the same text the resolver recorded. */
@@ -481,6 +500,7 @@ export function webRootFromText(text: string | null, file: string): string | nul
 /** Test/maintenance hook: forget cached config (e.g. after rewriting it in a test). */
 export function clearProjectConfigCache(): void {
   cache.clear();
+  webRootCaches = new WeakMap();
 }
 
 /**

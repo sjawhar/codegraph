@@ -28,7 +28,7 @@
  * commas, which JSON.parse rejects. We strip those before parsing.
  */
 
-import { createInputReader } from './input-reader';
+import { createInputReader, type InputReader } from './input-reader';
 import * as path from 'path';
 import { logDebug } from '../errors';
 import { escapesRoot } from '../utils';
@@ -141,7 +141,7 @@ interface EffectiveOptions {
 const MAX_EXTENDS_DEPTH = 32;
 
 export interface AliasConfigReader {
-  read(file: string): string | null;
+  read(file: string, onError?: (error: unknown) => void): string | null;
   exists(file: string, type: 'entry' | 'file'): boolean;
 }
 
@@ -201,7 +201,7 @@ function loadEffectiveOptions(
     return null;
   }
   read?.add(abs);
-  const raw = readTsconfigLike(abs, reader);
+  const raw = readTsconfigLike(abs, reader?.read.bind(reader));
   if (!raw) return null;
 
   stack.add(abs);
@@ -237,14 +237,17 @@ function loadEffectiveOptions(
   return effective;
 }
 
-function readTsconfigLike(filePath: string, reader?: AliasConfigReader): RawTsconfig | null {
+function readTsconfigLike(filePath: string, read?: AliasConfigReader['read']): RawTsconfig | null {
+  const logFailure = (err: unknown) => logDebug('path-aliases: failed to parse', { filePath, err: String(err) });
   try {
-    const raw = reader ? reader.read(filePath) : createInputReader(path.dirname(filePath), undefined, { trace: false }).readText(path.basename(filePath));
+    const raw = read
+      ? read(filePath, logFailure)
+      : createInputReader(path.dirname(filePath), undefined, { trace: false }).readText(path.basename(filePath), { onError: logFailure });
     if (raw === null) return null;
     const parsed = JSON.parse(stripJsonc(raw)) as RawTsconfig;
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch (err) {
-    logDebug('path-aliases: failed to parse', { filePath, err: String(err) });
+    logFailure(err);
     return null;
   }
 }
@@ -255,8 +258,8 @@ function readTsconfigLike(filePath: string, reader?: AliasConfigReader): RawTsco
  * `null` for a file it can't read. A sync compares it to tell an edit that
  * moves the alias map from one that doesn't, like a `strict` flag (#2977).
  */
-export function aliasConfigFields(filePath: string): string | null {
-  const raw = readTsconfigLike(path.resolve(filePath));
+export function aliasConfigFields(filePath: string, input?: InputReader): string | null {
+  const raw = readTsconfigLike(path.resolve(filePath), input && ((file, onError) => input.readText(file, { onError })));
   if (!raw) return null;
   const co = raw.compilerOptions ?? {};
   return JSON.stringify([raw.extends ?? null, co.baseUrl ?? null, co.paths ?? null]);

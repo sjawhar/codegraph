@@ -97,7 +97,7 @@ export function createImportReader(rootDir: string): ImportReader {
   const read = (file: string, language: Language) => {
     let entry = memo.get(file);
     if (!entry) {
-      const content = input.readText(file) ?? '';
+      const content = input.readText(file, { allowSpecialFile: true }) ?? '';
       entry = {
         content,
         mappings: content ? extractImportMappings(file, content, language) : [],
@@ -215,7 +215,7 @@ export function reopenReferencesThroughDeclaredPackages(
   const specifiers = new Set<string>();
   for (const file of changed) {
     if (!isDeclarationFile(file)) continue;
-    const content = input.readText(file);
+    const content = input.readText(file, { allowSpecialFile: true });
     if (!content?.includes('declare')) continue;
     for (const block of scanAmbientModules(content).blocks) if (!block.pattern) specifiers.add(block.specifier);
   }

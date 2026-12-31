@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'fs';
 import * as path from 'node:path';
 import { threadId } from 'node:worker_threads';
+import { logDebug } from '../errors';
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import type { ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import { escapesRoot, lexicalPathWithinRoot, normalizePath, validatePathWithinRoot } from '../utils';
@@ -30,16 +31,25 @@ export interface DerivedAnswer {
 export type DerivedInput = keyof DerivedAnswer;
 type ProjectDerivedInput = Exclude<DerivedInput, 'package-location'>;
 export type InputOperation =
-  | { op: 'readText'; path: string; profile: ReadProfile; maxBytes?: number }
+  | { op: 'readText'; path: string; profile: ReadProfile; maxBytes?: number; allowSpecialFile?: true }
   | { op: 'kind'; path: string; profile: ReadProfile }
-  | { op: 'list'; path: string; profile: ReadProfile; entries: 'directory' | 'file' | 'any'; skip?: readonly string[]; dot?: boolean }
+  | { op: 'list'; path: string; profile: ReadProfile; entries: 'directory' | 'file' | 'any'; skip?: readonly string[]; dot?: boolean; nullOnError?: true }
   | { op: 'derived'; name: ProjectDerivedInput; path: string; profile: ReadProfile }
   | { op: 'derived'; name: 'package-location'; path: string; profile: ReadProfile; packageName: string };
 
+interface ReadOptions {
+  profile?: ReadProfile;
+  onError?: (error: unknown) => void;
+}
+type TextOptions = ReadOptions & { maxBytes?: number; allowSpecialFile?: boolean };
+type ListOptions = ReadOptions & Pick<Extract<InputOperation, { op: 'list' }>, 'entries' | 'skip' | 'dot'>;
+
 export interface InputReader {
-  readText(path: string, options?: { profile?: ReadProfile; maxBytes?: number }): string | null;
-  kind(path: string, options?: { profile?: ReadProfile }): InputKind;
-  list(path: string, options: { entries: 'directory' | 'file' | 'any'; skip?: readonly string[]; dot?: boolean; profile?: ReadProfile }): string[];
+  readText(path: string, options?: TextOptions): string | null;
+  kind(path: string, options?: ReadOptions): InputKind;
+  stat(path: string, options?: ReadOptions): fs.Stats | undefined;
+  list(path: string, options: ListOptions): string[];
+  listOrNull(path: string, options: ListOptions): string[] | null;
   derived<N extends ProjectDerivedInput>(name: N, path: string, options?: { profile?: ReadProfile }): DerivedAnswer[N];
   derived(name: 'package-location', path: string, options: { profile?: ReadProfile; packageName: string }): DerivedAnswer['package-location'];
 }
@@ -189,12 +199,21 @@ function answerDigest(operation: InputOperation, answer: unknown): string {
 }
 
 /** A single open provides the bytes delivered to both the consumer and the snapshot verifier. */
-function readTextBytes(file: string, limit: number | undefined): TextRead {
+function readTextBytes(file: string, { maxBytes: limit, allowSpecialFile, onError }: TextOptions): TextRead {
   try {
+    if (allowSpecialFile) {
+      const size = limit === undefined ? undefined : fs.statSync(file).size;
+      if (limit !== undefined && size !== undefined && size > limit) return { bytes: null, size };
+      const bytes = fs.readFileSync(file);
+      return { bytes, size: bytes.length };
+    }
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
     try {
       const info = fs.fstatSync(fd);
-      if (!info.isFile()) return { bytes: null };
+      if (!info.isFile()) {
+        if (onError) throw new Error(`ENOTSUP: not a regular file, open '${file}'`);
+        return { bytes: null };
+      }
       const size = info.size;
       if (limit !== undefined && size > limit) return { bytes: null, size };
       if (limit === undefined) return { bytes: fs.readFileSync(fd), size };
@@ -213,7 +232,17 @@ function readTextBytes(file: string, limit: number | undefined): TextRead {
       }
       return { bytes: null, size: fs.fstatSync(fd).size };
     } finally { fs.closeSync(fd); }
-  } catch { return { bytes: null }; }
+  } catch (error) {
+    onError?.(error);
+    return { bytes: null };
+  }
+}
+
+function kindOf(info: fs.Stats | undefined): InputKind {
+  if (!info) return 'absent';
+  if (info.isFile()) return 'file';
+  if (info.isDirectory()) return 'directory';
+  return 'other';
 }
 
 export function createInputReader(root: string, record?: InputRecorder, options: ReaderOptions = {}): InputReader {
@@ -251,34 +280,61 @@ export function createInputReader(root: string, record?: InputRecorder, options:
     function text(relative: string, opts: Parameters<InputReader['readText']>[1] = {}): TextRead {
       const operation: InputOperation = { op: 'readText', path: relativePath(relative), profile: opts.profile ?? profile };
       if (opts.maxBytes !== undefined) operation.maxBytes = opts.maxBytes;
+      if (opts.allowSpecialFile) operation.allowSpecialFile = true;
       const seq = trace ? ++sequence : 0;
       const read = probeRead(operation, seq, () => {
         const full = filename(operation.path, operation.profile);
-        return full === null ? { bytes: null } : readTextBytes(full, operation.maxBytes);
+        return full === null ? { bytes: null } : readTextBytes(full, opts);
       });
       const covered = options.verifyText?.(operation.path, read.bytes, read.size) ?? false;
       report(operation, read.bytes, seq, covered);
       return read;
     }
-    function kind(file: string, opts?: Parameters<InputReader['kind']>[1], checkoutAbsolute = false): InputKind {
+    function stat(file: string, opts?: ReadOptions, checkoutAbsolute = false): fs.Stats | undefined {
       const operation: InputOperation = {
         op: 'kind',
         path: checkoutAbsolute ? normalizePath(path.normalize(file)) : relativePath(file),
         profile: opts?.profile ?? profile,
       };
       const seq = trace ? ++sequence : 0;
-      const answer = probeRead(operation, seq, (): InputKind => {
+      const answer = probeRead(operation, seq, () => {
         const relative = checkoutAbsolute ? lexicalPathWithinRoot(root, operation.path) : operation.path;
-        if (relative === null) return 'absent';
+        if (relative === null) return undefined;
         const full = filename(relative, operation.profile);
-        if (!full) return 'absent';
+        if (!full) return undefined;
         try {
-          const info = fs.statSync(full, { throwIfNoEntry: false });
-          if (!info) return 'absent';
-          if (info.isFile()) return 'file';
-          if (info.isDirectory()) return 'directory';
-          return 'other';
-        } catch { return 'absent'; }
+          return fs.statSync(full, { throwIfNoEntry: false });
+        } catch (error) {
+          opts?.onError?.(error);
+          return undefined;
+        }
+      });
+      report(operation, kindOf(answer), seq);
+      return answer;
+    }
+    function kind(file: string, opts?: ReadOptions, checkoutAbsolute = false): InputKind {
+      return kindOf(stat(file, opts, checkoutAbsolute));
+    }
+    function list(relative: string, opts: ListOptions, nullOnError: boolean): string[] | null {
+      const operation: InputOperation = {
+        op: 'list', path: relativePath(relative), profile: opts.profile ?? profile, entries: opts.entries,
+        ...(opts.skip === undefined ? {} : { skip: [...opts.skip] }),
+        ...(opts.dot === undefined ? {} : { dot: opts.dot }),
+        ...(nullOnError ? { nullOnError: true } : {}),
+      };
+      const seq = trace ? ++sequence : 0;
+      const answer = probeRead(operation, seq, () => {
+        const full = filename(operation.path, operation.profile);
+        if (!full) return nullOnError ? null : [];
+        try {
+          const names = operation.entries === 'any' ? fs.readdirSync(full) : fs.readdirSync(full, { withFileTypes: true })
+            .filter(entry => operation.entries === 'directory' ? entry.isDirectory() : entry.isFile())
+            .map(entry => entry.name);
+          return names.filter(name => (operation.dot !== false || !name.startsWith('.')) && !operation.skip?.includes(name));
+        } catch (error) {
+          opts.onError?.(error);
+          return nullOnError ? null : [];
+        }
       });
       report(operation, answer, seq);
       return answer;
@@ -286,26 +342,9 @@ export function createInputReader(root: string, record?: InputRecorder, options:
     const reader: InputReader = {
       readText: (relative, opts) => text(relative, opts).bytes?.toString('utf8') ?? null,
       kind: (relative, opts) => kind(relative, opts),
-      list(relative, opts) {
-        const operation: InputOperation = {
-          op: 'list', path: relativePath(relative), profile: opts.profile ?? profile, entries: opts.entries,
-          ...(opts.skip === undefined ? {} : { skip: [...opts.skip] }),
-          ...(opts.dot === undefined ? {} : { dot: opts.dot }),
-        };
-        const seq = trace ? ++sequence : 0;
-        const answer = probeRead(operation, seq, () => {
-          const full = filename(operation.path, operation.profile);
-          if (!full) return [];
-          try {
-            const names = operation.entries === 'any' ? fs.readdirSync(full) : fs.readdirSync(full, { withFileTypes: true })
-              .filter(entry => operation.entries === 'directory' ? entry.isDirectory() : entry.isFile())
-              .map(entry => entry.name);
-            return names.filter(name => (operation.dot !== false || !name.startsWith('.')) && !operation.skip?.includes(name));
-          } catch { return []; }
-        });
-        report(operation, answer, seq);
-        return answer;
-      },
+      stat: (relative, opts) => stat(relative, opts),
+      list: (relative, opts) => list(relative, opts, false) ?? [],
+      listOrNull: (relative, opts) => list(relative, opts, true),
       derived<N extends DerivedInput>(name: N, relative: string, opts?: { profile?: ReadProfile; packageName?: string }): DerivedAnswer[N] {
         const profileOfRead = opts?.profile ?? profile;
         const relativeFile = relativePath(relative);
@@ -417,7 +456,9 @@ export function replayInput(root: string, witness: InputWitness): boolean {
         ? readerState.get(reader)!.kind(operation.path, operation, true)
         : reader.kind(operation.path, operation);
       break;
-    case 'list': answer = reader.list(operation.path, operation); break;
+    case 'list':
+      answer = operation.nullOnError ? reader.listOrNull(operation.path, operation) : reader.list(operation.path, operation);
+      break;
     case 'derived':
       answer = operation.name === 'package-location'
         ? reader.derived(operation.name, operation.path, operation)
@@ -466,14 +507,13 @@ export function contextReads(input: InputReader, options: ContextReadOptions = {
         return exists;
       });
     },
-    listDirectories: relative => input.list(relative, { entries: 'directory', profile }),
+    listDirectories: relativePath => input.list(relativePath, {
+      entries: 'directory', profile,
+      onError(error) {
+        if (profile === 'resolver') logDebug('Failed to list directory for resolution', { relativePath, error: String(error) });
+      },
+    }),
     readCSharpProjectFiles: relative => input.derived('csharp-project-usings', relative, { profile }),
     readVbProjectInfo: relative => input.derived('vb-project-info', relative, { profile }),
   };
-}
-
-/** Stat stamps for standalone invalidation, separate from the recorded resolver answers. */
-export function inputStat(file: string): fs.Stats | undefined {
-  try { return withInputOperation('standalone-config-stamp', () => fs.statSync(file, { throwIfNoEntry: false })); }
-  catch { return undefined; }
 }

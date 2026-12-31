@@ -6,11 +6,13 @@ export function testContextReads(answers: FileAnswers = {}): ContextReads & { in
   const input: InputReader = {
     readText: file => answers.readFile?.(file) ?? null,
     kind: file => answers.fileExists?.(file) ? 'file' : 'absent',
+    stat: () => undefined,
     list(directory, options) {
       if (options.entries === 'file') return [];
       return (answers.listDirectories?.(directory) ?? []).filter(name =>
         (options.dot !== false || !name.startsWith('.')) && !options.skip?.includes(name));
     },
+    listOrNull: (directory, options) => input.list(directory, options),
     derived<N extends DerivedInput>(name: N, directory: string, options?: { profile?: ReadProfile; packageName?: string }): DerivedAnswer[N] {
       return evaluateDerived(input, name, directory, options?.packageName);
     },
