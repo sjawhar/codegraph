@@ -158,6 +158,23 @@ function sections(file) {
   return tables;
 }
 
+// The files a checkout tracks (`git ls-files`): what an init there indexed.
+function tracked(checkout) {
+  const list = spawnSync('git', ['ls-files', '-z'], { cwd: checkout, encoding: 'utf8' });
+  assert.equal(list.status, 0, `git ls-files in ${checkout}: ${list.stderr}`);
+  const files = list.stdout.split('\0').filter(Boolean);
+  assert(files.length > 0, `no tracked file in ${checkout}`);
+  return files;
+}
+
+// The parser evidence an init printed to its stderr file: the bundles it stored
+// and how many of them the native kernel parsed.
+function printedEvidence(file) {
+  const evidence = /^\[store-timing\] bundles=(\d+) \(kernel=(\d+)\)/m.exec(readFileSync(file, 'utf8'));
+  assert(evidence, `no [store-timing] parser evidence in ${file}`);
+  return { bundles: Number(evidence[1]), kernel: Number(evidence[2]) };
+}
+
 // Runs the tool on one project, or on its built-in fixture when `root` is null.
 function parity(t, root, { wasm = false, before: beforeCli = BEFORE, after: afterCli = AFTER } = {}) {
   const scratch = join(cell(), 'scratch');
@@ -180,7 +197,7 @@ function parity(t, root, { wasm = false, before: beforeCli = BEFORE, after: afte
     assert(existsSync(file), `no ${arm} dump: exit ${run.status}, result ${JSON.stringify(report.result)}`);
     return sections(file);
   };
-  return { status: run.status, report, rows, first, dump };
+  return { status: run.status, report, rows, first, dump, scratch, out };
 }
 
 const graphRow = (run, table) => run.rows.find((row) => row.kind === 'graph' && row.label === table);
@@ -206,14 +223,23 @@ function plantedFails(run, label) {
 
 const plantedLines = (row, side) => row[side].map(({ line }) => JSON.parse(line));
 
-// The built-in fixture's 3 TypeScript files, all parsed by the native kernel.
-const ALL_NATIVE = { bundles: 3, kernel: 3 };
+// The native parser probe of `arm` indexes the files its checkout tracks (the
+// built-in fixture, which the kernel parses), so an arm whose native parser
+// loads parses each of them natively, and an arm whose parser does not load
+// parses none of them natively.
+const probeFiles = (run, arm) => tracked(join(run.scratch, 'native-probe', arm, 'checkout')).length;
+function allNative(run, arm) {
+  const files = probeFiles(run, arm);
+  return { bundles: files, kernel: files };
+}
 
 // The native parser probe failed on `arm`: UNKNOWN, named, nothing compared.
 function probeFails(run, arm) {
   assert.equal(run.status, 2, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
-  assert.match(run.report.result?.unknown ?? '', new RegExp(`^${arm} native parser probe: `), JSON.stringify(run.report.result));
-  assert.deepEqual(run.report.nativeProbe?.[arm], { bundles: 3, kernel: 0 }, JSON.stringify(run.report.nativeProbe));
+  const files = probeFiles(run, arm);
+  assert.match(run.report.result?.unknown ?? '',
+    new RegExp(`^${arm} native parser probe: the built-in fixture used 0 native bundles of ${files}, `), JSON.stringify(run.report.result));
+  assert.deepEqual(run.report.nativeProbe?.[arm], { bundles: files, kernel: 0 }, JSON.stringify(run.report.nativeProbe));
   assert.deepEqual(run.report.subjects, []);
 }
 
@@ -261,12 +287,17 @@ test('native mode fails when the arms parse a different number of bundles native
 });
 
 // Unchanged behavior, pinned: the TypeScript fixture attests that the kernel
-// ran. Both arms index it with the kernel off, so their counts agree.
+// ran. Both arms index it with the kernel off, so their counts agree, and the
+// before arm's init must stop the run for using no native bundle.
 test('native mode still requires every bundle of the built-in fixture to be native', { skip }, (t) => {
   const off = (cli) => planted({ cli, env: { CODEGRAPH_KERNEL: '0' } });
   const run = parity(t, null, { before: off(BEFORE), after: off(AFTER) });
   assert.equal(run.status, 2, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
-  assert.equal(typeof run.report.result.unknown, 'string');
+  // The premise, from what the before arm's init printed: a bundle for each
+  // file of the fixture's checkout, and none of them native.
+  const printed = printedEvidence(join(run.out, 'before.init.stderr'));
+  assert.deepEqual(printed, { bundles: tracked(join(run.out, 'checkout')).length, kernel: 0 }, 'before init premise');
+  assert.equal(run.report.result.unknown, `before init used ${printed.kernel} native bundles of ${printed.bundles}`);
   assert.deepEqual(run.report.subjects, []);
   assert.equal(run.report.nativeProbe, undefined, 'a run without --project needs no probe');
 });
@@ -290,20 +321,44 @@ test('a planted node fails a project with no function or method', { skip }, (t) 
   assert.deepEqual(plantedLines(row, 'extra').map(({ name }) => name), ['BigX']);
 });
 
+// An identifier, written by this test: a letter, `_` or `$`, then letters,
+// digits, `_` and `$`, in any script.
+const IDENTIFIER = /^[\p{L}_$][\p{L}\p{N}_$]*$/u;
+
 for (const wasm of [false, true]) {
   test(`a project with no simply named node compares its graph${wasm ? ' (wasm)' : ''}`, { skip }, (t) => {
     const run = parity(t, project('routes-only', PROJECTS.routesOnly), { wasm });
     for (const arm of ['before', 'after']) {
       const kinds = [...new Set(run.dump(arm).nodes.rows.map(({ kind }) => kind))].sort();
       assert.deepEqual(kinds, ['file', 'route'], `${arm} premise: only the file and its routes`);
+      const named = run.dump(arm).nodes.rows.filter(({ kind, name }) => kind !== 'file' && IDENTIFIER.test(name));
+      assert.deepEqual(named.map(({ name }) => name), [], `${arm} premise: no node but a file has an identifier for a name`);
     }
     compared(run);
     // The native parser probe runs natively only.
-    assert.deepEqual(run.report.nativeProbe, wasm ? undefined : { before: ALL_NATIVE, after: ALL_NATIVE });
+    assert.deepEqual(run.report.nativeProbe, wasm ? undefined : { before: allNative(run, 'before'), after: allNative(run, 'after') });
     const symbols = run.rows.find((row) => row.label === 'symbol reads');
     assert.equal(symbols?.status, 'not-applicable', JSON.stringify(symbols));
-    const reads = run.rows.filter((row) => row.kind === 'read' && row !== symbols).map((row) => row.label.split(' ')[0]);
-    assert.deepEqual(reads, ['files', 'affected']);
+    // No read names a symbol: the words of a read between its command and its
+    // first flag are paths the dumps' files table lists, at least one read
+    // names one, and each read's answer on both arms names one.
+    const paths = [...new Set(['before', 'after'].flatMap((arm) => run.dump(arm).files.rows.map(({ path }) => path)))];
+    const reads = run.rows.filter((row) => row.kind === 'read' && row !== symbols);
+    const operands = reads.map(({ label }) => {
+      const words = label.split(' ');
+      const flag = words.findIndex((word) => word.startsWith('--'));
+      return words.slice(1, flag < 0 ? undefined : flag);
+    });
+    reads.forEach(({ label }, index) => {
+      for (const word of operands[index]) assert(paths.includes(word), `${label}: ${word} is no path of ${paths}`);
+    });
+    assert(operands.flat().length > 0, `no read names a file of the project: ${reads.map(({ label }) => label)}`);
+    const names = (text) => text.split(/[\s",]+/).some((word) => paths.includes(word));
+    reads.forEach(({ label }, index) => {
+      for (const arm of ['before', 'after']) {
+        assert(names(readFileSync(join(run.out, `${arm}-${index}.stdout`), 'utf8')), `${label}: the ${arm} answer names no path of ${paths}`);
+      }
+    });
   });
 }
 
@@ -342,7 +397,7 @@ for (const [name, files, arms] of KERNEL_CASES) {
   test(`twin: the copied CLIs with their kernel file intact compare ${name} natively`, { skip }, (t) => {
     const run = parity(t, project(name, files), { before: bundle(BEFORE, { intact: true }), after: bundle(AFTER, { intact: true }) });
     compared(run);
-    assert.deepEqual(run.report.nativeProbe, { before: ALL_NATIVE, after: ALL_NATIVE });
+    assert.deepEqual(run.report.nativeProbe, { before: allNative(run, 'before'), after: allNative(run, 'after') });
     assert.deepEqual(run.report.subjects[0].arms, { before: arms, after: arms });
   });
 
@@ -356,7 +411,7 @@ for (const [name, files, arms] of KERNEL_CASES) {
     const on = (cli) => planted({ cli, every: true });
     const run = parity(t, project(name, files), { before: on(BEFORE), after: on(AFTER) });
     compared(run);
-    assert.deepEqual(run.report.nativeProbe, { before: ALL_NATIVE, after: ALL_NATIVE });
+    assert.deepEqual(run.report.nativeProbe, { before: allNative(run, 'before'), after: allNative(run, 'after') });
     assert.deepEqual(run.report.subjects[0].arms, { before: arms, after: arms });
   });
 }
@@ -364,5 +419,5 @@ for (const [name, files, arms] of KERNEL_CASES) {
 test('the native parser probe names the arm whose kernel file does not load', { skip }, (t) => {
   const run = parity(t, project('ts-calls', PROJECTS.tsCalls), { before: bundle(BEFORE, { intact: true }), after: bundle(AFTER) });
   probeFails(run, 'after');
-  assert.deepEqual(run.report.nativeProbe.before, ALL_NATIVE);
+  assert.deepEqual(run.report.nativeProbe.before, allNative(run, 'before'));
 });
