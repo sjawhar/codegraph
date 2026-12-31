@@ -70,6 +70,8 @@ const INTACT_REASONS = {
   'prior-overlay-not-wal': 'engine-format',
   /** Exact replay from the base read facts that disagree with a sealed receipt the bundle order seed checks. */
   'unproved-initial-reference-order': 'verified-corruption',
+  /** The prior overlay has no bundle reference order, as an older engine published it; bundle replacement needs it (S-e, D3). */
+  'missing-predecessor-bundle-order': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
