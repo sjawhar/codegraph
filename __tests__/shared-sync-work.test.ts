@@ -644,7 +644,11 @@ test.runIf(process.platform === 'linux')('seeks the new target dependency of a p
   } finally { prior.close(); }
 });
 
-test.runIf(process.platform === 'linux')('keeps Go lookups when upgrading an older keyed predecessor', async () => {
+// S-e (repair plan 1.3 D3): an overlay without the bundle reference order has an older receipt
+// format. The keyed route refuses it as IncompatibleOrDamaged, the sync rebuilds from the base on
+// the keyed route (ruling 136 section 5), and the next edit is keyed. Before D3 the in-place
+// aligned route patched such a predecessor without bundle order.
+test.runIf(process.platform === 'linux')('rebuilds an older predecessor without bundle order, then stays keyed', async () => {
   const { checkout, generation } = await fixture(0, 'independent files', {
     'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
     'client.go': 'package contacts\nfunc reader() { editedTarget() }\n',
@@ -659,40 +663,30 @@ test.runIf(process.platform === 'linux')('keeps Go lookups when upgrading an old
     return replayOverlay({ ...options, basePredecessor: undefined });
   });
   try { expect(await syncShared(checkout)).toBe(generation); } finally { aligned.mockRestore(); }
-
+  const orderReceipt = (db: SqliteDatabase) =>
+    db.prepare(`SELECT name FROM main.sqlite_schema WHERE name = 'overlay_reference_order_receipt'`).get();
   const donor = createDatabase(overlayPath(checkout)).db;
-  try {
-    expect(donor.prepare(`SELECT name FROM main.sqlite_schema WHERE name = 'overlay_reference_order_receipt'`).get())
-      .toBeUndefined();
-    expect(donor.prepare(`SELECT edge_closure FROM main.resolution_dependency_schedule_coverage WHERE version = 1`).get())
-      .toEqual({ edge_closure: 1 });
-    donor.exec('DROP INDEX main.overlay_reference_posting_by_producer');
-  } finally { donor.close(); }
+  try { expect(orderReceipt(donor)).toBeUndefined(); } finally { donor.close(); }
 
-  const prior = openSharedIndex(checkout, 'verify').connection;
-  if (!prior) throw new Error('The overlay with the older receipt schema did not open');
-  try {
-    const previous = prior.getDb();
-    const target = goCallTargets(previous, 'steady-reader.go');
-    expect(target).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
-    const key = [['node', target[0]!.id]] as const;
-    const retained = referenceGroups.seekOverlayReferenceProducers(previous, key);
-    expect(retained.producers).toEqual([expect.objectContaining({ targetNodeId: target[0]!.id })]);
-    expect(retained.postingsVisited).toBe(1);
+  write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
+  const rebuilt = await syncWithOverlayWork(checkout, generation);
+  expect(rebuilt.dependencyExecution, JSON.stringify(rebuilt.dependencyExecution))
+    .toMatchObject({ route: 'fallback', reason: 'missing-predecessor-bundle-order' });
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(goCallTargets(db, 'client.go')).toEqual([]);
+    expect(goCallTargets(db, 'steady-reader.go')).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
+    expect(orderReceipt(db)).toBeDefined();
+    return graphRows(db);
+  }));
 
-    write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
-    const work = await syncWithOverlayWork(checkout, generation);
-    expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
-    expect(goCallTargets(previous, 'client.go')).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
-    expect(referenceGroups.seekOverlayReferenceProducers(previous, key)).toEqual(retained);
-    await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
-      expect(goCallTargets(db, 'client.go')).toEqual([]);
-      expect(referenceGroups.seekOverlayReferenceProducers(db, key)).toEqual(retained);
-      expect(db.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'index'
-        AND name = 'overlay_reference_posting_by_producer'`).get()).toBeDefined();
-      return graphRows(db);
-    }));
-  } finally { prior.close(); }
+  write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
+  const next = await syncWithOverlayWork(checkout, generation);
+  expect(next.dependencyExecution, JSON.stringify(next.dependencyExecution)).toMatchObject({ route: 'keyed', donorBytes: 0 });
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(goCallTargets(db, 'client.go')).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
+    expect(goCallTargets(db, 'steady-reader.go')).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
+    return graphRows(db);
+  }));
 });
 
 test.runIf(process.platform === 'linux')('keeps a Go negative receipt when an unrelated masked base name matches it', async () => {
