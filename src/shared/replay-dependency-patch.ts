@@ -399,6 +399,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           .all().map(row => row.id)),
         orderedPaths: scan.paths,
         previousFrameworks: JSON.parse(frameworks),
+        sourceOrderChanged: moved.size > 0 || [...candidates].some(file => previousSources.has(file) !== offsets.has(file)),
         readRawNodes: stage.readRawNodes,
       }, {
         applyNodes(nodes) {
