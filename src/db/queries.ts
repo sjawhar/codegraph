@@ -4316,7 +4316,7 @@ export class QueryBuilder {
     // `edges` view is `overlay UNION ALL base`, so without it overlay rows come
     // first and `context`/`explore` print a different edge order than a fresh
     // index (ruling 136 item 6: CLI output byte-equal, storage ids not).
-    sql += ` ORDER BY source, target, kind, IFNULL(line, -1), IFNULL(col, -1)`;
+    // PLANTED FAULT (scratch, never shipped): no ORDER BY, so the shared view's overlay rows come first again.
 
     const rows = this.db.prepare(sql).all(...params) as EdgeRow[];
     return rows.map(rowToEdge);
