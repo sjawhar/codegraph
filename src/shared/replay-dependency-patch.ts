@@ -99,9 +99,11 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
       new ReplayDependencyOutcomes(db, () => undefined, () => false);
       sealInitialOverlayDependencySchedule(db, paths);
       capture.seal([...DEPENDENCY_OVERLAY_INPUTS, ...DEPENDENCY_OVERLAY_GRAPH]);
-      if (db.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete') return true;
-      noteEditShapeExit('unsettled-first-overlay-journal');
-      return false;
+      // A private database in this sync's own directory: a journal that does not settle is a defect.
+      if (db.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
+        throw new Error('Could not seal the first keyed predecessor in rollback-journal mode');
+      }
+      return true;
     } catch (error) {
       // An unreadable schedule refuses the sync; a refusal or a defect propagates (M5).
       throw asUnreadableInput(error);
@@ -178,7 +180,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       .get(BUNDLE_REFERENCE_ORDER_TABLES[3]);
     // An older aligned overlay must first acquire an order receipt.
     const useBundles = !!hasBundleOrder || (fromBase && !!schedule);
-    if (useBundles) requirePatch(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
+    // Every shared base build creates this index with its raw facts: a base without it has another engine format.
+    if (useBundles) requireIntact(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
     if (!useBundles && (moved.size || changed.length !== inputPaths.length ||
         changed.some(file => !indexedReplacements.has(file) || !alreadyIndexed.get({ path: file })))) {
       noteEditShapeExit('unaligned-prior-without-bundle-order');
@@ -219,7 +222,10 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         if (inputError !== undefined) throw inputError;
         requirePatch(result.success && result.filesErrored === 0 && result.filesIndexed === extractedFiles.length, 'unproved-touched-extraction');
       }
-      requirePatch(extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete', 'unsealed-touched-extraction');
+      // This sync's own private extraction database: a journal that does not settle is a defect.
+      if (extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode !== 'delete') {
+        throw new Error('Could not seal the keyed extraction database in rollback-journal mode');
+      }
       verifiedExtractionPath = extractedPath;
     } finally { extracted.close(); }
     phases?.enter('seed-replay');
@@ -530,8 +536,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       referenceReuse: { reused: 0, invalidated: 0, resolved: stats.exactAttempts, lineInputsDigested: 0 },
       referenceWrites: writes, replayWork: work,
       publication: { kind: 'patched', ...(fromBase ? {} : { apply }), validate(candidate) {
-        requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
-        if (bundle) requirePatch(openBundleReferenceOrder(candidate, BATCH_SIZE, 'main'), 'unsealed-published-bundle-order');
+        // This sync wrote the candidate under the writer lock: a lost seal or order receipt is a defect.
+        if (dependencyReceipt(candidate, 'main') !== 'sealed') throw new Error('The patched overlay lost its dependency seal');
+        if (bundle && !openBundleReferenceOrder(candidate, BATCH_SIZE, 'main')) {
+          throw new Error('The patched overlay lost its bundle order receipt');
+        }
       }, discardSnapshots, work: publication } };
   } catch (error) {
     discardSnapshots();

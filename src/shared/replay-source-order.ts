@@ -1,5 +1,5 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { requirePatch } from './replay-patch-proof';
+import { requireIntact } from './replay-refusals';
 
 export const BASE_SOURCE_PATHS = 'shared_dependency_source_paths';
 
@@ -8,9 +8,16 @@ export function readBaseSourcePaths(db: SqliteDatabase): readonly string[] | und
   return row && decodeSourcePaths(row.value);
 }
 
+/** Decode a stored source-order receipt; its writers store JSON of a duplicate-free path list, so anything else is damage. */
 export function decodeSourcePaths(value: string): readonly string[] {
-  const paths: unknown = JSON.parse(value);
-  requirePatch(Array.isArray(paths) && paths.every(file => typeof file === 'string') &&
+  let paths: unknown;
+  try {
+    paths = JSON.parse(value);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    paths = undefined;
+  }
+  requireIntact(Array.isArray(paths) && paths.every(file => typeof file === 'string') &&
     new Set(paths).size === paths.length, 'invalid-source-order-receipt');
   return paths;
 }

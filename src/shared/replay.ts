@@ -493,7 +493,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
   } catch (error) {
     connection.close();
     fs.rmSync(directory, { recursive: true, force: true });
-    if (error instanceof UnprovedPhaseReplay || error instanceof UnprovedDependencyFeed) {
+    // A refusal re-enters with exact replay, which writes its own snapshots (the feed's typed exits included).
+    if (error instanceof UnprovedPhaseReplay || error instanceof UnprovedDependencyFeed || error instanceof IncompatibleOrDamaged) {
       for (const file of snapshotsWritten) fs.unlinkSync(file);
     }
     throw error;

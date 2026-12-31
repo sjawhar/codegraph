@@ -2,6 +2,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { Edge } from '../types';
 import type { BundleReferenceRanks } from './replay-bundle-coordinates';
 import { requirePatch } from './replay-patch-storage';
+import { requireIntact } from './replay-refusals';
 import {
   DEPENDENCY_POSTINGS, HIERARCHY_LOOKUP_SEPARATOR as separator, HIERARCHY_VISIBILITY_KIND as kind, hierarchyLookupKey,
 } from './resolution-dependencies';
@@ -125,7 +126,8 @@ function decodeContender(key: string): { producer: number; identity: string } {
 /** Plan at the same cutoff as the resolver. An attempt in batch b first contributes at b + 1. */
 export function planHierarchyVisibility(db: SqliteDatabase, inputs: VisibilityInputs): HierarchyVisibilityPlan {
   const { ranks, predecessor, withdrawn, prerequisiteCutRanges } = inputs;
-  requirePatch(db.prepare(`SELECT 1 FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ? AND producer = 0`)
+  // The base resolution seals this marker posting just before the dependency seal, which the keyed route proved.
+  requireIntact(db.prepare(`SELECT 1 FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ? AND producer = 0`)
     .get(kind, formatKey), 'missing-hierarchy-visibility-receipt');
   const work: HierarchyVisibilityWork = { cutPostingRows: 0, cutAttemptRows: 0, cutRanges: 0, cutLookupSeeks: 0,
     directPostingRows: 0, predecessorAttemptsRead: 0,

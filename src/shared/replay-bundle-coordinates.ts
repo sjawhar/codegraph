@@ -130,7 +130,8 @@ function previousOrderView(storage: OrderStorage): OrderView {
   }
   const insertedRows = original(storage.insertedRows);
   const withdrawnRows = original(storage.withdrawnRows);
-  const rejectWrite = () => requirePatch(false, 'write-to-predecessor-reference-order');
+  // No code writes to the predecessor's order: a write here is a defect, not a refusal.
+  const rejectWrite = (): never => { throw new Error('A write reached the read-only predecessor reference order'); };
   return {
     files: original(storage.files), occurrences: original(storage.occurrences), work: storage.work,
     insertedRows, withdrawnRows,
@@ -276,7 +277,8 @@ export function bundleCoordinates(
   frameworkDelta?: FrameworkReferenceRankDelta,
 ): BundleReferenceOrderPlan {
   const base = openBaseReferenceOrder(db, batchSize);
-  requirePatch(base, 'missing-bundle-reference-order');
+  // Undefined only when the base's schedule receipt is unreadable (the receipt the R2 check reads).
+  requireIntact(base, 'missing-base-dependency-schedule');
   return planBundleOrder(db, base, openOrderStorage(db, base, 'prior_overlay'), bundles, sourcePositions, movedPaths, frameworkDelta);
 }
 
@@ -287,7 +289,8 @@ export function seedBundleOrder(
   frameworkDelta?: FrameworkReferenceRankDelta,
 ): BundleReferenceOrderPatch {
   const base = openBaseReferenceOrder(db, batchSize);
-  requirePatch(base, 'missing-bundle-reference-order');
+  // The only caller (prepareInitialReferenceOrder) returned before when the schedule receipt is unreadable.
+  if (!base) throw new Error('A seeded bundle order has no base dependency schedule');
   return planBundleOrder(db, base, openOrderStorage(db, base), bundles, sourcePositions, movedPaths, frameworkDelta).orderPatch;
 }
 
@@ -546,7 +549,8 @@ function applyFrameworkReferenceRanks(
     if (id <= base.extractionRaw || id > base.totals.raw) return;
     work.baseFrameworkSeeks++;
     const ref = base.framework(id);
-    requirePatch(ref, 'missing-base-framework-reference');
+    // base.framework returns the sealed posting for an ID in the suffix, or throws first.
+    if (!ref) throw new Error('A sealed framework reference ID has no base posting');
     return ref;
   };
   for (const { id, coordinate } of delta.withdrawn) {

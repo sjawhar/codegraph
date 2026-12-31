@@ -12,6 +12,7 @@ import type { ReplayGroupAdmission, ReplayReferenceGroup } from './replay-refere
 import { referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
 import { REFERENCE_FIELDS } from './replay-row-fields';
 import { asUnreadableInput, EditShapeRefusal, leaveKeyedRoute } from './edit-shape-exit';
+import { requireIntact } from './replay-refusals';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import { prepareResolutionEdgeCandidateLookup, type DeferredReferencePhase, type ReferencePhase } from './resolution-producers';
 
@@ -94,7 +95,8 @@ function proved(condition: unknown, reason: string): asserts condition {
 
 function readSchedule(db: SqliteDatabase, stats: DependencyFeedWork, options: DependencyFeedOptions) {
   const receipt = readBaseDependencySchedule(db);
-  proved(receipt, 'missing-base-dependency-schedule');
+  // The same receipt and reason as the keyed route's R2 check.
+  requireIntact(receipt, 'missing-base-dependency-schedule');
   proved(receipt.version === 1 && !receipt.visibility || options.retainedInPlace, 'unproved-copy-of-staged-output');
   const batches = db.prepare(`SELECT * FROM base.${DEPENDENCY_BATCHES} ORDER BY batch`).all() as Batch[];
   stats.scheduleBatchesRead = batches.length;
@@ -200,13 +202,14 @@ function plan(
   proved(options.complete && options.changedPaths.length &&
     (retainedInPlace ? hasPrior && selection.existingFiles && selection.alignedSlots : selection.changedOccurrences === 0) &&
     Number.isSafeInteger(batchSize) && batchSize > 0, 'unproved-dependency-inputs');
-  proved(dependencyReceipt(db, 'base') === 'sealed', 'missing-base-dependency-receipt');
+  // The same predicates as the predecessor proof's receipt checks.
+  requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
   const { total, batches, visibility } = readSchedule(db, stats, options);
   const findBaseCompetitors = prepareResolutionEdgeCandidateLookup(db);
   proved(findBaseCompetitors, 'missing-base-edge-competitors');
 
   if (hasPrior) {
-    proved(dependencyReceipt(db, 'prior_overlay') === 'sealed', 'missing-prior-dependency-receipt');
+    requireIntact(dependencyReceipt(db, 'prior_overlay') === 'sealed', 'damaged-prior-dependency-receipt');
     const hasCoverage = db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?").get(DEPENDENCY_COVERAGE);
     proved(hasCoverage && db.prepare(`SELECT 1 FROM prior_overlay.${DEPENDENCY_COVERAGE} WHERE version = 1`).get() &&
       (retainedInPlace || !db.prepare('SELECT 1 FROM prior_overlay.raw_unresolved_refs LIMIT 1').get()), 'missing-prior-dependency-coverage');

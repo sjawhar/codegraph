@@ -58,6 +58,14 @@ const INTACT_REASONS = {
   'incompatible-bundle-reference-order': 'receipt-format',
   /** A sealed base or overlay lacks a table, index or column that its format has (SQLite "no such ..."). */
   'damaged-sealed-schema': 'verified-corruption',
+  /** The base lacks the raw reference bundle index, which every shared base build creates with its raw facts. */
+  'missing-base-reference-bundle-index': 'engine-format',
+  /** The base has no hierarchy visibility marker posting, which its resolution seals before the dependency seal. */
+  'missing-hierarchy-visibility-receipt': 'receipt-format',
+  /** A stored source-order receipt (the base's source paths or a coverage row's) is not JSON of a duplicate-free path list. */
+  'invalid-source-order-receipt': 'verified-corruption',
+  /** The base's sealed reference schedule (batches, file runs, producers, framework postings) contradicts what its writer proved. */
+  'damaged-base-reference-schedule': 'verified-corruption',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
@@ -67,6 +75,8 @@ const STABLE_REASONS = {
   'overlay-lock-unavailable': 'lock-failure',
   /** An I/O or SQLite error stopped the read of an input the sync requires. */
   'unreadable-required-input': 'unreadable-input',
+  /** The base file's identity (device, inode, size, times) changed between a patch's proof and its publication. */
+  'base-changed-during-sync': 'concurrent-change',
 } as const satisfies Record<string, StableCondition>;
 
 export type IntactReason = keyof typeof INTACT_REASONS;
