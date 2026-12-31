@@ -344,7 +344,7 @@ def job_spec(kind, repo, commit, cli, state_dir, sources, **extra):
     else:
         env.update({'CR4_SOURCE_URI': sources[repo]['uri'], 'CR4_SOURCE_SHA': sources[repo]['sha256']})
     env.update(extra.pop('env', {}))
-    deadline = 14400 if kind == 'base' else 5400
+    deadline = extra.pop('deadline', None) or (14400 if kind == 'base' else 5400)
     return {'kind': kind, 'target': repo, 'head': cli['head'], 'run': f'6812-t3s-cr4-{cli["head"][:8]}', 'label': label,
             'session': session_id(), 'title': f'{SESSION_TITLE}: {kind} {repo} {commit[:8]}', 'deadline': deadline,
             'scratchGiB': 80, 'cpu': '4', 'memory': '16Gi', 'env': env, 'files': files(*JOB_FILES),
@@ -357,7 +357,7 @@ def bases(args, state_dir, cluster):
     for repo in args.repos.split(','):
         for commit in REPOS[repo]['chain']:
             full = sh('git', '-C', str(Path(load(args.clones)[repo])), 'rev-parse', f'{commit}^{{commit}}').decode().strip()
-            submit(job_spec('base', repo, full, cli, state_dir, sources), state_dir, cluster)
+            submit(job_spec('base', repo, full, cli, state_dir, sources, suffix=args.suffix, deadline=args.deadline), state_dir, cluster)
 
 
 def worker_pod(job_name):
@@ -466,14 +466,21 @@ def parents(args, state_dir, cluster):
         result, waiting = {}, []
         for repo in args.repos.split(','):
             for commit in REPOS[repo]['chain']:
-                label, = [p.parent.name for p in state_dir.glob(f'b{short(repo)}-{commit[:8]}-{cli["head"][:6]}/launch.json')]
-                state, base = base_outputs(state_dir, cluster, label)
-                if state in ('Failed', 'gone'):
-                    raise SystemExit(f'{label}: base Job {state}')
-                if base is None:
-                    waiting.append(f'{label}:{state}')
+                # The first submission and any retry (a label suffix, as `bases --suffix`): the first complete one is pinned.
+                labels = sorted(p.parent.name for p in state_dir.glob(f'b{short(repo)}-{commit[:8]}-{cli["head"][:6]}*/launch.json'))
+                found, states = None, []
+                for label in labels:
+                    state, base = base_outputs(state_dir, cluster, label)
+                    states.append(f'{label}:{state}')
+                    if base is not None:
+                        found = base
+                        break
+                if found is not None:
+                    result.setdefault(repo, {})[found['commit']] = found
+                elif all(state.endswith((':Failed', ':gone')) for state in states):
+                    raise SystemExit(f'{" ".join(states)}: every base Job of {repo} {commit[:8]} ended without a base')
                 else:
-                    result.setdefault(repo, {})[base['commit']] = base
+                    waiting.append(' '.join(states))
         if not waiting:
             dump(state_dir / f'parents-{cli["head"][:8]}.json', result)
             print(json.dumps({repo: {c[:8]: b['generation'] for c, b in v.items()} for repo, v in result.items()}))
@@ -731,6 +738,9 @@ def main():
             p.add_argument('--once', action='store_true')
         if name == 'scope':
             p.add_argument('--drop-last', action='store_true', help='also delete the last target database')
+        if name == 'bases':
+            p.add_argument('--suffix', default='', help='label suffix of a retry, such as -r3')
+            p.add_argument('--deadline', type=int, default=14400, help='activeDeadlineSeconds of each base Job')
     sub.add_parser('status')
     args = parser.parse_args()
     os.umask(0o077)
