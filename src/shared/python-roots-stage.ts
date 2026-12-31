@@ -1,12 +1,12 @@
 /**
  * The Python root set in a shared index (ruling 202). The base stores its
  * root set in project_metadata `shared_python_roots`, written in the seal
- * transaction, and each keyed overlay stores the set it published. A keyed
- * sync whose change cannot move a root takes the set from a row that digests
- * to its predecessor's `python_root_fingerprint`: the module search then
- * probes the index path by path (import-resolver.ts stagedPythonModuleIndex)
- * and the stamp stays. Any other sync builds the whole index, as a fresh
- * index does.
+ * transaction, and each overlay a replay publishes (keyed or full) stores
+ * the set its stamp digests. A keyed sync whose change cannot move a root
+ * takes the set from a row that digests to its predecessor's
+ * `python_root_fingerprint`: the module search then probes the index path by
+ * path (import-resolver.ts stagedPythonModuleIndex) and the stamp stays. Any
+ * other sync builds the whole index, as a fresh index does.
  */
 import * as path from 'node:path';
 import { QueryBuilder } from '../db/queries';
