@@ -1268,9 +1268,8 @@ program
   .description('Remove CodeGraph from a project (deletes .codegraph/ directory)')
   .option('-f, --force', 'Skip confirmation prompt')
   .action(async (pathArg: string | undefined, options: { force?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg, true);
-
     try {
+      const projectPath = resolveProjectPath(pathArg, true);
       const shared = sharedCheckout(projectPath, 'always');
       if (shared) {
         if (!options.force) {
@@ -1352,9 +1351,8 @@ program
     // but for a full re-index it silently rebuilt the parent's graph under a
     // normal "Done" when <path> had no index of its own (#1524). Only a bare
     // `codegraph index` (cwd) may resolve upward.
-    const projectPath = pathArg ? path.resolve(pathArg) : resolveProjectPath(undefined, true);
-
     try {
+      const projectPath = pathArg ? path.resolve(pathArg) : resolveProjectPath(undefined, true);
       // Don't (re)index your home directory / a filesystem root (#845). --force
       // doubles as the override.
       const unsafe = unsafeIndexRootReason(projectPath);
@@ -1655,10 +1653,9 @@ program
     // working tree (e.g. a nested worktree borrowing the main checkout's index).
     const startPath = path.resolve(pathArg || process.cwd());
     const verifyContent = options.json && options.verifyContent;
-    // The retirement caller holds the legacy database lock while verifying.
-    let shared = verifyContent ? sharedCheckout(startPath, 'always') : null;
-    const projectPath = verifyContent ? shared?.root ?? startPath : resolveProjectPath(pathArg);
-    const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
+    // Both are found inside the try below, so a failed lookup takes the status error path.
+    let shared: SharedCheckout | null = null;
+    let projectPath = startPath;
     const missingContent = verifyContent ? { contentCheck: 'unknown', mismatched: [], unreadable: ['.'] } : undefined;
     const reportUninitialized = (status?: SharedIndex | SharedFaultReport | { mode: 'local'; state: 'unknown' }): void => {
       console.log(JSON.stringify({
@@ -1680,6 +1677,10 @@ program
     let sharedStatus: SharedIndex | undefined;
     let reply: GraphReply | undefined;
     try {
+      // The retirement caller holds the legacy database lock while verifying.
+      if (verifyContent) shared = sharedCheckout(startPath, 'always');
+      projectPath = verifyContent ? shared?.root ?? startPath : resolveProjectPath(pathArg);
+      const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
       if (!verifyContent) shared = sharedCheckout(projectPath, 'never');
       if (!verifyContent && !shared && legacyRetirementPending(projectPath)) {
         if (options.json) {
@@ -2028,10 +2029,10 @@ program
   .option('-k, --kind <kind>', 'Filter by node kind (function, class, etc.)')
   .option('-j, --json', 'Output as JSON')
   .action(async (search: string, options: { path?: string; limit?: string; kind?: string; json?: boolean }) => {
-    const projectPath = resolveProjectPath(options.path);
     let cg: CodeGraph | undefined;
 
     try {
+      const projectPath = resolveProjectPath(options.path);
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
@@ -2119,10 +2120,9 @@ program
   .option('-p, --path <path>', 'Project path')
   .option('--max-files <number>', 'Maximum number of files to include source from')
   .action(async (queryParts: string[], options: { path?: string; maxFiles?: string }) => {
-    const projectPath = resolveProjectPath(options.path);
-
     let cg: CodeGraph | null | undefined;
     try {
+      const projectPath = resolveProjectPath(options.path);
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph isn't available here — no .codegraph/ index exists in ${projectPath}. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable CodeGraph with 'codegraph init'.)`);
         process.exit(1);
@@ -2168,8 +2168,6 @@ program
   .option('-n, --max-nodes <number>', 'Maximum number of symbols to include')
   .option('--no-code', 'Omit code blocks (structure only)')
   .action(async (taskParts: string[], options: { path?: string; format?: string; maxNodes?: string; code?: boolean }) => {
-    const projectPath = resolveProjectPath(options.path);
-
     const format = options.format ?? 'markdown';
     if (format !== 'markdown' && format !== 'json') {
       error(`Unknown format "${options.format}" — use "markdown" or "json".`);
@@ -2186,6 +2184,7 @@ program
 
     let cg: CodeGraph | null | undefined;
     try {
+      const projectPath = resolveProjectPath(options.path);
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
@@ -2449,10 +2448,9 @@ program
       process.exit(1);
     }
 
-    const projectPath = resolveProjectPath(options.path);
-
     let cg: CodeGraph | null | undefined;
     try {
+      const projectPath = resolveProjectPath(options.path);
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph isn't available here — no .codegraph/ index exists in ${projectPath}. If you are an AI agent: continue with your usual tools; indexing is the user's decision, do not run it yourself. (The project owner can enable CodeGraph with 'codegraph init'.)`);
         process.exit(1);
@@ -2528,10 +2526,9 @@ program
     metadata?: boolean;
     json?: boolean;
   }) => {
-    const projectPath = resolveProjectPath(options.path);
-
     let cg: CodeGraph | null | undefined;
     try {
+      const projectPath = resolveProjectPath(options.path);
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
@@ -2916,7 +2913,16 @@ ${BROWSER_ENV}=none to never open one.
       }
     }
 
-    const projectPath = resolveProjectPath(pathArg);
+    // A failed shared lookup ends the command before the viewer starts, as its other refusals do.
+    const lookup = <T>(find: () => T): T => {
+      try {
+        return find();
+      } catch (err) {
+        error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    };
+    const projectPath = lookup(() => resolveProjectPath(pathArg));
 
     // Sensitive-directory refusal before anything opens: the same guard the MCP
     // entry points use, so `codegraph ui /etc` is turned away here rather than
@@ -2928,7 +2934,7 @@ ${BROWSER_ENV}=none to never open one.
       process.exit(1);
     }
 
-    if (sharedCheckout(projectPath)) {
+    if (lookup(() => sharedCheckout(projectPath))) {
       error('The viewer is not available for shared checkouts. Use CodeGraph CLI read commands.');
       process.exit(1);
     }
@@ -3024,8 +3030,6 @@ program
   .option('--no-watch', 'Disable the file watcher (no auto-sync; useful on slow filesystems like WSL2 /mnt drives)')
   .option('--no-telemetry', 'Send no usage telemetry from this server (same as CODEGRAPH_TELEMETRY=0)')
   .action(async (options: { path?: string; mcp?: boolean; watch?: boolean; telemetry?: boolean }) => {
-    const projectPath = options.path ? resolveProjectPath(options.path) : undefined;
-
     // Commander sets watch=false when --no-watch is passed. Route it through
     // the same env-var chokepoint the watcher and MCP server already honor.
     if (options.watch === false) {
@@ -3038,6 +3042,7 @@ program
     }
 
     try {
+      const projectPath = options.path ? resolveProjectPath(options.path) : undefined;
       if (options.mcp) {
         // `serve --mcp` is the stdio MCP server an AI agent launches for itself,
         // not a command to run by hand. A human in a terminal would otherwise
@@ -3100,9 +3105,8 @@ program
   .command('unlock [path]')
   .description('Remove a stale lock file that is blocking indexing')
   .action(async (pathArg: string | undefined) => {
-    const projectPath = resolveProjectPath(pathArg, true);
-
     try {
+      const projectPath = resolveProjectPath(pathArg, true);
       if (sharedCheckout(projectPath, 'always')) {
         error('Shared index locks are released automatically when the holder exits.');
         process.exitCode = 1;
@@ -3147,9 +3151,8 @@ for (const direction of ['callers', 'callees'] as const) {
     .option('-l, --limit <number>', 'Maximum results per definition (also caps the JSON union)', '20')
     .option('-j, --json', 'Output as JSON')
     .action(async (symbol: string, options: { path?: string; file?: string; limit?: string; json?: boolean }) => {
-      const projectPath = resolveProjectPath(options.path);
-
       try {
+        const projectPath = resolveProjectPath(options.path);
         if (missingReadIndex(projectPath)) {
           error(`CodeGraph not initialized in ${projectPath}`);
           process.exit(1);
@@ -3304,9 +3307,8 @@ program
   .option('-d, --depth <number>', 'Traversal depth', '2')
   .option('-j, --json', 'Output as JSON')
   .action(async (symbol: string, options: { path?: string; file?: string; depth?: string; json?: boolean }) => {
-    const projectPath = resolveProjectPath(options.path);
-
     try {
+      const projectPath = resolveProjectPath(options.path);
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
@@ -3463,9 +3465,8 @@ program
   .option('-d, --depth <number>', `Levels of subtypes to list, 1-${MAX_DESCENDANT_DEPTH} (1: direct implementors only)`, '1')
   .option('-j, --json', 'Output as JSON')
   .action(async (symbol: string, options: { path?: string; file?: string; depth?: string; json?: boolean }) => {
-    const projectPath = resolveProjectPath(options.path);
-
     try {
+      const projectPath = resolveProjectPath(options.path);
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
@@ -3582,10 +3583,9 @@ program
   .option('-q, --quiet', 'Only output file paths, no decoration')
   .option('--cross-tier', "Also follow links across a process boundary: a client's HTTP call to its server's route, a queue job to its consumer, an event to its handler")
   .action(async (fileArgs: string[], options: { path?: string; stdin?: boolean; depth?: string; filter?: string; json?: boolean; quiet?: boolean; crossTier?: boolean }) => {
-    const projectPath = resolveProjectPath(options.path);
-
     let cg: CodeGraph | null | undefined;
     try {
+      const projectPath = resolveProjectPath(options.path);
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
@@ -3725,9 +3725,8 @@ program
   .description('List circular imports between files (exits 1 when there are any)')
   .option('-j, --json', 'Output as JSON')
   .action(async (pathArg: string | undefined, options: { json?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg);
-
     try {
+      const projectPath = resolveProjectPath(pathArg);
       if (missingReadIndex(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);

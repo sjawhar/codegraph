@@ -240,4 +240,25 @@ describe.runIf(process.platform === 'linux')('shared refusal and fault streams',
     expect(adapterRefusal(unread)).toBeUndefined();
     expect(fs.existsSync(path.join(f.checkout, '.codegraph', 'codegraph.db')), 'no index was built').toBe(false);
   }, 60_000);
+
+  test.each([
+    ['index'], ['index', '--quiet'], ['sync'], ['sync', '--quiet'],
+    ['status'], ['status', '--json'], ['status', '--json', '--verify-content'], ['uninit', '--force'], ['unlock'],
+    ['query', 'refusalFixture'], ['explore', 'refusalFixture'], ['context', 'refusalFixture'],
+    ['node', 'refusalFixture'], ['files'], ['callers', 'refusalFixture'], ['callees', 'refusalFixture'],
+    ['impact', 'refusalFixture'], ['implementations', 'refusalFixture'], ['affected', 'main.ts'], ['cycles'],
+    ['serve', '--mcp', '--path', '.'], ['ui', '--no-open', '--port', '0'],
+  ].map(args => [args.join(' '), args] as const))('%s reports a failed shared checkout lookup on its own error path', (_name, args) => {
+    const f = fixture();
+    // The consumer list cannot be read, so no command can tell whether the checkout is shared.
+    jsonFile(f.config, { store: f.store, repositories: null });
+
+    // The viewer is opt-in in this release.
+    const run = f.run(args, args[0] === 'ui' ? { CODEGRAPH_UI: '1' } : {});
+    expect(run.status, run.stdout + run.stderr).not.toBe(0);
+    expect(run.stdout).toBe('');
+    expect(run.stderr).not.toContain('Unhandled rejection');
+    expect(run.stderr, 'stderr names the list it could not read').toContain(f.config);
+    expect(adapterRefusal(run)).toBeUndefined();
+  }, 30_000);
 });
