@@ -373,6 +373,31 @@ test.runIf(linux)('carry consistency: one answer field', async () => {
   console.log(`R9_CARRY_CONSISTENCY ${JSON.stringify(trace)}`);
 }, 180_000);
 
+// (c2) Consistency with D3 on a base edge. The first edit from the base changes one
+// ANSWER_FIELDS field (the docstring) of `new_action`, so the base edge from its reader is
+// withdrawn and re-resolved, never carried: a carried copy would sit next to the re-resolved
+// edge. In (c) the same edge is already an overlay edge by its answer-field steps.
+test.runIf(linux)('carry consistency: a base edge into a changed answer', async () => {
+  const text = (doc: string) => `def new_action():\n    """${doc}"""\n    return 2\n\ndef other_action():\n    return 3\n`;
+  const { checkout, generation, directory } = await repository({
+    [providerPath]: text('first'),
+    [readerPath]: 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action() + changing_provider.other_action()\n',
+  });
+  const previousOracle = await expectParity(checkout, generation, directory, 'base');
+  write(checkout.root, providerPath, text('second'));
+  const next = await step(checkout);
+  const readerAttempts = next.attempts.filter(attempt => attempt.path === readerPath).map(attempt => attempt.name);
+  const trace = { route: next.route, readerAttempts, selected: next.selected };
+  console.log(`R9_CARRY_BASE_CHANGED ${JSON.stringify(trace)}`);
+  keyed('base edge, changed answer', next.route, trace);
+  const oracle = await expectParity(checkout, generation, directory, 'base edge, changed answer');
+  const before = oracleNode(previousOracle, providerPath, 'new_action');
+  const after = oracleNode(oracle, providerPath, 'new_action');
+  expect([...IDENTITY_FIELDS, ...ANSWER_FIELDS].filter(name => before[name] !== after[name]), 'one answer field of new_action changes')
+    .toEqual([expect.stringMatching(new RegExp(`^(${ANSWER_FIELDS.join('|')})$`))]);
+  expect(readerAttempts, `the reader of new_action is re-resolved: ${JSON.stringify(trace)}`).toContain('changing_provider.new_action');
+}, 180_000);
+
 // (ii) Node comparison by answer facts (section 6, S-f): an edit that changes only columns
 // outside IDENTITY_FIELDS and ANSWER_FIELDS (here `is_async`, read by no resolver code) changes no
 // answer, so the edge from the reader is carried and nothing re-resolves. Which columns the
