@@ -85,7 +85,7 @@ export interface SchemaSelectionOptions {
   hasPrior: boolean;
   /** The changed paths whose extraction bundles are replaced. */
   paths: readonly string[];
-  bundles?: ReferenceBundlePatch;
+  bundles: ReferenceBundlePatch;
   inputPaths?: readonly string[];
   sourceOrderChanged?: boolean;
   changedInputOperations?: readonly string[];
@@ -210,15 +210,14 @@ function openSchemaSelection(db: SqliteDatabase, {
     },
   };
 
-  // Without reference bundles every posted producer is read (the aligned route
-  // and the old-builder feed). With them, a base producer is live while its raw
-  // row is unmasked and the prior overlay holds no result of its own.
+  // A base producer is live while its raw row is unmasked and the prior overlay
+  // holds no result of its own.
   const rows = { base: 0, overlay: 0 };
-  const priorResult = hasPrior && bundles ? db.prepare(`SELECT 1 FROM prior_overlay.${DEPENDENCY_POSTINGS}
+  const priorResult = hasPrior ? db.prepare(`SELECT 1 FROM prior_overlay.${DEPENDENCY_POSTINGS}
     INDEXED BY resolution_dependency_by_producer WHERE producer = ? LIMIT 1`) : undefined;
-  const baseProducer = bundles ? db.prepare(`SELECT r.file_path,
+  const baseProducer = db.prepare(`SELECT r.file_path,
     EXISTS (SELECT 1 FROM prior_overlay.mask_path m WHERE m.path = r.file_path) AS masked
-    FROM base.raw_unresolved_refs r WHERE r.rowid = ?`) : undefined;
+    FROM base.raw_unresolved_refs r WHERE r.rowid = ?`);
   const readBase = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
   const readPrior = hasPrior ? db.prepare(`SELECT producer FROM prior_overlay.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`) : undefined;
   const liveBase = new Map<number, boolean>();
@@ -240,22 +239,20 @@ function openSchemaSelection(db: SqliteDatabase, {
     *readers(address) {
       for (const { producer } of readBase.iterate(...address)) {
         rows.base++;
-        if (producer <= 0 || bundles?.withdrawn.has(producer)) continue;
-        if (baseProducer) {
-          let live = liveBase.get(producer);
-          if (live === undefined) {
-            const owner = baseProducer.get(producer);
-            live = !!owner && !owner.masked && !priorResult?.get(producer);
-            liveBase.set(producer, live);
-          }
-          if (!live) continue;
+        if (producer <= 0 || bundles.withdrawn.has(producer)) continue;
+        let live = liveBase.get(producer);
+        if (live === undefined) {
+          const owner = baseProducer.get(producer);
+          live = !!owner && !owner.masked && !priorResult?.get(producer);
+          liveBase.set(producer, live);
         }
+        if (!live) continue;
         yield producer;
       }
       if (!readPrior) return;
       for (const { producer } of readPrior.iterate(...address)) {
         rows.overlay++;
-        if (producer <= 0 || bundles?.withdrawn.has(producer)) continue;
+        if (producer <= 0 || bundles.withdrawn.has(producer)) continue;
         yield producer;
       }
     },
@@ -266,7 +263,7 @@ function openSchemaSelection(db: SqliteDatabase, {
       postings,
       change: {
         changedPaths: paths, inputPaths, changedInputOperations, sourceOrderChanged, postExtractChanges,
-        withdrawn: bundles?.withdrawn ?? new Set(), nodeFields: ANSWER_FACT_FIELDS, ...(bundles ? {} : { legacyUncompared: true }),
+        withdrawn: bundles.withdrawn, nodeFields: ANSWER_FACT_FIELDS,
       },
     },
     detail: { before, after, rows },
@@ -285,11 +282,11 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     bundles, inputPaths = paths, sourceOrderChanged = false,
     changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [],
   }: {
-    bundles?: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
+    bundles: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
     changedInputOperations?: readonly string[];
     postExtractIds?: readonly string[];
     onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
-  } = {}): DependencySelection | undefined {
+  }): DependencySelection | undefined {
   const { source, detail } = openSchemaSelection(db,
     { hasPrior, paths, bundles, inputPaths, sourceOrderChanged, changedInputOperations, postExtractIds });
   const result = selectChangedReaders(source.views, source.postings, source.change);
@@ -323,5 +320,5 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
   return { keys: result.work.keys, basePostings: detail.rows.base, overlayPostings: detail.rows.overlay,
     producers: result.producers,
     changedNodes: result.changedNodes, changedLookups: result.touchedKeys, changedOccurrences: result.changedOccurrences,
-    existingFiles, candidateRows: bundles ? result.work.candidateRows : undefined };
+    existingFiles, candidateRows: result.work.candidateRows };
 }

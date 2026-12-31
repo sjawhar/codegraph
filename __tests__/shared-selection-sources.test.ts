@@ -385,8 +385,6 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     });
     const selectChangedReaders = selection.selectChangedReaders;
     const selected = vi.spyOn(selection, 'selectChangedReaders').mockImplementation((views, postings, change) => {
-      // The aligned route and the old-builder feed carry no bundles and compare no answer.
-      if (change.legacyUncompared) return selectChangedReaders(views, postings, change);
       const selectors = new Map<number, string[]>();
       const admit = admitNamed(views.before, spec.readers, options.namedThrough);
       const drop = [...(options.dropSchemaKind ? [options.dropSchemaKind] : []), ...(options.dropSchemaKinds ?? [])];

@@ -7,7 +7,6 @@ import { replayInput } from '../resolution/input-reader';
 import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY, verifyOverlayReferences } from './attachment';
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
-import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
 import { leaveKeyedRoute, noteEditShapeExit, type KeyedRouteExit } from './edit-shape-exit';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
@@ -177,8 +176,7 @@ function writePublication(
     throw new SharedIndexError('incompatible', 'Base database does not match its manifest');
   }
   if (!receipt) {
-    db.prepare('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata WHERE key <> ?')
-      .run(GO_FUNC_FIELD_PROPOSALS_KEY);
+    db.exec('INSERT INTO main.project_metadata SELECT * FROM base.project_metadata');
   }
   const put = db.prepare('INSERT OR REPLACE INTO main.project_metadata VALUES (?,?,?)');
   const now = Date.now();
