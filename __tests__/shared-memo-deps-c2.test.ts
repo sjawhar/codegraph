@@ -73,6 +73,25 @@ const expoBindingAppended: MemoCase = {
   change: { 'src/GeoModule.ts': "import { requireNativeModule } from 'expo';\n\nexport default requireNativeModule('Geo');\n// rebound\n" },
 };
 
+// src/resolution/frameworks/post-extract-partitions.ts records a false `fileContains` as
+// 'file-content-hint', and dirtyPaths looks changed paths up only as 'path'. Elysia's mount pass
+// reads a mounted file from the mounting file's partition (elysia.ts walkIn): src/index.ts mounts
+// `users` from src/users.ts, which is no Elysia instance yet, so `fileContains(src/users.ts,
+// 'Elysia')` is false there. The change makes src/users.ts an instance with a route, so the prefix
+// of src/index.ts's mount must reach it: GET /api/users/:id, as a fresh index names it.
+const elysiaLateInstance: MemoCase = {
+  before: {
+    'package.json': '{"dependencies":{"elysia":"*"}}\n',
+    'src/handlers.ts': 'export function getUser() { return 1 }\n',
+    'src/index.ts': "import { Elysia } from 'elysia'\nimport { users } from './users'\nnew Elysia().group('/api', (app) => app.use(users))\n",
+    'src/users.ts': "import { getUser } from './handlers'\nexport const users = { getUser }\n",
+  },
+  change: {
+    'src/users.ts': "import { Elysia } from 'elysia'\nimport { getUser } from './handlers'\n" +
+      "export const users = new Elysia({ prefix: '/users' })\n  .get('/:id', getUser)\n",
+  },
+};
+
 describe.runIf(process.platform === 'linux')('PR c2 memo rows: every reader of a memoized read posts its reads', () => {
   test('index.ts razorUsingsCache: a later reader in the same file posts the _Imports.razor it took from the memo', async () => {
     const run = await runMemoCase(razorShared, { disabledPasses: ['mediatrEdges'] });
@@ -103,6 +122,12 @@ describe.runIf(process.platform === 'linux')('PR c2 memo rows: every reader of a
     expect(run.routes.length, `the change reaches a replay ${routes}`).toBeGreaterThan(0);
     for (const route of run.routes) expect(route, `sync replay routes ${routes}`).toEqual({ route: 'keyed', reason: undefined });
     expectSecondReaderPostings(run, expoBindingAppended, [], { resolverScopeProject: 'c2', memoHit: 'same-file-producer' });
+    expectKeyedTargetParity(run);
+  }, 120_000);
+
+  test('post-extract file-content-hint: a mounted file that becomes an Elysia instance takes the mount prefix', async () => {
+    const run = await runMemoCase(elysiaLateInstance);
+    expect(run.target.edges.filter(edge => edge.includes('GET /api/users/:id')), 'a fresh index names the mounted route').not.toEqual([]);
     expectKeyedTargetParity(run);
   }, 120_000);
 });
