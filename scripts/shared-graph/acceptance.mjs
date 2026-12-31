@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { defineCheck, expectCheckFailure } from './check-failure.mjs';
@@ -10,6 +11,7 @@ import { assertEffectiveStatusDifferences } from './status.mjs';
 const MiB = 1024 * 1024;
 const allocation = defineCheck('acceptance.allocation-budget', 'ALLOCATION_BUDGET');
 const parseTrace = defineCheck('acceptance.parse-trace', 'PARSED_FILES');
+const olderOverlay = defineCheck('acceptance.older-engine-overlay', 'ALLOCATION_BUDGET');
 
 export function allocationBudget(bytes, base, differences) {
   assert(Number.isSafeInteger(differences) && differences >= 0 && differences <= 100, 'UNKNOWN: c-r1 invalid difference population');
@@ -88,6 +90,7 @@ export function checkAllocationAndParsing(ctx, base, zero) {
   verifyAllocation(zeroStatus, 0, 'unchanged');
   if (fixture !== 'full') return;
 
+  ctx.stage?.('high-fan-in-census');
   const editable = editableFiles(manifest, checkout);
   const declared = new Set(manifest.files.map(({ path }) => path));
   assert(declared.has(scenario.highFanIn), `UNKNOWN: high-fan-in file ${scenario.highFanIn} is not indexed`);
@@ -115,6 +118,7 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     }]),
   ];
   for (const [label, mutate] of fixtures) {
+    ctx.stage?.(`fixture-${label}`);
     const candidate = arm(`accept-${label}`, base.store);
     const expected = mutate();
     const changed = init(candidate, label, label === 'thirty' && Boolean(measure));
@@ -144,6 +148,57 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     rmSync(status.indexPath, { recursive: true });
     setRevision(manifest.commit, { clean: true });
   }
+}
+
+const overlayName = engine => `overlay-${createHash('sha256').update(JSON.stringify(engine)).digest('hex')}.db`;
+
+// The CLI names a checkout overlay by the hash of the base engine. An overlay of
+// the previous overlay format is the same engine with the overlay version one lower.
+export function olderEngineOverlayName(engine, currentName) {
+  assert(engine !== null && typeof engine === 'object' && overlayName(engine) === currentName,
+    'UNKNOWN: c-r1 cannot derive the overlay name from the base engine');
+  assert(Number.isSafeInteger(engine.overlay) && engine.overlay > 1, 'UNKNOWN: c-r1 base engine has no older overlay format');
+  return overlayName({ ...engine, overlay: engine.overlay - 1 });
+}
+
+export function assertOlderOverlayRemoved(stateDir, names) {
+  const kept = names.filter(name => existsSync(join(stateDir, name)));
+  olderOverlay.assert(kept.length === 0, { path: join(stateDir, kept[0] ?? '') },
+    `c-r1: the first successful init kept the older engine overlay ${kept.join(', ')} in ${stateDir}`);
+}
+
+// c-r1: the first successful init deletes an overlay that an older engine left
+// in the checkout state directory. The older overlay is planted under the name
+// the previous overlay format would use, before that init starts.
+export function checkOlderEngineOverlay(ctx, base) {
+  const { arm, checkout, init, readShared } = ctx;
+  const donor = arm('older-engine-donor', base.store);
+  init(donor, 'older-engine-donor');
+  const donorDir = join(checkout, donor.env.CODEGRAPH_DIR);
+  const overlays = readdirSync(donorDir).filter(name => /^overlay-[0-9a-f]{64}\.db$/.test(name));
+  assert.equal(overlays.length, 1, `UNKNOWN: c-r1 donor init left ${overlays.length} overlay databases, not one`);
+  const [current] = overlays;
+  const older = olderEngineOverlayName(base.manifest.engine, current);
+  const target = arm('older-engine', base.store);
+  const stateDir = join(checkout, target.env.CODEGRAPH_DIR);
+  mkdirSync(stateDir);
+  copyFileSync(join(donorDir, current), join(stateDir, older), constants.COPYFILE_EXCL);
+  init(target, 'older-engine');
+  const status = readShared(target);
+  assert.equal(status.differences, 0, 'UNKNOWN: c-r1 older-engine arm is not at the base commit');
+  assert.equal(status.generation, base.manifest.generation, 'UNKNOWN: c-r1 older-engine arm did not select the base');
+  assert(existsSync(join(stateDir, current)), `UNKNOWN: c-r1 older-engine init did not write ${current}`);
+  const planted = join(donorDir, older);
+  copyFileSync(join(donorDir, current), planted, constants.COPYFILE_EXCL);
+  try {
+    expectCheckFailure(() => assertOlderOverlayRemoved(donorDir, [older]), 'ALLOCATION_BUDGET',
+      { check: 'acceptance.older-engine-overlay' });
+  } finally {
+    rmSync(planted);
+  }
+  assertOlderOverlayRemoved(stateDir, [older]);
+  console.log(`c-r1 older engine overlay: ${older} deleted by the first successful init; kept-overlay control rejected`);
+  return { current, older };
 }
 
 export function historicalControl(ctx, expectedTo) {

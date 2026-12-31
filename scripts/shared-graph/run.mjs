@@ -2,17 +2,20 @@ import assert from 'node:assert/strict';
 import { accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { ioMeasurement } from './cgroup.mjs';
-import { checkOrigins, checkPhysicalIds, checkRowControls, checkSealedReceiptControls, comparePhaseSnapshots,
-  comparePhysicalIds, compareRows, compareSealedReceipts } from './rows.mjs';
+import { checkChangedFileEdgeControl, checkOrigins, checkPhysicalIds, checkRowControls, checkSealedReceiptControls,
+  comparePhaseSnapshots, comparePhysicalIds, compareRows, compareSealedReceipts } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
 import { fileDifferences, freshFileDifferenceCensus, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
-import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
+import { checkAllocationAndParsing, checkInitWithSealedBase, checkOlderEngineOverlay, expectParses,
+  historicalControl } from './acceptance.mjs';
 import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs';
-import { checkCliControls, runPublicControls } from './controls.mjs';
+import { checkCliControls, checkSampleRoles, runPublicControls } from './controls.mjs';
+import { checkSealStage } from './seal.mjs';
+import { declaredStages, stageLedger } from './stages.mjs';
 import { assertEffectiveSharedStatus, assertSharedStatus, checkStatusControls } from './status.mjs';
 
 const require = createRequire(import.meta.url);
@@ -39,7 +42,22 @@ const stableStatus = status => Object.fromEntries(Object.entries(status).filter(
   'state', // Readiness of the shared checkout.
 ].includes(field)));
 
+// Per-check parts run one acceptance check alone. Each declares its stages, so
+// a failure reports every later stage as UNKNOWN instead of hiding it.
+const perCheckParts = ['c-r2', 'allocation', 'read-timing', 'seal'];
+
 export async function runHarness(deps) {
+  const ledger = {};
+  try {
+    await runPart(deps, ledger);
+  } catch (error) {
+    ledger.current?.fail(error);
+    throw error;
+  }
+  ledger.current?.complete();
+}
+
+async function runPart(deps, ledger) {
   const { run, isolatedEnv, configure, fixture, allocated, parsePaths, readStatus, selectedSamples,
     checkPointPlans, compareCli, timeReads, branch } = deps;
   const loadPerformanceSample = deps.loadPerformanceSample ?? loadEditSample;
@@ -49,7 +67,7 @@ export async function runHarness(deps) {
     quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, 'cgroup-parent': { type: 'string' }, help: { type: 'boolean' },
     scenario: { type: 'string' }, performance: { type: 'boolean' }, 'stock-cli': { type: 'string' }, 'legacy-cli': { type: 'string' },
     part: { type: 'string', default: 'all' }, 'sealed-store': { type: 'string' }, 'measure-first': { type: 'boolean' },
-    'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' },
+    'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' }, 'seal-output': { type: 'string' },
     'sync-generation': { type: 'string' }, 'require-reuse': { type: 'boolean' },
     'edit-sample': { type: 'string' }, 'edit-sample-history': { type: 'string' }, 'prepare-edit-sample': { type: 'string' },
     'edit-sample-history-sha': { type: 'string' },
@@ -62,6 +80,9 @@ export async function runHarness(deps) {
       + '  --part status\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH\n'
       + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph] [--legacy-cli PATH]\n'
+      + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH --part c-r2 [--legacy-cli PATH]\n'
+      + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --part allocation | --part read-timing\n'
+      + '  --fixture full --repo LOCAL_CLONE --from SHA --part seal [--seal-output NEW_DIR [--sealed-release-sha SHA256]]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
       + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned] [--edit-sample PRIVATE_JSON] [--old-edit-sample PRIVATE_JSON]\n'
@@ -105,28 +126,43 @@ export async function runHarness(deps) {
   assert(['sparse', 'full'].includes(options.fixture), '--fixture must be sparse or full');
   const full = options.fixture === 'full';
   assert(!full || !options.quick, '--quick cannot be combined with --fixture full');
-  assert(['all', 'graph', 'init', 'parity', 'physical-ids', 'status'].includes(options.part),
-    '--part must be all, graph, init, parity, physical-ids or status');
-  const physicalOnly = options.part === 'physical-ids';
+  const part = options.part === 'seal-input' ? 'seal' : options.part;
+  const perCheck = perCheckParts.includes(part);
+  assert(perCheck || ['all', 'graph', 'init', 'parity', 'physical-ids', 'status'].includes(part),
+    '--part must be all, graph, init, parity, physical-ids, status, c-r2, allocation, read-timing or seal (alias seal-input)');
+  assert(!perCheck || !options.performance && !options['c-r6'], `--part ${part} runs one check alone`);
+  const sealOnly = part === 'seal';
+  assert(!options['seal-output'] || sealOnly, '--seal-output requires --part seal');
+  if (sealOnly) {
+    assert(!options['sealed-store'] && !options['sealed-old-store'], '--part seal builds its own base');
+    assert(!options['sealed-release-sha'] || options['seal-output'], '--sealed-release-sha with --part seal requires --seal-output');
+  }
+  const physicalOnly = part === 'physical-ids';
   assert(!physicalOnly || !full && !options.performance && !options['c-r6'], '--part physical-ids uses the unchanged public fixture');
-  const statusOnly = options.part === 'status';
+  const statusOnly = part === 'status';
   assert(!statusOnly || !full && !options.performance && !options['c-r6'], '--part status uses the public fixture');
-  const initOnly = options.part === 'init';
-  const graph = full && !initOnly && !options.performance;
-  assert(full || (!options.performance && ['all', 'parity', 'physical-ids', 'status'].includes(options.part)),
+  const initOnly = part === 'init';
+  const fromOnly = initOnly || sealOnly;
+  const graph = full && !fromOnly && !options.performance;
+  // Only the graph comparison runs the stock diagnostic and the historical control.
+  const graphPart = ['all', 'graph', 'c-r2'].includes(part);
+  assert(full || (!options.performance && (perCheck || ['all', 'parity', 'physical-ids', 'status'].includes(part))),
     'split and performance modes require --fixture full');
-  assert(!options.performance || options.part === 'all', '--part and --performance are separate modes');
+  assert(!options.performance || part === 'all', '--part and --performance are separate modes');
   if (full) {
     if (graph) {
       assert(options.scenario, 'UNKNOWN: full acceptance requires --scenario');
-      assert(options['stock-cli'], 'UNKNOWN: full acceptance requires --stock-cli for the same-stat control');
+      if (graphPart) assert(options['stock-cli'], 'UNKNOWN: full acceptance requires --stock-cli for the same-stat control');
     }
     assert(options.repo && /^[0-9a-f]{40}$/.test(options.from ?? '') &&
-      (initOnly || (/^[0-9a-f]{40}$/.test(options.to ?? '') && options.from !== options.to)),
-    'UNKNOWN: full acceptance requires --repo LOCAL_CLONE --from FULL_SHA and (unless --part init) --to DISTINCT_FULL_SHA');
-    if (initOnly || (graph && options.part === 'all')) assert(options['cgroup-parent'], 'UNKNOWN: full c-r3 requires --cgroup-parent');
+      (fromOnly || (/^[0-9a-f]{40}$/.test(options.to ?? '') && options.from !== options.to)),
+    'UNKNOWN: full acceptance requires --repo LOCAL_CLONE --from FULL_SHA and (unless --part init or seal) --to DISTINCT_FULL_SHA');
+    if (initOnly || (graph && part === 'all')) assert(options['cgroup-parent'], 'UNKNOWN: full c-r3 requires --cgroup-parent');
     if (initOnly) assert(options['sealed-store'], 'UNKNOWN: init-only requires --sealed-store from the exact candidate build');
-    if (options['sealed-release-sha'] || options['sealed-store'] && !initOnly) {
+    if (sealOnly) {
+      assert(!options['sealed-release-sha'] || /^[0-9a-f]{64}$/.test(options['sealed-release-sha']),
+        'UNKNOWN: --sealed-release-sha must be the SHA-256 of the release archive');
+    } else if (options['sealed-release-sha'] || options['sealed-store'] && !initOnly) {
       assert(options['sealed-store'] && /^[0-9a-f]{64}$/.test(options['sealed-release-sha'] ?? ''),
         'UNKNOWN: full sealed store requires --sealed-release-sha and --sealed-store');
     }
@@ -134,6 +170,8 @@ export async function runHarness(deps) {
     assert(!options.repo && !options.from && !options.to && !options.scenario && !options['sealed-store'] && !options['sealed-release-sha'],
       'private fixture arguments require --fixture full');
   }
+  const sealOutput = options['seal-output'] && resolve(options['seal-output']);
+  if (sealOutput) assert(!existsSync(sealOutput), '--seal-output must name a directory that does not exist yet');
   const executable = (file) => {
     const path = realpathSync(file);
     accessSync(path, constants.X_OK);
@@ -154,13 +192,16 @@ export async function runHarness(deps) {
   const { checkout, repo, source, commit: from, git, blob } = fixture(scratch, options, env, normalizeOrigin);
   const to = options.to ?? from;
   if (full) {
-    assert(initOnly ? pinned[repo]?.[0] === from : JSON.stringify([from, to]) === JSON.stringify(pinned[repo]),
+    assert(fromOnly ? pinned[repo]?.[0] === from : JSON.stringify([from, to]) === JSON.stringify(pinned[repo]),
       'UNKNOWN: checkout is not one of the full pinned repository pairs');
-    if (!initOnly) assert.equal(git('rev-parse', '--verify', `${to}^{commit}`), to);
+    if (!fromOnly) assert.equal(git('rev-parse', '--verify', `${to}^{commit}`), to);
   }
   const scenario = graph ? fullScenario(json(options.scenario), git, from) : null;
-  const historical = graph && repo === 'github.com/theorem-labs/agent-infra';
+  const historical = graph && graphPart && repo === 'github.com/theorem-labs/agent-infra';
   if (historical) assert(options['legacy-cli'], 'UNKNOWN: c-r2 requires --legacy-cli for the historical Agent Infrastructure control');
+  const declared = declaredStages(part, { full, historical, pullRequests: scenario?.pullRequests });
+  if (declared) ledger.current = stageLedger(part, declared, { file: join(scratch, `${part}-stages.json`) });
+  const stage = name => ledger.current?.enter(name);
   const legacyCli = options['legacy-cli'] && executable(options['legacy-cli']);
   const stockCli = options['stock-cli'] && executable(options['stock-cli']);
   if (stockCli) assert(stockCli !== cli, 'stock and candidate CLI must be distinct');
@@ -205,8 +246,7 @@ export async function runHarness(deps) {
   const restored = options['sealed-store']
     ? loadSealedBase(options['sealed-store'], prepareOld ? performanceCommits.old : from) : null;
   const restoredOld = options['sealed-old-store'] ? loadSealedBase(options['sealed-old-store'], performanceCommits.old) : null;
-  const buildBase = (commit, label, { cold = false } = {}) => {
-    const store = join(scratch, `store-${label}`);
+  const buildBase = (commit, label, { cold = false, store = join(scratch, `store-${label}`), captureTrace = false } = {}) => {
     run('git', ['update-ref', `refs/remotes/origin/${branch}`, commit], { cwd: source, env });
     const trace = options['require-reuse'];
     const sealed = cold ? null : commit === from ? restored : commit === performanceCommits?.old ? restoredOld : null;
@@ -224,12 +264,21 @@ export async function runHarness(deps) {
       }
       console.log(`Restored base ${label}: ${commit}; generation=${loaded.manifest.generation}`);
     } else {
-      const buildEnv = trace ? { ...env, CODEGRAPH_TRACE_REFERENCE_WITNESS: '1' } : env;
+      // The stage records reach stderr only with the trace variable; a captured
+      // build keeps them for the seal check and copies them to the log after.
+      const buildEnv = trace || captureTrace ? { ...env, CODEGRAPH_TRACE_REFERENCE_WITNESS: '1' } : env;
       const build = run(cli, ['base', 'build', '--repo', repo],
-        { cwd: checkout, env: { ...buildEnv, CODEGRAPH_SHARED_DIR: store } }, { liveStderr: trace });
+        { cwd: checkout, env: { ...buildEnv, CODEGRAPH_SHARED_DIR: store } }, { liveStderr: trace && !captureTrace });
       console.log(`Base ${label}: ${commit}; ${build.seconds.toFixed(3)} s`);
       assert(!existsSync(decoy), 'base build used config store despite CODEGRAPH_SHARED_DIR');
       loaded = loadBase(store, commit);
+      if (captureTrace) {
+        writeFileSync(join(scratch, `${label}-base-build.stderr`), build.stderr);
+        for (const line of build.stderr.toString().split('\n')) {
+          if (/^\[base-build-(?:progress|memory)\] /.test(line)) console.log(line);
+        }
+        loaded = { ...loaded, buildStderr: build.stderr, buildSeconds: build.seconds };
+      }
     }
     if (trace) {
       const db = new DatabaseSync(loaded.database, { readOnly: true });
@@ -279,6 +328,7 @@ export async function runHarness(deps) {
   const ctx = {
     arm, checkout, scratch, source, from, to, repo, git, blob, env, scenario, init, allocated, measure, setRevision,
     buildBase, readShared, publishNewest, run, cli, dist, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
+    stage,
   };
   if (options.performance) {
     if (sampleOutput || !measureFirst) {
@@ -300,11 +350,34 @@ export async function runHarness(deps) {
       scenario: performanceCommits });
   }
   if (initOnly) return checkInitWithSealedBase(ctx, restored);
+  if (sealOnly) {
+    stage('base-build');
+    const base = buildBase(from, 'seal', { cold: true, store: sealOutput || undefined, captureTrace: true });
+    const sealed = checkSealStage({ stderr: base.buildStderr, database: base.database, scratch, stage });
+    if (sealOutput && options['sealed-release-sha']) {
+      writeFileSync(join(base.repoDir, 'sealed-receipt.json'), `${JSON.stringify({ releaseSha: options['sealed-release-sha'],
+        repo, commit: from, generation: base.manifest.generation })}\n`, { flag: 'wx' });
+      console.log(`Sealed store ${sealOutput}: generation=${base.manifest.generation}; receipt names the release archive`);
+    }
+    console.log(`seal: ${sealed.stage} ${sealed.wallMs.toFixed(1)} ms for ${Object.keys(sealed.tables).join(' and ')}; `
+      + `base build ${base.buildSeconds.toFixed(3)} s`);
+    return;
+  }
 
+  stage('base-build');
   const base = buildBase(from, physicalOnly ? 'physical-ids' : 'parity');
   if (physicalOnly) return checkUnchangedPhysicalIds(ctx, base);
   const zero = arm('unchanged', base.store);
-  if (!statusOnly) {
+  if (part === 'allocation') {
+    stage('unchanged');
+    checkAllocationAndParsing(ctx, base, zero);
+    stage('older-engine-overlay');
+    checkOlderEngineOverlay(ctx, base);
+    return;
+  }
+  const readTiming = part === 'read-timing';
+  if (!statusOnly && !readTiming) {
+    stage('receipt-oracle-build');
     const receiptOracle = buildBase(from, 'receipt-oracle', { cold: true });
     assert.notEqual(receiptOracle.manifest.generation, base.manifest.generation, 'receipt oracle reused the base under test');
     assert.notEqual(receiptOracle.database, base.database, 'receipt oracle reused the database under test');
@@ -312,27 +385,42 @@ export async function runHarness(deps) {
     try {
       const oracleReceipts = new DatabaseSync(receiptOracle.database, { readOnly: true });
       try {
+        stage('sealed-receipts');
         const receipts = compareSealedReceipts(oracleReceipts, baseReceipts, [receiptOracle.manifest, base.manifest],
           'independently built sealed bases');
         for (const [table, count] of Object.entries(receipts)) {
           assert(count > 0, `UNKNOWN: cold and selected sealed bases enumerated zero ${table} rows`);
         }
         console.log(`Sealed base receipt parity, rows in each base: ${JSON.stringify(receipts)}`);
+        stage('sealed-receipt-controls');
         const controls = checkSealedReceiptControls(oracleReceipts, base.database,
           [receiptOracle.manifest, base.manifest], scratch);
         console.log(`Sealed base receipt controls rejected: ${controls.join('; ')}`);
       } finally { oracleReceipts.close(); }
     } finally { baseReceipts.close(); }
-    checkAllocationAndParsing(ctx, base, zero);
-    if (historical) historicalControl(ctx, to);
+    if (part === 'c-r2') {
+      // c-r2 needs the unchanged arm for its mask control, not the c-r1 fixtures.
+      stage('unchanged-arm');
+      init(zero, 'unchanged');
+      const zeroStatus = readShared(zero);
+      assert.equal(zeroStatus.differences, 0, 'UNKNOWN: the unchanged arm differs from the base');
+      if (full) assert.equal(zeroStatus.generation, base.manifest.generation);
+    } else {
+      checkAllocationAndParsing(ctx, base, zero);
+    }
+    if (historical) {
+      stage('historical-control');
+      historicalControl(ctx, to);
+    }
   }
   setRevision(from);
+  stage('overlay');
   const sharedArm = arm('shared', base.store);
   init(sharedArm, 'shared-base');
   const sharedStatusExpected = { repo, store: base.store, generation: base.manifest.generation };
   const sharedBase = readStatus(cli, sharedArm, checkout, 'shared-base');
   assertSharedStatus(sharedBase.stdout, { ...sharedStatusExpected, differences: 0 });
-  const stockArm = graph && arm('stock-diagnostic');
+  const stockArm = graph && graphPart && arm('stock-diagnostic');
   if (stockArm) {
     assert.match(run(stockCli, ['--version'], stockArm).stdout.toString().trim(), /^(?:codegraph(?: version)?\s+)?v?1\.6\.7$/i,
       'the stock diagnostic requires upstream 1.6.7');
@@ -347,17 +435,20 @@ export async function runHarness(deps) {
     writeFileSync(join(checkout, 'codegraph.json'), '{"extensions":{".mjs":"typescript"}}\n');
   }
   const inputs = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
-  const arms = [arm('fresh-a'), arm('fresh-b'), sharedArm];
+  // c-r6 times fresh against shared; it needs no second fresh oracle.
+  const arms = readTiming ? [arm('fresh-a'), sharedArm] : [arm('fresh-a'), arm('fresh-b'), sharedArm];
   const snapshots = ['fresh', 'overlay'].map(label => join(scratch, `${label}-phases`));
-  const sharedSync = index(['sync'], sharedArm, 'shared', false, statusOnly ? undefined : snapshots[1]);
+  const sharedSync = index(['sync'], sharedArm, 'shared', false, statusOnly || readTiming ? undefined : snapshots[1]);
   if (stockArm) {
     const diagnostic = run(stockCli, ['sync'], stockArm);
     console.log(`Stock A→B sync: ${diagnostic.seconds.toFixed(3)} s`);
     writeFileSync(join(scratch, 'stock-diagnostic.stdout'), diagnostic.stdout);
     writeFileSync(join(scratch, 'stock-diagnostic.stderr'), diagnostic.stderr);
   }
+  stage('fresh-a');
   const freshA = init(arms[0], 'fresh-a', false, snapshots[0]);
   assert(freshA.paths.length, 'UNKNOWN: first fresh parser trace did not witness parsing');
+  stage('effective-status');
   const shared = readStatus(cli, sharedArm, checkout, 'shared');
   const freshRawPath = join(snapshots[0], '0-raw.db');
   const census = freshFileDifferenceCensus(ctx, base, freshRawPath, arms[0]);
@@ -382,11 +473,16 @@ export async function runHarness(deps) {
     console.log('Shared status matched the first emitted JSON sample');
     return;
   }
-  const freshB = init(arms[1], 'fresh-b');
-  assert(freshB.paths.length, 'UNKNOWN: second fresh parser trace did not witness parsing');
-  const [a, b] = arms.slice(0, 2).map((target, i) => readStatus(cli, target, checkout, ['fresh-a', 'fresh-b'][i]));
-  for (const { status } of [a, b]) assert.equal(status.mode, undefined, 'fresh oracle used shared mode');
-  for (const [other, label] of [[b, 'fresh oracles'], [shared, 'shared vs fresh']]) {
+  if (!readTiming) {
+    stage('fresh-b');
+    const freshB = init(arms[1], 'fresh-b');
+    assert(freshB.paths.length, 'UNKNOWN: second fresh parser trace did not witness parsing');
+  }
+  stage('oracle-status');
+  const a = readStatus(cli, arms[0], checkout, 'fresh-a');
+  const b = readTiming ? null : readStatus(cli, arms[1], checkout, 'fresh-b');
+  for (const { status } of [a, b].filter(Boolean)) assert.equal(status.mode, undefined, 'fresh oracle used shared mode');
+  for (const [other, label] of [[b, 'fresh oracles'], [shared, 'shared vs fresh']].filter(([other]) => other)) {
     assert.deepEqual(stableStatus(a.status), stableStatus(other.status), `${label}: status differs outside known exceptions`);
     assert(a.stderr.equals(other.stderr), `${label}: status stderr differs`);
   }
@@ -395,63 +491,111 @@ export async function runHarness(deps) {
   assert.equal(overlayNames.length, 1, 'shared checkout must have exactly one overlay database');
   assert(!existsSync(join(overlayDir, 'codegraph.db')), 'shared checkout left a standalone database');
   const expected = new DatabaseSync(join(a.status.indexPath, 'codegraph.db'), { readOnly: true });
-  const second = new DatabaseSync(join(b.status.indexPath, 'codegraph.db'));
+  const second = b && new DatabaseSync(join(b.status.indexPath, 'codegraph.db'));
   const attached = DatabaseConnection.openShared(join(overlayDir, overlayNames[0]), base.database);
   const sharedDb = attached.getDb();
   let readCases;
+  let timingFixture;
   try {
     const schema = (db, name) => db.prepare(`SELECT version, description FROM ${name}.schema_versions ORDER BY version`).all();
     assert.equal(sharedDb.prepare('PRAGMA base.journal_mode').get().journal_mode, 'delete', 'published base must use rollback journaling');
-    assert.deepEqual(schema(expected, 'main'), schema(second, 'main'), 'fresh oracle schema version mismatch');
+    if (second) assert.deepEqual(schema(expected, 'main'), schema(second, 'main'), 'fresh oracle schema version mismatch');
     assert.deepEqual(schema(expected, 'main'), schema(sharedDb, 'base'), 'base schema version mismatch');
     const differences = fileDifferences(base.manifest.files, expected);
     assert(differences.size, 'UNKNOWN: parity fixture has no indexed differences');
     writeFileSync(join(scratch, 'parity-differences.json'), JSON.stringify([...differences].sort()));
-    checkRowControls(expected, second);
-    const published = { published: true, requireSearchPopulation: full ? 'verify-empty' : true };
-    const freshCounts = compareRows(expected, second, 'main', 'fresh oracles', published);
-    console.log(`Fresh search rows by database: ${JSON.stringify(freshCounts.searchRowsByShard)}`);
-    if (stockArm) {
-      const stock = new DatabaseSync(join(checkout, stockArm.env.CODEGRAPH_DIR, 'codegraph.db'), { readOnly: true });
-      try {
-        for (const table of ['files', 'nodes', 'edges', 'unresolved_refs']) {
-          try {
-            console.log(`Stock A→B ${JSON.stringify(compareRows(expected, stock, 'main', 'stock diagnostic', { only: [table] }))}`);
-          } catch (error) {
-            console.log(error.message);
-          }
-        }
-      } finally { stock.close(); }
-    }
-    const counts = compareRows(expected, sharedDb, 'temp', 'shared vs fresh', published);
-    if (!full) {
-      for (const [shard, member] of [['base', 'fixture AND held AND member'], ['main', 'fixture AND new AND member']]) {
-        assert(sharedDb.prepare(`SELECT 1 FROM ${shard}.object_members_fts WHERE object_members_fts MATCH ?`).get(member),
-          `UNKNOWN: public fixture has no ${shard} object-member posting for ${member}`);
+    if (!readTiming) {
+      stage('row-controls');
+      checkRowControls(expected, second);
+      if (part === 'c-r2') {
+        stage('changed-file-edge-control');
+        const edge = checkChangedFileEdgeControl(expected, second, differences);
+        console.log(`c-r2 changed-file edge control: edge ${edge.id} from ${edge.path} removed and rejected`);
       }
+      stage('fresh-rows');
+      const published = { published: true, requireSearchPopulation: full ? 'verify-empty' : true };
+      const freshCounts = compareRows(expected, second, 'main', 'fresh oracles', published);
+      console.log(`Fresh search rows by database: ${JSON.stringify(freshCounts.searchRowsByShard)}`);
+      if (stockArm) {
+        const stock = new DatabaseSync(join(checkout, stockArm.env.CODEGRAPH_DIR, 'codegraph.db'), { readOnly: true });
+        try {
+          for (const table of ['files', 'nodes', 'edges', 'unresolved_refs']) {
+            try {
+              console.log(`Stock A→B ${JSON.stringify(compareRows(expected, stock, 'main', 'stock diagnostic', { only: [table] }))}`);
+            } catch (error) {
+              console.log(error.message);
+            }
+          }
+        } finally { stock.close(); }
+      }
+      stage('graph-rows');
+      const counts = compareRows(expected, sharedDb, 'temp', 'shared vs fresh', published);
+      if (!full) {
+        for (const [shard, member] of [['base', 'fixture AND held AND member'], ['main', 'fixture AND new AND member']]) {
+          assert(sharedDb.prepare(`SELECT 1 FROM ${shard}.object_members_fts WHERE object_members_fts MATCH ?`).get(member),
+            `UNKNOWN: public fixture has no ${shard} object-member posting for ${member}`);
+        }
+      }
+      for (const [field, table] of [['fileCount', 'files'], ['nodeCount', 'nodes'], ['edgeCount', 'edges']]) {
+        assert.equal(shared.status[field], counts[table], `status ${field} differs from compared rows`);
+      }
+      stage('origins');
+      checkOrigins(sharedDb, 'temp', 'shared graph');
+      stage('phases');
+      comparePhaseSnapshots(...snapshots, { requireSearchPopulation: published.requireSearchPopulation });
+      console.log(`Logical row parity: ${JSON.stringify(counts)}`);
     }
-    checkOrigins(sharedDb, 'temp', 'shared graph');
-    comparePhaseSnapshots(...snapshots, { requireSearchPopulation: published.requireSearchPopulation });
-    for (const [field, table] of [['fileCount', 'files'], ['nodeCount', 'nodes'], ['edgeCount', 'edges']]) {
-      assert.equal(shared.status[field], counts[table], `status ${field} differs from compared rows`);
-    }
-    console.log(`Logical row parity: ${JSON.stringify(counts)}`);
     const samples = selectedSamples(options, scenario, expected);
     const point = full ? scenario.samples.find(sample => sample.role === 'unchanged') : samples[0];
-    checkPointPlans(sharedDb, QueryBuilder, point, base.database);
-    checkCliControls(ctx, expected, second, arms, zero, differences, samples);
+    if (part !== 'c-r2') {
+      stage('point-plans');
+      checkPointPlans(sharedDb, QueryBuilder, point, base.database);
+    }
+    if (readTiming) {
+      if (full) {
+        stage('sample-roles');
+        checkSampleRoles(ctx, expected, differences);
+      }
+      timingFixture = { repo, from, to, generation: base.manifest.generation, baseSource: restored ? 'restored' : 'cold',
+        indexedDifferences: effective.size, parsedFresh: freshA.paths.length, point, samples };
+    } else {
+      stage('cli-controls');
+      checkCliControls(ctx, expected, second, arms, zero, differences, samples);
+    }
     const members = full ? [] : [
       { name: 'fixtureHeldMember', file: 'src/caller.ts', line: 6 },
       { name: 'fixtureNewMember', file: 'src/core.ts', line: 7 },
     ];
+    stage('cli-bytes');
     readCases = compareCli(cli, scratch, arms, samples, members);
   } finally {
     attached.close();
-    second.close();
+    second?.close();
     expected.close();
   }
-  await runPublicControls(ctx);
-  if (full || options['c-r6']) timeReads(cli, arms, readCases);
+  if (readTiming) {
+    stage('timing');
+    // Timed status reads must keep the fields the comparison above checked.
+    const normalizeStatus = (result, which) => {
+      const actual = JSON.parse(result.stdout.toString());
+      const previous = (which === 'fresh' ? a : shared).status;
+      for (const field of ['projectPath', 'indexPath', 'mode', 'repo', 'store', 'generation', 'state', 'differences']) {
+        assert.deepEqual(actual[field], previous[field], `c-r6 timed ${which} status ${field} changed`);
+      }
+      const stable = stableStatus(actual);
+      assert.deepEqual(stable, stableStatus(previous), `c-r6 timed ${which} status changed outside known exceptions`);
+      return Buffer.from(JSON.stringify(stable, (_key, value) => {
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+        return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+      }));
+    };
+    timeReads(cli, arms, readCases, { scratch, fixture: timingFixture, normalizeStatus });
+  } else {
+    stage('public-controls');
+    await runPublicControls(ctx);
+    if (part !== 'c-r2' && (full || options['c-r6'])) timeReads(cli, arms, readCases);
+  }
+  stage('inputs-unchanged');
   assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, 'indexing changed the checkout inputs');
 }
 

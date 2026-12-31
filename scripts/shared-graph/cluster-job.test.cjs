@@ -191,3 +191,118 @@ exit 73
     assert.equal(result.stdout, `${target === 'legion' ? log : ''}Harness exit: 73\n`);
   });
 }
+
+// Per-check Jobs (ruling 166; ruling 184 item 5): one Job per check, public
+// Legion only until the private route is live.
+const perCheckModes = ['c-r2', 'allocation', 'read-timing', 'seal', 'c-r3'];
+const publicInput = 'gs://theorem-build-io/in/infra/6812-t2b-abcdef01/';
+
+function harnessCommands(script) {
+  return script.split('\n').filter(line => line.includes('scripts/test-shared-graph.mjs'))
+    .map(line => line.slice(line.indexOf('scripts/test-shared-graph.mjs')));
+}
+
+for (const mode of perCheckModes) {
+  test(`${mode} runs its check alone in one Legion Job with a deadline on the Job and its pod`, () => {
+    const result = generate('legion', mode, [], null);
+    assert.equal(result.status, 0, result.stderr);
+    const job = JSON.parse(result.stdout);
+    const pod = job.spec.template.spec;
+    assert.equal(pod.serviceAccountName, template.spec.template.spec.serviceAccountName);
+    assert.equal(job.metadata.generateName, `infra-6812-t2b-legion-${mode}-`);
+    assert(Number.isSafeInteger(job.spec.activeDeadlineSeconds) && job.spec.activeDeadlineSeconds > 0);
+    assert.equal(pod.activeDeadlineSeconds, job.spec.activeDeadlineSeconds);
+    const script = pod.containers[0].args[0];
+    const commands = harnessCommands(script);
+    const parts = commands.map(command => /--part (\S+)/.exec(command)?.[1]);
+    assert.deepEqual(parts, mode === 'c-r3' ? ['seal', 'init'] : [mode]);
+    for (const command of commands) {
+      assert.match(command, /--fixture full --repo 'legion\.git' --from '629b2dfbb7c3309774e30eceecefb4d4df1e81eb'/);
+    }
+    const fromOnly = mode === 'seal' || mode === 'c-r3';
+    for (const command of commands) assert.equal(command.includes('--to '), !fromOnly, command);
+    assert.equal(commands.some(command => command.includes('--stock-cli')), mode === 'c-r2');
+    assert.equal(commands.every(command => command.includes('--scenario ./scenario.json')), !fromOnly);
+    if (mode === 'c-r3') {
+      assert.match(commands[0], /--seal-output \/scratch\/work\/sealed-store --sealed-release-sha a{64}/);
+      assert.match(commands[1], /--sealed-store \/scratch\/work\/sealed-store --sealed-release-sha a{64} --cgroup-parent "\$cgroup_parent"/);
+    }
+    const output = `gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-${mode}`;
+    assert.deepEqual(artifactUrls(pod), [
+      publicInput,
+      ...(fromOnly ? [] : [`${publicInput}legion.scenario.json`]),
+      `${output}/run.log`, `${output}/observations.tgz`,
+      ...(mode === 'c-r2' ? [`${output}/phase-snapshots.tgz`] : []),
+    ]);
+    const archives = /archives=\(([^)]*)\)/.exec(script)[1];
+    assert.equal(archives.includes('stock-1.6.7.tgz'), mode === 'c-r2');
+    assert(!archives.includes('stock-1.6.4.tgz'));
+  });
+
+  test(`${mode} refuses Agent Infrastructure until the private route is live`, () => {
+    const result = generate('agent-infra', mode, route, repository);
+    assert.equal(result.status, 1, 'a private per-check Job was emitted');
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /per-check modes run the public Legion target only/);
+  });
+}
+
+test('the per-check Jobs keep each check on its own measured deadline', () => {
+  const deadlines = Object.fromEntries(perCheckModes.map(mode => [mode,
+    JSON.parse(generate('legion', mode, [], null).stdout).spec.activeDeadlineSeconds]));
+  // c-r1 ran 15,647 s and c-r6 8,966 s at bae8a709; each deadline must exceed its measured run.
+  assert(deadlines.allocation > 15_647, JSON.stringify(deadlines));
+  assert(deadlines['read-timing'] > 8_966, JSON.stringify(deadlines));
+  for (const mode of ['graph', 'performance', 'measure-first']) {
+    assert.equal(JSON.parse(generate('legion', mode, [], null).stdout).spec.activeDeadlineSeconds, undefined,
+      `${mode} keeps the template's deadline`);
+  }
+});
+
+for (const mode of perCheckModes) {
+  test(`harness stream confinement for the ${mode} Job`, t => {
+    const work = mkdtempSync(join(tmpdir(), 'codegraph-percheck-streams-'));
+    t.after(() => rmSync(work, { recursive: true, force: true }));
+    mkdirSync(join(work, 'results'));
+    mkdirSync(join(work, 'codegraph-linux-x64'));
+    writeFileSync(join(work, 'codegraph-linux-x64', 'node'), `#!/bin/sh
+case "$*" in
+  *'--part seal'*) printf '%s\\n' 'seal stdout'; printf '%s\\n' 'seal stderr' >&2; exit "\${SEAL_EXIT:-0}" ;;
+esac
+printf '%s\\n' 'part stdout'
+printf '%s\\n' 'part stderr' >&2
+exit 73
+`, { mode: 0o700 });
+    const build = manifest('legion', mode, [], null).containers[0];
+    const script = build.args[0];
+    const harness = script.indexOf('\nstatus=0\n');
+    assert.notEqual(harness, -1, 'missing harness and receipt commands in generated job');
+    const command = script.slice(0, script.indexOf('\n') + 1)
+      + script.slice(harness + 1).replaceAll('/scratch/results', './results');
+    const prefix = `gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-${mode}/`;
+    const archives = `${prefix}observations.tgz\n${mode === 'c-r2' ? `${prefix}phase-snapshots.tgz\n` : ''}`;
+    const run = (env = {}) => {
+      for (const file of ['uploaded.log', 'log-object', 'archive-objects']) rmSync(join(work, file), { force: true });
+      const result = spawnSync(build.command[0], [...build.command.slice(1), command], {
+        cwd: work, env: { PATH: fakeBin, ...env }, encoding: 'utf8',
+      });
+      assert.ifError(result.error);
+      return result;
+    };
+    const seal = mode === 'seal';
+    const result = run();
+    const log = mode === 'c-r3' ? 'seal stdout\nseal stderr\npart stdout\npart stderr\n'
+      : seal ? 'seal stdout\nseal stderr\n' : 'part stdout\npart stderr\n';
+    assert.equal(result.status, seal ? 0 : 73, result.stderr);
+    assert.equal(readFileSync(join(work, 'uploaded.log'), 'utf8'), log);
+    assert.equal(readFileSync(join(work, 'log-object'), 'utf8'), `${prefix}run.log\n`);
+    assert.equal(readFileSync(join(work, 'archive-objects'), 'utf8'), archives);
+    assert.equal(result.stdout, `${log}Harness exit: ${seal ? 0 : 73}\n`);
+    if (mode === 'c-r3') {
+      // A failed seal leaves no verified store: init must not run on it.
+      const failed = run({ SEAL_EXIT: '5' });
+      assert.equal(failed.status, 5, failed.stderr);
+      assert.equal(readFileSync(join(work, 'uploaded.log'), 'utf8'), 'seal stdout\nseal stderr\n');
+    }
+  });
+}

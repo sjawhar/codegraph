@@ -8,8 +8,23 @@ const pins = {
   'agent-infra': ['3af40b0261f54a0ce197bf202792a33acae53064', 'ce31aaa01644e2c15b2efdc1be2bcc84689c35e3'],
   legion: ['629b2dfbb7c3309774e30eceecefb4d4df1e81eb', '854c264ee3aa8477c7c4077acd9e76796c06094d'],
 };
+// One Job per acceptance check (ruling 166; ruling 184 item 5). Each deadline is
+// above the longest run of that check measured at bae8a709, or above an estimate
+// where none was measured: c-r1 15,647 s; c-r6 8,966 s; seal about 5,600 s;
+// c-r3 a cold base (about 5,220 s) and the sealed init (2,964 s); c-r2 a restored
+// run of 9,845 s plus a second cold base build (estimate, not measured).
+const perCheckDeadlines = {
+  'c-r2': 21_600,
+  allocation: 21_600,
+  'read-timing': 14_400,
+  seal: 10_800,
+  'c-r3': 14_400,
+};
+const perCheck = Object.hasOwn(perCheckDeadlines, mode);
 assert(Object.hasOwn(pins, target));
-assert(['graph', 'performance', 'measure-first'].includes(mode));
+assert(['graph', 'performance', 'measure-first'].includes(mode) || perCheck);
+assert(!perCheck || target === 'legion',
+  'per-check modes run the public Legion target only until the Agent Infrastructure route is live for them');
 assert.match(head, /^[a-f0-9]{40}$/);
 assert.match(archiveSha256, /^[a-f0-9]{64}$/);
 assert.match(scratchGiB, /^[1-9][0-9]*$/, 'size the private volume for source objects, phase snapshots, oracle indexes and peak staging');
@@ -31,12 +46,40 @@ pod.metadata.labels['theorem.dev/kind'] = `codegraph-t2b-${mode}`;
 pod.metadata.annotations['size.theorem.dev/source'] = 'predecessor full-tree job; volume sized for retained phase snapshots';
 const title = `CodeGraph overlay ${target} ${mode}`;
 for (const annotations of [job.metadata.annotations, pod.metadata.annotations]) annotations['theorem.dev/omp-session-title'] = title;
+if (perCheck) {
+  job.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
+  pod.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
+}
 const [a, b] = pins[target];
 const legacy = target === 'agent-infra' && mode === 'graph';
 const privateSample = target === 'agent-infra' && mode === 'performance';
 const harnessOutput = target === 'agent-infra'
   ? '> /scratch/results/run.log 2>&1'
   : '2>&1 | tee /scratch/results/run.log';
+const scenario = mode === 'graph' || ['c-r2', 'allocation', 'read-timing'].includes(mode);
+const phaseSnapshots = mode === 'graph' || mode === 'c-r2';
+const stock = !perCheck || mode === 'c-r2';
+const harness = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results --fixture full --repo '${target}.git' --from '${a}'`;
+const pair = `${harness} --to '${b}'`;
+const sealedStore = '/scratch/work/sealed-store';
+// The c-r3 init measures one seal built in this Job from the verified archive.
+const perCheckCommand = {
+  'c-r2': `${pair} --part c-r2 --scenario ./scenario.json --stock-cli ./stock-1.6.7/bin/codegraph \\\n  ${harnessOutput} || status=$?`,
+  allocation: `${pair} --part allocation --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
+  'read-timing': `${pair} --part read-timing --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
+  seal: `${harness} --part seal \\\n  ${harnessOutput} || status=$?`,
+  'c-r3': `cgroup_parent=
+while IFS= read -r line; do case "$line" in 0::*) cgroup_parent="/sys/fs/cgroup\${line#0::}" ;; esac; done < /proc/self/cgroup
+{ ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
+  && ${harness} --part init --sealed-store ${sealedStore} --sealed-release-sha ${archiveSha256} --cgroup-parent "$cgroup_parent"; \\
+  } ${harnessOutput} || status=$?`,
+};
+const legacyCommand = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\
+  --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results \\
+  --fixture full --repo '${target}.git' --from '${a}' --to '${b}' \\
+  --stock-cli ./stock-1.6.7/bin/codegraph \\
+  ${mode === 'graph' ? `--part graph --scenario ./scenario.json${legacy ? ' --legacy-cli ./stock-1.6.4/bin/codegraph' : ''}` : `--performance${mode === 'measure-first' ? ' --measure-first' : ''}${privateSample ? ' --edit-sample ./agent-infra.edits-v1.json --old-edit-sample ./agent-infra.old-edits-v1.json' : ''}`} \\
+  ${harnessOutput} || status=$?`;
 const build = pod.spec.containers.find(({ name }) => name === 'build');
 assert.deepEqual(build.command, ['/bin/bash', '-c']);
 build.args = [`set -euo pipefail
@@ -45,26 +88,21 @@ cd /scratch/work
 export TMPDIR=/scratch/tmp HOME=/scratch/work
 for tool in git tar flock du sha256sum findmnt; do command -v "$tool"; done
 printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b}' '${mode}'
-archives=(codegraph-linux-x64.tar.gz harness.tgz '${target}.git.tgz' stock-1.6.7.tgz${legacy ? ' stock-1.6.4.tgz' : ''})
+archives=(codegraph-linux-x64.tar.gz harness.tgz '${target}.git.tgz'${stock ? ' stock-1.6.7.tgz' : ''}${legacy ? ' stock-1.6.4.tgz' : ''})
 for archive in "\${archives[@]}"; do gcloud storage cp '${input}/'"$archive" .; done
 printf '%s  %s\\n' '${archiveSha256}' codegraph-linux-x64.tar.gz | sha256sum -c -
 for archive in "\${archives[@]}"; do tar -xzf "$archive"; done
-${mode === 'graph' ? `gcloud storage cp '${input}/${target}.scenario.json' ./scenario.json` : ''}
+${scenario ? `gcloud storage cp '${input}/${target}.scenario.json' ./scenario.json` : ''}
 ${privateSample ? `umask 077
 gcloud storage cp '${input}/agent-infra.edits-v1.json' ./agent-infra.edits-v1.json
 gcloud storage cp '${input}/agent-infra.old-edits-v1.json' ./agent-infra.old-edits-v1.json` : ''}
 status=0
-./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\
-  --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results \\
-  --fixture full --repo '${target}.git' --from '${a}' --to '${b}' \\
-  --stock-cli ./stock-1.6.7/bin/codegraph \\
-  ${mode === 'graph' ? `--part graph --scenario ./scenario.json${legacy ? ' --legacy-cli ./stock-1.6.4/bin/codegraph' : ''}` : `--performance${mode === 'measure-first' ? ' --measure-first' : ''}${privateSample ? ' --edit-sample ./agent-infra.edits-v1.json --old-edit-sample ./agent-infra.old-edits-v1.json' : ''}`} \\
-  ${harnessOutput} || status=$?
+${perCheck ? perCheckCommand[mode] : legacyCommand}
 printf 'Harness exit: %s\\n' "$status"
 gcloud storage cp /scratch/results/run.log '${output}/run.log'
 find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' \\) -print0 \\
   | tar -czf - --null -T - | gcloud storage cp - '${output}/observations.tgz'
-${mode === 'graph' ? `find /scratch/results -type f -path '*-phases/*.db' -print0 \\
+${phaseSnapshots ? `find /scratch/results -type f -path '*-phases/*.db' -print0 \\
   | tar -cf - --null -T - | gzip -1 | gcloud storage cp - '${output}/phase-snapshots.tgz'` : ''}
 exit "$status"
 `];

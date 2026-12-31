@@ -595,11 +595,11 @@ function checkParkedReference(expected, control, rawPath) {
   }
 }
 
-function checkMutation(expected, db, table, mutation) {
+function checkMutation(expected, db, table, mutation, parameters = [], compare = compareRows) {
   db.exec('BEGIN');
   try {
-    assert.equal(db.prepare(mutation).run().changes, 1, `UNKNOWN: ${table} control did not affect exactly one row`);
-    const failure = expectCheckFailure(() => compareRows(expected, db, 'main', 'control', { only: [table] }),
+    assert.equal(db.prepare(mutation).run(...parameters).changes, 1, `UNKNOWN: ${table} control did not affect exactly one row`);
+    const failure = expectCheckFailure(() => compare(expected, db, 'main', 'control', { only: [table] }),
       'ROW_MISMATCH', { check: 'rows.payload' });
     assert.equal(failure.detail.table, table);
   } finally {
@@ -607,14 +607,28 @@ function checkMutation(expected, db, table, mutation) {
   }
 }
 
-export function checkRowControls(expected, control) {
+export function checkRowControls(expected, control, { compare = compareRows } = {}) {
   for (const [table, mutation] of [
     ['nodes', "UPDATE nodes SET signature = 'control payload' WHERE id = (SELECT min(id) FROM nodes)"],
     ['edges', 'DELETE FROM edges WHERE id = (SELECT min(id) FROM edges)'],
     ['unresolved_refs', "UPDATE unresolved_refs SET candidates = '[\"control\"]' WHERE id = (SELECT min(id) FROM unresolved_refs)"],
   ]) {
-    checkMutation(expected, control, table, mutation);
+    checkMutation(expected, control, table, mutation, [], compare);
   }
+}
+
+// c-r2 changed-file edge control: drop one outgoing edge of a modified file,
+// other than the edge checkRowControls drops, and require the row comparison
+// to reject the copy. The deletion is rolled back.
+export function checkChangedFileEdgeControl(expected, control, differences, { compare = compareRows } = {}) {
+  const modified = [...differences].filter(([, kind]) => kind === 'M').map(([path]) => path);
+  const edge = modified.length ? control.prepare(`SELECT e.id AS id, n.file_path AS path
+    FROM edges e JOIN nodes n ON n.id = e.source
+    WHERE n.file_path IN (SELECT value FROM json_each(?)) AND e.id <> (SELECT min(id) FROM edges)
+    ORDER BY e.id LIMIT 1`).get(JSON.stringify(modified)) : undefined;
+  assert(edge, 'UNKNOWN: no distinct outgoing edge from a modified file for the c-r2 control');
+  checkMutation(expected, control, 'edges', 'DELETE FROM edges WHERE id = ?', [edge.id], compare);
+  return { id: edge.id, path: edge.path };
 }
 
 // The scoped-sync matrix test reads the reopened reader's search postings and vocabulary through this check.

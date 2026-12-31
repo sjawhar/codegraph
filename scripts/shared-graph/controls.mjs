@@ -43,26 +43,30 @@ export function checkCliControls(ctx, oracle, second, arms, zero, differences, s
     second.exec(`INSERT INTO edges (${cols}) SELECT ${cols} FROM excluded_edges ORDER BY id DESC; DROP TABLE excluded_edges`);
   }
   compareStreams(correct, run(cli, args, arms[1]), 'c-r2 restored calls with reversed insertion order changed output');
-  if (ctx.fixture === 'full') {
-    for (const sample of ctx.scenario.samples) {
-      if (sample.role === 'changed') assert(differences.has(sample.file), `UNKNOWN: changed sample ${sample.file} is unchanged`);
-      if (sample.role === 'unchanged') assert(!differences.has(sample.file), `UNKNOWN: unchanged sample ${sample.file} differs`);
-      if (sample.role === 'caller') {
-        assert(oracle.prepare(`SELECT 1 FROM edges e JOIN nodes s ON e.source=s.id JOIN nodes t ON e.target=t.id
-          WHERE e.kind='calls' AND s.name=? AND s.file_path=? AND t.file_path<>s.file_path`).get(sample.symbol, sample.file),
-        `UNKNOWN: ${sample.symbol} is not a cross-file caller`);
-      }
-      if (sample.role === 'third-file') {
-        assert(oracle.prepare(`SELECT 1 FROM edges e JOIN nodes s ON e.source=s.id JOIN nodes t ON e.target=t.id
-          WHERE s.name=? AND s.file_path=? AND json_valid(e.metadata)
-            AND json_extract(e.metadata,'$.synthesizedBy') IS NOT NULL
-            AND json_extract(e.metadata,'$.registeredAt') LIKE ? || ':%'
-            AND s.file_path<>? AND t.file_path<>?`).get(sample.symbol, sample.file, sample.registration, sample.registration, sample.registration),
-        `UNKNOWN: ${sample.symbol} does not witness the named third-file registration`);
-      }
+  checkSampleRoles(ctx, oracle, differences);
+  console.log('c-r2 raw CLI controls: unmasked A and missing caller rejected; reordered calls preserved bytes');
+}
+
+// Each full-fixture sample must witness the role the scenario gives it.
+export function checkSampleRoles(ctx, oracle, differences) {
+  if (ctx.fixture !== 'full') return;
+  for (const sample of ctx.scenario.samples) {
+    if (sample.role === 'changed') assert(differences.has(sample.file), `UNKNOWN: changed sample ${sample.file} is unchanged`);
+    if (sample.role === 'unchanged') assert(!differences.has(sample.file), `UNKNOWN: unchanged sample ${sample.file} differs`);
+    if (sample.role === 'caller') {
+      assert(oracle.prepare(`SELECT 1 FROM edges e JOIN nodes s ON e.source=s.id JOIN nodes t ON e.target=t.id
+        WHERE e.kind='calls' AND s.name=? AND s.file_path=? AND t.file_path<>s.file_path`).get(sample.symbol, sample.file),
+      `UNKNOWN: ${sample.symbol} is not a cross-file caller`);
+    }
+    if (sample.role === 'third-file') {
+      assert(oracle.prepare(`SELECT 1 FROM edges e JOIN nodes s ON e.source=s.id JOIN nodes t ON e.target=t.id
+        WHERE s.name=? AND s.file_path=? AND json_valid(e.metadata)
+          AND json_extract(e.metadata,'$.synthesizedBy') IS NOT NULL
+          AND json_extract(e.metadata,'$.registeredAt') LIKE ? || ':%'
+          AND s.file_path<>? AND t.file_path<>?`).get(sample.symbol, sample.file, sample.registration, sample.registration, sample.registration),
+      `UNKNOWN: ${sample.symbol} does not witness the named third-file registration`);
     }
   }
-  console.log('c-r2 raw CLI controls: unmasked A and missing caller rejected; reordered calls preserved bytes');
 }
 
 function database(arm) {

@@ -218,8 +218,9 @@ node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" 
 kubectl -n builds create --dry-run=server -f "$job_file" -o jsonpath='{.spec.managedBy}'
 ```
 
-Use an identified `builds` manager context. Modes are `measure-first`, `graph`
-and `performance`. Size the volume for both worktrees, multiple full indexes,
+Use an identified `builds` manager context. Combined modes are `measure-first`,
+`graph` and `performance`; the per-check modes are in "Per-check Jobs" below.
+Size the volume for both worktrees, multiple full indexes,
 phase snapshots and temporary write-ahead logs; the predecessor's capacity for
 one pinned revision is not a sizing result for this job. Submit only if the
 server dry run returns `kueue.x-k8s.io/multikueue` and the selected build class
@@ -228,6 +229,73 @@ can finish the mode within its admitted deadline. `kubectl -n builds create
 writes the log, observations and any phase databases to the selected output
 prefix. Read Agent Infrastructure results from an acceptance Job using
 `codegraph-bases-acceptance` and each exact object key.
+
+## Per-check parts
+
+Each part runs one acceptance check alone, at any head, with no file-hash pins.
+Rulings 166 and 184 item 5 require them. `--part graph` and `--part all` keep
+the combined run. All four parts also accept `--fixture sparse` for a public
+smoke run. They refuse `--performance` and `--c-r6`.
+
+```sh
+common=(--cli "$bundle/bin/codegraph" --scratch "$scratch" --fixture full --repo "$clone" --from "$from")
+"$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --to "$to" --part c-r2 \
+  --scenario "$scenario" --stock-cli "$stock/bin/codegraph" [--legacy-cli "$legacy/bin/codegraph"]
+"$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --to "$to" --part allocation --scenario "$scenario"
+"$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --to "$to" --part read-timing --scenario "$scenario"
+"$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --part seal [--seal-output NEW_DIR --sealed-release-sha "$sha256"]
+```
+
+| Part | Check | Stages, in order | Controls that must fire |
+| --- | --- | --- | --- |
+| `c-r2` | Named full R2 path | `base-build`, `receipt-oracle-build`, `sealed-receipts`, `sealed-receipt-controls`, `unchanged-arm`, `historical-control` (Agent Infrastructure only), `overlay`, `fresh-a`, `effective-status`, `fresh-b`, `oracle-status`, `row-controls`, `changed-file-edge-control`, `fresh-rows`, `graph-rows`, `origins`, `phases`, `cli-controls`, `cli-bytes`, `public-controls`, `inputs-unchanged` | `checkSealedReceiptControls` on two independently built bases; `checkRowControls` (one changed node, one deleted edge, one changed reference); one deleted outgoing edge of a modified file; the phase-snapshot reference control; the mask, removed-caller and reordered-insert CLI controls; the CLI byte, stderr and exit comparator controls |
+| `allocation` | c-r1 | `base-build`, `unchanged`, `high-fan-in-census`, `fixture-thirty`, `fixture-hundred`, `fixture-high-fan-in`, `fixture-pr-N` for each scenario pull request, `older-engine-overlay` | A standalone index fails the 0-difference budget; base-size bytes fail the 100-difference budget; a full parse and a parse-all-on-delta fail the parse trace; a kept older-engine overlay fails `acceptance.older-engine-overlay` |
+| `read-timing` | c-r6 | `base-build`, `overlay`, `fresh-a`, `effective-status`, `oracle-status`, `point-plans`, `sample-roles`, `cli-bytes`, `timing`, `inputs-unchanged` | Forced base scan and forced alias scan plans fail; a delay of one and of two fresh times on the shared read fails the 1.5 ratio; the timer must see each injected delay |
+| `seal` (alias `seal-input`) | Ruling 184 item 5 seal time | `base-build`, `seal-stage-record`, `summary-tables` | The parser refuses the stream with the seal records removed, with the done record removed, and with the done record repeated |
+
+The sparse fixture runs no `fixture-*` or `sample-roles` stage. c-r1 plants an
+overlay named for the base engine with `overlay` one lower, then requires the
+first successful init in that state directory to delete it. c-r6 scores each
+case as median shared time over median fresh time from five pairs, and each
+action by the nearest-rank p95 of its case ratios. It writes
+`r6-timing.trials.jsonl` and `r6-timing.result.json`. The seal part builds the
+base with `CODEGRAPH_TRACE_REFERENCE_WITNESS=1` and reads the `wallMs` of the
+`[base-build-progress]` `read-statistics-seal` stage. That stage writes
+`shared_file_edge_totals` and `shared_node_fts_tokens`; both must be present
+and nonempty. It writes `seal-stage.json`. With `--seal-output` and
+`--sealed-release-sha`, the part also leaves a sealed store for `--part init`.
+
+Each part writes `PART-stages.json` in its scratch directory and logs one line
+for each stage. A stage is `PASS` only after it ran. The failing stage is
+`FAIL` with the check code and name for a check failure, `UNKNOWN` for an
+unmeasured result, and `ERROR` for any other harness error. Every stage after
+it is `UNKNOWN (not run: STAGE did not pass)`. If the part returns with a
+declared stage unrun, it fails with `UNKNOWN: PART stages did not run`.
+`UNKNOWN` never means pass. It means that the harness could not measure the
+check, for example a missing seal record or a sample with no changed-file edge.
+Exit 1 is a check failure; exit 2 is `UNKNOWN` or a harness error.
+
+### Per-check Jobs
+
+`cluster-job.cjs` has one mode per check: `c-r2`, `allocation`, `read-timing`,
+`seal` and `c-r3`. These modes run the public Legion target only. They refuse
+`agent-infra` and emit no Job. Stage the inputs as for `graph`. `c-r2` also
+needs `stock-1.6.7.tgz`. `c-r2`, `allocation` and `read-timing` need
+`legion.scenario.json`.
+
+```sh
+node "$predecessor_job_generator" legion "$session" parity "$head" "$sha256" \
+  | node scripts/shared-graph/cluster-job.cjs legion "$mode" "$head" "$sha256" "$scratch_gib" > "$job_file"
+```
+
+Each Job and its pod carry an `activeDeadlineSeconds` above the measured run of
+that check: 21,600 s for `c-r2` and `allocation`, 14,400 s for `read-timing`
+and `c-r3`, and 10,800 s for `seal`. The `c-r2` deadline is an estimate. The
+`c-r3` Job runs `--part seal --seal-output` and then, only if that passes,
+`--part init` on that store. It passes the release archive SHA-256 the Job
+verified and the pod's own cgroup v2 directory as `--cgroup-parent`. `--part
+init` needs that directory to delegate the `io` controller. Where it does not,
+c-r3 is `UNKNOWN`.
 
 ## Class checks (t7b root fixes)
 

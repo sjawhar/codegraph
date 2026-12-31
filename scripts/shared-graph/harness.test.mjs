@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import * as acceptanceChecks from './acceptance.mjs';
+import { CheckFailure, expectCheckFailure } from './check-failure.mjs';
 import { fullScenario } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
-import { checkOrigins } from './rows.mjs';
+import * as rowChecks from './rows.mjs';
+import * as harnessChecks from '../test-shared-graph.mjs';
+
+const { checkOrigins } = rowChecks;
 
 test('its origin oracle detects an absent base parent without correlated scans', () => {
   const db = new DatabaseSync(':memory:');
@@ -195,4 +201,317 @@ test('refuses an old sealed generation without a verified newest generation to c
   assert.ifError(run.error);
   assert.equal(run.status, 2, run.stderr);
   assert.match(run.stderr, /UNKNOWN: old sealed generation requires a verified newest generation/);
+});
+
+// Per-check parts (ruling 166; ruling 184 item 5). Each part runs one check
+// alone, and its stage ledger reports every control that did not run.
+
+const scratchDir = (t, prefix) => {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+function harnessRefusal(args) {
+  const run = spawnSync(process.execPath, [harness, '--cli', '/not-opened', ...args], { encoding: 'utf8' });
+  assert.ifError(run.error);
+  assert.equal(run.status, 2, run.stderr);
+  return run.stderr;
+}
+
+test('a failed stage reports each later control as UNKNOWN and names the failure', async t => {
+  const { stageLedger } = await import('./stages.mjs');
+  const lines = [];
+  const file = join(scratchDir(t, 'stage-ledger-'), 'c-r2-stages.json');
+  const ledger = stageLedger('c-r2', ['receipts', 'graph-rows', 'cli-bytes', 'public-controls'], { log: line => lines.push(line), file });
+  ledger.enter('receipts');
+  ledger.enter('graph-rows');
+  const failure = new CheckFailure('ROW_MISMATCH', { table: 'unresolved_refs' }, 'row order', { check: 'rows.unresolved-order' });
+  const stages = ledger.fail(failure);
+  assert.deepEqual(stages.map(({ name, status }) => [name, status]),
+    [['receipts', 'PASS'], ['graph-rows', 'FAIL'], ['cli-bytes', 'UNKNOWN'], ['public-controls', 'UNKNOWN']]);
+  assert.equal(stages[1].code, 'ROW_MISMATCH');
+  assert.equal(stages[1].check, 'rows.unresolved-order');
+  assert.match(stages[2].reason, /not run: graph-rows did not pass/);
+  assert(lines.some(line => /^c-r2 stage public-controls: UNKNOWN \(not run: graph-rows did not pass\)$/.test(line)), lines.join('\n'));
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).stages, stages);
+});
+
+test('a stage ledger never reports a pass for a declared stage that did not run', async () => {
+  const { stageLedger } = await import('./stages.mjs');
+  const lines = [];
+  const skipped = stageLedger('c-r1', ['unchanged', 'fixture-thirty', 'older-engine-overlay'], { log: line => lines.push(line) });
+  skipped.enter('unchanged');
+  skipped.enter('older-engine-overlay');
+  assert.throws(() => skipped.complete(), /UNKNOWN: c-r1 stages did not run: fixture-thirty/);
+  assert(lines.includes('c-r1 stage fixture-thirty: UNKNOWN (not run)'), lines.join('\n'));
+  const typo = stageLedger('c-r1', ['unchanged'], { log() {} });
+  assert.throws(() => typo.enter('unchanged-typo'), /undeclared stage unchanged-typo/);
+  const clean = stageLedger('c-r1', ['unchanged', 'older-engine-overlay'], { log() {} });
+  clean.enter('unchanged');
+  clean.enter('older-engine-overlay');
+  assert.deepEqual(clean.complete().map(({ status }) => status), ['PASS', 'PASS']);
+});
+
+test('a stage ledger separates UNKNOWN and harness errors from check failures', async () => {
+  const { stageLedger } = await import('./stages.mjs');
+  const setup = stageLedger('seal', ['base-build', 'seal-stage-record'], { log() {} }).fail(new Error('ENOENT: no cli'));
+  assert.deepEqual(setup.map(({ status, reason }) => [status, reason]),
+    [['UNKNOWN', 'not run: setup did not pass'], ['UNKNOWN', 'not run: setup did not pass']]);
+  const ledger = stageLedger('seal', ['base-build', 'seal-stage-record'], { log() {} });
+  ledger.enter('base-build');
+  ledger.enter('seal-stage-record');
+  const stages = ledger.fail(new Error('UNKNOWN: no read-statistics-seal record'));
+  assert.deepEqual(stages.map(({ status }) => status), ['PASS', 'UNKNOWN']);
+  const errored = stageLedger('seal', ['base-build', 'seal-stage-record'], { log() {} });
+  errored.enter('base-build');
+  assert.deepEqual(errored.fail(new Error('codegraph exited 1')).map(({ status }) => status), ['ERROR', 'UNKNOWN']);
+});
+
+test('the declared stages follow the repository and the scenario, not a fixed list', async () => {
+  const { declaredStages } = await import('./stages.mjs');
+  assert(declaredStages('c-r2', { full: true, historical: true }).includes('historical-control'));
+  assert(!declaredStages('c-r2', { full: true, historical: false }).includes('historical-control'));
+  const pullRequests = [{ number: 41 }, { number: 7 }];
+  const full = declaredStages('allocation', { full: true, pullRequests });
+  assert.deepEqual(full.filter(name => name.startsWith('fixture-pr-')), ['fixture-pr-41', 'fixture-pr-7']);
+  assert.deepEqual(declaredStages('allocation', { full: false }).filter(name => name.startsWith('fixture-')), []);
+  assert.equal(declaredStages('graph', { full: true }), null);
+});
+
+test('per-check parts are accepted and keep the full acceptance prerequisites', () => {
+  assert.match(harnessRefusal(['--fixture', 'full', '--part', 'c-r2']), /UNKNOWN: full acceptance requires --scenario/);
+  assert.match(harnessRefusal(['--fixture', 'full', '--part', 'c-r2', '--scenario', '/not-opened']),
+    /UNKNOWN: full acceptance requires --stock-cli/);
+  for (const part of ['allocation', 'read-timing']) {
+    assert.match(harnessRefusal(['--fixture', 'full', '--part', part]), /UNKNOWN: full acceptance requires --scenario/);
+    // These parts run no stock diagnostic: the next prerequisite is the pinned pair.
+    assert.match(harnessRefusal(['--fixture', 'full', '--part', part, '--scenario', '/not-opened']),
+      /UNKNOWN: full acceptance requires --repo/);
+  }
+  for (const part of ['c-r2', 'allocation', 'read-timing', 'seal']) {
+    assert.match(harnessRefusal(['--fixture', 'full', '--part', part, '--performance', '--stock-cli', '/x']),
+      new RegExp(`--part ${part} runs one check alone`));
+  }
+});
+
+test('the seal part needs only the base commit and refuses stores it would not build', () => {
+  for (const part of ['seal', 'seal-input']) {
+    const opened = harnessRefusal(['--fixture', 'full', '--part', part, '--repo', '/not-opened-repo', '--from', '1'.repeat(40)]);
+    assert.doesNotMatch(opened, /UNKNOWN: full acceptance requires|--part must be/);
+    assert.match(opened, /ENOENT.*not-opened/);
+  }
+  const base = ['--fixture', 'full', '--repo', '/not-opened-repo', '--from', '1'.repeat(40)];
+  assert.match(harnessRefusal([...base, '--part', 'seal', '--sealed-store', '/x']), /--part seal builds its own base/);
+  assert.match(harnessRefusal([...base, '--part', 'seal', '--sealed-release-sha', '3'.repeat(64)]),
+    /--sealed-release-sha with --part seal requires --seal-output/);
+  assert.match(harnessRefusal([...base, '--part', 'init', '--seal-output', '/x']), /--seal-output requires --part seal/);
+});
+
+function edgePair(t) {
+  const open = () => {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    db.exec(`CREATE TABLE nodes (id TEXT PRIMARY KEY, name TEXT, file_path TEXT, signature TEXT, decorators TEXT, type_parameters TEXT);
+      CREATE TABLE edges (id INTEGER PRIMARY KEY, source TEXT, target TEXT, kind TEXT, metadata TEXT, line INTEGER, col INTEGER);
+      CREATE TABLE unresolved_refs (id INTEGER PRIMARY KEY, file_path TEXT, reference_name TEXT, candidates TEXT);
+      INSERT INTO nodes (id, name, file_path) VALUES ('a', 'a', 'unchanged.ts'), ('b', 'b', 'changed.ts'), ('c', 'c', 'changed.ts');
+      INSERT INTO edges VALUES (1, 'a', 'b', 'calls', NULL, 1, 1), (2, 'b', 'c', 'calls', NULL, 2, 1), (3, 'c', 'a', 'calls', NULL, 3, 1);
+      INSERT INTO unresolved_refs VALUES (1, 'changed.ts', 'missing', '["x"]');`);
+    return db;
+  };
+  return [open(), open()];
+}
+
+const blindComparison = () => ({ nodes: 3, edges: 3, unresolved_refs: 1 });
+
+test('c-r2 drops one edge of a changed file and the row comparison rejects it', t => {
+  const [expected, second] = edgePair(t);
+  const differences = new Map([['changed.ts', 'M'], ['added.ts', 'A']]);
+  const witness = rowChecks.checkChangedFileEdgeControl(expected, second, differences);
+  // The edge comes from a modified file and is not the edge checkRowControls deletes.
+  assert.deepEqual({ ...witness }, { id: 2, path: 'changed.ts' });
+  assert.deepEqual(rowChecks.compareRows(expected, second, 'main', 'restored', { only: ['edges'] }), { edges: 3 });
+  assert.throws(() => rowChecks.checkChangedFileEdgeControl(expected, second, differences, { compare: blindComparison }),
+    /Expected CheckFailure ROW_MISMATCH from rows\.payload; nothing was thrown/);
+  assert.throws(() => rowChecks.checkChangedFileEdgeControl(expected, second, new Map([['added.ts', 'A']])),
+    /UNKNOWN: no distinct outgoing edge from a modified file/);
+});
+
+test('the row negative controls fire on a real comparison and refuse a blind one', t => {
+  const [expected, second] = edgePair(t);
+  rowChecks.checkRowControls(expected, second);
+  assert.deepEqual(rowChecks.compareRows(expected, second, 'main', 'restored', { only: ['nodes', 'edges', 'unresolved_refs'] }),
+    { nodes: 3, edges: 3, unresolved_refs: 1 });
+  assert.throws(() => rowChecks.checkRowControls(expected, second, { compare: blindComparison }),
+    /Expected CheckFailure ROW_MISMATCH from rows\.payload; nothing was thrown/);
+});
+
+const engine = { schema: 9, search: 1, resolutionInputs: 6, overlay: 3, baseFormat: 2, ambiguousNameCeiling: 50,
+  parseTimeoutMs: 30000, valueReferences: true };
+const overlayFor = value => `overlay-${createHash('sha256').update(JSON.stringify(value)).digest('hex')}.db`;
+
+test('c-r1 names an overlay of the previous overlay format from the base engine', () => {
+  const current = overlayFor(engine);
+  assert.equal(acceptanceChecks.olderEngineOverlayName(engine, current), overlayFor({ ...engine, overlay: 2 }));
+  assert.throws(() => acceptanceChecks.olderEngineOverlayName({ ...engine, search: 2 }, current),
+    /UNKNOWN: c-r1 cannot derive the overlay name from the base engine/);
+  assert.throws(() => acceptanceChecks.olderEngineOverlayName({ ...engine, overlay: 1 }, overlayFor({ ...engine, overlay: 1 })),
+    /UNKNOWN: c-r1 base engine has no older overlay format/);
+});
+
+function overlayContext(t, deletesOlder) {
+  const checkout = scratchDir(t, 'older-overlay-');
+  const current = overlayFor(engine);
+  const inits = [];
+  const ctx = {
+    checkout,
+    arm: label => ({ cwd: checkout, env: { CODEGRAPH_DIR: `.codegraph-${label}` } }),
+    init(target, label) {
+      const dir = join(checkout, target.env.CODEGRAPH_DIR);
+      inits.push([label, existsSync(dir) ? readdirSync(dir).sort() : []]);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, current), 'current overlay');
+      if (deletesOlder) {
+        for (const name of readdirSync(dir)) if (/^overlay-/.test(name) && name !== current) rmSync(join(dir, name));
+      }
+      return { paths: [] };
+    },
+    readShared: target => ({ differences: 0, generation: 'g', indexPath: join(checkout, target.env.CODEGRAPH_DIR) }),
+  };
+  return { ctx, base: { manifest: { engine, generation: 'g' } }, inits, current };
+}
+
+test('c-r1 requires the first successful init to delete an older engine overlay', t => {
+  const { ctx, base, inits, current } = overlayContext(t, true);
+  const older = overlayFor({ ...engine, overlay: 2 });
+  assert.deepEqual(acceptanceChecks.checkOlderEngineOverlay(ctx, base), { current, older });
+  // The planted overlay was present when the measured init started.
+  assert.deepEqual(inits.find(([label]) => label === 'older-engine'), ['older-engine', [older]]);
+  assert.deepEqual(readdirSync(join(ctx.checkout, '.codegraph-older-engine')), [current]);
+  assert.deepEqual(readdirSync(join(ctx.checkout, '.codegraph-older-engine-donor')), [current]);
+});
+
+test('c-r1 rejects a CLI that keeps the older engine overlay', t => {
+  const { ctx, base } = overlayContext(t, false);
+  expectCheckFailure(() => acceptanceChecks.checkOlderEngineOverlay(ctx, base), 'ALLOCATION_BUDGET',
+    { check: 'acceptance.older-engine-overlay' });
+  const dir = scratchDir(t, 'older-overlay-check-');
+  writeFileSync(join(dir, 'overlay-kept.db'), '');
+  expectCheckFailure(() => acceptanceChecks.assertOlderOverlayRemoved(dir, ['overlay-kept.db']), 'ALLOCATION_BUDGET',
+    { check: 'acceptance.older-engine-overlay' });
+  rmSync(join(dir, 'overlay-kept.db'));
+  acceptanceChecks.assertOlderOverlayRemoved(dir, ['overlay-kept.db']);
+});
+
+const progress = entry => `[base-build-progress] ${JSON.stringify(entry)}\n`;
+const sealStart = progress({ stage: 'read-statistics-seal', event: 'start' });
+const sealDone = progress({ stage: 'read-statistics-seal', event: 'done', wallMs: 16899.5, databasePageBytesAdded: 31195136 });
+const sealStderr = progress({ stage: 'producer-seal', event: 'start' }) + progress({ stage: 'producer-seal', event: 'done', wallMs: 4 })
+  + sealStart + 'unrelated diagnostic\n' + sealDone + '[base-build-memory] {"samples":3,"peakSampledHeapBytes":1}\n';
+
+test('the seal time comes from one matched read-statistics-seal stage record', async () => {
+  const { readStatisticsSeal } = await import('./seal.mjs');
+  assert.deepEqual(readStatisticsSeal(sealStderr), { wallMs: 16899.5, databasePageBytesAdded: 31195136 });
+  for (const [label, stderr] of [
+    ['missing', sealStderr.replace(sealStart, '').replace(sealDone, '')],
+    ['no done record', sealStderr.replace(sealDone, '')],
+    ['no start record', sealStderr.replace(sealStart, '')],
+    ['two done records', sealStderr + sealDone],
+    ['done before start', sealStderr.replace(sealStart, '').replace(sealDone, sealDone + sealStart)],
+    ['malformed record', sealStderr.replace(sealDone, '[base-build-progress] {"stage":"read-statistics-seal",\n')],
+    ['no wall time', sealStderr.replace(sealDone, progress({ stage: 'read-statistics-seal', event: 'done' }))],
+    ['no page bytes', sealStderr.replace(sealDone, progress({ stage: 'read-statistics-seal', event: 'done', wallMs: 3 }))],
+  ]) {
+    assert.throws(() => readStatisticsSeal(stderr), /^Error: UNKNOWN: .*read-statistics-seal/, label);
+  }
+});
+
+function sealedDatabase(t, tables) {
+  const path = join(scratchDir(t, 'seal-db-'), 'codegraph.db');
+  const db = new DatabaseSync(path);
+  db.exec("CREATE TABLE nodes (id TEXT PRIMARY KEY); INSERT INTO nodes VALUES ('a'), ('b');");
+  if (tables.includes('shared_file_edge_totals')) {
+    db.exec(`CREATE TABLE shared_file_edge_totals (file_path TEXT PRIMARY KEY, edge_count INTEGER) WITHOUT ROWID;
+      INSERT INTO shared_file_edge_totals VALUES ('a.ts', 2);`);
+  }
+  if (tables.includes('shared_node_fts_tokens')) {
+    db.exec(`CREATE TABLE shared_node_fts_tokens (node_id TEXT PRIMARY KEY, tokens INTEGER) WITHOUT ROWID;
+      INSERT INTO shared_node_fts_tokens VALUES ('a', 1), ('b', 4);`);
+  }
+  db.close();
+  return path;
+}
+
+test('the seal part reports the stage time, its controls and both summary tables', async t => {
+  const { checkSealStage } = await import('./seal.mjs');
+  const scratch = scratchDir(t, 'seal-part-');
+  const database = sealedDatabase(t, ['shared_file_edge_totals', 'shared_node_fts_tokens']);
+  const result = checkSealStage({ stderr: sealStderr, database, scratch, log() {} });
+  assert.equal(result.wallMs, 16899.5);
+  assert.deepEqual(result.tables, { shared_file_edge_totals: 1, shared_node_fts_tokens: 2 });
+  assert.equal(result.controls.length, 3);
+  assert.equal(JSON.parse(readFileSync(join(scratch, 'seal-stage.json'), 'utf8')).wallMs, 16899.5);
+  assert.throws(() => checkSealStage({ stderr: sealStderr, database: sealedDatabase(t, ['shared_file_edge_totals']),
+    scratch: scratchDir(t, 'seal-part-'), log() {} }), /UNKNOWN: the sealed base has no shared_node_fts_tokens/);
+  // A parser that accepts any stream cannot measure: its own controls must refuse it.
+  assert.throws(() => checkSealStage({ stderr: sealStderr, database, scratch: scratchDir(t, 'seal-part-'), log() {},
+    parse: () => ({ wallMs: 1, databasePageBytesAdded: 0 }) }), /UNKNOWN: seal control .* was accepted/);
+});
+
+test('c-r6 divides median shared by median fresh per case and takes the nearest-rank p95 per action', async () => {
+  const { scoreReadTiming } = await import('./read-timing.mjs');
+  const pairs = (fresh, shared) => fresh.map((value, i) => [value, shared[i]]);
+  const scored = scoreReadTiming([
+    { args: ['query', 'a'], pairs: pairs([1, 2, 3, 4, 100], [2, 2, 2, 2, 2]) },
+    { args: ['query', 'b'], pairs: pairs([1, 1, 1, 1, 1], [1, 1, 1.2, 9, 9]) },
+    { args: ['query', 'a', '--json'], pairs: pairs([2, 2, 2, 2, 2], [3, 3, 3, 3, 3]) },
+    { args: ['node', '--file', 'a.ts'], pairs: pairs([1, 1, 1, 1, 1], [1, 1, 1, 1, 1]) },
+  ]);
+  assert.deepEqual(scored.map(({ action, p95 }) => [action, p95]), [['query', 1.2], ['query --json', 1.5], ['node --file', 1]]);
+  assert.deepEqual(scored[0].cases.map(({ ratio }) => ratio), [2 / 3, 1.2]);
+  assert.throws(() => scoreReadTiming([{ args: ['query', 'a'], pairs: pairs([1, 1, 1, 1], [1, 1, 1, 1]) }]),
+    /UNKNOWN: c-r6 needs five positive pairs per case/);
+});
+
+function fakeReads(t, { sharedSeconds = '0.04', sharedMark = '', sharedSleep } = {}) {
+  const dir = scratchDir(t, 'fake-reads-');
+  const cli = join(dir, 'codegraph');
+  writeFileSync(cli, '#!/bin/sh\n/bin/sleep "$FAKE_READ_SECONDS"\nprintf \'read %s\\n\' "$*"\n'
+    + '[ -z "$FAKE_READ_MARK" ] || printf \'%s\\n\' "$FAKE_READ_MARK"\n', { mode: 0o700 });
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  if (sharedSleep) writeFileSync(join(bin, 'sleep'), sharedSleep, { mode: 0o700 });
+  const env = { PATH: process.env.PATH, FAKE_READ_SECONDS: '0.04', FAKE_READ_MARK: '' };
+  const arms = [{ cwd: dir, env }, { cwd: dir, env: { ...env, PATH: `${bin}:${env.PATH}`,
+    FAKE_READ_SECONDS: sharedSeconds, FAKE_READ_MARK: sharedMark } }];
+  const observation = { scratch: dir, fixture: { repo: 'fixture' }, normalizeStatus: result => result.stdout };
+  return { cli, arms, observation, dir };
+}
+
+test('c-r6 read timing passes equal reads and its twice-fresh delay control fails the ratio', t => {
+  const { cli, arms, observation, dir } = fakeReads(t);
+  harnessChecks.timeReads(cli, arms, [['query', 'fixtureAnchor']], observation);
+  const report = JSON.parse(readFileSync(join(dir, 'r6-timing.result.json'), 'utf8'));
+  assert.equal(report.event, 'complete');
+  const [{ action, p95, controls }] = report.actions;
+  assert.equal(action, 'query');
+  assert(p95 <= 1.5, `equal reads scored ${p95}`);
+  assert(controls.doubleDelayP95 > 1.5, `the twice-fresh delay scored ${controls.doubleDelayP95}`);
+  const trials = readFileSync(join(dir, 'r6-timing.trials.jsonl'), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(trials.filter(({ kind }) => kind === 'pair').length, 5);
+  assert.equal(trials.filter(({ kind, factor }) => kind === 'delay' && factor === 2).length, 5);
+});
+
+test('c-r6 read timing fails a slow shared read, a changed shared output and a delay it cannot see', t => {
+  const slow = fakeReads(t, { sharedSeconds: '0.2' });
+  expectCheckFailure(() => harnessChecks.timeReads(slow.cli, slow.arms, [['query', 'fixtureAnchor']], slow.observation),
+    'READ_BUDGET', { check: 'harness.read-budget' });
+  const changed = fakeReads(t, { sharedMark: 'extra' });
+  expectCheckFailure(() => harnessChecks.timeReads(changed.cli, changed.arms, [['query', 'fixtureAnchor']], changed.observation),
+    'BYTE_MISMATCH', { check: 'rows.cli-bytes' });
+  // The delay control's sleep returns at once: the control must refuse to pass.
+  const blind = fakeReads(t, { sharedSleep: '#!/bin/sh\nexit 0\n' });
+  assert.throws(() => harnessChecks.timeReads(blind.cli, blind.arms, [['query', 'fixtureAnchor']], blind.observation),
+    /UNKNOWN: query timer did not see|Expected CheckFailure READ_BUDGET/);
 });

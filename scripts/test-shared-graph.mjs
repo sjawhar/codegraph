@@ -1,9 +1,11 @@
 import assert, { AssertionError } from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineCheck, expectCheckFailure, isCheckFailure } from './shared-graph/check-failure.mjs';
 import { run } from './shared-graph/command.mjs';
+import { pooledAction, ratioOfMedians, scoreReadTiming, timingAction } from './shared-graph/read-timing.mjs';
 import { compareStreams } from './shared-graph/rows.mjs';
 import { runHarness } from './shared-graph/run.mjs';
 import { runWithDelay } from './shared-graph/timed-control.mjs';
@@ -348,47 +350,121 @@ function runRead(cli, args, arm) {
   return result;
 }
 
-function timeReads(cli, arms, cases) {
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const stream = bytes => ({ bytes: bytes.length, sha256: digest(bytes) });
+const readReceipt = result => ({ seconds: result.seconds, exit: result.status,
+  stdout: stream(result.stdout), stderr: stream(result.stderr) });
+
+// Without an observation this is the timing loop of full acceptance. With one,
+// it is the c-r6 part: every pair is recorded and compared, a twice-fresh delay
+// must fail the ratio, and the score is the per-case median ratio.
+export function timeReads(cli, arms, cases, observation) {
   const byAction = new Map();
-  for (const args of cases) {
+  const scoredCases = [];
+  const sharedArm = arms.at(-1);
+  const raw = observation && join(observation.scratch, 'r6-timing.trials.jsonl');
+  const record = row => appendFileSync(raw, `${JSON.stringify(row)}\n`);
+  if (observation) writeFileSync(raw, '', { flag: 'wx' });
+  for (const [caseIndex, args] of cases.entries()) {
     const pairs = [];
     for (let trial = 0; trial < 5; trial++) {
       // Swap the lead arm on alternate pairs to reduce cache/order bias.
-      const [first, second] = trial % 2 ? [2, 0] : [0, 2];
-      const firstTime = runRead(cli, args, arms[first]).seconds;
-      const secondTime = runRead(cli, args, arms[second]).seconds;
-      pairs.push(first === 0 ? [firstTime, secondTime] : [secondTime, firstTime]);
+      const sharedFirst = trial % 2 === 1;
+      const lead = runRead(cli, args, sharedFirst ? sharedArm : arms[0]);
+      const next = runRead(cli, args, sharedFirst ? arms[0] : sharedArm);
+      const [fresh, shared] = sharedFirst ? [next, lead] : [lead, next];
+      pairs.push([fresh.seconds, shared.seconds]);
+      if (observation) {
+        const label = `c-r6 ${args.join(' ')} trial ${trial + 1}`;
+        const row = { kind: 'pair', caseIndex, args, action: timingAction(args), trial: trial + 1,
+          first: sharedFirst ? 'shared' : 'fresh', fresh: readReceipt(fresh), shared: readReceipt(shared) };
+        assert(fresh.stdout.length && shared.stdout.length, `UNKNOWN: ${label} requires nonempty stdout in both arms`);
+        if (args[0] === 'status') {
+          const freshStatus = observation.normalizeStatus(fresh, 'fresh');
+          const sharedStatus = observation.normalizeStatus(shared, 'shared');
+          row.stableStatus = { fresh: stream(freshStatus), shared: stream(sharedStatus) };
+          record(row);
+          compareStreams({ ...fresh, stdout: freshStatus }, { ...shared, stdout: sharedStatus }, label);
+        } else {
+          record(row);
+          compareStreams(fresh, shared, label);
+        }
+      }
     }
-    const action = args[0] === 'query' && args.includes('--json') ? 'query --json' : args[0];
+    const action = observation ? timingAction(args) : pooledAction(args);
+    if (observation) scoredCases.push({ args, pairs });
     if (!byAction.has(action)) byAction.set(action, { pairs: [], controlArgs: args });
     byAction.get(action).pairs.push(...pairs);
     console.log(`c-r6 read ${args.join(' ')}: ${JSON.stringify(pairs)} s [fresh, shared]`);
   }
   const results = [];
+  const controls = new Map();
   for (const [action, { pairs, controlArgs }] of byAction) {
     const ratios = pairs.map(([fresh, shared]) => shared / fresh);
     const equalTime = `${action} equal-time control`;
-    assertReadBudget([[equalTime, readP95(equalTime, pairs.map(([fresh]) => fresh / fresh))]]);
-    const clean = runRead(cli, controlArgs, arms[2]);
+    const equalP95 = readP95(equalTime, pairs.map(([fresh]) => fresh / fresh));
+    assertReadBudget([[equalTime, equalP95]]);
+    const clean = runRead(cli, controlArgs, sharedArm);
     const observedControl = [];
+    const doubleDelay = [];
+    const delayedRead = (arm, seconds) => runWithDelay((program, args, target) =>
+      run(program, args, target, { permitFailure: controlArgs[0] === 'cycles' }), cli, controlArgs, arm, seconds);
     for (let trial = 0; trial < 5; trial++) {
       const fresh = runRead(cli, controlArgs, arms[0]);
-      const delayed = runWithDelay((program, args, arm) =>
-        run(program, args, arm, { permitFailure: controlArgs[0] === 'cycles' }), cli, controlArgs, arms[2], fresh.seconds);
+      const delayed = delayedRead(sharedArm, fresh.seconds);
       assert(delayed.seconds >= fresh.seconds, `UNKNOWN: ${action} timer did not see the injected delay`);
       assert(delayed.status === clean.status && delayed.stdout.equals(clean.stdout) && delayed.stderr.equals(clean.stderr),
         `UNKNOWN: ${action} delay control changed command output`);
       observedControl.push([fresh.seconds, delayed.seconds]);
+      if (observation) {
+        const freshOutput = controlArgs[0] === 'status' ? observation.normalizeStatus(fresh, 'fresh') : fresh.stdout;
+        const cleanOutput = controlArgs[0] === 'status' ? observation.normalizeStatus(clean, 'shared') : clean.stdout;
+        compareStreams({ ...fresh, stdout: freshOutput }, { ...clean, stdout: cleanOutput }, `${action} control oracle`);
+        record({ kind: 'delay', action, args: controlArgs, trial: trial + 1, factor: 1,
+          injectedSeconds: fresh.seconds, fresh: readReceipt(fresh), delayed: readReceipt(delayed), clean: readReceipt(clean) });
+        const injectedSeconds = 2 * fresh.seconds;
+        const doubled = delayedRead(sharedArm, injectedSeconds);
+        assert(doubled.seconds >= injectedSeconds, `UNKNOWN: ${action} timer did not see twice the fresh delay`);
+        compareStreams(clean, doubled, `${action} double-delay output`);
+        record({ kind: 'delay', action, args: controlArgs, trial: trial + 1, factor: 2,
+          injectedSeconds, fresh: readReceipt(fresh), delayed: readReceipt(doubled), clean: readReceipt(clean) });
+        doubleDelay.push([fresh.seconds, doubled.seconds]);
+      }
     }
     const control = `${action} delay control`;
     const controlP95 = readP95(control, observedControl.map(([fresh, delayed]) => delayed / fresh));
     expectCheckFailure(() => assertReadBudget([[control, controlP95]]), 'READ_BUDGET', { check: 'harness.read-budget' });
     console.log(`c-r6 ${control}: ${JSON.stringify(observedControl)} s [fresh, delayed shared]; p95=${controlP95.toFixed(3)}`);
+    if (observation) {
+      // The equal-time and double-delay controls are scored the way the check scores a case.
+      const equalMedianRatio = ratioOfMedians(pairs.slice(0, 5).map(([fresh]) => [fresh, fresh]));
+      assertReadBudget([[equalTime, equalMedianRatio]]);
+      const doubleDelayP95 = ratioOfMedians(doubleDelay);
+      expectCheckFailure(() => assertReadBudget([[`${action} double-delay control`, doubleDelayP95]]),
+        'READ_BUDGET', { check: 'harness.read-budget' });
+      controls.set(action, { args: controlArgs, equalP95, equalMedianRatio, delayP95: controlP95, doubleDelayP95 });
+    }
     const p95 = readP95(action, ratios);
     results.push([action, p95]);
-    console.log(`c-r6 ${action}: ${ratios.length} paired runs; p95 ratio=${p95.toFixed(3)} (limit 1.5); delay control rejected`);
+    const metric = observation ? 'pooled diagnostic p95' : 'p95 ratio';
+    console.log(`c-r6 ${action}: ${ratios.length} paired runs; ${metric}=${p95.toFixed(3)} (limit 1.5); delay control rejected`);
   }
-  assertReadBudget(results);
+  if (!observation) return assertReadBudget(results);
+  const pooled = new Map();
+  for (const { args, pairs } of scoredCases) {
+    const action = pooledAction(args);
+    if (!pooled.has(action)) pooled.set(action, []);
+    pooled.get(action).push(...pairs.map(([fresh, shared]) => shared / fresh));
+  }
+  const nativePooled = [...pooled].map(([action, ratios]) => ({ action, p95: readP95(action, ratios) }));
+  const actions = scoreReadTiming(scoredCases).map(result => ({ ...result, controls: controls.get(result.action) }));
+  const event = actions.every(({ p95 }) => p95 <= 1.5) ? 'complete' : 'failed';
+  const report = { stage: 'read-timing', event, fixture: observation.fixture, limit: 1.5, caseCount: cases.length,
+    pairCount: 5 * cases.length, rawSha256: digest(readFileSync(raw)), actions, nativePooled };
+  writeFileSync(join(observation.scratch, 'r6-timing.result.json'), `${JSON.stringify(report)}\n`, { flag: 'wx' });
+  console.log(`c-r6 read-timing ${event}: ${report.caseCount} cases, ${report.pairCount} pairs; ${actions.map(
+    ({ action, p95 }) => `${action}=${p95.toFixed(3)}`).join(', ')}`);
+  assertReadBudget(actions.map(({ action, p95 }) => [action, p95]));
 }
 
 function compareCli(cli, scratch, arms, samples, members = []) {
