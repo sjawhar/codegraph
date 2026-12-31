@@ -1,5 +1,5 @@
 import type { QueryBuilder } from '../db/queries';
-import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
+import { isStoredOverSourceLimit } from '../file-limits';
 import type { reactJsxChildEdges } from '../resolution/callback-synthesizer';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import { compareSynthesisPaths } from '../resolution/event-emitter-synthesizer';
@@ -173,7 +173,7 @@ export async function planScopedJsxSynthesis(
     const row = input.queries.getFileByPath(file);
     if (row) {
       existing.push(file);
-      if (row.size > MAX_SOURCE_FILE_SIZE_BYTES) oversize.add(file);
+      if (isStoredOverSourceLimit(row)) oversize.add(file);
     } else if (previousPartitions.has(file)) replace(file, [], []);
   }
 
