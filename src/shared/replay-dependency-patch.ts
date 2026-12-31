@@ -71,7 +71,7 @@ import { ReplayInputChecks, type InputWitness } from './witnesses';
 const BATCH_SIZE = 5000;
 
 export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
-  constructor(reason: string, readonly verifiedExtractionPath?: string, readonly verifiedPriorExtractionPath?: string, cause?: unknown) {
+  constructor(reason: string, readonly verifiedExtractionPath?: string, cause?: unknown) {
     super(reason, { cause });
   }
 }
@@ -139,7 +139,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   const snapshots: string[] = [];
   const discardSnapshots = () => { for (const filename of snapshots) fs.unlinkSync(filename); };
   let verifiedExtractionPath: string | undefined;
-  let verifiedPriorExtractionPath: string | undefined;
   try {
     attachImmutableBase(db, baseDbPath);
     const schedule = readProvenBaseSchedule(db);
@@ -162,7 +161,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       noteEditShapeExit('unproved-prior-overlay');
       return undefined;
     }
-    verifiedPriorExtractionPath = previousOverlayPath;
     const graph = readProvenPriorCoverage(db, 'prior_overlay');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
@@ -570,7 +568,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     discardSnapshots();
     // replayOverlay routes an edit-shape refusal; a typed refusal or a defect passes unchanged.
     if (error instanceof EditShapeRefusal) {
-      throw new UnprovedDependencyPatch(error.message, verifiedExtractionPath, verifiedPriorExtractionPath, error);
+      throw new UnprovedDependencyPatch(error.message, verifiedExtractionPath, error);
     }
     throw error;
   } finally { connection.close(); }
