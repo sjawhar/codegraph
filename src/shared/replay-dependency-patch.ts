@@ -522,6 +522,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }
     const applyGraph = dependencyPublication(db, changed, plan?.previous ?? new Map(), publication, bundle && {
       bundles: bundle.bundles, orderPatch: bundle.orderPatch, settledEdges, derivedPartitions,
+      touchedKeys: work.dependencySelection?.changedLookups,
       synthesisProposals: synthesisSettlement?.proposalReplacements,
       synthesisInputUpdates,
       referenceHighWaterMark: flowWrites?.highWaterMark,
