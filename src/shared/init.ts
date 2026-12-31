@@ -203,10 +203,13 @@ function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean
     if (!requireProvenPriorReceipts(db, 'main', { inPlace: false, sourcePaths: paths })) return false;
     return readProvenPriorCoverage(db, 'main').source_order === dependencySourceOrder(paths) &&
       db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) === undefined;
-  } catch {
-    // Older or damaged overlays take the replay path, which rebuilds from the
-    // base and reports the reason.
-    return false;
+  } catch (error) {
+    // An older or damaged overlay takes the replay path, which rebuilds from
+    // the base and reports the reason: the proof's typed refusals only. Every
+    // other error propagates, a read error too (repair plan 1.3 D1: it is
+    // RetryOrRefuse, which publishes nothing).
+    if (error instanceof IncompatibleOrDamaged || error instanceof UnprovedOverlayPatch) return false;
+    throw error;
   }
 }
 
