@@ -53,9 +53,16 @@ const linux = process.platform === 'linux';
  * catch-all is one of c2's five sites (plan 1.1, M2; D4 removes it). Note for c2: exempting a
  * reference `codeigniterResolver.claimsReference(name)` rejects, as the route references are,
  * would leave this test only the edit's own producers.
+ * The pattern needs both halves of that cause in the trace: the catch-all key among the touched
+ * keys with its base postings (`"scope project"`, at least 100), and at most 64 selected
+ * producers outside those postings (`outsideCatchAll`). Visits over the bound from any other
+ * reader leave `outsideCatchAll` above 64, and a fixture without the catch-all postings has no
+ * `"scope project"` count, so neither matches.
  */
 const EXPECTED_RED: ExpectedRedTable = {
-  'batch boundary: visits only touched readers': { pr: 'c2', reason: /producer visits \(bound 64\): .*"scope project":\d{3,}/s },
+  'batch boundary: visits only touched readers': {
+    pr: 'c2', reason: /producer visits \(bound 64\): .*"scope project":\d{3,}.*"outsideCatchAll":(?:[0-5]?\d|6[0-4])[,}]/s,
+  },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -171,6 +178,7 @@ async function step(checkout: SharedCheckout) {
     touchedKeyList: (work.dependencySelection?.changedLookups.length ?? 0) <= 64
       ? work.dependencySelection?.changedLookups as readonly (readonly [string, string])[] | undefined : undefined,
     changedLookups: work.dependencySelection?.changedLookups as readonly (readonly [string, string])[] | undefined,
+    producers: work.dependencySelection?.producers,
   };
 }
 
@@ -283,6 +291,21 @@ function basePostings(base: string, keys: readonly (readonly [string, string])[]
 function postedKeys(base: string, keys: readonly (readonly [string, string])[] | undefined): Record<string, number> | undefined {
   const counts = basePostings(base, keys);
   return counts && Object.fromEntries(Object.entries(counts).filter(([, n]) => n > 0));
+}
+
+/**
+ * How many selected producers have no base posting under the catch-all key `scope project`
+ * (`src/resolution/index.ts` posts it before each framework without witnessed reads): the
+ * selected readers that the catch-all does not explain.
+ */
+function outsideCatchAll(base: string, producers: readonly number[] | undefined): number | undefined {
+  if (!producers) return undefined;
+  const db = createDatabase(base, { readOnly: true }).db;
+  try {
+    const posted = new Set(db.prepare(`SELECT producer FROM ${DEPENDENCY_POSTINGS} WHERE kind = 'scope' AND key = 'project'`)
+      .all().map(({ producer }) => Number(producer)));
+    return producers.filter(producer => !posted.has(producer)).length;
+  } finally { db.close(); }
 }
 
 const keyed = (label: string, route: unknown, evidence: unknown) =>
@@ -475,7 +498,7 @@ test.runIf(linux)('batch boundary: visits only touched readers', async () => {
     write(checkout.root, prefix, source);
     const next = await step(checkout);
     trace.push({ index, route: next.route, attempts: next.attempts.length, selected: next.selected, touchedKeys: next.touchedKeys,
-      readers: postedKeys(base, next.changedLookups),
+      readers: postedKeys(base, next.changedLookups), outsideCatchAll: outsideCatchAll(base, next.producers),
       rawReferencePopulation: next.rawReferencePopulation, rawReferencesVisited: next.rawReferencesVisited });
     keyed(`boundary step ${index}`, next.route, trace);
     expect(next.route!.producerVisits, `boundary step ${index} producer visits (bound ${PRODUCER_VISIT_BOUND}): ${JSON.stringify(trace)}`)
