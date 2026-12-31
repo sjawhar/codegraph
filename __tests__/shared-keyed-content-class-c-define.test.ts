@@ -123,7 +123,7 @@ describe('the c-define family (ruling 203)', () => {
         const files = Array.from({ length: 64 }, (_, k) => `src/f${k}.h`);
         const insert = db.prepare('INSERT INTO files VALUES (?)');
         for (const file of files) insert.run(file);
-        sealBaseContentClasses(db, file => [`c-define:NAME_${file.slice(5, -2)}`, 'c-define:SHARED']);
+        sealBaseContentClasses(db, file => [`c-define:NAME_${path.basename(file, '.h')}`, 'c-define:SHARED']);
         const plan = (db.prepare(`EXPLAIN QUERY PLAN ${BASE_MEMBER_LOOKUP}`).all('c-define:NAME_f3') as Array<{ detail: string }>)
           .map(row => row.detail);
         expect(plan.some(detail => /^SEARCH .*PRIMARY KEY \(class=\?\)/.test(detail)), `plan: ${JSON.stringify(plan)}`).toBe(true);
