@@ -412,39 +412,42 @@ async function keyedSynthesis(target = 'intermediate_action'): Promise<Published
 
 /**
  * Each way an overlay with prior rows is published, the routes that may keep
- * its rows, and whether it has dependency coverage. Exact replay writes
- * coverage only when it captured the base's reference slots or published an
- * initial reference order, and does neither with a prior overlay or with
- * synthesis output (src/shared/replay.ts, the seal at the end of the replay).
- * No route keeps an overlay without coverage: the proof gives the shortcut
- * and keyed replay nothing to keep, and the Go patch needs its own receipt,
- * which a forced exact replay does not write. So for such an overlay every
- * cell must rebuild, and the rebuild must equal a fresh index.
+ * its rows, whether it has dependency coverage, and whether it holds a seal.
+ * Exact replay writes coverage only when it captured the base's reference
+ * slots or published an initial reference order, and does neither with a
+ * prior overlay or with synthesis output (src/shared/replay.ts, the seal at
+ * the end of the replay). Without coverage it can still seal its extraction
+ * tables, and the replay after it reuses that extraction and reads those rows,
+ * so each of those guards is checked as a covered overlay's guards are. An
+ * overlay without a seal has no guard to drop: its intact cell is the check.
  */
-const guardFixtures: Array<{ label: string; routes: readonly Route[]; covered: boolean; build: () => Promise<Published> }> = [
-  { label: 'keyed publication, first edit from the base', routes: ['shortcut', 'keyed'], covered: true, build: () => keyedSynthesis() },
-  { label: 'keyed publication, second edit on a prior overlay', routes: ['shortcut', 'keyed'], covered: true, build: async () => {
+const guardFixtures: Array<{
+  label: string; routes: readonly Route[]; covered: boolean; sealed: boolean; build: () => Promise<Published>;
+}> = [
+  { label: 'keyed publication, first edit from the base', routes: ['shortcut', 'keyed'], covered: true, sealed: true,
+    build: () => keyedSynthesis() },
+  { label: 'keyed publication, second edit on a prior overlay', routes: ['shortcut', 'keyed'], covered: true, sealed: true, build: async () => {
     const fixture = await keyedSynthesis('alternate_action');
     write(fixture.checkout.root, readerPath, reader('intermediate_action'));
     expect(outcome(await observeSync(fixture.checkout)), 'the second edit is keyed from the prior overlay').toBe('keyed');
     return fixture;
   } },
-  { label: 'exact replay, first init with an edit and no prior overlay', routes: ['shortcut', 'keyed'], covered: false,
+  { label: 'exact replay, first init with an edit and no prior overlay', routes: ['shortcut', 'keyed'], covered: false, sealed: true,
     build: () => sharedFixture(synthesisFiles, root => write(root, readerPath, reader('intermediate_action'))) },
-  { label: 'exact replay with a prior overlay', routes: ['shortcut', 'keyed'], covered: false, build: async () => {
+  { label: 'exact replay with a prior overlay', routes: ['shortcut', 'keyed'], covered: false, sealed: false, build: async () => {
     const fixture = await keyedSynthesis();
     await exactReplayWithPrior(fixture.checkout);
     return fixture;
   } },
-  { label: 'Go keyed publication without WAL', routes: ['go patch'], covered: true, build: () => nonWalFixture() },
-  { label: 'Go exact replay, first init with an edit and no prior overlay, without WAL', routes: ['go patch'], covered: true,
+  { label: 'Go keyed publication without WAL', routes: ['go patch'], covered: true, sealed: true, build: () => nonWalFixture() },
+  { label: 'Go exact replay, first init with an edit and no prior overlay, without WAL', routes: ['go patch'], covered: true, sealed: true,
     build: async () => {
     vi.spyOn(sqliteAdapter, 'canBackupDatabase').mockReturnValue(false);
     const fixture = await sharedFixture(goFiles, root => write(root, 'provider.go', goProvider));
     expectJournal(fixture.checkout, 'delete');
     return fixture;
   } },
-  { label: 'Go exact replay with a prior overlay, without WAL', routes: ['go patch'], covered: false, build: async () => {
+  { label: 'Go exact replay with a prior overlay, without WAL', routes: ['go patch'], covered: false, sealed: false, build: async () => {
     const fixture = await nonWalFixture();
     await exactReplayWithPrior(fixture.checkout);
     expectJournal(fixture.checkout, 'delete');
@@ -466,20 +469,19 @@ const TYPED_GUARD = `replayed; typed: ${GUARD}`;
 /** A DELETE past each of these guards made the overlay's open fail with an untyped error before the fix. */
 const OPEN_FAILURES = ['dependency_overlay_reference_order_nodes_delete', 'dependency_overlay_reference_order_receipt_delete',
   'dependency_overlay_edge_order_receipt_delete'];
-/** A route's outcome when it kept no prior row: a rebuild, after any refused patch and keyed attempt. */
-const REBUILT = /^(?:patch [a-z-]+, )?fallback [a-z-]+$/;
 
 for (const fixture of guardFixtures) {
   test.runIf(process.platform === 'linux')(`predecessor proof: every seal guard (${fixture.label})`, async () => {
     const { checkout, generation, directory } = await fixture.build();
     const { covered, guards } = publishedGuards(checkout, fixture.label);
     expect(covered, `${fixture.label}: dependency coverage`).toBe(fixture.covered);
+    expect(guards.length > 0, `${fixture.label}: a seal with guards`).toBe(fixture.sealed);
     const overlay = overlayPath(checkout);
     const restore = keepPristine(checkout, directory);
     const withRows = new Set(guards.filter(guard => hasRow(overlay, guard)).map(guard => guard.name));
     // A rebuild after damage must equal a fresh index. Checked on the first
     // damage with a write on each route, on each damage that made the open
-    // itself fail before the fix, and, for an overlay no route may keep, on
+    // itself fail before the fix, and, for an overlay without coverage, on
     // the intact overlay too.
     const firstWritten = guards.find(guard => withRows.has(guard.name))?.name;
     const checkParity = (name: string) => (!covered && name === 'intact') ||
@@ -504,15 +506,13 @@ for (const fixture of guardFixtures) {
     };
 
     for (const route of fixture.routes) {
-      const intact = !covered || route !== 'shortcut' ? 'replayed; typed: none' : 'kept; typed: none';
-      const damaged = covered ? TYPED_GUARD : 'replayed; typed: none';
-      await attempt(route, 'intact', () => undefined, intact);
+      await attempt(route, 'intact', () => undefined, covered && route === 'shortcut' ? 'kept; typed: none' : 'replayed; typed: none');
       for (const guard of guards) {
-        await attempt(route, `${guard.name} dropped`, () => dropGuard(overlay, guard), damaged);
+        await attempt(route, `${guard.name} dropped`, () => dropGuard(overlay, guard), TYPED_GUARD);
         if (!withRows.has(guard.name)) continue;
         await attempt(route, `${guard.name} dropped, then a write`, () => {
           damage[`${route}: ${guard.name}`] = dropGuardAndWrite(overlay, guard);
-        }, damaged);
+        }, TYPED_GUARD);
       }
       if (covered) await attempt(route, 'K1 source paths', () => breakSourceOrder(overlay), `replayed; typed: ${SOURCE_ORDER}`);
     }
@@ -523,10 +523,6 @@ for (const fixture of guardFixtures) {
       withRows: withRows.size, damage, cells, routes, parities }));
     expect(Object.values(damage).every(({ written, sealed }) => written > 0 && sealed), JSON.stringify(damage)).toBe(true);
     expect(cells).toEqual(expected);
-    if (!covered) {
-      // No route kept a row of an overlay the proof cannot vouch for.
-      expect(Object.entries(routes).filter(([, route]) => !REBUILT.test(route)), 'routes that kept prior rows').toEqual([]);
-    }
     expect(Object.keys(parities).length, 'a rebuilt overlay was compared with a fresh index').toBeGreaterThan(0);
     expect(parities).toEqual(Object.fromEntries(Object.keys(parities).map(name => [name, 'equal'])));
   }, 1_200_000);
