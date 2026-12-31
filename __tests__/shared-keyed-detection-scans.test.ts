@@ -28,6 +28,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { QueryBuilder } from '../src/db/queries';
+import type { ExtractionOrchestrator } from '../src/extraction';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import * as frameworks from '../src/resolution/frameworks';
 import * as packageDeps from '../src/resolution/frameworks/package-deps';
@@ -393,11 +394,12 @@ const triggers: Record<string, Case & { exit: string }> = {
   'a path added to the indexed list': {
     files: { ...background, ...python }, change: { 'infra/main.tf': terraform }, exit: 'changed-post-extract-scope',
   },
-  // Detection listed `plugins/`; a directory added under it adds the probe framework.
+  // Detection listed `plugins/`; a directory added under it adds the probe framework. The listing is a
+  // witnessed input (input-reader.ts `listDirectories` -> `input.list`), so the sync leaves for exact replay.
   'a path added under a listed directory': {
     files: { ...background, ...python, 'plugins/README.go': 'package plugins\n' },
     change: { 'plugins/first/plugin.go': 'package first\nfunc Plugin() {}\n' },
-    detectors: [directoryProbe], exit: 'changed-post-extract-scope',
+    detectors: [directoryProbe], exit: 'changed-inherited-resolver-input',
   },
   // `.gitignore` stops excluding `infra/`, so a tracked `.tf` file becomes indexed.
   'a path that becomes indexed': {
@@ -445,4 +447,64 @@ describe.runIf(process.platform === 'linux')('each re-detection trigger moves th
     expect(new Set(run.work.detects.map(d => d.side)), 'detectors ran on both sides').toEqual(new Set(['extraction', 'resolver']));
     expectFreshParity(run);
   }, 240_000);
+});
+
+/**
+ * `healZeroNodeRows` (#1541) under a file selection: a shared replay stage
+ * extracts only its selected files, so it heals only their rows, one probe
+ * each, and leaves every other row as it found it. The wipe is simulated at
+ * the DB, as the zero-node self-heal test in kernel-retry-materialize does.
+ */
+describe('a run told which files to extract heals only their zero-node rows', () => {
+  const adapter = 'def target_fn(root, mission_path):\n    return (root, mission_path)\n\n' +
+    'class Adapter:\n    def adapt(self):\n        return target_fn(1, 2)\n';
+
+  async function wipedProject(): Promise<CodeGraph> {
+    vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-selected-heal-'));
+    directories.push(directory);
+    vi.stubEnv('CODEGRAPH_SHARED_DIR', path.join(directory, 'unused-store'));
+    writeFiles(directory, { 'adapter.py': adapter, 'other.py': 'def other_fn():\n    return 3\n' });
+    const graph = await CodeGraph.init(directory);
+    expect(await graph.indexAll()).toMatchObject({ success: true, filesErrored: 0 });
+    const db = (graph as unknown as { db: { getDb(): SqliteDatabase } }).db.getDb();
+    for (const file of ['adapter.py', 'other.py']) {
+      expect(graph.getFile(file)?.nodeCount, `${file} is indexed before the wipe`).toBeGreaterThan(0);
+      db.prepare('DELETE FROM nodes WHERE file_path = ?').run(file);
+      db.prepare('UPDATE files SET node_count = 0 WHERE path = ?').run(file);
+    }
+    return graph;
+  }
+
+  test('indexAll with selectFiles heals the selected wiped row without a scan of every row', async () => {
+    const graph = await wipedProject();
+    try {
+      const heals: string[] = [];
+      const original = QueryBuilder.prototype.getAllFiles;
+      vi.spyOn(QueryBuilder.prototype, 'getAllFiles').mockImplementation(function (this: QueryBuilder) {
+        const stack = stackOf();
+        if (originOf(stack) === 'heal') heals.push(stack);
+        return original.apply(this);
+      });
+      const orchestrator = (graph as unknown as { orchestrator: ExtractionOrchestrator }).orchestrator;
+      const result = await orchestrator.indexAll(undefined, undefined, undefined, undefined, undefined, {
+        selectFiles: files => files.filter(file => file === 'adapter.py'),
+      });
+      expect(result).toMatchObject({ success: true, filesErrored: 0 });
+      expect(heals, 'healZeroNodeRows scans of every row').toEqual([]);
+      expect(graph.getFile('adapter.py')?.nodeCount, 'the selected wiped row is healed and re-indexed').toBeGreaterThan(0);
+      expect(graph.getNodesInFile('adapter.py').map(node => node.name)).toContain('target_fn');
+      expect(graph.getFile('other.py')?.nodeCount, 'the unselected row is left as it was').toBe(0);
+    } finally { graph.close(); }
+  }, 120_000);
+
+  test('control: indexAll without a selection still heals every wiped row', async () => {
+    const graph = await wipedProject();
+    try {
+      expect(await graph.indexAll()).toMatchObject({ success: true, filesErrored: 0 });
+      for (const file of ['adapter.py', 'other.py']) {
+        expect(graph.getFile(file)?.nodeCount, `${file} is healed`).toBeGreaterThan(0);
+      }
+    } finally { graph.close(); }
+  }, 120_000);
 });
