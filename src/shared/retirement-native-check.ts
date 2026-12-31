@@ -396,7 +396,8 @@ export function verifyNativeRetirementContent(
   // The owner can resume a checkpoint only if this request checked at least one file.
   const validation = (position: number, checkedFiles: number) =>
     finalValidation(view, gitScope, overrides, scopeView, filter !== undefined, expected, ordered, baseline,
-      { cursor: String(position), checkedFiles, reason: 'time-cap' }, checkedFiles > 0 ? timeExpired : undefined);
+      { cursor: String(position), checkedFiles, reason: 'time-cap' }, checkedFiles > 0 ? timeExpired : undefined,
+      options.records ? options.census : undefined);
   if (options.records) {
     if (!options.census) return verdict(new Set(), new Set(['.']));
     return nativeFinalPass(view, readMode, scope, overrides, found, options.records, options.census, cursor, validation, timeExpired);
@@ -607,6 +608,7 @@ function finalValidation(
   baseline: { indexVersion: string; walkedDirectories: ReadonlyMap<string, string>; sandboxOnly: ReadonlySet<string> },
   checkpoint: VerificationCheckpoint,
   timeExpired?: () => boolean,
+  census?: RetirementCensus,
 ): FinalValidation {
   return () => {
     const changed = new Set<string>();
@@ -660,6 +662,12 @@ function finalValidation(
     const forced: string[] = [];
     recordUnindexedPaths(view, current, scopeView, filtered, changed, changed, forced);
     for (const name of forced) changed.add(name);
+    if (census) {
+      // A mount replaced at a census entry keeps every path name; only the entry's identity and ctime show it (185b).
+      const manifest = new Set(expected.records.map(row => row.path));
+      const currentForced = [...current.sandboxOnly].filter(name => !manifest.has(name));
+      for (const name of forcedCensusChanges(view, [...currentForced, ...forced], census)) changed.add(name);
+    }
     if (timeExpired?.()) return capped();
     return { unreadable: [...changed].sort(), mismatched: changedLanguages.sort(), pathStats };
   };
