@@ -6,6 +6,7 @@ import { LRUCache } from '../resolution/lru-cache';
 import { isPythonLookupProbe, observeResolutionView, type ObservePythonLookup, type ResolutionContext, type ResolvedRef, type UnresolvedRef } from '../resolution/types';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
 import { safeJsonParse } from '../utils';
+import { ownedString } from './resolution-dependencies';
 
 const LEGACY_VERSION = 5;
 const LEGACY_PYTHON_LAYOUT_VERSION = 6;
@@ -378,6 +379,8 @@ export class ReferenceWitnesses {
   /**
    * A probe's key, `JSON.stringify([method, args])`. Most probes repeat with
    * no argument or the same one or two strings, so their key is serialized once.
+   * The store keeps copies of the arguments: a name read from a file's text is
+   * a slice that holds the whole text, for as long as the build runs.
    */
   private probeKey(method: string, args: unknown[]): string {
     const [first, second] = args;
@@ -397,7 +400,7 @@ export class ReferenceWitnesses {
       let byFirst = this.pairProbeKeys.get(method);
       if (!byFirst) this.pairProbeKeys.set(method, (byFirst = new Map()));
       keys = byFirst.get(first as string);
-      if (!keys) byFirst.set(first as string, (keys = new Map()));
+      if (!keys) byFirst.set(ownedString(first as string), (keys = new Map()));
       at = second as string;
     }
     const saved = keys.get(at);
@@ -410,7 +413,7 @@ export class ReferenceWitnesses {
       this.probeKeyCount = 0;
     } else {
       this.probeKeyCount++;
-      keys.set(at, key);
+      keys.set(ownedString(at), key);
     }
     return key;
   }

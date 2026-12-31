@@ -199,7 +199,7 @@ export function replaceDerivedReadsByPartition(
  * text (a name a regex captured) is a slice that holds the whole text, and a
  * batch keeps every reference's reads until it flushes them.
  */
-function ownedString(text: string): string {
+export function ownedString(text: string): string {
   return (' ' + text).slice(1);
 }
 
