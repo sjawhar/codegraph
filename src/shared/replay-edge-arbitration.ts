@@ -5,6 +5,7 @@ import { readBaseSynthesisEdgeSpan } from './replay-base-schedule';
 import { DEPENDENCY_STAGE_EDGES } from './replay-dependency-stage';
 import { REPLAY_EDGE_ORDER_WINNERS } from './replay-logical-order';
 import { requirePatch } from './replay-patch-storage';
+import { requireIntact } from './replay-refusals';
 import { EDGE_PAYLOAD, PATCH_EDGE_FIELDS } from './replay-row-fields';
 import { openSynthesisEdgeOrder, synthesisAttempt, synthesisEdgePhase, synthesisOwnerPhase,
   type ReplaySynthesisEdgeOwner, type SynthesisEdgeOrder } from './replay-synthesis-edge-order';
@@ -59,7 +60,7 @@ export function openReferenceEdgeArbitration(
   scopedSynthesis = false,
 ) {
   const seekBase = prepareResolutionEdgeCandidateLookup(db);
-  requirePatch(seekBase, 'missing-base-edge-competitors');
+  requireIntact(seekBase, 'missing-base-dependency-schedule');
   const source = db.prepare('SELECT file_path FROM temp.nodes WHERE id = ?');
   const baseOwner = db.prepare(`SELECT NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path m WHERE m.path = r.file_path) AS live
     FROM base.raw_unresolved_refs r WHERE r.rowid = ?`);
@@ -117,8 +118,10 @@ export function openReferenceEdgeArbitration(
       return { phase: 'synthesis', position: row.owner };
     }
     synthesisOrder ??= openSynthesisEdgeOrder(db);
-    const base = synthesisOrder?.baseOwner(edge);
-    requirePatch(base, 'missing-base-synthesis-winner');
+    requireIntact(synthesisOrder, 'unproved-synthesis-proposal-receipt');
+    // The base build seals a proposal for every edge it inserts in its synthesis span.
+    const base = synthesisOrder.baseOwner(edge);
+    requireIntact(base, 'damaged-synthesis-proposal-receipt');
     return base;
   }
   // A replaced endpoint masks its incident base rows at publication. Seek those
@@ -267,7 +270,7 @@ export function openReferenceEdgeArbitration(
         const payload = synthesisAttempt(after);
         requirePatch(afterProposal && samePayload(synthesisAttempt(afterProposal.edge), payload), 'missing-synthesis-edge-proposal');
         synthesisOrder ??= openSynthesisEdgeOrder(db);
-        requirePatch(synthesisOrder, 'missing-synthesis-edge-order');
+        requireIntact(synthesisOrder, 'unproved-synthesis-proposal-receipt');
         put(after, { payload, owner: synthesisOrder.owner(phase, afterProposal) });
       }
       settle(phase);

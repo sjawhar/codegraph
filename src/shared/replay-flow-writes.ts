@@ -20,7 +20,7 @@ export interface ReplayFlowWrites {
 
 /** Rewrites only flow outputs whose owners the planner has selected. */
 export function openReplayFlowWrites(db: SqliteDatabase, stage: DependencyStage): ReplayFlowWrites {
-  requirePatch(stage.bundles, 'missing-parameter-flow-bundle');
+  if (!stage.bundles) throw new Error('Flow writes opened without the stage reference bundles');
   let nextId = stage.bundles.highWaterMark;
   const localEdges = new Map<number, ReplayEdgeOwner | 'parameter-flow'>();
   const localFailures = new Set<number>();

@@ -64,6 +64,32 @@ const INTACT_REASONS = {
    * or the prior overlay's proposal replacements have another format.
    */
   'unproved-synthesis-proposal-receipt': 'receipt-format',
+  /** The base's sealed reference schedule (batches, file runs, producers, framework postings) contradicts what its writer proved. */
+  'damaged-base-reference-schedule': 'verified-corruption',
+  /** The prior overlay's bundle reference order (runs, ranks, occurrences, tree nodes) contradicts its sealed rows' invariants. */
+  'damaged-predecessor-reference-order': 'verified-corruption',
+  /** The prior overlay has reference proof tables without the proof row that their writer inserts with them. */
+  'damaged-overlay-reference-proof': 'receipt-format',
+  /** A stored Ruby parameter-flow input, write or output order receipt has a shape its only writer never stores. */
+  'damaged-ruby-flow-receipt': 'verified-corruption',
+  /** A stored hierarchy visibility posting is not one a writer stores: a contribution (producer 0) whose key starts with a producer raw ID, or a reader (producer > 0). */
+  'damaged-hierarchy-visibility-receipt': 'verified-corruption',
+  /** The Go patch donor kept its proof or batch row after a write that its guard triggers clear them on. */
+  'damaged-go-donor-guard': 'verified-corruption',
+  /** The base lacks a table, index or column this engine reads (SQLite "no such ..." naming base.): an older base layout. */
+  'incompatible-base-schema': 'receipt-format',
+  /** The prior overlay's edge order receipt has no row, no winner or anchor table, or no reference order receipt; its seal writes them together. */
+  'damaged-edge-order-receipt': 'verified-corruption',
+  /** A stored synthesis proposal (a base receipt row or a prior replacement) is not the JSON its writer stores, or a base synthesis edge has none. */
+  'damaged-synthesis-proposal-receipt': 'verified-corruption',
+  /** A stored derived dependency posting key is not the five encoded fields its only writer stores. */
+  'damaged-derived-dependency-posting': 'verified-corruption',
+  /** A stored scoped synthesis read (base build or keyed publication) has a shape the pass's capture never writes. */
+  'damaged-synthesis-derived-read': 'verified-corruption',
+  /** A live predecessor reference has no settled producer outcome; the base schedule seal and every keyed bundle publication store one. */
+  'damaged-predecessor-reference-outcome': 'verified-corruption',
+  /** A prior overlay extraction receipt's reference range holds another file's reference; every writer keeps a file's references in its own range. */
+  'damaged-overlay-extraction-receipt': 'verified-corruption',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
@@ -73,6 +99,8 @@ const STABLE_REASONS = {
   'overlay-lock-unavailable': 'lock-failure',
   /** An I/O or SQLite error stopped the read of an input the sync requires. */
   'unreadable-required-input': 'unreadable-input',
+  /** The keyed patch's predecessor lost its dependency seal between its proof and the publication. */
+  'predecessor-changed-during-sync': 'concurrent-change',
 } as const satisfies Record<string, StableCondition>;
 
 export type IntactReason = keyof typeof INTACT_REASONS;
@@ -101,6 +129,16 @@ export class RetryOrRefuse extends Error {
 /** Raise IncompatibleOrDamaged with `reason` unless `held` is truthy. */
 export function requireIntact(held: unknown, reason: IntactReason): asserts held {
   if (!held) throw new IncompatibleOrDamaged(reason);
+}
+
+/** Parse stored JSON that every writer stores as JSON.stringify output: text that is not JSON is damage. */
+export function parseIntact(text: string, reason: IntactReason): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw Object.assign(new IncompatibleOrDamaged(reason), { cause: error });
+    throw error;
+  }
 }
 
 /** Raise RetryOrRefuse with `reason` unless `held` is truthy. */

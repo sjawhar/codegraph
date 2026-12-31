@@ -3,6 +3,7 @@ import type { MaybeYield } from '../resolution/cooperative-yield';
 import type { ResolutionContext } from '../resolution/types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { requirePatch } from './replay-patch-proof';
+import { requireStable } from './replay-refusals';
 import type { ScopedSynthesisInput } from './scoped-synthesis';
 import type { DerivedRead } from './resolution-dependencies';
 
@@ -76,7 +77,7 @@ export async function planScopedSynthesisMembership(
     let current: SynthesisInputFile | undefined;
     if (queries.getFileByPath(file)) {
       const source = context.readFile(file);
-      requirePatch(source !== null, 'unreadable-synthesis-input');
+      requireStable(source !== null, 'unreadable-required-input');
       current = evaluate(file, source);
       requirePatch(!current.reads.some(read => read.lookupKind === 'source-order' ||
         read.lookupKind === 'workspace-manifest-inventory' || read.lookupKind === 'project-package-inventory'),

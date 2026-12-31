@@ -261,7 +261,9 @@ export function openSynthesisProposalReceipt(
           // A pair read that fails proves nothing about the pair (B1Lead decision D-c):
           // a busy or unreadable read refuses the sync, a schema error in the sealed
           // receipt is damage, and any other error is a defect (M5). Only the open
-          // reads around an older receipt format (the outer catch).
+          // reads around an older receipt format (the outer catch). A payload
+          // that is not JSON is damage: the seal stores JSON.stringify output.
+          if (error instanceof SyntaxError) throw Object.assign(new IncompatibleOrDamaged('damaged-synthesis-proposal-receipt'), { cause: error });
           throw asUnreadableInput(error);
         }
       };

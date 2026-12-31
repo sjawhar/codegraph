@@ -24,7 +24,7 @@ import { attachPriorOverlay, EXTRACTION_RECEIPT, replayExtractionSelection } fro
 import { createReplayWork } from './replay-facts';
 import { observePatchedPhases } from './replay-patch-phases';
 import { requireProvenPriorReceipts } from './replay-predecessor-proof';
-import { IncompatibleOrDamaged } from './replay-refusals';
+import { IncompatibleOrDamaged, requireIntact } from './replay-refusals';
 import {
   PATCH_EDGE_FIELDS, PatchRows, patchProvider, patchWork, requirePatch, UnprovedOverlayPatch, validatePatch,
   type PatchExtractionReceipt, type PatchedCall, type SparsePublicationWork,
@@ -162,8 +162,8 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
         row.key, row.value, row.updated_at);
       rows.count('project_metadata', 'copied', written);
     }
-    requirePatch(!rows.one(GO_BATCH, `SELECT version FROM main.${GO_BATCH} WHERE version = 1`) &&
-      !rows.one(GO_PATCH_PROOF, `SELECT version FROM main.${GO_PATCH_PROOF} WHERE version = 1`), 'missing-proof-invalidation');
+    requireIntact(!rows.one(GO_BATCH, `SELECT version FROM main.${GO_BATCH} WHERE version = 1`) &&
+      !rows.one(GO_PATCH_PROOF, `SELECT version FROM main.${GO_PATCH_PROOF} WHERE version = 1`), 'damaged-go-donor-guard');
     rows.count(GO_BATCH, 'written', 1);
     rows.count(GO_PATCH_PROOF, 'written', 1);
     rows.count('nodes_fts', 'written', provider.oldIds.length + provider.newIds.length);

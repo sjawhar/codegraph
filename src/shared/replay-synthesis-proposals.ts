@@ -84,7 +84,9 @@ export function openPriorSynthesisProposals(db: SqliteDatabase, registry: readon
         // A pair read that fails proves nothing about the pair (B1Lead decision D-c):
         // a busy or unreadable read refuses the sync, a schema error in the sealed
         // receipts is damage, and any other error is a defect (M5). Only the open
-        // below reads around an older receipt format.
+        // below reads around an older receipt format. A payload that is not
+        // JSON is damage: both writers store JSON.stringify output.
+        if (error instanceof SyntaxError) throw Object.assign(new IncompatibleOrDamaged('damaged-synthesis-proposal-receipt'), { cause: error });
         throw asUnreadableInput(error);
       }
     }

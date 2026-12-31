@@ -17,6 +17,7 @@ import type { ReplayEdgeOwner } from './replay-edge-arbitration';
 import { RUBY_FLOW_BOUNDARY as boundary, RUBY_FLOW_OUTPUT_PASS as outputPass,
   type SharedFlowOutput, type SharedFlowOutputOrder } from './replay-flow-output-order';
 import { requirePatch } from './replay-patch-storage';
+import { IncompatibleOrDamaged, parseIntact, requireIntact } from './replay-refusals';
 import type { DerivedRead } from './resolution-dependencies';
 import { prepareResolutionEdgeCandidateLookup } from './resolution-producers';
 
@@ -52,9 +53,9 @@ export type SharedFlowOrdinaryEdgeOwner = Extract<ReplayEdgeOwner, { rawId: numb
 const ordinaryPhaseOrder = { prerequisite: 0, dependent: 1, conformance: 2, 'this-member': 3 };
 
 function ordinaryOwner(rawId: unknown, phase: unknown, attempt: unknown): SharedFlowOrdinaryEdgeOwner {
-  requirePatch(typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId > 0 &&
+  requireIntact(typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId > 0 &&
     typeof phase === 'string' && Object.hasOwn(ordinaryPhaseOrder, phase) &&
-    typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt >= 0, 'invalid-ruby-ordinary-edge-owner');
+    typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt >= 0, 'damaged-ruby-flow-receipt');
   return { rawId, phase: phase as SharedFlowOrdinaryEdgeOwner['phase'], attempt };
 }
 
@@ -159,7 +160,7 @@ interface RetainedFlowInput extends FlowInputReceipt {
 
 function receiptInput(partition: string): RetainedFlowInput {
   const [callerId, filePath, line, column, refName, targetId, confidence, count, fingerprint, failedCandidates, producerIds, owner] =
-    JSON.parse(partition) as unknown[];
+    parseIntact(partition, 'damaged-ruby-flow-receipt') as unknown[];
   if (typeof callerId !== 'string' || typeof filePath !== 'string' || typeof line !== 'number' ||
     typeof column !== 'number' || typeof refName !== 'string' || (targetId !== null && typeof targetId !== 'string') ||
     typeof confidence !== 'number' || !Number.isFinite(confidence) ||
@@ -168,18 +169,18 @@ function receiptInput(partition: string): RetainedFlowInput {
     (failedCandidates !== null && typeof failedCandidates !== 'string') ||
     !Array.isArray(producerIds) || !producerIds.every(id => Number.isSafeInteger(id) && id > 0) ||
     producerIds.length !== (targetId === null ? count : 0) || new Set(producerIds).size !== producerIds.length) {
-    throw new Error('Invalid Ruby parameter-flow input receipt');
+    throw new IncompatibleOrDamaged('damaged-ruby-flow-receipt');
   }
-  requirePatch(owner == null || targetId !== null && Array.isArray(owner) && owner.length === 3, 'invalid-ruby-flow-input-owner');
+  requireIntact(owner == null || targetId !== null && Array.isArray(owner) && owner.length === 3, 'damaged-ruby-flow-receipt');
   const edgeOwner = Array.isArray(owner) ? ordinaryOwner(owner[0], owner[1], owner[2]) : undefined;
   return { callerId, filePath, line, column, refName, targetId, confidence, count, fingerprint: fingerprint as string | null,
     failedCandidates, producerIds, edgeOwner };
 }
 
 function receiptWord(partition: string): [file: string, word: string, count: number] {
-  const [file, word, count] = JSON.parse(partition) as unknown[];
+  const [file, word, count] = parseIntact(partition, 'damaged-ruby-flow-receipt') as unknown[];
   if (typeof file !== 'string' || typeof word !== 'string' || typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1) {
-    throw new Error('Invalid Ruby parameter-flow write receipt');
+    throw new IncompatibleOrDamaged('damaged-ruby-flow-receipt');
   }
   return [file, word, count];
 }

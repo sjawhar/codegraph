@@ -5122,6 +5122,10 @@ export async function synthesizeCallbackEdges(
         markPass(pass.name, out.ms);
       } catch (err) {
         if (graphNodes > MAIN_RETRY_MAX_NODES) {
+          // A shared base build seals the proposal receipt from every pass. A
+          // skipped pass would publish the base without it, and every sync would
+          // rebuild its overlay, so the build fails instead (B1Lead, tax8 item C).
+          if (goSynthesis?.sealProposals) throw err;
           // Worker died at a scale where the main-thread retry is a process
           // OOM risk: skip the pass, keep the index alive, and say so.
           allPassesCompleted = false;

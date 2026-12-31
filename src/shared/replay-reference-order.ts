@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { DEPENDENCY_BATCHES, DEPENDENCY_FILES, readBaseDependencySchedule } from './replay-base-schedule';
 import { EditShapeRefusal } from './edit-shape-exit';
+import { requireIntact } from './replay-refusals';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import type { ReferencePhase } from './resolution-producers';
 
@@ -150,13 +151,13 @@ function baseFrameworkReferences(db: SqliteDatabase, first: number, last: number
     WHERE d.kind = 'node' AND d.key = ? AND d.producer >= ? AND d.producer <= ? ORDER BY d.producer`);
   const byId = new Map<number, BaseFrameworkReference>();
   function checked(rows: Record<string, unknown>[]): BaseFrameworkReference | undefined {
-    requireOrder(rows.length <= 1, 'Duplicate base framework reference order posting');
+    requireIntact(rows.length <= 1, 'damaged-base-reference-schedule');
     const row = rows[0];
     if (!row) return;
     const { id, coordinate, ownerId, path, kind, phase, empty } = row;
-    requireOrder(typeof id === 'number' && size(id) && id >= first && id <= last &&
+    requireIntact(typeof id === 'number' && size(id) && id >= first && id <= last &&
       isFrameworkReferenceCoordinate(coordinate) && typeof ownerId === 'string' && typeof path === 'string' &&
-      kind === 'references' && phase === 'dependent' && empty === 0, 'Invalid base framework reference order posting');
+      kind === 'references' && phase === 'dependent' && empty === 0, 'damaged-base-reference-schedule');
     return { id, ownerId, path, coordinate, phase };
   }
   function at(id: number): BaseFrameworkReference | undefined {
@@ -440,19 +441,19 @@ export class ReferenceOrderTree {
   private at(path: string | null): ReferenceOrderNode | undefined {
     if (path === null) return;
     const node = this.load(path);
-    requireOrder(node && node.path === path && size(node.cut) && node.cut > 0 && size(node.height) && node.height > 0 &&
+    requireIntact(node && node.path === path && size(node.cut) && node.cut > 0 && size(node.height) && node.height > 0 &&
       size(node.raw) && node.raw > 0 && size(node.prerequisite) && node.prerequisite <= node.raw &&
       size(node.subtreeRaw) && node.raw <= node.subtreeRaw &&
       size(node.subtreePrerequisite) && node.prerequisite <= node.subtreePrerequisite &&
       node.subtreePrerequisite <= node.subtreeRaw && node.left !== path && node.right !== path && node.parent !== path &&
-      (node.left === null || node.left !== node.right), 'Invalid reference order tree node');
+      (node.left === null || node.left !== node.right), 'damaged-predecessor-reference-order');
     return node;
   }
 
   private child(node: ReferenceOrderNode, side: 'left' | 'right') {
     const child = this.at(node[side]);
-    requireOrder(!child || child.parent === node.path && child.height < node.height &&
-      (side === 'left' ? child.cut <= node.cut : child.cut >= node.cut), 'Invalid reference order child');
+    requireIntact(!child || child.parent === node.path && child.height < node.height &&
+      (side === 'left' ? child.cut <= node.cut : child.cut >= node.cut), 'damaged-predecessor-reference-order');
     return child;
   }
 
@@ -461,16 +462,16 @@ export class ReferenceOrderTree {
     const right = this.child(node, 'right');
     const leftHeight = left?.height ?? 0;
     const rightHeight = right?.height ?? 0;
-    requireOrder(node.height === Math.max(leftHeight, rightHeight) + 1 && Math.abs(leftHeight - rightHeight) <= 1 &&
+    requireIntact(node.height === Math.max(leftHeight, rightHeight) + 1 && Math.abs(leftHeight - rightHeight) <= 1 &&
       node.subtreeRaw === node.raw + (left?.subtreeRaw ?? 0) + (right?.subtreeRaw ?? 0) &&
       node.subtreePrerequisite === node.prerequisite + (left?.subtreePrerequisite ?? 0) + (right?.subtreePrerequisite ?? 0),
-    'Invalid reference order subtree counts');
+    'damaged-predecessor-reference-order');
     return { left, right };
   }
 
   private rooted() {
     const root = this.at(this.root);
-    requireOrder(!root || root.parent === null, 'Invalid reference order root');
+    requireIntact(!root || root.parent === null, 'damaged-predecessor-reference-order');
     return root;
   }
 
@@ -505,7 +506,7 @@ export class ReferenceOrderTree {
     while (node) {
       const { left, right } = this.checked(node);
       const relative = compare(node);
-      requireOrder(relative !== 0, 'Two reference files share a source position');
+      requireIntact(relative !== 0, 'damaged-predecessor-reference-order');
       if (relative < 0) {
         next = node;
         node = left;
@@ -563,10 +564,10 @@ export class ReferenceOrderTree {
       if (parent.right === node.path) {
         raw += parent.raw + (children.left?.subtreeRaw ?? 0);
         prerequisite += parent.prerequisite + (children.left?.subtreePrerequisite ?? 0);
-      } else requireOrder(parent.left === node.path, 'Reference order parent does not own child');
+      } else requireIntact(parent.left === node.path, 'damaged-predecessor-reference-order');
       node = parent;
     }
-    requireOrder(node.path === this.root, 'Detached reference order node');
+    requireIntact(node.path === this.root, 'damaged-predecessor-reference-order');
     return counts(raw, prerequisite);
   }
 
@@ -619,7 +620,7 @@ export class ReferenceOrderTree {
   }
 
   insert(run: ReferenceOrderRun, compare: (node: ReferenceOrderRun) => number): void {
-    requireOrder(!this.load(run.path), 'Duplicate reference order path');
+    requireIntact(!this.load(run.path), 'damaged-predecessor-reference-order');
     const add = (node: ReferenceOrderNode | undefined): ReferenceOrderNode => {
       if (!node) {
         return this.branch({ ...run, parent: null, left: null, right: null,
@@ -627,7 +628,7 @@ export class ReferenceOrderTree {
       }
       const { left, right } = this.checked(node);
       const relative = compare(node);
-      requireOrder(relative !== 0, 'Duplicate reference order key');
+      requireIntact(relative !== 0, 'damaged-predecessor-reference-order');
       return relative < 0 ? this.balance(node, add(left), right) : this.balance(node, left, add(right));
     };
     this.setRoot(add(this.rooted()));
@@ -652,14 +653,14 @@ export class ReferenceOrderTree {
     let parent = node.parent;
     while (parent !== null) {
       const next = this.at(parent)!;
-      requireOrder(next.left === child || next.right === child, 'Missing reference order ancestor');
+      requireIntact(next.left === child || next.right === child, 'damaged-predecessor-reference-order');
       replacement = next.left === child
         ? this.balance(next, replacement, this.child(next, 'right'))
         : this.balance(next, this.child(next, 'left'), replacement);
       child = next.path;
       parent = next.parent;
     }
-    requireOrder(child === this.root, 'Detached reference order node');
+    requireIntact(child === this.root, 'damaged-predecessor-reference-order');
     this.setRoot(replacement);
     this.store(path, undefined);
   }
