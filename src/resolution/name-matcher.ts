@@ -25940,8 +25940,12 @@ function classMemberType(cls: Node, name: string, context: ResolutionContext): s
     memo = new Map();
     MEMBER_TYPE_MEMO.set(context, memo);
   }
-  const key = `${cls.id}|${name}`;
-  if (memo.has(key)) return memo.get(key)!;
+  // A later reader of the same class and member posts the reads of the fill
+  // (ruling 190): the class's file, through classMemberLines.
+  return readDependencyMemo(context, memo, `${cls.id}|${name}`, () => classMemberTypeNow(cls, name, context));
+}
+
+function classMemberTypeNow(cls: Node, name: string, context: ResolutionContext): string | null {
   const r = escapeRegExp(name);
   const pattern = cls.language === 'kotlin' || cls.language === 'swift'
     ? new RegExp(`\\b(?:val|var|let)\\s+${r}\\s*:\\s*([A-Z][\\w.]*)`)
@@ -25959,7 +25963,6 @@ function classMemberType(cls: Node, name: string, context: ResolutionContext): s
       break;
     }
   }
-  memo.set(key, found);
   return found;
 }
 
@@ -25974,8 +25977,11 @@ const MEMBER_LINES = new WeakMap<ResolutionContext, Map<string, Array<{ text: st
 function classMemberLines(cls: Node, context: ResolutionContext): Array<{ text: string; depth: number }> {
   let memo = MEMBER_LINES.get(context);
   if (!memo) MEMBER_LINES.set(context, (memo = new Map()));
-  const hit = memo.get(cls.id);
-  if (hit) return hit;
+  // A later reader of another member of the class posts the class's file too (ruling 190).
+  return readDependencyMemo(context, memo, cls.id, () => classMemberLinesNow(cls, context));
+}
+
+function classMemberLinesNow(cls: Node, context: ResolutionContext): Array<{ text: string; depth: number }> {
   const lines = context.getFileLines?.(cls.filePath) ?? context.readFile(cls.filePath)?.split(/\r?\n/) ?? [];
   const out: Array<{ text: string; depth: number }> = [];
   let depth = 0;
@@ -26000,7 +26006,6 @@ function classMemberLines(cls: Node, context: ResolutionContext): Array<{ text: 
       else if (ch === '}') depth = Math.max(0, depth - 1);
     }
   }
-  memo.set(cls.id, out);
   return out;
 }
 
