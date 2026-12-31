@@ -216,6 +216,7 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
           if (readOverlayBinding(checkout, locked, owner.record)?.id !== owner.id) refuseOverlayOwnership(locked);
           owner.verify?.();
           verifyStagedInputs(checkout.root, prepared, base, preparedDb);
+          if (prior) clearRefusalMarker(overlay);
           publishOverlay(checkout, locked, generation, staged, preparedDb.filename, owner, preparedDb.revision, previousOwner,
             previousOwnerRecord, previousRefusalMarker, legacyOwner);
         });
@@ -357,7 +358,8 @@ function publishOverlay(
     const restoredOverlay = restoreDatabase();
     const restoredJournals = restoredOverlay && restoreJournals();
     let restoredOwner = !legacyOwner && restore('overlay ownership record', restoreOwner);
-    const restoredMarker = !hadMarker || restore('refusal marker', () => fs.renameSync(previousMarker, marker));
+    const restoredMarker = (!hadMarker && previousRefusalMarker === undefined) ||
+      restore('refusal marker', () => fs.renameSync(previousMarker, marker));
     if (!restoredMarker && restoredOverlay && restoredOwner && previousOwner) {
       const refused = restore('overlay refusal', () => {
         if (readOverlayOwner(checkout, locked) !== previousOwner) refuseOverlayOwnership(locked);
