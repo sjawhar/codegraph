@@ -86,7 +86,7 @@ import { engine, engineHash } from '../shared/engine-id';
 import { lockExploreSidecar } from '../shared/explore-sidecar';
 import { fsyncPath } from '../shared/files';
 import { isPerCheckoutGraph } from '../shared/read-provenance';
-import type { SharedIndex } from '../shared/store';
+import type { SharedFaultReport, SharedIndex } from '../shared/store';
 import type { CodeGraph } from '../index';
 
 // Decided once, before `--color`/`--no-color` are stripped from argv below
@@ -1649,7 +1649,7 @@ program
     const projectPath = verifyContent ? shared?.root ?? startPath : resolveProjectPath(pathArg);
     const worktreeMismatch = detectWorktreeIndexMismatch(startPath, projectPath);
     const missingContent = verifyContent ? { contentCheck: 'unknown', mismatched: [], unreadable: ['.'] } : undefined;
-    const reportUninitialized = (status?: SharedIndex | { mode: 'local'; state: 'unknown' }): void => {
+    const reportUninitialized = (status?: SharedIndex | SharedFaultReport | { mode: 'local'; state: 'unknown' }): void => {
       console.log(JSON.stringify({
         initialized: false,
         version: packageJson.version,
@@ -1993,6 +1993,11 @@ program
           reportUninitialized({ ...sharedStatus, state: err.state, differences: null, refusal: undefined });
           return;
         }
+      }
+      // A shared checkout still gets its one JSON object; the exit status marks it as a fault.
+      if (options.json && shared && !reply?.hasWritten) {
+        const { sharedFaultReport } = await import('../shared/store');
+        reportUninitialized(sharedFaultReport(shared, err, sharedStatus));
       }
       error(`Failed to get status: ${err instanceof Error ? err.message : String(err)}`);
       process.exitCode = 1;
