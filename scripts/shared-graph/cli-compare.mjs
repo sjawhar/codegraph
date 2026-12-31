@@ -8,6 +8,16 @@
  * (`/work/r9l2-tester.0Sl62L/cli/compare.cjs`, used by `cli-flow.sh` and
  * `run-cli.py`), so a vitest test and the managed CLI flow use one comparator.
  *
+ * Changes from the tester's comparator (repair plan 7.1, T6):
+ * - C2: each read is answered by its own exit contract (`cycles` exits 1 when
+ *   it lists circular imports), and the reads are useful only when every fresh
+ *   read answers.
+ * - C3: each difference carries a multiset label, `order-only` or `content`,
+ *   beside the byte comparison, which stays the gate.
+ * - C4: in the managed flow each sync's own record (`CODEGRAPH_SYNC_RECORD`,
+ *   plan 4.2, from part b1) is cross-checked against the preload observer;
+ *   without a record the check is UNKNOWN, which never passes.
+ *
  * Library use: `runReads` on each side, then `compareReads(shared, fresh)`.
  * Command line (the managed flow's evidence layout):
  *   node cli-compare.mjs reads <cli> <project dir> <output dir>
@@ -20,9 +30,27 @@ import { pathToFileURL } from 'node:url';
 
 export const ROOT_MARK = '<ROOT>';
 
-/** A read: the CLI arguments after the command. */
-export function readSpec(args) {
-  return { args };
+/** A read answered when it exits 0 and prints something. */
+export function answeredOnZero({ status, out }) {
+  return status === 0 && out.length > 0;
+}
+
+/**
+ * `cycles` exits 1 when it lists circular imports and 0 when it lists none:
+ * that is its contract, so `codegraph cycles || exit 1` works as a CI check
+ * (src/bin/codegraph.ts). Its JSON answer is read either way; the exit status
+ * must agree with the count it prints.
+ */
+export function cyclesAnswered({ status, out }) {
+  let answer;
+  try { answer = JSON.parse(out); } catch { return false; }
+  if (!answer || !Number.isInteger(answer.count) || !Array.isArray(answer.cycles) || answer.cycles.length !== answer.count) return false;
+  return status === (answer.count > 0 ? 1 : 0);
+}
+
+/** A read: the CLI arguments after the command, and the test that its output answers. */
+export function readSpec(args, answered = args[0] === 'cycles' ? cyclesAnswered : answeredOnZero) {
+  return { args, answered };
 }
 
 /** The 25 reads of the tester's flow on codegraph's own tree. */
@@ -101,32 +129,72 @@ function normalized({ root, rows }) {
   return rows.map(row => ({ ...row, out: normalizeRoot(row.stdout, root), err: normalizeRoot(row.stderr, root) }));
 }
 
+/** JSON with every array's members and every object's keys in one order, or the sorted lines of text. */
+function canonical(text) {
+  const sorted = value => {
+    if (Array.isArray(value)) return value.map(sorted).map(item => JSON.stringify(item)).sort().map(item => JSON.parse(item));
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])]));
+    }
+    return value;
+  };
+  try { return `json:${JSON.stringify(sorted(JSON.parse(text)))}`; } catch { return `lines:${JSON.stringify(text.split('\n').sort())}`; }
+}
+
+/**
+ * C3: what kind of difference two outputs hold. `order-only` when sorting every
+ * JSON array (or the lines of text) makes them equal, else `content`. The byte
+ * comparison stays the gate; this label only says what it found.
+ */
+export function multisetLabel(shared, fresh) {
+  return canonical(shared) === canonical(fresh) ? 'order-only' : 'content';
+}
+
+function differenceLabel(a, b, fields) {
+  if (fields.includes('status')) return 'content';
+  return fields.every(field => multisetLabel(a[field], b[field]) === 'order-only') ? 'order-only' : 'content';
+}
+
 /** Compare two sides' reads. `state` is `equal`, `differ` or `UNKNOWN`. */
 export function compareReads(shared, fresh, reads = CODEGRAPH_TREE_READS) {
   const a = normalized(shared);
   const b = normalized(fresh);
-  if (a.length !== reads.length || b.length !== reads.length) {
-    return { state: 'UNKNOWN', reason: 'missing reads', compared: Math.min(a.length, b.length), differences: [],
-      emptyFresh: [], failedFresh: [] };
+  const misaligned = [a, b].some(rows => rows.length !== reads.length ||
+    rows.some((row, i) => JSON.stringify(row.args) !== JSON.stringify(reads[i].args)));
+  if (misaligned) {
+    return { state: 'UNKNOWN', reason: `the reads do not match the ${reads.length} expected (${a.length} shared, ${b.length} fresh)`,
+      compared: Math.min(a.length, b.length), differences: [], emptyFresh: [], failedFresh: [], failingShared: [], failingFresh: [],
+      labels: {} };
   }
   const differences = [];
   for (let i = 0; i < reads.length; i++) {
     const fields = ['status', 'out', 'err'].filter(field => a[i][field] !== b[i][field]);
     if (fields.length) {
       const first = [...a[i].out].findIndex((ch, k) => ch !== b[i].out[k]);
-      differences.push({ args: reads[i].args, fields, sharedStatus: a[i].status, freshStatus: b[i].status,
+      differences.push({ args: reads[i].args, fields, label: differenceLabel(a[i], b[i], fields),
+        sharedStatus: a[i].status, freshStatus: b[i].status,
         firstStdoutDifference: first, shared: a[i].out.slice(Math.max(0, first - 120), first + 240),
         fresh: b[i].out.slice(Math.max(0, first - 120), first + 240), sharedErr: a[i].err.slice(0, 400), freshErr: b[i].err.slice(0, 400) });
     }
   }
   const emptyFresh = b.filter(row => row.out.length === 0).map(row => row.args);
   const failedFresh = b.filter(row => row.status !== 0).map(row => ({ args: row.args, status: row.status }));
-  return { state: differences.length ? 'differ' : 'equal', compared: reads.length, differences, emptyFresh, failedFresh };
+  // C2: a read is failing when its output does not answer by its own exit contract.
+  const failing = rows => rows.filter((row, i) => !(reads[i].answered ?? answeredOnZero)(row))
+    .map(row => ({ args: row.args, status: row.status, stdoutBytes: row.out.length }));
+  const labels = {};
+  for (const { label } of differences) labels[label] = (labels[label] ?? 0) + 1;
+  return { state: differences.length ? 'differ' : 'equal', compared: reads.length, differences, labels, emptyFresh, failedFresh,
+    failingShared: failing(a), failingFresh: failing(b) };
 }
 
-/** Reads that fail or print nothing on both sides compare equal and prove nothing; allow a few (symbols absent at a state). */
+/**
+ * C2: reads that fail or print nothing compare equal on both sides and prove
+ * nothing, so every fresh read must answer. A symbol a state lacks is a read to
+ * replace, not a failure to allow.
+ */
 export function readsUseful(comparison, reads = CODEGRAPH_TREE_READS) {
-  return comparison.compared === reads.length && comparison.failedFresh.length <= 3 && comparison.emptyFresh.length <= 3;
+  return comparison.state !== 'UNKNOWN' && comparison.compared === reads.length && comparison.failingFresh.length === 0;
 }
 
 /** One line per difference, for an assertion message. */
@@ -151,10 +219,68 @@ export function loadTrace(evidence, label) {
   const replays = rows.filter(row => row.event === 'replayOverlay');
   const exits = rows.filter(row => row.event === 'exit');
   return { replays: replays.map(row => row.dependencyExecution), discovery: replays.map(row => row.discovery),
+    fallbacks: replays.map(row => row.sparsePublicationFallback ?? null),
     wholeGraphSynthesis: rows.filter(row => row.event === 'wholeGraphSynthesis').length,
     resolveOne: exits.reduce((n, row) => n + row.resolveOne, 0), processes: exits.length,
     maxRssKb: Math.max(0, ...exits.map(row => row.maxRssKb ?? 0)),
     status: JSON.parse(fs.readFileSync(path.join(evidence, `${label}-status.json`), 'utf8')) };
+}
+
+/** The reason code of a reason text: `unproved-synthesis-passes: a, b` is `unproved-synthesis-passes`. */
+function reasonCode(reason) {
+  return typeof reason === 'string' && reason.length ? reason.split(':')[0].trim() : null;
+}
+
+/** The route the preload observer saw: `unchanged` (no replay), `keyed`, or `fallback` with its reason code. */
+export function observedRoute(trace) {
+  if (trace.replays.length === 0) return { route: 'unchanged', reason: null };
+  const last = trace.replays.length - 1;
+  if (trace.replays.every(work => work && work.route === 'keyed' && !work.reason)) return { route: 'keyed', reason: null };
+  return { route: 'fallback', reason: reasonCode(trace.replays[last]?.reason ?? trace.fallbacks?.[last] ?? null) };
+}
+
+/** The record's route in the observer's terms (plan 4.2: keyed, unchanged, rebuild:<reason>, refused:<reason>, edit-shape-fallback). */
+function recordedRoute(route) {
+  if (route === 'keyed' || route === 'unchanged') return route;
+  if (route === 'edit-shape-fallback' || (typeof route === 'string' && route.startsWith('rebuild:'))) return 'fallback';
+  // A refused sync publishes no replay: the observer sees none complete.
+  if (typeof route === 'string' && route.startsWith('refused:')) return 'unchanged';
+  return null;
+}
+
+/**
+ * C4: the product's own per-invocation sync record (`CODEGRAPH_SYNC_RECORD`,
+ * repair plan 4.2, written from part b1) against the preload observer of the
+ * same sync: route, reason and the whole-graph synthesis count must agree.
+ * `agree`, `disagree` (with the fields), or `UNKNOWN` when there is no record,
+ * the record is partial or unreadable, or a field cannot be compared. UNKNOWN
+ * is never a pass.
+ */
+export function crossCheckRecord(record, trace) {
+  if (record === undefined || record === null) return { state: 'UNKNOWN', reason: 'no sync record', disagreements: [] };
+  if (typeof record !== 'object' || record.complete !== true) {
+    return { state: 'UNKNOWN', reason: 'a partial or unreadable sync record', disagreements: [] };
+  }
+  const observed = { ...observedRoute(trace), wholeGraphSynthesisCalls: trace.wholeGraphSynthesis };
+  const recorded = { route: recordedRoute(record.route), reason: record.reason ?? null,
+    wholeGraphSynthesisCalls: record.counters?.wholeGraphSynthesisCalls };
+  const unknown = [];
+  const disagreements = [];
+  if (recorded.route === null) unknown.push(`route ${JSON.stringify(record.route)} is not a record route`);
+  else if (recorded.route !== observed.route) disagreements.push('route');
+  if (observed.route === 'fallback' && observed.reason === null) unknown.push('the observer saw no reason for the fallback');
+  else if ((recorded.reason ?? null) !== observed.reason) disagreements.push('reason');
+  if (!Number.isInteger(recorded.wholeGraphSynthesisCalls)) unknown.push('the record has no wholeGraphSynthesisCalls counter');
+  else if (recorded.wholeGraphSynthesisCalls !== observed.wholeGraphSynthesisCalls) disagreements.push('wholeGraphSynthesisCalls');
+  const state = disagreements.length ? 'disagree' : unknown.length ? 'UNKNOWN' : 'agree';
+  return { state, disagreements, ...(unknown.length ? { reason: unknown.join('; ') } : {}), recorded, observed };
+}
+
+/** A sync's record file in the evidence directory: the parsed record, `undefined` when absent, `null` when unreadable. */
+export function loadRecord(evidence, label) {
+  const file = path.join(evidence, `${label}-record.json`);
+  if (!fs.existsSync(file)) return undefined;
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
 export const OBSERVED_SYNCS = ['init', 'sync-0-unchanged', 'sync-a', 'sync-a-unchanged', 'sync-b', 'sync-b-unchanged', 'sync-r', 'sync-r-unchanged'];
@@ -210,6 +336,14 @@ export function verdict(evidence, { reads = CODEGRAPH_TREE_READS } = {}) {
   const fresh = ['fresh-0', 'fresh-a', 'fresh-b'].map(name =>
     JSON.parse(fs.readFileSync(path.join(evidence, `${name}-status.json`), 'utf8')));
   checks.freshNotShared = fresh.every(status => status.mode !== 'shared');
+  // C4: each sync's own record against the observer. A missing record is UNKNOWN, which never passes.
+  const records = Object.fromEntries(OBSERVED_SYNCS.filter(label => label.startsWith('sync-'))
+    .map(label => [label, crossCheckRecord(loadRecord(evidence, label), traces[label])]));
+  const recordStates = Object.entries(records);
+  checks.recordMatchesObserver = recordStates.some(([, r]) => r.state === 'disagree') ? false
+    : recordStates.some(([, r]) => r.state === 'UNKNOWN')
+      ? `UNKNOWN: ${recordStates.filter(([, r]) => r.state === 'UNKNOWN').map(([label, r]) => `${label} (${r.reason})`).join(', ')}`
+      : true;
   const durationsFile = path.join(evidence, 'durations.jsonl');
   const durations = fs.existsSync(durationsFile) ? jsonLines(durationsFile) : [];
   const memory = durations.map(row => {
@@ -218,9 +352,11 @@ export function verdict(evidence, { reads = CODEGRAPH_TREE_READS } = {}) {
     return { ...row, maxRssKb: exits.length ? Math.max(...exits.map(r => r.maxRssKb ?? 0)) : null,
       heapLimitBytes: exits.find(r => r.mainThread)?.heapLimitBytes ?? null };
   });
-  return { pass: Object.values(checks).every(Boolean), checks, parity, controls: Object.fromEntries(
-    Object.entries(controls).map(([k, v]) => [k, { state: v.state, differing: v.differences.map(d => d.args.join(' ')) }])),
-    traces, durations: memory, fresh: fresh.map(s => ({ mode: s.mode, state: s.state })) };
+  return { pass: Object.values(checks).every(value => value === true), checks,
+    failing: Object.entries(checks).filter(([, value]) => value !== true).map(([name, value]) => (value === false ? name : `${name}: ${value}`)),
+    parity, controls: Object.fromEntries(
+      Object.entries(controls).map(([k, v]) => [k, { state: v.state, differing: v.differences.map(d => `${d.args.join(' ')} (${d.label})`) }])),
+    records, traces, durations: memory, fresh: fresh.map(s => ({ mode: s.mode, state: s.state })) };
 }
 
 function main(argv) {
