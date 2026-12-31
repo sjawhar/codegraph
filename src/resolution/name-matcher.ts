@@ -11854,6 +11854,7 @@ const RUST_PATH_DECLS = new WeakMap<ResolutionContext, Map<string, readonly Rust
 const RUST_PATH_LOADS = new WeakMap<ResolutionContext, Map<string, Map<string, RustPathDecl[]>>>();
 const RUST_PATH_LOADERS = new WeakMap<ResolutionContext, Map<string, readonly RustPathDecl[]>>();
 const RUST_FILES_BY_DIR = new WeakMap<ResolutionContext, Map<string, Map<string, string[]>>>();
+const RUST_FILES_IN_DIR = new WeakMap<ResolutionContext, Map<string, readonly string[]>>();
 const NO_RUST_PATH_DECLS: readonly RustPathDecl[] = [];
 /** An out-of-line module declaration, `pub(crate) mod name;`, from its visibility. */
 const RUST_MOD_DECL = /(?:\bpub(?:\s*\([^()]*\))?\s+)?\bmod\s+(?:r#)?([A-Za-z_]\w*)\s*;/g;
@@ -11953,6 +11954,12 @@ function rustPathLoads(context: ResolutionContext): Map<string, RustPathDecl[]> 
 
 /** The project's Rust files directly in `dir`. */
 function rustFilesIn(dir: string, context: ResolutionContext): readonly string[] {
+  // The directory's own entries, one seek each: no read of the rest of the project.
+  if (context.getFilesInDirectory) {
+    let inDir = RUST_FILES_IN_DIR.get(context);
+    if (!inDir) RUST_FILES_IN_DIR.set(context, (inDir = new Map()));
+    return readDependencyMemo(context, inDir, dir, () => context.getFilesInDirectory!(dir).filter(file => file.endsWith('.rs')));
+  }
   let holder = RUST_FILES_BY_DIR.get(context);
   if (!holder) RUST_FILES_BY_DIR.set(context, (holder = new Map()));
   const index = readDependencyMemo(context, holder, 'index', () => {
@@ -25190,6 +25197,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   RUST_PATH_LOADS.delete(context);
   RUST_PATH_LOADERS.delete(context);
   RUST_FILES_BY_DIR.delete(context);
+  RUST_FILES_IN_DIR.delete(context);
   RUST_SCOPED_REFS.delete(context);
   RUST_GLOB_ITEMS.delete(context);
   RUST_CRATES.delete(context);
