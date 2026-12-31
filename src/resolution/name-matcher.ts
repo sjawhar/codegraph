@@ -616,10 +616,40 @@ function pythonMemberLines(filePath: string, context: ResolutionContext): string
   if (!files) { files = new Map(); PYTHON_MEMBER_LINES.set(context, files); }
   let lines = files.get(filePath);
   if (!lines) {
-    lines = stripCommentsForRegex(context.readFile(filePath) ?? '', 'python').split('\n');
+    const text = context.readFile(filePath) ?? '';
+    lines = witnessedPythonSource(filePath, text, context)?.lines ?? stripCommentsForRegex(text, 'python').split('\n');
     files.set(filePath, lines);
   }
   return lines;
+}
+
+/** A Python file's comment-stripped lines and, once asked, which of them start a statement. */
+interface WitnessedPythonSource {
+  text: string;
+  lines: string[];
+  starts?: boolean[];
+}
+
+/**
+ * A base build wraps the context anew for each witnessed reference, and the
+ * memos above are kept per context. Witnessed views share what is read from
+ * a file's text under their owner, for the same text only: each reader still
+ * reads the file through its own view.
+ */
+const WITNESSED_PYTHON_SOURCES = new WeakMap<ResolutionContext, Map<string, WitnessedPythonSource>>();
+const WITNESSED_PYTHON_SOURCES_KEEP = 16;
+
+function witnessedPythonSource(filePath: string, text: string, context: ResolutionContext): WitnessedPythonSource | undefined {
+  const owner = witnessedResolutionViewOwner(context);
+  if (!owner) return undefined;
+  let files = WITNESSED_PYTHON_SOURCES.get(owner);
+  if (!files) WITNESSED_PYTHON_SOURCES.set(owner, (files = new Map()));
+  let shared = files.get(filePath);
+  if (shared?.text !== text) {
+    if (!shared && files.size >= WITNESSED_PYTHON_SOURCES_KEEP) files.delete(files.keys().next().value!);
+    files.set(filePath, (shared = { text, lines: stripCommentsForRegex(text, 'python').split('\n') }));
+  }
+  return shared;
 }
 
 function pythonLocalType(receiver: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
@@ -676,10 +706,18 @@ function pythonStatementStarts(filePath: string, context: ResolutionContext): bo
   if (!files) { files = new Map(); PYTHON_STATEMENT_STARTS.set(context, files); }
   let starts = files.get(filePath);
   if (starts) return starts;
+  const lines = pythonMemberLines(filePath, context);
+  // The lines a witnessed view was handed are the shared ones when its text is the same.
+  const owner = witnessedResolutionViewOwner(context);
+  const shared = owner ? WITNESSED_PYTHON_SOURCES.get(owner)?.get(filePath) : undefined;
+  if (shared?.lines === lines && shared.starts) {
+    files.set(filePath, shared.starts);
+    return shared.starts;
+  }
   starts = [];
   let depth = 0;
   let continued = false;
-  for (const line of pythonMemberLines(filePath, context)) {
+  for (const line of lines) {
     starts.push(depth === 0 && !continued);
     let quote = '';
     for (let i = 0; i < line.length; i++) {
@@ -691,6 +729,7 @@ function pythonStatementStarts(filePath: string, context: ResolutionContext): bo
     }
     continued = /\\\s*$/.test(line);
   }
+  if (shared?.lines === lines) shared.starts = starts;
   files.set(filePath, starts);
   return starts;
 }
@@ -16228,6 +16267,8 @@ interface WitnessedJsSource {
   scope?: JsScopeFile | null;
   objectSyntax?: JsFileSyntax;
   selectors?: Set<string>;
+  /** TypeScript class declarations by node id and span (tsClassDecl). */
+  classDecls?: Map<string, TsClassDecl | null>;
 }
 
 interface WitnessedJsFile {
@@ -25153,6 +25194,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   JS_SCOPE_READS.delete(context);
   PYTHON_MEMBER_LINES.delete(context);
   PYTHON_STATEMENT_STARTS.delete(context);
+  WITNESSED_PYTHON_SOURCES.delete(resolutionViewOwner(context));
   PYTHON_GLOBAL_CLASSES.delete(context);
   PYTHON_NAME_SCANS.delete(context);
   PYTHON_IMPORTED_FILES.delete(context);
@@ -36219,16 +36261,23 @@ function tsClassDecl(cls: Node, context: ResolutionContext): TsClassDecl | null 
   const hit = cache.get(cls.id);
   if (hit !== undefined) return hit;
   const source = context.readFile(cls.filePath);
-  const decl = source
-    ? {
-        lines: source
-          .split('\n')
-          .slice(Math.max(0, cls.startLine - 1), cls.endLine)
-          .map((rawLine) => rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '')),
-        lookups: 0,
-        linesByToken: null,
-      }
-    : null;
+  // Witnessed views share the declaration read from the same text and span.
+  const shared = witnessedJsSource(cls.filePath, context, source);
+  const span = `${cls.id}\0${cls.startLine}\0${cls.endLine}`;
+  let decl = shared?.classDecls?.get(span);
+  if (decl === undefined) {
+    decl = source
+      ? {
+          lines: source
+            .split('\n')
+            .slice(Math.max(0, cls.startLine - 1), cls.endLine)
+            .map((rawLine) => rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '')),
+          lookups: 0,
+          linesByToken: null,
+        }
+      : null;
+    if (shared) (shared.classDecls ??= new Map()).set(span, decl);
+  }
   if (cache.size >= TS_CLASS_LINES_KEEP) cache.delete(cache.keys().next().value!);
   cache.set(cls.id, decl);
   return decl;

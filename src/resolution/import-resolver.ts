@@ -234,16 +234,18 @@ function defaultExportHeads(filePath: string, source: string, context: Resolutio
   if (owner && !files) WITNESSED_DEFAULT_HEADS.set(owner, (files = new Map()));
   const cached = files ? files.get(filePath) : undefined;
   if (cached?.source === source) return cached.heads;
-  const code = stripCommentsForRegex(source, 'typescript');
-  const lineAt = makeLineAt(code, 1);
-  const inTemplateText = templateLiteralTextAt(source);
   const heads: DefaultExportHead[] = [];
-  EXPORT_DEFAULT_HEAD.lastIndex = 0;
-  for (let m = EXPORT_DEFAULT_HEAD.exec(code); m !== null; m = EXPORT_DEFAULT_HEAD.exec(code)) {
-    if (inTemplateText?.(m.index)) continue;
-    const value = readDefaultExport(code, m.index + m[0].length);
-    const from = lineAt(m.index);
-    heads.push({ value, from, to: value === null || value === 'anonymous' ? from : lineAt(value.nameAt) });
+  if (/\bexport\s+default\b/.test(source)) {
+    const code = stripCommentsForRegex(source, 'typescript');
+    const lineAt = makeLineAt(code, 1);
+    const inTemplateText = templateLiteralTextAt(source);
+    EXPORT_DEFAULT_HEAD.lastIndex = 0;
+    for (let m = EXPORT_DEFAULT_HEAD.exec(code); m !== null; m = EXPORT_DEFAULT_HEAD.exec(code)) {
+      if (inTemplateText?.(m.index)) continue;
+      const value = readDefaultExport(code, m.index + m[0].length);
+      const from = lineAt(m.index);
+      heads.push({ value, from, to: value === null || value === 'anonymous' ? from : lineAt(value.nameAt) });
+    }
   }
   if (files) {
     if (!cached && files.size >= WITNESSED_DEFAULT_HEADS_KEEP) files.delete(files.keys().next().value!);
@@ -291,7 +293,7 @@ function statedDefaultExport(filePath: string, idx: FileExportIndex, context: Re
   if (idx.statedDefault !== undefined) return idx.statedDefault;
   let stated: StatedDefault | undefined;
   const source = JS_FAMILY_FILE.test(filePath) ? context.readFile(filePath) : null;
-  if (source && /\bexport\s+default\b/.test(source)) {
+  if (source) {
     for (const { value, from, to } of defaultExportHeads(filePath, source, context)) {
       if (value === 'anonymous') {
         stated ??= 'anonymous';
