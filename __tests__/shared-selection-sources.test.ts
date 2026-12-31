@@ -83,6 +83,11 @@ interface CaseOptions {
    * only selectChangedReaders, so this is the sync it can make.
    */
   withholdVisibilityReaders?: boolean;
+  /**
+   * Arm S's sync does not run (its keyed patch leaves before selection at an exit another PR
+   * closes): arm U alone selects over P and a fresh index of T, as T3's base update does.
+   */
+  parentBaseOnly?: boolean;
 }
 
 interface CaseRun {
@@ -100,9 +105,10 @@ interface CaseRun {
   postings: Map<number, string[]>;
   /** Resolver inputs whose recorded answer no longer replays during the sync (`op path`). */
   failedInputs: string[];
-  /** The graph the sync published, and a fresh index of T. */
-  published: GraphRows;
+  /** The graph the sync published (none with `parentBaseOnly`), a fresh index of T, and P's graph. */
+  published?: GraphRows;
   fresh: GraphRows;
+  parent: GraphRows;
   /** With `withholdVisibilityReaders`: the readers planHierarchyVisibility found and the sync did not re-run. */
   withheld: number[];
 }
@@ -268,16 +274,18 @@ function disablePasses(names: readonly string[]): () => void {
 }
 
 // Contains edges carry no resolution.
-const EDGES = `SELECT s.file_path || ':' || coalesce(s.name, '') AS source, e.kind,
+const EDGES = (at: string) => `SELECT s.file_path || ':' || coalesce(s.name, '') AS source, e.kind,
   t.file_path || ':' || coalesce(t.name, '') AS target, e.line, e.col, e.provenance, e.metadata
-  FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+  FROM ${at}edges e JOIN ${at}nodes s ON s.id = e.source JOIN ${at}nodes t ON t.id = e.target
   WHERE e.kind <> 'contains' ORDER BY 1, 2, 3, 4, 5, 6, 7`;
-const REFS = `SELECT file_path, line, col, reference_name, reference_kind, status
-  FROM unresolved_refs ORDER BY 1, 2, 3, 4, 5, 6`;
+const REFS = (at: string) => `SELECT file_path, line, col, reference_name, reference_kind, status
+  FROM ${at}unresolved_refs ORDER BY 1, 2, 3, 4, 5, 6`;
 
-function readRows(db: SqliteDatabase): GraphRows {
+/** The graph of `db`, or of its attached `base` (P). */
+function readRows(db: SqliteDatabase, schema?: 'base'): GraphRows {
+  const at = schema ? `${schema}.` : '';
   const rows = (sql: string) => db.prepare(sql).all().map(row => JSON.stringify(Object.values(row)));
-  return { edges: rows(EDGES), refs: rows(REFS) };
+  return { edges: rows(EDGES(at)), refs: rows(REFS(at)) };
 }
 
 /**
@@ -425,7 +433,8 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       })
       : undefined;
     try {
-      expect(await syncShared(checkout)).toBe(generation);
+      if (options.parentBaseOnly) baseDbPath = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+      else expect(await syncShared(checkout)).toBe(generation);
     } catch (error) {
       // A sync error ends the case before arm U runs (b1's strict mode throws at an edit-shape
       // exit). Name the resolver inputs that no longer replayed and P's postings of the named
@@ -449,10 +458,12 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       overlay.mockRestore();
     }
     if (!baseDbPath) throw new Error('The sync made no overlay replay');
-    const { connection, status } = openSharedIndex(checkout);
-    if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
-    let published: GraphRows;
-    try { published = readRows(connection.getDb()); } finally { connection.close(); }
+    let published: GraphRows | undefined;
+    if (!options.parentBaseOnly) {
+      const { connection, status } = openSharedIndex(checkout);
+      if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
+      try { published = readRows(connection.getDb()); } finally { connection.close(); }
+    }
 
     // Arm U: a fresh index of T with P attached as `base`, as T3's base update holds them.
     const basePath = baseDbPath;
@@ -501,7 +512,10 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       attachImmutableBase(db, basePath);
       const parentBase = parentBaseArm(db);
       const { references, named, postings } = readParent(db, spec.readers);
-      return { routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db), withheld };
+      return {
+        routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db),
+        parent: readRows(db, 'base'), withheld,
+      };
     } finally { db.close(); }
   } finally {
     scorer.mockRestore();
@@ -1337,16 +1351,18 @@ const isThrough = (address: string, through: string) =>
   through.includes('|') ? address === through : address.startsWith(`${through}|`);
 
 const postedRows: Record<string, PostedRow> = {
-  // Django is detected once manage.py exists. Its resolver then answers a capitalized bare name with
-  // the class of that name in models/ (djangoResolver.resolve); before, python's framework set is empty.
+  // Django is detected once manage.py exists; before, python's framework set is empty. Two classes
+  // are named Article: name matching alone takes lib/article.py's, and Django's resolver prefers the
+  // one under models/ (djangoResolver.resolve, MODEL_DIRS), so the call's target changes. With one
+  // class both answers were the same class (Job b2l4-kinds6b-red-4: its control failed).
   'framework-set': {
     through: 'framework-set',
     before: {
-      'models/article.py': 'class Article:\n    pass\n',
-      'views.py': 'def show():\n    return Article()\n',
+      'models/article.py': 'class Article:\n    pass\n', 'lib/article.py': 'class Article:\n    pass\n',
+      'app/views.py': 'def show():\n    return Article()\n',
     },
     change: { 'manage.py': 'import os\n' },
-    readers: [{ file: 'views.py', kind: 'calls', name: 'Article' }],
+    readers: [{ file: 'app/views.py', kind: 'calls', name: 'Article' }],
   },
   // node_modules/foo is installed, so the bare import is out of the repository until a package of the
   // project's own takes the name: lib/package.json is renamed to foo (isInstalledPackage reads
@@ -1406,6 +1422,55 @@ function expectSelectedThrough(run: CaseRun, through: string): void {
   }
 }
 
+/** P's rows and a fresh index of T's rows at the named readers' sites: edges from that line of their file, and the references. */
+function namedSiteRows(run: CaseRun, rows: GraphRows): GraphRows {
+  const sites = [...run.named.values()].flat().map(id => {
+    const [file, line] = (run.references.get(id) ?? '').split(':');
+    return { file: file!, line: Number(line) };
+  });
+  return {
+    edges: rows.edges.filter(row => {
+      const [source, , , line] = JSON.parse(row) as [string, string, string, number];
+      return sites.some(site => source.startsWith(`${site.file}:`) && site.line === line);
+    }),
+    refs: rows.refs.filter(row => {
+      const [file, line] = JSON.parse(row) as [string, number];
+      return sites.some(site => site.file === file && site.line === line);
+    }),
+  };
+}
+
+/**
+ * Arm U alone, in both forms: each named reader is a producer, selected only through `through`, and
+ * every `through` address it posted in P is touched. Both forms return the same producers and keys.
+ */
+function expectParentBaseSelected(run: CaseRun, through: string): void {
+  const forms = [['sealed', run.parentBase], ['pre-seal', run.preSeal]] as const;
+  for (const [form, arm] of forms) {
+    const u = arm.result;
+    if (u.route !== 'keyed') throw new Error(`arm U (${form}) refused: ${String(u.refusal)}`);
+    const touched = keyText(u.touchedKeys);
+    const missing = [...run.named.values()].flat().filter(id => !u.producers.includes(id)).map(id => `${id} ${run.references.get(id)}`);
+    if (missing.length) {
+      throw new Error(`arm U (${form}): named readers missing from producers: ${JSON.stringify(missing)}; ` +
+        `producers ${JSON.stringify(describeProducers(run, u))}; touched ${through} keys ` +
+        `${JSON.stringify(touched.filter(key => isThrough(key, through)))}`);
+    }
+    for (const id of [...run.named.values()].flat()) {
+      const addresses = arm.selectors.get(id) ?? [];
+      expect(addresses.every(address => isThrough(address, through)),
+        `arm U (${form}): the addresses that select ${id} ${run.references.get(id)} (${JSON.stringify(addresses)}) are ${through}`).toBe(true);
+      for (const address of (run.postings.get(id) ?? []).filter(posted => isThrough(posted, through))) {
+        expect(touched, `arm U (${form}): touched keys`).toContain(address);
+      }
+    }
+  }
+  const [sealed, preSeal] = [run.parentBase.result, run.preSeal.result];
+  if (sealed.route !== 'keyed' || preSeal.route !== 'keyed') return;
+  expect(describeProducers(run, preSeal), 'arm U producers, pre-seal against sealed').toEqual(describeProducers(run, sealed));
+  expect(keyText(preSeal.touchedKeys), 'arm U touched keys, pre-seal against sealed').toEqual(keyText(sealed.touchedKeys));
+}
+
 describe.runIf(process.platform === 'linux')('a posting kind outside the kind table selects its reader alone', () => {
   for (const [name, row] of Object.entries(postedRows)) {
     const visibility = row.withholdVisibilityReaders ? { withholdVisibilityReaders: true } : {};
@@ -1423,4 +1488,29 @@ describe.runIf(process.platform === 'linux')('a posting kind outside the kind ta
       expectUnselectedRejected(await runCase(row, { namedThrough: null, ...visibility }));
     }, 180_000);
   }
+  // Arm S's framework-set row stops at exits b3 closes (EXPECTED_RED). T3's base update has no
+  // keyed patch and no such exit, so arm U alone must select the readers whose resolving framework
+  // set changes. The named reader's answer at its site differs between P and a fresh index of T,
+  // so a base update that leaves it unselected keeps P's answer and differs from a fresh index.
+  test('posted framework-set alone in arm U', async () => {
+    const row = postedRows['framework-set']!;
+    const run = await runCase(row, { namedThrough: row.through, parentBaseOnly: true });
+    expectPostedThrough(run, row.through);
+    expectParentBaseSelected(run, row.through);
+    expect(namedSiteRows(run, run.fresh), "the named readers' answers in a fresh index of T against P")
+      .not.toEqual(namedSiteRows(run, run.parent));
+  }, 180_000);
+
+  test('posted framework-set alone in arm U control: selected through no posting, a fresh index of T differs from P', async () => {
+    const run = await runCase(postedRows['framework-set']!, { namedThrough: null, parentBaseOnly: true });
+    for (const [form, arm] of [['sealed', run.parentBase], ['pre-seal', run.preSeal]] as const) {
+      const producers = new Set(arm.result.route === 'keyed' ? arm.result.producers : []);
+      for (const id of [...run.named.values()].flat()) {
+        expect(producers.has(id), `arm U (${form}): ${id} ${run.references.get(id)} is selected`).toBe(false);
+      }
+    }
+    expect([...run.named.values()].flat().length, 'named readers in P').toBeGreaterThan(0);
+    expect(namedSiteRows(run, run.fresh), "the named readers' answers in a fresh index of T against P")
+      .not.toEqual(namedSiteRows(run, run.parent));
+  }, 180_000);
 });
