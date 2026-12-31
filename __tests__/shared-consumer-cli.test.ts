@@ -209,6 +209,20 @@ if (process.env.FIXTURE_FLOCK_PATH) {
     return spawnSync(command, args, options);
   };
 }
+if (process.env.FIXTURE_FLOCK_LOG) {
+  const fs = require('node:fs');
+  const childProcess = require('node:child_process');
+  const spawnSync = childProcess.spawnSync;
+  childProcess.spawnSync = (command, args, options) => {
+    if (command === 'flock') {
+      const fd = options?.stdio?.[3];
+      let file = null;
+      try { if (typeof fd === 'number') file = fs.readlinkSync('/proc/self/fd/' + fd); } catch {}
+      fs.appendFileSync(process.env.FIXTURE_FLOCK_LOG, JSON.stringify({ args, file }) + '\\n');
+    }
+    return spawnSync(command, args, options);
+  };
+}
 if (process.env.FIXTURE_QUERY_PAUSE) {
   const fs = require('node:fs');
   const { spawnSync } = require('node:child_process');
@@ -2085,12 +2099,15 @@ process.exit(0);
     // The two times differ by one nanosecond, which a millisecond clock or a text comparison gets wrong.
     entry(earlier!, '2026-12-31T10:00:01Z', 2);
     entry(later!, '2026-12-31T10:00:01.000000001Z', 1);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'not-initialized', generation: later });
     f.success(['init', '--yes']);
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: later });
     // Without the later one, a base with an index entry comes before the base with none.
     removeDatabase(f, repoDir, later!);
     const second = path.join(f.root, 'second-checkout');
     git(f.source, 'worktree', 'add', '--detach', second);
+    expect(JSON.parse(f.run(['status', '--json'], {}, second).stdout))
+      .toMatchObject({ state: 'not-initialized', generation: earlier });
     const initialized = f.run(['init', '--yes'], {}, second);
     expect(initialized.status, initialized.stderr).toBe(0);
     expect(JSON.parse(f.run(['status', '--json'], {}, second).stdout)).toMatchObject({ state: 'ready', generation: earlier });
@@ -2127,6 +2144,9 @@ process.exit(0);
       expect(fs.readdirSync(path.join(repoDir, 'bases')).sort()).toEqual([other, noDatabase].sort());
       expect(fs.existsSync(path.join(repoDir, 'bases', other, 'codegraph.db'))).toBe(true);
       const pointer = fs.readFileSync(newest);
+      const status = JSON.parse(f.success(['status', '--json']));
+      expect(status).toMatchObject({ mode: 'shared', state: 'base-missing', repo });
+      expect(status.generation ?? null).toBeNull();
       expect(expectBaseMissing(f, ['init', '--yes'])).toContain(noDatabase);
       expect(fs.existsSync(overlay)).toBe(false);
       expect(fs.readFileSync(newest)).toEqual(pointer);
@@ -2141,6 +2161,39 @@ process.exit(0);
     expect(expectBaseMissing(f, ['init', '--yes', '--base', named!])).toContain(named);
     expect(fs.existsSync(overlay)).toBe(false);
     expect(fs.readFileSync(newest, 'utf8')).toBe(`${usable}\n`);
+  }, 60_000);
+
+  /** The flock calls in a log the preload wrote that ask for an exclusive lock (flock(1): -x, -e, --exclusive). */
+  function exclusiveLocks(log: string): Array<{ args: string[]; file: string | null }> {
+    if (!fs.existsSync(log)) return [];
+    return fs.readFileSync(log, 'utf8').split('\n').filter(Boolean)
+      .map(line => JSON.parse(line) as { args: string[]; file: string | null })
+      .filter(({ args }) => args.some(arg => arg === '--exclusive' || /^-[a-zA-Z]*[xe]/.test(arg)));
+  }
+
+  test('reports before init the older generation that init falls back to, without rewriting newest or locking exclusively', () => {
+    const f = fixture();
+    const { repoDir, generations: [older, noDatabase], newest } = prepared(f, 2);
+    removeDatabase(f, repoDir, noDatabase!);
+    const pointer = fs.readFileSync(newest);
+    const pointerFile = fs.statSync(newest, { bigint: true });
+    const statusLocks = path.join(f.root, 'status-flock.log');
+    const status = f.run(['status', '--json'], { FIXTURE_FLOCK_LOG: statusLocks });
+    expect(status.status, status.stderr).toBe(0);
+    // What status reports before init for a listed checkout whose newest generation is usable,
+    // with the generation that init uses.
+    expect(JSON.parse(status.stdout)).toMatchObject({ mode: 'shared', repo, state: 'not-initialized', generation: older });
+    expect(fs.readFileSync(newest)).toEqual(pointer);
+    const after = fs.statSync(newest, { bigint: true });
+    expect([after.ino, after.mtimeNs]).toEqual([pointerFile.ino, pointerFile.mtimeNs]);
+    expect(exclusiveLocks(statusLocks)).toEqual([]);
+    // The log shows an exclusive lock when a command takes one: init locks the checkout exclusively.
+    const initLocks = path.join(f.root, 'init-flock.log');
+    const init = f.run(['init', '--yes'], { FIXTURE_FLOCK_LOG: initLocks });
+    expect(init.status, init.stderr).toBe(0);
+    expect(exclusiveLocks(initLocks)).not.toEqual([]);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: older });
+    expect(fs.readFileSync(newest)).toEqual(pointer);
   }, 60_000);
 
   test('keeps the previous database when writing its replacement registration fails', () => {

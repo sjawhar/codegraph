@@ -884,15 +884,15 @@ export function checkLocalBase(checkout: SharedCheckout, generation: string): vo
 }
 
 /**
- * The generation that `init` with no `--base` opens (architect ruling 205). It
- * is the generation that `newest` names. When the store is missing that
- * generation's files, it is the newest usable generation of the store in index
- * order, or still the one `newest` names when none is usable, so that the
- * caller reports `base-missing` for it. This never writes `newest`: only
- * `codegraph-bases prepare` moves it, under `fetch.lock`.
+ * The generation that `init` with no `--base` opens (architect ruling 205), and
+ * that `status` reports before `init`. It is the generation that `newest` names
+ * (`pointer`). When the store is missing that generation's files, it is the
+ * newest usable generation of the store in index order, or still the one
+ * `newest` names when none is usable, so that the caller reports `base-missing`
+ * for it. This never writes `newest`: only `codegraph-bases prepare` moves it,
+ * under `fetch.lock`.
  */
-export function initialGeneration(checkout: SharedCheckout): string | null {
-  const pointer = newest(checkout.repoDir);
+export function initialGeneration(checkout: SharedCheckout, pointer = newest(checkout.repoDir)): string | null {
   if (!pointer) return null;
   try {
     checkLocalBase(checkout, pointer);
@@ -1193,9 +1193,11 @@ function applyBaseReadFailure(status: SharedIndex, error: unknown): boolean {
 }
 
 function withoutOverlay(checkout: SharedCheckout, status: SharedIndex): { status: SharedIndex; connection: null } {
-  const generation = newest(checkout.repoDir);
-  if (generation) {
+  const pointer = newest(checkout.repoDir);
+  if (pointer) {
+    let generation = pointer;
     try {
+      generation = initialGeneration(checkout, pointer) ?? pointer;
       checkLocalBase(checkout, generation);
       refreshBaseMarks(checkout, generation);
       checkLocalBase(checkout, generation);
