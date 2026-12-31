@@ -559,6 +559,7 @@ export class QueryBuilder {
     getNodesByQualifiedNameExact?: NodeStatement;
     getNodesByLowerName?: NodeStatement;
     hasFilesOfLanguage?: SqliteStatement;
+    getFilePathsOfLanguage?: SqliteStatement;
     getCobolIncludesByMember?: SqliteStatement;
     getCobolFilesByStem?: SqliteStatement;
     getUnresolvedCount?: SqliteStatement;
@@ -1944,6 +1945,14 @@ export class QueryBuilder {
       this.stmts.hasFilesOfLanguage = this.db.prepare('SELECT 1 FROM files WHERE language = ? LIMIT 1');
     }
     return this.stmts.hasFilesOfLanguage.get(language) !== undefined;
+  }
+
+  /** The paths of the index's files of this language. Seeks idx_files_language. */
+  getFilePathsOfLanguage(language: string): string[] {
+    if (!this.stmts.getFilePathsOfLanguage) {
+      this.stmts.getFilePathsOfLanguage = this.db.prepare('SELECT path FROM files WHERE language = ?');
+    }
+    return (this.stmts.getFilePathsOfLanguage.all(language) as Array<{ path: string }>).map((row) => row.path);
   }
 
   /**

@@ -31,7 +31,7 @@ import { isLexicalBindingOfJsThisCall } from './name-matcher';
 import { isCppDeclaredTypeRef, isCppSupertypeRef, matchCppDeclaredType, matchCppSupertype, clearCppSupertypeMemos } from './cpp-supertypes';
 import { gateSwiftTypeTarget, clearSwiftTypeVisibility, swiftExtendedConformances } from './swift-type-visibility';
 import { clearDartLibraryMemos } from './dart-libraries';
-import { clearVbnetReceiverMemos, isVbMemberRead, isVbPathCall, matchVbMemberRead, matchVbPathCall } from './vbnet-receivers';
+import { clearVbnetReceiverMemos, firstVbProjectFile, isVbMemberRead, isVbPathCall, matchVbMemberRead, matchVbPathCall, readVbProjectInfo, vbProjectSettings } from './vbnet-receivers';
 import {
   clearPascalScopeMemos, gatePascalCall, isPascalInheritedCall, isPascalParenlessRef, isPascalSystemCall, matchPascalHelperCall,
   matchPascalInheritedCall, matchPascalNestedCall, matchPascalParenlessRef, matchPascalSystemCall,
@@ -45,6 +45,7 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
+import { csharpProjectFileNames, csharpProjectSettings, readCSharpProjectFiles } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -65,7 +66,7 @@ import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
@@ -319,9 +320,21 @@ const MODULE_CONFIG_ROOT_FILES = ['tsconfig.json', 'jsconfig.json', 'tsconfig.ba
  * Project-relative config path → `<digest>@<stamp>`: a digest of what
  * resolution reads from it (see `moduleConfigDigest`) and the stamp of the file
  * it was read from (see `moduleConfigEntry`), 'absent' for one not there. An
- * older engine wrote the digest alone.
+ * older engine wrote the digest alone. A key ending in one of the listings
+ * below stands for the C# or VB.NET project files of its folder (see
+ * `projectListingEntry`).
  */
 export type ModuleConfigSnapshot = Record<string, string>;
+
+/**
+ * The snapshot key of a folder's C# project files (`src/*.{csproj,props}`) and
+ * of its VB.NET project files (`src/*.{vbproj}`). No file either listing names
+ * ends in `}`, so no file's key is one of these.
+ */
+const CSHARP_PROJECT_LISTING = '*.{csproj,props}';
+const VB_PROJECT_LISTING = '*.{vbproj}';
+/** A C# or VB.NET project file, or a folder's listing of them. */
+const PROJECT_INPUT = /(?:\.(?:csproj|props|vbproj)|\*\.\{(?:csproj,props|vbproj)\})$/i;
 
 /** A stored snapshot's files (see `getModuleConfigSnapshot`); an index without one, or one an older engine wrote, has none. */
 export function parseModuleConfigSnapshot(stored: string | null): ModuleConfigSnapshot {
@@ -335,16 +348,51 @@ export function parseModuleConfigSnapshot(stored: string | null): ModuleConfigSn
   }
 }
 
-/** Each of `files` (absolute) as the project sees it now, keyed by its project-relative path. */
+/**
+ * Each of `files` (absolute) as the project sees it now, keyed by its
+ * project-relative path, and the project files each listing among them names.
+ */
 function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, previous: ModuleConfigSnapshot): ModuleConfigSnapshot {
   const snapshot: ModuleConfigSnapshot = {};
-  for (const abs of files) {
+  const pending = [...files];
+  for (let i = 0; i < pending.length; i++) {
+    const abs = pending[i]!;
     const rel = path.relative(projectRoot, abs).replace(/\\/g, '/');
+    if (rel in snapshot) continue;
+    const listing = path.basename(abs);
+    if (listing === CSHARP_PROJECT_LISTING || listing === VB_PROJECT_LISTING) {
+      const { entry, names } = projectListingEntry(path.dirname(abs), listing === CSHARP_PROJECT_LISTING, previous[rel]);
+      snapshot[rel] = entry;
+      for (const name of names) pending.push(path.join(path.dirname(abs), name));
+      continue;
+    }
     // A config outside the project (an `extends` into node_modules or a parent
     // folder) is read where it is; the key stays relative so the index moves.
     snapshot[rel] = moduleConfigEntry(abs, previous[rel], projectRoot);
   }
   return snapshot;
+}
+
+/**
+ * One folder's listing entry: a digest of the project file names resolution
+ * reads there (C#: every `.csproj` and `.props`, as a set; VB.NET: the first
+ * `.vbproj` in directory order) and the folder's stamp, 'absent' for none.
+ * Adding, removing or renaming a file moves a folder's stamp, so a folder
+ * whose stamp hasn't moved isn't listed again, and its project files carry on
+ * from the snapshot before; otherwise the names come back for their files to
+ * join this one.
+ */
+function projectListingEntry(dir: string, csharp: boolean, previous: string | undefined): { entry: string; names: string[] } {
+  let stat: fs.Stats | undefined;
+  try {
+    stat = fs.statSync(dir, { throwIfNoEntry: false });
+  } catch { /* a folder that can't be looked at lists nothing */ }
+  if (!stat?.isDirectory()) return { entry: 'absent', names: [] };
+  const stamp = `${stat.mtimeMs}:${stat.size}`;
+  if (previous?.endsWith(`@${stamp}`)) return { entry: previous, names: [] };
+  const names = csharp ? csharpProjectFileNames(dir).sort() : [firstVbProjectFile(dir)].filter((name): name is string => name !== null);
+  const digest = names.length === 0 ? 'absent' : createHash('sha256').update(JSON.stringify(names)).digest('hex').slice(0, 16);
+  return { entry: `${digest}@${stamp}`, names };
 }
 
 /**
@@ -386,8 +434,33 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
+    : /\.(?:csproj|props)$/i.test(file) ? csharpProjectDigestText(abs)
+    : /\.vbproj$/i.test(file) ? vbProjectDigestText(abs)
     : aliasConfigFields(abs) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
+}
+
+/** What C# resolution reads from a project or props file (see csharpProjectSettings), each part as a set; it skips one it can't read. */
+function csharpProjectDigestText(abs: string): string {
+  let text: string;
+  try {
+    text = readRegularFileSync(abs, 'utf8');
+  } catch {
+    return 'unreadable';
+  }
+  const { staticUsings, usings, implicitUsings } = csharpProjectSettings(text);
+  return JSON.stringify([[...new Set(staticUsings)].sort(), [...new Set(usings)].sort(), implicitUsings]);
+}
+
+/** What VB.NET resolution reads from a project file (see vbProjectSettings); one it can't read still makes its folder a project. */
+function vbProjectDigestText(abs: string): string {
+  let text: string;
+  try {
+    text = readRegularFileSync(abs, 'utf8');
+  } catch {
+    return 'unreadable';
+  }
+  return JSON.stringify(vbProjectSettings(text, path.basename(abs)));
 }
 
 /**
@@ -426,20 +499,29 @@ function cargoManifestDigestText(abs: string): string {
   }
 }
 
-/** The files of `now` whose digest differs from `was`'s; a stamp alone moved nothing. */
-export function changedModuleConfigs(was: ModuleConfigSnapshot, now: ModuleConfigSnapshot): string[] {
+/** Changed input digests and first project listings that require one upgrade reconciliation. */
+export function changedModuleConfigs(was: ModuleConfigSnapshot | null, now: ModuleConfigSnapshot): string[] {
+  // An index built before project files counted may already contain stale
+  // references, even when all its project files have since been removed.
+  const firstProjectListings = [CSHARP_PROJECT_LISTING, VB_PROJECT_LISTING]
+    .filter((rel) => rel in now && (was === null || !(rel in was)));
+  if (was === null) return firstProjectListings;
+
   const digest = (entry: string): string => entry.split('@')[0]!;
   // A snapshot from before manifests and compile databases counted says nothing about them.
   const buildFilesKnown = 'Cargo.toml' in was;
-  return Object.keys(now).filter((rel) =>
+  return firstProjectListings.concat(Object.keys(now).filter((rel) =>
     (buildFilesKnown || !/(?:^|\/)(?:Cargo\.toml|compile_commands\.json)$/.test(rel)) &&
-    digest(was[rel] ?? 'absent') !== digest(now[rel]!));
+    // A known listing tracks additions. A newly indexed folder already
+    // resolves its own sources, so its new entries do not reopen the language.
+    (rel in was || !PROJECT_INPUT.test(rel)) &&
+    digest(was[rel] ?? 'absent') !== digest(now[rel]!)));
 }
 
 /**
  * The languages whose imports a changed config file governs: the ES-module
  * family for a tsconfig / jsconfig, Go for a go.mod, Rust for a Cargo manifest,
- * C and C++ for a compile database.
+ * C and C++ for a compile database, C# and VB.NET for their project files.
  */
 export function moduleConfigLanguages(changed: readonly string[]): Set<Language> {
   const languages = new Set<Language>();
@@ -448,6 +530,8 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     else if (rel === PROJECT_CONFIG_FILENAME) languages.add('php');
     else if (/(?:^|\/)Cargo\.toml$/.test(rel)) languages.add('rust');
     else if (/(?:^|\/)compile_commands\.json$/.test(rel)) for (const language of ['c', 'cpp'] as const) languages.add(language);
+    else if (/(?:\.(?:csproj|props)|\*\.\{csproj,props\})$/i.test(rel)) languages.add('csharp');
+    else if (/(?:\.vbproj|\*\.\{vbproj\})$/i.test(rel)) languages.add('vbnet');
     else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }
   return languages;
@@ -1412,6 +1496,12 @@ export class ReferenceResolver {
       getAllFiles: () => {
         return this.queries.getAllFilePaths();
       },
+
+      // Sync finds these files again from the folders of the indexed files
+      // (see projectFileListings), so no read here notes one as a
+      // module-config file.
+      readCSharpProjectFiles: (directory: string) => readCSharpProjectFiles(this.projectRoot, directory),
+      readVbProjectInfo: (directory: string) => readVbProjectInfo(this.projectRoot, directory),
 
       listDirectories: (relativePath: string) => {
         const target = relativePath === '.' || relativePath === ''
@@ -3916,7 +4006,31 @@ export class ReferenceResolver {
     const files = new Set<string>(this.moduleConfigFiles);
     for (const name of MODULE_CONFIG_ROOT_FILES) files.add(path.join(this.projectRoot, name));
     for (const rel of Object.keys(was)) files.add(path.join(this.projectRoot, rel));
+    for (const listing of this.projectFileListings()) files.add(listing);
     return moduleConfigSnapshot(this.projectRoot, files, was);
+  }
+
+  /**
+   * The folders C# and VB.NET resolution read project files from, as listing
+   * paths (see CSHARP_PROJECT_LISTING): the folder of every indexed file of
+   * the language and each folder above it. Taken from the index, not from
+   * what this process resolved, so a later process and the resolver workers'
+   * reads count alike; a project without such files costs one indexed seek
+   * per language.
+   */
+  private projectFileListings(): string[] {
+    const listings: string[] = [];
+    for (const [language, listing] of [['csharp', CSHARP_PROJECT_LISTING], ['vbnet', VB_PROJECT_LISTING]] as const) {
+      const folders = new Set<string>();
+      for (const file of this.queries.getFilePathsOfLanguage(language)) {
+        for (let dir = path.posix.dirname(file); !folders.has(dir); dir = path.posix.dirname(dir)) {
+          folders.add(dir);
+          if (dir === '.') break;
+        }
+      }
+      for (const dir of folders) listings.push(path.join(this.projectRoot, dir, listing));
+    }
+    return listings;
   }
 
   /** The Cargo workspace's crates, read from disk the first time; every member's manifest joins the snapshot. */

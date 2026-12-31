@@ -2,8 +2,9 @@
  * A sync follows a change to the files import resolution is configured by
  * (#2977): `tsconfig.json` / `jsconfig.json` `paths` and `baseUrl`, their
  * `extends` chain, a `go.mod` module path, Cargo manifests, a
- * `compile_commands.json`, and the PHP `webRoot` of a `codegraph.json`
- * (#3298). The resolver read them once and
+ * `compile_commands.json`, the PHP `webRoot` of a `codegraph.json`
+ * (#3298), and the C# and VB.NET project and props files above a source
+ * file. The resolver read them once and
  * kept the maps for its lifetime, and the watcher follows source files only,
  * so an edit kept resolving imports by the old mapping — in the same process,
  * and in later ones too, since a sync re-resolves only the changed files.
@@ -13,6 +14,7 @@
  * its own.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -568,5 +570,214 @@ describe('a sync follows a module-config change (#2977)', () => {
     }
     expect(stateOf(tsRoot, ts)).toEqual(tsBefore);
     expect(stateOf(goRoot, go)).toEqual(goBefore);
+  }, 120_000);
+});
+
+const CS_SOURCES: Files = {
+  'src/CatalogSpec.cs': 'namespace App.Specs;\npublic class CatalogSpec {\n    public void Runs() { Call(1); }\n}\n',
+  'src/ExpressionBuilder.cs': 'namespace App.Execution;\npublic static class ExpressionBuilder {\n    public static object Call(object target) => target;\n}\n',
+};
+const csproj = (items = ''): string => `<Project><PropertyGroup><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>${items}</Project>\n`;
+const STATIC_USING_PROPS = '<Project><ItemGroup><Using Include="App.Execution.ExpressionBuilder" Static="true"/></ItemGroup></Project>\n';
+const CS_PROJECT: Files = { 'src/Fixture.csproj': csproj(), 'src/Directory.Build.props': STATIC_USING_PROPS };
+
+const VB_SOURCES: Files = {
+  'app/Main.vb': 'Public Class AppMain\n    Public Sub RunQualified(ByVal worker As WorkerRoot.Services.Worker)\n        worker.DoWork()\n    End Sub\n'
+    + '    Public Sub RunImported(ByVal worker As Worker)\n        worker.DoWork()\n    End Sub\nEnd Class\n',
+  'lib/Worker.vb': 'Namespace Services\n    Public Class Worker\n        Public Sub DoWork()\n        End Sub\n    End Class\nEnd Namespace\n',
+  'other/Worker.vb': 'Namespace OtherServices\n    Public Class Worker\n        Public Sub DoWork()\n        End Sub\n    End Class\nEnd Namespace\n',
+};
+const vbproj = (root: string): string => `<Project><PropertyGroup><RootNamespace>${root}</RootNamespace></PropertyGroup></Project>\n`;
+const VB_PROJECTS: Files = {
+  'app/App.vbproj': '<Project><ItemGroup><Import Include="WorkerRoot.Services"/></ItemGroup></Project>\n',
+  'lib/Lib.vbproj': vbproj('WorkerRoot'),
+};
+
+function git(root: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+/** `tracked` committed to a new git repository that ignores `ignored`, which is written beside it. */
+function ignoredProject(root: string, tracked: Files, ignored: Files, alsoIgnored: string[] = []): void {
+  const names = [...new Set([...Object.keys(ignored), ...alsoIgnored])];
+  write(root, { ...tracked, '.gitignore': ['/.codegraph/', ...names.map((name) => `/${name}`)].join('\n') + '\n' });
+  git(root, 'init', '-q');
+  git(root, 'add', '-A');
+  git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-q', '-m', 'initial');
+  write(root, ignored);
+}
+
+/** The files and names of what the calls in `name` of `file` land on. */
+function callsOf(graph: CodeGraph, file: string, name: string): string[] {
+  const node = graph.getNodesInFile(file).find((n) => n.name === name)!;
+  return graph.getOutgoingEdges(node.id)
+    .filter((e) => e.kind === 'calls')
+    .map((e) => `${graph.getNode(e.target)!.filePath}::${graph.getNode(e.target)!.name}`)
+    .sort();
+}
+
+/**
+ * Index `tracked` beside the ignored `before`, then write `after` and remove
+ * `removed` among the ignored files, which leaves git with nothing to list,
+ * and sync: in the same process, or in a later one when `reopen`. Returns the
+ * graph and what a full index of the final tree holds.
+ */
+async function syncIgnoredEdit(
+  tracked: Files, before: Files, after: Files, opts: { removed?: string[]; reopen?: boolean } = {},
+): Promise<{ root: string; graph: CodeGraph; full: string[] }> {
+  const removed = opts.removed ?? [];
+  const names = [...Object.keys(after), ...removed];
+  const root = tempRoot();
+  ignoredProject(root, tracked, before, names);
+  let graph = await index(root);
+  write(root, after);
+  for (const file of removed) fs.rmSync(path.join(root, file));
+  expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+  if (opts.reopen) {
+    graph.close();
+    graphs.splice(graphs.indexOf(graph), 1);
+    graph = await CodeGraph.open(root);
+    graphs.push(graph);
+  }
+  await graph.sync();
+  const final: Files = { ...before, ...after };
+  for (const file of removed) delete final[file];
+  const fullRoot = tempRoot();
+  ignoredProject(fullRoot, tracked, final, names);
+  return { root, graph, full: stateOf(fullRoot, await index(fullRoot)) };
+}
+
+function storedSnapshot(root: string): Record<string, string> {
+  const db = DatabaseConnection.open(getDatabasePath(root));
+  try {
+    const stored = db.getDb().prepare("SELECT value FROM project_metadata WHERE key = 'module_config_snapshot'").get() as { value: string };
+    return JSON.parse(stored.value) as Record<string, string>;
+  } finally {
+    db.close();
+  }
+}
+
+describe('a sync follows an ignored C# or VB.NET project file, with nothing for git to list', () => {
+  for (const reopen of [false, true]) {
+    const where = reopen ? 'in a later process' : 'in the same process';
+    it(`C# project and props files appear, ${where}`, async () => {
+      const { root, graph, full } = await syncIgnoredEdit(CS_SOURCES, {}, CS_PROJECT, { reopen });
+      expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+      expect(stateOf(root, graph)).toEqual(full);
+    }, 120_000);
+
+    it(`VB.NET project files appear, ${where}`, async () => {
+      const { root, graph, full } = await syncIgnoredEdit(VB_SOURCES, {}, VB_PROJECTS, { reopen });
+      expect(callsOf(graph, 'app/Main.vb', 'RunQualified')).toEqual(['lib/Worker.vb::DoWork']);
+      expect(callsOf(graph, 'app/Main.vb', 'RunImported')).toEqual(['lib/Worker.vb::DoWork']);
+      expect(stateOf(root, graph)).toEqual(full);
+    }, 120_000);
+  }
+
+  it('a props file loses its static using', async () => {
+    const { root, graph, full } = await syncIgnoredEdit(CS_SOURCES, CS_PROJECT, { 'src/Directory.Build.props': '<Project></Project>\n' });
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual([]);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('a props file is removed', async () => {
+    const { root, graph, full } = await syncIgnoredEdit(CS_SOURCES, CS_PROJECT, {}, { removed: ['src/Directory.Build.props'] });
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual([]);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('a project root namespace changes, then the project file is removed', async () => {
+    const { root, graph, full } = await syncIgnoredEdit(VB_SOURCES, VB_PROJECTS, { 'lib/Lib.vbproj': vbproj('OtherRoot') });
+    expect(callsOf(graph, 'app/Main.vb', 'RunQualified')).toEqual([]);
+    expect(stateOf(root, graph)).toEqual(full);
+    fs.rmSync(path.join(root, 'app/App.vbproj'));
+    await graph.sync();
+    const fullRoot = tempRoot();
+    ignoredProject(fullRoot, VB_SOURCES, { 'lib/Lib.vbproj': vbproj('OtherRoot') }, Object.keys(VB_PROJECTS));
+    expect(stateOf(root, graph)).toEqual(stateOf(fullRoot, await index(fullRoot)));
+  }, 120_000);
+
+  it('a project file edit that moves no using or namespace re-opens nothing', async () => {
+    const root = tempRoot();
+    ignoredProject(root, { ...CS_SOURCES, ...VB_SOURCES }, { ...CS_PROJECT, ...VB_PROJECTS });
+    const graph = await index(root);
+    const before = stateOf(root, graph);
+    const reopen = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage');
+    try {
+      write(root, {
+        'src/Fixture.csproj': csproj('<ItemGroup><PackageReference Include="Serilog" Version="4.0.0"/></ItemGroup>'),
+        'src/Directory.Build.props': STATIC_USING_PROPS.replace('<ItemGroup>', '<ItemGroup><Compile Remove="obj/**"/>'),
+        'lib/Lib.vbproj': vbproj('WorkerRoot').replace('</PropertyGroup>', '<OutputType>Library</OutputType></PropertyGroup>'),
+      });
+      await graph.sync();
+      expect(reopen).not.toHaveBeenCalled();
+    } finally {
+      reopen.mockRestore();
+    }
+    expect(stateOf(root, graph)).toEqual(before);
+  }, 120_000);
+
+  it('a VB.NET project file after the first in its folder re-opens nothing; the first does', async () => {
+    const root = tempRoot();
+    ignoredProject(root, VB_SOURCES, { ...VB_PROJECTS, 'lib/Second.vbproj': vbproj('SecondRoot') });
+    const graph = await index(root);
+    // The first `.vbproj` in directory order is the project's: name it as this filesystem lists them.
+    const [first, second] = fs.readdirSync(path.join(root, 'lib')).filter((name) => name.endsWith('.vbproj'));
+    const reopen = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage');
+    try {
+      write(root, { [`lib/${second}`]: vbproj('ElseRoot') });
+      await graph.sync();
+      expect(reopen).not.toHaveBeenCalled();
+      write(root, { [`lib/${first}`]: vbproj('ElseRoot') });
+      await graph.sync();
+      expect(reopen.mock.calls.map(([language]) => language)).toEqual(['vbnet']);
+    } finally {
+      reopen.mockRestore();
+    }
+  }, 120_000);
+
+  it.each(['added', 'removed'] as const)('the first upgraded sync follows project files %s since indexing', async edit => {
+    const root = tempRoot();
+    const tracked = { ...CS_SOURCES, ...VB_SOURCES };
+    const projects = { ...CS_PROJECT, ...VB_PROJECTS };
+    const adding = edit === 'added';
+    ignoredProject(root, tracked, adding ? {} : projects, Object.keys(projects));
+    const graph = await index(root);
+    const calls = () => [
+      callsOf(graph, 'src/CatalogSpec.cs', 'Runs'),
+      callsOf(graph, 'app/Main.vb', 'RunQualified'),
+      callsOf(graph, 'app/Main.vb', 'RunImported'),
+    ];
+    const none = [[], [], []];
+    const resolved = [['src/ExpressionBuilder.cs::Call'], ['lib/Worker.vb::DoWork'], ['lib/Worker.vb::DoWork']];
+    expect(calls()).toEqual(adding ? none : resolved);
+    const old = Object.fromEntries(Object.entries(storedSnapshot(root)).filter(([rel]) => !/proj|props/i.test(rel)));
+    const db = DatabaseConnection.open(getDatabasePath(root));
+    try {
+      db.getDb().prepare("UPDATE project_metadata SET value = ? WHERE key = 'module_config_snapshot'").run(JSON.stringify(old));
+    } finally {
+      db.close();
+    }
+    if (adding) write(root, projects);
+    else for (const file of Object.keys(projects)) fs.rmSync(path.join(root, file));
+    expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+
+    await graph.sync();
+    expect(calls()).toEqual(adding ? resolved : none);
+    const reopen = vi.spyOn(ExtractionOrchestrator.prototype, 'resurrectResolutionEdgesForLanguage');
+    try {
+      await graph.sync();
+      expect(reopen).not.toHaveBeenCalled();
+      expect(calls()).toEqual(adding ? resolved : none);
+    } finally {
+      reopen.mockRestore();
+    }
+  }, 120_000);
+
+  it('a project without C# or VB.NET files records no project folders', async () => {
+    const root = tempRoot();
+    write(root, TS_BEFORE);
+    await index(root);
+    expect(Object.keys(storedSnapshot(root)).filter((rel) => /proj|props/i.test(rel))).toEqual([]);
   }, 120_000);
 });
