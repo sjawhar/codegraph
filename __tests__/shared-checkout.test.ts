@@ -335,10 +335,10 @@ test.runIf(process.platform === 'linux')('shared init refuses installed packages
       "export function useIt() { return parseToken('x') + generated(); }",
     ].join('\n'));
     fs.writeFileSync(path.join(source, 'definition.ts'), 'export function parseToken(s: string) { return s; }\n');
-    const external = path.join(tmp, 'external.ts');
-    fs.writeFileSync(external, 'export function beforeLink() { return 1; }\n');
-    fs.symlinkSync(external, path.join(source, 'linked.ts'));
-    git('add', '.gitignore', 'tsconfig.json', 'package.json', 'caller.ts', 'definition.ts', 'linked.ts');
+    const linkTarget = 'z-link-target.txt';
+    fs.writeFileSync(path.join(source, linkTarget), 'export function beforeLink() { return 1; }\n');
+    fs.symlinkSync(linkTarget, path.join(source, 'linked.ts'));
+    git('add', '.gitignore', 'tsconfig.json', 'package.json', 'caller.ts', 'definition.ts', 'linked.ts', linkTarget);
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Fixture');
     fs.writeFileSync(path.join(config, 'shared.json'), JSON.stringify({
       store, repositories: [{ repo, defaultBranch: 'main', sourceClone: source }],
@@ -470,18 +470,26 @@ fs.renameSync = (from, to) => {
     expect(refusedInit.stdout + refusedInit.stderr).toContain(reason);
     const linked = path.join(tmp, 'linked');
     git('worktree', 'add', '--detach', linked, 'HEAD');
-    fs.writeFileSync(external, 'export function afterLink() { return 2; }\n');
+    const external = path.join(tmp, 'external.ts');
+    fs.writeFileSync(external, 'export function beforeLink() { return 2; }\n');
+    expect(fs.statSync(external).size).toBe(fs.statSync(path.join(linked, linkTarget)).size);
+    fs.unlinkSync(path.join(linked, linkTarget));
+    fs.symlinkSync(external, path.join(linked, linkTarget));
+    git('-C', linked, 'add', linkTarget);
+    git('-C', linked, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+      'commit', '-m', 'Redirect the linked source outside the checkout');
+    expect(git('-C', linked, 'diff', '--name-only', 'HEAD^', 'HEAD').trim()).toBe(linkTarget);
     expect(git('-C', linked, 'status', '--porcelain')).toBe('');
     const changedTarget = run(linked, 'init', '--yes');
     expect(changedTarget.status, changedTarget.stdout + changedTarget.stderr).toBe(1);
-    expect(changedTarget.stdout + changedTarget.stderr).toContain('needs-rebase');
+    expect(changedTarget.stdout + changedTarget.stderr).toContain('needs-rebase: Checkout input differs from the base: linked.ts');
     expect(fs.existsSync(path.join(linked, '.codegraph'))).toBe(false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }, 85_000);
 
-test.runIf(process.platform === 'linux')('base build retries a stopped build after the default branch advances', () => {
+test.runIf(process.platform === 'linux')('base build retries in its own staging directory after the default branch advances', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-base-retry-'));
   try {
     const source = path.join(tmp, 'source');
@@ -491,7 +499,7 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
     const repoDir = path.join(store, repo);
     const worktree = path.join(repoDir, 'source');
     const staging = path.join(repoDir, 'bases', '.building-Ab123Z');
-    const stopped = path.join(worktree, '.codegraph-build-11111111-1111-4111-8111-111111111111');
+    const stopped = path.join(staging, 'source', '.codegraph-build-11111111-1111-4111-8111-111111111111');
     fs.mkdirSync(source);
     fs.mkdirSync(config, { recursive: true });
     const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' });
@@ -505,8 +513,7 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
     git('remote', 'add', 'origin', `https://${repo}.git`);
     const old = commit('export function retryBase() { return 1; }\n');
     git('worktree', 'add', '--detach', worktree, old);
-    fs.mkdirSync(staging, { recursive: true });
-    fs.mkdirSync(stopped);
+    fs.mkdirSync(stopped, { recursive: true });
     fs.writeFileSync(path.join(stopped, '.gitignore'), '*\n!.gitignore\n');
     fs.writeFileSync(path.join(stopped, 'codegraph.db'), 'incomplete staging data');
     const current = commit('export function retryBase() { return 2; }\n');
@@ -521,16 +528,14 @@ test.runIf(process.platform === 'linux')('base build retries a stopped build aft
     });
     const unknown = path.join(worktree, 'not-owned-by-build.txt');
     fs.writeFileSync(unknown, 'keep');
-    const dirty = build();
-    expect(dirty.status).toBe(1);
-    expect(fs.readFileSync(unknown, 'utf8')).toBe('keep');
-    expect(git('-C', worktree, 'rev-parse', 'HEAD').trim()).toBe(old);
-    fs.unlinkSync(unknown);
     const retried = build();
     expect(retried.status, retried.stdout + retried.stderr).toBe(0);
+    expect(fs.readFileSync(unknown, 'utf8')).toBe('keep');
+    expect(git('-C', worktree, 'rev-parse', 'HEAD').trim()).toBe(old);
     const generation = fs.readFileSync(path.join(repoDir, 'newest'), 'utf8').trim();
     const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, 'bases', generation, 'manifest.json'), 'utf8'));
     expect(manifest.commit).toBe(current);
+    expect(fs.readdirSync(path.join(repoDir, 'bases'))).toEqual([generation]);
     expect(fs.existsSync(stopped)).toBe(false);
     expect(fs.existsSync(staging)).toBe(false);
     const priorManifestPath = path.join(repoDir, 'bases', generation, 'manifest.json');

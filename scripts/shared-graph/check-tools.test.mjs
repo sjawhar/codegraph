@@ -437,7 +437,7 @@ test('pause at a backup progress step leaves pages remaining', async () => {
   assert.equal(await exited, 0, stderr);
 });
 
-test('the existing publication hooks keep their shape', async () => {
+test('the overlay publication hook records the stopped rename before release', async () => {
   const dir = cell();
   const ready = join(dir, 'ready');
   const release = join(dir, 'release');
@@ -454,7 +454,9 @@ test('the existing publication hooks keep their shape', async () => {
   });
   const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
   for (let i = 0; i < 500 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(readFileSync(ready, 'utf8'), String(child.pid));
+  assert.deepEqual(JSON.parse(readFileSync(ready, 'utf8')), {
+    pid: child.pid, from: join(dir, 'staged.db'), to: join(dir, 'overlay-x.db'),
+  });
   assert(!existsSync(join(dir, 'overlay-x.db')), 'rename ran before release');
   writeFileSync(release, '');
   assert.equal(await exited, 0);

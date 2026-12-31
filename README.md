@@ -527,7 +527,9 @@ codegraph index [path]            # Rebuild the full index from scratch (--quiet
 codegraph sync [path]             # Incremental update
 codegraph status [path]           # Show statistics (--json, --strict)
 codegraph unlock [path]           # Remove a stale lock file that's blocking indexing
-codegraph base build --repo <repo> # Build a shared base from a configured repository's default branch
+codegraph base build --repo <repo> [--commit <sha>] # Build a new shared base
+codegraph base update --repo <repo> --parent <generation> # Update from an installed shared base
+codegraph base gc --repo <repo>   # Collect unused shared bases
 codegraph query <search>          # Search symbols (--kind, --limit, --json)
 codegraph explore <query>         # Relevant symbols' source + call paths in one shot (same output as the codegraph_explore MCP tool)
 codegraph context <task>          # Relevant symbols, relationships and code for a task description (--format markdown|json)
@@ -563,7 +565,13 @@ On Linux with `flock`, the release CLI can share one read-only index among clone
 }
 ```
 
-`repo` matches the Git checkout's `origin` without the protocol, credentials, or `.git` suffix. `CODEGRAPH_SHARED_DIR`, if set, overrides `store`. Run `codegraph base build --repo github.com/example/project` on the host. It builds from a private worktree at the configured default branch in the source clone, preferring its `origin` tracking ref. It does not update an existing base or fetch from the remote.
+`repo` matches the Git checkout's `origin` without the protocol, credentials, or `.git` suffix. `CODEGRAPH_SHARED_DIR`, if set, overrides `store`.
+
+Run `codegraph base build --repo github.com/example/project --commit <sha>` with the full hash of a commit already in the source clone. Without `--commit`, the build uses the configured default branch and prefers its `origin` tracking ref.
+
+To advance an installed base, put the configured source clone at the target commit with a clean, full checkout. Run `codegraph base update --repo github.com/example/project --parent <generation>` with the installed generation's identifier. The update reuses extraction for unchanged files that are still in scope. If it reports `extraction_context`, build a new base at the target commit. Both commands create a sealed generation using local Git objects. Pass `--generation <uuid>` to choose the generation's lowercase UUID.
+
+Run `codegraph base gc --repo github.com/example/project` to collect unused generations. The collector keeps generations that readers hold open. It also keeps the newest generation and generations registered within the last seven days unless they have been withdrawn.
 
 Run `codegraph init` to create a checkout's overlay. It parses only files whose inputs differ from the base, and stores the resulting graph differences. Run `codegraph sync` after edits; queries use the last successful graph until then. `codegraph status --json` shows `mode`, `repo`, `store`, `generation`, `differences` and `state`.
 

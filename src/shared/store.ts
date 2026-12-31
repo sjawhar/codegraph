@@ -5,14 +5,16 @@ import { DatabaseConnection } from '../db';
 import { CURRENT_SCHEMA_VERSION } from '../db/migrations';
 import { getCodeGraphDir } from '../directory';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
-import { resolveParseTimeoutMs } from '../extraction/parse-budget';
+import { extractionParseOptions } from '../extraction/parse-budget';
 import { CodeGraphPackageVersion } from '../mcp/version';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
-import type { SharedCheckout } from './config';
+import { validRepositoryId, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY } from './replay-storage-names';
+import { BaseInvariantError } from './base-invariants';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
+import { registerOverlay } from './registry';
 
 export const engine = {
   cli: CodeGraphPackageVersion,
@@ -24,26 +26,31 @@ export const engine = {
   baseFormat: 2,
   // These knobs can change indexed records even when source bytes match.
   ambiguousNameCeiling: AMBIGUOUS_NAME_CEILING,
-  parseTimeoutMs: resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),
-  valueReferences: process.env.CODEGRAPH_VALUE_REFS !== '0',
+  ...extractionParseOptions(),
 };
 export const engineId = JSON.stringify(engine);
-const engineHash = createHash('sha256').update(engineId).digest('hex');
+export const engineHash = createHash('sha256').update(engineId).digest('hex');
 export const overlayName = `overlay-${engineHash}.db`;
 
 export interface BaseManifest {
   repo: string;
+  repositoryId?: number;
   generation: string;
   parent: string | null;
   commit: string;
   tree: string;
   engine: typeof engine;
   extractionInputs: InputFile[];
+  extractionContextDigest?: string;
   resolutionInputs: InputWitness[];
   files: Array<{ path: string; size: number; contentHash: string; blob: string | null; language: string }>;
+  /** The full scope scan found no indexable paths. Older manifests have no marker. */
+  emptyScope?: true;
+  /** Retained files reparsed after a change to their effective extraction. */
+  reparsedRetainedFiles?: number;
 }
 
-export type SharedState = 'ready' | 'not-initialized' | 'base-missing' | 'needs-rebase' | 'incompatible';
+export type SharedState = 'ready' | 'not-initialized' | 'base-missing' | 'base-withdrawn' | 'needs-rebase' | 'incompatible';
 
 export interface SharedIndex {
   mode: 'shared';
@@ -69,7 +76,7 @@ export class SharedIndexError extends Error {
   }
 }
 
-function generationName(value: unknown): value is string {
+export function generationName(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 }
 
@@ -80,48 +87,61 @@ export function generationDirectory(repoDir: string, generation: string): string
 
 export function newest(repoDir: string): string | null {
   const filename = path.join(repoDir, 'newest');
-  try { ownedEntry(filename); } catch (error) { if (missing(error)) return null; throw error; }
-  const generation = fs.readFileSync(filename, 'utf8').trimEnd();
+  let generation: string;
+  try {
+    ownedEntry(filename);
+    generation = fs.readFileSync(filename, 'utf8').trimEnd();
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
   if (!generationName(generation)) throw new SharedIndexError('incompatible', 'Invalid newest generation pointer');
   return generation;
 }
 
+export function hasWithdrawalTombstone(repoDir: string, generation: string): boolean {
+  if (!generationName(generation)) throw new SharedIndexError('incompatible', 'Invalid base generation identifier');
+  try {
+    ownedEntry(path.join(repoDir, 'withdrawn', generation));
+    return true;
+  } catch (error) {
+    if (missing(error)) return false;
+    throw error;
+  }
+}
+
 function readManifestFile(repoDir: string, generation: string): BaseManifest {
+  if (hasWithdrawalTombstone(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
   const dir = generationDirectory(repoDir, generation);
   ownedEntry(dir, true);
   const filename = path.join(dir, 'manifest.json');
   ownedEntry(filename);
   const value: BaseManifest = JSON.parse(fs.readFileSync(filename, 'utf8'));
-  if (value.generation !== generation ||
+  if (!value || value.generation !== generation ||
+    (value.repositoryId !== undefined && !validRepositoryId(value.repositoryId)) ||
     !Array.isArray(value.extractionInputs) ||
     !value.extractionInputs.every((entry, index, inputs) =>
       Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && entry[0].length > 0 &&
       (index === 0 || inputs[index - 1]![0] < entry[0]) &&
       typeof entry[1] === 'string' && /^[\da-f]{64}$/.test(entry[1])) ||
-    !Array.isArray(value.files) || !value.files.length ||
+    !Array.isArray(value.files) || (value.files.length === 0 ? value.emptyScope !== true : value.emptyScope !== undefined) ||
     !Array.isArray(value.resolutionInputs) || !value.resolutionInputs.every(isInputWitness)) {
     throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
   }
   return value;
 }
 
-export function readManifest(repoDir: string, generation: string): BaseManifest {
+export function readManifest(repoDir: string, generation: string, purpose: 'read' | 'update-parent' = 'read'): BaseManifest {
   const value = readManifestFile(repoDir, generation);
   if (JSON.stringify(value.engine) !== engineId) {
+    if (purpose === 'update-parent' && typeof value.engine?.parseTimeoutMs === 'number' &&
+      typeof value.engine.valueReferences === 'boolean' &&
+      JSON.stringify({ ...value.engine, ...extractionParseOptions() }) === engineId) {
+      throw new BaseInvariantError('extraction_context', 'Parser options differ from the parent base');
+    }
     throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
   }
   return value;
-}
-
-/** The local builder can replace its pointer after sealing the new base format. */
-export function readPublishedBuildManifest(repoDir: string, generation: string, repo: string): BaseManifest | null {
-  const value = readManifestFile(repoDir, generation);
-  if (value.repo !== repo) throw new Error('Published base belongs to another repository');
-  const publishedEngine = JSON.stringify(value.engine);
-  if (publishedEngine === engineId) return value;
-  const { baseFormat: _baseFormat, ...previousEngine } = engine;
-  if (publishedEngine === JSON.stringify(previousEngine)) return null;
-  throw new SharedIndexError('incompatible', `Invalid base manifest for ${generation}`);
 }
 
 export function overlayPath(checkout: SharedCheckout): string {
@@ -257,18 +277,22 @@ function inspectSharedIndex(
     marker = readRefusalMarker(overlay);
     if (purpose === 'read' && marker) {
       status.generation = marker.generation;
-      status.state = 'needs-rebase';
-      status.refusal = marker.reason;
+      if (hasWithdrawalTombstone(repoDir, marker.generation)) {
+        status.state = 'base-withdrawn';
+      } else {
+        status.state = 'needs-rebase';
+        status.refusal = marker.reason;
+      }
       return { status, connection: null };
     }
-    status.generation = newest(repoDir);
-    if (!status.generation) return { status, connection: null };
     const db = DatabaseConnection.open(overlay, { readOnly: true });
     try { saved = metadata(db, 'main'); } finally { db.close(); }
   } catch (error) {
     if (!missing(error)) throw error;
     status.generation ??= newest(repoDir);
-    if (status.generation) status.state = 'not-initialized';
+    if (status.generation) {
+      status.state = hasWithdrawalTombstone(repoDir, status.generation) ? 'base-withdrawn' : 'not-initialized';
+    }
     return { status, connection: null };
   }
   const generation = saved.get(META.generation);
@@ -278,6 +302,10 @@ function inspectSharedIndex(
     return { status, connection: null };
   }
   status.generation = generation;
+  if (hasWithdrawalTombstone(repoDir, generation)) {
+    status.state = 'base-withdrawn';
+    return { status, connection: null };
+  }
   const knownRefusal = saved.get(META.refusal);
   if (purpose === 'read' && knownRefusal !== undefined) {
     status.state = 'needs-rebase';
@@ -292,13 +320,24 @@ function inspectSharedIndex(
     ownedEntry(path.join(baseDir, 'manifest.json'));
   } catch (error) {
     if (!missing(error)) throw error;
-    status.state = 'needs-rebase';
+    status.state = hasWithdrawalTombstone(repoDir, generation) ? 'base-withdrawn' : 'needs-rebase';
     return { status, connection: null };
   }
   // A legacy overlay can be migrated between the two opens. A writer
   // installs the lease before publishing a WAL database at this path.
   checkOverlay();
-  const connection = DatabaseConnection.openShared(overlay, base, purpose, unlock);
+  let connection: DatabaseConnection;
+  try {
+    connection = DatabaseConnection.openShared(overlay, base, purpose, unlock, () => {
+      // The lease excludes collection while we check the tombstone and attach.
+      if (hasWithdrawalTombstone(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+    });
+  } catch (error) {
+    const withdrawn = error instanceof SharedIndexError && error.state === 'base-withdrawn';
+    if (!withdrawn && !missing(error)) throw error;
+    status.state = withdrawn || hasWithdrawalTombstone(repoDir, generation) ? 'base-withdrawn' : 'needs-rebase';
+    return { status, connection: null };
+  }
   try {
     const donor = metadata(connection, 'base');
     // Read overlay metadata again on the attached handle: a writer may have
@@ -324,6 +363,7 @@ function inspectSharedIndex(
     status.differences = differences;
     if (refusal !== undefined) status.refusal = refusal;
     status.state = 'ready';
+    if (purpose === 'read') registerOverlay(checkout, generation, engineHash);
     return { status, connection };
   } catch (error) {
     connection.close();

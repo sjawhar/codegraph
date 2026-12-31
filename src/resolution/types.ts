@@ -498,6 +498,8 @@ export interface FrameworkResolver {
    * Asked only about references written in the languages `resolve()` sees.
    */
   ownsReference?(ref: UnresolvedRef, context: ResolutionContext): boolean;
+  /** Whether this file path can contribute facts through `extract()`. */
+  extractsFile?(filePath: string): boolean;
   /**
    * Extract framework-specific nodes and references from a file.
    *

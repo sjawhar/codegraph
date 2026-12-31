@@ -93,12 +93,13 @@ export interface IndexProgress {
 }
 
 export interface ExtractionSelection {
+  beforeParse?: (files: readonly string[]) => void;
   /** Shared replay can supply the source order already read for its verified inputs. */
   sourceScan?: OrderedSourceScan;
   selectFiles?: (files: string[]) => string[];
   verifyRead?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
   // Reuse only after the same bounded source read and verification as parsing.
-  reuseFile?: (filePath: string, language: Language, stats: fs.Stats) => (() => { nodes: number; edges: number }) | undefined;
+  reuseFile?: (filePath: string, language: Language, stats: fs.Stats, content: string) => (() => { nodes: number; edges: number }) | undefined;
   onFileStored?: (filePath: string, language: Language, clean: boolean) => void;
   onParse?: (filePath: string) => void;
 }
@@ -2643,11 +2644,24 @@ export class ExtractionOrchestrator {
   extractionSignature(filePath: string, language: Language): string {
     const applicable = this.frameworksForFile(filePath, this.ensureDetectedFrameworks()).filter((name) => {
       const fw = getFrameworkResolver(name);
-      return !!fw?.extract && (!fw.languages || fw.languages.includes(language));
+      return !!fw?.extract && (!fw.languages || fw.languages.includes(language)) && fw.extractsFile?.(filePath) !== false;
     });
     const overrides = loadExtensionOverrides(this.rootDir);
     const ext = filePath.slice(filePath.lastIndexOf('.')).toLowerCase();
     return JSON.stringify([overrides[ext] ?? null, detectLanguage(filePath, undefined, overrides, this.rootDir), applicable.sort()]);
+  }
+
+  matchesExtractionSignature(filePath: string, language: Language, stored: string): boolean {
+    const current = this.extractionSignature(filePath, language);
+    if (current === stored) return true;
+    let prior: unknown;
+    try { prior = JSON.parse(stored); } catch { return false; }
+    if (!Array.isArray(prior) || prior.length !== 3 || !Array.isArray(prior[2]) ||
+        !prior[2].every((name) => typeof name === 'string')) return false;
+    const [override, detected, frameworks] = prior;
+    // Earlier signatures included extractors whose path checks skipped this file.
+    return current === JSON.stringify([override, detected,
+      frameworks.filter(name => getFrameworkResolver(name)?.extractsFile?.(filePath) !== false)]);
   }
 
   private frameworkAppliesIn(dir: string, name: string): boolean {
@@ -2840,6 +2854,7 @@ export class ExtractionOrchestrator {
     this.detectionReads.clear();
     const tFw = Date.now();
     const frameworkNames = this.ensureDetectedFrameworks(scanned);
+    selection?.beforeParse?.(scanned);
     const files = selection?.selectFiles?.(scanned) ?? scanned;
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] framework-detect: ${Date.now() - tFw}ms`);
 
@@ -3118,7 +3133,7 @@ export class ExtractionOrchestrator {
       const p = (async () => {
         try {
           const language = selection?.reuseFile ? detectLanguage(filePath, content, overrides, this.rootDir) : undefined;
-          const reuse = language === undefined ? undefined : selection?.reuseFile?.(filePath, language, stats);
+          const reuse = language === undefined ? undefined : selection?.reuseFile?.(filePath, language, stats, content);
           if (reuse && language !== undefined) {
             completed.set(seq, { filePath, language, reuse });
           } else {

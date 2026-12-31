@@ -95,8 +95,8 @@ beforeAll(async () => {
   syncing.close();
 
   const root = path.join(directory, 'checkout');
-  const store = path.join(directory, 'store');
   const config = path.join(directory, 'config');
+  const store = path.join(config, 'codegraph', 'a'.repeat(64));
   fs.mkdirSync(root);
   fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
   const sharedConfig = path.join(config, 'codegraph', 'shared.json');

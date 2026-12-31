@@ -80,6 +80,7 @@ import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
 import { sharedCheckout as findSharedCheckout, type SharedCheckout } from '../shared/config';
+import { BaseInvariantError } from '../shared/base-invariants';
 import type { SharedIndex } from '../shared/store';
 import type { CodeGraph } from '../index';
 
@@ -248,17 +249,23 @@ program
 // end, AFTER its consent prompt — a flush here would fire the first-run
 // notice before the user ever sees the toggle.
 const TELEMETRY_FLUSH_COMMANDS = new Set(['init', 'uninit', 'index', 'sync', 'upgrade']);
-program.hook('preAction', (_thisCommand, actionCommand) => {
+function recordCliUsage(name: string): void {
+  // The detached daemon re-invokes `serve --mcp` internally.
+  if (process.env.CODEGRAPH_DAEMON_INTERNAL) return;
   try {
-    // The detached daemon re-invokes `serve --mcp` internally — not a user action.
-    if (process.env.CODEGRAPH_DAEMON_INTERNAL) return;
-    const name = actionCommand.name();
-    if (name === 'telemetry') return; // managing telemetry is not usage
     getTelemetry().recordUsage('cli_command', name, true);
     if (TELEMETRY_FLUSH_COMMANDS.has(name)) getTelemetry().maybeFlush();
   } catch {
     /* telemetry must never break the CLI */
   }
+}
+
+program.hook('preAction', (_thisCommand, actionCommand) => {
+  const name = actionCommand.name();
+  if (name === 'telemetry') return;
+  // Builder validation needs to reject invalid generation IDs before any write.
+  if (actionCommand.parent?.name() === 'base' && (name === 'build' || name === 'update')) return;
+  recordCliUsage(name);
 });
 
 // =============================================================================
@@ -977,18 +984,60 @@ program
     await runInit(path.resolve(pathArg || process.cwd()), options);
   });
 
-program.command('base').description('Manage shared repository bases')
-  .command('build').description('Build the first immutable index for a configured repository')
+const base = program.command('base').description('Manage shared repository bases');
+
+function reportBaseFailure(action: string, failure: unknown): void {
+  if (failure instanceof BaseInvariantError) {
+    console.log(JSON.stringify({ invariant: failure.invariant }));
+    console.error(failure.message);
+    process.exitCode = 4;
+  } else {
+    error(`Base ${action} failed: ${failure instanceof Error ? failure.message : String(failure)}`);
+    process.exitCode = 1;
+  }
+}
+
+base.command('build').description('Build an immutable index for a configured repository')
   .requiredOption('--repo <repo>', 'Configured forge host/owner/name')
-  .action(async ({ repo }: { repo: string }) => {
+  .option('--commit <sha>', 'Build this exact Git commit')
+  .option('--generation <uuid>', 'Use this generation ID')
+  .action(async ({ repo, commit, generation }: { repo: string; commit?: string; generation?: string }) => {
+    // Base builders load the extraction engine. Keep it off ordinary CLI reads.
     try {
       const { buildBase } = await import('../shared/build');
-      const manifest = await buildBase(repo);
-      success(`Shared base ${manifest.generation} for ${manifest.repo} at ${manifest.commit}`);
-    } catch (err) {
-      error(`Base build failed: ${err instanceof Error ? err.message : String(err)}`);
-      process.exitCode = 1;
-    }
+      const manifest = await buildBase(repo, { commit, generation });
+      if (commit !== undefined || generation !== undefined) console.log(JSON.stringify(manifest));
+      else success(`Shared base ${manifest.generation} for ${manifest.repo} at ${manifest.commit}`);
+      recordCliUsage('build');
+    } catch (failure) { reportBaseFailure('build', failure); }
+  });
+
+base.command('update').description('Build a new base using a locally installed parent generation')
+  .requiredOption('--repo <repo>', 'Configured forge host/owner/name')
+  .requiredOption('--parent <generation>', 'Parent generation ID')
+  .option('--generation <uuid>', 'Use this generation ID')
+  .action(async ({ repo, parent, generation }: { repo: string; parent: string; generation?: string }) => {
+    try {
+      const { processWriteBytes, updateBase } = await import('../shared/build');
+      const before = processWriteBytes();
+      try {
+        console.log(JSON.stringify(await updateBase(repo, parent, generation)));
+      } finally {
+        const after = processWriteBytes();
+        const writeBytes = before !== null && after !== null && after >= before ? after - before : null;
+        console.error(JSON.stringify({ write_bytes: writeBytes }));
+      }
+      recordCliUsage('update');
+    } catch (failure) { reportBaseFailure('update', failure); }
+  });
+
+base.command('gc').description('Delete unused base generations from the local store')
+  .requiredOption('--repo <repo>', 'Forge host/owner/name')
+  .action(async ({ repo }: { repo: string }) => {
+    try {
+      const { gcBases } = await import('../shared/gc');
+      gcBases(repo);
+    } catch (failure) { reportBaseFailure('gc', failure); }
   });
 
 /**

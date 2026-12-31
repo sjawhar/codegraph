@@ -129,6 +129,7 @@ export function sealBaseFacts(db: SqliteDatabase): void {
       if (table === 'edges') db.exec(`CREATE INDEX raw_edges_source_kind ON raw_edges(source, kind);
         CREATE INDEX raw_edges_target_kind ON raw_edges(target, kind);`);
       if (table === 'nodes') db.exec('CREATE INDEX raw_nodes_file ON raw_nodes(file_path, raw_order)');
+      if (table === 'object_members') db.exec('CREATE INDEX raw_object_members_owner ON raw_object_members(owner)');
     }
     db.exec(`CREATE TABLE raw_edge_other_final (id INTEGER PRIMARY KEY);
       INSERT INTO raw_edge_other_final SELECT e.id FROM main.edges e
@@ -138,11 +139,11 @@ export function sealBaseFacts(db: SqliteDatabase): void {
   })();
 }
 
-export function baseRawRows(db: SqliteDatabase, table: (typeof INVERSE_TABLES)[number]): string {
+export function baseRawRows(db: SqliteDatabase, table: (typeof INVERSE_TABLES)[number], predicate = '1'): string {
   const list = columns(db, table);
   return `SELECT n.rowid AS raw_order, ${list.map((name) => `n.${name}`).join(', ')} FROM base.${table} n
-    WHERE n.rowid <= (SELECT max_order FROM base.raw_${table}_scope)
+    WHERE (${predicate}) AND n.rowid <= (SELECT max_order FROM base.raw_${table}_scope)
       AND NOT EXISTS (SELECT 1 FROM base.raw_${table}_mask m WHERE m.id = n.id)
       AND NOT EXISTS (SELECT 1 FROM base.raw_${table} p WHERE p.id = n.id)
-    UNION ALL SELECT raw_order, ${list.join(', ')} FROM base.raw_${table}`;
+    UNION ALL SELECT raw_order, ${list.join(', ')} FROM base.raw_${table} n WHERE (${predicate})`;
 }

@@ -102,9 +102,46 @@ closed A generation and newest pointer into a private store. Then run:
 ```
 
 The write measurement uses cgroup I/O. Missing populations or instrumentation
-are `UNKNOWN`. The lifecycle check exercises interruption before base and
-overlay publication and a blocked WAL checkpoint. It records the later-slice
-garbage collection and shared watcher controls in `deferred-controls.json`.
+are `UNKNOWN`. Use `--part parity` for only the pinned pair's graph and read
+comparisons, with the same `c-r2` controls, including interruption before base
+and overlay publication and a blocked write-ahead log checkpoint.
+
+## Base update and garbage collection
+
+```sh
+"$bundle/node" scripts/test-shared-graph.mjs \
+  --cli "$bundle/bin/codegraph" --scratch "$scratch" --part lease-probe
+"$bundle/node" scripts/test-shared-graph.mjs \
+  --cli "$bundle/bin/codegraph" --scratch "$scratch" --part update-smoke
+"$bundle/node" scripts/test-shared-graph.mjs \
+  --cli "$bundle/bin/codegraph" --scratch "$scratch" --part update-controls
+```
+
+`lease-probe` checks that the release reader holds the exact base lease before
+SQLite attaches the base. `update-smoke` updates a single file from an installed
+parent whose Git commit and newest pointer are absent. `update-controls` runs
+`base gc` with three public fixture generations. It checks that a paused first
+open keeps its base and that the collector deletes it after the read closes
+and its registration is removed. The collector also keeps the newest and a
+recently registered generation, then deletes the registered one after expiry.
+In the negative control, a preload bypasses the exclusive lock attempt for the
+paused reader's lease. The collector deletes the older base and the read fails.
+The same check kills and retries during snapshot, extraction reuse, resolution,
+database staging, checkpoint, and publication. A separate update with a busy
+checkpoint must leave only the parent installed.
+
+```sh
+"$bundle/node" scripts/test-shared-graph.mjs \
+  --cli "$bundle/bin/codegraph" --scratch "$scratch" --part update-chain \
+  --fixture full --repo "$local_clone" --from "$a" --to "$b" --scenario "$scenario"
+```
+
+`update-chain` takes eight chronological first-parent targets spaced across
+the pinned pair and ends at B. It compares every installed generation to a
+fresh index at the same commit, checks the parser trace, and compares raw read
+stdout, stderr and exits. Reuse the pinned-pair scenario's `samples` array.
+The run also reads a symbol from a changed file when the fresh index has a
+candidate and saves the per-generation result to `base-update-chain.json`.
 
 ## Sync timing
 
@@ -186,21 +223,20 @@ store after the trial overlay has opened on the old generation.
 ## Build-cluster recipe
 
 Reuse the predecessor `make-cluster-job.cjs` template and pipe its JSON through
-`cluster-job.cjs`. Each input prefix holds `codegraph-linux-x64.tar.gz`, the
-exact-head `harness.tgz` (both harness script paths), `TARGET.git.tgz` (a bare
-clone named `TARGET.git`), and `stock-1.6.7.tgz`. Include the pinned trees,
-merge history and first-parent blobs so the harness can materialize edits
-offline. Verify stock archives against their release checksums before staging.
-Use `TARGET.scenario.json` for `graph`. Agent Infrastructure also needs
-`stock-1.6.4.tgz` for `graph` and `agent-infra.edits-v1.json` plus
-`agent-infra.old-edits-v1.json` for `performance`. Stock archives must contain
-the matching `stock-1.6.7` or `stock-1.6.4` directory.
+`cluster-job.cjs`. Stage `codegraph-linux-x64.tar.gz` and exact-head
+`harness.tgz` (the two harness script paths) under the input prefix for the run.
 
-Stage public Legion inputs at `gs://theorem-build-io/in/infra/6812-t2b-HEAD8/`.
-For Agent Infrastructure, use a unique lowercase run ID and stage all inputs
-under `gs://theorem-codegraph-source/acceptance/RUN_ID/`. Set `route` to an
-empty shell array for Legion. For Agent Infrastructure, set it using the
-repository ID returned by GitHub and the same run ID used for staging.
+For full Agent Infrastructure jobs (`update-chain`, `parity`, `graph`,
+`performance` and `measure-first`), use a unique lowercase run ID and stage all
+inputs under `gs://theorem-codegraph-source/acceptance/RUN_ID/`. The renderer
+reads the numeric repository ID with an authenticated
+`gh api repos/theorem-labs/agent-infra` lookup and refuses the route unless
+GitHub confirms the private repository. Set `route` with the repository ID
+returned by GitHub and the same run ID used for staging. The renderer checks
+both exact prefixes, sets the pod's service account to
+`codegraph-bases-acceptance`, passes the ID to the harness for the builder
+configuration and the sealed manifest check, and writes the harness output only
+to `run.log`, not to the pod log.
 
 ```sh
 repo_id=$(gh api repos/theorem-labs/agent-infra --jq '.id')
@@ -211,23 +247,55 @@ route=(
 )
 ```
 
+Legion jobs and the synthetic modes (`lease-probe`, `update-smoke` and
+`update-controls` for either target) use the account from the template and an
+empty `route` array. They use `gs://theorem-build-io/in/infra/6812-t3-HEAD8/`
+for `parity`, `update-chain` and the synthetic modes, and
+`gs://theorem-build-io/in/infra/6812-t2b-HEAD8/` for `graph`, `measure-first` and
+`performance`. Their results go under the corresponding `out/infra/` run prefix
+in the same bucket, followed by `TARGET-MODE/`. Synthetic modes stage only the
+release and harness archives. Full Legion modes stage Legion repository
+inputs.
+
+For full-tree jobs, pack the bare clone named `TARGET.git` as `TARGET.git.tgz`
+with the pinned trees and merge history. Include the first-parent blobs needed
+to replay the performance sample edits offline. Stage `TARGET.scenario.json`
+for `graph`, `parity` and `update-chain`. Use the verified `stock-1.6.7.tgz`
+for `graph`, `parity` and the timing modes. Agent Infrastructure `graph` and
+`parity` also use `stock-1.6.4.tgz`. The stock archives' top-level folders must
+match their filenames without `.tgz`. Verify each upstream archive against its
+release checksum before staging.
+
+For Agent Infrastructure `performance`, stage `agent-infra.edits-v1.json` and
+`agent-infra.old-edits-v1.json` under the protected input prefix. Keep credentials
+out of archives, manifests and job arguments.
+
 ```sh
 node "$predecessor_job_generator" "$target" "$session" parity "$head" "$sha256" \
   | node scripts/shared-graph/cluster-job.cjs "$target" "$mode" "$head" "$sha256" "$scratch_gib" "${route[@]}" \
   > "$job_file"
-kubectl -n builds create --dry-run=server -f "$job_file" -o jsonpath='{.spec.managedBy}'
 ```
 
-Use an identified `builds` manager context. Modes are `measure-first`, `graph`
-and `performance`. Size the volume for both worktrees, multiple full indexes,
-phase snapshots and temporary write-ahead logs; the predecessor's capacity for
-one pinned revision is not a sizing result for this job. Submit only if the
-server dry run returns `kueue.x-k8s.io/multikueue` and the selected build class
-can finish the mode within its admitted deadline. `kubectl -n builds create
--f "$job_file"` starts the run; it is not part of harness preparation. The job
-writes the log, observations and any phase databases to the selected output
-prefix. Read Agent Infrastructure results from an acceptance Job using
-`codegraph-bases-acceptance` and each exact object key.
+Satisfy the acceptance deadline receipt requirement before live cluster use.
+For full Agent Infrastructure runs, use the protected prefixes after their
+bucket and service-account grants are deployed. Read results by exact object
+key with `gcloud storage cat` from a build job running as
+`codegraph-bases-acceptance`.
+
+Size full-tree volumes for source objects, installed generations, fresh
+indexes, phase snapshots and temporary write-ahead logs. With `manager_context`
+set to the build manager, check server admission.
+
+```sh
+kubectl --context "$manager_context" -n builds create --dry-run=server \
+  -f "$job_file" -o jsonpath='{.spec.managedBy}'
+```
+
+If the dry run returns `kueue.x-k8s.io/multikueue` and the build class can finish
+within the admitted deadline, submit with
+`kubectl --context "$manager_context" -n builds create -f "$job_file"`.
+The job writes `run.log`, `observations.tgz` and, for
+`graph` and `parity`, `phase-snapshots.tgz` under its output prefix.
 
 ## Class checks (t7b root fixes)
 
@@ -274,8 +342,9 @@ route `wal` (publish `commit`) or `private-swap` (publish `backup` or `rename`).
 `{"receipts":"<file>"}` in that variable appends one JSON line per edge. These
 are product receipts. They are not harness records.
 
-The preload keeps the c-r2 publication pauses (`{kind, ready, release}`) as
-they were. `CODEGRAPH_FAULT_PLAN` adds:
+The preload supports the c-r2 publication pauses and the base-update and lease
+controls described above. Each `ready` file contains a JSON receipt with the
+process ID and details of the observed operation. `CODEGRAPH_FAULT_PLAN` adds:
 
 - `{mode:'inventory', dir}`: one line per call to `<dir>/faults.<pid>.jsonl`,
   `{kind:'call', pid, thread, window, route, publish, op, path|fd|argv, ordinal,

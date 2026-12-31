@@ -52,6 +52,7 @@ interface CheckoutBase {
 
 export interface CheckoutDelta {
   snapshot: Snapshot;
+  indexedSizes: ReadonlyMap<string, number>;
   added: string[];
   changed: string[];
   deleted: string[];
@@ -59,29 +60,18 @@ export interface CheckoutDelta {
   inputDifferences: InputDifference[];
 }
 
-export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta {
+export function compareSnapshot(
+  root: string, base: CheckoutBase, source: 'checkout' | 'commit' = 'checkout', priorTextRead?: PriorTextRead,
+): CheckoutDelta {
   if (!/^(?:[\da-f]{40}|[\da-f]{64})$/.test(base.commit)) {
     throw new SharedIndexError('incompatible', 'Invalid shared base commit');
   }
 
   const indexed = new Map<string, number>();
-  // The production scanner launches Git itself. Keep even those child processes
-  // offline; the protocol restriction also covers Git without lazy-fetch control.
-  const noLazyFetch = process.env.GIT_NO_LAZY_FETCH;
-  const allowProtocol = process.env.GIT_ALLOW_PROTOCOL;
-  process.env.GIT_NO_LAZY_FETCH = '1';
-  process.env.GIT_ALLOW_PROTOCOL = '';
-  let current: Snapshot;
-  let candidates: Map<string, boolean>;
-  try {
-    current = readSnapshot(root, indexed);
-    candidates = trackedCandidates(root, base, current.blobs);
-  } finally {
-    if (noLazyFetch === undefined) delete process.env.GIT_NO_LAZY_FETCH;
-    else process.env.GIT_NO_LAZY_FETCH = noLazyFetch;
-    if (allowProtocol === undefined) delete process.env.GIT_ALLOW_PROTOCOL;
-    else process.env.GIT_ALLOW_PROTOCOL = allowProtocol;
-  }
+  const [current, candidates] = withoutGitFetch(() => {
+    const current = readSnapshot(root, indexed, source, priorTextRead);
+    return [current, trackedCandidates(root, base, current.blobs)] as const;
+  });
 
   const before = new Map(base.inputs);
   const inputDifferences: InputDifference[] = [];
@@ -108,7 +98,9 @@ export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta
     if (!baseFiles.has(file) && !candidates.has(file)) candidates.set(file, false);
   }
 
-  const delta: CheckoutDelta = { snapshot: current, added: [], changed: [], deleted: [], nonIndexed: [], inputDifferences };
+  const delta: CheckoutDelta = {
+    snapshot: current, indexedSizes: indexed, added: [], changed: [], deleted: [], nonIndexed: [], inputDifferences,
+  };
   for (const file of [...candidates.keys()].sort()) {
     const prior = baseFiles.get(file);
     const size = indexed.get(file);
@@ -121,6 +113,22 @@ export function compareSnapshot(root: string, base: CheckoutBase): CheckoutDelta
     }
   }
   return delta;
+}
+
+export function withoutGitFetch<T>(operation: () => T): T {
+  // The protocol restriction also covers Git without lazy-fetch control.
+  const noLazyFetch = process.env.GIT_NO_LAZY_FETCH;
+  const allowProtocol = process.env.GIT_ALLOW_PROTOCOL;
+  process.env.GIT_NO_LAZY_FETCH = '1';
+  process.env.GIT_ALLOW_PROTOCOL = '';
+  try {
+    return operation();
+  } finally {
+    if (noLazyFetch === undefined) delete process.env.GIT_NO_LAZY_FETCH;
+    else process.env.GIT_NO_LAZY_FETCH = noLazyFetch;
+    if (allowProtocol === undefined) delete process.env.GIT_ALLOW_PROTOCOL;
+    else process.env.GIT_ALLOW_PROTOCOL = allowProtocol;
+  }
 }
 
 function trackedCandidates(root: string, base: CheckoutBase, blobs: ReadonlyMap<string, string>): Map<string, boolean> {
@@ -195,10 +203,10 @@ const SNAPSHOT_READ_SIZE = 128 * 1024;
 // Unindexed Git inputs can change framework detection or resolution (e.g.
 // package manifests). A source-only hash would miss those edits.
 /** A read required by discovery before the snapshot knows which files it owns. */
-type PriorTextRead = { path: string; bytes: Buffer | null };
+type PriorTextRead = { path: string; bytes: Buffer | null; confirmAbsent: () => boolean };
 
-export function snapshot(root: string, priorTextRead?: PriorTextRead): Snapshot {
-  return readSnapshot(root, undefined, priorTextRead);
+export function snapshot(root: string, source: 'checkout' | 'commit' = 'checkout', priorTextRead?: PriorTextRead): Snapshot {
+  return readSnapshot(root, undefined, source, priorTextRead);
 }
 
 function untrackedInputs(root: string): string[] {
@@ -216,9 +224,12 @@ function untrackedInputs(root: string): string[] {
   return listing.stdout.split('\0');
 }
 
-function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead?: PriorTextRead): Snapshot {
+function readSnapshot(
+  root: string, indexed: Map<string, number> | undefined, source: 'checkout' | 'commit', priorTextRead?: PriorTextRead,
+): Snapshot {
   const entries = new Map<string, string>();
   const blobs = new Map<string, string>();
+  const links: string[] = [];
   // When discovery cannot use the combined list, read each snapshot list
   // independently with the original Git options.
   const listings = tryGitFileListings(root);
@@ -241,11 +252,20 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
     } else {
       entries.set(file, 'file');
       blobs.set(file, oid);
+      if (mode === '120000') links.push(file);
     }
   }
-  const untracked = listings?.untracked ?? untrackedInputs(root);
-  for (const file of untracked) {
-    if (file && !file.endsWith('/') && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
+  const commit = source === 'commit' ? { root: fs.realpathSync(root), blobs } : undefined;
+  if (commit) {
+    for (const file of links) {
+      try { commitSourcePath(commit.root, file, commit.blobs); }
+      catch (error) { if (!isMissingPathError(error)) throw error; }
+    }
+  } else {
+    const untracked = listings?.untracked ?? untrackedInputs(root);
+    for (const file of untracked) {
+      if (file && !file.endsWith('/') && !file.split('/').some(isCodeGraphDataDir)) entries.set(file, 'file');
+    }
   }
   const skipStats: ScanSkipStats | undefined = indexed && { unsupportedByExtension: new Map() };
   let manifestEvidence: ManifestEvidence | undefined;
@@ -258,7 +278,15 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
     throw new SharedIndexError('needs-rebase', `Cannot enumerate extraction inputs at ${incomplete}`);
   }
   const scope = new Set(sourcePaths);
-  for (const file of scope) if (!entries.has(file)) entries.set(file, 'file');
+  for (const file of scope) {
+    if (entries.has(file)) continue;
+    if (commit) throw new Error(`Base source is outside the committed file set: ${file}`);
+    entries.set(file, 'file');
+  }
+  if (priorTextRead && !entries.has(priorTextRead.path) &&
+      (priorTextRead.bytes !== null || !priorTextRead.confirmAbsent())) {
+    throw new Error(`Source input changed before parsing or resolution: ${priorTextRead.path}`);
+  }
 
   const buffer = Buffer.allocUnsafe(SNAPSHOT_READ_SIZE);
   const inputs: InputFile[] = [];
@@ -266,7 +294,7 @@ function readSnapshot(root: string, indexed?: Map<string, number>, priorTextRead
   for (const file of [...entries.keys()].sort()) {
     const kind = entries.get(file)!;
     const priorBytes = priorTextRead?.path === file ? priorTextRead.bytes : undefined;
-    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, priorBytes)]);
+    inputs.push([file, hashEntry(root, file, kind, scope.has(file), buffer, indexed, undefined, commit, priorBytes)]);
     if (kind === 'file') paths.push(file);
   }
   // A filesystem fallback has no Git evidence. Replay can still scan normally.
@@ -288,9 +316,19 @@ function confirmSnapshotText(
   return digest;
 }
 
+function commitSourcePath(root: string, file: string, blobs: ReadonlyMap<string, string>): string {
+  const resolved = fs.realpathSync(path.join(root, file));
+  const relative = path.relative(root, resolved);
+  if (escapesRoot(relative)) throw new Error(`Base source link points outside the checkout: ${file}`);
+  if (fs.statSync(resolved).isFile() && !blobs.has(relative.split(path.sep).join('/'))) {
+    throw new Error(`Base source link points to an untracked file: ${file}`);
+  }
+  return resolved;
+}
+
 function hashEntry(
   root: string, file: string, kind: string, indexed: boolean, buffer: Buffer, indexedFiles?: Map<string, number>,
-  expectedSize?: number, priorBytes?: Buffer | null,
+  expectedSize?: number, commit?: { root: string; blobs: ReadonlyMap<string, string> }, priorBytes?: Buffer | null,
 ): string {
   if (kind !== 'file') {
     return confirmSnapshotText(file, fileDigest(indexed).update(`${kind}\0`).digest('hex'), priorBytes, indexed);
@@ -303,7 +341,7 @@ function hashEntry(
     stat = fs.lstatSync(filename);
     if (stat.isSymbolicLink()) {
       link = fs.readlinkSync(filename, { encoding: 'buffer' });
-      sourcePath = fs.realpathSync(filename);
+      sourcePath = commit ? commitSourcePath(commit.root, file, commit.blobs) : fs.realpathSync(filename);
       stat = fs.lstatSync(sourcePath);
       if (stat.isDirectory()) {
         const relative = path.relative(root, sourcePath);

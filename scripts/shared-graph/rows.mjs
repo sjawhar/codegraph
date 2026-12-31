@@ -522,12 +522,12 @@ function checkMutation(expected, db, table, mutation) {
   }
 }
 
+export function checkEdgeControl(expected, control) {
+  checkMutation(expected, control, 'edges', 'DELETE FROM edges WHERE id = (SELECT min(id) FROM edges)');
+}
+
 export function checkRowControls(expected, control) {
-  for (const [table, mutation] of [
-    ['nodes', "UPDATE nodes SET signature = 'control payload' WHERE id = (SELECT min(id) FROM nodes)"],
-    ['edges', 'DELETE FROM edges WHERE id = (SELECT min(id) FROM edges)'],
-    ['unresolved_refs', "UPDATE unresolved_refs SET candidates = '[\"control\"]' WHERE id = (SELECT min(id) FROM unresolved_refs)"],
-  ]) {
-    checkMutation(expected, control, table, mutation);
-  }
+  checkMutation(expected, control, 'nodes', "UPDATE nodes SET signature = 'control payload' WHERE id = (SELECT min(id) FROM nodes)");
+  checkEdgeControl(expected, control);
+  checkMutation(expected, control, 'unresolved_refs', "UPDATE unresolved_refs SET candidates = '[\"control\"]' WHERE id = (SELECT min(id) FROM unresolved_refs)");
 }

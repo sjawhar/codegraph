@@ -13,12 +13,13 @@ import { reportVerificationWindow, startSharedPhase } from './phases';
 import { replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-schedule';
 import type { PatchPublication } from './replay-patch';
+import { registerOverlay } from './registry';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { beginVerification, clearRefusalMarker, endVerification, engineId, generationDirectory, openSharedIndex, META, newest,
-  overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker, refusalMarkerPath,
-  SharedIndexError, type BaseManifest } from './store';
+import { beginVerification, clearRefusalMarker, endVerification, engineHash, engineId, generationDirectory, hasWithdrawalTombstone,
+  openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker,
+  refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
 import { inputOperationKey, isInputWitness, type InputWitness } from './witnesses';
 
 const STAGING_OWNER = '.shared-overlay-staging';
@@ -42,6 +43,7 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
   if (!generation) {
     throw new SharedIndexError('base-missing', `Run "codegraph base build --repo ${checkout.repository.repo}" on the host`);
   }
+  if (hasWithdrawalTombstone(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
   const baseDir = generationDirectory(checkout.repoDir, generation);
   const base = path.join(baseDir, 'codegraph.db');
   const lease = path.join(baseDir, 'lease');
@@ -60,8 +62,10 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
     if (hasOverlay(overlay)) return await syncLocked(checkout, overlay);
     const finish = holdLock(lease, 'shared');
     try {
+      if (hasWithdrawalTombstone(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
       makeGitignoreLocalOnly(checkout.root);
       await publishOverlay(checkout, overlay, base, prepared);
+      registerOverlay(checkout, generation, engineHash);
     } finally { finish(); }
   } finally { unlock(); }
   return generation;
@@ -81,6 +85,9 @@ function verifyInputs(root: string, manifest: BaseManifest): void {
 function prepareOverlay(checkout: SharedCheckout, generation: string, base: string): PreparedOverlay {
   const manifest = readManifest(checkout.repoDir, generation);
   if (manifest.repo !== checkout.repository.repo) throw new SharedIndexError('incompatible', 'Base belongs to another repository');
+  if (manifest.repositoryId !== checkout.repository.repositoryId) {
+    throw new SharedIndexError('incompatible', 'Base has a different GitHub repository ID');
+  }
   ownedEntry(base);
   const stop = startSharedPhase('hashing');
   const delta = compareSnapshot(checkout.root, {
@@ -497,9 +504,11 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
         const walPageSize = db.pragma('main.journal_mode', { simple: true }) === 'wal'
           ? db.pragma('main.page_size', { simple: true }) as number : undefined;
         await publishOverlay(checkout, overlay, base, prepared, { db, hasDelta, walPageSize });
+        registerOverlay(checkout, generation, engineHash);
         return generation;
       }
       storedRefusal = db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) !== undefined;
+      registerOverlay(checkout, generation, engineHash);
     } finally { connection.close(); }
   } catch (error) {
     // The pending record replaced any earlier sidecar, so store the concrete

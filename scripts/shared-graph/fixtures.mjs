@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, mkdirSync, lstatSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const censusWorker = fileURLToPath(new URL('./file-difference-census.mjs', import.meta.url));
@@ -72,18 +73,56 @@ export function performanceRevisions(git, from, measureFirst, syncGeneration) {
   };
 }
 
-export function fileDifferences(baseFiles, checkoutDb, schema = 'main') {
+export function hasObservedManifestFiles(manifest, database) {
+  if (!Array.isArray(manifest?.files)) return false;
+  if (manifest.files.length > 0) return manifest.emptyScope === undefined;
+  if (manifest.emptyScope !== true) return false;
+  let db;
+  try {
+    db = new DatabaseSync(database, { readOnly: true });
+    return db.prepare('SELECT 1 FROM main.files LIMIT 1').get() === undefined;
+  } catch (cause) {
+    throw new Error(`UNKNOWN: could not verify the empty file table in ${database}: ${cause.message}`, { cause });
+  } finally {
+    db?.close();
+  }
+}
+
+export function* indexedFiles(db, schema = 'main') {
   assert(['main', 'temp'].includes(schema));
-  assert(baseFiles.length > 0, 'UNKNOWN: base manifest enumerated no indexed files');
-  const remaining = new Map(baseFiles.map(({ path, contentHash }) => [path, contentHash]));
+  try {
+    yield* db.prepare(`SELECT path, content_hash AS contentHash, size FROM ${schema}.files ORDER BY path`).iterate();
+  } catch (cause) {
+    throw new Error(`UNKNOWN: could not read ${schema}.files: ${cause.message}`, { cause });
+  }
+}
+
+export function fileDifferences(baseFiles, checkoutDb, schema = 'main') {
+  return compareFilePopulations(baseFiles, indexedFiles(checkoutDb, schema));
+}
+
+const parseSizeLimit = 4 * 1024 * 1024;
+
+export function compareFilePopulations(baseFiles, targetFiles) {
+  assert(Array.isArray(baseFiles) && baseFiles.length > 0, 'UNKNOWN: base manifest enumerated no indexed files');
+  const remaining = new Map();
+  for (const file of baseFiles) {
+    assert(typeof file?.path === 'string' && file.path, 'UNKNOWN: missing path in base manifest');
+    assert(typeof file.contentHash === 'string' && file.contentHash, `UNKNOWN: missing base content hash for ${file.path}`);
+    assert(Number.isSafeInteger(file.size) && file.size >= 0, `UNKNOWN: missing base file size for ${file.path}`);
+    remaining.set(file.path, file);
+  }
   assert.equal(remaining.size, baseFiles.length, 'duplicate base file path');
   const result = new Map();
   let count = 0;
-  for (const { path, content_hash } of checkoutDb.prepare(`SELECT path, content_hash FROM ${schema}.files ORDER BY path`).iterate()) {
+  for (const { path, contentHash, size } of targetFiles) {
     count++;
-    assert(typeof content_hash === 'string' && content_hash, `UNKNOWN: missing content hash for ${path}`);
-    if (!remaining.has(path)) result.set(path, 'A');
-    else if (remaining.get(path) !== content_hash) result.set(path, 'M');
+    assert(typeof path === 'string' && path, 'UNKNOWN: missing path in checkout index');
+    assert(typeof contentHash === 'string' && contentHash, `UNKNOWN: missing content hash for ${path}`);
+    assert(Number.isSafeInteger(size) && size >= 0, `UNKNOWN: missing indexed size for ${path}`);
+    const prior = remaining.get(path);
+    if (!prior) result.set(path, 'A');
+    else if (prior.contentHash !== contentHash || (prior.size > parseSizeLimit) !== (size > parseSizeLimit)) result.set(path, 'M');
     remaining.delete(path);
   }
   assert(count > 0, 'UNKNOWN: checkout enumerated no indexed files');

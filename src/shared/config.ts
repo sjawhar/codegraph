@@ -2,9 +2,11 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
+import { ownedEntry } from './files';
 
 export interface SharedRepository {
   repo: string;
+  repositoryId?: number;
   defaultBranch: string;
   sourceClone: string;
 }
@@ -47,12 +49,16 @@ export function normalizeOrigin(origin: string): string | null {
   return validRepo(repo) ? repo : null;
 }
 
-function validRepo(repo: string): boolean {
+export function validRepo(repo: string): boolean {
   return /^[a-z0-9][a-z0-9.-]*\/[\w.-]+\/[\w.-]+$/.test(repo) &&
     repo.split('/').every((segment) => segment !== '.' && segment !== '..');
 }
 
-function absoluteSetting(value: string): string {
+export function validRepositoryId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+export function absoluteSetting(value: string): string {
   const resolved = value.startsWith('~/') ? path.join(homedir(), value.slice(2)) : value;
   if (!path.isAbsolute(resolved)) throw new Error('CodeGraph shared paths must be absolute');
   return path.normalize(resolved);
@@ -76,10 +82,42 @@ export function readSharedConfig(): SharedConfig | null {
       typeof entry.sourceClone !== 'string') {
       throw new Error(`Invalid or repeated repository in ${configPath}`);
     }
+    if (entry.repositoryId !== undefined && !validRepositoryId(entry.repositoryId)) {
+      throw new Error(`Invalid GitHub repository ID for ${entry.repo} in ${configPath}`);
+    }
     seen.add(entry.repo);
-    return { repo: entry.repo, defaultBranch: entry.defaultBranch, sourceClone: absoluteSetting(entry.sourceClone) };
+    return {
+      repo: entry.repo, repositoryId: entry.repositoryId,
+      defaultBranch: entry.defaultBranch, sourceClone: absoluteSetting(entry.sourceClone),
+    };
   });
   return { store: absoluteSetting(store), repositories };
+}
+
+export function resolveSharedStore(storeOverride = process.env.CODEGRAPH_SHARED_DIR): { store: string; fetchLockRoot: string } {
+  const managedConfig = process.env.CODEGRAPH_SHARED_CONFIG;
+  if (!managedConfig) {
+    const store = storeOverride || readSharedConfig()?.store;
+    if (!store) throw new Error('No CodeGraph shared store is configured');
+    const root = absoluteSetting(store);
+    return { store: root, fetchLockRoot: root };
+  }
+
+  try {
+    const configFile = absoluteSetting(managedConfig);
+    ownedEntry(configFile);
+    const root = path.dirname(configFile);
+    const configuredStore = absoluteSetting(JSON.parse(readFileSync(configFile, 'utf8')).store);
+    const store = storeOverride ? absoluteSetting(storeOverride) : configuredStore;
+    for (const engineStore of [configuredStore, store]) {
+      if (path.dirname(engineStore) !== root || !/^[a-f0-9]{64}$/.test(path.basename(engineStore))) {
+        throw new Error(`Expected ${engineStore} to be an engine store directly under ${root}`);
+      }
+    }
+    return { store, fetchLockRoot: root };
+  } catch (cause) {
+    throw new Error(`Cannot resolve the shared store root from ${managedConfig}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
 }
 
 export function checkoutOrigin(root: string): string | null {
