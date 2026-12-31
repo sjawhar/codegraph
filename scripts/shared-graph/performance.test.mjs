@@ -50,14 +50,15 @@ function performanceFixture(t) {
   const originalHashes = new Map(paths.map(path => [path, hashFile(join(checkout, path))]));
   const store = join(scratch, 'store');
   const config = join(env.XDG_CONFIG_HOME, 'codegraph');
+  const sharedConfig = join(config, 'shared.json');
   mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, 'shared.json'), JSON.stringify({
+  writeFileSync(sharedConfig, JSON.stringify({
     store, repositories: [{ repo, defaultBranch: 'main', sourceClone: checkout }],
   }));
   let base;
   const buildBase = commit => {
     assert.equal(commit, from);
-    run(cli, ['base', 'build', '--repo', repo], { cwd: checkout, env });
+    run(cli, ['base', 'build', '--repo', repo], { cwd: checkout, env: { ...env, CODEGRAPH_SHARED_CONFIG: sharedConfig } });
     const repoDir = join(store, repo);
     const generation = readFileSync(join(repoDir, 'newest'), 'utf8').trim();
     const dir = join(repoDir, 'bases', generation);
@@ -70,6 +71,7 @@ function performanceFixture(t) {
   const arm = (label, sharedStore) => ({ cwd: checkout, env: {
     ...env, CODEGRAPH_DIR: `.codegraph-${label}`,
     XDG_CONFIG_HOME: sharedStore ? env.XDG_CONFIG_HOME : join(scratch, 'stock-config'),
+    ...(sharedStore ? { CODEGRAPH_SHARED_CONFIG: sharedConfig } : {}),
   } });
   const readShared = options => {
     const status = JSON.parse(run(cli, ['status', '--json'], options).stdout.toString());
@@ -299,12 +301,14 @@ function oldPinnedFixture(t) {
         },
         branch: 'main',
         isolatedEnv(runScratch, label) {
-          return { ...env, CODEGRAPH_DIR: `.codegraph-${label}`, XDG_CONFIG_HOME: join(runScratch, `config-${label}`) };
+          return { ...env, CODEGRAPH_DIR: `.codegraph-${label}`, XDG_CONFIG_HOME: join(runScratch, `config-${label}`),
+            CODEGRAPH_SHARED_CONFIG: undefined };
         },
         configure(targetEnv, targetStore) {
           const config = join(targetEnv.XDG_CONFIG_HOME, 'codegraph');
           mkdirSync(config, { recursive: true });
-          writeFileSync(join(config, 'shared.json'), JSON.stringify({
+          targetEnv.CODEGRAPH_SHARED_CONFIG = join(config, 'shared.json');
+          writeFileSync(targetEnv.CODEGRAPH_SHARED_CONFIG, JSON.stringify({
             store: targetStore, repositories: [{ repo, defaultBranch: 'main', sourceClone: source }],
           }));
         },
