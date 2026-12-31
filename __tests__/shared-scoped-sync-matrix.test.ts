@@ -70,11 +70,8 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // fails. With the work counters read after `apply` and reference order compared by
 // logical order, 2.5's 20 zero-work cells and 13 ordered-reference cells are green
 // and have no entry.
-const INITIAL_EXACT_REPLAY = /^file-(addition|deletion) clean first route and work: route: fallback \(initial-exact-replay\) \{"route":"fallback","reason":"initial-exact-replay"[^\n]*\} sync=\{[^\n]*\}: expected \[ Array\(1\) \] to deeply equal \[\]/;
 const MANIFEST_EVALUATOR = /^unindexed-manifest-edit (clean|overlay) [a-z-]+ route and work: work: the unindexed manifest edit ran the EventEmitter evaluator \d+ time\(s\) sync=\{[^\n]*\}: expected \[ Array\(1\) \] to deeply equal \[\]/;
 const EXPECTED_RED: ExpectedRedTable = {
-  'file-addition clean first: keyed incremental completion': { pr: 'b2', reason: INITIAL_EXACT_REPLAY },
-  'file-deletion clean first: keyed incremental completion': { pr: 'b2', reason: INITIAL_EXACT_REPLAY },
   'unindexed-manifest-edit clean first: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
   'unindexed-manifest-edit clean second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
   'unindexed-manifest-edit clean revert-second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },

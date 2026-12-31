@@ -170,6 +170,7 @@ async function step(checkout: SharedCheckout) {
     selected: work.dependencySelection?.producers.length ?? null, touchedKeys: work.dependencySelection?.changedLookups.length ?? null,
     touchedKeyList: (work.dependencySelection?.changedLookups.length ?? 0) <= 64
       ? work.dependencySelection?.changedLookups as readonly (readonly [string, string])[] | undefined : undefined,
+    changedLookups: work.dependencySelection?.changedLookups as readonly (readonly [string, string])[] | undefined,
   };
 }
 
@@ -276,6 +277,12 @@ function basePostings(base: string, keys: readonly (readonly [string, string])[]
     const count = db.prepare(`SELECT count(*) AS n FROM ${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
     return Object.fromEntries(keys.map(([kind, key]) => [`${kind} ${key}`, Number(count.get(kind, key)!.n)]));
   } finally { db.close(); }
+}
+
+/** The touched keys that have base postings, with their counts, however many keys the edit touches. */
+function postedKeys(base: string, keys: readonly (readonly [string, string])[] | undefined): Record<string, number> | undefined {
+  const counts = basePostings(base, keys);
+  return counts && Object.fromEntries(Object.entries(counts).filter(([, n]) => n > 0));
 }
 
 const keyed = (label: string, route: unknown, evidence: unknown) =>
@@ -467,7 +474,8 @@ test.runIf(linux)('batch boundary: visits only touched readers', async () => {
   for (const [index, source] of [prefixText(1), prefixText(2)].entries()) {
     write(checkout.root, prefix, source);
     const next = await step(checkout);
-    trace.push({ index, route: next.route, attempts: next.attempts.length, selected: next.selected, readers: basePostings(base, next.touchedKeyList),
+    trace.push({ index, route: next.route, attempts: next.attempts.length, selected: next.selected, touchedKeys: next.touchedKeys,
+      readers: postedKeys(base, next.changedLookups),
       rawReferencePopulation: next.rawReferencePopulation, rawReferencesVisited: next.rawReferencesVisited });
     keyed(`boundary step ${index}`, next.route, trace);
     expect(next.route!.producerVisits, `boundary step ${index} producer visits (bound ${PRODUCER_VISIT_BOUND}): ${JSON.stringify(trace)}`)
