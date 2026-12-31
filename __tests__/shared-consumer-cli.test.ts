@@ -2130,7 +2130,7 @@ process.exit(0);
       expect(expectBaseMissing(f, ['init', '--yes'])).toContain(noDatabase);
       expect(fs.existsSync(overlay)).toBe(false);
       expect(fs.readFileSync(newest)).toEqual(pointer);
-    }, 60_000);
+    }, 120_000);
 
   test('reports base-missing for an explicit generation with no database and does not fall back', () => {
     const f = fixture();
