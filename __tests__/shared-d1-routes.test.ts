@@ -8,7 +8,10 @@
 // - D-a: an IncompatibleOrDamaged exit rebuilds from the base. When that
 //   rebuild cannot read the base, the sync refuses with needs-rebase through
 //   init.ts's refusal path: nothing is published, the refusal is stored in the
-//   overlay, and no raw SQLite error reaches the caller.
+//   overlay, and no raw SQLite error reaches the caller. The rebuild's refusal
+//   is a census line of its own, named by its own site and sink, unless it is
+//   the keyed exit's refusal raised again at the same site: one exit writes one
+//   line (shared-d1-retypes.test.ts, the schedule and source path rows).
 // - D-b: a refusal raised while opening the published overlay is an exit at
 //   sync start, and the sync rebuilds the overlay from the base. A read command
 //   names the refusal and asks for `codegraph sync`.
@@ -359,9 +362,13 @@ function expectPublished(synced: Synced, context: Fixture): void {
 const PATCH = 'src/shared/replay-dependency-patch.ts';
 /** Where the rebuild types what it could not read about the base. */
 const REBUILD_SITE: SiteAnchor = ['src/shared/replay.ts', 'const typed = asUnreadableInput(error)'];
+/** The keyed route's sink: replayOverlay catches the exit and rebuilds from the base. */
+const KEYED_SINK: SiteAnchor = ['src/shared/replay.ts', 'const exit = leaveKeyedRoute(error)'];
+/** The rebuild's own sink (refuseUnreadableBase): the census tells its line from the keyed exit's. */
+const REBUILD_SINK: SiteAnchor = ['src/shared/replay.ts', 'leaveKeyedRoute(typed)'];
 /** The keyed exit before each injected rebuild fault: the base has no source path receipt (receipt format). */
 const KEYED_EXIT: Exit = { class: 'IncompatibleOrDamaged', reason: 'missing-base-source-paths', condition: 'receipt-format',
-  site: [PATCH, "requireIntact(baseSourcePaths, 'missing-base-source-paths')"] };
+  site: [PATCH, "requireIntact(baseSourcePaths, 'missing-base-source-paths')"], sink: KEYED_SINK };
 
 interface RebuildRow {
   /** The test title; at most 40 characters (vitest cuts longer interpolated titles). */
@@ -388,8 +395,9 @@ const REBUILD_ROWS: RebuildRow[] = [
     outcome: /^needs-rebase: The base cannot be rebuilt from \(damaged-sealed-schema\): no such table: base\.resolution_dependency_files$/,
     exits: [
       { class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption',
-        site: [PATCH, 'throw asUnreadableInput(error)', 'function stageBasePredecessor'] },
-      { class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption', site: REBUILD_SITE },
+        site: [PATCH, 'throw asUnreadableInput(error)', 'function stageBasePredecessor'], sink: KEYED_SINK },
+      { class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption', site: REBUILD_SITE,
+        sink: REBUILD_SINK },
     ],
     route: 'rebuild:damaged-sealed-schema',
   },
@@ -397,7 +405,8 @@ const REBUILD_ROWS: RebuildRow[] = [
     label: 'rebuild: a base read is busy',
     inject: realBusyError,
     outcome: /^needs-rebase: Sync refused \(unreadable-required-input\): database is locked$/,
-    exits: [KEYED_EXIT, { class: 'RetryOrRefuse', reason: 'unreadable-required-input', condition: 'unreadable-input', site: REBUILD_SITE }],
+    exits: [KEYED_EXIT, { class: 'RetryOrRefuse', reason: 'unreadable-required-input', condition: 'unreadable-input', site: REBUILD_SITE,
+      sink: REBUILD_SINK }],
     route: 'rebuild:missing-base-source-paths',
   },
   {
@@ -406,7 +415,7 @@ const REBUILD_ROWS: RebuildRow[] = [
     inject: () => new IncompatibleOrDamaged('damaged-sealed-schema'),
     outcome: /^needs-rebase: The base cannot be rebuilt from \(damaged-sealed-schema\)$/,
     exits: [KEYED_EXIT, { class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption',
-      site: /__tests__\/shared-d1-routes\.test\.ts:\d+$/ }],
+      site: /__tests__\/shared-d1-routes\.test\.ts:\d+$/, sink: REBUILD_SINK }],
     route: 'rebuild:missing-base-source-paths',
   },
   {
@@ -474,14 +483,16 @@ const OPEN_ROWS: OpenRow[] = [
     route: 'rebuild:incompatible-bundle-reference-order',
   },
   {
-    // replay-logical-order.ts decodes the coverage row's source paths on the open. The class
-    // is the site's (edit shape at this commit; TaxRetype retypes it), and the sink rebuilds either way.
+    // replay-logical-order.ts decodes the coverage row's source paths on the open. A path
+    // listed twice is a damaged receipt (TaxRetype: IncompatibleOrDamaged, verified corruption),
+    // so the open's sink rebuilds the overlay from the base.
     label: 'open: coverage source paths invalid',
     fault: ({ overlay }) => writeOverlay(overlay, db => withoutGuards(db, DEPENDENCY_COVERAGE, () =>
       change(db, `UPDATE ${DEPENDENCY_COVERAGE} SET source_paths = '["reader.py","reader.py"]' WHERE version = 1`, 1))),
-    exit: { class: 'edit-shape', reason: 'invalid-source-order-receipt', condition: null,
-      site: ['src/shared/replay-source-order.ts', 'requirePatch(Array.isArray(paths)'], sink: OPEN_SINK },
-    route: 'edit-shape-fallback',
+    exit: { class: 'IncompatibleOrDamaged', reason: 'invalid-source-order-receipt', condition: 'verified-corruption',
+      site: ['src/shared/replay-source-order.ts', "Array.isArray(paths) && paths.every(file => typeof file === 'string') &&"],
+      sink: OPEN_SINK },
+    route: 'rebuild:invalid-source-order-receipt',
   },
 ];
 
