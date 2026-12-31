@@ -68,6 +68,11 @@ interface CaseOptions {
   dropSchemaKind?: string;
   /** A posting kind that arm U's lookup leaves out. */
   dropParentBaseKind?: string;
+  /**
+   * For the named readers only, the one posting kind both arms' lookups may select them
+   * through; null selects them through none. The lookup still yields every other reader.
+   */
+  namedThrough?: string | null;
 }
 
 interface CaseRun {
@@ -126,6 +131,13 @@ const cases: Record<string, SelectionCase> = {
     change: { 'helper.ts': null },
     readers: [{ file: 'main.ts', kind: 'calls', name: 'helper' }],
   },
+  // Repair plan section 6: a header added in an earlier include search directory than the one the
+  // parent's include resolved to.
+  'cpp include header in an earlier search directory': {
+    before: { 'include/util.h': 'int util_one();\n', 'src/a.cpp': '#include "util.h"\nint use() { return util_one(); }\n' },
+    change: { 'src/util.h': 'int util_two();\n' },
+    readers: [{ file: 'src/a.cpp', kind: 'imports', name: 'util.h' }],
+  },
   // Ruling 190: lib/b.dart fills the package memo and lib/c.dart reads through it.
   // The flutterEdges guard is off so the keyed selection itself is compared.
   'dart two readers': {
@@ -160,6 +172,19 @@ const EXPECTED_RED: ExpectedRedTable = {
   'same readers: file addition through an import': {
     pr: 'b3',
     reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"initial-exact-replay"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
+  },
+  // The same exit: the parent's include search probed the missing src/util.h (R2 `:124`, B6).
+  'same readers: cpp include header in an earlier search directory': {
+    pr: 'b3',
+    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"initial-exact-replay"[^\]]*\]; failed resolver inputs \[[^\]]*src\/util\.h/,
+  },
+  // The dropped reader's edge targets `one` in the replaced bundle, so the stage refuses
+  // (replay-dependency-publication.ts:85-90). b2's D3 carries that unchanged edge instead; then the
+  // fresh index rejects the published graph. Remove this entry when D3 joins b2 (integration).
+  // `throughRows.source` covers the kind with a control that this refusal does not hide.
+  'kind source control: without its postings a fresh index rejects the sync': {
+    pr: 'b2',
+    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
   },
 };
 
@@ -209,13 +234,17 @@ function readRows(db: SqliteDatabase): GraphRows {
 }
 
 /** A posting lookup that records which address yielded each producer, less the postings of `drop`. */
-function observedPostings(postings: selection.PostingLookup, selectors: Map<number, string[]>, drop?: string): selection.PostingLookup {
+function observedPostings(
+  postings: selection.PostingLookup, selectors: Map<number, string[]>, drop?: string,
+  admit?: (producer: number, kind: string) => boolean,
+): selection.PostingLookup {
   return {
     sealed: postings.sealed,
     ...(postings.refusal ? { refusal: postings.refusal } : {}),
     *readers(address) {
       if (address[0] === drop) return;
       for (const producer of postings.readers(address)) {
+        if (admit && !admit(producer, address[0])) continue;
         const addresses = selectors.get(producer) ?? [];
         addresses.push(`${address[0]}|${address[1]}`);
         selectors.set(producer, addresses);
@@ -223,6 +252,27 @@ function observedPostings(postings: selection.PostingLookup, selectors: Map<numb
       }
     },
   };
+}
+
+/** P's rowids of the named readers, read from the predecessor side of a source. */
+function namedProducers(view: selection.SelectionView, readers: readonly NamedReader[]): Set<number> {
+  const ids = new Set<number>();
+  for (const reader of readers) {
+    for (const ref of view.bundle(reader.file).refs) {
+      if (ref.reference_kind === reader.kind && ref.reference_name === reader.name) ids.add(Number(ref.id));
+    }
+  }
+  return ids;
+}
+
+/** The `namedThrough` filter of one arm, or undefined when the option is not set. */
+function admitNamed(
+  view: selection.SelectionView, readers: readonly NamedReader[], through: string | null | undefined,
+): ((producer: number, kind: string) => boolean) | undefined {
+  if (through === undefined) return undefined;
+  const named = namedProducers(view, readers);
+  if (named.size === 0) throw new Error(`no named reader is a reference of P: ${JSON.stringify(readers)}`);
+  return (producer, kind) => !named.has(producer) || kind === through;
 }
 
 /** Build P, sync T over it (arm S), then select over P and a fresh index of T (arm U). */
@@ -279,7 +329,8 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       // The aligned route and the old-builder feed carry no bundles and compare no answer.
       if (change.legacyUncompared) return selectChangedReaders(views, postings, change);
       const selectors = new Map<number, string[]>();
-      const result = selectChangedReaders(views, observedPostings(postings, selectors, options.dropSchemaKind), change);
+      const admit = admitNamed(views.before, spec.readers, options.namedThrough);
+      const result = selectChangedReaders(views, observedPostings(postings, selectors, options.dropSchemaKind, admit), change);
       schema.push({ result, changedPaths: [...change.changedPaths], inputPaths: [...change.inputPaths], selectors });
       return result;
     });
@@ -318,7 +369,8 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       const selectors = new Map<number, string[]>();
       const parentBase: Arm = {
         result: selection.selectChangedReaders(source.views,
-          observedPostings(source.postings, selectors, options.dropParentBaseKind), source.change),
+          observedPostings(source.postings, selectors, options.dropParentBaseKind,
+            admitNamed(source.views.before, spec.readers, options.namedThrough)), source.change),
         changedPaths: [...source.change.changedPaths], inputPaths: [...source.change.inputPaths], selectors,
       };
       const references = new Map<number, string>();
@@ -399,6 +451,201 @@ describe.runIf(process.platform === 'linux')('both selection sources select the 
       const run = await runCase(cases[name]!);
       expectSameSelection(run);
       expectNamedReaders(run);
+    }, 180_000);
+  }
+});
+
+// ---- Section 6 kind table: a row per posting kind whose reader's answer can change ----
+
+interface KindRow extends SelectionCase {
+  /** The posting kind that alone selects the named readers. */
+  kind: string;
+}
+
+/**
+ * Each fixture changes what one kind of read answers and nothing else the named reader
+ * read, so that kind's posting alone selects it. The row's control leaves that kind
+ * out of arm S's posting lookup: the reader is not re-resolved, and a fresh index of
+ * T must reject the published graph. A kind with no row here or in `throughRows` is
+ * listed UNKNOWN in the b2 report, with what blocks it.
+ */
+const kindRows: Record<string, KindRow> = {
+  // A script declaration in a new file: the reader's global name lookup changes from a miss to a hit.
+  name: { kind: 'name', ...cases['file addition']! },
+  // PHP function names ignore case: a declaration in the reader's directory, written in other case.
+  'lower-name': {
+    kind: 'lower-name',
+    before: { 'lib/a.php': '<?php\nfunction Helper() { return 1; }\n', 'app/b.php': '<?php\nfunction caller() { return helper(); }\n' },
+    change: { 'app/c.php': '<?php\nfunction HELPER() { return 2; }\n' },
+    readers: [{ file: 'app/b.php', kind: 'calls', name: 'helper' }],
+  },
+  // VB.NET names ignore case: a call to a name no declaration folds to, until one is added.
+  'folded-name': {
+    kind: 'folded-name',
+    before: {
+      'A.vb': 'Module A\n  Function Other() As Integer\n    Return 1\n  End Function\nEnd Module\n',
+      'B.vb': 'Module B\n  Function Caller() As Integer\n    Return Zed()\n  End Function\nEnd Module\n',
+    },
+    change: { 'C.vb': 'Module C\n  Function ZED() As Integer\n    Return 2\n  End Function\nEnd Module\n' },
+    readers: [{ file: 'B.vb', kind: 'calls', name: 'Zed' }],
+  },
+  // The default export clause changes; no declaration of the module changes.
+  source: {
+    kind: 'source',
+    before: {
+      'mod.ts': 'export function one() { return 1; }\nexport function two() { return 2; }\nexport default one;\n',
+      'use.ts': "import pick from './mod';\nexport function usePick() { return pick(); }\n",
+    },
+    change: { 'mod.ts': 'export function one() { return 1; }\nexport function two() { return 2; }\nexport default two;\n' },
+    readers: [{ file: 'use.ts', kind: 'calls', name: 'pick' }],
+  },
+  // A namespaced static call to a class that a new file declares in that namespace.
+  qualified: {
+    kind: 'qualified',
+    before: {
+      'lib/a.php': '<?php\nnamespace App;\nclass Util { public static function helper() { return 1; } }\n',
+      'app/b.php': '<?php\nnamespace Other;\nfunction caller() { return \\App2\\Util::helper(); }\n',
+    },
+    change: { 'lib/c.php': '<?php\nnamespace App2;\nclass Util { public static function helper() { return 2; } }\n' },
+    readers: [{ file: 'app/b.php', kind: 'calls', name: '\\App2\\Util.helper' }],
+  },
+  // A new declaration file declares the module a bare import names.
+  ambient: {
+    kind: 'ambient',
+    before: { 'use.ts': "import { f } from 'extmod';\nexport function u() { return f(); }\n" },
+    change: { 'types/extmod.d.ts': "declare module 'extmod' {\n  export function f(): void;\n}\n" },
+    readers: [{ file: 'use.ts', kind: 'imports', name: 'extmod' }],
+  },
+  // A tsconfig.json path alias moves to another directory.
+  'alias-config': {
+    kind: 'alias-config',
+    before: {
+      'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["one/*"]}}}\n',
+      'one/x.ts': 'export function lx() { return 1; }\n', 'two/x.ts': 'export function lx() { return 2; }\n',
+      'use.ts': "import { lx } from '@lib/x';\nexport function useLx() { return lx(); }\n",
+    },
+    change: { 'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["two/*"]}}}\n' },
+    readers: [{ file: 'use.ts', kind: 'imports', name: 'lx' }, { file: 'use.ts', kind: 'calls', name: 'lx' }],
+  },
+  // go.mod renames the module, so the import path no longer names the package.
+  'go-module-layout': {
+    kind: 'go-module-layout',
+    before: {
+      'go.mod': 'module example.com/m\n\ngo 1.21\n', 'pkg/p.go': 'package pkg\n\nfunc Helper() int { return 1 }\n',
+      'main.go': 'package main\n\nimport "example.com/m/pkg"\n\nfunc main() { pkg.Helper() }\n',
+    },
+    change: { 'go.mod': 'module example.com/n\n\ngo 1.21\n' },
+    readers: [{ file: 'main.go', kind: 'calls', name: 'pkg.Helper' }],
+  },
+};
+
+/** A selector control: no named reader is selected, the sync stays keyed, and a fresh index of T rejects it. */
+function expectUnselectedRejected(run: CaseRun): void {
+  const s = run.schema[0]?.result;
+  const producers = new Set(s?.route === 'keyed' ? s.producers : []);
+  for (const ids of run.named.values()) {
+    for (const id of ids) expect(producers.has(id), `${id} ${run.references.get(id)} is selected`).toBe(false);
+  }
+  const routes = JSON.stringify(run.routes);
+  if (routes !== JSON.stringify([{ route: 'keyed' }])) throw new Error(`the sync did not publish through the keyed patch: ${routes}`);
+  expect(run.published, 'a fresh index of T rejects the published graph').not.toEqual(run.fresh);
+}
+
+/** Each named reader is selected in both arms, and only through addresses of `kind`. */
+function expectSelectedOnlyThrough(run: CaseRun, kind: string): void {
+  for (const ids of run.named.values()) {
+    for (const id of ids) {
+      for (const [arm, selectors] of [['S', run.schema[0]!.selectors], ['U', run.parentBase.selectors]] as const) {
+        const through = [...new Set((selectors.get(id) ?? []).map(address => address.slice(0, address.indexOf('|'))))];
+        expect(through, `arm ${arm}: the kinds that select ${id} ${run.references.get(id)} (${JSON.stringify(selectors.get(id))})`)
+          .toEqual([kind]);
+      }
+    }
+  }
+}
+
+describe.runIf(process.platform === 'linux')('each posting kind selects its reader through both sources', () => {
+  for (const [name, row] of Object.entries(kindRows)) {
+    test(`kind ${name}`, async () => {
+      const run = await runCase(row);
+      expectSameSelection(run);
+      expectNamedReaders(run);
+      expectSelectedOnlyThrough(run, row.kind);
+      expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+    }, 180_000);
+
+    test(`kind ${name} control: without its postings a fresh index rejects the sync`, async () => {
+      const run = await runCase(row, { dropSchemaKind: row.kind });
+      expectUnselectedRejected(run);
+    }, 180_000);
+  }
+
+  // Control (i): an arm U posting lookup that loses one kind is seen. lib/b.dart's import is
+  // selected only through source|pubspec.yaml.
+  test('control (i): a parent-base lookup without source postings selects other producers', async () => {
+    const run = await runCase(cases['dart two readers']!, { dropParentBaseKind: 'source' });
+    expect(() => expectSameSelection(run)).toThrow(/producers of parentBaseSelectionSource against schemaSelectionSource/);
+  }, 180_000);
+});
+
+/**
+ * Kinds whose readers every reachable fixture also selects through other kinds (probe Jobs
+ * b2-iface3-probe2a-1 and b2-iface3-probe2b-1). The row lets both arms select the named readers
+ * through `kind` only: that kind's posting must select them alone, and the published graph
+ * must equal a fresh index of T. Its control lets them be selected through no kind: they are
+ * not re-resolved, and the fresh index rejects the sync. No named reader has an edge into a
+ * replaced bundle before the change, so the stage's `unselected-incident-edge` refusal cannot
+ * hide the control's defect. Other readers are selected as usual.
+ */
+const namespaceImport: SelectionCase = {
+  before: { 'mod.ts': 'export function a() { return 1; }\n', 'use.ts': "import * as ns from './mod';\nexport function u() { return ns.b(); }\n" },
+  change: { 'mod.ts': 'export function a() { return 1; }\nexport function b() { return 2; }\n' },
+  readers: [{ file: 'use.ts', kind: 'calls', name: 'ns.b' }],
+};
+const namedImport: SelectionCase = {
+  before: { 'mod.ts': 'export function a() { return 1; }\n', 'use.ts': "import { b } from './mod';\nexport function u() { return b(); }\n" },
+  change: { 'mod.ts': 'export function a() { return 1; }\nexport function b() { return 2; }\n' },
+  readers: [{ file: 'use.ts', kind: 'imports', name: 'b' }, { file: 'use.ts', kind: 'calls', name: 'b' }],
+};
+// A regular package is added beside a module of the same name: the import moves to the package.
+const pythonPackage: SelectionCase = {
+  before: { 'shadow.py': 'def action():\n    return 1\n', 'shadow_reader.py': 'import shadow\n\ndef use_shadow():\n    return shadow.action()\n' },
+  change: { 'shadow/__init__.py': 'def action():\n    return 2\n' },
+  readers: [{ file: 'shadow_reader.py', kind: 'imports', name: 'shadow' }, { file: 'shadow_reader.py', kind: 'calls', name: 'shadow.action' }],
+};
+// A namespace package directory appears with the module an import names.
+const pythonNamespace: SelectionCase = {
+  before: { 'reader.py': 'from nsp import mod\n\ndef r():\n    return mod.f()\n', 'other.py': 'def g():\n    return 0\n' },
+  change: { 'nsp/mod.py': 'def f():\n    return 1\n' },
+  readers: [{ file: 'reader.py', kind: 'imports', name: 'mod' }, { file: 'reader.py', kind: 'calls', name: 'mod.f' }],
+};
+const throughRows: Record<string, KindRow> = {
+  'graph-file': { kind: 'graph-file', ...namespaceImport },
+  'export-name': { kind: 'export-name', ...namedImport },
+  source: { kind: 'source', ...namedImport },
+  'source-order': { kind: 'source-order', ...pythonPackage, readers: [pythonPackage.readers[0]!] },
+  'python-module-file': { kind: 'python-module-file', ...pythonPackage },
+  'python-root-set': { kind: 'python-root-set', ...pythonPackage },
+  'python-module-dir': { kind: 'python-module-dir', ...pythonNamespace },
+  'python-root-head': {
+    kind: 'python-root-head', ...pythonNamespace,
+    readers: [{ file: 'reader.py', kind: 'imports', name: 'nsp' }, ...pythonNamespace.readers],
+  },
+  'python-folder-suffix': { kind: 'python-folder-suffix', ...pythonNamespace, readers: [pythonNamespace.readers[0]!] },
+};
+
+describe.runIf(process.platform === 'linux')('a posting kind that shares its readers selects them alone', () => {
+  for (const [name, row] of Object.entries(throughRows)) {
+    test(`kind ${name} alone`, async () => {
+      const run = await runCase(row, { namedThrough: row.kind });
+      expectSameSelection(run);
+      expectNamedReaders(run);
+      expectSelectedOnlyThrough(run, row.kind);
+      expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+    }, 180_000);
+
+    test(`kind ${name} alone control: selected through no kind, a fresh index rejects the sync`, async () => {
+      expectUnselectedRejected(await runCase(row, { namedThrough: null }));
     }, 180_000);
   }
 });
@@ -573,3 +820,4 @@ describe('ANSWER_FIELDS are the node facts that decide a resolver answer', () =>
         .toBe(listed);
     }, 180_000);
 });
+
