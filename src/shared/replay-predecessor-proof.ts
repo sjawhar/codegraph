@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { DEPENDENCY_COVERAGE, readBaseDependencySchedule, readBaseSynthesisEdgeSpan } from './replay-base-schedule';
 import { requirePatch } from './replay-patch-proof';
+import { requireIntact } from './replay-refusals';
 import { OVERLAY_BASE_EDGE_ORDER } from './replay-storage-names';
 import { dependencyReceipt } from './resolution-dependencies';
 import { DEFERRED_PRODUCERS } from './resolution-producers';
@@ -25,20 +26,20 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
 
 /**
  * Check the dependency receipts of the base and of the prior overlay, and the
- * triggers that keep the overlay's edge masks inside those receipts. Returns
- * false for an overlay without dependency coverage, or a live overlay that is
- * not in WAL mode. A staged first predecessor is not live.
+ * triggers that keep the overlay's edge masks inside those receipts. Every
+ * publication route writes dependency coverage, so an overlay without it has an
+ * older receipt format; a live overlay must also be in WAL mode. A staged first
+ * predecessor is not live.
  */
-export function requireProvenPriorReceipts(db: SqliteDatabase, prior: PriorSchema, live: boolean): boolean {
-  const coverage = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
-    .get('table', DEPENDENCY_COVERAGE);
-  if (!coverage || (live && db.prepare(`PRAGMA ${prior}.journal_mode`).get().journal_mode !== 'wal')) return false;
+export function requireProvenPriorReceipts(db: SqliteDatabase, prior: PriorSchema, live: boolean): void {
+  requireIntact(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
+    .get('table', DEPENDENCY_COVERAGE), 'missing-prior-dependency-coverage');
+  requireIntact(!live || db.prepare(`PRAGMA ${prior}.journal_mode`).get().journal_mode === 'wal', 'prior-overlay-not-wal');
   requirePatch(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
   requirePatch(dependencyReceipt(db, prior) === 'sealed', 'damaged-prior-dependency-receipt');
   const edgeMaskGuards = db.prepare(`SELECT name FROM ${prior}.sqlite_schema
     WHERE type = 'trigger' AND tbl_name = 'mask_edge' AND name IN (?, ?, ?)`).all(...EDGE_MASK_GUARDS);
   requirePatch(edgeMaskGuards.length === EDGE_MASK_GUARDS.length, 'damaged-prior-dependency-receipt');
-  return true;
 }
 
 /**
@@ -65,4 +66,12 @@ export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) 
   const shifted = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
   requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
   return graph;
+}
+
+/**
+ * A predecessor without the bundle reference order keeps post-extract nodes in
+ * place only when its coverage row closes the raw nodes they came from.
+ */
+export function requirePostExtractGraph(graph: { raw_node_closure?: unknown }): void {
+  requirePatch(graph.raw_node_closure === 1, 'unproved-predecessor-post-extract-graph');
 }
