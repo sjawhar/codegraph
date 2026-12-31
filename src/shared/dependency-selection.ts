@@ -195,8 +195,8 @@ function deriveChangedReaders(
     add('node-kind', kind!);
     add('language-kind', JSON.stringify([language, kind]));
   };
-  // Types whose supertype answer can change because a replaced bundle holds their
-  // extends or implements reference (the reference may now resolve elsewhere).
+  // Types whose supertype answer can change because a replaced bundle adds, removes
+  // or retargets one of their extends or implements references.
   const hierarchyOwners = new Set<string>();
   let changedOccurrences = 0;
   if (change.sourceOrderChanged) add('source-order', '');
@@ -242,8 +242,10 @@ function deriveChangedReaders(
       if (next) putNode(next);
     }
     for (const node of nextNodes.values()) putNode(node);
-    for (const ref of [...old.refs, ...current.refs]) {
-      if (HIERARCHY_REFERENCE_KINDS.has(String(ref.reference_kind))) hierarchyOwners.add(String(ref.from_node_id));
+    const oldClauses = hierarchyClauses(old.refs);
+    const newClauses = hierarchyClauses(current.refs);
+    for (const owner of new Set([...oldClauses.keys(), ...newClauses.keys()])) {
+      if (JSON.stringify(oldClauses.get(owner)) !== JSON.stringify(newClauses.get(owner))) hierarchyOwners.add(owner);
     }
     const count = Math.max(old.refs.length, current.refs.length);
     for (let i = 0; i < count; i++) {
@@ -282,8 +284,9 @@ function deriveChangedReaders(
     : 0;
   // Hierarchy reads (section 6 kind table; the feed of replay-dependency-feed.ts
   // hierarchyReaders). A type's supertype answer can change when it extends or
-  // implements a changed node, when a replaced bundle holds its extends or implements
-  // reference, or when a selected prerequisite producer wired its edge. Every reader
+  // implements a changed node, when a replaced bundle adds, removes or retargets one
+  // of its extends or implements references, or when a selected prerequisite
+  // producer wired its edge. Every reader
   // of that type's hierarchy re-runs: before resolution the target's edges are not known.
   const hierarchySources = new Set<string>();
   const addHierarchy = (id: string) => {
@@ -323,6 +326,19 @@ function deriveChangedReaders(
 }
 
 const HIERARCHY_REFERENCE_KINDS: ReadonlySet<string> = new Set(['extends', 'implements']);
+
+/** Each owner's extends and implements references in bundle order, as kind and target name. */
+function hierarchyClauses(refs: readonly ReferenceFacts[]): Map<string, string[]> {
+  const clauses = new Map<string, string[]>();
+  for (const ref of refs) {
+    if (!HIERARCHY_REFERENCE_KINDS.has(String(ref.reference_kind))) continue;
+    const owner = String(ref.from_node_id);
+    let list = clauses.get(owner);
+    if (!list) clauses.set(owner, list = []);
+    list.push(`${String(ref.reference_kind)} ${String(ref.reference_name)}`);
+  }
+  return clauses;
+}
 /** The suffix of a live reader's `hierarchy-visibility` posting (resolution-dependencies.ts readHierarchy). */
 const HIERARCHY_READER = `${HIERARCHY_LOOKUP_SEPARATOR}r`;
 

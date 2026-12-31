@@ -67,6 +67,8 @@ interface GraphRows { edges: string[]; refs: string[] }
 interface CaseOptions {
   /** A posting kind that arm S's lookup leaves out: the selector control. */
   dropSchemaKind?: string;
+  /** Posting kinds that arm S's lookup leaves out, with `dropSchemaKind`. */
+  dropSchemaKinds?: readonly string[];
   /** A posting kind that arm U's lookup leaves out. */
   dropParentBaseKind?: string;
   /**
@@ -198,6 +200,29 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'b2',
     reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
   },
+  // The body edit replaces b.ts. c.ts's import and extends references to B keep their answer and
+  // their edges into b.ts and are not selected, so the stage refuses (replay-dependency-publication.ts:85-90;
+  // b2-iface4-body-red-1). b2's D3 carries those edges. The reason is reached only after the selection
+  // checks pass. Remove this entry when D3 joins b2 (integration).
+  'hierarchy body edit beside an unchanged extends clause selects no hierarchy reader': {
+    pr: 'b2',
+    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
+  },
+  // The C++ supertype row: the reader is selected through supertype alone in both arms, but
+  // c.cpp's unselected references to B keep their edges into the replaced b.h, so the stage
+  // refuses (replay-dependency-publication.ts:85-90; b2-iface4-rows-m-1). b2's D3 carries those
+  // edges. Remove this entry when D3 joins b2 (integration).
+  'kind supertype alone, visibility plan withheld': {
+    pr: 'b2',
+    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
+  },
+  // The C++ supertype row: the unselected reader's edge reaches the replaced b.h, so the stage
+  // refuses (replay-dependency-publication.ts:85-90) before the fresh index can see the miss
+  // (b2-iface4-st-red-1). b2's D3 carries that edge. Remove this entry when D3 joins b2 (integration).
+  'kind supertype alone control: visibility plan withheld, selected through no kind, a fresh index rejects the sync': {
+    pr: 'b2',
+    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
+  },
 };
 
 const test = expectedRedTest(EXPECTED_RED);
@@ -250,11 +275,12 @@ function readRows(db: SqliteDatabase): GraphRows {
  * Every other member of the lookup is the source's own.
  */
 function observedPostings(
-  postings: selection.PostingLookup, selectors: Map<number, string[]>, drop?: string,
+  postings: selection.PostingLookup, selectors: Map<number, string[]>, drop?: string | readonly string[],
   admit?: (producer: number, kind: string) => boolean,
 ): selection.PostingLookup {
+  const dropped = new Set(typeof drop === 'string' ? [drop] : drop ?? []);
   const readers = function* (address: selection.LookupAddress): Generator<selection.ProducerId> {
-    if (address[0] === drop) return;
+    if (dropped.has(address[0])) return;
     for (const producer of postings.readers(address)) {
       if (admit && !admit(producer, address[0])) continue;
       const addresses = selectors.get(producer) ?? [];
@@ -344,7 +370,8 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       if (change.legacyUncompared) return selectChangedReaders(views, postings, change);
       const selectors = new Map<number, string[]>();
       const admit = admitNamed(views.before, spec.readers, options.namedThrough);
-      const result = selectChangedReaders(views, observedPostings(postings, selectors, options.dropSchemaKind, admit), change);
+      const drop = [...(options.dropSchemaKind ? [options.dropSchemaKind] : []), ...(options.dropSchemaKinds ?? [])];
+      const result = selectChangedReaders(views, observedPostings(postings, selectors, drop, admit), change);
       schema.push({ result, changedPaths: [...change.changedPaths], inputPaths: [...change.inputPaths], selectors });
       return result;
     });
@@ -591,6 +618,20 @@ const kindRows: Record<string, KindRow> = {
     change: { 'go.mod': 'module example.com/n\n\ngo 1.21\n' },
     readers: [{ file: 'main.go', kind: 'calls', name: 'pkg.Helper' }],
   },
+  // A Pascal unit gains the procedure a bare call names. The call reads the language's
+  // procedure names by node kind and nothing else it read changes (probe b2-iface3-probe3b-1).
+  'language-kind': {
+    kind: 'language-kind',
+    before: {
+      'util.pas': 'unit Util;\n\ninterface\n\nprocedure Other;\n\nimplementation\n\nprocedure Other;\nbegin\nend;\n\nend.\n',
+      'main.pas': 'program Main;\n\nuses Util;\n\nbegin\n  Foo;\nend.\n',
+    },
+    change: {
+      'util.pas': 'unit Util;\n\ninterface\n\nprocedure Other;\nprocedure Foo;\n\nimplementation\n\nprocedure Other;\nbegin\nend;\n\n' +
+        'procedure Foo;\nbegin\nend;\n\nend.\n',
+    },
+    readers: [{ file: 'main.pas', kind: 'references', name: '{call}.Foo' }],
+  },
 };
 
 /** A selector control: no named reader is selected, the sync stays keyed, and a fresh index of T rejects it. */
@@ -686,6 +727,32 @@ const throughRows: Record<string, KindRow> = {
     readers: [{ file: 'reader.py', kind: 'imports', name: 'nsp' }, ...pythonNamespace.readers],
   },
   'python-folder-suffix': { kind: 'python-folder-suffix', ...pythonNamespace, readers: [pythonNamespace.readers[0]!] },
+  // A COBOL copybook is added: the COPY statement reads the project's files by node kind
+  // (probe b2-iface3-probe3b-1; it also posts scope|project, which c2 deletes).
+  'node-kind': {
+    kind: 'node-kind',
+    before: {
+      'prog.cbl': '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. PROG.\n       DATA DIVISION.\n' +
+        '       WORKING-STORAGE SECTION.\n       COPY CUSTREC.\n       PROCEDURE DIVISION.\n           STOP RUN.\n',
+    },
+    change: { 'copybooks/CUSTREC.cpy': '       01 CUST-REC.\n          05 CUST-ID PIC 9(5).\n' },
+    readers: [{ file: 'prog.cbl', kind: 'imports', name: 'CUSTREC' }],
+  },
+  // package.json now declares a dependency named like a local directory, so the bare import
+  // no longer resolves to it. The readers also read the alias config and package.json's text
+  // (probe b2-iface3-probe3b-1).
+  'workspace-set': {
+    kind: 'workspace-set',
+    before: {
+      'package.json': '{"name":"root"}\n', 'utils/index.ts': 'export function u1() { return 1; }\n',
+      'use.ts': "import { u1 } from 'utils';\nexport function u() { return u1(); }\n",
+    },
+    change: { 'package.json': '{"name":"root","dependencies":{"utils":"1.0.0"}}\n' },
+    readers: [
+      { file: 'use.ts', kind: 'imports', name: 'utils' }, { file: 'use.ts', kind: 'imports', name: 'u1' },
+      { file: 'use.ts', kind: 'calls', name: 'u1' },
+    ],
+  },
 };
 
 describe.runIf(process.platform === 'linux')('a posting kind that shares its readers selects them alone', () => {
@@ -748,9 +815,42 @@ const hierarchyCases: Record<string, SelectionCase> = {
 const hierarchyThroughRows: Record<string, KindRow> = {
   extends: { kind: 'extends', ...hierarchyCases['extends target through a re-export']! },
   'hierarchy-visibility': { kind: 'hierarchy-visibility', ...hierarchyCases['extends target through a re-export']! },
+  // A C++ struct's base changes in its header; the member call in a third file walks the struct's
+  // supertypes (cppMethodOf reads getSupertypeNodes). The C++ edge passes are off for the whole
+  // case: with them on, the sync leaves the keyed patch (unproved-synthesis-passes, c3).
+  supertype: {
+    kind: 'supertype',
+    before: {
+      'a.h': 'struct A { int m() { return 1; } };\n', 'a2.h': 'struct A2 { int m() { return 2; } };\n',
+      'b.h': '#include "a.h"\nstruct B : A {};\n', 'c.cpp': '#include "b.h"\nint use(B& b) { return b.m(); }\n',
+    },
+    change: { 'b.h': '#include "a2.h"\nstruct B : A2 {};\n' },
+    readers: [{ file: 'c.cpp', kind: 'calls', name: 'b.m' }],
+    disabledPasses: ['cppEdges', 'cppTemplateEdges'],
+  },
 };
 
-const keyedOnly = (run: CaseRun) => expect(JSON.stringify(run.routes), 'sync routes').toBe(JSON.stringify([{ route: 'keyed' }]));
+/**
+ * Repair plan R9, only the work an edit reaches: a body edit in b.ts keeps B's extends clause
+ * and every declaration, so the answer of no reader of B's hierarchy changes.
+ */
+const hierarchyBodyEdit: SelectionCase = {
+  before: {
+    'a.ts': 'export class A {\n  m() { return 1; }\n}\n',
+    'b.ts': "import { A } from './a';\nexport class B extends A {\n  k() { return 1; }\n}\n",
+    'c.ts': "import { B } from './b';\nexport class C extends B {\n  s() { return super.m(); }\n}\n",
+  },
+  change: { 'b.ts': "import { A } from './a';\nexport class B extends A {\n  k() { return 2; }\n}\n" },
+  readers: [{ file: 'c.ts', kind: 'calls', name: 'm' }],
+};
+
+/** The section 6 hierarchy kinds, left out of a selection to bound what they add. */
+const HIERARCHY_KINDS = ['hierarchy', 'extends', 'supertype', 'supertype-name', 'hierarchy-visibility'];
+
+const keyedOnly = (run: CaseRun) => {
+  const routes = JSON.stringify(run.routes);
+  if (routes !== JSON.stringify([{ route: 'keyed' }])) throw new Error(`the sync did not publish through the keyed patch: ${routes}`);
+};
 const withheldText = (run: CaseRun) => JSON.stringify(run.withheld.map(id => `${id} ${run.references.get(id)}`));
 
 describe.runIf(process.platform === 'linux')('hierarchy reads select their readers through both sources', () => {
@@ -772,13 +872,30 @@ describe.runIf(process.platform === 'linux')('hierarchy reads select their reade
     }, 180_000);
   }
 
+  test('hierarchy body edit beside an unchanged extends clause selects no hierarchy reader', async () => {
+    const run = await runCase(hierarchyBodyEdit);
+    expectSameSelection(run);
+    const s = run.schema[0]!.result;
+    const producers = s.route === 'keyed' ? describeProducers(run, s) : [];
+    for (const ids of run.named.values()) {
+      for (const id of ids) expect(producers, `hierarchy reader ${id} ${run.references.get(id)} is not selected`).not.toContain(`${id} ${run.references.get(id)}`);
+    }
+    // Bound: the hierarchy keys add no producer to the selection made without them.
+    const without = await runCase(hierarchyBodyEdit, { dropSchemaKinds: HIERARCHY_KINDS });
+    const bound = without.schema[0]?.result;
+    expect(producers, 'producers against the selection without the hierarchy kinds')
+      .toEqual(bound?.route === 'keyed' ? describeProducers(without, bound) : []);
+    keyedOnly(run);
+    expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+  }, 180_000);
+
   for (const [name, row] of Object.entries(hierarchyThroughRows)) {
     test(`kind ${name} alone, visibility plan withheld`, async () => {
       const run = await runCase(row, { namedThrough: row.kind, withholdVisibilityReaders: true });
-      keyedOnly(run);
       expectSameSelection(run);
       expectNamedReaders(run);
       expectSelectedOnlyThrough(run, row.kind);
+      keyedOnly(run);
       expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
     }, 180_000);
 
