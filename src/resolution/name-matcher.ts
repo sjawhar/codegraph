@@ -616,10 +616,40 @@ function pythonMemberLines(filePath: string, context: ResolutionContext): string
   if (!files) { files = new Map(); PYTHON_MEMBER_LINES.set(context, files); }
   let lines = files.get(filePath);
   if (!lines) {
-    lines = stripCommentsForRegex(context.readFile(filePath) ?? '', 'python').split('\n');
+    const text = context.readFile(filePath) ?? '';
+    lines = witnessedPythonSource(filePath, text, context)?.lines ?? stripCommentsForRegex(text, 'python').split('\n');
     files.set(filePath, lines);
   }
   return lines;
+}
+
+/** A Python file's comment-stripped lines and, once asked, which of them start a statement. */
+interface WitnessedPythonSource {
+  text: string;
+  lines: string[];
+  starts?: boolean[];
+}
+
+/**
+ * A base build wraps the context anew for each witnessed reference, and the
+ * memos above are kept per context. Witnessed views share what is read from
+ * a file's text under their owner, for the same text only: each reader still
+ * reads the file through its own view.
+ */
+const WITNESSED_PYTHON_SOURCES = new WeakMap<ResolutionContext, Map<string, WitnessedPythonSource>>();
+const WITNESSED_PYTHON_SOURCES_KEEP = 16;
+
+function witnessedPythonSource(filePath: string, text: string, context: ResolutionContext): WitnessedPythonSource | undefined {
+  const owner = witnessedResolutionViewOwner(context);
+  if (!owner) return undefined;
+  let files = WITNESSED_PYTHON_SOURCES.get(owner);
+  if (!files) WITNESSED_PYTHON_SOURCES.set(owner, (files = new Map()));
+  let shared = files.get(filePath);
+  if (shared?.text !== text) {
+    if (!shared && files.size >= WITNESSED_PYTHON_SOURCES_KEEP) files.delete(files.keys().next().value!);
+    files.set(filePath, (shared = { text, lines: stripCommentsForRegex(text, 'python').split('\n') }));
+  }
+  return shared;
 }
 
 function pythonLocalType(receiver: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
@@ -676,10 +706,18 @@ function pythonStatementStarts(filePath: string, context: ResolutionContext): bo
   if (!files) { files = new Map(); PYTHON_STATEMENT_STARTS.set(context, files); }
   let starts = files.get(filePath);
   if (starts) return starts;
+  const lines = pythonMemberLines(filePath, context);
+  // The lines a witnessed view was handed are the shared ones when its text is the same.
+  const owner = witnessedResolutionViewOwner(context);
+  const shared = owner ? WITNESSED_PYTHON_SOURCES.get(owner)?.get(filePath) : undefined;
+  if (shared?.lines === lines && shared.starts) {
+    files.set(filePath, shared.starts);
+    return shared.starts;
+  }
   starts = [];
   let depth = 0;
   let continued = false;
-  for (const line of pythonMemberLines(filePath, context)) {
+  for (const line of lines) {
     starts.push(depth === 0 && !continued);
     let quote = '';
     for (let i = 0; i < line.length; i++) {
@@ -691,6 +729,7 @@ function pythonStatementStarts(filePath: string, context: ResolutionContext): bo
     }
     continued = /\\\s*$/.test(line);
   }
+  if (shared?.lines === lines) shared.starts = starts;
   files.set(filePath, starts);
   return starts;
 }
@@ -16228,6 +16267,8 @@ interface WitnessedJsSource {
   scope?: JsScopeFile | null;
   objectSyntax?: JsFileSyntax;
   selectors?: Set<string>;
+  /** TypeScript class declarations by node id and span (tsClassDecl). */
+  classDecls?: Map<string, TsClassDecl | null>;
 }
 
 interface WitnessedJsFile {
@@ -25153,6 +25194,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   JS_SCOPE_READS.delete(context);
   PYTHON_MEMBER_LINES.delete(context);
   PYTHON_STATEMENT_STARTS.delete(context);
+  WITNESSED_PYTHON_SOURCES.delete(resolutionViewOwner(context));
   PYTHON_GLOBAL_CLASSES.delete(context);
   PYTHON_NAME_SCANS.delete(context);
   PYTHON_IMPORTED_FILES.delete(context);
@@ -25335,6 +25377,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   LOCAL_BINDING_MEMO.delete(context);
   LOCAL_BINDING_SITES.delete(context);
   DYNAMIC_IMPORT_SCANS.delete(context);
+  WITNESSED_DYNAMIC_IMPORT_SCANS.delete(resolutionViewOwner(context));
   SELECTOR_NAMES.delete(context);
   GET_STATE_FILES.delete(context);
   DESTRUCTURED_FILES.delete(context);
@@ -30895,14 +30938,19 @@ function isOutOfRepoBinding(name: string, ref: UnresolvedRef, context: Resolutio
  * A file's dynamic `import()` bindings: what each one binds, from which
  * module, and the stretch of the file it is in scope for (offsets in the
  * file's text). Read once per file; kept for the last few files, since
- * references arrive file by file.
+ * references arrive file by file. A base build wraps the context anew for
+ * each witnessed reference, so witnessed views share one working set under
+ * their owner, and reuse a scan only for the same text: each reference still
+ * reads the file through its own view.
  */
 interface DynamicImportScan {
   names: ReadonlySet<string>;
   lineStarts: number[];
   bindings: Array<{ names: string[]; source: string; at: number; scopeEnd: number }>;
 }
-const DYNAMIC_IMPORT_SCANS = new WeakMap<ResolutionContext, Map<string, DynamicImportScan>>();
+type DynamicImportScanMemo = Map<string, { source?: string; scan: DynamicImportScan }>;
+const DYNAMIC_IMPORT_SCANS = new WeakMap<ResolutionContext, DynamicImportScanMemo>();
+const WITNESSED_DYNAMIC_IMPORT_SCANS = new WeakMap<ResolutionContext, DynamicImportScanMemo>();
 const DYNAMIC_IMPORT_SCANS_KEEP = 64;
 const NO_DYNAMIC_IMPORTS: DynamicImportScan = { names: new Set(), lineStarts: [], bindings: [] };
 /** `const { a, b: c, default: d } = await import('x')`. */
@@ -30925,12 +30973,16 @@ function destructuredLocals(list: string): string[] {
 }
 
 function dynamicImportScan(filePath: string, context: ResolutionContext): DynamicImportScan {
-  let cache = DYNAMIC_IMPORT_SCANS.get(context);
-  if (!cache) DYNAMIC_IMPORT_SCANS.set(context, (cache = new Map()));
-  let scan = cache.get(filePath);
-  if (scan) return scan;
-  scan = NO_DYNAMIC_IMPORTS;
+  const witnessedOwner = witnessedResolutionViewOwner(context);
+  const memo = witnessedOwner ? WITNESSED_DYNAMIC_IMPORT_SCANS : DYNAMIC_IMPORT_SCANS;
+  const owner = witnessedOwner ?? context;
+  let cache = memo.get(owner);
+  if (!cache) memo.set(owner, (cache = new Map()));
+  const cached = cache.get(filePath);
+  if (cached && !witnessedOwner) return cached.scan;
   const source = context.readFile(filePath) ?? '';
+  if (cached && cached.source === source) return cached.scan;
+  let scan = NO_DYNAMIC_IMPORTS;
   const dynamic = /\bimport\s*\(/.test(source);
   const declarations = dynamic ? [...source.matchAll(DYNAMIC_IMPORT_DECLARATION)] : [];
   const callbacks = dynamic ? [...source.matchAll(DYNAMIC_IMPORT_CALLBACK)] : [];
@@ -30959,8 +31011,8 @@ function dynamicImportScan(filePath: string, context: ResolutionContext): Dynami
       scan = { names: new Set(bindings.flatMap((b) => b.names)), lineStarts, bindings };
     }
   }
-  if (cache.size >= DYNAMIC_IMPORT_SCANS_KEEP) cache.delete(cache.keys().next().value!);
-  cache.set(filePath, scan);
+  if (!cached && cache.size >= DYNAMIC_IMPORT_SCANS_KEEP) cache.delete(cache.keys().next().value!);
+  cache.set(filePath, witnessedOwner ? { source, scan } : { scan });
   return scan;
 }
 
@@ -36209,16 +36261,23 @@ function tsClassDecl(cls: Node, context: ResolutionContext): TsClassDecl | null 
   const hit = cache.get(cls.id);
   if (hit !== undefined) return hit;
   const source = context.readFile(cls.filePath);
-  const decl = source
-    ? {
-        lines: source
-          .split('\n')
-          .slice(Math.max(0, cls.startLine - 1), cls.endLine)
-          .map((rawLine) => rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '')),
-        lookups: 0,
-        linesByToken: null,
-      }
-    : null;
+  // Witnessed views share the declaration read from the same text and span.
+  const shared = witnessedJsSource(cls.filePath, context, source);
+  const span = `${cls.id}\0${cls.startLine}\0${cls.endLine}`;
+  let decl = shared?.classDecls?.get(span);
+  if (decl === undefined) {
+    decl = source
+      ? {
+          lines: source
+            .split('\n')
+            .slice(Math.max(0, cls.startLine - 1), cls.endLine)
+            .map((rawLine) => rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '')),
+          lookups: 0,
+          linesByToken: null,
+        }
+      : null;
+    if (shared) (shared.classDecls ??= new Map()).set(span, decl);
+  }
   if (cache.size >= TS_CLASS_LINES_KEEP) cache.delete(cache.keys().next().value!);
   cache.set(cls.id, decl);
   return decl;

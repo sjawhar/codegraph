@@ -9,7 +9,7 @@ import { createInputReader, readAbsoluteInputKind, unownedInputReads, type Input
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
-import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport, type ObservePythonLookup, type PythonLookupProbe } from './types';
+import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport, type ObservePythonLookup, type PythonLookupProbe, resolutionViewOwner, witnessedResolutionViewOwner } from './types';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
 import { extractLocalExportAliases } from './alias-binding';
@@ -175,6 +175,9 @@ const DEFAULT_ARROW_RE = /^(?:async\s+)?(?:[A-Za-z_$][\w$]*\s*=>|\()/;
 /** `NAME` alone on its line. */
 const DEFAULT_BINDING_RE = /^([A-Za-z_$][\w$]*)\s*;?[ \t]*(?:\r?\n|$)/;
 
+/** What an `export default` statement's value reads as (see readDefaultExport). */
+type DefaultExportValue = { name: string; nameAt: number; declared: boolean; object?: true } | 'anonymous' | null;
+
 /**
  * The value of the `export default` statement whose value starts at `at`, in
  * comment-stripped code: the name a declaration or a binding gives it,
@@ -182,10 +185,7 @@ const DEFAULT_BINDING_RE = /^([A-Za-z_$][\w$]*)\s*;?[ \t]*(?:\r?\n|$)/;
  * object literal (named `default` by its owner, #3393), or null for any other
  * expression.
  */
-function readDefaultExport(
-  code: string,
-  at: number
-): { name: string; nameAt: number; declared: boolean; object?: true } | 'anonymous' | null {
+function readDefaultExport(code: string, at: number): DefaultExportValue {
   const rest = code.slice(at, at + 2048);
   if (rest.startsWith('{')) return { name: 'default', nameAt: at, declared: true, object: true };
   const decl = DEFAULT_DECLARATION_RE.exec(rest);
@@ -208,6 +208,50 @@ function readDefaultExport(
   }
   const binding = DEFAULT_BINDING_RE.exec(rest);
   return binding ? { name: binding[1]!, nameAt: at, declared: false } : null;
+}
+
+/** One `export default` statement outside template text, and the lines a declaration of its value may start on. */
+interface DefaultExportHead {
+  value: DefaultExportValue;
+  /** The statement's line, and its value's name's line (`export default\nfunction X`). */
+  from: number;
+  to: number;
+}
+
+/**
+ * A base build wraps the context anew for each witnessed reference, and the
+ * export index is kept per context. Witnessed views share the scan of a
+ * file's text under their owner, for the same text only: each reader still
+ * reads the file through its own view.
+ */
+const WITNESSED_DEFAULT_HEADS = new WeakMap<ResolutionContext, Map<string, { source: string; heads: DefaultExportHead[] }>>();
+const WITNESSED_DEFAULT_HEADS_KEEP = 64;
+
+/** The file's `export default` statements, in order, read from comment-stripped code. */
+function defaultExportHeads(filePath: string, source: string, context: ResolutionContext): DefaultExportHead[] {
+  const owner = witnessedResolutionViewOwner(context);
+  let files = owner && WITNESSED_DEFAULT_HEADS.get(owner);
+  if (owner && !files) WITNESSED_DEFAULT_HEADS.set(owner, (files = new Map()));
+  const cached = files ? files.get(filePath) : undefined;
+  if (cached?.source === source) return cached.heads;
+  const heads: DefaultExportHead[] = [];
+  if (/\bexport\s+default\b/.test(source)) {
+    const code = stripCommentsForRegex(source, 'typescript');
+    const lineAt = makeLineAt(code, 1);
+    const inTemplateText = templateLiteralTextAt(source);
+    EXPORT_DEFAULT_HEAD.lastIndex = 0;
+    for (let m = EXPORT_DEFAULT_HEAD.exec(code); m !== null; m = EXPORT_DEFAULT_HEAD.exec(code)) {
+      if (inTemplateText?.(m.index)) continue;
+      const value = readDefaultExport(code, m.index + m[0].length);
+      const from = lineAt(m.index);
+      heads.push({ value, from, to: value === null || value === 'anonymous' ? from : lineAt(value.nameAt) });
+    }
+  }
+  if (files) {
+    if (!cached && files.size >= WITNESSED_DEFAULT_HEADS_KEEP) files.delete(files.keys().next().value!);
+    files.set(filePath, { source, heads });
+  }
+  return heads;
 }
 
 /**
@@ -249,14 +293,8 @@ function statedDefaultExport(filePath: string, idx: FileExportIndex, context: Re
   if (idx.statedDefault !== undefined) return idx.statedDefault;
   let stated: StatedDefault | undefined;
   const source = JS_FAMILY_FILE.test(filePath) ? context.readFile(filePath) : null;
-  if (source && /\bexport\s+default\b/.test(source)) {
-    const code = stripCommentsForRegex(source, 'typescript');
-    const lineAt = makeLineAt(code, 1);
-    const inTemplateText = templateLiteralTextAt(source);
-    EXPORT_DEFAULT_HEAD.lastIndex = 0;
-    for (let m = EXPORT_DEFAULT_HEAD.exec(code); m !== null; m = EXPORT_DEFAULT_HEAD.exec(code)) {
-      if (inTemplateText?.(m.index)) continue;
-      const value = readDefaultExport(code, m.index + m[0].length);
+  if (source) {
+    for (const { value, from, to } of defaultExportHeads(filePath, source, context)) {
       if (value === 'anonymous') {
         stated ??= 'anonymous';
         continue;
@@ -266,8 +304,6 @@ function statedDefaultExport(filePath: string, idx: FileExportIndex, context: Re
       const named = nodesInFileNamed(filePath, value.name, context);
       // A declaration starts on the statement's line, or on its name's when
       // the statement breaks before it (`export default\nfunction X`).
-      const from = lineAt(m.index);
-      const to = lineAt(value.nameAt);
       // An object literal's owner is the statement itself (#3393).
       const node = value.object
         ? named.find((n) => n.kind === 'constant' && n.startLine === from)
@@ -439,6 +475,7 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   cppIncludeSearches.delete(context);
   exportedSymbolMemos.delete(context);
   fileExportIndexes.delete(context);
+  WITNESSED_DEFAULT_HEADS.delete(resolutionViewOwner(context));
   luaFileBasenameIndexes.delete(context);
   cobolCopybookIndexes.delete(context);
   pythonModuleLayouts.delete(context);
