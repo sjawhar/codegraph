@@ -81,7 +81,11 @@ export function matchingBaseReferencePopulation(db: SqliteDatabase, paths: reado
   const ordered = db.prepare('SELECT path FROM base.resolution_dependency_files ORDER BY first_raw').all().map(row => row.path);
   const rawPaths = new Set(ordered);
   const current = paths.filter(file => rawPaths.has(file));
-  return ordered.length > 0 && current.length === ordered.length && current.every((file, i) => file === ordered[i])
+  // With no reference file the order check below is vacuous, so an empty population must be
+  // proved on its own: the sealed schedule counts none and the base holds no raw reference.
+  const proved = ordered.length > 0 ||
+    (schedule.population === 0 && !db.prepare('SELECT 1 FROM base.raw_unresolved_refs LIMIT 1').get());
+  return proved && current.length === ordered.length && current.every((file, i) => file === ordered[i])
     ? schedule.population : undefined;
 }
 
