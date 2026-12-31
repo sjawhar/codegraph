@@ -16,6 +16,7 @@ import * as ftsScorer from '../src/db/fts-scorer';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
+import type { StagedPythonRoots } from '../src/resolution/types';
 import { buildBase } from '../src/shared/build';
 import { sharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
@@ -39,6 +40,8 @@ export interface StepsOptions {
   editBase?: (db: SqliteDatabase) => void;
   /** project_metadata keys read from the published index and from each fresh index. */
   metadataKeys?: readonly string[];
+  /** Change the Python root set a keyed patch staged on its resolver (a control's fault). */
+  editStagedRoots?: (staged: StagedPythonRoots) => void;
 }
 
 /** A whole scan the sync made, by the first known reader on its stack. */
@@ -53,6 +56,10 @@ export interface StepRun {
   routes: Route[];
   /** Each keyed patch's selected producers. */
   producers: number[][];
+  /** Per replay, whether its selection touched ('python-root-set',''). */
+  rootSet: boolean[];
+  /** Python root sets a keyed patch staged on its resolver (setReplayPythonRoots), absent before the roots row. */
+  stagedRoots: number;
   /** Each staged member map a keyed patch handed the resolver, by class. */
   classes: Array<Record<string, string[]>>;
   /** Whole file-list scans (getAllFilePaths, getAllFiles) the sync made, by origin, with stacks. */
@@ -168,7 +175,8 @@ export async function runSteps(spec: StepsCase, options: StepsOptions = {}): Pro
     const steps: StepRun[] = [];
     for (const [index, change] of spec.steps.entries()) {
       writeFiles(root, change);
-      const run = { routes: [] as Route[], producers: [] as number[][], classes: [] as Array<Record<string, string[]>>,
+      const run = { routes: [] as Route[], producers: [] as number[][], rootSet: [] as boolean[],
+        stagedRoots: 0, classes: [] as Array<Record<string, string[]>>,
         scans: { 'manual-mocks': [], 'declaration-files': [], 'python-module-index': [], other: [] } as Record<ScanOrigin, string[]>,
         pythonFingerprints: 0 };
       const replayOverlay = replay.replayOverlay;
@@ -178,9 +186,22 @@ export async function runSteps(spec: StepsCase, options: StepsOptions = {}): Pro
           const work = result.replayWork as typeof result.replayWork & { dependencyExecution?: Route };
           run.routes.push({ route: work.dependencyExecution?.route, reason: work.dependencyExecution?.reason });
           run.producers.push([...(result.replayWork.dependencySelection?.producers ?? [])]);
+          run.rootSet.push(result.replayWork.dependencySelection?.changedLookups.some(([kind]) => kind === 'python-root-set') ?? false);
           return result;
         }),
       ];
+      const resolver = ReferenceResolver.prototype as ReferenceResolver & { setReplayPythonRoots?: (...args: never[]) => void };
+      const stageRoots = resolver.setReplayPythonRoots;
+      if (stageRoots) {
+        spies.push(vi.spyOn(resolver as Required<typeof resolver>, 'setReplayPythonRoots').mockImplementation(function (
+          this: ReferenceResolver, ...args: never[]
+        ) {
+          run.stagedRoots++;
+          const staged = stageRoots.apply(this, args);
+          options.editStagedRoots?.((this as unknown as { replayPythonRoots: StagedPythonRoots }).replayPythonRoots);
+          return staged;
+        }));
+      }
       const stage = ReferenceResolver.prototype.setReplayContentClasses;
       spies.push(vi.spyOn(ReferenceResolver.prototype, 'setReplayContentClasses').mockImplementation(function (
         this: ReferenceResolver, classes: ReadonlyMap<string, readonly string[]>,
