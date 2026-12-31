@@ -194,4 +194,26 @@ describe.runIf(process.platform === 'linux')('shared refusal and fault streams',
     expect(again.status, again.stderr).toBe(0);
     expect(adapterReadiness(again)).toEqual({ mode: 'shared', state: 'base-missing' });
   }, 60_000);
+
+  test('sync refuses an unverifiable source list on stderr, not as an unhandled rejection', () => {
+    const f = fixture();
+    // The only list that names the checkout carries no bucket provenance for the configured pair.
+    jsonFile(f.config, f.listed);
+    const managed = { CODEGRAPH_BASES_BUCKETS: 'us-west1=fixture-west,us-central1=fixture-central' };
+
+    // Control: index takes the command's own error path for the same refusal.
+    const runs: Array<[string, Run]> = [
+      ['index --quiet', f.run(['index', '--quiet'], managed)],
+      ['sync', f.run(['sync'], managed)],
+      ['sync --quiet', f.run(['sync', '--quiet'], managed)],
+    ];
+    for (const [name, run] of runs) {
+      expect(run.status, `${name}: ${run.stdout}${run.stderr}`).not.toBe(0);
+      expect(adapterRefusal(run), name).toBe('base-missing');
+      expect(stripAnsi(run.stdout), name).not.toMatch(REFUSAL);
+      expect(stripAnsi(run.stderr), name).toMatch(REFUSAL);
+      expect(run.stderr, name).not.toContain('Unhandled rejection');
+    }
+    expect(fs.existsSync(path.join(f.checkout, '.codegraph')), 'no index was built').toBe(false);
+  }, 60_000);
 });
