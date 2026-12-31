@@ -171,9 +171,10 @@ export async function planScopedJsxSynthesis(
       touch(pair[0], pair[1]);
     }
     const row = input.queries.getFileByPath(file);
-    if (row) existing.push(file);
-    if (row && row.size > MAX_SOURCE_FILE_SIZE_BYTES) oversize.add(file);
-    else if (previousPartitions.has(file)) replace(file, [], []);
+    if (row) {
+      existing.push(file);
+      if (row.size > MAX_SOURCE_FILE_SIZE_BYTES) oversize.add(file);
+    } else if (previousPartitions.has(file)) replace(file, [], []);
   }
 
   if (existing.length) await evaluate(input.context, onYield, { files: existing, oversize, active: input.jsxActive, capture(partition) {
