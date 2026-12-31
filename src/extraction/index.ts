@@ -209,6 +209,13 @@ export interface SyncResult {
   /** Tracked files this sync found gone and deleted from the index. */
   removedFilePaths?: string[];
   /**
+   * Changed paths the index held, or now holds, with no nodes: over the size
+   * limit, or a parse failure. Go's resolver reads such a file's text to tell
+   * whether a type of its package declares a method, so a change to one can
+   * move a call that no definition delta records.
+   */
+  unreadFilePaths?: string[];
+  /**
    * The frameworks extraction detected, when this sync had to detect them
    * again because what detection read had changed (#2516). Absent when the
    * cached detection still held.
@@ -225,17 +232,28 @@ export function hashContent(content: string): string {
 
 
 /**
- * What change detection hashes for a file: its text when it is under the size
- * limit, the size stamp when it is over — an oversize file is never decoded.
- * `null` when the bytes show a `.ts` file is an MPEG transport stream, not
- * TypeScript (#1910): decided from the bytes already read, so it costs no I/O
- * and runs only for a file that is new or changed — never once per `.ts` file
- * at discovery, which on a slow disk is a random read per file per scan.
+ * What change detection hashes for a file, as `content`: its text when it is
+ * under the size limit, the size stamp when it is over (`overLimit`) — an
+ * oversize file is never decoded. `null` when the bytes show a `.ts` file is
+ * an MPEG transport stream, not TypeScript (#1910): decided from the bytes
+ * already read, so it costs no I/O and runs only for a file that is new or
+ * changed — never once per `.ts` file at discovery, which on a slow disk is a
+ * random read per file per scan.
  */
-function readSourceOrStamp(fullPath: string): string | null {
+function readChangeInput(fullPath: string): { content: string | null; stats: fs.Stats; overLimit: boolean } {
   const { stats, bytes } = readBoundedSourceSync(fullPath);
-  if (bytes === null) return oversizeStamp(stats.size);
-  return isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8');
+  if (bytes === null) return { content: oversizeStamp(stats.size), stats, overLimit: true };
+  return { content: isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8'), stats, overLimit: false };
+}
+
+/**
+ * Whether a tracked file over the size limit may hold new bytes. Its stored
+ * hash is a stamp of its size, so a same-size rewrite hashes the same, yet
+ * Go's resolver reads such a file's text (`goUnreadFileDeclares`): a moved
+ * size or mtime is the only sign of a change that detection has.
+ */
+function oversizeMayHaveChanged(tracked: FileRecord, stats: fs.Stats): boolean {
+  return stats.size !== tracked.size || Math.floor(stats.mtimeMs) !== Math.floor(tracked.modifiedAt);
 }
 
 /**
@@ -4137,6 +4155,7 @@ export class ExtractionOrchestrator {
     // to its importers, so it joins `addedFilePaths` once stored.
     const indexedFromSkip: string[] = [];
     const removedFilePaths: string[] = [];
+    const unreadFilePaths: string[] = [];
     // `file\0name` definition pairs for the files this sync touches, sampled
     // BEFORE their nodes are replaced/deleted. Compared against the post-store
     // pairs below to derive `definitionDelta` (CG-33).
@@ -4248,6 +4267,7 @@ export class ExtractionOrchestrator {
       onFileChange?.(tracked.path);
       this.queries.deleteFile(tracked.path);
       removedFilePaths.push(tracked.path);
+      if (tracked.nodeCount === 0) unreadFilePaths.push(tracked.path);
       filesRemoved++;
     };
     const removed: FileRecord[] = [];
@@ -4312,14 +4332,15 @@ export class ExtractionOrchestrator {
 
       // New, or size/mtime changed — read + hash to confirm a real content change.
       // (An oversize file hashes as its size stamp, unread — #1910.)
-      let content: string | null;
+      let read: ReturnType<typeof readChangeInput>;
       try {
-        content = readSourceOrStamp(fullPath);
+        read = readChangeInput(fullPath);
       } catch (error) {
         logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
         failedFilePaths.push(filePath);
         continue;
       }
+      const content = read.content;
       // Not source after all — an MPEG transport stream named `.ts` (#1910):
       // a new one is ignored, a tracked file that became one is removed.
       if (content === null) {
@@ -4337,7 +4358,8 @@ export class ExtractionOrchestrator {
         changedFilePaths.push(filePath);
         addedFilePaths.push(filePath);
         filesAdded++;
-      } else if (tracked.contentHash !== contentHash || neverParsed) {
+      } else if (tracked.contentHash !== contentHash || neverParsed ||
+          (read.overLimit && oversizeMayHaveChanged(tracked, read.stats))) {
         onFileChange?.(filePath, content);
         filesToIndex.push(filePath);
         changedFilePaths.push(filePath);
@@ -4394,6 +4416,11 @@ export class ExtractionOrchestrator {
     for (const filePath of indexedFromSkip) {
       if ((this.queries.getFileByPath(filePath)?.nodeCount ?? 0) > 0) addedFilePaths.push(filePath);
     }
+    for (const filePath of filesToIndex) {
+      if (trackedMap.get(filePath)?.nodeCount === 0 || this.queries.getFileByPath(filePath)?.nodeCount === 0) {
+        unreadFilePaths.push(filePath);
+      }
+    }
 
     // Names whose definition set this sync changed: a `file\0name` pair present
     // before but not after (removed/renamed away) or after but not before
@@ -4447,6 +4474,7 @@ export class ExtractionOrchestrator {
       definitionDelta: definitionDelta.length > 0 ? definitionDelta : undefined,
       ...(reExportsChanged.length > 0 ? { reExportsChangedFilePaths: reExportsChanged } : {}),
       ...(removedFilePaths.length > 0 ? { removedFilePaths } : {}),
+      ...(unreadFilePaths.length > 0 ? { unreadFilePaths } : {}),
       ...(detectedFrameworks ? { detectedFrameworks } : {}),
     };
   }
@@ -4587,12 +4615,13 @@ export class ExtractionOrchestrator {
           if (tracked) removed.push(filePath);
           continue;
         }
-        let content: string | null;
-        try { content = readSourceOrStamp(fullPath); }
+        let read: ReturnType<typeof readChangeInput>;
+        try { read = readChangeInput(fullPath); }
         catch (error) {
           logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
           continue;
         }
+        const content = read.content;
         // A `.ts` that is an MPEG transport stream is not source (#1910), so an
         // untracked clip is never pending and a tracked file that became one is gone.
         if (content === null) {
@@ -4600,7 +4629,8 @@ export class ExtractionOrchestrator {
           continue;
         }
         if (!tracked) added.push(filePath);
-        else if (tracked.contentHash !== hashContent(content)) modified.push(filePath);
+        else if (tracked.contentHash !== hashContent(content) ||
+          (read.overLimit && oversizeMayHaveChanged(tracked, read.stats))) modified.push(filePath);
       }
 
       return { added, modified, removed };
@@ -4630,13 +4660,14 @@ export class ExtractionOrchestrator {
     // Find added and modified files
     for (const filePath of currentFiles) {
       const fullPath = path.join(this.rootDir, filePath);
-      let content: string | null;
+      let read: ReturnType<typeof readChangeInput>;
       try {
-        content = readSourceOrStamp(fullPath);
+        read = readChangeInput(fullPath);
       } catch (error) {
         logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
         continue;
       }
+      const content = read.content;
 
       const tracked = trackedMap.get(filePath);
       // An MPEG transport stream named `.ts` (#1910) is not source.
@@ -4648,7 +4679,7 @@ export class ExtractionOrchestrator {
 
       if (!tracked) {
         added.push(filePath);
-      } else if (tracked.contentHash !== contentHash) {
+      } else if (tracked.contentHash !== contentHash || (read.overLimit && oversizeMayHaveChanged(tracked, read.stats))) {
         modified.push(filePath);
       }
     }
