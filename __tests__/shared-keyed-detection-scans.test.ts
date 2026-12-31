@@ -174,34 +174,40 @@ function writeFiles(root: string, files: Record<string, string | null>): void {
   }
 }
 
+/** A committed checkout of `files` in a configured shared store, and the base the base build made of it. */
+async function buildFixtureBase(files: Record<string, string>) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-keyed-detection-'));
+  directories.push(directory);
+  const root = path.join(directory, 'checkout');
+  const store = path.join(directory, 'store');
+  const config = path.join(directory, 'config');
+  fs.mkdirSync(root);
+  fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+  vi.stubEnv('XDG_CONFIG_HOME', config);
+  vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+  vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+  fs.writeFileSync(path.join(config, 'codegraph', 'shared.json'), JSON.stringify({
+    store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+  }));
+  git(root, ['init', '-q', '--initial-branch=main']);
+  git(root, ['config', 'core.autocrlf', 'false']);
+  git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
+  writeFiles(root, files);
+  git(root, ['add', '--all', '--force']);
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+  const checkout = sharedCheckout(root);
+  if (!checkout) throw new Error('The shared fixture was not configured');
+  const { generation } = await buildBase(repo);
+  const basePath = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+  return { directory, root, checkout, generation, basePath };
+}
+
 async function runCase(spec: Case, mode: 'keyed' | 'forced-exact' = 'keyed'): Promise<CaseRun> {
   vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
   const registry = frameworks.getAllFrameworkResolvers();
   for (const detector of spec.detectors ?? []) frameworks.registerFrameworkResolver(detector);
   try {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-keyed-detection-'));
-    directories.push(directory);
-    const root = path.join(directory, 'checkout');
-    const store = path.join(directory, 'store');
-    const config = path.join(directory, 'config');
-    fs.mkdirSync(root);
-    fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
-    vi.stubEnv('XDG_CONFIG_HOME', config);
-    vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
-    vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
-    fs.writeFileSync(path.join(config, 'codegraph', 'shared.json'), JSON.stringify({
-      store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
-    }));
-    git(root, ['init', '-q', '--initial-branch=main']);
-    git(root, ['config', 'core.autocrlf', 'false']);
-    git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
-    writeFiles(root, spec.files);
-    git(root, ['add', '--all', '--force']);
-    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
-    const checkout = sharedCheckout(root);
-    if (!checkout) throw new Error('The shared fixture was not configured');
-    const { generation } = await buildBase(repo);
-    const basePath = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+    const { directory, root, checkout, generation, basePath } = await buildFixtureBase(spec.files);
     const mode0 = fs.statSync(basePath).mode & 0o777;
     fs.chmodSync(basePath, mode0 | 0o200);
     let baseFrameworks: string | null;
@@ -383,6 +389,11 @@ const opaqueProbe: FrameworkResolver = {
 
 const setupPy = (requires: string) => `from setuptools import setup\n\nsetup(name="example", install_requires=[${requires}])\n`;
 const terraform = 'variable "region" {\n  default = "us-east-1"\n}\n\nlocals {\n  zone = var.region\n}\n';
+// A Java package without Spring: each class calls its own helper.
+const javaClass = (i: number, annotation = '') =>
+  `package example;\n\n${annotation}public class Plain${i} {\n    void run${i}() { helper${i}(); }\n    void helper${i}() {}\n}\n`;
+const javaProject = (count: number): Record<string, string> => Object.fromEntries(
+  Array.from({ length: count }, (_, i) => [`src/main/java/example/Plain${i}.java`, javaClass(i)]));
 
 /** Changes that move the framework set, one per re-detection trigger, with the exit today's code takes. */
 const triggers: Record<string, Case & { exit: string }> = {
@@ -421,6 +432,12 @@ const triggers: Record<string, Case & { exit: string }> = {
     files: { ...background, ...python }, change: { 'changing_provider.py': `${provider}\ndef OpaqueProbe():\n    return 3\n` },
     detectors: [opaqueProbe], exit: 'changed-post-extract-scope',
   },
+  // Spring's detector asked which `.java` files carry one of its markers; a file that gains `@Service` adds Spring.
+  'a .java file that gains a Spring marker': {
+    files: { ...background, ...javaProject(3) },
+    change: { 'src/main/java/example/Plain1.java': javaClass(1, '@Service\n') },
+    exit: 'changed-post-extract-scope',
+  },
   // A base built before the record: detection runs as today.
   'a base without the detection record': {
     files: { ...background, ...python, 'setup.py': setupPy('') }, change: { 'setup.py': setupPy('"django"') },
@@ -446,6 +463,52 @@ describe.runIf(process.platform === 'linux')('each re-detection trigger moves th
     expect(run.exits.map(exitOf), JSON.stringify(run.exits)).toEqual(['keyed']);
     expect(new Set(run.work.detects.map(d => d.side)), 'detectors ran on both sides').toEqual(new Set(['extraction', 'resolver']));
     expectFreshParity(run);
+  }, 240_000);
+});
+
+/** Every string in `value`, at any depth, that names a `.java` file. */
+function javaStrings(value: unknown): string[] {
+  if (typeof value === 'string') return value.endsWith('.java') ? [value] : [];
+  if (Array.isArray(value)) return value.flatMap(javaStrings);
+  if (value && typeof value === 'object') return Object.values(value).flatMap(javaStrings);
+  return [];
+}
+
+/**
+ * Java without Spring (twelfth change log): Spring's detector asks whether any
+ * `.java` file carries one of its markers. The record each keyed sync parses
+ * must not hold every `.java` path, or it grows with the Java population.
+ * Growth test (c) cannot see this until c3 (a keyed Java sync falls back for
+ * springEdges), so this reads the record detection wrote into the base, at
+ * three sizes.
+ */
+describe.runIf(process.platform === 'linux')('a Java project without Spring', () => {
+  test('the detection record holds as many .java entries at 4, 16 and 64 files', async () => {
+    vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+    const rows: { size: number; indexedJava: number; javaEntries: number; recordBytes: number; frameworks: string[] }[] = [];
+    for (const size of [4, 16, 64]) {
+      const { basePath } = await buildFixtureBase({ ...background, ...javaProject(size) });
+      const db = createDatabase(basePath, { readOnly: true }).db;
+      try {
+        const metadata = db.prepare('SELECT value FROM project_metadata WHERE key = ?');
+        const value = (metadata.get(RECORD_KEY)?.value as string | undefined) ?? 'null';
+        const record = JSON.parse(value) as { extraction?: unknown; resolver?: unknown } | null;
+        expect(record?.extraction, `the base's extraction detection record at ${size} files`).toBeTruthy();
+        expect(record?.resolver, `the base's resolver detection record at ${size} files`).toBeTruthy();
+        rows.push({
+          size,
+          indexedJava: (db.prepare("SELECT count(*) AS n FROM files WHERE path LIKE '%.java'").get() as { n: number }).n,
+          javaEntries: javaStrings(record).length,
+          recordBytes: value.length,
+          frameworks: JSON.parse((metadata.get('resolver_frameworks_at_index')?.value as string | undefined) ?? '[]') as string[],
+        });
+      } finally { db.close(); }
+    }
+    console.log(JSON.stringify({ check: 'java-detection-record-growth', rows }));
+    expect(rows.map(row => row.indexedJava), 'the base indexes every .java file').toEqual([4, 16, 64]);
+    for (const row of rows) expect(row.frameworks, `no Spring in the fixture at ${row.size} files`).not.toContain('spring');
+    expect(rows.map(row => row.javaEntries), '.java entries in the detection record at 4, 16 and 64 files')
+      .toEqual(rows.map(() => rows[0]!.javaEntries));
   }, 240_000);
 });
 
