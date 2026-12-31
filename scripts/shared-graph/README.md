@@ -139,7 +139,8 @@ file must give `UNKNOWN`. Then the part runs these stages, each in the
 | `incomplete-trace-control` | The real parse trace without its last record, and the real syscall trace cut at half, each give `UNKNOWN` |
 
 The meter retains its receipts, traces and verifier output in
-`c-r3-meter/` in the scratch directory.
+`c-r3-meter/` in the scratch directory. A Job uploads them, the `*.strace`
+syscall traces included, in `observations.tgz`.
 
 Missing populations or instrumentation are `UNKNOWN`. The lifecycle check exercises interruption before base and
 overlay publication and a blocked WAL checkpoint. It records the later-slice

@@ -114,7 +114,7 @@ status=0
 ${perCheck ? perCheckCommand[mode] : legacyCommand}
 printf 'Harness exit: %s\\n' "$status"
 gcloud storage cp /scratch/results/run.log '${output}/run.log'
-find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' \\) -print0 \\
+find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' -o -name '*.strace' \\) -print0 \\
   | tar -czf - --null -T - | gcloud storage cp - '${output}/observations.tgz'
 ${phaseSnapshots ? `find /scratch/results -type f -path '*-phases/*.db' -print0 \\
   | tar -cf - --null -T - | gzip -1 | gcloud storage cp - '${output}/phase-snapshots.tgz'` : ''}

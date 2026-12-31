@@ -53,7 +53,7 @@ case "$3" in
     ;;
   -)
     printf '%s\\n' "$4" >> archive-objects
-    /bin/cat > /dev/null
+    tar -tzf - >> archive-members
     ;;
   *) exit 92 ;;
 esac
@@ -232,7 +232,7 @@ for (const mode of perCheckModes) {
       assert.match(commands[1], /--sealed-store \/scratch\/work\/sealed-store --sealed-release-sha a{64} --strace \/scratch\/work\/tracer\/bin\/strace(?:\s|;|$)/);
       assert.doesNotMatch(script, /cgroup/);
     }
-    assert.equal(script.includes('strace'), mode === 'c-r3', 'only the c-r3 Job installs the mapping tracer');
+    assert.equal(script.includes('strace-debian-amd64.tar.gz'), mode === 'c-r3', 'only the c-r3 Job installs the mapping tracer');
     const output = `gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-${mode}`;
     assert.deepEqual(artifactUrls(pod), [
       publicInput,
@@ -276,6 +276,7 @@ for (const mode of perCheckModes) {
 case "$*" in
   *'--part seal'*) printf '%s\\n' 'seal stdout'; printf '%s\\n' 'seal stderr' >&2; exit "\${SEAL_EXIT:-0}" ;;
 esac
+/bin/mkdir -p ./results/codegraph-shared-x/c-r3-meter && printf 'trace\\n' > ./results/codegraph-shared-x/c-r3-meter/sealed-unchanged.strace
 printf '%s\\n' 'part stdout'
 printf '%s\\n' 'part stderr' >&2
 exit 73
@@ -289,7 +290,7 @@ exit 73
     const prefix = `gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-${mode}/`;
     const archives = `${prefix}observations.tgz\n${mode === 'c-r2' ? `${prefix}phase-snapshots.tgz\n` : ''}`;
     const run = (env = {}) => {
-      for (const file of ['uploaded.log', 'log-object', 'archive-objects']) rmSync(join(work, file), { force: true });
+      for (const file of ['uploaded.log', 'log-object', 'archive-objects', 'archive-members']) rmSync(join(work, file), { force: true });
       const result = spawnSync(build.command[0], [...build.command.slice(1), command], {
         cwd: work, env: { PATH: fakeBin, ...env }, encoding: 'utf8',
       });
@@ -305,6 +306,9 @@ exit 73
     assert.equal(readFileSync(join(work, 'log-object'), 'utf8'), `${prefix}run.log\n`);
     assert.equal(readFileSync(join(work, 'archive-objects'), 'utf8'), archives);
     assert.equal(result.stdout, `${log}Harness exit: ${seal ? 0 : 73}\n`);
+    // The meter's syscall traces explain its UNKNOWN results: they leave with the observations.
+    assert.equal(readFileSync(join(work, 'archive-members'), 'utf8').split('\n').includes('./results/codegraph-shared-x/c-r3-meter/sealed-unchanged.strace'),
+      !seal, readFileSync(join(work, 'archive-members'), 'utf8'));
     if (mode === 'c-r3') {
       // A failed seal leaves no verified store: init must not run on it.
       const failed = run({ SEAL_EXIT: '5' });
