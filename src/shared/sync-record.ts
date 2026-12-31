@@ -194,6 +194,19 @@ export function drainSyncWork(): SyncWorkCounters | undefined {
   return counters;
 }
 
+/**
+ * The pid of the process that relaunched this one (the CLI relaunches itself
+ * with the WASM runtime flags, `relaunchWithWasmRuntimeFlagsIfNeeded`, and
+ * the relaunched child runs the sync), or null when this process was not
+ * relaunched. The relaunch sets CODEGRAPH_LAUNCHER_PID to its own pid; a value
+ * inherited by a process that its launcher did not start is not that
+ * process's launcher, so the value must also be this process's parent.
+ */
+function launcherPid(): number | null {
+  const value = Number(process.env.CODEGRAPH_LAUNCHER_PID);
+  return Number.isSafeInteger(value) && value > 0 && value === process.ppid ? value : null;
+}
+
 /** Add counts that a worker thread sent to the open record. */
 export function addSyncWork(work: SyncWorkCounters | undefined): void {
   if (!open || !work) return;
@@ -241,6 +254,7 @@ export function startSyncRecord(): () => void {
         version: SYNC_RECORD_VERSION,
         invocation,
         pid: process.pid,
+        launcherPid: launcherPid(),
         route: state.route,
         reason: state.reason,
         counters: state.counters,
