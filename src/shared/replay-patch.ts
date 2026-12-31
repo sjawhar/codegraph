@@ -31,6 +31,7 @@ import {
 import { REFERENCE_FIELDS, referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
 import { authorizedSourceScan, type InputFile } from './snapshot';
 import { inputOperationKey, ReplayInputChecks } from './witnesses';
+import { SHARED_FRAMEWORK_DETECTION_KEY, type DetectionPart, type SharedDetectionRecord } from './framework-detection';
 
 export { sealGoOverlayPatchProof } from './go-overlay-patch-proof';
 export type { SparsePublicationWork } from './replay-patch-storage';
@@ -130,6 +131,7 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const extracted = DatabaseConnection.initialize(extractedPath);
     let readError: unknown;
+    let extractionDetection: DetectionPart | null = null;
     try {
       const extractedDb = extracted.getDb();
       const orchestrator = new ExtractionOrchestrator(checkoutRoot, new QueryBuilder(extractedDb), checks);
@@ -148,6 +150,7 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
       });
       if (readError !== undefined) throw readError;
       requirePatch(result.success && result.filesIndexed === 1 && result.filesErrored === 0, 'unproved-extraction');
+      extractionDetection = orchestrator.getDetectionRecord();
       orchestrator.finishGitIndexState(orchestrator.beginGitIndexState(true), true);
       requirePatch(extractedDb.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete', 'unsealed-extraction');
     } finally { extracted.close(); }
@@ -272,6 +275,10 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
       requirePatch(proof.witnesses.every(witness => replayInput(checkoutRoot, witness)), 'changed-donor-witness');
       return feed;
     });
+    // The donor's detection record read the file list this rename changed: record this stage's own.
+    const detection: SharedDetectionRecord = { version: 1, extraction: extractionDetection, resolver: resolver.getDetectionRecord() };
+    rows.run('project_metadata', 'INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)',
+      SHARED_FRAMEWORK_DETECTION_KEY, JSON.stringify(detection), Date.now());
     const witnessed = new Map(proof.witnesses.map(w => [inputOperationKey(w.op), w]));
     for (const witness of checks.observed()) witnessed.set(inputOperationKey(witness.op), witness);
     const witnesses = [...witnessed.values()];

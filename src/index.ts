@@ -68,6 +68,8 @@ import { captureBaseFacts, captureExtractionContext, sealBaseFacts } from './sha
 import { ReferenceWitnesses } from './shared/reference-witnesses';
 import { sealReferenceGroups } from './shared/reference-groups';
 import { openBaseBuildProgress } from './shared/base-build-progress';
+import { SHARED_FRAMEWORK_DETECTION_KEY, type SharedDetectionRecord } from './shared/framework-detection';
+import { RECORD_SHARED_INPUTS } from './shared/witnesses';
 
 // Re-export types for consumers
 export * from './types';
@@ -1058,20 +1060,33 @@ export class CodeGraph {
     pythonCandidates?: readonly string[],
   ): void {
     const graph = new CodeGraph(db, queries, checkoutRoot, undefined, undefined, resolver);
-    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates);
+    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates, true);
     graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
     queries.setMetadata('index_state', 'complete');
     queries.setMetadata('index_files_discovered', String(discovered));
     queries.setMetadata('index_files_accounted', String(discovered));
   }
 
-  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[]): void {
+  /**
+   * `sharedStage`: a shared base build (recording its resolver inputs) or a
+   * replay stage, which also records what framework detection read and
+   * concluded for a keyed sync to reuse. A plain index records none of it.
+   */
+  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[],
+    sharedStage = process.env[RECORD_SHARED_INPUTS] === '1'): void {
     this.stampPythonRootFingerprint(this.resolver.getPythonRootFingerprint(pythonCandidates));
     this.stampPhpWebRoots();
     this.stampWorkspaceFingerprint();
     this.stampWorkspaceManifests(extraction.takeManifestEvidence());
     this.stampModuleConfigSnapshot();
     this.stampIndexedFrameworks(extraction.getDetectedFrameworkNames());
+    // Not advisory: a stage that kept its predecessor's record would hand the next sync a stale detection.
+    if (sharedStage) {
+      const record: SharedDetectionRecord = {
+        version: 1, extraction: extraction.getDetectionRecord(), resolver: this.resolver.getDetectionRecord(),
+      };
+      this.queries.setMetadata(SHARED_FRAMEWORK_DETECTION_KEY, JSON.stringify(record));
+    }
     if (hasFiles) {
       try {
         this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);
