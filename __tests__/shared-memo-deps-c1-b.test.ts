@@ -66,10 +66,7 @@ const cases: Record<string, Case> = {
     inputKeys: fileNodes,
   },
   // The same index read from two COBOL programs. Any COBOL program turns the
-  // CICS framework on (frameworks/cics.ts, detect), and ReferenceResolver
-  // posts ('scope', 'project') for every COBOL reader from its framework loop
-  // (resolution/index.ts, c2's file; D4 deletes it), so the check skips only
-  // that clause here.
+  // CICS framework on (frameworks/cics.ts, detect).
   'import-resolver cobolCopybookIndexes from COBOL programs': {
     spec: {
       before: { 'UTILREC.cpy': record('UTIL'), 'A.cbl': program('A', 'UTILREC'), 'B.cbl': program('B', 'NEWREC') },
@@ -77,7 +74,6 @@ const cases: Record<string, Case> = {
     },
     control: { before: { 'UTILREC.cpy': record('UTIL'), 'B.cbl': program('B', 'NEWREC') }, change: cobolChange },
     inputKeys: fileNodes,
-    options: { resolverScopeProject: 'c2' },
   },
   // ambient-modules memo `declarationIds` (ambientModuleDeclarations), keyed by
   // the context handed in. `new Other()` in a.ts fills it from pkg/types.d.ts;
