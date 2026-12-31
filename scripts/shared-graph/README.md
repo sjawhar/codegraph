@@ -432,3 +432,47 @@ removed-call controls on the built-in fixture. `--updated-at project` removes
 `--fork-rows` entry `{name, case, command, before:{stdoutSha256},
 after:{stdoutSha256}}` for that exact read. c-r2's `--part parity` uses neither
 projection. It compares raw streams.
+
+What a project must hold to be compared:
+
+- The dump must list all four tables. Nodes and files must hold rows. An
+  edges or refs table with 0 rows is compared like any other.
+- In native mode, the kernel leaves languages it does not parse to wasm, so a
+  project may have fewer native bundles than bundles. The built-in fixture is
+  TypeScript and must be all native. The two arms' bundle and native counts
+  are a compared row, `parser evidence`.
+- So in native mode a project's own counts do not prove that the native parser
+  loaded: a Go project has 0 native bundles when the kernel loads, and a
+  TypeScript project indexed by wasm on both arms agrees with itself. A native
+  run with `--project` therefore starts with a native parser probe. Each arm
+  indexes the built-in fixture (3 TypeScript files) in its own checkout, with
+  the same runner and environment as its project inits, and all 3 bundles must
+  be native. If not, the run is UNKNOWN (exit 2) and names the arm. The
+  accounting JSON records each arm's probe counts as
+  `nativeProbe: {before: {bundles, kernel}, after: {bundles, kernel}}`. A
+  `--wasm` run has no probe (every bundle must be wasm), and a run without
+  `--project` needs none (its fixture case must be all native).
+- The reads name up to three functions or methods with a simple name (an
+  identifier: letters, digits, `_` and `$`, not starting with a digit). A
+  project with none uses its other simply named nodes, except files. A project
+  with none of those gets only `files` and `affected`, and a `symbol reads`
+  row. That row is `not-applicable` only when neither arm's dump holds such a
+  node. Otherwise it is unexplained.
+
+`standalone-parity.test.mjs` runs these rules on two built CLIs and on small
+generated projects. Each rule has a clean case and a planted one-row
+difference that must fail with `STANDALONE_DIFF`. One more case checks that
+the built-in fixture must still be all native. For the native parser probe, a
+TypeScript and a Go project are run natively where the kernel cannot load on
+either arm (a copy of each CLI with a damaged kernel file, and
+`CODEGRAPH_KERNEL=0` for every command). Each must be UNKNOWN and name the
+arm, and its twin, where the kernel loads, must pass with 3 of 3 native on
+each arm:
+
+```sh
+STANDALONE_PARITY_BEFORE="$a/bin/codegraph" STANDALONE_PARITY_AFTER="$b/bin/codegraph" \
+  [STANDALONE_PARITY_UPDATED_AT=raw|project|fork] node --test scripts/shared-graph/standalone-parity.test.mjs
+```
+
+`STANDALONE_PARITY_UPDATED_AT` defaults to `fork`. Without both CLIs, every
+case is skipped. A skip is not a pass.
