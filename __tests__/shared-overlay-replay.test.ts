@@ -127,9 +127,11 @@ it('refuses when the bytes read by the changed-file parser do not match the admi
   put('barrel.ts', `export { run } from './second';\n`);
   const verificationInputs = snapshot(checkoutRoot).inputs;
   put('barrel.ts', `export { run } from './first';\n`);
+  // Ruling 136 §5: the checkout changed during the sync, which refuses and publishes nothing (B1Lead, tax8).
   await expect(replayOverlay({
     checkoutRoot, baseDbPath, workArea, added: [], changed: ['barrel.ts'], deleted: [], verificationInputs,
-  })).rejects.toThrow(/input changed.*barrel\.ts/i);
+  })).rejects.toMatchObject({ name: 'RetryOrRefuse', reason: 'checkout-changed-during-sync', condition: 'concurrent-change',
+    cause: expect.objectContaining({ message: expect.stringMatching(/input changed.*barrel\.ts/i) }) });
 });
 
 it.each(['resolver', 'detection', 'resolver source'] as const)('refuses a verified source lost during a %s replay read', mode => {

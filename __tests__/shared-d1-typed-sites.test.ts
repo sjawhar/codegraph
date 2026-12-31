@@ -325,16 +325,17 @@ const ROWS: Row[] = [
   {
     label: 'R2 base: a sealed table is missing', fixture: 'clean', background: 0,
     fault: ({ base }) => writeBase(base, db => db.exec('DROP TABLE resolution_dependency_files')),
+    // A table missing from the base is an older base layout (incompatible-base-schema, U1).
     exits: [
-      { class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption',
+      { class: 'IncompatibleOrDamaged', reason: 'incompatible-base-schema', condition: 'receipt-format',
         site: [PATCH, 'throw asUnreadableInput(error)', 'function stageBasePredecessor'] },
-      { class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption',
+      { class: 'IncompatibleOrDamaged', reason: 'incompatible-base-schema', condition: 'receipt-format',
         site: ['src/shared/replay.ts', 'const typed = asUnreadableInput(error)'] },
     ],
     // The exit is typed and recorded; the rebuild then reads the same damaged base, so the
     // sync refuses with needs-rebase (B1Lead decision D-a; shared-d1-routes.test.ts).
-    route: 'rebuild:damaged-sealed-schema',
-    rejects: { message: /^needs-rebase: The base cannot be rebuilt from \(damaged-sealed-schema\): no such table: base\.resolution_dependency_files$/,
+    route: 'rebuild:incompatible-base-schema',
+    rejects: { message: /^needs-rebase: The base cannot be rebuilt from \(incompatible-base-schema\): no such table: base\.resolution_dependency_files$/,
       refusal: null },
   },
   {
