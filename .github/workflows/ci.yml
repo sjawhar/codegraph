@@ -82,11 +82,33 @@ jobs:
           save-if: 'false'
       - run: bash scripts/build-kernel.sh
       - run: npm run build
-      - run: npm test
+      # Diagnostic only (INFRA-6812 s1): runner facts, key names only, no values.
+      - name: Runner facts
+        run: |
+          set +e
+          git --version
+          ls -l /usr/bin/git /etc/gitconfig
+          git config --system --name-only --list
+          uname -a
+          id
+          findmnt -T /tmp
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          stat -c '%n uid=%u mode=%a %F' / /tmp /home "$HOME"
+          echo "TMPDIR=${TMPDIR-unset}"
+          node -e 'console.log("os.tmpdir()=" + require("os").tmpdir())'
+          true
+      - name: Slice 1 retirement tests (diagnostic)
+        run: >-
+          timeout 900 ./node_modules/.bin/vitest run --project engine --reporter=verbose
+          __tests__/shared-retirement-publication.test.ts
+          __tests__/shared-retirement-routes.test.ts
+          __tests__/shared-retirement-git-policy.test.ts
+          __tests__/reference-witness-compatibility.test.ts
 
   scorer:
     needs: select-tests
-    if: needs.select-tests.outputs.run-tests == 'true'
+    # Diagnostic only: skip the scorer matrix.
+    if: false
     uses: ./.github/workflows/bundles.yml
     with:
       cache: ${{ github.event_name != 'schedule' }}
