@@ -214,7 +214,8 @@ export function replaceDerivedReadsByPartition(
 
 /** One occurrence's observations include empty answers and cached reads. */
 export class ResolutionDependencyCapture {
-  private active: { producer: number; deferred: boolean; dependencies: Map<string, ResolutionDependency> } | undefined;
+  /** `detached`: a memo fill while no occurrence records reads (captureMemo); it keeps its reads and posts them to no producer. */
+  private active: { producer: number; deferred: boolean; dependencies: Map<string, ResolutionDependency>; detached?: true } | undefined;
   private readonly memoReads = new WeakMap<object, Map<string, readonly ResolutionDependency[]>>();
   private readonly inputMemoReads = new WeakMap<object, Map<string, { keys: ReadonlySet<string>; complete: boolean }>>();
   private inputMemo?: { keys: Set<string>; complete: boolean };
@@ -253,6 +254,8 @@ export class ResolutionDependencyCapture {
     if (unowned || this.unownedInputDepth || !this.active ||
         !Number.isSafeInteger(this.active.producer) || this.active.producer <= 0) {
       this.unownedInputOperations.add(key);
+      // A detached fill also keeps the operation for the producers that hit its entry.
+      if (this.active?.detached && !unowned && !this.unownedInputDepth) this.read(INPUT_OPERATION_POSTING_KIND, key);
     } else {
       this.read(INPUT_OPERATION_POSTING_KIND, key);
     }
@@ -310,8 +313,12 @@ export class ResolutionDependencyCapture {
 
   captureMemo<T>(memo: object, key: string, read: () => T): T {
     const previous = this.active;
-    if (!previous) return read();
-    const current = { ...previous, dependencies: new Map<string, ResolutionDependency>() };
+    // With no occurrence recording reads, the fill is detached: it keeps its
+    // reads, input operations included, for the producers that hit the entry
+    // (replayMemo) and posts them to none.
+    const current = previous
+      ? { ...previous, dependencies: new Map<string, ResolutionDependency>() }
+      : { producer: 0, deferred: false, detached: true as const, dependencies: new Map<string, ResolutionDependency>() };
     this.active = current;
     try {
       const answer = read();
@@ -328,7 +335,8 @@ export class ResolutionDependencyCapture {
   replayMemo(memo: object, key: string): void {
     const reads = this.memoReads.get(memo)?.get(key);
     if (!reads) {
-      // The memo was warmed outside an observed occurrence.
+      // No fill of this capture saved reads for the entry: it was filled through
+      // a context without captureDependencyMemo, or by another capture.
       if (this.inputMemo) this.inputMemo.complete = false;
       this.read('scope', 'project');
       return;
