@@ -196,7 +196,7 @@ function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean
   try {
     // Keep the overlay only when keyed replay would accept it as its predecessor.
     readProvenBaseSchedule(db);
-    if (!requireProvenPriorReceipts(db, 'main', true)) return false;
+    requireProvenPriorReceipts(db, 'main', true);
     return readProvenPriorCoverage(db, 'main').source_order === dependencySourceOrder(paths) &&
       db.prepare('SELECT 1 FROM main.project_metadata WHERE key = ?').get(META.refusal) === undefined;
   } catch {
