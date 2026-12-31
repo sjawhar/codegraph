@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
-import { applyMergeEdit, mergeEdit, prepareEditSample, readSampleBytes } from './edit-sample.mjs';
+import { applyMergeEdit, loadEditSample, mergeEdit, prepareEditSample, readSampleBytes } from './edit-sample.mjs';
 
 test('c-r9 verifies sample bytes before reading edits', () => {
   const file = join(mkdtempSync(join(tmpdir(), 'sample-digest-')), 'sample.json');
@@ -176,4 +176,20 @@ test('sample preparation uses the sealed base for ancestry and sizes while keepi
   assert.throws(() => prepareEditSample(ctx, { manifest: { commit: older } }, historyFile, wrongBaseSha, invalid),
     /history is incomplete or belongs to a different base/);
   assert.equal(existsSync(invalid), false);
+});
+
+test('c-r9 loads the committed Legion sample of each base age up to the Git rebuild', () => {
+  const repo = 'github.com/cybermonklabs/legion';
+  // The two c-r9 Legion bases of plan task t2b ("Edit sample for c-r9"): the pinned first commit and
+  // the first-parent commit at or before 24 hours earlier, which performanceRevisions selects.
+  for (const base of ['629b2dfbb7c3309774e30eceecefb4d4df1e81eb', 'e510ed744f7863d9071ee15a1a0fb583b58e7cac']) {
+    const calls = [];
+    const reached = new Error('reached the per-edit Git rebuild');
+    const git = (...args) => { calls.push(args); throw reached; };
+    // Every check before the Git rebuild must pass: the manifest pin for this base, the committed
+    // file's digest, its repository, base and history digest, ten edits per size, and the order.
+    assert.throws(() => loadEditSample(repo, base, git), (error) => error === reached, `Legion sample at ${base}`);
+    assert.deepEqual(calls[0].slice(0, 2), ['rev-list', '-1']);
+    assert.match(calls[0][2], new RegExp(`^${base}\\.\\.[0-9a-f]{40}$`));
+  }
 });
