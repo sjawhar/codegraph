@@ -429,13 +429,20 @@ async function publishOverlay(
     publication?.discardSnapshots();
     if (error instanceof PriorOverlayRefused && prior?.hasDelta) refusedPrior = error.reason;
     else {
-      // A publication refusal re-enters with exact replay, the rebuild from the base: an
-      // unproved patch, or damage (IncompatibleOrDamaged, ruling 136 §5). The transaction
-      // has rolled the rows back. A RetryOrRefuse refuses in syncShared; any other error
-      // is a defect (M5).
+      // A publication refusal re-enters: damage over a prior overlay (IncompatibleOrDamaged,
+      // ruling 136 §5) rebuilds from the base on the keyed route; an unproved patch, or damage
+      // with no prior delta or in that rebuild, takes exact replay. The transaction has rolled
+      // the rows back. A RetryOrRefuse refuses in syncShared; any other error is a defect (M5).
       const rebuilds = error instanceof UnprovedOverlayPatch || error instanceof IncompatibleOrDamaged;
       if (!publication || !rebuilds || sparsePublicationFallback !== undefined) throw error;
-      failedPatch = leaveKeyedRoute(error).reason;
+      const refused = leaveKeyedRoute(error);
+      if (refused.kind === 'IncompatibleOrDamaged' && prior?.hasDelta && rebuildReason === undefined) {
+        // Damage found while publishing over the prior overlay: the predecessor is damaged, so the
+        // sync drops it and rebuilds from the base on the keyed route (repair plan D2). Its inputs
+        // are verified again, so fresh reads refuse first.
+        beginVerification(overlay, prepared.manifest.generation);
+        refusedPrior = refused.reason;
+      } else failedPatch = refused.reason;
     }
   } finally { fs.rmSync(staged, { recursive: true, force: true }); }
   // Nothing was published: rebuild from the base as a checkout with no published delta does,
