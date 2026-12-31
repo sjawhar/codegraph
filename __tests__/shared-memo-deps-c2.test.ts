@@ -29,12 +29,49 @@ const razorShared: MemoCase = {
   change: { 'Pages/_Imports.razor': '@using App.Data\n' },
 };
 
+// src/resolution/index.ts witnessGoUnreadMethod (the witness closure in resolveWitnessed). Big's own
+// Run is declared in a Go file over the source limit, which the index stores with no nodes; the
+// resolver reads that file's bytes to tell whether Big declares Run (GO_UNREAD_WITNESSES, one fact per
+// file for every reader), and the answer decides whether `new(Big).Run()` reaches Other's promoted
+// Run. Both callers, in two files, read those bytes, so each must post ('source', 'p/e_huge.go').
+// Comment lines of 80 bytes: 55,000 of them are 4,400,000 bytes, over the 4 MiB limit.
+const overLimit = (head: string) => `${head}\n${`// ${'x'.repeat(76)}\n`.repeat(55_000)}`;
+const goUnreadCallers: MemoCase = {
+  before: {
+    'go.mod': 'module example.com/m\n\ngo 1.22\n',
+    'p/b_first.go': 'package p\n\nfunc first() {\n\tnew(Big).Run()\n}\n',
+    'p/c_second.go': 'package p\n\nfunc second() {\n\tnew(Big).Run()\n}\n',
+    'p/d_big.go': 'package p\n\ntype Big struct {\n\tOther\n}\n',
+    'p/d_other.go': 'package p\n\ntype Other struct{}\n\nfunc (Other) Run() {}\n',
+    'p/e_huge.go': overLimit('package p\n\nfunc (Big) Run() {}'),
+  },
+  // An unrelated edit: the sync runs, and the posting check reads the base it started from.
+  change: { 'p/d_other.go': 'package p\n\ntype Other struct{}\n\nfunc (Other) Run() { _ = 1 }\n' },
+};
+
 describe.runIf(process.platform === 'linux')('PR c2 memo rows: every reader of a memoized read posts its reads', () => {
   test('index.ts razorUsingsCache: a later reader in the same file posts the _Imports.razor it took from the memo', async () => {
     const run = await runMemoCase(razorShared, { disabledPasses: ['mediatrEdges'] });
     expectSecondReaderPostings(run, razorShared, [], { memoHit: 'same-file-producer' });
     expectKeyedTargetParity(run);
   }, 120_000);
+
+  test('index.ts witnessGoUnreadMethod: every Go caller posts the unread file whose bytes it read', async () => {
+    const run = await runMemoCase(goUnreadCallers);
+    const base = run.base;
+    expect(base?.unreadable, 'the base postings were read').toBeUndefined();
+    const relative = (key: string) => base!.sourceRoot && key.startsWith(`${base!.sourceRoot}/`) ? key.slice(base!.sourceRoot.length + 1) : key;
+    const readers = base!.references.filter(r => r.nodePosting && r.referenceKind === 'calls' && /\bRun$/.test(r.referenceName) &&
+      (r.file === 'p/b_first.go' || r.file === 'p/c_second.go'));
+    expect(readers.map(r => r.file).sort(), 'one Run caller in each of the two files').toEqual(['p/b_first.go', 'p/c_second.go']);
+    const lacking = readers.filter(r => !r.postings.some(({ kind, key }) => kind === 'source' && relative(key) === 'p/e_huge.go'))
+      .map(r => `${r.file} ${r.caller} ${r.line}:${r.column} posts ${r.postings.map(({ kind, key }) => `${kind}|${relative(key)}`).join(', ')}`);
+    expect(lacking, `Run callers that post no (source, p/e_huge.go):\n${lacking.join('\n')}`).toEqual([]);
+    for (const route of run.routes) expect(route).toEqual({ route: 'keyed', reason: undefined });
+    expect(run.routes.length, 'the change reaches a replay').toBeGreaterThan(0);
+    expect(run.synced.edges, 'published edges against a fresh index of the target').toEqual(run.target.edges);
+    expect(run.synced.refs, 'published references against a fresh index of the target').toEqual(run.target.refs);
+  }, 300_000);
 });
 
 // A resolver lives as long as its CodeGraph, and a long-lived one (`serve --mcp`, a watcher) syncs
