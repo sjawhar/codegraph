@@ -121,3 +121,39 @@ it('keeps no text alive through a probe argument read from it', () => {
     db.close();
   }
 });
+
+// One argument keys the store under the method, and two under the method and
+// the first, so neither another method's probe nor another second argument
+// can take a key it did not make.
+it('keeps the probe keys of different methods and of different second arguments apart', () => {
+  const { db } = createDatabase(':memory:');
+  try {
+    const witnesses = new ReferenceWitnesses(db, 'capture');
+    const context = {
+      getNodesByName: () => [],
+      fileExists: () => true,
+      getImportMappings: () => [],
+    } as unknown as ResolutionContext;
+    for (let i = 1; i <= 2; i++) {
+      const ref: UnresolvedRef = { filePath: 'app.ts', line: i, column: 0, fromNodeId: 'function:drive',
+        language: 'typescript', referenceKind: 'calls', referenceName: 'helper' };
+      witnesses.capture(ref, undefined, context, () => undefined, view => {
+        view.getNodesByName('lib.ts');
+        view.fileExists('lib.ts');
+        view.getImportMappings('app.ts', 'typescript');
+        view.getImportMappings('app.ts', 'python');
+        return { result: null };
+      });
+    }
+    witnesses.flush();
+    const expected = [
+      ['getNodesByName', ['lib.ts']], ['fileExists', ['lib.ts']],
+      ['getImportMappings', ['app.ts', 'typescript']], ['getImportMappings', ['app.ts', 'python']],
+    ].map(key => JSON.stringify(key));
+    const rows = db.prepare('SELECT probes FROM reference_witness ORDER BY key').all() as Array<{ probes: string }>;
+    expect(rows).toHaveLength(2);
+    for (const { probes } of rows) expect((JSON.parse(probes) as Array<[string, string]>).map(([key]) => key)).toEqual(expected);
+  } finally {
+    db.close();
+  }
+});
