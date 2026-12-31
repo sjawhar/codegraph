@@ -552,10 +552,13 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
     expect(waited).toBeLessThan(10_000); // not the 15s default
     expect(logs.some((l) => l.includes(`did not exit within ${exitSettleMs}ms`))).toBe(true);
 
-    // While no place is left, a new parse fails at once: before any timer can run.
+    // While no place is left, a new parse fails at once: it is rejected by the
+    // time one microtask has run, before any timer could.
     const late = pool.requestParse(task('8.ts'));
-    const first = await Promise.race([late.then(() => 'parsed', () => 'rejected'), sleep(0).then(() => 'pending')]);
-    expect(first).toBe('rejected');
+    let state = 'pending';
+    late.then(() => { state = 'parsed'; }, () => { state = 'rejected'; });
+    await Promise.resolve();
+    expect(state).toBe('rejected');
     await expect(late).rejects.toThrow(`did not exit within ${exitSettleMs}ms`);
     expect(ledger.all).toHaveLength(1);
 
@@ -668,6 +671,45 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
     expect(took).toBeGreaterThanOrEqual(exitSettleMs - 5);
     expect(took).toBeLessThan(10_000);
     busy.finishExit();
+    expect([...ledger.live]).toEqual([]);
+  });
+  it('destroy() waits for a worker still exiting after a hard timeout, and starts no replacement', async () => {
+    const ledger = new IsolateLedger();
+    const pool = new ParseWorkerPool({
+      languages: ['typescript'] as Language[],
+      size: 1,
+      parseTimeoutMs: 10,
+      exitSettleMs: 5_000,
+      createWorker: () => new SlowExitWorker(ledger, hangOrParse, null),
+    });
+    await expect(pool.requestParse(task('hang0.ts'))).rejects.toThrow('Parse timed out after 30ms');
+    const [w] = ledger.all; // terminated, not exited yet
+    expect(w.terminatedAt).not.toBeNull();
+    let done = false;
+    const teardown = pool.destroy().then(() => { done = true; });
+    await sleep(20);
+    expect(done).toBe(false);
+    w.finishExit();
+    await teardown;
+    expect(ledger.all).toHaveLength(1);
+    expect([...ledger.live]).toEqual([]);
+  });
+
+  it('destroy() called from the logger while a worker is recycled ends when the worker exits', async () => {
+    const ledger = new IsolateLedger();
+    let teardown: Promise<void> | undefined;
+    const pool: ParseWorkerPool = new ParseWorkerPool({
+      languages: ['typescript'] as Language[],
+      size: 1,
+      recycleInterval: 1,
+      exitSettleMs: 5_000,
+      log: (msg) => { if (msg.startsWith('Recycling') && !teardown) teardown = pool.destroy(); },
+      createWorker: () => new SlowExitWorker(ledger, hangOrParse, 10),
+    });
+    expect((await pool.requestParse(task('3.ts'))).durationMs).toBe(3);
+    expect(teardown).toBeDefined();
+    await teardown; // never ends if a second retirement of the worker replaced the one destroy() waits on
+    expect(ledger.all).toHaveLength(1);
     expect([...ledger.live]).toEqual([]);
   });
 });
