@@ -496,8 +496,29 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     if (error instanceof UnprovedPhaseReplay || error instanceof UnprovedDependencyFeed) {
       for (const file of snapshotsWritten) fs.unlinkSync(file);
     }
-    throw error;
+    throw options.forceExactReplay ? refuseUnreadableBase(error) : error;
   } finally {
     if (db.open) connection.close();
   }
+}
+
+/**
+ * B1Lead decision D-a: the forced exact build is the rebuild from the base
+ * (ruling 136 §5, "rebuild or rebase"). It reads no prior overlay and writes
+ * its own stage, so the base is the one sealed database it reads. When it
+ * cannot read the base, no route is left: an unreadable read refuses as every
+ * RetryOrRefuse does, and a damaged or incompatible base needs a rebase, which
+ * init.ts stores as the checkout's refusal (nothing is published). Each is a
+ * census exit; the sync's first exit keeps its route. Any other error,
+ * including an edit-shape refusal, propagates unchanged (M5).
+ */
+function refuseUnreadableBase(error: unknown): unknown {
+  const typed = asUnreadableInput(error);
+  if (!(typed instanceof IncompatibleOrDamaged || typed instanceof RetryOrRefuse)) return error;
+  leaveKeyedRoute(typed);
+  if (typed instanceof RetryOrRefuse) return typed;
+  const cause = typed.cause instanceof Error ? `: ${typed.cause.message}` : '';
+  const refusal = new SharedIndexError('needs-rebase', `The base cannot be rebuilt from (${typed.reason})${cause}`);
+  refusal.cause = typed;
+  return refusal;
 }
