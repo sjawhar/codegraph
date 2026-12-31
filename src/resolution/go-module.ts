@@ -16,7 +16,7 @@
  */
 
 import * as path from 'path';
-import { readRegularFileSync } from '../file-limits';
+import { createInputReader } from './input-reader';
 
 export interface GoModule {
   /** The module path declared in `go.mod`, e.g. `github.com/example/myproject` */
@@ -29,14 +29,9 @@ export interface GoModule {
  * Read the `go.mod` file in `moduleDir` and extract the module path.
  * Returns `null` if no `go.mod` exists there or it has no `module` directive.
  */
-export function loadGoModule(moduleDir: string): GoModule | null {
-  const goModPath = path.join(moduleDir, 'go.mod');
-  let content: string;
-  try {
-    content = readRegularFileSync(goModPath, 'utf-8');
-  } catch {
-    return null;
-  }
+export function loadGoModule(moduleDir: string, input = createInputReader(moduleDir)): GoModule | null {
+  const content = input.readText(path.resolve(moduleDir, 'go.mod'));
+  if (content === null) return null;
   // `module <path>` is the first non-comment directive in any valid go.mod.
   // Strip line comments so a `// module foo` doesn't false-match.
   const stripped = content.replace(/\/\/[^\n]*/g, '');

@@ -4,7 +4,6 @@
  * Coordinates all reference resolution strategies.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 import { Language, Node, UnresolvedReference, Edge } from '../types';
 import { QueryBuilder } from '../db/queries';
@@ -31,7 +30,7 @@ import { isLexicalBindingOfJsThisCall } from './name-matcher';
 import { isCppDeclaredTypeRef, isCppSupertypeRef, matchCppDeclaredType, matchCppSupertype, clearCppSupertypeMemos } from './cpp-supertypes';
 import { gateSwiftTypeTarget, clearSwiftTypeVisibility, swiftExtendedConformances } from './swift-type-visibility';
 import { clearDartLibraryMemos } from './dart-libraries';
-import { clearVbnetReceiverMemos, firstVbProjectFile, isVbMemberRead, isVbPathCall, matchVbMemberRead, matchVbPathCall, readVbProjectInfo, vbProjectSettings } from './vbnet-receivers';
+import { clearVbnetReceiverMemos, isVbMemberRead, isVbPathCall, matchVbMemberRead, matchVbPathCall, vbProjectSettings } from './vbnet-receivers';
 import {
   clearPascalScopeMemos, gatePascalCall, isPascalInheritedCall, isPascalParenlessRef, isPascalSystemCall, matchPascalHelperCall,
   matchPascalInheritedCall, matchPascalNestedCall, matchPascalParenlessRef, matchPascalSystemCall,
@@ -45,7 +44,7 @@ import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
-import { csharpProjectFileNames, csharpProjectSettings, readCSharpProjectFiles } from './name-matcher';
+import { csharpProjectSettings } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -57,7 +56,7 @@ import { importsBoundTo, importsReadBy } from './import-lookup';
 import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
-import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
+import { contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputRealPath, inputStat, isNpmPackageName, lastWorkspaceDiscovery, readInputDescriptor, readResolverBytes, type InputReader, type InputRecorder, type InputStat } from './input-reader';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
 import { clearDeclaredDependencies } from './frameworks/package-deps';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
@@ -66,7 +65,7 @@ import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync, readSourceText, withoutLongRuns } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
@@ -375,7 +374,7 @@ function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, prev
 
 // A permission change can alter the resolver's answer without changing file
 // bytes or directory entries. Such a change leaves mtime and size untouched.
-function projectInputStamp(stat: fs.Stats): string {
+function projectInputStamp(stat: InputStat): string {
   return `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.mode}`;
 }
 
@@ -389,14 +388,12 @@ function projectInputStamp(stat: fs.Stats): string {
  * join this one.
  */
 function projectListingEntry(dir: string, csharp: boolean, previous: string | undefined): { entry: string; names: string[] } {
-  let stat: fs.Stats | undefined;
-  try {
-    stat = fs.statSync(dir, { throwIfNoEntry: false });
-  } catch { /* a folder that can't be looked at lists nothing */ }
+  const stat = inputStat(dir);
   if (!stat?.isDirectory()) return { entry: 'absent', names: [] };
   const stamp = projectInputStamp(stat);
   if (previous?.endsWith(`@${stamp}`)) return { entry: previous, names: [] };
-  const names = csharp ? csharpProjectFileNames(dir).sort() : [firstVbProjectFile(dir)].filter((name): name is string => name !== null);
+  const input = createInputReader(dir);
+  const names = csharp ? csharpProjectFileNames(input, '.').sort() : [firstVbProjectFile(input, '.')].filter((name): name is string => name !== null);
   const digest = names.length === 0 ? 'absent' : createHash('sha256').update(JSON.stringify(names)).digest('hex').slice(0, 16);
   return { entry: `${digest}@${stamp}`, names };
 }
@@ -408,10 +405,7 @@ function projectListingEntry(dir: string, csharp: boolean, previous: string | un
  * crate.
  */
 function moduleConfigEntry(abs: string, previous: string | undefined, projectRoot: string): string {
-  let stat: fs.Stats | undefined;
-  try {
-    stat = fs.statSync(abs, { throwIfNoEntry: false });
-  } catch { /* a file that can't be looked at is not there */ }
+  const stat = inputStat(abs);
   // (A FIFO under one of these names would park the read.)
   if (!stat?.isFile()) return 'absent';
   const stamp = PROJECT_INPUT.test(abs) ? projectInputStamp(stat) : `${stat.mtimeMs}:${stat.size}`;
@@ -433,7 +427,7 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
   // none reads as no file, so writing one to `exclude` a folder, or a snapshot
   // from before it counted, re-opens nothing.
   if (file === PROJECT_CONFIG_FILENAME) {
-    const webRoot = loadWebRoot(path.dirname(abs));
+    const webRoot = loadWebRoot(path.dirname(abs), createInputReader(projectRoot).readText);
     return webRoot === null ? 'absent' : createHash('sha256').update(`webRoot=${webRoot}`).digest('hex').slice(0, 16);
   }
   const read = file === 'go.mod' ? loadGoModule(path.dirname(abs))?.modulePath ?? ''
@@ -448,24 +442,16 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
 
 /** What C# resolution reads from a project or props file (see csharpProjectSettings), each part as a set; it skips one it can't read. */
 function csharpProjectDigestText(abs: string): string {
-  let text: string;
-  try {
-    text = readRegularFileSync(abs, 'utf8');
-  } catch {
-    return 'unreadable';
-  }
+  const text = createInputReader(path.dirname(abs)).readText(abs);
+  if (text === null) return 'unreadable';
   const { staticUsings, usings, implicitUsings } = csharpProjectSettings(text);
   return JSON.stringify([[...new Set(staticUsings)].sort(), [...new Set(usings)].sort(), implicitUsings]);
 }
 
 /** What VB.NET resolution reads from a project file (see vbProjectSettings); one it can't read still makes its folder a project. */
 function vbProjectDigestText(abs: string): string {
-  let text: string;
-  try {
-    text = readRegularFileSync(abs, 'utf8');
-  } catch {
-    return 'unreadable';
-  }
+  const text = createInputReader(path.dirname(abs)).readText(abs);
+  if (text === null) return 'unreadable';
   return JSON.stringify(vbProjectSettings(text, path.basename(abs)));
 }
 
@@ -474,10 +460,10 @@ function vbProjectDigestText(abs: string): string {
  * missing, not a regular file (a FIFO or a device would block or flood the
  * read), over the source size limit, or not a JSON object.
  */
-function readPackageJson(abs: string): Record<string, unknown> | null {
+function readPackageJson(input: InputReader, file: string): Record<string, unknown> | null {
+  const text = input.readText(file, { maxBytes: MAX_SOURCE_FILE_SIZE_BYTES });
+  if (text === null) return null;
   try {
-    const text = readSourceText(abs);
-    if (text === null) return null;
     const json = JSON.parse(text.replace(/^\uFEFF/, '')) as unknown;
     return json && typeof json === 'object' && !Array.isArray(json) ? json as Record<string, unknown> : null;
   } catch {
@@ -490,19 +476,13 @@ const LOCAL_DEPENDENCY_SPEC = /^(?:(?:workspace|file|link|portal):|\.{1,2}\/|~\/
 
 /** A folder's `package.json` `main`, which a relative import of the folder loads (see `relativeDirectoryMain`). */
 function packageJsonMainOf(abs: string): string {
-  try {
-    return packageJsonMain(fs.readFileSync(abs, 'utf-8')) ?? '';
-  } catch {
-    return '';
-  }
+  const text = createInputReader(path.dirname(abs)).readText(abs);
+  return text === null ? '' : packageJsonMain(text) ?? '';
 }
 
 function cargoManifestDigestText(abs: string): string {
-  try {
-    return cargoManifestFields(fs.readFileSync(abs, 'utf-8'));
-  } catch {
-    return '';
-  }
+  const text = createInputReader(path.dirname(abs)).readText(abs);
+  return text === null ? '' : cargoManifestFields(text);
 }
 
 /** Changed input digests and first project listings that require one upgrade reconciliation. */
@@ -552,6 +532,7 @@ export class ReferenceResolver {
   private projectRoot: string;
   private queries: QueryBuilder;
   private context: ResolutionContext;
+  private readonly input: InputReader;
   private frameworks: FrameworkResolver[] = [];
   /** `frameworks` narrowed to those that resolve each reference language (see getResolvingFrameworks). */
   private frameworksByLanguage = new Map<Language, FrameworkResolver[]>();
@@ -583,7 +564,7 @@ export class ReferenceResolver {
   private fileCache: LRUCache<string, string | null>; // per-file content cache
   // The readability check can supply small caller files to the same sync's
   // orphan sweep, including sweeps wider than the normal content cache.
-  private stagedCallerSources = new Map<string, { stats: fs.Stats; bytes: Buffer }>();
+  private stagedCallerSources = new Map<string, { stats: InputStat; bytes: Buffer }>();
   private stagedCallerCost = 0;
   private priorCallerEdges = new Map<string, {
     entries: Array<{ ref: UnresolvedReference; edge: Edge }>;
@@ -701,9 +682,10 @@ export class ReferenceResolver {
   // what they say now with what the index was resolved by (#2977).
   private moduleConfigFiles = new Set<string>();
 
-  constructor(projectRoot: string, queries: QueryBuilder) {
+  constructor(projectRoot: string, queries: QueryBuilder, record?: InputRecorder) {
     this.projectRoot = projectRoot;
     this.queries = queries;
+    this.input = createInputReader(projectRoot, record);
 
     const limit = resolveCacheLimit();
     // The content cache is heavier (full file text), so we give it a
@@ -1052,7 +1034,7 @@ export class ReferenceResolver {
       found = this.goModuleByDir.get(dir);
       if (found !== undefined) break;
       walked.push(dir);
-      found = loadGoModule(path.join(this.projectRoot, dir));
+      found = loadGoModule(path.join(this.projectRoot, dir), this.input);
       if (found) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'go.mod'));
       if (found || dir === '') break;
       dir = goDirOf(dir);
@@ -1085,20 +1067,15 @@ export class ReferenceResolver {
   }
 
   /** Retain small caller sources from descriptors the rebind already opened. */
-  stageCallerSource(filePath: string, fd: number, stats: fs.Stats): void {
+  stageCallerSource(filePath: string, fd: number, stats: InputStat): void {
     // Count each entry as well as its source, and keep the read bounded even
     // if the file grows after fstat. A larger file needs only the open probe.
     const cost = stats.size + 512;
     if (stats.size === 0 || stats.size > 64 * 1024 ||
         this.stagedCallerCost + cost > 2 * MAX_SOURCE_FILE_SIZE_BYTES ||
         this.fileCache.has(filePath)) return;
-    const bytes = Buffer.allocUnsafe(stats.size);
-    let offset = 0;
-    while (offset < bytes.length) {
-      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
-      if (count === 0) return;
-      offset += count;
-    }
+    const bytes = readInputDescriptor(fd, stats.size);
+    if (bytes === null) return;
     this.stagedCallerSources.set(filePath, { stats, bytes });
     this.stagedCallerCost += cost;
   }
@@ -1173,15 +1150,11 @@ export class ReferenceResolver {
     // The sweep can yield and revisit a caller evicted from the content LRU.
     // Validate on each miss so an edit, replacement, or permission change
     // drops the staged bytes and sends the read through the normal path.
-    try {
-      const now = fs.statSync(fullPath, { throwIfNoEntry: false });
-      const before = staged.stats;
-      if (now && now.dev === before.dev && now.ino === before.ino && now.size === before.size &&
-          now.mtimeMs === before.mtimeMs && now.ctimeMs === before.ctimeMs) {
-        return staged.bytes.toString('utf8');
-      }
-    } catch {
-      // The normal read below handles inaccessible paths as usual.
+    const now = inputStat(fullPath);
+    const before = staged.stats;
+    if (now && now.dev === before.dev && now.ino === before.ino && now.size === before.size &&
+        now.mtimeMs === before.mtimeMs && now.ctimeMs === before.ctimeMs) {
+      return staged.bytes.toString('utf8');
     }
     this.stagedCallerSources.delete(filePath);
     return undefined;
@@ -1207,22 +1180,17 @@ export class ReferenceResolver {
       return this.fileCache.get(filePath)!;
     }
     const fullPath = path.join(this.projectRoot, filePath);
-    try {
-      // Import resolvers may follow package metadata to an archive (`file:*.har`,
-      // for example). Reject anything extraction would not accept before UTF-8
-      // decoding can multiply a large binary blob into gigabytes of V8 heap.
-      // Read for names, never for a megabyte of hex (see withoutLongRuns).
-      const source = this.readStagedCallerSource(filePath, fullPath) ?? readSourceText(fullPath);
-      const content = source === null ? null : withoutLongRuns(source);
-      this.fileCache.set(filePath, content);
-      return content;
-    } catch (error) {
-      this.noteCallerReadFailure(filePath, error);
-      this.noteSynthesisReadFailure(filePath, error);
-      logDebug('Failed to read file for resolution', { filePath, error: String(error) });
-      this.fileCache.set(filePath, null);
-      return null;
-    }
+    // Reject anything extraction would not accept before decoding a large
+    // dependency archive. Mask long runs before the name matchers scan them.
+    const source = this.readStagedCallerSource(filePath, fullPath) ??
+      readResolverBytes(this.input, fullPath, MAX_SOURCE_FILE_SIZE_BYTES, error => {
+        this.noteCallerReadFailure(filePath, error);
+        this.noteSynthesisReadFailure(filePath, error);
+        logDebug('Failed to read file for resolution', { filePath, error: String(error) });
+      })?.toString('utf8') ?? null;
+    const content = source === null ? null : withoutLongRuns(source);
+    this.fileCache.set(filePath, content);
+    return content;
   }
 
   /**
@@ -1245,28 +1213,20 @@ export class ReferenceResolver {
   private fileContainsNow(filePath: string, needle: string): boolean {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath)?.includes(needle) ?? false;
     const fullPath = path.join(this.projectRoot, filePath);
-    try {
-      const stats = fs.statSync(fullPath);
-      if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return false;
-      return fs.readFileSync(fullPath).includes(needle);
-    } catch (error) {
+    return readResolverBytes(this.input, fullPath, MAX_SOURCE_FILE_SIZE_BYTES, error => {
       this.noteCallerReadFailure(filePath, error);
       this.noteSynthesisReadFailure(filePath, error);
-      return false;
-    }
+    })?.includes(needle) ?? false;
   }
 
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */
   private scanFile(filePath: string): string | null {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath) ?? null;
-    try {
-      const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
-      return source === null ? null : withoutLongRuns(source);
-    } catch (error) {
+    const bytes = readResolverBytes(this.input, path.join(this.projectRoot, filePath), MAX_SOURCE_FILE_SIZE_BYTES, error => {
       this.noteCallerReadFailure(filePath, error);
       this.noteSynthesisReadFailure(filePath, error);
-      return null;
-    }
+    });
+    return bytes === null ? null : withoutLongRuns(bytes.toString('latin1'));
   }
 
   /**
@@ -1274,6 +1234,8 @@ export class ReferenceResolver {
    */
   private createContext(): ResolutionContext {
     return {
+      input: this.input,
+      ...contextReads(this.input),
       // A C or C++ `#include` the import resolver can't place is linked by the
       // end of its path, as resolveOneInner's name matching does: protobuf's
       // `google/protobuf/descriptor.upb.h`, which two generated copies end in.
@@ -1467,14 +1429,7 @@ export class ReferenceResolver {
         const probed = this.fileExistsMemo.get(filePath);
         if (probed !== undefined) return probed;
         const fullPath = lexicalPathWithinRoot(this.projectRoot, filePath);
-        let exists = false;
-        if (fullPath !== null) {
-          try {
-            exists = fs.existsSync(fullPath);
-          } catch (error) {
-            logDebug('Error checking file existence', { filePath, error: String(error) });
-          }
-        }
+        const exists = fullPath !== null && this.input.exists(fullPath);
         if (this.fileExistsMemo.size >= 200_000) this.fileExistsMemo.clear();
         this.fileExistsMemo.set(filePath, exists);
         return exists;
@@ -1501,30 +1456,6 @@ export class ReferenceResolver {
 
       getAllFiles: () => {
         return this.queries.getAllFilePaths();
-      },
-
-      // Sync finds these files again from the folders of the indexed files
-      // (see projectFileListings), so no read here notes one as a
-      // module-config file.
-      readCSharpProjectFiles: (directory: string) => readCSharpProjectFiles(this.projectRoot, directory),
-      readVbProjectInfo: (directory: string) => readVbProjectInfo(this.projectRoot, directory),
-
-      listDirectories: (relativePath: string) => {
-        const target = relativePath === '.' || relativePath === ''
-          ? this.projectRoot
-          : path.join(this.projectRoot, relativePath);
-        try {
-          return fs
-            .readdirSync(target, { withFileTypes: true })
-            .filter((entry) => entry.isDirectory())
-            .map((entry) => entry.name);
-        } catch (error) {
-          logDebug('Failed to list directory for resolution', {
-            relativePath,
-            error: String(error),
-          });
-          return [];
-        }
       },
 
       getNodesByLowerName: (lowerName: string) => {
@@ -1630,7 +1561,7 @@ export class ReferenceResolver {
 
       getProjectAliases: () => {
         if (this.projectAliases === undefined) {
-          this.projectAliases = loadProjectAliases(this.projectRoot, this.moduleConfigFiles);
+          this.projectAliases = loadProjectAliases(this.projectRoot, this.moduleConfigFiles, this.input);
         }
         return this.projectAliases;
       },
@@ -1647,8 +1578,8 @@ export class ReferenceResolver {
           }
           walked.push(dir);
           const abs = path.join(this.projectRoot, dir);
-          if (['tsconfig.json', 'jsconfig.json'].some((name) => fs.existsSync(path.join(abs, name)))) {
-            const aliases = loadProjectAliases(abs, this.moduleConfigFiles);
+          if (['tsconfig.json', 'jsconfig.json'].some(name => this.input.exists(path.join(abs, name)))) {
+            const aliases = loadProjectAliases(abs, this.moduleConfigFiles, this.input);
             if (aliases) {
               found = aliases;
               break;
@@ -1675,9 +1606,8 @@ export class ReferenceResolver {
 
       getWorkspacePackages: () => {
         if (this.workspacePackages === undefined) {
-          const { packages, discovery } = loadWorkspacePackagesAndManifests(this.projectRoot);
-          this.workspacePackages = packages;
-          this.workspaceDiscovery = discovery;
+          this.workspacePackages = this.input.derived('workspace-fingerprint', '.');
+          this.workspaceDiscovery = lastWorkspaceDiscovery(this.input);
         }
         return this.workspacePackages;
       },
@@ -1705,8 +1635,8 @@ export class ReferenceResolver {
       },
 
       getCppIncludeDirs: () => {
-        if (this.compileDbIncludeDirs === undefined) this.compileDbIncludeDirs = loadCppIncludeDirsFromCompileDB(this.projectRoot);
-        return this.compileDbIncludeDirs ?? (this.layoutIncludeDirs ??= loadCppIncludeDirsHeuristic(this.projectRoot));
+        if (this.compileDbIncludeDirs === undefined) this.compileDbIncludeDirs = loadCppIncludeDirsFromCompileDB(this.projectRoot, this.input);
+        return this.compileDbIncludeDirs ?? (this.layoutIncludeDirs ??= loadCppIncludeDirsHeuristic(this.projectRoot, this.input));
       },
 
       getCargoCrates: () => this.readCargoCrates(),
@@ -3974,7 +3904,7 @@ export class ReferenceResolver {
     // `knownManifests`: where the manifests are, when the caller can tell that
     // a walk would find the ones it found last time (see trustedManifestList).
     // Each is read again all the same, so an edit to one is seen.
-    const { packages: fresh, discovery } = loadWorkspacePackagesAndManifests(this.projectRoot, knownManifests);
+    const { packages: fresh, discovery } = loadWorkspacePackagesAndManifests(this.projectRoot, knownManifests, this.input);
     if (discovery) this.workspaceDiscovery = discovery;
     const fingerprint = workspaceFingerprint(fresh);
     if (this.workspacePackages === undefined || workspaceFingerprint(this.workspacePackages) !== fingerprint) {
@@ -4042,7 +3972,7 @@ export class ReferenceResolver {
   /** The Cargo workspace's crates, read from disk the first time; every member's manifest joins the snapshot. */
   private readCargoCrates(): Map<string, string> {
     if (!this.cargoCrates) {
-      this.cargoCrates = readCargoWorkspaceCrateMap(this.diskContext());
+      this.cargoCrates = this.input.derived('cargo-aliases', '.');
       for (const dir of this.cargoCrates.values()) this.moduleConfigFiles.add(path.join(this.projectRoot, dir, 'Cargo.toml'));
     }
     return this.cargoCrates;
@@ -4079,7 +4009,7 @@ export class ReferenceResolver {
    * php-web-root.ts), else null.
    */
   phpWebRootOf(fromFile: string): string | null {
-    const configured = loadWebRoot(this.projectRoot);
+    const configured = loadWebRoot(this.projectRoot, this.input.readText);
     if (configured !== null) return configured;
     return this.inferredPhpWebRoots().get(folderOf(fromFile)) ?? null;
   }
@@ -4102,7 +4032,7 @@ export class ReferenceResolver {
    * for a sync to compare with the index's (#3298; see phpWebRootSnapshot).
    */
   getPhpWebRootSnapshot(): string {
-    return phpWebRootSnapshot(loadWebRoot(this.projectRoot), this.inferredPhpWebRoots());
+    return phpWebRootSnapshot(loadWebRoot(this.projectRoot, this.input.readText), this.inferredPhpWebRoots());
   }
 
   /** Whether files a sync never touched must take another web root (see phpWebRootsMoved). */
@@ -4143,15 +4073,8 @@ export class ReferenceResolver {
     return {
       ...this.context,
       fileExists: (filePath: string) =>
-        PYTHON_TOOL_CONFIGS.has(filePath) ? fs.existsSync(path.join(this.projectRoot, filePath)) : this.context.fileExists(filePath),
-      readFile: (filePath: string) => {
-        try {
-          const abs = path.join(this.projectRoot, filePath);
-          return fs.statSync(abs).isFile() ? fs.readFileSync(abs, 'utf-8') : null;
-        } catch {
-          return null;
-        }
-      },
+        PYTHON_TOOL_CONFIGS.has(filePath) ? this.input.exists(filePath) : this.context.fileExists(filePath),
+      readFile: (filePath: string) => this.input.readText(filePath),
     };
   }
 
@@ -5531,9 +5454,7 @@ export class ReferenceResolver {
   private isInstalledPackage(source: string, fromFile: string): boolean {
     const segments = source.split('/');
     const name = source.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]!;
-    // Capitals only in a name npm accepted before it stopped, like `JSONStream`:
-    // the folder listing below matches the spelling exactly.
-    if (!/^(?:@[A-Za-z0-9][\w.~-]*\/)?[A-Za-z0-9][\w.~-]*$/.test(name)) return false;
+    if (!isNpmPackageName(name)) return false;
     const normalized = fromFile.replace(/\\/g, '/');
     const fromDir = normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '';
     const scope = this.manifestScope(fromDir);
@@ -5560,7 +5481,7 @@ export class ReferenceResolver {
     const key = modules + '\0' + name;
     let installedAs = this.installedNames.get(key);
     if (installedAs === undefined) {
-      const json = readPackageJson(path.join(modules, name, 'package.json'));
+      const json = readPackageJson(this.input, path.join(modules, name, 'package.json'));
       installedAs = typeof json?.name === 'string' ? json.name : '';
       this.installedNames.set(key, installedAs);
     }
@@ -5591,7 +5512,7 @@ export class ReferenceResolver {
     }
     for (const dir of dirs) {
       // Read directly: a sweep of every directory would push source text out of the read cache.
-      const json = readPackageJson(path.join(this.projectRoot, dir, 'package.json'));
+      const json = readPackageJson(this.input, path.join(this.projectRoot, dir, 'package.json'));
       if (!json) continue;
       if (typeof json.name === 'string') names.add(json.name);
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
@@ -5616,8 +5537,8 @@ export class ReferenceResolver {
   private modulesSearchedFrom(dir: string): string[] {
     const memo = this.searchedModules.get(dir);
     if (memo) return memo;
-    let real = path.resolve(this.projectRoot, dir);
-    try { real = fs.realpathSync(real); } catch { /* searched where it is written */ }
+    const written = path.resolve(this.projectRoot, dir);
+    const real = inputRealPath(written) ?? written;
     const found: string[] = [];
     for (let at = real; ; at = path.dirname(at)) {
       if (path.basename(at) !== 'node_modules') found.push(path.join(at, 'node_modules'));
@@ -5645,15 +5566,14 @@ export class ReferenceResolver {
       ? this.listing(modules)?.has(scope) && this.listing(path.join(modules, scope))?.has(name.slice(scope.length + 1))
       : this.listing(modules)?.has(name);
     if (listed) {
-      try {
-        let realModules = this.realModulesDirs.get(modules);
-        if (realModules === undefined) {
-          realModules = fs.realpathSync(modules);
-          this.realModulesDirs.set(modules, realModules);
+      const realModules = this.realModulesDirs.get(modules) ?? inputRealPath(modules);
+      if (realModules !== null) {
+        this.realModulesDirs.set(modules, realModules);
+        const target = inputRealPath(path.join(modules, name));
+        if (target !== null) {
+          answer = path.relative(path.dirname(realModules), target).split(path.sep).includes('node_modules');
         }
-        const rel = path.relative(path.dirname(realModules), fs.realpathSync(path.join(modules, name)));
-        answer = rel.split(path.sep).includes('node_modules');
-      } catch { /* a broken link */ }
+      }
     }
     this.installedPackages.set(key, answer);
     return answer;
@@ -5661,8 +5581,7 @@ export class ReferenceResolver {
 
   private listing(dir: string): Set<string> | null {
     if (this.directoryListings.has(dir)) return this.directoryListings.get(dir)!;
-    let names: Set<string> | null = null;
-    try { names = new Set(fs.readdirSync(dir)); } catch { /* not a readable directory */ }
+    const names = new Set(this.input.list(dir, { entries: 'any' }));
     this.directoryListings.set(dir, names);
     return names;
   }
@@ -5780,8 +5699,8 @@ export function changedRoutes(before: readonly Node[], after: readonly Node[]): 
 /**
  * Create a reference resolver instance
  */
-export function createResolver(projectRoot: string, queries: QueryBuilder): ReferenceResolver {
-  const resolver = new ReferenceResolver(projectRoot, queries);
+export function createResolver(projectRoot: string, queries: QueryBuilder, record?: InputRecorder): ReferenceResolver {
+  const resolver = new ReferenceResolver(projectRoot, queries, record);
   resolver.initialize();
   return resolver;
 }

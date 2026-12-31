@@ -16,6 +16,7 @@ import {
 } from '../src/resolution/frameworks/expo-router';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
 import type { Node } from '../src/types';
+import { testContextReads } from './resolution-context-input';
 
 // =============================================================================
 // Route paths from file names
@@ -317,14 +318,13 @@ describe('expo-router: resolve', () => {
   const context = {
     getNodesByKind: (kind: Node['kind']) => (kind === 'route' ? routes : []),
     getProjectRoot: () => '/proj',
-    readFile: (p: string) => files[p] ?? null,
+    ...testContextReads({ readFile: (p: string) => files[p] ?? null, fileExists: () => true }),
     getFileLines: (p: string) => files[p]?.split('\n') ?? null,
     getAllFiles: () => Object.keys(files),
     getNodesInFile: () => [],
     getNodesByName: () => [],
     getNodesByQualifiedName: () => [],
     getNodesByLowerName: () => [],
-    fileExists: () => true,
     getImportMappings: () => [],
   } as unknown as ResolutionContext;
 

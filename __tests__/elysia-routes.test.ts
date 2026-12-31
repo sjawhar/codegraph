@@ -17,6 +17,7 @@ import { elysiaResolver } from '../src/resolution/frameworks/elysia';
 import { expressResolver } from '../src/resolution/frameworks/express';
 import type { ResolutionContext } from '../src/resolution/types';
 import type { Node } from '../src/types';
+import { testContextReads } from './resolution-context-input';
 
 const extract = (src: string, file = 'src/app.ts') => elysiaResolver.extract!(file, src);
 const names = (src: string, file?: string) => extract(src, file).nodes.map((n) => n.name);
@@ -229,8 +230,10 @@ describe('Elysia detection', () => {
   const context = (manifest: Record<string, unknown> | null): ResolutionContext =>
     ({
       getAllFiles: () => ['src/index.ts'],
-      fileExists: (p: string) => p === 'package.json' && manifest !== null,
-      readFile: (p: string) => (p === 'package.json' && manifest ? JSON.stringify(manifest) : null),
+      ...testContextReads({
+        fileExists: (p: string) => p === 'package.json' && manifest !== null,
+        readFile: (p: string) => (p === 'package.json' && manifest ? JSON.stringify(manifest) : null),
+      }),
     }) as unknown as ResolutionContext;
 
   it('is detected from a package.json that depends on elysia, and only then', () => {

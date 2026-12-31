@@ -223,6 +223,7 @@ export function modelOf(cg, copy) {
     nearestAliases,
     workspace: ws ? JSON.parse(JSON.stringify(ws, pairs)) : null,
     cppIncludeDirs: [...(ctx.getCppIncludeDirs?.() ?? [])],
+    cargoCrates: [...ctx.getCargoCrates()],
     goPackages,
     importMappings,
     reExports,
@@ -409,6 +410,7 @@ export function referenceContext(model, state, ir = distUnder('native').ir) {
   const indexed = new Set(model.indexed);
   const maps = model.aliasMaps.map((m) => revive(m));
   const ws = model.workspace ? revive(model.workspace) : null;
+  const cargoCrates = new Map(model.cargoCrates);
   const has = (f) => Object.prototype.hasOwnProperty.call(model.files, f);
   const ctx = {
     getProjectRoot: () => model.projectRoot,
@@ -422,6 +424,7 @@ export function referenceContext(model, state, ir = distUnder('native').ir) {
     getNearestAliases: (f) => (model.nearestAliases[f] != null ? maps[model.nearestAliases[f]] : null),
     getWorkspacePackages: () => ws,
     getCppIncludeDirs: () => model.cppIncludeDirs,
+    getCargoCrates: () => cargoCrates,
     getGoPackageDir: (p) => (Object.prototype.hasOwnProperty.call(model.goPackages, p) ? model.goPackages[p] : null),
     isDeclaredPackage: () => false,
     getPhpWebRoot: () => model.phpWebRoot,

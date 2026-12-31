@@ -24,6 +24,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Razor views and Blazor components are now read by the native engine, with the same results as before.
 - Svelte, Vue, Astro and Razor files whose TypeScript uses variance annotations (`in` / `out`) or `export type *` are now read by the native engine.
 - The handling of macros and annotations in C files now runs in the native Rust engine, so indexing C projects is faster.
+- Framework detection and reference resolution now share one way to read project files and settings.
 - The handling of macros and annotations in C++ files, CUDA and Metal included, now runs in the native Rust engine too, so indexing C++ projects is faster.
 - Objective-C++ files (`.mm`) are now read by the native engine.
 - Linking calls to the right definitions starts moving into the native engine, with the same results as before: `super.` calls in JavaScript and TypeScript, local object constructions in C++, and Shopify theme sections and snippets come first; set `CODEGRAPH_KERNEL_RESOLVE=0` to turn it off.
