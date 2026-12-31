@@ -36,6 +36,7 @@ import { detectFrameworks, getAllFrameworkResolvers, getFrameworkResolver } from
 import { declaredDependencies } from '../resolution/frameworks/package-deps';
 import { DetectionReads, recordDetection, type DetectionPart } from '../shared/framework-detection';
 import type { ResolutionContext } from '../resolution/types';
+import { contentClass, contentClassMembersAmong } from '../resolution/content-classes';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
@@ -2574,6 +2575,7 @@ export class ExtractionOrchestrator {
         this.detectionReads.set(relative, { signature, content: value });
       },
     };
+    const reads = contextReads(input, { profile: 'detection', content, existence: new Map() });
     return {
       getNodesInFile: () => [],
       getNodesByName: () => [],
@@ -2584,7 +2586,9 @@ export class ExtractionOrchestrator {
       getAllFiles: () => files,
       getProjectRoot: () => rootDir,
       input,
-      ...contextReads(input, { profile: 'detection', content, existence: new Map() }),
+      ...reads,
+      // A content class's members among the scanned files, each read as readFile reads it.
+      filesInContentClass: (id: string) => contentClassMembersAmong(contentClass(id), files, reads.readFile),
     };
   }
 
