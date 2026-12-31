@@ -1039,28 +1039,37 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(raced.stderr).toContain('base-withdrawn');
   });
 
-  test.each(['before-open', 'before-install'])('update refuses a parent whose own withdrawal mark appears %s', when => {
+  test.each(['before-open', 'at-lease', 'before-install'])('update refuses a parent whose own withdrawal mark appears %s', when => {
     const f = fixture();
     const parent = legacyBuild(f);
     advance(f.source);
-    const mark = path.join(path.dirname(f.database(parent.generation)), 'withdrawn');
+    const parentDir = path.dirname(f.database(parent.generation));
+    const mark = path.join(parentDir, 'withdrawn');
     if (when === 'before-open') fs.writeFileSync(mark, '');
     const trace = path.join(f.tmp, 'parse.log');
+    const attachments = path.join(f.tmp, 'attachments.log');
     fs.writeFileSync(trace, '');
-    // The preload writes the mark once the update holds its parent and starts staging the child.
+    fs.writeFileSync(attachments, '');
+    // at-lease: a writer marks the parent under the repository fetch lock just as the update asks for
+    // the parent lease. before-install: the mark appears once the update holds its parent and stages the child.
     const result = f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], {
       CODEGRAPH_TRACE_PARSE: trace,
-      ...(when === 'before-install'
-        ? { NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, BASE_TEST_BASES: f.bases, BASE_TEST_STAGE_MARK: mark }
-        : {}),
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      BASE_TEST_ATTACH_REPORT: attachments, BASE_TEST_ATTACH_MATCH: parentDir,
+      ...(when === 'at-lease' ? {
+        BASE_TEST_LEASE_MARK: JSON.stringify({ lease: path.join(parentDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), mark }),
+      } : {}),
+      ...(when === 'before-install' ? { BASE_TEST_BASES: f.bases, BASE_TEST_STAGE_MARK: mark } : {}),
     });
     expect(result.status, result.stdout + result.stderr).toBe(1);
     expect(result.stdout).toBe('');
     expect(result.stderr).toContain(`base-withdrawn: Parent base ${parent.generation} was withdrawn`);
     expect(fs.statSync(mark).size).toBe(0);
-    // Refused before it opened the parent, or only at installation after parsing the differences.
+    // Refused before it attached or parsed anything, or only at installation after parsing the differences.
+    const opened = when === 'before-install';
+    expect(fs.readFileSync(attachments, 'utf8').split('\n').filter(Boolean)).toHaveLength(opened ? 1 : 0);
     expect(fs.readFileSync(trace, 'utf8').trim().split('\n').filter(Boolean).sort())
-      .toEqual(when === 'before-open' ? [] : ['added.ts', 'barrel.ts']);
+      .toEqual(opened ? ['added.ts', 'barrel.ts'] : []);
     expect(fs.existsSync(path.join(f.repoDir, 'withdrawn'))).toBe(false);
     expect(fs.readdirSync(f.bases)).toEqual([parent.generation]);
     expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);

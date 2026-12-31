@@ -182,6 +182,13 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       const parentDir = generationDirectory(repoDir, parentId);
       ownedEntry(parentDir, true);
       releaseParent = holdLock(path.join(parentDir, 'lease'), 'shared');
+      // Withdrawal writers mark under the repository fetch lock, and gc deletes only a generation
+      // whose lease it can take. Checked under that lock with the lease held, the parent opens only
+      // if no mark was written before this point. The installation check covers later marks.
+      const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, repo);
+      try {
+        if (parentWithdrawn(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
+      } finally { releaseFetch(); }
       const manifest = readManifest(repoDir, parentId, 'update-parent');
       if (manifest.repo !== repo) throw new Error('Parent base belongs to another repository');
       if (manifest.repositoryId !== entry.repositoryId) throw new Error('Parent base has a different GitHub repository ID');

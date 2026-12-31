@@ -12,6 +12,8 @@ const {
   BASE_TEST_IO_REPORT: ioReport, BASE_TEST_IO_UNAVAILABLE: unavailable,
   BASE_TEST_SOURCE_EDIT: sourceEdit,
   BASE_TEST_STAGE_MARK: stageMark,
+  BASE_TEST_LEASE_MARK: leaseMarkJson,
+  BASE_TEST_ATTACH_REPORT: attachReport, BASE_TEST_ATTACH_MATCH: attachMatch,
   BASE_TEST_WITHDRAWAL: withdrawalJson,
   CODEGRAPH_TRACE_SHARED_PHASES: phases,
 } = process.env;
@@ -34,6 +36,40 @@ if (isMainThread && stageMark) {
       fs.writeFileSync(stageMark, '', { flag: 'wx' });
     }
     return mkdtemp.call(this, prefix, ...args);
+  };
+}
+
+if (isMainThread && leaseMarkJson) {
+  // A withdrawal writer that marks the parent under the repository fetch lock just as the
+  // update asks for the parent lease, before that request proceeds.
+  const { lease, fetchLock, mark } = JSON.parse(leaseMarkJson);
+  const childProcess = require('node:child_process');
+  const spawn = childProcess.spawnSync;
+  let marked = false;
+  childProcess.spawnSync = function (command, args, options) {
+    if (!marked && command === 'flock' && args[0] === '-s' && options?.stdio?.[3] !== undefined &&
+      fs.readlinkSync(`/proc/self/fd/${options.stdio[3]}`) === lease) {
+      marked = true;
+      const fd = fs.openSync(fetchLock, 'r+');
+      try {
+        assert.equal(spawn('flock', ['-xn', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] }).status, 0,
+          'the repository fetch lock was held when the update asked for the parent lease');
+        fs.writeFileSync(mark, '', { flag: 'wx' });
+      } finally { fs.closeSync(fd); }
+    }
+    return spawn.call(this, command, args, options);
+  };
+}
+
+if (isMainThread && attachReport) {
+  // Records each successful SQLite attachment of a database under attachMatch.
+  const { StatementSync } = require('node:sqlite');
+  const run = StatementSync.prototype.run;
+  StatementSync.prototype.run = function (...args) {
+    const result = run.apply(this, args);
+    const target = args.find(arg => typeof arg === 'string' && arg.includes(attachMatch));
+    if (target !== undefined && /^\s*ATTACH\b/i.test(this.sourceSQL)) fs.appendFileSync(attachReport, `${target}\n`);
+    return result;
   };
 }
 
