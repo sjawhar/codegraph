@@ -369,11 +369,12 @@ function moduleConfigSnapshot(projectRoot: string, files: Iterable<string>, prev
 
 /**
  * A project folder's or file's stamp, 'absent' for none. A permission change
- * leaves the modified time and size alone but can make a file unreadable, so
- * the change time and mode count too.
+ * leaves the modified time and size alone but can make a file unreadable, and
+ * a symlink pointed at another file can keep every time, size and mode, so the
+ * change time, mode and file identity count too.
  */
 function projectInputStamp(stat: fs.Stats | undefined): string {
-  return stat ? `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.mode}` : 'absent';
+  return stat ? `${stat.mtimeMs}:${stat.size}:${stat.ctimeMs}:${stat.mode}:${stat.dev}:${stat.ino}` : 'absent';
 }
 
 function statIfThere(abs: string): fs.Stats | undefined {

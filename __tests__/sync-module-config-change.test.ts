@@ -821,6 +821,42 @@ describe('a sync follows an ignored C# or VB.NET project file, with nothing for 
     expect(stateOf(root, graph)).toEqual(stateOf(fullRoot, await index(fullRoot)));
   }, 120_000);
 
+  it.runIf(process.platform === 'linux')('a props symlink that comes to name another file with the same times, size and mode', async () => {
+    const root = tempRoot();
+    const other = STATIC_USING_PROPS.replace('ExpressionBuilder', 'ExpressionBuildex');
+    ignoredProject(root, CS_SOURCES, { 'src/Fixture.csproj': csproj(), 'inputs/a.txt': STATIC_USING_PROPS, 'inputs/b.txt': other },
+      ['src/Directory.Build.props', 'inputs/link.txt']);
+    const [a, b] = ['inputs/a.txt', 'inputs/b.txt'].map((file) => path.join(root, file));
+    // Two files alike in all but identity: the change time follows the clock, so set both times until it matches too.
+    let alike = false;
+    for (let attempt = 0; attempt < 100 && !alike; attempt++) {
+      fs.utimesSync(a, 1_000_000_000, 1_000_000_000);
+      fs.utimesSync(b, 1_000_000_000, 1_000_000_000);
+      const [sa, sb] = [a, b].map((file) => fs.statSync(file, { bigint: true }));
+      alike = sa.mtimeNs === sb.mtimeNs && sa.ctimeNs === sb.ctimeNs && sa.size === sb.size && sa.mode === sb.mode && sa.ino !== sb.ino;
+    }
+    expect(alike).toBe(true);
+    const props = path.join(root, 'src/Directory.Build.props');
+    const link = path.join(root, 'inputs/link.txt');
+    fs.symlinkSync('a.txt', link);
+    fs.symlinkSync('../inputs/link.txt', props);
+    const graph = await index(root);
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+
+    // The far end of the chain moves; src/ and the props link stay as they were.
+    fs.rmSync(link);
+    fs.symlinkSync('b.txt', link);
+    expect(git(root, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+    await graph.sync();
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual([]);
+
+    // The props link itself is replaced by one to the first file.
+    fs.rmSync(props);
+    fs.symlinkSync('../inputs/a.txt', props);
+    await graph.sync();
+    expect(callsOf(graph, 'src/CatalogSpec.cs', 'Runs')).toEqual(['src/ExpressionBuilder.cs::Call']);
+  }, 120_000);
+
   it('a VB.NET project file no longer first in its folder re-opens nothing when edited', async () => {
     const root = tempRoot();
     ignoredProject(root, VB_SOURCES, VB_PROJECTS, ['lib/*.vbproj']);
