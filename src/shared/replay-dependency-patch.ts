@@ -2,12 +2,13 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import CodeGraph from '../index';
 import { DatabaseConnection } from '../db';
-import { createDatabase } from '../db/sqlite-adapter';
+import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
 import { detectLanguage } from '../extraction/grammars';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { ReferenceResolver } from '../resolution';
+import { getAllFrameworkResolvers } from '../resolution/frameworks';
 import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChildEdges } from '../resolution/callback-synthesizer';
 import { createYielder } from '../resolution/cooperative-yield';
 import { settleGoImplements } from '../resolution/go-implements-synthesis';
@@ -15,6 +16,8 @@ import { interfaceOverrideGate } from '../resolution/interface-override-synthesi
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
 import { replayInput } from '../resolution/input-reader';
 import { attachImmutableBase, initializeMasks } from './attachment';
+import { detectionStale, parseDetectionRecord, SHARED_FRAMEWORK_DETECTION_KEY, type DetectionChanges,
+  type DetectionPart } from './framework-detection';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder } from './replay-bundle-coordinates';
 import { settleReplayParameterFlow } from './replay-bundle-parameter-flow';
@@ -73,6 +76,29 @@ export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
 
 function baseInputsMatch(root: string, inputs: readonly InputWitness[]): boolean {
   return inputs.every(witness => replayInput(root, witness));
+}
+
+interface ReusableDetection { extraction: DetectionPart | null; resolver: DetectionPart | null }
+
+/**
+ * The predecessor's framework detection, each part null when this sync changed
+ * something it read (src/shared/framework-detection.ts) and it must detect
+ * again. The resolver part's kinds trigger waits for the touched extraction.
+ */
+function reusableDetection(db: SqliteDatabase, fromBase: boolean, changes: DetectionChanges): ReusableDetection {
+  const record = parseDetectionRecord(db.prepare(`SELECT value FROM ${fromBase ? 'base' : 'prior_overlay'}.project_metadata
+    WHERE key = ?`).get(SHARED_FRAMEWORK_DETECTION_KEY)?.value);
+  const registered = new Set(getAllFrameworkResolvers().map(framework => framework.name));
+  const reuse = (part: DetectionPart | null) => detectionStale(part, changes, registered) === undefined ? part : null;
+  return { extraction: reuse(record?.extraction ?? null), resolver: reuse(record?.resolver ?? null) };
+}
+
+/** Whether a changed or removed file held a node of one of `kinds` in the predecessor graph. */
+function predecessorHasKinds(db: SqliteDatabase, files: readonly string[], kinds: readonly string[]): boolean {
+  const marks = kinds.map(() => '?').join(', ');
+  const read = db.prepare(`SELECT 1 FROM base.nodes WHERE file_path = ? AND kind IN (${marks})
+    UNION ALL SELECT 1 FROM prior_overlay.nodes WHERE file_path = ? AND kind IN (${marks}) LIMIT 1`);
+  return files.some(file => read.get(file, ...kinds, file, ...kinds) !== undefined);
 }
 
 /** An empty checkout's predecessor contains only metadata and inherits all graph rows. */
@@ -134,14 +160,22 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requirePatch(offsets.size === scan.paths.length, 'duplicate-source-scan-path');
     const previousSources = new Set(previousPaths);
     const candidates = new Set(inputPaths);
-    for (const file of scan.paths) if (!previousSources.has(file)) candidates.add(file);
-    for (const file of previousPaths) if (!offsets.has(file)) candidates.add(file);
+    // Sources that entered or left the indexed list: by an edit, or by an ignore rule or config change.
+    const enteredOrLeft: string[] = [];
+    for (const file of scan.paths) if (!previousSources.has(file)) enteredOrLeft.push(file);
+    for (const file of previousPaths) if (!offsets.has(file)) enteredOrLeft.push(file);
+    for (const file of enteredOrLeft) candidates.add(file);
     const extractedFiles = scan.paths.filter(file => candidates.has(file) &&
       fs.statSync(path.join(checkoutRoot, file), { throwIfNoEntry: false })?.isFile());
     const indexedReplacements = new Set(extractedFiles);
     const changed = [...extractedFiles, ...[...candidates].filter(file =>
       !indexedReplacements.has(file) && alreadyIndexed.get({ path: file }))];
     const moved = movedSourcePaths(previousPaths, offsets, new Set(changed));
+    const detection = reusableDetection(db, fromBase, {
+      touched: [...candidates],
+      listed: [...enteredOrLeft, ...inputPaths.filter(file => !offsets.has(file) && !previousSources.has(file))],
+      fileList: enteredOrLeft.length > 0 || moved.size > 0,
+    });
     const hasBundleOrder = db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?")
       .get(BUNDLE_REFERENCE_ORDER_TABLES[3]);
     // An older aligned overlay must first acquire an order receipt.
@@ -161,6 +195,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     });
     const extracted = DatabaseConnection.initialize(extractedPath);
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, new QueryBuilder(extracted.getDb()), checks);
+    if (detection.extraction) orchestrator.useDetection(detection.extraction);
     let inputError: unknown;
     try {
       const extraction = replayExtractionSelection(extracted.getDb(), indexedReplacements, new Map(verificationInputs), (file, language) =>
@@ -183,6 +218,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         if (inputError !== undefined) throw inputError;
         requirePatch(result.success && result.filesErrored === 0 && result.filesIndexed === extractedFiles.length, 'unproved-touched-extraction');
       }
+      // The kinds trigger: a row of a kind the resolver's detection read, written by this
+      // sync's extraction or held by a changed or removed file in the predecessor graph.
+      const kinds = detection.resolver?.kinds ?? [];
+      if (kinds.length && (extracted.getDb().prepare(`SELECT 1 FROM nodes WHERE kind IN (${kinds.map(() => '?').join(', ')})
+        LIMIT 1`).get(...kinds) || predecessorHasKinds(db, changed, kinds))) detection.resolver = null;
       requirePatch(extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete', 'unsealed-touched-extraction');
       verifiedExtractionPath = extractedPath;
     } finally { extracted.close(); }
@@ -208,6 +248,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }
     const queries = new QueryBuilder(db, false, true);
     const resolver = new ReferenceResolver(checkoutRoot, queries, checks);
+    if (detection.resolver) resolver.useDetection(detection.resolver);
     if (!stage.bundles) resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
@@ -403,10 +444,14 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         readRawNodes: stage.readRawNodes,
       }, {
         applyNodes(nodes) {
-          for (const node of nodes) stage.renamePostExtractNode(node);
+          for (const node of nodes) {
+            resolver.noteCrossFileKind(node.kind);
+            stage.renamePostExtractNode(node);
+          }
           if (nodes.length) invalidate();
         },
-        reconcile(_result, _paths, changes) {
+        reconcile(result, _paths, changes) {
+          resolver.noteCrossFileKind(result.kind);
           requirePatch(changes && !changes.appended.length && !changes.removed.length && !changes.removedNodeIds.length,
             'unproved-post-extract-reference-delta');
         },
