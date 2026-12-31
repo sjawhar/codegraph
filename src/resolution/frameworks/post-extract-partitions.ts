@@ -125,6 +125,9 @@ export class PostExtractPartitions {
     const directories = new Set<string>();
     for (const file of paths) {
       for (const read of this.lookup('path', file)) selected.add(read.partition);
+      // A partition that found the file without a needle (observePostExtract
+      // records a false fileContains as a content hint) reads it again.
+      for (const read of this.lookup('file-content-hint', file)) selected.add(read.partition);
       if (this.pass === 'fastapi' && file.endsWith('.py')) {
         for (const part of file.slice(0, -3).split('/')) {
           for (const read of this.lookup('pythonRootHeads', part)) selected.add(read.partition);
