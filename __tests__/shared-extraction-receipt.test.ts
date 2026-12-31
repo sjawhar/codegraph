@@ -16,13 +16,51 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
+import { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
+import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { ExtractionOrchestrator } from '../src/extraction';
 import { buildBase } from '../src/shared/build';
 import { sharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { EXTRACTION_RECEIPT, replayExtractionSelection } from '../src/shared/replay-extraction';
 import { openSharedIndex } from '../src/shared/store';
+import type { Language } from '../src/types';
+
+// The retry pass runs only on a parse worker pool, which needs the compiled
+// worker. While `active`, the orchestrator sees a worker script and gets this
+// pool: it parses in-process and fails a file's first `failures` requests the
+// way a dying worker does, so the retry passes run.
+const flaky = vi.hoisted(() => ({ active: false, failures: new Map<string, number>() }));
+vi.mock('fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('fs')>();
+  const existsSync = (file: import('fs').PathLike) =>
+    (flaky.active && String(file).endsWith('parse-worker.js')) || actual.existsSync(file);
+  return { ...actual, default: { ...actual, existsSync }, existsSync };
+});
+vi.mock('../src/extraction/parse-pool', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/extraction/parse-pool')>();
+  class FlakyPool {
+    readonly size = 1;
+    prewarm(): void {}
+    recycleAll(): void {}
+    async destroy(): Promise<void> {}
+    async requestParse(task: { filePath: string; content: string; language: Language; frameworkNames?: string[] }) {
+      const left = flaky.failures.get(task.filePath) ?? 0;
+      if (left > 0) {
+        flaky.failures.set(task.filePath, left - 1);
+        throw new Error('Worker exited unexpectedly (planted)');
+      }
+      const { loadGrammarsForLanguages } = await import('../src/extraction/grammars');
+      await loadGrammarsForLanguages([task.language]);
+      const { extractFromSource } = await import('../src/extraction/tree-sitter');
+      return extractFromSource(task.filePath, task.content, task.language, task.frameworkNames);
+    }
+  }
+  return { ...actual, ParseWorkerPool: FlakyPool };
+});
 
 type Files = Record<string, string | null>;
 interface Route { route?: string; reason?: string }
@@ -190,4 +228,50 @@ describe.runIf(process.platform === 'linux')('extraction receipts on the keyed r
   test('receipt: an edited Pascal include then deleted is keyed', async () => {
     expectKeyedParity(await runSteps(pascalInclude, [includeNames('v2'), { 'deps.inc': null }]));
   }, 240_000);
+});
+
+// A file whose parse worker died is stored as a failure marker in file order,
+// then stored again by a retry pass after every other file: flaky.ts by the
+// first retry, salvaged.ts (whose retry dies too) from comment-stripped source.
+// Each must end with a receipt whose range holds exactly its own nodes.
+describe.runIf(process.platform === 'linux')('extraction receipts after the retry passes', () => {
+  test('receipt: a file the retry pass stores again has its own range', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-extraction-retry-'));
+    const root = path.join(directory, 'checkout');
+    const files = ['a.ts', 'flaky.ts', 'salvaged.ts', 'z.ts'];
+    fs.mkdirSync(root);
+    for (const file of files) {
+      const name = path.basename(file, '.ts');
+      fs.writeFileSync(path.join(root, file), `// ${name}\nexport function ${name}One() {}\nexport function ${name}Two() { ${name}One(); }\n`);
+    }
+    flaky.active = true;
+    flaky.failures = new Map([['flaky.ts', 1], ['salvaged.ts', 2]]);
+    const connection = DatabaseConnection.initialize(path.join(directory, 'extracted.db'));
+    try {
+      const db = connection.getDb();
+      const selection = replayExtractionSelection(db, new Set(files), new Map(files.map(file => [file, `digest:${file}`])),
+        () => 'signature');
+      const orchestrator = new ExtractionOrchestrator(root, new QueryBuilder(db));
+      const result = await orchestrator.indexAll(undefined, undefined, undefined, undefined, undefined,
+        { ...selection, selectFiles: () => files });
+      expect(result.filesErrored, JSON.stringify(result.errors)).toBe(0);
+      expect([...flaky.failures.values()], 'every planted worker failure was used').toEqual([0, 0]);
+      const receipt = db.prepare(`SELECT nodes_after, nodes_through FROM main.${EXTRACTION_RECEIPT} WHERE path = ?`);
+      const inRange = db.prepare('SELECT file_path FROM main.nodes WHERE rowid > ? AND rowid <= ? ORDER BY rowid');
+      const own = db.prepare('SELECT count(*) AS n FROM main.nodes WHERE file_path = ?');
+      for (const file of files) {
+        const range = receipt.get(file);
+        expect(range, `${file} has a raw extraction receipt`).toBeDefined();
+        const count = own.get(file).n as number;
+        expect(count, `${file} stored nodes`).toBeGreaterThan(0);
+        expect(inRange.all(range.nodes_after, range.nodes_through).map(row => row.file_path),
+          `${file}: its receipt range holds exactly its nodes`).toEqual(Array(count).fill(file));
+      }
+    } finally {
+      connection.close();
+      flaky.active = false;
+      flaky.failures = new Map();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
