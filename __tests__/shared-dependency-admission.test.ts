@@ -308,7 +308,7 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
     expect(graph(db)).toEqual(fresh);
     expect(settled.oldAttemptsRead).toBe(1);
     expect(settled.exactProducers).toBe(1);
-    const apply = dependencyPublication(db, [file], new Map(), patchWork(0, 'in-place'), {
+    const apply = dependencyPublication(db, [file], patchWork(0, 'in-place'), {
       bundles: settled.bundles, orderPatch: settled.orderPatch, derivedPartitions: [], settledEdges: settled.settledEdges,
     });
     db.exec('DETACH DATABASE prior_overlay');
