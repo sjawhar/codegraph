@@ -216,4 +216,28 @@ describe.runIf(process.platform === 'linux')('shared refusal and fault streams',
     }
     expect(fs.existsSync(path.join(f.checkout, '.codegraph')), 'no index was built').toBe(false);
   }, 60_000);
+
+  test('init refuses an unverifiable source list on stderr with a nonzero exit', () => {
+    const f = fixture();
+    jsonFile(f.config, f.listed);
+    const managed = { CODEGRAPH_BASES_BUCKETS: 'us-west1=fixture-west,us-central1=fixture-central' };
+
+    const run = f.run(['init', '--yes'], managed);
+    expect(run.status, run.stdout + run.stderr).not.toBe(0);
+    expect(adapterRefusal(run)).toBe('base-missing');
+    expect(stripAnsi(run.stdout), 'stdout carries no refusal').not.toMatch(REFUSAL);
+    expect(stripAnsi(run.stderr)).toMatch(REFUSAL);
+    expect(run.stderr).not.toContain('Unhandled rejection');
+    expect(fs.existsSync(path.join(f.checkout, '.codegraph', 'codegraph.db')), 'no index was built').toBe(false);
+
+    // A list that cannot be read fails the lookup the same way, with no refusal label.
+    jsonFile(f.config, { store: f.store, repositories: null });
+    const unread = f.run(['init', '--yes']);
+    expect(unread.status, unread.stdout + unread.stderr).not.toBe(0);
+    expect(stripAnsi(unread.stderr), 'stderr names the list it could not read').toContain(f.config);
+    expect(unread.stdout, 'stdout carries no failure').not.toContain(f.config);
+    expect(unread.stderr).not.toContain('Unhandled rejection');
+    expect(adapterRefusal(unread)).toBeUndefined();
+    expect(fs.existsSync(path.join(f.checkout, '.codegraph', 'codegraph.db')), 'no index was built').toBe(false);
+  }, 60_000);
 });
