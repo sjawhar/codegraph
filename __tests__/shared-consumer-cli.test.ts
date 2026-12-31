@@ -470,12 +470,13 @@ function prepareRegistration(checkoutRoot: string, registration: string, generat
   return file;
 }
 
-function expectBaseMissing(f: Fixture, args: string[]) {
-  const result = f.run(args, { CODEGRAPH_TRACE_PARSE: f.trace });
+function expectBaseMissing(f: Fixture, args: string[], cwd?: string): string {
+  const result = f.run(args, { CODEGRAPH_TRACE_PARSE: f.trace }, cwd);
   expect(result.status, result.stdout + result.stderr).toBe(1);
   expect(result.stdout + result.stderr).toMatch(/base-missing:.*codegraph-bases prepare/);
   expect(fs.existsSync(path.join(f.index, 'codegraph.db'))).toBe(false);
   expect(fs.existsSync(f.trace)).toBe(false);
+  return result.stdout + result.stderr;
 }
 
 function start(f: Fixture, cwd: string, lock: string, args: string[], vars: NodeJS.ProcessEnv = {}) {
@@ -2038,6 +2039,108 @@ process.exit(0);
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'disk-low', generation: first });
     f.success(['init', '--yes', '--force']);
     expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: second });
+  }, 60_000);
+
+  // Ruling 205: `init` with no `--base` falls back from a `newest` generation that has no database.
+  function removeDatabase(f: Fixture, repoDir: string, generation: string): void {
+    const database = path.join(repoDir, 'bases', generation, 'codegraph.db');
+    fs.renameSync(database, path.join(f.root, `${generation}.db`));
+    expect(fs.existsSync(database)).toBe(false);
+  }
+
+  test('falls back from a newest generation with no database to an older usable one and leaves newest', () => {
+    const f = fixture();
+    const { engine, store, repoDir, generations: [older, noDatabase], newest, overlay } = prepared(f, 2);
+    removeDatabase(f, repoDir, noDatabase!);
+    const pointer = fs.readFileSync(newest);
+    const pointerFile = fs.statSync(newest, { bigint: true });
+    expect(pointer.toString()).toBe(`${noDatabase}\n`);
+    f.success(['init', '--yes']);
+    expect(fs.existsSync(overlay)).toBe(true);
+    // Only prepare moves newest: the bytes and the file are the ones from before init.
+    expect(fs.readFileSync(newest)).toEqual(pointer);
+    const after = fs.statSync(newest, { bigint: true });
+    expect([after.ino, after.mtimeNs]).toEqual([pointerFile.ino, pointerFile.mtimeNs]);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({
+      mode: 'shared', repo, store, engine, generation: older, differences: 0, state: 'ready', indexPath: f.index,
+    });
+  }, 60_000);
+
+  test('falls back to the newest usable generation in the index order that prepare gives newest', () => {
+    const f = fixture();
+    const { repoDir, generations, newest } = prepared(f, 4);
+    const noDatabase = generations.at(-1)!;
+    removeDatabase(f, repoDir, noDatabase);
+    // Identifier order must not decide: the entry published last has the largest identifier,
+    // and the base with no index entry has the smallest.
+    const [unlisted, earlier, later] = generations.slice(0, 3).sort();
+    const entry = (generation: string, publishedAt: string, runSequence: number) => {
+      const { commit, tree } = JSON.parse(fs.readFileSync(path.join(repoDir, 'bases', generation, 'manifest.json'), 'utf8'));
+      // The shape of the index entry that `codegraph-bases prepare` keeps beside an installed base.
+      jsonFile(path.join(repoDir, 'bases', generation, 'selection.json'), {
+        repositoryId: 0, generation, parent: null, commit, tree, created: '2026-12-31T09:00:00Z', publishedAt,
+        run: `run-${runSequence}`, runSequence, kind: 'full', manifest: {}, database: {}, raw: {}, withdrawn: false,
+      });
+    };
+    // The two times differ by one nanosecond, which a millisecond clock or a text comparison gets wrong.
+    entry(earlier!, '2026-12-31T10:00:01Z', 2);
+    entry(later!, '2026-12-31T10:00:01.000000001Z', 1);
+    f.success(['init', '--yes']);
+    expect(JSON.parse(f.success(['status', '--json']))).toMatchObject({ state: 'ready', generation: later });
+    // Without the later one, a base with an index entry comes before the base with none.
+    removeDatabase(f, repoDir, later!);
+    const second = path.join(f.root, 'second-checkout');
+    git(f.source, 'worktree', 'add', '--detach', second);
+    const initialized = f.run(['init', '--yes'], {}, second);
+    expect(initialized.status, initialized.stderr).toBe(0);
+    expect(JSON.parse(f.run(['status', '--json'], {}, second).stdout)).toMatchObject({ state: 'ready', generation: earlier });
+    expect(unlisted).not.toBe(earlier);
+    expect(fs.readFileSync(newest, 'utf8')).toBe(`${noDatabase}\n`);
+  }, 120_000);
+
+  test.each(['withdrawn in the store', 'withdrawn in its directory', 'of another engine'])(
+    'reports base-missing when newest has no database and the only other generation is %s', arm => {
+      const f = fixture();
+      let foreign: { generation: string; dir: string } | undefined;
+      if (arm === 'of another engine') {
+        const settings = { CODEGRAPH_PARSE_TIMEOUT_MS: '12345' };
+        const buildStore = path.join(f.root, 'build-another-engine');
+        jsonFile(f.shared, { store: buildStore, repositories: [{ repo, defaultBranch: 'main', sourceClone: f.source }] });
+        f.success(['base', 'build', '--repo', repo], settings);
+        const generation = fs.readFileSync(path.join(buildStore, repo, 'newest'), 'utf8').trim();
+        foreign = { generation, dir: path.join(buildStore, repo, 'bases', generation) };
+        expect(JSON.parse(fs.readFileSync(path.join(foreign.dir, 'manifest.json'), 'utf8')).engine)
+          .not.toEqual(engineIdentity(f).engine);
+      }
+      const { repoDir, generations, newest, overlay } = prepared(f, foreign ? 1 : 2);
+      const noDatabase = generations.at(-1)!;
+      const other = foreign?.generation ?? generations[0]!;
+      if (foreign) {
+        fs.cpSync(foreign.dir, path.join(repoDir, 'bases', other), { recursive: true });
+      } else if (arm === 'withdrawn in the store') {
+        fs.mkdirSync(path.join(repoDir, 'withdrawn'));
+        fs.writeFileSync(path.join(repoDir, 'withdrawn', other), '');
+      } else {
+        fs.writeFileSync(path.join(repoDir, 'bases', other, 'withdrawn'), '');
+      }
+      removeDatabase(f, repoDir, noDatabase);
+      expect(fs.readdirSync(path.join(repoDir, 'bases')).sort()).toEqual([other, noDatabase].sort());
+      expect(fs.existsSync(path.join(repoDir, 'bases', other, 'codegraph.db'))).toBe(true);
+      const pointer = fs.readFileSync(newest);
+      expect(expectBaseMissing(f, ['init', '--yes'])).toContain(noDatabase);
+      expect(fs.existsSync(overlay)).toBe(false);
+      expect(fs.readFileSync(newest)).toEqual(pointer);
+    }, 60_000);
+
+  test('reports base-missing for an explicit generation with no database and does not fall back', () => {
+    const f = fixture();
+    const { repoDir, generations: [named, usable], newest, overlay } = prepared(f, 2);
+    removeDatabase(f, repoDir, named!);
+    expect(fs.readFileSync(newest, 'utf8')).toBe(`${usable}\n`);
+    expect(fs.existsSync(path.join(repoDir, 'bases', usable!, 'codegraph.db'))).toBe(true);
+    expect(expectBaseMissing(f, ['init', '--yes', '--base', named!])).toContain(named);
+    expect(fs.existsSync(overlay)).toBe(false);
+    expect(fs.readFileSync(newest, 'utf8')).toBe(`${usable}\n`);
   }, 60_000);
 
   test('keeps the previous database when writing its replacement registration fails', () => {

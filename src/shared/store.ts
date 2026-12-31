@@ -883,6 +883,95 @@ export function checkLocalBase(checkout: SharedCheckout, generation: string): vo
   for (const file of ['codegraph.db', 'manifest.json', 'lease']) ownedEntry(path.join(baseDir, file));
 }
 
+/**
+ * The generation that `init` with no `--base` opens (architect ruling 205). It
+ * is the generation that `newest` names. When the store is missing that
+ * generation's files, it is the newest usable generation of the store in index
+ * order, or still the one `newest` names when none is usable, so that the
+ * caller reports `base-missing` for it. This never writes `newest`: only
+ * `codegraph-bases prepare` moves it, under `fetch.lock`.
+ */
+export function initialGeneration(checkout: SharedCheckout): string | null {
+  const pointer = newest(checkout.repoDir);
+  if (!pointer) return null;
+  try {
+    checkLocalBase(checkout, pointer);
+    return pointer;
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+  const ranked = storedGenerations(checkout.repoDir)
+    .filter(generation => usableBase(checkout, generation))
+    .map(generation => ({ generation, publishedAt: indexPublishedAt(checkout.repoDir, generation) }))
+    .sort(compareIndexOrder);
+  return ranked[0]?.generation ?? pointer;
+}
+
+function storedGenerations(repoDir: string): string[] {
+  try {
+    return fs.readdirSync(path.join(repoDir, 'bases')).filter(generationName);
+  } catch (error) {
+    if (missing(error)) return [];
+    throw error;
+  }
+}
+
+/**
+ * The test the store applies to a base it opens: complete, with no withdrawal
+ * mark that the store holds ({@link checkLocalBase}), and a manifest of this
+ * engine ({@link readManifest}) for this repository.
+ */
+function usableBase(checkout: SharedCheckout, generation: string): boolean {
+  try {
+    checkLocalBase(checkout, generation);
+    return readManifest(checkout.repoDir, generation).repo === checkout.repository.repo;
+  } catch (error) {
+    if (missing(error) ||
+        (error instanceof SharedIndexError && (error.state === 'base-withdrawn' || error.state === 'incompatible'))) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** Go's zero `time.Time`, which `prepare` gives a base that has no index entry. */
+const UNLISTED_PUBLISHED_AT = BigInt(Date.parse('0001-01-01T00:00:00Z')) * 1_000_000n;
+const PUBLISHED_AT = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/;
+
+/**
+ * The `publishedAt` of a base's index entry, in nanoseconds since the epoch.
+ * `codegraph-bases prepare` keeps the entry in `selection.json` beside each base
+ * it installs, and it moves `newest` only to a generation that is newer by this
+ * time (spec line 587).
+ */
+function indexPublishedAt(repoDir: string, generation: string): bigint {
+  const filename = path.join(generationDirectory(repoDir, generation), 'selection.json');
+  let text: string;
+  try {
+    ownedEntry(filename);
+    text = fs.readFileSync(filename, 'utf8');
+  } catch (error) {
+    if (missing(error)) return UNLISTED_PUBLISHED_AT;
+    throw error;
+  }
+  let entry: { generation?: unknown; publishedAt?: unknown } | null = null;
+  try { entry = JSON.parse(text); } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+  const match = typeof entry?.publishedAt === 'string' ? PUBLISHED_AT.exec(entry.publishedAt) : null;
+  const seconds = match ? Date.parse(`${match[1]}Z`) : NaN;
+  if (entry?.generation !== generation || !match || !Number.isSafeInteger(seconds)) {
+    throw new SharedIndexError('incompatible', `Invalid index entry for base ${generation}`);
+  }
+  return BigInt(seconds) * 1_000_000n + BigInt((match[2] ?? '').padEnd(9, '0'));
+}
+
+/** Newest first; on a tie, the smaller identifier first, as `prepare` orders them with no regional bucket. */
+function compareIndexOrder(
+  left: { generation: string; publishedAt: bigint }, right: { generation: string; publishedAt: bigint },
+): number {
+  if (left.publishedAt !== right.publishedAt) return left.publishedAt > right.publishedAt ? -1 : 1;
+  return left.generation < right.generation ? -1 : left.generation > right.generation ? 1 : 0;
+}
+
 export function checkBaseForRelease(
   checkout: SharedCheckout, generation: string, supplier?: BaseSupplier | null, refreshMarks = true,
 ): void {
