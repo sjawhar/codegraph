@@ -25,7 +25,7 @@ import { SYNTH_PASSES } from './callback-synthesizer';
 import { createYielder } from './cooperative-yield';
 import { collectBeforeExit } from '../worker-teardown';
 import type { ProjectScans } from './project-scans';
-import { drainSyncWork, enterSyncResolve, openSyncRecord } from '../shared/sync-record';
+import { drainSyncWork, openWorkerSyncWork } from '../shared/sync-record';
 import type { UnresolvedReference } from '../types';
 
 if (!parentPort) {
@@ -34,9 +34,8 @@ if (!parentPort) {
 const port = parentPort;
 // Ruling 191a: this thread only resolves, so it counts all of its work and
 // sends the counts with each result; the pool adds them to the main thread's
-// sync record.
-openSyncRecord();
-enterSyncResolve();
+// sync record. The thread is never inside a shared sync (`inSharedSync()`).
+openWorkerSyncWork();
 
 let db: SqliteDatabase | null = null;
 let queries: QueryBuilder | null = null;
