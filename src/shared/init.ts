@@ -260,7 +260,9 @@ async function publishOverlay(
         deleted: delta.deleted, workArea: staged, verificationInputs: delta.snapshot.inputs,
         reuseSourceScan: true,
         previousOverlayPath: prior?.hasDelta ? overlay : undefined,
-        basePredecessor: prior?.hasDelta === false ? manifest.resolutionInputs : undefined,
+        // With no published delta (a clean overlay, or none yet on a first init) the keyed route
+        // starts from the base that already exists.
+        basePredecessor: prior?.hasDelta ? undefined : manifest.resolutionInputs,
         publicationPageSize: prior?.walPageSize,
         discovery: receipt.discovery,
         onlyAddedInputs: delta.inputDifferences.every(([file]) => added.has(file)),
