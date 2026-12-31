@@ -145,8 +145,9 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
       case 'getProjectAliases':
       case 'getNearestAliases': capture.read('alias-config', '', empty); break;
       case 'isDeclaredPackage': capture.read('declared-package', '', empty); break;
-      // The Python root set a keyed sync staged (ruling 202): no key posted yet.
-      case 'stagedPythonRoots': throw new Error(`ResolutionContext.${method} posts no dependency key (resolution/dependency-reads.ts observe)`);
+      // The Python root set a keyed sync staged (ruling 202): valid while ('python-root-set','') is
+      // untouched, and the selection touches it for every change that can move a root.
+      case 'stagedPythonRoots': capture.read('python-root-set', ''); break;
       default: unkeyed(method);
     }
   }

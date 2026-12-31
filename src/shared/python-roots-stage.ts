@@ -8,12 +8,11 @@
  * path (import-resolver.ts stagedPythonModuleIndex) and the stamp stays. Any
  * other sync builds the whole index, as a fresh index does.
  */
-import * as path from 'node:path';
 import { QueryBuilder } from '../db/queries';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { PYTHON_ROOTS_METADATA_KEY } from '../index';
 import { ReferenceResolver } from '../resolution';
-import { PYTHON_TOOL_CONFIGS, pythonRootsDigest } from '../resolution/import-resolver';
+import { pythonRootsDigest } from '../resolution/import-resolver';
 import type { PythonRoots } from '../resolution/types';
 
 export const PYTHON_ROOTS_ROW = 'shared_python_roots';
@@ -41,18 +40,8 @@ export function basePythonRoots(db: SqliteDatabase, root: string): string {
   return encodePythonRoots(roots);
 }
 
-/**
- * A changed path that is an input of the root set by its name: a build or
- * tool config, a `setup.py` or an `__init__.py`. The selection touches
- * ('python-root-set','') for these and for a folder that gains or loses its
- * first `.py` file; this check holds without the bundles that a config
- * touch there needs.
- */
-export function isPythonRootInput(file: string): boolean {
-  const name = path.posix.basename(file);
-  return PYTHON_TOOL_CONFIGS.has(name) || name === 'pyproject.toml' || name === 'setup.cfg' ||
-    name === 'setup.py' || name === '__init__.py';
-}
+// Defined beside PYTHON_TOOL_CONFIGS, so that the post-extract view selects by the same test.
+export { isPythonRootInput } from '../resolution/import-resolver';
 
 /**
  * The root set a keyed sync stages, or undefined when it must build the
