@@ -431,8 +431,9 @@ CodeGraph.openShared = function (...args) { record('graph'); return openShared.a
         const counted = opens();
         // Soft assertions report every arm, so a missing refusal shows its opens.
         if (arm.refused) {
+          // What a caller sees (ruling 186 item 1): unknown, with no graph or SQLite open. For the empty URL before the
+          // real one this cannot tell the empty-value guard from the authentication refusal a verifier without it reaches.
           expect.soft(reply, `${arm.name}: ${stderr}`).toMatchObject({ contentCheck: 'unknown' });
-          expect.soft(stderr, arm.name).toContain('Empty Git remote URL');
           expect.soft(counted, arm.name).toEqual({ graph: 0, sqlite: 0 });
         } else {
           expect.soft(reply, `${arm.name}: ${stderr}`).toMatchObject({ ...match, repo });

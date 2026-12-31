@@ -20,7 +20,16 @@ vi.mock('../src/db/fts-scorer', () => ({
 
 const repo = 'github.com/example/retirement-routes';
 const shmRepo = 'github.com/example/retirement-routes-shm';
-const gVisorVersion = '#1 SMP Sun Jan 10 15:06:54 PST 2016';
+/**
+ * `uname -a` as the gVisor qualification Job infra-6812-s1l4-walk-7a448473 recorded it in its sandbox
+ * (run gvisor-7a448473-14nnp3zq, terminal.json line 106). The spy reports this kernel, not the verifier's own constant.
+ */
+const recordedGVisorUname = 'Linux infra-6812-s1l4-walk-7a448473-z6bqn-pdrpm 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 GNU/Linux';
+/** `uname -a` prints the kernel name, host, release, version, machine and operating system; only the version has spaces. */
+const gVisorKernel = (() => {
+  const words = recordedGVisorUname.split(' ');
+  return { release: words[2]!, version: words.slice(3, -2).join(' ') };
+})();
 const extFilesystem = 0xef53;
 const tmpfsFilesystem = 0x01021994;
 const cli = path.resolve(process.env.CODEGRAPH_TEST_CONSUMER_CLI || 'dist/bin/codegraph.js');
@@ -196,8 +205,8 @@ const write = event => { if (log) fs.appendFileSync(log, JSON.stringify(event) +
 const resolved = fd => { try { return fs.readlinkSync('/proc/self/fd/' + fd); } catch { return ''; } };
 const watched = name => roots.some(prefix => name.startsWith(prefix + '/')) && !/\\/(\\.git|\\.codegraph)(\\/|$)/.test(name);
 if (process.env.SPY_GVISOR === '1') {
-  os.version = () => ${JSON.stringify(gVisorVersion)};
-  os.release = () => '4.19.0-gvisor';
+  os.version = () => ${JSON.stringify(gVisorKernel.version)};
+  os.release = () => ${JSON.stringify(gVisorKernel.release)};
 }
 const openSync = fs.openSync;
 fs.openSync = (name, flags, ...rest) => {
@@ -798,11 +807,12 @@ sparse.readRetirementContent = (...args) => {
       const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
       try {
         const first = firstPass();
-        const { reply, stderr } = runVerifier({
-          route: 'native-runc', roleMounts: [], finalPass: true, publication: first.publication,
+        const { reply } = runVerifier({
+          route: 'native-runc', roleMounts: [], finalPass: true, census: first.census, publication: first.publication,
         });
         expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: ['.'] });
-        expect(stderr).toMatch(/Invalid retirement verification request/);
+        // Refused as an invalid request, before the checkout is opened, so the reply names no route.
+        expect(reply.route).toBeUndefined();
       } finally { restore(); }
     }, 120_000);
 
@@ -889,25 +899,36 @@ fs.symlinkSync(${JSON.stringify(`${outside}/./sub/../linked.ts`)}, ${JSON.string
   }, 120_000);
 
   describe('route and view gate', () => {
-    it('route gate: the sandbox route on a native ext4 view gives unknown', async ctx => {
+    /** The request's reply and the payloads it opened or read, with the spy's kernel identity as `env` sets it. */
+    function gatedRun(name: string, request: Record<string, unknown>, env: NodeJS.ProcessEnv = {}) {
+      const log = spyLog(name);
+      const { reply } = runVerifier(request, { preload: [spy], log: log.file, env });
+      return { reply, payloads: log.events().filter(event => event.payload || event.read) };
+    }
+
+    it('route gate: the sandbox route on a native ext4 view gives unknown before any payload open', async ctx => {
       requireExt4(ctx);
-      const { reply, stderr } = runVerifier({ route: 'sandbox' });
-      expect(reply).toMatchObject({ contentCheck: 'unknown' });
-      expect(stderr).toMatch(/sandbox.*native.*0xef53/);
+      const refused = gatedRun('gate-sandbox', { route: 'sandbox' });
+      expect(refused.reply).toMatchObject({ contentCheck: 'unknown', mismatched: [], unreadable: ['.'], route: 'sandbox' });
+      expect(refused.payloads).toEqual([]);
+      // Control: the same native view on the microvm route reads the payloads and matches.
+      const read = gatedRun('gate-sandbox-control', { route: 'microvm' });
+      expect(read.reply).toMatchObject({ contentCheck: 'match', route: 'microvm' });
+      expect(read.payloads.length).toBeGreaterThan(0);
     }, 60_000);
 
-    it('route gate: the microvm route under a gVisor kernel gives unknown', async ctx => {
+    it.for([
+      ['microvm', { route: 'microvm' }],
+      ['native-runc', { route: 'native-runc', roleMounts: [] }],
+    ] as const)('route gate: the %s route under the recorded gVisor kernel gives unknown before any payload open', async ([route, request], ctx) => {
       requireExt4(ctx);
-      const { reply, stderr } = runVerifier({ route: 'microvm' }, { preload: [spy], env: { SPY_GVISOR: '1' } });
-      expect(reply).toMatchObject({ contentCheck: 'unknown' });
-      expect(stderr).toMatch(/microvm.*gVisor.*0xef53/);
-    }, 60_000);
-
-    it('route gate: the native-runc route under a gVisor kernel gives unknown', async ctx => {
-      requireExt4(ctx);
-      const { reply, stderr } = runVerifier({ route: 'native-runc', roleMounts: [] }, { preload: [spy], env: { SPY_GVISOR: '1' } });
-      expect(reply).toMatchObject({ contentCheck: 'unknown' });
-      expect(stderr).toMatch(/native-runc.*gVisor.*0xef53/);
+      const refused = gatedRun(`gate-gvisor-${route}`, request, { SPY_GVISOR: '1' });
+      expect(refused.reply).toMatchObject({ contentCheck: 'unknown', mismatched: [], unreadable: ['.'], route });
+      expect(refused.payloads).toEqual([]);
+      // Control: without the recorded gVisor kernel the same request reads the payloads and matches.
+      const read = gatedRun(`gate-gvisor-${route}-control`, request);
+      expect(read.reply).toMatchObject({ contentCheck: 'match', route });
+      expect(read.payloads.length).toBeGreaterThan(0);
     }, 60_000);
 
     it('route gate: a missing or unknown route gives unknown', async ctx => {
@@ -938,10 +959,10 @@ fs.symlinkSync(${JSON.stringify(`${outside}/./sub/../linked.ts`)}, ${JSON.string
       await initShared(shmCheckout!);
       await settle(shmRoot);
       const log = spyLog('tmpfs-native-runc');
-      const { reply, stderr } = runVerifier({ route: 'native-runc', roleMounts: [] },
+      const { reply } = runVerifier({ route: 'native-runc', roleMounts: [] },
         { preload: [spy], log: log.file, checkout: shmRoot });
+      // Its control is the microvm route on the same tmpfs checkout, which reads every byte and gives match.
       expect(reply).toMatchObject({ contentCheck: 'unknown', unreadable: ['.'], route: 'native-runc' });
-      expect(stderr).toMatch(/native-runc.*native.*0x1021994/);
       expect(log.events().filter(event => event.payload || event.read)).toEqual([]);
     }, 120_000);
 
