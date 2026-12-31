@@ -676,8 +676,9 @@ export class ReferenceResolver {
   private dirAliases = new Map<string, AliasMap | null>();
   // Per folder holding a `$_SERVER['DOCUMENT_ROOT']` include: the PHP web root
   // the project's includes agree on, or null (#3298, php-web-root.ts). Read
-  // from the graph, so it lives for one pass: clearCaches drops it.
-  private phpWebRoots: Map<string, string | null> | null = null;
+  // from the graph, so it lives for one pass: clearCaches drops it. `observed`:
+  // filled through the observed context, which saved its reads (ruling 190).
+  private phpWebRoots: { roots: Map<string, string | null>; observed: boolean } | null = null;
   // The Cargo workspace's crates and the include directories a compile
   // database names (null: the project has none). Same lazy convention: read
   // once, whatever the size of the workspace or the database, and dropped by
@@ -4425,15 +4426,28 @@ export class ReferenceResolver {
 
   /** Every folder holding a `$_SERVER['DOCUMENT_ROOT']` include → the web root inferred for it, read once a pass. */
   private inferredPhpWebRoots(): Map<string, string | null> {
-    if (this.phpWebRoots === null) {
+    const context = this.context;
+    const held = this.phpWebRoots;
+    // Every reader posts the reads of the fill it takes. A fill made outside
+    // the observed context saved none, so an observed reader reads again.
+    if (held && (held.observed || !context.captureDependencyMemo)) {
+      context.replayDependencyMemo?.(held, 'phpWebRoots');
+      return held.roots;
+    }
+    const read = (): Map<string, string | null> => {
       const prefix = `${PHP_DOCUMENT_ROOT}/`;
       const includes = this.queries.getPhpDocumentRootIncludes(prefix)
         .map((row) => ({ filePath: row.filePath, written: row.name.slice(prefix.length) }));
-      this.phpWebRoots = includes.length === 0
+      // The query reads PHP's import nodes: a changed one touches this key.
+      context.observeDependency?.('language-kind', JSON.stringify(['php', 'import']), includes.length === 0);
+      return includes.length === 0
         ? new Map()
-        : unownedInputReads(this.input, () => inferPhpWebRoots(includes, relPath => this.context.fileExists(relPath)));
-    }
-    return this.phpWebRoots;
+        : unownedInputReads(this.input, () => inferPhpWebRoots(includes, relPath => context.fileExists(relPath)));
+    };
+    const memo = { roots: new Map<string, string | null>(), observed: context.captureDependencyMemo !== undefined };
+    memo.roots = context.captureDependencyMemo ? context.captureDependencyMemo(memo, 'phpWebRoots', read) : read();
+    this.phpWebRoots = memo;
+    return memo.roots;
   }
 
   /**
