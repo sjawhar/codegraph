@@ -3,7 +3,7 @@
  * every word of its query (#2620):
  *
  *   SELECT … FROM nodes WHERE name LIKE '%word%' [AND name NOT LIKE 'word%']
- *     AND kind IN (…) ORDER BY length(name) LIMIT n
+ *     AND kind IN (…) ORDER BY length(name), kind, file_path, start_line, id LIMIT n
  *
  * A leading `%` can't use an index, so SQLite reads every node of those kinds
  * for each call: about 80 ms on a 560k-node index, four calls a word, and a
@@ -12,11 +12,9 @@
  *
  * It returns exactly what SQLite would. LIKE folds case for ASCII letters only,
  * `_` matches any one character, and `length()` counts characters, not UTF-16
- * units, so all three are done that way here. SQLite leaves rows of equal
- * length in the order its plan read them: through `idx_nodes_kind` (kind,
- * file_path, start_line, id) on a large index, by rowid when it scans a small
- * one. The index keeps both orders, and the caller says which plan SQLite
- * chose. A pattern with a `%` is left to SQLite.
+ * units, so all three are done that way here. Rows of equal length are in
+ * `idx_nodes_kind` order (kind, file_path, start_line, id), which is the
+ * index's entry order. A pattern with a `%` is left to SQLite.
  */
 
 /**
@@ -170,15 +168,9 @@ function patternMatcher(needle: string): { next(hay: string, from: number): numb
 }
 
 /**
- * The order SQLite's plan reads candidate rows in, which its ORDER BY keeps
- * for rows of equal length: the kind index's, or the table's by rowid.
- */
-export type ScanOrder = 'index' | 'rowid';
-
-/**
  * The rowids SQLite's substring lookup returns, in its order, or null when the
  * index can't answer exactly (a `%` in the pattern, an empty pattern, or a
- * kind it doesn't hold). `order` is the order the plan reads rows in.
+ * kind it doesn't hold).
  */
 export function searchNameSubstring(
   index: NameSubstringIndex,
@@ -186,7 +178,6 @@ export function searchNameSubstring(
   kinds: readonly string[],
   excludePrefix: boolean,
   limit: number,
-  order: ScanOrder,
 ): number[] | null {
   const needle = asciiLower(substring);
   if (needle.length === 0 || needle.includes('%') || needle.includes(SEPARATOR)) return null;
@@ -210,12 +201,9 @@ export function searchNameSubstring(
     }
     at = matcher.next(hay, starts[name + 1]!);
   }
-  // Entry numbers follow the kind index, rowids the table: either breaks
-  // length ties the way SQLite's plan does.
-  const rowid = index.entryRowid;
-  hits.sort(order === 'index'
-    ? (a, b) => (entryLength[a]! - entryLength[b]!) || (a - b)
-    : (a, b) => (entryLength[a]! - entryLength[b]!) || (rowid[a]! - rowid[b]!));
+  // Entry numbers follow the kind index, which breaks length ties as the
+  // lookup's ORDER BY does.
+  hits.sort((a, b) => (entryLength[a]! - entryLength[b]!) || (a - b));
   // A negative LIMIT is no limit in SQLite.
   if (limit >= 0 && hits.length > limit) hits.length = limit;
   return hits.map((entry) => index.entryRowid[entry]!);
