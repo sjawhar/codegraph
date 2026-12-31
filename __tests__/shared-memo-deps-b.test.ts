@@ -6,9 +6,7 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // file, the pull request that turns it green, and the failure it shows until then.
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
 // deletes its entry.
-const PARENT_UNCHANGED = /^the published graph differs from the parent index: expected [\s\S]* to not deeply equal /;
 const EXPECTED_RED: ExpectedRedTable = {
-  'a later reader of ReferenceResolver.razorUsingsCache sees the change through the keyed patch': { pr: 'c2', reason: PARENT_UNCHANGED },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);

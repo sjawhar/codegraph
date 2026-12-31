@@ -4975,23 +4975,32 @@ export class ReferenceResolver {
    * to the project root (Razor `_Imports` cascade). Cached per file.
    */
   private getRazorUsings(filePath: string): string[] {
+    // Another reference in the same file hits this entry: it posts the files
+    // the fill read (ruling 190), as the fill's own reference did.
     const cached = this.razorUsingsCache.get(filePath);
-    if (cached) return cached;
-    const usings = new Set<string>();
-    const addFrom = (src: string | null): void => {
-      if (!src) return;
-      for (const m of src.matchAll(/^\s*@using\s+(?:static\s+)?([A-Za-z_][\w.]*)/gm)) usings.add(m[1]!);
-    };
-    addFrom(this.context.readFile(filePath));
-    let dir = filePath.includes('/') ? filePath.slice(0, filePath.lastIndexOf('/')) : '';
-    // Walk up to the project root, reading each level's _Imports.razor.
-    for (;;) {
-      addFrom(this.context.readFile(dir ? `${dir}/_Imports.razor` : '_Imports.razor'));
-      if (!dir) break;
-      const slash = dir.lastIndexOf('/');
-      dir = slash >= 0 ? dir.slice(0, slash) : '';
+    if (cached) {
+      this.context.replayDependencyMemo?.(this.razorUsingsCache, filePath);
+      return cached;
     }
-    const arr = [...usings];
+    const read = (): string[] => {
+      const usings = new Set<string>();
+      const addFrom = (src: string | null): void => {
+        if (!src) return;
+        for (const m of src.matchAll(/^\s*@using\s+(?:static\s+)?([A-Za-z_][\w.]*)/gm)) usings.add(m[1]!);
+      };
+      addFrom(this.context.readFile(filePath));
+      let dir = filePath.includes('/') ? filePath.slice(0, filePath.lastIndexOf('/')) : '';
+      // Walk up to the project root, reading each level's _Imports.razor.
+      for (;;) {
+        addFrom(this.context.readFile(dir ? `${dir}/_Imports.razor` : '_Imports.razor'));
+        if (!dir) break;
+        const slash = dir.lastIndexOf('/');
+        dir = slash >= 0 ? dir.slice(0, slash) : '';
+      }
+      return [...usings];
+    };
+    const arr = this.context.captureDependencyMemo
+      ? this.context.captureDependencyMemo(this.razorUsingsCache, filePath, read) : read();
     this.razorUsingsCache.set(filePath, arr);
     return arr;
   }
