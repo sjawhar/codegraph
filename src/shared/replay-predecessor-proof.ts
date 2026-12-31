@@ -120,11 +120,3 @@ export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) 
   requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
   return graph;
 }
-
-/**
- * A predecessor without the bundle reference order keeps post-extract nodes in
- * place only when its coverage row closes the raw nodes they came from.
- */
-export function requirePostExtractGraph(graph: { raw_node_closure?: unknown }): void {
-  requirePatch(graph.raw_node_closure === 1, 'unproved-predecessor-post-extract-graph');
-}

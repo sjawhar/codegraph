@@ -152,7 +152,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     attachPriorOverlay(db, predecessor);
     // Every publication route seals these receipts, so a predecessor without them is damaged or older.
     const previousPaths = requireProvenPriorReceipts(db, 'prior_overlay', { inPlace: !fromBase, sourcePaths: scan.paths });
-    const graph = readProvenPriorCoverage(db, 'prior_overlay');
+    readProvenPriorCoverage(db, 'prior_overlay');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
