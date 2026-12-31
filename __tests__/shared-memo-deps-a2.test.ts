@@ -1,5 +1,5 @@
 import { describe, test } from 'vitest';
-import { expectKeyedTargetParity, type MemoCase, runMemoCase } from './shared-memo-fixture';
+import { expectKeyedTargetParity, expectSecondReaderPostings, type MemoCase, runMemoCase } from './shared-memo-fixture';
 
 // Ruling 190, group a2 (src/resolution/name-matcher.ts from line 19751): every
 // reader of a memoized name-matcher answer posts the reads that answer came
@@ -32,7 +32,9 @@ import { expectKeyedTargetParity, type MemoCase, runMemoCase } from './shared-me
 
   describe.runIf(process.platform === 'linux')('memoized name-matcher reads (a2 lead)', () => {
     test('C++: a deleted overload made callable reaches the later caller', async () => {
-      expectKeyedTargetParity(await runMemoCase(cppDeleted, cppPasses));
+      const run = await runMemoCase(cppDeleted, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, cppDeleted);
     }, 120_000);
   });
 }
@@ -262,92 +264,143 @@ import { expectKeyedTargetParity, type MemoCase, runMemoCase } from './shared-me
   describe.runIf(process.platform === 'linux')('memoized name-matcher reads (a2 cpp)', () => {
     // CPP_DATA_MEMBERS (cppDataMemberIn): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_DATA_MEMBERS: a fixture data member's new type reaches the later fixture body", async () => {
-      expectKeyedTargetParity(await runMemoCase(dataMembersTestF, cppPasses));
+      const run = await runMemoCase(dataMembersTestF, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, dataMembersTestF);
     }, 180_000);
 
     // CPP_DATA_MEMBERS (cppDataMemberIn): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_DATA_MEMBERS: a data member's new type reaches the later member access", async () => {
-      expectKeyedTargetParity(await runMemoCase(dataMembersChain, cppPasses));
+      const run = await runMemoCase(dataMembersChain, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, dataMembersChain);
     }, 180_000);
 
     // CPP_CALLERS_MEMBERS (cppCallersMember): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_CALLERS_MEMBERS: a fixture data member's new type reaches the later call in the same body", async () => {
-      expectKeyedTargetParity(await runMemoCase(callersMembers, cppPasses));
+      const run = await runMemoCase(callersMembers, cppPasses);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): CPP_CALLERS_MEMBERS's key holds the caller (name-matcher.ts cppCallersMember); the fill reads fx.hpp, the fixture class's declaration.
+      expectSecondReaderPostings(run, callersMembers, [], { memoHit: 'same-file-producer' });
     }, 180_000);
 
     // CPP_LOOP_ELEMENTS (cppAutoLoopElement): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_LOOP_ELEMENTS: a range's new element type reaches the later call on the loop variable", async () => {
-      expectKeyedTargetParity(await runMemoCase(loopElements, cppPasses));
+      const run = await runMemoCase(loopElements, cppPasses);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): CPP_LOOP_ELEMENTS's key holds the caller and the reader's file (cppAutoLoopElement); the fill reads fx.hpp, where the range's type is declared.
+      expectSecondReaderPostings(run, loopElements, [], { memoHit: 'same-file-producer' });
     }, 180_000);
 
     // CPP_AUTO_LOCALS (cppAutoLocalType): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_AUTO_LOCALS: an auto local's new type reaches the later call on it", async () => {
-      expectKeyedTargetParity(await runMemoCase(autoLocals, cppPasses));
+      const run = await runMemoCase(autoLocals, cppPasses);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): CPP_AUTO_LOCALS's key holds the caller and the reader's file (cppAutoLocalType); the fill reads fx.hpp, where the initializer's type is declared.
+      expectSecondReaderPostings(run, autoLocals, [], { memoHit: 'same-file-producer' });
     }, 180_000);
 
     // CPP_RETURN_TYPES (cppWrittenReturnType): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_RETURN_TYPES: begin()'s new return type reaches the later range-for", async () => {
-      expectKeyedTargetParity(await runMemoCase(returnTypes, cppPasses));
+      const run = await runMemoCase(returnTypes, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, returnTypes);
     }, 180_000);
 
     // CPP_SPECIALIZATION_ARGUMENTS (cppSpecializationArguments): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_SPECIALIZATION_ARGUMENTS: a specialization made for the call's argument reaches the later caller", async () => {
-      expectKeyedTargetParity(await runMemoCase(specializationArguments, cppPasses));
+      const run = await runMemoCase(specializationArguments, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, specializationArguments);
     }, 180_000);
 
     // CPP_SPECIALIZATION_OWNER_ARGUMENTS (cppSpecializationOwnerArguments): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_SPECIALIZATION_OWNER_ARGUMENTS: a member defined for the call's specialization reaches the later caller", async () => {
-      expectKeyedTargetParity(await runMemoCase(specializationOwnerArguments, cppPasses));
+      const run = await runMemoCase(specializationOwnerArguments, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, specializationOwnerArguments);
     }, 180_000);
 
     // CPP_OVERLOAD_PARAMETERS (cppOverloadParameters): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_OVERLOAD_PARAMETERS: moved parameter defaults reach the later caller", async () => {
-      expectKeyedTargetParity(await runMemoCase(overloadParameters, cppPasses));
+      const run = await runMemoCase(overloadParameters, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, overloadParameters);
     }, 180_000);
 
     // CPP_BASE_SPECS (cppBaseSpecifiers): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_BASE_SPECS: a dropped unlinked base reaches the later caller", async () => {
-      expectKeyedTargetParity(await runMemoCase(baseSpecs, cppPasses));
+      const run = await runMemoCase(baseSpecs, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, baseSpecs);
     }, 180_000);
 
     // CPP_MEMBER_MACRO_ARGS (cppMemberMacroArguments): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_MEMBER_MACRO_ARGS: a member macro that no longer declares the name reaches the later caller", async () => {
-      expectKeyedTargetParity(await runMemoCase(memberMacroArguments, cppPasses));
+      const run = await runMemoCase(memberMacroArguments, cppPasses);
+      expectKeyedTargetParity(run);
+      // The filler (b_first.cpp) posts ('scope','project') outside any memo hit (the base's memo record
+      // shows no hit without stored reads), from one of the catch-all sites outside c1's files; the
+      // control Job runs this test with them removed.
+      expectSecondReaderPostings(run, memberMacroArguments, [], { resolverScopeProject: 'c2' });
     }, 180_000);
 
     // CPP_MACRO_TYPE_NAMES (cppMacroTypeNames): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_MACRO_TYPE_NAMES: a macro that no longer declares the qualifier reaches the later file", async () => {
-      expectKeyedTargetParity(await runMemoCase(macroTypeNames, cppPasses));
+      const run = await runMemoCase(macroTypeNames, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, macroTypeNames);
     }, 180_000);
 
     // CPP_FILE_TYPE_NAMES (cppNamesBroughtIn): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_FILE_TYPE_NAMES: a macro that no longer declares the qualifier reaches the later call in the same file", async () => {
-      expectKeyedTargetParity(await runMemoCase(fileTypeNames, cppPasses));
+      const run = await runMemoCase(fileTypeNames, cppPasses);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): CPP_FILE_TYPE_NAMES's key holds the reader's file (cppNamesBroughtIn); the fill reads m.hpp through cppMacroTypeNames.
+      expectSecondReaderPostings(run, fileTypeNames, [], { memoHit: 'same-file-producer' });
     }, 180_000);
 
     // CPP_SCOPE_NAMES (cppProjectScopeNames): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_SCOPE_NAMES: a namespace macro that no longer opens the qualifier reaches the later caller", async () => {
-      expectKeyedTargetParity(await runMemoCase(scopeNames, cppPasses));
+      // Green only with group c's cpp-namespaces.ts memos (CPP_NS_MACROS, CPP_NS_ALIASES) routed too.
+      const run = await runMemoCase(scopeNames, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, scopeNames);
     }, 180_000);
 
     // CPP_LIBRARY_TYPES (isCppLibraryType): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_LIBRARY_TYPES: a removed name macro makes the lowercase type a library one for the later caller", async () => {
-      expectKeyedTargetParity(await runMemoCase(libraryTypes, cppPasses));
+      const run = await runMemoCase(libraryTypes, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, libraryTypes);
     }, 180_000);
 
     // CPP_ONLY_NAMESAKES (cppFindsOnlyNamesakes): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_ONLY_NAMESAKES: a removed name macro leaves only namesakes for the later caller", async () => {
-      expectKeyedTargetParity(await runMemoCase(onlyNamesakes, cppPasses));
+      // Green only with group c's cpp-namespaces.ts memos (CPP_NS_MACROS, CPP_NS_ALIASES) routed too.
+      const run = await runMemoCase(onlyNamesakes, cppPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, onlyNamesakes);
     }, 180_000);
 
     // CPP_MEMBER_OWNERS (cppMemberOwner): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_MEMBER_OWNERS: a new class of the caller reaches the later call in the same body", async () => {
-      expectKeyedTargetParity(await runMemoCase(memberOwners, cppPasses));
+      const run = await runMemoCase(memberOwners, cppPasses);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): CPP_MEMBER_OWNERS's key holds the caller (cppMemberOwner); the fill reads h.hpp through
+      // cppClassDecls, which posts ('qualified', 'Holder'). The filler posts ('scope','project') outside any memo hit, from
+      // the default branch of dependency-reads.ts (c2's file); the control Job runs this test with it removed.
+      expectSecondReaderPostings(run, memberOwners, [['qualified', 'Holder']], { memoHit: 'same-file-producer', resolverScopeProject: 'c2' });
     }, 180_000);
 
     // CPP_ENCLOSING_CLASSES (cppEnclosingClasses): the later reader only hits the memo the earlier one filled.
     test("C++ CPP_ENCLOSING_CLASSES: a new declaration of the caller's class reaches the later call in the same body", async () => {
-      expectKeyedTargetParity(await runMemoCase(enclosingClasses, cppPasses));
+      const run = await runMemoCase(enclosingClasses, cppPasses);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): CPP_ENCLOSING_CLASSES's key holds the caller and its class (cppEnclosingClasses); the fill
+      // reads h2.hpp through cppClassDecls, which posts ('qualified', 'Holder'). The filler posts ('scope','project') outside
+      // any memo hit, from the default branch of dependency-reads.ts (c2's file); the control Job runs this test with it removed.
+      expectSecondReaderPostings(run, enclosingClasses, [['qualified', 'Holder']], { memoHit: 'same-file-producer', resolverScopeProject: 'c2' });
     }, 180_000);
   });
 }
@@ -509,35 +562,55 @@ import { expectKeyedTargetParity, type MemoCase, runMemoCase } from './shared-me
 
   describe.runIf(process.platform === 'linux')('memoized name-matcher reads (a2, jsa)', () => {
     test('JS_SCOPE_READS elsewhere: a second call on one binding reaches the changed return type', async () => {
-      expectKeyedTargetParity(await runMemoCase(tsElsewhere));
+      const run = await runMemoCase(tsElsewhere);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, tsElsewhere);
     }, 120_000);
 
     test('TS_RETURNED_TYPES: a second file reaches the changed return type', async () => {
-      expectKeyedTargetParity(await runMemoCase(tsReturned));
+      const run = await runMemoCase(tsReturned);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, tsReturned);
     }, 120_000);
 
     test('JS_GUARDED_NAMES: a second guard in one file reaches the new type predicate', async () => {
-      expectKeyedTargetParity(await runMemoCase(tsGuardedSameFile));
+      const run = await runMemoCase(tsGuardedSameFile);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): JS_GUARDED_NAMES's key holds the reader's file (jsGuardedNames); the fill reads the
+      // guard hasModel, which base.ts declares with the type predicate, through ('name', 'hasModel').
+      expectSecondReaderPostings(run, tsGuardedSameFile, [['name', 'hasModel']], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     test('TS_TYPE_GUARD_NAMES: a guard in a second file reaches the new type predicate', async () => {
-      expectKeyedTargetParity(await runMemoCase(tsGuardNames));
+      const run = await runMemoCase(tsGuardNames);
+      expectKeyedTargetParity(run);
+      // The guard's input key: guards.ts's change reaches its readers through name|isActive.
+      expectSecondReaderPostings(run, tsGuardNames, [['name', 'isActive']]);
     }, 120_000);
 
     test('JS_SCOPE_READS narrowed: a second call after one guard reaches the new subtype', async () => {
+      // No posting check here: the edges that differ include the interface-impl edges the change synthesizes in editor.ts,
+      // which no reference makes. shared-memo-deps-c1-a2.test.ts has a case whose new subtype overrides nothing, with the check.
       expectKeyedTargetParity(await runMemoCase(tsNarrowed));
     }, 120_000);
 
     test('JS_SCOPE_READS callees: a second callback parameter reaches the re-exported callee', async () => {
-      expectKeyedTargetParity(await runMemoCase(tsCallees));
+      const run = await runMemoCase(tsCallees);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): JS_SCOPE_READS callees is kept per reader's file; the fill reads barrel.ts, the callee's re-export.
+      expectSecondReaderPostings(run, tsCallees, [], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     test('INFER_SCAN_STATES (Pascal): a second call reaches the changed pointer type', async () => {
+      // No posting check here: the second call, on a later line, extends the scan and captures its key again, so the key
+      // is filled twice. shared-memo-deps-c1-a2.test.ts has the case with both calls on one line and the posting check.
       expectKeyedTargetParity(await runMemoCase(pascalPointer));
     }, 120_000);
 
     test('INFER_SCAN_STATES (Python): a second call reaches the changed __enter__', async () => {
-      expectKeyedTargetParity(await runMemoCase(pythonWith));
+      const run = await runMemoCase(pythonWith);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, pythonWith);
     }, 120_000);
 
     test('control: TS_IMPORTED_TYPE_FILES replays the barrel read to the second call', async () => {
@@ -770,57 +843,80 @@ import { expectKeyedTargetParity, type MemoCase, runMemoCase } from './shared-me
   describe.runIf(process.platform === 'linux')('memoized name-matcher reads (a2, part jsb)', () => {
     // JS_CONSTRUCTOR_METHODS (isConstructorFunctionMethod).
     test('JS: a constructor function made a class lets the later caller take its one method', async () => {
-      expectKeyedTargetParity(await runMemoCase(jsConstructorMethod));
+      const run = await runMemoCase(jsConstructorMethod);
+      expectKeyedTargetParity(run);
+      // lib.js's change reaches its readers through qualified|Ctor (JS_CONSTRUCTOR_METHODS's read).
+      expectSecondReaderPostings(run, jsConstructorMethod, [['qualified', 'Ctor']]);
     }, 120_000);
 
     // REACT_LIFECYCLE_MEMO (isReactLifecycleMethod).
     test('TS: a class head that stops reading as a React component reaches the later render caller', async () => {
-      expectKeyedTargetParity(await runMemoCase(reactLifecycle));
+      const run = await runMemoCase(reactLifecycle);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, reactLifecycle);
     }, 120_000);
 
     // TS_FIELD_DECL_MEMO (tsFieldDeclaration).
     test("TS: a namesake class's retyped field reaches the later this-field caller", async () => {
-      expectKeyedTargetParity(await runMemoCase(tsFieldDecl));
+      const run = await runMemoCase(tsFieldDecl);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, tsFieldDecl);
     }, 120_000);
 
     // TS_CLASS_LINES (tsClassDecl).
     test("TS: a namesake class's retyped second field reaches the later caller through its cached lines", async () => {
-      expectKeyedTargetParity(await runMemoCase(tsClassLines));
+      const run = await runMemoCase(tsClassLines);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, tsClassLines);
     }, 120_000);
 
     // TS_CREATE_INSTANCE_DECLARED (tsInjectsInstance).
     test('TS: a createInstance that stops returning an InstanceType reaches the later injected-field caller', async () => {
-      expectKeyedTargetParity(await runMemoCase(tsCreateInstance));
+      const run = await runMemoCase(tsCreateInstance);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, tsCreateInstance);
     }, 120_000);
 
     // TS_PASS_THROUGH_WRAPPERS (tsWrapperReturnsArgument).
     test('TS: a wrapper that stops passing its argument through reaches the later wrapped-field caller', async () => {
-      expectKeyedTargetParity(await runMemoCase(tsWrapper));
+      const run = await runMemoCase(tsWrapper);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, tsWrapper);
     }, 120_000);
 
     // TS_NAMED_CLASSES (tsNamedClass).
     test("TS: a barrel that re-exports another base reaches the later subclass's field call", async () => {
-      expectKeyedTargetParity(await runMemoCase(tsNamedClass));
+      const run = await runMemoCase(tsNamedClass);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, tsNamedClass);
     }, 120_000);
 
     // TS_NAMED_TYPES (tsNamedType).
     test("TS: a barrel that re-exports another base reaches the later caller of the supertype's method", async () => {
-      expectKeyedTargetParity(await runMemoCase(tsNamedType));
+      const run = await runMemoCase(tsNamedType);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, tsNamedType);
     }, 120_000);
 
     // TS_ALIASED_TYPES (tsAliasedType).
     test("TS: a barrel that re-exports another alias target reaches the later alias-typed caller", async () => {
-      expectKeyedTargetParity(await runMemoCase(tsAliasedType));
+      const run = await runMemoCase(tsAliasedType);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, tsAliasedType);
     }, 120_000);
 
     // TS_AMBIENT_MODULE_FILES (tsOutsideTypeDeclaration).
     test('TS: a Flow libdef that comes to declare the package reaches the later caller of its type', async () => {
-      expectKeyedTargetParity(await runMemoCase(tsAmbientModule));
+      const run = await runMemoCase(tsAmbientModule);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, tsAmbientModule);
     }, 120_000);
 
     // JS_FILE_NAMES_TYPE (jsFileNamesType).
     test('TS: a file that comes to name the property type reaches the later caller through it', async () => {
-      expectKeyedTargetParity(await runMemoCase(jsFileNamesType));
+      const run = await runMemoCase(jsFileNamesType);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, jsFileNamesType);
     }, 120_000);
   });
 }
@@ -911,34 +1007,50 @@ import { expectKeyedTargetParity, type MemoCase, runMemoCase } from './shared-me
   describe.runIf(process.platform === 'linux')('memoized Go name-matcher reads (a2 go)', () => {
     // GO_BUILD_CONSTRAINTS (goFileConstraint), read by preferGoBuildTwin for each twin's file.
     test('Go: a build constraint that now matches Linux reaches the later embedding', async () => {
-      expectKeyedTargetParity(await runMemoCase(buildConstraint));
+      const run = await runMemoCase(buildConstraint);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, buildConstraint);
     }, 120_000);
 
     // GO_BUILD_TWINS (preferGoBuildTwin), with GO_PACKAGE_CLAUSES for the twin's clause.
     test('Go: a twin that joins the package reaches the later embedding', async () => {
-      expectKeyedTargetParity(await runMemoCase(buildTwins));
+      const run = await runMemoCase(buildTwins);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, buildTwins);
     }, 120_000);
 
     // GO_PACKAGE_CLAUSES (goPackageClause), read by isGoNameVisible for the candidate's file.
     test('Go: a type whose file joins the package reaches the later embedding', async () => {
-      expectKeyedTargetParity(await runMemoCase(packageClause));
+      const run = await runMemoCase(packageClause);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, packageClause);
     }, 120_000);
 
     // GO_DOT_IMPORTS (goDotImports), read by goDotImportedSupertype through goBareTypeDir.
     test('Go: a module rename reaches the later dot-imported embedding', async () => {
-      expectKeyedTargetParity(await runMemoCase(dotImportEmbeds));
+      const run = await runMemoCase(dotImportEmbeds);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): GO_DOT_IMPORTS's key holds the reader's file (goDotImports); the fill reads go.mod
+      // through getGoPackageDir, which posts ('go-module-layout', '').
+      expectSecondReaderPostings(run, dotImportEmbeds, [['go-module-layout', '']], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     // GO_DOT_IMPORTS (goDotImports), read by goTypePositionTarget through goBareTypeDir.
     test('Go: a module rename reaches the later dot-imported composite literal', async () => {
-      expectKeyedTargetParity(await runMemoCase(dotImportLiterals));
+      const run = await runMemoCase(dotImportLiterals);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): GO_DOT_IMPORTS's key holds the reader's file (goDotImports); the fill reads go.mod
+      // through getGoPackageDir, which posts ('go-module-layout', '').
+      expectSecondReaderPostings(run, dotImportLiterals, [['go-module-layout', '']], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     // GO_UNREAD_FILES (goUnreadPackageFiles) and GO_PACKAGE_FILES (filled at name-matcher.ts:32611),
     // both keyed by the stable view: the later call hits the package's unread list, whose fill
     // read getAllFiles (`source-order|`) for the first call only.
     test('Go: an unread file removed from the package reaches the later call', async () => {
-      expectKeyedTargetParity(await runMemoCase(unreadRemoved));
+      const run = await runMemoCase(unreadRemoved);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, unreadRemoved);
     }, 300_000);
   });
 }
@@ -1020,19 +1132,31 @@ import { expectKeyedTargetParity, type MemoCase, runMemoCase } from './shared-me
 
   describe.runIf(process.platform === 'linux')('memoized python type answers (a2 py)', () => {
     test('Python: a factory change reaches a later builtin-named call on the same memoized local', async () => {
-      expectKeyedTargetParity(await runMemoCase(pyLocalGet));
+      const run = await runMemoCase(pyLocalGet);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): PY_LOCAL_CLASS_MEMO's key holds the def around the reader (pythonLocalClass); the fill reads factory.py.
+      expectSecondReaderPostings(run, pyLocalGet, [], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     test('Python: a factory change reaches a later local through the memoized factory type', async () => {
-      expectKeyedTargetParity(await runMemoCase(pyFactoryGet));
+      const run = await runMemoCase(pyFactoryGet);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): PY_FACTORY_MEMO's key holds the reader's file (pythonFactoryType); the fill reads factory.py.
+      expectSecondReaderPostings(run, pyFactoryGet, [], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     test('Python: a factory change reaches a later chained call through the memoized factory type', async () => {
-      expectKeyedTargetParity(await runMemoCase(pyFactoryChain));
+      const run = await runMemoCase(pyFactoryChain);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): PY_FACTORY_MEMO's key holds the reader's file (pythonFactoryType); the fill reads factory.py.
+      expectSecondReaderPostings(run, pyFactoryChain, [], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     test('Python: a changed base list reaches a later call through the memoized class bases', async () => {
-      expectKeyedTargetParity(await runMemoCase(pyBasesGet));
+      const run = await runMemoCase(pyBasesGet);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): PY_BASES_MEMO's key holds the class (pythonClassBases), and both readers are in one file (shared-memo-deps-c1-a2.test.ts has two files); the fill reads mid.py.
+      expectSecondReaderPostings(run, pyBasesGet, [], { memoHit: 'same-file-producer' });
     }, 120_000);
   });
 }
@@ -1193,57 +1317,85 @@ import { expectKeyedTargetParity, type MemoCase, runMemoCase } from './shared-me
   describe.runIf(process.platform === 'linux')('memoized name-matcher reads (a2, misc)', () => {
     // JAVA_FILE_ANCESTORS (javaFileAncestors): ancestors of a file's classes, memoized per file.
     test('Java: an added supertype makes another package\'s nested type nameable for the later call', async () => {
-      expectKeyedTargetParity(await runMemoCase(javaFileAncestors, javaPasses));
+      // Green only with group a1's JAVA_ANCESTORS (javaAncestorNames) routed too.
+      const run = await runMemoCase(javaFileAncestors, javaPasses);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): JAVA_FILE_ANCESTORS's key holds the reader's file (javaFileAncestors); the fill finds
+      // the added pkga/Mid.java through ('name', 'Mid').
+      expectSecondReaderPostings(run, javaFileAncestors, [['name', 'Mid']], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     // MEMBER_WALKS (memberTypeThroughHierarchy): bound of an inherited field's type parameter.
     test('Java: a changed bound of an inherited field reaches the later call in the class', async () => {
-      expectKeyedTargetParity(await runMemoCase(memberWalkBound, javaPasses));
+      const run = await runMemoCase(memberWalkBound, javaPasses);
+      expectKeyedTargetParity(run);
+      // Same-file producers (H1b): MEMBER_WALKS's key holds the class around the reader (memberTypeThroughHierarchy); the fill reads lib/Base.java.
+      expectSecondReaderPostings(run, memberWalkBound, [], { memoHit: 'same-file-producer' });
     }, 120_000);
 
     // INHERITED_METHODS (inheritedClassMethod): a supertype's supertype changed.
     test('C#: a class-name call reaches the method of a changed grandparent for the later caller', async () => {
-      expectKeyedTargetParity(await runMemoCase(inheritedMethods, csharpPasses));
+      const run = await runMemoCase(inheritedMethods, csharpPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, inheritedMethods);
     }, 120_000);
 
     // DECLARED_SUPERS (declaredSupertypes): Child's own head changed.
     test('C#: a changed supertype list reaches the later class-name call of another method', async () => {
-      expectKeyedTargetParity(await runMemoCase(declaredSupers, csharpPasses));
+      const run = await runMemoCase(declaredSupers, csharpPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, declaredSupers);
     }, 120_000);
 
     // SOLIDITY_SUPERS (soliditySupertypesOf): Mid's `is` list changed.
     test('Solidity: a changed inherited contract reaches the later bare call', async () => {
-      expectKeyedTargetParity(await runMemoCase(soliditySupersEdited, noPasses));
+      const run = await runMemoCase(soliditySupersEdited, noPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, soliditySupersEdited);
     }, 120_000);
 
     // SOLIDITY_SUPERS (soliditySupertypesOf): Mid added.
     test('Solidity: an added inherited contract reaches the later bare call', async () => {
-      expectKeyedTargetParity(await runMemoCase(soliditySupersAdded, noPasses));
+      const run = await runMemoCase(soliditySupersAdded, noPasses);
+      expectKeyedTargetParity(run);
+      // The added mid.sol reaches its readers through name|Mid (the memo stored the empty read).
+      expectSecondReaderPostings(run, soliditySupersAdded, [['name', 'Mid']]);
     }, 120_000);
 
     // CSHARP_FILE_BASENAMES (csharpFileBasenames): getAllFiles, memoized per context.
     test('C#: an added file named after the receiver type reaches the later extension call', async () => {
-      expectKeyedTargetParity(await runMemoCase(csharpFileBasenames, csharpPasses));
+      const run = await runMemoCase(csharpFileBasenames, csharpPasses);
+      expectKeyedTargetParity(run);
+      // The added lib/Mailer.cs reaches its readers through the file list (source-order|, getAllFiles).
+      expectSecondReaderPostings(run, csharpFileBasenames, [['source-order', '']]);
     }, 120_000);
 
     // CSHARP_EXTENSION_METHODS (isCsharpExtensionMethod).
     test('C#: a method made an extension method reaches the later call', async () => {
-      expectKeyedTargetParity(await runMemoCase(csharpExtensionMethods, csharpPasses));
+      const run = await runMemoCase(csharpExtensionMethods, csharpPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, csharpExtensionMethods);
     }, 120_000);
 
     // CSHARP_PARAMETERS (csharpParameters).
     test('C#: an extension parameter given a default reaches the later call', async () => {
-      expectKeyedTargetParity(await runMemoCase(csharpParameters, csharpPasses));
+      const run = await runMemoCase(csharpParameters, csharpPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, csharpParameters);
     }, 120_000);
 
     // CSHARP_EXTENSION_THIS (csharpExtensionThisType).
     test('C#: an extension `this` type changed to the receiver type reaches the later call', async () => {
-      expectKeyedTargetParity(await runMemoCase(csharpExtensionThis, csharpPasses));
+      const run = await runMemoCase(csharpExtensionThis, csharpPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, csharpExtensionThis);
     }, 120_000);
 
     // PASCAL_POINTEES (pascalPointee).
     test('Pascal: a pointer type retargeted to another class reaches the later call', async () => {
-      expectKeyedTargetParity(await runMemoCase(pascalPointees, noPasses));
+      const run = await runMemoCase(pascalPointees, noPasses);
+      expectKeyedTargetParity(run);
+      expectSecondReaderPostings(run, pascalPointees);
     }, 120_000);
   });
 }
