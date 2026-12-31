@@ -21,6 +21,8 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared, uninitShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { BUNDLE_REFERENCE_ORDER_TABLES } from '../src/shared/replay-bundle-coordinates';
+import { IncompatibleOrDamaged, type IntactCondition, type IntactReason } from '../src/shared/replay-refusals';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 
 const repo = 'github.com/example/dependency-execution';
@@ -63,8 +65,12 @@ function dependencyExecution(result: replay.OverlayReplay): DependencyExecution 
 /** Run `action` and record every overlay replay and every exact resolver attempt it makes. */
 async function observe<T>(action: () => Promise<T>) {
   const runs: { result: replay.OverlayReplay; discoveredChanges: readonly string[] | undefined }[] = [];
+  // Every replay call, including one that throws: its predecessor, whether it forced exact replay, and the refusal it rebuilds after.
+  const calls: { from: 'prior' | 'base' | 'none'; forced: boolean; rebuildReason?: string }[] = [];
   const replayOverlay = replay.replayOverlay;
   const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    calls.push({ from: options.previousOverlayPath ? 'prior' : options.basePredecessor ? 'base' : 'none',
+      forced: options.forceExactReplay === true, rebuildReason: options.rebuildReason });
     const result = await replayOverlay({ ...options, measureReplayWork: true });
     runs.push({ result, discoveredChanges: options.discovery?.paths });
     return result;
@@ -76,7 +82,7 @@ async function observe<T>(action: () => Promise<T>) {
       (error: unknown) => ({ kind: 'refused' as const, error }),
     );
     const attempts = resolve.mock.calls.map(([ref]) => ({ path: ref.filePath, name: ref.referenceName, kind: ref.referenceKind }));
-    return { outcome, runs, attempts };
+    return { outcome, runs, attempts, calls };
   } finally { resolve.mockRestore(); observed.mockRestore(); }
 }
 
@@ -378,6 +384,90 @@ test.runIf(process.platform === 'linux')('4.3: after each section 5 rebuild the 
     expect(arm.unchanged, `${arm.rebuild}: the unchanged sync after the rebuild replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
     expect(arm.rebuilt.route, `${arm.rebuild}: the rebuild reports no route: ${evidence}`).not.toBeNull();
   }
+}, 300_000);
+
+/** One sync with a census directory and a sync record: its observation, every census line it wrote, and its record. */
+async function censusSync(checkout: SharedCheckout, directory: string) {
+  const census = fs.mkdtempSync(path.join(directory, 'census-'));
+  const record = path.join(census, 'record.json');
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', census);
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+  let step: Observed;
+  try { step = await observeSync(checkout); } finally {
+    vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', undefined);
+    vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
+  }
+  const lines = fs.readdirSync(census).filter(name => name.startsWith('exits-')).flatMap(name =>
+    fs.readFileSync(path.join(census, name), 'utf8').split('\n').filter(Boolean)
+      .map(line => JSON.parse(line) as { class: string; reason: string; condition: string | null }));
+  return { step, lines: lines.map(line => ({ class: line.class, reason: line.reason, condition: line.condition })),
+    record: JSON.parse(fs.readFileSync(record, 'utf8')) as { route: string; reason: string | null; counters: Record<string, unknown> } };
+}
+
+const [ORDER_FILES] = BUNDLE_REFERENCE_ORDER_TABLES;
+
+interface ReceiptRebuild {
+  /** How the predecessor's receipt is damaged. */
+  damage: (db: SqliteDatabase) => void;
+  reason: IntactReason;
+  condition: IntactCondition;
+  /** The keyed route refuses the prior overlay itself (a replay from it throws); otherwise the sync refuses it before any replay. */
+  refusedByKeyedReplay: boolean;
+}
+
+// Repair plan D2 and 4.3 (ruling 136 §5): a predecessor whose receipt is damaged or has another format is rebuilt
+// from the base on the keyed route, whichever check refuses it: the overlay input receipt and the resolver input
+// witnesses (keyedReplayFallback, before any replay), the bundle order receipt (on the open, B1Lead decision D-b),
+// or the predecessor proof (the keyed route from the prior overlay). The rebuild is one keyed replay from the base,
+// with no exact replay, and it reports the refusal; the census and the sync record hold that one exit as
+// IncompatibleOrDamaged with its §5 condition. Then the next edit is keyed and an unchanged sync keeps the overlay.
+const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
+  'input receipt without its root': {
+    damage: db => expect(db.prepare(`DELETE FROM overlay_input_receipt WHERE digest = (
+      SELECT json_extract(value, '$[1]') FROM project_metadata WHERE key = 'shared_overlay_input_root_v1')`).run().changes).toBe(1),
+    reason: 'damaged-overlay-input-receipt', condition: 'verified-corruption', refusedByKeyedReplay: false,
+  },
+  'resolver input witnesses missing': {
+    damage: db => expect(db.prepare("DELETE FROM project_metadata WHERE key = 'shared_replay_input_witnesses'").run().changes).toBe(1),
+    reason: 'missing-replay-input-witnesses', condition: 'receipt-format', refusedByKeyedReplay: false,
+  },
+  'bundle order table missing': {
+    damage: db => db.exec(`DROP TABLE ${ORDER_FILES}`),
+    reason: 'incomplete-bundle-reference-order', condition: 'verified-corruption', refusedByKeyedReplay: false,
+  },
+};
+
+test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.3 receipt rebuild: %s', async arm => {
+  const { damage, reason, condition, refusedByKeyedReplay } = RECEIPT_REBUILDS[arm]!;
+  // The reason is a typed §5 reason of that condition in b1's reason table.
+  expect(new IncompatibleOrDamaged(reason).condition).toBe(condition);
+  const { checkout, generation, directory } = await fixture(4, listener);
+  changeOverlay(checkout, damage);
+  write(checkout.root, providerPath, addAction(2));
+  const rebuilt = await censusSync(checkout, directory);
+  ready(rebuilt.step);
+  await expectFreshParity(checkout, generation, directory, `${arm}: rebuild`);
+  write(checkout.root, 'extra.py', unrelatedEdits[0]!);
+  const next = await censusSync(checkout, directory);
+  const nextStep = stepRecord(checkout, generation, ready(next.step));
+  await expectFreshParity(checkout, generation, directory, `${arm}: next edit`);
+  const unchanged = ready(await observeSync(checkout));
+  const evidence = JSON.stringify({ arm, rebuild: { calls: rebuilt.step.calls, lines: rebuilt.lines, record: rebuilt.record,
+    route: stepRecord(checkout, generation, rebuilt.step).route }, next: { ...nextStep, lines: next.lines },
+  unchanged: { runs: unchanged.runs.length, attempts: unchanged.attempts.length } });
+  console.log(`R9_B2_RECEIPT_REBUILD ${evidence}`);
+  expect(rebuilt.lines, `${arm}: the rebuild's census: ${evidence}`).toEqual([{ class: 'IncompatibleOrDamaged', reason, condition }]);
+  expect(rebuilt.record, `${arm}: the rebuild's record: ${evidence}`).toMatchObject({ route: `rebuild:${reason}`, reason });
+  expect(rebuilt.record.counters.exactReplays, `${arm}: the rebuild ran exact replay: ${evidence}`).toBe(0);
+  expect(rebuilt.step.calls, `${arm}: the rebuild's replays: ${evidence}`).toEqual([
+    ...(refusedByKeyedReplay ? [{ from: 'prior', forced: false, rebuildReason: undefined }] : []),
+    { from: 'base', forced: false, rebuildReason: reason },
+  ]);
+  expect(stepRecord(checkout, generation, rebuilt.step).route, evidence).toMatchObject({ route: 'fallback', reason });
+  expect(nextStep.route, `${arm}: the next edit after the rebuild is not keyed: ${evidence}`).toMatchObject({ route: 'keyed' });
+  expect(next.lines, `${arm}: the next edit left the keyed route: ${evidence}`).toEqual([]);
+  expect({ runs: unchanged.runs.length, attempts: unchanged.attempts.length },
+    `${arm}: the unchanged sync after the rebuild replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
 }, 300_000);
 
 // R8 (repair plan section 9): the fourth route of review section 3, the non-forced old builder reusing prior extraction.
