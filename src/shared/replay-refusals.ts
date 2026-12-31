@@ -46,6 +46,12 @@ const INTACT_REASONS = {
   'missing-base-reference-bundle-index': 'receipt-format',
   /** The prior overlay holds a raw file with no raw extraction receipt, as an older engine published it. */
   'missing-prior-extraction-receipt': 'receipt-format',
+  /** The keyed route was given neither a prior overlay nor the base; with no overlay, the base is the predecessor. */
+  'missing-predecessor': 'missing-base',
+  /** The prior overlay has no dependency coverage table, which every publication route writes (repair plan D2). */
+  'missing-prior-dependency-coverage': 'receipt-format',
+  /** A published prior overlay is not in WAL mode, so this runtime cannot patch it in place. */
+  'prior-overlay-not-wal': 'engine-format',
   /** Exact replay from the base read facts that disagree with a sealed receipt the bundle order seed checks. */
   'unproved-initial-reference-order': 'verified-corruption',
 } as const satisfies Record<string, IntactCondition>;

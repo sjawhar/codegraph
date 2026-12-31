@@ -37,17 +37,16 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
  * overlay's dependency receipts are sealed; every trigger that `seal` creates
  * on a keyed predecessor is on its table, so no write since the seal went
  * unrecorded; and the coverage row's source order is the digest of the source
- * paths it records (K1). Returns those source paths. Returns undefined for an
- * overlay without dependency coverage, which this proof cannot vouch for, and
- * for a proven overlay that an in-place caller cannot patch because it is not
- * in WAL mode. A staged first predecessor is not patched in place.
+ * paths it records (K1). Returns those source paths. Every publication route
+ * writes dependency coverage (D2), so an overlay without it has an older
+ * receipt format; an in-place caller also needs the overlay in WAL mode. A
+ * staged first predecessor is not patched in place.
  */
 export function requireProvenPriorReceipts(
   db: SqliteDatabase, prior: PriorSchema, { inPlace, sourcePaths }: PriorProofOptions,
-): readonly string[] | undefined {
-  const coverage = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
-    .get('table', DEPENDENCY_COVERAGE);
-  if (!coverage) return undefined;
+): readonly string[] {
+  requireIntact(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
+    .get('table', DEPENDENCY_COVERAGE), 'missing-prior-dependency-coverage');
   requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
   requireIntact(dependencyReceipt(db, prior) === 'sealed', 'damaged-prior-dependency-receipt');
   const triggers = new Set(db.prepare(`SELECT name, tbl_name FROM ${prior}.sqlite_schema WHERE type = 'trigger'`).all()
@@ -57,7 +56,7 @@ export function requireProvenPriorReceipts(
   const row = db.prepare(`SELECT * FROM ${prior}.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
   requireIntact(row, 'damaged-prior-dependency-receipt');
   const paths = provenSourcePaths(row, sourcePaths);
-  if (inPlace && db.prepare(`PRAGMA ${prior}.journal_mode`).get().journal_mode !== 'wal') return undefined;
+  requireIntact(!inPlace || db.prepare(`PRAGMA ${prior}.journal_mode`).get().journal_mode === 'wal', 'prior-overlay-not-wal');
   return paths;
 }
 
