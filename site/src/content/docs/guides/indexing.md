@@ -114,6 +114,14 @@ codegraph status
 
 Reports node/edge/file counts, the active SQLite backend, and the journal mode. It also says when something needs attention: indexed files that are missing their symbols, named with what to run; a language none of whose files yielded a symbol; a `codegraph index` rebuilding the project in another process, which makes the numbers a snapshot of the rebuild; or an index built by an older CodeGraph. See the [CLI reference](/codegraph/reference/cli/#status) for the details and `--strict`. In an agent session, the MCP-side `codegraph_status` additionally surfaces the **Pending sync:** block described above.
 
+## Trace which files are parsed
+
+```bash
+CODEGRAPH_TRACE_PARSE="$PWD/parse.log" codegraph sync
+```
+
+Set `CODEGRAPH_TRACE_PARSE` to an absolute file path before `codegraph init`, `index` or `sync`. Each parser entry appends one project-relative path, followed by a newline. This includes files parsed only by a framework, such as route and Spring configuration files, but not files that CodeGraph tracks without parsing. Percent signs and line breaks in a path are percent-encoded. Clear the file before a new measurement if you only want that run's entries. If a trace write fails, CodeGraph reports the incomplete trace on standard error and continues indexing; do not use that trace to count parses. Unset, CodeGraph writes no trace.
+
 ## What gets indexed
 
 Every file whose extension maps to a [supported language](/codegraph/reference/languages/), minus dependency/build directories excluded by default (`node_modules`, `vendor`, `dist`, …), anything your `.gitignore` excludes, and files over 1 MB. See [Configuration](/codegraph/getting-started/configuration/).

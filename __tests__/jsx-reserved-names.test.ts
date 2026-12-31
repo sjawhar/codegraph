@@ -29,6 +29,7 @@ import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extrac
 import { getKernel, tryKernelExtract, tryKernelExtractRaw, takeDeferredPreParse, resetKernelForTests } from '../src/extraction/kernel';
 import type { KernelModule } from '../src/extraction/kernel/loader';
 import { JSX_RESERVED_WORDS, renameReservedJsxNames } from '../src/extraction/languages/jsx-reserved-names';
+import { createParseTraceOnce } from '../src/extraction/parse-trace';
 import type { ExtractionResult, Language, Node } from '../src/types';
 
 const KERNEL_PATH = path.join(
@@ -334,6 +335,45 @@ describe('a file with reserved words as JSX names is read by both engines', () =
     ['src/Title.jsx', 'jsx'],
     ['src/title.js', 'javascript'],
   ];
+
+  it.runIf(kernelAvailable)('records native parser entry before a fallback, without tracing the file twice', () => {
+    delete process.env.CODEGRAPH_KERNEL;
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-native-trace-'));
+    const trace = path.join(dir, 'parse.log');
+    const previousTrace = process.env.CODEGRAPH_TRACE_PARSE;
+    process.env.CODEGRAPH_TRACE_PARSE = trace;
+    const file = 'src/trace-fallback.jsx';
+    try {
+      fs.writeFileSync(trace, '');
+      // A binary that would store a stand-in hands the file to the wasm extractor after it parsed it.
+      withOlderContract(() => {
+        const onParse = createParseTraceOnce(file);
+        expect(tryKernelExtractRaw(file, IN_STORED_TEXT, 'jsx', undefined, onParse)).toBeNull();
+        expect(takeDeferredPreParse(file, IN_STORED_TEXT, 'jsx')).toBe(renameReservedJsxNames(IN_STORED_TEXT));
+        expect(fs.readFileSync(trace, 'utf8')).toBe(`${file}\n`);
+
+        const result = extractFromSource(file, IN_STORED_TEXT, 'jsx', undefined, onParse);
+        expect(result.nodes.some(node => node.name === 'banner')).toBe(true);
+        expect(fs.readFileSync(trace, 'utf8')).toBe(`${file}\n`);
+      });
+
+      // JSX parses an ASCII text with errors natively; outside ASCII such a text defers.
+      const brokenFile = 'src/trace-broken.jsx';
+      const broken = 'const present = 42; // caf\u00e9\nconst broken = ;\n';
+      expect(() => getKernel()!.extractFile(brokenFile, broken, 'jsx')).toThrow(/^defer:/);
+      const onBrokenParse = createParseTraceOnce(brokenFile);
+      expect(tryKernelExtractRaw(brokenFile, broken, 'jsx', undefined, onBrokenParse)).toBeNull();
+      expect(fs.readFileSync(trace, 'utf8')).toBe(`${file}\n${brokenFile}\n`);
+      const recovered = extractFromSource(brokenFile, broken, 'jsx', undefined, onBrokenParse);
+      expect(recovered.nodes.some(node => node.name === 'present')).toBe(true);
+      expect(fs.readFileSync(trace, 'utf8')).toBe(`${file}\n${brokenFile}\n`);
+    } finally {
+      if (previousTrace === undefined) delete process.env.CODEGRAPH_TRACE_PARSE;
+      else process.env.CODEGRAPH_TRACE_PARSE = previousTrace;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   for (const [file, language] of FILES) {
     it(`${file}: the grammar still refuses the words, and reads their stand-ins`, () => {

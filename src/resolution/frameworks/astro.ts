@@ -102,7 +102,7 @@ export const astroResolver: FrameworkResolver = {
     return null;
   },
 
-  extract(filePath: string, content: string) {
+  extract(filePath: string, content: string, onParse?: () => void) {
     const nodes: Node[] = [];
     const references: UnresolvedRef[] = [];
     const now = Date.now();
@@ -147,6 +147,7 @@ export const astroResolver: FrameworkResolver = {
         } else {
           // An endpoint is served by the verbs it exports: `export const GET:
           // APIRoute = …`, `export async function POST(…)`.
+          onParse?.();
           for (const m of content.matchAll(ENDPOINT_EXPORT)) {
             const verb = m[1] ?? m[2]!;
             const line = lineAt(content, m.index);
