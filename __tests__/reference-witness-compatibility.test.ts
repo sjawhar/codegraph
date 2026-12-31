@@ -433,6 +433,11 @@ it.each(['exact', 'class-expression'] as const)(
       capture.seal();
       expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toEqual({ journal_mode: 'delete' });
     } finally { db.close(); }
+    // SQLite refuses a raw open of a per-checkout index without its retirement
+    // locks, so attach the same bytes at a path that is not one.
+    expect(fs.existsSync(`${basePath}-wal`)).toBe(false);
+    const baseCopy = path.join(root, 'indexed-base.db');
+    fs.copyFileSync(basePath, baseCopy);
 
     const unrelated = 'unrelated.ts';
     write(unrelated, 'export const independent = 0;\n// An unrelated edit.\n');
@@ -440,7 +445,7 @@ it.each(['exact', 'class-expression'] as const)(
     const extracted = DatabaseConnection.initialize(extractionPath);
     try {
       const sql = extracted.getDb();
-      attachImmutableBase(sql, basePath);
+      attachImmutableBase(sql, baseCopy);
       const receipt = replayExtractionSelection(sql, new Set([unrelated]), new Map([[unrelated, 'edited']]), () => 'typescript');
       sql.prepare('INSERT INTO main.files SELECT * FROM base.files WHERE path = ?').run(unrelated);
       sql.prepare("UPDATE main.files SET content_hash = 'edited' WHERE path = ?").run(unrelated);
@@ -451,7 +456,7 @@ it.each(['exact', 'class-expression'] as const)(
     const selectionDb = DatabaseConnection.initialize(path.join(root, 'selection.db'));
     try {
       const sql = selectionDb.getDb();
-      attachImmutableBase(sql, basePath);
+      attachImmutableBase(sql, baseCopy);
       sql.prepare('ATTACH DATABASE ? AS extracted').run(extractionPath);
       const work = createReplayWork(true);
       seedReplay(sql, sources, new Set([unrelated]), new Set(), work, new ReplayGroupAdmission(work));
