@@ -1,4 +1,4 @@
-import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
 import { overlayNodeMasks } from './attachment';
 import {
