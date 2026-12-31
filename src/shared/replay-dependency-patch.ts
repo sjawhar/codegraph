@@ -7,6 +7,7 @@ import { QueryBuilder } from '../db/queries';
 import { detectLanguage } from '../extraction/grammars';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
+import { isStoredOverSourceLimit } from '../file-limits';
 import { ReferenceResolver } from '../resolution';
 import { createSynthesisInputEvaluator, MAX_CALLBACKS_PER_CHANNEL, reactJsxChildEdges } from '../resolution/callback-synthesizer';
 import { createYielder } from '../resolution/cooperative-yield';
@@ -298,6 +299,13 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
               });
               const admission = await planScopedSynthesisAdmission({
                 ...provider,
+                // A file over the source size limit reads as null by design, and every pass reads
+                // it as no content: admit it as an empty file, as the base capture does.
+                context: {
+                  getNodesInFile: file => provider.context.getNodesInFile(file),
+                  readFile: file => provider.context.readFile(file) ??
+                    (isStoredOverSourceLimit(queries.getFileByPath(file)) ? '' : null),
+                },
                 changedFiles: new Set([
                   ...provider.changedFiles, ...provider.changedNodes.map(node => node.filePath),
                   ...provider.changedLookups.filter(({ kind }) => kind === 'graph-file' || kind === 'source').map(({ key }) => key),
