@@ -2,6 +2,7 @@ import { posix } from 'node:path';
 import type { DerivedPartitionUpdate } from '../../shared/replay-derived-dependencies';
 import type { DerivedRead } from '../../shared/resolution-dependencies';
 import { NODE_KINDS, type Node } from '../../types';
+import { isPythonRootInput } from '../import-resolver';
 import { observeInputText, type InputReader } from '../input-reader';
 import type { ResolutionContext } from '../types';
 
@@ -22,6 +23,11 @@ export interface PostExtractScope {
    * answers differently. Absent means unknown: the partitions that read the list are selected.
    */
   sourceOrderChanged?: boolean;
+  /**
+   * The sources that entered or left the indexed list; a Python one can move a root (ruling 202).
+   * Absent: every changed path, unless sourceOrderChanged is false.
+   */
+  enteredOrLeftPaths?: readonly string[];
   orderedPaths?: readonly string[];
   readRawNodes?(file: string): Node[];
 }
@@ -187,10 +193,19 @@ function recordRead(method: PostExtractContextMethod, args: readonly unknown[], 
       // vocabulary covers them, and no post-extract pass reads them.
       return unkeyed(method);
     case 'filesInContentClass':
-    case 'getFilesInDirectory':
-    case 'stagedPythonRoots':
-      // The content-class and Python-roots reads (rulings 199, 202): no lookup selects them yet.
+      // The content classes (ruling 199): no lookup selects them yet.
       return unkeyed(method);
+    case 'getFilesInDirectory':
+      // The indexed files directly in the directory, a slice of the indexed list: keyed as its
+      // order, as getAllFiles is and as the resolver view posts it ('source-order','').
+      record('file-order', '', missing);
+      break;
+    case 'stagedPythonRoots':
+      // The Python root set a keyed sync proved unchanged (ruling 202), selected as the module
+      // search's own root-set read is: when a change can move a root. No staged set is not an
+      // empty root set: the layout then builds the whole index through this view.
+      record('pythonSearchRoots', '');
+      break;
     default: {
       const unhandled: never = method;
       unkeyed(String(unhandled));
@@ -356,9 +371,6 @@ export class PostExtractPartitions {
         for (const part of file.slice(0, -3).split('/')) {
           for (const read of this.lookup('pythonRootHeads', part)) selected.add(read.partition);
         }
-        if (posix.basename(file) === '__init__.py') {
-          for (const read of this.lookup('pythonSearchRoots', '')) selected.add(read.partition);
-        }
       }
       for (let dir = posix.dirname(file); !directories.has(dir); dir = posix.dirname(dir)) {
         directories.add(dir);
@@ -373,10 +385,24 @@ export class PostExtractPartitions {
     if ([...paths].some(file => DECLARATION_FILE.test(file))) {
       for (const read of this.lookup('ambient', '')) selected.add(read.partition);
     }
+    const enteredOrLeft = this.enteredOrLeft();
+    // The Python root set (ruling 202) can move when a root input changes, by its name, or when a
+    // folder gains or loses its first Python file, which only a Python source entering or leaving can do.
+    const sources = [...(this.scope?.changedPaths ?? []), ...(this.scope?.changedInputPaths ?? [])];
+    if (sources.some(isPythonRootInput) || enteredOrLeft.some(file => file.endsWith('.py'))) {
+      for (const read of this.lookup('pythonSearchRoots', '')) selected.add(read.partition);
+    }
     for (const [kind, keys] of this.touchedNodeKeys()) {
       for (const key of keys) for (const read of this.lookup(kind, key)) selected.add(read.partition);
     }
     return selected;
+  }
+
+  /** The sources that entered or left the indexed list: the patch's, else every changed path unless the order held. */
+  private enteredOrLeft(): readonly string[] {
+    const scope = this.scope;
+    if (!scope) return [];
+    return scope.enteredOrLeftPaths ?? (scope.sourceOrderChanged === false ? [] : scope.changedPaths);
   }
 
   /**

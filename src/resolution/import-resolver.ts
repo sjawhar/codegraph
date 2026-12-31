@@ -1090,6 +1090,19 @@ export const PYTHON_TOOL_CONFIGS: ReadonlySet<string> = new Set([
   'pytest.toml', '.pytest.toml', 'pytest.ini', '.pytest.ini', 'tox.ini', 'pyrightconfig.json',
 ]);
 
+/**
+ * A changed path that is an input of the Python root set by its name (ruling
+ * 202): a build or tool config, a `setup.py` or an `__init__.py`. The keyed
+ * selection touches ('python-root-set','') for these and for a folder that
+ * gains or loses its first `.py` file; this check holds without the bundles
+ * that a config touch there needs.
+ */
+export function isPythonRootInput(file: string): boolean {
+  const name = path.posix.basename(file);
+  return PYTHON_TOOL_CONFIGS.has(name) || name === 'pyproject.toml' || name === 'setup.cfg' ||
+    name === 'setup.py' || name === '__init__.py';
+}
+
 /** The bodies of the tables of `content` named one of `names`; none for a file that is not there. */
 function tableBodies(content: string | null, names: readonly string[]): string[] {
   if (!content) return [];
