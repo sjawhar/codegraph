@@ -45,9 +45,42 @@ export interface HeldFileLock {
   revalidate: () => void;
 }
 
+type LockMode = 'shared' | 'try-shared' | 'exclusive' | 'wait-exclusive' | 'try-exclusive';
+
+// A flock lock belongs to one open file description, so two descriptions that
+// this process opened on one file exclude each other as two processes do. A
+// blocking request waits in spawnSync, which blocks the only thread that could
+// release the lock this process holds, so a conflicting one would never end.
+// A nonblocking request already fails at once, so only blocking ones refuse here.
+const heldLocks = new Map<string, { shared: number; exclusive: number }>();
+
+function refuseSelfWait(fd: number, filename: string, identity: string, mode: LockMode): void {
+  const held = heldLocks.get(identity);
+  if (!held || mode.startsWith('try-')) return;
+  const exclusive = mode !== 'shared';
+  if (!held.exclusive && !(exclusive && held.shared)) return;
+  let name = filename;
+  try { name = fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { /* keep the requested path */ }
+  throw new Error(`Could not lock ${name}: this process already holds ${held.exclusive ? 'an exclusive' : 'a shared'} lock ` +
+    `on it, and ${exclusive ? 'an exclusive' : 'a shared'} lock would wait for itself forever. Release this process's own lock first.`);
+}
+
+function trackLock(identity: string, mode: LockMode): () => void {
+  const kind = mode.endsWith('shared') ? 'shared' : 'exclusive';
+  const held = heldLocks.get(identity) ?? { shared: 0, exclusive: 0 };
+  held[kind]++;
+  heldLocks.set(identity, held);
+  let tracked = true;
+  return () => {
+    if (!tracked) return;
+    tracked = false;
+    if (--held[kind] === 0 && held[kind === 'shared' ? 'exclusive' : 'shared'] === 0) heldLocks.delete(identity);
+  };
+}
+
 export function holdLock(
   filename: string,
-  mode: 'shared' | 'try-shared' | 'exclusive' | 'wait-exclusive' | 'try-exclusive',
+  mode: LockMode,
   options: { legacy?: boolean; directory?: boolean; existing?: boolean; verifyEntry?: boolean } = {},
 ): HeldFileLock {
   const readOnly = mode === 'shared' || mode === 'try-shared' || options.directory;
@@ -62,6 +95,8 @@ export function holdLock(
     if (options.directory ? !info.isDirectory() : unsafeFile) {
       throw new Error(`Unsafe ${options.legacy ? 'legacy' : 'shared'} index lock: ${filename}`);
     }
+    const identity = fileIdentity(info);
+    refuseSelfWait(fd, filename, identity, mode);
     // The child locks the inherited open file description. Closing this process's
     // last descriptor releases it, including on a crash; no PID file can go stale.
     const args = {
@@ -85,7 +120,8 @@ export function holdLock(
       }
     };
     if (options.legacy || options.verifyEntry) revalidate();
-    return Object.assign(() => fs.closeSync(fd), { fd, revalidate });
+    const untrack = trackLock(identity, mode);
+    return Object.assign(() => { untrack(); fs.closeSync(fd); }, { fd, revalidate });
   } catch (error) {
     fs.closeSync(fd);
     throw error;
