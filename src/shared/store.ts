@@ -86,8 +86,8 @@ function readManifestFile(repoDir: string, generation: string): BaseManifest {
   ownedEntry(dir, true);
   const filename = path.join(dir, 'manifest.json');
   ownedEntry(filename);
-  const value: BaseManifest = JSON.parse(fs.readFileSync(filename, 'utf8'));
-  if (value.generation !== generation ||
+  const value: BaseManifest | null = JSON.parse(fs.readFileSync(filename, 'utf8'));
+  if (value === null || value.generation !== generation ||
     (value.repositoryId !== undefined &&
       (!Number.isSafeInteger(value.repositoryId) || value.repositoryId <= 0)) ||
     !Array.isArray(value.extractionInputs) ||

@@ -2217,7 +2217,7 @@ process.exit(0);
     }
   }
 
-  test.each(['is not JSON'])('passes over a newer generation whose manifest %s to an older complete one', kind => {
+  test.each(['is not JSON', 'is JSON null'])('passes over a newer generation whose manifest %s to an older complete one', kind => {
     const f = fixture();
     const { repoDir, generations: [complete, corrupt, noDatabase], newest, overlay } = prepared(f, 3);
     removeDatabase(f, repoDir, noDatabase!);
