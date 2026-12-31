@@ -413,8 +413,12 @@ async function publishOverlay(
     return;
   } catch (error) {
     publication?.discardSnapshots();
-    if (!publication || !(error instanceof UnprovedOverlayPatch) || sparsePublicationFallback !== undefined) throw error;
-    // A publication refusal re-enters with exact replay; any other error is a defect (M5).
+    // A publication refusal re-enters with exact replay, the rebuild from the base: an
+    // unproved patch, or damage (IncompatibleOrDamaged, ruling 136 §5). The transaction
+    // has rolled the rows back. A RetryOrRefuse refuses in syncShared; any other error
+    // is a defect (M5).
+    const rebuilds = error instanceof UnprovedOverlayPatch || error instanceof IncompatibleOrDamaged;
+    if (!publication || !rebuilds || sparsePublicationFallback !== undefined) throw error;
     failedPatch = leaveKeyedRoute(error).reason;
   } finally { fs.rmSync(staged, { recursive: true, force: true }); }
   // The private-swap route verifies its inputs again: refuse fresh reads first.
