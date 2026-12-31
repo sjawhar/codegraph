@@ -1,4 +1,3 @@
-import { posix } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { contentClass, contentClassMembersAmong, MANUAL_MOCKS_CLASS, SPRING_MARKED_JAVA } from '../src/resolution/content-classes';
@@ -207,8 +206,9 @@ describe.runIf(process.platform === 'linux')('post-extract reads: a real pass th
 });
 
 // C2IntegPE (c2 integration): the reads the content-class and Python-roots work added to the context
-// (rulings 199, 202). filesInContentClass and getFilesInDirectory list indexed files; stagedPythonRoots
-// hands over the Python root set a keyed sync proved unchanged. Each case evaluates every partition's
+// (rulings 199, 202). filesInContentClass lists indexed files; stagedPythonRoots hands over the Python
+// root set a keyed sync proved unchanged. getFilesInDirectory (ruling 206) is tested against real
+// indexes in shared-post-extract-directory-files.test.ts. Each case evaluates every partition's
 // reader afresh on the tree before and after the change, and the partitions dirtyPaths selects must
 // include every one whose answer differs: a selected one runs again, and one left out keeps an answer a
 // fresh evaluation still gives.
@@ -222,12 +222,11 @@ function changedAnswers(before: ResolutionContext, after: ResolutionContext, rea
     .map(([partition]) => partition).sort();
 }
 
-/** A tree whose content classes and directory listings are computed from its files, as the index answers them. */
+/** A tree whose content classes are computed from its files, as the index answers them. */
 function tree(files: Record<string, string>, extra: Partial<ResolutionContext> = {}): ResolutionContext {
   const paths = Object.keys(files);
   return graph([], files, {
     filesInContentClass: (id: string) => contentClassMembersAmong(contentClass(id), paths, file => files[file] ?? null),
-    getFilesInDirectory: (dir: string) => paths.filter(file => posix.dirname(file) === (dir === '' ? '.' : dir)).sort(),
     ...extra,
   });
 }
@@ -242,7 +241,7 @@ function without(files: Record<string, string>, file: string): Record<string, st
 const enteredOrLeft = (file: string): Partial<PostExtractScope> =>
   ({ ...changedFile(file), enteredOrLeftPaths: [file], sourceOrderChanged: true });
 
-describe('post-extract reads: content classes, directory listings and the staged Python roots', () => {
+describe('post-extract reads: content classes and the staged Python roots', () => {
   test('a content-class read selects its reader when a file joins or leaves the class, or a member is added or removed', () => {
     const java = {
       'src/Svc.java': '@Service\nclass Svc {}\n',
@@ -266,33 +265,6 @@ describe('post-extract reads: content classes, directory listings and the staged
     ];
     for (const [label, after, change, expected] of cases) {
       expect(changedAnswers(tree(java), tree(after), readers), `${label}: fresh answers`).toEqual(expected);
-      expect(select(tree(after), reads, change), label).toEqual(expected);
-    }
-  });
-
-  // getFilesInDirectory is keyed as the indexed list's order, as getAllFiles is and as the resolver
-  // view posts it ('source-order',''): every listing is selected when a source enters or leaves the
-  // list or moves in it, and none by an edit in place. C2Lead (c2 integration) kept the existing key;
-  // a narrower per-directory key waits on R9Lead-4.
-  test('a directory-listing read selects its reader when the source order changes, and not on an edit in place', () => {
-    const files = { 'README.md': '', 'src/a.ts': '', 'src/b.ts': '', 'src/deep/c.ts': '' };
-    const readers: Record<string, Reader> = {
-      root: view => view.getFilesInDirectory?.(''),
-      src: view => view.getFilesInDirectory?.('src'),
-      deep: view => view.getFilesInDirectory?.('src/deep'),
-      text: view => view.readFile('README.md'),
-    };
-    const listings = ['deep', 'root', 'src'];
-    const reads = recorded(tree(files), readers);
-    const cases: Array<[label: string, after: Record<string, string>, change: Partial<PostExtractScope>, fresh: string[], expected: string[]]> = [
-      ['a file is added to src', { ...files, 'src/e.ts': '' }, enteredOrLeft('src/e.ts'), ['src'], listings],
-      ['a file is removed from src/deep', without(files, 'src/deep/c.ts'), enteredOrLeft('src/deep/c.ts'), ['deep'], listings],
-      ['a file is added at the root', { ...files, 'LICENSE': '' }, enteredOrLeft('LICENSE'), ['root'], listings],
-      ['a file in src is edited', { ...files, 'src/a.ts': 'export {};\n' }, changedFile('src/a.ts'), [], []],
-    ];
-    for (const [label, after, change, fresh, expected] of cases) {
-      // Every reader whose fresh answer differs is among those selected.
-      expect(changedAnswers(tree(files), tree(after), readers), `${label}: fresh answers`).toEqual(fresh);
       expect(select(tree(after), reads, change), label).toEqual(expected);
     }
   });
