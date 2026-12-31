@@ -18,8 +18,8 @@ import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared
 // damaged overlay with an IncompatibleOrDamaged reason that names the failed
 // check, and then rebuild from the base:
 // - the unchanged-sync shortcut (no edit),
-// - keyed replay (an edit),
-// - tryPatchOverlay, the Go patch (a rename of one plain Go file).
+// - keyed replay (an edit), on a WAL overlay and on a non-WAL overlay.
+// (The Go patch, tryPatchOverlay, was a third route; repair plan D2 deleted it.)
 // The damage rows are generated from the triggers that seal created in the
 // fixture's own database, not from a list in this file.
 
@@ -382,32 +382,31 @@ test.runIf(process.platform === 'linux')('predecessor proof: shortcut and keyed 
     'keyed: dependency_mask_node_delete dropped': 'equal' });
 }, 900_000);
 
-test.runIf(process.platform === 'linux')('predecessor proof: Go patch route', async () => {
+// A covered non-WAL overlay: the proof refuses each damage row with its reason before the
+// keyed route's WAL check, and an intact one is refused only because keyed replay patches in
+// place through WAL (prior-overlay-not-wal). Each refusal rebuilds from the base.
+test.runIf(process.platform === 'linux')('predecessor proof: keyed replay on a non-WAL overlay', async () => {
   const { checkout, directory, triggers } = await nonWalFixture();
   const overlay = overlayPath(checkout);
   const restore = keepPristine(checkout, directory);
   const cells: Record<string, string> = {};
   const expected: Record<string, string> = {};
   const damage: Record<string, { written: number; sealed: boolean }> = {};
-  const refused = (reason: string) => `patch ${reason}, fallback ${reason}`;
-  const attempt = async (name: string, apply: () => void) => {
+  const attempt = async (name: string, apply: () => void, want: string) => {
     restore();
     apply();
     const revert = renameProvider(checkout.root);
     try { cells[name] = outcome(await observeSync(checkout)); } finally { revert(); }
+    expected[name] = want;
   };
 
-  await attempt('intact', () => undefined);
+  await attempt('intact', () => undefined, 'fallback prior-overlay-not-wal');
   for (const trigger of triggers) {
-    await attempt(`${trigger.name} dropped`, () => { damage[trigger.name] = dropGuardAndWrite(overlay, trigger); });
-    expected[`${trigger.name} dropped`] = refused(GUARD);
+    await attempt(`${trigger.name} dropped`, () => { damage[trigger.name] = dropGuardAndWrite(overlay, trigger); },
+      `fallback ${GUARD}`);
   }
-  await attempt('K1 source paths', () => breakSourceOrder(overlay));
-  expected['K1 source paths'] = refused(SOURCE_ORDER);
+  await attempt('K1 source paths', () => breakSourceOrder(overlay), `fallback ${SOURCE_ORDER}`);
   console.log(JSON.stringify({ check: 'predecessor-proof-cells', overlay: 'non-wal', triggers: triggers.length, damage, cells }));
-  // The proof does not refuse the intact donor; the Go patch decides by its own receipt.
-  expect(cells.intact).not.toMatch(/damaged|unproved-predecessor|unrecorded-predecessor/);
-  delete cells.intact;
   expect(Object.values(damage).every(({ sealed }) => sealed), JSON.stringify(damage)).toBe(true);
   expect(cells).toEqual(expected);
 }, 900_000);
@@ -417,11 +416,10 @@ test.runIf(process.platform === 'linux')('M8: unchanged sync keeps a covered non
   const restore = keepPristine(checkout, directory);
   const unchanged = outcome(await observeSync(checkout));
   const kept = await parity(checkout, directory, generation, 'non-WAL overlay after an unchanged sync');
-  // The other two routes on the same overlay: keyed replay patches in place
-  // only through WAL (unproved-prior-overlay, b2), and the Go patch has no
-  // donor proof. The prior is covered, so each edit rebuilds it from the base
-  // (finding F10: the old builder failed on it with a UNIQUE constraint on
-  // resolution_dependency_posting).
+  // Two edits on the same overlay: keyed replay patches in place only through
+  // WAL (prior-overlay-not-wal), and the Go patch is deleted (D2). The prior is
+  // covered, so each edit rebuilds it from the base (finding F10: the old
+  // builder failed on it with a UNIQUE constraint on resolution_dependency_posting).
   restore();
   write(checkout.root, 'provider.go', `${goProvider}func otherTarget() {}\n`);
   const edited = outcome(await observeSync(checkout));
@@ -434,9 +432,9 @@ test.runIf(process.platform === 'linux')('M8: unchanged sync keeps a covered non
   console.log(JSON.stringify({ check: 'predecessor-proof-m8', unchanged, kept, edited, editedParity, renamed }));
   expect(unchanged, 'an unchanged sync of a covered non-WAL overlay').toBe('kept');
   expect(kept).toBe('equal');
-  expect(edited, 'an edit of a covered non-WAL overlay').toBe('fallback unproved-prior-overlay');
+  expect(edited, 'an edit of a covered non-WAL overlay').toBe('fallback prior-overlay-not-wal');
   expect(editedParity, 'the overlay after that edit').toBe('equal');
-  expect(renamed, 'a rename on a covered non-WAL overlay').toBe('patch missing-donor-proof, fallback unproved-prior-overlay');
+  expect(renamed, 'a rename on a covered non-WAL overlay').toBe('fallback prior-overlay-not-wal');
 }, 300_000);
 
 const SPAN_SUBSTITUTE = `ALTER TABLE synthesis_edge_span RENAME TO former_synthesis_edge_span;

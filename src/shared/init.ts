@@ -223,8 +223,8 @@ function verifyPublicationInputs(
 
 function isCurrentOverlay(db: SqliteDatabase, paths: readonly string[]): boolean {
   try {
-    // Keep the overlay only when the predecessor proof that keyed replay and
-    // the Go patch also use accepts it: sealed receipts, every seal guard, K1.
+    // Keep the overlay only when the predecessor proof that keyed replay also
+    // uses accepts it: sealed receipts, every seal guard, K1.
     // Keeping writes nothing, so a proven overlay is kept in any journal mode;
     // WAL is what in-place keyed publication needs, not a property of the rows.
     readProvenBaseSchedule(db);
