@@ -85,12 +85,14 @@ const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', '
 // sites red Job 2 found, each counted as the whole file-list reads made with that function on the stack.
 const CONTEXT_FILES = 'context.getAllFiles';
 const FINGERPRINT = 'pythonRootFingerprint';
-const SITE_COUNTERS = ['buildPythonModuleIndex', 'scalaPackageObjects', 'rustPathLoads', 'rustFilesIn', 'csharpProjectStaticUsings'] as const;
+// rustFilesIn is not one: it lists one directory (getFilesInDirectory, 285801d9), so a whole list read
+// under it is counted by the context and scan counters, and it is kept in ORIGINS to name one.
+const SITE_COUNTERS = ['buildPythonModuleIndex', 'scalaPackageObjects', 'rustPathLoads', 'csharpProjectStaticUsings'] as const;
 const COUNTERS = [...WHOLE_SCANS, CONTEXT_FILES, FINGERPRINT, ...SITE_COUNTERS] as const;
 type Counter = (typeof COUNTERS)[number];
 // Functions that name where a counted read came from in the failure messages (reporting only): the
 // innermost frame that names one of them labels the call.
-const ORIGINS: readonly string[] = [...SITE_COUNTERS, 'manualMockNames', 'scanDeclarationFiles', 'detectFrameworks',
+const ORIGINS: readonly string[] = [...SITE_COUNTERS, 'rustFilesIn', 'manualMockNames', 'scanDeclarationFiles', 'detectFrameworks',
   'ensureDetectedFrameworks', 'healZeroNodeRows', 'warmCachesYielding', 'warmCaches', 'getPythonRootFingerprint'];
 const SRC = `${path.resolve(__dirname, '../src')}${path.sep}`;
 
@@ -1077,7 +1079,7 @@ const forcedRows: readonly (readonly [string, Row, readonly Counter[], readonly 
   ['go', ambientGoRow, ['getAllFiles', 'getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES],
     ['getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES]],
   ['scala', languageRow('scala'), ['scalaPackageObjects'], ['scalaPackageObjects']],
-  ['rust', languageRow('rust'), ['rustPathLoads', 'rustFilesIn'], ['rustPathLoads', 'rustFilesIn']],
+  ['rust', languageRow('rust'), ['rustPathLoads'], ['rustPathLoads']],
   ['csharp', languageRow('csharp'), ['csharpProjectStaticUsings'], ['csharpProjectStaticUsings']],
 ];
 
