@@ -133,6 +133,44 @@ describe('expectSecondReaderPostings on constructed runs', () => {
     expect(() => expectSecondReaderPostings(withFillerInC([{ ...shared[0]!, producer: 2 }, hit]), spec, [], options))
       .toThrow(/its filler, producer 2, is the reader itself/);
   });
+
+  /** The later reader's position (c.ts second 3:2) holds `readers`; its differing edge has `kind` and `metadata`. */
+  function onePosition(kind: string, metadata: string | null, readers: BaseReference[]): MemoRun {
+    const moved = (to: string) => JSON.stringify(['c.ts:second', kind, to, 3, 2, 'static', metadata]);
+    const parent = { edges: [edge('a.ts:first', 'lib.ts:alpha'), moved('lib.ts:alpha')], refs: [] };
+    const target = { edges: [edge('a.ts:first', 'lib.ts:alpha'), moved('lib.ts:beta')], refs: [] };
+    return {
+      routes: [{ route: 'keyed' }], synced: target, target, parent,
+      base: {
+        files: ['a.ts', 'c.ts', 'lib.ts'], others: [0],
+        references: [reference(1, 'a.ts', 'first', [source('lib.ts')]), ...readers], memo: memoUse(shared),
+      },
+    };
+  }
+  const at = (producer: number, referenceName: string, referenceKind: string, postings: BasePosting[]): BaseReference =>
+    ({ ...reference(producer, 'c.ts', 'second', postings), referenceName, referenceKind });
+  const problems = (run: MemoRun): string => {
+    try { expectSecondReaderPostings(run, spec); return ''; } catch (error) { return (error as Error).message; }
+  };
+  const lib = [source('lib.ts')];
+
+  it('takes as the reader of an edge only the reference that made it, when another reference shares its position', () => {
+    // Go `new(Big).Run()`: two calls references at one position; the edge's refName names its producer.
+    expect(problems(onePosition('calls', JSON.stringify({ refName: 'new(Big).Run' }), [at(2, 'new(Big).Run', 'calls', lib), at(3, 'new', 'calls', [])]))).toBe('');
+    // Ruby `Widget.new.assist`: an instantiates reference at the calls reader's position; an edge without refName names its kind.
+    expect(problems(onePosition('calls', null, [at(2, 'Widget.new.assist', 'calls', lib), at(3, 'Widget', 'instantiates', [])]))).toBe('');
+    // A promoted edge kind (calls -> instantiates) names the reference's own kind in refKind.
+    const promoted = JSON.stringify({ refName: 'Widget', refKind: 'calls' });
+    expect(problems(onePosition('instantiates', promoted, [at(2, 'Widget', 'calls', lib), at(3, 'Widget', 'instantiates', [])]))).toBe('');
+  });
+
+  it('holds the reference that made the edge to the key clause, and takes every reference at the position when none has its name or kind', () => {
+    const named = problems(onePosition('calls', JSON.stringify({ refName: 'new(Big).Run' }), [at(2, 'new(Big).Run', 'calls', []), at(3, 'new', 'calls', lib)]));
+    expect(named).toMatch(/producer 2 \(c\.ts second 3:2 calls "new\(Big\)\.Run"\) posts no key naming a changed file/);
+    expect(named).not.toMatch(/producer 3/);
+    const unmatched = problems(onePosition('references', JSON.stringify({ refName: 'gone' }), [at(2, 'one', 'calls', lib), at(3, 'two', 'calls', [])]));
+    expect(unmatched).toMatch(/producer 3 \(c\.ts second 3:2 calls "two"\) posts no key naming a changed file/);
+  });
 });
 
 describe('readBaseDependencies', () => {

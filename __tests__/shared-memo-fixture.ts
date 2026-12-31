@@ -370,6 +370,28 @@ function differing(a: readonly string[], b: readonly string[]): string[] {
   return [...count].filter(([, n]) => n !== 0).map(([row]) => row);
 }
 
+/**
+ * Of the references at an edge's position, the one that made the edge: the
+ * resolver writes the reference's name in the edge's metadata as `refName`,
+ * and its kind as `refKind` when it promoted the edge kind (calls ->
+ * instantiates; resolution/index.ts:2638-2653). Go's `new(Big).Run()` puts
+ * two calls references at one position, and Ruby's `Widget.new.assist` an
+ * instantiates reference beside the calls one. Each filter keeps every
+ * reference when none passes it, so an edge without that metadata (synthesis)
+ * keeps all of them, as before.
+ */
+function madeBy(references: BaseReference[], kind: string, metadata: string | null): BaseReference[] {
+  let named: { refName?: unknown; refKind?: unknown } = {};
+  try { named = (metadata ? JSON.parse(metadata) : null) ?? {}; } catch { /* not JSON */ }
+  const keep = (list: BaseReference[], test: (r: BaseReference) => boolean) => {
+    const kept = list.filter(test);
+    return kept.length ? kept : list;
+  };
+  const byName = typeof named.refName === 'string' ? keep(references, r => r.referenceName === named.refName) : references;
+  const ownKind = typeof named.refKind === 'string' ? named.refKind : kind;
+  return keep(byName, r => r.referenceKind === ownKind);
+}
+
 /** The key itself and each string inside a JSON key, as repository paths. */
 function namedPaths(key: string, sourceRoot?: string): string[] {
   const found = [key];
@@ -389,7 +411,8 @@ function namedPaths(key: string, sourceRoot?: string): string[] {
  * sealed. A later reader is the source of an edge or a reference that differs
  * between the parent and target oracles, in a file the change does not touch;
  * its producer is the base reference at that file, caller, line and column
- * (readBaseDependencies has the rule). Each later reader must post a key that
+ * (readBaseDependencies has the rule), and for an edge the one of the name and
+ * kind the edge's metadata gives (madeBy). Each later reader must post a key that
  * names a changed file (or one of `inputKeys`) and no ('scope','project'), and
  * one of them must have hit a memo whose stored reads name a changed file (or
  * an input key), filled once by a reader in another file (plan 1.6), or with
@@ -422,7 +445,8 @@ export function expectSecondReaderPostings(run: MemoRun, spec: MemoCase,
     }
   };
   for (const row of differing(run.parent.edges, run.target.edges)) {
-    const [source, , , line, column] = JSON.parse(row) as [string, string, string, number | null, number | null];
+    const [source, kind, , line, column, , metadata] =
+      JSON.parse(row) as [string, string, string, number | null, number | null, string | null, string | null];
     const file = known.find(candidate => source.startsWith(`${candidate}:`));
     if (file !== undefined && changedFiles.has(file)) continue;
     if (file === undefined) {
@@ -432,7 +456,7 @@ export function expectSecondReaderPostings(run: MemoRun, spec: MemoCase,
     const caller = source.slice(file.length + 1);
     const at = (r: BaseReference) => r.file === file && r.line === line && r.column === column;
     const exact = references.filter(r => at(r) && r.caller === caller);
-    attach(`edge ${row}`, exact.length ? exact : references.filter(at));
+    attach(`edge ${row}`, madeBy(exact.length ? exact : references.filter(at), kind, metadata));
   }
   for (const row of differing(run.parent.refs, run.target.refs)) {
     const [file, line, column, name] = JSON.parse(row) as [string, number | null, number | null, string];
