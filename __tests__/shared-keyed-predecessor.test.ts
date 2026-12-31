@@ -307,3 +307,24 @@ test.runIf(process.platform === 'linux')('D2: edits after an exact fallback with
     expect(arm.steps[0]!.receipts, `the rebuild publishes the receipts a keyed publication has: ${evidence}`).toEqual(arm.established);
   }
 }, 300_000);
+
+// M4 and tester item 2: the unchanged-sync shortcut after a fallback-era edit.
+test.runIf(process.platform === 'linux')('M4: an unchanged sync after a fallback-era edit keeps the overlay', async () => {
+  const { checkout, generation, directory } = await fixture(4, listener);
+  damagePredecessorEdgeOrder(checkout);
+  write(checkout.root, providerPath, addAction(2));
+  const edit = ready(await observeSync(checkout));
+  const unchanged = ready(await observeSync(checkout));
+  const record = { edit: stepRecord(checkout, generation, edit),
+    unchanged: { runs: unchanged.runs.length, attempts: unchanged.attempts.length,
+      route: unchanged.runs.map(run => dependencyExecution(run.result) ?? null) } };
+  console.log(`R9_B2_M4_UNCHANGED ${JSON.stringify(record)}`);
+  const evidence = JSON.stringify(record);
+  // Live-counter control: the same two counters read above zero on a sync that replays.
+  expect(record.edit.route, evidence).toMatchObject({ route: 'fallback' });
+  expect(edit.runs.length, evidence).toBe(1);
+  expect(edit.attempts.length, evidence).toBeGreaterThan(0);
+  expect(unchanged.runs.length, `the unchanged sync replayed the overlay: ${evidence}`).toBe(0);
+  expect(unchanged.attempts.length, `the unchanged sync called resolveOne: ${evidence}`).toBe(0);
+  await expectFreshParity(checkout, generation, directory, 'after the unchanged sync');
+}, 120_000);
