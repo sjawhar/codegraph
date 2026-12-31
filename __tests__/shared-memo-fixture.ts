@@ -491,7 +491,7 @@ export function expectSecondReaderPostings(run: MemoRun, spec: MemoCase,
       if (!reader) return false;
       const filled = fills.get(`${event.memo}\0${event.key}`) ?? [];
       const filler = filled[0]?.producer;
-      const why = !event.reads ? 'the hit found no stored reads (its fill had no active producer), so it posts (scope, project)'
+      const why = !event.reads ? 'the hit found no stored reads'
         : !event.reads.some(namesInput) ? 'its stored reads name no changed file or input key'
         : filled.length !== 1 ? `it was filled ${filled.length} times`
         : filler === undefined ? 'its fill had no active producer'

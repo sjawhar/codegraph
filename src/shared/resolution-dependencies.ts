@@ -336,10 +336,11 @@ export class ResolutionDependencyCapture {
     const reads = this.memoReads.get(memo)?.get(key);
     if (!reads) {
       // No fill of this capture saved reads for the entry: it was filled through
-      // a context without captureDependencyMemo, or by another capture.
+      // a context without captureDependencyMemo, or by another capture. Its reads
+      // have no key to post, so a hit that records reads fails loudly.
       if (this.inputMemo) this.inputMemo.complete = false;
-      this.read('scope', 'project');
-      return;
+      if (!this.active) return;
+      throw new Error(`Dependency memo entry ${JSON.stringify(key)} was hit with no saved reads while an occurrence records reads`);
     }
     for (const dependency of reads) {
       if (dependency[0] === INPUT_OPERATION_POSTING_KIND) this.readInputKey(dependency[1]);
