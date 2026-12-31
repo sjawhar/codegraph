@@ -38,6 +38,8 @@ const oversize = 5_000_000;
 const sparseHead = '/*';
 const sparseTail = '*/\nexport const sparseWitness = 1;\n';
 const sparseTailOffset = 1_048_578;
+/** Every path the fixture indexes, listed by the fixture rather than read back from the base. */
+const fixturePaths = [...Object.keys(sources), 'big.ts', 'alias.ts'];
 
 /** A host without user namespaces reports the mount controls as skipped, not passed. */
 function canBindInNamespace(): boolean {
@@ -117,7 +119,8 @@ interface Reply {
   route?: string;
   sandboxOnly?: string[];
   records?: Array<{ path: string; version: string; language: string; link?: { key: string; text: string };
-    readStartNs: string; stable: boolean; census: string }>;
+    readStartNs: string; stable: boolean }>;
+  census?: { digest: string; startNs: string };
   publication?: { baseGeneration: string; overlayRevision: number; overlayDigest: string; scopeDigest: string };
   verificationCheckpoint?: { cursor: string; checkedFiles: number; reason: string };
   [key: string]: unknown;
@@ -405,9 +408,11 @@ check.verifyNativeRetirementContent = (...args) => {
       expect(reply.publication!.overlayDigest).toMatch(/^[0-9a-f]{64}$/);
       for (const record of reply.records!) {
         expect(record).toMatchObject({ version: expect.any(String), language: expect.any(String), readStartNs: expect.stringMatching(/^[0-9]+$/),
-          stable: expect.any(Boolean), census: expect.stringMatching(/^[0-9a-f]{64}$/) });
+          stable: expect.any(Boolean) });
       }
-      expect(new Set(reply.records!.map(record => record.census)).size).toBe(1);
+      // One census per pass, taken before any record's read.
+      expect(reply.census).toMatchObject({ digest: expect.stringMatching(/^[0-9a-f]{64}$/), startNs: expect.stringMatching(/^[0-9]+$/) });
+      expect(reply.records!.every(record => BigInt(record.readStartNs) >= BigInt(reply.census!.startNs))).toBe(true);
       expect(reply.records!.find(record => record.path === 'alias.ts')?.link).toMatchObject({ key: expect.any(String), text: hex('alpha.ts') });
     } finally { restore(); }
   }, 120_000);
@@ -464,9 +469,31 @@ check.verifyNativeRetirementContent = (...args) => {
 
     function finalPass(first: Reply, overrides: Record<string, unknown> = {}, options: RunOptions = {}) {
       return runVerifier({
-        route: 'native-runc', roleMounts: [], finalPass: true, records: first.records, publication: first.publication, ...overrides,
+        route: 'native-runc', roleMounts: [], finalPass: true, records: first.records, census: first.census,
+        publication: first.publication, ...overrides,
       }, options).reply;
     }
+
+    it('records round trip: with every manifest path on the role side, an unchanged census entry gives match', async ctx => {
+      requireExt4(ctx);
+      expect(sortBytewise(manifestPaths())).toEqual(sortBytewise(fixturePaths));
+      // The role mounts every indexed path and the census directory, so the native reader reads no file.
+      const roleMounts = [...fixturePaths, 'extra'];
+      const first = runVerifier({ route: 'native-runc', roleMounts }).reply;
+      expect(first).toMatchObject({ contentCheck: 'sandbox-required', records: [], route: 'native-runc' });
+      expect(sortBytewise(first.sandboxOnly!)).toEqual(sortBytewise(fixturePaths));
+      const { reply: standIn } = runVerifier({ route: 'microvm', paths: first.sandboxOnly, publication: first.publication });
+      expect(standIn).toMatchObject({ contentCheck: 'match', route: 'microvm', publication: first.publication });
+      const final = () => finalPass(first, { roleMounts });
+      expect(final()).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [], route: 'native-runc' });
+      // The census entry changes after the first pass, so the sandbox may not have read what is there now.
+      const added = path.join(root, 'extra', 'added.txt');
+      fs.writeFileSync(added, 'x\n');
+      try {
+        await settle();
+        expect(final()).toMatchObject({ contentCheck: 'unknown', unreadable: ['extra'], route: 'native-runc' });
+      } finally { fs.rmSync(added, { force: true }); }
+    }, 180_000);
 
     it('native-runc final pass: first-pass records give match', async ctx => {
       requireExt4(ctx);
@@ -505,16 +532,15 @@ check.verifyNativeRetirementContent = (...args) => {
       } finally { restore(); }
     }, 120_000);
 
-    it('native-runc final pass: a record whose census is missing or not the first pass\'s gives unknown', async ctx => {
+    it('native-runc final pass: a census that is missing or not the first pass\'s gives unknown', async ctx => {
       requireExt4(ctx);
       const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
       try {
         const first = firstPass();
-        const forged = first.records!.map(record => ({ ...record, census: '0'.repeat(64) }));
-        expect(finalPass(first, { records: forged })).toMatchObject({ contentCheck: 'unknown', unreadable: ['.'], route: 'native-runc' });
-        const bare = first.records!.map(({ census: _census, ...record }) => record);
-        // A record without a census is refused as an invalid request, before the checkout is opened.
-        const refused = finalPass(first, { records: bare });
+        const forged = { ...first.census!, digest: '0'.repeat(64) };
+        expect(finalPass(first, { census: forged })).toMatchObject({ contentCheck: 'unknown', unreadable: ['.'], route: 'native-runc' });
+        // A final pass without a census is refused as an invalid request, before the checkout is opened.
+        const refused = finalPass(first, { census: undefined });
         expect(refused).toMatchObject({ contentCheck: 'unknown' });
         expect(refused.route).toBeUndefined();
         expect(finalPass(first)).toMatchObject({ contentCheck: 'match', route: 'native-runc' });
@@ -1145,20 +1171,39 @@ fs.symlinkSync('./alpha.ts', ${JSON.stringify(hop)});`);
       expect(reply.records!.length).toBe(manifestPaths().length);
     }, 120_000);
 
-    /** A native-runc first pass in a held namespace with `source` bind-mounted on the census directory `extra`. */
-    async function censusMount(source: string) {
+    /**
+     * A native-runc first pass in a held namespace with `source` bind-mounted on the census directory `extra`.
+     * These tests need a user and mount namespace (`unshare -Urm`); without one they are reported as skipped.
+     */
+    async function censusMount(source: string, roleMounts: string[] = []) {
       const extra = path.join(root, 'extra');
       const held = await holdNamespace(`mount --bind ${JSON.stringify(source)} ${JSON.stringify(extra)}`);
-      const first = runVerifier({ route: 'native-runc', roleMounts: [] }, { enter: held.pid }).reply;
-      expect(first).toMatchObject({ contentCheck: 'sandbox-required', sandboxOnly: [] });
+      const first = runVerifier({ route: 'native-runc', roleMounts }, { enter: held.pid }).reply;
+      expect(first).toMatchObject({ contentCheck: 'sandbox-required' });
+      expect(sortBytewise(first.sandboxOnly!)).toEqual(sortBytewise(roleMounts));
       return {
+        first,
         remount: (next: string) => held.run(`umount ${JSON.stringify(extra)} && mount --bind ${JSON.stringify(next)} ${JSON.stringify(extra)}`),
-        finalPass: () => runVerifier({
-          route: 'native-runc', roleMounts: [], finalPass: true, records: first.records, publication: first.publication,
-        }, { enter: held.pid }).reply,
+        finalPass: (options: RunOptions = {}) => runVerifier({
+          route: 'native-runc', roleMounts, finalPass: true, records: first.records, census: first.census, publication: first.publication,
+        }, { ...options, enter: held.pid }).reply,
         close: held.close,
       };
     }
+
+    it.runIf(bindMounts)('native-runc final pass with no native records: an older directory mounted on the census entry between the passes gives unknown', async ctx => {
+      requireExt4(ctx);
+      const old = fs.mkdtempSync(path.join(temp, 'extra-copy-'));
+      const other = fs.mkdtempSync(path.join(temp, 'extra-other-'));
+      await settle(old, other);
+      const census = await censusMount(old, fixturePaths);
+      try {
+        expect(census.first.records).toEqual([]);
+        expect(census.finalPass()).toMatchObject({ contentCheck: 'match', route: 'native-runc' });
+        census.remount(other);
+        expect(census.finalPass()).toMatchObject({ contentCheck: 'unknown', unreadable: ['extra'], route: 'native-runc' });
+      } finally { census.close(); }
+    }, 120_000);
 
     it.runIf(bindMounts)('native-runc final pass: a census mount older than the first read is tolerated, a mount of a newer directory gives unknown', async ctx => {
       requireExt4(ctx);

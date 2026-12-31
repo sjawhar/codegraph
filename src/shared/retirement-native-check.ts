@@ -29,8 +29,17 @@ export interface RetirementPassRecord {
   link?: { key: string; text: string };
   readStartNs: string;
   stable: boolean;
-  /** The first pass's census fingerprint: `forcedCensusDigest` of the entries only the sandbox can read. */
-  census: string;
+}
+
+/**
+ * The census of a native first pass that needs the sandbox; the owner sends it
+ * back unchanged with the final pass. `digest` is `forcedCensusDigest` of the
+ * entries only the sandbox can read, and `startNs` is the retirement clock
+ * read just before that digest, so it is no later than any record's read.
+ */
+export interface RetirementCensus {
+  digest: string;
+  startNs: string;
 }
 
 /** The base and overlay a reader checked. S7 compares it across the readers of one retirement. */
@@ -315,6 +324,7 @@ export interface NativeRetirementResult {
   unreadable: string[];
   sandboxOnly?: string[];
   records?: RetirementPassRecord[];
+  census?: RetirementCensus;
   verificationCheckpoint?: VerificationCheckpoint;
   verificationStats?: { finalPathStats: number };
 }
@@ -327,6 +337,8 @@ export interface RetirementCheckOptions {
   paths?: readonly string[];
   /** Native final pass only: the first pass's records, sent back unchanged. */
   records?: readonly RetirementPassRecord[];
+  /** Native final pass only: the first pass's census, sent back unchanged. */
+  census?: RetirementCensus;
   cursor?: string;
   timeExpired?: () => boolean;
 }
@@ -386,14 +398,17 @@ export function verifyNativeRetirementContent(
     finalValidation(view, gitScope, overrides, scopeView, filter !== undefined, expected, ordered, baseline,
       { cursor: String(position), checkedFiles, reason: 'time-cap' }, checkedFiles > 0 ? timeExpired : undefined);
   if (options.records) {
-    return nativeFinalPass(view, readMode, scope, overrides, found, options.records, cursor, validation, timeExpired);
+    if (!options.census) return verdict(new Set(), new Set(['.']));
+    return nativeFinalPass(view, readMode, scope, overrides, found, options.records, options.census, cursor, validation, timeExpired);
   }
 
   const sandboxRequired = found.sandboxOnly.size > 0 || found.forced.length > 0;
   const records: RetirementPassRecord[] = [];
-  let census = '';
+  let census: RetirementCensus | undefined;
   if (sandboxRequired) {
-    try { census = forcedCensusDigest(view, found.forced); }
+    // Taken before any read below, so a census entry older than it predates every record.
+    const startNs = retirementClockNs();
+    try { census = { digest: forcedCensusDigest(view, found.forced), startNs: String(startNs) }; }
     catch { return verdict(new Set(), new Set(found.forced)); }
   }
   const start = cursor < ordered.length ? cursor : 0;
@@ -412,7 +427,7 @@ export function verifyNativeRetirementContent(
       for (const { name, language, link } of group.sources) {
         records.push({
           path: name, version: group.version.key, language, readStartNs: String(read.readStartNs), stable: read.stable,
-          ...(link ? { link: { key: link.key, text: link.text.toString('hex') } } : {}), census,
+          ...(link ? { link: { key: link.key, text: link.text.toString('hex') } } : {}),
         });
       }
     }
@@ -424,7 +439,7 @@ export function verifyNativeRetirementContent(
   if (sandboxRequired) {
     return {
       contentCheck: 'sandbox-required', mismatched: [], unreadable: [], sandboxOnly: [...found.sandboxOnly].sort(),
-      records: records.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+      records: records.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)), census,
     };
   }
   return {
@@ -485,11 +500,11 @@ function forcedEntryIdentity(view: NativeRetirementView, name: string): string[]
 }
 
 /**
- * The census fingerprint each native first-pass record carries: lowercase hex
- * SHA-256 of the JSON array of `[path, mount ID, device, inode, file type]`
- * for every census entry only the sandbox can read, in UTF-8 byte order of
- * the paths. A mount of another directory between the passes changes it even
- * when that directory's ctime predates the first read.
+ * The digest of a native first pass's census: lowercase hex SHA-256 of the
+ * JSON array of `[path, mount ID, device, inode, file type]` for every census
+ * entry only the sandbox can read, in UTF-8 byte order of the paths. A mount
+ * of another directory after the first pass changes it even when that
+ * directory's ctime predates the census.
  */
 export function forcedCensusDigest(view: NativeRetirementView, names: readonly string[]): string {
   const entries = sortedBytewise(names).map(name => forcedEntryIdentity(view, name.toString()));
@@ -497,17 +512,37 @@ export function forcedCensusDigest(view: NativeRetirementView, names: readonly s
 }
 
 /**
+ * The census entries the sandbox may not have read as the first pass saw
+ * them: an entry changed at or after the census start, or with an identity
+ * the census digest does not name. If the identities differ, every entry (or
+ * `.` when there is none) changed, since the digest does not say which.
+ */
+function forcedCensusChanges(view: NativeRetirementView, forced: readonly string[], census: RetirementCensus): string[] {
+  const changed = new Set<string>();
+  const startNs = BigInt(census.startNs);
+  for (const name of forced) {
+    const ctime = entryCtimeNs(view, name);
+    if (ctime === undefined || ctime >= startNs) changed.add(name);
+  }
+  let digest: string | undefined;
+  try { digest = forcedCensusDigest(view, forced); }
+  catch { /* An entry that cannot be identified matches no census. */ }
+  if (digest !== census.digest) for (const name of forced.length ? forced : ['.']) changed.add(name);
+  return [...changed];
+}
+
+/**
  * The native final pass (ruling 185c): the same census must prove the same
  * paths at the versions the first pass read, and a racily clean record is
  * read again once a full timestamp tick has passed.
  *
- * Known limit: it trusts that `records` are its first pass's own. The owner
- * holds them between the passes, also in a saved checkpoint that a later
+ * Known limit: it trusts that `records` and `census` are its first pass's own.
+ * The owner holds them between the passes, also in a saved checkpoint that a later
  * attempt resumes in another verifier process, so no process key binds them.
  */
 function nativeFinalPass(
   view: NativeRetirementView, readMode: RetirementReadMode, scope: NativeRetirementScope, overrides: Record<string, Language>,
-  found: Discovery, records: readonly RetirementPassRecord[], cursor: number,
+  found: Discovery, records: readonly RetirementPassRecord[], census: RetirementCensus, cursor: number,
   validation: (cursor: number, checkedFiles: number) => FinalValidation, timeExpired?: () => boolean,
 ): NativeRetirementResult & { validate?: FinalValidation } {
   const mismatched = new Set<string>();
@@ -518,23 +553,8 @@ function nativeFinalPass(
   for (const name of proven) if (!byPath.has(name)) unreadable.add(name);
   for (const name of byPath.keys()) if (!proven.has(name)) unreadable.add(name);
   if (unreadable.size) return verdict(mismatched, unreadable);
-  // The sandbox read covered a census entry only if the entry predates every first-pass read.
-  let firstRead: bigint | undefined;
-  for (const record of records) {
-    const start = BigInt(record.readStartNs);
-    if (firstRead === undefined || start < firstRead) firstRead = start;
-  }
-  for (const name of found.forced) {
-    const ctime = entryCtimeNs(view, name);
-    if (ctime === undefined || firstRead === undefined || ctime >= firstRead) unreadable.add(name);
-  }
-  // The sandbox read the census entries the first pass saw; another entry at the same path is not one it read.
-  let census: string | undefined;
-  try { census = forcedCensusDigest(view, found.forced); }
-  catch { /* An entry that cannot be identified matches no record. */ }
-  if (records.some(record => record.census !== census)) {
-    for (const name of found.forced.length ? found.forced : ['.']) unreadable.add(name);
-  }
+  // The sandbox read the census entries the first pass saw, as they were at its census.
+  for (const name of forcedCensusChanges(view, found.forced, census)) unreadable.add(name);
   const racy: SourceGroup[] = [];
   for (const group of found.groups) {
     let reread = false;
