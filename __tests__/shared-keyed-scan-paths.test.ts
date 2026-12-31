@@ -1,7 +1,7 @@
 /**
  * INFRA-6812 R9 PR c2: the path sets a keyed shared sync reads without a
- * whole scan (ruling 199 content classes), the manual-mocks posting, and the
- * Python root fingerprint (M2).
+ * whole scan (ruling 199 content classes), the manual-mocks posting, the
+ * Python root fingerprint (M2) and the Python module index.
  *
  * - Manual mocks (`__mocks__/`) and TypeScript declaration files are content
  *   classes decided by the path alone. For each way a file enters or leaves a
@@ -15,13 +15,22 @@
  *   graph that differs from the fresh index, so the parity checks can fail.
  * - No production answer depends on the manual mocks' names (resolution/
  *   index.ts mocklessContextFor): a mock edit selects no production reader.
- * - M2: a keyed Python sync that leaves the root set alone takes no
- *   whole-project root fingerprint and stamps the fresh index's value; one
- *   that changes the root set computes it once and stamps the new value.
+ * - M2 and the Python roots row (ruling 202): a keyed Python sync whose
+ *   change leaves the root set takes the set from a row that digests to its
+ *   predecessor's stamp, builds no whole module index and no whole-project
+ *   fingerprint, and stamps the fresh index's value; an added or removed
+ *   module re-resolves its importer through probes. Each way a change moves
+ *   the root set touches ('python-root-set',''), builds the whole index and
+ *   stamps the new value. A stale row and a base without the row build the
+ *   whole index. Controls: a dropped root-set key, a blind probe and a stale
+ *   row used without its check each differ from a fresh index.
  */
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { SqliteDatabase } from '../src/db/sqlite-adapter';
 import * as contentClassStage from '../src/shared/content-class-stage';
+import { pythonRootsDigest } from '../src/resolution/import-resolver';
+import type { PythonRoots } from '../src/resolution/types';
+import * as selectionModule from '../src/shared/replay-dependency-selection';
 import { expectKeyedParity, runSteps, type StepRun, type StepsCase, type StepsOptions, type StepsRun } from './shared-keyed-steps-fixture';
 
 const MANUAL_MOCKS = 'manual-mocks';
@@ -193,8 +202,50 @@ describe.runIf(process.platform === 'linux')('declaration files are a content cl
   }, 240_000);
 });
 
-// ---- M2 and the Python module index ------------------------------------------
-const metadata: StepsOptions = { metadataKeys: [PYTHON_ROOTS_KEY] };
+// ---- M2, the Python module index and the roots row (ruling 202) ------------
+// The base keeps its Python root set in project_metadata `shared_python_roots`
+// and each keyed overlay the set it published. A keyed sync whose change
+// cannot move a root takes the set from a row that digests to its
+// predecessor's `python_root_fingerprint`, probes the index path by path
+// instead of building it from every file, and keeps the stamp. A change that
+// can move a root touches ('python-root-set',''), and the sync builds the whole
+// index and computes the stamp once, as a fresh index does.
+const ROOTS_ROW = 'shared_python_roots';
+const metadata: StepsOptions = { metadataKeys: [PYTHON_ROOTS_KEY, ROOTS_ROW] };
+const rowDigest = (value: string | null | undefined): string | null => {
+  if (!value) return null;
+  const { projectRoots, localRoots } = JSON.parse(value) as PythonRoots;
+  return pythonRootsDigest({ projectRoots, localRoots });
+};
+const helper = 'def helper():\n    return 1\n';
+const callsHelper = (module: string) => `import ${module}\n\ndef run():\n    return ${module}.helper()\n`;
+
+/** A keyed step whose change left the root set: staged from a row, no whole index, the fresh stamp. */
+function expectRootsHeld(step: StepRun, label: string): void {
+  expectKeyedParity(step, label);
+  expect(step.rootSet, `${label}: selections that touched ('python-root-set','')`).not.toContain(true);
+  expect(step.stagedRoots, `${label}: root sets staged from a row`).toBeGreaterThan(0);
+  expect(step.scans['python-module-index'], `${label}: whole scans that built the Python module index`).toEqual([]);
+  expect(step.pythonFingerprints, `${label}: whole-project Python root fingerprints`).toBe(0);
+  expect(step.published[PYTHON_ROOTS_KEY], `${label}: published root fingerprint`).toBe(step.fresh[PYTHON_ROOTS_KEY]);
+}
+
+/** A keyed step whose change moved the root set: touched, whole index, stamp computed once, as fresh. */
+function expectRootsRebuilt(run: StepsRun, label: string): void {
+  const [step] = run.steps;
+  expectKeyedParity(step!, label);
+  expect(step!.rootSet.length, `${label}: selections`).toBeGreaterThan(0);
+  expect(step!.rootSet, `${label}: selections that left ('python-root-set','') untouched`).not.toContain(false);
+  expect(step!.stagedRoots, `${label}: root sets staged from a row`).toBe(0);
+  expect(step!.scans['python-module-index'].length, `${label}: the whole module index is built`).toBeGreaterThan(0);
+  expect(step!.pythonFingerprints, `${label}: whole-project Python root fingerprints`).toBe(1);
+  expect(step!.fresh[PYTHON_ROOTS_KEY], `${label}: the fresh index has Python roots`).toMatch(/^[0-9a-f]{40}$/);
+  expect(run.parentMetadata[PYTHON_ROOTS_KEY], `${label}: the change moves the root set`).not.toBe(step!.fresh[PYTHON_ROOTS_KEY]);
+  expect(step!.published[PYTHON_ROOTS_KEY], `${label}: published root fingerprint`).toBe(step!.fresh[PYTHON_ROOTS_KEY]);
+  expect(rowDigest(step!.published[ROOTS_ROW]), `${label}: the published row holds the published roots`)
+    .toBe(step!.fresh[PYTHON_ROOTS_KEY]);
+}
+
 const provider = 'def existing_action():\n    return 1\n';
 // b1's record shape: the provider gains the function the reader calls; the root set holds.
 const providerEdit: StepsCase = {
@@ -204,16 +255,22 @@ const providerEdit: StepsCase = {
   },
   steps: [{ 'changing_provider.py': `${provider}\ndef new_action():\n    return 2\n` }],
 };
+// A module added beside its importer, outside every root input: the importer
+// re-resolves to it and the root set holds. Removed, the importer loses it.
+const extra = 'def helper():\n    return 2\n';
+const moduleAdded: StepsCase = {
+  before: { 'reader.py': callsHelper('extra'), 'other.py': helper },
+  steps: [{ 'extra.py': extra }],
+};
+const moduleRemoved: StepsCase = {
+  before: { 'reader.py': callsHelper('extra'), 'other.py': helper, 'extra.py': extra },
+  steps: [{ 'extra.py': null }],
+};
 // `pkg/app/__init__.py` makes `pkg/app` a package: its script folder stops
 // being a root and `pkg` becomes a local one, so `import core` no longer
 // resolves. (Not `src/`: a service's `src` folder is a project root already.)
-const newPackage: StepsCase = {
-  before: {
-    'pkg/app/core.py': 'def helper():\n    return 1\n',
-    'pkg/app/main.py': 'import core\n\ndef run():\n    return core.helper()\n',
-  },
-  steps: [{ 'pkg/app/__init__.py': '# package\n' }],
-};
+const appPackage = { 'pkg/app/core.py': helper, 'pkg/app/main.py': callsHelper('core') };
+const newPackage: StepsCase = { before: appPackage, steps: [{ 'pkg/app/__init__.py': '# package\n' }] };
 const runs = new Map<StepsCase, Promise<StepsRun>>();
 const runOnce = (spec: StepsCase) => {
   let run = runs.get(spec);
@@ -230,6 +287,15 @@ describe.runIf(process.platform === 'linux')('a keyed Python sync and the root f
     expect(step!.published[PYTHON_ROOTS_KEY], 'published root fingerprint').toBe(step!.fresh[PYTHON_ROOTS_KEY]);
   }, 240_000);
 
+  test('a .py file added outside every root input keeps the root fingerprint a fresh index stamps', async () => {
+    const run = await runOnce(moduleAdded);
+    const [step] = run.steps;
+    expectKeyedParity(step!, 'module added');
+    expect(run.parentMetadata[PYTHON_ROOTS_KEY], 'the root set holds').toBe(step!.fresh[PYTHON_ROOTS_KEY]);
+    expect(step!.pythonFingerprints, 'whole-project Python root fingerprints').toBe(0);
+    expect(step!.published[PYTHON_ROOTS_KEY], 'published root fingerprint').toBe(step!.fresh[PYTHON_ROOTS_KEY]);
+  }, 240_000);
+
   test('an edit that changes the root set computes the fingerprint once and stamps the new value', async () => {
     const run = await runOnce(newPackage);
     const [step] = run.steps;
@@ -239,53 +305,192 @@ describe.runIf(process.platform === 'linux')('a keyed Python sync and the root f
     expect(step!.pythonFingerprints, 'whole-project Python root fingerprints for a root-set change').toBe(1);
     expect(step!.published[PYTHON_ROOTS_KEY], 'published root fingerprint').toBe(step!.fresh[PYTHON_ROOTS_KEY]);
   }, 240_000);
+
+  // From no Python file to one, and back: the stamp is '' without a Python
+  // file, and the key does not cover a top-level file.
+  test('the first Python file stamps the fresh fingerprint', async () => {
+    const run = await runSteps({ before: { 'main.ts': 'export const a = 1;\n' }, steps: [{ 'tool.py': helper }] }, metadata);
+    const [step] = run.steps;
+    expectKeyedParity(step!, 'first Python file');
+    expect(run.parentMetadata[PYTHON_ROOTS_KEY], 'the parent has no Python file').toBe('');
+    expect(step!.fresh[PYTHON_ROOTS_KEY], 'the fresh index has Python roots').toMatch(/^[0-9a-f]{40}$/);
+    expect(step!.published[PYTHON_ROOTS_KEY], 'published root fingerprint').toBe(step!.fresh[PYTHON_ROOTS_KEY]);
+  }, 240_000);
+
+  test('deleting the last Python file stamps the empty fingerprint', async () => {
+    const run = await runSteps({ before: { 'main.ts': 'export const a = 1;\n', 'tool.py': helper }, steps: [{ 'tool.py': null }] }, metadata);
+    const [step] = run.steps;
+    expectKeyedParity(step!, 'last Python file');
+    expect(run.parentMetadata[PYTHON_ROOTS_KEY], 'the parent has Python roots').toMatch(/^[0-9a-f]{40}$/);
+    expect(step!.fresh[PYTHON_ROOTS_KEY], 'the fresh index has no Python file').toBe('');
+    expect(step!.published[PYTHON_ROOTS_KEY], 'published root fingerprint').toBe('');
+  }, 240_000);
+});
+
+// Each way a change can move a root. `src/` beside a service's config, a
+// package's parent, a declared root and an import path are roots only while
+// they hold a `.py` file.
+const declaredLib = { 'lib/mod.py': helper, 'other/mod.py': extra, 'main.py': callsHelper('mod') };
+const where = (dir: string) => `[tool.setuptools.packages.find]\nwhere = ["${dir}"]\n`;
+const rootChanges: Record<string, StepsCase> = {
+  'a new package top': {
+    before: { 'main.py': callsHelper('core'), 'libs/run.py': 'from shapes import circle\n\ndef run():\n    return circle.helper()\n' },
+    steps: [{ 'libs/shapes/__init__.py': '# package\n', 'libs/shapes/circle.py': helper }],
+  },
+  'an __init__.py added at a top': newPackage,
+  'an __init__.py removed at a top': { before: { ...appPackage, 'pkg/app/__init__.py': '# package\n' }, steps: [{ 'pkg/app/__init__.py': null }] },
+  'a Python config added': { before: declaredLib, steps: [{ 'pyproject.toml': where('lib') }] },
+  'a Python config edited': { before: { ...declaredLib, 'pyproject.toml': where('lib') }, steps: [{ 'pyproject.toml': where('other') }] },
+  'a Python config deleted': { before: { ...declaredLib, 'pyproject.toml': where('lib') }, steps: [{ 'pyproject.toml': null }] },
+  'a tool config added below the top': {
+    before: { 'svc/app/main.py': callsHelper('helpers'), 'svc/app/lib/util.py': helper, 'svc/shared/helpers.py': helper },
+    steps: [{ 'svc/app/pytest.ini': '[pytest]\npythonpath = ../shared\n' }],
+  },
+  'a rename that moves a root': {
+    before: {
+      'svc/pkg/__init__.py': '# package\n', 'svc/pkg/mod.py': helper,
+      'svc/run.py': 'from pkg import mod\n\ndef run():\n    return mod.helper()\n',
+      'tools/run.py': 'from pkg import mod\n\ndef run():\n    return mod.helper()\n',
+    },
+    steps: [{ 'svc/pkg/__init__.py': null, 'svc/pkg/mod.py': null, 'tools/pkg/__init__.py': '# package\n', 'tools/pkg/mod.py': helper }],
+  },
+  'a folder that gains its first Python file': { before: { 'main.py': callsHelper('util'), 'lib/x.py': helper }, steps: [{ 'src/util.py': helper }] },
+  'a path an ignore rule stops hiding': {
+    before: { '.gitignore': 'src/\n', 'main.py': callsHelper('util'), 'lib/x.py': helper },
+    untracked: { 'src/util.py': helper },
+    steps: [{ '.gitignore': '# none\n' }],
+  },
+  'a path an ignore rule starts hiding': {
+    before: { '.gitignore': '# none\n', 'main.py': callsHelper('util'), 'lib/x.py': helper },
+    untracked: { 'src/util.py': helper },
+    steps: [{ '.gitignore': 'src/\n' }],
+  },
+};
+
+describe.runIf(process.platform === 'linux')('a change that moves the Python root set', () => {
+  test.each(Object.keys(rootChanges))('%s: touches the root set, builds the whole index, matches a fresh index', async name => {
+    expectRootsRebuilt(await runOnce(rootChanges[name]!), name);
+  }, 240_000);
+
+  // M2's reuse rests on the selection's key; without it the stamp is stale.
+  test('control: a selection that drops the root-set key keeps a stamp a fresh index does not have', async () => {
+    const seek = selectionModule.seekChangedReferenceDependencies;
+    vi.spyOn(selectionModule, 'seekChangedReferenceDependencies').mockImplementation((...args) => {
+      const selection = seek(...args);
+      return selection && { ...selection, changedLookups: selection.changedLookups.filter(([kind]) => kind !== 'python-root-set') };
+    });
+    const run = await runSteps(rootChanges['a folder that gains its first Python file']!, metadata);
+    const [step] = run.steps;
+    expect(step!.stagedRoots, 'root sets staged from a row').toBeGreaterThan(0);
+    expect(step!.published[PYTHON_ROOTS_KEY], 'the stale stamp is caught').not.toBe(step!.fresh[PYTHON_ROOTS_KEY]);
+  }, 240_000);
 });
 
 describe.runIf(process.platform === 'linux')('a keyed Python sync and the module index', () => {
   test('an edit that leaves the root set builds no whole Python module index', async () => {
-    const [step] = (await runOnce(providerEdit)).steps;
-    expectKeyedParity(step!, 'provider edit');
-    expect(step!.scans['python-module-index'], 'whole scans that built the Python module index').toEqual([]);
+    expectRootsHeld((await runOnce(providerEdit)).steps[0]!, 'provider edit');
   }, 240_000);
 
-  test('an edit that changes the root set rebuilds the module index and matches a fresh index', async () => {
-    const [step] = (await runOnce(newPackage)).steps;
-    expectKeyedParity(step!, 'new package');
-    expect(step!.scans['python-module-index'].length, 'the rebuild is counted').toBeGreaterThan(0);
+  test('an added module re-resolves its importer from probes, with no whole index', async () => {
+    const run = await runOnce(moduleAdded);
+    expect(run.parent.edges, 'the importer reaches the added module').not.toEqual(run.steps[0]!.target.edges);
+    expectRootsHeld(run.steps[0]!, 'module added');
+  }, 240_000);
+
+  test('a removed module re-resolves its importer from probes, with no whole index', async () => {
+    const run = await runOnce(moduleRemoved);
+    expect(run.parent.edges, 'the importer loses the removed module').not.toEqual(run.steps[0]!.target.edges);
+    expectRootsHeld(run.steps[0]!, 'module removed');
+  }, 240_000);
+
+  test('control: a probe that misses the added module differs from a fresh index', async () => {
+    const run = await runSteps(moduleAdded, {
+      ...metadata,
+      editStagedRoots: staged => {
+        const hasFile = staged.hasFile;
+        staged.hasFile = file => file !== 'extra.py' && hasFile(file);
+      },
+    });
+    const [step] = run.steps;
+    expect(step!.stagedRoots, 'root sets staged from a row').toBeGreaterThan(0);
+    expect(step!.synced.edges, 'the importer resolved without the added module').not.toEqual(step!.target.edges);
+  }, 240_000);
+
+  // Two configs name one root, each for its own folder: svc/ reaches
+  // svc/tests, svc/app/ itself. Disjoint claims keep the first, and svc/a.py,
+  // which sorts before svc/app/, must not reorder them: no input of the roots
+  // changed, so the selection does not touch them.
+  test('a file that sorts before a folder keeps the reach of disjoint claims on one root', async () => {
+    const run = await runSteps({
+      before: {
+        'svc/pytest.ini': '[pytest]\npythonpath = tests/support\n',
+        'svc/app/pytest.ini': '[pytest]\npythonpath = ../tests/support\n',
+        'svc/tests/support/helpers.py': helper,
+        'svc/app/lib/util.py': helper,
+        'svc/app/main.py': callsHelper('helpers'),
+      },
+      steps: [{ 'svc/a.py': helper }],
+    }, metadata);
+    const [step] = run.steps;
+    expectKeyedParity(step!, 'file before a folder');
+    expect(run.parentMetadata[PYTHON_ROOTS_KEY], 'the root set holds').toBe(step!.fresh[PYTHON_ROOTS_KEY]);
+    expectRootsHeld(step!, 'file before a folder');
   }, 240_000);
 });
 
-// The roots row (S-g, pending the architect's answer): a base keeps its
-// Python roots so a keyed sync need not rebuild them. Red until the row
-// exists. A row whose roots do not hash to the predecessor's stamp is never
-// used, and a base without the row builds the full index; both answer as a
-// fresh index does. The stale row's roots would resolve `import mod` to
-// lib/mod.py, which no root holds.
-const ROOTS_ROW = 'shared_python_roots';
+// A stale row: its roots ('lib' a project root) would resolve `import mod`
+// to lib/mod.py, which no root holds.
 const moduleUnderLib: StepsCase = {
-  before: { 'lib/mod.py': 'def helper():\n    return 1\n', 'main.py': 'import mod\n\ndef run():\n    return mod.helper()\n' },
-  steps: [{ 'main.py': 'import mod\n\ndef run():\n    return mod.helper()\n\n# edited\n' }],
+  before: { 'lib/mod.py': helper, 'main.py': callsHelper('mod') },
+  steps: [{ 'main.py': `${callsHelper('mod')}\n# edited\n` }],
 };
+const staleRow = JSON.stringify({ version: 1, projectRoots: ['', 'lib'], localRoots: [] });
 
 describe.runIf(process.platform === 'linux')('the Python roots row of a base', () => {
-  test('a stale roots row is not used: the module index is rebuilt and matches a fresh index', async () => {
+  test('the base row holds the roots its stamp digests, and an edit that leaves them is staged from it', async () => {
+    const run = await runSteps(moduleUnderLib, metadata);
+    const [step] = run.steps;
+    expectRootsHeld(step!, 'edit under the row');
+    expect(rowDigest(step!.published[ROOTS_ROW]), 'the published row holds the published roots').toBe(step!.published[PYTHON_ROOTS_KEY]);
+  }, 240_000);
+
+  test('a row whose roots do not digest to the stamp is not used: the whole index is built and matches a fresh index', async () => {
     const [step] = (await runSteps(moduleUnderLib, {
+      ...metadata,
       editBase: db => {
-        const stale = JSON.stringify({ version: 1, projectRoots: ['', 'lib'], localRoots: [] });
-        expect(db.prepare('UPDATE project_metadata SET value = ? WHERE key = ?').run(stale, ROOTS_ROW).changes, `the base held ${ROOTS_ROW}`).toBe(1);
+        expect(db.prepare('UPDATE project_metadata SET value = ? WHERE key = ?').run(staleRow, ROOTS_ROW).changes, `the base held ${ROOTS_ROW}`).toBe(1);
       },
     })).steps;
     expectKeyedParity(step!, 'stale row');
-    expect(step!.scans['python-module-index'].length, 'the rebuild is counted').toBeGreaterThan(0);
+    expect(step!.stagedRoots, 'root sets staged from the stale row').toBe(0);
+    expect(step!.scans['python-module-index'].length, 'the whole module index is built').toBeGreaterThan(0);
+    expect(step!.published[PYTHON_ROOTS_KEY], 'published root fingerprint').toBe(step!.fresh[PYTHON_ROOTS_KEY]);
   }, 240_000);
 
-  test('a base without the roots row builds the full module index and matches a fresh index', async () => {
+  test('control: the stale row, used without its digest check, differs from a fresh index', async () => {
+    const rows = await import('../src/shared/python-roots-stage');
+    vi.spyOn(rows, 'stageReplayPythonRoots').mockImplementation(() => JSON.parse(staleRow) as PythonRoots);
+    const [step] = (await runSteps(moduleUnderLib, metadata)).steps;
+    expect(step!.stagedRoots, 'root sets staged from the stale row').toBeGreaterThan(0);
+    expect(step!.synced.edges, 'main.py resolved through the stale roots').not.toEqual(step!.target.edges);
+  }, 240_000);
+
+  test('a base without the roots row builds the whole module index and matches a fresh index', async () => {
     const [step] = (await runSteps(moduleUnderLib, {
+      ...metadata,
       editBase: db => {
         expect(db.prepare('DELETE FROM project_metadata WHERE key = ?').run(ROOTS_ROW).changes, `the base held ${ROOTS_ROW}`).toBe(1);
       },
     })).steps;
     expectKeyedParity(step!, 'no row');
-    expect(step!.scans['python-module-index'].length, 'the full build is counted').toBeGreaterThan(0);
+    expect(step!.stagedRoots, 'root sets staged without a row').toBe(0);
+    expect(step!.scans['python-module-index'].length, 'the whole module index is built').toBeGreaterThan(0);
+    expect(step!.published[PYTHON_ROOTS_KEY], 'published root fingerprint').toBe(step!.fresh[PYTHON_ROOTS_KEY]);
+  }, 240_000);
+
+  // The second sync starts from the first one's overlay, which keeps the row.
+  test('a second sync stages the roots from the overlay the first one published', async () => {
+    const run = await runSteps({ ...moduleUnderLib, steps: [moduleUnderLib.steps[0]!, { 'lib/mod.py': `${helper}\n# edited\n` }] }, metadata);
+    for (const [index, step] of run.steps.entries()) expectRootsHeld(step, `step ${index + 1}`);
   }, 240_000);
 });
