@@ -24,9 +24,13 @@ const repo = 'github.com/example/keyed-route-exits';
 const providerPath = 'changing_provider.py';
 const provider = 'def existing_action():\n    return 1\n';
 const reader = 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action()\n';
-// review-controls-2 "base caller": the base already has reader.py calling new_action.
+// The provider gains new_action, which reader.py already calls.
 const withCall = `${provider}\ndef new_action():\n    return 2\n`;
-const bodyEdit = `${provider}\ndef new_action():\n    return 3\n`;
+// An edit-shape exit that stays after PR b2: in a project with a Java file, the keyed route cannot
+// yet scope the Spring synthesis pass, so any edit leaves it (B5 in shared-r9-review-controls.test.ts;
+// PR c3 closes it).
+const javaFile = { 'src/Thing.java': 'public class Thing {\n  void run() { helper(); }\n  void helper() {}\n}\n' };
+const passExit = 'unproved-synthesis-passes: springEdges';
 const thisFile = '__tests__/shared-keyed-route-exits.test.ts';
 const repositoryRoot = path.resolve(__dirname, '..');
 // resolution-dependencies.ts keeps the seal table's name private; the check below proves it exists.
@@ -49,7 +53,10 @@ function scratch(prefix: string): string {
   return directory;
 }
 
-/** A shared checkout with an established keyed predecessor; the setup's own exits go to a census of their own. */
+/**
+ * A shared checkout; with background files it has an established keyed predecessor, without them
+ * the next edit is keyed from the base. The setup's own exits go to a census of their own.
+ */
 async function fixture(background: number, additional: Record<string, string> = {}) {
   const directory = scratch('codegraph-keyed-route-exits-');
   const root = path.join(directory, 'checkout');
@@ -72,7 +79,10 @@ async function fixture(background: number, additional: Record<string, string> = 
   for (let i = 0; i < background; i++) {
     files[`background${i}.go`] = `package background\nfunc background${i}() { unrelatedTarget${i}() }\n`;
   }
-  for (const [file, source] of Object.entries(files)) fs.writeFileSync(path.join(root, file), source);
+  for (const [file, source] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), source);
+  }
   git(root, ['add', '.']);
   git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
   const checkout = sharedCheckout(root);
@@ -98,35 +108,35 @@ function census(directory: string): CensusLine[] {
   return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as CensusLine);
 }
 
-test.runIf(process.platform === 'linux')('strict mode throws for the base caller edit shape', async () => {
-  const { checkout, root } = await fixture(4, { [providerPath]: withCall });
+test.runIf(process.platform === 'linux')('strict mode throws for an unscoped synthesis pass', async () => {
+  const { checkout, root } = await fixture(0, javaFile);
   expect(process.env.CODEGRAPH_EDIT_SHAPE_CENSUS).toBeUndefined();
-  fs.writeFileSync(path.join(root, providerPath), bodyEdit);
-  await expect(syncShared(checkout)).rejects.toThrow(/EditShapeFallback: unselected-incident-edge at src\/shared\/replay-dependency-publication\.ts:\d+/);
+  fs.writeFileSync(path.join(root, providerPath), withCall);
+  await expect(syncShared(checkout)).rejects.toThrow(/EditShapeFallback: unproved-synthesis-passes: springEdges at src\/shared\/replay-dependency-patch\.ts:\d+/);
 }, 90_000);
 
 test.runIf(process.platform === 'linux')('a pending entry for the running test silences the throw', async () => {
-  const { checkout, generation, root, directory } = await fixture(4, { [providerPath]: withCall });
+  const { checkout, generation, root, directory } = await fixture(0, javaFile);
   // The setup sets these from edit-shape-pending.json; this test stands in for an entry.
   const reached = path.join(directory, 'reached');
-  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_PENDING', JSON.stringify(['unselected-incident-edge']));
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_PENDING', JSON.stringify([passExit]));
   vi.stubEnv('CODEGRAPH_EDIT_SHAPE_REACHED', reached);
-  fs.writeFileSync(path.join(root, providerPath), bodyEdit);
+  fs.writeFileSync(path.join(root, providerPath), withCall);
   expect(await syncShared(checkout)).toBe(generation);
-  expect(fs.readFileSync(reached, 'utf8').split('\n').filter(Boolean)).toContain('unselected-incident-edge');
+  expect(fs.readFileSync(reached, 'utf8').split('\n').filter(Boolean)).toContain(passExit);
 }, 90_000);
 
-test.runIf(process.platform === 'linux')('census mode records the base caller edit shape and continues', async () => {
-  const { checkout, generation, root, directory } = await fixture(4, { [providerPath]: withCall });
+test.runIf(process.platform === 'linux')('census mode records an unscoped synthesis pass and continues', async () => {
+  const { checkout, generation, root, directory } = await fixture(0, javaFile);
   const exits = path.join(directory, 'census');
   vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', exits);
-  fs.writeFileSync(path.join(root, providerPath), bodyEdit);
+  fs.writeFileSync(path.join(root, providerPath), withCall);
   expect(await syncShared(checkout)).toBe(generation);
   const lines = census(exits);
-  expect(lines.filter(line => line.reason === 'unselected-incident-edge')).toEqual([expect.objectContaining({
+  expect(lines.filter(line => line.reason === passExit)).toEqual([expect.objectContaining({
     version: 1, class: 'edit-shape', condition: null,
-    site: expect.stringMatching(/^src\/shared\/replay-dependency-publication\.ts:\d+$/),
-    testFile: thisFile, testName: 'census mode records the base caller edit shape and continues',
+    site: expect.stringMatching(/^src\/shared\/replay-dependency-patch\.ts:\d+$/),
+    testFile: thisFile, testName: 'census mode records an unscoped synthesis pass and continues',
     pid: process.pid, inSharedSync: true,
   })]);
 }, 90_000);
@@ -271,13 +281,13 @@ test('asUnreadableInput types each kind of failed read and returns any other err
 // The sync record's route for each kind of exit (plan 4.2).
 
 linuxTest('the record says edit-shape-fallback with the reason when strict mode is off', async () => {
-  const { checkout, generation, root, directory } = await fixture(4, { [providerPath]: withCall });
+  const { checkout, generation, root, directory } = await fixture(0, javaFile);
   const record = path.join(directory, 'record.json');
   vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
   vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
-  fs.writeFileSync(path.join(root, providerPath), bodyEdit);
+  fs.writeFileSync(path.join(root, providerPath), withCall);
   expect(await syncShared(checkout)).toBe(generation);
-  expect(readRecord(record)).toMatchObject({ route: 'edit-shape-fallback', reason: 'unselected-incident-edge' });
+  expect(readRecord(record)).toMatchObject({ route: 'edit-shape-fallback', reason: passExit });
 }, 90_000);
 
 linuxTest('the record says rebuild:<reason> for a damaged prior dependency receipt', async () => {
@@ -312,7 +322,7 @@ linuxTest('a busy prior overlay refuses the sync, keeps the overlay, and the rec
 // ---------------------------------------------------------------------------
 // M5: a sink narrows; a TypeError in the step it guards propagates unchanged, the same object (R1).
 // The synthesis test also guards the sinks a keyed-route error passes on its way out:
-// replay-dependency-patch.ts (publication catch) and both catches of replayOverlay.
+// replay-dependency-patch.ts (publication catch) and replayOverlay's catch.
 
 linuxTest('a TypeError reading the prior input receipt propagates', async () => {
   const { checkout, root } = await fixture(4);
