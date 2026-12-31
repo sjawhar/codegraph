@@ -339,14 +339,25 @@ test.runIf(process.platform === 'linux')('shared discovery sees a hidden edit an
   expect(git(checkout.root, ['diff', 'HEAD', '--', 'first.ts'])).toBe('');
 
   const replayOverlay = replay.replayOverlay;
-  const discoveries: Array<readonly string[] | undefined> = [];
-  const observe = vi.spyOn(replay, 'replayOverlay').mockImplementation(options => {
-    discoveries.push(options.discovery?.paths);
-    return replayOverlay(options);
+  // Each replay call: its discovery, its predecessor, the refusal it rebuilds after, and its route or error.
+  const calls: Array<{ paths?: readonly string[]; from: string; rebuildReason?: string; outcome: string }> = [];
+  const observe = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const call = { paths: options.discovery?.paths && [...options.discovery.paths].sort(),
+      from: options.previousOverlayPath ? 'prior' : options.basePredecessor ? 'base' : 'none',
+      rebuildReason: options.rebuildReason, outcome: 'running' };
+    calls.push(call);
+    try {
+      const result = await replayOverlay(options);
+      call.outcome = result.replayWork.dependencyExecution?.route ?? 'no route';
+      return result;
+    } catch (error) {
+      call.outcome = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      throw error;
+    }
   });
   try {
     expect(await syncShared(checkout)).toBe(generation);
-    expect(discoveries).toEqual([['first.ts']]);
+    expect(calls.map(call => call.paths)).toEqual([['first.ts']]);
 
     const { db } = createDatabase(overlayPath(checkout));
     try {
@@ -359,7 +370,14 @@ test.runIf(process.platform === 'linux')('shared discovery sees a hidden edit an
 
     write(checkout.root, 'second.ts', 'export function run() { return 3; }\n');
     expect(await syncShared(checkout)).toBe(generation);
-    expect(discoveries).toEqual([['first.ts'], undefined]);
+    // The damaged input receipt leaves no discovery against the prior overlay, so the keyed route
+    // refuses it and the sync rebuilds from the base on the keyed route (repair plan D2, ruling 136
+    // section 5). The rebuild reads only the paths that differ from the base.
+    expect(calls.slice(1)).toEqual([
+      { paths: undefined, from: 'prior', rebuildReason: undefined, outcome: expect.stringContaining('missing-input-discovery') },
+      { paths: ['added.ts', 'barrel.ts', 'first.ts', 'second.ts'], from: 'base', rebuildReason: 'missing-input-discovery',
+        outcome: 'keyed' },
+    ]);
     const rows = inspectOverlay(checkout, generation, 4, graphRows);
     await expectFreshRows(checkout, rows);
   } finally { observe.mockRestore(); }
