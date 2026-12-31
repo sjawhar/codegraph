@@ -3,8 +3,7 @@ import {
   hasOverlayReferenceProof, overlayReferenceContacts, seekOverlayReferenceProducers,
 } from './overlay-reference-dependencies';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
-import { carriedGoProducerCount, sealGoEdgeReceipts, snapshotCarriedGoCalls,
-  type CarriedGoCalls } from './go-affected-edge-receipts';
+import { snapshotCarriedGoCalls, type CarriedGoCalls } from './go-affected-edge-receipts';
 import type { ReplayWork } from './replay-facts';
 import { seekAffectedReferenceProducers } from './replay-reference-groups';
 
@@ -114,18 +113,4 @@ export function planAffectedExecution(
 
 function hasBatchTable(db: SqliteDatabase, schema: 'base' | 'prior_overlay', name: string): boolean {
   return db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type = 'table' AND name = ?`).get(name) !== undefined;
-}
-
-export function sealAffectedExecution(db: SqliteDatabase, selected: number, reusedBase: number): void {
-  const replacements = db.prepare('SELECT count(*) AS n FROM main.overlay_reference_producers').get().n;
-  if (replacements + reusedBase !== selected + carriedGoProducerCount(db)) return;
-  db.transaction(() => {
-    db.exec(`CREATE TABLE main.${RECEIPT} (version INTEGER PRIMARY KEY, replacements INTEGER NOT NULL);
-      ${['overlay_reference_proof', 'overlay_reference_producers', 'overlay_reference_posting', EXTRACTION_RECEIPT,
-        'raw_files', 'raw_nodes', 'raw_unresolved_refs'].flatMap(table => ['INSERT', 'UPDATE', 'DELETE'].map(op =>
-        `CREATE TRIGGER ${RECEIPT}_${table}_${op.toLowerCase()} AFTER ${op} ON ${table}
-          BEGIN DELETE FROM ${RECEIPT}; END;`)).join('\n')}`);
-    sealGoEdgeReceipts(db, RECEIPT);
-    db.prepare(`INSERT INTO main.${RECEIPT} VALUES (1, ?)`).run(replacements);
-  })();
 }
