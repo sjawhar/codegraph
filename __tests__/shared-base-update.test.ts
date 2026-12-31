@@ -34,6 +34,19 @@ function commit(cwd: string, message: string): string {
   return git(cwd, 'rev-parse', 'HEAD');
 }
 
+/** Write each file, or delete it where the content is null. */
+function writeFiles(root: string, files: Record<string, string | null>): void {
+  for (const [file, content] of Object.entries(files)) {
+    const filename = path.join(root, file);
+    if (content === null) {
+      fs.unlinkSync(filename);
+    } else {
+      fs.mkdirSync(path.dirname(filename), { recursive: true });
+      fs.writeFileSync(filename, content);
+    }
+  }
+}
+
 function route(root: string, target: 'first' | 'second'): void {
   fs.writeFileSync(path.join(root, 'barrel.ts'), `export { run } from './${target}';\n`);
 }
@@ -59,7 +72,7 @@ interface Fixture {
   database(generation: string): string;
 }
 
-function fixture(): Fixture {
+function fixture(files?: Record<string, string>): Fixture {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-base-update-')));
   scratch.push(tmp);
   const source = path.join(tmp, 'source');
@@ -74,12 +87,16 @@ function fixture(): Fixture {
   fs.mkdirSync(path.dirname(config), { recursive: true });
   git(source, 'init', '-q', '--initial-branch=main');
   git(source, 'remote', 'add', 'origin', `https://${repo}.git`);
-  fs.writeFileSync(path.join(source, 'caller.ts'),
-    "import { run } from './barrel';\nexport function caller() { return run() + hostSupplied(); }\n");
-  fs.writeFileSync(path.join(source, 'first.ts'), 'export function run() { return 1; }\n');
-  fs.writeFileSync(path.join(source, 'second.ts'), 'export function run() { return 2; }\n');
-  fs.writeFileSync(path.join(source, 'obsolete.ts'), 'export function obsolete() {}\n');
-  route(source, 'first');
+  if (files) {
+    writeFiles(source, files);
+  } else {
+    fs.writeFileSync(path.join(source, 'caller.ts'),
+      "import { run } from './barrel';\nexport function caller() { return run() + hostSupplied(); }\n");
+    fs.writeFileSync(path.join(source, 'first.ts'), 'export function run() { return 1; }\n');
+    fs.writeFileSync(path.join(source, 'second.ts'), 'export function run() { return 2; }\n');
+    fs.writeFileSync(path.join(source, 'obsolete.ts'), 'export function obsolete() {}\n');
+    route(source, 'first');
+  }
   const initial = commit(source, 'Add caller and two implementations');
   const configure = (sourceClone: string, id?: unknown) => fs.writeFileSync(config, JSON.stringify({
     store, repositories: [{ repo, repositoryId: id, defaultBranch: 'main', sourceClone }],
@@ -169,6 +186,12 @@ function graphRows(db: GraphReader) {
     expect(columns, table).not.toBe('');
     return [table, db.prepare(`SELECT ${columns} FROM ${table} ORDER BY ${columns}`).all()];
   }));
+}
+
+function calleesNamed(db: GraphReader, caller: string, callee: string) {
+  return db.prepare(`SELECT target.file_path AS path FROM edges
+    JOIN nodes source ON source.id = edges.source JOIN nodes target ON target.id = edges.target
+    WHERE edges.kind = 'calls' AND source.name = ? AND target.name = ? ORDER BY target.file_path`).all(caller, callee);
 }
 
 function callees(db: GraphReader, caller: string) {
@@ -1170,4 +1193,246 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
       expect(spawnSync('flock', ['-xn', fetchLock, 'true']).status).toBe(1);
     } finally { fs.closeSync(fetchFd); }
   });
+});
+
+// Plan t3s: `base update` resolves only its changed scope. Every expected file
+// list below is written from the fixture's text, and each update is compared
+// with a fresh full build of the same commit on its edge rows.
+const unrelatedFile = { 'unrelated.ts': 'function isolated() {}\nexport function reader() { isolated(); }\n' };
+const provider = 'function leaf() {}\nfunction twig() {}\nexport function oldName() { leaf(); }\n';
+const providerReader = "import { oldName } from './provider';\nexport function read() { oldName(); }\n";
+const aliasMap = (directory: string) => JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@lib/*': [`${directory}/*`] } } });
+const aliasTree = {
+  'tsconfig.json': aliasMap('lib1'),
+  'lib1/u.ts': 'export function foo() { return 1; }\n',
+  'lib2/u.ts': 'export function foo() { return 2; }\n',
+  'c.ts': "import { foo } from '@lib/u';\nexport function bar() { return foo(); }\n",
+  'independent.go': 'package independent\nfunc main() { helper() }\nfunc helper() {}\n',
+};
+const firstSide = "import { helper } from './b';\nexport function foo() { helper(); }\n";
+const secondSide = "import { foo } from './a';\nexport function helper() { foo(); }\n";
+const dartReaders = {
+  'pubspec.yaml': 'name: app1\n',
+  'lib/a.dart': 'void foo() {}\n',
+  'lib/b.dart': "import 'package:app1/a.dart';\nvoid bar() { foo(); }\n",
+  'lib/c.dart': "import 'package:app1/a.dart';\nvoid baz() { foo(); }\n",
+  'lib/d.dart': 'void qux() { quux(); }\nvoid quux() {}\n',
+};
+
+interface ScopeRecord {
+  filesChanged: string[];
+  resolutionInputs: Array<{ path: string; files: string[] }>;
+  expectedFiles: string[];
+  resolvedFiles: string[];
+  inScopeFileCount: number;
+  wholeProjectReason?: 'expected-scope-covers-project' | 'resolution-input-forces-project';
+  forcingInputs?: string[];
+}
+
+/** Make the parent's sealed read statistics stale, and show the comparison catches it. */
+function staleStatistics(database: string): void {
+  expect(readValue(database, readStatistics)).toEqual(readValue(database, countStatisticsFromGraph));
+  fs.chmodSync(database, 0o600);
+  const stale = new DatabaseSync(database);
+  try {
+    expect(stale.prepare('UPDATE shared_file_edge_totals SET edge_count = edge_count + 7').run().changes).toBeGreaterThan(0);
+    expect(stale.prepare('UPDATE shared_node_fts_tokens SET tokens = tokens + 5').run().changes).toBeGreaterThan(0);
+  } finally { stale.close(); }
+  fs.chmodSync(database, 0o400);
+  expect(readValue(database, readStatistics)).not.toEqual(readValue(database, countStatisticsFromGraph));
+}
+
+/** The distinct paths of a complete resolve trace; a trace without its final line fails. */
+function resolvedPaths(trace: string): string[] {
+  const lines = fs.readFileSync(trace, 'utf8').trimEnd().split('\n');
+  const completion = lines.pop();
+  const paths = [...new Set(lines.filter(line => line !== ''))].sort();
+  expect(completion).toBe(`#complete ${paths.length}`);
+  return paths;
+}
+
+interface ScopedUpdate {
+  f: Fixture;
+  parent: BaseManifest;
+  updated: BaseManifest & { resolutionScope?: ScopeRecord };
+  fresh: { manifest: BaseManifest; database: string };
+  resolved: string[];
+  parsed: string[];
+}
+
+function scopedUpdate(before: Record<string, string>, change: Record<string, string | null>): ScopedUpdate {
+  const f = fixture(before);
+  const parent = legacyBuild(f);
+  staleStatistics(f.database(parent.generation));
+  writeFiles(f.source, change);
+  const target = commit(f.source, 'Change the scoped fixture');
+  const trace = path.join(f.tmp, 'resolved-files.log');
+  const parseTrace = path.join(f.tmp, 'parsed-files.log');
+  fs.writeFileSync(parseTrace, '');
+  const updated = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', parent.generation], {
+    CODEGRAPH_TRACE_RESOLVE: trace, CODEGRAPH_TRACE_PARSE: parseTrace,
+  }));
+  const fresh = freshTarget(f, target);
+  const parsed = fs.readFileSync(parseTrace, 'utf8').split('\n').filter(line => line !== '').sort();
+  return { f, parent, updated, fresh, resolved: resolvedPaths(trace), parsed };
+}
+
+/** Edge rows first: control (b) must fail the unchanged importer here, not on the record. */
+function expectFreshGraph({ f, updated, fresh }: ScopedUpdate): void {
+  const freshRows = readValue(fresh.database, graphRows);
+  expect(freshRows.edges.length).toBeGreaterThan(0);
+  expect(readValue(f.database(updated.generation), graphRows)).toEqual(freshRows);
+  // Ruling 184b: both summary tables equal a fresh full build's, from a parent with stale totals.
+  const statistics = readValue(f.database(updated.generation), readStatistics);
+  expect(statistics).toEqual(readValue(fresh.database, readStatistics));
+  expect(statistics).toEqual(readValue(f.database(updated.generation), countStatisticsFromGraph));
+}
+
+function freshFileCount(fresh: { database: string }): number {
+  return readValue(fresh.database, db => Number(db.prepare('SELECT count(*) AS count FROM files').get()?.count));
+}
+
+const scopeFixtures: Array<{ name: string; before: Record<string, string>; change: Record<string, string | null>;
+  expected: string[]; inScope: number; inputs?: Array<{ path: string; files: string[] }> }> = [
+  {
+    name: 'one changed file whose declarations no other file reads',
+    before: { ...unrelatedFile, 'local.ts': 'function one() {}\nfunction two() {}\nexport function start() { one(); }\n' },
+    change: { 'local.ts': 'function one() {}\nfunction two() {}\nexport function start() { two(); }\n' },
+    expected: ['local.ts'], inScope: 2,
+  }, {
+    name: 'a renamed declaration and its reader',
+    before: { ...unrelatedFile, 'provider.ts': provider, 'reader.ts': providerReader },
+    change: { 'provider.ts': provider.replace('oldName', 'newName') },
+    expected: ['provider.ts', 'reader.ts'], inScope: 3,
+  }, {
+    name: 'a deleted file and its former reader',
+    before: { ...unrelatedFile, 'provider.ts': provider, 'reader.ts': providerReader },
+    change: { 'provider.ts': null },
+    expected: ['reader.ts'], inScope: 2,
+  }, {
+    name: 'a retained Python importer of an added module',
+    before: { ...unrelatedFile, 'main.py': 'import helpers.tools\n\ndef main():\n    helpers.tools.tool()\n', 'helpers/__init__.py': '' },
+    change: { 'helpers/tools.py': 'def tool():\n    return 1\n' },
+    expected: ['main.py'], inScope: 4,
+  }, {
+    name: 'the unchanged importer of a changed path alias',
+    before: aliasTree,
+    change: { 'tsconfig.json': aliasMap('lib2') },
+    expected: ['c.ts'], inScope: 4, inputs: [{ path: 'tsconfig.json', files: ['c.ts'] }],
+  },
+];
+
+// Each case runs three CLI builds: the parent, the update and the fresh oracle.
+const SCOPED_TIMEOUT = 180_000;
+
+describe.runIf(process.platform === 'linux')('scoped resolution in base update', () => {
+  test.each(scopeFixtures)('resolves exactly the affected files: $name', ({ before, change, expected, inScope, inputs }) => {
+    const run = scopedUpdate(before, change);
+    expectFreshGraph(run);
+    if (inputs) {
+      expect(readValue(run.f.database(run.parent.generation), db => calleesNamed(db, 'bar', 'foo'))).toEqual([{ path: 'lib1/u.ts' }]);
+      expect(readValue(run.f.database(run.updated.generation), db => calleesNamed(db, 'bar', 'foo'))).toEqual([{ path: 'lib2/u.ts' }]);
+    }
+    expect(run.resolved).toEqual(expected);
+    expect(freshFileCount(run.fresh)).toBe(inScope);
+    expect(run.updated.resolutionScope).toEqual({
+      filesChanged: Object.keys(change).sort(), resolutionInputs: inputs ?? [],
+      expectedFiles: expected, resolvedFiles: expected, inScopeFileCount: inScope,
+    });
+  }, SCOPED_TIMEOUT);
+
+  test('a body-only edit selects no reader whose answer facts are unchanged (S-f)', () => {
+    // The edit keeps every line and column of every declaration: only a call inside oldName changes.
+    const run = scopedUpdate({ ...unrelatedFile, 'provider.ts': provider, 'reader.ts': providerReader },
+      { 'provider.ts': provider.replace('{ leaf(); }', '{ twig(); }') });
+    expectFreshGraph(run);
+    // reader.ts reads oldName, whose answer facts are unchanged. Its reads keyed by provider.ts are
+    // compared kinds (the path exists, the file's nodes) whose answers are unchanged; none is `source`.
+    expect(readValue(run.f.database(run.parent.generation), db => db.prepare(`SELECT DISTINCT p.kind
+      FROM resolution_dependency_posting p JOIN raw_unresolved_refs r ON r.id = p.producer
+      WHERE r.file_path = 'reader.ts' AND p.key = 'provider.ts' ORDER BY p.kind`).all().map(row => String(row.kind))))
+      .toEqual(['graph-file', 'path-exists']);
+    expect(run.resolved).toEqual(['provider.ts']);
+    expect(run.updated.resolutionScope?.expectedFiles).toEqual(['provider.ts']);
+  }, SCOPED_TIMEOUT);
+
+  test.each([
+    {
+      name: 'both files edited',
+      change: { 'a.ts': firstSide.replace('foo()', 'foo(x?: number)'), 'b.ts': secondSide + '\n' }, moved: false,
+    }, {
+      // a.ts alone changes, but b.ts reads foo, whose declaration moves down a line and gains a parameter.
+      name: 'one file edited whose declaration every other file reads',
+      change: { 'a.ts': '\n' + firstSide.replace('foo()', 'foo(x?: number)') }, moved: true,
+    },
+  ])('records that the expected scope covers the project: $name', ({ change, moved }) => {
+    const run = scopedUpdate({ 'a.ts': firstSide, 'b.ts': secondSide }, change);
+    expectFreshGraph(run);
+    const fooId = (database: string) => readValue(database, db =>
+      String(db.prepare("SELECT id FROM nodes WHERE name = 'foo' AND kind = 'function'").get()?.id));
+    const helperCallsFoo = (database: string) => readValue(database, db => db.prepare(`SELECT e.target FROM edges e
+      JOIN nodes s ON s.id = e.source WHERE e.kind = 'calls' AND s.name = 'helper'`).all());
+    const newFoo = fooId(run.fresh.database);
+    // A node ID hashes its declaration's line: a reader left out keeps an edge to the old ID.
+    if (moved) expect(newFoo).not.toBe(fooId(run.f.database(run.parent.generation)));
+    expect(helperCallsFoo(run.f.database(run.updated.generation))).toEqual([{ target: newFoo }]);
+    expect(run.resolved).toEqual(['a.ts', 'b.ts']);
+    expect(run.updated.resolutionScope).toEqual({
+      filesChanged: Object.keys(change).sort(), resolutionInputs: [],
+      expectedFiles: ['a.ts', 'b.ts'], resolvedFiles: ['a.ts', 'b.ts'], inScopeFileCount: 2,
+      wholeProjectReason: 'expected-scope-covers-project',
+    });
+  }, SCOPED_TIMEOUT);
+
+  test('records the changed input that forces the whole project when the engine cannot narrow it', () => {
+    // The Go module path is read once for every import (nearestGoModule), with no reader of its own.
+    const before = {
+      'go.mod': 'module example.com/a\n\ngo 1.21\n',
+      'main.go': 'package main\n\nimport "example.com/a/pkg"\n\nfunc main() { pkg.Run() }\n',
+      'pkg/p.go': 'package pkg\n\nfunc Run() { helper() }\n\nfunc helper() {}\n',
+    };
+    const run = scopedUpdate(before, { 'go.mod': 'module example.com/b\n\ngo 1.21\n' });
+    expectFreshGraph(run);
+    const referenceFiles = readValue(run.fresh.database, db => db.prepare(
+      'SELECT DISTINCT file_path AS path FROM raw_unresolved_refs ORDER BY file_path').all().map(row => String(row.path)));
+    expect(referenceFiles).toEqual(['main.go', 'pkg/p.go']);
+    expect(run.resolved).toEqual(referenceFiles);
+    expect(run.updated.resolutionScope).toMatchObject({
+      filesChanged: ['go.mod'], expectedFiles: referenceFiles, resolvedFiles: referenceFiles,
+      inScopeFileCount: freshFileCount(run.fresh),
+      wholeProjectReason: 'resolution-input-forces-project', forcingInputs: ['go.mod'],
+    });
+    expect(run.updated.resolutionScope?.resolutionInputs).toContainEqual({ path: 'go.mod', files: referenceFiles });
+  }, SCOPED_TIMEOUT);
+
+  test.each([
+    { name: 'dart-two-readers', before: dartReaders },
+    {
+      // The first reader in source order fills the package memo and keeps its own failed outcome.
+      name: 'dart-first-reader-unchanged',
+      before: { ...dartReaders, 'lib/b.dart': "import 'package:app1/missing.dart';\nvoid bar() {}\n" },
+    },
+  ])('re-resolves both readers of a Dart package rename: $name', ({ before }) => {
+    const run = scopedUpdate(before, { 'pubspec.yaml': 'name: app2\n' });
+    expectFreshGraph(run);
+    // R11: the parse trace names no path but the changed one.
+    expect(run.parsed.filter(file => file !== 'pubspec.yaml')).toEqual([]);
+    expect(run.resolved).toEqual(['lib/b.dart', 'lib/c.dart']);
+    expect(run.updated.resolutionScope).toMatchObject({
+      filesChanged: ['pubspec.yaml'], expectedFiles: ['lib/b.dart', 'lib/c.dart'],
+      resolvedFiles: ['lib/b.dart', 'lib/c.dart'], inScopeFileCount: freshFileCount(run.fresh),
+    });
+    expect(run.updated.resolutionScope?.wholeProjectReason).toBeUndefined();
+  }, SCOPED_TIMEOUT);
+
+  test('resolves nothing when the only changed file holds no reference', () => {
+    const run = scopedUpdate({ ...unrelatedFile, 'local.ts': 'export function start() { return 1; }\n' },
+      { 'local.ts': 'export function start() { return 2; }\n' });
+    expectFreshGraph(run);
+    // local.ts holds no reference, so the scope is empty and nothing is resolved.
+    expect(run.resolved).toEqual([]);
+    expect(run.updated.resolutionScope).toEqual({
+      filesChanged: ['local.ts'], resolutionInputs: [], expectedFiles: [], resolvedFiles: [], inScopeFileCount: 2,
+    });
+  }, SCOPED_TIMEOUT);
 });
