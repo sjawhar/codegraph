@@ -208,7 +208,7 @@ export interface ParseWorkerPoolOptions {
   createWorker?: () => ParsePoolWorker;
   /** How long destroy() waits on a worker still loading grammars (tests shorten it). Default 15s. */
   loadSettleMs?: number;
-  /** How long a terminated worker keeps its place in the pool while its exit is pending (tests shorten it). Default 15s. */
+  /** How long the pool waits for a terminated worker to exit before it treats it as overdue (see WORKER_EXIT_SETTLE_MS; tests shorten it). Default 15s. */
   exitSettleMs?: number;
   /** Optional verbose logger (the orchestrator's `[worker] …` logger). */
   log?: (msg: string) => void;
@@ -482,7 +482,9 @@ export class ParseWorkerPool {
       // its place, so a worker that never exits cannot cause a respawn loop.
       this.overdue.add(w);
       settle(); // destroy() stops waiting on it
-      this.log(`Worker did not exit within ${this.exitSettleMs}ms of being terminated — it keeps its place in the pool until it exits (${this.overdue.size} of ${this.maxSize} places held so)${this.stuck ? '; no worker can run, so parses fail until one exits' : ''}`);
+      this.log(this.destroyed
+        ? `Worker did not exit within ${this.exitSettleMs}ms of being terminated at teardown — not waiting for it`
+        : `Worker did not exit within ${this.exitSettleMs}ms of being terminated — it keeps its place in the pool until it exits (${this.overdue.size} of ${this.maxSize} places held so)${this.stuck ? '; no worker can run, so parses fail until one exits' : ''}`);
       this.drain();
     }, this.exitSettleMs);
     cap.unref?.();
@@ -508,7 +510,8 @@ export class ParseWorkerPool {
    * Terminate a worker, but not while it is still loading grammars: wait for
    * the load to finish (or the worker to go away), up to `loadSettleMs`
    * (GRAMMAR_LOAD_SETTLE_MS — see that constant for the crash this avoids).
-   * Then wait for it to exit, up to `exitSettleMs` (WORKER_EXIT_SETTLE_MS).
+   * Then retire it like any terminated worker and wait for it to exit, up to
+   * `exitSettleMs` (WORKER_EXIT_SETTLE_MS).
    */
   private async terminateSettled(w: ParsePoolWorker): Promise<void> {
     const load = this.loads.get(w);
@@ -520,14 +523,8 @@ export class ParseWorkerPool {
       ]);
       clearTimeout(cap);
     }
-    let cap: NodeJS.Timeout | undefined;
-    const capped = new Promise<'capped'>((resolve) => { cap = setTimeout(() => resolve('capped'), this.exitSettleMs); cap.unref?.(); });
-    try {
-      if (await Promise.race([w.terminate(), capped]) === 'capped') {
-        this.log(`Worker did not exit within ${this.exitSettleMs}ms of being terminated at teardown — not waiting for it`);
-      }
-    } catch { /* already gone */ }
-    clearTimeout(cap);
+    this.retire(w);
+    await this.retiring.get(w)?.settled;
   }
 
   private removeWorker(w: ParsePoolWorker): void {
