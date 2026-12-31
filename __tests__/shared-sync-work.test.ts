@@ -451,9 +451,13 @@ test.runIf(process.platform === 'linux').each([
   if (compatibleSchedule) {
     expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
   } else {
-    expect(work.dependencyExecution?.route).not.toBe('keyed');
-    expect(work.affectedReferences).toEqual({ postingsVisited: 1, producers: 0, fallback: 'missing-base-proof' });
-    expect(work.groupRejections.contactChanged).toBe(1);
+    // readBaseDependencySchedule reads no producer schedule from a base whose
+    // producer schema this engine does not have. Ruling 136 §5 routes an
+    // "engine or receipt-format incompatibility" to a rebuild (plan 1.3 R2,
+    // row :121-122), with the format reason; the sync no longer runs the old
+    // builder, which sought the base's group postings and counted a rejection.
+    expect(work.dependencyExecution).toMatchObject({ route: 'fallback', reason: 'missing-base-dependency-schedule' });
+    expect(work.affectedReferences).toBeUndefined();
   }
 
   await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
