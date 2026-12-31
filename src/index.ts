@@ -154,7 +154,7 @@ export interface IndexOptions {
  * Provides the primary interface for interacting with the code knowledge graph.
  */
 /** project_metadata key for the Python package-root digest (see sync). */
-const PYTHON_ROOTS_METADATA_KEY = 'python_root_fingerprint';
+export const PYTHON_ROOTS_METADATA_KEY = 'python_root_fingerprint';
 /** project_metadata key for the PHP web roots the index placed `$_SERVER['DOCUMENT_ROOT']` includes under (#3298, see sync). */
 const PHP_WEB_ROOTS_METADATA_KEY = 'php_web_roots';
 /** Metadata key: the digest of the workspace packages and path dependencies the index was resolved by. */
@@ -1058,9 +1058,11 @@ export class CodeGraph {
     resolver: ReferenceResolver,
     discovered: number,
     pythonCandidates?: readonly string[],
+    /** The Python root digest when the caller proved it unchanged; else computed from the candidates. */
+    pythonRootFingerprint?: string,
   ): void {
     const graph = new CodeGraph(db, queries, checkoutRoot, undefined, undefined, resolver);
-    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates, true);
+    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates, true, pythonRootFingerprint);
     graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
     queries.setMetadata('index_state', 'complete');
     queries.setMetadata('index_files_discovered', String(discovered));
@@ -1071,10 +1073,12 @@ export class CodeGraph {
    * `sharedStage`: a shared base build (recording its resolver inputs) or a
    * replay stage, which also records what framework detection read and
    * concluded for a keyed sync to reuse. A plain index records none of it.
+   * `pythonRootFingerprint`: the Python root digest when the caller proved it
+   * unchanged; else computed from the candidates.
    */
   private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[],
-    sharedStage = process.env[RECORD_SHARED_INPUTS] === '1'): void {
-    this.stampPythonRootFingerprint(this.resolver.getPythonRootFingerprint(pythonCandidates));
+    sharedStage = process.env[RECORD_SHARED_INPUTS] === '1', pythonRootFingerprint?: string): void {
+    this.stampPythonRootFingerprint(pythonRootFingerprint ?? this.resolver.getPythonRootFingerprint(pythonCandidates));
     this.stampPhpWebRoots();
     this.stampWorkspaceFingerprint();
     this.stampWorkspaceManifests(extraction.takeManifestEvidence());
