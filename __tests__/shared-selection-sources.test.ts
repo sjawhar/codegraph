@@ -756,6 +756,19 @@ const hierarchyClasses = {
  * both arms, and the sync with the visibility plan's readers withheld must still equal a fresh
  * index of T.
  */
+const bindingBase = {
+  'a.ts': 'export class A {\n  m() { return 1; }\n}\n', 'z.ts': 'export class A {\n  m() { return 2; }\n}\n',
+  'b.ts': "import { A as Base } from './a';\nexport class B extends Base {}\n",
+};
+const bindingChange = { 'b.ts': "import { A as Base } from './z';\nexport class B extends Base {}\n" };
+const bindingReader = (from: string) => `import { B } from '${from}';\nexport class C extends B {\n  s() { return super.m(); }\n}\n`;
+
+const javaBinding = {
+  'p/A.java': 'package p;\n\npublic class A {\n  public int m() { return 1; }\n}\n',
+  'q/A.java': 'package q;\n\npublic class A {\n  public int m() { return 2; }\n}\n',
+  'r/B.java': 'package r;\n\nimport p.A;\n\npublic class B extends A {}\n',
+};
+const javaBindingChange = { 'r/B.java': 'package r;\n\nimport q.A;\n\npublic class B extends A {}\n' };
 // Java's framework synthesis passes make every Java sync fall back (c3); these cases test selection.
 const JAVA_SYNTHESIS_PASSES = ['rnEventEdgesList', 'rnXPlatEdges', 'springEdges'];
 
@@ -780,6 +793,52 @@ const hierarchyCases: Record<string, SelectionCase> = {
     },
     change: { 'b.ts': "import { A2 as Base } from './a2';\nexport class B extends Base {}\n" },
     readers: [{ file: 'c.ts', kind: 'calls', name: 'm' }],
+  },
+  // B keeps `extends Base` and its node; the import now binds Base to the class of the same name in
+  // another module (a same-length edit). The reader walks B from a subclass in a third file. (Two
+  // classes of one module, `A` to `Z` from './a', change no reader's answer in a fresh index:
+  // their controls could not fail, b2-iface4-onb1-hier-1.)
+  'extends target through a changed import binding': {
+    before: { ...bindingBase, 'c.ts': bindingReader('./b') },
+    change: bindingChange,
+    readers: [{ file: 'c.ts', kind: 'calls', name: 'm' }],
+  },
+  // The same edit; the subclass imports B through a barrel, so it reads no file the edit replaced.
+  'extends target through a changed import binding, barrel': {
+    before: { ...bindingBase, 'index.ts': "export { B } from './b';\n", 'c.ts': bindingReader('./index') },
+    change: bindingChange,
+    readers: [{ file: 'c.ts', kind: 'calls', name: 'm' }],
+  },
+  // The same edit; the reader is two subclasses below B.
+  'extends target through a changed import binding, two levels': {
+    before: {
+      ...bindingBase, 'c.ts': "import { B } from './b';\nexport class C extends B {}\n",
+      'd.ts': "import { C } from './c';\nexport class D extends C {\n  s() { return super.m(); }\n}\n",
+    },
+    change: bindingChange,
+    readers: [{ file: 'd.ts', kind: 'calls', name: 'm' }],
+  },
+  // The same edit; no class extends B, so no subclass producer can be selected. The reader calls
+  // the inherited member on an instance of B.
+  'extends target through a changed import binding, no subclass': {
+    before: { ...bindingBase, 'c.ts': "import { B } from './b';\nexport function f() {\n  return new B().m();\n}\n" },
+    change: bindingChange,
+    readers: [{ file: 'c.ts', kind: 'calls', name: 'new B().m' }],
+  },
+  // The same edit and no subclass; the reader calls the inherited member through a typed parameter.
+  'extends target through a changed import binding, typed parameter': {
+    before: { ...bindingBase, 'c.ts': "import { B } from './b';\nexport function f(b: B) {\n  return b.m();\n}\n" },
+    change: bindingChange,
+    readers: [{ file: 'c.ts', kind: 'calls', name: 'b.m' }],
+  },
+  // The same edit in Java: B.java keeps `extends A` and imports another A. C is in B's package,
+  // so it names B with no import. (A call on `new B()` or on a parameter typed B keeps its answer
+  // in a fresh index, so such a case cannot fail: b2-iface4-onb1-hier-1, b2-iface4-onb1-m-1.)
+  'extends target through a changed import binding, Java same-package subclass': {
+    before: { ...javaBinding, 'r/C.java': 'package r;\n\npublic class C extends B {\n  int f() { return super.m(); }\n}\n' },
+    change: javaBindingChange,
+    readers: [{ file: 'r/C.java', kind: 'calls', name: 'm' }],
+    disabledPasses: JAVA_SYNTHESIS_PASSES,
   },
 };
 
@@ -844,6 +903,12 @@ describe.runIf(process.platform === 'linux')('hierarchy reads select their reade
       expectSameSelection(run);
       expect(run.published, `the published graph against a fresh index of T; readers only the visibility plan found: ${withheldText(run)}`)
         .toEqual(run.fresh);
+    }, 180_000);
+
+    // The case's control: its named readers' answers change, so a sync that re-runs none of them
+    // publishes a graph a fresh index of T rejects.
+    test(`hierarchy ${name} control: visibility plan withheld, selected through no kind, a fresh index rejects the sync`, async () => {
+      expectUnselectedRejected(await runCase(row, { namedThrough: null, withholdVisibilityReaders: true }));
     }, 180_000);
   }
 
