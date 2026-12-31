@@ -404,6 +404,21 @@ test('c-r1 rejects a CLI that keeps the older engine overlay', t => {
   acceptanceChecks.assertOlderOverlayRemoved(dir, ['overlay-kept.db']);
 });
 
+test('c-r1 rejects an unchanged index directory made 9 MiB larger and refuses a blind size reading', t => {
+  const dir = scratchDir(t, 'planted-allocation-');
+  writeFileSync(join(dir, 'overlay.db'), Buffer.alloc(4096, 1));
+  const du = path => Number(/^(\d+)\s/.exec(spawnSync('du', ['-s', '-B1', '--', path], { encoding: 'utf8' }).stdout)[1]);
+  const before = du(dir);
+  // The unplanted directory is inside the 0-difference budget.
+  acceptanceChecks.allocationBudget(before, 1 << 30, 0);
+  const planted = acceptanceChecks.checkPlantedAllocation(dir, 1 << 30, du);
+  assert(planted >= before + 9 * 1024 * 1024, `planted directory measured ${planted} bytes`);
+  assert.deepEqual(readdirSync(dir), ['overlay.db'], 'the planted bytes must be removed');
+  assert.throws(() => acceptanceChecks.checkPlantedAllocation(dir, 1 << 30, () => before),
+    /UNKNOWN: c-r1 planted 9 MiB was not measured/);
+  assert.deepEqual(readdirSync(dir), ['overlay.db']);
+});
+
 const progress = entry => `[base-build-progress] ${JSON.stringify(entry)}\n`;
 const sealStart = progress({ stage: 'read-statistics-seal', event: 'start' });
 const sealDone = progress({ stage: 'read-statistics-seal', event: 'done', wallMs: 16899.5, databasePageBytesAdded: 31195136 });

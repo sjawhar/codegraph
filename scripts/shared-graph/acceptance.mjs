@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, writeFileSync,
+  writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { defineCheck, expectCheckFailure } from './check-failure.mjs';
@@ -18,6 +19,28 @@ export function allocationBudget(bytes, base, differences) {
   assert(Number.isSafeInteger(bytes) && bytes > 0 && Number.isSafeInteger(base) && base > 0, 'UNKNOWN: c-r1 missing allocation');
   const limit = differences ? base / 20 : 8 * MiB;
   allocation.assert(bytes <= limit, {}, `c-r1: ${bytes} allocated bytes exceed ${limit} at ${differences} differences`);
+}
+
+// c-r1 negative control: the unchanged index directory made 9 MiB larger must
+// fail the 0-difference limit. Random bytes keep a compressing file system from
+// hiding the plant; the plant is removed before the check goes on.
+export function checkPlantedAllocation(stateDir, base, measure) {
+  const before = measure(stateDir);
+  const planted = join(stateDir, 'c-r1-planted-9MiB.bin');
+  const fd = openSync(planted, 'wx');
+  try {
+    try {
+      writeSync(fd, randomBytes(9 * MiB));
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    const bytes = measure(stateDir);
+    assert(Number.isSafeInteger(bytes) && bytes >= before + 9 * MiB,
+      `UNKNOWN: c-r1 planted 9 MiB was not measured in ${stateDir}: ${before} then ${bytes} bytes`);
+    expectCheckFailure(() => allocationBudget(bytes, base, 0), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
+    return bytes;
+  } finally {
+    rmSync(planted);
+  }
 }
 
 export function expectParses(checkout, actual, expected, label) {
@@ -88,6 +111,8 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     else console.log('UNKNOWN: c-r3 write bytes not measured in graph mode; run the sealed init check');
   }
   verifyAllocation(zeroStatus, 0, 'unchanged');
+  const plantedBytes = checkPlantedAllocation(zeroStatus.indexPath, size, path => allocated(path, zero));
+  console.log(`c-r1 planted control: unchanged directory at ${plantedBytes} allocated bytes rejected by the 8 MiB limit`);
   if (fixture !== 'full') return;
 
   ctx.stage?.('high-fan-in-census');
