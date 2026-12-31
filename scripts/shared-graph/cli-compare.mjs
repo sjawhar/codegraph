@@ -53,7 +53,11 @@ export function readSpec(args, answered = args[0] === 'cycles' ? cyclesAnswered 
   return { args, answered };
 }
 
-/** The 25 reads of the tester's flow on codegraph's own tree. */
+/**
+ * The reads of the tester's flow on codegraph's own tree: the 25 it started
+ * with, and an explore in plain words (tester concern 1 on part a), whose
+ * name-substring lookups list names of equal length in the reader's order.
+ */
 export const CODEGRAPH_TREE_READS = [
   ['query', 'isCurrentOverlay', '--json', '--limit', '50'],
   ['query', 'hasCurrentDependencyOrder', '--json', '--limit', '50'],
@@ -78,6 +82,7 @@ export const CODEGRAPH_TREE_READS = [
   ['affected', 'src/shared/replay-base-schedule.ts', '--json'],
   ['affected', 'src/shared/replay-dependency-schedule.ts', '--json'],
   ['explore', 'isCurrentOverlay', 'readProvenPriorCoverage', 'tryDependencyPatch'],
+  ['explore', 'dependency receipt coverage of the predecessor proof'],
   ['context', 'how an unchanged shared sync decides to keep the overlay', '--format', 'json', '--no-code'],
   ['cycles', '--json'],
 ].map(args => readSpec(args));
