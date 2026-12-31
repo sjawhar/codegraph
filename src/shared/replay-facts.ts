@@ -3,7 +3,6 @@ import type { Language } from '../types';
 import type { GoFuncFieldReplayWork } from './go-func-field-replay';
 import type { AffectedReferenceFallback } from './replay-reference-groups';
 import type { OverlayReferenceSeekWork } from './overlay-reference-dependencies';
-import type { AffectedExecutionWork } from './replay-affected-references';
 import type { DependencySelection } from './replay-dependency-selection';
 import type { CFnPtrReplayWork } from './scoped-c-fnptr-synthesis';
 
@@ -34,7 +33,6 @@ export interface ReplayWork {
   readonly groupRejections: GroupRejections;
   affectedReferences?: { postingsVisited: number; producers: number; fallback: AffectedReferenceFallback | null };
   overlayAffectedReferences?: OverlayReferenceSeekWork;
-  affectedExecution?: AffectedExecutionWork;
   sparsePublicationFallback?: string;
   dependencyExecution?: DependencyExecutionWork;
   dependencySelection?: DependencySelection;
