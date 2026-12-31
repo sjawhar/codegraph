@@ -194,6 +194,15 @@ export function replaceDerivedReadsByPartition(
   });
 }
 
+/**
+ * A copy of `text` that keeps no larger string alive. A key read from a file's
+ * text (a name a regex captured) is a slice that holds the whole text, and a
+ * batch keeps every reference's reads until it flushes them.
+ */
+function ownedString(text: string): string {
+  return (' ' + text).slice(1);
+}
+
 /** One occurrence's observations include empty answers and cached reads. */
 export class ResolutionDependencyCapture {
   private active: { producer: number; deferred: boolean; dependencies: Map<string, ResolutionDependency> } | undefined;
@@ -224,7 +233,10 @@ export class ResolutionDependencyCapture {
     if (!reads) return;
     if (kind === INPUT_OPERATION_POSTING_KIND) this.inputMemo?.keys.add(key);
     const address = `${kind}\0${key}`;
-    if (empty || !reads.has(address)) reads.set(address, [kind, key, empty]);
+    if (empty || !reads.has(address)) {
+      const owned = ownedString(key);
+      reads.set(`${kind}\0${owned}`, [kind, owned, empty]);
+    }
   }
 
   readInputOperation(operation: InputOperation): void {
