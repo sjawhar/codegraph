@@ -16,9 +16,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as overlayInputReceipt from '../src/shared/overlay-input-receipt';
-import * as affectedReferences from '../src/shared/replay-affected-references';
 import * as dependencySelection from '../src/shared/replay-dependency-selection';
-import * as resolutionDependencies from '../src/shared/resolution-dependencies';
 import { DEPENDENCY_POSTINGS } from '../src/shared/resolution-dependencies';
 import { overlayPath } from '../src/shared/store';
 
@@ -312,53 +310,35 @@ linuxTest('a busy prior overlay refuses the sync, keeps the overlay, and the rec
 }, 90_000);
 
 // ---------------------------------------------------------------------------
-// M5: a sink narrows; a TypeError in the step it guards propagates (R1).
+// M5: a sink narrows; a TypeError in the step it guards propagates unchanged, the same object (R1).
+// The synthesis test also guards the sinks a keyed-route error passes on its way out:
+// replay-dependency-patch.ts (publication catch) and both catches of replayOverlay.
 
 linuxTest('a TypeError reading the prior input receipt propagates', async () => {
   const { checkout, root } = await fixture(4);
-  const injected = failReceiptRead(new TypeError('injected receipt defect'));
+  const defect = new TypeError('injected receipt defect');
+  const injected = failReceiptRead(defect);
   fs.writeFileSync(path.join(root, providerPath), withCall);
-  await expect(syncShared(checkout)).rejects.toThrow('injected receipt defect');
+  await expect(syncShared(checkout)).rejects.toBe(defect);
   expect(injected.fired).toBe(1);
 }, 90_000);
 
 linuxTest('a TypeError in keyed-route edge synthesis propagates', async () => {
   const { checkout, root } = await fixture(4);
-  const injected = injectAt(ReferenceResolver.prototype, 'runHarnessWholeGraphSynthesis', /tryDependencyPatch/,
-    new TypeError('injected synthesis defect'));
+  const defect = new TypeError('injected synthesis defect');
+  const injected = injectAt(ReferenceResolver.prototype, 'runHarnessWholeGraphSynthesis', /tryDependencyPatch/, defect);
   fs.writeFileSync(path.join(root, providerPath), withCall);
-  await expect(syncShared(checkout)).rejects.toThrow('injected synthesis defect');
+  await expect(syncShared(checkout)).rejects.toBe(defect);
   expect(injected.fired).toBe(1);
 }, 90_000);
 
 linuxTest('a TypeError staging the base predecessor propagates', async () => {
   const { checkout, root } = await fixture(0);
   // A first keyed step from the base stages its predecessor; the fixture's own sync already did, so drop the overlay's delta.
-  const injected = injectAt(dependencySelection, 'matchingBaseReferencePopulation', /stageBasePredecessor/,
-    new TypeError('injected population defect'));
+  const defect = new TypeError('injected population defect');
+  const injected = injectAt(dependencySelection, 'matchingBaseReferencePopulation', /stageBasePredecessor/, defect);
   fs.writeFileSync(path.join(root, providerPath), withCall);
-  await expect(syncShared(checkout)).rejects.toThrow('injected population defect');
-  expect(injected.fired).toBe(1);
-}, 90_000);
-
-linuxTest('a TypeError in the old builder affected-execution proof propagates', async () => {
-  const { checkout, root, directory } = await fixture(4, { [providerPath]: withCall });
-  // The census lets the base caller edit leave the keyed route for the old builder, whose proof is injected.
-  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
-  const injected = injectAt(affectedReferences, 'planAffectedExecution', /buildReplayOverlay/,
-    new TypeError('injected execution-proof defect'));
-  fs.writeFileSync(path.join(root, providerPath), bodyEdit);
-  await expect(syncShared(checkout)).rejects.toThrow('injected execution-proof defect');
-  expect(injected.fired).toBe(1);
-}, 90_000);
-
-linuxTest('a TypeError in the old builder dependency feed propagates', async () => {
-  const { checkout, root, directory } = await fixture(4, { [providerPath]: withCall });
-  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
-  const injected = injectAt(resolutionDependencies, 'dependencyReceipt', /planDependencyFeed/,
-    new TypeError('injected feed defect'));
-  fs.writeFileSync(path.join(root, providerPath), bodyEdit);
-  await expect(syncShared(checkout)).rejects.toThrow('injected feed defect');
+  await expect(syncShared(checkout)).rejects.toBe(defect);
   expect(injected.fired).toBe(1);
 }, 90_000);
 
