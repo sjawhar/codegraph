@@ -23,7 +23,10 @@ import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { BASE_SOURCE_PATHS } from './replay-source-order';
 import { DEPENDENCY_POSTINGS, INPUT_OPERATION_POSTING_KIND, sealBaseUnownedInputOperations } from './resolution-dependencies';
-import { admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
+import {
+  admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, snapshotFileDigest, withoutGitFetch,
+  type CheckoutDelta, type InputFile,
+} from './snapshot';
 import { engine, engineId, generationDirectory, generationName, hasWithdrawalTombstone, META, readManifest, SharedIndexError, type BaseManifest } from './store';
 import { inputOperationKey, openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
@@ -273,7 +276,7 @@ async function indexGeneration(
     const supervision = installCommandSupervision('init', { progressPaths: [workingDb, `${workingDb}-wal`] });
     let context: string | undefined;
     let reuse: BaseExtractionReuse | undefined;
-    const filesChanged = delta ? [...new Set([...delta.added, ...delta.changed, ...delta.deleted, ...delta.nonIndexed])].sort() : [];
+    const filesChanged = parent && delta ? gitDifferences(source, delta, parent.manifest.extractionInputs) : [];
     // An empty target resolves nothing; the record still names its differences.
     let resolutionScope: BaseResolutionScope | undefined = parent && delta && emptyScope
       ? { filesChanged, resolutionInputs: [], expectedFiles: [], resolvedFiles: [], inScopeFileCount: 0, referenceFileCount: 0 }
@@ -315,7 +318,8 @@ async function indexGeneration(
               resolutionScope = selectBaseResolutionScope(db, {
                 filesChanged,
                 changedPaths: [...new Set([...delta.added, ...delta.changed, ...delta.deleted, ...reuse.changedExtraction])].sort(),
-                inputPaths: [...new Set([...filesChanged, ...delta.inputDifferences.map(([file]) => file)])].sort(),
+                inputPaths: [...new Set([...delta.added, ...delta.changed, ...delta.deleted, ...delta.nonIndexed,
+                  ...delta.inputDifferences.map(([file]) => file)])].sort(),
                 postExtractChanged: postExtract.changed,
                 inheritedInputs: parent.manifest.resolutionInputs,
                 root: source,
@@ -421,4 +425,26 @@ export function processWriteBytes(): number | null {
     const value = Number(match[1]);
     return Number.isSafeInteger(value) ? value : null;
   } catch { return null; }
+}
+
+/**
+ * The update's Git differences (plan t3s Build (3)): the paths whose input
+ * digest differs from the parent's, less a path whose bytes are unchanged and
+ * whose index membership alone moved, as when a scope rule admits or hides it
+ * (review of 9a6282cd, Medium 9). The digest hashes every byte, so a same-size
+ * edit to an oversized source counts. It omits the file mode, so a mode-only
+ * change is not one.
+ */
+function gitDifferences(source: string, delta: CheckoutDelta, parentInputs: readonly InputFile[]): string[] {
+  const prior = new Map(parentInputs);
+  const moved = new Set([...delta.added, ...delta.deleted]);
+  const files = new Set<string>();
+  for (const [file, digest] of delta.inputDifferences) {
+    const before = prior.get(file);
+    // The digest includes whether the file is in the index scope: try both.
+    if (digest !== null && before !== undefined && moved.has(file) &&
+        [true, false].some(indexed => snapshotFileDigest(source, file, indexed) === before)) continue;
+    files.add(file);
+  }
+  return [...files].sort();
 }

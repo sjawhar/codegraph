@@ -582,6 +582,8 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(updated.files.map(file => file.path)).not.toContain('retired.ts');
     expect(updated.files).toEqual(oracle.manifest.files);
     expect(readValue(f.database(updated.generation), graphRows)).toEqual(readValue(oracle.database, graphRows));
+    // The record names the Git difference, not the two paths whose index membership it moved.
+    expect(updated.resolutionScope?.filesChanged).toEqual(['.gitignore']);
   });
 
   test('publishes an empty base when a scope change excludes the last source file', () => {
@@ -604,6 +606,9 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     }));
     const oracle = freshTarget(f, target);
     expect(updated).toMatchObject({ parent: parent.generation, commit: target, files: [] });
+    expect(updated.resolutionScope).toEqual({
+      filesChanged: ['.gitignore'], resolutionInputs: [], expectedFiles: [], resolvedFiles: [], inScopeFileCount: 0, referenceFileCount: 0,
+    });
     expect(oracle.manifest.files).toEqual([]);
     expect(fs.readFileSync(trace, 'utf8')).toBe('');
     expect(fs.existsSync(resolutionTrace)).toBe(true);

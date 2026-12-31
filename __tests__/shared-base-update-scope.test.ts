@@ -388,6 +388,48 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
     expect(updated.manifest.resolutionScope).toMatchObject({ filesChanged: ['data.json'], resolutionInputs: [], expectedFiles: [] });
   }, 180_000);
 
+  test('records the Git differences, not the index membership a scope rule moves (Medium 9)', async () => {
+    const repository = scopedRepository({
+      ...unrelatedFiles(), '.gitignore': '/revealed.ts\n', 'retired.ts': 'export function retired() { return 4; }\n',
+    });
+    // revealed.ts is in Git but ignored, so the parent does not index it.
+    fs.writeFileSync(path.join(repository.root, 'revealed.ts'), 'export function revealed() { return 3; }\n');
+    git(repository.root, 'add', '-f', '--', 'revealed.ts');
+    commit(repository.root, 'Keep the excluded source in Git');
+    const parent = await repository.build();
+    expect(parent.manifest.files.map(file => file.path)).toEqual(['retired.ts', 'unrelated.ts']);
+    repository.change({ '.gitignore': '/retired.ts\n' });
+    const updated = await repository.update(parent);
+    await expectFreshGraph(repository, updated);
+    expect(updated.manifest.files.map(file => file.path)).toEqual(['revealed.ts', 'unrelated.ts']);
+    expect(updated.manifest.resolutionScope?.filesChanged).toEqual(['.gitignore']);
+  }, 180_000);
+
+  test('records a same-size edit to an oversized source as a Git difference (Medium 9)', async () => {
+    // Larger than MAX_SOURCE_FILE_SIZE_BYTES (4 MiB): the index keeps only its size.
+    const oversized = (fill: string) => `// ${fill.repeat(4 * 1024 * 1024 + 16)}\n`;
+    const repository = scopedRepository({ ...unrelatedFiles(), 'big.ts': oversized('a') });
+    const parent = await repository.build();
+    repository.change({ 'big.ts': oversized('b') });
+    const updated = await repository.update(parent);
+    await expectFreshGraph(repository, updated);
+    expect(updated.manifest.resolutionScope?.filesChanged).toEqual(['big.ts']);
+  }, 180_000);
+
+  test('records each changed resolution input when the update empties the source scope (Medium 4)', async () => {
+    const repository = scopedRepository(aliasTree);
+    const parent = await repository.build();
+    const sources = ['c.ts', 'lib1/u.ts', 'lib2/u.ts', 'unrelated.ts'];
+    repository.change({ ...Object.fromEntries(sources.map(file => [file, null])), 'tsconfig.json': aliasMap('lib2') });
+    const updated = await repository.update(parent);
+    expect(updated.manifest.files).toEqual([]);
+    expect(updated.resolved).toEqual([]);
+    expect(updated.manifest.resolutionScope).toEqual({
+      filesChanged: [...sources, 'tsconfig.json'].sort(), resolutionInputs: [{ path: 'tsconfig.json', files: [] }],
+      expectedFiles: [], resolvedFiles: [], inScopeFileCount: 0, referenceFileCount: 0,
+    });
+  }, 180_000);
+
   test('names the lawful reason when every file that holds a reference is in scope (Medium 10)', async () => {
     // lib1/u.ts and lib2/u.ts hold declarations only: resolving c.ts and unrelated.ts is every visit possible.
     const repository = scopedRepository(aliasTree);
