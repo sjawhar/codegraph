@@ -1133,6 +1133,21 @@ function sharedStatus({ store, repository: { repo } }: SharedCheckout): SharedIn
     publicationRevision: null, state: 'base-missing' };
 }
 
+/** What `status --json` reports for a shared checkout whose index it could not read. */
+export type SharedFaultReport = Omit<SharedIndex, 'state'> & { state: SharedState | 'unknown' };
+
+/**
+ * The report of a failed shared read. A fault that carries a state label reports
+ * that label, and any other fault reports `unknown`. It keeps the base that an
+ * opened read found, but no difference count or refusal.
+ */
+export function sharedFaultReport(checkout: SharedCheckout, error: unknown, opened?: SharedIndex): SharedFaultReport {
+  return {
+    ...(opened ?? sharedStatus(checkout)), differences: null, refusal: undefined,
+    state: error instanceof SharedIndexError ? error.state : 'unknown',
+  };
+}
+
 export function openLockedSharedIndex(
   checkout: SharedCheckout, overlay: LockedOverlay, purpose: SharedOpenPurpose, owner?: string,
   releaseOverlay?: () => void,
