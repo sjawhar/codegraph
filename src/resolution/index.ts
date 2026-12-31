@@ -158,10 +158,6 @@ const RESOLUTION_READ_EDGE_KINDS: Edge['kind'][] = ['implements', 'extends'];
  */
 const CHAIN_LANGUAGES = new Set(['java', 'kotlin', 'csharp', 'swift', 'rust', 'go', 'scala', 'dart', 'objc', 'pascal']);
 const SCOPED_CHAIN_LANGUAGES = new Set(['rust']);
-const KEYED_CONFORMANCE_LANGUAGES: Readonly<Partial<Record<Language, true>>> = {
-  typescript: true, javascript: true, tsx: true, jsx: true, java: true, kotlin: true,
-  rust: true, php: true, scala: true, objc: true, pascal: true,
-};
 
 /** Languages whose `this.m()` the extractor records by the bare method name (isJsThisCall). */
 const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro']);
@@ -2946,11 +2942,6 @@ export class ReferenceResolver {
       // languages (Rust) split on `::` (matchScopedCallChain); other
       // dotted-receiver languages on `.` (matchDottedCallChain).
       const match = this.observeDeferred(ref, () => {
-        // Go's unread package inventory, C# global usings, Dart's library
-        // memos, and Swift's source-only conformances still need broad reads.
-        if (!Object.hasOwn(KEYED_CONFORMANCE_LANGUAGES, ref.language)) {
-          this.activeDependencyCapture?.read('scope', 'project');
-        }
         const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
           ? matchMethodCall(ref, this.context)
           : NEW_RECEIVER_SHAPE.test(ref.referenceName)
