@@ -49,6 +49,30 @@ const goUnreadCallers: MemoCase = {
   change: { 'p/d_other.go': 'package p\n\ntype Other struct{}\n\nfunc (Other) Run() { _ = 1 }\n' },
 };
 
+// src/resolution/frameworks/expo-modules.ts bindingMemo (nativeBinding), c1's file. The case is c1's
+// expoBindingShared (shared-memo-deps-c1-d.test.ts) with one line appended to src/GeoModule.ts. A
+// manual mock puts every TS reference on the one mock-free view, so both calls in src/app.ts share
+// the view-keyed memo; its key is the reader's file and the bound name (memoHit
+// 'same-file-producer'). first() fills the binding of `Geo` by reading src/GeoModule.ts; second()
+// hits it. With c1's same-line edit the keyed route refused `unselected-incident-edge` (the import
+// producers read nothing the edit touched); the appended line moves the file node's end line, so the
+// import producers are selected and the case reaches the keyed patch. ReferenceResolver posts its
+// own ('scope','project') for this framework reader (index.ts:2376-2378, C2D4Core's site), so the
+// check skips only that clause. closureCollEdges, rnEventEdgesList and rnXPlatEdges are off: none
+// has a planner and each gets a candidate from the Swift or JS nodes here.
+const expoBindingAppended: MemoCase = {
+  before: {
+    '__mocks__/analytics.ts': 'export function track() {}\n',
+    'package.json': '{"dependencies":{"expo-modules-core":"^1.0.0","expo":"*"}}\n',
+    'ios/GeoModule.swift': 'import ExpoModulesCore\npublic final class GeoModule: Module {\n  public func definition() -> ModuleDefinition {\n' +
+      '    Name("Geo")\n    Function("ping") { () -> String in "pong" }\n    Function("locate") { () -> String in "here" }\n  }\n}\n',
+    'src/GeoModule.ts': "import { requireNativeModule } from 'expo';\n\nexport default requireNativeModule('Elsewhere');\n",
+    'src/app.ts': "import Geo from './GeoModule';\n\nexport function first() {\n  return Geo.ping();\n}\n\n" +
+      'export function second() {\n  return Geo.locate();\n}\n',
+  },
+  change: { 'src/GeoModule.ts': "import { requireNativeModule } from 'expo';\n\nexport default requireNativeModule('Geo');\n// rebound\n" },
+};
+
 describe.runIf(process.platform === 'linux')('PR c2 memo rows: every reader of a memoized read posts its reads', () => {
   test('index.ts razorUsingsCache: a later reader in the same file posts the _Imports.razor it took from the memo', async () => {
     const run = await runMemoCase(razorShared, { disabledPasses: ['mediatrEdges'] });
@@ -72,6 +96,15 @@ describe.runIf(process.platform === 'linux')('PR c2 memo rows: every reader of a
     expect(run.synced.edges, 'published edges against a fresh index of the target').toEqual(run.target.edges);
     expect(run.synced.refs, 'published references against a fresh index of the target').toEqual(run.target.refs);
   }, 300_000);
+
+  test('expo-modules.ts bindingMemo: a second call in the file posts the module file its binding read', async () => {
+    const run = await runMemoCase(expoBindingAppended, { disabledPasses: ['closureCollEdges', 'rnEventEdgesList', 'rnXPlatEdges'] });
+    const routes = JSON.stringify(run.routes);
+    expect(run.routes.length, `the change reaches a replay ${routes}`).toBeGreaterThan(0);
+    for (const route of run.routes) expect(route, `sync replay routes ${routes}`).toEqual({ route: 'keyed', reason: undefined });
+    expectSecondReaderPostings(run, expoBindingAppended, [], { resolverScopeProject: 'c2', memoHit: 'same-file-producer' });
+    expectKeyedTargetParity(run);
+  }, 120_000);
 });
 
 // A resolver lives as long as its CodeGraph, and a long-lived one (`serve --mcp`, a watcher) syncs
