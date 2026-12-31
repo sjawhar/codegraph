@@ -18,13 +18,20 @@
 // exit status equal. Nothing else is ever explained: no reorder or reparse
 // exemption. Graph rows are always strict and keep their multiplicity.
 // Prints the row accounting as JSON. Exit 0 all rows strict, explained or not
-// applicable, 1 STANDALONE_DIFF, 2 UNKNOWN (no parser evidence, subjects not
-// distinct, or a dump with no nodes or files rows).
+// applicable, 1 STANDALONE_DIFF, 2 UNKNOWN (no parser evidence, a failed native
+// parser probe, subjects not distinct, or a dump with no nodes or files rows).
 // Admission: a graph table the dump lists with 0 rows is compared like any
 // other. In native mode a project may hold languages the kernel does not parse
 // (fewer native bundles than bundles; the built-in fixture must be all native),
 // and the arms' bundle and native counts are one compared row, 'parser
-// evidence'. A project with no function or method is read through its other
+// evidence'. So a project's own counts cannot show that the native parser
+// loaded, and native mode with --project first runs a native parser probe:
+// each arm indexes the built-in fixture (3 TypeScript files) in its own
+// checkout, through the runner and environment of its project inits, and every
+// bundle must be native, else UNKNOWN naming the arm. The accounting records
+// each arm's probe counts as 'nativeProbe'. --wasm runs no probe, and a run
+// without --project needs none (its fixture case must be all native).
+// A project with no function or method is read through its other
 // simply named nodes. A project with none of those gets the file reads only and
 // a 'symbol reads' row that is not applicable only when neither arm's dump
 // holds such a node.
@@ -169,14 +176,21 @@ function graphRows(text) {
   return tables;
 }
 
-function capture({ cli, run }, arm, checkout, out, { wasm, reads, expectFiles, allNative }) {
+// Runs one arm's init in a checkout and reads its parser evidence: the bundles
+// it stored and how many of them the native kernel parsed.
+function initEvidence({ cli }, arm, checkout, out, prefix = arm.name) {
   const init = cli(arm.cli, ['init', '--yes', '--local-only'], checkout, { CODEGRAPH_SYNTH_TIMINGS: '1' });
   writeFileSync(join(out, `${arm.name}.init.stdout`), init.stdout);
   writeFileSync(join(out, `${arm.name}.init.stderr`), init.stderr);
-  if (init.status !== 0) throw new Unknown(`${arm.name} init exited ${init.status}`);
+  if (init.status !== 0) throw new Unknown(`${prefix} init exited ${init.status}`);
   const evidence = /^\[store-timing\] bundles=(\d+) \(kernel=(\d+)\)(?: |$)/m.exec(init.stderr.toString());
-  if (!evidence) throw new Unknown(`${arm.name} init printed no parser evidence`);
-  const [bundles, kernel] = [Number(evidence[1]), Number(evidence[2])];
+  if (!evidence) throw new Unknown(`${prefix} init printed no parser evidence`);
+  return { bundles: Number(evidence[1]), kernel: Number(evidence[2]) };
+}
+
+function capture(tools, arm, checkout, out, { wasm, reads, expectFiles, allNative }) {
+  const { cli, run } = tools;
+  const { bundles, kernel } = initEvidence(tools, arm, checkout, out);
   if (bundles === 0 || (expectFiles !== undefined && bundles !== expectFiles)) {
     throw new Unknown(`${arm.name} init stored ${bundles} bundles${expectFiles === undefined ? '' : `, expected ${expectFiles}`}`);
   }
@@ -307,6 +321,28 @@ function account(base, candidate, { updatedAt, forkRows, caseName }) {
   return rows;
 }
 
+// The native parser probe (native mode with --project): each arm indexes the
+// built-in fixture in its own checkout, with the runner and environment its
+// project inits use, and must parse every bundle natively. A project's own
+// counts cannot prove it: Go is 0 native of 1 when the kernel loads, and a
+// TypeScript project indexed by wasm on both arms agrees with itself.
+function nativeProbe(tools, arms, scratch, report) {
+  const expected = Object.keys(FIXTURE).length;
+  report.nativeProbe = {};
+  for (const arm of arms) {
+    const out = join(scratch, 'native-probe', arm.name);
+    const checkout = join(out, 'checkout');
+    const prefix = `${arm.name} native parser probe:`;
+    gitFixture(tools.run, checkout, FIXTURE);
+    const counts = initEvidence(tools, arm, checkout, out, prefix);
+    report.nativeProbe[arm.name] = counts;
+    if (counts.bundles !== expected || counts.kernel !== expected) {
+      throw new Unknown(`${prefix} the built-in fixture used ${counts.kernel} native bundles of ${counts.bundles}, ` +
+        `expected ${expected} of ${expected}, so this arm's native parser did not load`);
+    }
+  }
+}
+
 function gitFixture(run, checkout, files) {
   mkdirSync(checkout, { recursive: true });
   for (const [path, body] of Object.entries(files)) {
@@ -401,6 +437,7 @@ function main(argv) {
     const arms = [{ name: 'before', cli: before.cli }, { name: 'after', cli: after.cli }];
     report.arms = { before: before.entry, after: after.entry };
     const tools = runner({ scratch, wasm: values.wasm });
+    if (!values.wasm && values.project?.length) nativeProbe(tools, arms, scratch, report);
     const options = { wasm: values.wasm, updatedAt: values['updated-at'], forkRows };
     const cases = values.project?.length
       ? values.project.map((dir, index) => ({ name: `${index}-${basename(resolve(dir))}`, project: resolve(dir) }))
