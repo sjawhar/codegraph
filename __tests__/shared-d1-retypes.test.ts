@@ -49,7 +49,7 @@ import * as referenceOrder from '../src/shared/replay-reference-order';
 import { IncompatibleOrDamaged, RetryOrRefuse } from '../src/shared/replay-refusals';
 import { BASE_SOURCE_PATHS } from '../src/shared/replay-source-order';
 import * as resolutionDependencies from '../src/shared/resolution-dependencies';
-import { generationDirectory, overlayPath } from '../src/shared/store';
+import { generationDirectory, overlayPath, SharedIndexError } from '../src/shared/store';
 
 const repo = 'github.com/example/d1-retypes';
 const providerPath = 'changing_provider.py';
@@ -347,9 +347,13 @@ interface Row {
   /** The sync publishes the base generation unless this says how it fails. */
   rejects?: {
     message: RegExp;
-    /** The refusal class the thrown error is; `Error` for a plain Error (a defect), null for another error. */
-    kind: 'IncompatibleOrDamaged' | 'Error' | null;
-    /** A refusal no sink routed: the site that raised it and a function on its stack. */
+    /**
+     * The refusal class the thrown error is; `Error` for a plain Error (a defect), null for another error;
+     * `needs-rebase` for B1Lead decision D-a's refusal: a SharedIndexError in state needs-rebase whose cause
+     * is the IncompatibleOrDamaged refusal the rebuild from the base raised.
+     */
+    kind: 'IncompatibleOrDamaged' | 'Error' | 'needs-rebase' | null;
+    /** The site that raised the refusal (D-a: the refusal's cause) and a function on its stack. */
     raisedAt?: { site: SiteAnchor; caller: string };
     /** Nothing was published over the overlay. */
     keepsOverlay?: boolean;
@@ -370,14 +374,23 @@ const SOURCE_SITE: SiteAnchor = [SOURCE_ORDER, "Array.isArray(paths) && paths.ev
 /** The rebuild's seed does not read this part of the schedule, so the rebuild publishes. */
 const rebuildPublishes = (row: Row): Row => ({ ...row, rejects: undefined });
 
+/**
+ * D-a's refusal when the rebuild from the base reads the damage the keyed route left on: needs-rebase, nothing
+ * published, the cause raised at the same site. The rebuild reached the same check, so it is the same exit: the
+ * census has one line for it (the keyed route's sink), not a second from the rebuild's.
+ */
+const rebuildRefuses = (reason: string, site: SiteAnchor, caller: string): NonNullable<Row['rejects']> => ({
+  message: new RegExp(`^needs-rebase: The base cannot be rebuilt from \\(${reason}\\)$`), kind: 'needs-rebase',
+  raisedAt: { site, caller }, keepsOverlay: true,
+});
+
 /** A base reference schedule row: the keyed route refuses it, and the rebuild from the base reads the same damage. */
 const scheduleRow = (label: string, site: string, anchor: SiteAnchor, fault: Row['fault'], edit: Edit = 'provider',
   background = 2): Row => ({
   label, site, fixture: 'clean', background, edit, fault,
   exits: [{ class: 'IncompatibleOrDamaged', reason: SCHEDULE_REASON, condition: 'verified-corruption', site: anchor }],
   route: `rebuild:${SCHEDULE_REASON}`,
-  rejects: { message: new RegExp(`^${SCHEDULE_REASON}$`), kind: 'IncompatibleOrDamaged',
-    raisedAt: { site: anchor, caller: 'seedBundleOrder' } },
+  rejects: rebuildRefuses(SCHEDULE_REASON, anchor, 'seedBundleOrder'),
 });
 
 const sourcePathsRow = (label: string, value: (paths: string[]) => string): Row => ({
@@ -390,8 +403,7 @@ const sourcePathsRow = (label: string, value: (paths: string[]) => string): Row 
   }),
   exits: [{ class: 'IncompatibleOrDamaged', reason: 'invalid-source-order-receipt', condition: 'verified-corruption', site: SOURCE_SITE }],
   route: 'rebuild:invalid-source-order-receipt',
-  rejects: { message: /^invalid-source-order-receipt$/, kind: 'IncompatibleOrDamaged',
-    raisedAt: { site: SOURCE_SITE, caller: 'readBaseSourcePaths' } },
+  rejects: rebuildRefuses('invalid-source-order-receipt', SOURCE_SITE, 'readBaseSourcePaths'),
 });
 
 const feedRow = (label: string, site: string, reason: 'missing-base-dependency-schedule' | 'damaged-dependency-receipt' |
@@ -599,8 +611,15 @@ test.runIf(process.platform === 'linux').each(ROWS.map(row => [row.label, row] a
     expect(error instanceof IncompatibleOrDamaged, 'IncompatibleOrDamaged').toBe(kind === 'IncompatibleOrDamaged');
     expect(error instanceof RetryOrRefuse, 'RetryOrRefuse').toBe(false);
     if (kind === 'Error') expect(Object.getPrototypeOf(error), 'a plain Error').toBe(Error.prototype);
+    let raised: Error = error;
+    if (kind === 'needs-rebase') {
+      if (!(error instanceof SharedIndexError)) throw new Error(`expected a SharedIndexError: ${error.stack}`);
+      expect(error.state).toBe('needs-rebase');
+      if (!(error.cause instanceof IncompatibleOrDamaged)) throw new Error(`expected an IncompatibleOrDamaged cause: ${error.stack}`);
+      raised = error.cause;
+    }
     if (raisedAt) {
-      const stack = error.stack ?? '';
+      const stack = raised.stack ?? '';
       expect(stack, 'raised at the site').toMatch(new RegExp(`${siteOf(raisedAt.site).replaceAll('.', '\\.')}:\\d+`));
       expect(stack, 'on the caller').toContain(raisedAt.caller);
     }
