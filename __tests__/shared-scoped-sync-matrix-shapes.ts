@@ -132,12 +132,14 @@ for (let start = 0; start < 4998; start += 200) {
   const classes = Array.from({ length: Math.min(200, 4998 - start) }, (_, i) => `class VisibilityPad${start + i} extends VisibilityPadBase {}`);
   boundary[`00-pads-${String(start).padStart(4, '0')}.php`] = `<?php\n${classes.join('\n')}\n`;
 }
+// Each row names its reference, so a boundary reference that changes places
+// with the include it serves does not read as the same two ranks.
 function batchPosition(db: WitnessDb) {
-  return db.prepare(`SELECT rank FROM (SELECT file_path,reference_kind,reference_name,
+  return db.prepare(`SELECT reference_kind AS ref, rank FROM (SELECT file_path,reference_kind,reference_name,
       row_number() OVER (ORDER BY abs(id),id DESC) AS rank FROM unresolved_refs WHERE reference_kind IN ('imports','extends','implements'))
     WHERE (file_path=? AND reference_kind='extends' AND reference_name='VisibilityParent')
        OR (file_path=? AND reference_kind='imports' AND reference_name=?) ORDER BY rank`)
-    .all(hierarchy, routeReader, routeRef).map(r => ({ rank: r.rank, batch: Math.floor((Number(r.rank) - 1) / 5000) }));
+    .all(hierarchy, routeReader, routeRef).map(r => ({ ref: r.ref, rank: r.rank, batch: Math.floor((Number(r.rank) - 1) / 5000) }));
 }
 function boundaryDisposition(db: WitnessDb) {
   return {
@@ -202,7 +204,9 @@ export const shapes: MatrixShape[] = [
   {
     id: 'prerequisite-batch-boundary', initial: boundary,
     edits: [{ [prefix]: prefixText(1) }, { [prefix]: prefixText(2) }], unchanged: [hierarchy, parent, route, routeReader],
-    ...keyed(batchPosition, [0, 1, 2].map(i => [4999 + i, 5000 + i].map(rank => ({ rank, batch: Math.floor((rank - 1) / 5000) }))),
+    // 4,998 pads and i earlier classes precede the boundary reference; the include follows it.
+    ...keyed(batchPosition, [0, 1, 2].map(i => ([['extends', 4999 + i], ['imports', 5000 + i]] as const)
+      .map(([ref, rank]) => ({ ref, rank, batch: Math.floor((rank - 1) / 5000) }))),
       boundaryDisposition, boundaryResult),
   },
   {

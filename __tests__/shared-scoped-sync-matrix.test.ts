@@ -30,6 +30,7 @@
  * vocabulary in the reopened publication is asserted).
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -48,7 +49,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
-import { generationDirectory, openSharedIndex } from '../src/shared/store';
+import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 import { shapes, type MatrixShape, type Row, type WitnessDb } from './shared-scoped-sync-matrix-shapes';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
@@ -79,8 +80,30 @@ interface ReplayRun {
   rawReferencesVisited?: number;
   exactResolved?: number;
   referenceWrites?: { inserted?: number; deleted?: number };
+  /** The publication's per-table work counters and their written total. */
+  tables?: Record<string, { read: number; copied: number; written: number }>;
   tablesWritten?: number;
+  /** How the publication reached the overlay (`in-place` writes inside `apply`). */
+  clone?: string;
   error?: string;
+}
+
+/**
+ * The overlay database around one sync: `PRAGMA data_version` on one
+ * connection held open across the step (reported only: every in-place step
+ * commits `writePublication`), and a digest of its graph tables before and
+ * after the step, which decides whether the step changed the overlay's graph.
+ */
+interface OverlayChange {
+  dataVersion: { before: number | null; after: number | null };
+  before: GraphDigest | null;
+  after: GraphDigest | null;
+  changed: boolean;
+}
+
+interface GraphDigest {
+  digest: string;
+  rows: Record<string, number>;
 }
 
 interface Sample {
@@ -91,6 +114,7 @@ interface Sample {
   syncError?: string;
   parse: string[];
   phaseDirectory?: string;
+  overlay?: OverlayChange | { unknown: string };
 }
 
 interface Fixture {
@@ -181,7 +205,7 @@ beforeAll(() => {
       entry.rawReferencesVisited = work.rawReferencesVisited;
       entry.exactResolved = result.referenceReuse?.resolved;
       entry.referenceWrites = { inserted: result.referenceWrites?.inserted, deleted: result.referenceWrites?.deleted };
-      entry.tablesWritten = Object.values(result.publication?.work.tables ?? {}).reduce((sum, table) => sum + (table.written ?? 0), 0);
+      recordPublicationWork(entry, result.publication?.work);
       return result;
     } catch (error) {
       entry.error = message(error);
@@ -201,6 +225,41 @@ beforeAll(() => {
 });
 
 afterAll(() => { vi.restoreAllMocks(); });
+
+function recordPublicationWork(entry: ReplayRun, work: { clone: string; tables: ReplayRun['tables'] } | undefined): void {
+  entry.clone = work?.clone;
+  entry.tables = structuredClone(work?.tables ?? {});
+  entry.tablesWritten = Object.values(entry.tables).reduce((sum, table) => sum + (table.written ?? 0), 0);
+}
+
+// The overlay's graph rows: visible graph tables, masks and raw extraction.
+const GRAPH_TABLES = `name IN ('files', 'nodes', 'edges', 'unresolved_refs', 'object_members')
+  OR name LIKE 'mask\\_%' ESCAPE '\\' OR name LIKE 'raw\\_%' ESCAPE '\\'`;
+
+function graphDigest(file: string): GraphDigest | null {
+  if (!fs.existsSync(file)) return null;
+  // Read-write, so a WAL overlay opens without its sidecars; nothing is written.
+  const db = new DatabaseSync(file);
+  try {
+    const tables = db.prepare(`SELECT name FROM main.sqlite_schema WHERE type = 'table' AND (${GRAPH_TABLES}) ORDER BY name`)
+      .all().map(row => String(row.name));
+    if (!tables.length) throw new Error(`UNKNOWN: ${file} has no graph table`);
+    const hash = createHash('sha256');
+    const rows: Record<string, number> = {};
+    for (const table of tables) {
+      const lines = db.prepare(`SELECT * FROM main."${table}"`).all().map(row => JSON.stringify(row)).sort();
+      hash.update(`${table}\0${lines.length}\0`);
+      for (const line of lines) hash.update(`${line}\n`);
+      rows[table] = lines.length;
+    }
+    return { digest: hash.digest('hex'), rows };
+  } finally { db.close(); }
+}
+
+function dataVersion(db: DatabaseSync | undefined): number | null {
+  const value = db?.prepare('PRAGMA data_version').get()?.data_version;
+  return typeof value === 'number' ? value : null;
+}
 
 async function createFixture(id: string, source: Record<string, string>): Promise<Fixture> {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), `codegraph-r9-matrix-${id}-`));
@@ -261,6 +320,19 @@ async function observeSync(fixture: Fixture, label: string, snapshots: boolean):
   const sample: Sample = { runs: [], attempts: 0, derived: 0, parse: [], phaseDirectory };
   const settings: Environment = { ...fixture.environment, CODEGRAPH_TRACE_REPLAY_WORK: '1', CODEGRAPH_TRACE_PARSE: parse,
     CODEGRAPH_SHARED_PHASE_SNAPSHOTS: phaseDirectory };
+  const overlay = await withEnv(fixture.environment, () => overlayPath(fixture.checkout));
+  let held: DatabaseSync | undefined;
+  let before: GraphDigest | null = null;
+  let versionBefore: number | null = null;
+  try {
+    before = graphDigest(overlay);
+    held = fs.existsSync(overlay) ? new DatabaseSync(overlay) : undefined;
+    versionBefore = dataVersion(held);
+  } catch (error) {
+    held?.close();
+    held = undefined;
+    sample.overlay = { unknown: `before: ${message(error)}` };
+  }
   try {
     observation = sample;
     sample.generation = await withEnv(settings, () => syncShared(fixture.checkout));
@@ -268,6 +340,19 @@ async function observeSync(fixture: Fixture, label: string, snapshots: boolean):
     const state = error && typeof error === 'object' && 'state' in error ? String(error.state) : 'unclassified';
     sample.syncError = `${state}: ${message(error)}`;
   } finally { observation = undefined; }
+  if (!sample.overlay) {
+    try {
+      const versionAfter = dataVersion(held);
+      held?.close();
+      held = undefined;
+      const after = graphDigest(overlay);
+      sample.overlay = { dataVersion: { before: versionBefore, after: versionAfter }, before, after,
+        changed: before?.digest !== after?.digest };
+    } catch (error) {
+      sample.overlay = { unknown: `after: ${message(error)}` };
+    }
+  }
+  held?.close();
   sample.parse = fs.existsSync(parse) ? fs.readFileSync(parse, 'utf8').trim().split('\n').filter(Boolean) : [];
   return sample;
 }
@@ -427,7 +512,16 @@ function incremental(sample: Sample, fixture: Fixture, shape: MatrixShape, clear
   if (dependency.donorBytes !== 0) problems.push(`work: donor copy of ${dependency.donorBytes} byte(s)`);
   const writes = (run.referenceWrites?.inserted ?? 0) + (run.referenceWrites?.deleted ?? 0);
   if (!((dependency.producerVisits ?? 0) > 0 || writes > 0 || (run.tablesWritten ?? 0) > 0)) {
-    problems.push(`work: no positive graph or producer work ${JSON.stringify(dependency)}`);
+    // The overlay's graph digest, not the counters, decides whether the step did graph work.
+    const overlay = sample.overlay;
+    if (!overlay || 'unknown' in overlay) {
+      problems.push(`UNKNOWN: work: zero work counted and the overlay digest is unreadable (${overlay?.unknown ?? 'not read'}) ${JSON.stringify(dependency)}`);
+    } else if (overlay.changed) {
+      problems.push(`work: counter defect: the overlay's graph tables changed while the work counters read 0 ${JSON.stringify(dependency)} `
+        + `${JSON.stringify({ clone: run.clone, rows: [overlay.before?.rows ?? null, overlay.after?.rows ?? null] })}`);
+    } else {
+      problems.push(`work: S-i: no positive graph or producer work, and the overlay's graph tables did not change ${JSON.stringify(dependency)}`);
+    }
   }
   return problems;
 }
@@ -563,6 +657,10 @@ class MatrixRun {
       if (measured) {
         evidence.sync = { generation: measured.generation, syncError: measured.syncError, attempts: measured.attempts,
           derived: measured.derived, parsed: measured.parse.length, runs: measured.runs };
+        evidence.overlay = measured.overlay && ('unknown' in measured.overlay ? measured.overlay : {
+          dataVersion: measured.overlay.dataVersion, changed: measured.overlay.changed,
+          digest: [measured.overlay.before?.digest ?? null, measured.overlay.after?.digest ?? null],
+          rows: [measured.overlay.before?.rows ?? null, measured.overlay.after?.rows ?? null] });
         if (!cleared && !(shape.noGraphInput && !measured.runs.length)) {
           for (const phase of PHASES) {
             const wanted = path.join(oracle.phases!, phase);
@@ -614,7 +712,109 @@ for (const shape of shapes) {
           expect(result.incremental, `${name} route and work: ${result.incremental.join(' | ')} `
             + `sync=${JSON.stringify(result.evidence.sync ?? null)}`).toEqual([]);
         }, STEP_TIMEOUT);
+        // Counter control: this in-place step deletes and inserts the nodes of
+        // definitions.py, so a counter read that misses `apply` reads 0 here.
+        if (shape.id === 'definition-removal' && step === 'second') {
+          test(`${name}: counter control, nodes written > 0`, async () => {
+            const result = await run.step(index);
+            const runs = (result.evidence.sync as { runs?: ReplayRun[] } | undefined)?.runs ?? [];
+            if (runs.length !== 1) throw new Error(`UNKNOWN: ${runs.length} replay receipts: ${JSON.stringify(result.evidence.sync ?? null)}`);
+            const [only] = runs;
+            expect(only!.tables?.nodes?.written ?? 0, `nodes written ${JSON.stringify({ clone: only!.clone, tables: only!.tables })}`)
+              .toBeGreaterThan(0);
+          }, STEP_TIMEOUT);
+        }
       });
     });
   }
 }
+
+/**
+ * Order controls (ruling 136 item 6; repair plan section 1, "Order"). On the raw
+ * snapshot of a fresh index of `prerequisite-batch-boundary` after its first
+ * edit (5,001 prerequisite references, so a second batch exists), a planted
+ * copy goes through the checks the matrix runs on a shared raw snapshot: the
+ * shape's raw witness and `StepChecks.oracle`. The ordered-reference check and
+ * the batch witness must pass when only storage IDs differ, and must fail when a
+ * reference moves, including the boundary reference moved into the next batch.
+ */
+describe.runIf(process.platform === 'linux')('prerequisite-batch-boundary logical-order controls', () => {
+  const shape = shapes.find(candidate => candidate.id === 'prerequisite-batch-boundary')!;
+  let directory = '';
+  let raw = '';
+
+  beforeAll(async () => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-r9-order-control-'));
+    const root = path.join(directory, 'checkout');
+    const phases = path.join(directory, 'phases');
+    fs.mkdirSync(phases);
+    writeFiles(root, { ...shape.initial, ...shape.edits[0] });
+    await withEnv({ XDG_CONFIG_HOME: path.join(directory, 'config'), CODEGRAPH_SHARED_DIR: path.join(directory, 'store'),
+      CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_PHASE_SNAPSHOTS: phases, CODEGRAPH_TRACE_SHARED_PHASES: undefined }, async () => {
+      const graph = await CodeGraph.init(root);
+      try {
+        const index = await graph.indexAll();
+        if (!(index.success && index.filesIndexed > 0 && index.filesErrored === 0)) {
+          throw new Error(`UNKNOWN: fresh graph ${index.filesIndexed} indexed, ${index.filesErrored} errored`);
+        }
+      } finally { graph.close(); }
+    });
+    raw = path.join(phases, PHASES[0]!);
+  }, STEP_TIMEOUT);
+
+  afterAll(() => { if (directory) fs.rmSync(directory, { recursive: true, force: true }); });
+
+  function planted(label: string, plant: (db: DatabaseSync) => void): { parity: string[]; witness: unknown } {
+    const fresh = inspect(raw, db => shape.raw(db));
+    if (!isDeepStrictEqual(fresh, shape.rawExpected[1])) {
+      throw new Error(`UNKNOWN: the fresh raw witness is ${JSON.stringify(fresh)}, not the shape's first-edit value`);
+    }
+    const copy = path.join(directory, `${label}.db`);
+    fs.copyFileSync(raw, copy);
+    const db = new DatabaseSync(copy);
+    try { plant(db); } finally { db.close(); }
+    const checks = new StepChecks(`order control ${label}`);
+    let witness: unknown;
+    inspect(raw, wanted => inspect(copy, observed => {
+      witness = shape.raw(observed);
+      checks.record('parity', 'shared/raw-witness', () => expect(witness, 'shared raw witness').toEqual(shape.rawExpected[1]));
+      checks.oracle(PHASES[0]!, wanted, observed, 'main');
+    }));
+    return { parity: [...checks.fixture, ...checks.parity], witness };
+  }
+
+  /** Logical order equal to the fresh native order, with `id` moved to the end. */
+  function identityOrderMoving(db: DatabaseSync, id: number | undefined): void {
+    if (id === undefined) throw new Error('UNKNOWN: no reference to move');
+    db.exec('CREATE TABLE logical_reference_order AS SELECT id, id AS ordinal FROM unresolved_refs');
+    const moved = db.prepare('UPDATE logical_reference_order SET ordinal = (SELECT max(id) FROM unresolved_refs) + 1 WHERE id = ?').run(id);
+    if (moved.changes !== 1) throw new Error(`UNKNOWN: moved ${moved.changes} references`);
+  }
+
+  test('order control: storage IDs alone differ, the matrix order checks pass', () => {
+    const { parity } = planted('ids-only', db => {
+      const { top } = db.prepare('SELECT max(abs(id)) AS top FROM unresolved_refs').get() as { top: number };
+      if (!(top > 0 && top < 500_000)) throw new Error(`UNKNOWN: reference IDs up to ${top}`);
+      // Reverse the storage order; the logical order keeps the fresh order.
+      db.exec('UPDATE unresolved_refs SET id = 1000000 - id');
+      db.exec('CREATE TABLE logical_reference_order AS SELECT id, 1000000 - id AS ordinal FROM unresolved_refs');
+    });
+    expect(parity, parity.join(' | ')).toEqual([]);
+  }, STEP_TIMEOUT);
+
+  test('order control: a moved reference fails the ordered-reference check', () => {
+    const { parity } = planted('moved-reference', db =>
+      identityOrderMoving(db, (db.prepare('SELECT min(id) AS id FROM unresolved_refs').get() as { id?: number } | undefined)?.id));
+    expect(parity.some(problem => problem.startsWith(`parity: ${PHASES[0]} ordered-payload/unresolved_refs:`)), parity.join(' | ')).toBe(true);
+  }, STEP_TIMEOUT);
+
+  test('order control: the boundary reference planted in the next batch turns prerequisite-batch-boundary red', () => {
+    const { parity, witness } = planted('boundary-next-batch', db => identityOrderMoving(db, (db.prepare(`SELECT id FROM unresolved_refs
+      WHERE file_path = 'application/controllers/Boundary.php' AND reference_kind = 'extends' AND reference_name = 'VisibilityParent'`)
+      .get() as { id?: number } | undefined)?.id));
+    // The include moves up into batch 0 and the boundary reference follows it into batch 1.
+    expect(witness, 'planted raw witness').toEqual([{ ref: 'imports', rank: 5000, batch: 0 }, { ref: 'extends', rank: 5001, batch: 1 }]);
+    expect(parity.some(problem => problem.startsWith('parity: shared/raw-witness:')), parity.join(' | ')).toBe(true);
+    expect(parity.some(problem => problem.startsWith(`parity: ${PHASES[0]} ordered-payload/unresolved_refs:`)), parity.join(' | ')).toBe(true);
+  }, STEP_TIMEOUT);
+});
