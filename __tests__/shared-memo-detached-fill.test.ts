@@ -70,3 +70,27 @@ describe('D4: a memo filled outside an occurrence', () => {
     expect(db.prepare(`SELECT kind, key, producer FROM ${DEPENDENCY_POSTINGS} WHERE producer <> 0`).all()).toEqual([]);
   });
 });
+
+// A hit on an entry that no fill of this capture saved has no reads to post. With
+// an occurrence recording reads it is an unkeyed read and fails loudly; with
+// none, nothing is recorded and the hit is free.
+describe('D4: a memo hit with no saved reads', () => {
+  test('throws while an occurrence records reads', () => {
+    const capture = new ResolutionDependencyCapture(db);
+    capture.begin(9, 'reader-node');
+    expect(() => capture.replayMemo({}, 'aliases')).toThrow(/aliases/);
+    capture.end(false);
+  });
+
+  test('throws inside a detached fill, whose saved reads would miss it', () => {
+    const capture = new ResolutionDependencyCapture(db);
+    expect(() => capture.captureMemo({}, 'layout', () => capture.replayMemo({}, 'aliases'))).toThrow(/aliases/);
+  });
+
+  test('posts nothing and does not throw while no occurrence records reads', () => {
+    const capture = new ResolutionDependencyCapture(db);
+    expect(() => capture.replayMemo({}, 'aliases')).not.toThrow();
+    capture.flush();
+    expect(db.prepare(`SELECT kind, key, producer FROM ${DEPENDENCY_POSTINGS}`).all()).toEqual([]);
+  });
+});
