@@ -625,8 +625,11 @@ os.close(fd)
         });
         try {
           await ready.promise;
-          // Age the first store's ctime past the 1 s rule that sources use.
-          await delay(600);
+          const policyAgeNs = () => BigInt(Date.now()) * 1_000_000n - fs.statSync(rules, { bigint: true }).ctimeNs;
+          const deadline = Date.now() + 10_000;
+          while (Date.now() < deadline && policyAgeNs() <= 1_000_000_000n) await delay(10);
+          expect(Date.now(), 'policy ctime did not age past one second within ten seconds').toBeLessThan(deadline);
+          expect(policyAgeNs(), 'policy ctime before starting the verifier').toBeGreaterThan(1_000_000_000n);
           const { reply, stderr: verifierError } = nativeStatus(env, preload);
           expect(await exit.promise, stderr).toBe(0);
           const written = JSON.parse(fs.readFileSync(done, 'utf8'));
