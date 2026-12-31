@@ -20,9 +20,10 @@ export const MAX_SOURCE_FILE_SIZE_BYTES = 4 * 1024 * 1024;
  * never parsed, so its bytes are never needed — reading them only to hash and
  * discard cost multi-GB RSS spikes on committed video/blob fixtures and could
  * fail outright with `Invalid string length` (#1910). The stamp is a function
- * of size alone: change detection compares it to the stored hash, so a
- * same-size rewrite of an oversize file is not a change (nothing about it is
- * indexed), while crossing the limit in either direction is.
+ * of size alone, so the stored row of an oversize file is the same after a
+ * same-size rewrite. That rewrite can still change the graph: Go's unread-file
+ * witness reads such a file's bytes. A shared checkout's change set therefore
+ * compares the file's bytes, not this stamp (`compareSnapshot`).
  */
 export function oversizeStamp(size: number): string {
   return `codegraph:oversize:${size}`;
