@@ -37,9 +37,9 @@ import { planHierarchyVisibility, type HierarchyVisibilityPlan } from './replay-
 import { initializeReplayDerivedReferenceOrder, installReplayLogicalOrder, openReplayDerivedReferenceOrder,
   openReplayEdgePositions, REPLAY_EDGE_ORDER_RECEIPT } from './replay-logical-order';
 import { createReplayWork } from './replay-facts';
-import { PatchRows, patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
+import { PatchRows, patchWork, requirePatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
-import { IncompatibleOrDamaged } from './replay-refusals';
+import { requireIntact } from './replay-refusals';
 import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import type { ReplayReferenceWrites } from './replay-references';
@@ -63,12 +63,15 @@ import { planScopedTierSynthesis } from './scoped-tier-synthesis';
 import { planScopedVuexDispatchSynthesis } from './scoped-vuex-dispatch-synthesis';
 import { runScopedPostExtract, type ScopedPostExtractResult } from './scoped-post-extract';
 import { authorizedSourceScan } from './snapshot';
+import { asUnreadableInput, EditShapeRefusal, noteEditShapeExit } from './edit-shape-exit';
 import { ReplayInputChecks, type InputWitness } from './witnesses';
 
 const BATCH_SIZE = 5000;
 
 export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
-  constructor(reason: string, readonly verifiedExtractionPath?: string, readonly verifiedPriorExtractionPath?: string) { super(reason); }
+  constructor(reason: string, readonly verifiedExtractionPath?: string, readonly verifiedPriorExtractionPath?: string, cause?: unknown) {
+    super(reason, { cause });
+  }
 }
 
 function baseInputsMatch(root: string, inputs: readonly InputWitness[]): boolean {
@@ -84,15 +87,24 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
     initializeMasks(db);
     seedReplayExtraction(db, 'main');
     try {
-      if (matchingBaseReferencePopulation(db, paths) === undefined) return false;
+      // A base without references has no population to match; that is an edit
+      // shape the keyed route does not take yet, not damage.
+      if (!db.prepare('SELECT 1 FROM base.resolution_dependency_files LIMIT 1').get()) {
+        noteEditShapeExit('empty-base-reference-population');
+        return false;
+      }
+      // The base's raw reference files disagree with its own source order.
+      requireIntact(matchingBaseReferencePopulation(db, paths) !== undefined, 'damaged-base-reference-population');
       const capture = new ResolutionDependencyCapture(db);
       new ReplayDependencyOutcomes(db, () => undefined, () => false);
       sealInitialOverlayDependencySchedule(db, paths);
       capture.seal([...DEPENDENCY_OVERLAY_INPUTS, ...DEPENDENCY_OVERLAY_GRAPH]);
-      return db.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete';
-    } catch {
-      // An unreadable optional schedule cannot establish a keyed predecessor.
+      if (db.prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete') return true;
+      noteEditShapeExit('unsettled-first-overlay-journal');
       return false;
+    } catch (error) {
+      // An unreadable schedule refuses the sync; a refusal or a defect propagates (M5).
+      throw asUnreadableInput(error);
     }
   } finally { connection.close(); }
 }
@@ -100,9 +112,17 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
 /** Settle the affected occurrences against a private stage with no donor copy. */
 export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise<OverlayReplay | undefined> {
   const { checkoutRoot, baseDbPath, previousOverlayPath, discovery, verificationInputs } = options;
-  if (options.forceExactReplay || (!previousOverlayPath && !options.basePredecessor) || !discovery) return undefined;
-  const scan = options.reuseSourceScan && authorizedSourceScan(checkoutRoot, verificationInputs);
-  if (!scan) return undefined;
+  // A sync always supplies discovery and the source scan (init.ts); a caller
+  // without them does not ask for keyed replay. A sync whose discovery could
+  // not be read was refused or rebuilt where the read failed.
+  if (options.forceExactReplay || !discovery || !options.reuseSourceScan) return undefined;
+  // B1Lead decision 3: each b2/b3 exit below is recorded as an edit shape with its own reason.
+  if (!previousOverlayPath && !options.basePredecessor) {
+    noteEditShapeExit('no-keyed-predecessor');
+    return undefined;
+  }
+  const scan = authorizedSourceScan(checkoutRoot, verificationInputs);
+  if (!scan) throw new Error('Keyed replay has no source scan authorized for its verification inputs');
   const inputPaths = discovery.paths;
   const offsets = new Map(scan.paths.map((file, order) => [file, order]));
   const directory = fs.mkdtempSync(path.join(options.workArea, '.dependency-'));
@@ -119,13 +139,25 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   try {
     attachImmutableBase(db, baseDbPath);
     const schedule = readProvenBaseSchedule(db);
-    if (fromBase && (!schedule || !stageBasePredecessor(predecessor, baseDbPath,
-        readBaseSourcePaths(db) ?? scan.paths, options.publicationPageSize))) return undefined;
+    if (fromBase) {
+      // The base build seals both receipts; a base without them has an older format.
+      requireIntact(schedule, 'missing-base-dependency-schedule');
+      const baseSourcePaths = readBaseSourcePaths(db);
+      requireIntact(baseSourcePaths, 'missing-base-source-paths');
+      if (!stageBasePredecessor(predecessor, baseDbPath, baseSourcePaths, options.publicationPageSize)) return undefined;
+    }
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
-    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) return undefined;
+    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) {
+      noteEditShapeExit('changed-base-predecessor-input');
+      return undefined;
+    }
     attachPriorOverlay(db, predecessor);
     const previousPaths = requireProvenPriorReceipts(db, 'prior_overlay', { inPlace: !fromBase, sourcePaths: scan.paths });
-    if (!previousPaths) return undefined;
+    if (!previousPaths) {
+      // A prior overlay without dependency coverage, or one an in-place patch cannot use (not WAL).
+      noteEditShapeExit('unproved-prior-overlay');
+      return undefined;
+    }
     verifiedPriorExtractionPath = previousOverlayPath;
     const graph = readProvenPriorCoverage(db, 'prior_overlay');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
@@ -148,7 +180,11 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const useBundles = !!hasBundleOrder || (fromBase && !!schedule);
     if (useBundles) requirePatch(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
     if (!useBundles && (moved.size || changed.length !== inputPaths.length ||
-        changed.some(file => !indexedReplacements.has(file) || !alreadyIndexed.get({ path: file })))) return undefined;
+        changed.some(file => !indexedReplacements.has(file) || !alreadyIndexed.get({ path: file })))) {
+      noteEditShapeExit('unaligned-prior-without-bundle-order');
+      return undefined;
+    }
+    // Nothing changed is not a refusal (plan 1.3): not recorded.
     if (!inputPaths.length && !changed.length && !moved.size) return undefined;
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
@@ -214,11 +250,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     resolver.referenceDependencies = { capture, producer, exact: () => true,
       captureDeferred: !!stage.bundles,
       outcomes: new ReplayDependencyOutcomes(db, producer, () => false),
-      rejectDerivedReplay: (phase, cause) => {
-        if (cause instanceof UnprovedOverlayPatch) throw cause;
-        throw new UnprovedDependencyFeed(phase === 'parameter-flow'
-          ? 'unsupported-derived-reference-mutation' : 'failed-derived-edge-synthesis', { cause });
-      },
+      // A refusal keeps its own reason and site; any other error is a defect (M5).
+      rejectDerivedReplay: (_phase, cause) => { throw cause; },
     };
     const frameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
     const bundleRun: { settlement?: BundleSettlement; visibility?: HierarchyVisibilityPlan } = {};
@@ -502,9 +535,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       }, discardSnapshots, work: publication } };
   } catch (error) {
     discardSnapshots();
-    if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedDependencyFeed ||
-        error instanceof IncompatibleOrDamaged) {
-      throw new UnprovedDependencyPatch(error.message, verifiedExtractionPath, verifiedPriorExtractionPath);
+    // replayOverlay routes an edit-shape refusal; a typed refusal or a defect passes unchanged.
+    if (error instanceof EditShapeRefusal) {
+      throw new UnprovedDependencyPatch(error.message, verifiedExtractionPath, verifiedPriorExtractionPath, error);
     }
     throw error;
   } finally { connection.close(); }

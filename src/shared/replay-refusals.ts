@@ -42,6 +42,22 @@ const INTACT_REASONS = {
    * before they were recorded), and its source order is not the checkout's.
    */
   'unrecorded-predecessor-source-paths': 'receipt-format',
+  /** The base has no valid dependency schedule receipt, which every base build seals. */
+  'missing-base-dependency-schedule': 'receipt-format',
+  /** The base has no source-path receipt, which every base build writes. */
+  'missing-base-source-paths': 'receipt-format',
+  /** The base's raw reference files disagree with its own recorded source order. */
+  'damaged-base-reference-population': 'verified-corruption',
+  /** The prior overlay's input receipt has no root, or a row that is missing or does not match its digest. */
+  'damaged-overlay-input-receipt': 'verified-corruption',
+  /** The prior overlay has no readable resolver input witnesses, which every publication with a delta writes. */
+  'missing-replay-input-witnesses': 'receipt-format',
+  /** The prior overlay's bundle order receipt exists but some of its tables do not. */
+  'incomplete-bundle-reference-order': 'verified-corruption',
+  /** The prior overlay's bundle order receipt has another version, base extent or batch size. */
+  'incompatible-bundle-reference-order': 'receipt-format',
+  /** A sealed base or overlay lacks a table, index or column that its format has (SQLite "no such ..."). */
+  'damaged-sealed-schema': 'verified-corruption',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
