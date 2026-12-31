@@ -328,3 +328,51 @@ test.runIf(process.platform === 'linux')('M4: an unchanged sync after a fallback
   expect(unchanged.attempts.length, `the unchanged sync called resolveOne: ${evidence}`).toBe(0);
   await expectFreshParity(checkout, generation, directory, 'after the unchanged sync');
 }, 120_000);
+
+// Repair plan 4.3: each ruling 136 section 5 rebuild route seals a keyed predecessor.
+test.runIf(process.platform === 'linux')('4.3: after each section 5 rebuild the next edit is keyed', async () => {
+  const arms = [];
+  for (const rebuild of ['damaged-receipt', 'incompatible-format', 'withdrawn-base'] as const) {
+    const fixed = await fixture(4, listener);
+    const { checkout, directory } = fixed;
+    let generation = fixed.generation;
+    let rebuilt: Observed;
+    if (rebuild === 'withdrawn-base') {
+      // The checkout's base is withdrawn for a newer one; the checkout rebases with a new init over its local edit.
+      commit(checkout.root);
+      const next = await buildBase(repo);
+      expect(next.generation).not.toBe(generation);
+      fs.rmSync(generationDirectory(checkout.repoDir, generation), { recursive: true });
+      generation = next.generation;
+      write(checkout.root, providerPath, addAction(2));
+      uninitShared(checkout);
+      rebuilt = await observe(() => initShared(checkout));
+      if (rebuilt.outcome.kind === 'refused') throw rebuilt.outcome.error;
+    } else {
+      changeOverlay(checkout, db => db.exec(rebuild === 'damaged-receipt'
+        ? 'DELETE FROM resolution_dependency_seal'
+        : 'DROP TABLE resolution_dependency_schedule_coverage'));
+      write(checkout.root, providerPath, addAction(2));
+      rebuilt = ready(await observeSync(checkout));
+    }
+    await expectFreshParity(checkout, generation, directory, `${rebuild} rebuild`);
+    const steps = [];
+    for (const source of unrelatedEdits) {
+      write(checkout.root, 'extra.py', source);
+      steps.push(stepRecord(checkout, generation, ready(await observeSync(checkout))));
+      await expectFreshParity(checkout, generation, directory, `${rebuild}, step ${steps.length}`);
+    }
+    const unchanged = ready(await observeSync(checkout));
+    arms.push({ rebuild, rebuilt: stepRecord(checkout, generation, rebuilt), steps,
+      unchanged: { runs: unchanged.runs.length, attempts: unchanged.attempts.length } });
+  }
+  console.log(`R9_B2_REBUILDS ${JSON.stringify(arms)}`);
+  const evidence = JSON.stringify(arms);
+  for (const arm of arms) {
+    for (const step of arm.steps) {
+      expect(step.route, `${arm.rebuild}: the next edit after the rebuild is not keyed: ${evidence}`).toMatchObject({ route: 'keyed' });
+    }
+    expect(arm.unchanged, `${arm.rebuild}: the unchanged sync after the rebuild replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
+    expect(arm.rebuilt.route, `${arm.rebuild}: the rebuild reports no route: ${evidence}`).not.toBeNull();
+  }
+}, 300_000);
