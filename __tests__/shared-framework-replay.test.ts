@@ -4,14 +4,35 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
-import { createDatabase } from '../src/db/sqlite-adapter';
+import * as ftsScorer from '../src/db/fts-scorer';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { attachBase } from '../src/shared/attachment';
+import { buildBase } from '../src/shared/build';
+import { git, sharedCheckout } from '../src/shared/config';
+import { initShared, syncShared } from '../src/shared/init';
+import * as replay from '../src/shared/replay';
+// The earlier tests call the replay driver directly; the keyed-sync tests below spy on it.
 import { replayOverlay } from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
+import { openSharedIndex, overlayPath } from '../src/shared/store';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+// b3 closes the post-extract reconcile exit for this shape; the sync then meets the React Router
+// link pass, which stays on the keyed route only with c3's D6 change (pass activity from captured
+// reads, a scoped re-run of the touched partitions). edit-shape-pending.json lists the same reason
+// for this test.
+const EXPECTED_RED: ExpectedRedTable = {
+  "B1 siblings: stays keyed when 'an edit adds a React route table'": {
+    pr: 'c3', reason: /^unproved-synthesis-passes: reactRouterLinkEdges: expected \{/,
+  },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 const temporary: string[] = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -169,3 +190,282 @@ it('seals framework-generated reference inputs that are absent from raw extracti
     expect(db.prepare("SELECT id FROM resolution_post_extract_refs WHERE reference_name = 'target'").all()).toEqual([]);
   } finally { db.close(); }
 });
+
+function orderedPayload(db: SqliteDatabase, table: 'edges' | 'unresolved_refs') {
+  const order = table === 'edges' ? 'logical_edge_order' : 'logical_reference_order';
+  const schema = db.prepare('SELECT 1 FROM temp.sqlite_schema WHERE name = ?').get(order) ? 'temp'
+    : db.prepare('SELECT 1 FROM main.sqlite_schema WHERE name = ?').get(order) ? 'main' : undefined;
+  const join = schema ? `LEFT JOIN ${schema}.${order} o ON o.id = r.id` : '';
+  const position = schema ? 'o.ordinal' : 'abs(r.id)';
+  return db.prepare(`SELECT r.*, ${position} AS ordinal FROM ${table} r ${join} ORDER BY ordinal`).all()
+    .map(({ id: _id, ordinal, ...payload }) => {
+      expect(ordinal, `${table} order for ${JSON.stringify(payload)}`).toBeTypeOf('number');
+      return payload;
+    });
+}
+
+it.runIf(process.platform === 'linux')('replays sealed React route references through retarget, missed lookup and revert', async () => {
+  // This test exercises graph replay through real SQLite. The native search scorer is built in the bundle suite.
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-framework-suffix-'));
+  temporary.push(workArea);
+  const root = path.join(workArea, 'checkout');
+  const store = path.join(workArea, 'store');
+  const config = path.join(workArea, 'config');
+  const repo = 'github.com/example/framework-suffix';
+  fs.mkdirSync(root);
+  fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+  vi.stubEnv('XDG_CONFIG_HOME', config);
+  vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+  vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+  fs.writeFileSync(path.join(config, 'codegraph', 'shared.json'), JSON.stringify({
+    store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+  }));
+  const write = (file: string, source: string) => fs.writeFileSync(path.join(root, file), source);
+  git(root, ['init', '-q', '--initial-branch=main']);
+  git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
+  write('package.json', '{"dependencies":{"react":"^19.0.0"}}');
+  // Splat routes have ordinary component references but are outside Router callback navigation.
+  const originalRoutes = routeFiles['routes.tsx'].replace('/new', '/new/*');
+  write('routes.tsx', originalRoutes);
+  write('router.tsx', routeFiles['router.tsx']);
+  write('screens.tsx', 'export function Placeholder() { return null; }\n');
+  write('stable.tsx', `function Stable() { return null; }
+export const stable = [{ path: '/stable/*', Component: Stable }];
+`);
+  write('stable-router.tsx', routeFiles['router.tsx'].replace("import { routes } from './routes';", "import { stable as routes } from './stable';"));
+  git(root, ['add', '.']);
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+  const checkout = sharedCheckout(root);
+  if (!checkout) throw new Error('Shared fixture was not configured');
+  const { generation } = await buildBase(repo);
+  expect(await initShared(checkout)).toBe(generation);
+  const initial = openSharedIndex(checkout).connection!;
+  try {
+    const db = initial.getDb();
+    expect(db.prepare(`SELECT r.reference_name AS name FROM base.resolution_post_extract_refs r
+      JOIN base.nodes n ON n.id = r.from_node_id WHERE n.kind = 'route' AND n.name = '/new/*'`).all()).toEqual([{ name: 'Screen' }]);
+  } finally { initial.close(); }
+
+  const original = replay.replayOverlay;
+  const outcomes: replay.OverlayReplay[] = [];
+  vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, measureReplayWork: true });
+    outcomes.push(result);
+    return result;
+  });
+  const checkpointNames = ['0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db'];
+  const routeRefs = (db: SqliteDatabase) => orderedPayload(db, 'unresolved_refs').filter(ref =>
+    String(ref.from_node_id).startsWith('route:') && String(ref.from_node_id).includes(':table:'));
+  const routeNodes = (db: SqliteDatabase) => db.prepare(`SELECT * FROM nodes WHERE kind = 'route' ORDER BY id`).all()
+    .map(({ updated_at: _updated, ...node }) => node);
+  const routeTargets = (db: SqliteDatabase) => db.prepare(`SELECT s.name AS route, t.name AS target,
+    json_extract(e.metadata, '$.layout') AS layout
+    FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+    WHERE s.kind = 'route' AND e.kind = 'references' ORDER BY s.name, t.name`).all();
+  const edited = originalRoutes.replace('Component: Screen', 'Component: NextScreen');
+  const competing = `function Screen() { return null; }
+export const routes = [{ Component: Screen, children: [{ path: '/new/*', Component: Screen }] }];
+`;
+  for (const step of [
+    { label: 'retarget', file: 'routes.tsx', source: edited, reference: 'NextScreen', target: undefined },
+    { label: 'resolve old miss', file: 'screens.tsx', source: 'export function NextScreen() { return null; }\n',
+      reference: 'NextScreen', target: 'NextScreen' },
+    { label: 'revert', file: 'routes.tsx', source: originalRoutes, reference: 'Screen', target: 'Screen' },
+    { label: 'compete', file: 'routes.tsx', source: competing, reference: 'Screen', target: 'Screen', layout: true },
+    { label: 'withdraw', file: 'router.tsx', source: routeFiles['router.tsx'].replace('createBrowserRouter(routes)', '[routes]') },
+  ]) {
+    write(step.file, step.source);
+    const actual = capturePhases(workArea, `shared-${step.label}`);
+    const priorRuns = outcomes.length;
+    expect(await syncShared(checkout)).toBe(generation);
+    expect(outcomes).toHaveLength(priorRuns + 1);
+    const result = outcomes.at(-1)!;
+    const execution = result.replayWork.dependencyExecution;
+    expect(execution, `${step.label} ${execution?.reason ?? ''}`).toMatchObject({ route: 'keyed', donorBytes: 0 });
+    expect(execution!.exactAttempts).toBeGreaterThan(0);
+    expect(result.publication?.kind).toBe('patched');
+    const fresh = capturePhases(workArea, `fresh-${step.label}`);
+    const graph = await CodeGraph.init(root);
+    try { expect(await graph.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); }
+    finally { graph.close(); }
+    const oraclePath = path.join(fresh, 'reopened.db');
+    fs.renameSync(getDatabasePath(root), oraclePath);
+    for (const [index, checkpoint] of checkpointNames.entries()) {
+      const shared = createDatabase(path.join(actual, checkpoint), { readOnly: true }).db;
+      const oracle = createDatabase(path.join(fresh, checkpoint), { readOnly: true }).db;
+      try {
+        for (const table of ['edges', 'unresolved_refs'] as const) {
+          expect(orderedPayload(shared, table), `${step.label} ${checkpoint} ${table}`).toEqual(orderedPayload(oracle, table));
+        }
+        expect(routeNodes(shared), `${step.label} ${checkpoint} routes`).toEqual(routeNodes(oracle));
+        const pending = [
+          ...(step.reference ? [[step.reference, 'pending']] : []),
+          ...(step.layout ? [['layout:Screen', 'pending']] : []),
+          ['Stable', 'pending'],
+        ];
+        expect(routeRefs(shared).map(ref => [ref.reference_name, ref.status])).toEqual(index === 0 ? [] :
+          index === 1 ? pending : step.reference && !step.target ? [[step.reference, 'failed']] : []);
+      } finally { oracle.close(); shared.close(); }
+    }
+    const reopened = openSharedIndex(checkout);
+    expect(reopened.status).toMatchObject({ state: 'ready', generation });
+    const published = reopened.connection!;
+    const oracle = createDatabase(oraclePath, { readOnly: true }).db;
+    try {
+      for (const table of ['edges', 'unresolved_refs'] as const) {
+        expect(orderedPayload(published.getDb(), table), `${step.label} reopened ${table}`).toEqual(orderedPayload(oracle, table));
+      }
+      expect(routeTargets(published.getDb())).toEqual([
+        ...(step.target ? [{ route: '/new/*', target: step.target, layout: null }] : []),
+        { route: '/stable/*', target: 'Stable', layout: null },
+      ]);
+      const db = published.getDb();
+      expect(db.prepare('SELECT edge_closure FROM main.resolution_dependency_schedule_coverage WHERE version = 1').get())
+        .toEqual({ edge_closure: 2 });
+      if (step.layout) {
+        expect(db.prepare(`SELECT r.reference_name AS name FROM main.resolution_post_extract_refs r
+          JOIN main.resolution_edge_attempts a ON a.raw_id = r.id
+          WHERE a.source = (SELECT id FROM nodes WHERE kind = 'route' AND name = '/new/*')
+            AND a.target = (SELECT id FROM nodes WHERE file_path = 'routes.tsx' AND name = 'Screen')
+          ORDER BY r.coordinate`).all()).toEqual([{ name: 'Screen' }, { name: 'layout:Screen' }]);
+      }
+    } finally { oracle.close(); published.close(); }
+    if (step.label === 'retarget') {
+      const writer = createDatabase(overlayPath(checkout)).db;
+      try {
+        expect(() => writer.transaction(() => {
+          expect(writer.prepare(`UPDATE main.resolution_post_extract_refs SET reference_name = 'Control'
+            WHERE reference_name = 'NextScreen'`).run().changes).toBe(1);
+          expect(writer.prepare('SELECT 1 FROM main.resolution_dependency_seal').get()).toBeUndefined();
+          throw new Error('rollback the mutation control');
+        })()).toThrow('rollback the mutation control');
+        expect(writer.prepare('SELECT 1 FROM main.resolution_dependency_seal').get()).toBeDefined();
+      } finally { writer.close(); }
+    }
+  }
+}, 60_000);
+
+async function sharedFixture(files: Record<string, string>) {
+  const workArea = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-framework-siblings-'));
+  temporary.push(workArea);
+  const root = path.join(workArea, 'checkout');
+  const store = path.join(workArea, 'store');
+  const config = path.join(workArea, 'config');
+  const repo = 'github.com/example/framework-siblings';
+  fs.mkdirSync(root);
+  fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+  vi.stubEnv('XDG_CONFIG_HOME', config);
+  vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+  vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+  fs.writeFileSync(path.join(config, 'codegraph', 'shared.json'), JSON.stringify({
+    store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+  }));
+  git(root, ['init', '-q', '--initial-branch=main']);
+  git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
+  for (const [file, source] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), source);
+  }
+  git(root, ['add', '.']);
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+  const checkout = sharedCheckout(root);
+  if (!checkout) throw new Error('Shared fixture was not configured');
+  const { generation } = await buildBase(repo);
+  expect(await initShared(checkout)).toBe(generation);
+  return { root, checkout, generation };
+}
+
+// The B1 siblings that repair plan 1.3 and 2.1 give to this port (D5): the framework post-extract
+// shape checks `changed-post-extract-scope` and `unproved-post-extract-reference-delta` (the
+// post-extract reconcile hook) in replay-dependency-patch.ts, and
+// `unsupported-post-extract-node-replacement` in replay-dependency-stage.ts (a post-extract hook
+// renames a node of an unchanged file: Express composes a mount onto the mounted file's routes).
+// Each base holds no post-extract reference, so the predecessor proof accepts it and the edit
+// reaches those checks. `route` names a route node that the fresh index must hold.
+test.runIf(process.platform === 'linux').each<{
+  shape: string; files: Record<string, string>; edit: Record<string, string>; route?: string;
+}>([
+  {
+    shape: 'an edit makes Express detected',
+    files: { 'package.json': '{"name":"fixture"}', 'server.ts': 'export function start() { return 1; }\n' },
+    edit: { 'routes/api.ts': `import express from 'express';
+const router = express.Router();
+function list(req, res) { res.send('list'); }
+router.get('/list', list);
+export default router;
+` },
+  },
+  {
+    shape: 'an edit mounts an Express router',
+    files: {
+      'package.json': '{"name":"fixture"}',
+      'server.ts': "import express from 'express';\nimport router from './routes/api';\n\nexport const app = express();\n",
+      'routes/api.ts': `import express from 'express';
+const router = express.Router();
+function list(req, res) { res.send('list'); }
+router.get('/list', list);
+export default router;
+`,
+    },
+    edit: {
+      'server.ts': "import express from 'express';\nimport router from './routes/api';\n\nexport const app = express();\n" +
+        "app.use('/api', router);\n",
+    },
+    route: 'GET /api/list',
+  },
+  {
+    shape: 'an edit adds a React route table',
+    files: {
+      'package.json': JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^6.0.0' } }),
+      'Home.tsx': 'export default function Home() { return <main>Home</main>; }\n',
+      'App.tsx': 'export default function App() { return null; }\n',
+    },
+    edit: {
+      'routes.tsx': "import Home from './Home';\n\nconst routes = [{ path: '/home', element: <Home /> }];\n\nexport default routes;\n",
+      'App.tsx': "import { useRoutes } from 'react-router-dom';\nimport routes from './routes';\n\n" +
+        'export default function App() {\n  return useRoutes(routes);\n}\n',
+    },
+  },
+])('B1 siblings: stays keyed when $shape', async ({ files, edit, route }) => {
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  const { root, checkout, generation } = await sharedFixture(files);
+  const initial = openSharedIndex(checkout).connection!;
+  try {
+    const db = initial.getDb();
+    const table = db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'resolution_post_extract_refs'`).get();
+    expect(table ? db.prepare('SELECT count(*) AS n FROM base.resolution_post_extract_refs').get() : { n: 0 }).toEqual({ n: 0 });
+  } finally { initial.close(); }
+  const original = replay.replayOverlay;
+  const outcomes: replay.OverlayReplay[] = [];
+  vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await original({ ...options, measureReplayWork: true });
+    outcomes.push(result);
+    return result;
+  });
+  for (const [file, source] of Object.entries(edit)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), source);
+  }
+  expect(await syncShared(checkout)).toBe(generation);
+  expect(outcomes).toHaveLength(1);
+  const execution = outcomes[0].replayWork.dependencyExecution;
+  expect(execution, execution?.reason).toMatchObject({ route: 'keyed', donorBytes: 0 });
+  expect(outcomes[0].publication?.kind).toBe('patched');
+  // The keyed publication equals a fresh index of the same checkout.
+  const fresh = await CodeGraph.init(root);
+  try { expect(await fresh.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); } finally { fresh.close(); }
+  const oraclePath = path.join(path.dirname(root), 'oracle.db');
+  fs.renameSync(getDatabasePath(root), oraclePath);
+  const published = openSharedIndex(checkout).connection!;
+  const oracle = createDatabase(oraclePath, { readOnly: true }).db;
+  try {
+    for (const table of ['edges', 'unresolved_refs'] as const) {
+      expect(orderedPayload(published.getDb(), table), table).toEqual(orderedPayload(oracle, table));
+    }
+    const [publishedRoutes, oracleRoutes] = [published.getDb(), oracle].map(db => db.prepare(`SELECT name, qualified_name,
+      file_path FROM nodes WHERE kind = 'route' ORDER BY file_path, name, qualified_name`).all() as { name: string }[]);
+    if (route) expect(oracleRoutes.map(row => row.name)).toContain(route);
+    expect(publishedRoutes, 'route nodes').toEqual(oracleRoutes);
+  } finally { oracle.close(); published.close(); }
+}, 60_000);
