@@ -186,6 +186,11 @@ function recordRead(method: PostExtractContextMethod, args: readonly unknown[], 
       // Resolution edges, module layouts and derived project inputs: no post-extract lookup
       // vocabulary covers them, and no post-extract pass reads them.
       return unkeyed(method);
+    case 'filesInContentClass':
+    case 'getFilesInDirectory':
+    case 'stagedPythonRoots':
+      // The content-class and Python-roots reads (rulings 199, 202): no lookup selects them yet.
+      return unkeyed(method);
     default: {
       const unhandled: never = method;
       unkeyed(String(unhandled));
