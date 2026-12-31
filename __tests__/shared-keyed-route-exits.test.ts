@@ -346,25 +346,49 @@ linuxTest('a TypeError staging the base predecessor propagates', async () => {
 // The pending list cannot keep a stale row: a nested vitest run of a fixture
 // test that reaches no exit fails with the entry listed, and passes without it.
 
+const pendingFixtures = '__tests__/fixtures/edit-shape-pending';
+let pendingRuns = 0;
+
+/** One nested vitest run of one fixture file under the real edit-shape setup, with `entries` as the pending list. */
+function runPendingFixture(directory: string, fixture: string, entries: unknown[]) {
+  const vitest = path.join(repositoryRoot, 'node_modules', 'vitest', 'vitest.mjs');
+  const config = path.join(repositoryRoot, pendingFixtures, 'vitest.config.mts');
+  const list = path.join(directory, `pending-${++pendingRuns}.json`);
+  fs.writeFileSync(list, JSON.stringify(entries));
+  const env: NodeJS.ProcessEnv = { ...process.env, CODEGRAPH_EDIT_SHAPE_PENDING_LIST: list };
+  for (const name of Object.keys(env)) {
+    if (name.startsWith('CODEGRAPH_EDIT_SHAPE_') && name !== 'CODEGRAPH_EDIT_SHAPE_PENDING_LIST') delete env[name];
+    if (name.startsWith('VITEST')) delete env[name];
+  }
+  return spawnSync(process.execPath, [vitest, 'run', '--config', config, `${pendingFixtures}/${fixture}`],
+    { cwd: repositoryRoot, env, encoding: 'utf8', timeout: 120_000 });
+}
+
 test('a pending entry the test does not reach fails that test', () => {
   const directory = scratch('codegraph-pending-control-');
-  const vitest = path.join(repositoryRoot, 'node_modules', 'vitest', 'vitest.mjs');
-  const config = path.join(repositoryRoot, '__tests__', 'fixtures', 'edit-shape-pending', 'vitest.config.mts');
-  const run = (entries: unknown[]) => {
-    const list = path.join(directory, `pending-${entries.length}.json`);
-    fs.writeFileSync(list, JSON.stringify(entries));
-    const env: NodeJS.ProcessEnv = { ...process.env, CODEGRAPH_EDIT_SHAPE_PENDING_LIST: list };
-    for (const name of Object.keys(env)) {
-      if (name.startsWith('CODEGRAPH_EDIT_SHAPE_') && name !== 'CODEGRAPH_EDIT_SHAPE_PENDING_LIST') delete env[name];
-      if (name.startsWith('VITEST')) delete env[name];
-    }
-    return spawnSync(process.execPath, [vitest, 'run', '--config', config], { cwd: repositoryRoot, env, encoding: 'utf8', timeout: 120_000 });
-  };
-  const entry = { reason: 'unselected-incident-edge', testFile: '__tests__/fixtures/edit-shape-pending/unreached.fixture.ts',
+  const entry = { reason: 'unselected-incident-edge', testFile: `${pendingFixtures}/unreached.fixture.ts`,
     testName: 'reaches no keyed-route exit', closedBy: 'R9 PR b1 control' };
-  const listed = run([entry]);
+  const listed = runPendingFixture(directory, 'unreached.fixture.ts', [entry]);
   expect(listed.status, listed.stdout + listed.stderr).not.toBe(0);
   expect(listed.stdout + listed.stderr).toContain('lists unselected-incident-edge for this test, and the test did not reach it');
-  const unlisted = run([]);
+  const unlisted = runPendingFixture(directory, 'unreached.fixture.ts', []);
   expect(unlisted.status, unlisted.stdout + unlisted.stderr).toBe(0);
+}, 300_000);
+
+// A sync in a beforeAll or afterAll runs where no test does, so a pending entry
+// names it with the testName '(hooks)' of its file (finding F2, PR b1 stage 2:
+// shared-graph-harness-codes builds its fixture's overlay in a beforeAll).
+test('a pending (hooks) entry covers an edit-shape exit in a beforeAll, and fails when unreached', () => {
+  const directory = scratch('codegraph-pending-hooks-');
+  const hooks = (fixture: string) => ({ reason: 'unselected-incident-edge', testFile: `${pendingFixtures}/${fixture}`,
+    testName: '(hooks)', closedBy: 'R9 PR b1 control' });
+  const unlisted = runPendingFixture(directory, 'hook-exit.fixture.ts', []);
+  expect(unlisted.status, unlisted.stdout + unlisted.stderr).not.toBe(0);
+  expect(unlisted.stdout + unlisted.stderr).toContain('EditShapeFallback: unselected-incident-edge');
+  const listed = runPendingFixture(directory, 'hook-exit.fixture.ts', [hooks('hook-exit.fixture.ts')]);
+  expect(listed.status, listed.stdout + listed.stderr).toBe(0);
+  expect(listed.stdout + listed.stderr).toContain('1 passed');
+  const stale = runPendingFixture(directory, 'unreached.fixture.ts', [hooks('unreached.fixture.ts')]);
+  expect(stale.status, stale.stdout + stale.stderr).not.toBe(0);
+  expect(stale.stdout + stale.stderr).toContain('lists unselected-incident-edge for the hooks of this file, and they did not reach it');
 }, 300_000);
