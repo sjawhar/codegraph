@@ -8,8 +8,9 @@
  * the edit. The record lists every read, by the key a later sync can test
  * against what it changed: the paths whose content or existence detection
  * checked (absent ones too), the directories it listed, whether it read the
- * file list, the node kinds it read, and whether it made a read none of these
- * can key. Only shared builds write it: the base build and each replay stage.
+ * file list, the node kinds it read, the content classes it asked the members
+ * of, and whether it made a read none of these can key. Only shared builds
+ * write it: the base build and each replay stage.
  *
  * This module imports no engine code, so `src/index.ts` can name the key.
  */
@@ -34,6 +35,12 @@ export interface DetectionPart {
   dirs: string[];
   /** Node kinds detection read from the graph: a changed row of one detects again. */
   kinds: string[];
+  /**
+   * Content classes (resolution/content-classes.ts) whose members detection
+   * asked for: a source indexed now that is in one detects again. A member
+   * that leaves is either a source detection read or one its answer did not use.
+   */
+  classes: string[];
   /** Detection made a read the record cannot key: the next keyed sync detects again. */
   opaque: boolean;
 }
@@ -58,6 +65,7 @@ export class DetectionReads {
   private readonly sources = new Set<string>();
   private readonly dirs = new Set<string>();
   private readonly kinds = new Set<string>();
+  private readonly classes = new Set<string>();
 
   path(file: unknown): void {
     const key = typeof file === 'string' ? projectKey(file) : null;
@@ -76,6 +84,11 @@ export class DetectionReads {
     else this.opaque = true;
   }
 
+  contentClass(id: unknown): void {
+    if (typeof id === 'string') this.classes.add(id);
+    else this.opaque = true;
+  }
+
   part(frameworks: readonly string[], gated?: ReadonlyMap<string, readonly string[]>): DetectionPart {
     return {
       frameworks: [...frameworks],
@@ -84,6 +97,7 @@ export class DetectionReads {
       sources: [...this.sources].sort(),
       dirs: [...this.dirs].sort(),
       kinds: [...this.kinds].sort(),
+      classes: [...this.classes].sort(),
       opaque: this.opaque,
     };
   }
@@ -138,6 +152,7 @@ export function recordDetection(context: ResolutionContext, reads: DetectionRead
           else if (method === 'getAllFiles') reads.files = true;
           else if (method === 'listDirectories') reads.directory(args[0]);
           else if (method === 'getNodesByKind' || method === 'iterateNodesByKind') reads.kind(args[0]);
+          else if (method === 'filesInContentClass') reads.contentClass(args[0]);
           else reads.opaque = true;
           return Reflect.apply(value, target, args);
         };
@@ -172,7 +187,8 @@ function detectionPart(value: unknown): DetectionPart | null {
   if (!value || typeof value !== 'object') return null;
   const part = value as Record<string, unknown>;
   if (!stringList(part.frameworks) || typeof part.files !== 'boolean' || !sortedList(part.sources) ||
-      !stringList(part.dirs) || !stringList(part.kinds) || typeof part.opaque !== 'boolean') return null;
+      !stringList(part.dirs) || !stringList(part.kinds) || !sortedList(part.classes) ||
+      typeof part.opaque !== 'boolean') return null;
   const gated = part.gated;
   if (gated !== undefined && (!gated || typeof gated !== 'object' ||
       !Object.values(gated).every(stringList))) return null;
@@ -191,6 +207,8 @@ export interface DetectionChanges {
   listed: readonly string[];
   /** The indexed list changed: a source entered, left or moved. */
   fileList: boolean;
+  /** The content classes a touched path is in now: none for a path that is not indexed now. */
+  classesOf(file: string): readonly string[];
 }
 
 /** Whether the sorted list `sorted` holds `value`. */
@@ -219,5 +237,7 @@ export function detectionStale(part: DetectionPart | null, changes: DetectionCha
   if (part.dirs.length && changes.listed.some(file => part.dirs.some(dir =>
     dir === '.' || file.startsWith(`${dir}/`)))) return 'dirs';
   if (changes.touched.some(file => sortedHas(part.sources, file))) return 'sources';
+  if (part.classes.length && changes.touched.some(file =>
+    changes.classesOf(file).some(id => sortedHas(part.classes, id)))) return 'classes';
   return undefined;
 }

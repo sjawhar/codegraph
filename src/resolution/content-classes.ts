@@ -64,6 +64,21 @@ export function cDefinedNames(text: string): Set<string> {
   return names;
 }
 
+/** The markers Spring's detector looks for in a `.java` file (frameworks/java.ts). */
+const SPRING_MARKERS = ['@SpringBootApplication', '@RestController', '@Service', '@Repository'];
+
+/**
+ * Whether a Java file's text carries one of Spring's stereotype markers, any
+ * line, comments included: the one test that Spring's detector and the
+ * spring-marked-java class make.
+ */
+export function hasSpringMarker(text: string): boolean {
+  return SPRING_MARKERS.some(marker => text.includes(marker));
+}
+
+/** The class of `.java` files whose text {@link hasSpringMarker} accepts. */
+export const SPRING_MARKED_JAVA = 'spring-marked-java';
+
 export const CONTENT_CLASSES: readonly ContentClass[] = [
   {
     // name-matcher scalaPackageObjects: every `package object X extends Y`, comments included.
@@ -93,6 +108,13 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     extensions: ['.cs'],
     needles: ['global using'],
     matches: text => text.includes('global using') && /^\s*global\s+using\s+(?!static\b)([\w.]+)\s*;/m.test(text),
+  },
+  {
+    // springResolver.detect: the `.java` files whose text carries a Spring marker.
+    id: SPRING_MARKED_JAVA,
+    extensions: ['.java'],
+    needles: SPRING_MARKERS,
+    matches: hasSpringMarker,
   },
 ];
 
@@ -154,6 +176,21 @@ export function contentFamiliesNamed(file: string): ContentFamily[] {
 /** Whether a file can be in any class, by its path alone. */
 export function mayBeInContentClass(file: string): boolean {
   return contentClassesNamed(file).length > 0 || contentFamiliesNamed(file).length > 0;
+}
+
+/**
+ * A class's members among `files`, in path order, each decided from the text
+ * `readFile` gives, blanked as the resolver's readFile blanks it: for a
+ * context that keeps no index of the members (extraction's detection).
+ */
+export function contentClassMembersAmong(contentClass: ContentClass, files: readonly string[],
+  readFile: (file: string) => string | null): string[] {
+  return files.filter(file => {
+    if (!hasContentClassExtension(contentClass, file)) return false;
+    if (!contentClass.matches) return true;
+    const text = readFile(file);
+    return text !== null && contentClass.matches(withoutLongRuns(text));
+  }).sort(comparePaths);
 }
 
 /** Whether a named file's text (readFile's: null when absent or over the size limit) makes it a member. */
