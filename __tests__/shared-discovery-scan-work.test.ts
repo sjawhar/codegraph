@@ -10,6 +10,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { IncompatibleOrDamaged } from '../src/shared/replay-refusals';
 import { snapshot } from '../src/shared/snapshot';
 import { openSharedIndex, overlayPath } from '../src/shared/store';
 
@@ -371,14 +372,17 @@ test.runIf(process.platform === 'linux')('shared discovery sees a hidden edit an
 
     write(checkout.root, 'second.ts', 'export function run() { return 3; }\n');
     expect(await syncShared(checkout)).toBe(generation);
-    // The damaged input receipt leaves no discovery against the prior overlay, so the keyed route
-    // refuses it and the sync rebuilds from the base on the keyed route (repair plan D2, ruling 136
-    // section 5). The rebuild reports the fallback with the refusal that caused it, and reads only
-    // the paths that differ from the base.
-    expect(calls.slice(1)).toEqual([
-      { paths: undefined, from: 'prior', rebuildReason: undefined, outcome: expect.stringContaining('missing-input-discovery') },
-      { paths: ['added.ts', 'barrel.ts', 'first.ts', 'second.ts'], from: 'base', rebuildReason: 'missing-input-discovery',
-        outcome: 'fallback: missing-input-discovery' },
+    // A receipt with no root row is the damage b1's reason table names `damaged-overlay-input-receipt`
+    // ("the prior overlay's input receipt has no root", verified corruption, src/shared/replay-refusals.ts).
+    const reason = 'damaged-overlay-input-receipt';
+    expect(new IncompatibleOrDamaged(reason).condition).toBe('verified-corruption');
+    // The damaged receipt proves no discovery against the prior overlay, so the sync drops the prior
+    // overlay and rebuilds from the base on the keyed route (repair plan D2, ruling 136 section 5): one
+    // replay from the base, which reports the fallback with the refusal that caused it and reads only
+    // the paths that differ from the base. It never replays from the refused prior overlay.
+    expect(calls.slice(1), `replays after the damaged receipt: ${JSON.stringify(calls.slice(1))}`).toEqual([
+      { paths: ['added.ts', 'barrel.ts', 'first.ts', 'second.ts'], from: 'base', rebuildReason: reason,
+        outcome: `fallback: ${reason}` },
     ]);
     const rows = inspectOverlay(checkout, generation, 4, graphRows);
     await expectFreshRows(checkout, rows);
