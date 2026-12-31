@@ -16,9 +16,11 @@ import * as ftsScorer from '../src/db/fts-scorer';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
+import { CONTENT_CLASSES } from '../src/resolution/content-classes';
 import type { StagedPythonRoots } from '../src/resolution/types';
 import { buildBase } from '../src/shared/build';
 import { sharedCheckout } from '../src/shared/config';
+import type { StagedContentClasses } from '../src/shared/content-class-stage';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { generationDirectory, openSharedIndex } from '../src/shared/store';
@@ -202,11 +204,19 @@ export async function runSteps(spec: StepsCase, options: StepsOptions = {}): Pro
           return staged;
         }));
       }
+      // The stage answers one class on request and keeps the answer (ece98b97). The touched files are
+      // all staged before the patch hands it over, so asking for each registry class here gives the
+      // lists the resolver gets later.
       const stage = ReferenceResolver.prototype.setReplayContentClasses;
       spies.push(vi.spyOn(ReferenceResolver.prototype, 'setReplayContentClasses').mockImplementation(function (
-        this: ReferenceResolver, classes: ReadonlyMap<string, readonly string[]>,
+        this: ReferenceResolver, classes: StagedContentClasses,
       ) {
-        run.classes.push(Object.fromEntries([...classes].map(([id, files]) => [id, [...files]])));
+        const staged: Record<string, string[]> = {};
+        for (const { id } of CONTENT_CLASSES) {
+          const members = classes.members(id);
+          if (members) staged[id] = [...members];
+        }
+        run.classes.push(staged);
         return stage.call(this, classes);
       }));
       for (const name of ['getAllFilePaths', 'getAllFiles'] as const) {
