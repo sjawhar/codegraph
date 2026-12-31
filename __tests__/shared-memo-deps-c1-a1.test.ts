@@ -36,8 +36,6 @@ const scalaOwner = { 'Owner.scala': 'class Owner {\n  def helper(): Unit = ()\n}
 const scalaFirst = 'package util\n\nclass First {\n  def run(): Unit = helper()\n}\n';
 const csharpFirst = 'public class First\n{\n    public void Run() { var w = new Widget(); }\n}\n';
 const widget = 'namespace Foo.Bar\n{\n    public class Widget { }\n}\n';
-const csharpProjects = 'csharpProjectUsings and csharpProjectStaticUsings read context.readCSharpProjectFiles, which the view does not observe (dependency-reads.ts:113 default:)';
-const cppIncluders = 'cppIncluders reads context.getCppIncludeNodes (cpp-includers.ts:89), which the view does not observe (dependency-reads.ts:113 default:)';
 const cppLib = (a: string, b: string) => `namespace {\nvoid lead() { int k = ${a}; }\n}\nvoid helper() {}\nvoid tail() { int m = ${b}; {\n}\n}\n`;
 const kotlinFirst = 'fun first() {\n    single {\n        setup()\n    }\n}\n';
 const kotlinBase = {
@@ -47,9 +45,7 @@ const kotlinBase = {
 };
 const kotlinChange = { 'Alias.kt': 'typealias Def /* = Holder.() -> Unit */ = () -> Unit\n' };
 
-const cppIncludeDirs = `${cppIncluders}; searchCppIncludeDirs reads context.getCppIncludeDirs (import-resolver.ts:2297), likewise`;
-const cargoCrates = 'getCargoWorkspaceCrateMap reads context.getCargoCrates (frameworks/cargo-workspace.ts:247), which the view does not observe (dependency-reads.ts:113 default:)';
-const cargoFramework = `${cargoCrates}; the Rust framework resolver (resolution/index.ts:2377)`;
+const cargoFramework = 'the Rust framework resolver (resolution/index.ts:2377)';
 const rustPasses = ['tauriEdges'];
 const rustImpls = { 'src/impl_one.rs': 'pub fn helper1() {}\n', 'src/impl_two.rs': 'pub fn helper1() {}\n' };
 const rustFacade = (target: string) => `wrap! {\n    pub use crate::${target}::helper1;\n}\n`;
@@ -113,7 +109,6 @@ const cases: Record<string, C1A1Case> = {
     },
     sameFile: 'key holds a_both.cs; the fill reads GlobalUsings.cs (CSHARP_GLOBAL_USINGS)',
     options: { disabledPasses: ['mediatrEdges'] },
-    catchAllC2: csharpProjects,
   },
   // CPP_UNIT_LOCAL (isCppTranslationUnitLocal, cppFileMemo) is keyed by the reader's file, then the
   // candidate; its fill reads the candidate's file (cppUnnamedNamespaceSpans) and its includers.
@@ -132,7 +127,6 @@ const cases: Record<string, C1A1Case> = {
     },
     sameFile: 'key holds a_both.cpp; the fill reads lib.cpp (CPP_UNNAMED_NAMESPACES)',
     options: { disabledPasses: ['cppEdges', 'cppTemplateEdges'] },
-    catchAllC2: cppIncluders,
   },
   // KOTLIN_FRAMES (kotlinBraceFrames) is keyed by the reader's file; its fill asks kotlinLambdaReceiver,
   // which reads Dsl.kt and the typealias line of Alias.kt raw. Reader 1 (first) fills the a_both.kt
@@ -165,7 +159,6 @@ const cases: Record<string, C1A1Case> = {
     },
     sameFile: 'key holds a_both.cpp; the fill reads sub/lib.cpp (CPP_STEM_HEADERS)',
     options: { disabledPasses: ['cppEdges', 'cppTemplateEdges'] },
-    catchAllC2: cppIncludeDirs,
   },
   // RUST_USE_ITEMS (rustUseItems 12448-12459) is keyed by the reader's file and the name. The `use` that binds helper1
   // is in zz()'s body, so no `use` is visible at the readers (rustVisibleUse) and rustUseItemsAt (12520) asks it; the
@@ -190,7 +183,6 @@ const cases: Record<string, C1A1Case> = {
     },
     sameFile: 'key holds src/a_both.rs; the fill reads src/facade.rs (RUST_USES)',
     options: { disabledPasses: rustPasses },
-    catchAllC2: cargoCrates,
   },
   // RUST_VISIBLE_ITEMS (rustUseItemsAt 12518-12530) is keyed by the reader's file, the name, the block and the `use`.
   // Both `pick()` calls are in one body under one `use ... as pick`, so they share the entry (matchRustUseBoundName
@@ -214,7 +206,6 @@ const cases: Record<string, C1A1Case> = {
     },
     sameFile: 'key holds src/a_both.rs; the fill reads src/facade.rs (RUST_USES)',
     options: { disabledPasses: rustPasses },
-    catchAllC2: cargoCrates,
   },
   // RUST_GLOB_ITEMS (rustGlobItems 12545-12558) is keyed by the reader's file and the name. helper1 is bound by no
   // `use`, so the name filter asks the glob (rustGlobScope 12739). Its fill walks crate::util through RUST_PATH_DECLS
@@ -238,7 +229,6 @@ const cases: Record<string, C1A1Case> = {
     },
     sameFile: 'key holds src/a_both.rs; the fill reads src/lib.rs (RUST_PATH_DECLS)',
     options: { disabledPasses: rustPasses },
-    catchAllC2: cargoCrates,
   },
   // RUST_PATH_TARGETS (rustPathTarget 12969-) is keyed by the reader's file, its module block and the path. Both
   // `crate::facade::helper1()` calls are in the file's top module, so they share the entry (resolveRustPathReference,
@@ -262,7 +252,6 @@ const cases: Record<string, C1A1Case> = {
     },
     sameFile: 'key holds src/a_both.rs; the fill reads src/facade.rs (RUST_USES)',
     options: { disabledPasses: rustPasses },
-    catchAllC2: cargoCrates,
   },
   // RUST_METHOD_RETURNS (rustMethodReturn 14710-14723) is keyed by the reader's file, the value's offset, the receiver
   // and the method. Both `w.run()` calls read w's type from `let w = f.make();`, so they share the entry. Its fill
@@ -293,7 +282,6 @@ const cases: Record<string, C1A1Case> = {
     },
     sameFile: 'key holds src/a_both.rs; the fill reads src/alias.rs (the receiver type)',
     options: { disabledPasses: rustPasses },
-    catchAllC2: cargoCrates,
   },
   // PY_FIXTURE_TYPES (pythonFixtureReturnType 5665-5694) is keyed by the calling function and the receiver, so both
   // `runner.invoke(…)` calls of test_both share the entry. Its fill reads the fixture body in tests/conftest.py. With

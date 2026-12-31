@@ -348,10 +348,7 @@ expectedRedTableTest(EXPECTED_RED);
     test("C++ CPP_MEMBER_MACRO_ARGS: a member macro that no longer declares the name reaches the later caller", async () => {
       const run = await runMemoCase(memberMacroArguments, cppPasses);
       expectKeyedTargetParity(run);
-      // The filler (b_first.cpp) posts ('scope','project') outside any memo hit (the base's memo record
-      // shows no hit without stored reads), from one of the catch-all sites outside c1's files; the
-      // control Job runs this test with them removed.
-      expectSecondReaderPostings(run, memberMacroArguments, [], { resolverScopeProject: 'c2' });
+      expectSecondReaderPostings(run, memberMacroArguments);
     }, 180_000);
 
     // CPP_MACRO_TYPE_NAMES (cppMacroTypeNames): the later reader only hits the memo the earlier one filled.
@@ -397,9 +394,8 @@ expectedRedTableTest(EXPECTED_RED);
       const run = await runMemoCase(memberOwners, cppPasses);
       expectKeyedTargetParity(run);
       // Same-file producers (H1b): CPP_MEMBER_OWNERS's key holds the caller (cppMemberOwner); the fill reads h.hpp through
-      // cppClassDecls, which posts ('qualified', 'Holder'). The filler posts ('scope','project') outside any memo hit, from
-      // the default branch of dependency-reads.ts (c2's file); the control Job runs this test with it removed.
-      expectSecondReaderPostings(run, memberOwners, [['qualified', 'Holder']], { memoHit: 'same-file-producer', resolverScopeProject: 'c2' });
+      // cppClassDecls, which posts ('qualified', 'Holder').
+      expectSecondReaderPostings(run, memberOwners, [['qualified', 'Holder']], { memoHit: 'same-file-producer' });
     }, 180_000);
 
     // CPP_ENCLOSING_CLASSES (cppEnclosingClasses): the later reader only hits the memo the earlier one filled.
@@ -407,9 +403,8 @@ expectedRedTableTest(EXPECTED_RED);
       const run = await runMemoCase(enclosingClasses, cppPasses);
       expectKeyedTargetParity(run);
       // Same-file producers (H1b): CPP_ENCLOSING_CLASSES's key holds the caller and its class (cppEnclosingClasses); the fill
-      // reads h2.hpp through cppClassDecls, which posts ('qualified', 'Holder'). The filler posts ('scope','project') outside
-      // any memo hit, from the default branch of dependency-reads.ts (c2's file); the control Job runs this test with it removed.
-      expectSecondReaderPostings(run, enclosingClasses, [['qualified', 'Holder']], { memoHit: 'same-file-producer', resolverScopeProject: 'c2' });
+      // reads h2.hpp through cppClassDecls, which posts ('qualified', 'Holder').
+      expectSecondReaderPostings(run, enclosingClasses, [['qualified', 'Holder']], { memoHit: 'same-file-producer' });
     }, 180_000);
   });
 }
