@@ -66,7 +66,7 @@ function trackedFiles(view: NativeRetirementView, scope: NativeGitScope) {
       const output = execFileSync(nativeGit, [...nativeGitNoHooks, '--git-dir', directory, 'ls-files',
         '--cached', '--stage', '--sparse', '-z'], {
         ...nativeGitOptions, cwd: directory, env: { ...nativeGitEnv, GIT_INDEX_FILE: '/proc/self/fd/3' },
-        stdio: ['ignore', 'pipe', 'pipe', index],
+        stdio: ['ignore', 'pipe', 'pipe', index], windowsHide: true,
       });
       if (sourceVersion(index)?.key !== version.key) throw new Error('Git index changed during retirement discovery');
       const names = new Set<string>();

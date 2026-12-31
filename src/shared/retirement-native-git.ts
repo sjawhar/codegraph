@@ -80,7 +80,7 @@ function configList(args: string[], cwd: string, input?: Buffer | string, global
   try {
     const env = global ? { ...nativeGitEnv, GIT_CONFIG_GLOBAL: global, GIT_CEILING_DIRECTORIES: path.dirname(cwd) } : nativeGitEnv;
     const output = execFileSync(nativeGit, [...nativeGitNoHooks, 'config', '--null', '--list', ...args], {
-      ...nativeGitOptions, env, cwd, input, stdio: ['pipe', 'pipe', 'pipe'],
+      ...nativeGitOptions, env, cwd, input, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
     if (output.includes('\ufffd')) throw new Error('Invalid Git config encoding');
     return output.split('\0').filter(Boolean);

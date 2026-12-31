@@ -52,7 +52,7 @@ export class RetirementGitIgnoreCensus {
       const expected = new Set(input);
       const listed = spawnSync(nativeGit, [...nativeGitNoHooks, '-c', `core.excludesFile=${external}`,
         'check-ignore', '--stdin', '-z', '--no-index'], {
-        ...nativeGitOptions, cwd: root, input: `${input.join('\0')}\0`, stdio: ['pipe', 'pipe', 'pipe'],
+        ...nativeGitOptions, cwd: root, input: `${input.join('\0')}\0`, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       });
       if (listed.error || listed.stderr || ![0, 1].includes(listed.status ?? -1)) {
         throw new Error('Cannot qualify Git ignore decisions in the retirement census');
