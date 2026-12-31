@@ -1,7 +1,7 @@
 import { posix } from 'node:path';
 import type { DerivedPartitionUpdate } from '../../shared/replay-derived-dependencies';
 import type { DerivedRead } from '../../shared/resolution-dependencies';
-import type { Node } from '../../types';
+import { NODE_KINDS, type Node } from '../../types';
 import { observeInputText, type InputReader } from '../input-reader';
 import type { ResolutionContext } from '../types';
 
@@ -17,6 +17,11 @@ export interface PostExtractScope {
   changedNodeIds?: ReadonlySet<string>;
   changedInputPaths?: readonly string[];
   previousFrameworks: readonly string[];
+  /**
+   * The source file list differs from the predecessor's in membership or order, so getAllFiles
+   * answers differently. Absent means unknown: the partitions that read the list are selected.
+   */
+  sourceOrderChanged?: boolean;
   orderedPaths?: readonly string[];
   readRawNodes?(file: string): Node[];
 }
@@ -27,6 +32,13 @@ export interface PostExtractWork {
 }
 
 const BOUNDARY = 'post-extract';
+/** The node-keyed lookup kinds. A partition that reads one also records ('read-kind', kind). */
+const NODE_KEY_KINDS = ['name', 'name-folded', 'qualified-name', 'node', 'kind'] as const;
+type NodeKeyKind = (typeof NODE_KEY_KINDS)[number];
+const NODE_KEY_KIND = new Set<string>(NODE_KEY_KINDS);
+const READ_KIND = 'read-kind';
+const KNOWN_NODE_KINDS = new Set<string>(NODE_KINDS);
+const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 
 type Recorder = (kind: string, key: string, empty?: boolean) => void;
 
@@ -304,6 +316,7 @@ export function observePostExtract(context: ResolutionContext, recordPartition: 
 
 export class PostExtractPartitions {
   private readonly reads = new Map<string, Map<string, DerivedRead>>();
+  private nodeKeys?: Map<NodeKeyKind, Set<string>>;
 
   constructor(readonly pass: string, private readonly context: ResolutionContext,
     readonly scope: PostExtractScope | undefined, private readonly work: PostExtractWork) {}
@@ -351,7 +364,48 @@ export class PostExtractPartitions {
     if (this.scope?.changedInputPaths?.some(file => /\.(?:json|toml|cfg|ini)$/.test(file))) {
       for (const read of this.lookup('module-config', '')) selected.add(read.partition);
     }
+    if (this.scope && this.scope.sourceOrderChanged !== false) for (const read of this.lookup('file-order', '')) selected.add(read.partition);
+    if ([...paths].some(file => DECLARATION_FILE.test(file))) {
+      for (const read of this.lookup('ambient', '')) selected.add(read.partition);
+    }
+    for (const [kind, keys] of this.touchedNodeKeys()) {
+      for (const key of keys) for (const read of this.lookup(kind, key)) selected.add(read.partition);
+    }
     return selected;
+  }
+
+  /**
+   * The node keys the change can answer differently, as replay-dependency-selection.ts touches them
+   * (putNode): after the change from the nodes the graph now holds in each changed file, an earlier
+   * writer's renames included; before it from the changed node ids. A by-name read also recorded
+   * its answer nodes' files, which covers a removed name. Only the kinds some partition of this
+   * pass read are looked up, one seek each, so a pass that reads no node keys costs five seeks.
+   */
+  private touchedNodeKeys(): Map<NodeKeyKind, Set<string>> {
+    if (this.nodeKeys) return this.nodeKeys;
+    const keys = new Map<NodeKeyKind, Set<string>>();
+    for (const kind of NODE_KEY_KINDS) if (!this.lookup(READ_KIND, kind).next().done) keys.set(kind, new Set());
+    const scope = this.scope;
+    if (scope && keys.size) {
+      const add = (kind: NodeKeyKind, key: string) => keys.get(kind)?.add(key);
+      for (const file of new Set([...scope.changedPaths, ...(scope.changedNodePaths ?? [])])) {
+        for (const node of this.context.getNodesInFile(file)) {
+          add('name', node.name);
+          add('name-folded', node.name.toLowerCase());
+          add('qualified-name', node.qualifiedName);
+          add('node', node.id);
+          add('kind', node.kind);
+        }
+      }
+      // A node id begins with its kind (generateNodeId); one that names no known kind can be any.
+      for (const id of scope.changedNodeIds ?? []) {
+        add('node', id);
+        const kind = id.slice(0, Math.max(0, id.indexOf(':')));
+        if (KNOWN_NODE_KINDS.has(kind)) add('kind', kind);
+        else for (const known of NODE_KINDS) add('kind', known);
+      }
+    }
+    return (this.nodeKeys = keys);
   }
 
   record(partition: string, lookupKind: string, lookupKey: string, empty = false): void {
@@ -360,6 +414,7 @@ export class PostExtractPartitions {
     const key = JSON.stringify([lookupKind, lookupKey]);
     reads.set(key, { boundary: BOUNDARY, pass: this.pass, lookupKind, lookupKey, partition,
       empty: empty || (reads.get(key)?.empty ?? false) });
+    if (NODE_KEY_KIND.has(lookupKind)) this.record(partition, READ_KIND, lookupKind);
   }
 
   evaluate<T>(partition: string, evaluate: (context: ResolutionContext) => T,
