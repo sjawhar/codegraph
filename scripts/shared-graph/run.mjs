@@ -37,6 +37,8 @@ const stableStatus = status => Object.fromEntries(Object.entries(status).filter(
   // The harness checks these shared-only fields separately.
   'differences', // Indexed paths that differ from the selected base.
   'state', // Readiness of the shared checkout.
+  'engine', // Engine hash of the shared checkout's base and overlay.
+  'publicationRevision', // Revision of the checkout's overlay publication.
 ].includes(field)));
 
 export async function runHarness(deps) {

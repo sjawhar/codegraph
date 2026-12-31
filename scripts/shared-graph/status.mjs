@@ -17,6 +17,11 @@ export function assertSharedStatus(stdout, { repo, store, generation, difference
   const expected = { repo, store, state: 'ready', generation, mode: 'shared' };
   if (differences !== undefined) expected.differences = differences;
   for (const [field, value] of Object.entries(expected)) assertStatusField(status, field, value, 'Shared status');
+  sharedStatus.assert(typeof status.engine === 'string' && /^[0-9a-f]{64}$/.test(status.engine), { subject: 'engine' },
+    `Shared status engine: expected a SHA-256 hash, got ${JSON.stringify(status.engine)}`);
+  sharedStatus.assert(Number.isSafeInteger(status.publicationRevision) && status.publicationRevision > 0,
+    { subject: 'publicationRevision' },
+    `Shared status publicationRevision: expected a positive integer, got ${JSON.stringify(status.publicationRevision)}`);
   return status;
 }
 
