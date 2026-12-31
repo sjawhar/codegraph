@@ -41,10 +41,13 @@ export function replayExtractionSelection(
     `COALESCE((SELECT rowid FROM main.${table} ORDER BY rowid DESC LIMIT 1), 0) AS ${table}`).join(', ')}`);
   const put = db.prepare(`INSERT INTO main.${EXTRACTION_RECEIPT} VALUES (?, ?, ?, ${BOUNDS.map(() => '?').join(', ')})`);
   let before = end.get();
-  const onFileStored = (file: string, language: Language, clean: boolean) => {
+  // Every stored file gets its receipt, a warning or an error included: the
+  // receipt is the file's bundle range, and the keyed sync reads each local
+  // raw file through it. Reuse below still takes only a file stored clean.
+  const onFileStored = (file: string, language: Language) => {
     const after = end.get();
     const digest = differing.has(file) ? digests.get(file) : undefined;
-    if (clean && digest !== undefined) {
+    if (digest !== undefined) {
       put.run(file, digest, signature(file, language), ...FACTS.flatMap(table => [before[table], after[table]]));
     }
     before = after;
@@ -60,9 +63,11 @@ export function replayExtractionSelection(
     attachExtractionSource(db, filename, schema);
     try {
       if (!hasProof(db, schema)) continue;
+      // A file stored with no errors has a null `errors` column; only such a
+      // file is reused, so a parse that reported a problem runs again.
       const lookup = db.prepare(`SELECT ${BOUNDS.map(name => `p.${name}`).join(', ')}, f.node_count
         FROM ${schema}.${EXTRACTION_RECEIPT} p JOIN ${schema}.${rawPrefix}files f ON f.path = p.path
-        WHERE p.path = ? AND p.digest = ? AND p.signature = ?`);
+        WHERE p.path = ? AND p.digest = ? AND p.signature = ? AND f.errors IS NULL`);
       const copyFile = db.prepare(`INSERT INTO main.files
         (path, content_hash, language, size, modified_at, indexed_at, node_count, errors, generated)
         SELECT path, content_hash, language, size, ?, ?, node_count, errors, generated
@@ -94,7 +99,7 @@ export function replayExtractionSelection(
           if (table === 'edges') edges = changes;
         }
         copyFile.run(stats.mtimeMs, Date.now(), file);
-        onFileStored(file, language, true);
+        onFileStored(file, language);
         return { nodes: prior.node_count, edges };
       })();
     }
