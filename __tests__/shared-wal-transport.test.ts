@@ -185,6 +185,10 @@ test.runIf(process.platform === 'linux')('publishes a patch without a stage data
       expect(providerNames(fresh)).toEqual(['newProvider']);
       expect(status).toMatchObject({ generation, differences: 1 });
       expect(spawnSync('flock', ['-xn', lock, 'true']).status).toBe(1);
+      // A shared read open in this process makes uninit refuse at once, naming
+      // the lock it would otherwise wait for (rulings 120 and 204).
+      expect(() => uninitShared(checkout))
+        .toThrow(`Could not lock ${fs.realpathSync(lock)}: this process already holds a shared lock on it`);
     } finally { fresh.close(); }
   } finally { unpinned.close(); held.close(); }
   expect(spawnSync('flock', ['-xn', lock, 'true']).status).toBe(0);
