@@ -33,6 +33,7 @@ import { Node } from '../src/types';
 import { ResolutionContext } from '../src/resolution';
 import { matchMethodCall } from '../src/resolution/name-matcher';
 import type { UnresolvedRef } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 describe('PHP property-receiver resolution', () => {
   let dir: string;
@@ -323,8 +324,7 @@ class App {
       getNodesByName: (name) => byName[name] ?? [],
       getNodesByQualifiedName: () => [],
       getNodesByKind: () => [],
-      fileExists: () => false,
-      readFile: () => null,
+      ...testContextReads(),
       getFileLines: () => lines,
       getProjectRoot: () => '',
       getAllFiles: () => [],

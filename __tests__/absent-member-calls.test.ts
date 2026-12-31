@@ -9,6 +9,7 @@ import { createResolver, type ReferenceResolver } from '../src/resolution';
 import { matchMethodCall } from '../src/resolution/name-matcher';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
 import type { Node } from '../src/types';
+import { testContextReads } from './resolution-context-input';
 
 /**
  * #2829: a JS/TS call of a member that no node in the index is named — a
@@ -31,13 +32,14 @@ function countingContext(reads: { n: number }, isAbsentName?: (name: string) => 
     getNodesByKind: () => [],
     getNodesByLowerName: () => [],
     getImportMappings: () => [],
-    fileExists: () => false,
+    ...testContextReads({
+      readFile: () => {
+        reads.n++;
+        return source.join('\n');
+      },
+    }),
     getProjectRoot: () => '/',
     getAllFiles: () => [],
-    readFile: () => {
-      reads.n++;
-      return source.join('\n');
-    },
     getFileLines: () => {
       reads.n++;
       return source;

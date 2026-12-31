@@ -10,6 +10,7 @@ import { CodeGraph } from '../src';
 import { codeigniterResolver } from '../src/resolution/frameworks/codeigniter';
 import { resolveNamedSymbolFlow } from '../src/graph/named-symbol-flow';
 import type { ResolutionContext } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 const extract = (file: string, source: string) => codeigniterResolver.extract!(file, source);
 const routeNames = (file: string, source: string): string[] => extract(file, source).nodes.map((n) => n.name);
@@ -85,9 +86,8 @@ $route['drinks/(:any)'] = function ($type) { return 'catalog/drinks/' . strtolow
 describe('detecting a CodeIgniter project', () => {
   const context = (files: Record<string, string>): ResolutionContext =>
     ({
-      fileExists: (f: string) => f in files,
+      ...testContextReads({ fileExists: (f: string) => f in files, readFile: (f: string) => files[f] ?? null }),
       getAllFiles: () => Object.keys(files),
-      readFile: (f: string) => files[f] ?? null,
     }) as unknown as ResolutionContext;
 
   it('goes by the framework\'s own file, or by a routes file that names a default controller', () => {

@@ -157,13 +157,14 @@ function normalizeExtKey(raw: string): string | null {
  * Every failure mode degrades to the zero-config default — a missing file, bad
  * JSON, or a typo'd value never throws.
  */
-function parseConfig(file: string): ParsedConfig {
-  let raw: string;
+function parseConfig(file: string, read?: (file: string) => string | null): ParsedConfig {
+  let raw: string | null;
   try {
-    raw = readRegularFileSync(file, 'utf-8');
+    raw = read ? read(file) : readRegularFileSync(file, 'utf-8');
   } catch {
     return EMPTY_CONFIG;
   }
+  if (raw === null) return EMPTY_CONFIG;
 
   let parsed: unknown;
   try {
@@ -359,7 +360,7 @@ function extractInclude(parsed: object, file: string): string[] {
  * malformed file yields the zero-config default. One `stat` (and at most one
  * read/parse) while a single config file is in force, shared across every field.
  */
-function loadParsedConfig(rootDir: string): ParsedConfig {
+function loadParsedConfig(rootDir: string, read?: (file: string) => string | null): ParsedConfig {
   const file = path.join(rootDir, PROJECT_CONFIG_FILENAME);
 
   let mtimeMs: number;
@@ -374,7 +375,7 @@ function loadParsedConfig(rootDir: string): ParsedConfig {
   const entry = cache.get(rootDir);
   if (entry && entry.mtimeMs === mtimeMs) return entry.config;
 
-  const config = parseConfig(file);
+  const config = parseConfig(file, read);
   cache.set(rootDir, { mtimeMs, config });
   return config;
 }
@@ -446,8 +447,8 @@ export function loadIncludePatterns(rootDir: string): string[] {
  * (the zero-config default, under which the folder is inferred from the
  * project's includes where they settle it; see resolution/php-web-root.ts).
  */
-export function loadWebRoot(rootDir: string): string | null {
-  return loadParsedConfig(rootDir).webRoot;
+export function loadWebRoot(rootDir: string, read?: (file: string) => string | null): string | null {
+  return loadParsedConfig(rootDir, read).webRoot;
 }
 
 /** Test/maintenance hook: forget cached config (e.g. after rewriting it in a test). */

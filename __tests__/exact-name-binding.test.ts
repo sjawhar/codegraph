@@ -6,6 +6,7 @@ import { CodeGraph } from '../src';
 import { matchByExactName } from '../src/resolution/name-matcher';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
 import type { Node } from '../src/types';
+import { testContextReads } from './resolution-context-input';
 
 function node(id: string, filePath = 'lib/other.js', extra: Partial<Node> = {}): Node {
   return { id, filePath, kind: 'function', name: 'target', qualifiedName: 'target', language: 'javascript',
@@ -19,8 +20,10 @@ function context(nodes: Node[], source = 'target();'): ResolutionContext {
     getNodesByKind: kind => nodes.filter(n => n.kind === kind),
     getNodesInFile: file => nodes.filter(n => n.filePath === file),
     getImportMappings: () => [], getAllFiles: () => [], getProjectRoot: () => '/project',
-    fileExists: () => true,
-    readFile: file => file === 'lib/caller.js' ? source : 'function target() {}',
+    ...testContextReads({
+      fileExists: () => true,
+      readFile: file => file === 'lib/caller.js' ? source : 'function target() {}',
+    }),
     getFileLines: file => (file === 'lib/caller.js' ? source : 'function target() {}').split('\n'),
   };
 }

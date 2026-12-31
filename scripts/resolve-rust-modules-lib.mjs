@@ -20,7 +20,7 @@ import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 
 /** The functions of this part, by name, and the file each is in. */
-export const CARGO_NAMES = ['GLOB_CHARS', 'SKIP_DIRS', 'MAX_GLOB_WALK_DEPTH', 'getSection', 'extractQuotedValues', 'getArrayValue', 'parseTargetPaths', 'addCrateAlias', 'cleanPath'];
+export const CARGO_NAMES = ['GLOB_CHARS', 'CARGO_SKIP_DIRS', 'MAX_GLOB_WALK_DEPTH', 'getSection', 'extractQuotedValues', 'getArrayValue', 'parseTargetPaths', 'addCrateAlias', 'cleanPath'];
 export const NAME_MATCHER_NAMES = [
   'rustModuleDir', 'RUST_PRELUDE', 'RUST_CRATES', 'RUST_DEPENDENCIES', 'rustManifestDependencies', 'RUST_CRATE_GRAPHS', 'rustCrateDirOf',
   'RUST_USES', 'RUST_STD_ROOTS', 'rustUseTreeBindings', 'rustCodeBraces', 'isRustMacroBrace', 'rustBlockAt', 'rustJoin', 'rustParentDir',
@@ -137,7 +137,7 @@ export function contextFrom(text) {
 export function answer(R, arg, x) {
   switch (arg) {
     case 'GLOB_CHARS': return String(R.GLOB_CHARS.test(x));
-    case 'SKIP_DIRS': return String(R.SKIP_DIRS.has(x));
+    case 'SKIP_DIRS': return String(R.CARGO_SKIP_DIRS.includes(x));
     case 'MAX_GLOB_WALK_DEPTH': return String(R.MAX_GLOB_WALK_DEPTH);
     case 'const:RUST_PRELUDE': return S([...R.RUST_PRELUDE]);
     case 'const:RUST_STD_ROOTS': return S([...R.RUST_STD_ROOTS]);

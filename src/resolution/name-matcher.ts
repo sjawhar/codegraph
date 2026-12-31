@@ -5,9 +5,8 @@
  */
 
 import { importsBoundTo } from './import-lookup';
-import * as fs from 'fs';
 import * as path from 'path';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
@@ -9801,6 +9800,14 @@ function csharpStaticUsings(file: string, context: ResolutionContext): Set<strin
   return owners;
 }
 
+export function csharpProjectSettings(text: string): { staticUsings: string[]; usings: string[]; implicitUsings: boolean } {
+  return {
+    staticUsings: [...text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi)].map(match => match[1]!.split('.').pop()!),
+    usings: [...text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"(?![^>]*\bStatic\s*=\s*"true")[^>]*>/gi)].map(match => match[1]!),
+    implicitUsings: /<ImplicitUsings>\s*(?:enable|true)\s*<\/ImplicitUsings>/i.test(text),
+  };
+}
+
 /** Static usings that apply to every file under `dir`: project files on the way up, and every `global using static`. */
 function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo: Map<string, Set<string>>): Set<string> {
   const key = `dir:${dir}`;
@@ -9818,21 +9825,8 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
   } else {
     owners = new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
   }
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir));
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
-    for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi)) owners.add(m[1]!.split('.').pop()!);
+  for (const [, text] of context.readCSharpProjectFiles(dir === '.' || dir === '/' ? '' : dir)) {
+    for (const owner of csharpProjectSettings(text).staticUsings) owners.add(owner);
   }
   memo.set(key, owners);
   return owners;
@@ -9884,27 +9878,15 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
   const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
   const usings = new Set<string>(parent?.usings ?? []);
   let project = parent?.project ?? false;
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), root ? '' : dir));
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
+  for (const [entry, text] of context.readCSharpProjectFiles(root ? '' : dir)) {
     if (/\.csproj$/i.test(entry) && !project) {
       project = true;
       for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
     }
-    for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"(?![^>]*\bStatic\s*=\s*"true")[^>]*>/gi)) usings.add(m[1]!);
+    const settings = csharpProjectSettings(text);
+    for (const namespace of settings.usings) usings.add(namespace);
     // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
-    if (/<ImplicitUsings>\s*(?:enable|true)\s*<\/ImplicitUsings>/i.test(text)) {
+    if (settings.implicitUsings) {
       for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
     }
   }
@@ -34054,16 +34036,12 @@ function goUnreadFileMethods(filePath: string, context: ResolutionContext): Set<
   if (!memo) GO_UNREAD_METHODS.set(context, (memo = new Map()));
   const hit = memo.get(filePath);
   if (hit !== undefined) return hit;
+  const text = context.input.readText(filePath, { maxBytes: GO_UNREAD_SCAN_BYTES });
   let methods: Set<string> | null = null;
-  try {
-    const abs = path.join(context.getProjectRoot(), filePath);
-    if (fs.statSync(abs).size <= GO_UNREAD_SCAN_BYTES) {
-      methods = new Set();
-      const decl = /^func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*\)\s*([A-Za-z_]\w*)\s*[[(]/gm;
-      for (const m of fs.readFileSync(abs, 'utf8').matchAll(decl)) methods.add(`${m[1]}::${m[2]}`);
-    }
-  } catch {
-    methods = null;
+  if (text !== null) {
+    methods = new Set();
+    const decl = /^func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*\)\s*([A-Za-z_]\w*)\s*[[(]/gm;
+    for (const m of text.matchAll(decl)) methods.add(`${m[1]}::${m[2]}`);
   }
   memo.set(filePath, methods);
   return methods;
