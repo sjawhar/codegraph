@@ -1101,22 +1101,24 @@ export function checkSharedReadForRelease(checkout: SharedCheckout, status: Shar
   policy.validate();
 }
 
-export function openSharedIndex(checkout: SharedCheckout, observe = false): OpenSharedIndex {
+type SharedOpenPurpose = 'read' | 'verify' | 'observe';
+
+export function openSharedIndex(checkout: SharedCheckout, purpose: SharedOpenPurpose = 'read'): OpenSharedIndex {
   const location = overlayLocation(checkout);
   let overlay = lockOverlay(location, 'shared');
   if (!overlay) {
     const status = sharedStatus(checkout);
-    return observe ? { status, connection: null } : withoutOverlay(checkout, status);
+    return purpose === 'observe' ? { status, connection: null } : withoutOverlay(checkout, status);
   }
   try {
     // Most reads retain a shared lock. Reacquire exclusively only to refresh the durable binding.
     if (readOverlayBinding(checkout, overlay)?.update) {
-      if (observe) refuseOverlayOwnership(overlay);
+      if (purpose === 'observe') refuseOverlayOwnership(overlay);
       overlay.release();
       overlay = lockOverlay(location, 'wait-exclusive');
       if (!overlay) return withoutOverlay(checkout, sharedStatus(checkout));
     }
-    const opened = openLockedSharedIndex(checkout, overlay, observe ? 'observe' : 'read');
+    const opened = openLockedSharedIndex(checkout, overlay, purpose, undefined, overlay.release);
     if (opened.connection) return opened;
     overlay.release();
     return opened;
@@ -1132,7 +1134,8 @@ function sharedStatus({ store, repository: { repo } }: SharedCheckout): SharedIn
 }
 
 export function openLockedSharedIndex(
-  checkout: SharedCheckout, overlay: LockedOverlay, purpose: 'read' | 'verify' | 'observe', owner?: string,
+  checkout: SharedCheckout, overlay: LockedOverlay, purpose: SharedOpenPurpose, owner?: string,
+  releaseOverlay?: () => void,
 ): OpenSharedIndex {
   const status = sharedStatus(checkout);
   const { repo } = status;
@@ -1200,7 +1203,7 @@ export function openLockedSharedIndex(
       return reopened;
     };
     connection = DatabaseConnection.openShared(filename, path.join(baseDir, 'codegraph.db'),
-      purpose === 'verify' ? 'verify' : 'read', purpose === 'verify' ? undefined : overlay.release, () => {
+      purpose === 'verify' ? 'verify' : 'read', releaseOverlay, () => {
         checkLocalBase(checkout, generation);
         checkBaseSupplier(checkout, generation, supplier);
       }, authenticate);

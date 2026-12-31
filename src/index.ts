@@ -652,7 +652,7 @@ export class CodeGraph {
   static openShared(checkout: SharedCheckout, { observe = false }: { observe?: boolean } = {}): {
     status: SharedIndex; graph: CodeGraph | null;
   } {
-    const { status, connection } = openSharedIndex(checkout, observe);
+    const { status, connection } = openSharedIndex(checkout, observe ? 'observe' : 'read');
     if (!connection) return { status, graph: null };
     try {
       return { status, graph: new CodeGraph(connection, new QueryBuilder(connection.getDb(), true), checkout.root, undefined, status) };
