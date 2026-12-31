@@ -59,7 +59,7 @@ import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClas
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
-import { clearCodeIgniterControllerFiles, codeigniterResolver, isCodeIgniterRouteReference } from './frameworks/codeigniter';
+import { clearCodeIgniterControllerFiles } from './frameworks/codeigniter';
 import { expressResolveIsNoop, expressResolver } from './frameworks/express';
 import { goResolver } from './frameworks/go';
 import { reactResolveIsNoop, reactResolver } from './frameworks/react';
@@ -808,10 +808,6 @@ export class ReferenceResolver {
       if (!framework.claimsReference) return false;
       const claim = framework.claimsReference(ref.referenceName);
       const routerDeclines = ref.language === 'typescript' && framework === reactRouterResolver && !claim;
-      if (this.activeDependencyCapture && framework !== codeigniterResolver &&
-          !hasWitnessedFrameworkReads(framework) && !routerDeclines) {
-        this.activeDependencyCapture.read('scope', 'project');
-      }
       if (!hasWitnessedFrameworkReads(framework) && !routerDeclines) this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
       return claim;
     });
@@ -2374,10 +2370,6 @@ export class ReferenceResolver {
       const witness = this.referenceWitnesses;
       const noop = witness?.observing && frameworkNoop(framework, ref, this.context);
       if (!noop && !hasWitnessedFrameworkReads(framework)) witness?.invalidate(`framework:${framework.name}`);
-      const keyedCodeIgniter = framework === codeigniterResolver && isCodeIgniterRouteReference(ref.referenceName);
-      if (this.activeDependencyCapture && !noop && !keyedCodeIgniter && !hasWitnessedFrameworkReads(framework)) {
-        this.activeDependencyCapture.read('scope', 'project');
-      }
       const candidate = framework.resolve(ref, this.context);
       if (witness?.observing) {
         if (noop) {
@@ -2410,7 +2402,6 @@ export class ReferenceResolver {
     if (frameworks.some((f) => {
       if (!f.ownsReference) return false;
       this.referenceWitnesses?.invalidate(`framework-ownership:${f.name}`);
-      this.activeDependencyCapture?.read('scope', 'project');
       return f.ownsReference(ref, this.context);
     })) {
       return candidates.length > 0
