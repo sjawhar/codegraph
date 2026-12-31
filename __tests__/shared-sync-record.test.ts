@@ -24,7 +24,7 @@ const repo = 'github.com/example/sync-record';
 const directories: string[] = [];
 
 // The record's fields, in order, as brief-common.md fixes them for the scorer.
-const RECORD_FIELDS = ['version', 'invocation', 'pid', 'route', 'reason', 'counters', 'visited', 'population', 'complete'];
+const RECORD_FIELDS = ['version', 'invocation', 'pid', 'launcherPid', 'route', 'reason', 'counters', 'visited', 'population', 'complete'];
 // The five QueryBuilder scans that ruling 191a counts while resolution runs (plan 4.2).
 const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes', 'getAllFiles'] as const;
 
@@ -47,6 +47,7 @@ interface SyncRecord {
   version: number;
   invocation: string | null;
   pid: number;
+  launcherPid: number | null;
   route: string | null;
   reason: string | null;
   counters: Record<string, number> & { wholeScansDuringResolve: Record<string, number> };
@@ -428,7 +429,8 @@ function cliFixture(name: string, initialize = true) {
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, XDG_CONFIG_HOME: path.dirname(config), CODEGRAPH_DIR: '.codegraph',
     CODEGRAPH_SHARED_DIR: store, CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_NO_UPDATE_CHECK: '1',
     DO_NOT_TRACK: '1', NO_COLOR: '1' };
-  for (const name of ['CODEGRAPH_SYNC_RECORD', 'CODEGRAPH_SYNC_RECORD_ID', 'CODEGRAPH_HARNESS_FAULT', 'CODEGRAPH_FAULT_PLAN', 'NODE_OPTIONS']) {
+  for (const name of ['CODEGRAPH_SYNC_RECORD', 'CODEGRAPH_SYNC_RECORD_ID', 'CODEGRAPH_HARNESS_FAULT', 'CODEGRAPH_FAULT_PLAN', 'NODE_OPTIONS',
+    'CODEGRAPH_NO_RELAUNCH', 'CODEGRAPH_WASM_RELAUNCHED', 'CODEGRAPH_LAUNCHER_PID']) {
     delete env[name];
   }
   // With the runtime flags the CLI runs the sync itself, without a relaunched child.
@@ -451,7 +453,8 @@ test.runIf(process.platform === 'linux')('the CLI sync records its own pid and k
   expect(keyed.status, keyed.stdout + keyed.stderr).toBe(0);
   const keyedRecord = readRecord(file);
   console.log(JSON.stringify({ check: 'cli-keyed-sync-record', pid: keyed.pid, record: keyedRecord }));
-  expect(keyedRecord).toMatchObject({ invocation: 'cli-keyed', pid: keyed.pid, route: 'keyed', complete: true });
+  // Run with the runtime flags, the CLI is not relaunched, so it names no launcher.
+  expect(keyedRecord).toMatchObject({ invocation: 'cli-keyed', pid: keyed.pid, launcherPid: null, route: 'keyed', complete: true });
   expect(keyedRecord.pid).not.toBe(process.pid);
 
   const output = ({ status, stdout, stderr }: ReturnType<typeof run>) => ({ status, stdout, stderr });
@@ -527,4 +530,28 @@ test.runIf(process.platform === 'linux')('an init that finds the overlay another
   expect(await exited, output).toBe(0);
   // It finds the overlay under the checkout lock and syncs it: the sync scope's record is written.
   expect(readRecord(file)).toMatchObject({ invocation: 'raced', route: 'unchanged', reason: null, complete: true });
+}, 240_000);
+
+test.runIf(process.platform === 'linux')('a relaunched CLI sync names the spawned process as its launcher', () => {
+  const { directory, root, env } = cliFixture('relaunched');
+  fs.writeFileSync(path.join(root, goEdit[0]), goEdit[1]);
+  const file = path.join(directory, 'relaunched.json');
+  // Without the runtime flags the CLI relaunches itself with them, and the relaunched child runs the sync.
+  const child = spawnSync(process.execPath, [cli, 'sync'], {
+    cwd: root, encoding: 'utf8', timeout: 120_000,
+    env: { ...env, CODEGRAPH_SYNC_RECORD: file, CODEGRAPH_SYNC_RECORD_ID: 'relaunched' },
+  });
+  expect(child.status, child.stdout + child.stderr).toBe(0);
+  const relaunched = readRecord(file);
+  console.log(JSON.stringify({ check: 'cli-relaunched-sync-record', pid: child.pid, record: relaunched }));
+  expect(relaunched).toMatchObject({ invocation: 'relaunched', launcherPid: child.pid, route: 'keyed', complete: true });
+  expect(relaunched.pid).not.toBe(child.pid);
+  // A launcher pid inherited by a process its launcher did not start is not that process's launcher.
+  const unchangedFile = path.join(directory, 'inherited.json');
+  const inherited = spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, cli, 'sync'], {
+    cwd: root, encoding: 'utf8', timeout: 120_000,
+    env: { ...env, CODEGRAPH_SYNC_RECORD: unchangedFile, CODEGRAPH_SYNC_RECORD_ID: 'inherited', CODEGRAPH_LAUNCHER_PID: String(child.pid) },
+  });
+  expect(inherited.status, inherited.stdout + inherited.stderr).toBe(0);
+  expect(readRecord(unchangedFile)).toMatchObject({ invocation: 'inherited', pid: inherited.pid, launcherPid: null });
 }, 240_000);
