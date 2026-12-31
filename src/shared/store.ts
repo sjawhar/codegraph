@@ -110,8 +110,21 @@ export function hasWithdrawalTombstone(repoDir: string, generation: string): boo
   }
 }
 
+// Either withdrawal mark: the repository tombstone, or the `withdrawn` file in the generation's own
+// directory. gc collects a generation with the second alone (a restored or standalone store).
+export function hasWithdrawalMark(repoDir: string, generation: string): boolean {
+  if (hasWithdrawalTombstone(repoDir, generation)) return true;
+  try {
+    ownedEntry(path.join(generationDirectory(repoDir, generation), 'withdrawn'));
+    return true;
+  } catch (error) {
+    if (missing(error)) return false;
+    throw error;
+  }
+}
+
 function readManifestFile(repoDir: string, generation: string): BaseManifest {
-  if (hasWithdrawalTombstone(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+  if (hasWithdrawalMark(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
   const dir = generationDirectory(repoDir, generation);
   ownedEntry(dir, true);
   const filename = path.join(dir, 'manifest.json');

@@ -21,7 +21,7 @@ import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { BASE_SOURCE_PATHS } from './replay-source-order';
 import { sealBaseUnownedInputOperations } from './resolution-dependencies';
 import { admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
-import { engine, engineId, generationDirectory, generationName, hasWithdrawalTombstone, META, readManifest, SharedIndexError, type BaseManifest } from './store';
+import { engine, engineId, generationDirectory, generationName, hasWithdrawalMark, META, readManifest, SharedIndexError, type BaseManifest } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
@@ -117,19 +117,6 @@ function requireDefaultBranchOrDetached(source: string, defaultBranch: string): 
   }
 }
 
-// gc collects a generation whose own directory holds a `withdrawn` mark even with no repository
-// tombstone (a restored or standalone store), so an update treats either mark as a withdrawal.
-function parentWithdrawn(repoDir: string, parentId: string): boolean {
-  if (hasWithdrawalTombstone(repoDir, parentId)) return true;
-  try {
-    ownedEntry(path.join(generationDirectory(repoDir, parentId), 'withdrawn'));
-    return true;
-  } catch (error) {
-    if (missing(error)) return false;
-    throw error;
-  }
-}
-
 export function buildBase(repo: string, options: BuildOptions = {}): Promise<BaseManifest> {
   return buildGeneration(repo, options);
 }
@@ -178,16 +165,17 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
     });
     let parent: { manifest: BaseManifest; database: string } | undefined;
     if (parentId !== undefined) {
-      if (parentWithdrawn(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
+      if (hasWithdrawalMark(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
       const parentDir = generationDirectory(repoDir, parentId);
       ownedEntry(parentDir, true);
       releaseParent = holdLock(path.join(parentDir, 'lease'), 'shared');
       // Withdrawal writers mark under the repository fetch lock, and gc deletes only a generation
-      // whose lease it can take. Checked under that lock with the lease held, the parent opens only
-      // if no mark was written before this point. The installation check covers later marks.
+      // whose lease it can take. Checked under that lock with the lease held, and again as
+      // readManifest starts, the parent opens only if no mark was written before that read.
+      // The installation check covers later marks.
       const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, repo);
       try {
-        if (parentWithdrawn(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
+        if (hasWithdrawalMark(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
       } finally { releaseFetch(); }
       const manifest = readManifest(repoDir, parentId, 'update-parent');
       if (manifest.repo !== repo) throw new Error('Parent base belongs to another repository');
@@ -235,8 +223,8 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       try {
         const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, repo);
         try {
-          if (hasWithdrawalTombstone(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
-          if (parentId !== undefined && parentWithdrawn(repoDir, parentId)) {
+          if (hasWithdrawalMark(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+          if (parentId !== undefined && hasWithdrawalMark(repoDir, parentId)) {
             throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
           }
           fs.renameSync(staged, destination);

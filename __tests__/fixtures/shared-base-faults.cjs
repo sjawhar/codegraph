@@ -12,7 +12,7 @@ const {
   BASE_TEST_IO_REPORT: ioReport, BASE_TEST_IO_UNAVAILABLE: unavailable,
   BASE_TEST_SOURCE_EDIT: sourceEdit,
   BASE_TEST_STAGE_MARK: stageMark,
-  BASE_TEST_LEASE_MARK: leaseMarkJson,
+  BASE_TEST_LEASE_MARK: leaseMarkJson, BASE_TEST_RECHECK_MARK: recheckMarkJson,
   BASE_TEST_ATTACH_REPORT: attachReport, BASE_TEST_ATTACH_MATCH: attachMatch,
   BASE_TEST_WITHDRAWAL: withdrawalJson,
   CODEGRAPH_TRACE_SHARED_PHASES: phases,
@@ -58,6 +58,39 @@ if (isMainThread && leaseMarkJson) {
       } finally { fs.closeSync(fd); }
     }
     return spawn.call(this, command, args, options);
+  };
+}
+
+if (isMainThread && recheckMarkJson) {
+  // A withdrawal writer that takes the repository fetch lock as soon as the update, holding the
+  // parent lease, releases it after its check, and marks the parent before the update reads on.
+  const { lease, fetchLock, mark } = JSON.parse(recheckMarkJson);
+  const childProcess = require('node:child_process');
+  const spawn = childProcess.spawnSync;
+  const close = fs.closeSync;
+  const target = fd => { try { return fs.readlinkSync(`/proc/self/fd/${fd}`); } catch { return null; } };
+  let leased = false;
+  let marked = false;
+  childProcess.spawnSync = function (command, args, options) {
+    const result = spawn.call(this, command, args, options);
+    if (command === 'flock' && args[0] === '-s' && result.status === 0 && options?.stdio?.[3] !== undefined &&
+      target(options.stdio[3]) === lease) leased = true;
+    return result;
+  };
+  fs.closeSync = function (fd, ...args) {
+    const releasing = leased && !marked && target(fd) === fetchLock;
+    const result = close.call(this, fd, ...args);
+    if (releasing) {
+      marked = true;
+      const lock = fs.openSync(fetchLock, 'r+');
+      try {
+        assert.equal(spawn('flock', ['-xn', '3'], { stdio: ['ignore', 'ignore', 'pipe', lock] }).status, 0,
+          'the update released the repository fetch lock');
+        fs.mkdirSync(path.dirname(mark), { recursive: true });
+        fs.writeFileSync(mark, '', { flag: 'wx' });
+      } finally { close.call(fs, lock); }
+    }
+    return result;
   };
 }
 
