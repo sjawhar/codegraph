@@ -271,6 +271,7 @@ test.runIf(process.platform === 'linux')('shared sync publishes an unrelated edi
       const result = spawnSync(process.execPath, [cli, ...args], {
         cwd: root, encoding: 'utf8', timeout: 45_000,
         env: { ...environment, XDG_CONFIG_HOME: shared ? config : path.join(temporary, 'fresh-config'),
+          CODEGRAPH_SHARED_CONFIG: shared ? path.join(config, 'codegraph', 'shared.json') : undefined,
           CODEGRAPH_DIR: '.codegraph', CODEGRAPH_SHARED_DIR: shared ? store : '', CODEGRAPH_TELEMETRY: '0', NO_COLOR: '1' },
       });
       expect(result.status, result.stdout + result.stderr).toBe(0);
