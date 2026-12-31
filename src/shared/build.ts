@@ -202,7 +202,9 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       const database = path.join(staged, 'codegraph.db');
       const { db } = createDatabase(database);
       try {
+        const invariants = startSharedPhase('base-invariants');
         verifyBaseInvariants(db, manifest);
+        invariants();
         const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
         if (checkpoint.busy !== 0 || db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode !== 'delete') {
           throw new Error('Could not seal base in rollback-journal mode');

@@ -14,7 +14,7 @@ const {
   BASE_TEST_STAGE_MARK: stageMark,
   BASE_TEST_LEASE_MARK: leaseMarkJson, BASE_TEST_RECHECK_MARK: recheckMarkJson, BASE_TEST_REOPEN_MARK: reopenMarkJson,
   BASE_TEST_ATTACH_REPORT: attachReport, BASE_TEST_ATTACH_MATCH: attachMatch,
-  BASE_TEST_WITHDRAWAL: withdrawalJson,
+  BASE_TEST_WITHDRAWAL: withdrawalJson, BASE_TEST_SLOW_QUICK_CHECK: slowQuickCheckMs,
   CODEGRAPH_TRACE_SHARED_PHASES: phases,
 } = process.env;
 
@@ -231,6 +231,15 @@ if (isMainThread && fault) {
       fs.writeFileSync(faultReport, fault, { flag: 'wx' });
     }
     return append.call(this, filename, data, ...args);
+  };
+}
+
+// Holds the seal's quick_check for a known time, so a test can tell which phase measured it.
+if (isMainThread && slowQuickCheckMs) {
+  const prepare = DatabaseSync.prototype.prepare;
+  DatabaseSync.prototype.prepare = function (sql, ...args) {
+    if (sql === 'PRAGMA main.quick_check') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(slowQuickCheckMs));
+    return prepare.call(this, sql, ...args);
   };
 }
 

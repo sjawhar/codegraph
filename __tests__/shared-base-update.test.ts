@@ -243,15 +243,20 @@ function writeBytes(result: SpawnSyncReturns<string>): number | null {
 
 function expectInvariantFailure(f: Fixture, args: string[], fault: string, invariant: string): void {
   const report = path.join(f.tmp, 'fault-applied');
+  const trace = path.join(f.tmp, 'phases.jsonl');
   const result = f.run(args, {
     NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
-    CODEGRAPH_TRACE_SHARED_PHASES: path.join(f.tmp, 'phases.jsonl'),
+    CODEGRAPH_TRACE_SHARED_PHASES: trace,
     BASE_TEST_BASES: f.bases, BASE_TEST_FAULT: fault, BASE_TEST_FAULT_REPORT: report,
   });
   expect(result.status, result.stdout + result.stderr).toBe(4);
   expect(fs.readFileSync(report, 'utf8')).toBe(fault);
   expect(result.stdout.trim().split('\n')).toHaveLength(1);
   expect(JSON.parse(result.stdout)).toMatchObject({ invariant });
+  // A phase line records a completed phase; checks that failed did not complete.
+  const phases = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line).phase);
+  expect(phases.at(-1)).toBe('base-materialize');
+  expect(phases).not.toContain('base-invariants');
 }
 
 function registrationFilename(f: Fixture, checkout: string): string {
@@ -894,6 +899,32 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(parent.generation);
     expect(fs.readdirSync(f.bases)).toEqual([parent.generation]);
     expectSealed(f, parent);
+  });
+
+  test.each(['build', 'update'])('times the seal invariant checks as their own phase after base-materialize on base %s', command => {
+    const f = fixture();
+    let args = ['base', 'build', '--repo', repo, '--commit', f.initial];
+    if (command === 'update') {
+      const parent = legacyBuild(f);
+      advance(f.source);
+      args = ['base', 'update', '--repo', repo, '--parent', parent.generation];
+    }
+    const trace = path.join(f.tmp, 'phases.jsonl');
+    const slowQuickCheckMs = 400;
+    const manifest = manifestLine(f.run(args, {
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      CODEGRAPH_TRACE_SHARED_PHASES: trace, BASE_TEST_SLOW_QUICK_CHECK: String(slowQuickCheckMs),
+    }));
+    expectSealed(f, manifest);
+    const rows: Array<{ phase: string; wallMs: number; cpuMicros: number }> =
+      fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const names = rows.map(row => row.phase);
+    expect(names.filter(name => name === 'base-invariants')).toHaveLength(1);
+    expect(names.slice(names.indexOf('base-materialize'))).toEqual(['base-materialize', 'base-invariants']);
+    // The held quick_check lands in this phase, so the phase encloses the seal's checks.
+    const invariants = rows.at(-1)!;
+    expect(invariants.wallMs).toBeGreaterThanOrEqual(slowQuickCheckMs);
+    expect(Number.isSafeInteger(invariants.cpuMicros)).toBe(true);
   });
 
   test.each([false, true])('reports Linux process write bytes, unavailable=%s', unavailable => {
