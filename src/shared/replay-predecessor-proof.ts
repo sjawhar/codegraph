@@ -8,9 +8,9 @@ import { dependencyReceipt, dependencySealTriggers } from './resolution-dependen
 import { DEFERRED_PRODUCERS } from './resolution-producers';
 
 // Every route that keeps a prior overlay's rows calls this module first: the
-// unchanged-sync shortcut, keyed replay and the Go patch. A check added here
-// applies to all of them. Damage raises IncompatibleOrDamaged with a reason
-// that names the failed check, and the caller rebuilds from the base.
+// unchanged-sync shortcut and keyed replay. A check added here applies to both.
+// Damage raises IncompatibleOrDamaged with a reason that names the failed
+// check, and the caller rebuilds from the base.
 
 type PriorSchema = 'main' | 'prior_overlay';
 
@@ -42,14 +42,15 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
 }
 
 /**
- * Prove a prior overlay before its rows are kept. The base's and the prior
- * overlay's dependency receipts are sealed; every trigger that `seal` creates
- * on a keyed predecessor is on its table, so no write since the seal went
- * unrecorded; and the coverage row's source order is the digest of the source
- * paths it records (K1). Returns those source paths. Every publication route
- * writes dependency coverage (D2), so an overlay without it has an older
- * receipt format; an in-place caller also needs the overlay in WAL mode. A
- * staged first predecessor is not patched in place.
+ * Prove a prior overlay before its rows are kept. Every publication route writes
+ * dependency coverage (repair plan D2), so an overlay without it has an older
+ * receipt format. The base's and the prior overlay's dependency receipts are
+ * sealed; every trigger that `seal` creates on a keyed predecessor is on its table,
+ * so no write since the seal went unrecorded; and the coverage row's source order
+ * is the digest of the source paths it records (K1). Returns those source paths.
+ * An in-place caller patches the overlay through its WAL transport, so a proven
+ * overlay that is not in WAL mode has an engine format it cannot patch. A staged
+ * first predecessor is not patched in place.
  */
 export function requireProvenPriorReceipts(
   db: SqliteDatabase, prior: PriorSchema, { inPlace, sourcePaths }: PriorProofOptions,
