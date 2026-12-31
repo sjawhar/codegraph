@@ -14,17 +14,19 @@ import { createYielder } from '../resolution/cooperative-yield';
 import { settleGoImplements } from '../resolution/go-implements-synthesis';
 import { interfaceOverrideGate } from '../resolution/interface-override-synthesis';
 import { REACT_ROUTER_LINK_PASS } from '../resolution/react-router-synthesizer';
+import { REACT_TABLE_PASS } from '../resolution/frameworks/react-table-order';
 import { replayInput } from '../resolution/input-reader';
 import { attachImmutableBase, initializeMasks } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
-import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder } from './replay-bundle-coordinates';
+import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder,
+  type BundleReferenceOrderPlan } from './replay-bundle-coordinates';
 import { settleReplayParameterFlow } from './replay-bundle-parameter-flow';
 import { prepareBundleSettlement, type BundleSettlement } from './replay-bundle-settlement';
 import { settleBundleSynthesis, type BundleSynthesisResult } from './replay-bundle-synthesis';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { UnprovedDependencyFeed } from './replay-dependency-feed';
 import { dependencyPublication } from './replay-dependency-publication';
-import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS,
+import { DEPENDENCY_COVERAGE, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES, installDependencyStage,
@@ -40,7 +42,7 @@ import { createReplayWork } from './replay-facts';
 import { patchWork, requirePatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { requireIntact } from './replay-refusals';
-import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
+import { frameworkReferenceClosure, hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import type { ReplayReferenceWrites } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { bundleSynthesisInputs } from './replay-synthesis-inputs';
@@ -249,7 +251,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       // A refusal keeps its own reason and site; any other error is a defect (M5).
       rejectDerivedReplay: (_phase, cause) => { throw cause; },
     };
-    const frameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
+    const frameworks = db.prepare(`SELECT value FROM prior_overlay.project_metadata WHERE key = @key
+      UNION ALL SELECT value FROM base.project_metadata WHERE key = @key LIMIT 1`).get({ key: 'resolver_frameworks_at_index' })?.value;
     const bundleRun: { settlement?: BundleSettlement; visibility?: HierarchyVisibilityPlan } = {};
     const derivedPartitions: DerivedPartitionUpdate[] = [];
     let synthesisSettlement: BundleSynthesisResult | undefined;
@@ -257,34 +260,41 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     let flowWrites: ReplayFlowWrites | undefined;
     let flowOrder: ReturnType<typeof openReplayFlowOutputOrder> | undefined;
     let postExtract: ScopedPostExtractResult | undefined;
-    const ranks = bundleCoordinates(db, stage.bundles, offsets, BATCH_SIZE, moved);
-    initializeReplayDerivedReferenceOrder(db);
-    installReplayLogicalOrder(db, {
-      referenceOrdinal: id => ranks.coordinate(Math.abs(id)).coordinate.rawOrdinal,
-      derivedReferences: {
-        position: openReplayDerivedReferenceOrder(db, ranks.orderPatch.after.baseRaw, ['main', 'prior_overlay'],
-          id => flowOrder?.reference(id)),
-        rawTotal: ranks.totals.raw,
-      },
-      edgePosition: openReplayEdgePositions(db, ranks, {
-        schemas: ['prior_overlay'], sourcePositions: offsets,
-        owner: id => {
-          const flowOwner = flowWrites?.insertedEdges.get(id);
-          if (flowOwner) return flowOwner === 'parameter-flow' ? undefined : flowOwner;
-          return bundleRun.settlement?.edgeOwners.get(id) ?? stage.rawEdgeOwner(id);
+    function installRanks(ranks: BundleReferenceOrderPlan) {
+      initializeReplayDerivedReferenceOrder(db);
+      installReplayLogicalOrder(db, {
+        referenceOrdinal: id => ranks.coordinate(Math.abs(id)).coordinate.rawOrdinal,
+        derivedReferences: {
+          position: openReplayDerivedReferenceOrder(db, ranks.orderPatch.after.baseRaw, ['main', 'prior_overlay'],
+            id => flowOrder?.reference(id)),
+          rawTotal: ranks.totals.raw,
         },
-        flow: id => flowOrder?.edge(id),
-      }),
-    });
+        edgePosition: openReplayEdgePositions(db, ranks, {
+          schemas: ['prior_overlay'], sourcePositions: offsets,
+          owner: id => {
+            const flowOwner = flowWrites?.insertedEdges.get(id);
+            if (flowOwner) return flowOwner === 'parameter-flow' ? undefined : flowOwner;
+            return bundleRun.settlement?.edgeOwners.get(id) ?? stage.rawEdgeOwner(id);
+          },
+          flow: id => flowOrder?.edge(id),
+        }),
+      });
+    }
+    // The framework suffix delta is known only after post-extract reconciles it, so the
+    // ranks are installed in the feed below; the raw checkpoint needs them earlier.
+    if (process.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS) installRanks(bundleCoordinates(db, stage.bundles, offsets, BATCH_SIZE, moved));
     phases?.checkpoint('raw');
+    if (process.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS) db.exec('DROP VIEW temp.logical_reference_order; DROP VIEW temp.logical_edge_order');
     const finish = startSharedPhase('reference-replay');
     await resolver.resolveFullIndex(undefined, (resolve, link, feed) =>
       resolver.resolveAndPersistBatched(resolve, BATCH_SIZE, link, undefined, true, feed, writes), undefined, phases,
     (canStream, appended, postExtractUnchanged) => {
-      requirePatch(canStream && !appended.length && postExtractUnchanged &&
-        JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
+      requirePatch(canStream && !appended.length && postExtractUnchanged, 'changed-post-extract-scope');
+      const ranks = bundleCoordinates(db, stage.bundles, offsets, BATCH_SIZE, moved);
+      installRanks(ranks);
       const selection = seekChangedReferenceDependencies(db, changed, !fromBase,
         { bundles: stage.bundles, inputPaths, sourceOrderChanged: moved.size > 0,
+          liveBaseFrameworkReference: stage.liveBaseFrameworkReference,
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, 'missing-touched-dependency-reads');
       work.dependencySelection = selection;
@@ -418,7 +428,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       };
       return bundle.feed;
     }, (active, context, invalidate) => {
-      if (!active.some(framework => framework.postExtract || framework.crossFileNodes)) return;
+      if (!active.some(framework => framework.postExtract || framework.crossFileNodes) &&
+          JSON.stringify(active.map(framework => framework.name).sort()) === frameworks) return;
       requirePatch(typeof frameworks === 'string', 'unproved-predecessor-frameworks');
       postExtract = runScopedPostExtract(active, context, {
         previous: priorDerivedReads(db),
@@ -435,9 +446,14 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           for (const node of nodes) stage.renamePostExtractNode(node);
           if (nodes.length) invalidate();
         },
-        reconcile(_result, _paths, changes) {
-          requirePatch(changes && !changes.appended.length && !changes.removed.length && !changes.removedNodeIds.length,
-            'unproved-post-extract-reference-delta');
+        reconcile(result, _paths, changes) {
+          if (changes?.referenceOrder?.pass === REACT_TABLE_PASS) {
+            stage.reconcileFramework(result, changes, BATCH_SIZE);
+            if (result.nodes.length || changes.removedNodeIds.length) invalidate();
+          } else {
+            requirePatch(changes && !changes.appended.length && !changes.removed.length && !changes.removedNodeIds.length,
+              'unproved-post-extract-reference-delta');
+          }
         },
       });
       derivedPartitions.push(...postExtract.updates);
@@ -454,6 +470,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       dependencyExactAttempts: stats.exactAttempts, dependencyDonorBytes: stats.donorBytes,
       referenceOrderRowsRead: bundle.orderWork.indexRowsRead, referenceOrderRowsWritten: bundle.orderWork.indexRowsWritten,
       referenceOrderBaseFileSeeks: bundle.orderWork.baseFileSeeks, referenceCutAllocationSeeks: bundle.orderWork.cutAllocationSeeks,
+      referenceOrderBaseFrameworkSeeks: bundle.orderWork.baseFrameworkSeeks,
       referenceCutOffsetProbes: bundle.orderWork.cutOffsetProbes,
       edgeCandidateRows: bundle.arbitration.candidateRows, previousAttemptsRead: bundle.oldAttemptsRead,
       ...(postExtract ? { postExtractVisits: postExtract.visits, postExtractPostingRows: postExtract.postingReads,
@@ -522,6 +539,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       publication: { kind: 'patched', ...(fromBase ? {} : { apply }), validate(candidate) {
         requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
         requirePatch(openBundleReferenceOrder(candidate, BATCH_SIZE, 'main'), 'unsealed-published-bundle-order');
+        const coverage = candidate.prepare(`SELECT edge_closure FROM main.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
+        requirePatch(coverage?.edge_closure === frameworkReferenceClosure(candidate, 'main'),
+          'unsealed-published-framework-closure');
       }, discardSnapshots, work: publication } };
   } catch (error) {
     discardSnapshots();

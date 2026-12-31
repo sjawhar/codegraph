@@ -50,6 +50,7 @@ export interface BaseReferenceOrder {
   prefix(rawId: number): ReferenceOrderTotals;
   occurrence(rawId: number): BaseReferenceOccurrence | undefined;
   framework(rawId: number): BaseFrameworkReference | undefined;
+  frameworkAt(ownerId: string, coordinate: string): BaseFrameworkReference | undefined;
   frameworkByOwner(ownerId: string): readonly BaseFrameworkReference[];
 }
 
@@ -279,7 +280,8 @@ export function openBaseReferenceOrder(db: SqliteDatabase, batchSize: number): B
     return result;
   };
   return {
-    totals, extractionRaw, batchSize, prefix, fileAt, framework: framework.byId, frameworkByOwner: framework.byOwner,
+    totals, extractionRaw, batchSize, prefix, fileAt, framework: framework.byId,
+    frameworkAt: framework.byCoordinate, frameworkByOwner: framework.byOwner,
     file(path) {
       const cached = fileCache.get(path);
       if (cached !== undefined) return cached ?? undefined;

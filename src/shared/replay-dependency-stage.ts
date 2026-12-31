@@ -1,6 +1,8 @@
 import { FLOW_MARK } from '../db/parameter-flow-queries';
 import { rowToNode } from '../db/queries';
 import { registerReplayFunction, type SqliteDatabase } from '../db/sqlite-adapter';
+import type { CrossFileNodes } from '../resolution/types';
+import { splitIdentifierSegments } from '../search/identifier-segments';
 import type { Node } from '../types';
 import { overlayBaseEdgeOrder, overlayNodeMasks } from './attachment';
 import type { BundleSynthesisPhase } from './replay-bundle-synthesis';
@@ -9,10 +11,11 @@ import { baseRawRows, columns } from './replay-facts';
 import { EXTRACTION_RECEIPT, seedReplayExtraction } from './replay-extraction';
 import { PATCH_EDGE_FIELDS, requirePatch } from './replay-patch-storage';
 import { materializeReplayLogicalOrderCheckpoint, REPLAY_EDGE_ORDER_WINNERS } from './replay-logical-order';
-import { replaceReferenceBundles, type ReferenceBundlePatch } from './replay-reference-bundles';
+import { installFrameworkReferenceStage, LIVE_FRAMEWORK_REFERENCES, replaceReferenceBundles, type ReferenceBundlePatch } from './replay-reference-bundles';
 import { materializeCheckpointSearch } from './replay-sparse';
 import { synthesisEdgePhase, synthesisOwnerPhase, synthesisStep } from './replay-synthesis-edge-order';
 import type { SharedCheckpoint } from './phases';
+import type { PostExtractReferenceChanges } from './scoped-post-extract';
 import { DEPENDENCY_POSTINGS } from './resolution-dependencies';
 import { DEFERRED_PRODUCERS, type DeferredReferencePhase } from './resolution-producers';
 
@@ -20,6 +23,8 @@ export interface DependencyStage {
   readonly bundles: ReferenceBundlePatch;
   readRawNodes(file: string): Node[];
   renamePostExtractNode(node: Node): void;
+  reconcileFramework(result: CrossFileNodes, changes: PostExtractReferenceChanges, batchSize: number): void;
+  liveBaseFrameworkReference?(id: number): boolean;
   rawEdgeOwner(id: number): { phase: 'raw'; file: string; attempt: number } | undefined;
   withdrawReferences(ids: Iterable<number>): void;
   beforeBatch(batch: number): void;
@@ -68,6 +73,7 @@ export function installDependencyStage(
     INSERT INTO main.edges SELECT * FROM extracted.edges ORDER BY id;
     INSERT INTO main.name_segment_vocab SELECT * FROM extracted.name_segment_vocab;`);
   const bundles = replaceReferenceBundles(db, files);
+  const framework = installFrameworkReferenceStage(db, bundles);
   db.exec(`INSERT INTO main.object_members
     SELECT id + coalesce((SELECT max(id) FROM prior_overlay.object_members), 0), owner, lines, names
     FROM extracted.object_members ORDER BY id`);
@@ -230,13 +236,16 @@ export function installDependencyStage(
       SELECT abs(id) AS id, from_node_id, reference_name, reference_kind, line, col,
         candidates, file_path, language, status, name_tail FROM temp.unresolved_refs;`);
   const rawFields = columns(db, 'raw_unresolved_refs').filter(field => field !== 'id').join(', ');
-  db.exec(`CREATE TEMP VIEW dependency_raw_refs AS
+  db.exec(`CREATE TEMP VIEW dependency_extraction_refs AS
     SELECT id, ${rawFields} FROM main.raw_unresolved_refs
     UNION ALL SELECT id, ${rawFields} FROM prior_overlay.raw_unresolved_refs r
       WHERE NOT EXISTS (SELECT 1 FROM dependency_touched_file p WHERE p.path = r.file_path)
     UNION ALL SELECT rowid AS id, ${rawFields} FROM base.raw_unresolved_refs r
       WHERE NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path p WHERE p.path = r.file_path)
-        AND NOT EXISTS (SELECT 1 FROM dependency_touched_file p WHERE p.path = r.file_path)`);
+        AND NOT EXISTS (SELECT 1 FROM dependency_touched_file p WHERE p.path = r.file_path);
+    CREATE TEMP VIEW dependency_raw_refs AS
+      SELECT * FROM dependency_extraction_refs
+      UNION ALL SELECT id, ${rawFields} FROM ${LIVE_FRAMEWORK_REFERENCES};`);
   // Raw extraction owns these edges. An incident link outside the file is
   // removed separately only if the dependency feed selects its producer.
   const withdraw = db.prepare('INSERT OR IGNORE INTO temp.dependency_withdrawn_edge VALUES (?)');
@@ -262,6 +271,7 @@ export function installDependencyStage(
   const comparableNode = ({ name: _name, qualifiedName: _qualified, updatedAt: _updated, ...rest }: Node) => rest;
   return {
     bundles,
+    liveBaseFrameworkReference: framework.baseLive,
     readRawNodes(file) { return rawNodesInFile.all(file).map(row => rowToNode(row as Parameters<typeof rowToNode>[0])); },
     renamePostExtractNode(node) {
       const prior = currentNode.get(node.id);
@@ -272,6 +282,37 @@ export function installDependencyStage(
       recordRename.run(node.id);
       requirePatch(renameNode.run(node.name, node.qualifiedName ?? node.name, node.id).changes === 1,
         'missing-post-extract-node');
+    },
+    reconcileFramework(result, changes, batchSize) {
+      requirePatch(result.nodes.every(result.owns), 'unproved-post-extract-reference-delta');
+      framework.reconcile(changes, batchSize);
+      if (changes.removedNodeIds.length) {
+        const touchedNode = db.prepare('INSERT OR IGNORE INTO temp.dependency_touched_node VALUES (?)');
+        const remove = db.prepare('DELETE FROM main.nodes WHERE id = ?');
+        for (const id of changes.removedNodeIds) {
+          recordRename.run(id);
+          touchedNode.run(id);
+          remove.run(id);
+        }
+      }
+      if (result.nodes.length) {
+        const upsert = db.prepare(`INSERT OR REPLACE INTO main.nodes
+          (id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column, end_column, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        const vocab = db.prepare('INSERT OR IGNORE INTO main.name_segment_vocab VALUES (?, ?)');
+        for (const node of result.nodes) {
+          // React table reconciliation includes retained owners alongside changed ones.
+          const prior = currentNode.get(node.id);
+          const qualified = node.qualifiedName ?? node.name;
+          if (prior && prior.name === node.name && prior.qualified_name === qualified &&
+              prior.end_line === node.endLine && prior.start_column === node.startColumn &&
+              prior.end_column === node.endColumn && prior.language === node.language) continue;
+          upsert.run(node.id, node.kind, node.name, qualified, node.filePath, node.language,
+            node.startLine ?? 0, node.endLine ?? 0, node.startColumn ?? 0, node.endColumn ?? 0, node.updatedAt ?? Date.now());
+          recordRename.run(node.id);
+          for (const segment of splitIdentifierSegments(node.name)) vocab.run(segment, node.name);
+        }
+      }
     },
     rawEdgeOwner(id) {
       const row = id > floor ? rawOwner.get(id - floor) : !linked && id < 0 ? archivedRawOwner.get(-id) : undefined;
@@ -322,7 +363,8 @@ export function writeDependencySnapshot(db: SqliteDatabase, filename: string, ph
     for (const table of ['files', 'nodes', 'edges', 'unresolved_refs']) {
       const fields = columns(db, table === 'edges' ? DEPENDENCY_STAGE_EDGES : table).join(', ');
       const pending = table === 'unresolved_refs' && (phase === 'raw' || phase === 'post-extract');
-      const source = pending ? 'temp.dependency_raw_refs' :
+      const source = pending ? phase === 'raw' && db.prepare(`SELECT 1 FROM temp.sqlite_schema
+        WHERE name = 'dependency_extraction_refs'`).get() ? 'temp.dependency_extraction_refs' : 'temp.dependency_raw_refs' :
         table === 'nodes' && phase === 'raw' ? 'temp.dependency_raw_nodes' : `temp.${table}`;
       db.exec(`CREATE TABLE checkpoint.${table} AS SELECT ${fields} FROM ${source}`);
     }
