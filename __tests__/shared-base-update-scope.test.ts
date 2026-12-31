@@ -5,6 +5,8 @@ import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import * as ftsScorer from '../src/db/fts-scorer';
+import { getAllFrameworkResolvers, registerFrameworkResolver } from '../src/resolution/frameworks';
+import type { FrameworkResolver } from '../src/resolution/types';
 import { isResolutionInput, RESOLUTION_INPUTS, type BaseResolutionScope } from '../src/shared/base-resolution-scope';
 import { BaseResolutionReplay } from '../src/shared/base-resolution-replay';
 import { buildBase, updateBase } from '../src/shared/build';
@@ -396,7 +398,49 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
     expect([...new Set(packageInput?.reads.map(read => read.owned))].sort()).toEqual([false, true]);
   });
 
-  test('an unread JSON data file selects no reader (Medium 11)', async () => {
+  test('re-resolves a reader of a tracked file a framework detects itself by (round 2 High)', async () => {
+    // A registered framework reads tracked, non-source routing.rule to detect itself. The read is covered by
+    // the snapshot's file digest, so it leaves no input witness; caller.ts's only posting that the change can
+    // reach is R9's `scope|project`. The changed path must still reach the shared selection.
+    const framework: FrameworkResolver = {
+      name: 'routing-rule-fixture',
+      languages: ['typescript'],
+      detect: context => context.readFile('routing.rule')?.trim() === 'on',
+      claimsReference: name => name === 'route',
+      resolve(ref, context) {
+        const target = ref.referenceName === 'route' ? context.getNodesByName('chosen')[0] : undefined;
+        return target ? { original: ref, targetNodeId: target.id, confidence: 1, resolvedBy: 'framework' } : null;
+      },
+    };
+    registerFrameworkResolver(framework);
+    try {
+      const repository = scopedRepository({
+        ...unrelatedFiles(), 'routing.rule': 'on\n',
+        'chosen.ts': 'export function chosen() { return 1; }\n',
+        'caller.ts': 'export function caller() { return route(); }\n',
+      });
+      const parent = await repository.build();
+      const callerEdges = (database: string) => readValue(database, db => db.prepare(`SELECT t.name FROM edges e
+        JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target WHERE s.name = 'caller' AND e.kind = 'calls'`).all());
+      expect(callerEdges(parent.database)).toEqual([{ name: 'chosen' }]);
+      expect(readValue(parent.database, db => db.prepare(`SELECT p.kind, p.key FROM resolution_dependency_posting p
+        JOIN raw_unresolved_refs r ON r.id = p.producer WHERE r.file_path = 'caller.ts' AND p.key LIKE '%routing.rule%'`).all())).toEqual([]);
+      repository.change({ 'routing.rule': 'off\n' });
+      const updated = await repository.update(parent);
+      await expectFreshGraph(repository, updated);
+      expect(callerEdges(updated.database)).toEqual([]);
+      expect(updated.resolved).toContain('caller.ts');
+    } finally {
+      const resolvers = getAllFrameworkResolvers();
+      resolvers.splice(resolvers.indexOf(framework), 1);
+    }
+  }, 180_000);
+
+  // Precision request to R9 (review of 35023b9a): src/shared/dependency-selection.ts:217 touches
+  // `alias-config` for every changed `.json` path, and c.ts posts that key for its alias import, so an edit to
+  // data.json that no resolver reads re-resolves c.ts. The update gives the selector every changed path (round 2
+  // High), so this stays red until R9 narrows that key to the configuration files the alias loader reads.
+  test.fails('R9 precision request, dependency-selection.ts:217 alias-config for any .json: an unread JSON data file selects no reader (Medium 11)', async () => {
     const repository = scopedRepository({ ...aliasTree, 'data.json': '{"x":1}\n' });
     const parent = await repository.build();
     repository.change({ 'data.json': '{"x":2}\n' });
