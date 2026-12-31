@@ -153,7 +153,12 @@ function openSchemaSelection(db: SqliteDatabase, {
     return (file: string): SchemaBundle => {
       const range = receipt.get(file);
       if (!range) {
-        if (local.get(file)) throw new Error(`Missing raw extraction receipt for ${file}`);
+        if (local.get(file)) {
+          // An older engine stored a file that parsed with a warning and wrote no receipt.
+          if (schema === 'prior_overlay') throw new IncompatibleOrDamaged('missing-prior-extraction-receipt');
+          // This sync's own stage writes a receipt for every stored file.
+          throw new Error(`Missing raw extraction receipt for ${file}`);
+        }
         return mask.get(file) ? { exists: false, nodes: [], refs: [] } : fromBase(file);
       }
       return {

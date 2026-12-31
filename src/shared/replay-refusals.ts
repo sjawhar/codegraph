@@ -102,6 +102,8 @@ const INTACT_REASONS = {
   'unrecorded-predecessor-edge-order': 'receipt-format',
   /** The prior overlay's coverage row records a synthesis edge span other than its base's sealed span. */
   'damaged-predecessor-synthesis-span': 'verified-corruption',
+  /** The prior overlay holds a raw file with no raw extraction receipt, as an older engine published it. */
+  'missing-prior-extraction-receipt': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
