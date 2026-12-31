@@ -473,12 +473,13 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     writeFiles(targetRoot, spec.change);
     vi.stubEnv('CODEGRAPH_SHARED_DIR', path.join(directory, 'unused-store'));
     const written = Object.keys(spec.change);
-    // T3's input: inputPaths are every changed path; changedPaths are those indexed in P or T.
-    const parentBaseArm = (db: SqliteDatabase): Arm => {
+    // T3's input: inputPaths are every changed path; changedPaths are those indexed in P or T;
+    // targetFrameworks are the frameworks a resolver detected over T.
+    const parentBaseArm = (db: SqliteDatabase, targetFrameworks: readonly string[]): Arm => {
       const indexed = db.prepare(`SELECT 1 FROM base.files WHERE path = @file
         UNION ALL SELECT 1 FROM main.files WHERE path = @file LIMIT 1`);
       const changedPaths = written.filter(file => indexed.get({ file }) !== undefined);
-      const source = selection.parentBaseSelectionSource(db, { changedPaths, inputPaths: written });
+      const source = selection.parentBaseSelectionSource(db, { changedPaths, inputPaths: written, targetFrameworks });
       const selectors = new Map<number, string[]>();
       return {
         result: selection.selectChangedReaders(source.views,
@@ -496,7 +497,9 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       function (this: ReferenceResolver, ...args: Parameters<ReferenceResolver['resolveFullIndex']>) {
         const db = (graph as unknown as { db: DatabaseConnection }).db.getDb();
         attachImmutableBase(db, basePath);
-        try { preSeal = parentBaseArm(db); } finally { db.exec('DETACH DATABASE base'); }
+        // Detection over T, as resolveFullIndex runs it first.
+        this.initialize();
+        try { preSeal = parentBaseArm(db, this.getDetectedFrameworks()); } finally { db.exec('DETACH DATABASE base'); }
         return resolveFullIndex.apply(this, args);
       });
     try {
@@ -510,7 +513,10 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     const db = createDatabase(getDatabasePath(targetRoot)).db;
     try {
       attachImmutableBase(db, basePath);
-      const parentBase = parentBaseArm(db);
+      // The sealed fresh index records the frameworks its resolver detected over T.
+      const recorded = db.prepare(`SELECT value FROM main.project_metadata WHERE key = 'resolver_frameworks_at_index'`).get();
+      if (typeof recorded?.value !== 'string') throw new Error('The fresh index of T recorded no resolver frameworks');
+      const parentBase = parentBaseArm(db, JSON.parse(recorded.value) as string[]);
       const { references, named, postings } = readParent(db, spec.readers);
       return {
         routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db),
