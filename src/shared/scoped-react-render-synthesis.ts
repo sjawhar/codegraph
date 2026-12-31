@@ -9,6 +9,7 @@ import type { ResolutionContext } from '../resolution/types';
 import type { Node } from '../types';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
 import { requirePatch } from './replay-patch-proof';
+import { parseIntact, requireIntact, requireStable } from './replay-refusals';
 import type { DerivedRead } from './resolution-dependencies';
 import type { ScopedSynthesisInput } from './scoped-synthesis';
 import type { SynthesisProposal, SynthesisProposalReplacement } from './synthesis-proposals';
@@ -60,7 +61,7 @@ export async function planScopedReactRenderSynthesis(input: ScopedReactRenderInp
     if (lookedUp.has(address)) return;
     lookedUp.add(address);
     for (const read of priorReads.byLookup(boundary, pass, kind, key)) {
-      requirePatch(read.partition, 'invalid-react-render-class-partition');
+      requireIntact(read.partition, 'damaged-synthesis-derived-read');
       selected.add(read.partition);
     }
   }
@@ -73,8 +74,10 @@ export async function planScopedReactRenderSynthesis(input: ScopedReactRenderInp
     if (kind === 'source' || kind === 'node') select(kind, key);
     if (kind === 'outgoing') {
       const address: unknown = JSON.parse(key);
-      requirePatch(Array.isArray(address) && address.length === 2 && typeof address[0] === 'string' && typeof address[1] === 'string',
-        'invalid-react-render-outgoing-address');
+      // This sync builds every outgoing address as JSON of two strings (changedEdgeInputs): a defect check.
+      if (!Array.isArray(address) || address.length !== 2 || typeof address[0] !== 'string' || typeof address[1] !== 'string') {
+        throw new Error('A changed outgoing lookup is not a node and edge kind pair');
+      }
       if (address[1] === 'contains') selected.add(address[0]);
     }
     const pause = onYield();
@@ -114,7 +117,7 @@ export async function planScopedReactRenderSynthesis(input: ScopedReactRenderInp
     // different winner can change what fits in a later owner's cap.
     for (const read of before) {
       if (read.lookupKind === REACT_RENDER_OWNER) {
-        requirePatch(!read.empty && read.lookupKey, 'invalid-react-render-owner');
+        requireIntact(!read.empty && read.lookupKey, 'damaged-synthesis-derived-read');
         select(REACT_RENDER_OWNER, read.lookupKey);
       }
     }
@@ -134,9 +137,9 @@ export async function planScopedReactRenderSynthesis(input: ScopedReactRenderInp
   for (const reads of previous.values()) {
     for (const read of reads) {
       if (read.lookupKind !== REACT_RENDER_PAIR) continue;
-      const pair: unknown = JSON.parse(read.lookupKey);
-      requirePatch(Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string' && !read.empty,
-        'invalid-react-render-proposal-pair');
+      const pair = parseIntact(read.lookupKey, 'damaged-synthesis-derived-read');
+      requireIntact(Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string' && !read.empty,
+        'damaged-synthesis-derived-read');
       touch(pair[0], pair[1]);
     }
   }
@@ -148,7 +151,7 @@ export async function planScopedReactRenderSynthesis(input: ScopedReactRenderInp
     requirePatch(partition, 'missing-react-render-partition');
     for (const read of partition.reads) {
       if (read.lookupKind === 'source' && read.empty) {
-        requirePatch(!queries.getFileByPath(read.lookupKey), `unreadable-react-render-source: ${read.lookupKey}`);
+        requireStable(!queries.getFileByPath(read.lookupKey), 'unreadable-required-input');
       }
     }
     replace(partition);

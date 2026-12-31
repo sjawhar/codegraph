@@ -56,7 +56,7 @@ export function prepareBundleSettlement(
   batchSize: number, writes: ReplayReferenceWrites, hooks: BundleSettlementHooks = {},
 ): BundleSettlement {
   const bundles = stage.bundles;
-  requirePatch(bundles, 'missing-reference-replacements');
+  if (!bundles) throw new Error('Bundle settlement ran without the stage reference bundles');
   const coords = hooks.order ?? bundleCoordinates(db, bundles, sourcePositions, batchSize);
   const getRef = db.prepare(`SELECT id, ${REFERENCE_FIELDS} FROM temp.dependency_raw_refs WHERE id = ?`);
   const exact = new Map<number, RawReference>(bundles.inserted.map(row => [row.id, row]));
