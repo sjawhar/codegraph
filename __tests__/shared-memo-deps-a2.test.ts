@@ -19,7 +19,6 @@ const EXPECTED_RED: ExpectedRedTable = {
   "C++ CPP_SPECIALIZATION_ARGUMENTS: a specialization made for the call's argument reaches the later caller": { pr: 'c1', reason: PUBLISHED_EDGES },
   "C++ CPP_SPECIALIZATION_OWNER_ARGUMENTS: a member defined for the call's specialization reaches the later caller": { pr: 'c1', reason: PUBLISHED_EDGES },
   'C++ CPP_OVERLOAD_PARAMETERS: moved parameter defaults reach the later caller': { pr: 'c1', reason: PUBLISHED_EDGES },
-  'C++ CPP_BASE_SPECS: a dropped unlinked base reaches the later caller': { pr: 'c1', reason: PUBLISHED_EDGES },
   'C++ CPP_MEMBER_MACRO_ARGS: a member macro that no longer declares the name reaches the later caller': { pr: 'c1', reason: PUBLISHED_EDGES },
   'C++ CPP_MACRO_TYPE_NAMES: a macro that no longer declares the qualifier reaches the later file': { pr: 'c1', reason: PUBLISHED_EDGES },
   'C++ CPP_FILE_TYPE_NAMES: a macro that no longer declares the qualifier reaches the later call in the same file': { pr: 'c1', reason: PUBLISHED_EDGES },
