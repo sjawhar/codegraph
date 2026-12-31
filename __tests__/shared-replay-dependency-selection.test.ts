@@ -47,6 +47,11 @@ function select({
       CREATE TABLE base.raw_nodes AS SELECT rowid AS raw_order, * FROM base.nodes WHERE 0;
       CREATE TABLE base.raw_unresolved_refs AS SELECT * FROM main.unresolved_refs WHERE 0;
       CREATE INDEX base.raw_unresolved_refs_file ON raw_unresolved_refs(file_path, id);
+      CREATE TABLE base.edges AS SELECT * FROM main.edges WHERE 0;
+      CREATE INDEX base.idx_edges_target_kind ON edges(target, kind);
+      CREATE TABLE base.resolution_edge_admission
+        (phase TEXT, batch INTEGER, attempt INTEGER, raw_id INTEGER, outcome TEXT, edge_id INTEGER, uses_final_edge INTEGER);
+      CREATE INDEX base.resolution_admission_reference ON resolution_edge_admission(raw_id, phase, batch, attempt);
       CREATE TABLE prior_overlay.nodes AS SELECT * FROM main.nodes WHERE 0;
       CREATE TABLE prior_overlay.files (path TEXT PRIMARY KEY);
       CREATE TABLE prior_overlay.mask_node (node_id TEXT PRIMARY KEY);
