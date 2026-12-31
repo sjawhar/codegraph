@@ -40,6 +40,8 @@ export async function initShared(checkout: SharedCheckout, options: {
   const repo = checkout.repository.repo;
   let selected = options.base;
   let locked = lockOverlay(location, 'wait-exclusive');
+  let initialBaseLease: HeldFileLock | undefined;
+  let prepared: PreparedOverlay | undefined;
   let releasePrevious: (() => void) | undefined;
   let admission: OverlayOwnerAdmission | undefined;
   try {
@@ -51,8 +53,8 @@ export async function initShared(checkout: SharedCheckout, options: {
       if (indexIdentity === undefined) {
         selected ??= newest(checkout.repoDir) ?? undefined;
         if (!selected) throw readFailure({ state: missingBaseState(checkout), repo, generation: null }, checkout);
-        const release = lockBase(checkout, selected);
-        try { prepareOverlay(checkout, selected, baseDatabase(checkout, selected)); } finally { release(); }
+        initialBaseLease = lockBase(checkout, selected);
+        prepared = prepareOverlay(checkout, selected, baseDatabase(checkout, selected));
         admission.verifyDirectory();
         const directory = path.join(`/proc/self/fd/${admission.fd}`, path.basename(location.entry));
         fs.mkdirSync(directory, { mode: 0o700 });
@@ -124,6 +126,7 @@ export async function initShared(checkout: SharedCheckout, options: {
     try {
       await buildOverlay(checkout, locked, {
         generation: selected, previousGeneration, explicit: options.base !== undefined,
+        prepared,
         owner: nextOwner,
         previousOwner, previousOwnerRecord, legacyOwner,
       });
@@ -132,8 +135,10 @@ export async function initShared(checkout: SharedCheckout, options: {
     }
     return selected;
   } finally {
-    try { releasePrevious?.(); } finally {
-      try { admission?.release(); } finally { locked?.release(); }
+    try { initialBaseLease?.(); } finally {
+      try { releasePrevious?.(); } finally {
+        try { admission?.release(); } finally { locked?.release(); }
+      }
     }
   }
 }
@@ -166,6 +171,7 @@ function lockBase(checkout: SharedCheckout, generation: string): HeldFileLock {
 async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, options: {
   generation: string;
   previousGeneration: string | null;
+  prepared?: PreparedOverlay;
   explicit: boolean;
   owner: OverlayOwner;
   previousOwner?: string;
@@ -178,7 +184,7 @@ async function buildOverlay(checkout: SharedCheckout, locked: LockedOverlay, opt
   const release = lockBase(checkout, generation);
   try {
     const base = baseDatabase(checkout, generation);
-    const prepared = prepareOverlay(checkout, generation, base);
+    const prepared = options.prepared ?? prepareOverlay(checkout, generation, base);
     const local = path.dirname(overlay);
     makeGitignoreLocalOnly(checkout.root, local);
     const ownerRecord = owner.record;
@@ -970,7 +976,7 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
       const expectedScope = ignoreScope && `${status.publicationRevision}:${ignoreScope.digest}`;
       if (prepared.replay || hasDelta || boundScope !== expectedScope) {
         const previousOwnerRecord = readOverlayOwnerRecord(overlay);
-        await buildOverlay(checkout, locked, { generation, previousGeneration: generation, explicit,
+        await buildOverlay(checkout, locked, { generation, previousGeneration: generation, explicit, prepared,
           owner: { id: owner }, previousOwner: owner, previousOwnerRecord, previousRefusalMarker: refusal?.marker }, connection);
         return generation;
       }
