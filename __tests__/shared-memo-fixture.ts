@@ -105,12 +105,6 @@ export type PostingKey = readonly [kind: string, key: string];
 
 export interface SecondReaderOptions {
   /**
-   * 'c2': skip only the ('scope','project') clause, for a framework resolver
-   * reader that ReferenceResolver itself posts it for (resolution/index.ts,
-   * c2's file). The key clause and the memo clause stay; the default is strict.
-   */
-  resolverScopeProject?: 'c2';
-  /**
    * 'same-file-producer': the memo clause also takes a hit by a producer other
    * than the filler in the filler's own file, for a memo whose key holds the
    * reader's own file (no reader in another file can hit it). A hit by the
@@ -470,7 +464,7 @@ export function expectSecondReaderPostings(run: MemoRun, spec: MemoCase,
   for (const reader of readers.values()) {
     const shown = reader.postings.map(({ kind, key }) => `${kind}|${key}`).join(', ');
     if (!reader.postings.some(namesInput)) problems.push(`${describe(reader)} posts no key naming a changed file (${changed.join(', ')})${keys}; it posts: ${shown}`);
-    if (options.resolverScopeProject !== 'c2' && reader.postings.some(({ kind, key }) => kind === 'scope' && key === 'project')) {
+    if (reader.postings.some(({ kind, key }) => kind === 'scope' && key === 'project')) {
       problems.push(`${describe(reader)} posts ('scope','project'), which selects it for every change and hides a memo hit that posts nothing`);
     }
   }

@@ -121,7 +121,7 @@ describe.runIf(process.platform === 'linux')('PR c2 memo rows: every reader of a
     const routes = JSON.stringify(run.routes);
     expect(run.routes.length, `the change reaches a replay ${routes}`).toBeGreaterThan(0);
     for (const route of run.routes) expect(route, `sync replay routes ${routes}`).toEqual({ route: 'keyed', reason: undefined });
-    expectSecondReaderPostings(run, expoBindingAppended, [], { resolverScopeProject: 'c2', memoHit: 'same-file-producer' });
+    expectSecondReaderPostings(run, expoBindingAppended, [], { memoHit: 'same-file-producer' });
     expectKeyedTargetParity(run);
   }, 120_000);
 

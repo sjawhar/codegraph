@@ -60,12 +60,6 @@ describe('expectSecondReaderPostings on constructed runs', () => {
       .toThrow(/producer 2 \(c\.ts second 3:2 calls "alpha"\) posts \('scope','project'\)/);
   });
 
-  it("skips only the ('scope','project') clause for a resolver reader marked c2", () => {
-    const options = { resolverScopeProject: 'c2' } as const;
-    expect(() => expectSecondReaderPostings(constructed([source('lib.ts'), scope]), spec, [], options)).not.toThrow();
-    expect(() => expectSecondReaderPostings(constructed([scope]), spec, [], options)).toThrow(/producer 2 .* posts no key naming a changed file/);
-  });
-
   it('throws for a later reader that posts no key naming the changed file', () => {
     expect(() => expectSecondReaderPostings(constructed([{ kind: 'name', key: 'alpha', empty: false }]), spec))
       .toThrow(/producer 2 \(c\.ts second 3:2 calls "alpha"\) posts no key naming a changed file \(lib\.ts\)/);
