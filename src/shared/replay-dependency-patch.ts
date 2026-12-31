@@ -172,10 +172,14 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const changed = [...extractedFiles, ...[...candidates].filter(file =>
       !indexedReplacements.has(file) && alreadyIndexed.get({ path: file }))];
     const moved = movedSourcePaths(previousPaths, offsets, new Set(changed));
+    const verify = admitSourceReads(checkoutRoot, verificationInputs);
+    const touchedClasses = contentClassReader(checkoutRoot, verify);
     const detection = reusableDetection(db, fromBase, {
       touched: [...candidates],
       listed: [...enteredOrLeft, ...inputPaths.filter(file => !offsets.has(file) && !previousSources.has(file))],
       fileList: enteredOrLeft.length > 0 || moved.size > 0,
+      // Only a source indexed now is a member; one that left was a source detection read, or unused.
+      classesOf: file => offsets.has(file) ? touchedClasses(file) : [],
     });
     const hasBundleOrder = db.prepare("SELECT 1 FROM prior_overlay.sqlite_schema WHERE type = 'table' AND name = ?")
       .get(BUNDLE_REFERENCE_ORDER_TABLES[3]);
@@ -187,7 +191,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     if (!inputPaths.length && !changed.length && !moved.size) return undefined;
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
-    const verify = admitSourceReads(checkoutRoot, verificationInputs);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (filename, phase) => {
       fs.closeSync(fs.openSync(filename, 'wx'));
