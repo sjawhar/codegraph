@@ -4189,6 +4189,10 @@ export class ReferenceResolver {
     } catch (error) {
       this.referenceDependencies?.rejectDerivedReplay?.('synthesis', error);
       if (referenceFeed?.settleSynthesis) throw error;
+      // A shared base build seals the synthesis proposal receipt last. A base
+      // published without it would rebuild every sync's overlay, reported as an
+      // older receipt format, so its synthesis is not optional (B1Lead decision D-c).
+      if (this.goFuncFieldSynthesis?.sealProposals) throw error;
       // synthesis is additive and optional; ignore failures
     }
     synthesis?.();
