@@ -1,4 +1,4 @@
-import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import type { InputOperation, InputWitness } from '../resolution/input-reader';
 import { inputOperationKey } from './witnesses';
 
@@ -240,6 +240,19 @@ class OccurrenceReads {
   }
 }
 
+/** A posting to write: kind, key, producer, empty, and whether it extends a posting already written. */
+type PostingWrite = [kind: string, key: string, producer: number, empty: number, extend: boolean];
+
+/** Rows a flush hands SQLite in one statement. */
+const POSTINGS_PER_STATEMENT = 64;
+
+/** The postings table's key order: kind, key, producer. */
+function comparePostingWrites(a: PostingWrite, b: PostingWrite): number {
+  if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+  if (a[1] !== b[1]) return a[1] < b[1] ? -1 : 1;
+  return a[2] - b[2];
+}
+
 /** One occurrence's observations include empty answers and cached reads. */
 export class ResolutionDependencyCapture {
   private active: { producer: number; deferred: boolean; dependencies: OccurrenceReads } | undefined;
@@ -368,14 +381,12 @@ export class ResolutionDependencyCapture {
 
   flush(): void {
     if (this.pending.length === 0 && this.unownedInputOperations.size === 0) return;
-    const put = this.db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES (?, ?, ?, ?)`);
-    const extend = this.db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES (?, ?, ?, ?)
-      ON CONFLICT (kind, key, producer) DO UPDATE SET empty = 1 WHERE excluded.empty = 1`);
     const base = this.compareBase?.() && this.db.prepare(`SELECT kind, key, empty
       FROM base.${DEPENDENCY_POSTINGS} INDEXED BY resolution_dependency_by_producer WHERE producer = ?
       AND NOT (kind = '${HIERARCHY_VISIBILITY_KIND}' AND substr(key, -2) = char(31) || 'd')`);
     this.db.transaction(() => {
-      for (const key of this.unownedInputOperations) extend.run(INPUT_OPERATION_POSTING_KIND, key, 0, 0);
+      const writes: PostingWrite[] = [];
+      for (const key of this.unownedInputOperations) writes.push([INPUT_OPERATION_POSTING_KIND, key, 0, 0, true]);
       for (const { producer, deferred, dependencies } of this.pending) {
         // A memo may have recorded the same read in a different phase. Bind
         // the role to the occurrence doing the read or replaying the memo.
@@ -387,15 +398,72 @@ export class ResolutionDependencyCapture {
             return dependencies.get(kind, lookup)?.[2] === Boolean(empty);
           })) continue;
         }
-        const write = deferred ? extend : put;
         for (const [kind, key, empty] of dependencies.values()) {
           const posting = kind === HIERARCHY_VISIBILITY_KIND ? key + visibilitySuffix : key;
-          write.run(kind, posting, producer, Number(empty));
+          writes.push([kind, posting, producer, Number(empty), deferred]);
         }
       }
+      // In the table's key order, consecutive rows land beside each other in
+      // its B-tree. The sort is stable: writes of one posting keep their order.
+      writes.sort(comparePostingWrites);
+      this.writePostings(writes);
     })();
     this.pending = [];
     this.unownedInputOperations.clear();
+  }
+
+  /**
+   * Write each run of plain or extending writes, many rows to a statement. A
+   * plain write fails on a posting already written; an extending one marks it
+   * empty when its own read was empty.
+   */
+  private writePostings(writes: readonly PostingWrite[]): void {
+    const statements = new Map<string, SqliteStatement>();
+    const statement = (rows: number, extend: boolean) => {
+      const name = `${rows}${extend ? 'e' : 'p'}`;
+      let prepared = statements.get(name);
+      if (!prepared) {
+        prepared = this.db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS} VALUES ${Array(rows).fill('(?, ?, ?, ?)').join(', ')}${
+          extend ? ' ON CONFLICT (kind, key, producer) DO UPDATE SET empty = 1 WHERE excluded.empty = 1' : ''}`);
+        statements.set(name, prepared);
+      }
+      return prepared;
+    };
+    const params: Array<string | number> = new Array(4 * POSTINGS_PER_STATEMENT);
+    for (let start = 0; start < writes.length;) {
+      const extend = writes[start]![4];
+      let end = start + 1;
+      while (end < writes.length && writes[end]![4] === extend) end++;
+      let at = start;
+      if (end - at >= POSTINGS_PER_STATEMENT) {
+        const many = statement(POSTINGS_PER_STATEMENT, extend);
+        for (; at + POSTINGS_PER_STATEMENT <= end; at += POSTINGS_PER_STATEMENT) {
+          for (let i = 0; i < POSTINGS_PER_STATEMENT; i++) {
+            const [kind, key, producer, empty] = writes[at + i]!;
+            params[4 * i] = kind;
+            params[4 * i + 1] = key;
+            params[4 * i + 2] = producer;
+            params[4 * i + 3] = empty;
+          }
+          many.run(...params);
+        }
+      }
+      // The rest in falling powers of two: a few statements, and few to prepare.
+      for (let rows = POSTINGS_PER_STATEMENT / 2; at < end; rows /= 2) {
+        if (end - at < rows) continue;
+        const rest = new Array<string | number>(4 * rows);
+        for (let i = 0; i < rows; i++) {
+          const [kind, key, producer, empty] = writes[at + i]!;
+          rest[4 * i] = kind;
+          rest[4 * i + 1] = key;
+          rest[4 * i + 2] = producer;
+          rest[4 * i + 3] = empty;
+        }
+        statement(rows, extend).run(...rest);
+        at += rows;
+      }
+      start = end;
+    }
   }
 
   seal(tables: readonly string[] = [], write?: DependencySealTransaction): void | Promise<void> {
