@@ -92,7 +92,7 @@ function openStage(stage: DatabaseConnection, root: string, basePath: string, ch
     db.prepare('INSERT INTO main.files SELECT * FROM base.files WHERE path = ?').run(changedPath);
     db.prepare("UPDATE main.files SET content_hash = 'edited' WHERE path = ?").run(changedPath);
     db.prepare('INSERT INTO main.nodes SELECT * FROM base.nodes WHERE file_path = ?').run(changedPath);
-    copy.onFileStored!(changedPath, 'typescript', true);
+    copy.onFileStored!(changedPath, 'typescript');
   } finally {
     extracted.close();
   }
@@ -277,7 +277,7 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
       db.prepare(`INSERT INTO main.unresolved_refs
         (from_node_id, reference_name, reference_kind, line, col, file_path, language)
         VALUES ('caller', 'newMissing', 'calls', 1, 0, ?, 'typescript')`).run(file);
-      extract.onFileStored!(file, 'typescript', true);
+      extract.onFileStored!(file, 'typescript');
     } finally { extracted.close(); }
 
     const db = stage.getDb();
