@@ -23,7 +23,7 @@
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { isDeclarationFile } from './ambient-modules';
 import { isManualMockPath } from './name-matcher';
-import { cppNamespaceAliasesIn } from './cpp-namespace-text';
+import { cppNamespaceAliasesIn, cppNamespaceMacroDefines } from './cpp-namespace-text';
 import type { ResolutionContext } from './types';
 
 export interface ContentClass {
@@ -153,6 +153,14 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     ignoreCase: true,
     needles: ['namespace'],
     matches: text => cppNamespaceAliasesIn(text).length > 0,
+  },
+  {
+    // cpp-namespaces cppNamespaceMacros: the headers whose `#define`s name, open or close a namespace.
+    id: 'cpp-namespace-macros',
+    extensions: ['.h', '.hh', '.hpp', '.hxx', '.h++', '.inl', '.ipp', '.tcc'],
+    ignoreCase: true,
+    needles: ['define'],
+    matches: text => cppNamespaceMacroDefines(text).length > 0,
   },
 ];
 

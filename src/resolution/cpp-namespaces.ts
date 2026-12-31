@@ -6,8 +6,7 @@
  */
 import type { ResolutionContext } from './types';
 import { contentClass, contentClassMembers, hasContentClassExtension } from './content-classes';
-import { cppNamespaceAliasesIn } from './cpp-namespace-text';
-import { stripCommentsForRegex } from './strip-comments';
+import { cppNamespaceAliasesIn, cppNamespaceMacroDefines } from './cpp-namespace-text';
 
 /** The project's namespace-opening macros (cppNamespaceMacros). */
 interface CppNamespaceMacros {
@@ -49,8 +48,6 @@ function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: stri
 
 const CPP_NS_MACROS = new WeakMap<ResolutionContext, Held<CppNamespaceMacros>>();
 const CPP_NS_FRAMES = new WeakMap<ResolutionContext, Map<string, Array<{ start: number; end: number; path: string[] }>>>();
-/** A closing macro's body: `}` / `} }`, maybe beside a pragma macro (`PYBIND11_WARNING_POP }`). */
-const CPP_CLOSER_BODY = /^(?:[A-Za-z_]\w*\s+)*\}(?:\s*\})*\s*;?$/;
 const CPP_NS_ALIASES = new WeakMap<ResolutionContext, Held<Map<string, string>>>();
 
 /** The files that can declare a namespace alias (content-classes.ts), as far as the project's aliases are read. */
@@ -106,6 +103,11 @@ function cppNamespaceMacros(context: ResolutionContext): CppNamespaceMacros {
   return heldOnce(CPP_NS_MACROS, context, 'macros', () => readNamespaceMacros(context));
 }
 
+/**
+ * Read from the headers whose defines name, open or close a namespace
+ * (ruling 199), in path order, so an edit to any other header selects none of
+ * the readers.
+ */
 function readNamespaceMacros(context: ResolutionContext): CppNamespaceMacros {
   const openers = new Map<string, string[]>();
   // `#define PYBIND11_NAMESPACE_BEGIN(name) namespace name {`, used as `PYBIND11_NAMESPACE_BEGIN(detail)`.
@@ -113,23 +115,14 @@ function readNamespaceMacros(context: ResolutionContext): CppNamespaceMacros {
   const closers = new Map<string, number>();
   const aliases = new Map<string, string>();
   const bodies: Array<[string, string]> = [];
-  for (const file of context.getAllFiles()) {
-    if (!/\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp|tcc)$/i.test(file)) continue;
+  for (const file of contentClassMembers(context, 'cpp-namespace-macros')) {
     const raw = context.readFile(file);
-    if (!raw || !raw.includes('#') || !raw.includes('define')) continue;
-    const source = stripCommentsForRegex(raw.replace(/\\\r?\n/g, ' '), 'cpp');
-    for (const m of source.matchAll(/^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(\(\s*([A-Za-z_]\w*)?\s*\))?[ \t]+([^\n]*)$/gm)) {
-      const body = m[4]!.trim();
-      if (m[2] !== undefined) {
-        // (a trailing pragma macro — `PYBIND11_WARNING_PUSH` — rides along)
-        if (m[3] && new RegExp(`^namespace\\s+${m[3]}\\s*\\{[\\w\\s]*$`).test(body)) openerFns.add(m[1]!);
-        else if (CPP_CLOSER_BODY.test(body)) closers.set(m[1]!, (body.match(/\}/g) ?? []).length);
-        continue;
-      }
-      if (/^[A-Za-z_]\w*$/.test(body)) aliases.set(m[1]!, body);
-      else if (CPP_CLOSER_BODY.test(body)) closers.set(m[1]!, (body.match(/\}/g) ?? []).length);
-      // An inline namespace (transparent, and often named by a macro call) is skipped.
-      else if (/^(?:inline\s+namespace\s+[^{}]*\{\s*|namespace\s+[A-Za-z_]\w*\s*\{\s*)+[\w\s]*$/.test(body)) bodies.push([m[1]!, body]);
+    if (!raw) continue;
+    for (const define of cppNamespaceMacroDefines(raw)) {
+      if (define.kind === 'opener-fn') openerFns.add(define.name);
+      else if (define.kind === 'closer') closers.set(define.name, define.scopes);
+      else if (define.kind === 'alias') aliases.set(define.name, define.value);
+      else bodies.push([define.name, define.body]);
     }
   }
   for (const [name, body] of bodies) {
