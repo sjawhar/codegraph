@@ -1062,6 +1062,16 @@ async function runInit(
 
   clack.intro('Initializing CodeGraph');
   let shared: SharedCheckout | null = null;
+  // A failed shared lookup is reported on stderr, as a shared refusal is.
+  let lookupFailed = false;
+  const findCheckout = (refresh: 'cached' | 'fresh'): SharedCheckout | null => {
+    try {
+      return sharedCheckoutForBuild(projectPath, options.force ? 'rebuild-legacy' : refresh);
+    } catch (err) {
+      lookupFailed = true;
+      throw err;
+    }
+  };
   const initOnSharedBase = async (checkout: SharedCheckout): Promise<void> => {
     shared = checkout;
     const { initShared } = await import('../shared/init');
@@ -1082,7 +1092,7 @@ async function runInit(
       return;
     }
 
-    const checkout = sharedCheckoutForBuild(projectPath, options.force ? 'rebuild-legacy' : 'cached');
+    const checkout = findCheckout('cached');
     if (checkout) {
       await initOnSharedBase(checkout);
       clack.outro('');
@@ -1184,7 +1194,7 @@ async function runInit(
     // prompting (same as a non-TTY run).
     if (result.nodesCreated === 0) {
       await offerIndexIgnoredRepos(clack, projectPath, async () => {
-        const checkout = sharedCheckoutForBuild(projectPath, options.force ? 'rebuild-legacy' : 'fresh');
+        const checkout = findCheckout('fresh');
         if (!checkout) return runIndex();
         cg.destroy();
         await initOnSharedBase(checkout);
@@ -1205,7 +1215,7 @@ async function runInit(
     cg.destroy();
   } catch (err) {
     const detail = `Failed: ${err instanceof Error ? err.message : String(err)}`;
-    if (shared) error(detail);
+    if (shared || lookupFailed) error(detail);
     else clack.log.error(detail);
     process.exit(1);
   }
