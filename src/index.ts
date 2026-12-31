@@ -838,7 +838,10 @@ export class CodeGraph {
           finish?.();
         }
 
-        if (result.success && result.filesIndexed > 0) {
+        // A shared base whose scope holds no file still carries every sealed
+        // receipt a base build writes, each empty, so the build seals and an
+        // update reads it like any other base.
+        if (result.success && (result.filesIndexed > 0 || options.captureReferenceWitnesses)) {
           // Fast-init leaves the DB in memory-journal (rollback) mode, where
           // the parallel resolver pool's read connections would contend with
           // the main writer's exclusive commits. The resolver calls this right
