@@ -349,7 +349,7 @@ def job_spec(kind, repo, commit, cli, state_dir, sources, **extra):
     deadline = extra.pop('deadline', None) or {'base': 14400, 'oracle': 7200}.get(kind, 5400)
     return {'kind': kind, 'target': repo, 'head': cli['head'], 'run': f'6812-t3s-cr4-{cli["head"][:8]}', 'label': label,
             'session': session_id(), 'title': f'{SESSION_TITLE}: {kind} {repo} {commit[:8]}', 'deadline': deadline,
-            'scratchGiB': extra.pop('scratchGiB', 80), 'cpu': '4', 'memory': '16Gi', 'env': env, 'files': files(*JOB_FILES),
+            'scratchGiB': extra.pop('scratchGiB', 80), 'cpu': '4', 'memory': extra.pop('memory', '16Gi'), 'env': env, 'files': files(*JOB_FILES),
             'entry': '/bin/bash /scratch/job.sh', **extra}
 
 
@@ -359,7 +359,8 @@ def bases(args, state_dir, cluster):
     for repo in args.repos.split(','):
         for commit in REPOS[repo]['chain']:
             full = sh('git', '-C', str(Path(load(args.clones)[repo])), 'rev-parse', f'{commit}^{{commit}}').decode().strip()
-            submit(job_spec('base', repo, full, cli, state_dir, sources, suffix=args.suffix, deadline=args.deadline), state_dir, cluster)
+            submit(job_spec('base', repo, full, cli, state_dir, sources, suffix=args.suffix, deadline=args.deadline,
+                            memory=args.memory), state_dir, cluster)
 
 
 def worker_pod(job_name):
@@ -801,6 +802,8 @@ def main():
         if name == 'bases':
             p.add_argument('--suffix', default='', help='label suffix of a retry, such as -r3')
             p.add_argument('--deadline', type=int, default=14400, help='activeDeadlineSeconds of each base Job')
+            p.add_argument('--memory', default='16Gi', choices=['16Gi', '24Gi', '32Gi'],
+                           help='memory of each base Job (bases are not measured; the control reached 15.5 of 16 GiB)')
     sub.add_parser('status')
     args = parser.parse_args()
     os.umask(0o077)

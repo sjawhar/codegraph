@@ -38,7 +38,9 @@ function render(spec, job) {
     if (spec.target === 'legion') assert.match(env.CR4_NAMED ?? '', /^[^\n]+$/, 'a legion update names its file');
   } else if (spec.kind !== 'build-cli') {
     assert.equal(spec.cpu, '4');
-    assert.equal(spec.memory, '16Gi');
+    // Bases and oracles are not measured: they are sized so they do not run out of memory (the control's
+    // agent-infra bases reached 15.5 of 16 GiB).
+    assert(['16Gi', '24Gi', '32Gi'].includes(spec.memory), 'base and oracle Jobs use 16, 24 or 32 GiB');
   }
   if (spec.target === 'agent-infra') {
     assert.equal(env.CR4_PRIVATE, 'ciphertext', 'agent-infra Jobs use the ciphertext route');
