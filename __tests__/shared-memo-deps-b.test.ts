@@ -9,7 +9,6 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 const PARENT_UNCHANGED = /^the published graph differs from the parent index: expected [\s\S]* to not deeply equal /;
 const EXPECTED_RED: ExpectedRedTable = {
   'a later reader of ReferenceResolver.razorUsingsCache sees the change through the keyed patch': { pr: 'c2', reason: PARENT_UNCHANGED },
-  'a later reader of import-resolver luaFileBasenameIndexes sees the change through the keyed patch': { pr: 'c1', reason: PARENT_UNCHANGED },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
