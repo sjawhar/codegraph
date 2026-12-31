@@ -19773,6 +19773,29 @@ function cppMacroMethodHead(fn: Node): string | null {
   return new RegExp(`::\\s*${name}\\s*\\(`).test(fn.signature) ? fn.signature : null;
 }
 
+/** Per context: the keys of the memos read through readGuardedDependencyMemo whose fill is running. */
+const DEPENDENCY_MEMO_FILLS = new WeakMap<ResolutionContext, Set<string>>();
+
+/**
+ * readDependencyMemo for a memo whose fill may ask for its own key: while that
+ * fill runs, the key answers `pending` and replays nothing, since the reads
+ * behind it are the fill's own and the fill's capture records them.
+ */
+function readGuardedDependencyMemo<T>(
+  context: ResolutionContext, memo: Map<string, T>, guard: string, key: string, pending: T, read: () => T,
+): T {
+  let fills = DEPENDENCY_MEMO_FILLS.get(context);
+  if (!fills) DEPENDENCY_MEMO_FILLS.set(context, (fills = new Set()));
+  const fill = `${guard}\u0000${key}`;
+  if (fills.has(fill)) return pending;
+  fills.add(fill);
+  try {
+    return readDependencyMemo(context, memo, key, read);
+  } finally {
+    fills.delete(fill);
+  }
+}
+
 /** Per context: a C or C++ function → the return type its declaration writes. */
 const CPP_RETURN_TYPES = new WeakMap<ResolutionContext, Map<string, string | null>>();
 
@@ -19786,9 +19809,7 @@ const CPP_RETURN_TYPES = new WeakMap<ResolutionContext, Map<string, string | nul
 function cppWrittenReturnType(fn: Node, context: ResolutionContext): string | null {
   let memo = CPP_RETURN_TYPES.get(context);
   if (!memo) CPP_RETURN_TYPES.set(context, (memo = new Map()));
-  let written = memo.get(fn.id);
-  if (written === undefined) memo.set(fn.id, (written = cppReturnTypeWritten(fn, context)));
-  return written;
+  return readDependencyMemo(context, memo, fn.id, () => cppReturnTypeWritten(fn, context));
 }
 
 function cppReturnTypeWritten(fn: Node, context: ResolutionContext): string | null {
@@ -19963,9 +19984,10 @@ function cppDataMemberIn(decl: Node, name: string, context: ResolutionContext): 
   if ((decl.language !== 'cpp' && decl.language !== 'c') || !CPP_CLASS_KINDS.has(decl.kind)) return null;
   let memo = CPP_DATA_MEMBERS.get(context);
   if (!memo) CPP_DATA_MEMBERS.set(context, (memo = new Map()));
-  const key = `${decl.id}\u0000${name}`;
-  const hit = memo.get(key);
-  if (hit !== undefined) return hit;
+  return readDependencyMemo(context, memo, `${decl.id}\u0000${name}`, () => cppDataMemberRead(decl, name, context));
+}
+
+function cppDataMemberRead(decl: Node, name: string, context: ResolutionContext): CppWrittenType | null {
   let member: CppWrittenType | null = null;
   const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/);
   if (lines) {
@@ -20016,7 +20038,6 @@ function cppDataMemberIn(decl: Node, name: string, context: ResolutionContext): 
       }
     }
   }
-  memo.set(key, member);
   return member;
 }
 
@@ -20106,14 +20127,11 @@ const CPP_CALLERS_MEMBERS = new WeakMap<ResolutionContext, Map<string, CppWritte
 export function cppCallersMember(name: string, caller: Node, ref: UnresolvedRef, context: ResolutionContext): CppWrittenType | null {
   let memo = CPP_CALLERS_MEMBERS.get(context);
   if (!memo) CPP_CALLERS_MEMBERS.set(context, (memo = new Map()));
-  const key = `${caller.id}\u0000${name}`;
-  const hit = memo.get(key);
-  if (hit !== undefined) return hit;
-  const owner = cppMemberOwner(caller, context) ?? cppTestFixture(caller, ref, context);
-  const decls = owner ? cppScopeDeclarations(owner, cppClassDecls(owner, context), caller, context).decls : [];
-  const member = owner ? cppInheritedDataMember(decls, name, context, 0, new Set([owner])) : null;
-  memo.set(key, member);
-  return member;
+  return readDependencyMemo(context, memo, `${caller.id}\u0000${name}`, () => {
+    const owner = cppMemberOwner(caller, context) ?? cppTestFixture(caller, ref, context);
+    const decls = owner ? cppScopeDeclarations(owner, cppClassDecls(owner, context), caller, context).decls : [];
+    return owner ? cppInheritedDataMember(decls, name, context, 0, new Set([owner])) : null;
+  });
 }
 
 /** The data member `name` of a class, in one of its declarations `decls` or else in a class it derives from. */
@@ -20448,17 +20466,15 @@ function cppAutoLoopElement(
   let memo = CPP_LOOP_ELEMENTS.get(context);
   if (!memo) CPP_LOOP_ELEMENTS.set(context, (memo = new Map()));
   const key = `${ref.fromNodeId}\u0000${ref.filePath}\u0000${line}:${loop.colon}`;
-  if (memo.has(key)) return memo.get(key)!;
   // (Unknown while it is worked out, so a range naming its own loop's variable ends.)
-  memo.set(key, null);
-  const range = cppRangeExpression(lines, line, loop.colon);
-  const at = { ...ref, line: line + 1, column: loop.colon };
-  const type = range ? cppExpressionType(range, at, context, 0) : null;
-  const element = type && cppRangeElementOf(type, at, context);
-  const followed = element && cppFollowWrittenAliases(element, at, context);
-  const result = followed && !isCppTemplateParameterType(followed) ? followed : null;
-  memo.set(key, result);
-  return result;
+  return readGuardedDependencyMemo(context, memo, 'cpp-loop-element', key, null, () => {
+    const range = cppRangeExpression(lines, line, loop.colon);
+    const at = { ...ref, line: line + 1, column: loop.colon };
+    const type = range ? cppExpressionType(range, at, context, 0) : null;
+    const element = type && cppRangeElementOf(type, at, context);
+    const followed = element && cppFollowWrittenAliases(element, at, context);
+    return followed && !isCppTemplateParameterType(followed) ? followed : null;
+  });
 }
 
 const CPP_AUTO_LOCALS = new WeakMap<ResolutionContext, Map<string, CppWrittenType | null>>();
@@ -20484,19 +20500,17 @@ function cppAutoLocalType(
   let memo = CPP_AUTO_LOCALS.get(context);
   if (!memo) CPP_AUTO_LOCALS.set(context, (memo = new Map()));
   const key = `${ref.fromNodeId}\u0000${ref.filePath}\u0000${line}\u0000${name}`;
-  if (memo.has(key)) return memo.get(key)!;
   // (Unknown while it is worked out, so an initializer naming its own local ends.)
-  memo.set(key, null);
-  const at = { ...ref, line, column: 0 };
-  const type = cppExpressionType(init, at, context, 0);
-  const followed = type && cppFollowWrittenAliases(type, at, context);
-  // What a template returns may be what its arguments make it, which are not
-  // substituted, and its overloads may return different types: protobuf's
-  // `DownCastMessage<T>` returns a `const T&`, a `T*` or a
-  // `std::shared_ptr<T>`, by its argument.
-  const result = followed && !isCppTemplateDependentType(followed, context) ? followed : null;
-  memo.set(key, result);
-  return result;
+  return readGuardedDependencyMemo(context, memo, 'cpp-auto-local', key, null, () => {
+    const at = { ...ref, line, column: 0 };
+    const type = cppExpressionType(init, at, context, 0);
+    const followed = type && cppFollowWrittenAliases(type, at, context);
+    // What a template returns may be what its arguments make it, which are not
+    // substituted, and its overloads may return different types: protobuf's
+    // `DownCastMessage<T>` returns a `const T&`, a `T*` or a
+    // `std::shared_ptr<T>`, by its argument.
+    return followed && !isCppTemplateDependentType(followed, context) ? followed : null;
+  });
 }
 
 /**
@@ -20758,9 +20772,7 @@ function cppTypesNamed(name: string, context: ResolutionContext): Node[] {
 function isCppLibraryType(raw: string, context: ResolutionContext): boolean {
   let memo = CPP_LIBRARY_TYPES.get(context);
   if (!memo) CPP_LIBRARY_TYPES.set(context, (memo = new Map()));
-  let library = memo.get(raw);
-  if (library === undefined) memo.set(raw, (library = cppWrittenTypeIsLibrary(raw, context)));
-  return library;
+  return readDependencyMemo(context, memo, raw, () => cppWrittenTypeIsLibrary(raw, context));
 }
 
 function cppWrittenTypeIsLibrary(raw: string, context: ResolutionContext): boolean {
@@ -21112,9 +21124,7 @@ function cppFindsOnlyNamesakes(raw: string, context: ResolutionContext, method?:
   let memo = CPP_ONLY_NAMESAKES.get(context);
   if (!memo) CPP_ONLY_NAMESAKES.set(context, (memo = new Map()));
   const key = `${raw}\u0000${method ?? ''}`;
-  let only = memo.get(key);
-  if (only === undefined) memo.set(key, (only = cppWrittenFindsOnlyNamesakes(raw, context, method)));
-  return only;
+  return readDependencyMemo(context, memo, key, () => cppWrittenFindsOnlyNamesakes(raw, context, method));
 }
 
 function cppWrittenFindsOnlyNamesakes(raw: string, context: ResolutionContext, method?: string): boolean {
@@ -21156,7 +21166,7 @@ function isCppTemplateMember(raw: string, ref: UnresolvedRef, context: Resolutio
   return head !== undefined && !!caller && cppTemplateParameters(caller, context).has(head);
 }
 
-const CPP_SCOPE_NAMES = new WeakMap<ResolutionContext, Set<string>>();
+const CPP_SCOPE_NAMES = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
 /**
  * Every name in the qualified names of the types the project's C and C++
@@ -21170,8 +21180,12 @@ const CPP_SCOPE_NAMES = new WeakMap<ResolutionContext, Set<string>>();
  * methods named `google::protobuf::absl::Cord`.)
  */
 function cppProjectScopeNames(context: ResolutionContext): Set<string> {
-  const hit = CPP_SCOPE_NAMES.get(context);
-  if (hit) return hit;
+  let memo = CPP_SCOPE_NAMES.get(context);
+  if (!memo) CPP_SCOPE_NAMES.set(context, (memo = new Map()));
+  return readDependencyMemo(context, memo, '', () => cppScopeNamesRead(context));
+}
+
+function cppScopeNamesRead(context: ResolutionContext): Set<string> {
   const names = new Set(cppMacroNamespaceHeads(context));
   for (const kind of ['class', 'struct', 'union', 'enum', 'type_alias'] as const) {
     for (const n of context.iterateNodesByKind?.(kind) ?? context.getNodesByKind(kind)) {
@@ -21183,7 +21197,6 @@ function cppProjectScopeNames(context: ResolutionContext): Set<string> {
     if (names.has(macro)) names.add(name);
     else if (names.has(name)) names.add(macro);
   }
-  CPP_SCOPE_NAMES.set(context, names);
   return names;
 }
 
@@ -21573,9 +21586,7 @@ function cppMemberOwner(caller: Node, context: ResolutionContext): string | null
   if (caller.kind !== 'method' && caller.kind !== 'function') return null;
   let memo = CPP_MEMBER_OWNERS.get(context);
   if (!memo) CPP_MEMBER_OWNERS.set(context, (memo = new Map()));
-  let owner = memo.get(caller.id);
-  if (owner === undefined) memo.set(caller.id, (owner = cppWrittenMemberOwner(caller, context)));
-  return owner;
+  return readDependencyMemo(context, memo, caller.id, () => cppWrittenMemberOwner(caller, context));
 }
 
 function cppWrittenMemberOwner(caller: Node, context: ResolutionContext): string | null {
@@ -21627,9 +21638,7 @@ function cppEnclosingClasses(owner: string, caller: Node, context: ResolutionCon
   let memo = CPP_ENCLOSING_CLASSES.get(context);
   if (!memo) CPP_ENCLOSING_CLASSES.set(context, (memo = new Map()));
   const key = `${caller.id}\u0000${owner}`;
-  let scopes = memo.get(key);
-  if (!scopes) memo.set(key, (scopes = cppClassScopesAround(owner, caller, context)));
-  return scopes;
+  return readDependencyMemo(context, memo, key, () => cppClassScopesAround(owner, caller, context));
 }
 
 function cppClassScopesAround(owner: string, caller: Node, context: ResolutionContext): CppClassScope[] {
@@ -21923,8 +21932,10 @@ function cppSpecializationOwnerArguments(n: Node, context: ResolutionContext): s
   if (segments.length < 2) return null;
   let memo = CPP_SPECIALIZATION_OWNER_ARGUMENTS.get(context);
   if (!memo) CPP_SPECIALIZATION_OWNER_ARGUMENTS.set(context, (memo = new Map()));
-  const hit = memo.get(n.id);
-  if (hit !== undefined) return hit;
+  return readDependencyMemo(context, memo, n.id, () => cppSpecializationOwnerArgumentsRead(n, segments, context));
+}
+
+function cppSpecializationOwnerArgumentsRead(n: Node, segments: readonly string[], context: ResolutionContext): string[] | null {
   const owner = segments[segments.length - 2]!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const name = n.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
@@ -21947,7 +21958,6 @@ function cppSpecializationOwnerArguments(n: Node, context: ResolutionContext): s
     found = dependent || args.length === 0 ? null : args;
     break;
   }
-  memo.set(n.id, found);
   return found;
 }
 
@@ -21970,14 +21980,12 @@ export function cppSpecializationArguments(n: Node, context: ResolutionContext):
   if (n.language !== 'cpp' || (n.kind !== 'function' && n.kind !== 'method') || n.signature?.startsWith('(')) return null;
   let memo = CPP_SPECIALIZATION_ARGUMENTS.get(context);
   if (!memo) CPP_SPECIALIZATION_ARGUMENTS.set(context, (memo = new Map()));
-  const hit = memo.get(n.id);
-  if (hit !== undefined) return hit;
-  // (A method a macro defines carries its expansion as its signature.)
-  const lines = n.signature ? [] : context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
-  const head = n.signature || lines.slice(n.startLine - 1, n.startLine + 11).join('\n').slice(n.startColumn);
-  const args = cppTemplateArgumentsAfter(head, n.name, 0);
-  memo.set(n.id, args);
-  return args;
+  return readDependencyMemo(context, memo, n.id, () => {
+    // (A method a macro defines carries its expansion as its signature.)
+    const lines = n.signature ? [] : context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
+    const head = n.signature || lines.slice(n.startLine - 1, n.startLine + 11).join('\n').slice(n.startColumn);
+    return cppTemplateArgumentsAfter(head, n.name, 0);
+  });
 }
 
 /**
@@ -22037,15 +22045,13 @@ function isCppDeletedFunction(n: Node, name: string, context: ResolutionContext)
   if (cppMacroMethodHead(n) !== null) return false;
   let memo = CPP_DELETED_FUNCTIONS.get(context);
   if (!memo) CPP_DELETED_FUNCTIONS.set(context, (memo = new Map()));
-  const hit = memo.get(n.id);
-  if (hit !== undefined) return hit;
-  const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
-  const text = lines.slice(n.startLine - 1, Math.min(lines.length, n.startLine + 11)).join('\n');
-  const at = text.search(new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`));
-  const declaration = at < 0 ? '' : text.slice(at).split(/[;{]/)[0]!;
-  const deleted = /=\s*delete\b/.test(declaration);
-  memo.set(n.id, deleted);
-  return deleted;
+  return readDependencyMemo(context, memo, n.id, () => {
+    const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
+    const text = lines.slice(n.startLine - 1, Math.min(lines.length, n.startLine + 11)).join('\n');
+    const at = text.search(new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`));
+    const declaration = at < 0 ? '' : text.slice(at).split(/[;{]/)[0]!;
+    return /=\s*delete\b/.test(declaration);
+  });
 }
 
 /** What a C++ call's argument is: a literal's kind, or the type a name or expression has as written. */
@@ -22281,8 +22287,10 @@ const CPP_MEMBER_MACRO_ARGS = new WeakMap<ResolutionContext, Map<string, string[
 function cppMemberMacroArguments(decl: Node, context: ResolutionContext): string[] {
   let memo = CPP_MEMBER_MACRO_ARGS.get(context);
   if (!memo) CPP_MEMBER_MACRO_ARGS.set(context, (memo = new Map()));
-  const hit = memo.get(decl.id);
-  if (hit) return hit;
+  return readDependencyMemo(context, memo, decl.id, () => cppMemberMacroArgumentsRead(decl, context));
+}
+
+function cppMemberMacroArgumentsRead(decl: Node, context: ResolutionContext): string[] {
   const words: string[] = [];
   const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
   const nonCode = cppNonCodeLines(decl.filePath, context);
@@ -22297,7 +22305,6 @@ function cppMemberMacroArguments(decl: Node, context: ResolutionContext): string
       else if (c === '}') depth--;
     }
   }
-  memo.set(decl.id, words);
   return words;
 }
 
@@ -22311,8 +22318,10 @@ const CPP_BASE_SPECS = new WeakMap<ResolutionContext, Map<string, string[]>>();
 function cppBaseSpecifiers(decl: Node, context: ResolutionContext): string[] {
   let memo = CPP_BASE_SPECS.get(context);
   if (!memo) CPP_BASE_SPECS.set(context, (memo = new Map()));
-  const hit = memo.get(decl.id);
-  if (hit) return hit;
+  return readDependencyMemo(context, memo, decl.id, () => cppBaseSpecifiersRead(decl, context));
+}
+
+function cppBaseSpecifiersRead(decl: Node, context: ResolutionContext): string[] {
   const specs: string[] = [];
   const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/);
   const nonCode = cppNonCodeLines(decl.filePath, context);
@@ -22326,7 +22335,6 @@ function cppBaseSpecifiers(decl: Node, context: ResolutionContext): string[] {
       specs.push(...splitCppTopLevel(text.slice(colon + 1, brace)).map((s) => s.replace(/\b(?:public|protected|private|virtual)\b/g, ' ').trim()));
     }
   }
-  memo.set(decl.id, specs);
   return specs;
 }
 
@@ -22747,7 +22755,7 @@ interface CppFileNames {
 }
 
 const CPP_FILE_TYPE_NAMES = new WeakMap<ResolutionContext, Map<string, CppFileNames>>();
-const CPP_MACRO_TYPE_NAMES = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
+const CPP_MACRO_TYPE_NAMES = new WeakMap<ResolutionContext, Map<string, Map<string, ReadonlySet<string>>>>();
 
 /**
  * The names a C++ file makes types or namespaces of itself, which the index
@@ -22760,8 +22768,10 @@ const CPP_MACRO_TYPE_NAMES = new WeakMap<ResolutionContext, Map<string, Readonly
 function cppNamesBroughtIn(file: string, context: ResolutionContext): CppFileNames {
   let memo = CPP_FILE_TYPE_NAMES.get(context);
   if (!memo) CPP_FILE_TYPE_NAMES.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
+  return readDependencyMemo(context, memo, file, () => cppNamesBroughtInRead(file, context));
+}
+
+function cppNamesBroughtInRead(file: string, context: ResolutionContext): CppFileNames {
   const text = stripCommentsForRegex((context.readFile(file) ?? '').replace(/\\\r?\n/g, ' '), 'cpp');
   const types = cppTypeNamesDeclared(text);
   const namespaces = new Set<string>();
@@ -22772,9 +22782,7 @@ function cppNamesBroughtIn(file: string, context: ResolutionContext): CppFileNam
     if (hasCppWord(text, macro)) for (const name of declared) types.add(name);
   }
   if (/\bTYPED_TEST(?:_P)?\s*\(/.test(text)) types.add('TypeParam').add('TestFixture');
-  const names = { types, namespaces };
-  memo.set(file, names);
-  return names;
+  return { types, namespaces };
 }
 
 /**
@@ -22783,8 +22791,12 @@ function cppNamesBroughtIn(file: string, context: ResolutionContext): CppFileNam
  * SimpleSoln = …;`, a vendored googletest's `TYPED_TEST` its `TestFixture`.
  */
 function cppMacroTypeNames(context: ResolutionContext): Map<string, ReadonlySet<string>> {
-  const hit = CPP_MACRO_TYPE_NAMES.get(context);
-  if (hit) return hit;
+  let memo = CPP_MACRO_TYPE_NAMES.get(context);
+  if (!memo) CPP_MACRO_TYPE_NAMES.set(context, (memo = new Map()));
+  return readDependencyMemo(context, memo, '', () => cppMacroTypeNamesRead(context));
+}
+
+function cppMacroTypeNamesRead(context: ResolutionContext): Map<string, ReadonlySet<string>> {
   const macros = new Map<string, ReadonlySet<string>>();
   for (const file of context.getAllFiles()) {
     if (!/\.(?:h|hh|hpp|hxx|h\+\+|inl|inc|ipp|tcc)$/i.test(file)) continue;
@@ -22797,7 +22809,6 @@ function cppMacroTypeNames(context: ResolutionContext): Map<string, ReadonlySet<
       if (names.size > 0) macros.set(m[1]!, names);
     }
   }
-  CPP_MACRO_TYPE_NAMES.set(context, macros);
   return macros;
 }
 
@@ -24129,8 +24140,10 @@ const JAVA_FILE_ANCESTORS = new WeakMap<ResolutionContext, Map<string, Set<strin
 function javaFileAncestors(filePath: string, context: ResolutionContext): Set<string> {
   let memo = JAVA_FILE_ANCESTORS.get(context);
   if (!memo) JAVA_FILE_ANCESTORS.set(context, (memo = new Map()));
-  const hit = memo.get(filePath);
-  if (hit) return hit;
+  return readDependencyMemo(context, memo, filePath, () => javaFileAncestorsRead(filePath, context));
+}
+
+function javaFileAncestorsRead(filePath: string, context: ResolutionContext): Set<string> {
   const classes = context.getNodesInFile(filePath).filter((n) => n.language === 'java' && isMethodOwnerKind(n));
   const seen = new Set<string>(classes.map((c) => c.id));
   const ancestors = new Set<string>();
@@ -24149,7 +24162,6 @@ function javaFileAncestors(filePath: string, context: ResolutionContext): Set<st
     }
     frontier = next;
   }
-  memo.set(filePath, ancestors);
   return ancestors;
 }
 
@@ -25164,6 +25176,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   lastRustNameRead = null;
   lastJavaNameRead = null;
   INFER_SCAN_STATES.delete(context);
+  DEPENDENCY_MEMO_FILLS.delete(context);
   WITNESSED_JS_FILES.delete(resolutionViewOwner(context));
   WITNESSED_JS_RETURN_FILES.delete(resolutionViewOwner(context));
   WITNESSED_JS_FUNCTION_WRITES.delete(resolutionViewOwner(context));
@@ -25729,8 +25742,10 @@ function bindsNameItself(fn: Node, name: string, context: ResolutionContext): bo
 function memberTypeThroughHierarchy(cls: Node, name: string, context: ResolutionContext): string | null {
   let memo = MEMBER_WALKS.get(context);
   if (!memo) MEMBER_WALKS.set(context, (memo = new Map()));
-  const key = `${cls.id}|${name}`;
-  if (memo.has(key)) return memo.get(key)!;
+  return readDependencyMemo(context, memo, `${cls.id}|${name}`, () => memberTypeThroughHierarchyRead(cls, name, context));
+}
+
+function memberTypeThroughHierarchyRead(cls: Node, name: string, context: ResolutionContext): string | null {
   let result: string | null = null;
   const seen = new Set<string>();
   const queue: Array<{ type: Node; args: Map<string, string> }> = [{ type: cls, args: new Map() }];
@@ -25765,7 +25780,6 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
       }
     }
   }
-  memo.set(key, result);
   return result;
 }
 
@@ -25818,11 +25832,7 @@ const INHERITED_METHODS = new WeakMap<ResolutionContext, Map<string, Node | null
 export function declaredSupertypes(cls: Node, context: ResolutionContext): string[] {
   let memo = DECLARED_SUPERS.get(context);
   if (!memo) DECLARED_SUPERS.set(context, (memo = new Map()));
-  const hit = memo.get(cls.id);
-  if (hit) return hit;
-  const supers = readDeclaredSupertypes(cls, context);
-  memo.set(cls.id, supers);
-  return supers;
+  return readDependencyMemo(context, memo, cls.id, () => readDeclaredSupertypes(cls, context));
 }
 
 function readDeclaredSupertypes(cls: Node, context: ResolutionContext): string[] {
@@ -25889,10 +25899,7 @@ function inheritedClassMethod(classes: Node[], name: string, context: Resolution
   let memo = INHERITED_METHODS.get(context);
   if (!memo) INHERITED_METHODS.set(context, (memo = new Map()));
   const key = `${classes.map((c) => c.id).join(',')}|${name}|${kind ?? ''}`;
-  if (memo.has(key)) return memo.get(key)!;
-  const found = findInheritedClassMethod(classes, name, context, kind);
-  memo.set(key, found);
-  return found;
+  return readDependencyMemo(context, memo, key, () => findInheritedClassMethod(classes, name, context, kind));
 }
 
 const FILE_METHODS = new WeakMap<ResolutionContext, Map<string, Map<string, Node[]>>>();
@@ -26114,19 +26121,15 @@ function pascalPointee(typeName: string, context: ResolutionContext): string | n
   let memo = PASCAL_POINTEES.get(context);
   if (!memo) PASCAL_POINTEES.set(context, (memo = new Map()));
   const lower = typeName.toLowerCase();
-  if (memo.has(lower)) return memo.get(lower)!;
-  let pointee: string | null = null;
-  for (const n of context.getNodesByLowerName(lower)) {
-    if (n.language !== 'pascal' || n.kind !== 'type_alias') continue;
-    const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
-    const m = /=\s*(?:\^|class\s+of\b)\s*([A-Za-z_]\w*)/i.exec((lines[n.startLine - 1] ?? '').replace(/\/\/.*$|\{[^}]*\}/g, ' '));
-    if (m) {
-      pointee = m[1]!;
-      break;
+  return readDependencyMemo(context, memo, lower, () => {
+    for (const n of context.getNodesByLowerName(lower)) {
+      if (n.language !== 'pascal' || n.kind !== 'type_alias') continue;
+      const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
+      const m = /=\s*(?:\^|class\s+of\b)\s*([A-Za-z_]\w*)/i.exec((lines[n.startLine - 1] ?? '').replace(/\/\/.*$|\{[^}]*\}/g, ' '));
+      if (m) return m[1]!;
     }
-  }
-  memo.set(lower, pointee);
-  return pointee;
+    return null;
+  });
 }
 
 /**
@@ -26400,34 +26403,45 @@ export function inferLocalReceiverType(
       ? `|outside:${kotlinLineScopes(ref.filePath, context).classAt[ref.line]?.startLine ?? 0}`
       : '';
     const key = `${ref.filePath}|${startIdx}|${ref.language}|${scanReceiver}${outside}`;
+    // A state's answer comes from the lines its scans ran matchLine on, and
+    // matchLine reads other files (pythonPatternTypeHolds, pascalPointee): the
+    // reads of every scan that built a state are kept under its key, and each
+    // answer the state gives without a scan replays them (ruling 190).
+    const scanned = <T>(stateKey: string, read: () => T): T =>
+      context.captureDependencyMemo ? context.captureDependencyMemo(states, stateKey, read) : read();
     // query(hi) over [lo..hi] under one memo key (see above).
     const scan = (stateKey: string, lo: number, hi: number): string | null => {
       const state = states.get(stateKey);
       if (!state) {
-        for (let i = hi; i >= lo; i--) {
-          const type = matchLine(i);
-          if (type) {
-            states.set(stateKey, { hi, ansIdx: i, ansType: type, ansRaw: lastRaw });
-            if (decl) {
-              decl.raw = lastRaw;
-              decl.line = i + 1;
+        return scanned(stateKey, () => {
+          for (let i = hi; i >= lo; i--) {
+            const type = matchLine(i);
+            if (type) {
+              states.set(stateKey, { hi, ansIdx: i, ansType: type, ansRaw: lastRaw });
+              if (decl) {
+                decl.raw = lastRaw;
+                decl.line = i + 1;
+              }
+              return type;
             }
-            return type;
           }
-        }
-        states.set(stateKey, { hi, ansIdx: -1, ansType: null });
-        return null;
+          states.set(stateKey, { hi, ansIdx: -1, ansType: null });
+          return null;
+        });
       }
-      if (hi >= state.hi) {
-        for (let i = hi; i > state.hi; i--) {
-          const type = matchLine(i);
-          if (type) {
-            state.ansIdx = i;
-            state.ansType = type;
-            state.ansRaw = lastRaw;
-            break;
+      if (hi > state.hi) {
+        scanned(stateKey, () => {
+          context.replayDependencyMemo?.(states, stateKey);
+          for (let i = hi; i > state.hi; i--) {
+            const type = matchLine(i);
+            if (type) {
+              state.ansIdx = i;
+              state.ansType = type;
+              state.ansRaw = lastRaw;
+              break;
+            }
           }
-        }
+        });
         state.hi = hi;
         if (state.ansIdx < lo) return null;
         if (decl) {
@@ -26436,13 +26450,15 @@ export function inferLocalReceiverType(
         }
         return state.ansType;
       }
-      // A line above the last one asked about. Nothing between the answer and
-      // that last line matched, so when the answer is at or above this line
-      // it is this line's answer too, and no answer is none. Scanned again
+      // The last line asked about, or one above it. Nothing between the answer
+      // and that last line matched, so when the answer is at or above this
+      // line it is this line's answer too, and no answer is none. (The last
+      // line asked about again scans nothing new: a hit, which replays.) Scanned again
       // from this line down, a file of some thousand route handlers, each
       // calling a method on a parameter nothing declares, went through every
       // line above each of them: 58 seconds for 1.2 MB.
       if (state.ansIdx <= hi) {
+        context.replayDependencyMemo?.(states, stateKey);
         if (state.ansIdx < lo) return null;
         if (decl) {
           decl.raw = state.ansRaw;
@@ -27906,13 +27922,18 @@ function jsReceiverReadElsewhere(name: string, ref: UnresolvedRef, context: Reso
   const site = jsBindingAt(name, file, callAt);
   if (!site) return null;
   // Read once per binding: every call on it reads the same declaration.
+  // Each later call replays the reads behind it, which name the site by where it is.
   const reads = (jsScopeReads(context, file).elsewhere ??= new WeakMap());
+  const key = `${site.from}\0${site.at}\0${name}`;
   let known = reads.get(site);
   if (known === undefined) {
-    known = site.kind === 'declaration'
+    const read = () => site.kind === 'declaration'
       ? (candidates.calls.has(name) ? jsCallResultReading(name, site, file, ref, context) : null)
       : (param ? jsCallbackParameterReading(name, site, file, ref, context) ?? jsDeclaredFunctionParameterReading(name, site, file, ref, context) : null);
+    known = context.captureDependencyMemo ? context.captureDependencyMemo(reads, key, read) : read();
     reads.set(site, known);
+  } else {
+    context.replayDependencyMemo?.(reads, key);
   }
   // An assignment between the binding and the call gives the receiver what it assigns, which this doesn't read.
   return known && !jsAssignedBetween(name, site, file, known.from, callAt) ? known.read : null;
@@ -27990,10 +28011,16 @@ function jsCallbackParameterReading(
   const callees = (jsScopeReads(context, file).callees ??= new Map());
   let called = callees.get(list);
   if (called === undefined) {
-    const call = jsCallbackCall(code, fnStart);
-    const callee = call ? jsCalledFunction(call.callee, call.open, file, ref, context) : null;
-    called = callee && call ? { callee, index: call.index } : null;
+    const start = fnStart;
+    const read = () => {
+      const call = jsCallbackCall(code, start);
+      const callee = call ? jsCalledFunction(call.callee, call.open, file, ref, context) : null;
+      return callee && call ? { callee, index: call.index } : null;
+    };
+    called = context.captureDependencyMemo ? context.captureDependencyMemo(callees, String(list), read) : read();
     callees.set(list, called);
+  } else {
+    context.replayDependencyMemo?.(callees, String(list));
   }
   if (!called) return null;
   const { callee, index } = called;
@@ -28282,21 +28309,35 @@ function tsReturnedType(fn: Node, context: ResolutionContext, walk: { depth: num
   let memo = TS_RETURNED_TYPES.get(context);
   if (!memo) TS_RETURNED_TYPES.set(context, (memo = new Map()));
   const key = `${fn.filePath}\0${fn.startLine}\0${fn.name}`;
-  const known = memo.get(key);
-  if (known !== undefined) return known;
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as TsTypeRead | null;
+  }
+  // A function that returns what it is reading returns nothing this reads;
+  // the reads behind that are the running fill's own, so none is replayed.
+  let fills = DEPENDENCY_MEMO_FILLS.get(context);
+  if (!fills) DEPENDENCY_MEMO_FILLS.set(context, (fills = new Set()));
+  const fill = `TS_RETURNED_TYPES\u0000${key}`;
+  if (fills.has(fill)) return null;
   if (walk.depth >= TS_VALUE_DEPTH) {
     walk.capped = true;
     return null;
   }
-  // A function that returns what it is reading returns nothing this reads.
-  memo.set(key, null);
+  fills.add(fill);
   const capped = walk.capped;
   walk.capped = false;
   walk.depth++;
-  const read = tsReturnedTypeOf(fn, context, walk);
-  walk.depth--;
-  if (walk.capped) memo.delete(key);
-  else {
+  let read: TsTypeRead | null;
+  try {
+    read = context.captureDependencyMemo
+      ? context.captureDependencyMemo(memo, key, () => tsReturnedTypeOf(fn, context, walk))
+      : tsReturnedTypeOf(fn, context, walk);
+  } finally {
+    walk.depth--;
+    fills.delete(fill);
+  }
+  // A capped answer is not kept, and no key holds the reads its capture stored.
+  if (!walk.capped) {
     if (memo.size >= PATTERN_MEMO_CAP) memo.delete(memo.keys().next().value!);
     memo.set(key, read);
   }
@@ -28802,26 +28843,24 @@ function readJsGuardPairs(source: string): Array<readonly [tested: string, guard
 function jsGuardedNames(filePath: string, context: ResolutionContext): Map<string, Set<string>> {
   let files = JS_GUARDED_NAMES.get(context);
   if (!files) JS_GUARDED_NAMES.set(context, (files = new Map()));
-  let names = files.get(filePath);
-  if (names) return names;
-  names = new Map();
+  if (!files.has(filePath) && files.size >= 64) files.delete(files.keys().next().value!);
+  return readDependencyMemo(context, files, filePath, () => jsGuardedNamesRead(filePath, context));
+}
+
+function jsGuardedNamesRead(filePath: string, context: ResolutionContext): Map<string, Set<string>> {
+  const names = new Map<string, Set<string>>();
   let guards = TS_TYPE_GUARD_NAMES.get(context);
   if (!guards) TS_TYPE_GUARD_NAMES.set(context, (guards = new Map()));
   const reader = jsReaderText(filePath, context);
   const pairs = reader.guards ??= readJsGuardPairs(reader.text);
   for (const [tested, guard] of pairs) {
-    let isGuard = guards.get(guard);
-    if (isGuard === undefined) {
-      isGuard = context.getNodesByName(guard).some((n) => (n.kind === 'method' || n.kind === 'function') && TS_PREDICATE_SIGNATURE.test(n.signature ?? ''));
-      guards.set(guard, isGuard);
-    }
+    const isGuard = readDependencyMemo(context, guards, guard, () =>
+      context.getNodesByName(guard).some((n) => (n.kind === 'method' || n.kind === 'function') && TS_PREDICATE_SIGNATURE.test(n.signature ?? '')));
     if (!isGuard) continue;
     let set = names.get(tested);
     if (!set) names.set(tested, (set = new Set()));
     set.add(guard);
   }
-  if (files.size >= 64) files.delete(files.keys().next().value!);
-  files.set(filePath, names);
   return names;
 }
 
@@ -28999,12 +29038,8 @@ function jsNarrowedReading(
   const reads = (jsScopeReads(context, file).narrowed ??= new WeakMap());
   let resolved = reads.get(guard);
   if (!resolved) reads.set(guard, (resolved = new Map()));
-  let narrowedTo = resolved.get(key);
-  if (narrowedTo === undefined) {
-    narrowedTo = jsGuardNarrows(guard, t0, t0Raw, at, site, file, ref, context);
-    resolved.set(key, narrowedTo);
-  }
-  return narrowedTo;
+  const narrowing = guard;
+  return readDependencyMemo(context, resolved, key, () => jsGuardNarrows(narrowing, t0, t0Raw, at, site, file, ref, context));
 }
 
 /** The narrowing jsNarrowedReading reads for one guard of a binding whose declared type is `t0` (null: unknown). */
@@ -30828,17 +30863,14 @@ function isReactLifecycleMethod(n: Node, context: ResolutionContext): boolean {
   if (n.kind !== 'method' || !REACT_LIFECYCLE_METHODS.has(n.name)) return false;
   let memo = REACT_LIFECYCLE_MEMO.get(context);
   if (!memo) REACT_LIFECYCLE_MEMO.set(context, (memo = new Map()));
-  let hit = memo.get(n.id);
-  if (hit === undefined) {
+  return readDependencyMemo(context, memo, n.id, () => {
     const ownerName = n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split('::').pop();
     const owner = ownerName ? context.getNodesInFile(n.filePath).find((c) =>
       c.kind === 'class' && c.name === ownerName && c.startLine <= n.startLine && c.endLine >= n.endLine) : undefined;
     const lines = owner ? context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [] : [];
     const head = owner ? lines.slice(owner.startLine - 1, Math.min(owner.startLine + 3, n.startLine)).join(' ').split('{')[0]! : '';
-    hit = /\bextends\s+(?:React\s*\.\s*)?(?:Pure)?Component\b/.test(head);
-    memo.set(n.id, hit);
-  }
-  return hit;
+    return /\bextends\s+(?:React\s*\.\s*)?(?:Pure)?Component\b/.test(head);
+  });
 }
 
 /** A method a Vue Options API component declares for itself (`index::handleLogin` in `index.vue`). */
@@ -31094,17 +31126,13 @@ function isCsharpExtensionMethod(method: Node, context: ResolutionContext): bool
   if (method.language !== 'csharp') return false;
   let memo = CSHARP_EXTENSION_METHODS.get(context);
   if (!memo) CSHARP_EXTENSION_METHODS.set(context, (memo = new Map()));
-  const hit = memo.get(method.id);
-  if (hit !== undefined) return hit;
-  const source = csharpDeclarationSource(method, context);
-  const list = new RegExp(String.raw`\b${escapeRegExp(method.name)}\s*(?:<[^()]*>\s*)?\(`).exec(source);
-  let extension = false;
-  if (list) {
+  return readDependencyMemo(context, memo, method.id, () => {
+    const source = csharpDeclarationSource(method, context);
+    const list = new RegExp(String.raw`\b${escapeRegExp(method.name)}\s*(?:<[^()]*>\s*)?\(`).exec(source);
+    if (!list) return false;
     CSHARP_THIS_PARAMETER.lastIndex = csharpPastAttributes(source, list.index + list[0].length);
-    extension = CSHARP_THIS_PARAMETER.test(source);
-  }
-  memo.set(method.id, extension);
-  return extension;
+    return CSHARP_THIS_PARAMETER.test(source);
+  });
 }
 
 /** A C# parameter as a call binds to it: its name, how an argument is passed (`out`, `ref`, `in`, `ref readonly`, '' by value), a default, `params`. */
@@ -31116,8 +31144,10 @@ const CSHARP_PARAMETERS = new WeakMap<ResolutionContext, Map<string, CsharpParam
 function csharpParameters(method: Node, context: ResolutionContext): CsharpParameter[] | null {
   let memo = CSHARP_PARAMETERS.get(context);
   if (!memo) CSHARP_PARAMETERS.set(context, (memo = new Map()));
-  const hit = memo.get(method.id);
-  if (hit !== undefined) return hit;
+  return readDependencyMemo(context, memo, method.id, () => csharpParametersRead(method, context));
+}
+
+function csharpParametersRead(method: Node, context: ResolutionContext): CsharpParameter[] | null {
   const source = csharpDeclarationSource(method, context);
   const list = cppParenListIn(source, 0, method.name);
   const params = list === null ? null : list.trim() === '' ? [] : splitCppTopLevel(cppWithoutComments(list)).map((p): CsharpParameter => {
@@ -31126,7 +31156,6 @@ function csharpParameters(method: Node, context: ResolutionContext): CsharpParam
     const head = written.split('=')[0]!.trim();
     return { name: /([A-Za-z_]\w*)$/.exec(head)?.[1] ?? '', passing, optional: written.includes('='), variadic: /^params\s/.test(written) };
   });
-  memo.set(method.id, params);
   return params;
 }
 
@@ -31234,8 +31263,10 @@ const CSHARP_EXTENSION_THIS = new WeakMap<ResolutionContext, Map<string, { type:
 function csharpExtensionThisType(method: Node, context: ResolutionContext): { type: string; generic: boolean } | null {
   let memo = CSHARP_EXTENSION_THIS.get(context);
   if (!memo) CSHARP_EXTENSION_THIS.set(context, (memo = new Map()));
-  const hit = memo.get(method.id);
-  if (hit !== undefined) return hit;
+  return readDependencyMemo(context, memo, method.id, () => csharpExtensionThisTypeRead(method, context));
+}
+
+function csharpExtensionThisTypeRead(method: Node, context: ResolutionContext): { type: string; generic: boolean } | null {
   let found: { type: string; generic: boolean } | null = null;
   const source = csharpDeclarationSource(method, context);
   const head = new RegExp(String.raw`\b${escapeRegExp(method.name)}\s*(?:<([^()]*)>\s*)?\(`).exec(source);
@@ -31248,7 +31279,6 @@ function csharpExtensionThisType(method: Node, context: ResolutionContext): { ty
       found = { type, generic: !param[2] && typeParams.includes(type) };
     }
   }
-  memo.set(method.id, found);
   return found;
 }
 
@@ -31337,16 +31367,14 @@ function matchCsharpExtensionCall(receiverType: string, methodName: string, ref:
   return { original: ref, targetNodeId: pick.id, confidence: 0.85, resolvedBy: 'instance-method' };
 }
 
-const CSHARP_FILE_BASENAMES = new WeakMap<ResolutionContext, Set<string>>();
+const CSHARP_FILE_BASENAMES = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
 /** The names of the project's `.cs` files, `ILogger.cs`. */
 function csharpFileBasenames(context: ResolutionContext): Set<string> {
-  let names = CSHARP_FILE_BASENAMES.get(context);
-  if (!names) {
-    names = new Set(context.getAllFiles().filter((f) => f.endsWith('.cs')).map((f) => path.posix.basename(f)));
-    CSHARP_FILE_BASENAMES.set(context, names);
-  }
-  return names;
+  let memo = CSHARP_FILE_BASENAMES.get(context);
+  if (!memo) CSHARP_FILE_BASENAMES.set(context, (memo = new Map()));
+  return readDependencyMemo(context, memo, '', () =>
+    new Set(context.getAllFiles().filter((f) => f.endsWith('.cs')).map((f) => path.posix.basename(f))));
 }
 
 /**
@@ -31909,8 +31937,10 @@ const GO_PACKAGE_CLAUSES = new WeakMap<ResolutionContext, Map<string, string | n
 function goPackageClause(filePath: string, context: ResolutionContext): string | null {
   let memo = GO_PACKAGE_CLAUSES.get(context);
   if (!memo) GO_PACKAGE_CLAUSES.set(context, (memo = new Map()));
-  const hit = memo.get(filePath);
-  if (hit !== undefined) return hit;
+  return readDependencyMemo(context, memo, filePath, () => goPackageClauseRead(filePath, context));
+}
+
+function goPackageClauseRead(filePath: string, context: ResolutionContext): string | null {
   const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
   let name: string | null = null;
   let comment = false;
@@ -31929,7 +31959,6 @@ function goPackageClause(filePath: string, context: ResolutionContext): string |
       break;
     }
   }
-  memo.set(filePath, name);
   return name;
 }
 
@@ -32055,7 +32084,10 @@ const GO_BUILD_CONSTRAINTS = new WeakMap<ResolutionContext, Map<string, GoBuildC
 function goFileConstraint(filePath: string, context: ResolutionContext): GoBuildConstraint | null {
   let memo = GO_BUILD_CONSTRAINTS.get(context);
   if (!memo) GO_BUILD_CONSTRAINTS.set(context, (memo = new Map()));
-  if (memo.has(filePath)) return memo.get(filePath)!;
+  return readDependencyMemo(context, memo, filePath, () => goFileConstraintRead(filePath, context));
+}
+
+function goFileConstraintRead(filePath: string, context: ResolutionContext): GoBuildConstraint | null {
   const parts: GoBuildConstraint[] = [];
   // go/build ignores what comes before the name's first `_`, so `linux.go` names no system.
   const base = path.posix.basename(filePath.replace(/\\/g, '/')).replace(/\..*$/, '');
@@ -32087,9 +32119,7 @@ function goFileConstraint(filePath: string, context: ResolutionContext): GoBuild
     if (c) parts.push(c);
     else readable = false;
   }
-  const constraint: GoBuildConstraint | null = !readable || parts.length === 0 ? null : (t) => parts.every((c) => c(t));
-  memo.set(filePath, constraint);
-  return constraint;
+  return !readable || parts.length === 0 ? null : (t) => parts.every((c) => c(t));
 }
 
 const GO_BUILD_TWINS = new WeakMap<ResolutionContext, Map<string, Node[]>>();
@@ -32113,15 +32143,13 @@ export function preferGoBuildTwin(result: ResolvedRef | null, ref: UnresolvedRef
   if (!target || target.language !== 'go' || !goFileConstraint(target.filePath, context)) return result;
   let memo = GO_BUILD_TWINS.get(context);
   if (!memo) GO_BUILD_TWINS.set(context, (memo = new Map()));
-  let twins = memo.get(target.id);
-  if (!twins) {
+  const twins = readDependencyMemo(context, memo, target.id, () => {
     const dir = goPackageDir(target.filePath);
     const clause = goPackageClause(target.filePath, context);
-    twins = context.getNodesByName(target.name).filter((n) =>
+    return context.getNodesByName(target.name).filter((n) =>
       n.language === 'go' && n.kind === target.kind && n.qualifiedName === target.qualifiedName &&
       goPackageDir(n.filePath) === dir && goPackageClause(n.filePath, context) === clause);
-    memo.set(target.id, twins);
-  }
+  });
   if (twins.length < 2) return result;
   const own = goFileConstraint(ref.filePath, context);
   for (const t of GO_BUILD_TARGETS) {
@@ -32293,9 +32321,11 @@ const GO_DOT_IMPORTS = new WeakMap<ResolutionContext, Map<string, GoDotImports>>
 function goDotImports(filePath: string, context: ResolutionContext): GoDotImports {
   let memo = GO_DOT_IMPORTS.get(context);
   if (!memo) GO_DOT_IMPORTS.set(context, (memo = new Map()));
-  let found = memo.get(filePath);
-  if (found) return found;
-  found = { dirs: [], outside: false };
+  return readDependencyMemo(context, memo, filePath, () => goDotImportsRead(filePath, context));
+}
+
+function goDotImportsRead(filePath: string, context: ResolutionContext): GoDotImports {
+  const found: GoDotImports = { dirs: [], outside: false };
   for (const line of context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? []) {
     // The imports come before any other declaration.
     if (/^(?:func|type|var|const)\b/.test(line)) break;
@@ -32306,7 +32336,6 @@ function goDotImports(filePath: string, context: ResolutionContext): GoDotImport
     // A relative or `/internal/` path is the project's own, mapped or not.
     else if (!dot[1]!.startsWith('.') && !dot[1]!.includes('/internal/')) found.outside = true;
   }
-  memo.set(filePath, found);
   return found;
 }
 
@@ -32619,7 +32648,7 @@ export function goUnreadFileDeclares(typeName: string, methodName: string, dir: 
   return false;
 }
 
-const GO_PACKAGE_FILES = new WeakMap<ResolutionContext, Map<string, string[]>>();
+const GO_PACKAGE_FILES = new WeakMap<ResolutionContext, Map<string, Map<string, string[]>>>();
 const GO_UNREAD_FILES = new WeakMap<ResolutionContext, Map<string, string[]>>();
 const GO_UNREAD_METHODS = new WeakMap<ResolutionContext, Map<string, Set<string> | null>>();
 const GO_UNREAD_WITNESSES = new WeakMap<ResolutionContext, Map<string, { digest: string; methods: Set<string> } | null>>();
@@ -32633,25 +32662,24 @@ const GO_UNREAD_WITNESSES = new WeakMap<ResolutionContext, Map<string, { digest:
 function goUnreadPackageFiles(dir: string, context: ResolutionContext): string[] {
   let memo = GO_UNREAD_FILES.get(context);
   if (!memo) GO_UNREAD_FILES.set(context, (memo = new Map()));
-  const hit = memo.get(dir);
-  if (hit) return hit;
-  let files = GO_PACKAGE_FILES.get(context);
-  if (!files) {
-    files = new Map();
-    for (const f of context.getAllFiles()) {
-      if (!f.endsWith('.go') || f.endsWith('_test.go')) continue;
-      const d = goPackageDir(f);
-      const list = files.get(d);
-      if (list) list.push(f);
-      else files.set(d, [f]);
-    }
-    GO_PACKAGE_FILES.set(context, files);
-  }
-  // A file the index read has a node of its own, named after it.
-  const unread = (files.get(dir) ?? []).filter((f) =>
-    (context.getNodesInFileNamed?.(f, path.posix.basename(f)) ?? context.getNodesInFile(f)).length === 0);
-  memo.set(dir, unread);
-  return unread;
+  return readDependencyMemo(context, memo, dir, () => {
+    let packages = GO_PACKAGE_FILES.get(context);
+    if (!packages) GO_PACKAGE_FILES.set(context, (packages = new Map()));
+    const files = readDependencyMemo(context, packages, '', () => {
+      const byDir = new Map<string, string[]>();
+      for (const f of context.getAllFiles()) {
+        if (!f.endsWith('.go') || f.endsWith('_test.go')) continue;
+        const d = goPackageDir(f);
+        const list = byDir.get(d);
+        if (list) list.push(f);
+        else byDir.set(d, [f]);
+      }
+      return byDir;
+    });
+    // A file the index read has a node of its own, named after it.
+    return (files.get(dir) ?? []).filter((f) =>
+      (context.getNodesInFileNamed?.(f, path.posix.basename(f)) ?? context.getNodesInFile(f)).length === 0);
+  });
 }
 
 /** How large an unread Go file may be for its method declarations to be read from its text. */
@@ -33911,14 +33939,11 @@ function pythonAttrStatements(
   context: ResolutionContext,
 ): { mentioned: boolean; evidence: PythonEvidence[] } {
   const memo = pyMemo(PY_STATEMENTS_MEMO, context);
-  const key = `${owner.id}\0${attr}`;
-  let hit = memo.get(key);
-  if (!hit) {
-    hit = pythonAttrStatementsUncached(owner, attr, context);
+  return readDependencyMemo(context, memo, `${owner.id}\0${attr}`, () => {
+    const statements = pythonAttrStatementsUncached(owner, attr, context);
     if (memo.size >= PY_MEMO_CAP) memo.clear();
-    memo.set(key, hit);
-  }
-  return hit;
+    return statements;
+  });
 }
 
 function pythonAttrStatementsUncached(
@@ -34089,13 +34114,11 @@ function pythonClassNamed(
  */
 function pythonClassBases(cls: Node, context: ResolutionContext): Array<Node | null> {
   const memo = pyMemo(PY_BASES_MEMO, context);
-  let hit = memo.get(cls.id);
-  if (!hit) {
-    hit = pythonClassBasesUncached(cls, context);
+  return readDependencyMemo(context, memo, cls.id, () => {
+    const bases = pythonClassBasesUncached(cls, context);
     if (memo.size >= PY_MEMO_CAP) memo.clear();
-    memo.set(cls.id, hit);
-  }
-  return hit;
+    return bases;
+  });
 }
 
 function pythonClassBasesUncached(cls: Node, context: ResolutionContext): Array<Node | null> {
@@ -34255,13 +34278,12 @@ function pythonFactoryType(
   if (depth > 0) return pythonFactoryTypeUncached(callee, awaited, fromFile, context, read, depth);
   const memo = pyMemo(PY_FACTORY_MEMO, context);
   const key = `${fromFile}\0${callee}\0${awaited ? 1 : 0}`;
-  let hit = memo.get(key);
-  if (!hit) {
+  const hit = readDependencyMemo(context, memo, key, () => {
     const own = new Set<string>();
-    hit = { answer: pythonFactoryTypeUncached(callee, awaited, fromFile, context, own, 0), read: [...own] };
+    const fill = { answer: pythonFactoryTypeUncached(callee, awaited, fromFile, context, own, 0), read: [...own] };
     if (memo.size >= PY_MEMO_CAP) memo.clear();
-    memo.set(key, hit);
-  }
+    return fill;
+  });
   for (const f of hit.read) read.add(f);
   return hit.answer;
 }
@@ -34359,14 +34381,12 @@ function pythonAttrClass(
   read: Set<string>,
 ): PythonTypeAnswer | 'absent' {
   const memo = pyMemo(PY_ATTR_MEMO, context);
-  const key = `${owner.id}\0${attr}`;
-  let hit = memo.get(key);
-  if (!hit) {
+  const hit = readDependencyMemo(context, memo, `${owner.id}\0${attr}`, () => {
     const own = new Set<string>();
-    hit = { answer: pythonAttrClassWalk(owner, attr, context, own, new Set()), read: [...own] };
+    const fill = { answer: pythonAttrClassWalk(owner, attr, context, own, new Set()), read: [...own] };
     if (memo.size >= PY_MEMO_CAP) memo.clear();
-    memo.set(key, hit);
-  }
+    return fill;
+  });
   for (const f of hit.read) read.add(f);
   return hit.answer;
 }
@@ -34515,9 +34535,7 @@ function pythonAttrCallOn(
   read: Set<string>,
 ): ResolvedRef | null | undefined {
   const memo = pyMemo(PY_ATTR_CALL_MEMO, context);
-  const key = `${owner.id}\0${attr}\0${methodName}`;
-  let hit = memo.get(key);
-  if (!hit) {
+  const hit = readDependencyMemo(context, memo, `${owner.id}\0${attr}\0${methodName}`, () => {
     const own = new Set<string>();
     const cls = pythonAttrClass(owner, attr, context, own);
     let answer: ResolvedRef | null | undefined;
@@ -34530,10 +34548,10 @@ function pythonAttrCallOn(
       answer = pythonMethodOnClass(cls, methodName, ref, context, own) ?? pythonSubclassMethod(cls, methodName, ref, context) ??
         (pythonHierarchyKnown(cls, context) ? null : undefined);
     }
-    hit = { answer, read: [...own] };
+    const fill = { answer, read: [...own] };
     if (memo.size >= PY_MEMO_CAP) memo.clear();
-    memo.set(key, hit);
-  }
+    return fill;
+  });
   for (const f of hit.read) read.add(f);
   return hit.answer ? { ...hit.answer, original: ref } : hit.answer;
 }
@@ -34727,13 +34745,12 @@ function pythonLocalClass(
 ): PythonTypeAnswer {
   const memo = pyMemo(PY_LOCAL_CLASS_MEMO, context);
   const key = `${scope.id}\0${name}`;
-  let hit = memo.get(key);
-  if (!hit) {
+  const hit = readDependencyMemo(context, memo, key, () => {
     const own = new Set<string>();
-    hit = { answer: pythonLocalClassUncached(scope, name, ref, context, own), read: [...own] };
+    const fill = { answer: pythonLocalClassUncached(scope, name, ref, context, own), read: [...own] };
     if (memo.size >= PY_MEMO_CAP) memo.clear();
-    memo.set(key, hit);
-  }
+    return fill;
+  });
   for (const f of hit.read) read.add(f);
   return hit.answer;
 }
@@ -36235,8 +36252,10 @@ function tsClassDecl(cls: Node, context: ResolutionContext): TsClassDecl | null 
     cache = new Map();
     TS_CLASS_LINES.set(context, cache);
   }
-  const hit = cache.get(cls.id);
-  if (hit !== undefined) return hit;
+  return readDependencyMemo(context, cache, cls.id, () => tsClassDeclRead(cls, cache, context));
+}
+
+function tsClassDeclRead(cls: Node, cache: Map<string, TsClassDecl | null>, context: ResolutionContext): TsClassDecl | null {
   const source = context.readFile(cls.filePath);
   // Witnessed views share the declaration read from the same text and span.
   const shared = witnessedJsSource(cls.filePath, context, source);
@@ -36256,7 +36275,6 @@ function tsClassDecl(cls: Node, context: ResolutionContext): TsClassDecl | null 
     if (shared) (shared.classDecls ??= new Map()).set(span, decl);
   }
   if (cache.size >= TS_CLASS_LINES_KEEP) cache.delete(cache.keys().next().value!);
-  cache.set(cls.id, decl);
   return decl;
 }
 
@@ -36457,11 +36475,12 @@ function tsFieldDeclaration(
     memo = new Map();
     TS_FIELD_DECL_MEMO.set(context, memo);
   }
-  const key = cls.id + '\0' + field;
-  const hit = memo.get(key);
-  if (hit !== undefined) return hit;
   // Unread while it is being read: a wrapper's holder field can lead back here.
-  memo.set(key, null);
+  const key = cls.id + '\0' + field;
+  return readGuardedDependencyMemo(context, memo, 'ts-field-declaration', key, null, () => tsFieldDeclarationRead(cls, field, context));
+}
+
+function tsFieldDeclarationRead(cls: Node, field: string, context: ResolutionContext): TsFieldDecl | null {
   let found: TsFieldDecl | null = null;
   const decl = tsClassDecl(cls, context);
   if (decl && TS_FIELD_TOKEN.test(field)) {
@@ -36493,7 +36512,6 @@ function tsFieldDeclaration(
       }
     }
   }
-  memo.set(key, found);
   return found;
 }
 
@@ -36521,7 +36539,7 @@ function tsFieldRead(onLine: TsFieldOnLine | null, cls: Node, lines: readonly st
 }
 
 /** Per-context memo: does the project declare a `createInstance` that returns an instance of its constructor argument? */
-const TS_CREATE_INSTANCE_DECLARED = new WeakMap<ResolutionContext, boolean>();
+const TS_CREATE_INSTANCE_DECLARED = new WeakMap<ResolutionContext, Map<string, boolean>>();
 
 /**
  * Does `injector`, as class `cls`'s file calls it, hand back an instance of
@@ -36535,16 +36553,13 @@ function tsInjectsInstance(cls: Node, injector: TsInjector, context: ResolutionC
   if (injector === 'inject') {
     return context.getImportMappings?.(cls.filePath, cls.language)?.some((i) => i.localName === 'inject' && i.source === '@angular/core') === true;
   }
-  let declared = TS_CREATE_INSTANCE_DECLARED.get(context);
-  if (declared === undefined) {
-    declared = context.getNodesByName('createInstance').some((n) => {
-      if ((n.kind !== 'method' && n.kind !== 'function') || !ESM_FAMILY.has(n.language)) return false;
-      const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
-      return /\bInstanceType\s*</.test(lines.slice(n.startLine - 1, n.startLine + 2).join(' '));
-    });
-    TS_CREATE_INSTANCE_DECLARED.set(context, declared);
-  }
-  return declared;
+  let memo = TS_CREATE_INSTANCE_DECLARED.get(context);
+  if (!memo) TS_CREATE_INSTANCE_DECLARED.set(context, (memo = new Map()));
+  return readDependencyMemo(context, memo, '', () => context.getNodesByName('createInstance').some((n) => {
+    if ((n.kind !== 'method' && n.kind !== 'function') || !ESM_FAMILY.has(n.language)) return false;
+    const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
+    return /\bInstanceType\s*</.test(lines.slice(n.startLine - 1, n.startLine + 2).join(' '));
+  }));
 }
 
 /**
@@ -36597,8 +36612,10 @@ function tsWrapperReturnsArgument(cls: Node, via: TsFieldWrapper, context: Resol
     TS_PASS_THROUGH_WRAPPERS.set(context, memo);
   }
   const key = `${cls.id}\0${via.holder ?? ''}\0${via.method}`;
-  const hit = memo.get(key);
-  if (hit !== undefined) return hit;
+  return readDependencyMemo(context, memo, key, () => tsWrapperReturnsArgumentRead(cls, via, context));
+}
+
+function tsWrapperReturnsArgumentRead(cls: Node, via: TsFieldWrapper, context: ResolutionContext): boolean {
   const at: UnresolvedRef = {
     fromNodeId: cls.id, referenceName: via.method, referenceKind: 'calls',
     line: cls.startLine, column: cls.startColumn, filePath: cls.filePath, language: cls.language,
@@ -36612,7 +36629,6 @@ function tsWrapperReturnsArgument(cls: Node, via: TsFieldWrapper, context: Resol
     const methods = owner ? tsClassMethods(owner, via.method, at, context, 0) : [];
     return methods.length > 0 && methods.every((m) => tsReturnsItsArgument(m, context));
   });
-  memo.set(key, returns);
   return returns;
 }
 
@@ -36700,8 +36716,16 @@ function tsNamedType(
   const mapping = context.getImportMappings?.(from.filePath, from.language)?.find((i) => i.localName === written.split('.')[0]);
   // A name the file declares is looked up past `from` itself.
   const key = from.filePath + '\0' + written + (mapping ? '' : '\0' + from.id);
-  const hit = memo.get(key);
-  if (hit !== undefined) return hit;
+  return readDependencyMemo(context, memo, key, () => tsNamedTypeRead(written, from, at, mapping, context));
+}
+
+function tsNamedTypeRead(
+  written: string,
+  from: Pick<Node, 'filePath' | 'language' | 'id'>,
+  at: UnresolvedRef,
+  mapping: ImportMapping | undefined,
+  context: ResolutionContext,
+): Node | 'outside' | null {
   const last = written.split('.').pop()!;
   const ref: UnresolvedRef = { ...at, filePath: from.filePath, language: from.language };
   let found: Node | 'outside' | null = null;
@@ -36722,7 +36746,6 @@ function tsNamedType(
   } else if (!written.includes('.')) {
     found = nodesNamed(context, from.filePath, written).find((n) => n.id !== from.id && n.name === written && TS_MEMBER_OWNER_KINDS.has(n.kind)) ?? null;
   }
-  memo.set(key, found);
   return found;
 }
 
@@ -36808,14 +36831,12 @@ function jsFileNamesType(file: string, type: Node, context: ResolutionContext): 
   let memo = JS_FILE_NAMES_TYPE.get(context);
   if (!memo) JS_FILE_NAMES_TYPE.set(context, (memo = new Map()));
   const key = `${file}\0${type.name}`;
-  let hit = memo.get(key);
-  if (hit === undefined) {
+  return readDependencyMemo(context, memo, key, () => {
     const code = jsScopeFile(file, context)?.code ?? '';
-    hit = new RegExp(`(?<![\\w$.])${escapeRegExp(type.name)}(?![\\w$])`).test(code);
+    const names = new RegExp(`(?<![\\w$.])${escapeRegExp(type.name)}(?![\\w$])`).test(code);
     if (memo.size >= PATTERN_MEMO_CAP) memo.delete(memo.keys().next().value!);
-    memo.set(key, hit);
-  }
-  return hit;
+    return names;
+  });
 }
 
 /** Whether the class or interface declaring `method` is `type` or extends or implements it, read up the heads as tsMethodUpChain does. */
@@ -36878,32 +36899,37 @@ const TS_ALIASED_TYPES = new WeakMap<ResolutionContext, Map<string, Node | null>
 function tsAliasedType(name: string, file: string, at: UnresolvedRef, context: ResolutionContext): Node | null {
   let memo = TS_ALIASED_TYPES.get(context);
   if (!memo) TS_ALIASED_TYPES.set(context, (memo = new Map()));
+  const first = file + '\0' + name;
   const walked = new Set<string>();
-  let found: Node | null = null;
-  for (;;) {
-    const key = file + '\0' + name;
-    const hit = memo.get(key);
-    if (hit !== undefined) {
-      found = hit;
-      break;
+  const found = readDependencyMemo(context, memo, first, (): Node | null => {
+    for (;;) {
+      const key = file + '\0' + name;
+      if (memo.has(key)) {
+        context.replayDependencyMemo?.(memo, key);
+        return memo.get(key)!;
+      }
+      if (walked.has(key)) return null;
+      walked.add(key);
+      const alias = (context.getNodesInFileNamed?.(file, name) ?? nodesNamed(context, file, name).filter((n) => n.name === name))
+        .find((n) => n.kind === 'type_alias');
+      const written = alias ? tsAliasValueName(alias, context) : null;
+      // `type Box<T> = T | null` holds whatever its argument is.
+      if (!alias || !written || tsClassTypeParameter(alias, written, context)) return null;
+      const named = tsNamedType(written, alias, at, context);
+      if (named) return named !== 'outside' ? named : null;
+      const there = { ...at, filePath: alias.filePath, language: alias.language };
+      name = written.split('.').pop()!;
+      file = tsImportedTypeFile(written, there, context) ?? alias.filePath;
     }
-    if (walked.has(key)) break;
-    walked.add(key);
-    const alias = (context.getNodesInFileNamed?.(file, name) ?? nodesNamed(context, file, name).filter((n) => n.name === name))
-      .find((n) => n.kind === 'type_alias');
-    const written = alias ? tsAliasValueName(alias, context) : null;
-    // `type Box<T> = T | null` holds whatever its argument is.
-    if (!alias || !written || tsClassTypeParameter(alias, written, context)) break;
-    const named = tsNamedType(written, alias, at, context);
-    if (named) {
-      if (named !== 'outside') found = named;
-      break;
-    }
-    const there = { ...at, filePath: alias.filePath, language: alias.language };
-    name = written.split('.').pop()!;
-    file = tsImportedTypeFile(written, there, context) ?? alias.filePath;
+  });
+  // Every other alias the walk passed gets the answer, and the reads behind it.
+  const replay = (): Node | null => {
+    context.replayDependencyMemo?.(memo, first);
+    return found;
+  };
+  for (const key of walked) {
+    if (key !== first) memo.set(key, context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, replay) : found);
   }
-  for (const key of walked) memo.set(key, found);
   return found;
 }
 
@@ -37146,19 +37172,14 @@ function tsNamedClass(name: string, from: Node, ref: UnresolvedRef, context: Res
     memo = new Map();
     TS_NAMED_CLASSES.set(context, memo);
   }
-  const key = from.filePath + '\0' + name;
-  const hit = memo.get(key);
-  if (hit !== undefined) return hit;
-  let found: Node | null = null;
-  if (context.getImportMappings?.(from.filePath, from.language)?.some((i) => i.localName === name)) {
-    const imported = context.resolveImport?.({ ...ref, filePath: from.filePath, language: from.language, referenceName: name, referenceKind: 'references' });
-    const node = imported ? context.getNodeById?.(imported.targetNodeId) : undefined;
-    if (node && (node.kind === 'class' || node.kind === 'component') && !isMergedAmbientDeclaration(node, context)) found = node;
-  } else {
-    found = nodesNamed(context, from.filePath, name).find((n) => n.kind === 'class' && n.name === name) ?? null;
-  }
-  memo.set(key, found);
-  return found;
+  return readDependencyMemo(context, memo, from.filePath + '\0' + name, () => {
+    if (context.getImportMappings?.(from.filePath, from.language)?.some((i) => i.localName === name)) {
+      const imported = context.resolveImport?.({ ...ref, filePath: from.filePath, language: from.language, referenceName: name, referenceKind: 'references' });
+      const node = imported ? context.getNodeById?.(imported.targetNodeId) : undefined;
+      return node && (node.kind === 'class' || node.kind === 'component') && !isMergedAmbientDeclaration(node, context) ? node : null;
+    }
+    return nodesNamed(context, from.filePath, name).find((n) => n.kind === 'class' && n.name === name) ?? null;
+  });
 }
 
 /** Per-context memo: `<package>\0<type name>` → tsOutsideTypeDeclaration's ambient file. */
@@ -37183,22 +37204,15 @@ function tsOutsideTypeDeclaration(written: string, typeName: string, at: Unresol
     memo = new Map();
     TS_AMBIENT_MODULE_FILES.set(context, memo);
   }
-  const key = binding.source + '\0' + typeName;
-  let file = memo.get(key);
-  if (file === undefined) {
-    file = null;
+  return readDependencyMemo(context, memo, binding.source + '\0' + typeName, () => {
     const pkg = binding.source.replace(/^node:/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const declares = new RegExp(`\\bdeclare\\s+module\\s+(['"])(?:node:)?${pkg}\\1`);
     for (const n of context.getNodesByName(typeName)) {
       if (!sameLanguageFamily(n.language, at.language)) continue;
-      if (declares.test(context.readFile(n.filePath) ?? '')) {
-        file = n.filePath;
-        break;
-      }
+      if (declares.test(context.readFile(n.filePath) ?? '')) return n.filePath;
     }
-    memo.set(key, file);
-  }
-  return file;
+    return null;
+  });
 }
 
 /** Does the call's file import a type named `type` from the project, or declare one? */
@@ -38076,13 +38090,8 @@ function isConstructorFunctionMethod(method: Node, context: ResolutionContext): 
   if (method.kind !== 'method' || cut <= 0) return false;
   let memo = JS_CONSTRUCTOR_METHODS.get(context);
   if (!memo) JS_CONSTRUCTOR_METHODS.set(context, (memo = new Map()));
-  let owned = memo.get(method.id);
-  if (owned === undefined) {
-    owned = context.getNodesByQualifiedName(method.qualifiedName.slice(0, cut))
-      .some((n) => n.kind === 'function' && n.filePath === method.filePath);
-    memo.set(method.id, owned);
-  }
-  return owned;
+  return readDependencyMemo(context, memo, method.id, () => context.getNodesByQualifiedName(method.qualifiedName.slice(0, cut))
+    .some((n) => n.kind === 'function' && n.filePath === method.filePath));
 }
 
 /** A name's letters and digits, lowercased, a trailing number dropped: `executor1` → `executor`. */
@@ -39197,8 +39206,10 @@ const SOLIDITY_TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 
 function soliditySupertypesOf(name: string, context: ResolutionContext): string[] {
   let memo = SOLIDITY_SUPERS.get(context);
   if (!memo) SOLIDITY_SUPERS.set(context, (memo = new Map()));
-  const hit = memo.get(name);
-  if (hit) return hit;
+  return readDependencyMemo(context, memo, name, () => soliditySupertypesRead(name, context));
+}
+
+function soliditySupertypesRead(name: string, context: ResolutionContext): string[] {
   const supers: string[] = [];
   for (const decl of context.getNodesByName(name)) {
     if (decl.language !== 'solidity' || !SOLIDITY_TYPE_KINDS.has(decl.kind)) continue;
@@ -39214,7 +39225,6 @@ function soliditySupertypesOf(name: string, context: ResolutionContext): string[
     const clause = /\bis\b([\s\S]*)$/.exec(head)?.[1] ?? '';
     for (const m of clause.matchAll(/([A-Za-z_]\w*)\s*(?=,|$)/g)) supers.push(m[1]!);
   }
-  memo.set(name, supers);
   return supers;
 }
 
@@ -39450,9 +39460,7 @@ export function cppOverloadParameters(n: Node, name: string, context: Resolution
   let memo = CPP_OVERLOAD_PARAMETERS.get(context);
   if (!memo) CPP_OVERLOAD_PARAMETERS.set(context, (memo = new Map()));
   const key = `${n.id}\u0000${name}`;
-  let list = memo.get(key);
-  if (list === undefined) memo.set(key, (list = cppParametersGivingDefaults(n, name, context)));
-  return list;
+  return readDependencyMemo(context, memo, key, () => cppParametersGivingDefaults(n, name, context));
 }
 
 function cppParametersGivingDefaults(n: Node, name: string, context: ResolutionContext): string | null {
