@@ -120,11 +120,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   // without them does not ask for keyed replay. A sync whose discovery could
   // not be read was refused or rebuilt where the read failed.
   if (options.forceExactReplay || !discovery || !options.reuseSourceScan) return undefined;
-  // B1Lead decision 3: each b2/b3 exit below is recorded as an edit shape with its own reason.
-  if (!previousOverlayPath && !options.basePredecessor) {
-    noteEditShapeExit('no-keyed-predecessor');
-    return undefined;
-  }
+  // A sync always names its predecessor (publishOverlay passes the base when no overlay
+  // exists), so only a missing base is left here.
+  requireIntact(previousOverlayPath || options.basePredecessor, 'missing-predecessor');
   const scan = authorizedSourceScan(checkoutRoot, verificationInputs);
   if (!scan) throw new Error('Keyed replay has no source scan authorized for its verification inputs');
   const inputPaths = discovery.paths;
@@ -155,12 +153,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       return undefined;
     }
     attachPriorOverlay(db, predecessor);
+    // Every publication route seals these receipts, so a predecessor without them is damaged or older.
     const previousPaths = requireProvenPriorReceipts(db, 'prior_overlay', { inPlace: !fromBase, sourcePaths: scan.paths });
-    if (!previousPaths) {
-      // A prior overlay without dependency coverage, or one an in-place patch cannot use (not WAL).
-      noteEditShapeExit('unproved-prior-overlay');
-      return undefined;
-    }
     const graph = readProvenPriorCoverage(db, 'prior_overlay');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
@@ -190,10 +184,19 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       noteEditShapeExit('unaligned-prior-without-bundle-order');
       return undefined;
     }
-    // Nothing changed is not a refusal (plan 1.3): not recorded.
-    if (!inputPaths.length && !changed.length && !moved.size) return undefined;
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
+    if (!inputPaths.length && !changed.length && !moved.size) {
+      // The unchanged route: the proven predecessor is current, so the publication changes no graph row.
+      work.dependencyExecution = { route: 'keyed', producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
+      if (fromBase) db.exec('DETACH DATABASE prior_overlay');
+      return { stageDbPath: fromBase ? predecessor : stageDbPath, changedPaths: [], sourcePaths: scan.paths,
+        witnesses: [...inheritedInputs], referenceReuse: { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 },
+        referenceWrites: { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 }, replayWork: work,
+        publication: { kind: 'patched', ...(fromBase ? {} : { apply: () => undefined }), validate(candidate) {
+          requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
+        }, discardSnapshots, work: publication } };
+    }
     const verify = admitSourceReads(checkoutRoot, verificationInputs);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (filename, phase) => {
