@@ -156,6 +156,24 @@ function postings(db: DatabaseSync, kind: string) {
     WHERE p.kind = ? ORDER BY p.key, file, line`).all(kind);
 }
 
+const aliasMap = (directory: string) => JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@lib/*': [`${directory}/*`] } } });
+const aliasTree = {
+  'tsconfig.json': aliasMap('lib1'),
+  'lib1/u.ts': 'export function foo() { return 1; }\n',
+  'lib2/u.ts': 'export function foo() { return 2; }\n',
+  'c.ts': "import { foo } from '@lib/u';\nexport function bar() { return foo(); }\n",
+  'unrelated.ts': unrelated,
+};
+
+/** The readers posted at each input operation of `file`: '0' for an unowned read, else the reader's path. */
+function inputReaders(database: string, file: string) {
+  return readValue(database, db => db.prepare(`SELECT p.key, group_concat(DISTINCT CASE p.producer WHEN 0 THEN '0'
+      ELSE coalesce(r.file_path, x.file_path) END) AS readers
+    FROM resolution_dependency_posting p LEFT JOIN raw_unresolved_refs r ON r.id = p.producer
+    LEFT JOIN resolution_post_extract_refs x ON x.id = p.producer
+    WHERE p.kind = 'input-operation' AND instr(p.key, ?) > 0 GROUP BY p.key ORDER BY p.key`).all(JSON.stringify(file)));
+}
+
 // A route table that names Screen without importing it: the framework's appended
 // reference (resolution_post_extract_refs) is the file's only reader of Screen.
 const appendedOnlyRoutes = { ...reactRoutes, 'routes.tsx': "export const routes = [{ path: '/new', Component: Screen }];\n" };
@@ -198,5 +216,40 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
     expect(routeTarget(updated.database)).toEqual(routeTarget(fresh.database));
     expect(updated.resolved).toContain('routes.tsx');
     expect(updated.manifest.resolutionScope?.expectedFiles).toContain('routes.tsx');
+  }, 180_000);
+
+  test('keeps an unowned read of a retained input beside its owned readers (High 2)', async () => {
+    const repository = scopedRepository(aliasTree);
+    const parent = await repository.build();
+    const owned = inputReaders(parent.database, 'tsconfig.json').filter(({ readers }) => readers === 'c.ts');
+    expect(owned.length).toBeGreaterThan(0);
+    // An unowned read of the same input beside its owned reader, as the package-name sweep makes of
+    // package.json (src/resolution/index.ts projectPackageNames): the parent posts producer 0 there too.
+    fs.chmodSync(parent.database, 0o600);
+    const db = new DatabaseSync(parent.database);
+    try {
+      for (const { key } of owned) {
+        db.prepare("INSERT INTO resolution_dependency_posting VALUES ('input-operation', ?, 0, 0)").run(String(key));
+      }
+      db.exec('INSERT OR IGNORE INTO resolution_dependency_seal VALUES (1)');
+    } finally { db.close(); }
+    fs.chmodSync(parent.database, 0o400);
+    const expected = owned.map(({ key }) => ({ key, readers: '0,c.ts' }));
+    expect(inputReaders(parent.database, 'tsconfig.json').filter(({ readers }) => readers !== '0')).toEqual(expected);
+
+    // An unrelated edit retains c.ts and the tsconfig.json witness, so it keeps both kinds of reader.
+    repository.change({ 'unrelated.ts': `\n${unrelated}` });
+    const retained = await repository.update(parent);
+    expect(retained.resolved).toEqual(['unrelated.ts']);
+    expect(inputReaders(retained.database, 'tsconfig.json').filter(({ readers }) => readers !== '0')).toEqual(expected);
+
+    // The next change to that operation (the file's kind: removing it) cannot be narrowed to the owned reader.
+    repository.change({ 'tsconfig.json': null });
+    const next = await repository.update(retained);
+    await expectFreshGraph(repository, next);
+    expect(next.manifest.resolutionScope).toMatchObject({
+      wholeProjectReason: 'resolution-input-forces-project', forcingInputs: ['tsconfig.json'],
+      expectedFiles: ['c.ts', 'unrelated.ts'], resolvedFiles: ['c.ts', 'unrelated.ts'],
+    });
   }, 180_000);
 });

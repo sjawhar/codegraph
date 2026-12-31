@@ -22,10 +22,10 @@ import { startSharedPhase } from './phases';
 import { sealReferenceSourceReceipts } from './reference-source-receipts';
 import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { BASE_SOURCE_PATHS } from './replay-source-order';
-import { sealBaseUnownedInputOperations } from './resolution-dependencies';
+import { DEPENDENCY_POSTINGS, INPUT_OPERATION_POSTING_KIND, sealBaseUnownedInputOperations } from './resolution-dependencies';
 import { admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
 import { engine, engineId, generationDirectory, generationName, hasWithdrawalTombstone, META, readManifest, SharedIndexError, type BaseManifest } from './store';
-import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
+import { inputOperationKey, openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
 const STATUS_ARGS = ['status', '--porcelain=v1', '--untracked-files=normal', '-z'];
@@ -278,6 +278,8 @@ async function indexGeneration(
     let resolutionScope: BaseResolutionScope | undefined = parent && delta && emptyScope
       ? { filesChanged, resolutionInputs: [], expectedFiles: [], resolvedFiles: [], inScopeFileCount: 0 }
       : undefined;
+    // Retained resolver inputs whose parent posting includes an unowned read (producer 0).
+    const retainedUnowned: InputWitness[] = [];
     try {
       const graph = await CodeGraph.init(source);
       try {
@@ -318,9 +320,15 @@ async function indexGeneration(
                 inheritedInputs: parent.manifest.resolutionInputs,
                 root: source,
               });
-              // Retained references keep the parent's resolution, so they keep its resolver inputs too.
+              // Retained references keep the parent's resolution, so they keep its resolver inputs too,
+              // with each input's unowned read: copying only its positive readers would let the next
+              // change to it narrow to them (review of 9a6282cd, High 2).
+              const unowned = new Set(db.prepare(`SELECT key FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND producer = 0`)
+                .all(INPUT_OPERATION_POSTING_KIND).map(row => String(row.key)));
               for (const witness of parent.manifest.resolutionInputs) {
-                if (replayInput(source, witness)) recording.record(witness);
+                if (!replayInput(source, witness)) continue;
+                recording.record(witness);
+                if (unowned.has(inputOperationKey(witness.op))) retainedUnowned.push(witness);
               }
               return { close, replay: new BaseResolutionReplay(db, resolutionScope, reuse.retainedReferences, postExtract.appended) };
             } catch (error) {
@@ -345,7 +353,7 @@ async function indexGeneration(
     let files: BaseManifest['files'];
     try {
       sealBaseSynthesisEdgeSpan(db);
-      sealBaseUnownedInputOperations(db, resolutionInputs, configInputs);
+      sealBaseUnownedInputOperations(db, resolutionInputs, [...configInputs, ...retainedUnowned]);
       await sealReferenceSourceReceipts(db, source, new Map(before.inputs), verifySource);
       after = snapshot(source, 'commit');
       const changed = firstDifferentInput(before.inputs, after.inputs);
