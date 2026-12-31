@@ -39,10 +39,7 @@ import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
-import { GO_PATCH_PROOF } from '../src/shared/go-overlay-patch-proof';
 import { initShared, syncShared } from '../src/shared/init';
-import * as replay from '../src/shared/replay';
-import * as baseSchedule from '../src/shared/replay-base-schedule';
 import * as bundleCoordinates from '../src/shared/replay-bundle-coordinates';
 import * as dependencyPatch from '../src/shared/replay-dependency-patch';
 import * as referenceOrder from '../src/shared/replay-reference-order';
@@ -71,13 +68,6 @@ const FILE_COUNTS = 'raw_reference_file_counts';
 const BUNDLE_INDEX = 'raw_unresolved_refs_file';
 const directories: string[] = [];
 
-const goFiles = {
-  'go.mod': 'module example.com/affected\n\ngo 1.22\n',
-  'reader.go': 'package affected\nfunc reader() { editedTarget() }\n',
-  'background.go': 'package affected\nfunc background() {\n  absentBackground0()\n}\n',
-};
-const goProvider = 'package affected\nfunc editedTarget() {}\n';
-
 beforeEach(() => {
   vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
 });
@@ -92,18 +82,9 @@ afterEach(() => {
  * - `clean`: base, init and an unchanged sync: the next edit replays from the base.
  * - `established`: then two new files and a keyed sync: the next edit has a
  *   prior overlay with its receipts and a bundle order.
- * - `go-donor`: a plain Go base whose first edit (one added file) the old
- *   builder publishes with a Go patch donor proof, so the next sync can try
- *   the Go patch. Only the affected execution writes the batch receipt that
- *   proof needs, and with a base schedule it falls back
- *   (`missing-base-batch-proof`, probe b1-tax6-taxretype-probe-green3). So the
- *   setup deletes the base's schedule row, its seal kept (as
- *   shared-affected-execution.test.ts deletes it), and skips the keyed route
- *   once: there a missing base schedule is IncompatibleOrDamaged, and the
- *   exact rebuild it forces seals no donor.
  * The setup's own exits go to a census of their own, so strict mode does not throw in it.
  */
-type FixtureKind = 'clean' | 'established' | 'go-donor';
+type FixtureKind = 'clean' | 'established';
 
 interface Fixture {
   checkout: SharedCheckout;
@@ -132,8 +113,7 @@ async function fixture(kind: FixtureKind, background: number): Promise<Fixture> 
   git(root, ['init', '-q', '--initial-branch=main']);
   git(root, ['config', 'core.autocrlf', 'false']);
   git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
-  const python = { 'reader.py': reader, [providerPath]: provider, 'go.mod': 'module example.com/background\n\ngo 1.22\n' };
-  const files: Record<string, string> = kind === 'go-donor' ? { ...goFiles } : python;
+  const files: Record<string, string> = { 'reader.py': reader, [providerPath]: provider, 'go.mod': 'module example.com/background\n\ngo 1.22\n' };
   for (let i = 0; i < background; i++) {
     files[`background${i}.go`] = `package background\nfunc background${i}() { unrelatedTarget${i}() }\n`;
   }
@@ -144,33 +124,18 @@ async function fixture(kind: FixtureKind, background: number): Promise<Fixture> 
   if (!checkout) throw new Error('Shared fixture was not configured');
   const { generation } = await buildBase(repo);
   const base = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
-  if (kind === 'go-donor') {
-    writeBase(base, db => withoutTriggers(db, DEPENDENCY_SCHEDULE, () => change(db, `DELETE FROM ${DEPENDENCY_SCHEDULE}`, 1)));
-  }
   expect(await initShared(checkout)).toBe(generation);
   if (kind === 'established') {
     for (let i = 0; i < background; i++) {
       fs.writeFileSync(path.join(root, `established${i}.go`), `package background\nfunc unrelatedTarget${i}() {}\n`);
     }
   }
-  let skipped: { fired: number } | undefined;
-  if (kind === 'go-donor') {
-    fs.writeFileSync(path.join(root, 'provider.go'), goProvider);
-    skipped = skipKeyedRoute();
-  }
   expect(await syncShared(checkout)).toBe(generation);
-  if (skipped) {
-    expect(skipped.fired, 'the setup skipped the keyed route').toBe(1);
-    vi.mocked(dependencyPatch.tryDependencyPatch).mockRestore();
-  }
   vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', undefined);
   const setupExits = JSON.stringify(census(path.join(directory, 'setup-census')).map(line => [line.class, line.reason, line.site]));
   const overlay = overlayPath(checkout);
   if (kind === 'established') {
     readDatabase(overlay, db => expect(hasTable(db, ORDER_RECEIPT), `the overlay has a bundle order receipt; setup exits ${setupExits}`).toBe(true));
-  }
-  if (kind === 'go-donor') {
-    readDatabase(overlay, db => expect(hasTable(db, GO_PATCH_PROOF), `the overlay has a Go patch donor proof; setup exits ${setupExits}`).toBe(true));
   }
   return { checkout, generation, root, directory, base, overlay };
 }
@@ -251,7 +216,7 @@ function injectReturn<T extends object>(owner: T, name: string, value: unknown,
   return state;
 }
 
-/** The keyed route returns without a patch once, as an edit-shape exit does, so the old builder runs. */
+/** The keyed route returns without a patch once, as an edit-shape exit does, so the sync takes exact replay from the base. */
 function skipKeyedRoute(): { fired: number } {
   const state = { fired: 0 };
   vi.spyOn(dependencyPatch, 'tryDependencyPatch').mockImplementation(async () => {
@@ -328,7 +293,7 @@ interface Exit {
   site: SiteAnchor;
 }
 
-type Edit = 'provider' | 'reader' | 'go-rename';
+type Edit = 'provider' | 'reader';
 
 interface Row {
   /** The test title; at most 40 characters (vitest cuts longer interpolated titles). */
@@ -361,13 +326,10 @@ interface Row {
 }
 
 const PATCH = 'src/shared/replay-dependency-patch.ts';
-const GO_PATCH = 'src/shared/replay-patch.ts';
 const ORDER = 'src/shared/replay-bundle-coordinates.ts';
 const REFERENCE_ORDER = 'src/shared/replay-reference-order.ts';
 const SOURCE_ORDER = 'src/shared/replay-source-order.ts';
 const VISIBILITY = 'src/shared/replay-hierarchy-visibility.ts';
-const FEED = 'src/shared/replay-dependency-feed.ts';
-const PROOF = 'src/shared/replay-predecessor-proof.ts';
 const SCHEDULE_REASON = 'damaged-base-reference-schedule';
 const SOURCE_SITE: SiteAnchor = [SOURCE_ORDER, "Array.isArray(paths) && paths.every(file => typeof file === 'string') &&"];
 
@@ -406,21 +368,11 @@ const sourcePathsRow = (label: string, value: (paths: string[]) => string): Row 
   rejects: rebuildRefuses('invalid-source-order-receipt', SOURCE_SITE, 'readBaseSourcePaths'),
 });
 
-const feedRow = (label: string, site: string, reason: 'missing-base-dependency-schedule' | 'damaged-dependency-receipt' |
-  'damaged-prior-dependency-receipt', condition: Exit['condition'], anchor: SiteAnchor, inject: () => { fired: number }): Row => ({
-  label, site, fixture: 'established', background: 2, edit: 'provider',
-  // The proof and the keyed route check the same predicate first; the old builder's feed is reached by skipping the keyed route.
-  fault: () => both(skipKeyedRoute(), inject()),
-  exits: [{ class: 'IncompatibleOrDamaged', reason, condition, site: anchor }],
-  route: `rebuild:${reason}`,
-});
-
 const defectRow = (label: string, site: string, fixture: FixtureKind, edit: Edit, fault: Row['fault'], message: RegExp): Row => ({
-  label, site, fixture, background: fixture === 'go-donor' ? 0 : 2, edit, fault, exits: [], route: null,
+  label, site, fixture, background: 2, edit, fault, exits: [], route: null,
   rejects: { message, kind: 'Error' },
 });
 
-const inFeed = (name: string) => calledFrom(name, 'replay-dependency-feed.ts');
 const inValidate = calledFrom('validate', 'replay-dependency-patch.ts');
 
 const ROWS: Row[] = [
@@ -496,41 +448,6 @@ const ROWS: Row[] = [
     [REFERENCE_ORDER, "(phase === 'prerequisite' || phase === 'dependent', "],
     damageSchedule(PRODUCERS, `UPDATE ${PRODUCERS} SET phase = 'damaged'
       WHERE raw_id IN (SELECT id FROM raw_unresolved_refs WHERE file_path = 'reader.py')`))),
-  // replay-patch.ts: the Go patch proved the base file's identity; at publication it differs (a concurrent change).
-  {
-    label: 'go patch: base replaced in the sync', site: 'replay-patch.ts:298', fixture: 'go-donor', background: 0,
-    edit: 'go-rename',
-    fault: ({ base }) => {
-      const state = { fired: 0 };
-      const original = replay.replayOverlay;
-      vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
-        const result = await original(options);
-        if (state.fired === 0 && result.publication && options.previousOverlayPath) {
-          state.fired++;
-          const later = new Date(Date.now() + 60_000);
-          fs.utimesSync(base, later, later);
-        }
-        return result;
-      });
-      return state;
-    },
-    exits: [{ class: 'RetryOrRefuse', reason: 'base-changed-during-sync', condition: 'concurrent-change',
-      site: [GO_PATCH, 'proof.baseFile === patchBaseFileIdentity(baseDbPath)', 'const validate = (candidate: SqliteDatabase) =>'] }],
-    route: 'refused:base-changed-during-sync',
-    rejects: { message: /needs-rebase: Sync refused \(base-changed-during-sync\)/, kind: null, keepsOverlay: true },
-  },
-  // replay-dependency-feed.ts: three proved(...) calls that repeat typed predicates (d1-classify.md section 1).
-  feedRow('feed: base schedule missing', 'replay-dependency-feed.ts:97', 'missing-base-dependency-schedule', 'receipt-format',
-    [FEED, "(receipt, 'missing-base-dependency-schedule')"],
-    () => injectReturn(baseSchedule, 'readBaseDependencySchedule', undefined, stack => inFeed('readSchedule').test(stack))),
-  feedRow('feed: base receipt unsealed', 'replay-dependency-feed.ts:203', 'damaged-dependency-receipt', 'verified-corruption',
-    [FEED, "dependencyReceipt(db, 'base') === 'sealed', '"],
-    () => injectReturn(resolutionDependencies, 'dependencyReceipt', 'damaged',
-      (stack, args) => args[1] === 'base' && inFeed('plan').test(stack))),
-  feedRow('feed: prior receipt unsealed', 'replay-dependency-feed.ts:209', 'damaged-prior-dependency-receipt', 'verified-corruption',
-    [FEED, "dependencyReceipt(db, 'prior_overlay') === 'sealed', '"],
-    () => injectReturn(resolutionDependencies, 'dependencyReceipt', 'damaged',
-      (stack, args) => args[1] === 'prior_overlay' && inFeed('plan').test(stack))),
   // Defect checks: a check of this sync's own private state. A plain Error propagates; no exit is recorded.
   defectRow('defect: first predecessor journal', 'replay-dependency-patch.ts:103', 'clean', 'provider',
     () => unsettledJournal('PRAGMA main.journal_mode = DELETE', stack => /\bstageBasePredecessor\b/.test(stack)),
@@ -550,27 +467,17 @@ const ROWS: Row[] = [
     () => both(skipKeyedRoute(), injectReturn(referenceOrder, 'openBaseReferenceOrder', undefined,
       stack => calledFrom('seedBundleOrder', 'replay-bundle-coordinates.ts').test(stack))),
     /^A seeded bundle order has no base dependency schedule$/),
-  defectRow('defect: Go extraction journal', 'replay-patch.ts:153', 'go-donor', 'go-rename',
-    () => unsettledJournal('PRAGMA main.journal_mode = DELETE', stack => /\btryPatchOverlay\b/.test(stack)),
-    /^Could not seal the Go patch extraction database in rollback-journal mode$/),
-  defectRow('defect: Go candidate journal', 'replay-patch.ts:303', 'go-donor', 'go-rename',
-    () => unsettledJournal('PRAGMA main.journal_mode', stack => /\btryPatchOverlay\b/.test(stack)),
-    /^The Go patch candidate is not in rollback-journal mode$/),
 ];
 
 test('the retype table has one row per reachable site', () => {
-  expect(ROWS).toHaveLength(25);
+  expect(ROWS).toHaveLength(19);
   expect(new Set(ROWS.map(row => row.label)).size).toBe(ROWS.length);
   for (const row of ROWS) expect(row.label.length, row.label).toBeLessThanOrEqual(40);
 });
 
 function applyEdit(root: string, edit: Edit): void {
   if (edit === 'provider') fs.writeFileSync(path.join(root, providerPath), withCall);
-  else if (edit === 'reader') fs.writeFileSync(path.join(root, 'reader.py'), readerEdit);
-  else {
-    fs.unlinkSync(path.join(root, 'provider.go'));
-    fs.writeFileSync(path.join(root, 'replacement.go'), goProvider);
-  }
+  else fs.writeFileSync(path.join(root, 'reader.py'), readerEdit);
 }
 
 test.runIf(process.platform === 'linux').each(ROWS.map(row => [row.label, row] as const))('%s', async (_label, row) => {
