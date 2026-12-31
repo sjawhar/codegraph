@@ -202,9 +202,23 @@ function observeInput(input: InputReader, root: string, record: Recorder): Input
   });
 }
 
+type MemoRead = readonly [kind: string, key: string, empty: boolean];
+
+/**
+ * The reads each dependency-memo fill made through a post-extract view, by memo and key. A memo can
+ * outlive the view that filled it, so a hit in another partition records the fill's reads there.
+ */
+const memoReads = new WeakMap<object, Map<string, readonly MemoRead[]>>();
+
 /** Record the keys read by one invocation without replacing the underlying source witnesses. */
-export function observePostExtract(context: ResolutionContext, record: Recorder): ResolutionContext {
+export function observePostExtract(context: ResolutionContext, recordPartition: Recorder): ResolutionContext {
   const methods = new Map<PropertyKey, unknown>();
+  // The reads of each memo fill in progress, innermost last.
+  const fills: MemoRead[][] = [];
+  const record: Recorder = (kind, key, missing = false) => {
+    for (const fill of fills) fill.push([kind, key, missing]);
+    recordPartition(kind, key, missing);
+  };
   return new Proxy(context, {
     get(target, property, receiver) {
       if (methods.has(property)) return methods.get(property);
@@ -215,9 +229,36 @@ export function observePostExtract(context: ResolutionContext, record: Recorder)
           if (value === undefined) return value;
           answered = observeInput(value as InputReader, target.getProjectRoot(), record);
           break;
-        case 'captureDependencyMemo':
-        case 'replayDependencyMemo':
-          return value;
+        case 'captureDependencyMemo': {
+          const capture: NonNullable<ResolutionContext['captureDependencyMemo']> = <T>(memo: object, key: string, read: () => T): T => {
+            const reads: MemoRead[] = [];
+            fills.push(reads);
+            try {
+              const answer = typeof value === 'function' ? Reflect.apply(value, target, [memo, key, read]) as T : read();
+              let saved = memoReads.get(memo);
+              if (!saved) memoReads.set(memo, (saved = new Map()));
+              saved.set(key, reads);
+              return answer;
+            } finally {
+              fills.pop();
+            }
+          };
+          answered = capture;
+          break;
+        }
+        case 'replayDependencyMemo': {
+          const replay: NonNullable<ResolutionContext['replayDependencyMemo']> = (memo, key) => {
+            if (typeof value === 'function') Reflect.apply(value, target, [memo, key]);
+            const reads = memoReads.get(memo)?.get(key);
+            if (!reads) {
+              throw new Error(`post-extract memo hit on ${JSON.stringify(key)} has no fill recorded through a post-extract view, ` +
+                'so its reads cannot be recorded for this partition');
+            }
+            for (const [kind, readKey, missing] of reads) record(kind, readKey, missing);
+          };
+          answered = replay;
+          break;
+        }
         case 'observeDependency': {
           const observe: NonNullable<ResolutionContext['observeDependency']> = (kind, key, missing) => {
             if (typeof value === 'function') Reflect.apply(value, target, [kind, key, missing]);
