@@ -1258,7 +1258,9 @@ test.runIf(process.platform === 'linux').each([
   expect(measured.outcome.generation).toBe(generation);
   const result = measured.runs.at(-1)?.result;
   expect(result, 'an explicit exact fallback must publish a replay receipt').toBeDefined();
-  expect(dependencyExecution(result!)).toMatchObject({ route: 'fallback', reason: expect.stringMatching(/\S/) });
+  // A base whose sealed dependency postings were changed is damaged (ruling 136 section 5): the sync rebuilds
+  // from the base and names that reason, never another fallback.
+  expect(dependencyExecution(result!)).toMatchObject({ route: 'fallback', reason: 'damaged-dependency-receipt' });
   expect(measured.attempts).toContainEqual({ path: readerPath, name: callName, kind: 'calls' });
   const latest = openPublished(checkout, generation);
   const worker = CodeGraph.openSync(checkout.root, { readOnly: true });
