@@ -20,6 +20,8 @@ say() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee /dev/fd/3; 
 finish() {
   local rc=$? up=0
   trap - EXIT
+  # A Job killed at its deadline can reach this with status 0: never report that as a success.
+  if (( rc == 0 && ! completed )); then rc=143; say "stopped before completion"; fi
   say "exit=$rc"
   printf 'kind=%s job=%s pod_uid=%s head=%s exit=%s\n' "$CR4_KIND" "$CR4_JOB" "$CR4_POD_UID" "$CR4_HEAD" "$rc" > "$W/results/terminal.txt"
   pod put "$W/results/terminal.txt" terminal.txt >&3 || up=$?
@@ -27,6 +29,7 @@ finish() {
   (( rc != 0 )) && exit "$rc"
   exit "$up"
 }
+completed=0
 trap finish EXIT
 say "job=$CR4_JOB pod_uid=$CR4_POD_UID kind=$CR4_KIND target=$CR4_TARGET cli=$CR4_HEAD"
 if (( private )); then
@@ -73,6 +76,7 @@ PY
   pod put "$W/traces/phases.jsonl" phases.jsonl >&3
   pod put "$W/base.tar.gz" base.tar.gz "${seal[@]}" >&3
   pod put "$W/results/base.json" base.json >&3
+  completed=1
   exit 0
 fi
 
@@ -107,5 +111,6 @@ if [[ $rc == 0 && ${CR4_KEEP_GENERATION:-0} == 1 ]]; then
   pod put "$W/generation.tar.gz" base.tar.gz "${seal[@]}" >&3 || upload_rc=$?
   pod put "$W/results/generation.json" base.json >&3 || upload_rc=$?
 fi
+completed=1
 (( rc != 0 )) && exit "$rc"
 exit "$upload_rc"
