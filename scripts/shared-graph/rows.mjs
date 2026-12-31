@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, constants, copyFileSync, readdirSync } from 'node:fs';
+import { chmodSync, constants, copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -325,7 +325,7 @@ export function compareSealedReceipts(expected, actual, manifests, label) {
       `UNKNOWN: ${label} has no sealed dependency postings`);
     sealedReceipts.assert(!db.prepare(`SELECT 1 FROM main.${posting}
       WHERE producer < 0 OR (producer = 0) <> (kind IN (${derivedPostingKinds})) LIMIT 1`).get(),
-      { table: posting }, `${label}: invalid producer for dependency posting kind`);
+      { table: posting, subject: 'producer' }, `${label}: invalid producer for dependency posting kind`);
     sealedReceipts.assert(!db.prepare(`SELECT f.path FROM main.files f LEFT JOIN main.${context} c USING (path)
       WHERE c.signature IS NULL OR c.signature = ''
       UNION ALL SELECT c.path FROM main.${context} c LEFT JOIN main.files f USING (path) WHERE f.path IS NULL
@@ -336,12 +336,55 @@ export function compareSealedReceipts(expected, actual, manifests, label) {
   const postings = db => stableRows(db, dependencyPostingRows,
     ['file_path', 'occurrence', 'from_node_id', 'reference_name', 'reference_kind', 'line', 'col',
       'language', 'kind', 'key', 'empty', 'candidates'], ['candidates'], { observe(row) {
-      sealedReceipts.assert(row.file_path !== null, { table: posting }, `${label}: posting has no input occurrence`);
+      sealedReceipts.assert(row.file_path !== null, { table: posting, subject: 'occurrence' },
+        `${label}: posting has no input occurrence`);
     } });
   counts[posting] = compareRowStreams(postings(expected), postings(actual), posting, label, sealedReceipts, mayBeEmpty);
   const derived = db => stableRows(db, derivedPostingRows, ['kind', 'key', 'empty'], []);
   counts[posting] += compareRowStreams(derived(expected), derived(actual), posting, label, sealedReceipts, true);
   return counts;
+}
+
+// Change one dependency posting in a copy of the selected base, seal the copy
+// again, and require the comparison with the independent base to reject it.
+// The unchanged copy must compare equal first, or a broken copy would pass
+// every control.
+export function checkSealedReceiptControls(expected, actualPath, manifests, scratch) {
+  const posting = 'resolution_dependency_posting';
+  const dir = mkdtempSync(join(scratch, 'sealed-receipt-control-'));
+  const path = join(dir, 'base.db');
+  copyFileSync(actualPath, path, constants.COPYFILE_EXCL);
+  chmodSync(path, 0o600);
+  const db = new DatabaseSync(path);
+  const controls = [
+    ['planted producer-0 input-operation posting', `INSERT INTO main.${posting} VALUES
+      ('input-operation', '["receipt-control"]', 0, 0)`, undefined],
+    ['changed producer-0 hierarchy-visibility marker', `UPDATE main.${posting} SET empty = 1
+      WHERE kind = 'hierarchy-visibility' AND key = '1' AND producer = 0`, undefined],
+    ['planted negative producer', `INSERT INTO main.${posting} VALUES
+      ('input-operation', '["receipt-control"]', -1, 0)`, 'producer'],
+  ];
+  try {
+    compareSealedReceipts(expected, db, manifests, 'unchanged copy of the selected base');
+    for (const [label, mutation, subject] of controls) {
+      db.exec('BEGIN');
+      try {
+        assert.equal(db.prepare(mutation).run().changes, 1, `UNKNOWN: ${label} control did not change exactly one row`);
+        db.exec('INSERT OR IGNORE INTO main.resolution_dependency_seal VALUES (1)');
+        const failure = expectCheckFailure(() => compareSealedReceipts(expected, db, manifests, `${label} control`),
+          'ROW_MISMATCH', { check: 'rows.sealed-receipts' });
+        // A payload mismatch has no subject; an invalid producer names 'producer'.
+        assert.deepEqual([failure.detail.table, failure.detail.subject], [posting, subject],
+          `${label} control failed another check`);
+      } finally {
+        db.exec('ROLLBACK');
+      }
+    }
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true });
+  }
+  return controls.map(([label]) => label);
 }
 
 function compareLogicalRows(expected, actual, namespace, label, check,
