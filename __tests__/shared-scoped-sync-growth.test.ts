@@ -858,20 +858,30 @@ function selectedBy(base: string, producers: readonly number[], lookups: readonl
   } finally { db.close(); }
 }
 
-/** M6: the built CLI syncs one more edit; a preload writes the process's maxRSS (KiB) on exit. */
+/**
+ * M6: the built CLI syncs one more edit; a preload writes the process's peak RSS (KiB) on exit.
+ * `maxRSSKiB` is VmHWM from /proc/self/status, the peak of the CLI's own address space.
+ * `ruMaxRSSKiB` is getrusage's maxRSS, kept to show why it is not used: Linux carries it across
+ * execve from the address space the child was forked from, so it reads at least the test
+ * process's own RSS at the spawn (red Job UID 6f982523-39e7-4189-b019-e5fe8c81039c: 199368 KiB
+ * at every size of four different rows, and about 600 MB after the 5,000-file batch boundary base).
+ */
 function cliMaxRss(root: string, directory: string) {
   if (!fs.existsSync(BIN)) return { skipped: `no ${path.relative(process.cwd(), BIN)}` };
-  const out = path.join(directory, 'max-rss.txt');
+  const out = path.join(directory, 'max-rss.json');
   const preload = path.join(directory, 'max-rss.cjs');
-  fs.writeFileSync(preload, `process.on('exit', () => { require('node:fs').writeFileSync(${JSON.stringify(out)}, String(process.resourceUsage().maxRSS)); });\n`);
+  fs.writeFileSync(preload, `process.on('exit', () => { const fs = require('node:fs'); ` +
+    `const hwm = /^VmHWM:\\s+(\\d+) kB$/m.exec(fs.readFileSync('/proc/self/status', 'utf8')); ` +
+    `fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify({ hwm: hwm ? Number(hwm[1]) : null, ru: process.resourceUsage().maxRSS })); });\n`);
   const env: NodeJS.ProcessEnv = { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_WASM_RELAUNCHED: '1', CODEGRAPH_TELEMETRY: '0',
     DO_NOT_TRACK: '1', NO_COLOR: '1' };
   delete env.CODEGRAPH_SYNC_RECORD;
   delete env.CODEGRAPH_SYNC_RECORD_ID;
   const started = Date.now();
   const run = spawnSync(process.execPath, [...WASM_RUNTIME_FLAGS, '--require', preload, BIN, 'sync', root], { env, encoding: 'utf8', timeout: 180_000 });
+  const peak = fs.existsSync(out) ? JSON.parse(fs.readFileSync(out, 'utf8')) as { hwm: number | null; ru: number } : null;
   return {
-    status: run.status, maxRSSKiB: fs.existsSync(out) ? Number(fs.readFileSync(out, 'utf8')) : null, ms: Date.now() - started,
+    status: run.status, maxRSSKiB: peak?.hwm ?? null, ruMaxRSSKiB: peak?.ru ?? null, ms: Date.now() - started,
     ...(run.status === 0 ? {} : { output: `${run.stdout ?? ''}${run.stderr ?? ''}`.slice(-600) }),
   };
 }
@@ -926,8 +936,10 @@ function publish(title: string, samples: Sample[]): string {
   const evidence = JSON.stringify(samples);
   console.log(`R9_GROWTH ${title} ${evidence}`);
   // M6: recorded and printed only.
-  console.log(`R9_GROWTH_RSS ${title} ${JSON.stringify(samples.map(sample =>
-    [sample.size, (sample.cli as { maxRSSKiB?: number | null; skipped?: string } | null)?.maxRSSKiB ?? (sample.cli as { skipped?: string } | null)?.skipped ?? null]))}`);
+  console.log(`R9_GROWTH_RSS ${title} ${JSON.stringify(samples.map(sample => {
+    const cli = sample.cli as { maxRSSKiB?: number | null; ruMaxRSSKiB?: number | null; skipped?: string } | null;
+    return [sample.size, cli?.maxRSSKiB ?? cli?.skipped ?? null, cli?.ruMaxRSSKiB ?? null];
+  }))}`);
   console.log(`R9_GROWTH_COUNTERS ${title} ${JSON.stringify({ sizes: samples.map(sample => sample.size),
     routes: samples.map(sample => sample.route), wholeSync: counterLine(samples),
     inWindow: Object.fromEntries(COUNTERS.map(name => [name, samples.map(sample => sample.inWindow[name].calls)] as const)
