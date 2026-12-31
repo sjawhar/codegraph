@@ -20,7 +20,7 @@ import { CodeGraph } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
-import type { UnresolvedRef } from '../src/resolution/types';
+import { observeResolutionView, type UnresolvedRef } from '../src/resolution/types';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 
@@ -187,6 +187,50 @@ describe('a name a dynamic import binds from outside the project (#2491)', () =>
       expect(scans).toBe(1);
     } finally {
       scan.mockRestore();
+      db.close();
+    }
+  });
+
+  // Witnessed views share one scan under their owner. A view that reads other
+  // text for the file must get a scan of that text, not the scan of the text
+  // an earlier view read.
+  it('scans a file again when a witnessed view reads different text for it', () => {
+    const filePath = 'src/proxy.ts';
+    const original = FILES[filePath]!;
+    const edited = original.replace("const { readFile } = await import('node:fs/promises');", 'const ok = await Promise.resolve(p);');
+    expect(edited).not.toBe(original);
+    const caller = cg.getNodesInFile(filePath).find(node => node.name === 'inner')!;
+    const target = cg.getNodesInFile('src/io.ts').find(node => node.name === 'readFile')!;
+    const ref: UnresolvedRef = {
+      line: 9, column: original.split('\n')[8]!.indexOf('readFile(p)'), fromNodeId: caller.id,
+      referenceName: 'readFile', referenceKind: 'calls', filePath, language: 'typescript',
+    };
+    expect(ref.column).toBeGreaterThan(0);
+
+    const { db } = createDatabase(':memory:');
+    const resolver = new ReferenceResolver(root, cg.queries);
+    resolver.clearCaches();
+    const dependencies = new ResolutionDependencyCapture(db);
+    const observed = observeResolutionContext(resolver.getResolutionContext(), dependencies);
+    const witnesses = new ReferenceWitnesses(db, 'capture');
+    // A view over the same owner whose readFile answers `text` for the file.
+    const resolveReading = (text: string, producer: number): string | null => {
+      const reading = observeResolutionView(observed, {
+        get: (context, property) => property === 'readFile'
+          ? (file: string) => file === filePath ? text : context.readFile(file)
+          : Reflect.get(context, property),
+      }, 'dependencies');
+      dependencies.begin(producer, caller.id);
+      const outcome = witnesses.capture(ref, undefined, reading, () => undefined, view => ({
+        result: resolver.resolveOne(ref, view),
+      }));
+      dependencies.end(true);
+      return outcome.result?.targetNodeId ?? null;
+    };
+    try {
+      // The first text binds line 9 by its dynamic import; the edited text has none there.
+      expect([resolveReading(original, 1), resolveReading(edited, 2)]).toEqual([null, target.id]);
+    } finally {
       db.close();
     }
   });
