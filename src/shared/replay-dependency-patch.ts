@@ -165,9 +165,14 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const previousSources = new Set(previousPaths);
     const candidates = new Set(inputPaths);
     // Sources that entered or left the indexed list: by an edit, or by an ignore rule or config change.
-    const enteredOrLeft: string[] = [];
-    for (const file of scan.paths) if (!previousSources.has(file)) enteredOrLeft.push(file);
-    for (const file of previousPaths) if (!offsets.has(file)) enteredOrLeft.push(file);
+    // Git's index keeps a tracked source deleted from the working tree, so the scan (and the list the
+    // predecessor published) can name a path that is not indexed: a changed path is in the list when
+    // it is a file now, and was in it when the predecessor indexed it (ruling 206 item 3).
+    const listedNow = (file: string) => offsets.has(file) && (!candidates.has(file) ||
+      fs.statSync(path.join(checkoutRoot, file), { throwIfNoEntry: false })?.isFile() === true);
+    const listedBefore = (file: string) => candidates.has(file) ? !!alreadyIndexed.get({ path: file }) : previousSources.has(file);
+    const enteredOrLeft = [...new Set([...scan.paths, ...previousPaths, ...candidates])]
+      .filter(file => listedNow(file) !== listedBefore(file));
     for (const file of enteredOrLeft) candidates.add(file);
     const extractedFiles = scan.paths.filter(file => candidates.has(file) &&
       fs.statSync(path.join(checkoutRoot, file), { throwIfNoEntry: false })?.isFile());
@@ -472,7 +477,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           .all().map(row => row.id)),
         orderedPaths: scan.paths,
         previousFrameworks: JSON.parse(frameworks),
-        sourceOrderChanged: moved.size > 0 || [...candidates].some(file => previousSources.has(file) !== offsets.has(file)),
+        sourceOrderChanged: moved.size > 0 || enteredOrLeft.length > 0,
         enteredOrLeftPaths: enteredOrLeft,
         // The classes each changed source indexed now is in (ruling 199), read as the selection reads them.
         changedContentClasses: [...new Set(changed.filter(file => offsets.has(file)).flatMap(file => contentClassesOf(file)))],
