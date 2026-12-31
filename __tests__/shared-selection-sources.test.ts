@@ -185,7 +185,7 @@ const EXPECTED_RED: ExpectedRedTable = {
   // patch before selection, so arm S never selects. Closed by b3's resolver-inputs port (D5).
   'same readers: file addition through an import': {
     pr: 'b3',
-    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"initial-exact-replay"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
+    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"changed-inherited-resolver-input"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
   },
   // The same exit: the parent's include search probed the missing src/util.h (R2 `:124`, B6).
   'same readers: cpp include header in an earlier search directory': {
