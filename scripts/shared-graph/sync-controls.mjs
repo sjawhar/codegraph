@@ -4,12 +4,12 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { PUBLIC_FIXTURE, REPO, Fixture, Unknown, sweepFile } from './repair-fixture.mjs';
 import { defineCheck, isCheckFailure } from './check-failure.mjs';
+import { openLegacyIndex } from './legacy-index.mjs';
 import { compareRows } from './rows.mjs';
 
 const require = createRequire(import.meta.url);
@@ -352,7 +352,7 @@ const sameStreams = (a, b) => a.status === b.status && a.stdout === b.stdout && 
 function assertPublishedRows(fixture, spec, pair, detail, DatabaseConnection, label) {
   const current = openReader(DatabaseConnection, pair);
   try {
-    const oracle = new DatabaseSync(join(fixture.fresh, '.codegraph', 'codegraph.db'), { readOnly: true });
+    const oracle = openLegacyIndex(DatabaseConnection, join(fixture.fresh, '.codegraph', 'codegraph.db'));
     try {
       const counts = compareRows(oracle, current.getDb(), 'temp', fixture.caseName, {
         zero: spec.warm ? ['unresolved_refs'] : [],

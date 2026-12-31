@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { run } from './command.mjs';
+import { openLegacyIndex } from './legacy-index.mjs';
 
 const init = ['init', '--yes', '--local-only'];
 const require = createRequire(import.meta.url);
@@ -88,7 +88,7 @@ test('sync refreshes an ignored TypeScript alias installed after two keyed syncs
   assert.equal(git('status', '--porcelain=v1', '--untracked-files=all'), 'M src/marker.ts');
   run(cli, ['sync'], shared);
   run(cli, init, fresh);
-  const oracle = new DatabaseSync(join(checkout, fresh.env.CODEGRAPH_DIR, 'codegraph.db'), { readOnly: true });
+  const oracle = openLegacyIndex(DatabaseConnection, join(checkout, fresh.env.CODEGRAPH_DIR, 'codegraph.db'));
   try {
     const expected = targets(oracle);
     assert.deepEqual(expected, ['src/alias-token.ts'], 'Fresh must observe the installed alias');

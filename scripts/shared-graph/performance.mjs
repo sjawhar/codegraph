@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto';
 import { constants, cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import { defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 import { applyMergeEdit, editSizes, editsPerSize, indexedEdit, trialsPerEdit } from './edit-sample.mjs';
 import { applyEdits, editableFiles, fileDifferences, freshFileDifferenceCensus } from './fixtures.mjs';
+import { openLegacyIndex } from './legacy-index.mjs';
 import { compareRows } from './rows.mjs';
 import { assertEffectiveStatusDifferences } from './status.mjs';
 import { runWithDelay } from './timed-control.mjs';
@@ -130,7 +130,7 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
   const start = base.manifest.commit;
   const targets = { shared, stock };
   const indexDir = target => join(checkout, target.env.CODEGRAPH_DIR);
-  const readFull = target => new DatabaseSync(join(indexDir(target), 'codegraph.db'), { readOnly: true });
+  const readFull = target => openLegacyIndex(ctx.DatabaseConnection, join(indexDir(target), 'codegraph.db'));
   const restore = saveIndexes(scratch, kind, Object.values(targets).map(indexDir));
   const reset = () => {
     setRevision(start);
@@ -289,7 +289,7 @@ export function runPerformance(ctx) {
     run(stockCli, init, stock);
     const stockDb = join(checkout, stock.env.CODEGRAPH_DIR, 'codegraph.db');
     const readStock = check => {
-      const db = new DatabaseSync(stockDb, { readOnly: true });
+      const db = openLegacyIndex(ctx.DatabaseConnection, stockDb);
       try { return check(db); } finally { db.close(); }
     };
     const checkStock = wanted => readStock(db => {
@@ -471,7 +471,7 @@ export function runPerformance(ctx) {
               run(cli, init, establishedFresh);
               const file = join(establishedFreshPath, 'codegraph.db');
               census = freshFileDifferenceCensus(ctx, base, file, establishedFresh);
-              establishedOracle = new DatabaseSync(file, { readOnly: true });
+              establishedOracle = openLegacyIndex(ctx.DatabaseConnection, file);
             } else {
               census = freshCensus();
             }

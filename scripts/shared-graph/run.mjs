@@ -12,6 +12,7 @@ import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
 import { fileDifferences, freshFileDifferenceCensus, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
 import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs';
+import { openLegacyIndex } from './legacy-index.mjs';
 import { checkCliControls, runPublicControls } from './controls.mjs';
 import { assertEffectiveSharedStatus, assertSharedStatus, checkStatusControls } from './status.mjs';
 
@@ -411,7 +412,7 @@ export async function runHarness(deps) {
     const freshCounts = compareRows(expected, second, 'main', 'fresh oracles', published);
     console.log(`Fresh search rows by database: ${JSON.stringify(freshCounts.searchRowsByShard)}`);
     if (stockArm) {
-      const stock = new DatabaseSync(join(checkout, stockArm.env.CODEGRAPH_DIR, 'codegraph.db'), { readOnly: true });
+      const stock = openLegacyIndex(DatabaseConnection, join(checkout, stockArm.env.CODEGRAPH_DIR, 'codegraph.db'));
       try {
         for (const table of ['files', 'nodes', 'edges', 'unresolved_refs']) {
           try {

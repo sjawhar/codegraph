@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { defineCheck, expectCheckFailure } from './check-failure.mjs';
+import { openLegacyIndex } from './legacy-index.mjs';
 import { comparePhaseSnapshots, compareRows, compareStreams } from './rows.mjs';
 
 const faultPreload = fileURLToPath(new URL('./faults.cjs', import.meta.url));
@@ -223,7 +224,7 @@ export async function runPublicControls(ctx) {
   ctx.init(fresh, 'public-control-fresh', false, oracleTrace);
   if (trace) comparePhaseSnapshots(oracleTrace, trace);
   function parity(label, oracleDb = database(fresh), overlayArm = shared, baseOnlySearch = false) {
-    const a = new DatabaseSync(oracleDb, { readOnly: true });
+    const a = openLegacyIndex(DatabaseConnection, oracleDb);
     const b = DatabaseConnection.openShared(database(overlayArm), baseDb);
     try {
       const rows = compareRows(a, b.getDb(), 'temp', label, {

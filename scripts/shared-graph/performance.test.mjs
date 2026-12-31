@@ -4,11 +4,11 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readd
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { isCheckFailure } from './check-failure.mjs';
 import { run } from './command.mjs';
 import { pinned } from './fixtures.mjs';
+import { openLegacyIndex } from './legacy-index.mjs';
 import { runPerformance } from './performance.mjs';
 import { runHarness } from './run.mjs';
 
@@ -81,7 +81,7 @@ function performanceFixture(t) {
   const indexedFiles = (options, stock) => {
     const stateDir = join(checkout, options.env.CODEGRAPH_DIR);
     if (stock) {
-      const db = new DatabaseSync(join(stateDir, 'codegraph.db'), { readOnly: true });
+      const db = openLegacyIndex(DatabaseConnection, join(stateDir, 'codegraph.db'));
       try { return fileRows(db, 'main'); } finally { db.close(); }
     }
     const overlays = readdirSync(stateDir).filter(name => /^overlay-.+\.db$/.test(name));
