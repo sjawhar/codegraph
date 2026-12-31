@@ -16,6 +16,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { run as runCommand } from '../scripts/shared-graph/command.mjs';
+import * as performance from '../scripts/shared-graph/performance.mjs';
 import * as gate from '../scripts/shared-graph/timed-run-gate.mjs';
 
 const MODULE = path.resolve(__dirname, '..', 'scripts', 'shared-graph', 'timed-run-gate.mjs');
@@ -401,7 +403,7 @@ describe('timed-run gate: the records a harness run keeps for its timed syncs (p
    * (as `scripts/build-bundle.sh` does), and a CLI that relaunches itself, so
    * the process that writes the record is a child of the spawned pid. It
    * writes the record in the contract shape, with the route `FAKE_SYNC_ROUTE`
-   * names (`none`: no record).
+   * names (`none`: no record), and exits with `FAKE_EXIT` (default 0).
    */
   function fakeCli() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'timed-run-ledger-'));
@@ -427,6 +429,7 @@ if (process.env.CODEGRAPH_SYNC_RECORD && route !== 'none') {
     visited: 3, population: 40, complete: true,
   }), { flag: 'wx' });
 }
+process.exit(Number(process.env.FAKE_EXIT ?? 0));
 `);
     const launcher = path.join(dir, 'codegraph');
     fs.writeFileSync(launcher, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(cli)} "$@"\n`, { mode: 0o755 });
@@ -438,7 +441,7 @@ if (process.env.CODEGRAPH_SYNC_RECORD && route !== 'none') {
       return wrap ? spawnSync('sh', ['-c', '"$@"; exit $?', 'wrapper', launcher, 'sync'], options)
         : spawnSync(launcher, ['sync'], options);
     };
-    return { results, spawn };
+    return { dir, launcher, results, spawn };
   }
 
   it('binds each sync to its own record, written by the process the spawned CLI relaunched', () => {
@@ -476,6 +479,23 @@ if (process.env.CODEGRAPH_SYNC_RECORD && route !== 'none') {
     ledger.sync('trial 2', true, spawn('none'));
     expect(ledger.verdict()).toMatchObject({ state: 'UNKNOWN', failures: [], unknowns: ['trial 2: missing'] });
     expect(gate.syncRecordLedger(results).verdict()).toMatchObject({ state: 'UNKNOWN', unknowns: ['no timed shared invocation'] });
+  });
+
+  it('performance.mjs measures a profile under a shell and binds its record to the command the shell started', () => {
+    const { dir, launcher, results } = fakeCli();
+    const ledger = gate.syncRecordLedger(results);
+    const measure = (label: string, exit: string) => ledger.sync(label, true, env => performance.measuredSync(runCommand,
+      path.join(dir, `${label}.io`), launcher, ['sync'],
+      { cwd: dir, env: { ...process.env, ...env, FAKE_SYNC_ROUTE: 'keyed', FAKE_EXIT: exit } }, { permitFailure: true }));
+    const profile = measure('profile', '0');
+    expect(profile.status).toBe(0);
+    // The shell reads the I/O its waited child did, after the wait.
+    expect(fs.readFileSync(path.join(dir, 'profile.io'), 'utf8')).toMatch(/^write_bytes: \d+$/m);
+    expect(measure('failed', '3').status).toBe(3);
+    const verdict = ledger.verdict();
+    expect(verdict).toMatchObject({ state: 'PASS', failures: [], unknowns: [] });
+    expect(verdict.syncs.map((sync: Json) => sync.record.launcherPid)).toEqual([profile.pid, verdict.syncs[1].pid]);
+    expect(Number.isSafeInteger(profile.pid) && profile.pid > 0).toBe(true);
   });
 
   it('is UNKNOWN when the spawned pid is a shell that did not exec the CLI', () => {
