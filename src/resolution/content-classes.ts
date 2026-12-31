@@ -21,6 +21,8 @@
  * ('content-class', id) for each class a changed file is in now.
  */
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
+import { cppNamespaceAliasesIn } from './cpp-namespace-text';
+import type { ResolutionContext } from './types';
 
 export interface ContentClass {
   readonly id: string;
@@ -94,6 +96,14 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     needles: ['global using'],
     matches: text => text.includes('global using') && /^\s*global\s+using\s+(?!static\b)([\w.]+)\s*;/m.test(text),
   },
+  {
+    // cpp-namespaces cppNamespaceAliases: the C and C++ files that declare a namespace alias.
+    id: 'cpp-namespace-aliases',
+    extensions: ['.h', '.hh', '.hpp', '.hxx', '.inl', '.c', '.cc', '.cpp', '.cxx'],
+    ignoreCase: true,
+    needles: ['namespace'],
+    matches: text => cppNamespaceAliasesIn(text).length > 0,
+  },
 ];
 
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [
@@ -154,6 +164,19 @@ export function contentFamiliesNamed(file: string): ContentFamily[] {
 /** Whether a file can be in any class, by its path alone. */
 export function mayBeInContentClass(file: string): boolean {
   return contentClassesNamed(file).length > 0 || contentFamiliesNamed(file).length > 0;
+}
+
+/**
+ * The members of a content class, through the context, which posts
+ * ('content-class', id): a file that starts to match selects the reader, and
+ * an edit to any other file of the class's extensions does not. A context
+ * without the capability (external or test) scans.
+ */
+export function contentClassMembers(context: ResolutionContext, id: string): readonly string[] {
+  if (context.filesInContentClass) return context.filesInContentClass(id);
+  const named = contentClass(id);
+  return context.getAllFiles().filter(file => hasContentClassExtension(named, file) &&
+    (!named.matches || inContentClass(named, context.readFile(file))));
 }
 
 /** Whether a named file's text (readFile's: null when absent or over the size limit) makes it a member. */
