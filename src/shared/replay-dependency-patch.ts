@@ -463,6 +463,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         orderedPaths: scan.paths,
         previousFrameworks: JSON.parse(frameworks),
         sourceOrderChanged: moved.size > 0 || [...candidates].some(file => previousSources.has(file) !== offsets.has(file)),
+        enteredOrLeftPaths: enteredOrLeft,
         readRawNodes: stage.readRawNodes,
       }, {
         applyNodes(nodes) {
