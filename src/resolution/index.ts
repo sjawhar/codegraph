@@ -59,7 +59,7 @@ import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClas
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
-import { clearCodeIgniterControllerFiles, codeigniterResolver, isCodeIgniterRouteReference } from './frameworks/codeigniter';
+import { clearCodeIgniterControllerFiles } from './frameworks/codeigniter';
 import { expressResolveIsNoop, expressResolver } from './frameworks/express';
 import { goResolver } from './frameworks/go';
 import { reactResolveIsNoop, reactResolver } from './frameworks/react';
@@ -158,10 +158,6 @@ const RESOLUTION_READ_EDGE_KINDS: Edge['kind'][] = ['implements', 'extends'];
  */
 const CHAIN_LANGUAGES = new Set(['java', 'kotlin', 'csharp', 'swift', 'rust', 'go', 'scala', 'dart', 'objc', 'pascal']);
 const SCOPED_CHAIN_LANGUAGES = new Set(['rust']);
-const KEYED_CONFORMANCE_LANGUAGES: Readonly<Partial<Record<Language, true>>> = {
-  typescript: true, javascript: true, tsx: true, jsx: true, java: true, kotlin: true,
-  rust: true, php: true, scala: true, objc: true, pascal: true,
-};
 
 /** Languages whose `this.m()` the extractor records by the bare method name (isJsThisCall). */
 const JS_SELF_CALL_LANGUAGES = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro']);
@@ -807,10 +803,6 @@ export class ReferenceResolver {
       if (!framework.claimsReference) return false;
       const claim = framework.claimsReference(ref.referenceName);
       const routerDeclines = ref.language === 'typescript' && framework === reactRouterResolver && !claim;
-      if (this.activeDependencyCapture && framework !== codeigniterResolver &&
-          !hasWitnessedFrameworkReads(framework) && !routerDeclines) {
-        this.activeDependencyCapture.read('scope', 'project');
-      }
       if (!hasWitnessedFrameworkReads(framework) && !routerDeclines) this.referenceWitnesses?.invalidate(`framework-claim:${framework.name}`);
       return claim;
     });
@@ -2372,10 +2364,6 @@ export class ReferenceResolver {
       const witness = this.referenceWitnesses;
       const noop = witness?.observing && frameworkNoop(framework, ref, this.context);
       if (!noop && !hasWitnessedFrameworkReads(framework)) witness?.invalidate(`framework:${framework.name}`);
-      const keyedCodeIgniter = framework === codeigniterResolver && isCodeIgniterRouteReference(ref.referenceName);
-      if (this.activeDependencyCapture && !noop && !keyedCodeIgniter && !hasWitnessedFrameworkReads(framework)) {
-        this.activeDependencyCapture.read('scope', 'project');
-      }
       const candidate = framework.resolve(ref, this.context);
       if (witness?.observing) {
         if (noop) {
@@ -2408,7 +2396,6 @@ export class ReferenceResolver {
     if (frameworks.some((f) => {
       if (!f.ownsReference) return false;
       this.referenceWitnesses?.invalidate(`framework-ownership:${f.name}`);
-      this.activeDependencyCapture?.read('scope', 'project');
       return f.ownsReference(ref, this.context);
     })) {
       return candidates.length > 0
@@ -2953,11 +2940,6 @@ export class ReferenceResolver {
       // languages (Rust) split on `::` (matchScopedCallChain); other
       // dotted-receiver languages on `.` (matchDottedCallChain).
       const match = this.observeDeferred(ref, () => {
-        // Go's unread package inventory, C# global usings, Dart's library
-        // memos, and Swift's source-only conformances still need broad reads.
-        if (!Object.hasOwn(KEYED_CONFORMANCE_LANGUAGES, ref.language)) {
-          this.activeDependencyCapture?.read('scope', 'project');
-        }
         const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
           ? matchMethodCall(ref, this.context)
           : NEW_RECEIVER_SHAPE.test(ref.referenceName)
@@ -5323,7 +5305,6 @@ export class ReferenceResolver {
         }
         callableMembers.set(id, byName);
       }
-      if (membersReadOutsideOwner.has(id)) this.activeDependencyCapture?.read('scope', 'project');
       return byName;
     };
     const settle = (ref: UnresolvedRef): ResolvedRef | null => {

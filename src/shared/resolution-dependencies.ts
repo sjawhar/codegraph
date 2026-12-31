@@ -312,7 +312,6 @@ export class ResolutionDependencyCapture {
     if (!reads) {
       // The memo was warmed outside an observed occurrence.
       if (this.inputMemo) this.inputMemo.complete = false;
-      this.read('scope', 'project');
       return;
     }
     for (const dependency of reads) {
