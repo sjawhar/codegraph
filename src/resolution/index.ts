@@ -5922,10 +5922,11 @@ export class ReferenceResolver {
       }), packageLocation === null);
     }
     if (packageLocation === null) return false;
-    // The cached answer also depends on the indexed directory and manifest population.
+    // The cached answer also depends on the indexed directory and manifest population. Every
+    // reader of the memoized names posts it, not only the one that fills the memo (ruling 190).
     observed?.observeDependency?.('source-order', '');
     observed?.observeDependency?.('declared-package', '');
-    if (!this.ownPackageNames) observed?.observeDependency?.('project-package-inventory', '');
+    observed?.observeDependency?.('project-package-inventory', '');
     const own = this.projectPackageNames();
     return !own.has(name) && (packageLocation === '' || !own.has(packageLocation));
   }
