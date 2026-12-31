@@ -2,7 +2,7 @@ import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
 import { overlayNodeMasks } from './attachment';
 import {
-  refusedSelectionSource, selectChangedReaders, sealedRawNodesSql, sqlSelectionView,
+  ANSWER_FACT_FIELDS, refusedSelectionSource, selectChangedReaders, sealedRawNodesSql, sqlSelectionView,
   type ExtractionBundle, type LookupAddress, type NodeFacts, type PostingLookup, type SelectionSource, type SqlSelectionSide,
 } from './dependency-selection';
 import { readBaseDependencySchedule } from './replay-base-schedule';
@@ -266,7 +266,7 @@ function openSchemaSelection(db: SqliteDatabase, {
       postings,
       change: {
         changedPaths: paths, inputPaths, changedInputOperations, sourceOrderChanged, postExtractChanges,
-        withdrawn: bundles?.withdrawn ?? new Set(), nodeFields: fields, ...(bundles ? {} : { legacyUncompared: true }),
+        withdrawn: bundles?.withdrawn ?? new Set(), nodeFields: ANSWER_FACT_FIELDS, ...(bundles ? {} : { legacyUncompared: true }),
       },
     },
     detail: { before, after, baseRefs, rows },

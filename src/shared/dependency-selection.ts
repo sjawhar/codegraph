@@ -106,7 +106,7 @@ export interface ChangeSet {
   readonly sourceOrderChanged: boolean;
   readonly postExtractChanges: Iterable<{ before?: NodeFacts; after?: NodeFacts }>;
   readonly withdrawn: ReadonlySet<ProducerId>;                // producers of replaced bundles; always re-resolved
-  /** Added: the node columns whose change makes a node changed. Today every extracted column; D3 narrows it to ANSWER_FACT_FIELDS. */
+  /** Added: the node columns whose change makes a node changed: ANSWER_FACT_FIELDS (S-f), never a column no resolver reads. */
   readonly nodeFields: readonly string[];
   /**
    * Added for the two callers without reference bundles (the aligned route and the
@@ -680,7 +680,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
       changedPaths,
       inputPaths: [...new Set([...changedPaths, ...(input.inputPaths ?? [])])],
       changedInputOperations: [...(input.changedInputOperations ?? [])],
-      sourceOrderChanged, postExtractChanges, withdrawn, nodeFields: fields,
+      sourceOrderChanged, postExtractChanges, withdrawn, nodeFields: ANSWER_FACT_FIELDS,
     },
   };
 }
