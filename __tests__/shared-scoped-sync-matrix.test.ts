@@ -37,6 +37,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { checkOrigins, compareRows, compareSearchIndexes } from '../scripts/shared-graph/rows.mjs';
+import * as cliCompare from '../scripts/shared-graph/cli-compare.mjs';
 import CodeGraph, { getDatabasePath } from '../src';
 import type { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
@@ -389,6 +390,56 @@ function cliRead(fixture: Fixture, oracle: Oracle): void {
   if (actual !== expected) throw new Error(`CLI node output differs from a fresh index: fresh ${JSON.stringify(expected)}, shared ${JSON.stringify(actual)}`);
 }
 
+/**
+ * Repair plan 1.2 item 3: every matrix step runs the CLI comparator
+ * (`scripts/shared-graph/cli-compare.mjs`) on the fixture's reads, the shared
+ * checkout against the step's fresh index. Stdout, stderr and the exit status
+ * must be byte-equal; the multiset label and the cost go to the log.
+ */
+function cliReadsOf(oracle: Oracle, support: string[]): Array<{ args: string[] }> {
+  const names = inspect(oracle.oracle, db => db.prepare(`SELECT DISTINCT name FROM nodes
+    WHERE kind IN ('function', 'method', 'class', 'interface') AND file_path IN (SELECT value FROM json_each(?))
+    ORDER BY name LIMIT 4`).all(JSON.stringify(support)).map(row => String((row as { name: unknown }).name)));
+  const query = ['fixtureAnchor', ...names];
+  return [
+    ['node', 'fixtureAnchor'],
+    ['query', 'fixtureAnchor', '--json'],
+    ['context', query.join(' '), '--format', 'json', '--no-code'],
+    ['explore', ...query],
+    ['files', '--json'],
+    ['cycles', '--json'],
+  ].map(args => cliCompare.readSpec(args));
+}
+
+function cliCompareStep(name: string, fixture: Fixture, oracle: Oracle, support: string[], checks: StepChecks,
+  evidence: Record<string, unknown>): void {
+  const reads = cliReadsOf(oracle, support);
+  const command = [process.execPath, BIN];
+  const env = (overrides: Environment) => ({ ...process.env, ...overrides, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_WASM_RELAUNCHED: '1' });
+  const started = Date.now();
+  const shared = cliCompare.runReads({ command, cwd: fixture.root, env: env(fixture.environment), reads, timeout: 120_000 });
+  const sharedMs = Date.now() - started;
+  const fresh = cliCompare.runReads({ command, cwd: fixture.root, env: env(oracle.cliEnv), reads, timeout: 120_000 });
+  const freshMs = Date.now() - started - sharedMs;
+  const comparison = cliCompare.compareReads(shared, fresh, reads);
+  const compareMs = Date.now() - started - sharedMs - freshMs;
+  const cost = { reads: reads.length, sharedMs, freshMs, compareMs, totalMs: Date.now() - started };
+  evidence.cliCompare = { state: comparison.state, labels: comparison.labels, cost };
+  console.log(`R9_CLI_COMPARE ${JSON.stringify({ test: name, state: comparison.state, labels: comparison.labels, cost,
+    reads: reads.map(spec => spec.args.join(' ')),
+    failingFresh: comparison.failingFresh, failingShared: comparison.failingShared,
+    differences: comparison.differences.map((d: { args: string[]; fields: string[]; label: string }) =>
+      ({ read: d.args.join(' '), fields: d.fields, label: d.label })) })}`);
+  checks.record('parity', 'CLI reads (cli-compare)', () => {
+    if (comparison.state === 'differ') {
+      throw new Error(`CLI reads differ from a fresh index: ${cliCompare.describeDifferences(comparison)}`);
+    }
+    if (!cliCompare.readsUseful(comparison, reads)) {
+      throw new Error(`UNKNOWN: the fresh CLI reads do not all answer (${comparison.reason ?? JSON.stringify(comparison.failingFresh)})`);
+    }
+  });
+}
+
 /** The route and work assertions of the 02:47Z driver's `incremental-completion` check. */
 function incremental(sample: Sample, fixture: Fixture, shape: MatrixShape, cleared: boolean): string[] {
   if (sample.syncError) return [`sync: the sync threw ${sample.syncError}`];
@@ -559,6 +610,8 @@ class MatrixRun {
         } finally { graph.close(); }
       });
       if (index === 1 || index === 3) checks.record('parity', 'CLI node bytes', () => cliRead(fixture, oracle));
+      try { cliCompareStep(name, fixture, oracle, this.support, checks, evidence); }
+      catch (error) { checks.parity.push(`UNKNOWN: CLI reads (cli-compare) did not run: ${message(error)}`); }
 
       if (measured) {
         evidence.sync = { generation: measured.generation, syncError: measured.syncError, attempts: measured.attempts,
