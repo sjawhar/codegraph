@@ -276,7 +276,7 @@ async function indexGeneration(
     const filesChanged = delta ? [...new Set([...delta.added, ...delta.changed, ...delta.deleted, ...delta.nonIndexed])].sort() : [];
     // An empty target resolves nothing; the record still names its differences.
     let resolutionScope: BaseResolutionScope | undefined = parent && delta && emptyScope
-      ? { filesChanged, resolutionInputs: [], expectedFiles: [], resolvedFiles: [], inScopeFileCount: 0 }
+      ? { filesChanged, resolutionInputs: [], expectedFiles: [], resolvedFiles: [], inScopeFileCount: 0, referenceFileCount: 0 }
       : undefined;
     // Retained resolver inputs whose parent posting includes an unowned read (producer 0).
     const retainedUnowned: InputWitness[] = [];

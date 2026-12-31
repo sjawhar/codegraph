@@ -152,8 +152,10 @@ export class BaseResolutionReplay {
         this.scope.expectedFiles.some((file, i) => file !== this.scope.resolvedFiles[i])) {
       throw new BaseInvariantError('resolution_scope', 'Base update resolution visits differ from the selected files');
     }
-    // Spec, Builder Jobs, update step 4: an update that resolves every in-scope file names its lawful reason.
-    if (this.scope.inScopeFileCount > 0 && this.scope.resolvedFiles.length === this.scope.inScopeFileCount &&
+    // Spec, Builder Jobs, update step 4: an update that resolves every in-scope file names its lawful
+    // reason. Resolution visits only the files that hold a reference, so those are the whole project
+    // here (review of 9a6282cd, Medium 10).
+    if (this.scope.referenceFileCount > 0 && this.scope.resolvedFiles.length === this.scope.referenceFileCount &&
         !this.scope.wholeProjectReason) {
       throw new BaseInvariantError('resolution_scope', 'Base update resolved every in-scope file without a lawful reason');
     }

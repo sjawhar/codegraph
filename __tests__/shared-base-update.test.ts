@@ -1228,6 +1228,7 @@ interface ScopeRecord {
   expectedFiles: string[];
   resolvedFiles: string[];
   inScopeFileCount: number;
+  referenceFileCount: number;
   wholeProjectReason?: 'expected-scope-covers-project' | 'resolution-input-forces-project';
   forcingInputs?: string[];
 }
@@ -1295,33 +1296,34 @@ function freshFileCount(fresh: { database: string }): number {
   return readValue(fresh.database, db => Number(db.prepare('SELECT count(*) AS count FROM files').get()?.count));
 }
 
+// `references`: the target's files that hold a reference (lib1/u.ts and lib2/u.ts, __init__.py and tools.py hold none).
 const scopeFixtures: Array<{ name: string; before: Record<string, string>; change: Record<string, string | null>;
-  expected: string[]; inScope: number; inputs?: Array<{ path: string; files: string[] }> }> = [
+  expected: string[]; inScope: number; references: number; inputs?: Array<{ path: string; files: string[] }> }> = [
   {
     name: 'one changed file whose declarations no other file reads',
     before: { ...unrelatedFile, 'local.ts': 'function one() {}\nfunction two() {}\nexport function start() { one(); }\n' },
     change: { 'local.ts': 'function one() {}\nfunction two() {}\nexport function start() { two(); }\n' },
-    expected: ['local.ts'], inScope: 2,
+    expected: ['local.ts'], inScope: 2, references: 2,
   }, {
     name: 'a renamed declaration and its reader',
     before: { ...unrelatedFile, 'provider.ts': provider, 'reader.ts': providerReader },
     change: { 'provider.ts': provider.replace('oldName', 'newName') },
-    expected: ['provider.ts', 'reader.ts'], inScope: 3,
+    expected: ['provider.ts', 'reader.ts'], inScope: 3, references: 3,
   }, {
     name: 'a deleted file and its former reader',
     before: { ...unrelatedFile, 'provider.ts': provider, 'reader.ts': providerReader },
     change: { 'provider.ts': null },
-    expected: ['reader.ts'], inScope: 2,
+    expected: ['reader.ts'], inScope: 2, references: 2,
   }, {
     name: 'a retained Python importer of an added module',
     before: { ...unrelatedFile, 'main.py': 'import helpers.tools\n\ndef main():\n    helpers.tools.tool()\n', 'helpers/__init__.py': '' },
     change: { 'helpers/tools.py': 'def tool():\n    return 1\n' },
-    expected: ['main.py'], inScope: 4,
+    expected: ['main.py'], inScope: 4, references: 2,
   }, {
     name: 'the unchanged importer of a changed path alias',
     before: aliasTree,
     change: { 'tsconfig.json': aliasMap('lib2') },
-    expected: ['c.ts'], inScope: 4, inputs: [{ path: 'tsconfig.json', files: ['c.ts'] }],
+    expected: ['c.ts'], inScope: 4, references: 2, inputs: [{ path: 'tsconfig.json', files: ['c.ts'] }],
   },
 ];
 
@@ -1329,7 +1331,7 @@ const scopeFixtures: Array<{ name: string; before: Record<string, string>; chang
 const SCOPED_TIMEOUT = 180_000;
 
 describe.runIf(process.platform === 'linux')('scoped resolution in base update', () => {
-  test.each(scopeFixtures)('resolves exactly the affected files: $name', ({ before, change, expected, inScope, inputs }) => {
+  test.each(scopeFixtures)('resolves exactly the affected files: $name', ({ before, change, expected, inScope, references, inputs }) => {
     const run = scopedUpdate(before, change);
     expectFreshGraph(run);
     if (inputs) {
@@ -1340,7 +1342,7 @@ describe.runIf(process.platform === 'linux')('scoped resolution in base update',
     expect(freshFileCount(run.fresh)).toBe(inScope);
     expect(run.updated.resolutionScope).toEqual({
       filesChanged: Object.keys(change).sort(), resolutionInputs: inputs ?? [],
-      expectedFiles: expected, resolvedFiles: expected, inScopeFileCount: inScope,
+      expectedFiles: expected, resolvedFiles: expected, inScopeFileCount: inScope, referenceFileCount: references,
     });
   }, SCOPED_TIMEOUT);
 
@@ -1401,30 +1403,25 @@ describe.runIf(process.platform === 'linux')('scoped resolution in base update',
     expect(run.resolved).toEqual(['a.ts', 'b.ts']);
     expect(run.updated.resolutionScope).toEqual({
       filesChanged: Object.keys(change).sort(), resolutionInputs: [],
-      expectedFiles: ['a.ts', 'b.ts'], resolvedFiles: ['a.ts', 'b.ts'], inScopeFileCount: 2,
+      expectedFiles: ['a.ts', 'b.ts'], resolvedFiles: ['a.ts', 'b.ts'], inScopeFileCount: 2, referenceFileCount: 2,
       wholeProjectReason: 'expected-scope-covers-project',
     });
   }, SCOPED_TIMEOUT);
 
   test('records the changed input that forces the whole project when the engine cannot narrow it', () => {
-    // The Go module path is read once for every import (nearestGoModule), with no reader of its own.
-    const before = {
-      'go.mod': 'module example.com/a\n\ngo 1.21\n',
-      'main.go': 'package main\n\nimport "example.com/a/pkg"\n\nfunc main() { pkg.Run() }\n',
-      'pkg/p.go': 'package pkg\n\nfunc Run() { helper() }\n\nfunc helper() {}\n',
-    };
-    const run = scopedUpdate(before, { 'go.mod': 'module example.com/b\n\ngo 1.21\n' });
+    // A new composer.json changes framework detection (PHP), a read that no single reference owns.
+    const run = scopedUpdate(aliasTree, { 'composer.json': '{"require":{}}\n' });
     expectFreshGraph(run);
     const referenceFiles = readValue(run.fresh.database, db => db.prepare(
       'SELECT DISTINCT file_path AS path FROM raw_unresolved_refs ORDER BY file_path').all().map(row => String(row.path)));
-    expect(referenceFiles).toEqual(['main.go', 'pkg/p.go']);
+    expect(referenceFiles).toEqual(['c.ts', 'independent.go']);
     expect(run.resolved).toEqual(referenceFiles);
-    expect(run.updated.resolutionScope).toMatchObject({
-      filesChanged: ['go.mod'], expectedFiles: referenceFiles, resolvedFiles: referenceFiles,
-      inScopeFileCount: freshFileCount(run.fresh),
-      wholeProjectReason: 'resolution-input-forces-project', forcingInputs: ['go.mod'],
+    expect(run.updated.resolutionScope).toEqual({
+      filesChanged: ['composer.json'], resolutionInputs: [{ path: 'composer.json', files: referenceFiles }],
+      expectedFiles: referenceFiles, resolvedFiles: referenceFiles,
+      inScopeFileCount: freshFileCount(run.fresh), referenceFileCount: 2,
+      wholeProjectReason: 'resolution-input-forces-project', forcingInputs: ['composer.json'],
     });
-    expect(run.updated.resolutionScope?.resolutionInputs).toContainEqual({ path: 'go.mod', files: referenceFiles });
   }, SCOPED_TIMEOUT);
 
   test.each([
@@ -1455,6 +1452,7 @@ describe.runIf(process.platform === 'linux')('scoped resolution in base update',
     expect(run.resolved).toEqual([]);
     expect(run.updated.resolutionScope).toEqual({
       filesChanged: ['local.ts'], resolutionInputs: [], expectedFiles: [], resolvedFiles: [], inScopeFileCount: 2,
+      referenceFileCount: 1,
     });
   }, SCOPED_TIMEOUT);
 });

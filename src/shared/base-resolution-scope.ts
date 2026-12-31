@@ -23,7 +23,9 @@ export interface BaseResolutionScope {
   resolvedFiles: string[];
   /** The target's in-scope (indexed) files. */
   inScopeFileCount: number;
-  /** Set only when the update resolves every in-scope file (Spec, Builder Jobs, update step 4). */
+  /** The target's files that hold a reference: the most files resolution can visit. */
+  referenceFileCount: number;
+  /** Set only when the update resolves every file that holds a reference (Spec, Builder Jobs, update step 4). */
   wholeProjectReason?: 'expected-scope-covers-project' | 'resolution-input-forces-project';
   /** The changed inputs whose governed set the engine cannot narrow. */
   forcingInputs?: string[];
@@ -170,9 +172,9 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   // The changed resolution inputs (review of 9a6282cd, Medium 7): a changed
   // path the parent resolution read (a witnessed operation names it, as the
   // `kind` read of a TypeScript `extends` target does, or a `source` or
-  // `path-exists` posting probes it), a path the inventory names, and the path
-  // of each changed operation. A changed source is a changed bundle, not an
-  // input, unless the inventory names it.
+  // `path-exists` posting probes it), a path the inventory names, and each
+  // forcing input. A changed source is a changed bundle, not an input, unless
+  // the inventory names it.
   const sources = new Set(change.changedPaths);
   const witnessed = new Set(operationPath.values());
   const probed = db.prepare(`SELECT 1 FROM base.${DEPENDENCY_POSTINGS} WHERE kind IN ('source', 'path-exists') AND key = ? LIMIT 1`);
@@ -184,7 +186,7 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   // alias configuration).
   const inputPaths = change.inputPaths.filter(file => sources.has(file) || inputs.has(file));
   const tracked = new Set(inputPaths);
-  for (const file of [...ownedByPath.keys(), ...forcing]) inputs.add(file);
+  for (const file of forcing) inputs.add(file);
 
   // One selection source for the union and every per-input row (review of
   // 9a6282cd, Medium 5): its views, postings and node delta are built once.
@@ -248,12 +250,13 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   const scope: BaseResolutionScope = {
     filesChanged: sorted(change.filesChanged),
     resolutionInputs: [...resolutionInputs].map(([path, files]) => ({ path, files })),
-    expectedFiles: expected, resolvedFiles: [], inScopeFileCount,
+    expectedFiles: expected, resolvedFiles: [], inScopeFileCount, referenceFileCount: referenceFiles.size,
   };
   if (forcing.size && expected.length > 0) {
     scope.wholeProjectReason = 'resolution-input-forces-project';
     scope.forcingInputs = sorted(forcing);
-  } else if (inScopeFileCount > 0 && expected.length === inScopeFileCount) {
+  } else if (referenceFiles.size > 0 && expected.length === referenceFiles.size) {
+    // Resolution visits only files that hold a reference (review of 9a6282cd, Medium 10).
     scope.wholeProjectReason = 'expected-scope-covers-project';
   }
   return scope;

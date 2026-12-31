@@ -6,7 +6,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { isResolutionInput, RESOLUTION_INPUTS, type BaseResolutionScope } from '../src/shared/base-resolution-scope';
+import { BaseResolutionReplay } from '../src/shared/base-resolution-replay';
 import { buildBase, updateBase } from '../src/shared/build';
+import type { SqliteDatabase } from '../src/db/sqlite-adapter';
 import * as selection from '../src/shared/dependency-selection';
 import type { BaseManifest } from '../src/shared/store';
 
@@ -385,4 +387,35 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
     expect(updated.resolved).toEqual([]);
     expect(updated.manifest.resolutionScope).toMatchObject({ filesChanged: ['data.json'], resolutionInputs: [], expectedFiles: [] });
   }, 180_000);
+
+  test('names the lawful reason when every file that holds a reference is in scope (Medium 10)', async () => {
+    // lib1/u.ts and lib2/u.ts hold declarations only: resolving c.ts and unrelated.ts is every visit possible.
+    const repository = scopedRepository(aliasTree);
+    const parent = await repository.build();
+    repository.change({ 'c.ts': `\n${aliasTree['c.ts']}`, 'unrelated.ts': `\n${unrelated}` });
+    const updated = await repository.update(parent);
+    await expectFreshGraph(repository, updated);
+    expect(updated.resolved).toEqual(['c.ts', 'unrelated.ts']);
+    expect(updated.manifest.resolutionScope).toMatchObject({
+      inScopeFileCount: 4, referenceFileCount: 2, wholeProjectReason: 'expected-scope-covers-project',
+    });
+  }, 180_000);
+});
+
+test('the whole-resolution guard counts the files that hold a reference (Medium 10)', () => {
+  // Two of four indexed files hold references; resolving both is every visit possible.
+  const scope = (wholeProjectReason?: BaseResolutionScope['wholeProjectReason']): BaseResolutionScope => ({
+    filesChanged: ['a.ts', 'b.ts'], resolutionInputs: [], expectedFiles: ['a.ts', 'b.ts'], resolvedFiles: [],
+    inScopeFileCount: 4, referenceFileCount: 2, ...wholeProjectReason ? { wholeProjectReason } : {},
+  });
+  const seal = (resolution: BaseResolutionScope) => {
+    // No retained reference to replay: the replay reads nothing from the database.
+    const replay = new BaseResolutionReplay({} as SqliteDatabase, resolution, new Map(), new Map());
+    replay.visit('a.ts');
+    replay.visit('b.ts');
+    replay.seal();
+  };
+  expect(() => seal(scope())).toThrow('Base update resolved every in-scope file without a lawful reason');
+  expect(() => seal(scope('expected-scope-covers-project'))).not.toThrow();
+  expect(() => seal({ ...scope(), expectedFiles: ['a.ts'], referenceFileCount: 3 })).toThrow('visits differ');
 });
