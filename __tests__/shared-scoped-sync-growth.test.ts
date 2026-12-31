@@ -1071,12 +1071,15 @@ test.runIf(process.platform === 'linux')('batch boundary', async () => {
 // each whole-population counter the row reaches is seen at every size across the whole sync, and
 // those whose rows are a whole list (file paths, node names) strictly grow in rows. The exact path
 // fingerprints the Python roots with no list (no paths to count), which b1's rule counts as
-// whole-project; the zero-node heal reads the stage's file rows, which red Job 2 read as 0 rows.
+// whole-project. `getAllFiles` is not reached: its one caller on this route was the zero-node heal,
+// which a selected-files run no longer makes (cafb43e97), so the growth Job at 118e698c (UID
+// 0faa0a34-cdda-406b-bad4-d201ba1a11f4) saw 0 calls at every size; a whole list read is still
+// counted by the scan and context counters.
 // Scala, Rust and C# reach the scan sites red Job 2 found (C# only on this route at c2's base).
 const forcedRows: readonly (readonly [string, Row, readonly Counter[], readonly Counter[]])[] = [
-  ['python', ROWS[1]!, [FINGERPRINT, 'getAllFiles', 'getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES, 'buildPythonModuleIndex'],
+  ['python', ROWS[1]!, [FINGERPRINT, 'getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES, 'buildPythonModuleIndex'],
     ['getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES, 'buildPythonModuleIndex']],
-  ['go', ambientGoRow, ['getAllFiles', 'getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES],
+  ['go', ambientGoRow, ['getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES],
     ['getAllFilePaths', 'iterateNodeNames', CONTEXT_FILES]],
   ['scala', languageRow('scala'), ['scalaPackageObjects'], ['scalaPackageObjects']],
   ['rust', languageRow('rust'), ['rustPathLoads'], ['rustPathLoads']],
