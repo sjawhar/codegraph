@@ -117,7 +117,7 @@ export interface BaseResolutionChange {
   filesChanged: readonly string[];
   /** Source paths whose extraction bundle is added, changed or deleted, including reparsed retained files. */
   changedPaths: readonly string[];
-  /** Every changed tracked path, source or not. */
+  /** Every changed tracked path, source or not; the selector gets the changed sources and resolution inputs among them. */
   inputPaths: readonly string[];
   /** Retained files whose post-extract references differ from the parent's. */
   postExtractChanged: ReadonlySet<string>;
@@ -174,17 +174,22 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   // of each changed operation. A changed source is a changed bundle, not an
   // input, unless the inventory names it.
   const sources = new Set(change.changedPaths);
-  const tracked = new Set(change.inputPaths);
   const witnessed = new Set(operationPath.values());
   const probed = db.prepare(`SELECT 1 FROM base.${DEPENDENCY_POSTINGS} WHERE kind IN ('source', 'path-exists') AND key = ? LIMIT 1`);
   const inputs = new Set(change.inputPaths.filter(file => isResolutionInput(file) ||
     (!sources.has(file) && (witnessed.has(file) || probed.get(file) !== undefined))));
+  // The selector sees the changed sources and the resolution inputs alone: a
+  // changed path no resolution read, such as a data file, selects no reader
+  // (review of 9a6282cd, Medium 11; R9's derivation reads any `.json` path as
+  // alias configuration).
+  const inputPaths = change.inputPaths.filter(file => sources.has(file) || inputs.has(file));
+  const tracked = new Set(inputPaths);
   for (const file of [...ownedByPath.keys(), ...forcing]) inputs.add(file);
 
   // One selection source for the union and every per-input row (review of
   // 9a6282cd, Medium 5): its views, postings and node delta are built once.
   const source = parentBaseSelectionSource(db, {
-    changedPaths: change.changedPaths, inputPaths: change.inputPaths, changedInputOperations: owned,
+    changedPaths: change.changedPaths, inputPaths, changedInputOperations: owned,
   });
   // A framework's appended reference (resolution_post_extract_refs) is a reader
   // with no raw extraction row, which the parent adapter's readers skip. Its

@@ -375,4 +375,14 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
     const packageInput = RESOLUTION_INPUTS.find(input => input.path.test('package.json'));
     expect([...new Set(packageInput?.reads.map(read => read.owned))].sort()).toEqual([false, true]);
   });
+
+  test('an unread JSON data file selects no reader (Medium 11)', async () => {
+    const repository = scopedRepository({ ...aliasTree, 'data.json': '{"x":1}\n' });
+    const parent = await repository.build();
+    repository.change({ 'data.json': '{"x":2}\n' });
+    const updated = await repository.update(parent);
+    await expectFreshGraph(repository, updated);
+    expect(updated.resolved).toEqual([]);
+    expect(updated.manifest.resolutionScope).toMatchObject({ filesChanged: ['data.json'], resolutionInputs: [], expectedFiles: [] });
+  }, 180_000);
 });
