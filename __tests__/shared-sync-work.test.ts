@@ -242,9 +242,8 @@ test.runIf(process.platform === 'linux')('shared sync keeps unrelated occurrence
     expect(results).toHaveLength(1);
     const { replayWork, referenceReuse } = results[0]!;
     expect(exactCalls).toEqual(['editedTarget']);
-    if (replayWork.dependencyExecution?.route !== 'keyed') {
-      expect(replayWork.groupRejections.contactChanged).toBeGreaterThan(0);
-    }
+    // An added provider on a clean predecessor is an ordinary edit: ruling 136 section 5 keeps it keyed.
+    expect(replayWork.dependencyExecution, JSON.stringify(replayWork.dependencyExecution)).toMatchObject({ route: 'keyed' });
     return { visits: replayWork.rawReferencesVisited, resolved: referenceReuse.resolved, reused: referenceReuse.reused, unrelatedClaims };
   }
 
@@ -1003,9 +1002,9 @@ test.runIf(process.platform === 'linux').each(['missing', 'competing'] as const)
     const { work, calls } = await syncWithReferenceCalls(checkout, generation);
     expect(calls.filter(({ path }) => path === 'call.js' || path?.startsWith('background'))
       .map(({ path, name }) => ({ path, name }))).toEqual([{ path: 'call.js', name: 'lateTarget' }]);
-    if (work.dependencyExecution?.route === 'keyed') {
-      expect(work.dependencySelection?.producers).toContain(calls.find(({ path }) => path === 'call.js')!.id);
-    }
+    // An added candidate is an ordinary edit: the sync stays keyed and selects the grouped call's producer.
+    expect(work.dependencyExecution, JSON.stringify(work.dependencyExecution)).toMatchObject({ route: 'keyed' });
+    expect(work.dependencySelection?.producers).toContain(calls.find(({ path }) => path === 'call.js')!.id);
     const actual = inspectOverlay(checkout, generation, 1, db => {
       if (hasTarget) {
         expect(db.prepare("SELECT file_path FROM nodes WHERE name = 'lateTarget' ORDER BY file_path").all())
