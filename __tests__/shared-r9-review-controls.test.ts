@@ -11,7 +11,9 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { afterEach, beforeEach, expect, vi } from 'vitest';
+import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
@@ -35,7 +37,6 @@ const EXPECTED_RED: ExpectedRedTable = {
   'B1: stays keyed when a later edit changes the body of a function another file calls (overlay caller)': { pr: 'b2', reason: /^\[[\s\S]*?\{"route":\{"route":"fallback","reason":"unselected-incident-edge"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B4: stays keyed on a base whose React route table adds references': { pr: 'b3', reason: /^\[\{"route":\{"route":"fallback","reason":"unproved-post-extract-reference-delta"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B6: stays keyed after an unindexed resolver manifest edit': { pr: 'b3', reason: /^\{"route":\{"route":"fallback","reason":"initial-exact-replay"[^{}]*\},[^{}]*"sparsePublicationFallback":"changed-inherited-resolver-input"\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
-  'B7: hides a renamed route name from the shared vocabulary after keyed replay': { pr: 'a', reason: /^expected \[ Array\(\d+\) \] to not include 'GET \/item'$/ },
   'B5: stays keyed on an unrelated edit in a project with a java file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: springEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B5: stays keyed on an unrelated edit in a project with a ruby file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: sidekiqEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
   'B5: stays keyed on an unrelated edit in a project with a cpp file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: cppEdges, cppTemplateEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
@@ -344,8 +345,13 @@ test.runIf(process.platform === 'linux')('B6: stays keyed after an unindexed res
   expect(step.route, JSON.stringify(step)).toMatchObject({ route: 'keyed' });
 }, 120_000);
 
-// B7, review control review-controls-4.
-test.runIf(process.platform === 'linux')('B7: hides a renamed route name from the shared vocabulary after keyed replay', async () => {
+// B7, review control review-controls-4. A fresh index of the same tree keeps the
+// vocabulary row its extraction wrote before the Express remount renamed the
+// route (segment-vocab.test.ts), so a fresh index also returns `GET /item` from
+// three readers (repair plan, eighth change log; Job c9c12b54). The shared
+// readers must answer exactly as that fresh index does, and the explore miss
+// diagnostics, which list only names a live node holds, must not list it.
+test.runIf(process.platform === 'linux')('B7: shared vocabulary readers equal a fresh index after a keyed route rename', async () => {
   const mount = (prefix: string) => `import express from 'express';
 import routes from './routes';
 const app = express();
@@ -364,29 +370,73 @@ export default routes;
 `,
     'Screen.tsx': 'export function Screen() { return <main>Screen</main>; }\n',
   }, 'clean');
-  const names = (db: SqliteDatabase) => new QueryBuilder(db, true).getNamesForSegment('item', 20).sort();
   const held = openPublished(checkout, generation);
   let before: string[];
-  try { before = names(held.getDb()); } finally { held.close(); }
+  try { before = new QueryBuilder(held.getDb(), true).getNamesForSegment('item', 20); } finally { held.close(); }
   write(checkout.root, readerPath, reader.replace(callName, 'changing_provider.alternate_action'));
   write(checkout.root, 'app.ts', mount('/new'));
   const measured = await observeSync(checkout);
   if (measured.outcome.kind === 'refused') throw measured.outcome.error;
   const route = dependencyExecution(measured.runs.at(-1)!.result) ?? null;
   const latest = openPublished(checkout, generation);
-  let after: string[];
   let routes: unknown[];
+  let words: string[];
+  let expected: ReturnType<typeof vocabularyAnswers>;
+  let actual: ReturnType<typeof vocabularyAnswers>;
+  let miss: ReturnType<QueryBuilder['getExploreMissDiagnostics']>;
   try {
-    after = names(latest.getDb());
-    routes = latest.getDb().prepare("SELECT name FROM nodes WHERE kind = 'route' AND file_path = 'routes.ts'").all();
+    const db = latest.getDb();
+    routes = db.prepare("SELECT name FROM nodes WHERE kind = 'route' AND file_path = 'routes.ts'").all();
+    // Built after the sync, beside the overlay, from the same working tree.
+    const fresh = await freshVocabularyIndex(checkout.root);
+    try {
+      words = vocabularySegments(fresh, db);
+      expected = vocabularyAnswers(fresh, false, words);
+      actual = vocabularyAnswers(db, true, words);
+    } finally { fresh.close(); }
+    miss = new QueryBuilder(db, true).getExploreMissDiagnostics('item');
   } finally { latest.close(); }
-  console.log(`R9_REVIEW_VOCAB ${JSON.stringify({ route, before, after, routes })}`);
+  const readers = Object.keys(expected) as (keyof typeof expected)[];
+  const differing = Object.fromEntries(readers.filter(name => !isDeepStrictEqual(actual[name], expected[name]))
+    .map(name => [name, { fresh: expected[name], shared: actual[name] }]));
+  console.log(`R9_REVIEW_VOCAB ${JSON.stringify({ route, before, routes, item: { fresh: expected.getNamesForSegment.item,
+    shared: actual.getNamesForSegment.item }, differing: Object.keys(differing), miss })}`);
   expect(before).toContain('GET /item');
   expect(route, JSON.stringify(route)).toMatchObject({ route: 'keyed' });
   expect(routes).toEqual([{ name: 'GET /new/item' }]);
-  expect(after).toContain('GET /new/item');
-  expect(after).not.toContain('GET /item');
-}, 120_000);
+  expect(words, 'UNKNOWN: the fixture has no route vocabulary').toEqual(expect.arrayContaining(['get', 'item', 'new']));
+  expect(differing, 'shared vocabulary readers that differ from a fresh index').toEqual({});
+  // The live route is a candidate, so the reader lists names here and the absence below can fail.
+  expect(miss.candidates, 'shared explore miss candidates').toContain('GET /new/item');
+  expect(miss.candidates, 'shared explore miss candidates').not.toContain('GET /item');
+}, 180_000);
+
+/** A standalone index of `root`'s working tree, opened read-only. */
+async function freshVocabularyIndex(root: string): Promise<SqliteDatabase> {
+  const fresh = await CodeGraph.init(root);
+  try { expect(await fresh.indexAll()).toMatchObject({ success: true, filesErrored: 0 }); } finally { fresh.close(); }
+  return createDatabase(getDatabasePath(root), { readOnly: true }).db;
+}
+
+/** Every segment either side's vocabulary holds. */
+function vocabularySegments(fresh: SqliteDatabase, published: SqliteDatabase): string[] {
+  const read = (db: SqliteDatabase) => db.prepare('SELECT DISTINCT segment FROM name_segment_vocab').all()
+    .map(row => row.segment as string);
+  return [...new Set([...read(fresh), ...read(published)])].sort();
+}
+
+/** What each of the four vocabulary readers answers for every segment, unlimited, as each reader returns it. */
+function vocabularyAnswers(db: SqliteDatabase, shared: boolean, words: readonly string[]) {
+  const queries = new QueryBuilder(db, shared);
+  const miss: unknown[] = [];
+  for (let i = 0; i < words.length; i += 16) miss.push(queries.getExploreMissDiagnostics(words.slice(i, i + 16).join(' ')));
+  return {
+    getNamesForSegment: Object.fromEntries(words.map(word => [word, queries.getNamesForSegment(word, -1)])),
+    getSegmentNameCounts: queries.getSegmentNameCounts([...words]),
+    getSegmentCoOccurrence: queries.getSegmentCoOccurrence(words.map(word => ({ segment: word, word })), 1, -1),
+    getExploreMissDiagnostics: miss,
+  };
+}
 
 // B5, review control review-controls-5. The `none` arm is the in-run positive control.
 test.runIf(process.platform === 'linux').each([
