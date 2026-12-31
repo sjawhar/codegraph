@@ -124,7 +124,7 @@ import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule 
 import { loadWorkspacePackagesAndManifests, workspaceFingerprint, workspacePackageDirOf, type ManifestDiscovery, type WorkspacePackages } from './workspace-packages';
 import { logDebug } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
-import type { CrossFileNodes, ReExport } from './types';
+import type { CrossFileNodes, PythonRoots, ReExport, StagedPythonRoots } from './types';
 import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
 import { LRUCache } from './lru-cache';
@@ -676,6 +676,8 @@ export class ReferenceResolver {
   private contentFamiliesScanned = new Set<string>();
   /** Each content class's members as a keyed sync derives them (setReplayContentClasses); never scanned. */
   private replayContentClasses?: StagedContentClasses;
+  /** The Python root set a keyed sync proved unchanged (setReplayPythonRoots); the module index is then probed. */
+  private replayPythonRoots?: StagedPythonRoots;
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private replayNodeName?: (name: string) => boolean;
@@ -1265,6 +1267,21 @@ export class ReferenceResolver {
     this.replayContentClasses = classes;
   }
 
+  /**
+   * The Python root set a keyed sync proved unchanged since its predecessor
+   * (shared/python-roots-stage.ts). The module search then probes the index
+   * for each path it names (one primary-key seek, or one range under a
+   * folder) instead of building the index from every file.
+   */
+  setReplayPythonRoots(roots: PythonRoots): void {
+    this.replayPythonRoots = {
+      projectRoots: roots.projectRoots,
+      localRoots: roots.localRoots,
+      hasFile: file => this.isIndexedFile(file),
+      hasPythonFileUnder: dir => this.queries.hasPythonFilesUnder(dir),
+    };
+  }
+
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */
   private scanFile(filePath: string): string | null {
     if (this.fileCache.has(filePath)) {
@@ -1513,6 +1530,7 @@ export class ReferenceResolver {
         return this.queries.getAllFilePaths();
       },
       filesInContentClass: (id) => this.filesInContentClass(id),
+      stagedPythonRoots: () => this.replayPythonRoots,
       // The ambient-module scan's list (DECLARATION_FILES_CLASS); its readers post ('ambient', 'declaration-files').
       getDeclarationFiles: () => this.filesInContentClass(DECLARATION_FILES_CLASS),
       getFilesInDirectory: (dir) => this.queries.getFilesInDirectory(dir),
@@ -4369,9 +4387,9 @@ export class ReferenceResolver {
    * Digest of the package roots Python import resolution rests on (see
    * `pythonRootFingerprint`). Build configs are read from disk rather than
    * the file cache, so a sync after an edit sees the edit. Empty for a
-   * project with no Python.
+   * project with no Python. `onRoots` receives the root set it digests.
    */
-  getPythonRootFingerprint(discoveredPythonFiles?: readonly string[]): string {
+  getPythonRootFingerprint(discoveredPythonFiles?: readonly string[], onRoots?: (roots: PythonRoots) => void): string {
     const context = this.diskContext();
     if (discoveredPythonFiles) {
       // Disjoint claims on the same root keep the first reach. Match SQLite's BINARY path order.
@@ -4381,7 +4399,7 @@ export class ReferenceResolver {
         .sort((a, b) => a.bytes.compare(b.bytes))
         .map(({ file }) => file);
     }
-    return pythonRootFingerprint(context);
+    return pythonRootFingerprint(context, onRoots);
   }
 
   /**

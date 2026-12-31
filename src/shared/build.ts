@@ -20,6 +20,7 @@ import { sealBaseReadStatistics } from './base-read-statistics';
 import { sealBaseUnownedInputOperations } from './resolution-dependencies';
 import { BASE_SOURCE_PATHS } from './replay-source-order';
 import { BASE_CONTENT_CLASSES, contentClassReader, sealBaseContentClasses } from './content-class-stage';
+import { PYTHON_ROOTS_ROW, basePythonRoots } from './python-roots-stage';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
   for (const name of fs.readdirSync(parent)) {
@@ -157,6 +158,8 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
         const contentClasses = sealBaseContentClasses(db, contentClassReader(source, admitSourceReads(source, before.inputs)));
         finishContentClasses?.(trace ? { databasePageBytesAdded:
           (Number(db.pragma('main.page_count', { simple: true })) - contentClassPages) * Number(db.pragma('main.page_size', { simple: true })) } : undefined);
+        // The Python root set (ruling 202): a keyed sync that cannot move a root probes the index instead of building it.
+        const pythonRoots = basePythonRoots(db, source);
         const pagesBefore = trace ? Number(db.pragma('main.page_count', { simple: true })) : 0;
         const finishReadStatistics = trace?.('read-statistics-seal');
         db.transaction(() => {
@@ -166,6 +169,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
           put.run(META.engine, engineId, Date.now());
           put.run(BASE_SOURCE_PATHS, JSON.stringify(after.sourcePaths), Date.now());
           put.run(BASE_CONTENT_CLASSES, contentClasses, Date.now());
+          put.run(PYTHON_ROOTS_ROW, pythonRoots, Date.now());
         })();
         if (finishReadStatistics) {
           const pagesAfter = Number(db.pragma('main.page_count', { simple: true }));
