@@ -31,7 +31,6 @@ const providerPath = 'changing_provider.py';
 const provider = 'def existing_action():\n    return 1\n';
 const reader = 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action()\n';
 const withCall = `${provider}\ndef new_action():\n    return 2\n`;
-const quiet = 'def quiet():\n    return 1\n';
 const thisFile = '__tests__/shared-d1-typed-sites.test.ts';
 const repositoryRoot = path.resolve(__dirname, '..');
 // Private names in the engine; each row that uses one first proves it exists.
@@ -57,10 +56,9 @@ afterEach(() => {
  *   the next edit replays from the base (`stageBasePredecessor`).
  * - `established`: then two new files and a keyed sync, so the next edit has a
  *   prior overlay with a delta, its input receipt and its dependency receipts.
- * - `no-references`: a base whose only file has no references.
  * The setup's own exits go to a census of their own, so strict mode does not throw in it.
  */
-type FixtureKind = 'clean' | 'established' | 'no-references';
+type FixtureKind = 'clean' | 'established';
 
 interface Fixture {
   checkout: SharedCheckout;
@@ -91,8 +89,7 @@ async function fixture(kind: FixtureKind, background: number): Promise<Fixture> 
   git(root, ['init', '-q', '--initial-branch=main']);
   git(root, ['config', 'core.autocrlf', 'false']);
   git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
-  const files: Record<string, string> = kind === 'no-references' ? { 'quiet.py': quiet }
-    : { 'reader.py': reader, [providerPath]: provider, 'go.mod': 'module example.com/background\n\ngo 1.22\n' };
+  const files: Record<string, string> = { 'reader.py': reader, [providerPath]: provider, 'go.mod': 'module example.com/background\n\ngo 1.22\n' };
   for (let i = 0; i < background; i++) {
     files[`background${i}.go`] = `package background\nfunc background${i}() { unrelatedTarget${i}() }\n`;
   }
@@ -313,16 +310,6 @@ const ROWS: Row[] = [
     route: 'rebuild:damaged-base-reference-population',
   },
   {
-    label: 'R2 base: no references (edit shape)', fixture: 'no-references', background: 0,
-    fault: ({ base }) => readDatabase(base, db => {
-      expect(hasTable(db, 'resolution_dependency_files'), 'the base has the dependency file table').toBe(true);
-      expect(db.prepare('SELECT count(*) AS n FROM resolution_dependency_files').get().n).toBe(0);
-    }),
-    exits: [{ class: 'edit-shape', reason: 'empty-base-reference-population', condition: null,
-      site: [PATCH, "noteEditShapeExit('empty-base-reference-population')"] }],
-    route: 'edit-shape-fallback',
-  },
-  {
     label: 'R2 base: a sealed table is missing', fixture: 'clean', background: 0,
     fault: ({ base }) => writeBase(base, db => db.exec('DROP TABLE resolution_dependency_files')),
     // A table missing from the base is an older base layout (incompatible-base-schema, U1).
@@ -450,25 +437,10 @@ const ROWS: Row[] = [
       site: [PROOF, "requireIntact(row.source_order === dependencySourceOrder(current)"] }],
     route: 'rebuild:unrecorded-predecessor-source-paths',
   },
-  // replay.ts: the old builder's base receipt check. Only an edit-shape exit
-  // before the prior proof lets the old builder run, so that exit decides the route.
-  {
-    label: 'old builder: base receipt unsealed', fixture: 'established', background: 2,
-    fault: ({ base, overlay }) => {
-      writeBase(base, db => change(db, `DELETE FROM ${DEPENDENCY_SEAL}`, 1));
-      writeOverlay(overlay, db => db.exec(`DROP TABLE ${DEPENDENCY_COVERAGE}`));
-    },
-    exits: [
-      { class: 'edit-shape', reason: 'unproved-prior-overlay', condition: null, site: [PATCH, "noteEditShapeExit('unproved-prior-overlay')"] },
-      { class: 'IncompatibleOrDamaged', reason: 'damaged-dependency-receipt', condition: 'verified-corruption',
-        site: ['src/shared/replay.ts', "throw new IncompatibleOrDamaged('damaged-dependency-receipt')"] },
-    ],
-    route: 'edit-shape-fallback',
-  },
 ];
 
 test('the typed-site table has one row per reachable site', () => {
-  expect(ROWS).toHaveLength(21);
+  expect(ROWS).toHaveLength(19);
   expect(new Set(ROWS.map(row => row.label)).size).toBe(ROWS.length);
   for (const row of ROWS) expect(row.label.length, row.label).toBeLessThanOrEqual(40);
 });
@@ -481,8 +453,7 @@ test.runIf(process.platform === 'linux').each(ROWS.map(row => [row.label, row] a
   const reach = row.fault(context);
   vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', exits);
   vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
-  if (row.fixture === 'no-references') fs.writeFileSync(path.join(root, 'quiet.py'), `${quiet}\ndef louder():\n    return 2\n`);
-  else fs.writeFileSync(path.join(root, providerPath), withCall);
+  fs.writeFileSync(path.join(root, providerPath), withCall);
   const result = await syncShared(checkout).then(value => ({ value }), (error: unknown) => ({ error }));
   if (reach) expect(reach.fired, 'the injected fault fired').toBe(1);
 

@@ -1,74 +1,8 @@
 [
   {
-    "reason": "missing-donor-proof",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "checks the complete predecessor when discovery omits a newly added file",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-prior-overlay",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "checks the complete predecessor when discovery omits a newly added file",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "missing-donor-proof",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "checks the edge again just before publishing a sparse candidate",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-prior-overlay",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "checks the edge again just before publishing a sparse candidate",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "missing-donor-proof",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "checks the source again just before publishing a sparse candidate",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-prior-overlay",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "checks the source again just before publishing a sparse candidate",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "missing-donor-proof",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "compares all live sparse patch phases with a fresh index",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-prior-overlay",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "compares all live sparse patch phases with a fresh index",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-prior-overlay",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "keeps exact replay when the base contains prerequisite producers",
-    "closedBy": "b2"
-  },
-  {
     "reason": "unproved-prior-overlay",
     "testFile": "__tests__/shared-affected-execution.test.ts",
     "testName": "matches fresh edge order when an inherited caller is untracked without a byte change",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "missing-donor-proof",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "uses exact publication when a replacement can synthesize a Go implementation edge",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-prior-overlay",
-    "testFile": "__tests__/shared-affected-execution.test.ts",
-    "testName": "uses exact publication when a replacement can synthesize a Go implementation edge",
     "closedBy": "b2"
   },
   {
@@ -183,18 +117,6 @@
     "reason": "unproved-prior-overlay",
     "testFile": "__tests__/shared-predecessor-proof.test.ts",
     "testName": "M8: unchanged sync keeps a covered non-WAL overlay",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "missing-donor-proof",
-    "testFile": "__tests__/shared-predecessor-proof.test.ts",
-    "testName": "predecessor proof: Go patch route",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-prior-overlay",
-    "testFile": "__tests__/shared-predecessor-proof.test.ts",
-    "testName": "predecessor proof: Go patch route",
     "closedBy": "b2"
   },
   {
@@ -384,21 +306,9 @@
     "closedBy": "b2"
   },
   {
-    "reason": "no-keyed-predecessor",
-    "testFile": "__tests__/shared-sync-work.test.ts",
-    "testName": "keeps Go lookups when upgrading an older keyed predecessor",
-    "closedBy": "b2"
-  },
-  {
     "reason": "unproved-prior-overlay",
     "testFile": "__tests__/shared-transitive-reference-execution.test.ts",
     "testName": "drops phase reuse when a retained method lookup row changes",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-prior-overlay",
-    "testFile": "__tests__/shared-transitive-reference-execution.test.ts",
-    "testName": "schedules the unchanged reader from the retargeted prerequisite edge",
     "closedBy": "b2"
   },
   {
