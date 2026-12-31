@@ -82,6 +82,23 @@ PY
   exit 0
 fi
 
+if [[ $CR4_KIND == oracle ]]; then
+  # The expected scope of one update, from the two pinned bases (public Legion only: the pod's own disk holds both).
+  (( ! private ))
+  mkdir -p "$W/dbs/parent" "$W/dbs/target" "$W/scope"
+  pod fetch "$CR4_PARENT_URI" "$CR4_PARENT_SHA" parent.tar.gz
+  tar -xzf parent.tar.gz -C "$W/dbs/parent" && rm parent.tar.gz
+  pod fetch "$CR4_TARGET_URI" "$CR4_TARGET_SHA" target.tar.gz
+  tar -xzf target.tar.gz -C "$W/dbs/target" && rm target.tar.gz
+  say "staged both bases"
+  python3 "$H/oracle.py" --parent "$W/dbs/parent/$CR4_PARENT_GEN/codegraph.db" --target "$W/dbs/target/$CR4_TARGET_GEN/codegraph.db" \
+    --repo "$W/src/repo" --from "$CR4_PARENT_COMMIT" --to "$CR4_COMMIT" --out "$W/scope" > "$W/results/oracle.out" 2> "$W/results/oracle.err"
+  say "oracle done"
+  for name in diff.tsv expected.json reasons.json far.json; do pod put "$W/scope/$name" "$name" >&3; done
+  completed=1
+  exit 0
+fi
+
 [[ $CR4_KIND == update ]]
 mkdir -m 700 -p "$repo_dir/bases"
 if (( private )); then pod receive parent parent.tar.gz; else pod fetch "$CR4_PARENT_URI" "$CR4_PARENT_SHA" parent.tar.gz; fi

@@ -268,7 +268,7 @@ def build_cli(args, state_dir, cluster):
 
 SOURCE_RUN = '6812-t3s-cr4-src'
 WORKERS = ('gke_theorem-agent-infra_us-central1_theorem-us-central1', 'gke_theorem-agent-infra_us-west1_dispatch')
-JOB_FILES = ('job.sh', 'cr4pod.py', 'update-driver.mjs', 'watcher.mjs')
+JOB_FILES = ('job.sh', 'cr4pod.py', 'update-driver.mjs', 'watcher.mjs', 'oracle.py')
 
 
 def short(repo):
@@ -336,7 +336,7 @@ def stage_sources(args, state_dir):
 
 def job_spec(kind, repo, commit, cli, state_dir, sources, **extra):
     cert, _ = collector(state_dir)
-    label = f'{"b" if kind == "base" else "u"}{short(repo)}-{commit[:8]}-{cli["head"][:6]}{extra.pop("suffix", "")}'
+    label = f'{ {"base": "b", "update": "u", "oracle": "o"}[kind]}{short(repo)}-{commit[:8]}-{cli["head"][:6]}{extra.pop("suffix", "")}'
     env = {'CR4_REPO': REPOS[repo]['canonical'], 'CR4_COMMIT': commit, 'CR4_CLI_URI': cli['archive'], 'CR4_CLI_SHA': cli['sha256'],
            'HOME': '/scratch/home', 'TMPDIR': '/scratch/tmp',
            # The engine's 60 s main-thread watchdog killed a Legion base build after 11,242 s (blg-629b2dfb-0aeffa-r3).
@@ -346,10 +346,10 @@ def job_spec(kind, repo, commit, cli, state_dir, sources, **extra):
     else:
         env.update({'CR4_SOURCE_URI': sources[repo]['uri'], 'CR4_SOURCE_SHA': sources[repo]['sha256']})
     env.update(extra.pop('env', {}))
-    deadline = extra.pop('deadline', None) or (14400 if kind == 'base' else 5400)
+    deadline = extra.pop('deadline', None) or {'base': 14400, 'oracle': 7200}.get(kind, 5400)
     return {'kind': kind, 'target': repo, 'head': cli['head'], 'run': f'6812-t3s-cr4-{cli["head"][:8]}', 'label': label,
             'session': session_id(), 'title': f'{SESSION_TITLE}: {kind} {repo} {commit[:8]}', 'deadline': deadline,
-            'scratchGiB': 80, 'cpu': '4', 'memory': '16Gi', 'env': env, 'files': files(*JOB_FILES),
+            'scratchGiB': extra.pop('scratchGiB', 80), 'cpu': '4', 'memory': '16Gi', 'env': env, 'files': files(*JOB_FILES),
             'entry': '/bin/bash /scratch/job.sh', **extra}
 
 
@@ -546,21 +546,12 @@ def local_db(state_dir, base):
 
 
 
+
 def far_facts(parent_db, target_db, result):
-    """For each far candidate: the parent's first raw reference id, and the counts the named-file rule checks."""
-    import sqlite3
-    parent = sqlite3.connect(f'file:{parent_db}?mode=ro', uri=True)
-    target = sqlite3.connect(f'file:{target_db}?mode=ro', uri=True)
-    first = dict(parent.execute('SELECT file_path, min(id) FROM raw_unresolved_refs GROUP BY file_path'))
-    order = sorted(set(first.values()))
-    position = {v: i for i, v in enumerate(order)}
-    facts = {}
-    for path in result['far_candidates']:
-        facts[path] = {'parentFirstRefId': first.get(path), 'parentFilesBefore': position.get(first.get(path)),
-                       'targetRefs': target.execute('SELECT count(*) FROM raw_unresolved_refs WHERE file_path = ?', (path,)).fetchone()[0],
-                       'parentHeld': parent.execute('SELECT count(*) FROM files WHERE path = ?', (path,)).fetchone()[0],
-                       'targetHeld': target.execute('SELECT count(*) FROM files WHERE path = ?', (path,)).fetchone()[0]}
-    return {'parentFilesWithRefs': len(first), 'candidates': facts}
+    sys.path.insert(0, str(HERE))
+    import oracle
+    return oracle.far_facts(parent_db, target_db, result)
+
 
 def scope(args, state_dir):
     """The expected scope of each update, from the Git difference list, the parent base and the fresh target base
@@ -698,6 +689,51 @@ def score(args, state_dir, cluster):
     dump(private_dir(state_dir) / 'score' / f'summary-{args.arm}.json', rows)
 
 
+
+def scope_jobs(args, state_dir, cluster):
+    """The expected scope of each public (Legion) update, computed in a managed oracle Job whose own disk holds
+    both bases; this pod keeps only the four small outputs. Submits what is missing and collects what is done."""
+    cli = load(args.cli)
+    parent_set = load(args.parents)
+    sources = load(private_dir(state_dir) / 'sources.json')
+    clones = load(args.clones)
+    for repo in args.repos.split(','):
+        assert repo == 'legion', 'oracle Jobs carry plaintext inputs: public repositories only'
+        chain = [sh('git', '-C', clones[repo], 'rev-parse', f'{c}^{{commit}}').decode().strip() for c in REPOS[repo]['chain']]
+        for index in range(1, 4):
+            a, b = chain[index - 1], chain[index]
+            update = f'{repo}:{b[:8]}'
+            out = private_dir(state_dir) / 'scope' / f'{repo}-{b[:8]}'
+            if (out / 'far.json').exists():
+                print(update, 'scope present', flush=True)
+                continue
+            if not {a, b} <= set(parent_set.get(repo, {})):
+                print(update, 'waiting: its parent or target base is not pinned yet', flush=True)
+                continue
+            parent, target = parent_set[repo][a], parent_set[repo][b]
+            label = f'o{short(repo)}-{b[:8]}-{cli["head"][:6]}'
+            if not (state_dir / label / 'launch.json').exists():
+                env = {'CR4_PARENT_URI': parent['uri'], 'CR4_PARENT_SHA': parent['tarSha256'], 'CR4_PARENT_GEN': parent['generation'],
+                       'CR4_PARENT_COMMIT': a, 'CR4_TARGET_URI': target['uri'], 'CR4_TARGET_SHA': target['tarSha256'],
+                       'CR4_TARGET_GEN': target['generation']}
+                submit(job_spec('oracle', repo, b, cli, state_dir, sources, env=env, scratchGiB=150, update=update), state_dir, cluster)
+                continue
+            record = load(state_dir / label / 'launch.json')
+            state = job_state(cluster, record)
+            prefix, objects = outputs(record)
+            names = {n.rsplit('/', 1)[-1]: n for n in objects}
+            wanted = ('diff.tsv', 'expected.json', 'reasons.json', 'far.json')
+            if not all(name in names for name in wanted):
+                print(update, label, state, 'outputs so far:', sorted(names), flush=True)
+                continue
+            out.mkdir(parents=True, exist_ok=True)
+            for name in wanted:
+                gcs_get(prefix + names[name], out / name)
+            result = load(out / 'reasons.json')
+            print(update, json.dumps({'diff': len((out / 'diff.tsv').read_text().splitlines()), 'removed': len(result['removed']),
+                                      'expected': len(result['expected']), 'far': len(result['far_candidates']),
+                                      'inScope': result['target_in_scope_files'], 'job': record['job'], 'uid': record['uid']}), flush=True)
+
 def name_files(args, state_dir):
     """Name, for each update, one retained file of the target that the expected scope excludes and that holds
     references of its own: of the oracle's far candidates, the one whose first raw reference comes earliest in the
@@ -741,15 +777,15 @@ def main():
     p = sub.add_parser('build-cli')
     p.add_argument('commit')
     p.add_argument('--clone', default=str(REPO_ROOT))
-    for name in ('stage-sources', 'bases', 'parents', 'updates', 'relay', 'scope', 'name', 'score'):
+    for name in ('stage-sources', 'bases', 'parents', 'updates', 'relay', 'scope', 'scope-jobs', 'name', 'score'):
         p = sub.add_parser(name)
         p.add_argument('--repos', default='legion,agent-infra')
         p.add_argument('--clones', type=Path, help='JSON: repo name -> shallow clone holding refs/heads/c0..c3')
-        if name in ('bases', 'parents', 'updates'):
+        if name in ('bases', 'parents', 'updates', 'scope-jobs'):
             p.add_argument('--cli', type=Path, required=True, help='cli.json from build-cli')
         if name in ('updates', 'score'):
             p.add_argument('--arm', required=True, choices=['control', 'candidate'])
-        if name in ('updates', 'scope'):
+        if name in ('updates', 'scope', 'scope-jobs'):
             p.add_argument('--parents', type=Path, required=True, help='parents-<cli>.json of the pinned parent bases')
         if name in ('parents', 'relay'):
             p.add_argument('--once', action='store_true')
@@ -779,6 +815,8 @@ def main():
         scope(args, args.state)
     elif args.command == 'score':
         score(args, args.state, cluster)
+    elif args.command == 'scope-jobs':
+        scope_jobs(args, args.state, cluster)
     elif args.command == 'name':
         name_files(args, args.state)
     else:

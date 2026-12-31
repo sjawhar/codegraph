@@ -279,6 +279,21 @@ def compute(parent_path, target_path, diff, plant_drop=None, trees=None):
         'far_candidates': far,
     }
 
+def far_facts(parent_db, target_db, result):
+    """For each far candidate: the parent's first raw reference id, and the counts the named-file rule checks."""
+    parent = sqlite3.connect(f'file:{parent_db}?mode=ro', uri=True)
+    target = sqlite3.connect(f'file:{target_db}?mode=ro', uri=True)
+    first = dict(parent.execute('SELECT file_path, min(id) FROM raw_unresolved_refs GROUP BY file_path'))
+    order = sorted(set(first.values()))
+    position = {v: i for i, v in enumerate(order)}
+    facts = {}
+    for path in result['far_candidates']:
+        facts[path] = {'parentFirstRefId': first.get(path), 'parentFilesBefore': position.get(first.get(path)),
+                       'targetRefs': target.execute('SELECT count(*) FROM raw_unresolved_refs WHERE file_path = ?', (path,)).fetchone()[0],
+                       'parentHeld': parent.execute('SELECT count(*) FROM files WHERE path = ?', (path,)).fetchone()[0],
+                       'targetHeld': target.execute('SELECT count(*) FROM files WHERE path = ?', (path,)).fetchone()[0]}
+    return {'parentFilesWithRefs': len(first), 'candidates': facts}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -296,6 +311,7 @@ def main():
     (args.out / 'diff.tsv').write_text(''.join(f'{s}\t{p}\n' for s, p in diff))
     (args.out / 'expected.json').write_text(json.dumps(result['expected'], indent=0) + '\n')
     (args.out / 'reasons.json').write_text(json.dumps(result, indent=1) + '\n')
+    (args.out / 'far.json').write_text(json.dumps(far_facts(args.parent, args.target, result), indent=1) + '\n')
     print(json.dumps({'diff': len(diff), 'removed': len(result['removed']), 'changed': len(result['changed']),
                       'expected': len(result['expected']), 'retained_with_references': result['retained_with_references'],
                       'target_in_scope_files': result['target_in_scope_files'], 'unknown_kinds': result['unknown_kinds'],
