@@ -1258,7 +1258,8 @@ export function openSharedIndex(checkout: SharedCheckout, purpose: SharedOpenPur
   }
 }
 
-function sharedStatus({ store, repository: { repo } }: SharedCheckout): SharedIndex {
+/** A listed checkout's report before a base of the engine is found: `base-missing`. */
+export function sharedStatus({ store, repository: { repo } }: SharedCheckout): SharedIndex {
   return { mode: 'shared', repo, store, engine: engineHash, generation: null, differences: null,
     publicationRevision: null, state: 'base-missing' };
 }

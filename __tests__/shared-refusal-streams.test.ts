@@ -262,3 +262,145 @@ describe.runIf(process.platform === 'linux')('shared refusal and fault streams',
     expect(adapterRefusal(run)).toBeUndefined();
   }, 30_000);
 });
+
+describe.runIf(process.platform === 'linux')('a checkout that only an untagged source list names', () => {
+  // A bucket pair is configured, `sources` cannot read it, and the installed list has no bucket
+  // provenance. The writers count the checkout as listed and refuse it with base-missing (spec
+  // R10), so status and the read commands must classify it the same way.
+  const managed = { CODEGRAPH_BASES_BUCKETS: 'us-west1=fixture-west,us-central1=fixture-central' };
+  // The fields of the listed, no-base `status --json` report, as the CLI at 20b92f5a6 printed them.
+  const listedFields = ['differences', 'engine', 'generation', 'indexPath', 'initialized', 'lastIndexed', 'mode',
+    'projectPath', 'publicationRevision', 'repo', 'state', 'store', 'version'];
+
+  /** Each entry under the fixture with its size, except the consumer tool's own call log. */
+  function entries(root: string): string[] {
+    return fs.readdirSync(root, { recursive: true, encoding: 'utf8' }).filter(name => name !== 'commands').map(name => {
+      const stat = fs.lstatSync(path.join(root, name));
+      return `${name} ${stat.isFile() ? stat.size : stat.isDirectory() ? 'directory' : 'other'}`;
+    }).sort();
+  }
+
+  /** An image list verified for the configured pair, at a revision below the installed list's. */
+  function imageList(f: ReturnType<typeof fixture>, repositories: string[]): NodeJS.ProcessEnv {
+    const file = path.join(f.root, 'image-list.json');
+    jsonFile(file, {
+      revision: 1, buckets: { 'us-west1': 'fixture-west', 'us-central1': 'fixture-central' },
+      sources: repositories.map((name, index) => ({ repo: name, defaultBranch: 'main', repositoryId: index + 1 })),
+    });
+    return { ...managed, CODEGRAPH_BASES_IMAGE_LIST: file };
+  }
+
+  /** Legion's consumer tool names each engine's store <consumer root>/<engine> (codegraphbases/consumer.go). */
+  function engineStore(f: ReturnType<typeof fixture>, report: Record<string, unknown>): string {
+    return path.join(path.dirname(f.config), String(report.engine));
+  }
+
+  test('status reports it as a listed checkout with no base, and writes nothing', () => {
+    const f = fixture();
+    jsonFile(f.config, f.listed);
+    // Reference: with no bucket pair configured, the same list lists the checkout, which has no base.
+    const listed = f.run(['status', '--json']);
+    expect(listed.status, listed.stderr).toBe(0);
+    const reference = expectSharedReport(jsonObject(listed.stdout), f.checkout);
+    expect(Object.keys(reference).sort()).toEqual(listedFields);
+    expect(reference.state).toBe('base-missing');
+    const listedStrict = f.run(['status', '--json', '--strict']);
+    expect(listedStrict.status).toBe(1);
+    const listedContent = f.run(['status', '--json', '--verify-content']);
+    expect(listedContent.status, listedContent.stderr).toBe(0);
+    const contentReference = jsonObject(listedContent.stdout);
+    expect(contentReference).toMatchObject({ mode: 'shared', state: 'base-missing' });
+
+    const before = entries(f.root);
+    const json = f.run(['status', '--json'], managed);
+    expect(json.status, json.stdout + json.stderr).toBe(0);
+    expect(adapterReadiness(json)).toEqual({ mode: 'shared', state: 'base-missing' });
+    const report = expectSharedReport(jsonObject(json.stdout), f.checkout);
+    expect(Object.keys(report).sort()).toEqual(listedFields);
+    expect(report).toEqual({ ...reference, store: engineStore(f, reference) });
+
+    const strict = f.run(['status', '--json', '--strict'], managed);
+    expect(strict.status, 'a gate with no index to read fails as the listed form does').toBe(listedStrict.status);
+    expect(jsonObject(strict.stdout)).toEqual(report);
+    const content = f.run(['status', '--json', '--verify-content'], managed);
+    expect(content.status, content.stdout + content.stderr).toBe(listedContent.status);
+    expect(jsonObject(content.stdout)).toEqual({ ...contentReference, store: engineStore(f, reference) });
+
+    const text = f.run(['status'], managed);
+    expect(text.status, text.stderr).toBe(0);
+    expect(adapterRefusal(text), text.stdout).toBe('base-missing');
+    expect(stripAnsi(text.stdout), 'status does not advise a build that init refuses').not.toContain('codegraph init');
+    expect(entries(f.root), 'status takes no lock file and writes nothing').toEqual(before);
+  }, 60_000);
+
+  test.each([
+    ['query', 'refusalFixture'], ['explore', 'refusalFixture'], ['context', 'refusalFixture'],
+    ['node', 'refusalFixture'], ['files'], ['callers', 'refusalFixture'], ['callees', 'refusalFixture'],
+    ['impact', 'refusalFixture'], ['implementations', 'refusalFixture'], ['affected', 'main.ts'], ['cycles'],
+  ].map(args => [args.join(' '), args] as const))('%s refuses it with base-missing on its error path', (name, args) => {
+    const f = fixture();
+    jsonFile(f.config, f.listed);
+    const before = entries(f.root);
+    const run = f.run(args, managed);
+    expect(run.status, run.stdout + run.stderr).not.toBe(0);
+    expect(adapterRefusal(run), run.stderr).toBe('base-missing');
+    expect(stripAnsi(run.stdout), name).not.toMatch(REFUSAL);
+    expect(run.stderr, name).not.toContain('Unhandled rejection');
+    expect(entries(f.root), `${name} writes nothing`).toEqual(before);
+  }, 30_000);
+
+  test('a checkout that no list names keeps the per-checkout report', () => {
+    const f = fixture();
+    jsonFile(f.config, { ...f.listed, repositories: [{ repo: 'github.com/example/another', defaultBranch: 'main' }] });
+    const json = f.run(['status', '--json'], managed);
+    expect(json.status, json.stderr).toBe(0);
+    expect(jsonObject(json.stdout)).toMatchObject({ initialized: false, projectPath: f.checkout });
+    expect(jsonObject(json.stdout), 'no shared mode').not.toHaveProperty('mode');
+    const text = f.run(['status'], managed);
+    expect(text.status, text.stderr).toBe(0);
+    expect(adapterRefusal(text), text.stdout).toBeUndefined();
+    const query = f.run(['query', 'refusalFixture'], managed);
+    expect(query.status).not.toBe(0);
+    expect(adapterRefusal(query), query.stderr).toBeUndefined();
+  }, 60_000);
+
+  test('a verified list for the configured pair that omits the repository supersedes the untagged list', () => {
+    const f = fixture();
+    jsonFile(f.config, f.listed);
+    const env = imageList(f, ['github.com/example/another']);
+    const json = f.run(['status', '--json'], env);
+    expect(json.status, json.stderr).toBe(0);
+    expect(jsonObject(json.stdout)).toMatchObject({ initialized: false, projectPath: f.checkout });
+    expect(jsonObject(json.stdout), 'no shared mode').not.toHaveProperty('mode');
+    const text = f.run(['status'], env);
+    expect(text.status, text.stderr).toBe(0);
+    expect(adapterRefusal(text), text.stdout).toBeUndefined();
+    const query = f.run(['query', 'refusalFixture'], env);
+    expect(query.status).not.toBe(0);
+    expect(adapterRefusal(query), query.stderr).toBeUndefined();
+  }, 60_000);
+
+  test('a verified image list that names the repository reports it as the installed list does', () => {
+    const f = fixture();
+    jsonFile(f.config, f.listed);
+    // Reference: the installed list, read with no bucket pair configured.
+    const listedJson = f.run(['status', '--json']);
+    const listedText = f.run(['status']);
+    const listedQuery = f.run(['query', 'refusalFixture']);
+    const reference = expectSharedReport(jsonObject(listedJson.stdout), f.checkout);
+    expect(reference.state).toBe('base-missing');
+
+    const env = imageList(f, [repo]);
+    const json = f.run(['status', '--json'], env);
+    expect(json.status, json.stderr).toBe(listedJson.status);
+    // The image's list names no store, so its checkouts use the consumer tool's store for this engine.
+    expect(jsonObject(json.stdout)).toEqual({ ...reference, store: engineStore(f, reference) });
+    const text = f.run(['status'], env);
+    expect(text.status, text.stderr).toBe(listedText.status);
+    expect(text.stdout).toBe(listedText.stdout);
+    const query = f.run(['query', 'refusalFixture'], env);
+    expect(query.status).toBe(listedQuery.status);
+    expect(stripAnsi(listedQuery.stderr)).toMatch(REFUSAL);
+    expect(stripAnsi(query.stderr)).toContain(stripAnsi(listedQuery.stderr));
+  }, 60_000);
+});

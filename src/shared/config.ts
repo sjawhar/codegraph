@@ -32,6 +32,16 @@ export interface SharedCheckout {
   buildingBase?: true;
 }
 
+/**
+ * Only an untagged list names this checkout, and no list for the configured bucket pair can be
+ * read. The checkout counts as listed, with no usable base of the engine (spec R10).
+ */
+export class UnverifiedListingError extends Error {
+  constructor(readonly checkout: SharedCheckout) {
+    super('base-missing: Cannot verify source list bucket provenance. Run "codegraph-bases prepare" for this checkout.');
+  }
+}
+
 export function git(root: string, args: string[], input?: string): string {
   return execFileSync('git', ['--no-optional-locks', '-C', root, ...args], {
     encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true,
@@ -294,13 +304,23 @@ export function sharedCheckout(location: string, options: {
     }, options.rebuildLegacy);
   }
   if (!repository) {
-    if (select(unverified)) {
-      throw new Error('base-missing: Cannot verify source list bucket provenance. Run "codegraph-bases prepare" for this checkout.');
+    const listed = select(unverified);
+    if (listed) {
+      const store = currentStore();
+      throw new UnverifiedListingError({ root, store, repository: listed, repoDir: path.join(store, listed.repo), consumerRoot });
     }
     return null;
   }
   const store = currentStore();
   return { root, store, repository, repoDir: path.join(store, repository.repo), buckets: config?.buckets, consumerRoot };
+}
+
+/**
+ * The build admission's classification, by the newest list that the consumer holds. It takes no
+ * lock, so status and the read commands can report what a writer would refuse.
+ */
+export function admissionCheckout(location: string): SharedCheckout | null {
+  return sharedCheckout(location, { newestHeld: true });
 }
 
 /** An unlisted checkout is admitted while holding the list publisher's lock. */
@@ -321,7 +341,7 @@ export function recheckBuildAdmission(location: string): SharedCheckout | null {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const unlock = holdLock(path.join(root, 'sources.lock'), 'wait-exclusive');
   try {
-    return sharedCheckout(location, { newestHeld: true });
+    return admissionCheckout(location);
   } finally {
     unlock();
   }

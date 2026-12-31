@@ -81,7 +81,9 @@ import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_D
 import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
-import { recheckBuildAdmission, sharedCheckout as findSharedCheckout, type SharedCheckout } from '../shared/config';
+import {
+  admissionCheckout, recheckBuildAdmission, sharedCheckout as findSharedCheckout, UnverifiedListingError, type SharedCheckout,
+} from '../shared/config';
 import { engine, engineHash } from '../shared/engine-id';
 import { lockExploreSidecar } from '../shared/explore-sidecar';
 import { fsyncPath } from '../shared/files';
@@ -361,9 +363,30 @@ function resolveProjectPath(pathArg?: string, beforeWrite = false): string {
   return absolutePath;
 }
 
+/**
+ * A checkout that no refreshed list admits gets the build admission's classification, without the
+ * list publisher's lock that only an admission needs. A checkout that only an unverified list names
+ * is refused with base-missing, as the writers refuse it. Any checkout the admission would take,
+ * the refreshed lookup already found.
+ */
+function unverifiedListing(location: string): UnverifiedListingError | undefined {
+  try {
+    admissionCheckout(location);
+  } catch (err) {
+    if (err instanceof UnverifiedListingError) return err;
+    throw err;
+  }
+  return undefined;
+}
+
 function missingReadIndex(projectPath: string): boolean {
-  return !sharedCheckout(projectPath, 'never') && !isInitialized(projectPath) && !sharedCheckout(projectPath, 'always') &&
-    !unresolvedLegacyAlias(projectPath);
+  if (sharedCheckout(projectPath, 'never') || isInitialized(projectPath) || sharedCheckout(projectPath, 'always') ||
+    unresolvedLegacyAlias(projectPath)) {
+    return false;
+  }
+  const unverified = unverifiedListing(projectPath);
+  if (unverified) throw unverified;
+  return true;
 }
 
 /**
@@ -1691,6 +1714,19 @@ program
       }
       const legacyIndex = !verifyContent && !shared && isInitialized(projectPath);
       if (!verifyContent && !shared && !legacyIndex) shared = sharedCheckout(projectPath, 'always');
+      const unverified = shared || legacyIndex ? undefined : unverifiedListing(projectPath);
+      if (unverified) {
+        // Reported as a listed checkout with no base, with the writers' refusal as its guidance.
+        projectPath = unverified.checkout.root;
+        if (options.strict) process.exitCode = 1;
+        if (options.json) {
+          const { sharedStatus: listedStatus } = await import('../shared/store');
+          reportUninitialized(listedStatus(unverified.checkout));
+        } else {
+          warn(unverified.message);
+        }
+        return;
+      }
       let sharedGraph: CodeGraph | null = null;
       if (shared) {
         const { default: CodeGraph } = await loadCodeGraph();
