@@ -182,15 +182,16 @@ const EXPECTED_RED: ExpectedRedTable = {
     reason: /named readers missing from producers: \[[^\]]*lib\/c\.dart:\d+:imports:package:app1\/a\.dart/,
   },
   // Repair plan 1.3 R2 `:124` baseInputsMatch (B6): a changed base resolver input leaves the keyed
-  // patch before selection, so arm S never selects. Closed by b3's resolver-inputs port (D5).
+  // patch before selection, and b1's strict mode throws at that edit-shape exit, so arm S never
+  // selects. Closed by b3's resolver-inputs port (D5).
   'same readers: file addition through an import': {
     pr: 'b3',
-    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"changed-inherited-resolver-input"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
+    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*helper/,
   },
   // The same exit: the parent's include search probed the missing src/util.h (R2 `:124`, B6).
   'same readers: cpp include header in an earlier search directory': {
     pr: 'b3',
-    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"changed-inherited-resolver-input"[^\]]*\]; failed resolver inputs \[[^\]]*src\/util\.h/,
+    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*src\/util\.h/,
   },
   // The C++ supertype row: the unselected reader's edge reaches the replaced b.h, so the stage
   // refuses (replay-dependency-publication.ts:85-90) before the fresh index can see the miss
@@ -201,22 +202,23 @@ const EXPECTED_RED: ExpectedRedTable = {
   },
   // The path-exists and input-operation rows: the added helper.ts answers the import's file probe and
   // its resolver input, a base resolver input the keyed patch checks before selection (R2 `:124`
-  // baseInputsMatch, B6), so arm S never selects and the sync falls back. Closed by b3 (D5).
+  // baseInputsMatch, B6), so b1's strict mode throws at that exit before arm S selects. Each reason
+  // also requires the named reader's posting of the row's kind in P. Closed by b3 (D5).
   'kind path-exists alone': {
     pr: 'b3',
-    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"changed-inherited-resolver-input"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
+    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*helper[^\]]*\]; postings of the named readers in P \{.*"path-exists\|/,
   },
   'kind path-exists alone control: selected through no kind, a fresh index rejects the sync': {
     pr: 'b3',
-    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"changed-inherited-resolver-input"\}\]/,
+    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*helper[^\]]*\]; postings of the named readers in P \{.*"path-exists\|/,
   },
   'kind input-operation alone': {
     pr: 'b3',
-    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"changed-inherited-resolver-input"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
+    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*helper[^\]]*\]; postings of the named readers in P \{.*"input-operation\|/,
   },
   'kind input-operation alone control: selected through no kind, a fresh index rejects the sync': {
     pr: 'b3',
-    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"changed-inherited-resolver-input"\}\]/,
+    reason: /^EditShapeFallback: changed-inherited-resolver-input at src\/shared\/init\.ts:\d+ .*; failed resolver inputs \[[^\]]*helper[^\]]*\]; postings of the named readers in P \{.*"input-operation\|/,
   },
 };
 
@@ -310,6 +312,28 @@ function admitNamed(
   return (producer, kind) => !named.has(producer) || kind === through;
 }
 
+/** P's raw references by rowid (`file:line:kind:name`), the named readers' rowids and their postings, read from `base`. */
+function readParent(db: SqliteDatabase, readers: readonly NamedReader[]): Pick<CaseRun, 'references' | 'named' | 'postings'> {
+  const references = new Map<number, string>();
+  const rows = db.prepare(`SELECT rowid AS producer, file_path, line, reference_kind, reference_name
+    FROM base.raw_unresolved_refs ORDER BY rowid`).all() as Array<Record<string, string | number>>;
+  for (const row of rows) {
+    references.set(Number(row.producer), `${row.file_path}:${row.line}:${row.reference_kind}:${row.reference_name}`);
+  }
+  const named = new Map<string, number[]>();
+  for (const reader of readers) {
+    named.set(`${reader.file}:${reader.kind}:${reader.name}`, rows.filter(row => row.file_path === reader.file &&
+      row.reference_kind === reader.kind && row.reference_name === reader.name).map(row => Number(row.producer)));
+  }
+  const posted = db.prepare(`SELECT kind || '|' || key AS address FROM base.resolution_dependency_posting
+    WHERE producer = ? ORDER BY kind, key`);
+  const postings = new Map<number, string[]>();
+  for (const ids of named.values()) {
+    for (const id of ids) postings.set(id, posted.all(id).map(row => String(row.address)));
+  }
+  return { references, named, postings };
+}
+
 /** Build P, sync T over it (arm S), then select over P and a fresh index of T (arm U). */
 async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<CaseRun> {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-selection-sources-'));
@@ -391,6 +415,20 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       : undefined;
     try {
       expect(await syncShared(checkout)).toBe(generation);
+    } catch (error) {
+      // b1's strict mode throws at an edit-shape exit, before arm U runs. Name the resolver inputs
+      // that no longer replayed and P's postings of the named readers, so an expected red can
+      // require its cause and the kind its row reads.
+      if (error instanceof Error && baseDbPath) {
+        const parent = createDatabase(':memory:').db;
+        try {
+          attachImmutableBase(parent, baseDbPath);
+          const { references, postings } = readParent(parent, spec.readers);
+          const posted = Object.fromEntries([...postings].map(([id, list]) => [`${id} ${references.get(id)}`, list]));
+          error.message += `; failed resolver inputs ${JSON.stringify(failedInputs)}; postings of the named readers in P ${JSON.stringify(posted)}`;
+        } finally { parent.close(); }
+      }
+      throw error;
     } finally {
       visibility?.mockRestore();
       selected.mockRestore();
@@ -449,23 +487,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     try {
       attachImmutableBase(db, basePath);
       const parentBase = parentBaseArm(db);
-      const references = new Map<number, string>();
-      const rows = db.prepare(`SELECT rowid AS producer, file_path, line, reference_kind, reference_name
-        FROM base.raw_unresolved_refs ORDER BY rowid`).all() as Array<Record<string, string | number>>;
-      for (const row of rows) {
-        references.set(Number(row.producer), `${row.file_path}:${row.line}:${row.reference_kind}:${row.reference_name}`);
-      }
-      const named = new Map<string, number[]>();
-      for (const reader of spec.readers) {
-        named.set(`${reader.file}:${reader.kind}:${reader.name}`, rows.filter(row => row.file_path === reader.file &&
-          row.reference_kind === reader.kind && row.reference_name === reader.name).map(row => Number(row.producer)));
-      }
-      const posted = db.prepare(`SELECT kind || '|' || key AS address FROM base.resolution_dependency_posting
-        WHERE producer = ? ORDER BY kind, key`);
-      const postings = new Map<number, string[]>();
-      for (const ids of named.values()) {
-        for (const id of ids) postings.set(id, posted.all(id).map(row => String(row.address)));
-      }
+      const { references, named, postings } = readParent(db, spec.readers);
       return { routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db), withheld };
     } finally { db.close(); }
   } finally {
@@ -974,8 +996,8 @@ describe.runIf(process.platform === 'linux')('hierarchy reads select their reade
  * pass. As for hierarchyThroughRows, arm S's sync withholds the readers planHierarchyVisibility
  * finds, so the shared selection alone must re-run them (T3's base update has nothing else), and
  * the named readers are selected through `kind` only in both arms. Each control lets them be
- * selected through no kind: no named reader has an edge in P, so the sync stays keyed and a fresh
- * index of T rejects it.
+ * selected through no kind: no named reader has an edge into a replaced bundle in P, so the sync
+ * stays keyed and a fresh index of T rejects it.
  */
 const inheritedMember: SelectionCase = {
   before: {
@@ -1002,22 +1024,20 @@ const walkedRows: Record<string, KindRow> = {
   // each supertype's members in its file (`deferred-member-file`); P gains handle.
   hierarchy: { kind: 'hierarchy', ...inheritedMember },
   'deferred-member-file': { kind: 'deferred-member-file', ...inheritedMember },
-  // No class on C's edges declares m, so the enclosing-scope match walks the supertypes by name
-  // (getSupertypes of B); B's extends clause moves to a new A2 that declares m. Q's m keeps the
-  // name in the graph.
+  // Java's bare `m()` binds by scope (matchEnclosingScopeMember): no class on C's extends edges
+  // declares m, so the walk goes on by name and reads B's supertype names (getSupertypes). B's
+  // extends clause moves to a new A2 that declares m. Q's m keeps the name among the candidates.
+  // The Java framework passes are off for the whole case: with them on, the sync leaves the keyed
+  // patch (unproved-synthesis-passes, c3; probe b2-iface4-probe4b-1 java_gp).
   'supertype-name': {
     kind: 'supertype-name',
     before: {
-      'a.ts': 'export class A {\n  k() { return 0; }\n}\n',
-      'b.ts': "import { A } from './a';\nexport class B extends A {}\n",
-      'c.ts': "import { B } from './b';\nexport class C extends B {\n  s() { return super.m(); }\n}\n",
-      'q.ts': 'export class Q {\n  m() { return 9; }\n}\n',
+      'A.java': 'public class A {\n  public int k() { return 0; }\n}\n', 'B.java': 'public class B extends A {\n}\n',
+      'C.java': 'public class C extends B {\n  int t() { return m(); }\n}\n', 'Q.java': 'public class Q {\n  public int m() { return 9; }\n}\n',
     },
-    change: {
-      'a2.ts': 'export class A2 {\n  m() { return 2; }\n}\n',
-      'b.ts': "import { A2 } from './a2';\nexport class B extends A2 {}\n",
-    },
-    readers: [{ file: 'c.ts', kind: 'calls', name: 'm' }],
+    change: { 'A2.java': 'public class A2 {\n  public int m() { return 2; }\n}\n', 'B.java': 'public class B extends A2 {\n}\n' },
+    readers: [{ file: 'C.java', kind: 'calls', name: 'm' }],
+    disabledPasses: ['rnEventEdgesList', 'rnXPlatEdges', 'springEdges'],
   },
 };
 
