@@ -1362,6 +1362,18 @@ const postedRows: Record<string, PostedRow> = {
     change: { 'lib/package.json': '{"name":"foo"}\n' },
     readers: [{ file: 'use.ts', kind: 'calls', name: 'x' }],
   },
+  // The same answer through the other input of projectPackageNames: lib/package.json already names
+  // foo, but no indexed file is under lib/ until lib/index.ts is added, so lib/ is not read before.
+  'project-package-inventory via an indexed directory': {
+    through: 'project-package-inventory',
+    before: {
+      'package.json': '{"name":"root"}\n', 'lib/package.json': '{"name":"foo"}\n',
+      'node_modules/foo/package.json': '{"name":"foo"}\n', 'node_modules/foo/index.js': 'exports.x = function x() { return 2; };\n',
+      'use.ts': "import { x } from 'foo';\nexport function u() { return x(); }\n",
+    },
+    change: { 'lib/index.ts': 'export function x() { return 1; }\n' },
+    readers: [{ file: 'use.ts', kind: 'calls', name: 'x' }],
+  },
   // `this.handle` is no member of C, so the first pass defers it (deferReference); P gains handle.
   'scope|deferred': { through: 'scope|deferred', ...inheritedMember, withholdVisibilityReaders: true },
 };
