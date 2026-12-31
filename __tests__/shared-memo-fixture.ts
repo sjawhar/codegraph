@@ -110,6 +110,13 @@ export interface SecondReaderOptions {
    * c2's file). The key clause and the memo clause stay; the default is strict.
    */
   resolverScopeProject?: 'c2';
+  /**
+   * 'same-file-producer': the memo clause also takes a hit by a producer other
+   * than the filler in the filler's own file, for a memo whose key holds the
+   * reader's own file (no reader in another file can hit it). A hit by the
+   * filler itself still fails; the default is strict (plan 1.6).
+   */
+  memoHit?: 'same-file-producer';
 }
 
 export interface GraphRows {
@@ -385,8 +392,9 @@ function namedPaths(key: string, sourceRoot?: string): string[] {
  * (readBaseDependencies has the rule). Each later reader must post a key that
  * names a changed file (or one of `inputKeys`) and no ('scope','project'), and
  * one of them must have hit a memo whose stored reads name a changed file (or
- * an input key), filled once by a reader in another file (plan 1.6). Finding no
- * later reader fails.
+ * an input key), filled once by a reader in another file (plan 1.6), or with
+ * options.memoHit 'same-file-producer' by another producer in the reader's own
+ * file. Finding no later reader fails.
  */
 export function expectSecondReaderPostings(run: MemoRun, spec: MemoCase,
   inputKeys: ReadonlyArray<PostingKey> = [], options: SecondReaderOptions = {}): void {
@@ -464,7 +472,8 @@ export function expectSecondReaderPostings(run: MemoRun, spec: MemoCase,
         : filled.length !== 1 ? `it was filled ${filled.length} times`
         : filler === undefined ? 'its fill had no active producer'
         : fileOf.get(filler) === undefined ? `its filler, producer ${filler}, has no base reference`
-        : fileOf.get(filler) === reader.file ? `its filler, producer ${filler}, is in the reader's own file`
+        : fileOf.get(filler) === reader.file && options.memoHit !== 'same-file-producer' ? `its filler, producer ${filler}, is in the reader's own file`
+        : filler === reader.producer ? `its filler, producer ${filler}, is the reader itself`
         : undefined;
       if (why) tried.push(`memo ${event.memo} key ${JSON.stringify(event.key)} hit by producer ${reader.producer}: ${why}`);
       return why === undefined;
