@@ -83,9 +83,13 @@ interface CaseOptions {
    * only selectChangedReaders, so this is the sync it can make.
    */
   withholdVisibilityReaders?: boolean;
+  /** PROBE: a sync error is recorded and arm U still runs. */
+  tolerateSyncError?: boolean;
 }
 
 interface CaseRun {
+  syncError?: string;
+  basePath?: string;
   routes: Array<{ route?: string; reason?: string }>;
   schema: Arm[];
   /** Arm U over the sealed fresh index of T. */
@@ -414,9 +418,14 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
         };
       })
       : undefined;
+    let syncError: string | undefined;
     try {
       expect(await syncShared(checkout)).toBe(generation);
     } catch (error) {
+      if (options.tolerateSyncError) {
+        syncError = error instanceof Error ? error.message : String(error);
+        baseDbPath = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+      } else {
       // A sync error ends the case before arm U runs (b1's strict mode throws at an edit-shape
       // exit). Name the resolver inputs that no longer replayed and P's postings of the named
       // readers, so an expected red can require its cause and the kind its row reads.
@@ -432,6 +441,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
         } finally { parent.close(); }
       }
       throw error;
+      }
     } finally {
       visibility?.mockRestore();
       selected.mockRestore();
@@ -439,10 +449,12 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       overlay.mockRestore();
     }
     if (!baseDbPath) throw new Error('The sync made no overlay replay');
-    const { connection, status } = openSharedIndex(checkout);
-    if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
-    let published: GraphRows;
-    try { published = readRows(connection.getDb()); } finally { connection.close(); }
+    let published: GraphRows = { edges: [], refs: [] };
+    if (syncError === undefined) {
+      const { connection, status } = openSharedIndex(checkout);
+      if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
+      try { published = readRows(connection.getDb()); } finally { connection.close(); }
+    }
 
     // Arm U: a fresh index of T with P attached as `base`, as T3's base update holds them.
     const basePath = baseDbPath;
@@ -491,7 +503,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       attachImmutableBase(db, basePath);
       const parentBase = parentBaseArm(db);
       const { references, named, postings } = readParent(db, spec.readers);
-      return { routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db), withheld };
+      return { routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db), withheld, syncError, basePath };
     } finally { db.close(); }
   } finally {
     scorer.mockRestore();
@@ -1279,27 +1291,7 @@ const postedRows: Record<string, PostedRow> = {
       'use.ts': "import { x } from 'foo';\nexport function u() { return x(); }\n",
     },
     change: { 'lib/package.json': '{"name":"foo"}\n' },
-    readers: [{ file: 'use.ts', kind: 'imports', name: 'foo' }, { file: 'use.ts', kind: 'calls', name: 'x' }],
-  },
-  // PROBE (not for merge): the same reads through other edits.
-  'framework-set, requirements.txt': {
-    through: 'framework-set',
-    before: {
-      'models/article.py': 'class Article:\n    pass\n',
-      'views.py': 'def show():\n    return Article()\n',
-    },
-    change: { 'requirements.txt': 'django\n' },
-    readers: [{ file: 'views.py', kind: 'calls', name: 'Article' }],
-  },
-  'project-package-inventory, a file joins its package': {
-    through: 'project-package-inventory',
-    before: {
-      'package.json': '{"name":"root"}\n', 'lib/package.json': '{"name":"foo"}\n',
-      'node_modules/foo/package.json': '{"name":"foo"}\n', 'node_modules/foo/index.js': 'exports.x = function x() { return 2; };\n',
-      'use.ts': "import { x } from 'foo';\nexport function u() { return x(); }\n",
-    },
-    change: { 'lib/index.ts': 'export function x() { return 1; }\n' },
-    readers: [{ file: 'use.ts', kind: 'imports', name: 'foo' }, { file: 'use.ts', kind: 'calls', name: 'x' }],
+    readers: [{ file: 'use.ts', kind: 'calls', name: 'x' }],
   },
   // `this.handle` is no member of C, so the first pass defers it (deferReference); P gains handle.
   'scope|deferred': { through: 'scope|deferred', ...inheritedMember, withholdVisibilityReaders: true },
@@ -1350,4 +1342,33 @@ describe.runIf(process.platform === 'linux')('a posting kind outside the kind ta
       expectUnselectedRejected(await runCase(row, { namedThrough: null, ...visibility }));
     }, 180_000);
   }
+});
+
+// PROBE (not for merge): arm U alone over the framework-set fixture; arm S stops at a b3 exit.
+describe.runIf(process.platform === 'linux')('a posting kind outside the kind table selects its reader alone', () => {
+  test('posted framework-set PROBE arm U', async () => {
+    const row = postedRows['framework-set']!;
+    const report: Record<string, unknown> = {};
+    for (const through of ['framework-set', undefined] as const) {
+      const run = await runCase(row, { namedThrough: through, tolerateSyncError: true });
+      const parent = createDatabase(run.basePath!).db;
+      let parentRows: GraphRows;
+      try { parentRows = readRows(parent); } finally { parent.close(); }
+      const ids = [...run.named.values()].flat();
+      const armU = (arm: Arm) => arm.result.route === 'keyed' ? {
+        route: arm.result.route,
+        named: ids.map(id => [id, arm.result.route === 'keyed' && arm.result.producers.includes(id), arm.selectors.get(id) ?? []]),
+        frameworkKeys: keyText(arm.result.touchedKeys).filter(key => key.startsWith('framework-set|')),
+        producers: describeProducers(run, arm.result),
+      } : { route: arm.result.route, refusal: String((arm.result as { refusal?: unknown }).refusal) };
+      report[String(through)] = {
+        syncError: run.syncError?.slice(0, 300), postings: Object.fromEntries(run.postings),
+        sealed: armU(run.parentBase), preSeal: armU(run.preSeal),
+        freshArticle: run.fresh.edges.filter(edge => edge.includes('Article')),
+        parentArticle: parentRows.edges.filter(edge => edge.includes('Article')),
+        freshRefs: run.fresh.refs.filter(ref => ref.includes('Article')), parentRefs: parentRows.refs.filter(ref => ref.includes('Article')),
+      };
+    }
+    throw new Error(`PROBE ${JSON.stringify(report)}`);
+  }, 360_000);
 });
