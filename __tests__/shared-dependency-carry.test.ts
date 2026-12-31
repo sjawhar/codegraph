@@ -19,7 +19,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
@@ -31,6 +31,7 @@ import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { DEPENDENCY_POSTINGS } from '../src/shared/resolution-dependencies';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 const repo = 'github.com/example/dependency-execution';
 const readerPath = 'reader.py';
@@ -38,6 +39,26 @@ const providerPath = 'changing_provider.py';
 const provider = 'def existing_action():\n    return 1\n';
 const reader = 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action()\n';
 const linux = process.platform === 'linux';
+
+/**
+ * Expected reds of this file (repair plan section 1, "Test files land first").
+ * (d) batch boundary goes to c2. Job b2-d3c-red-ii (UID 0043f659-e703-46f3-8fb5-c0f812d1f637,
+ * at e3fb96fc) logged the base postings of each touched key: 22 of the 23 keys have none, and
+ * `scope project` has 4,999, the PHP `extends` references. `src/resolution/index.ts:2375-2378`
+ * posts that key before `framework.resolve` for every framework without witnessed reads, here
+ * CodeIgniter (only its route references are exempt). The selection touches `scope project` on
+ * every change (`dependency-selection.ts:262`), so each of them is visited. CodeIgniter's
+ * `resolve` returns null at `frameworks/codeigniter.ts:349` without a read for a name it does not
+ * claim (no `ci:` prefix, no property call), so none of these answers can change. That
+ * catch-all is one of c2's five sites (plan 1.1, M2; D4 removes it). Note for c2: exempting a
+ * reference `codeigniterResolver.claimsReference(name)` rejects, as the route references are,
+ * would leave this test only the edit's own producers.
+ */
+const EXPECTED_RED: ExpectedRedTable = {
+  'batch boundary: visits only touched readers': { pr: 'c2', reason: /producer visits \(bound 64\): .*"scope project":\d{3,}/s },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 const directories: string[] = [];
 
 beforeEach(() => {
@@ -353,31 +374,36 @@ test.runIf(linux)('carry consistency: one answer field', async () => {
 }, 180_000);
 
 // (ii) Node comparison by answer facts (section 6, S-f): an edit that changes only columns
-// outside IDENTITY_FIELDS and ANSWER_FIELDS (here `async`, read by no resolver code) changes no
+// outside IDENTITY_FIELDS and ANSWER_FIELDS (here `is_async`, read by no resolver code) changes no
 // answer, so the edge from the reader is carried and nothing re-resolves. Which columns the
-// edit changes is read from fresh indexes.
+// edit changes is read from fresh indexes. TypeScript, not Python: the Python extractor never
+// sets `is_async` (python.ts `isAsync` reads the previous sibling, but `async` is a child of
+// the function_definition), so a Python `async` edit changes no column (Job b2-d3c-red-ii).
 test.runIf(linux)('answer facts: an async edit is carried', async () => {
-  const text = (prefix: string) => `${prefix}def new_action():\n    return 2\n\ndef other_action():\n    return 3\n`;
+  const tsProvider = 'provider.ts';
+  const tsReader = 'reader.ts';
+  // Step 1 drops `async` again but also edits otherAction's body, so the tree differs from the base and the sync replays.
+  const text = (prefix: string, other = 3) => `export ${prefix}function newAction() {\n  return 2;\n}\n\nexport function otherAction() {\n  return ${other};\n}\n`;
   const { checkout, generation, directory } = await repository({
-    [providerPath]: text(''),
-    [readerPath]: 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action() + changing_provider.other_action()\n',
+    [tsProvider]: text(''),
+    [tsReader]: "import { newAction, otherAction } from './provider';\n\nexport function readProvider() {\n  return newAction() + otherAction();\n}\n",
   });
   let previousOracle = await expectParity(checkout, generation, directory, 'base');
   const trace = [];
-  for (const [index, source] of [text('async '), text('')].entries()) {
-    write(checkout.root, providerPath, source);
+  for (const [index, source] of [text('async '), text('', 4)].entries()) {
+    write(checkout.root, tsProvider, source);
     const next = await step(checkout);
-    const readerAttempts = next.attempts.filter(attempt => attempt.path === readerPath).map(attempt => attempt.name);
-    trace.push({ index, route: next.route, readerAttempts, selected: next.selected });
+    const readerAttempts = next.attempts.filter(attempt => attempt.path === tsReader).map(attempt => attempt.name);
+    trace.push({ index, route: next.route, readerAttempts, selected: next.selected, touchedKeys: next.touchedKeyList });
     keyed(`step ${index}`, next.route, trace);
     const oracle = await expectParity(checkout, generation, directory, `step ${index}`);
-    const before = oracleNode(previousOracle, providerPath, 'new_action');
-    const after = oracleNode(oracle, providerPath, 'new_action');
+    const before = oracleNode(previousOracle, tsProvider, 'newAction');
+    const after = oracleNode(oracle, tsProvider, 'newAction');
     const changed = Object.keys(after).filter(name => name !== 'updated_at' && before[name] !== after[name]);
-    expect(changed.length, `step ${index}: the edit changes a column of new_action: ${JSON.stringify(changed)}`).toBeGreaterThan(0);
+    expect(changed.length, `step ${index}: the edit changes a column of newAction: ${JSON.stringify(changed)}`).toBeGreaterThan(0);
     expect(changed.filter(name => (IDENTITY_FIELDS as readonly string[]).includes(name) || (ANSWER_FIELDS as readonly string[]).includes(name)),
       `step ${index}: only columns outside the answer facts change: ${JSON.stringify(changed)}`).toEqual([]);
-    expect(readerAttempts, `step ${index}: the edge into new_action is carried: ${JSON.stringify(trace)}`).toEqual([]);
+    expect(readerAttempts, `step ${index}: the edge into newAction is carried: ${JSON.stringify(trace)}`).toEqual([]);
     previousOracle = oracle;
   }
   console.log(`R9_CARRY_ANSWER_FACTS ${JSON.stringify(trace)}`);
