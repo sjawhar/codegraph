@@ -160,7 +160,10 @@ it.each([0, 32])('seeks Go function-field inputs after an edge retarget with %i 
     const unobserved: GoFuncFieldChangedInput = ['functionValues', priorValue.target, ''];
     const reader = createDatabase(':memory:').db;
     try {
-      attachImmutableBase(reader, getDatabasePath(baseRoot));
+      // Attach a copy: an open of the legacy index path itself must take its locks (ruling 201).
+      const baseCopy = path.join(root, 'base-copy.db');
+      fs.copyFileSync(getDatabasePath(baseRoot), baseCopy);
+      attachImmutableBase(reader, baseCopy);
       const prepare = reader.prepare.bind(reader);
       const probes: { sql: string; input: unknown[]; hit: boolean }[] = [];
       const spy = vi.spyOn(reader, 'prepare').mockImplementation(sql => {
