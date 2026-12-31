@@ -25173,6 +25173,25 @@ type AwaitedFile = {
 const AWAITED_TYPE_MEMO = new WeakMap<ResolutionContext, Map<string, AwaitedType | null>>();
 const AWAITED_FILES = new WeakMap<ResolutionContext, Map<string, AwaitedSource | AwaitedFile | null>>();
 
+/**
+ * A base build wraps the context anew for each witnessed reference, so each
+ * started with no scan states. Witnessed views share them by the file's frozen
+ * lines, which each reads through its own view, where matching a line reads
+ * nothing through the context: not Python's (pythonPatternTypeHolds), Pascal's
+ * (pascalPointee, nested routines) or Kotlin's (code outside functions).
+ */
+const WITNESSED_INFER_SCAN_STATES = new WeakMap<readonly string[], Map<string, InferScanState>>();
+const CONTEXT_READING_MATCHES = new Set(['python', 'pascal', 'kotlin']);
+
+function inferScanStates(lines: readonly string[], language: string, context: ResolutionContext): Map<string, InferScanState> {
+  if (!witnessedResolutionViewOwner(context) || CONTEXT_READING_MATCHES.has(language) || !isResolutionFileLineSnapshot(lines)) {
+    return getInferScanStates(context);
+  }
+  let m = WITNESSED_INFER_SCAN_STATES.get(lines);
+  if (!m) WITNESSED_INFER_SCAN_STATES.set(lines, (m = new Map()));
+  return m;
+}
+
 function getInferScanStates(context: ResolutionContext): Map<string, InferScanState> {
   let m = INFER_SCAN_STATES.get(context);
   if (!m) {
@@ -26182,11 +26201,31 @@ function pascalNestedRoutineLines(filePath: string, startIdx: number, context: R
 /** 1-based start line of the tightest function/method enclosing the call. */
 function enclosingScopeStartLine(ref: UnresolvedRef, context: ResolutionContext): number {
   const around = fileScan(context, `scope-starts\0${ref.filePath}\0${ref.language}`, () =>
-    latestAround(context.getNodesInFile(ref.filePath).filter((n) =>
-      (n.kind === 'function' || n.kind === 'method') && n.language === ref.language &&
-      // Pascal fields precede separately implemented methods; only nested routines bound this scan.
-      !(n.language === 'pascal' && (n.kind !== 'function' || !n.qualifiedName.includes('::'))))));
+    scopeStarts(context.getNodesInFile(ref.filePath), ref.language));
   return (ref.line >= 0 ? around[ref.line]?.startLine : undefined) ?? 1;
+}
+
+/**
+ * By a file's nodes, as the resolver's node cache holds them, and a language:
+ * latestAround over its functions and methods. A base build wraps the context
+ * anew for each witnessed reference, and fileScan keeps what it finds per
+ * context, so each reference built this table again; each still reads the
+ * file's nodes through its own view.
+ */
+const SCOPE_STARTS = new WeakMap<readonly Node[], Map<string, Array<Node | undefined>>>();
+
+function scopeStarts(nodes: readonly Node[], language: string): Array<Node | undefined> {
+  let byLanguage = SCOPE_STARTS.get(nodes);
+  if (!byLanguage) SCOPE_STARTS.set(nodes, (byLanguage = new Map()));
+  let around = byLanguage.get(language);
+  if (!around) {
+    around = latestAround(nodes.filter((n) =>
+      (n.kind === 'function' || n.kind === 'method') && n.language === language &&
+      // Pascal fields precede separately implemented methods; only nested routines bound this scan.
+      !(n.language === 'pascal' && (n.kind !== 'function' || !n.qualifiedName.includes('::')))));
+    byLanguage.set(language, around);
+  }
+  return around;
 }
 
 /** What `scan` reads from a file, kept for the context under `key` and shared by every reference of the file (pythonNameScan, for any language). */
@@ -26416,7 +26455,7 @@ export function inferLocalReceiverType(
   // out — its position-independent whole-file sweep below has different
   // semantics.
   if (!componentScoped) {
-    const states = getInferScanStates(context);
+    const states = inferScanStates(lines, ref.language, context);
     // What Kotlin code outside any function sees depends on the class it is
     // in, so its scans are kept by that class, apart from a function's that
     // starts on the file's first line.
