@@ -118,6 +118,21 @@ describe('expectSecondReaderPostings on constructed runs', () => {
       expect(() => expectSecondReaderPostings(constructed([source('lib.ts')], { memo: memoUse(events) }), spec)).toThrow(message);
     }
   });
+
+  it("takes a hit by another producer in the filler's own file only with memoHit 'same-file-producer', never the filler's own hit", () => {
+    const options = { memoHit: 'same-file-producer' } as const;
+    const withFillerInC = (events: MemoEvent[]) => {
+      const run = constructed([source('lib.ts')], { memo: memoUse(events) });
+      run.base!.references.push(reference(3, 'c.ts', 'third', [source('lib.ts')]));
+      return run;
+    };
+    const hit = shared[1]!;
+    const sameFile = [{ ...shared[0]!, producer: 3 }, hit];
+    expect(() => expectSecondReaderPostings(withFillerInC(sameFile), spec)).toThrow(/its filler, producer 3, is in the reader's own file/);
+    expect(() => expectSecondReaderPostings(withFillerInC(sameFile), spec, [], options)).not.toThrow();
+    expect(() => expectSecondReaderPostings(withFillerInC([{ ...shared[0]!, producer: 2 }, hit]), spec, [], options))
+      .toThrow(/its filler, producer 2, is the reader itself/);
+  });
 });
 
 describe('readBaseDependencies', () => {
