@@ -10,12 +10,12 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import { readBaseDependencySchedule } from '../src/shared/replay-base-schedule';
-import { openBundleReferenceOrder } from '../src/shared/replay-bundle-coordinates';
+import { BUNDLE_REFERENCE_ORDER_TABLES, openBundleReferenceOrder } from '../src/shared/replay-bundle-coordinates';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import * as referenceGroups from '../src/shared/replay-reference-groups';
 import * as replay from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
-import { DEPENDENCY_POSTINGS } from '../src/shared/resolution-dependencies';
+import { DEPENDENCY_POSTINGS, dependencyReceipt } from '../src/shared/resolution-dependencies';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 
 const repo = 'github.com/example/sync-work';
@@ -643,6 +643,54 @@ test.runIf(process.platform === 'linux')('seeks the new target dependency of a p
       return graphRows(db);
     }));
   } finally { prior.close(); }
+});
+
+// S-e (repair plan 1.3 D3): an overlay without the bundle reference order has an older receipt
+// format. The keyed route refuses it as IncompatibleOrDamaged, the sync rebuilds from the base on
+// the keyed route (ruling 136 section 5), and the next edit is keyed. Before D3 the in-place
+// aligned route patched such a predecessor without bundle order.
+test.runIf(process.platform === 'linux')('rebuilds an older predecessor without bundle order, then stays keyed', async () => {
+  const { checkout, generation } = await fixture(0, 'independent files', {
+    'go.mod': 'module example.com/contacts\n\ngo 1.22\n',
+    'client.go': 'package contacts\nfunc reader() { editedTarget() }\n',
+    'steady-reader.go': 'package contacts\nfunc steadyReader() { steadyTarget() }\n',
+  });
+  write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
+  write(checkout.root, 'steady-provider.go', 'package contacts\nfunc steadyTarget() {}\n');
+  expect(await syncShared(checkout)).toBe(generation);
+  const orderReceipt = (db: SqliteDatabase) =>
+    db.prepare(`SELECT name FROM main.sqlite_schema WHERE name = 'overlay_reference_order_receipt'`).get();
+  // The older predecessor: the keyed overlay without its bundle reference order, as an engine
+  // before bundle order published it. Every publication route now seals the order (D2), so no sync
+  // writes such an overlay. Dropping a table fires none of its triggers, so the dependency seal
+  // stays and the next sync refuses the overlay for its missing order, not for a damaged seal.
+  const donor = createDatabase(overlayPath(checkout)).db;
+  try {
+    expect(orderReceipt(donor)).toBeDefined();
+    for (const table of BUNDLE_REFERENCE_ORDER_TABLES) donor.exec(`DROP TABLE main.${table}`);
+    expect(orderReceipt(donor)).toBeUndefined();
+    expect(dependencyReceipt(donor, 'main')).toBe('sealed');
+  } finally { donor.close(); }
+
+  write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
+  const rebuilt = await syncWithOverlayWork(checkout, generation);
+  expect(rebuilt.dependencyExecution, JSON.stringify(rebuilt.dependencyExecution))
+    .toMatchObject({ route: 'fallback', reason: 'missing-predecessor-bundle-order' });
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(goCallTargets(db, 'client.go')).toEqual([]);
+    expect(goCallTargets(db, 'steady-reader.go')).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
+    expect(orderReceipt(db)).toBeDefined();
+    return graphRows(db);
+  }));
+
+  write(checkout.root, 'provider.go', 'package contacts\nfunc editedTarget() {}\n');
+  const next = await syncWithOverlayWork(checkout, generation);
+  expect(next.dependencyExecution, JSON.stringify(next.dependencyExecution)).toMatchObject({ route: 'keyed', donorBytes: 0 });
+  await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
+    expect(goCallTargets(db, 'client.go')).toEqual([expect.objectContaining({ name: 'editedTarget' })]);
+    expect(goCallTargets(db, 'steady-reader.go')).toEqual([expect.objectContaining({ name: 'steadyTarget' })]);
+    return graphRows(db);
+  }));
 });
 
 test.runIf(process.platform === 'linux')('keeps a Go negative receipt when an unrelated masked base name matches it', async () => {
