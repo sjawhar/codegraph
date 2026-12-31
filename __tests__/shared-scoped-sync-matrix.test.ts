@@ -36,7 +36,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
-import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, vi } from 'vitest';
 import { checkOrigins, compareRows, compareSearchIndexes } from '../scripts/shared-graph/rows.mjs';
 import CodeGraph, { getDatabasePath } from '../src';
 import type { DatabaseConnection } from '../src/db';
@@ -51,6 +51,31 @@ import * as replay from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 import { shapes, type MatrixShape, type Row, type WitnessDb } from './shared-scoped-sync-matrix-shapes';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+// Expected-red table (INFRA-6812 R9 repair plan, section 1 and 2.5): each red cell of
+// this matrix, the pull request that turns it green, and the failure it shows until
+// then. `expectedRedTest` checks the reason on every run; the PR that turns a cell
+// green deletes its entry. Each reason is the cell's only problem, so a cell that
+// also shows another route, work or sync problem (a strict-mode refusal, a crash)
+// fails. With the work counters read after `apply` and reference order compared by
+// logical order, 2.5's 20 zero-work cells and 13 ordered-reference cells are green
+// and have no entry.
+const INITIAL_EXACT_REPLAY = /^file-(addition|deletion) clean first route and work: route: fallback \(initial-exact-replay\) \{"route":"fallback","reason":"initial-exact-replay"[^\n]*\} sync=\{[^\n]*\}: expected \[ Array\(1\) \] to deeply equal \[\]/;
+const MANIFEST_EVALUATOR = /^unindexed-manifest-edit (clean|overlay) [a-z-]+ route and work: work: the unindexed manifest edit ran the EventEmitter evaluator \d+ time\(s\) sync=\{[^\n]*\}: expected \[ Array\(1\) \] to deeply equal \[\]/;
+const EXPECTED_RED: ExpectedRedTable = {
+  'file-addition clean first: keyed incremental completion': { pr: 'b2', reason: INITIAL_EXACT_REPLAY },
+  'file-deletion clean first: keyed incremental completion': { pr: 'b2', reason: INITIAL_EXACT_REPLAY },
+  'unindexed-manifest-edit clean first: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
+  'unindexed-manifest-edit clean second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
+  'unindexed-manifest-edit clean revert-second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
+  'unindexed-manifest-edit overlay first: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
+  'unindexed-manifest-edit overlay second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
+  'unindexed-manifest-edit overlay revert-second: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
+  'unindexed-manifest-edit overlay revert-first: keyed incremental completion': { pr: 'c3', reason: MANIFEST_EVALUATOR },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 const PHASES = ['0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db'];
