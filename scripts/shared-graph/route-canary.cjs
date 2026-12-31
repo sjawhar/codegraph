@@ -4,16 +4,33 @@
 // (INFRA-6812 t2b; rulings 102, 112 and 145). Library and CLI:
 //
 //   new-canary
+//     Prints cgcanary-<32 hex> from 16 random bytes. Exit 0.
 //   sentinels --repo BARE_CLONE --commit SHA --count N --out FILE [--exclude-from PUBLIC_FILE]...
+//     Writes N strings of the tree at SHA (half the longest paths, half the
+//     longest basenames, none found in a public file) to FILE, which must not
+//     exist, mode 0600, in a directory owned by this user with mode 0700.
+//     Prints `SENTINELS <N>`. Exit 0; 2 when fewer than N exist or git fails.
 //   canary-check (--canary VALUE | --canary-file FILE) [--sentinels FILE] --sources MANIFEST --out VERDICT
+//     MANIFEST: {"sources":[{"id","kind","file","marker"?,"allowEmpty"?}]}, kind one of
+//     pod-log, cloud-logging (both need a marker that must begin a line),
+//     k8s-object, receipt, object-names. Writes VERDICT (must not exist).
+//     Prints `CANARY_CHECK <verdict> ...`, `FOUND ...` and `UNKNOWN_SOURCE ...`.
+//     Exit 0 PASS, 1 FAIL, 2 UNKNOWN.
+//   summary --mode MODE --results PRIVATE_RESULTS_DIR --out SUMMARY
+//     Writes SUMMARY (must not exist), the only content that leaves the route.
+//     Prints `SUMMARY <status> ...`. Exit 0 when written.
 //
-// Nothing here prints a canary or a sentinel value, and no error message
-// carries file content: every refusal is a fixed code.
+// Every command exits 64 on bad usage or input and 70 on an internal error,
+// printing only a fixed code to stderr. Nothing here prints a canary or a
+// sentinel value, and no message carries file content; a sentinel is named
+// `sentinel#<index>`.
 const { execFileSync } = require('node:child_process');
 const { createHash, randomBytes } = require('node:crypto');
-const { readFileSync, statSync, writeFileSync } = require('node:fs');
-const { dirname, resolve } = require('node:path');
+const { lstatSync, readFileSync, readdirSync, statSync, writeFileSync } = require('node:fs');
+const { basename, dirname, join, resolve } = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { parseArgs } = require('node:util');
+const { gunzipSync } = require('node:zlib');
 
 const CANARY = /^cgcanary-[0-9a-f]{32}$/;
 // A shorter string is too likely to occur by chance in public text or in the
@@ -272,8 +289,14 @@ function canaryCheck({ canary, sentinels = null, sources }) {
     const text = bytes.toString('utf8');
     const reason = unreadReason(source, text);
     report.push({ id: source.id, kind: source.kind, status: reason ? 'UNKNOWN' : 'READ', reason, bytes: bytes.length });
-    const unescaped = unescapeJsonText(text);
-    const layers = [['bytes', bytes], ...(unescaped !== text ? [['unescaped', Buffer.from(unescaped, 'utf8')]] : [])];
+    // A JSON line inside a JSON log entry is escaped twice; undo up to three levels.
+    const layers = [['bytes', bytes]];
+    for (let level = 1, previous = text; level <= 3; level++) {
+      const unescaped = unescapeJsonText(previous);
+      if (unescaped === previous) break;
+      layers.push([level === 1 ? 'unescaped' : `unescaped-${level}`, Buffer.from(unescaped, 'utf8')]);
+      previous = unescaped;
+    }
     for (const { label, forms } of needles) {
       for (const { form, forms: names, bytes: needle } of forms) {
         for (const [layer, haystack] of layers) {
@@ -322,6 +345,309 @@ function writeNew(file, text, code) {
   }
 }
 
+// ---------------------------------------------------------------- summary
+
+// The only content that leaves the route. Everything is read from the harness's
+// own result files and kept only if it is a number at a known key, a stage name
+// from the harness's declared lists, a status from a fixed set, or a label whose
+// every word is a word of the public harness source. Anything else is dropped
+// and reported by key name only.
+const ROUTE = 't2b-private-route-v1';
+const STATUSES = ['PASS', 'FAIL', 'UNKNOWN', 'ERROR'];
+const harnessDir = __dirname;
+
+async function harnessVocabulary() {
+  const { declaredStages } = await import(pathToFileURL(join(harnessDir, 'stages.mjs')).href);
+  const { summaryTables } = await import(pathToFileURL(join(harnessDir, 'seal.mjs')).href);
+  const sources = [join(harnessDir, '..', 'test-shared-graph.mjs'), ...readdirSync(harnessDir)
+    .filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs')).map(name => join(harnessDir, name))];
+  const words = new Set();
+  for (const file of sources) {
+    for (const word of readFileSync(file, 'utf8').match(/--?[A-Za-z][A-Za-z0-9_-]*|[A-Za-z][A-Za-z0-9_-]*/g) ?? []) words.add(word);
+  }
+  return { declaredStages, summaryTables, words };
+}
+
+// The stage names a part may report: every name of its declared lists, over the
+// options that change them. A pull request's stage carries its number, so the
+// list is asked for with a placeholder number that becomes a digit pattern.
+function stageNames(declaredStages, part) {
+  const placeholder = '987654321987';
+  const exact = new Set();
+  const patterns = [];
+  let known = false;
+  for (const full of [false, true]) {
+    for (const historical of [false, true]) {
+      const names = declaredStages(part, { full, historical, pullRequests: [{ number: Number(placeholder) }] });
+      if (!names) continue;
+      known = true;
+      for (const name of names) {
+        if (!name.includes(placeholder)) exact.add(name);
+        else {
+          const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(placeholder, '[1-9][0-9]{0,9}');
+          patterns.push(new RegExp(`^${escaped}$`));
+        }
+      }
+    }
+  }
+  return known ? name => exact.has(name) || patterns.some(pattern => pattern.test(name)) : null;
+}
+
+// Members of a gzip'd tar, read in memory: nothing private is written to disk.
+function tarMembers(archive) {
+  const data = gunzipSync(archive);
+  const members = [];
+  let longName = null;
+  const text = (start, length) => {
+    const field = data.subarray(start, start + length);
+    const end = field.indexOf(0);
+    return field.subarray(0, end < 0 ? length : end).toString('utf8');
+  };
+  for (let offset = 0; offset + 512 <= data.length;) {
+    if (data.subarray(offset, offset + 512).every(byte => byte === 0)) break;
+    let size;
+    if (data[offset + 124] & 0x80) {
+      size = 0;
+      for (let i = offset + 125; i < offset + 136; i++) size = size * 256 + data[i];
+    } else {
+      size = parseInt(text(offset + 124, 12).trim() || '0', 8);
+    }
+    const type = String.fromCharCode(data[offset + 156] || 48);
+    const prefix = text(offset + 345, 155);
+    const name = longName ?? (prefix ? `${prefix}/${text(offset, 100)}` : text(offset, 100));
+    const body = data.subarray(offset + 512, offset + 512 + size);
+    longName = null;
+    if (type === 'L') longName = body.toString('utf8').replace(/\0+$/, '');
+    else if (type === 'x') longName = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(body.toString('utf8'))?.[1] ?? null;
+    else if (type === '0') members.push({ name, body: Buffer.from(body) });
+    offset += 512 + Math.ceil(size / 512) * 512;
+  }
+  return members;
+}
+
+const RESULT_FILE = /^(?:[a-z0-9][a-z0-9-]*-stages\.json|seal-stage\.json|r6-timing\.result\.json|measure-first-summary\.json)$/;
+
+// Result files by basename, from plain files under the results directory and
+// from members of observations.tgz. The same name with different bytes is
+// ambiguous and is not read.
+function collectResultFiles(dir, reasons) {
+  const found = new Map();
+  const add = (name, body) => {
+    if (!RESULT_FILE.test(name)) return;
+    const seen = found.get(name);
+    if (!seen) found.set(name, body);
+    else if (seen !== 'ambiguous' && !seen.equals(body)) found.set(name, 'ambiguous');
+  };
+  const walk = current => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile()) {
+        if (entry.name === 'observations.tgz') {
+          try {
+            for (const member of tarMembers(readFileSync(path))) add(basename(member.name), member.body);
+          } catch {
+            reasons.add('observations-unreadable');
+          }
+        } else if (RESULT_FILE.test(entry.name)) add(entry.name, readFileSync(path));
+      }
+    }
+  };
+  walk(dir);
+  for (const [name, body] of found) {
+    if (body === 'ambiguous') {
+      reasons.add('ambiguous-result-file');
+      found.delete(name);
+    }
+  }
+  return found;
+}
+
+// Specs: { number }, { label }, { fields: {key: spec} }, { items: spec },
+// { keys: predicate, value: spec }.
+const num = { number: true };
+const label = { label: true };
+const fields = (spec) => ({ fields: spec });
+const PERFORMANCE_RECORD = fields({
+  kind: label, changed: num, effectiveDifferenceCount: num, differenceCount: num, sharedSeconds: num, stockSeconds: num,
+  trialsPerArm: num, stockMedian: num, sharedMedian: num, delaySeconds: num, separationSeconds: num, size: num,
+  bySize: { keys: key => /^[1-9][0-9]{0,5}$/.test(key), value: fields({ stockMedian: num, sharedMedian: num }) },
+});
+const READ_TIMING_RESULT = fields({
+  limit: num, caseCount: num, pairCount: num,
+  actions: { items: fields({ action: label, p95: num,
+    controls: fields({ equalP95: num, equalMedianRatio: num, delayP95: num, doubleDelayP95: num }) }) },
+  nativePooled: { items: fields({ action: label, p95: num }) },
+});
+const CR9_LINE = fields({ stockMedian: num, sharedMedian: num });
+
+function createSummary({ mode, vocabulary }) {
+  const { words } = vocabulary;
+  const summary = { route: null, run: null, mode, harnessExit: null, status: 'UNKNOWN', reasons: [], parts: [],
+    timings: {}, labels: {}, dropped: [] };
+  const droppedSeen = new Set();
+  const drop = (file, key) => {
+    const name = typeof key === 'string' && words.has(key) ? key : '(unnamed)';
+    const id = `${file}\0${name}`;
+    if (!droppedSeen.has(id)) {
+      droppedSeen.add(id);
+      summary.dropped.push({ file, key: name });
+    }
+  };
+  const publicLabel = value => typeof value === 'string' && value.length <= 80
+    && value.split(' ').every(word => words.has(word) || /^[0-9]{1,9}$/.test(word));
+  // Keeps what the spec allows at this node; `key` names the node for a drop.
+  const pick = (file, value, spec, path, key, labelPath = path) => {
+    if (spec.number) {
+      if (typeof value === 'number' && Number.isFinite(value)) summary.timings[path] = value;
+      else drop(file, key);
+    } else if (spec.label) {
+      if (publicLabel(value)) summary.labels[labelPath] = value;
+      else drop(file, key);
+    } else if (spec.items) {
+      if (!Array.isArray(value)) return drop(file, key);
+      value.forEach((item, index) => pick(file, item, spec.items, `${path}[${index}]`, key));
+    } else if (spec.fields || spec.keys) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) return drop(file, key);
+      for (const [field, child] of Object.entries(value)) {
+        const childSpec = spec.fields ? (Object.hasOwn(spec.fields, field) ? spec.fields[field] : null)
+          : (spec.keys(field) ? spec.value : null);
+        if (!childSpec) drop(file, field);
+        else if (childSpec.label) pick(file, child, childSpec, `${path}.${field}`, field, path);
+        else pick(file, child, childSpec, `${path}.${field}`, field);
+      }
+    }
+  };
+  return { summary, drop, pick };
+}
+
+function readJson(body) {
+  try {
+    return JSON.parse(body.toString('utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+async function buildSummary({ mode, results }) {
+  if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(mode ?? '')) refuse('mode-invalid');
+  let resultsStat;
+  try {
+    resultsStat = lstatSync(results);
+  } catch {
+    refuse('results-missing');
+  }
+  if (!resultsStat.isDirectory()) refuse('results-missing');
+  const vocabulary = await harnessVocabulary();
+  const { summary, drop, pick } = createSummary({ mode, vocabulary });
+  const reasons = new Set();
+  const statuses = [];
+
+  // The receipt the pod packed: route, run, mode and the harness exit.
+  const receipt = (() => {
+    try {
+      return readJson(readFileSync(join(results, 'receipt.json')));
+    } catch {
+      return undefined;
+    }
+  })();
+  if (!receipt || typeof receipt !== 'object') reasons.add('receipt-missing');
+  else {
+    if (receipt.route === ROUTE) summary.route = ROUTE;
+    else reasons.add('receipt-route');
+    if (typeof receipt.run === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(receipt.run)) summary.run = receipt.run;
+    else reasons.add('receipt-run');
+    if (receipt.mode !== mode) reasons.add('mode-mismatch');
+    if (Number.isSafeInteger(receipt.harnessExit)) {
+      summary.harnessExit = receipt.harnessExit;
+      // Exit 1 is a check failure; any other non-zero exit is an unmeasured result or a harness error.
+      statuses.push(receipt.harnessExit === 0 ? 'PASS' : receipt.harnessExit === 1 ? 'FAIL' : 'UNKNOWN');
+    } else reasons.add('harness-exit');
+    if (receipt.failedStep !== null && receipt.failedStep !== undefined) statuses.push('ERROR');
+  }
+
+  const files = collectResultFiles(results, reasons);
+  const ledgers = new Set();
+  for (const [name, body] of [...files].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const value = readJson(body);
+    if (value === undefined) {
+      reasons.add('result-not-json');
+      continue;
+    }
+    const ledger = /^(.+)-stages\.json$/.exec(name);
+    if (ledger) {
+      const allowed = stageNames(vocabulary.declaredStages, ledger[1]);
+      if (!allowed || value?.part !== ledger[1] || !Array.isArray(value.stages)) {
+        drop(name, 'part');
+        reasons.add('stage-ledger-invalid');
+        continue;
+      }
+      for (const key of Object.keys(value)) if (key !== 'part' && key !== 'stages') drop(name, key);
+      const stages = [];
+      for (const stage of value.stages) {
+        for (const key of Object.keys(stage ?? {})) if (key !== 'name' && key !== 'status') drop(name, key);
+        if (typeof stage?.name !== 'string' || !allowed(stage.name)) {
+          drop(name, 'name');
+          reasons.add('undeclared-stage');
+          continue;
+        }
+        // A stage still RUNNING when the pod stopped did not finish: UNKNOWN.
+        const status = stage.status === 'RUNNING' ? 'UNKNOWN' : STATUSES.includes(stage.status) ? stage.status : null;
+        if (!status) {
+          drop(name, 'status');
+          reasons.add('stage-status-invalid');
+          continue;
+        }
+        stages.push({ name: stage.name, status });
+        statuses.push(status);
+      }
+      summary.parts.push({ part: ledger[1], stages });
+      ledgers.add(ledger[1]);
+    } else if (name === 'seal-stage.json') {
+      const tables = new Set(vocabulary.summaryTables);
+      pick(name, value, fields({ wallMs: num, databasePageBytesAdded: num,
+        tables: { keys: key => tables.has(key), value: num } }), 'seal-stage', name);
+    } else if (name === 'r6-timing.result.json') {
+      pick(name, value, READ_TIMING_RESULT, 'r6-timing.result', name);
+    } else if (name === 'measure-first-summary.json') {
+      pick(name, value, { items: PERFORMANCE_RECORD }, 'measure-first-summary', name);
+    }
+  }
+  // A per-check mode declares its stages; its ledger must be there.
+  if (stageNames(vocabulary.declaredStages, mode) && !ledgers.has(mode)) reasons.add('stage-ledger-missing');
+
+  // run.log: only the c-r9 verdict lines and the performance summary line.
+  let runLog = '';
+  try {
+    runLog = readFileSync(join(results, 'run.log'), 'utf8');
+  } catch {
+    // Not every mode needs it; the receipt and ledgers carry the status.
+  }
+  let cr9 = 0;
+  let performanceSummary = null;
+  for (const line of runLog.split('\n')) {
+    const verdict = /^c-r9 (.{1,200}): (\{.*\})$/.exec(line);
+    if (verdict) {
+      const parsed = readJson(Buffer.from(verdict[2]));
+      pick('run.log', parsed, CR9_LINE, `c-r9[${cr9}]`, 'c-r9');
+      pick('run.log', verdict[1], label, `c-r9[${cr9}]`, 'label');
+      cr9 += 1;
+    } else if (line.startsWith('performance summary ')) {
+      performanceSummary = line.slice('performance summary '.length);
+    }
+  }
+  if (performanceSummary !== null) {
+    pick('run.log', readJson(Buffer.from(performanceSummary)), { items: PERFORMANCE_RECORD }, 'performance-summary',
+      'performance summary');
+  }
+
+  summary.reasons = [...reasons].sort();
+  if (reasons.size) statuses.push('UNKNOWN');
+  summary.status = ['FAIL', 'ERROR', 'UNKNOWN'].find(status => statuses.includes(status))
+    ?? (statuses.includes('PASS') ? 'PASS' : 'UNKNOWN');
+  return summary;
+}
+
 function options(args, spec) {
   try {
     return parseArgs({ args, options: spec, strict: true, allowPositionals: false }).values;
@@ -362,12 +688,21 @@ async function main(argv, stdout = process.stdout) {
       for (const { id, reason } of unknown) stdout.write(`UNKNOWN_SOURCE ${id} ${reason}\n`);
       return VERDICT_EXIT[result.verdict];
     }
+    case 'summary': {
+      const values = options(args, { mode: { type: 'string' }, results: { type: 'string' }, out: { type: 'string' } });
+      if (!values.mode || !values.results || !values.out) refuse('usage');
+      const summary = await buildSummary({ mode: values.mode, results: values.results });
+      writeNew(values.out, `${JSON.stringify(summary, null, 2)}\n`, 'out-not-written');
+      stdout.write(`SUMMARY ${summary.status} stages=${summary.parts.reduce((n, { stages }) => n + stages.length, 0)} `
+        + `timings=${Object.keys(summary.timings).length} dropped=${summary.dropped.length}\n`);
+      return 0;
+    }
     default:
       return refuse('usage');
   }
 }
 
-module.exports = { CANARY, FORM_NAMES, MIN_SENTINEL_BYTES, RouteCanaryError, assertPrivateDirectory, canaryCheck,
+module.exports = { CANARY, FORM_NAMES, ROUTE, buildSummary, tarMembers, MIN_SENTINEL_BYTES, RouteCanaryError, assertPrivateDirectory, canaryCheck,
   chooseSentinels, main, needleForms, newCanary, readManifest, readSentinels, stableBase64, trackedPaths, writeSentinels };
 
 if (require.main === module) {

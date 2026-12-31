@@ -293,3 +293,224 @@ test('canary-check refuses a malformed sentinel file without quoting it', (t) =>
   assert(!result.stdout.includes(sentinel) && !result.stderr.includes(sentinel));
   assert.throws(() => statSync(files.out), { code: 'ENOENT' });
 });
+
+// ---------------------------------------------------------------- summary
+
+const run = 'run-1';
+const receipt = (mode, harnessExit = 0, extra = {}) => ({ route: 't2b-private-route-v1', run, head: 'a'.repeat(40),
+  target: 'codegraph', mode, pod: 'route-pod-a', podUid: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',
+  input: { object: 'in/infra/run-1/0f1e/inputs.p7m', generation: '1', sha256: 'b'.repeat(64), plainSha256: 'c'.repeat(64) },
+  harnessExit, failedStep: null, files: {}, ...extra });
+// Stage names as the harness README lists them (scripts/shared-graph/README.md, per-check parts table).
+const sealStages = ['base-build', 'seal-stage-record', 'summary-tables'];
+const readTimingStages = ['base-build', 'overlay', 'fresh-a', 'effective-status', 'oracle-status', 'point-plans',
+  'sample-roles', 'cli-bytes', 'timing', 'inputs-unchanged'];
+const privatePath = 'src/private/leaked-file-name.ts';
+const freeText = 'free text detail of what the check saw';
+
+// A results directory as the collector leaves it: receipt.json and run.log at
+// the top, harness files packed in observations.tgz under the pod's scratch path.
+function resultsDir(t, { top = {}, packed = {}, runLog = 'harness log\n' }) {
+  const dir = join(scratch(t), 'results');
+  mkdirSync(dir);
+  for (const [name, value] of Object.entries(top)) writeFileSync(join(dir, name), typeof value === 'string' ? value : JSON.stringify(value));
+  writeFileSync(join(dir, 'run.log'), runLog);
+  if (Object.keys(packed).length) {
+    const staging = join(dir, '..', 'staging');
+    const harnessScratch = join(staging, 'scratch', 'results', 'codegraph-shared-x1y2z3');
+    mkdirSync(harnessScratch, { recursive: true });
+    for (const [name, value] of Object.entries(packed)) writeFileSync(join(harnessScratch, name), JSON.stringify(value));
+    const tar = spawnSync('tar', ['-czf', join(dir, 'observations.tgz'), '-C', staging, 'scratch'], { encoding: 'utf8' });
+    assert.equal(tar.status, 0, tar.stderr);
+  }
+  return dir;
+}
+
+function summarize(mode, dir) {
+  const out = join(dir, '..', 'summary.json');
+  const result = cli(['summary', '--mode', mode, '--results', dir, '--out', out]);
+  let text = '';
+  try { text = readFileSync(out, 'utf8'); } catch { /* asserted by the caller */ }
+  return { ...result, out, text, summary: text ? JSON.parse(text) : null };
+}
+
+const droppedKeys = (summary, file) => summary.dropped.filter(entry => entry.file === file).map(({ key }) => key);
+
+test('summary keeps the seal stages and numbers and drops a planted path, canary and free-text field', (t) => {
+  const dir = resultsDir(t, {
+    top: { 'receipt.json': receipt('seal') },
+    packed: {
+      'seal-stages.json': { part: 'seal', stages: sealStages.map(name => ({ name, status: 'PASS' })) },
+      'seal-stage.json': { stage: 'read-statistics-seal', wallMs: 16899.5, databasePageBytesAdded: 409600,
+        tables: { shared_file_edge_totals: 12, shared_node_fts_tokens: 34 },
+        controls: ['records removed', 'done removed', 'done duplicated'], memory: { note: 'x' },
+        path: privatePath, message: canary, detail: freeText },
+    },
+  });
+  const result = summarize('seal', dir);
+  assert.equal(result.status, 0, result.stderr);
+  const { summary, text } = result;
+  assert.equal(summary.route, 't2b-private-route-v1');
+  assert.equal(summary.run, run);
+  assert.equal(summary.mode, 'seal');
+  assert.equal(summary.harnessExit, 0);
+  assert.equal(summary.status, 'PASS');
+  assert.deepEqual(summary.parts, [{ part: 'seal', stages: sealStages.map(name => ({ name, status: 'PASS' })) }]);
+  assert.equal(summary.timings['seal-stage.wallMs'], 16899.5);
+  assert.equal(summary.timings['seal-stage.databasePageBytesAdded'], 409600);
+  assert.equal(summary.timings['seal-stage.tables.shared_file_edge_totals'], 12);
+  assert.equal(summary.timings['seal-stage.tables.shared_node_fts_tokens'], 34);
+  for (const leaked of [privatePath, 'leaked-file-name', canary, freeText, 'records removed']) {
+    assert(!text.includes(leaked), 'the summary carries a planted value');
+  }
+  for (const key of ['path', 'message', 'detail', 'controls', 'memory', 'stage']) {
+    assert(droppedKeys(summary, 'seal-stage.json').includes(key), `${key} not reported as dropped`);
+  }
+  assert.match(result.stdout, /^SUMMARY PASS /m);
+});
+
+test('summary keeps declared stage names and fixed statuses only', (t) => {
+  const dir = resultsDir(t, {
+    top: {
+      'receipt.json': receipt('seal', 1),
+      'seal-stages.json': { part: 'seal', stages: [
+        { name: 'base-build', status: 'PASS' },
+        { name: 'seal-stage-record', status: 'FAIL', code: 'SEAL_RECORD', check: 'seal.record', reason: `saw ${privatePath}` },
+        { name: 'summary-tables', status: 'UNKNOWN', reason: 'not run: seal-stage-record did not pass' },
+        { name: privatePath, status: 'PASS' },
+      ] },
+    },
+  });
+  const { summary, text, status } = summarize('seal', dir);
+  assert.equal(status, 0);
+  assert.equal(summary.status, 'FAIL');
+  assert.deepEqual(summary.parts, [{ part: 'seal', stages: [
+    { name: 'base-build', status: 'PASS' }, { name: 'seal-stage-record', status: 'FAIL' },
+    { name: 'summary-tables', status: 'UNKNOWN' }] }]);
+  assert(!text.includes(privatePath) && !text.includes('SEAL_RECORD') && !text.includes('not run'));
+  for (const key of ['code', 'check', 'reason', 'name']) assert(droppedKeys(summary, 'seal-stages.json').includes(key), key);
+});
+
+test('summary keeps read-timing numbers and harness action names, not case arguments', (t) => {
+  const dir = resultsDir(t, {
+    top: { 'receipt.json': receipt('read-timing') },
+    packed: {
+      'read-timing-stages.json': { part: 'read-timing', stages: readTimingStages.map(name => ({ name, status: 'PASS' })) },
+      'r6-timing.result.json': { stage: 'read-timing', event: 'complete', fixture: 'full', limit: 1.5, caseCount: 2,
+        pairCount: 10, rawSha256: 'd'.repeat(64), actions: [
+          { action: 'query --json', cases: [{ index: 0, args: ['query', 'privateSymbolName', '--json'], ratio: 1.1 }], p95: 1.1,
+            controls: { args: ['query', 'privateSymbolName', '--json'], equalP95: 1, equalMedianRatio: 1, delayP95: 2.1,
+              doubleDelayP95: 3.2 } },
+          { action: 'privateActionName', cases: [], p95: 1.2 },
+        ], nativePooled: [{ action: 'query', p95: 1.05 }] },
+    },
+  });
+  const { summary, text } = summarize('read-timing', dir);
+  assert.equal(summary.status, 'PASS');
+  assert.deepEqual(summary.parts[0].stages.map(({ name }) => name), readTimingStages);
+  assert.equal(summary.timings['r6-timing.result.limit'], 1.5);
+  assert.equal(summary.timings['r6-timing.result.actions[0].p95'], 1.1);
+  assert.equal(summary.timings['r6-timing.result.actions[0].controls.doubleDelayP95'], 3.2);
+  assert.equal(summary.timings['r6-timing.result.actions[1].p95'], 1.2);
+  assert.equal(summary.timings['r6-timing.result.nativePooled[0].p95'], 1.05);
+  assert.equal(summary.labels['r6-timing.result.actions[0]'], 'query --json');
+  assert.equal(summary.labels['r6-timing.result.nativePooled[0]'], 'query');
+  assert.equal(summary.labels['r6-timing.result.actions[1]'], undefined);
+  assert(!text.includes('privateSymbolName') && !text.includes('privateActionName') && !text.includes('d'.repeat(64)));
+  for (const key of ['cases', 'args', 'action', 'rawSha256', 'fixture']) {
+    assert(droppedKeys(summary, 'r6-timing.result.json').includes(key), key);
+  }
+});
+
+test('summary reads the c-r9 numbers from run.log and nothing else of it', (t) => {
+  const records = [
+    { repo: 'github.com/theorem-labs/agent-infra', base: 'e'.repeat(40), kind: 'main-15m', from: 'e'.repeat(40),
+      to: 'f'.repeat(40), changed: 12, effectiveDifferenceCount: 7, sharedSeconds: 100.5, stockSeconds: 300.25,
+      overThirtyMinutes: false },
+    { repo: 'github.com/theorem-labs/agent-infra', base: 'e'.repeat(40), kind: 'newest', trialsPerArm: 45,
+      stockMedian: 2.5, sharedMedian: 1.25, bySize: { 1: { stockMedian: 2, sharedMedian: 1 } } },
+    { repo: 'github.com/theorem-labs/agent-infra', base: 'e'.repeat(40), kind: 'newest', number: 4242,
+      size: 1, edited: [privatePath], delaySeconds: 0.5 },
+  ];
+  const runLog = [`Private scratch retained at /scratch/results/codegraph-shared-x1y2z3`,
+    `debug ${privatePath} ${freeText}`,
+    'c-r9 newest 1: {"stockMedian":2.5,"sharedMedian":1.25}',
+    `c-r9 ${privatePath}: {"stockMedian":9.5,"sharedMedian":9.25}`,
+    `performance summary ${JSON.stringify(records)}`, ''].join('\n');
+  const dir = resultsDir(t, { top: { 'receipt.json': receipt('performance') }, runLog });
+  const { summary, text } = summarize('performance', dir);
+  assert.equal(summary.status, 'PASS');
+  assert.equal(summary.timings['performance-summary[0].sharedSeconds'], 100.5);
+  assert.equal(summary.timings['performance-summary[0].stockSeconds'], 300.25);
+  assert.equal(summary.timings['performance-summary[1].stockMedian'], 2.5);
+  assert.equal(summary.timings['performance-summary[1].bySize.1.sharedMedian'], 1);
+  assert.equal(summary.timings['performance-summary[2].delaySeconds'], 0.5);
+  assert.equal(summary.labels['performance-summary[0]'], 'main-15m');
+  assert.equal(summary.timings['c-r9[0].sharedMedian'], 1.25);
+  assert.equal(summary.labels['c-r9[0]'], 'newest 1');
+  assert.equal(summary.timings['c-r9[1].sharedMedian'], 9.25);
+  assert.equal(summary.labels['c-r9[1]'], undefined);
+  for (const leaked of [privatePath, freeText, 'e'.repeat(40), 'theorem-labs', 'codegraph-shared-x1y2z3']) {
+    assert(!text.includes(leaked), 'the summary carries run.log or record text');
+  }
+  for (const key of ['repo', 'base', 'from', 'to', 'edited', 'number']) {
+    assert(droppedKeys(summary, 'run.log').includes(key), key);
+  }
+});
+
+test('summary is UNKNOWN without a receipt, with another mode, or without the mode stage ledger', (t) => {
+  const stages = { part: 'seal', stages: sealStages.map(name => ({ name, status: 'PASS' })) };
+  const noReceipt = summarize('seal', resultsDir(t, { top: { 'seal-stages.json': stages } }));
+  assert.equal(noReceipt.summary.status, 'UNKNOWN');
+  assert.equal(noReceipt.summary.harnessExit, null);
+  assert.equal(noReceipt.summary.run, null);
+  const otherMode = summarize('seal', resultsDir(t, { top: { 'receipt.json': receipt('c-r2'), 'seal-stages.json': stages } }));
+  assert.equal(otherMode.summary.status, 'UNKNOWN');
+  const noLedger = summarize('seal', resultsDir(t, { top: { 'receipt.json': receipt('seal') } }));
+  assert.equal(noLedger.summary.status, 'UNKNOWN');
+  const exitOnly = summarize('graph', resultsDir(t, { top: { 'receipt.json': receipt('graph', 0) } }));
+  assert.equal(exitOnly.summary.status, 'PASS');
+});
+
+test('a summary with the canary copied in makes canary-check FAIL (receipt-leak control)', (t) => {
+  const dir = resultsDir(t, {
+    top: { 'receipt.json': receipt('seal') },
+    packed: { 'seal-stages.json': { part: 'seal', stages: sealStages.map(name => ({ name, status: 'PASS' })) },
+      'seal-stage.json': { wallMs: 10, databasePageBytesAdded: 20, tables: {}, detail: canary } },
+  });
+  const { out, status } = summarize('seal', dir);
+  assert.equal(status, 0);
+  const clean = check(scratch(t), [{ id: 'summary', kind: 'receipt', body: readFileSync(out, 'utf8') }]);
+  assert.equal(clean.status, 0, clean.stdout);
+  assert.equal(clean.verdict.verdict, 'PASS');
+  const leaked = JSON.parse(readFileSync(out, 'utf8'));
+  leaked.copied = canary;
+  const caught = check(scratch(t), [{ id: 'summary', kind: 'receipt', body: JSON.stringify(leaked) }]);
+  assert.equal(caught.status, 1);
+  assert(caught.verdict.findings.some(hit => hit.source === 'summary' && hit.needle === 'canary' && hit.form === 'raw'));
+});
+
+test('summary names a dropped key only when the key is a word of the harness source', (t) => {
+  const dir = resultsDir(t, {
+    top: { 'receipt.json': receipt('seal'),
+      'seal-stages.json': { part: 'seal', stages: sealStages.map(name => ({ name, status: 'PASS' })) },
+      'seal-stage.json': { wallMs: 5, databasePageBytesAdded: 6, tables: { [privatePath]: 7 },
+        [privatePath]: 'x', privateSymbolKeyName: 1, detail: 'y' } },
+  });
+  const { summary, text } = summarize('seal', dir);
+  assert(!text.includes(privatePath) && !text.includes('privateSymbolKeyName'));
+  const keys = droppedKeys(summary, 'seal-stage.json');
+  assert(keys.includes('detail'));
+  assert(keys.includes('(unnamed)'));
+  assert.equal(summary.timings['seal-stage.wallMs'], 5);
+});
+
+test('canary-check finds a sentinel escaped twice, in a JSON line inside a log entry', (t) => {
+  const pythonEscape = text => text.replace(/[\u0080-\uffff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const innerLine = pythonEscape(JSON.stringify({ event: 'debug', file: sentinel }));
+  const dump = JSON.stringify([{ textPayload: certificateLine }, { textPayload: innerLine }]);
+  assert(!dump.includes(sentinel) && !JSON.parse(dump)[1].textPayload.includes(sentinel));
+  const result = check(scratch(t), [...cleanSources(), { id: 'twice', kind: 'cloud-logging', marker, body: dump }]);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert(result.verdict.findings.some(hit => hit.source === 'twice' && hit.needle === 'sentinel#0' && hit.form === 'raw'));
+});
