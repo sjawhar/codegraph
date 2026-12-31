@@ -1,3 +1,5 @@
+import { attachImmutableBase } from '../shared/attachment';
+import { holdLock, ownedEntry } from '../shared/files';
 /**
  * Database Layer
  *
@@ -125,6 +127,7 @@ export function resolveWalHealBytes(envVal: string | undefined): number {
  * Database connection wrapper with lifecycle management
  */
 export class DatabaseConnection {
+  private baseLease?: () => void;
   private db: SqliteDatabase;
   private dbPath: string;
   private backend: SqliteBackend;
@@ -245,6 +248,26 @@ export class DatabaseConnection {
 
     const { db, backend } = createDatabase(dbPath, options);
     return withOpenFailures(db, dbPath, () => DatabaseConnection.openOn(db, backend, dbPath, options));
+  }
+
+  /** Open a sealed base on a connection whose main database starts empty. */
+  static openShared(basePath: string): DatabaseConnection {
+    const release = holdLock(path.join(path.dirname(basePath), 'lease'), 'shared');
+    try {
+      ownedEntry(basePath);
+      const { db, backend } = createDatabase(':memory:');
+      return withOpenFailures(db, basePath, () => {
+        configureConnection(db, true);
+        attachImmutableBase(db, basePath);
+        db.pragma(`base.mmap_size = ${MMAP_SIZE_BYTES}`);
+        const connection = DatabaseConnection.openOn(db, backend, basePath, { readOnly: true });
+        connection.baseLease = release;
+        return connection;
+      });
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
 
   /** The rest of {@link open}: configure the connection, then migrate and repair a writable one. */
@@ -1020,7 +1043,12 @@ export class DatabaseConnection {
    * Close the database connection
    */
   close(): void {
-    this.db.close();
+    try { this.db.close(); }
+    finally {
+      const release = this.baseLease;
+      this.baseLease = undefined;
+      release?.();
+    }
   }
 
   /**

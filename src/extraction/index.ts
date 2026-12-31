@@ -33,6 +33,7 @@ import ignore, { Ignore } from 'ignore';
 import { detectFrameworks, getFrameworkResolver } from '../resolution/frameworks';
 import { declaredDependencies } from '../resolution/frameworks/package-deps';
 import type { ResolutionContext } from '../resolution/types';
+import type { SharedBuildInputs } from '../shared/witnesses';
 import { contextReads, createInputReader, inputStat, type InputKind, type InputReader, type InputRecorder } from '../resolution/input-reader';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
@@ -2669,10 +2670,24 @@ export class ExtractionOrchestrator {
 
   private readonly manifestInput: InputReader;
 
-  constructor(rootDir: string, queries: QueryBuilder, private readonly inputRecorder?: InputRecorder) {
+  constructor(rootDir: string, queries: QueryBuilder, private readonly inputRecorder?: InputRecorder, private readonly sharedBuild?: SharedBuildInputs) {
     this.rootDir = rootDir;
     this.queries = queries;
-    this.manifestInput = createInputReader(rootDir, inputRecorder);
+    this.manifestInput = createInputReader(rootDir, inputRecorder, {
+      verifyText: sharedBuild?.verifyText,
+      omitIndexState: sharedBuild !== undefined,
+    });
+  }
+
+  private async readIndexSource(file: string, fullPath: string): ReturnType<typeof readBoundedSource> {
+    try {
+      const read = await readBoundedSource(fullPath);
+      this.sharedBuild?.verifySource(file, read.bytes, read.stats.size);
+      return read;
+    } catch (error) {
+      this.sharedBuild?.sourceReadFailed(file);
+      throw error;
+    }
   }
 
   /**
@@ -2751,6 +2766,8 @@ export class ExtractionOrchestrator {
     };
     const input = createInputReader(rootDir, this.inputRecorder, {
       profile: 'detection',
+      verifyText: this.sharedBuild?.verifyText,
+      omitIndexState: this.sharedBuild !== undefined,
       detectionPath: file => probe(file)?.full ?? null,
       detectionKind: file => probe(file)?.kind ?? 'absent',
     });
@@ -2768,7 +2785,7 @@ export class ExtractionOrchestrator {
       getProjectRoot: () => rootDir,
       readFile: (relativePath: string) => {
         const known = probe(relativePath);
-        if (!known) return null;
+        if (!known) return this.sharedBuild ? baseReads.readFile(relativePath) : null;
         if (known.content === undefined) known.content = baseReads.readFile(relativePath);
         return known.content;
       },
@@ -3328,13 +3345,14 @@ export class ExtractionOrchestrator {
             // via an in-root symlink-to-outside still index (#935).
             const fullPath = validatePathWithinRoot(this.rootDir, fp, { allowSymlinkEscape: true });
             if (!fullPath) {
+              this.sharedBuild?.sourceReadFailed(fp);
               logWarn('Path traversal blocked in batch reader', { filePath: fp });
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: new Error('Path traversal blocked') };
             }
             // Stat first: a file over the size limit is stored as skipped
             // without ever being read or decoded (#1910), so ten oversize
             // fixtures in one I/O batch no longer cost their size in RSS.
-            const { stats, bytes } = await readBoundedSource(fullPath);
+            const { stats, bytes } = this.sharedBuild ? await this.readIndexSource(fp, fullPath) : await readBoundedSource(fullPath);
             if (bytes === null) {
               return { filePath: fp, content: oversizeStamp(stats.size), stats, error: null as Error | null };
             }
@@ -3512,7 +3530,7 @@ export class ExtractionOrchestrator {
           const fullPath = validatePathWithinRoot(this.rootDir, filePath);
           if (!fullPath) continue;
           // Bounded like the first read: the file may have grown since (#1910).
-          const bytes = (await readBoundedSource(fullPath)).bytes;
+          const bytes = (this.sharedBuild ? await this.readIndexSource(filePath, fullPath) : await readBoundedSource(fullPath)).bytes;
           if (bytes === null) continue;
           content = bytes.toString('utf8');
         } catch {
@@ -3566,7 +3584,7 @@ export class ExtractionOrchestrator {
           try {
             const fullPath = validatePathWithinRoot(this.rootDir, filePath);
             if (!fullPath) continue;
-            const bytes = (await readBoundedSource(fullPath)).bytes;
+            const bytes = (this.sharedBuild ? await this.readIndexSource(filePath, fullPath) : await readBoundedSource(fullPath)).bytes;
             if (bytes === null) continue;
             fullContent = bytes.toString('utf8');
           } catch {
@@ -3703,7 +3721,7 @@ export class ExtractionOrchestrator {
     let stats: fs.Stats;
     try {
       // An oversize file is stored as skipped; its bytes are never needed (#1910).
-      const read = await readBoundedSource(fullPath);
+      const read = this.sharedBuild ? await this.readIndexSource(relativePath, fullPath) : await readBoundedSource(fullPath);
       stats = read.stats;
       // An oversized file usually needs only a stat. Before clearing a
       // deferred caller, also confirm the file can be opened.

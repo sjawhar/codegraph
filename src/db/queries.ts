@@ -632,7 +632,7 @@ export class QueryBuilder {
     }
   }
 
-  constructor(db: SqliteDatabase) {
+  constructor(db: SqliteDatabase, private readonly schema: 'main' | 'base' = 'main') {
     this.db = db;
     // Detect FTS5 availability once (#1532)
     try {
@@ -690,7 +690,7 @@ export class QueryBuilder {
     if (this.presentSchema.has(key)) return true;
     const found = column
       ? this.db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column) !== undefined
-      : this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== undefined;
+      : this.db.prepare(`SELECT 1 FROM ${this.schema}.sqlite_master WHERE type = 'table' AND name = ?`).get(table) !== undefined;
     if (found) this.presentSchema.add(key);
     return found;
   }

@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'node:path';
 import { MAX_SOURCE_FILE_SIZE_BYTES, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
+import { isCodeGraphDataDir } from '../directory';
 import { lexicalPathWithinRoot, normalizePath, validatePathWithinRoot } from '../utils';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic } from './import-resolver';
@@ -38,13 +39,16 @@ export interface InputReader {
   kind(file: string, options?: { profile?: ReadProfile }): InputKind;
   exists(file: string): boolean;
   list(directory: string, options: ListOptions): string[];
-  listEntries(directory: string): DirectoryEntry[];
+  listEntries(directory: string, options?: { profile?: ReadProfile }): DirectoryEntry[];
   derived<N extends DerivedInput>(name: N, file: string, options?: DerivedOptions): DerivedAnswer[N];
 }
 
 export type InputRecorder = (operation: InputOperation, answer: unknown) => void;
+export type VerifyInputText = (file: string, bytes: Buffer | null) => boolean;
 interface ReaderOptions {
   profile?: ReadProfile;
+  verifyText?: VerifyInputText;
+  omitIndexState?: boolean;
   observe?: (operation: InputOperation, answer: unknown) => void;
   detectionPath?: (file: string) => string | null;
   detectionKind?: (file: string) => InputKind;
@@ -170,6 +174,8 @@ export function createInputReader(root: string, record?: InputRecorder, options:
     profile === 'detection' ? detectionPath(file) : path.resolve(root, file);
   const describePath = (file: string) => normalizePath(path.relative(root, path.resolve(root, file))) || '.';
 
+  const includeEntry = (name: string) => !options.omitIndexState || (name !== '.git' && !isCodeGraphDataDir(name));
+
   function makeReader(profile: ReadProfile, record?: InputRecorder): InputReader {
     function report(operation: InputOperation, answer: unknown): void {
       options.observe?.(operation, answer);
@@ -188,9 +194,13 @@ export function createInputReader(root: string, record?: InputRecorder, options:
           onError?.(error);
         }
       }
-      if (record || options.observe) {
-        report({ op: 'readText', path: describePath(file), profile: readProfile,
-          ...(opts.maxBytes === undefined ? {} : { maxBytes: opts.maxBytes }) }, bytes);
+      if (record || options.observe || options.verifyText) {
+        const relative = describePath(file);
+        const covered = options.verifyText?.(relative, bytes) ?? false;
+        const operation: InputOperation = { op: 'readText', path: relative, profile: readProfile,
+          ...(opts.maxBytes === undefined ? {} : { maxBytes: opts.maxBytes }) };
+        options.observe?.(operation, bytes);
+        if (!covered) record?.(operation, bytes);
       }
       return bytes;
     }
@@ -219,15 +229,16 @@ export function createInputReader(root: string, record?: InputRecorder, options:
         const names = opts.entries === 'any' ? listInputNames(full)
           : listInputEntries(full).filter(entry => opts.entries === 'directory' ? entry.isDirectory() : entry.isFile())
             .map(entry => entry.name);
-        const answer = opts.dot === false || opts.skip
-          ? names.filter(name => (opts.dot !== false || !name.startsWith('.')) && !opts.skip?.includes(name)) : names;
+        const answer = opts.dot === false || opts.skip || options.omitIndexState
+          ? names.filter(name => includeEntry(name) && (opts.dot !== false || !name.startsWith('.')) && !opts.skip?.includes(name)) : names;
         if (record || options.observe) report({ ...opts, op: 'list', path: describePath(directory), profile: readProfile }, answer);
         return answer;
       },
-      listEntries(directory) {
+      listEntries(directory, opts) {
         const answer = listInputEntries(path.resolve(root, directory))
+          .filter(entry => includeEntry(entry.name))
           .map(entry => ({ name: entry.name, directory: entry.isDirectory() }));
-        if (record || options.observe) report({ op: 'list', path: describePath(directory), profile, entries: 'typed' }, answer);
+        if (record || options.observe) report({ op: 'list', path: describePath(directory), profile: opts?.profile ?? profile, entries: 'typed' }, answer);
         return answer;
       },
       derived(name, file, opts) {

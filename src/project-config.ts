@@ -120,6 +120,7 @@ interface CacheEntry {
  * projects in the same process (the daemon / multi-project MCP server) isolated.
  */
 const cache = new Map<string, CacheEntry>();
+const sealedConfigs = new Map<string, ParsedConfig>();
 
 /** Shared frozen empties so the no-config path allocates nothing. */
 const EMPTY_EXTENSIONS: Record<string, Language> = Object.freeze({});
@@ -166,6 +167,21 @@ function parseConfig(file: string, read?: (file: string) => string | null): Pars
   }
   if (raw === null) return EMPTY_CONFIG;
 
+  return parseConfigText(raw, file);
+}
+
+/** Use the captured configuration throughout one shared base build. */
+export function useSealedProjectConfig(rootDir: string, text: string | null): () => void {
+  const root = path.resolve(rootDir);
+  const previous = sealedConfigs.get(root);
+  sealedConfigs.set(root, text === null ? EMPTY_CONFIG : parseConfigText(text, path.join(root, PROJECT_CONFIG_FILENAME)));
+  return () => {
+    if (previous === undefined) sealedConfigs.delete(root);
+    else sealedConfigs.set(root, previous);
+  };
+}
+
+function parseConfigText(raw: string, file: string): ParsedConfig {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -361,6 +377,10 @@ function extractInclude(parsed: object, file: string): string[] {
  * read/parse) while a single config file is in force, shared across every field.
  */
 function loadParsedConfig(rootDir: string, read?: (file: string) => string | null): ParsedConfig {
+  if (sealedConfigs.size > 0) {
+    const sealed = sealedConfigs.get(path.resolve(rootDir));
+    if (sealed) return sealed;
+  }
   const file = path.join(rootDir, PROJECT_CONFIG_FILENAME);
 
   let mtimeMs: number;

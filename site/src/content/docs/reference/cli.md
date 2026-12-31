@@ -159,3 +159,34 @@ codegraph ui --read-only         # refuse every write, including saved trails
 Without `--port` it takes 4747, or the next free port. `CODEGRAPH_BROWSER=<command>` chooses which browser opens; `CODEGRAPH_BROWSER=none` never opens one. `codegraph web` is an alias.
 
 The viewer listens on `127.0.0.1` only: it opens an index that already exists, never creates one, never changes your graph or a line of your code, and sends nothing anywhere. The one thing it writes is a trail you asked it to save, under `.codegraph/ui/trails/`; `--read-only` refuses even that.
+
+## Share an index across matching Git checkouts
+
+On Linux with `flock`, `codegraph base build` creates one local index from a configured Git branch. It opens the sealed index read-only for matching worktrees and clones, and each checkout stores its own attachment state. The commands below use a configuration file with absolute paths.
+
+```json
+{
+  "store": "/home/alex/codegraph-bases",
+  "repositories": [
+    {
+      "repo": "github.com/example/project",
+      "defaultBranch": "main",
+      "sourceClone": "/home/alex/src/project"
+    }
+  ]
+}
+```
+
+Set `CODEGRAPH_SHARED_CONFIG` to the path of this file, then run these commands from a Git checkout of the configured repository.
+
+```sh
+export CODEGRAPH_SHARED_CONFIG=/home/alex/shared-codegraph.json
+codegraph base build --repo github.com/example/project
+codegraph init --local-only
+codegraph status --strict --json
+codegraph query MySymbol
+```
+
+`codegraph init` verifies the checkout against the base without parsing files. After changing or switching a checkout, run `codegraph sync` before querying. A difference or interrupted verification blocks subsequent reads. Restore the matching inputs and rerun `codegraph sync` to resume reading. Shared checkouts use CLI reads.
+
+Run `codegraph uninit --force` to detach a checkout. This keeps the sealed base for other checkouts. Unset `CODEGRAPH_SHARED_CONFIG` to initialize and use a standalone index.

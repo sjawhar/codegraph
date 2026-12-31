@@ -56,7 +56,7 @@ import { importsBoundTo, importsReadBy } from './import-lookup';
 import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
-import { contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputRealPath, inputStat, isNpmPackageName, lastWorkspaceDiscovery, readInputDescriptor, readResolverBytes, type InputReader, type InputRecorder, type InputStat } from './input-reader';
+import { contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputRealPath, inputStat, isNpmPackageName, lastWorkspaceDiscovery, readInputDescriptor, readResolverBytes, type InputReader, type InputRecorder, type InputStat, type VerifyInputText } from './input-reader';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
 import { clearDeclaredDependencies } from './frameworks/package-deps';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
@@ -682,10 +682,10 @@ export class ReferenceResolver {
   // what they say now with what the index was resolved by (#2977).
   private moduleConfigFiles = new Set<string>();
 
-  constructor(projectRoot: string, queries: QueryBuilder, record?: InputRecorder) {
+  constructor(projectRoot: string, queries: QueryBuilder, private readonly record?: InputRecorder, verifyText?: VerifyInputText) {
     this.projectRoot = projectRoot;
     this.queries = queries;
-    this.input = createInputReader(projectRoot, record);
+    this.input = createInputReader(projectRoot, record, { verifyText, omitIndexState: verifyText !== undefined });
 
     const limit = resolveCacheLimit();
     // The content cache is heavier (full file text), so we give it a
@@ -3328,7 +3328,8 @@ export class ReferenceResolver {
     // failed or was destroyed must stay down (downgrade is permanent), and
     // tryCreate's sizing probes shouldn't re-run every batch on hosts that
     // declined.
-    let poolEngageTried = false;
+    // Base builds keep resolution reads on the thread that records witnesses.
+    let poolEngageTried = this.record !== undefined;
     const createPool = (t0: number, why: string, worth?: number): ResolverPool | null => {
       poolEngageTried = true;
       if (!parallel) return null;
@@ -3363,7 +3364,7 @@ export class ReferenceResolver {
       );
       return p;
     };
-    const startBeforeFirstBatch = parallel ? poolStartBeforeFirstBatch(total, parallel.shareFrameworks === true) : null;
+    const startBeforeFirstBatch = parallel && !poolEngageTried ? poolStartBeforeFirstBatch(total, parallel.shareFrameworks === true) : null;
     if (startBeforeFirstBatch) {
       pool = createPool(Date.now(), startBeforeFirstBatch === 'up-front' ? 'ref-count' : 'near-gate');
       if (pool && startBeforeFirstBatch === 'up-front') await poolStartSettled(pool.ready());
@@ -5699,8 +5700,8 @@ export function changedRoutes(before: readonly Node[], after: readonly Node[]): 
 /**
  * Create a reference resolver instance
  */
-export function createResolver(projectRoot: string, queries: QueryBuilder, record?: InputRecorder): ReferenceResolver {
-  const resolver = new ReferenceResolver(projectRoot, queries, record);
+export function createResolver(projectRoot: string, queries: QueryBuilder, record?: InputRecorder, verifyText?: VerifyInputText): ReferenceResolver {
+  const resolver = new ReferenceResolver(projectRoot, queries, record, verifyText);
   resolver.initialize();
   return resolver;
 }

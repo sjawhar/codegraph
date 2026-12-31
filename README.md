@@ -538,6 +538,9 @@ The exact text is `src/mcp/server-instructions.ts` — the single source of trut
 
 ## CLI Reference
 
+Matching Git worktrees and clones can reuse one local index on Linux. See [shared index setup](site/src/content/docs/reference/cli.md#share-an-index-across-matching-git-checkouts).
+
+
 ```bash
 codegraph                         # Run interactive installer
 codegraph install                 # Run installer (explicit)

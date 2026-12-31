@@ -1,3 +1,6 @@
+import type { SharedBuildInputs } from './shared/witnesses';
+import { sharedCheckout, type SharedCheckout } from './shared/config';
+import { openSharedIndex, SharedIndexError, type SharedIndex } from './shared/store';
 /**
  * CodeGraph
  *
@@ -103,6 +106,9 @@ export { FileWatcher, MCPServer } from './lazy-engine';
  * Options for initializing a new CodeGraph project
  */
 export interface InitOptions {
+  /** @internal Input capture used while sealing an immutable base. */
+  sharedBuild?: SharedBuildInputs;
+
   /** Whether to run initial indexing after init */
   index?: boolean;
 
@@ -223,7 +229,9 @@ export class CodeGraph {
     db: DatabaseConnection,
     queries: QueryBuilder,
     projectRoot: string,
-    rebuildLock?: FileLock
+    rebuildLock?: FileLock,
+    private readonly shared = false,
+    private readonly sharedBuild?: SharedBuildInputs,
   ) {
     this.db = db;
     this.queries = queries;
@@ -332,7 +340,7 @@ export class CodeGraph {
 
   private get orchestrator(): ExtractionOrchestrator {
     if (!this.builtOrchestrator) {
-      this.builtOrchestrator = new (engine().ExtractionOrchestrator)(this.projectRoot, this.queries);
+      this.builtOrchestrator = new (engine().ExtractionOrchestrator)(this.projectRoot, this.queries, this.sharedBuild?.record, this.sharedBuild);
       // A graph that watches detects again as files change (see watch()).
       if (this.watcher) this.builtOrchestrator.setKeepDetectionContents(true);
     }
@@ -340,7 +348,7 @@ export class CodeGraph {
   }
 
   private get resolver(): ReferenceResolver {
-    return (this.builtResolver ??= engine().createResolver(this.projectRoot, this.queries));
+    return (this.builtResolver ??= engine().createResolver(this.projectRoot, this.queries, this.sharedBuild?.record, this.sharedBuild?.verifyText));
   }
 
   /**
@@ -388,6 +396,7 @@ export class CodeGraph {
 
   /** The body of {@link reopenIfReplaced}, without the in-flight-sync guard. */
   private reopenReplacedDatabase(): boolean {
+    if (this.shared) return false;
     if (!this.db.isReplacedOnDisk()) return false;
     const dbPath = this.db.getPath();
     // Open the live file FIRST — if that throws (e.g. mid-recreate), the old
@@ -437,7 +446,7 @@ export class CodeGraph {
     const db = DatabaseConnection.initialize(dbPath);
     const queries = new QueryBuilder(db.getDb());
 
-    const instance = new CodeGraph(db, queries, resolvedRoot);
+    const instance = new CodeGraph(db, queries, resolvedRoot, undefined, false, options.sharedBuild);
 
     // Run initial indexing if requested
     if (options.index) {
@@ -479,6 +488,9 @@ export class CodeGraph {
   static async open(projectRoot: string, options: OpenOptions = {}): Promise<CodeGraph> {
     await initGrammars();
     const resolvedRoot = path.resolve(projectRoot);
+    if (sharedCheckout(resolvedRoot)) {
+      throw new SharedIndexError('incompatible', 'Use CodeGraph CLI read commands for this shared checkout');
+    }
 
     // Check if initialized
     if (!isInitialized(resolvedRoot)) {
@@ -598,6 +610,9 @@ export class CodeGraph {
     options: Pick<OpenOptions, 'readOnly'> & { deferIndexRecovery?: boolean; repairGitignore?: boolean } = {},
   ): CodeGraph {
     const resolvedRoot = path.resolve(projectRoot);
+    if (sharedCheckout(resolvedRoot)) {
+      throw new SharedIndexError('incompatible', 'Use CodeGraph CLI read commands for this shared checkout');
+    }
 
     // Check if initialized
     if (!isInitialized(resolvedRoot)) {
@@ -616,6 +631,18 @@ export class CodeGraph {
     const queries = new QueryBuilder(db.getDb());
 
     return new CodeGraph(db, queries, resolvedRoot);
+  }
+
+  /** Open an attached base for a CLI read with the checkout's paths. */
+  static openShared(checkout: SharedCheckout): { status: SharedIndex; graph: CodeGraph | null } {
+    const { status, connection } = openSharedIndex(checkout);
+    if (!connection) return { status, graph: null };
+    try {
+      return { status, graph: new CodeGraph(connection, new QueryBuilder(connection.getDb(), 'base'), checkout.root, undefined, true) };
+    } catch (error) {
+      connection.close();
+      throw error;
+    }
   }
 
   /**
@@ -3000,7 +3027,7 @@ export class CodeGraph {
       try { return this.queries.isNameSegmentVocabEmpty(); } catch { return false; }
     })();
     if (!empty) return true;
-    if (this.queries.getNodeAndEdgeCount().nodes === 0) return false;
+    if (this.shared || this.queries.getNodeAndEdgeCount().nodes === 0) return false;
     return this.indexMutex.withLock(async () => {
       try {
         this.fileLock.acquire();
