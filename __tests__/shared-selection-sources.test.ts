@@ -823,6 +823,67 @@ describe.runIf(process.platform === 'linux')('each posting kind selects its read
   }, 180_000);
 });
 
+// ---- The alias-config contact: only a JSON file a resolver read can change an alias map ----
+
+/**
+ * T3's Medium 11 (review of t3s 9a6282cd; precision request at dependency-selection.ts:217): an
+ * edit to a JSON file that no resolver reads re-resolved every alias importer, because every changed
+ * `.json` path touched `alias-config`. The alias loader reads its configuration files through the
+ * resolver's input reader, the `extends` chain included, so a configuration file is a JSON file P
+ * read. The rows here are controls: an alias configuration edit must still select its importers
+ * through `alias-config` alone, as the kind table's `alias-config` row does for tsconfig.json.
+ */
+const aliasRow = kindRows['alias-config']!;
+const aliasConfigRows: Record<string, KindRow> = {
+  // tsconfig.json extends a JSON file with another name; the edit moves that file's path alias.
+  'extends target': {
+    kind: 'alias-config',
+    before: {
+      ...aliasRow.before,
+      'tsconfig.json': '{"extends":"./config/paths.json"}\n',
+      'config/paths.json': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["one/*"]}}}\n',
+    },
+    change: { 'config/paths.json': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["two/*"]}}}\n' },
+    readers: aliasRow.readers,
+  },
+};
+
+describe.runIf(process.platform === 'linux')('the alias-config contact needs a JSON file a resolver read', () => {
+  test('an inert JSON edit selects no alias importer', async () => {
+    const run = await runCase({
+      before: { ...aliasRow.before, 'data.json': '{"x":1}\n' },
+      change: { 'data.json': '{"x":2}\n' },
+      readers: aliasRow.readers,
+    });
+    // The named readers are alias importers: P posted their alias map reads.
+    expectNamedPostings(run, 'alias-config');
+    // The edit changes no answer: a fresh index of T has P's graph.
+    expect(run.fresh, 'a fresh index of T against P').toEqual(run.parent);
+    expectSameSelection(run);
+    for (const [arm, chosen] of [['S', run.schema[0]!], ['U', run.parentBase], ['U pre-seal', run.preSeal]] as const) {
+      const result = chosen.result;
+      const producers = new Set(result.route === 'keyed' ? result.producers : []);
+      for (const ids of run.named.values()) {
+        for (const id of ids) {
+          expect(producers.has(id), `arm ${arm}: alias importer ${id} ${run.references.get(id)} selected through ` +
+            `${JSON.stringify(chosen.selectors.get(id))}`).toBe(false);
+        }
+      }
+    }
+    expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+  }, 180_000);
+
+  for (const [name, row] of Object.entries(aliasConfigRows)) {
+    test(`an alias configuration edit selects its importers: ${name}`, async () => {
+      const run = await runCase(row);
+      expectSameSelection(run);
+      expectNamedReaders(run);
+      expectSelectedOnlyThrough(run, row.kind);
+      expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+    }, 180_000);
+  }
+});
+
 /**
  * Kinds whose readers every reachable fixture also selects through other kinds (probe Jobs
  * b2-iface3-probe2a-1 and b2-iface3-probe2b-1). The row lets both arms select the named readers
