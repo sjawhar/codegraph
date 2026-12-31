@@ -1,5 +1,5 @@
 import type { QueryBuilder } from '../db/queries';
-import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
+import { isStoredOverSourceLimit } from '../file-limits';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import {
   isObjectRegistryFile, objectRegistryFile, OBJECT_REGISTRY_BOUNDARY, OBJECT_REGISTRY_PAIR,
@@ -97,7 +97,7 @@ export async function planScopedObjectRegistrySynthesis(
     if (!current && previous.length === 0) continue;
     // A file over the source size limit reads as null here and in a full pass
     // alike; any other indexed file that reads as null is damaged input.
-    const oversize = !!indexed && indexed.size > MAX_SOURCE_FILE_SIZE_BYTES;
+    const oversize = isStoredOverSourceLimit(indexed);
     if (!oversize && current?.reads.some(row => row.lookupKind === 'source' && row.empty)) {
       throw new Error(`Cannot read indexed object registry source ${file}`);
     }
