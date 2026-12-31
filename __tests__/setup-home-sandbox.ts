@@ -20,11 +20,18 @@
  *
  * Tests that redirect the home dir themselves (spying on `os.homedir`, or
  * setting HOME and restoring it) keep working: they restore to this sandbox.
+ *
+ * The temporary directory is redirected first, to the run's directory that no
+ * other user can change (private-temp-dir.ts), and the home is made inside it.
  */
 import { afterAll, inject } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { useTemporaryDirectory } from './private-temp-dir';
+
+const temporary = inject('privateTemporaryDirectory');
+if (temporary) useTemporaryDirectory(temporary);
 
 // Resolved, so a comparison against a realpath'd cwd (macOS `/var` →
 // `/private/var`) sees the same home everything else does.
