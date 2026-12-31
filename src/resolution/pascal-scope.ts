@@ -246,9 +246,10 @@ function classInitializer(routine: Node, context: ResolutionContext): boolean {
  * ancestors.
  */
 function inheritedAncestry(cls: Node, context: ResolutionContext): Node[] {
-  const memo = memos(context).inheritedChains;
-  const hit = memo.get(cls.id);
-  if (hit) return hit;
+  return memoized(context, memos(context).inheritedChains, cls.id, () => inheritedAncestryRead(cls, context));
+}
+
+function inheritedAncestryRead(cls: Node, context: ResolutionContext): Node[] {
   const order: Node[] = [];
   const seen = new Set<string>([cls.id]);
   const add = (next: Node | null): Node | null => {
@@ -271,7 +272,6 @@ function inheritedAncestry(cls: Node, context: ResolutionContext): Node[] {
     const base: string | undefined = declaredSupertypes(c, context)[0];
     c = add(base ? visibleClassNamed(base, c.filePath, context) : null);
   }
-  memo.set(cls.id, order);
   return order;
 }
 
@@ -716,8 +716,7 @@ function declaredInRoutine(lower: string, ref: UnresolvedRef, context: Resolutio
 
 /** The line of the nearest routine header at column 0 at or above a line, else the line itself. */
 function routineHeaderAt(filePath: string, line: number, context: ResolutionContext): number {
-  headerClassAt(filePath, line, context);
-  const headers = memos(context).headerClasses.get(filePath) ?? [];
+  const headers = routineHeaders(filePath, context);
   let found = line;
   for (const h of headers) {
     if (h.line > line) break;
@@ -789,10 +788,13 @@ function scopeKnown(filePath: string, context: ResolutionContext): boolean {
  * `initialization`.
  */
 function headerClassAt(filePath: string, line: number, context: ResolutionContext): string | null {
-  const memo = memos(context).headerClasses;
-  let headers = memo.get(filePath);
-  if (!headers) {
-    headers = [];
+  return headerAt(routineHeaders(filePath, context), line)?.classQn ?? null;
+}
+
+/** A file's routine headers and the lines its unit's code resumes at (see headerClassAt), in line order. */
+function routineHeaders(filePath: string, context: ResolutionContext): Array<{ line: number; classQn: string | null; routine: boolean; qn: string | null }> {
+  return memoized(context, memos(context).headerClasses, filePath, () => {
+    const headers: Array<{ line: number; classQn: string | null; routine: boolean; qn: string | null }> = [];
     const lines = fileLines(filePath, context);
     const header = /^(?:class\s+)?(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_][\w.<>, ]*?)\s*[(:;]/i;
     for (let i = 0; i < lines.length; i++) {
@@ -809,15 +811,13 @@ function headerClassAt(filePath: string, line: number, context: ResolutionContex
       const parts = m[1]!.replace(/<[^>]*>/g, '').replace(/\s+/g, '').split('.');
       headers.push({ line: i + 1, classQn: parts.length > 1 ? parts.slice(0, -1).join('::') : null, routine: true, qn: parts.join('::') });
     }
-    memo.set(filePath, headers);
-  }
-  return headerAt(headers, line)?.classQn ?? null;
+    return headers;
+  });
 }
 
 /** The qualified name of the routine the nearest routine header at or above a line names (`TFoo::Bar`), or null as for headerClassAt. */
 function headerRoutineAt(filePath: string, line: number, context: ResolutionContext): string | null {
-  headerClassAt(filePath, line, context);
-  return headerAt(memos(context).headerClasses.get(filePath) ?? [], line)?.qn ?? null;
+  return headerAt(routineHeaders(filePath, context), line)?.qn ?? null;
 }
 
 /** The last of a file's header lines (see headerClassAt) at or above a line. */
@@ -866,31 +866,30 @@ function nestedRoutineInScope(lower: string, ref: UnresolvedRef, context: Resolu
   if (!named.some((n) => n.kind === 'function' && n.qualifiedName.includes('::'))) return null;
   const caller = routineNode(ref.fromNodeId, context);
   const fromHeader = caller ? null : headerRoutineAt(ref.filePath!, ref.line, context);
-  const memo = memos(context).nestedInScope;
   const key = `${ref.fromNodeId}|${fromHeader ?? ''}|${lower}`;
-  if (memo.has(key)) return memo.get(key)!;
-  let found: Found | null = null;
-  if ((caller && caller.language === 'pascal') || fromHeader) {
-    const chain = (caller?.qualifiedName ?? fromHeader!).toLowerCase();
-    let best: Node | null = null;
-    let depth = -1;
-    for (const n of named) {
-      // A routine whose header is above the code is no node: what is nested in it is one by its name alone.
-      const nested = caller ? isNestedRoutine(n, context) : n.kind === 'function' && n.language === 'pascal' && n.qualifiedName.includes('::');
-      if (n.filePath !== ref.filePath || !nested) continue;
-      if (n.startLine > ref.line && !declaredForward(n, ref.line, context)) continue;
-      const outer = ownerOf(n);
-      // Nested in the caller, or in a routine the caller is nested in.
-      if (chain !== outer && !chain.startsWith(`${outer}::`)) continue;
-      if (outer.length > depth || (outer.length === depth && n.startLine < best!.startLine)) {
-        best = n;
-        depth = outer.length;
+  return memoized(context, memos(context).nestedInScope, key, () => {
+    let found: Found | null = null;
+    if ((caller && caller.language === 'pascal') || fromHeader) {
+      const chain = (caller?.qualifiedName ?? fromHeader!).toLowerCase();
+      let best: Node | null = null;
+      let depth = -1;
+      for (const n of named) {
+        // A routine whose header is above the code is no node: what is nested in it is one by its name alone.
+        const nested = caller ? isNestedRoutine(n, context) : n.kind === 'function' && n.language === 'pascal' && n.qualifiedName.includes('::');
+        if (n.filePath !== ref.filePath || !nested) continue;
+        if (n.startLine > ref.line && !declaredForward(n, ref.line, context)) continue;
+        const outer = ownerOf(n);
+        // Nested in the caller, or in a routine the caller is nested in.
+        if (chain !== outer && !chain.startsWith(`${outer}::`)) continue;
+        if (outer.length > depth || (outer.length === depth && n.startLine < best!.startLine)) {
+          best = n;
+          depth = outer.length;
+        }
       }
+      if (best) found = { node: best, resolvedBy: 'exact-match', confidence: 0.95 };
     }
-    if (best) found = { node: best, resolvedBy: 'exact-match', confidence: 0.95 };
-  }
-  memo.set(key, found);
-  return found;
+    return found;
+  });
 }
 
 /**
@@ -928,23 +927,16 @@ function isNestedRoutine(node: Node, context: ResolutionContext): boolean {
   const cut = node.qualifiedName.lastIndexOf('::');
   if (cut < 0) return false;
   const outer = node.qualifiedName.slice(0, cut);
-  const memo = memos(context).routineQns;
-  let routine = memo.get(outer);
-  if (routine === undefined) {
-    routine = context.getNodesByQualifiedName(outer).some((n) => n.language === 'pascal' && isRoutine(n));
-    memo.set(outer, routine);
-  }
-  return routine;
+  return memoized(context, memos(context).routineQns, outer,
+    () => context.getNodesByQualifiedName(outer).some((n) => n.language === 'pascal' && isRoutine(n)));
 }
 
 /** The routine a reference comes from, or null when it comes from a file or anything else. */
 function routineNode(id: string, context: ResolutionContext): Node | null {
-  const memo = memos(context).routineNodes;
-  if (memo.has(id)) return memo.get(id)!;
-  const node = context.getNodeById?.(id) ?? null;
-  const routine = node && isRoutine(node) ? node : null;
-  memo.set(id, routine);
-  return routine;
+  return memoized(context, memos(context).routineNodes, id, () => {
+    const node = context.getNodeById?.(id) ?? null;
+    return node && isRoutine(node) ? node : null;
+  });
 }
 
 /**
@@ -997,27 +989,26 @@ function gatePascalNestedTarget(result: ResolvedRef, ref: UnresolvedRef, context
 function declarationInScope(lower: string, cls: Node | null, ref: UnresolvedRef, context: ResolutionContext): Found | null {
   const nested = nestedRoutineInScope(lower, ref, context);
   if (nested) return nested;
-  const memo = memos(context).inScope;
   const key = `${cls?.id ?? ''}|${ref.filePath}|${lower}`;
-  if (memo.has(key)) return memo.get(key)!;
-  let found: Found | null = null;
-  const member = cls ? memberOfSelf(cls, lower, ref.filePath!, context) : null;
-  if (member) {
-    found = { node: member, resolvedBy: 'instance-method', confidence: 0.9 };
-  } else {
-    const own = ownUnitDeclaration(ref.filePath!, lower, context);
-    if (own) {
-      found = { node: own, resolvedBy: 'exact-match', confidence: 0.9 };
+  return memoized(context, memos(context).inScope, key, () => {
+    let found: Found | null = null;
+    const member = cls ? memberOfSelf(cls, lower, ref.filePath!, context) : null;
+    if (member) {
+      found = { node: member, resolvedBy: 'instance-method', confidence: 0.9 };
     } else {
-      const used = usedUnitFiles(ref.filePath!, context);
-      for (let i = used.length - 1; i >= 0 && !found; i--) {
-        const decl = unitDeclaration(used[i]!, lower, context, ref.filePath!);
-        if (decl) found = { node: decl, resolvedBy: 'import', confidence: 0.85 };
+      const own = ownUnitDeclaration(ref.filePath!, lower, context);
+      if (own) {
+        found = { node: own, resolvedBy: 'exact-match', confidence: 0.9 };
+      } else {
+        const used = usedUnitFiles(ref.filePath!, context);
+        for (let i = used.length - 1; i >= 0 && !found; i--) {
+          const decl = unitDeclaration(used[i]!, lower, context, ref.filePath!);
+          if (decl) found = { node: decl, resolvedBy: 'import', confidence: 0.85 };
+        }
       }
     }
-  }
-  memo.set(key, found);
-  return found;
+    return found;
+  });
 }
 
 /**
@@ -1206,9 +1197,7 @@ function withStatementsAt(ref: UnresolvedRef, context: ResolutionContext): WithS
 
 /** A file's `with` statements (see scanWithStatements), and where each of its lines starts in its text. */
 function withOutlineOf(filePath: string, context: ResolutionContext): { statements: WithStatement[]; lineStarts: number[] } {
-  const memo = memos(context).withOutlines;
-  let outline = memo.get(filePath);
-  if (!outline) {
+  return memoized(context, memos(context).withOutlines, filePath, () => {
     const lines = fileLines(filePath, context);
     const lineStarts: number[] = [];
     let offset = 0;
@@ -1221,14 +1210,11 @@ function withOutlineOf(filePath: string, context: ResolutionContext): { statemen
     if (/\bwith\b/i.test(text)) {
       // What a routine header at the start of a line follows is over, however
       // the blocks before it balanced (see headerClassAt).
-      headerClassAt(filePath, 1, context);
-      const resets = (memos(context).headerClasses.get(filePath) ?? []).map((h) => lineStarts[h.line - 1] ?? text.length);
+      const resets = routineHeaders(filePath, context).map((h) => lineStarts[h.line - 1] ?? text.length);
       statements = scanWithStatements(text, resets);
     }
-    outline = { statements, lineStarts };
-    memo.set(filePath, outline);
-  }
-  return outline;
+    return { statements, lineStarts };
+  });
 }
 
 const CH_TAB = 9, CH_LF = 10, CH_CR = 13, CH_SPACE = 32, CH_QUOTE = 39, CH_LPAREN = 40, CH_RPAREN = 41, CH_STAR = 42;
@@ -1460,32 +1446,31 @@ interface SubjectLink {
  */
 function withSubjectType(subjects: Subject[], p: number, cls: Node | null, ref: UnresolvedRef, context: ResolutionContext): Node | null {
   const { statement, k } = subjects[p]!;
-  const memo = memos(context).subjectTypes;
   const key = `${ref.filePath}|${statement.start}|${k}`;
-  if (memo.has(key)) return memo.get(key)!;
+  const m = memos(context);
   // Guards a cycle while the subjects around it are typed.
-  memo.set(key, null);
-  let type: Node | null = null;
-  let text = statement.subjects[k]!;
-  while (text.startsWith('(') && closingBracket(text, 0) === text.length - 1) text = text.slice(1, -1).trim();
-  const cast = /^(?:.*\S)\s+as\s+&?([A-Za-z_][\w.]*)$/i.exec(text);
-  if (cast) {
-    type = classNamed(cast[1]!, ref.filePath!, context);
-  } else {
-    const links = subjectLinks(text);
-    // A member of a subject around this one, the innermost first.
-    const outer = (lower: string): Node | null => {
-      for (let q = p + 1; q < subjects.length; q++) {
-        const around = withSubjectType(subjects, q, cls, ref, context);
-        const member = around && memberOfValue(around, lower, ref.filePath!, context);
-        if (member) return member;
-      }
-      return null;
-    };
-    if (links) type = typeOfLinks(links, cls, ref, context, outer);
-  }
-  memo.set(key, type);
-  return type;
+  return memoizedOutsideCycle(context, m.subjectTypes, m.typingSubjects, key, () => {
+    let type: Node | null = null;
+    let text = statement.subjects[k]!;
+    while (text.startsWith('(') && closingBracket(text, 0) === text.length - 1) text = text.slice(1, -1).trim();
+    const cast = /^(?:.*\S)\s+as\s+&?([A-Za-z_][\w.]*)$/i.exec(text);
+    if (cast) {
+      type = classNamed(cast[1]!, ref.filePath!, context);
+    } else {
+      const links = subjectLinks(text);
+      // A member of a subject around this one, the innermost first.
+      const outer = (lower: string): Node | null => {
+        for (let q = p + 1; q < subjects.length; q++) {
+          const around = withSubjectType(subjects, q, cls, ref, context);
+          const member = around && memberOfValue(around, lower, ref.filePath!, context);
+          if (member) return member;
+        }
+        return null;
+      };
+      if (links) type = typeOfLinks(links, cls, ref, context, outer);
+    }
+    return type;
+  });
 }
 
 /** The offset of the bracket that closes the one at `open` (`(`/`[`), or -1. */
@@ -1659,25 +1644,24 @@ function typeOfText(text: string, fromFile: string, indexed: boolean, context: R
 
 /** What a class's default array property gives (`property Items[I: Integer]: TFoo …; default;`), or null. */
 function defaultPropertyType(cls: Node, context: ResolutionContext): Node | null {
-  const memo = memos(context).defaultProperties;
-  if (memo.has(cls.id)) return memo.get(cls.id)!;
-  memo.set(cls.id, null);
-  let type: Node | null = null;
-  for (const c of ancestorsOf(cls, context)) {
-    const owner = c.qualifiedName.toLowerCase();
-    const property = context.getNodesInFile(c.filePath).find((n) => {
-      if (n.kind !== 'property' || ownerOf(n) !== owner) return false;
-      const lines = fileLines(n.filePath, context);
-      const text = `${lines[n.startLine - 1] ?? ''} ${lines[n.startLine] ?? ''}`.replace(/\/\/.*$|\{[^}]*\}/gm, ' ');
-      return /\bproperty\s+\w+\s*\[[^\]]*\][^;]*;\s*default\s*;/i.test(text);
-    });
-    if (property) {
-      type = valueTypeOf(property, false, context);
-      break;
+  const m = memos(context);
+  return memoizedOutsideCycle(context, m.defaultProperties, m.typingDefaults, cls.id, () => {
+    let type: Node | null = null;
+    for (const c of ancestorsOf(cls, context)) {
+      const owner = c.qualifiedName.toLowerCase();
+      const property = context.getNodesInFile(c.filePath).find((n) => {
+        if (n.kind !== 'property' || ownerOf(n) !== owner) return false;
+        const lines = fileLines(n.filePath, context);
+        const text = `${lines[n.startLine - 1] ?? ''} ${lines[n.startLine] ?? ''}`.replace(/\/\/.*$|\{[^}]*\}/gm, ' ');
+        return /\bproperty\s+\w+\s*\[[^\]]*\][^;]*;\s*default\s*;/i.test(text);
+      });
+      if (property) {
+        type = valueTypeOf(property, false, context);
+        break;
+      }
     }
-  }
-  memo.set(cls.id, type);
-  return type;
+    return type;
+  });
 }
 
 /**
@@ -1728,15 +1712,9 @@ function localTypeText(lower: string, ref: UnresolvedRef, context: ResolutionCon
 
 /** The lines (first, last) of the routines a file nests in others. */
 function nestedRoutineSpans(filePath: string, context: ResolutionContext): Array<[number, number]> {
-  const memo = memos(context).nestedSpans;
-  let spans = memo.get(filePath);
-  if (!spans) {
-    spans = context.getNodesInFile(filePath)
-      .filter((n) => isNestedRoutine(n, context))
-      .map((n): [number, number] => [n.startLine, n.endLine ?? n.startLine]);
-    memo.set(filePath, spans);
-  }
-  return spans;
+  return memoized(context, memos(context).nestedSpans, filePath, () => context.getNodesInFile(filePath)
+    .filter((n) => isNestedRoutine(n, context))
+    .map((n): [number, number] => [n.startLine, n.endLine ?? n.startLine]));
 }
 
 /** Roots every class or interface has, whose members a call by name doesn't reach in the project. */
@@ -1750,34 +1728,32 @@ const IMPLICIT_ROOTS: ReadonlySet<string> = new Set(['tobject', 'tinterfacedobje
  * ancestors aren't read.
  */
 function hierarchyInProject(cls: Node, context: ResolutionContext): boolean {
-  const memo = memos(context).wholeHierarchies;
-  const hit = memo.get(cls.id);
-  if (hit !== undefined) return hit;
-  let whole = true;
-  for (const c of ancestorsOf(cls, context)) {
-    if (helperHead(c)) {
-      if (supertypesOf(c, context).some((name) => !visibleClassNamed(name, c.filePath, context))) {
+  return memoized(context, memos(context).wholeHierarchies, cls.id, () => {
+    let whole = true;
+    for (const c of ancestorsOf(cls, context)) {
+      if (helperHead(c)) {
+        if (supertypesOf(c, context).some((name) => !visibleClassNamed(name, c.filePath, context))) {
+          whole = false;
+          break;
+        }
+        continue;
+      }
+      const head = fileLines(c.filePath, context).slice(c.startLine - 1, c.startLine + 1).join(' ').replace(/\{[^}]*\}|\/\/.*$/gm, ' ');
+      const parentInterface = /=\s*(?:disp)?interface\s*\(\s*&?([A-Za-z_][\w.]*)/i.exec(head)?.[1]?.split('.').pop()!.toLowerCase();
+      if (/=\s*(?:packed\s+)?object\s*\(/i.test(head) ||
+          (parentInterface !== undefined && !IMPLICIT_ROOTS.has(parentInterface))) {
         whole = false;
         break;
       }
-      continue;
+      // A class's first supertype is its ancestor; the others are interfaces it implements.
+      const base = declaredSupertypes(c, context)[0];
+      if (base && !/^I[A-Z]/.test(base) && !IMPLICIT_ROOTS.has(base.toLowerCase()) && !classNamed(base, c.filePath, context)) {
+        whole = false;
+        break;
+      }
     }
-    const head = fileLines(c.filePath, context).slice(c.startLine - 1, c.startLine + 1).join(' ').replace(/\{[^}]*\}|\/\/.*$/gm, ' ');
-    const parentInterface = /=\s*(?:disp)?interface\s*\(\s*&?([A-Za-z_][\w.]*)/i.exec(head)?.[1]?.split('.').pop()!.toLowerCase();
-    if (/=\s*(?:packed\s+)?object\s*\(/i.test(head) ||
-        (parentInterface !== undefined && !IMPLICIT_ROOTS.has(parentInterface))) {
-      whole = false;
-      break;
-    }
-    // A class's first supertype is its ancestor; the others are interfaces it implements.
-    const base = declaredSupertypes(c, context)[0];
-    if (base && !/^I[A-Z]/.test(base) && !IMPLICIT_ROOTS.has(base.toLowerCase()) && !classNamed(base, c.filePath, context)) {
-      whole = false;
-      break;
-    }
-  }
-  memo.set(cls.id, whole);
-  return whole;
+    return whole;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1822,6 +1798,9 @@ interface Memos {
   interfaceNames: Map<string, Set<string> | null>;
   defaultProperties: Map<string, Node | null>;
   usesIncludes: Map<string, string[]>;
+  /** The keys of subjectTypes and defaultProperties being read now: a cycle back to one reads null. */
+  typingSubjects: Set<string>;
+  typingDefaults: Set<string>;
 }
 const MEMOS = new WeakMap<ResolutionContext, Memos>();
 
@@ -1836,31 +1815,68 @@ function memos(context: ResolutionContext): Memos {
       nestedInScope: new Map(), routineNodes: new Map(), routineQns: new Map(), withOutlines: new Map(),
       subjectTypes: new Map(), nestedSpans: new Map(), wholeHierarchies: new Map(), helperMembers: new Map(),
       defaultProperties: new Map(), usesIncludes: new Map(), interfaceNames: new Map(),
+      typingSubjects: new Set(), typingDefaults: new Set(),
     };
     MEMOS.set(context, m);
   }
   return m;
 }
 
+/**
+ * Ruling 190: a memo hit posts, for the reader that hits it, the reads that
+ * filled the entry; a fill records its reads under (memo, key). A fill that
+ * reaches another memo replays that one's reads into its own.
+ */
+function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: string, fill: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  memo.set(key, value);
+  return value;
+}
+
+/** A value read once per context into a field of its Memos, under the field's name (ruling 190, as memoized). */
+function memoizedOnce<K extends keyof Memos>(context: ResolutionContext, field: K, fill: () => Exclude<Memos[K], undefined>): Exclude<Memos[K], undefined> {
+  const m = memos(context);
+  if (m[field] !== undefined) {
+    context.replayDependencyMemo?.(m, field);
+    return m[field] as Exclude<Memos[K], undefined>;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(m, field, fill) : fill();
+  m[field] = value as Memos[K];
+  return value;
+}
+
+/**
+ * As memoized, for a fill that can come back to its own key: that read is
+ * null and posts nothing of its own, since the fill it is inside records the
+ * reads (no entry is stored or replayed before the fill ends).
+ */
+function memoizedOutsideCycle<T>(context: ResolutionContext, memo: Map<string, T | null>, filling: Set<string>, key: string,
+  fill: () => T | null): T | null {
+  if (filling.has(key)) return null;
+  filling.add(key);
+  try {
+    return memoized(context, memo, key, fill);
+  } finally {
+    filling.delete(key);
+  }
+}
+
 /** Every Pascal method's and function's name, lowercased, or null when the context can't list them. */
 function routineNames(context: ResolutionContext): Set<string> | null {
-  const memo = memos(context);
-  if (memo.routineNames === undefined) {
+  return memoizedOnce(context, 'routineNames', () => {
     const names = context.getNodeNamesOfKinds?.('pascal', ['method', 'function']);
-    memo.routineNames = names ? new Set(names.map((n) => n.toLowerCase())) : null;
-  }
-  return memo.routineNames;
+    return names ? new Set(names.map((n) => n.toLowerCase())) : null;
+  });
 }
 
 /** The Pascal nodes a name names, whatever their case. */
 function pascalNamed(lower: string, context: ResolutionContext): Node[] {
-  const memo = memos(context).named;
-  let nodes = memo.get(lower);
-  if (!nodes) {
-    nodes = context.getNodesByLowerName(lower).filter((n) => n.language === 'pascal');
-    memo.set(lower, nodes);
-  }
-  return nodes;
+  return memoized(context, memos(context).named, lower,
+    () => context.getNodesByLowerName(lower).filter((n) => n.language === 'pascal'));
 }
 
 /** Drops this module's per-context memos (the resolver clears them between runs). */
@@ -1874,20 +1890,19 @@ export function clearPascalScopeMemos(context: ResolutionContext): void {
  * or parameters, else one the file sees.
  */
 function classByQualifiedName(qualifiedName: string, filePath: string, context: ResolutionContext): Node | null {
-  const memo = memos(context).classByQn;
   const key = `${filePath}|${qualifiedName}`;
-  if (memo.has(key)) return memo.get(key)!;
-  const exact = context.getNodesByQualifiedName(qualifiedName).filter((n) => n.language === 'pascal' && CLASS_KINDS.has(n.kind));
-  const lower = qualifiedName.toLowerCase();
-  let cls: Node | null = null;
-  for (const file of ownUnitFiles(filePath, context)) {
-    cls = declarationOf(exact.filter((n) => n.filePath === file)) ??
-      declarationOf(outlineOf(file, context).classes.filter((n) => n.qualifiedName.replace(/<[^>]*>/g, '').toLowerCase() === lower));
-    if (cls) break;
-  }
-  cls ??= declarationOf(exact) ?? classNamed(qualifiedName.split('::').pop()!, filePath, context);
-  memo.set(key, cls);
-  return cls;
+  return memoized(context, memos(context).classByQn, key, () => {
+    const exact = context.getNodesByQualifiedName(qualifiedName).filter((n) => n.language === 'pascal' && CLASS_KINDS.has(n.kind));
+    const lower = qualifiedName.toLowerCase();
+    let cls: Node | null = null;
+    for (const file of ownUnitFiles(filePath, context)) {
+      cls = declarationOf(exact.filter((n) => n.filePath === file)) ??
+        declarationOf(outlineOf(file, context).classes.filter((n) => n.qualifiedName.replace(/<[^>]*>/g, '').toLowerCase() === lower));
+      if (cls) break;
+    }
+    cls ??= declarationOf(exact) ?? classNamed(qualifiedName.split('::').pop()!, filePath, context);
+    return cls;
+  });
 }
 
 /**
@@ -1903,13 +1918,12 @@ function declarationOf(classes: Node[]): Node | null {
 /** The class a method belongs to: its qualified name's owner, declared in the method's own file. */
 function classOfRoutine(routine: Node, context: ResolutionContext): Node | null {
   if (routine.kind !== 'method') return null;
-  const memo = memos(context).classOfRoutine;
-  if (memo.has(routine.id)) return memo.get(routine.id)!;
-  const owner = routine.qualifiedName.slice(0, Math.max(0, routine.qualifiedName.lastIndexOf('::')));
-  const candidates = owner ? context.getNodesByQualifiedName(owner).filter((n) => n.language === 'pascal' && CLASS_KINDS.has(n.kind)) : [];
-  const cls = declarationOf(candidates.filter((n) => n.filePath === routine.filePath)) ?? declarationOf(candidates);
-  memo.set(routine.id, cls);
-  return cls;
+  return memoized(context, memos(context).classOfRoutine, routine.id, () => {
+    const owner = routine.qualifiedName.slice(0, Math.max(0, routine.qualifiedName.lastIndexOf('::')));
+    const candidates = owner ? context.getNodesByQualifiedName(owner).filter((n) => n.language === 'pascal' && CLASS_KINDS.has(n.kind)) : [];
+    const cls = declarationOf(candidates.filter((n) => n.filePath === routine.filePath)) ?? declarationOf(candidates);
+    return cls;
+  });
 }
 
 /**
@@ -1918,29 +1932,27 @@ function classOfRoutine(routine: Node, context: ResolutionContext): Node | null 
  * whose members its methods reach by name as their own.
  */
 function ancestorsOf(cls: Node, context: ResolutionContext): Node[] {
-  const memo = memos(context).ancestors;
-  const hit = memo.get(cls.id);
-  if (hit) return hit;
-  const order: Node[] = [];
-  const seen = new Set<string>();
-  let frontier = [cls];
-  for (let depth = 0; depth < MAX_HIERARCHY_DEPTH && frontier.length > 0; depth++) {
-    const next: Node[] = [];
-    for (const c of frontier) {
-      if (seen.has(c.id)) continue;
-      seen.add(c.id);
-      order.push(c);
-      // What a helper names is a class its unit sees (see visibleClassNamed).
-      const named = helperHead(c) ? visibleClassNamed : classNamed;
-      for (const name of supertypesOf(c, context)) {
-        const sup = named(name, c.filePath, context);
-        if (sup) next.push(sup);
+  return memoized(context, memos(context).ancestors, cls.id, () => {
+    const order: Node[] = [];
+    const seen = new Set<string>();
+    let frontier = [cls];
+    for (let depth = 0; depth < MAX_HIERARCHY_DEPTH && frontier.length > 0; depth++) {
+      const next: Node[] = [];
+      for (const c of frontier) {
+        if (seen.has(c.id)) continue;
+        seen.add(c.id);
+        order.push(c);
+        // What a helper names is a class its unit sees (see visibleClassNamed).
+        const named = helperHead(c) ? visibleClassNamed : classNamed;
+        for (const name of supertypesOf(c, context)) {
+          const sup = named(name, c.filePath, context);
+          if (sup) next.push(sup);
+        }
       }
+      frontier = next;
     }
-    frontier = next;
-  }
-  memo.set(cls.id, order);
-  return order;
+    return order;
+  });
 }
 
 /**
@@ -1982,20 +1994,19 @@ function memberOfValue(type: Node, lower: string, fromFile: string, context: Res
   // A helper's own methods see its scope: its members, the helpers it
   // descends from, then the type it helps (see ancestorsOf).
   if (helperHead(type) || helpersByType(context).size === 0) return memberInHierarchy(type, lower, context);
-  const memo = memos(context).helperMembers;
   const key = `value|${type.id}|${fromFile}|${lower}`;
-  if (memo.has(key)) return memo.get(key)!;
-  // Class by class from the type up, the helper in scope for each before the
-  // class itself: a class's own method comes before a helper for its ancestor
-  // (DWScript's `TdwsLLVMCodeGen(Self).TypeSymbolToLLVMType(…)`, inside the
-  // helper for `TdwsCodeGen` that declares it too, calls the class's).
-  let found: Node | null = null;
-  for (const c of ancestorsOf(type, context)) {
-    found = helperChainMember(nearestHelper(c, fromFile, context), lower, context) ?? ownMember(c, lower, context);
-    if (found) break;
-  }
-  memo.set(key, found);
-  return found;
+  return memoized(context, memos(context).helperMembers, key, () => {
+    // Class by class from the type up, the helper in scope for each before the
+    // class itself: a class's own method comes before a helper for its ancestor
+    // (DWScript's `TdwsLLVMCodeGen(Self).TypeSymbolToLLVMType(…)`, inside the
+    // helper for `TdwsCodeGen` that declares it too, calls the class's).
+    let found: Node | null = null;
+    for (const c of ancestorsOf(type, context)) {
+      found = helperChainMember(nearestHelper(c, fromFile, context), lower, context) ?? ownMember(c, lower, context);
+      if (found) break;
+    }
+    return found;
+  });
 }
 
 /**
@@ -2015,16 +2026,15 @@ function memberOfSelf(cls: Node, lower: string, fromFile: string, context: Resol
  */
 function helperMember(type: Node, lower: string, fromFile: string, context: ResolutionContext): Node | null {
   if (helpersByType(context).size === 0) return null;
-  const memo = memos(context).helperMembers;
   const key = `helper|${type.id}|${fromFile}|${lower}`;
-  if (memo.has(key)) return memo.get(key)!;
-  let found: Node | null = null;
-  for (const c of ancestorsOf(type, context)) {
-    found = helperChainMember(nearestHelper(c, fromFile, context), lower, context);
-    if (found) break;
-  }
-  memo.set(key, found);
-  return found;
+  return memoized(context, memos(context).helperMembers, key, () => {
+    let found: Node | null = null;
+    for (const c of ancestorsOf(type, context)) {
+      found = helperChainMember(nearestHelper(c, fromFile, context), lower, context);
+      if (found) break;
+    }
+    return found;
+  });
 }
 
 /**
@@ -2113,8 +2123,7 @@ export function matchPascalHelperCall(ref: UnresolvedRef, context: ResolutionCon
 
 /** The names of the routines the project's helpers declare, lowercased, whatever type each helps. */
 function helperMemberNames(context: ResolutionContext): Set<string> {
-  const m = memos(context);
-  if (!m.helperNames) {
+  return memoizedOnce(context, 'helperNames', () => {
     const names = new Set<string>();
     for (const helper of context.iterateNodesByKind?.('class') ?? context.getNodesByKind('class')) {
       if (helper.language !== 'pascal' || !helperHead(helper)) continue;
@@ -2123,9 +2132,8 @@ function helperMemberNames(context: ResolutionContext): Set<string> {
         if (isRoutine(n) && ownerOf(n) === owner) names.add(n.name.toLowerCase());
       }
     }
-    m.helperNames = names;
-  }
-  return m.helperNames;
+    return names;
+  });
 }
 
 /**
@@ -2136,8 +2144,7 @@ function helperMemberNames(context: ResolutionContext): Set<string> {
  * not for JsonDataObjects' `TJsonObject`).
  */
 function helpersByType(context: ResolutionContext): Map<string, Node[]> {
-  const m = memos(context);
-  if (!m.helpers) {
+  return memoizedOnce(context, 'helpers', () => {
     const helpers = new Map<string, Node[]>();
     for (const n of context.iterateNodesByKind?.('class') ?? context.getNodesByKind('class')) {
       if (n.language !== 'pascal') continue;
@@ -2148,9 +2155,8 @@ function helpersByType(context: ResolutionContext): Map<string, Node[]> {
       if (list) list.push(n);
       else helpers.set(helped.id, [n]);
     }
-    m.helpers = helpers;
-  }
-  return m.helpers;
+    return helpers;
+  });
 }
 
 /** The qualified name of what declares a node (`TFoo::Bar` → `tfoo`), lowercased. */
@@ -2164,23 +2170,22 @@ function ownerOf(node: Node): string {
  * class of the hierarchy declares it.
  */
 function memberInHierarchy(cls: Node, lower: string, context: ResolutionContext): Node | null {
-  const memo = memos(context).hierarchy;
   const key = `${cls.id}|${lower}`;
-  if (memo.has(key)) return memo.get(key)!;
-  let found: Node | null = null;
-  const candidates = pascalNamed(lower, context).filter((n) => MEMBER_KINDS.has(n.kind));
-  if (candidates.length > 0) {
-    for (const c of ancestorsOf(cls, context)) {
-      const owner = c.qualifiedName.toLowerCase();
-      const members = candidates.filter((n) => n.filePath === c.filePath && ownerOf(n) === owner);
-      if (members.length > 0) {
-        found = members.find((n) => !needsArguments(n)) ?? members[0]!;
-        break;
+  return memoized(context, memos(context).hierarchy, key, () => {
+    let found: Node | null = null;
+    const candidates = pascalNamed(lower, context).filter((n) => MEMBER_KINDS.has(n.kind));
+    if (candidates.length > 0) {
+      for (const c of ancestorsOf(cls, context)) {
+        const owner = c.qualifiedName.toLowerCase();
+        const members = candidates.filter((n) => n.filePath === c.filePath && ownerOf(n) === owner);
+        if (members.length > 0) {
+          found = members.find((n) => !needsArguments(n)) ?? members[0]!;
+          break;
+        }
       }
     }
-  }
-  memo.set(key, found);
-  return found;
+    return found;
+  });
 }
 
 /**
@@ -2224,13 +2229,11 @@ function exportedRoutine(routine: Node, context: ResolutionContext): boolean {
  * … {$endif}`. A name any branch declares there counts.
  */
 function interfaceRoutineNames(unitFile: string, context: ResolutionContext): Set<string> | null {
-  const memo = memos(context).interfaceNames;
-  if (memo.has(unitFile)) return memo.get(unitFile)!;
-  const names = new Set<string>();
-  const sections = scanInterface(unitFile, true, names, context, 0);
-  const result = sections.implementation ? names : null;
-  memo.set(unitFile, result);
-  return result;
+  return memoized(context, memos(context).interfaceNames, unitFile, () => {
+    const names = new Set<string>();
+    const sections = scanInterface(unitFile, true, names, context, 0);
+    return sections.implementation ? names : null;
+  });
 }
 
 /**
@@ -2321,9 +2324,7 @@ function unitRoutineColumn(filePath: string, context: ResolutionContext): number
 
 /** What scope lookups need of a file's nodes, read once: its classes, its `uses` in order, unitRoutineColumn. */
 function outlineOf(filePath: string, context: ResolutionContext): { classes: Node[]; imports: Node[]; routineColumn: number } {
-  const memo = memos(context).outlines;
-  let outline = memo.get(filePath);
-  if (!outline) {
+  return memoized(context, memos(context).outlines, filePath, () => {
     const nodes = context.getNodesInFile(filePath);
     let routineColumn = Infinity;
     if (!nodes.some((n) => n.kind === 'module')) {
@@ -2331,37 +2332,33 @@ function outlineOf(filePath: string, context: ResolutionContext): { classes: Nod
         if (n.kind === 'function' && !n.qualifiedName.includes('::')) routineColumn = Math.min(routineColumn, n.startColumn);
       }
     }
-    outline = {
+    return {
       classes: nodes.filter((n) => CLASS_KINDS.has(n.kind)),
       imports: nodes.filter((n) => n.kind === 'import' && n.language === 'pascal')
         .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn),
       routineColumn,
     };
-    memo.set(filePath, outline);
-  }
-  return outline;
+  });
 }
 
 /** The files of the units a file uses, in the order its `uses` clauses name them. */
 function usedUnitFiles(fromFile: string, context: ResolutionContext): string[] {
-  const memo = memos(context).usedFiles;
-  const hit = memo.get(fromFile);
-  if (hit) return hit;
-  // The unit's `uses` clauses, then those of the files it includes: mORMot's
-  // `.inc` files open the unit's implementation with one.
-  const unit = unitFilesOf(fromFile, context);
-  const files: string[] = [];
-  const add = (name: string, own: string): void => {
-    const file = unitFileNamed(name.toLowerCase(), own, context);
-    if (file && !unit.includes(file) && !files.includes(file)) files.push(file);
-  };
-  for (const own of unit) {
-    // What an include file in a clause lists comes first: `uses {$I mormot.uses.inc} mormot.core.base, …`.
-    for (const name of unitsIncludedInUses(own, context)) add(name, own);
-    for (const imp of outlineOf(own, context).imports) add(imp.name, own);
-  }
-  memo.set(fromFile, files);
-  return files;
+  return memoized(context, memos(context).usedFiles, fromFile, () => {
+    // The unit's `uses` clauses, then those of the files it includes: mORMot's
+    // `.inc` files open the unit's implementation with one.
+    const unit = unitFilesOf(fromFile, context);
+    const files: string[] = [];
+    const add = (name: string, own: string): void => {
+      const file = unitFileNamed(name.toLowerCase(), own, context);
+      if (file && !unit.includes(file) && !files.includes(file)) files.push(file);
+    };
+    for (const own of unit) {
+      // What an include file in a clause lists comes first: `uses {$I mormot.uses.inc} mormot.core.base, …`.
+      for (const name of unitsIncludedInUses(own, context)) add(name, own);
+      for (const imp of outlineOf(own, context).imports) add(imp.name, own);
+    }
+    return files;
+  });
 }
 
 /**
@@ -2370,26 +2367,24 @@ function usedUnitFiles(fromFile: string, context: ResolutionContext): string[] {
  * name its text lists, whatever conditions it is under.
  */
 function unitsIncludedInUses(filePath: string, context: ResolutionContext): string[] {
-  const memo = memos(context).usesIncludes;
-  let names = memo.get(filePath);
-  if (names) return names;
-  names = [];
-  const text = fileLines(filePath, context).join('\n');
-  if (/\{\$I(?:NCLUDE)?\s/i.test(text)) {
-    for (const clause of text.matchAll(/\buses\b([^;]*);/gi)) {
-      for (const directive of clause[1]!.matchAll(/\{\$I(?:NCLUDE)?\s+['"]?([^'"}\s*]+)/gi)) {
-        let name = directive[1]!.replace(/\\/g, '/');
-        name = name.slice(name.lastIndexOf('/') + 1).toLowerCase();
-        if (!name.includes('.')) name += '.inc';
-        const inc = nearest(projectFiles(context).byName.get(name) ?? [], filePath);
-        if (!inc) continue;
-        const listed = fileLines(inc, context).join('\n').replace(/\{[^}]*\}|\(\*[\s\S]*?\*\)|\/\/[^\n]*/g, ' ');
-        for (const part of listed.split(',')) if (/^[A-Za-z_][\w.]*$/.test(part.trim())) names.push(part.trim());
+  return memoized(context, memos(context).usesIncludes, filePath, () => {
+    const names: string[] = [];
+    const text = fileLines(filePath, context).join('\n');
+    if (/\{\$I(?:NCLUDE)?\s/i.test(text)) {
+      for (const clause of text.matchAll(/\buses\b([^;]*);/gi)) {
+        for (const directive of clause[1]!.matchAll(/\{\$I(?:NCLUDE)?\s+['"]?([^'"}\s*]+)/gi)) {
+          let name = directive[1]!.replace(/\\/g, '/');
+          name = name.slice(name.lastIndexOf('/') + 1).toLowerCase();
+          if (!name.includes('.')) name += '.inc';
+          const inc = nearest(projectFiles(context).byName.get(name) ?? [], filePath);
+          if (!inc) continue;
+          const listed = fileLines(inc, context).join('\n').replace(/\{[^}]*\}|\(\*[\s\S]*?\*\)|\/\/[^\n]*/g, ' ');
+          for (const part of listed.split(',')) if (/^[A-Za-z_][\w.]*$/.test(part.trim())) names.push(part.trim());
+        }
       }
     }
-  }
-  memo.set(filePath, names);
-  return names;
+    return names;
+  });
 }
 
 /** The unit's own declaration of a name, seen from one of its files (see ownUnitFiles). */
@@ -2408,14 +2403,10 @@ function ownUnitDeclaration(fromFile: string, lower: string, context: Resolution
  * and that file's code sees the unit's (see unitFilesOf).
  */
 function ownUnitFiles(filePath: string, context: ResolutionContext): string[] {
-  const memo = memos(context).ownFiles;
-  let own = memo.get(filePath);
-  if (!own) {
+  return memoized(context, memos(context).ownFiles, filePath, () => {
     const unit = unitFilesOf(filePath, context);
-    own = unit[0] === filePath ? unit : [filePath, ...unit.filter((f) => f !== filePath)];
-    memo.set(filePath, own);
-  }
-  return own;
+    return unit[0] === filePath ? unit : [filePath, ...unit.filter((f) => f !== filePath)];
+  });
 }
 
 /**
@@ -2424,71 +2415,65 @@ function ownUnitFiles(filePath: string, context: ResolutionContext): string[] {
  * include file, the unit that includes it, nearest it when several do.
  */
 function unitFilesOf(filePath: string, context: ResolutionContext): string[] {
-  const m = memos(context);
-  const hit = m.unitFileSets.get(filePath);
-  if (hit) return hit;
-  let root = filePath;
-  for (let i = 0; i < 3 && /\.inc$/i.test(root); i++) {
-    const up = includerOf(root, context);
-    if (!up || up === filePath) break;
-    root = up;
-  }
-  const files = [root];
-  for (let i = 0; i < files.length && files.length < 32; i++) {
-    for (const inc of includesOf(files[i]!, context)) if (!files.includes(inc)) files.push(inc);
-  }
-  if (!files.includes(filePath)) files.push(filePath);
-  m.unitFileSets.set(filePath, files);
-  return files;
+  return memoized(context, memos(context).unitFileSets, filePath, () => {
+    let root = filePath;
+    for (let i = 0; i < 3 && /\.inc$/i.test(root); i++) {
+      const up = includerOf(root, context);
+      if (!up || up === filePath) break;
+      root = up;
+    }
+    const files = [root];
+    for (let i = 0; i < files.length && files.length < 32; i++) {
+      for (const inc of includesOf(files[i]!, context)) if (!files.includes(inc)) files.push(inc);
+    }
+    if (!files.includes(filePath)) files.push(filePath);
+    return files;
+  });
 }
 
 /** The include files a Pascal file pulls in (`{$I name.inc}`, `{$INCLUDE name}`), each the one of that name nearest it. */
 function includesOf(filePath: string, context: ResolutionContext): string[] {
-  const m = memos(context);
-  let includes = m.includes.get(filePath);
-  if (includes) return includes;
-  includes = [];
-  if (PASCAL_SOURCE.test(filePath)) {
-    for (const text of fileLines(filePath, context)) {
-      if (!text.includes('{$') || !/\{\$i(?:nclude)?\s/i.test(text)) continue;
-      for (const match of text.matchAll(/\{\$(?:I|INCLUDE)\s+['"]?([^'"}\s*]+)/gi)) {
-        let name = match[1]!.replace(/\\/g, '/');
-        name = name.slice(name.lastIndexOf('/') + 1).toLowerCase();
-        if (!name.includes('.')) name += '.inc';
-        const inc = nearest(projectFiles(context).byName.get(name) ?? [], filePath);
-        if (inc && inc !== filePath && !includes.includes(inc)) includes.push(inc);
+  return memoized(context, memos(context).includes, filePath, () => {
+    const includes: string[] = [];
+    if (PASCAL_SOURCE.test(filePath)) {
+      for (const text of fileLines(filePath, context)) {
+        if (!text.includes('{$') || !/\{\$i(?:nclude)?\s/i.test(text)) continue;
+        for (const match of text.matchAll(/\{\$(?:I|INCLUDE)\s+['"]?([^'"}\s*]+)/gi)) {
+          let name = match[1]!.replace(/\\/g, '/');
+          name = name.slice(name.lastIndexOf('/') + 1).toLowerCase();
+          if (!name.includes('.')) name += '.inc';
+          const inc = nearest(projectFiles(context).byName.get(name) ?? [], filePath);
+          if (inc && inc !== filePath && !includes.includes(inc)) includes.push(inc);
+        }
       }
     }
-  }
-  m.includes.set(filePath, includes);
-  return includes;
+    return includes;
+  });
 }
 
 /** The Pascal file that includes an include file: of the forty nearest it, the nearest whose text does. */
 function includerOf(incFile: string, context: ResolutionContext): string | null {
-  const m = memos(context);
-  if (m.includers.has(incFile)) return m.includers.get(incFile)!;
-  // The files of its directory first, those named most like it first of
-  // them (`mormot.core.os.pas` for `mormot.core.os.posix.inc`): how many
-  // characters of its path a file shares, the directory counting first.
-  const shared = (f: string): number => {
-    let n = 0;
-    while (n < f.length && n < incFile.length && f.charCodeAt(n) === incFile.charCodeAt(n)) n++;
-    return f.lastIndexOf('/', n - 1) * 1000 + n;
-  };
-  const candidates = projectFiles(context).pascal.filter((f) => f !== incFile)
-    .map((f) => ({ f, n: shared(f) })).sort((a, b) => b.n - a.n).slice(0, 40);
-  const includer = candidates.find(({ f }) => includesOf(f, context).includes(incFile))?.f ?? null;
-  m.includers.set(incFile, includer);
-  return includer;
+  return memoized(context, memos(context).includers, incFile, () => {
+    // The files of its directory first, those named most like it first of
+    // them (`mormot.core.os.pas` for `mormot.core.os.posix.inc`): how many
+    // characters of its path a file shares, the directory counting first.
+    const shared = (f: string): number => {
+      let n = 0;
+      while (n < f.length && n < incFile.length && f.charCodeAt(n) === incFile.charCodeAt(n)) n++;
+      return f.lastIndexOf('/', n - 1) * 1000 + n;
+    };
+    const candidates = projectFiles(context).pascal.filter((f) => f !== incFile)
+      .map((f) => ({ f, n: shared(f) })).sort((a, b) => b.n - a.n).slice(0, 40);
+    const includer = candidates.find(({ f }) => includesOf(f, context).includes(incFile))?.f ?? null;
+    return includer;
+  });
 }
 
 const PASCAL_SOURCE = /\.(?:pas|dpr|dpk|lpr|inc)$/i;
 
 /** The project's files by lowercased name, and its Pascal sources. */
 function projectFiles(context: ResolutionContext): { byName: Map<string, string[]>; pascal: string[] } {
-  const m = memos(context);
-  if (!m.projectFiles) {
+  return memoizedOnce(context, 'projectFiles', () => {
     const byName = new Map<string, string[]>();
     const pascal: string[] = [];
     for (const file of context.getAllFiles()) {
@@ -2498,51 +2483,44 @@ function projectFiles(context: ResolutionContext): { byName: Map<string, string[
       else byName.set(base, [file]);
       if (PASCAL_SOURCE.test(file)) pascal.push(file);
     }
-    m.projectFiles = { byName, pascal };
-  }
-  return m.projectFiles;
+    return { byName, pascal };
+  });
 }
 
 /** The file of the unit a name names, nearest to `fromFile` when several units share it. */
 function unitFileNamed(lower: string, fromFile: string, context: ResolutionContext): string | null {
-  const m = memos(context);
   const key = `${fromFile}|${lower}`;
-  if (m.unitFiles.has(key)) return m.unitFiles.get(key)!;
-  if (!m.unitsByName) {
-    const units = new Map<string, string[]>();
-    const add = (name: string, file: string): void => {
-      const files = units.get(name);
-      if (files) files.push(file);
-      else units.set(name, [file]);
-    };
-    const headed = new Set<string>();
-    for (const n of context.getNodesByKind('module')) {
-      if (n.language !== 'pascal') continue;
-      add(n.name.toLowerCase(), n.filePath);
-      headed.add(n.filePath);
-    }
-    // A unit's file is named after it, which Delphi enforces: one whose
-    // `unit` header the parser lost to an error is the unit its file names.
-    for (const file of context.getAllFiles()) {
-      if (headed.has(file) || !/\.pas$/i.test(file)) continue;
-      add(file.slice(file.lastIndexOf('/') + 1, -'.pas'.length).toLowerCase(), file);
-    }
-    m.unitsByName = units;
-  }
-  const file = nearest(m.unitsByName.get(lower) ?? [], fromFile);
-  m.unitFiles.set(key, file);
-  return file;
+  return memoized(context, memos(context).unitFiles, key, () => {
+    const unitsByName = memoizedOnce(context, 'unitsByName', () => {
+      const units = new Map<string, string[]>();
+      const add = (name: string, file: string): void => {
+        const files = units.get(name);
+        if (files) files.push(file);
+        else units.set(name, [file]);
+      };
+      const headed = new Set<string>();
+      for (const n of context.getNodesByKind('module')) {
+        if (n.language !== 'pascal') continue;
+        add(n.name.toLowerCase(), n.filePath);
+        headed.add(n.filePath);
+      }
+      // A unit's file is named after it, which Delphi enforces: one whose
+      // `unit` header the parser lost to an error is the unit its file names.
+      for (const file of context.getAllFiles()) {
+        if (headed.has(file) || !/\.pas$/i.test(file)) continue;
+        add(file.slice(file.lastIndexOf('/') + 1, -'.pas'.length).toLowerCase(), file);
+      }
+      return units;
+    });
+    return nearest(unitsByName.get(lower) ?? [], fromFile);
+  });
 }
 
 /** A class (or record or interface) a type name names, seen from `fromFile`. */
 function classNamed(typeName: string, fromFile: string, context: ResolutionContext): Node | null {
   const simple = typeName.split('.').pop()!.toLowerCase();
-  const memo = memos(context).classByName;
   const key = `${fromFile}|${simple}`;
-  if (memo.has(key)) return memo.get(key)!;
-  const cls = classThroughAliases(simple, fromFile, context, new Set([key]));
-  memo.set(key, cls);
-  return cls;
+  return memoized(context, memos(context).classByName, key, () => classThroughAliases(simple, fromFile, context, new Set([key])));
 }
 
 /**
@@ -2629,17 +2607,15 @@ function escapeRegExp(s: string): string {
 
 /** The class a member's value has: a field's or variable's declared type, a property's, a function's result. */
 function typeOfMember(member: Node, context: ResolutionContext): Node | null {
-  const memo = memos(context).memberTypes;
-  if (memo.has(member.id)) return memo.get(member.id)!;
-  let typeName: string | undefined;
-  if (member.kind === 'method' || member.kind === 'function') {
-    typeName = member.returnType ?? /:\s*([A-Za-z_][\w.]*)\s*;?\s*$/.exec(member.signature ?? '')?.[1];
-  } else {
-    typeName = /^([A-Za-z_][\w.]*)/.exec(declaredTypeText(member, context))?.[1];
-  }
-  const type = typeName ? classNamed(typeName, member.filePath, context) : null;
-  memo.set(member.id, type);
-  return type;
+  return memoized(context, memos(context).memberTypes, member.id, () => {
+    let typeName: string | undefined;
+    if (member.kind === 'method' || member.kind === 'function') {
+      typeName = member.returnType ?? /:\s*([A-Za-z_][\w.]*)\s*;?\s*$/.exec(member.signature ?? '')?.[1];
+    } else {
+      typeName = /^([A-Za-z_][\w.]*)/.exec(declaredTypeText(member, context))?.[1];
+    }
+    return typeName ? classNamed(typeName, member.filePath, context) : null;
+  });
 }
 
 /**
@@ -2674,12 +2650,8 @@ function declaredTypeText(node: Node, context: ResolutionContext): string {
  * (`TNotifyEvent`, `TWndMethod`, `TProc<T>`).
  */
 function isProceduralData(node: Node, context: ResolutionContext): boolean {
-  const memo = memos(context).procedural;
-  const hit = memo.get(node.id);
-  if (hit !== undefined) return hit;
-  const procedural = isProceduralTypeText(declaredTypeText(node, context), context, 0);
-  memo.set(node.id, procedural);
-  return procedural;
+  return memoized(context, memos(context).procedural, node.id,
+    () => isProceduralTypeText(declaredTypeText(node, context), context, 0));
 }
 
 /**
@@ -2726,8 +2698,7 @@ const SYSTEM_VALUE_TYPES: ReadonlySet<string> = new Set([
  * their parameters: `TSetParams<T: class>` for `TSetParams`.
  */
 function typesNamed(lower: string, context: ResolutionContext): Node[] {
-  const m = memos(context);
-  if (!m.genericTypes) {
+  const genericTypes = memoizedOnce(context, 'genericTypes', () => {
     const generic = new Map<string, Node[]>();
     const add = (n: Node): void => {
       const open = n.name.indexOf('<');
@@ -2746,10 +2717,10 @@ function typesNamed(lower: string, context: ResolutionContext): Node[] {
     } else {
       for (const kind of kinds) for (const n of context.iterateNodesByKind?.(kind) ?? context.getNodesByKind(kind)) add(n);
     }
-    m.genericTypes = generic;
-  }
+    return generic;
+  });
   return pascalNamed(lower, context).filter((t) => t.kind === 'type_alias' || CLASS_KINDS.has(t.kind))
-    .concat(m.genericTypes.get(lower) ?? []);
+    .concat(genericTypes.get(lower) ?? []);
 }
 
 /**
@@ -2795,11 +2766,8 @@ function yieldsValue(routine: Node, context: ResolutionContext): boolean {
 
 /** The keyword that declares a routine (`function`, `procedure`, `constructor`, …), lowercased, or null. */
 function routineKeyword(routine: Node, context: ResolutionContext): string | null {
-  const memo = memos(context).keywords;
-  const hit = memo.get(routine.id);
-  if (hit !== undefined) return hit;
-  const line = fileLines(routine.filePath, context)[routine.startLine - 1] ?? '';
-  const keyword = /\b(function|procedure|constructor|destructor|operator)\s/i.exec(line)?.[1]!.toLowerCase() ?? null;
-  memo.set(routine.id, keyword);
-  return keyword;
+  return memoized(context, memos(context).keywords, routine.id, () => {
+    const line = fileLines(routine.filePath, context)[routine.startLine - 1] ?? '';
+    return /\b(function|procedure|constructor|destructor|operator)\s/i.exec(line)?.[1]!.toLowerCase() ?? null;
+  });
 }

@@ -6,8 +6,8 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { ioMeasurement } from './cgroup.mjs';
-import { checkOrigins, checkPhysicalIds, checkRowControls, comparePhaseSnapshots, comparePhysicalIds, compareRows,
-  compareSealedReceipts } from './rows.mjs';
+import { checkOrigins, checkPhysicalIds, checkRowControls, checkSealedReceiptControls, comparePhaseSnapshots,
+  comparePhysicalIds, compareRows, compareSealedReceipts } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
 import { fileDifferences, freshFileDifferenceCensus, fullScenario, performanceRevisions, pinned, sourcePath } from './fixtures.mjs';
 import { checkAllocationAndParsing, checkInitWithSealedBase, expectParses, historicalControl } from './acceptance.mjs';
@@ -318,6 +318,9 @@ export async function runHarness(deps) {
           assert(count > 0, `UNKNOWN: cold and selected sealed bases enumerated zero ${table} rows`);
         }
         console.log(`Sealed base receipt parity, rows in each base: ${JSON.stringify(receipts)}`);
+        const controls = checkSealedReceiptControls(oracleReceipts, base.database,
+          [receiptOracle.manifest, base.manifest], scratch);
+        console.log(`Sealed base receipt controls rejected: ${controls.join('; ')}`);
       } finally { oracleReceipts.close(); }
     } finally { baseReceipts.close(); }
     checkAllocationAndParsing(ctx, base, zero);

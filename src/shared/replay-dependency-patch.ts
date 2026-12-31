@@ -25,7 +25,7 @@ import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
 import { dependencyPublication } from './replay-dependency-publication';
 import { stageGoReferenceReceipts, type StagedGoReferenceReceipts } from './replay-dependency-go-receipts';
-import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS, dependencySourceOrder,
+import { DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_INPUTS,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES, installDependencyStage,
@@ -40,10 +40,11 @@ import { initializeReplayDerivedReferenceOrder, installReplayLogicalOrder, openR
 import { createReplayWork } from './replay-facts';
 import { PatchRows, patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import type { ReplayReferenceWrites } from './replay-references';
-import { decodeSourcePaths, movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
+import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { bundleSynthesisInputs } from './replay-synthesis-inputs';
 import { admitSourceReads, type OverlayReplay, type ReplayOverlayOptions } from './replay';
 import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
@@ -124,7 +125,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
     if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) return undefined;
     attachPriorOverlay(db, predecessor);
-    if (!requireProvenPriorReceipts(db, 'prior_overlay', !fromBase)) return undefined;
+    const previousPaths = requireProvenPriorReceipts(db, 'prior_overlay', { inPlace: !fromBase, sourcePaths: scan.paths });
+    if (!previousPaths) return undefined;
     verifiedPriorExtractionPath = previousOverlayPath;
     const graph = readProvenPriorCoverage(db, 'prior_overlay');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
@@ -134,8 +136,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       UNION ALL SELECT size FROM base.files WHERE path = @path
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
     requirePatch(offsets.size === scan.paths.length, 'duplicate-source-scan-path');
-    const previousPaths = typeof graph.source_paths === 'string' ? decodeSourcePaths(graph.source_paths) : scan.paths;
-    requirePatch(graph.source_order === dependencySourceOrder(previousPaths), 'unproved-predecessor-source-order');
     const previousSources = new Set(previousPaths);
     const candidates = new Set(inputPaths);
     for (const file of scan.paths) if (!previousSources.has(file)) candidates.add(file);
@@ -526,7 +526,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       }, discardSnapshots, work: publication } };
   } catch (error) {
     discardSnapshots();
-    if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedDependencyFeed) {
+    if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedDependencyFeed ||
+        error instanceof IncompatibleOrDamaged) {
       throw new UnprovedDependencyPatch(error.message, verifiedExtractionPath, verifiedPriorExtractionPath);
     }
     throw error;

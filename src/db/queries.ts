@@ -28,15 +28,16 @@ import { OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { findListedMembers, findListedMembersHoldingTwo, listedMemberId, memberNameWords, parseListedMemberId, type ListedMember } from '../search/object-member-names';
 import { ParameterFlowQueries } from './parameter-flow-queries';
 import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
-import { matchingNodes, NATIVE_NODE_BM25, NODE_SEARCH_ORDER, SHARED_SEARCH_SCHEMAS, SharedNodeSearch, visibleOwner } from '../shared/search';
+import { matchingNodes, NATIVE_NODE_BM25, NODE_SEARCH_ORDER, SHARED_SEARCH_SCHEMAS, SharedNodeSearch, visibleNode, visibleOwner } from '../shared/search';
 import { compareReplayEdgePositions, replayEdgePosition, replayReferenceOrderTie, type ReplayEdgePosition } from '../shared/replay-logical-order';
 
 // A vocabulary row proposes a name; a mask can remove its last definition.
 const VISIBLE_VOCAB_NAME = "AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import'))";
-const SHARED_VISIBLE_VOCAB_NAME = `AND (${SHARED_SEARCH_SCHEMAS.map(schema =>
+// In a shared graph, a name is live when a node the graph shows has it, as
+// `nodes` decides in a fresh index.
+const SHARED_LIVE_NAME = SHARED_SEARCH_SCHEMAS.map(schema =>
   `EXISTS (SELECT 1 FROM ${schema}.nodes n
-    WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import')${visibleOwner(schema, 'n.id')})`
-).join(' OR ')})`;
+    WHERE n.name = name_segment_vocab.name AND n.kind NOT IN ('file', 'import')${visibleNode(schema, 'n.id')})`);
 
 /**
  * Files that should not be candidates for "dominant file" detection: tests,
@@ -823,6 +824,48 @@ export class QueryBuilder {
     return found;
   }
 
+  /** Whether `schema.table` exists; an overlay or a base can lack a raw table. */
+  private hasSharedTable(schema: 'main' | 'base', table: string): boolean {
+    const key = `${schema}.${table}`;
+    if (this.presentSchema.has(key)) return true;
+    const found = this.db.prepare(`SELECT 1 FROM ${schema}.sqlite_master WHERE type = 'table' AND name = ?`).get(table) !== undefined;
+    if (found) this.presentSchema.add(key);
+    return found;
+  }
+
+  /**
+   * The shared filter on a vocabulary row's name, so a reader answers as on a
+   * fresh index of the same tree. `live`: a node the graph shows has the name
+   * (the explore miss diagnostics check `nodes`). Otherwise the name may also
+   * be one a current file's extraction wrote before a post-extract rename: a
+   * fresh index keeps that row, and its three other readers return it. The
+   * raw names are the overlay's `raw_nodes` (each replayed file's extraction)
+   * and, for every base file the overlay does not replace, the base's raw
+   * rows: its recorded `raw_nodes`, and every other node up to the raw scope
+   * that the base did not record as replaced.
+   */
+  private sharedVocabName(live: boolean): string {
+    const terms = [...SHARED_LIVE_NAME];
+    if (!live) {
+      const kinds = "kind NOT IN ('file', 'import')";
+      const unreplaced = (file: string) => `NOT EXISTS (SELECT 1 FROM main.mask_path p WHERE p.path = ${file})`;
+      // A base without its raw tables records no raw rows; its names count only when live.
+      if (['raw_nodes', 'raw_nodes_scope', 'raw_nodes_mask'].every(table => this.hasSharedTable('base', table))) {
+        terms.push(`EXISTS (SELECT 1 FROM base.nodes n
+          WHERE n.name = name_segment_vocab.name AND n.${kinds} AND ${unreplaced('n.file_path')}
+            AND n.rowid <= (SELECT max_order FROM base.raw_nodes_scope)
+            AND NOT EXISTS (SELECT 1 FROM base.raw_nodes_mask m WHERE m.id = n.id)
+            AND NOT EXISTS (SELECT 1 FROM base.raw_nodes r WHERE r.id = n.id))`);
+        // The raw tables have no name index: one uncorrelated set per statement.
+        terms.push(`name_segment_vocab.name IN (SELECT r.name FROM base.raw_nodes r
+          WHERE r.${kinds} AND ${unreplaced('r.file_path')})`);
+      }
+      if (this.hasSharedTable('main', 'raw_nodes')) terms.push(`name_segment_vocab.name IN (SELECT r.name FROM main.raw_nodes r
+        WHERE r.${kinds})`);
+    }
+    return `AND (${terms.join(' OR ')})`;
+  }
+
   /**
    * `compute()`'s answer, reused until the database changes (see
    * getChangeStamp), or null inside a transaction, where a rollback could
@@ -1329,7 +1372,7 @@ export class QueryBuilder {
         `SELECT name, COUNT(DISTINCT CASE segment ${whens} END) AS matches
          FROM name_segment_vocab
          WHERE segment IN (${placeholders})
-         ${this.shared ? SHARED_VISIBLE_VOCAB_NAME : ''}
+         ${this.shared ? this.sharedVocabName(false) : ''}
          GROUP BY name
          HAVING matches >= ?
          ORDER BY matches DESC, length(name) ASC, name
@@ -1353,7 +1396,7 @@ export class QueryBuilder {
       .prepare(
         `SELECT segment, COUNT(*) AS n FROM name_segment_vocab
          WHERE segment IN (${placeholders})
-         ${this.shared ? SHARED_VISIBLE_VOCAB_NAME : ''}
+         ${this.shared ? this.sharedVocabName(false) : ''}
          GROUP BY segment`,
       )
       .all(...segments) as Array<{ segment: string; n: number }>;
@@ -1365,7 +1408,7 @@ export class QueryBuilder {
     if (!this.hasSchema('name_segment_vocab')) return [];
     const rows = this.db
       .prepare(`SELECT name FROM name_segment_vocab WHERE segment = ?
-        ${this.shared ? SHARED_VISIBLE_VOCAB_NAME : ''}
+        ${this.shared ? this.sharedVocabName(false) : ''}
         ORDER BY length(name) ASC, name LIMIT ?`)
       .all(segment, limit) as Array<{ name: string }>;
     return rows.map((r) => r.name);
@@ -2444,7 +2487,7 @@ export class QueryBuilder {
     // Vocab rows can outlive deleted definitions, so verify them against nodes.
     // An index from before schema v7 has no vocab: FTS alone answers (#2913).
     const vocab = this.hasSchema('name_segment_vocab');
-    const visibleName = this.shared ? SHARED_VISIBLE_VOCAB_NAME : VISIBLE_VOCAB_NAME;
+    const visibleName = this.shared ? this.sharedVocabName(true) : VISIBLE_VOCAB_NAME;
     const rows = this.db.prepare(`
       WITH words(word, pattern) AS (VALUES ${checked.map(() => '(?, ?)').join(', ')})
       SELECT word, (
@@ -4311,6 +4354,12 @@ export class QueryBuilder {
       sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
       params.push(...kinds);
     }
+
+    // A total logical order: the key of idx_edges_identity. A shared checkout's
+    // `edges` view is `overlay UNION ALL base`, so without it overlay rows come
+    // first and `context`/`explore` print a different edge order than a fresh
+    // index (ruling 136 item 6: CLI output byte-equal, storage ids not).
+    sql += ` ORDER BY source, target, kind, IFNULL(line, -1), IFNULL(col, -1)`;
 
     const rows = this.db.prepare(sql).all(...params) as EdgeRow[];
     return rows.map(rowToEdge);

@@ -1,5 +1,18 @@
-import { describe, test } from 'vitest';
+import { describe } from 'vitest';
 import { expectKeyedTargetParity, runMemoCase, type MemoCase } from './shared-memo-fixture';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+// Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
+// file, the pull request that turns it green, and the failure it shows until then.
+// `expectedRedTest` checks the reason on every run; the PR that turns a test green
+// deletes its entry.
+// Route: the keyed sync refuses the flutterEdges synthesis pass (plan 2.4, c3).
+const FLUTTER_ROUTE = /^sync replay routes \[\{"route":"fallback","reason":"unproved-synthesis-passes: flutterEdges"\}\]: expected \{ route: 'fallback', …\(\d+\) \} to deeply equal \{ route: 'keyed', reason: undefined \}/;
+const EXPECTED_RED: ExpectedRedTable = {
+  'a pubspec rename reaches a later reader through the keyed patch': { pr: 'c3', reason: FLUTTER_ROUTE },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 // Ruling 190: every reader of a memoized Dart package answer posts the
 // pubspec.yaml read, not only the reader that filled the memo.

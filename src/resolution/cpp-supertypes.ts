@@ -467,6 +467,20 @@ interface CppUsing {
 
 const USINGS = new WeakMap<ResolutionContext, Map<string, CppUsing[]>>();
 
+/**
+ * Ruling 190: a memo hit posts, for the reader that hits it, the reads that
+ * filled the entry; a fill records its reads under (memo, key).
+ */
+function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: string, fill: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  memo.set(key, value);
+  return value;
+}
+
 /** Drop the per-file `using` memo and the local-class memo (see ReferenceResolver.clearCaches). */
 export function clearCppSupertypeMemos(context: ResolutionContext): void {
   USINGS.delete(context);
@@ -486,27 +500,26 @@ const USING = new RegExp(
 function usingsIn(file: string, context: ResolutionContext): CppUsing[] {
   let memo = USINGS.get(context);
   if (!memo) USINGS.set(context, (memo = new Map()));
-  const hit = memo.get(file);
-  if (hit) return hit;
-  const found: CppUsing[] = [];
-  const source = context.readFile(file);
-  if (source && (source.includes('using') || source.includes('namespace'))) {
-    const text = stripCommentsForRegex(source, 'cpp');
-    let line = 1;
-    let at = 0;
-    for (const m of text.matchAll(USING)) {
-      for (; at < m.index; at++) if (text.charCodeAt(at) === 10) line++;
-      const squash = (s: string): string => s.replace(/\s+/g, '');
-      if (m[1]) {
-        found.push({ line, kind: 'directive', name: '', path: squash(m[1]) });
-      } else if (m[2]) {
-        const path = squash(m[2]);
-        found.push({ line, kind: 'declaration', name: path.slice(path.lastIndexOf('::') + 2), path });
-      } else if (m[3] && m[4]) {
-        found.push({ line, kind: 'alias', name: m[3], path: squash(m[4]) });
+  return memoized(context, memo, file, () => {
+    const found: CppUsing[] = [];
+    const source = context.readFile(file);
+    if (source && (source.includes('using') || source.includes('namespace'))) {
+      const text = stripCommentsForRegex(source, 'cpp');
+      let line = 1;
+      let at = 0;
+      for (const m of text.matchAll(USING)) {
+        for (; at < m.index; at++) if (text.charCodeAt(at) === 10) line++;
+        const squash = (s: string): string => s.replace(/\s+/g, '');
+        if (m[1]) {
+          found.push({ line, kind: 'directive', name: '', path: squash(m[1]) });
+        } else if (m[2]) {
+          const path = squash(m[2]);
+          found.push({ line, kind: 'declaration', name: path.slice(path.lastIndexOf('::') + 2), path });
+        } else if (m[3] && m[4]) {
+          found.push({ line, kind: 'alias', name: m[3], path: squash(m[4]) });
+        }
       }
     }
-  }
-  memo.set(file, found);
-  return found;
+    return found;
+  });
 }

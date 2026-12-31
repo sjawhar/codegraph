@@ -119,7 +119,8 @@ test.runIf(process.platform === 'linux')('detects one missing retained synthesis
       } finally { before.close(); }
     }
 
-    initializeSources(oracle);
+    // The oracle is a fresh index of the same checkout state: the same commit and the same edit.
+    git(restored, ['clone', '-q', '--no-hardlinks', restored, oracle]);
     write(oracle, provider, editedProvider);
     fs.mkdirSync(freshPhases);
     vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', freshPhases);

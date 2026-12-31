@@ -15,11 +15,41 @@ interface CppNamespaceMacros {
   aliases: Map<string, string>;
 }
 
-const CPP_NS_MACROS = new WeakMap<ResolutionContext, CppNamespaceMacros>();
+/**
+ * A value read once per context. Ruling 190: the holder keys the fill's reads,
+ * and every hit replays them for its reader. A value handed over without its
+ * reads (a project scan, the template pass's walk) is read again under capture.
+ */
+interface Held<T> { value?: T; recorded: boolean }
+
+function heldOnce<T>(holders: WeakMap<ResolutionContext, Held<T>>, context: ResolutionContext, key: string, fill: () => T): T {
+  let holder = holders.get(context);
+  if (!holder) holders.set(context, (holder = { recorded: false }));
+  if (holder.value !== undefined && (holder.recorded || !context.captureDependencyMemo)) {
+    context.replayDependencyMemo?.(holder, key);
+    return holder.value;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(holder, key, fill) : fill();
+  holder.value = value;
+  holder.recorded = true;
+  return value;
+}
+
+function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: string, fill: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  memo.set(key, value);
+  return value;
+}
+
+const CPP_NS_MACROS = new WeakMap<ResolutionContext, Held<CppNamespaceMacros>>();
 const CPP_NS_FRAMES = new WeakMap<ResolutionContext, Map<string, Array<{ start: number; end: number; path: string[] }>>>();
 /** A closing macro's body: `}` / `} }`, maybe beside a pragma macro (`PYBIND11_WARNING_POP }`). */
 const CPP_CLOSER_BODY = /^(?:[A-Za-z_]\w*\s+)*\}(?:\s*\})*\s*;?$/;
-const CPP_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, string>>();
+const CPP_NS_ALIASES = new WeakMap<ResolutionContext, Held<Map<string, string>>>();
 
 /** The files that can declare a namespace alias, as far as the project's aliases are read. */
 const CPP_NS_ALIAS_FILE = /\.(?:h|hh|hpp|hxx|inl|c|cc|cpp|cxx)$/i;
@@ -35,15 +65,14 @@ function addNamespaceAliases(file: string, source: string, aliases: Map<string, 
 
 /** The project's namespace aliases: `namespace py = pybind11;`. */
 export function cppNamespaceAliases(context: ResolutionContext): Map<string, string> {
-  const hit = CPP_NS_ALIASES.get(context);
-  if (hit) return hit;
-  const aliases = new Map<string, string>();
-  for (const file of context.getAllFiles()) {
-    const source = CPP_NS_ALIAS_FILE.test(file) ? context.readFile(file) : null;
-    if (source) addNamespaceAliases(file, source, aliases);
-  }
-  CPP_NS_ALIASES.set(context, aliases);
-  return aliases;
+  return heldOnce(CPP_NS_ALIASES, context, 'aliases', () => {
+    const aliases = new Map<string, string>();
+    for (const file of context.getAllFiles()) {
+      const source = CPP_NS_ALIAS_FILE.test(file) ? context.readFile(file) : null;
+      if (source) addNamespaceAliases(file, source, aliases);
+    }
+    return aliases;
+  });
 }
 
 /**
@@ -54,11 +83,12 @@ export function cppNamespaceAliases(context: ResolutionContext): Map<string, str
  * and U+2029 end a line in one and not the other).
  */
 export function cppNamespaceAliasWalk(context: ResolutionContext): { add(file: string, source: string): void; finish(): void } | null {
-  if (CPP_NS_ALIASES.has(context)) return null;
+  if (CPP_NS_ALIASES.get(context)?.value !== undefined) return null;
   const aliases = new Map<string, string>();
   return {
     add: (file, source) => addNamespaceAliases(file, source, aliases),
-    finish: () => { CPP_NS_ALIASES.set(context, aliases); },
+    // No reader's reads are recorded for this value: heldOnce reads it again under capture.
+    finish: () => { CPP_NS_ALIASES.set(context, { value: aliases, recorded: false }); },
   };
 }
 
@@ -70,8 +100,10 @@ export function cppNamespaceAliasWalk(context: ResolutionContext): { add(file: s
  * transparent), and the closing macros as how many scopes each closes.
  */
 function cppNamespaceMacros(context: ResolutionContext): CppNamespaceMacros {
-  const hit = CPP_NS_MACROS.get(context);
-  if (hit) return hit;
+  return heldOnce(CPP_NS_MACROS, context, 'macros', () => readNamespaceMacros(context));
+}
+
+function readNamespaceMacros(context: ResolutionContext): CppNamespaceMacros {
   const openers = new Map<string, string[]>();
   // `#define PYBIND11_NAMESPACE_BEGIN(name) namespace name {`, used as `PYBIND11_NAMESPACE_BEGIN(detail)`.
   const openerFns = new Set<string>();
@@ -103,9 +135,7 @@ function cppNamespaceMacros(context: ResolutionContext): CppNamespaceMacros {
       .map((m) => aliases.get(m[1]!) ?? m[1]!);
     if (path.length > 0) openers.set(name, path);
   }
-  const macros = { openers, openerFns, closers, aliases };
-  CPP_NS_MACROS.set(context, macros);
-  return macros;
+  return { openers, openerFns, closers, aliases };
 }
 
 /** The outermost namespaces the project's namespace-opening macros open: `fmt` for `FMT_BEGIN_NAMESPACE`. */
@@ -129,8 +159,10 @@ export function cppMacroNamespaceFrames(file: string, context: ResolutionContext
     memo = new Map();
     CPP_NS_FRAMES.set(context, memo);
   }
-  const hit = memo.get(file);
-  if (hit) return hit;
+  return memoized(context, memo, file, () => namespaceFrames(file, context));
+}
+
+function namespaceFrames(file: string, context: ResolutionContext): Array<{ start: number; end: number; path: string[] }> {
   const frames: Array<{ start: number; end: number; path: string[] }> = [];
   const { openers, openerFns, closers, aliases } = cppNamespaceMacros(context);
   if (openers.size > 0 || openerFns.size > 0) {
@@ -147,7 +179,6 @@ export function cppMacroNamespaceFrames(file: string, context: ResolutionContext
     });
     for (const frame of open) frames.push({ ...frame, end: lines.length });
   }
-  memo.set(file, frames);
   return frames;
 }
 
@@ -171,9 +202,10 @@ export function cppNamespaceScans(context: ResolutionContext): CppNamespaceScans
   return { aliases: cppNamespaceAliases(context), macros: cppNamespaceMacros(context) };
 }
 
+/** Values another thread read: no reads of this thread's readers are recorded for them (see heldOnce). */
 export function adoptCppNamespaceScans(context: ResolutionContext, scans: CppNamespaceScans): void {
-  CPP_NS_ALIASES.set(context, scans.aliases);
-  CPP_NS_MACROS.set(context, scans.macros);
+  CPP_NS_ALIASES.set(context, { value: scans.aliases, recorded: false });
+  CPP_NS_MACROS.set(context, { value: scans.macros, recorded: false });
 }
 
 /** Drop the per-context namespace memos (see ReferenceResolver.clearCaches). */
