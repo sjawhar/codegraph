@@ -33,16 +33,9 @@ const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', '
 // file, the pull request that turns it green, and the failure it shows until then.
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
 // deletes its entry.
-// R9 finding (b1 record report, "R9 finding"): the keyed Go sync reads the whole file
-// population twice while it resolves, once in `ReferenceResolver.manualMockNames`
-// (src/resolution/index.ts:5692) and once in the ambient-module declaration scan
-// (src/resolution/dependency-reads.ts:16 -> src/resolution/index.ts:1421). Those reads
-// are c2's (D4). The pattern matches that one count, `getAllFilePaths` at 2 with every
-// other whole-population count at 0; any other count or failure stays red.
-const KEYED_GO_WHOLE_SCANS = /^keyed whole-population work \{"exactReplays":0,"wholeGraphSynthesisCalls":0,"wholeProjectPythonFingerprints":0,"getAllFilePaths":2,"getAllNodeNames":0,"iterateNodeNames":0,"getAllNodes":0,"getAllFiles":0\}: expected /;
-const EXPECTED_RED: ExpectedRedTable = {
-  'a keyed sync records the keyed route and no whole-population work': { pr: 'c2', reason: KEYED_GO_WHOLE_SCANS },
-};
+// c2 (infra-6812/r9-c2-wip-scans) reads the manual mocks and the declaration files without
+// a whole scan, so the keyed Go sync's two whole reads are gone and its entry is deleted.
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 
@@ -305,13 +298,13 @@ test.runIf(process.platform === 'linux')('a keyed sync records the keyed route a
   expect(unchanged.counters).toMatchObject({ replayRuns: 0, exactAttempts: 0, resolveOneCalls: 0 });
 }, 120_000);
 
-test.runIf(process.platform === 'linux')('a keyed Python sync counts the whole-project Python fingerprint (M2)', async () => {
+test.runIf(process.platform === 'linux')('a keyed Python sync takes no whole-project Python fingerprint (M2)', async () => {
   const { checkout, directory, root } = await sharedFixture('python', pythonFiles);
   await syncShared(checkout);
   fs.writeFileSync(path.join(root, pythonEdit[0]), pythonEdit[1]);
   const keyed = readRecord(await recordedSync(checkout, directory, 'python-keyed'));
   console.log(JSON.stringify({ check: 'python-keyed-sync-record', record: keyed }));
-  expect(keyed.counters.wholeProjectPythonFingerprints).toBeGreaterThan(0);
+  expect(keyed.counters.wholeProjectPythonFingerprints).toBe(0);
   expect(keyed.route).toBe('keyed');
 }, 120_000);
 
