@@ -1,0 +1,180 @@
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import * as ftsScorer from '../src/db/fts-scorer';
+import type { BaseResolutionScope } from '../src/shared/base-resolution-scope';
+import { buildBase, updateBase } from '../src/shared/build';
+import type { BaseManifest } from '../src/shared/store';
+
+// Plan t3s, in process: `base update` resolves only its changed scope, and each
+// update's edge rows equal a fresh full build of the same commit.
+const repo = 'github.com/example/scoped-update';
+const directories: string[] = [];
+
+beforeEach(() => {
+  // The native scorer is built by the bundle tests; these read graph rows only.
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+/** Write each file, or delete it where the content is null. */
+function writeFiles(root: string, files: Record<string, string | null>): void {
+  for (const [file, content] of Object.entries(files)) {
+    const filename = path.join(root, file);
+    if (content === null) {
+      fs.unlinkSync(filename);
+    } else {
+      fs.mkdirSync(path.dirname(filename), { recursive: true });
+      fs.writeFileSync(filename, content);
+    }
+  }
+}
+
+function commit(root: string, message: string): string {
+  git(root, 'add', '-A');
+  git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', message);
+  return git(root, 'rev-parse', 'HEAD');
+}
+
+function readValue<T>(database: string, read: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(database, { readOnly: true });
+  try { return read(db); } finally { db.close(); }
+}
+
+// Timestamps and surrogate SQL IDs can differ between two correct builds.
+function graphRows(db: DatabaseSync) {
+  return Object.fromEntries(Object.entries({
+    files: ['modified_at', 'indexed_at'], nodes: ['updated_at'], edges: ['id'], unresolved_refs: ['id'],
+  }).map(([table, ignored]) => {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all().map(({ name }) => String(name))
+      .filter(name => !ignored.includes(name)).join(', ');
+    return [table, db.prepare(`SELECT ${columns} FROM ${table} ORDER BY ${columns}`).all()];
+  }));
+}
+
+interface Generation { manifest: BaseManifest & { resolutionScope?: BaseResolutionScope }; database: string }
+
+interface ScopedRepository {
+  root: string;
+  store: string;
+  build(): Promise<Generation>;
+  update(parent: Generation): Promise<Generation & { resolved: string[] }>;
+  change(files: Record<string, string | null>): string;
+}
+
+function scopedRepository(files: Record<string, string>): ScopedRepository {
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-scoped-update-')));
+  directories.push(directory);
+  const root = path.join(directory, 'source');
+  const store = path.join(directory, 'store');
+  const config = path.join(directory, 'config', 'codegraph');
+  fs.mkdirSync(root);
+  fs.mkdirSync(config, { recursive: true });
+  vi.stubEnv('XDG_CONFIG_HOME', path.dirname(config));
+  vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+  vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+  vi.stubEnv('CODEGRAPH_SHARED_CONFIG', '');
+  for (const trace of ['CODEGRAPH_TRACE_PARSE', 'CODEGRAPH_TRACE_RESOLVE', 'CODEGRAPH_TRACE_SHARED_PHASES',
+    'CODEGRAPH_SHARED_PHASE_SNAPSHOTS']) vi.stubEnv(trace, '');
+  fs.writeFileSync(path.join(config, 'shared.json'), JSON.stringify({
+    store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+  }));
+  git(root, 'init', '-q', '--initial-branch=main');
+  git(root, 'config', 'core.autocrlf', 'false');
+  git(root, 'remote', 'add', 'origin', `https://${repo}.git`);
+  writeFiles(root, files);
+  commit(root, 'Parent');
+  const generation = (manifest: BaseManifest) => ({
+    manifest, database: path.join(store, repo, 'bases', manifest.generation, 'codegraph.db'),
+  });
+  let traces = 0;
+  return {
+    root, store,
+    build: async () => generation(await buildBase(repo)),
+    async update(parent) {
+      const trace = path.join(directory, `resolved-${traces++}.log`);
+      vi.stubEnv('CODEGRAPH_TRACE_RESOLVE', trace);
+      try {
+        const updated = generation(await updateBase(repo, parent.manifest.generation));
+        return { ...updated, resolved: resolvedPaths(trace) };
+      } finally { vi.stubEnv('CODEGRAPH_TRACE_RESOLVE', ''); }
+    },
+    change: changed => {
+      writeFiles(root, changed);
+      return commit(root, 'Change');
+    },
+  };
+}
+
+/** The distinct paths of a complete resolve trace: its final line ends with a newline and counts them. */
+function resolvedPaths(trace: string): string[] {
+  const text = fs.readFileSync(trace, 'utf8');
+  expect(text.endsWith('\n'), JSON.stringify(text)).toBe(true);
+  const lines = text.slice(0, -1).split('\n');
+  const completion = lines.pop();
+  const paths = [...new Set(lines)].sort();
+  expect(lines).toHaveLength(paths.length);
+  expect(completion).toBe(`#complete ${paths.length}`);
+  return paths;
+}
+
+/** The update's graph equals a fresh full build of the same commit, on edges and not only nodes. */
+async function expectFreshGraph(repository: ScopedRepository, updated: Generation): Promise<Generation> {
+  const fresh = await repository.build();
+  const rows = readValue(fresh.database, graphRows);
+  expect(rows.edges.length).toBeGreaterThan(0);
+  expect(readValue(updated.database, graphRows)).toEqual(rows);
+  return fresh;
+}
+
+const reactPackage = JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^7.0.0' } });
+const screen = 'export function Screen() { return null; }\n';
+const routeTable = "import { Screen } from './screen';\nexport const routes = [{ path: '/new', Component: Screen }];\n";
+const router = "import { createBrowserRouter } from 'react-router-dom';\nimport { routes } from './routes';\nexport const router = createBrowserRouter(routes);\n";
+const unrelated = 'function isolated() {}\nexport function reader() { isolated(); }\n';
+const reactRoutes = {
+  'package.json': reactPackage, 'screen.tsx': screen, 'routes.tsx': routeTable, 'router.tsx': router, 'unrelated.ts': unrelated,
+};
+
+function postings(db: DatabaseSync, kind: string) {
+  return db.prepare(`SELECT p.key, coalesce(r.file_path, x.file_path) AS file, coalesce(r.line, x.line) AS line
+    FROM resolution_dependency_posting p LEFT JOIN raw_unresolved_refs r ON r.id = p.producer
+    LEFT JOIN resolution_post_extract_refs x ON x.id = p.producer
+    WHERE p.kind = ? ORDER BY p.key, file, line`).all(kind);
+}
+
+// A route table that names Screen without importing it: the framework's appended
+// reference (resolution_post_extract_refs) is the file's only reader of Screen.
+const appendedOnlyRoutes = { ...reactRoutes, 'routes.tsx': "export const routes = [{ path: '/new', Component: Screen }];\n" };
+
+describe.runIf(process.platform === 'linux')('scoped base update (review findings)', () => {
+  test('replays a retained appended route reference without a second framework order posting (High 3)', async () => {
+    const repository = scopedRepository(appendedOnlyRoutes);
+    const parent = await repository.build();
+    // The shape is live: routes.tsx has no raw reference, only the appended one.
+    expect(readValue(parent.database, db => [
+      db.prepare("SELECT count(*) AS n FROM raw_unresolved_refs WHERE file_path = 'routes.tsx'").get()?.n,
+      db.prepare("SELECT reference_name AS name FROM resolution_post_extract_refs WHERE file_path = 'routes.tsx'").all(),
+    ])).toEqual([0, [{ name: 'Screen' }]]);
+    repository.change({ 'unrelated.ts': `\n${unrelated}` });
+    const updated = await repository.update(parent);
+    // routes.tsx keeps the parent's outcome, so its appended reference is replayed, not resolved.
+    expect(updated.resolved).not.toContain('routes.tsx');
+    const fresh = await expectFreshGraph(repository, updated);
+    const order = readValue(fresh.database, db => postings(db, 'framework-reference-order'));
+    expect(order).toEqual([expect.objectContaining({ file: 'routes.tsx' })]);
+    expect(readValue(updated.database, db => postings(db, 'framework-reference-order'))).toEqual(order);
+  }, 180_000);
+});

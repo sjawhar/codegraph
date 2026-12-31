@@ -5,6 +5,7 @@ import type { BaseResolutionScope } from './base-resolution-scope';
 import { BaseInvariantError } from './base-invariants';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import type { DeferredReferencePhase } from './resolution-producers';
+import { FRAMEWORK_REFERENCE_ORDER_POSTING } from './replay-reference-order';
 import { REFERENCE_FIELDS } from './replay-references';
 
 export interface RetainedReferenceSpan { oldFirst: number; newFirst: number; population: number }
@@ -157,9 +158,11 @@ export class BaseResolutionReplay {
       throw new BaseInvariantError('resolution_scope', 'Base update resolved every in-scope file without a lawful reason');
     }
     if (!this.lookup) return;
+    // The dependency schedule seal writes every appended reference's framework
+    // order posting from the target's own coordinates (sealBaseDependencySchedule).
     const put = this.db.prepare(`INSERT INTO main.${DEPENDENCY_POSTINGS}
       SELECT kind, key, producer + ?, empty FROM base.${DEPENDENCY_POSTINGS}
-      INDEXED BY resolution_dependency_by_producer WHERE producer BETWEEN ? AND ?`);
+      INDEXED BY resolution_dependency_by_producer WHERE producer BETWEEN ? AND ? AND kind <> '${FRAMEWORK_REFERENCE_ORDER_POSTING}'`);
     const copyWitnesses = this.db.prepare(`INSERT INTO main.reference_witness
       SELECT key, outcome, probes FROM base.reference_witness WHERE key >= ? AND key < ?`);
     const groupWitnesses = this.db.prepare(`INSERT INTO temp.reference_group_occurrence
