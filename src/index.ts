@@ -70,6 +70,7 @@ import { ReferenceWitnesses } from './shared/reference-witnesses';
 import { sealReferenceGroups } from './shared/reference-groups';
 import { openBaseBuildProgress } from './shared/base-build-progress';
 import { startResolutionTrace } from './shared/resolve-trace';
+import type { BaseResolutionReplay } from './shared/base-resolution-replay';
 
 // Re-export types for consumers
 export * from './types';
@@ -148,6 +149,13 @@ export interface IndexOptions {
   verifySource?: (filePath: string, bytes: Buffer | null, stats: fs.Stats) => void;
   prepareExtraction?: (db: SqliteDatabase, orchestrator: ExtractionOrchestrator, queries: QueryBuilder) =>
     { selection: ExtractionSelection; close?: () => void };
+  /**
+   * A shared base update's scope (plan t3s): called after post-extract and
+   * before the first resolver batch. References outside the scope take the
+   * parent's outcome. Requires `captureReferenceWitnesses`, which keeps the
+   * resolver off its worker pool, where no replay runs.
+   */
+  prepareBaseResolution?: (db: SqliteDatabase) => { replay: BaseResolutionReplay; close: () => void };
 }
 
 /**
@@ -764,7 +772,11 @@ export class CodeGraph {
         walValve.start();
       }
       let resolutionTrace: ReturnType<typeof startResolutionTrace>;
+      let closeBaseResolution: (() => void) | undefined;
       try {
+        if (options.prepareBaseResolution && !options.captureReferenceWitnesses) {
+          throw new Error('A base resolution replay requires reference witnesses');
+        }
         const phases = observeSharedPhases(this.db.getDb(), [this.db.getPath()]);
         const baseProgress = options.captureRawFacts ? openBaseBuildProgress() : undefined;
         if (options.captureRawFacts && !freshDb) throw new Error('Raw extraction facts require a fresh database');
@@ -892,6 +904,15 @@ export class CodeGraph {
             (progress) => options.onProgress?.(progress),
             (onProgress, onSynthesisProgress) => {
               this.resolver.resolutionProducers?.capturePostExtractReferences();
+              const prepared = options.prepareBaseResolution?.(this.db.getDb());
+              if (prepared) {
+                closeBaseResolution = prepared.close;
+                this.resolver.baseResolutionReplay = prepared.replay;
+                this.resolver.recordResolutionFile = file => {
+                  prepared.replay.visit(file);
+                  resolutionTrace?.visit(file);
+                };
+              }
               return this.resolveReferencesBatched(
                 onProgress,
                 onSynthesisProgress,
@@ -905,6 +926,7 @@ export class CodeGraph {
             () => { this.lastSynthesisAt = Date.now(); },
             phases,
           );
+          this.resolver.baseResolutionReplay?.seal();
           if (this.resolver.resolutionProducers) {
             const finish = baseProgress?.('producer-seal');
             await this.resolver.resolutionProducers.seal(statements => this.db.writeTransactionOffThread(statements));
@@ -1015,6 +1037,7 @@ export class CodeGraph {
           this.builtResolver.baseDerivedDb = undefined;
           this.builtResolver.goFuncFieldSynthesis = undefined;
           this.builtResolver.recordResolutionFile = undefined;
+          this.builtResolver.baseResolutionReplay = undefined;
         }
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
         // next ordinary write doesn't inherit a giant inline checkpoint. On
@@ -1022,6 +1045,7 @@ export class CodeGraph {
         // (SQLite replays the WAL on the next open) and the follow-up write
         // that folds it is the known cost of a failed run.
         if (walValve) { walValve.stop(); await walValve.drain(); }
+        closeBaseResolution?.();
         if (deferWal || restoreAutocheckpoint) {
           try { this.db.setWalAutocheckpoint(priorAutocheckpoint); } catch { /* connection may be closing */ }
         }

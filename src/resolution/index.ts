@@ -81,6 +81,7 @@ import {
 } from './input-reader';
 import type { SharedPhaseObserver } from '../shared/phases';
 import type { BaseBuildProgress } from '../shared/base-build-progress';
+import type { BaseResolutionReplay } from '../shared/base-resolution-replay';
 import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
 import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
 import type { ReplayReferenceFeed, ReplayReferenceWindow, ReplayReferenceWrites } from '../shared/replay-references';
@@ -722,6 +723,8 @@ export class ReferenceResolver {
   private activeDependencyCapture?: ResolutionDependencyCapture;
   baseBuildProgress?: BaseBuildProgress;
   goFuncFieldSynthesis?: GoFuncFieldSynthesis;
+  /** A shared base update's replay of the parent's outcomes outside its changed scope. */
+  baseResolutionReplay?: BaseResolutionReplay;
   recordResolutionFile?: (filePath: string) => void;
   private ambientWitnessInputs?: string;
 
@@ -2565,6 +2568,11 @@ export class ReferenceResolver {
    */
   createEdges(resolved: ResolvedRef[], rawOrdinals?: (number | undefined)[]): Edge[] {
     return resolved.flatMap((ref) => {
+      const carried = this.baseResolutionReplay?.edges(ref);
+      if (carried) {
+        if (rawOrdinals) for (const _ of carried) rawOrdinals.push(ref.original.rowId);
+        return carried;
+      }
       // `function_ref` (#756) is internal-only: it persists as a `references`
       // edge (the registration site depends on the callback), distinguishable
       // by metadata.resolvedBy === 'function-ref'. callers/impact already
@@ -2950,6 +2958,13 @@ export class ReferenceResolver {
     const maybeYield = createYielder();
     const resolved: ResolvedRef[] = [];
     for (const ref of deferred) {
+      const inherited = this.baseResolutionReplay?.reuse(ref, 'conformance');
+      if (inherited) {
+        if (inherited.result) resolved.push(inherited.result);
+        else ref.nameTail = inherited.nameTail;
+        await maybeYield();
+        continue;
+      }
       this.recordResolutionFile?.(ref.filePath);
       // PHP `this->prop.method` resolves via matchMethodCall (declared-type
       // inference + resolveMethodOnType conformance walk); `::`-receiver
@@ -3281,6 +3296,22 @@ export class ReferenceResolver {
           language: raw.language || this.getLanguageFromNodeId(raw.fromNodeId),
           rowId: raw.rowId,
         };
+        const inherited = this.baseResolutionReplay?.reuse(ref);
+        if (inherited) {
+          if (inherited.result) {
+            resolved.push(inherited.result);
+            const method = inherited.result.resolvedBy;
+            byMethod[method] = (byMethod[method] || 0) + 1;
+          } else {
+            ref.nameTail = inherited.nameTail;
+            unresolved.push(ref);
+            if (inherited.deferred) this.deferReference(ref,
+              inherited.deferred === 'conformance' ? this.deferredChainRefs : this.deferredThisMemberRefs);
+          }
+          const pause = maybeYield();
+          if (pause) await pause;
+          continue;
+        }
         capture?.begin(this.referenceDependencies ? this.referenceDependencies.producer(ref) : raw.rowId, raw.fromNodeId);
         const outcome = this.referenceWitnesses && this.resolveWitnessed(ref, raw.candidates, this.referenceWitnesses,
           (raw.rowId ?? 0) >= postExtractStart);
@@ -3668,7 +3699,7 @@ export class ReferenceResolver {
     let poolEngageTried = false;
     const createPool = (t0: number, why: string, worth?: number): ResolverPool | null => {
       poolEngageTried = true;
-      if (!parallel || this.referenceWitnesses || referenceFeed) return null;
+      if (!parallel || this.referenceWitnesses || this.baseResolutionReplay || referenceFeed) return null;
       const p = ResolverPool.tryCreate(
         parallel.dbPath,
         this.projectRoot,
@@ -5400,6 +5431,12 @@ export class ReferenceResolver {
     };
     for (const ref of deferred) {
       await maybeYield();
+      const inherited = this.baseResolutionReplay?.reuse(ref, 'this-member');
+      if (inherited) {
+        if (inherited.result) resolved.push(inherited.result);
+        else ref.nameTail = inherited.nameTail;
+        continue;
+      }
       this.recordResolutionFile?.(ref.filePath);
       const match = this.observeDeferred(ref, () => settle(ref));
       if (match) resolved.push(match);

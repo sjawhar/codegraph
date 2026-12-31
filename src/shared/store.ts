@@ -12,6 +12,7 @@ import { validRepositoryId, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY } from './replay-storage-names';
 import { BaseInvariantError } from './base-invariants';
+import type { BaseResolutionScope } from './base-resolution-scope';
 import { isInputWitness, type InputWitness } from './witnesses';
 import type { InputFile } from './snapshot';
 import { registerOverlay } from './registry';
@@ -48,6 +49,8 @@ export interface BaseManifest {
   emptyScope?: true;
   /** Retained files reparsed after a change to their effective extraction. */
   reparsedRetainedFiles?: number;
+  /** Plan t3s Build (3): the update's changed scope, what it resolved and why. */
+  resolutionScope?: BaseResolutionScope;
 }
 
 export type SharedState = 'ready' | 'not-initialized' | 'base-missing' | 'base-withdrawn' | 'needs-rebase' | 'incompatible';

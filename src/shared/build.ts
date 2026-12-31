@@ -10,6 +10,9 @@ import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-conf
 import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
 import { BaseInvariantError, BASE_FILE_ROWS, verifyBaseInvariants } from './base-invariants';
 import { reuseBaseExtraction, type BaseExtractionReuse } from './base-reuse';
+import { attachImmutableBase } from './attachment';
+import { BaseResolutionReplay, matchPostExtractReferences } from './base-resolution-replay';
+import { selectBaseResolutionScope, type BaseResolutionScope } from './base-resolution-scope';
 import { checkoutOrigin, git, readSharedConfig, resolveSharedStore, type SharedRepository } from './config';
 import { extractionContextDigest } from './extraction-context';
 import { openBaseBuildMemory, openBaseBuildProgress } from './base-build-progress';
@@ -270,6 +273,11 @@ async function indexGeneration(
     const supervision = installCommandSupervision('init', { progressPaths: [workingDb, `${workingDb}-wal`] });
     let context: string | undefined;
     let reuse: BaseExtractionReuse | undefined;
+    const filesChanged = delta ? [...new Set([...delta.added, ...delta.changed, ...delta.deleted, ...delta.nonIndexed])].sort() : [];
+    // An empty target resolves nothing; the record still names its differences.
+    let resolutionScope: BaseResolutionScope | undefined = parent && delta && emptyScope
+      ? { filesChanged, resolutionInputs: [], expectedFiles: [], resolvedFiles: [], inScopeFileCount: 0 }
+      : undefined;
     try {
       const graph = await CodeGraph.init(source);
       try {
@@ -296,6 +304,30 @@ async function indexGeneration(
               },
             };
           },
+          prepareBaseResolution: parent && delta ? db => {
+            if (!reuse) throw new Error('Base update did not capture its extraction reuse');
+            attachImmutableBase(db, parent.database);
+            const close = () => db.exec('DETACH DATABASE base');
+            try {
+              const postExtract = matchPostExtractReferences(db, reuse.retainedReferences);
+              resolutionScope = selectBaseResolutionScope(db, {
+                filesChanged,
+                changedPaths: [...new Set([...delta.added, ...delta.changed, ...delta.deleted, ...reuse.changedExtraction])].sort(),
+                inputPaths: [...new Set([...filesChanged, ...delta.inputDifferences.map(([file]) => file)])].sort(),
+                postExtractChanged: postExtract.changed,
+                inheritedInputs: parent.manifest.resolutionInputs,
+                root: source,
+              });
+              // Retained references keep the parent's resolution, so they keep its resolver inputs too.
+              for (const witness of parent.manifest.resolutionInputs) {
+                if (replayInput(source, witness)) recording.record(witness);
+              }
+              return { close, replay: new BaseResolutionReplay(db, resolutionScope, reuse.retainedReferences, postExtract.appended) };
+            } catch (error) {
+              close();
+              throw error;
+            }
+          } : undefined,
         });
         const indexedScope = emptyScope
           ? result.filesDiscovered === 0 && result.filesIndexed === 0
@@ -362,6 +394,7 @@ async function indexGeneration(
       extractionInputs: after.inputs, extractionContextDigest: context, resolutionInputs, files,
       ...(emptyScope ? { emptyScope: true } : {}),
       ...(reuse ? { reparsedRetainedFiles: reuse.reparsedRetainedFiles } : {}),
+      ...(resolutionScope ? { resolutionScope } : {}),
     };
   } finally {
     releaseConfig?.();

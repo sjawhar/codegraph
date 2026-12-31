@@ -5,6 +5,7 @@ import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import type { Language } from '../types';
 import { attachImmutableBase } from './attachment';
 import { BaseInvariantError } from './base-invariants';
+import type { RetainedReferenceSpan } from './base-resolution-replay';
 import { baseRawRows, columns, EXTRACTION_CONTEXT } from './replay-facts';
 import type { CheckoutDelta } from './snapshot';
 import { engineId, META, type BaseManifest } from './store';
@@ -14,6 +15,8 @@ type ExtractionContextMatches = (file: string, language: Language, stored: strin
 export interface BaseExtractionReuse {
   selection: ExtractionSelection;
   markChangedExtraction: (matches: ExtractionContextMatches) => void;
+  changedExtraction: ReadonlySet<string>;
+  retainedReferences: ReadonlyMap<string, RetainedReferenceSpan>;
   readonly reparsedRetainedFiles: number;
   close: () => void;
 }
@@ -32,6 +35,7 @@ export function reuseBaseExtraction(
     const changed = new Set(delta.changed);
     const retained = new Map(parent.files.map(file => [file.path, file]));
     const changedExtraction = new Set<string>();
+    const retainedReferences = new Map<string, RetainedReferenceSpan>();
     let reparsedRetainedFiles = 0;
     const before = baseRawRows(db, 'nodes', 'n.file_path = ?');
     const nodeIds = `SELECT id FROM (${before})`;
@@ -43,6 +47,8 @@ export function reuseBaseExtraction(
     const edges = copy('edges', baseRawRows(db, 'edges', `n.source IN (${nodeIds})`), 'raw_order');
     const members = copy('object_members', baseRawRows(db, 'object_members', `n.owner IN (${nodeIds})`), 'raw_order');
     const refs = copy('unresolved_refs', 'SELECT * FROM base.raw_unresolved_refs WHERE file_path = ?', 'id');
+    const referenceRange = db.prepare(`SELECT min(id) AS first, max(id) AS last
+      FROM base.raw_unresolved_refs WHERE file_path = ?`);
     const files = db.prepare(`INSERT INTO main.files
       (path, content_hash, language, size, modified_at, indexed_at, node_count, errors, generated)
       SELECT path, content_hash, language, ?, ?, ?, node_count, errors, generated FROM base.files WHERE path = ?`);
@@ -82,13 +88,20 @@ export function reuseBaseExtraction(
           nodes.run(file, file);
           const { changes } = edges.run(file, file, file, file);
           members.run(file, file, file, file);
-          refs.run(file);
+          const references = refs.run(file);
+          if (references.changes) {
+            const { first, last } = referenceRange.get(file);
+            if (last - first + 1 !== references.changes) throw new Error(`Parent reference IDs are discontinuous in ${file}`);
+            retainedReferences.set(file, { oldFirst: first, newFirst: Number(references.lastInsertRowid) - references.changes + 1,
+              population: references.changes });
+          }
           files.run(stats.size, stats.mtimeMs, Date.now(), file);
           queries.insertNameSegmentsBatch(names.all(previousRow).map(({ name }) => name));
           return { nodes: saved.node_count, edges: changes };
         });
       },
     };
-    return { selection, markChangedExtraction, get reparsedRetainedFiles() { return reparsedRetainedFiles; }, close };
+    return { selection, markChangedExtraction, changedExtraction, retainedReferences,
+      get reparsedRetainedFiles() { return reparsedRetainedFiles; }, close };
   } catch (error) { close(); throw error; }
 }

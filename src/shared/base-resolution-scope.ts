@@ -1,0 +1,209 @@
+import type { SqliteDatabase } from '../db/sqlite-adapter';
+import type { InputWitness } from '../resolution/input-reader';
+import { BaseInvariantError } from './base-invariants';
+import { parentBaseSelectionSource, selectChangedReaders, type ParentBaseInput } from './dependency-selection';
+import { classifyInheritedInputChanges } from './replay-dependency-selection';
+import { DEPENDENCY_POSTINGS, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
+import { inputOperationKey } from './witnesses';
+
+/**
+ * What a scoped `base update` resolved and why (plan t3s Build (3)). Each list is
+ * sorted. `expectedFiles` is the union of the three sets of Build (1), less
+ * removed paths and paths with no reference of their own; `resolvedFiles` is the
+ * distinct paths the resolver entered.
+ */
+export interface BaseResolutionScope {
+  /** The update's differences: added, changed, deleted and changed tracked non-source paths. */
+  filesChanged: string[];
+  /** Each changed resolution input and the files it put in scope. */
+  resolutionInputs: { path: string; files: string[] }[];
+  expectedFiles: string[];
+  resolvedFiles: string[];
+  /** The target's in-scope (indexed) files. */
+  inScopeFileCount: number;
+  /** Set only when the update resolves every in-scope file (Spec, Builder Jobs, update step 4). */
+  wholeProjectReason?: 'expected-scope-covers-project' | 'resolution-input-forces-project';
+  /** The changed inputs whose governed set the engine cannot narrow. */
+  forcingInputs?: string[];
+}
+
+/**
+ * Resolution inputs: what decides where a reference resolves, as t3's scope
+ * inputs decide which paths the index holds. Each names the engine code that
+ * reads it during resolution and how a change reaches the shared selection
+ * (repair plan section 6, kind table):
+ * - every changed tracked path is an `inputPaths` entry, which touches its
+ *   `source` and `path-exists` keys and the file-type kinds named in `kinds`;
+ * - every read through the resolver's input reader is a witnessed input
+ *   operation. A changed operation with an owned reader touches its
+ *   `input-operation` key. One the engine reads for no single reference (an
+ *   unowned or a detection read) cannot be narrowed, and forces the project.
+ * The two lists relate so: `kinds` is how the selection covers an input whose
+ * readers it can name; `narrows: false` marks an input read as unowned or for
+ * framework detection, which the update reports as forcing the whole project.
+ */
+export const RESOLUTION_INPUTS: readonly {
+  readonly input: string;
+  readonly path: RegExp;
+  readonly readBy: string;
+  readonly kinds: readonly string[];
+  readonly narrows: boolean;
+}[] = [
+  { input: 'TypeScript and JavaScript path aliases (`baseUrl`, `paths`, `extends`)',
+    path: /(?:^|\/)(?:tsconfig|jsconfig)(?:\.[^/]*)?\.jsonc?$/i,
+    readBy: 'src/resolution/path-aliases.ts:289 loadProjectAliases, :297 config names',
+    kinds: ['source', 'path-exists', 'alias-config'], narrows: true },
+  { input: 'package entry points, exports and local package names',
+    path: /(?:^|\/)package\.json$/,
+    readBy: 'src/resolution/index.ts:524 packageJsonMainOf, :5920 local package names (unowned), src/resolution/ambient-modules.ts:761',
+    kinds: ['source', 'path-exists', 'workspace-set', 'declared-package', 'alias-config'], narrows: true },
+  { input: 'workspace maps (npm and pnpm workspaces, OpenHarmony packages)',
+    path: /(?:^|\/)(?:pnpm-workspace\.yaml|oh-package(?:-lock)?\.json5)$/,
+    readBy: 'src/resolution/workspace-packages.ts:129 loadWorkspacePackages, :334 OHPM_MANIFEST, :872 pnpm-workspace.yaml',
+    kinds: ['source', 'path-exists'], narrows: true },
+  { input: 'Deno import maps', path: /(?:^|\/)deno\.jsonc?$/,
+    readBy: 'src/resolution/index.ts:5940, :5967', kinds: ['source', 'path-exists', 'alias-config'], narrows: true },
+  { input: 'Go module path', path: /(?:^|\/)go\.mod$/,
+    readBy: 'src/resolution/index.ts:1109 nearestGoModule (unowned read)', kinds: ['go-module-layout'], narrows: false },
+  { input: 'Cargo crates and workspace members', path: /(?:^|\/)Cargo\.toml$/,
+    readBy: 'src/resolution/index.ts:4378 readCargoCrates', kinds: ['source', 'path-exists'], narrows: true },
+  { input: 'C and C++ compile databases', path: /(?:^|\/)(?:compile_commands\.json|compile_flags\.txt)$/,
+    readBy: 'src/resolution/import-resolver.ts:2183 CPP_COMPILE_DB_FILES, :2206 readCompileDbIncludeDirs',
+    kinds: ['source', 'path-exists'], narrows: true },
+  { input: 'C feature-variant build files', path: /(?:^|\/)(?:Makefile(?:\.am|\.in)?|makefile|GNUmakefile|CMakeLists\.txt|meson\.build|meson_options\.txt|configure\.(?:ac|in)|config\.h\.in|BUILD(?:\.bazel)?|SConstruct|SConscript)$/,
+    readBy: 'src/resolution/c-feature-variants.ts:73 BUILD_FILES, :282', kinds: ['source'], narrows: true },
+  { input: 'Python import roots and tool configuration', path: /(?:^|\/)(?:pyproject\.toml|setup\.cfg|setup\.py|(?:based)?pyrightconfig\.json|\.?pytest\.(?:ini|toml)|tox\.ini|__init__\.py)$/,
+    readBy: 'src/resolution/import-resolver.ts:776 getPythonModuleLayout, :1043 PYTHON_TOOL_CONFIGS',
+    kinds: ['source', 'path-exists', 'python-root-set'], narrows: true },
+  { input: 'Dart package names and path dependencies', path: /(?:^|\/)pubspec(?:_overrides)?\.yaml$/,
+    readBy: 'src/resolution/dart-libraries.ts:419 packageOfDir, :500 path dependencies', kinds: ['source', 'path-exists'], narrows: true },
+  { input: 'C# and VB.NET project files (root namespace, global usings)', path: /\.(?:csproj|vbproj|props)$/i,
+    readBy: 'src/resolution/index.ts:380 CSHARP_PROJECT_LISTING, src/resolution/vbnet-receivers.ts:629',
+    kinds: ['source', 'path-exists'], narrows: true },
+  { input: 'PHP web root (`codegraph.json` `webRoot`)', path: /^codegraph\.json$/,
+    readBy: 'src/resolution/index.ts:477 loadWebRoot, :4442 phpWebRootSnapshot (unowned project configuration)', kinds: ['alias-config'], narrows: false },
+  { input: 'framework detection manifests', path: /(?:^|\/)(?:pom\.xml|build\.gradle(?:\.kts)?|build\.sbt|Gemfile|composer\.json|Package\.swift|requirements(?:-dev)?\.txt|Pipfile|manage\.py|[^/]+\.info\.yml)$/,
+    readBy: 'src/resolution/frameworks/java.ts:26, ruby.ts:43, python.ts:21 :189 :243, swift.ts:177, play.ts:37, drupal.ts:718 (detect)',
+    kinds: [], narrows: false },
+];
+
+export function isResolutionInput(file: string): boolean {
+  return RESOLUTION_INPUTS.some(input => input.path.test(file));
+}
+
+export interface BaseResolutionChange {
+  /** The update's Git differences (Build (3)'s files changed). */
+  filesChanged: readonly string[];
+  /** Source paths whose extraction bundle is added, changed or deleted, including reparsed retained files. */
+  changedPaths: readonly string[];
+  /** Every changed tracked path, source or not. */
+  inputPaths: readonly string[];
+  /** Retained files whose post-extract references differ from the parent's. */
+  postExtractChanged: ReadonlySet<string>;
+  /** The parent's witnessed resolver inputs. */
+  inheritedInputs: readonly InputWitness[];
+  root: string;
+}
+
+const sorted = (files: Iterable<string>) => [...new Set(files)].sort();
+
+/**
+ * The changed scope of a base update, from the shared selection (ruling 190
+ * item 6): the readers come from selectChangedReaders over
+ * parentBaseSelectionSource, never from a derivation of this module's own.
+ * The target working database is `main`, after extraction and post-extract,
+ * with the sealed parent attached as `base`.
+ */
+export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolutionChange): BaseResolutionScope {
+  // One pass over the pending references: the files that hold one.
+  const referenceFiles = new Set(db.prepare('SELECT DISTINCT file_path AS path FROM main.unresolved_refs')
+    .all().map(row => String(row.path)));
+  const inScopeFileCount = Number(db.prepare('SELECT count(*) AS count FROM main.files').get()?.count ?? 0);
+  const producerFile = db.prepare('SELECT file_path FROM base.raw_unresolved_refs WHERE rowid = ?');
+
+  const inherited = classifyInheritedInputChanges(change.root, change.inheritedInputs);
+  const operationPath = new Map(change.inheritedInputs.map(({ op }) => [inputOperationKey(op), op.path]));
+  // A changed operation that no single reader owns cannot be narrowed (the
+  // keyed sync refuses the same operations: unowned-input-operation-reader).
+  const posted = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
+  const owned: string[] = [];
+  const forcing = new Set<string>();
+  for (const operation of inherited.changedOperations) {
+    const producers = posted.all(INPUT_OPERATION_POSTING_KIND, operation).map(row => Number(row.producer));
+    if (producers.length === 0 || producers.some(producer => !Number.isSafeInteger(producer) || producer <= 0)) {
+      forcing.add(relativeInput(change.root, operationPath.get(operation)!));
+    } else {
+      owned.push(operation);
+    }
+  }
+  for (const operation of inherited.changedDetectionOperations) forcing.add(relativeInput(change.root, operationPath.get(operation)!));
+  for (const file of change.inputPaths) {
+    if (RESOLUTION_INPUTS.some(input => !input.narrows && input.path.test(file))) forcing.add(file);
+  }
+
+  const select = (input: ParentBaseInput): Set<string> => {
+    const source = parentBaseSelectionSource(db, input);
+    const result = selectChangedReaders(source.views, source.postings, source.change);
+    if (result.route === 'refused') {
+      throw new BaseInvariantError('dependency_selection', `Base update cannot select changed readers: ${result.refusal.message}`,
+        { cause: result.refusal });
+    }
+    const files = new Set<string>();
+    for (const producer of result.producers) {
+      const row = producerFile.get(producer);
+      if (!row) throw new BaseInvariantError('raw_facts', `Parent reader ${producer} has no reference row`);
+      files.add(String(row.file_path));
+    }
+    return files;
+  };
+  const inScope = (files: Iterable<string>) => sorted([...files].filter(file => referenceFiles.has(file)));
+
+  const resolutionInputs = new Map<string, Set<string>>();
+  const inputFiles = (file: string) => {
+    let files = resolutionInputs.get(file);
+    if (!files) resolutionInputs.set(file, files = new Set());
+    return files;
+  };
+  let expected: string[];
+  if (forcing.size) {
+    expected = sorted(referenceFiles);
+    for (const file of forcing) for (const reader of expected) inputFiles(file).add(reader);
+  } else {
+    const readers = select({
+      changedPaths: change.changedPaths, inputPaths: change.inputPaths, changedInputOperations: owned,
+    });
+    expected = inScope([...change.changedPaths, ...change.postExtractChanged, ...readers]);
+    // Each changed resolution input with the files it alone puts in scope.
+    const changed = new Set(change.changedPaths);
+    for (const file of change.inputPaths) {
+      if (!isResolutionInput(file)) continue;
+      const operations = owned.filter(operation => operationPath.get(operation) !== undefined &&
+        relativeInput(change.root, operationPath.get(operation)!) === file);
+      for (const reader of inScope(select({
+        changedPaths: changed.has(file) ? [file] : [], inputPaths: [file], changedInputOperations: operations,
+      }))) {
+        if (reader !== file) inputFiles(file).add(reader);
+      }
+      inputFiles(file);
+    }
+  }
+  const scope: BaseResolutionScope = {
+    filesChanged: sorted(change.filesChanged),
+    resolutionInputs: [...resolutionInputs].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([path, files]) => ({ path, files: sorted(files) })),
+    expectedFiles: expected, resolvedFiles: [], inScopeFileCount,
+  };
+  if (forcing.size && expected.length > 0) {
+    scope.wholeProjectReason = 'resolution-input-forces-project';
+    scope.forcingInputs = sorted(forcing);
+  } else if (inScopeFileCount > 0 && expected.length === inScopeFileCount) {
+    scope.wholeProjectReason = 'expected-scope-covers-project';
+  }
+  return scope;
+}
+
+function relativeInput(root: string, file: string): string {
+  const normalized = file.replace(/\\/g, '/');
+  const prefix = root.replace(/\\/g, '/').replace(/\/$/, '') + '/';
+  return normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalized.replace(/^\.\//, '');
+}
