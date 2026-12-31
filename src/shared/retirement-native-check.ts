@@ -573,10 +573,11 @@ function nativeFinalPass(
     if (reread) racy.push(group);
   }
   if (mismatched.size || unreadable.size) return verdict(mismatched, unreadable);
-  // Discovery and the record comparisons above still check every path on a resume.
+  // Discovery and the record comparisons above still check every path on a resume. So every
+  // checkpoint here counts the records compared, and validation keeps the deadline if there is one.
+  const compared = records.length;
   const start = cursor <= racy.length ? cursor : 0;
   let next = start;
-  let checkedFiles = 0;
   for (let index = start; index < racy.length; index++) {
     const canCheckpoint = index > start;
     if (canCheckpoint && timeExpired?.()) break;
@@ -588,17 +589,14 @@ function nativeFinalPass(
     }
     if (canCheckpoint && timeExpired?.()) break;
     checkGroup(group, view, readMode, overrides, scope.exists, true, mismatched, unreadable);
-    if (!mismatched.size && !unreadable.size) {
-      next = index + 1;
-      checkedFiles += group.sources.length;
-    }
+    if (!mismatched.size && !unreadable.size) next = index + 1;
   }
   if (mismatched.size || unreadable.size) return verdict(mismatched, unreadable);
-  if (next < racy.length) return timeCap(next, checkedFiles);
+  if (next < racy.length) return timeCap(next, compared);
   return {
     contentCheck: 'match', mismatched: [], unreadable: [],
     verificationStats: { finalPathStats: proven.size },
-    validate: validation(next, checkedFiles),
+    validate: validation(next, compared),
   };
 }
 
