@@ -11,6 +11,10 @@
  * segment-vocab.test.ts): three readers return it, and the explore miss
  * diagnostics drop it because no live node has that name.
  *
+ * Each row builds one edit shape (A to D below) and syncs it by one
+ * publication route: the keyed route, or the exact replay a section 5 rebuild
+ * takes, each with and without a prior overlay. Every row must equal fresh.
+ *
  * The second half holds the parity check in scripts/shared-graph/rows.mjs to
  * the same standard: it must compare what the readers answer, so it fails on
  * the overlay above while the readers differ, and it reports one planted
@@ -19,6 +23,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import { DatabaseConnection } from '../src/db';
@@ -65,30 +70,69 @@ import routes from './routes';
 const app = express();
 app.use('${prefix}', routes);
 `;
-
-/** The reviewer's review-controls-4 project: an Express router mounted at `/`, a Python call and a React screen. */
-const sources: Record<string, string> = {
-  'changing_provider.py': 'def existing_action():\n    return 1\n\ndef alternate_action():\n    return 2\n',
-  'reader.py': 'import changing_provider\n\ndef read_provider():\n    return changing_provider.existing_action()\n',
-  'package.json': JSON.stringify({ dependencies: { express: '^5.0.0', react: '^19.0.0' } }),
-  'app.ts': mount('/'),
-  'routes.ts': `import { Router } from 'express';
+const routes = (extra = '') => `import { Router } from 'express';
 const routes = Router();
 function item(req, res) { res.send('item'); }
 routes.get('/item', item);
-export default routes;
-`,
+${extra}export default routes;
+`;
+const reader = (provider: string) => `import changing_provider\n\ndef read_provider():\n    return changing_provider.${provider}()\n`;
+
+/** The reviewer's review-controls-4 project without its router: a Python call and a React screen. */
+const project: Record<string, string> = {
+  'changing_provider.py': 'def existing_action():\n    return 1\n\ndef alternate_action():\n    return 2\n',
+  'reader.py': reader('existing_action'),
+  'package.json': JSON.stringify({ dependencies: { express: '^5.0.0', react: '^19.0.0' } }),
   'Screen.tsx': 'export function Screen() { return <main>Screen</main>; }\n',
 };
 
+/**
+ * Four edit shapes. Each leaves a name a fresh extraction writes before the
+ * Express post-extract rename: A the base route renamed by a remount of `/`;
+ * B a base route whose raw name already differed (mounted at `/old`); C a
+ * route added to a replayed router, whose raw name only the overlay's
+ * extraction holds; D an edit that replays no router file, so the base
+ * route's raw name stays an orphan of an unreplayed file.
+ */
+const shapes = {
+  A: { base: { 'app.ts': mount('/'), 'routes.ts': routes() },
+    edit: { 'app.ts': mount('/new'), 'reader.py': reader('alternate_action') } },
+  B: { base: { 'app.ts': mount('/old'), 'routes.ts': routes() }, edit: { 'app.ts': mount('/new') } },
+  C: { base: { 'app.ts': mount('/new'), 'routes.ts': routes() },
+    edit: { 'routes.ts': routes("function other(req, res) { res.send('other'); }\nroutes.get('/other', other);\n") } },
+  D: { base: { 'app.ts': mount('/new'), 'routes.ts': routes() },
+    edit: { 'changing_provider.py': project['changing_provider.py']!.replace('existing_action', 'renamed_action'),
+      'reader.py': reader('renamed_action') } },
+} as const;
+type Shape = keyof typeof shapes;
+/** The base route's composed name under each shape's first mount. */
+const baseRoutes: Record<Shape, string> = { A: 'GET /item', B: 'GET /old/item', C: 'GET /new/item', D: 'GET /new/item' };
+/** `keyed` is the route the sync chooses; `exact` forces the exact replay a section 5 rebuild takes. */
+type Route = 'keyed' | 'exact';
+interface Row { shape: Shape; route: Route; prior: boolean }
+
+/** An unrelated first edit that leaves an overlay with a delta, so the next sync replays against a prior overlay. */
+const priorEdit = { 'extra.py': 'def extra_helper():\n    return 3\n' };
+
 interface DependencyExecution { route: 'keyed' | 'fallback'; reason?: string }
 
-/**
- * Builds the base at `/`, then remounts the router at `/new` and syncs. Keyed
- * replay renames the base route `GET /item` to `GET /new/item` by the Express
- * post-extract hook.
- */
-async function remounted() {
+/** Syncs once and returns what the replay reported; `exact` passes the option the rebuild route passes. */
+async function sync(checkout: SharedCheckout, generation: string, route: Route) {
+  const runs: replay.OverlayReplay[] = [];
+  const replayOverlay = replay.replayOverlay;
+  const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+    const result = await replayOverlay({ ...options, measureReplayWork: true, ...(route === 'exact' ? { forceExactReplay: true } : {}) });
+    runs.push(result);
+    return result;
+  });
+  try { expect(await syncShared(checkout)).toBe(generation); } finally { observed.mockRestore(); }
+  const last = runs.at(-1);
+  const work: { dependencyExecution?: DependencyExecution } | undefined = last?.replayWork;
+  return { replays: runs.length, route: work?.dependencyExecution?.route ?? null, patched: last?.publication?.kind ?? null };
+}
+
+/** Builds the base from `row.shape`'s base files, applies the optional prior edit, then the shape's edit by `row.route`. */
+async function synced(row: Row) {
   const directory = scratch();
   const root = path.join(directory, 'checkout');
   const store = path.join(directory, 'store');
@@ -103,7 +147,8 @@ async function remounted() {
   git(root, ['init', '-q', '--initial-branch=main']);
   git(root, ['config', 'core.autocrlf', 'false']);
   git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
-  for (const [file, source] of Object.entries(sources)) write(root, file, source);
+  const { base, edit } = shapes[row.shape];
+  for (const [file, source] of Object.entries({ ...project, ...base })) write(root, file, source);
   git(root, ['add', '.']);
   git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
   const checkout = sharedCheckout(root);
@@ -114,23 +159,24 @@ async function remounted() {
   const held = openPublished(checkout, generation);
   try {
     expect(new QueryBuilder(held.getDb(), true).getNamesForSegment('item', 20), 'the base route at its first mount')
-      .toContain('GET /item');
+      .toContain(baseRoutes[row.shape]);
   } finally { held.close(); }
-  write(root, 'reader.py', sources['reader.py']!.replace('existing_action', 'alternate_action'));
-  write(root, 'app.ts', mount('/new'));
-
-  const runs: replay.OverlayReplay[] = [];
-  const replayOverlay = replay.replayOverlay;
-  const observed = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
-    const result = await replayOverlay({ ...options, measureReplayWork: true });
-    runs.push(result);
-    return result;
-  });
-  try { expect(await syncShared(checkout)).toBe(generation); } finally { observed.mockRestore(); }
-  const work: { dependencyExecution?: DependencyExecution } | undefined = runs.at(-1)?.replayWork;
-  expect(work?.dependencyExecution ?? null, 'the remount sync route').toMatchObject({ route: 'keyed' });
+  let priorRun: Awaited<ReturnType<typeof sync>> | null = null;
+  if (row.prior) {
+    for (const [file, source] of Object.entries(priorEdit)) write(root, file, source);
+    priorRun = await sync(checkout, generation, 'keyed');
+  }
+  for (const [file, source] of Object.entries(edit)) write(root, file, source);
+  const run = await sync(checkout, generation, row.route);
+  console.log(`R9_B7_ROUTE ${JSON.stringify({ row, prior: priorRun, run })}`);
+  // The forced exact replay publishes a staged graph, never a patch; the keyed route reports itself.
+  if (row.route === 'exact') expect({ replays: run.replays, patched: run.patched }, 'the exact replay').toEqual({ replays: 1, patched: null });
+  else expect(run.route, 'the edit sync route').toBe('keyed');
   return { checkout, generation };
 }
+
+/** The B7 remount: the base at `/`, remounted at `/new`, keyed. */
+const remounted = () => synced({ shape: 'A', route: 'keyed', prior: false });
 
 function openPublished(checkout: SharedCheckout, generation: string) {
   const { connection, status } = openSharedIndex(checkout);
@@ -153,38 +199,43 @@ function segments(fresh: SqliteDatabase, published: SqliteDatabase): string[] {
   return [...new Set([...read(fresh), ...read(published)])].sort();
 }
 
-/** What each of the four vocabulary readers answers for every segment, unlimited. */
+/** What each of the four vocabulary readers answers for every segment, unlimited, as each reader returns it. */
 function vocabularyAnswers(db: SqliteDatabase, shared: boolean, words: readonly string[]) {
   const readers = new QueryBuilder(db, shared);
   const miss: unknown[] = [];
   for (let i = 0; i < words.length; i += 16) miss.push(readers.getExploreMissDiagnostics(words.slice(i, i + 16).join(' ')));
   return {
     getNamesForSegment: Object.fromEntries(words.map(word => [word, readers.getNamesForSegment(word, -1)])),
-    getSegmentNameCounts: [...readers.getSegmentNameCounts([...words])],
+    getSegmentNameCounts: readers.getSegmentNameCounts([...words]),
     getSegmentCoOccurrence: readers.getSegmentCoOccurrence(words.map(word => ({ segment: word, word })), 1, -1),
     getExploreMissDiagnostics: miss,
   };
 }
 
-test.runIf(process.platform === 'linux')('B7: each shared vocabulary reader answers as a fresh index after a keyed remount', async () => {
-  const { checkout, generation } = await remounted();
-  const latest = openPublished(checkout, generation);
-  try {
-    const fresh = await freshIndex(checkout.root);
+const rows: Row[] = (['keyed', 'exact'] as const).flatMap(route => [false, true].flatMap(prior =>
+  (Object.keys(shapes) as Shape[]).map(shape => ({ shape, route, prior }))));
+
+for (const row of rows) {
+  const title = `B7: ${row.shape} ${row.route}${row.prior ? ' after a prior edit' : ''}: readers equal fresh`;
+  test.runIf(process.platform === 'linux')(title, async () => {
+    const { checkout, generation } = await synced(row);
+    const latest = openPublished(checkout, generation);
     try {
-      const words = segments(fresh, latest.getDb());
-      expect(words, 'UNKNOWN: the remount fixture has no route vocabulary').toEqual(expect.arrayContaining(['get', 'item', 'new']));
-      const expected = vocabularyAnswers(fresh, false, words);
-      const actual = vocabularyAnswers(latest.getDb(), true, words);
-      const miss = new QueryBuilder(latest.getDb(), true).getExploreMissDiagnostics('GET item');
-      console.log(`R9_B7_VOCABULARY ${JSON.stringify({ item: { fresh: expected.getNamesForSegment.item, shared: actual.getNamesForSegment.item }, miss })}`);
-      expect(miss.candidates, 'shared explore miss candidates').not.toContain('GET /item');
-      for (const reader of Object.keys(expected) as (keyof typeof expected)[]) {
-        expect(actual[reader], `shared ${reader} differs from a fresh index`).toEqual(expected[reader]);
-      }
-    } finally { fresh.close(); }
-  } finally { latest.close(); }
-}, 180_000);
+      const fresh = await freshIndex(checkout.root);
+      try {
+        const words = segments(fresh, latest.getDb());
+        expect(words, 'UNKNOWN: the fixture has no route vocabulary').toEqual(expect.arrayContaining(['get', 'item']));
+        const expected = vocabularyAnswers(fresh, false, words);
+        const actual = vocabularyAnswers(latest.getDb(), true, words);
+        const readers = Object.keys(expected) as (keyof typeof expected)[];
+        const differing = Object.fromEntries(readers.filter(reader => !isDeepStrictEqual(actual[reader], expected[reader]))
+          .map(reader => [reader, { fresh: expected[reader], shared: actual[reader] }]));
+        console.log(`R9_B7_VOCABULARY ${JSON.stringify({ row, item: { fresh: expected.getNamesForSegment.item, shared: actual.getNamesForSegment.item }, differing: Object.keys(differing) })}`);
+        expect(differing, 'shared vocabulary readers that differ from a fresh index').toEqual({});
+      } finally { fresh.close(); }
+    } finally { latest.close(); }
+  }, 180_000);
+}
 
 test.runIf(process.platform === 'linux')('B7: the rows parity check compares the remount overlay through its readers', async () => {
   const { checkout, generation } = await remounted();
