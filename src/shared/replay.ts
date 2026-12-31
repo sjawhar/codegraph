@@ -28,6 +28,7 @@ import { planAffectedExecution, sealAffectedExecution, type AffectedExecution, t
 import { planTransitiveExecution, UnprovedPhaseReplay, type TransitiveReplayPlan } from './replay-transitive-references';
 import { sealGoOverlayPatchProof, tryPatchOverlay, type PatchPublication } from './replay-patch';
 import { DEPENDENCY_POSTINGS, dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
+import { contentClassReader } from './content-class-stage';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
 import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type DependencyFeedPlan } from './replay-dependency-feed';
@@ -242,7 +243,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
           throw new UnprovedDependencyReplay('damaged-prior-dependency-receipt');
         }
         if ((priorCovered || work.measured) && discovery && !extractionChangedOutsideDiscovery) {
-          const selection = seekChangedReferenceDependencies(logicalDb, discovery.paths, hasPrior);
+          const selection = seekChangedReferenceDependencies(logicalDb, discovery.paths, hasPrior,
+            { contentClassesOf: contentClassReader(checkoutRoot, verify) });
           work.dependencySelection = selection;
           if (priorCovered && selection && groups) {
             dependencyFeed = planDependencyFeed(logicalDb, selection, work, groups, references.writes, admit, {

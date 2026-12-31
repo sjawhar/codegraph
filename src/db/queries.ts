@@ -646,6 +646,8 @@ export class QueryBuilder {
     getFileByPath?: SqliteStatement;
     getAllFiles?: SqliteStatement;
     hasFilesUnder?: SqliteStatement;
+    firstFileFrom?: SqliteStatement;
+    firstFileAfter?: SqliteStatement;
     insertUnresolved?: SqliteStatement;
     deleteUnresolvedByNode?: SqliteStatement;
     getUnresolvedByName?: SqliteStatement;
@@ -5042,6 +5044,32 @@ export class QueryBuilder {
       this.stmts.hasFilesUnder = this.db.prepare('SELECT 1 FROM files WHERE path >= ? AND path < ? LIMIT 1');
     }
     return this.stmts.hasFilesUnder.get(`${dir}/`, `${dir}0`) !== undefined;
+  }
+
+  /**
+   * The tracked files directly in the project-relative POSIX directory `dir`
+   * ('' is the root), in path order. One range probe on the `path` primary
+   * key per file returned and per subdirectory skipped (`sub/` up to `sub0`,
+   * as hasFilesUnder), so the cost follows the directory's own entries, not
+   * the size of the project.
+   */
+  getFilesInDirectory(dir: string): string[] {
+    const from = (this.stmts.firstFileFrom ??= this.db.prepare('SELECT path FROM files WHERE path >= ? ORDER BY path LIMIT 1'));
+    const after = (this.stmts.firstFileAfter ??= this.db.prepare('SELECT path FROM files WHERE path > ? ORDER BY path LIMIT 1'));
+    const prefix = dir === '' ? '' : `${dir}/`;
+    const files: string[] = [];
+    let row = from.get(prefix) as { path: string } | undefined;
+    while (row && row.path.startsWith(prefix)) {
+      const slash = row.path.indexOf('/', prefix.length);
+      if (slash < 0) {
+        files.push(row.path);
+        row = after.get(row.path) as { path: string } | undefined;
+      } else {
+        // Past the subdirectory: '0' is the byte after '/'.
+        row = from.get(`${row.path.slice(0, slash)}0`) as { path: string } | undefined;
+      }
+    }
+    return files;
   }
 
   /**
