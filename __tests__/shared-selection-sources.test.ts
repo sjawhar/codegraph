@@ -199,6 +199,25 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'b2',
     reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
   },
+  // The path-exists and input-operation rows: the added helper.ts answers the import's file probe and
+  // its resolver input, a base resolver input the keyed patch checks before selection (R2 `:124`
+  // baseInputsMatch, B6), so arm S never selects and the sync falls back. Closed by b3 (D5).
+  'kind path-exists alone': {
+    pr: 'b3',
+    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"changed-inherited-resolver-input"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
+  },
+  'kind path-exists alone control: selected through no kind, a fresh index rejects the sync': {
+    pr: 'b3',
+    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"changed-inherited-resolver-input"\}\]/,
+  },
+  'kind input-operation alone': {
+    pr: 'b3',
+    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"changed-inherited-resolver-input"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
+  },
+  'kind input-operation alone control: selected through no kind, a fresh index rejects the sync': {
+    pr: 'b3',
+    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"changed-inherited-resolver-input"\}\]/,
+  },
 };
 
 const test = expectedRedTest(EXPECTED_RED);
@@ -523,8 +542,8 @@ interface KindRow extends SelectionCase {
  * Each fixture changes what one kind of read answers and nothing else the named reader
  * read, so that kind's posting alone selects it. The row's control leaves that kind
  * out of arm S's posting lookup: the reader is not re-resolved, and a fresh index of
- * T must reject the published graph. A kind with no row here or in `throughRows` is
- * listed UNKNOWN in the b2 report, with what blocks it.
+ * T must reject the published graph. A kind with no row here, in `throughRows`,
+ * `hierarchyThroughRows` or `walkedRows` is listed UNKNOWN in the b2 report, with what blocks it.
  */
 const kindRows: Record<string, KindRow> = {
   // A script declaration in a new file: the reader's global name lookup changes from a miss to a hit.
@@ -635,6 +654,21 @@ function expectSelectedOnlyThrough(run: CaseRun, kind: string): void {
   }
 }
 
+/** Each named reader posted an address of `kind` in P; a failure names what it posted. */
+function expectNamedPostings(run: CaseRun, kind: string): void {
+  for (const [reader, ids] of run.named) {
+    if (ids.length === 0) {
+      throw new Error(`the fixture names ${reader}, which is not a reference of P: ${JSON.stringify([...run.references.values()])}`);
+    }
+    for (const id of ids) {
+      const posted = run.postings.get(id) ?? [];
+      if (!posted.some(address => address.startsWith(`${kind}|`))) {
+        throw new Error(`${id} ${run.references.get(id)} posts no ${kind} address in P: ${JSON.stringify(posted)}`);
+      }
+    }
+  }
+}
+
 describe.runIf(process.platform === 'linux')('each posting kind selects its reader through both sources', () => {
   for (const [name, row] of Object.entries(kindRows)) {
     test(`kind ${name}`, async () => {
@@ -729,12 +763,64 @@ const throughRows: Record<string, KindRow> = {
       { file: 'use.ts', kind: 'calls', name: 'u1' },
     ],
   },
+  // The default export names a function mod.ts does not declare until the change: the default
+  // import reads mod.ts's nodes of that name (statedDefaultExport, nodesInFileNamed).
+  'file-name': {
+    kind: 'file-name',
+    before: {
+      'mod.ts': 'export function one() { return 1; }\nexport default helper;\n',
+      'use.ts': "import pick from './mod';\nexport function usePick() { return pick(); }\n",
+    },
+    change: { 'mod.ts': 'export function one() { return 1; }\nfunction helper() { return 2; }\nexport default helper;\n' },
+    readers: [{ file: 'use.ts', kind: 'calls', name: 'pick' }],
+  },
+  // tsconfig.json's baseUrl maps the bare import to the local utils/ until package.json declares a
+  // package of that name (resolveFromOwnConfig reads isDeclaredPackage).
+  'declared-package': {
+    kind: 'declared-package',
+    before: {
+      'tsconfig.json': '{"compilerOptions":{"baseUrl":"."}}\n', 'package.json': '{"name":"root"}\n',
+      'utils/index.ts': 'export function u1() { return 1; }\n',
+      'use.ts': "import { u1 } from 'utils';\nexport function u() { return u1(); }\n",
+    },
+    change: { 'package.json': '{"name":"root","dependencies":{"utils":"1.0.0"}}\n' },
+    readers: [{ file: 'use.ts', kind: 'imports', name: 'utils' }],
+  },
+  // The only declaration of the name moves out of a __mocks__ directory: production code, which
+  // reads the graph without manual mocks (mocklessContextFor), now sees it.
+  'manual-mocks': {
+    kind: 'manual-mocks',
+    before: {
+      'lib/__mocks__/helper.js': 'function helper() { return 1; }\n',
+      'app/use.js': 'export function go() { return helper(); }\n',
+    },
+    change: { 'lib/__mocks__/helper.js': null, 'lib/helper.js': 'function helper() { return 1; }\n' },
+    readers: [{ file: 'app/use.js', kind: 'calls', name: 'helper' }],
+  },
+  // A named class expression becomes what its CommonJS module exports, so the class is read as a
+  // declaration (classExpressions). Its node keeps its line, column and text.
+  'class-expressions': {
+    kind: 'class-expressions',
+    before: {
+      'cx.js': 'const H =\nclass Inner {\n  run() { return 1; }\n};\n',
+      'use.js': "const Inner = require('./cx');\nfunction go() { return new Inner(); }\nmodule.exports = go;\n",
+    },
+    change: { 'cx.js': 'module.exports =\nclass Inner {\n  run() { return 1; }\n};\n' },
+    readers: [{ file: 'use.js', kind: 'instantiates', name: 'Inner' }],
+  },
+  // The import's module file is added: the resolver probed helper.ts (path-exists) through a
+  // resolver input (input-operation). Expected red b3 (EXPECTED_RED).
+  'path-exists': { kind: 'path-exists', ...cases['file addition through an import']!, readers: [{ file: 'main.ts', kind: 'imports', name: './helper' }] },
+  'input-operation': {
+    kind: 'input-operation', ...cases['file addition through an import']!, readers: [{ file: 'main.ts', kind: 'imports', name: './helper' }],
+  },
 };
 
 describe.runIf(process.platform === 'linux')('a posting kind that shares its readers selects them alone', () => {
   for (const [name, row] of Object.entries(throughRows)) {
     test(`kind ${name} alone`, async () => {
       const run = await runCase(row, { namedThrough: row.kind });
+      expectNamedPostings(run, row.kind);
       expectSameSelection(run);
       expectNamedReaders(run);
       expectSelectedOnlyThrough(run, row.kind);
@@ -868,6 +954,78 @@ describe.runIf(process.platform === 'linux')('hierarchy reads select their reade
   for (const [name, row] of Object.entries(hierarchyThroughRows)) {
     test(`kind ${name} alone, visibility plan withheld`, async () => {
       const run = await runCase(row, { namedThrough: row.kind, withholdVisibilityReaders: true });
+      expectSameSelection(run);
+      expectNamedReaders(run);
+      expectSelectedOnlyThrough(run, row.kind);
+      keyedOnly(run);
+      expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+    }, 180_000);
+
+    test(`kind ${name} alone control: visibility plan withheld, selected through no kind, a fresh index rejects the sync`, async () => {
+      expectUnselectedRejected(await runCase(row, { namedThrough: null, withholdVisibilityReaders: true }));
+    }, 180_000);
+  }
+});
+
+// ---- Reads a supertype walk or a deferred pass makes: node, hierarchy, deferred-member-file, supertype-name ----
+
+/**
+ * Kinds whose readers walk a type's supertypes, in the batches or in the deferred `this.<member>`
+ * pass. As for hierarchyThroughRows, arm S's sync withholds the readers planHierarchyVisibility
+ * finds, so the shared selection alone must re-run them (T3's base update has nothing else), and
+ * the named readers are selected through `kind` only in both arms. Each control lets them be
+ * selected through no kind: no named reader has an edge in P, so the sync stays keyed and a fresh
+ * index of T rejects it.
+ */
+const inheritedMember: SelectionCase = {
+  before: {
+    'p.ts': 'export class P {\n  other() { return 0; }\n}\n',
+    'c.ts': "import { P } from './p';\nexport class C extends P {\n  run(on: (f: () => number) => void) { on(this.handle); }\n}\n",
+    // A declaration of the name elsewhere, so the reference is not dropped as an absent name.
+    'q.ts': 'export function handle() { return 0; }\n',
+  },
+  change: { 'p.ts': 'export class P {\n  other() { return 0; }\n  handle() { return 1; }\n}\n' },
+  readers: [{ file: 'c.ts', kind: 'function_ref', name: 'this.handle' }],
+};
+const walkedRows: Record<string, KindRow> = {
+  // `super.m()` reads the superclass node through getSuperclassNodes; A gains m and changes its end line.
+  node: {
+    kind: 'node',
+    before: {
+      'base.js': 'export class A {\n  k() { return 0; }\n}\n',
+      'child.js': "import { A } from './base';\nexport class B extends A {\n  s() { return super.m(); }\n}\n",
+    },
+    change: { 'base.js': 'export class A {\n  k() { return 0; }\n  m() { return 1; }\n}\n' },
+    readers: [{ file: 'child.js', kind: 'calls', name: 'm' }],
+  },
+  // `this.handle` is no member of C: the deferred pass walks C's supertypes (`hierarchy`) and reads
+  // each supertype's members in its file (`deferred-member-file`); P gains handle.
+  hierarchy: { kind: 'hierarchy', ...inheritedMember },
+  'deferred-member-file': { kind: 'deferred-member-file', ...inheritedMember },
+  // No class on C's edges declares m, so the enclosing-scope match walks the supertypes by name
+  // (getSupertypes of B); B's extends clause moves to a new A2 that declares m. Q's m keeps the
+  // name in the graph.
+  'supertype-name': {
+    kind: 'supertype-name',
+    before: {
+      'a.ts': 'export class A {\n  k() { return 0; }\n}\n',
+      'b.ts': "import { A } from './a';\nexport class B extends A {}\n",
+      'c.ts': "import { B } from './b';\nexport class C extends B {\n  s() { return super.m(); }\n}\n",
+      'q.ts': 'export class Q {\n  m() { return 9; }\n}\n',
+    },
+    change: {
+      'a2.ts': 'export class A2 {\n  m() { return 2; }\n}\n',
+      'b.ts': "import { A2 } from './a2';\nexport class B extends A2 {}\n",
+    },
+    readers: [{ file: 'c.ts', kind: 'calls', name: 'm' }],
+  },
+};
+
+describe.runIf(process.platform === 'linux')('a supertype walk or a deferred read selects its readers alone', () => {
+  for (const [name, row] of Object.entries(walkedRows)) {
+    test(`kind ${name} alone, visibility plan withheld`, async () => {
+      const run = await runCase(row, { namedThrough: row.kind, withholdVisibilityReaders: true });
+      expectNamedPostings(run, row.kind);
       expectSameSelection(run);
       expectNamedReaders(run);
       expectSelectedOnlyThrough(run, row.kind);
