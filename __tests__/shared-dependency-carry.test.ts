@@ -29,6 +29,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { ANSWER_FIELDS, answerFactsEqual, IDENTITY_FIELDS } from '../src/shared/dependency-selection';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import { DEPENDENCY_POSTINGS } from '../src/shared/resolution-dependencies';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 
 const repo = 'github.com/example/dependency-execution';
@@ -146,7 +147,8 @@ async function step(checkout: SharedCheckout) {
     route: dependencyExecution(result) ?? null, runs: next.runs.length, attempts: next.attempts,
     rawReferencePopulation: work.rawReferencePopulation, rawReferencesVisited: work.rawReferencesVisited,
     selected: work.dependencySelection?.producers.length ?? null, touchedKeys: work.dependencySelection?.changedLookups.length ?? null,
-    touchedKeyList: (work.dependencySelection?.changedLookups.length ?? 0) <= 64 ? work.dependencySelection?.changedLookups : undefined,
+    touchedKeyList: (work.dependencySelection?.changedLookups.length ?? 0) <= 64
+      ? work.dependencySelection?.changedLookups as readonly (readonly [string, string])[] | undefined : undefined,
   };
 }
 
@@ -245,6 +247,16 @@ function oracleNode(freshRoot: string, file: string, name: string): Record<strin
   } finally { oracle.close(); }
 }
 
+/** How many base postings each touched key has: where a selection's producers come from. */
+function basePostings(base: string, keys: readonly (readonly [string, string])[] | undefined): Record<string, number> | undefined {
+  if (!keys) return undefined;
+  const db = createDatabase(base, { readOnly: true }).db;
+  try {
+    const count = db.prepare(`SELECT count(*) AS n FROM ${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
+    return Object.fromEntries(keys.map(([kind, key]) => [`${kind} ${key}`, Number(count.get(kind, key)!.n)]));
+  } finally { db.close(); }
+}
+
 const keyed = (label: string, route: unknown, evidence: unknown) =>
   expect(route, `${label}: ${JSON.stringify(evidence)}`).toMatchObject({ route: 'keyed' });
 
@@ -340,6 +352,37 @@ test.runIf(linux)('carry consistency: one answer field', async () => {
   console.log(`R9_CARRY_CONSISTENCY ${JSON.stringify(trace)}`);
 }, 180_000);
 
+// (ii) Node comparison by answer facts (section 6, S-f): an edit that changes only columns
+// outside IDENTITY_FIELDS and ANSWER_FIELDS (here `async`, read by no resolver code) changes no
+// answer, so the edge from the reader is carried and nothing re-resolves. Which columns the
+// edit changes is read from fresh indexes.
+test.runIf(linux)('answer facts: an async edit is carried', async () => {
+  const text = (prefix: string) => `${prefix}def new_action():\n    return 2\n\ndef other_action():\n    return 3\n`;
+  const { checkout, generation, directory } = await repository({
+    [providerPath]: text(''),
+    [readerPath]: 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action() + changing_provider.other_action()\n',
+  });
+  let previousOracle = await expectParity(checkout, generation, directory, 'base');
+  const trace = [];
+  for (const [index, source] of [text('async '), text('')].entries()) {
+    write(checkout.root, providerPath, source);
+    const next = await step(checkout);
+    const readerAttempts = next.attempts.filter(attempt => attempt.path === readerPath).map(attempt => attempt.name);
+    trace.push({ index, route: next.route, readerAttempts, selected: next.selected });
+    keyed(`step ${index}`, next.route, trace);
+    const oracle = await expectParity(checkout, generation, directory, `step ${index}`);
+    const before = oracleNode(previousOracle, providerPath, 'new_action');
+    const after = oracleNode(oracle, providerPath, 'new_action');
+    const changed = Object.keys(after).filter(name => name !== 'updated_at' && before[name] !== after[name]);
+    expect(changed.length, `step ${index}: the edit changes a column of new_action: ${JSON.stringify(changed)}`).toBeGreaterThan(0);
+    expect(changed.filter(name => (IDENTITY_FIELDS as readonly string[]).includes(name) || (ANSWER_FIELDS as readonly string[]).includes(name)),
+      `step ${index}: only columns outside the answer facts change: ${JSON.stringify(changed)}`).toEqual([]);
+    expect(readerAttempts, `step ${index}: the edge into new_action is carried: ${JSON.stringify(trace)}`).toEqual([]);
+    previousOracle = oracle;
+  }
+  console.log(`R9_CARRY_ANSWER_FACTS ${JSON.stringify(trace)}`);
+}, 180_000);
+
 // (d) Repair plan 2.5 row 5, shape `prerequisite-batch-boundary` of the matrix shapes at 21726fba:
 // a prerequisite edit at the batch boundary. The edit adds one class extending
 // VisibilityPadBase in an earlier file, which moves the CodeIgniter include and the
@@ -368,12 +411,12 @@ test.runIf(linux)('batch boundary: visits only touched readers', async () => {
     const classes = Array.from({ length: Math.min(200, 4998 - start) }, (_, i) => `class VisibilityPad${start + i} extends VisibilityPadBase {}`);
     boundary[`00-pads-${String(start).padStart(4, '0')}.php`] = `<?php\n${classes.join('\n')}\n`;
   }
-  const { checkout, generation, directory } = await repository(boundary);
+  const { checkout, generation, directory, base } = await repository(boundary);
   const trace = [];
   for (const [index, source] of [prefixText(1), prefixText(2)].entries()) {
     write(checkout.root, prefix, source);
     const next = await step(checkout);
-    trace.push({ index, route: next.route, attempts: next.attempts.length, selected: next.selected, touchedKeys: next.touchedKeyList,
+    trace.push({ index, route: next.route, attempts: next.attempts.length, selected: next.selected, readers: basePostings(base, next.touchedKeyList),
       rawReferencePopulation: next.rawReferencePopulation, rawReferencesVisited: next.rawReferencesVisited });
     keyed(`boundary step ${index}`, next.route, trace);
     expect(next.route!.producerVisits, `boundary step ${index} producer visits (bound ${PRODUCER_VISIT_BOUND}): ${JSON.stringify(trace)}`)
