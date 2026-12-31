@@ -1,1 +1,8 @@
-[]
+[
+  {
+    "reason": "unproved-synthesis-passes: sidekiqEdges",
+    "testFile": "__tests__/shared-dependency-execution.test.ts",
+    "testName": "retargets Ruby parameter flow in keyed replay and restores it on revert (established predecessor)",
+    "closedBy": "c4"
+  }
+]

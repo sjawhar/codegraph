@@ -17,6 +17,8 @@ const CANDIDATE = 'candidate-file';
 export const GIN_DISPATCH_RE = /\.handlers\s*\[[^\]]*\]\s*\(/;
 export const LARAVEL_PHP_EXT = /\.php$/;
 export const LARAVEL_EVENT_DISPATCH = 'event(';
+export const SIDEKIQ_RB_EXT = /\.rb$/;
+export const SIDEKIQ_DISPATCH_GATE = /\.perform_(?:async|in|at)\b/;
 
 const STORE_FILE = /\.(?:ts|tsx|js|jsx|mjs|cjs|vue)$/;
 const SOURCE_WITNESSES = {
@@ -34,6 +36,8 @@ const SOURCE_WITNESSES = {
     (source === null || source.includes('dispatch(') || source.includes('commit(')),
   celeryEdges: (file: string, source: string | null) => file.endsWith('.py') &&
     (source === null || source.includes('.delay(') || source.includes('.apply_async(')),
+  sidekiqEdges: (file: string, source: string | null) => SIDEKIQ_RB_EXT.test(file) &&
+    (source === null || SIDEKIQ_DISPATCH_GATE.test(source)),
   angularTemplateEdges: (file: string, source: string | null) => /\.[cm]?ts$/.test(file) &&
     (source === null || source.includes('@Component')),
   testRequestEdges: (file: string, source: string | null) =>

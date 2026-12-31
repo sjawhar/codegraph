@@ -30,6 +30,7 @@ import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } fro
 import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES, installDependencyStage,
   writeDependencySnapshot } from './replay-dependency-stage';
 import { priorDerivedReads, type DerivedPartitionUpdate } from './replay-derived-dependencies';
+import type { ReplayEdgeOwner } from './replay-edge-arbitration';
 import { attachPriorOverlay, replayExtractionSelection, seedReplayExtraction } from './replay-extraction';
 import { openReplayFlowOutputOrder } from './replay-flow-output-order';
 import { openReplayFlowWrites, type ReplayFlowWrites } from './replay-flow-writes';
@@ -46,7 +47,7 @@ import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { bundleSynthesisInputs } from './replay-synthesis-inputs';
 import { admitSourceReads, type OverlayReplay, type ReplayOverlayOptions } from './replay';
 import { dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
-import { readSharedFlowOutputOrders } from './scoped-parameter-flow';
+import { projectOrdinaryRubyFlowCheckpoint, readSharedFlowOutputOrders } from './scoped-parameter-flow';
 import { planScopedCFnPtrSynthesis } from './scoped-c-fnptr-synthesis';
 import { planScopedConstAliasSynthesis } from './scoped-const-alias-synthesis';
 import { planScopedFieldChannelSynthesis } from './scoped-field-channel-synthesis';
@@ -189,10 +190,14 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     }
     const verify = admitSourceReads(checkoutRoot, verificationInputs);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
+    const checkpointFlowOwners = new Map<number, ReplayEdgeOwner>();
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (filename, phase) => {
       fs.closeSync(fs.openSync(filename, 'wx'));
       snapshots.push(filename);
-      writeDependencySnapshot(db, filename, phase);
+      const projectOrdinaryFlow = phase === 'resolve-and-link' && queries.hasFilesOfLanguage('ruby')
+        ? () => projectOrdinaryRubyFlowCheckpoint(db, checkpointFlowOwners) : undefined;
+      try { writeDependencySnapshot(db, filename, phase, projectOrdinaryFlow); }
+      finally { checkpointFlowOwners.clear(); }
     });
     const extracted = DatabaseConnection.initialize(extractedPath);
     const orchestrator = new ExtractionOrchestrator(checkoutRoot, new QueryBuilder(extracted.getDb()), checks);
@@ -269,6 +274,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       edgePosition: openReplayEdgePositions(db, ranks, {
         schemas: ['prior_overlay'], sourcePositions: offsets,
         owner: id => {
+          const checkpointOwner = checkpointFlowOwners.get(id);
+          if (checkpointOwner) return checkpointOwner;
           const flowOwner = flowWrites?.insertedEdges.get(id);
           if (flowOwner) return flowOwner === 'parameter-flow' ? undefined : flowOwner;
           return bundleRun.settlement?.edgeOwners.get(id) ?? stage.rawEdgeOwner(id);
