@@ -10,6 +10,7 @@
 // module's types, so the resolver worker thread can load it without loading
 // the replay driver.
 
+import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
 import type { IntactReason, StableReason } from './replay-refusals';
 
 export const SYNC_RECORD_VERSION = 1;
@@ -158,4 +159,74 @@ export function noteSyncReach(visited: number, population: number): void {
   if (!open) return;
   open.visited = (open.visited ?? 0) + visited;
   open.population = Math.max(open.population ?? 0, population);
+}
+
+/** Take the open record's counts and zero them, so a worker thread can send them to the main thread. */
+export function drainSyncWork(): SyncWorkCounters | undefined {
+  if (!open) return undefined;
+  const counters = open.counters;
+  open.counters = emptyCounters();
+  return counters;
+}
+
+/** Add counts that a worker thread sent to the open record. */
+export function addSyncWork(work: SyncWorkCounters | undefined): void {
+  if (!open || !work) return;
+  const counters = open.counters;
+  for (const key of Object.keys(counters) as Array<keyof SyncWorkCounters>) {
+    if (key === 'wholeScansDuringResolve') {
+      for (const scan of Object.keys(counters.wholeScansDuringResolve) as WholeScan[]) {
+        counters.wholeScansDuringResolve[scan] += work.wholeScansDuringResolve?.[scan] ?? 0;
+      }
+    } else {
+      counters[key] += work[key] ?? 0;
+    }
+  }
+}
+
+/**
+ * Open the record of one shared sync invocation. With CODEGRAPH_SYNC_RECORD
+ * set, the record file is created now, exclusively, so a sync never
+ * overwrites a file it did not create, and an empty file is left if the
+ * process dies. The returned finish writes the record once, `complete` last,
+ * and fsyncs it; call it on success and on failure. Nothing here may change
+ * the sync's output or exit code: a file that cannot be created or written is
+ * skipped.
+ */
+export function startSyncRecord(): () => void {
+  const owner = openSyncRecord();
+  const target = owner ? process.env.CODEGRAPH_SYNC_RECORD : undefined;
+  const invocation = process.env.CODEGRAPH_SYNC_RECORD_ID || null;
+  let fd: number | undefined;
+  if (target) {
+    try { fd = openSync(target, 'wx', 0o644); } catch { fd = undefined; }
+  }
+  let finished = false;
+  return () => {
+    if (finished) return;
+    finished = true;
+    const state = closeSyncRecord();
+    if (fd === undefined) return;
+    try {
+      if (!state) return;
+      const record = {
+        version: SYNC_RECORD_VERSION,
+        invocation,
+        pid: process.pid,
+        route: state.route,
+        reason: state.reason,
+        counters: state.counters,
+        visited: state.visited,
+        population: state.population,
+        complete: true,
+      };
+      const bytes = Buffer.from(`${JSON.stringify(record)}\n`, 'utf8');
+      for (let written = 0; written < bytes.length;) written += writeSync(fd, bytes, written, bytes.length - written);
+      fsyncSync(fd);
+    } catch {
+      // The record is evidence about the sync, never part of its outcome.
+    } finally {
+      try { closeSync(fd); } catch { /* already closed */ }
+    }
+  };
 }
