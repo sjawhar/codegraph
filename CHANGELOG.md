@@ -34,6 +34,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Reordering equally specific `exports` entries in a workspace package now updates resolution on the next `codegraph sync`.
 - Editing a C# or VB.NET project or props file now updates resolution on the next `codegraph sync`.
 - `codegraph query --json` omits each symbol's index write time so rebuilding the same tree does not change its search results.
+- This fork's `codegraph context` and `codegraph_explore` print relationships, and symbols that tie in a name lookup, in one fixed order in shared and standalone checkouts, so the same code gives the same answer however it was indexed.
 
 ## [1.6.7] - 2026-11-30
 
