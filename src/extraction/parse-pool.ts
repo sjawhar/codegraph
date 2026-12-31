@@ -25,6 +25,8 @@
  *
  * Memory: peak scales with pool size (≈ size × a worker's pre-recycle heap), so
  * the default is capped and the env var lets constrained machines dial it down.
+ * A worker the pool terminates keeps its place in that size until it has
+ * exited, so the pool never holds more isolates than its size.
  */
 
 import { Worker } from 'worker_threads';
@@ -94,6 +96,19 @@ const HARD_KILL_MULTIPLIER = 3;
  * under heavy load; the cap only bounds a start that is wedged.
  */
 const GRAMMAR_LOAD_SETTLE_MS = 15_000;
+/**
+ * How long a worker the pool has terminated (timed out, recycled or crashed)
+ * keeps its place in the pool's size while its exit is pending. Until it exits
+ * it still holds its isolate and WASM heap, so its replacement starts only
+ * then: starting it at once let k hard timeouts leave size + k isolates alive.
+ * Termination normally completes within milliseconds (a worker spinning in a
+ * WebAssembly loop took 3-13 ms on Node 24); the cap bounds one that never
+ * completes, so parses queued behind it are not held for ever. Past the cap
+ * the pool logs the worker, charges it to the crash budget (so a platform
+ * whose workers never exit stops respawning) and starts the replacement; that
+ * worker's memory is freed only if it does exit.
+ */
+const WORKER_EXIT_SETTLE_MS = 15_000;
 /**
  * Max workers cold-starting at once. A worker's cold start is heavy (module load
  * + grammar WASM compile); starting the whole pool simultaneously thrashes CPU.
@@ -191,6 +206,8 @@ export interface ParseWorkerPoolOptions {
   createWorker?: () => ParsePoolWorker;
   /** How long destroy() waits on a worker still loading grammars (tests shorten it). Default 15s. */
   loadSettleMs?: number;
+  /** How long a terminated worker keeps its place in the pool while its exit is pending (tests shorten it). Default 15s. */
+  exitSettleMs?: number;
   /** Optional verbose logger (the orchestrator's `[worker] …` logger). */
   log?: (msg: string) => void;
   /**
@@ -223,6 +240,13 @@ export class ParseWorkerPool {
   // goes away — what destroy() waits on before terminating it (see
   // GRAMMAR_LOAD_SETTLE_MS).
   private loads = new Map<ParsePoolWorker, { settled: Promise<void>; settle: () => void }>();
+  // Workers the pool has terminated (timed out, recycled or crashed) whose
+  // 'exit' hasn't fired yet. Each still holds its isolate, so it keeps its
+  // place in maxSize until it exits or WORKER_EXIT_SETTLE_MS passes, and its
+  // replacement starts only then. `gone` settles when it leaves this map.
+  private retiring = new Map<ParsePoolWorker, { gone: Promise<void>; leave: () => void }>();
+  // Workers whose 'exit' has fired.
+  private exited = new WeakSet<ParsePoolWorker>();
   private parseCounts = new Map<ParsePoolWorker, number>();
   private nextId = 1;
   private totalCrashes = 0;
@@ -238,6 +262,7 @@ export class ParseWorkerPool {
   private readonly parseTimeoutMs: number;
   private readonly createWorker: () => ParsePoolWorker;
   private readonly loadSettleMs: number;
+  private readonly exitSettleMs: number;
   private readonly log: (msg: string) => void;
   private readonly grammarBuffers?: Record<string, Uint8Array>;
 
@@ -249,6 +274,7 @@ export class ParseWorkerPool {
     this.recycleInterval = opts.recycleInterval ?? DEFAULT_RECYCLE_INTERVAL;
     this.parseTimeoutMs = opts.parseTimeoutMs ?? DEFAULT_PARSE_TIMEOUT_MS;
     this.loadSettleMs = opts.loadSettleMs ?? GRAMMAR_LOAD_SETTLE_MS;
+    this.exitSettleMs = opts.exitSettleMs ?? WORKER_EXIT_SETTLE_MS;
     this.log = opts.log ?? (() => {});
     if (opts.createWorker) {
       this.createWorker = opts.createWorker;
@@ -297,6 +323,9 @@ export class ParseWorkerPool {
   /** Live worker count (for tests). */
   get liveWorkers(): number { return this.workers.size; }
 
+  /** Isolates the pool holds: workers in service and terminated ones still exiting. */
+  private get isolates(): number { return this.workers.size + this.retiring.size; }
+
   /** False once the crash budget is exhausted (or after destroy). */
   get healthy(): boolean {
     return !this.destroyed && this.totalCrashes < CRASH_BUDGET;
@@ -316,7 +345,7 @@ export class ParseWorkerPool {
   }
 
   private spawnOne(): void {
-    if (this.destroyed || this.workers.size >= this.maxSize || !this.healthy) return;
+    if (this.destroyed || this.isolates >= this.maxSize || !this.healthy) return;
     let w: ParsePoolWorker;
     try {
       w = this.createWorker();
@@ -332,7 +361,12 @@ export class ParseWorkerPool {
     this.loads.set(w, { settled, settle });
     w.on('message', (m) => this.onMessage(w, (m ?? {}) as ParseWorkerMessage));
     w.on('error', (e) => { this.loadSettled(w); this.onWorkerGone(w, `Worker error: ${e?.message ?? 'unknown'}`); });
-    w.on('exit', (code) => { this.loadSettled(w); if (code !== 0) this.onWorkerGone(w, `Worker exited with code ${code}`); });
+    w.on('exit', (code) => {
+      this.exited.add(w);
+      this.loadSettled(w);
+      this.retiring.get(w)?.leave();
+      if (code !== 0) this.onWorkerGone(w, `Worker exited with code ${code}`);
+    });
     // Load grammars; the worker replies 'grammars-loaded' and only then is idle.
     // Pre-read WASM bytes (when the orchestrator provided them) make this a
     // memory load instead of a per-spawn disk read.
@@ -393,9 +427,8 @@ export class ParseWorkerPool {
     this.totalCrashes++;
     const job = this.inflight.get(w);
     this.inflight.delete(w);
-    try { void w.terminate(); } catch { /* already gone */ }
     if (job) this.settle(job, undefined, new Error(message));
-    if (this.healthy) this.spawnOne(); // keep capacity
+    this.retire(w); // replaced once it has exited, to keep capacity
     this.drain();
   }
 
@@ -404,9 +437,44 @@ export class ParseWorkerPool {
   private recycle(w: ParsePoolWorker): void {
     this.log(`Recycling worker after ${this.parseCounts.get(w)} parses (heap: ${Math.round(process.memoryUsage().rss / 1024 / 1024)}MB RSS)`);
     this.removeWorker(w);
-    // Fire-and-forget: worker.terminate() can hang if WASM is wedged.
-    try { void w.terminate(); } catch { /* already gone */ }
-    if (this.healthy && !this.destroyed) this.spawnOne();
+    this.retire(w); // replaced once it has exited
+  }
+
+  /**
+   * Terminate a worker already taken out of service, and replace it once it
+   * has exited. Until its 'exit' it still holds its isolate and WASM heap, so
+   * it keeps its place in the pool's size (see WORKER_EXIT_SETTLE_MS). Never
+   * awaited inline: terminate() can take long or, if WASM is wedged, never
+   * complete, so its place is held for at most `exitSettleMs`.
+   */
+  private retire(w: ParsePoolWorker): void {
+    if (this.exited.has(w)) {
+      // Already gone (a crash exit): nothing holds its place.
+      if (this.healthy && !this.destroyed) this.spawnOne();
+      return;
+    }
+    let leave!: () => void;
+    const gone = new Promise<void>((resolve) => {
+      leave = () => {
+        if (!this.retiring.delete(w)) return;
+        clearTimeout(cap);
+        resolve();
+        if (this.healthy && !this.destroyed) this.spawnOne();
+        this.drain();
+      };
+    });
+    const cap = setTimeout(() => {
+      if (!this.retiring.has(w)) return;
+      this.totalCrashes++;
+      this.log(`Worker did not exit within ${this.exitSettleMs}ms of being terminated — no longer counting it against the pool size; its memory is freed only if it exits`);
+      leave();
+    }, this.exitSettleMs);
+    cap.unref?.();
+    this.retiring.set(w, { gone, leave });
+    let stopping: Promise<number> | void;
+    try { stopping = w.terminate(); } catch { leave(); return; } // threw: already gone
+    // A real Worker's promise settles on its 'exit'; a test fake's may be all there is.
+    if (stopping) stopping.then(leave, leave);
   }
 
   /** The worker's grammar load is over: it reported ready, errored or exited. */
@@ -483,24 +551,26 @@ export class ParseWorkerPool {
     if (job.settled || !this.workers.has(w)) return;
     this.log(`TIMEOUT: ${job.task.filePath} got no result after ${totalMs}ms — killing worker`);
     // Kill the (WASM-wedged) worker and reject this parse. A timeout isn't a
-    // crash — don't charge the budget — but the worker is gone, so spawn a
-    // replacement to keep capacity. The rejection message contains "timed out"
-    // so the orchestrator's retry pass re-attempts the file.
+    // crash — don't charge the budget — but the worker is gone, so a
+    // replacement keeps capacity; it starts once the killed worker has exited,
+    // so the pool never holds more isolates than its size. The rejection
+    // message contains "timed out" so the orchestrator's retry pass
+    // re-attempts the file.
     this.removeWorker(w);
     this.inflight.delete(w);
-    try { void w.terminate(); } catch { /* already gone */ }
+    this.retire(w);
     this.settle(job, undefined, new Error(`Parse timed out after ${totalMs}ms`));
-    if (this.healthy) this.spawnOne();
     this.drain();
   }
 
   private drain(): void {
     // Grow toward maxSize while queued work outstrips workers that are idle OR
     // already on their way up — throttled so we never cold-start the whole pool
-    // at once.
+    // at once, and never past maxSize isolates counting workers still exiting.
     while (
       this.queue.length > this.idle.length + this.pending.size &&
       this.workers.size < this.wantedSize() &&
+      this.isolates < this.maxSize &&
       this.pending.size < MAX_CONCURRENT_SPAWN &&
       !this.destroyed &&
       this.healthy
@@ -516,9 +586,10 @@ export class ParseWorkerPool {
       this.dispatch(w, job);
     }
     // Hang-prevention: if there's queued work but nothing can ever run it (no
-    // idle workers, none spawning, none alive), fail it instead of hanging
-    // forever. Reached only when the crash budget is exhausted or after destroy.
-    if (this.queue.length && this.idle.length === 0 && this.pending.size === 0 && this.workers.size === 0) {
+    // idle workers, none spawning, none alive, none exiting to be replaced),
+    // fail it instead of hanging forever. Reached only when the crash budget
+    // is exhausted or after destroy.
+    if (this.queue.length && this.idle.length === 0 && this.pending.size === 0 && this.workers.size === 0 && this.retiring.size === 0) {
       const reason = this.destroyed ? 'parse pool destroyed' : 'parse pool exhausted its worker crash budget';
       for (const job of this.queue.splice(0)) this.settle(job, undefined, new Error(reason));
     }
@@ -541,11 +612,13 @@ export class ParseWorkerPool {
     for (const w of [...this.idle]) this.recycle(w);
   }
 
-  /** Terminate all workers and reject any outstanding parses. */
+  /** Terminate all workers, reject any outstanding parses, and wait for every
+   *  worker terminated earlier to exit (each up to `exitSettleMs`). */
   async destroy(): Promise<void> {
     if (this.destroyed) return;
     this.destroyed = true;
     const ws = [...this.workers];
+    const exiting = [...this.retiring.values()].map((r) => r.gone);
     this.workers.clear();
     this.pending.clear();
     this.parseCounts.clear();
@@ -555,6 +628,6 @@ export class ParseWorkerPool {
     }
     this.inflight.clear();
     this.queue = [];
-    await Promise.all(ws.map((w) => this.terminateSettled(w)));
+    await Promise.all([...ws.map((w) => this.terminateSettled(w)), ...exiting]);
   }
 }

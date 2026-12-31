@@ -34,6 +34,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Reordering equally specific `exports` entries in a workspace package now updates resolution on the next `codegraph sync`.
 - Editing a C# or VB.NET project or props file now updates resolution on the next `codegraph sync`.
 - `codegraph query --json` omits each symbol's index write time so rebuilding the same tree does not change its search results.
+- Indexing no longer runs more parse workers than its worker count (`CODEGRAPH_PARSE_WORKERS` or the default) after files time out: a stopped worker gives up its place only once it has exited and freed its memory.
 
 ## [1.6.7] - 2026-11-30
 
