@@ -1,7 +1,8 @@
+import * as path from 'node:path';
+import ts from 'typescript';
 import { expect, test } from 'vitest';
 import {
   IncompatibleOrDamaged, RetryOrRefuse, requireIntact, requireStable,
-  type IntactReason, type StableReason,
 } from '../src/shared/replay-refusals';
 
 // Ruling 136 §5: a shared sync may leave the keyed route only to rebuild or
@@ -14,11 +15,9 @@ function thrown(run: () => void): unknown {
   return undefined;
 }
 
-test('requireIntact passes a held condition and narrows it', () => {
-  const value: string | undefined = 'sealed' as string | undefined;
-  requireIntact(value, 'damaged-prior-dependency-receipt');
-  // The assertion narrows: this line type-checks only if `value` is a string here.
-  expect(value.length).toBe(6);
+test('requireIntact and requireStable pass a held condition', () => {
+  expect(thrown(() => requireIntact('sealed', 'damaged-prior-dependency-receipt'))).toBeUndefined();
+  expect(thrown(() => requireStable(1, 'overlay-lock-unavailable'))).toBeUndefined();
 });
 
 test('requireIntact raises IncompatibleOrDamaged with the reason it was given', () => {
@@ -49,13 +48,80 @@ test('each reason names the ruling 136 §5 condition of its own class', () => {
   expect(retry.condition).toBe('unreadable-input');
 });
 
-test('a reason of one class is not a reason of the other', () => {
-  // Each line fails to compile if the two closed lists overlap or accept any string.
-  // @ts-expect-error a RetryOrRefuse reason is not an IncompatibleOrDamaged reason
-  const crossed: IntactReason = 'checkout-changed-during-sync';
-  // @ts-expect-error an IncompatibleOrDamaged reason is not a RetryOrRefuse reason
-  const crossedBack: StableReason = 'damaged-prior-dependency-receipt';
-  // @ts-expect-error an unlisted reason is refused
-  const unlisted: IntactReason = 'unselected-incident-edge';
-  expect([crossed, crossedBack, unlisted]).toHaveLength(3);
+// The closed reason lists and the narrowing are types. Vitest strips types
+// without checking them, and tsconfig.json checks src/ only, so these tests
+// compile snippets that import the module with the repository's TypeScript
+// and read the compiler's diagnostics.
+
+const MODULE = path.resolve(__dirname, '../src/shared/replay-refusals.ts');
+const SNIPPET = path.join(path.dirname(MODULE), '__replay_refusals_snippet__.ts');
+const OPTIONS: ts.CompilerOptions = {
+  strict: true, noEmit: true, skipLibCheck: true, types: [],
+  target: ts.ScriptTarget.ES2022, lib: ['lib.es2022.d.ts'],
+  module: ts.ModuleKind.CommonJS, moduleResolution: ts.ModuleResolutionKind.Node10,
+};
+
+/** Compile `lines` as one file beside the module; return each diagnostic of that file as `line: TScode`. */
+function diagnostics(lines: readonly string[]): string[] {
+  const source = [
+    "import { IncompatibleOrDamaged, RetryOrRefuse, requireIntact, requireStable } from './replay-refusals';",
+    "import type { IntactReason, StableReason } from './replay-refusals';",
+    ...lines,
+    'export { IncompatibleOrDamaged, RetryOrRefuse, requireIntact, requireStable };',
+    'export type Reasons = [IntactReason, StableReason];',
+  ].join('\n');
+  const host = ts.createCompilerHost(OPTIONS, true);
+  const getSourceFile = host.getSourceFile.bind(host);
+  const fileExists = host.fileExists.bind(host);
+  const readFile = host.readFile.bind(host);
+  host.getSourceFile = (name, version, ...rest) =>
+    path.resolve(name) === SNIPPET ? ts.createSourceFile(name, source, version, true) : getSourceFile(name, version, ...rest);
+  host.fileExists = name => path.resolve(name) === SNIPPET || fileExists(name);
+  host.readFile = name => path.resolve(name) === SNIPPET ? source : readFile(name);
+  const program = ts.createProgram([SNIPPET], OPTIONS, host);
+  const file = program.getSourceFile(SNIPPET);
+  expect(file, 'the snippet compiled').toBeDefined();
+  expect(program.getSourceFile(MODULE), 'the snippet imported src/shared/replay-refusals.ts').toBeDefined();
+  return [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)].map(diagnostic =>
+    `${file!.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line + 1 - 2}: TS${diagnostic.code}`);
+}
+
+// Line numbers below count the snippet's own lines from 1.
+test('IncompatibleOrDamaged takes only reasons from its own list', () => {
+  expect(diagnostics([
+    "requireIntact(true, 'damaged-prior-dependency-guard');",
+    "new IncompatibleOrDamaged('unrecorded-predecessor-source-paths');",
+    "export const listed: IntactReason = 'unproved-predecessor-source-order';",
+    "requireIntact(true, 'unselected-incident-edge');",
+    "requireIntact(true, 'checkout-changed-during-sync');",
+    "new IncompatibleOrDamaged('unselected-incident-edge');",
+    "export const unlisted: IntactReason = 'unselected-incident-edge';",
+    "export const crossed: IntactReason = 'overlay-lock-unavailable';",
+  ])).toEqual(['4: TS2345', '5: TS2345', '6: TS2345', '7: TS2322', '8: TS2322']);
+});
+
+test('RetryOrRefuse takes only reasons from its own list', () => {
+  expect(diagnostics([
+    "requireStable(true, 'checkout-changed-during-sync');",
+    "new RetryOrRefuse('overlay-lock-unavailable');",
+    "export const listed: StableReason = 'unreadable-required-input';",
+    "requireStable(true, 'unselected-incident-edge');",
+    "requireStable(true, 'damaged-prior-dependency-receipt');",
+    "new RetryOrRefuse('unselected-incident-edge');",
+    "export const unlisted: StableReason = 'unselected-incident-edge';",
+    "export const crossed: StableReason = 'damaged-prior-dependency-guard';",
+  ])).toEqual(['4: TS2345', '5: TS2345', '6: TS2345', '7: TS2322', '8: TS2322']);
+});
+
+test('requireIntact and requireStable narrow the value they check', () => {
+  expect(diagnostics([
+    'declare const intact: string | undefined;',
+    'declare const stable: string | undefined;',
+    'declare const unchecked: string | undefined;',
+    "requireIntact(intact, 'damaged-prior-dependency-receipt');",
+    "requireStable(stable, 'unreadable-required-input');",
+    'export const narrowed: number[] = [intact.length, stable.length];',
+    // The control: a value that no helper checked is still possibly undefined.
+    'export const control: number = unchecked.length;',
+  ])).toEqual(['7: TS18048']);
 });
