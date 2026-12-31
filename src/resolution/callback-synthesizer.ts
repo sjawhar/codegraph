@@ -2178,7 +2178,7 @@ export async function reactJsxChildEdges(
     const hasTags = content?.includes('</') || content?.includes('/>');
     const wraps = !!content && WRAPPER_CALL_RE.test(content);
     if (!content || (!hasTags && !wraps)) {
-      if (scope?.files && content === null) throw new Error(`Cannot read indexed JSX source ${file}`);
+      if (scope?.files && content === null && !scope.oversize?.has(file)) throw new Error(`Cannot read indexed JSX source ${file}`);
       if (scope && (scope.files || content === null)) {
         const boundary = JSX_SYNTHESIS_BOUNDARY;
         const pass = JSX_SYNTHESIS_PASS;

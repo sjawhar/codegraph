@@ -1,4 +1,5 @@
 import type { QueryBuilder } from '../db/queries';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import type { reactJsxChildEdges } from '../resolution/callback-synthesizer';
 import type { MaybeYield } from '../resolution/cooperative-yield';
 import { compareSynthesisPaths } from '../resolution/event-emitter-synthesizer';
@@ -28,6 +29,12 @@ export interface JsxSynthesisScope {
   files?: Iterable<string>;
   /** Capture source candidates even when the registry language gate is closed. */
   active?: boolean;
+  /**
+   * Scoped files the index stores over the source size limit. Their source
+   * reads as null here as in a full capture, which records them as files with
+   * no content; for any other scoped file a null read is damaged input.
+   */
+  oversize?: ReadonlySet<string>;
   capture(partition: JsxSynthesisPartition): void;
 }
 
@@ -132,6 +139,7 @@ export async function planScopedJsxSynthesis(
 
   const paths = [...selected].sort(compareSynthesisPaths);
   const existing: string[] = [];
+  const oversize = new Set<string>();
   const touched = new Map<string, RegistryUpdate>();
   function touch(source: string, target: string): RegistryUpdate {
     const key = JSON.stringify([source, target]);
@@ -162,12 +170,15 @@ export async function planScopedJsxSynthesis(
       }
       touch(pair[0], pair[1]);
     }
-    if (input.queries.getFileByPath(file)) existing.push(file);
+    const row = input.queries.getFileByPath(file);
+    if (row) existing.push(file);
+    if (row && row.size > MAX_SOURCE_FILE_SIZE_BYTES) oversize.add(file);
     else if (previousPartitions.has(file)) replace(file, [], []);
   }
 
-  if (existing.length) await evaluate(input.context, onYield, { files: existing, active: input.jsxActive, capture(partition) {
-    if (partition.reads.some(read => read.lookupKind === 'source' && read.lookupKey === partition.partition && read.empty)) {
+  if (existing.length) await evaluate(input.context, onYield, { files: existing, oversize, active: input.jsxActive, capture(partition) {
+    if (!oversize.has(partition.partition) &&
+      partition.reads.some(read => read.lookupKind === 'source' && read.lookupKey === partition.partition && read.empty)) {
       throw new Error(`Cannot read indexed JSX source ${partition.partition}`);
     }
     if (!result.globalPasses.length && partition.reads.some(read =>
