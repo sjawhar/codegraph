@@ -206,6 +206,8 @@ function deriveChangedReaders(
     if (/(?:^|\/)package\.json$/.test(file)) {
       add('workspace-set', '');
       add('declared-package', '');
+      // projectPackageNames reads the package.json at or above each indexed directory.
+      add('project-package-inventory', '');
     }
     if (/\.jsonc?$/i.test(file)) add('alias-config', '');
     if (/(?:^|\/)go\.mod$/.test(file)) add('go-module-layout', '');
@@ -219,6 +221,8 @@ function deriveChangedReaders(
       membershipChanges.set(file, current.exists);
       add('graph-file', file);
       add('source-order', '');
+      // An indexed directory can come or go, and with it the package.json files projectPackageNames reads.
+      add('project-package-inventory', '');
     }
     if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
     if (!inputs.has(file)) {
