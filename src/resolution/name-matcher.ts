@@ -31,7 +31,7 @@ import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWor
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
 import { readInputMemo, unownedInputReads } from './input-reader';
-import { contentClass, hasContentClassExtension, inContentClass } from './content-classes';
+import { contentClassMembers } from './content-classes';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 import { AMBIGUOUS_NAME_CEILING } from './semantic-settings';
 import { createHash } from 'node:crypto';
@@ -1460,19 +1460,6 @@ function readDependencyMemo<T>(context: ResolutionContext, memo: Map<string, T>,
   const answer = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, read) : read();
   memo.set(key, answer);
   return answer;
-}
-
-/**
- * The members of a content class (content-classes.ts, ruling 199): through
- * the context, which posts ('content-class', id), so a file that starts to
- * match selects the reader and an edit to any other file of the language
- * does not. A context without the capability (external or test) scans.
- */
-function contentClassMembers(context: ResolutionContext, id: string): readonly string[] {
-  if (context.filesInContentClass) return context.filesInContentClass(id);
-  const named = contentClass(id);
-  return context.getAllFiles().filter(file => hasContentClassExtension(named, file) &&
-    (!named.matches || inContentClass(named, context.readFile(file))));
 }
 
 const PYTHON_NAME_SCANS = new WeakMap<ResolutionContext, Map<string, unknown>>();
