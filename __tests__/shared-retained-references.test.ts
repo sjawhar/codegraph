@@ -123,7 +123,10 @@ it('keeps both kinds of reference write when the outer SQLite transaction catche
     captureExtractionContext(extracted.getDb(), () => 'unused');
     extracted.close();
     const sql = stage.getDb();
-    attachImmutableBase(sql, basePath);
+    // Attach a copy: an open of the legacy index path itself must take its locks (ruling 201).
+    const baseCopy = path.join(area, 'base-copy.db');
+    fs.copyFileSync(basePath, baseCopy);
+    attachImmutableBase(sql, baseCopy);
     sql.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const work = createReplayWork(true);
     const state = new ReplayGroupAdmission(work);
