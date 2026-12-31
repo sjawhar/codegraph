@@ -451,9 +451,11 @@ test.runIf(process.platform === 'linux').each([
   if (compatibleSchedule) {
     expect(work.dependencyExecution).toMatchObject({ route: 'keyed', donorBytes: 0 });
   } else {
-    expect(work.dependencyExecution?.route).not.toBe('keyed');
-    expect(work.affectedReferences).toEqual({ postingsVisited: 1, producers: 0, fallback: 'missing-base-proof' });
-    expect(work.groupRejections.contactChanged).toBe(1);
+    // A base whose schedule receipt cannot be proven has an older or damaged format:
+    // IncompatibleOrDamaged (ruling 136 §5; repair plan 1.3 R2 row `:121-122`, b1), so the sync
+    // rebuilds with the exact-capable driver and the old builder's seek never runs.
+    expect(work.dependencyExecution).toMatchObject({ route: 'fallback', reason: 'missing-base-dependency-schedule' });
+    expect(work.affectedReferences).toBeUndefined();
   }
 
   await expectFreshRows(checkout, inspectOverlay(checkout, generation, 2, db => {
