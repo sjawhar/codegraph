@@ -152,7 +152,7 @@ export interface IndexOptions {
  * Provides the primary interface for interacting with the code knowledge graph.
  */
 /** project_metadata key for the Python package-root digest (see sync). */
-const PYTHON_ROOTS_METADATA_KEY = 'python_root_fingerprint';
+export const PYTHON_ROOTS_METADATA_KEY = 'python_root_fingerprint';
 /** project_metadata key for the PHP web roots the index placed `$_SERVER['DOCUMENT_ROOT']` includes under (#3298, see sync). */
 const PHP_WEB_ROOTS_METADATA_KEY = 'php_web_roots';
 /** Metadata key: the digest of the workspace packages and path dependencies the index was resolved by. */
@@ -1056,17 +1056,20 @@ export class CodeGraph {
     resolver: ReferenceResolver,
     discovered: number,
     pythonCandidates?: readonly string[],
+    /** The Python root digest when the caller proved it unchanged; else computed from the candidates. */
+    pythonRootFingerprint?: string,
   ): void {
     const graph = new CodeGraph(db, queries, checkoutRoot, undefined, undefined, resolver);
-    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates);
+    graph.stampFullExtraction(extraction, queries.hasIndexedFiles(), pythonCandidates, pythonRootFingerprint);
     graph.orchestrator.finishGitIndexState(graph.orchestrator.beginGitIndexState(true), true);
     queries.setMetadata('index_state', 'complete');
     queries.setMetadata('index_files_discovered', String(discovered));
     queries.setMetadata('index_files_accounted', String(discovered));
   }
 
-  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[]): void {
-    this.stampPythonRootFingerprint(this.resolver.getPythonRootFingerprint(pythonCandidates));
+  private stampFullExtraction(extraction: ExtractionOrchestrator, hasFiles: boolean, pythonCandidates?: readonly string[],
+    pythonRootFingerprint?: string): void {
+    this.stampPythonRootFingerprint(pythonRootFingerprint ?? this.resolver.getPythonRootFingerprint(pythonCandidates));
     this.stampPhpWebRoots();
     this.stampWorkspaceFingerprint();
     this.stampWorkspaceManifests(extraction.takeManifestEvidence());
