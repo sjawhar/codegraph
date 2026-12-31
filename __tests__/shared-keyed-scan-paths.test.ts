@@ -22,9 +22,11 @@
  *   module re-resolves its importer through probes. Each way a change moves
  *   the root set touches ('python-root-set',''), builds the whole index and
  *   stamps the new value, or takes a full-rebuild route pinned by its reason;
- *   either way at parity with the fresh stamp. A stale row and a base without the row build the
- *   whole index. Controls: a dropped root-set key, a blind probe and a stale
- *   row used without its check each differ from a fresh index.
+ *   either way at parity with the fresh stamp. A full rebuild's overlay keeps
+ *   the row its stamp digests, so the next edit is staged from it. A stale
+ *   row and a base without the row build the whole index. Controls: a dropped
+ *   root-set key, a blind probe and a stale row used without its check each
+ *   differ from a fresh index.
  */
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { SqliteDatabase } from '../src/db/sqlite-adapter';
@@ -259,6 +261,11 @@ function expectFullRebuild(step: StepRun, reason: string, label: string): void {
   expect(step.synced.edges, `${label}: published edges against a fresh index`).toEqual(step.target.edges);
   expect(step.synced.refs, `${label}: published references against a fresh index`).toEqual(step.target.refs);
   expect(step.published[PYTHON_ROOTS_KEY], `${label}: published root fingerprint`).toBe(step.fresh[PYTHON_ROOTS_KEY]);
+  // The overlay keeps the set its stamp digests, so the next keyed sync can stage it (ruling 202).
+  if (step.published[PYTHON_ROOTS_KEY]) {
+    expect(rowDigest(step.published[ROOTS_ROW]), `${label}: the published row holds the published roots`)
+      .toBe(step.published[PYTHON_ROOTS_KEY]);
+  }
 }
 
 const provider = 'def existing_action():\n    return 1\n';
@@ -529,5 +536,40 @@ describe.runIf(process.platform === 'linux')('the Python roots row of a base', (
   test('a second sync stages the roots from the overlay the first one published', async () => {
     const run = await runSteps({ ...moduleUnderLib, steps: [moduleUnderLib.steps[0]!, { 'lib/mod.py': `${helper}\n# edited\n` }] }, metadata);
     for (const [index, step] of run.steps.entries()) expectRootsHeld(step, `step ${index + 1}`);
+  }, 240_000);
+});
+
+// shared-dependency-execution.test.ts 'stamps competing Python import roots
+// in SQLite path order': a tracked service and an untracked one each claim
+// common/ through a pyproject.toml. The checkout's first overlay indexes the
+// untracked service in a full rebuild (a config is not a source file), and
+// its stamp, which counts the second claim, is not the base's, so no base
+// row digests to it. That overlay keeps its own row, and an edit that leaves
+// the roots is staged from it. (With only an untracked pytest.ini and no
+// tracked config, c2-scans-oroot-red1 recorded no keyed route for the edit.)
+const claimsCommon = '[tool.pytest.ini_options]\npythonpath = ["../../common"]\n';
+const untrackedService: StepsCase = {
+  before: {
+    'common/shared.py': helper,
+    'services/tracked/module.py': callsHelper('shared'),
+    'services/tracked/pyproject.toml': claimsCommon,
+  },
+  untracked: { 'services/untracked/module.py': callsHelper('shared'), 'services/untracked/pyproject.toml': claimsCommon },
+  steps: [{ 'services/tracked/module.py': `${callsHelper('shared')}\n# edited\n` }],
+};
+
+describe.runIf(process.platform === 'linux')("the Python roots row of a full rebuild's overlay", () => {
+  test('an edit after an untracked service is staged from the first overlay, with no whole index', async () => {
+    let baseStamp: unknown;
+    const run = await runSteps(untrackedService, {
+      ...metadata,
+      editBase: db => {
+        baseStamp = (db.prepare('SELECT value FROM project_metadata WHERE key = ?').get(PYTHON_ROOTS_KEY) as { value: string } | undefined)?.value;
+      },
+    });
+    const [step] = run.steps;
+    expect(baseStamp, 'the base has Python roots').toMatch(/^[0-9a-f]{40}$/);
+    expect(baseStamp, 'the untracked service moves the root set from the base').not.toBe(step!.fresh[PYTHON_ROOTS_KEY]);
+    expectRootsHeld(step!, 'edit after an untracked service');
   }, 240_000);
 });
