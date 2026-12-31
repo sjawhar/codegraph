@@ -401,3 +401,18 @@ test.runIf(process.platform === 'linux')('R8: damaged extraction rows of a prior
   expect(damaged, `the published overlay reused damaged prior extraction rows: ${JSON.stringify(next)}`).toEqual([]);
   await expectFreshParity(checkout, generation, directory, 'after the damaged predecessor');
 }, 120_000);
+
+// R2 row `:102` (repair plan 1.3): a first init with local edits starts from the base that already exists.
+test.runIf(process.platform === 'linux')('R2 102: a first init on a dirty checkout is keyed', async () => {
+  const { checkout, generation, directory, init } = await fixture(4, listener, 'clean',
+    root => write(root, providerPath, addAction(2)));
+  const record = { ...stepRecord(checkout, generation, init), discovered: init.runs.map(run => run.discoveredChanges) };
+  write(checkout.root, 'extra.py', unrelatedEdits[0]!);
+  const next = stepRecord(checkout, generation, ready(await observeSync(checkout)));
+  console.log(`R9_B2_DIRTY_INIT ${JSON.stringify({ init: record, next })}`);
+  expect(record.runs, JSON.stringify(record)).toBe(1);
+  expect(record.route, `the first init on a dirty checkout is not keyed: ${JSON.stringify(record)}`).toMatchObject({ route: 'keyed' });
+  expect(record.goAttempts, `the first init re-resolved background Go references: ${JSON.stringify(record)}`).toBe(0);
+  expect(next.route, JSON.stringify(next)).toMatchObject({ route: 'keyed' });
+  await expectFreshParity(checkout, generation, directory, 'after the first init and an edit');
+}, 120_000);
