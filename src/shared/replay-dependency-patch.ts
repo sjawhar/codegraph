@@ -86,13 +86,8 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
     initializeMasks(db);
     seedReplayExtraction(db, 'main');
     try {
-      // A base without references has no population to match; that is an edit
-      // shape the keyed route does not take yet, not damage.
-      if (!db.prepare('SELECT 1 FROM base.resolution_dependency_files LIMIT 1').get()) {
-        noteEditShapeExit('empty-base-reference-population');
-        return false;
-      }
-      // The base's raw reference files disagree with its own source order.
+      // The base's raw reference files disagree with its own source order. A base with no
+      // references proves its empty population there (repair plan 2.5 row 1).
       requireIntact(matchingBaseReferencePopulation(db, paths) !== undefined, 'damaged-base-reference-population');
       const capture = new ResolutionDependencyCapture(db);
       new ReplayDependencyOutcomes(db, () => undefined, () => false);
