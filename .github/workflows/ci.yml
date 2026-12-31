@@ -96,14 +96,21 @@ jobs:
           stat -c '%n uid=%u mode=%a %F' / /tmp /home "$HOME"
           echo "TMPDIR=${TMPDIR-unset}"
           node -e 'console.log("os.tmpdir()=" + require("os").tmpdir())'
+          echo "RUNNER_TEMP=$RUNNER_TEMP"
+          stat -c '%n uid=%u mode=%a %F' /home/runner/work "$RUNNER_TEMP"
+          findmnt -T "$RUNNER_TEMP"
           true
-      - name: Slice 1 retirement tests (diagnostic)
-        run: >-
-          timeout 900 ./node_modules/.bin/vitest run --project engine --reporter=verbose
-          __tests__/shared-retirement-publication.test.ts
-          __tests__/shared-retirement-routes.test.ts
-          __tests__/shared-retirement-git-policy.test.ts
-          __tests__/reference-witness-compatibility.test.ts
+      - name: Slice 1 retirement tests with a private TMPDIR (diagnostic)
+        run: |
+          TMPDIR=$(mktemp -d "$RUNNER_TEMP/vitest.XXXXXX")
+          export TMPDIR
+          stat -c '%n uid=%u mode=%a %F' "$TMPDIR"
+          node -e 'console.log("os.tmpdir()=" + require("os").tmpdir())'
+          timeout 900 ./node_modules/.bin/vitest run --project engine --reporter=verbose \
+            __tests__/shared-retirement-publication.test.ts \
+            __tests__/shared-retirement-routes.test.ts \
+            __tests__/shared-retirement-git-policy.test.ts \
+            __tests__/reference-witness-compatibility.test.ts
 
   scorer:
     needs: select-tests
