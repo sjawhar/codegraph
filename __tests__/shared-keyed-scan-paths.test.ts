@@ -204,14 +204,15 @@ const providerEdit: StepsCase = {
   },
   steps: [{ 'changing_provider.py': `${provider}\ndef new_action():\n    return 2\n` }],
 };
-// `src/app/__init__.py` makes `src/app` a package: its script folder stops
-// being a root and `src` becomes one, so `import core` no longer resolves.
+// `pkg/app/__init__.py` makes `pkg/app` a package: its script folder stops
+// being a root and `pkg` becomes a local one, so `import core` no longer
+// resolves. (Not `src/`: a service's `src` folder is a project root already.)
 const newPackage: StepsCase = {
   before: {
-    'src/app/core.py': 'def helper():\n    return 1\n',
-    'src/app/main.py': 'import core\n\ndef run():\n    return core.helper()\n',
+    'pkg/app/core.py': 'def helper():\n    return 1\n',
+    'pkg/app/main.py': 'import core\n\ndef run():\n    return core.helper()\n',
   },
-  steps: [{ 'src/app/__init__.py': '# package\n' }],
+  steps: [{ 'pkg/app/__init__.py': '# package\n' }],
 };
 const runs = new Map<StepsCase, Promise<StepsRun>>();
 const runOnce = (spec: StepsCase) => {
