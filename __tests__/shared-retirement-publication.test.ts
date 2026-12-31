@@ -14,7 +14,7 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
 import { verifyOverlayContent } from '../src/shared/content-check';
 import { initShared, syncShared } from '../src/shared/init';
-import { RETIREMENT_GIT_IGNORE_SCOPE_KEY } from '../src/shared/retirement-content';
+import { readRetirementSnapshot, RETIREMENT_GIT_IGNORE_SCOPE_KEY } from '../src/shared/retirement-content';
 import { overlayPath } from '../src/shared/store';
 
 // Only the source test's ranking loader differs from the packaged CLI.
@@ -1266,6 +1266,26 @@ native.readWithSourceWitness = (fd, read) => {
       await initShared(checkout, { force: true });
     }
   }, 120_000);
+
+  it('reads retirement evidence on an exact-base handle and none when the same handle counts a delta', async () => {
+    await initShared(checkout);
+    const opened = status();
+    try {
+      // The graph's own leased connection, as getRetirementSnapshot reads it.
+      const connection = (opened.graph as unknown as {
+        db: { getDb(): ReturnType<typeof createDatabase>['db']; sharedDifferenceCount: number | null };
+      }).db;
+      expect(connection.sharedDifferenceCount).toBe(0);
+      const published = withDatabase(base, db => db.prepare('SELECT COUNT(*) AS count FROM retirement_content').get().count);
+      expect(published).toBeGreaterThan(0);
+      const exact = readRetirementSnapshot(connection.getDb(), 0);
+      expect(exact).toMatchObject({ publicationRevision: opened.status.publicationRevision });
+      expect(exact?.records).toHaveLength(published);
+      // Only the difference count changes: the same rows on the same handle give no evidence for a delta.
+      expect(readRetirementSnapshot(connection.getDb(), 1)).toBeNull();
+      expect(readRetirementSnapshot(connection.getDb(), 0)).toEqual(exact);
+    } finally { opened.graph?.close(); }
+  });
 
   it.for([
     ['target.h', 'cpp', 'c'],
