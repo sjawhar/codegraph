@@ -4312,6 +4312,12 @@ export class QueryBuilder {
       params.push(...kinds);
     }
 
+    // A total logical order: the key of idx_edges_identity. A shared checkout's
+    // `edges` view is `overlay UNION ALL base`, so without it overlay rows come
+    // first and `context`/`explore` print a different edge order than a fresh
+    // index (ruling 136 item 6: CLI output byte-equal, storage ids not).
+    sql += ` ORDER BY source, target, kind, IFNULL(line, -1), IFNULL(col, -1)`;
+
     const rows = this.db.prepare(sql).all(...params) as EdgeRow[];
     return rows.map(rowToEdge);
   }
