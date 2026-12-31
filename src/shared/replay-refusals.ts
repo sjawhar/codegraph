@@ -96,6 +96,12 @@ const INTACT_REASONS = {
   'damaged-predecessor-reference-outcome': 'verified-corruption',
   /** A prior overlay extraction receipt's reference range holds another file's reference; every writer keeps a file's references in its own range. */
   'damaged-overlay-extraction-receipt': 'verified-corruption',
+  /** The base's version 1 dependency schedule sits beside deferred producers; its writer stores version 2 exactly when they exist. */
+  'damaged-base-deferred-schedule': 'verified-corruption',
+  /** The prior overlay's coverage table has no edge_order column: a row written before the edge order was recorded. */
+  'unrecorded-predecessor-edge-order': 'receipt-format',
+  /** The prior overlay's coverage row records a synthesis edge span other than its base's sealed span. */
+  'damaged-predecessor-synthesis-span': 'verified-corruption',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {

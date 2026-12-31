@@ -26,8 +26,10 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
   const schedule = readBaseDependencySchedule(db);
   if (schedule?.version === 1 && db.prepare(`SELECT 1 FROM base.sqlite_schema
     WHERE type = 'table' AND name = ?`).get(DEFERRED_PRODUCERS)) {
-    requirePatch(!db.prepare(`SELECT 1 FROM base.${DEFERRED_PRODUCERS} LIMIT 1`).get(),
-      'unproved-base-deferred-schedule');
+    // The writer stores version 2 exactly when deferred producers exist, and a trigger on
+    // them deletes the schedule row on any later write: version 1 beside them is damage.
+    requireIntact(!db.prepare(`SELECT 1 FROM base.${DEFERRED_PRODUCERS} LIMIT 1`).get(),
+      'damaged-base-deferred-schedule');
   }
   return schedule;
 }
@@ -92,12 +94,16 @@ export function readProvenPriorCoverage(db: SqliteDatabase, prior: PriorSchema) 
     'unproved-post-extract-reference-delta');
   const columns = new Set(db.prepare(`PRAGMA ${prior}.table_info(${DEPENDENCY_COVERAGE})`).all().map(row => row.name));
   requirePatch(columns.has('edge_closure'), 'unproved-predecessor-derived-output');
-  requirePatch(columns.has('edge_order'), 'unproved-predecessor-edge-order');
+  // Every coverage writer of this engine creates the column (sealInitialOverlayDependencySchedule).
+  requireIntact(columns.has('edge_order'), 'unrecorded-predecessor-edge-order');
   const graph = db.prepare(`SELECT * FROM ${prior}.${DEPENDENCY_COVERAGE} WHERE version = 1`).get();
   const synthesis = readBaseSynthesisEdgeSpan(db);
-  requirePatch(graph?.edge_closure === 1 &&
-    (graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
-    (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'unproved-predecessor-derived-output');
+  // The writer stores edge_closure 0 when it cannot close the derived edges: an edit shape.
+  requirePatch(graph?.edge_closure === 1, 'unproved-predecessor-derived-output');
+  // The row records the span of the base it was sealed over, and a base does not change after
+  // its seal: a different span is damage.
+  requireIntact((graph.synthesis_after ?? null) === (synthesis?.after ?? null) &&
+    (graph.synthesis_through ?? null) === (synthesis?.through ?? null), 'damaged-predecessor-synthesis-span');
   const shifted = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = ?`).get(OVERLAY_BASE_EDGE_ORDER);
   requirePatch(graph.edge_order === (shifted ? 2 : 1), 'unproved-predecessor-edge-order');
   return graph;

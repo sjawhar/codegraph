@@ -96,42 +96,6 @@
     "closedBy": "b3"
   },
   {
-    "reason": "unproved-predecessor-edge-order",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "falls back with fresh phase order when the predecessor edge order is unproved",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "keeps unchanged synthesis edges at the canonical barrier and order ('missing after publication')",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "keeps unchanged synthesis edges at the canonical barrier and order ('missing span without a source edit')",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "keeps unchanged synthesis edges at the canonical barrier and order ('substituted receipt')",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "keeps unchanged synthesis edges at the canonical barrier and order ('truncated')",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-dependency-execution.test.ts",
-    "testName": "keeps unchanged synthesis edges at the canonical barrier and order ('unreadable receipt')",
-    "closedBy": "b2"
-  },
-  {
     "reason": "changed-inherited-resolver-input",
     "testFile": "__tests__/shared-dependency-execution.test.ts",
     "testName": "rechecks inherited resolver inputs before reusing a clean base",
@@ -222,24 +186,6 @@
     "closedBy": "b2"
   },
   {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-predecessor-proof.test.ts",
-    "testName": "T4 no-edit row ('substituted')",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-predecessor-proof.test.ts",
-    "testName": "T4 no-edit row ('truncated')",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-predecessor-derived-output",
-    "testFile": "__tests__/shared-predecessor-proof.test.ts",
-    "testName": "T4 no-edit row ('unreadable')",
-    "closedBy": "b2"
-  },
-  {
     "reason": "missing-donor-proof",
     "testFile": "__tests__/shared-predecessor-proof.test.ts",
     "testName": "predecessor proof: Go patch route",
@@ -258,12 +204,6 @@
     "closedBy": "b2"
   },
   {
-    "reason": "unproved-predecessor-edge-order",
-    "testFile": "__tests__/shared-r9-review-controls.test.ts",
-    "testName": "B1 and B2: returns to keyed sync on later edits after an exact fallback with a prior overlay",
-    "closedBy": "b2"
-  },
-  {
     "reason": "unproved-prior-overlay",
     "testFile": "__tests__/shared-r9-review-controls.test.ts",
     "testName": "B1 and B2: returns to keyed sync on later edits after an exact fallback with a prior overlay",
@@ -297,12 +237,6 @@
     "reason": "unselected-incident-edge",
     "testFile": "__tests__/shared-r9-review-controls.test.ts",
     "testName": "B1: stays keyed when a later edit changes the body of a function another file calls (overlay caller)",
-    "closedBy": "b2"
-  },
-  {
-    "reason": "unproved-predecessor-edge-order",
-    "testFile": "__tests__/shared-r9-review-controls.test.ts",
-    "testName": "B2: returns to keyed sync on the next edit after an exact fallback with a prior overlay",
     "closedBy": "b2"
   },
   {
