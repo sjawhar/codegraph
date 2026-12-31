@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import CodeGraph from '../index';
+import CodeGraph, { PYTHON_ROOTS_METADATA_KEY } from '../index';
 import { DatabaseConnection } from '../db';
 import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
@@ -503,8 +503,17 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       } : {}),
       ...(work.overlayAffectedReferences ? { overlayReferencePostingsVisited: work.overlayAffectedReferences.postingsVisited,
         overlayReferenceProducers: work.overlayAffectedReferences.producers } : {}) });
+    // M2: computing the root digest reads every Python file. A selection that
+    // touched no ('python-root-set','') proves the roots unchanged (the
+    // readers of the roots post that key), so the predecessor's digest
+    // stands. An empty one means the predecessor had no Python, so every
+    // Python file now is in this change, and computing it is bounded by it.
+    const pythonFiles = scan.paths.filter(file => file.endsWith('.py'));
+    const rootsHeld = work.dependencySelection?.changedLookups.every(([kind]) => kind !== 'python-root-set') === true;
+    const priorRoots = rootsHeld && pythonFiles.length ? db.prepare(`SELECT value FROM ${fromBase ? 'base' : 'prior_overlay'}.project_metadata
+      WHERE key = ?`).get(PYTHON_ROOTS_METADATA_KEY)?.value : undefined;
     CodeGraph.stampReplayMetadata(connection, queries, checkoutRoot, orchestrator, resolver, scan.paths.length,
-      scan.paths.filter(file => file.endsWith('.py')), scan.paths);
+      pythonFiles, scan.paths, typeof priorRoots === 'string' && priorRoots !== '' ? priorRoots : undefined);
     const owners = new Map(bundle?.edgeOwners);
     const settledEdges = new Set(bundle?.settledEdges);
     const derivedFlowEdges = flowWrites && new Set<number>();
