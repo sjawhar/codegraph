@@ -85,6 +85,11 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
     attachImmutableBase(db, base);
     initializeMasks(db);
     seedReplayExtraction(db, 'main');
+    // The stage restamps the framework record only when it extracts a file, so a
+    // first overlay carries the base's, as an in-place predecessor carries its own.
+    const carry = db.prepare(`INSERT INTO main.project_metadata (key, value, updated_at)
+      SELECT key, value, updated_at FROM base.project_metadata WHERE key = ?`);
+    for (const key of CodeGraph.indexedFrameworkKeys) carry.run(key);
     try {
       // The base's raw reference files disagree with its own source order. A base with no
       // references proves its empty population there (repair plan 2.5 row 1).

@@ -1048,6 +1048,14 @@ export class CodeGraph {
     });
   }
 
+  /**
+   * The keys {@link stampIndexedFrameworks} writes together: the frameworks the
+   * last full extraction read every file with. A replay that extracts no file
+   * detects nothing and leaves them as its predecessor recorded them.
+   */
+  static readonly indexedFrameworkKeys: readonly string[] =
+    [FRAMEWORKS_AT_INDEX_KEY, FRAMEWORKS_SINCE_INDEX_KEY, RESOLVER_FRAMEWORKS_AT_INDEX_KEY];
+
   static stampReplayMetadata(
     db: DatabaseConnection,
     queries: QueryBuilder,
