@@ -2,7 +2,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { InputWitness } from '../resolution/input-reader';
 import { BaseInvariantError } from './base-invariants';
 import {
-  parentBaseSelectionSource, selectChangedReaders, type ParentBaseInput, type PostingLookup, type ProducerId,
+  parentBaseSelectionSource, selectChangedReaders, type ChangeSet, type PostingLookup, type ProducerId,
 } from './dependency-selection';
 import { classifyInheritedInputChanges } from './replay-dependency-selection';
 import { DEPENDENCY_POSTINGS, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
@@ -127,28 +127,50 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   const producerFile = (producer: ProducerId) => raw.get(producer) ?? appended?.get(producer);
 
   const inherited = classifyInheritedInputChanges(change.root, change.inheritedInputs);
-  const operationPath = new Map(change.inheritedInputs.map(({ op }) => [inputOperationKey(op), op.path]));
+  const operationPath = new Map(change.inheritedInputs.map(({ op }) => [inputOperationKey(op), relativeInput(change.root, op.path)]));
   // A changed operation that no single reader owns cannot be narrowed (the
   // keyed sync refuses the same operations: unowned-input-operation-reader).
   const posted = db.prepare(`SELECT producer FROM base.${DEPENDENCY_POSTINGS} WHERE kind = ? AND key = ?`);
   const owned: string[] = [];
+  const ownedByPath = new Map<string, string[]>();
   const forcing = new Set<string>();
   for (const operation of inherited.changedOperations) {
     const producers = posted.all(INPUT_OPERATION_POSTING_KIND, operation).map(row => Number(row.producer));
+    const file = operationPath.get(operation)!;
     if (producers.length === 0 || producers.some(producer => !Number.isSafeInteger(producer) || producer <= 0)) {
-      forcing.add(relativeInput(change.root, operationPath.get(operation)!));
+      forcing.add(file);
     } else {
       owned.push(operation);
+      ownedByPath.set(file, [...ownedByPath.get(file) ?? [], operation]);
     }
   }
-  for (const operation of inherited.changedDetectionOperations) forcing.add(relativeInput(change.root, operationPath.get(operation)!));
+  for (const operation of inherited.changedDetectionOperations) forcing.add(operationPath.get(operation)!);
   for (const file of change.inputPaths) {
     if (RESOLUTION_INPUTS.some(input => !input.narrows && input.path.test(file))) forcing.add(file);
   }
+  const sources = new Set(change.changedPaths);
+  const tracked = new Set(change.inputPaths);
+  const inputs = new Set(change.inputPaths.filter(isResolutionInput));
 
-  const select = (input: ParentBaseInput): Set<string> => {
-    const source = parentBaseSelectionSource(db, input);
-    const result = selectChangedReaders(source.views, withAppendedReaders(source.postings), source.change);
+  // One selection source for the union and every per-input row (review of
+  // 9a6282cd, Medium 5): its views, postings and node delta are built once.
+  const source = parentBaseSelectionSource(db, {
+    changedPaths: change.changedPaths, inputPaths: change.inputPaths, changedInputOperations: owned,
+  });
+  // A framework's appended reference (resolution_post_extract_refs) is a reader
+  // with no raw extraction row, which the parent adapter's readers skip. Its
+  // postings select its file like any other reader's (review of 9a6282cd, High 1).
+  const postings: PostingLookup = !appended ? source.postings : {
+    ...source.postings,
+    *readers(address) {
+      yield* source.postings.readers(address);
+      for (const { producer } of posted.iterate(...address)) {
+        if (Number.isSafeInteger(producer) && Number(producer) > 0 && appended.get(producer)) yield Number(producer);
+      }
+    },
+  };
+  const select = (selected: ChangeSet): Set<string> => {
+    const result = selectChangedReaders(source.views, postings, selected);
     if (result.route === 'refused') {
       throw new BaseInvariantError('dependency_selection', `Base update cannot select changed readers: ${result.refusal.message}`,
         { cause: result.refusal });
@@ -161,53 +183,37 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
     }
     return files;
   };
-  // A framework's appended reference (resolution_post_extract_refs) is a reader
-  // with no raw extraction row, which the parent adapter's readers skip. Its
-  // postings select its file like any other reader's (review of 9a6282cd, High 1).
-  const withAppendedReaders = (postings: PostingLookup): PostingLookup => !appended ? postings : {
-    ...postings,
-    *readers(address) {
-      yield* postings.readers(address);
-      for (const { producer } of posted.iterate(...address)) {
-        if (Number.isSafeInteger(producer) && Number(producer) > 0 && appended.get(producer)) yield Number(producer);
-      }
-    },
+  // One input's own change: its bundle if it is a changed source, its path and
+  // its owned operations, with no other path's post-extract nodes or source
+  // order (review of 9a6282cd, Medium 4: those are the other changes' readers).
+  const inputChange = (file: string): ChangeSet => {
+    const changed = sources.has(file);
+    const readable = changed && source.postings.sealed && !source.postings.refusal;
+    return {
+      ...source.change,
+      changedPaths: changed ? [file] : [],
+      inputPaths: tracked.has(file) ? [file] : [],
+      changedInputOperations: ownedByPath.get(file) ?? [],
+      sourceOrderChanged: false,
+      postExtractChanges: [],
+      withdrawn: new Set(readable ? source.views.before.bundle(file).refs.map(ref => ref.id as ProducerId) : []),
+    };
   };
   const inScope = (files: Iterable<string>) => sorted([...files].filter(file => referenceFiles.has(file)));
 
-  const resolutionInputs = new Map<string, Set<string>>();
-  const inputFiles = (file: string) => {
-    let files = resolutionInputs.get(file);
-    if (!files) resolutionInputs.set(file, files = new Set());
-    return files;
-  };
-  let expected: string[];
-  if (forcing.size) {
-    expected = sorted(referenceFiles);
-    for (const file of forcing) for (const reader of expected) inputFiles(file).add(reader);
-  } else {
-    const readers = select({
-      changedPaths: change.changedPaths, inputPaths: change.inputPaths, changedInputOperations: owned,
-    });
-    expected = inScope([...change.changedPaths, ...change.postExtractChanged, ...readers]);
-    // Each changed resolution input with the files it alone puts in scope.
-    const changed = new Set(change.changedPaths);
-    for (const file of change.inputPaths) {
-      if (!isResolutionInput(file)) continue;
-      const operations = owned.filter(operation => operationPath.get(operation) !== undefined &&
-        relativeInput(change.root, operationPath.get(operation)!) === file);
-      for (const reader of inScope(select({
-        changedPaths: changed.has(file) ? [file] : [], inputPaths: [file], changedInputOperations: operations,
-      }))) {
-        if (reader !== file) inputFiles(file).add(reader);
-      }
-      inputFiles(file);
-    }
+  const everyReader = sorted(referenceFiles);
+  const expected = forcing.size ? everyReader
+    : inScope([...change.changedPaths, ...change.postExtractChanged, ...select(source.change)]);
+  // Each changed resolution input with the files it alone puts in scope; one
+  // the update cannot narrow puts every file that holds a reference there.
+  const resolutionInputs = new Map<string, string[]>();
+  for (const file of sorted([...inputs, ...forcing])) {
+    const readers = forcing.has(file) ? everyReader : inScope(select(inputChange(file)));
+    resolutionInputs.set(file, readers.filter(reader => reader !== file));
   }
   const scope: BaseResolutionScope = {
     filesChanged: sorted(change.filesChanged),
-    resolutionInputs: [...resolutionInputs].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([path, files]) => ({ path, files: sorted(files) })),
+    resolutionInputs: [...resolutionInputs].map(([path, files]) => ({ path, files })),
     expectedFiles: expected, resolvedFiles: [], inScopeFileCount,
   };
   if (forcing.size && expected.length > 0) {

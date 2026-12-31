@@ -145,6 +145,7 @@ const screen = 'export function Screen() { return null; }\n';
 const routeTable = "import { Screen } from './screen';\nexport const routes = [{ path: '/new', Component: Screen }];\n";
 const router = "import { createBrowserRouter } from 'react-router-dom';\nimport { routes } from './routes';\nexport const router = createBrowserRouter(routes);\n";
 const unrelated = 'function isolated() {}\nexport function reader() { isolated(); }\n';
+const unrelatedFiles = () => ({ 'unrelated.ts': unrelated });
 const reactRoutes = {
   'package.json': reactPackage, 'screen.tsx': screen, 'routes.tsx': routeTable, 'router.tsx': router, 'unrelated.ts': unrelated,
 };
@@ -251,5 +252,76 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
       wholeProjectReason: 'resolution-input-forces-project', forcingInputs: ['tsconfig.json'],
       expectedFiles: ['c.ts', 'unrelated.ts'], resolvedFiles: ['c.ts', 'unrelated.ts'],
     });
+  }, 180_000);
+
+  test('records every changed resolution input when one of them forces the project (Medium 4)', async () => {
+    const repository = scopedRepository({
+      ...aliasTree,
+      'go.mod': 'module example.com/a\n\ngo 1.21\n',
+      'main.go': 'package main\n\nimport "example.com/a/pkg"\n\nfunc main() { pkg.Run() }\n',
+      'pkg/p.go': 'package pkg\n\nfunc Run() { helper() }\n\nfunc helper() {}\n',
+    });
+    const parent = await repository.build();
+    repository.change({ 'go.mod': 'module example.com/b\n\ngo 1.21\n', 'tsconfig.json': aliasMap('lib2') });
+    const updated = await repository.update(parent);
+    await expectFreshGraph(repository, updated);
+    const everyReader = ['c.ts', 'main.go', 'pkg/p.go', 'unrelated.ts'];
+    expect(updated.resolved).toEqual(everyReader);
+    expect(updated.manifest.resolutionScope).toMatchObject({
+      wholeProjectReason: 'resolution-input-forces-project', forcingInputs: ['go.mod'],
+      resolutionInputs: [{ path: 'go.mod', files: everyReader }, { path: 'tsconfig.json', files: ['c.ts'] }],
+    });
+  }, 180_000);
+
+  test('credits an input only with the readers its own change selects (Medium 4)', async () => {
+    const repository = scopedRepository({
+      ...reactRoutes, 'pyproject.toml': '[project]\nname = "tool"\n', 'tool.py': 'def run():\n    return helper()\n\ndef helper():\n    return 1\n',
+    });
+    const parent = await repository.build();
+    // Hide R9's catch-all `scope` key, which every edit touches until ruling 191's D4 removes it; it
+    // would credit the route files to any input.
+    const select = selection.selectChangedReaders;
+    vi.spyOn(selection, 'selectChangedReaders').mockImplementation((views, postings, change) =>
+      select(views, { ...postings, readers: address => address[0] === 'scope' ? [] : postings.readers(address) }, change));
+    const inputRow = (updated: Generation) => updated.manifest.resolutionScope?.resolutionInputs.find(input => input.path === 'pyproject.toml');
+    repository.change({ 'pyproject.toml': '[project]\nname = "tool2"\n' });
+    const alone = inputRow(await repository.update(parent));
+    expect(alone).toEqual({ path: 'pyproject.toml', files: [] });
+    // The same input change beside a route edit (routes.tsx's framework output moves to /old) that
+    // changes post-extract nodes: those readers are the route edit's, not pyproject.toml's.
+    repository.change({ 'routes.tsx': routeTable.replace("'/new'", "'/old'") });
+    const combined = await repository.update(parent);
+    expect(combined.manifest.resolutionScope?.filesChanged).toEqual(['pyproject.toml', 'routes.tsx']);
+    expect(inputRow(combined)).toEqual(alone);
+    vi.mocked(selection.selectChangedReaders).mockRestore();
+    await expectFreshGraph(repository, combined);
+  }, 240_000);
+
+  test('selects once for any number of changed resolution inputs (Medium 5)', async () => {
+    const packages = ['a', 'b', 'c'];
+    const manifest = (name: string, version: string) => JSON.stringify({ name, version, main: 'index.ts' });
+    const repository = scopedRepository({
+      ...unrelatedFiles(),
+      ...Object.fromEntries(packages.flatMap(name => [
+        [`${name}/package.json`, manifest(name, '1.0.0')], [`${name}/index.ts`, `export function ${name}() { return 1; }\n`],
+      ])),
+    });
+    const parent = await repository.build();
+    repository.change(Object.fromEntries(packages.map(name => [`${name}/package.json`, manifest(name, '1.0.1')])));
+    // Count the shared selection's sources and their whole-graph post-extract node delta passes.
+    const source = selection.parentBaseSelectionSource;
+    let sources = 0;
+    let deltaPasses = 0;
+    vi.spyOn(selection, 'parentBaseSelectionSource').mockImplementation((db, input) => {
+      sources++;
+      const real = source(db, input);
+      const delta = real.change.postExtractChanges;
+      return { ...real, change: { ...real.change, postExtractChanges: { [Symbol.iterator]: () => { deltaPasses++; return delta[Symbol.iterator](); } } } };
+    });
+    const updated = await repository.update(parent);
+    vi.mocked(selection.parentBaseSelectionSource).mockRestore();
+    expect(updated.manifest.resolutionScope?.resolutionInputs.map(input => input.path)).toEqual(packages.map(name => `${name}/package.json`));
+    expect({ sources, deltaPasses }).toEqual({ sources: 1, deltaPasses: 1 });
+    await expectFreshGraph(repository, updated);
   }, 180_000);
 });
