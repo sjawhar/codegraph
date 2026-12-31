@@ -191,6 +191,20 @@ function changeOverlay(checkout: SharedCheckout, change: (db: SqliteDatabase) =>
   } finally { fs.chmodSync(filename, mode); }
 }
 
+/** Write a guarded table with its triggers dropped, then put them back from their own SQL: the seal row stays. */
+function withoutGuards(db: SqliteDatabase, table: string, write: () => void): void {
+  const guards = db.prepare(`SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?`)
+    .all(table) as { name: string; sql: string }[];
+  expect(guards.length, `${table} has guards`).toBeGreaterThan(0);
+  db.transaction(() => {
+    for (const { name } of guards) db.exec(`DROP TRIGGER main."${name.replaceAll('"', '""')}"`);
+    write();
+    for (const { sql } of guards) db.exec(sql);
+  })();
+  const after = db.prepare(`SELECT count(*) AS n FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?`).get(table);
+  expect(after.n, `${table} guards restored`).toBe(guards.length);
+}
+
 /** Drops the predecessor's edge-order column, so the next sync must rebuild once (`unrecorded-predecessor-edge-order`). */
 function damagePredecessorEdgeOrder(checkout: SharedCheckout): void {
   changeOverlay(checkout, db => db.exec('ALTER TABLE resolution_dependency_schedule_coverage DROP COLUMN edge_order'));
@@ -405,6 +419,7 @@ async function censusSync(checkout: SharedCheckout, directory: string) {
 }
 
 const [ORDER_FILES] = BUNDLE_REFERENCE_ORDER_TABLES;
+const COVERAGE = 'resolution_dependency_schedule_coverage';
 
 interface ReceiptRebuild {
   /** How the predecessor's receipt is damaged. */
@@ -435,12 +450,23 @@ const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
     damage: db => db.exec(`DROP TABLE ${ORDER_FILES}`),
     reason: 'incomplete-bundle-reference-order', condition: 'verified-corruption', refusedByKeyedReplay: false,
   },
+  // The predecessor proof's coverage row (readProvenPriorCoverage). Every coverage writer of this engine creates the
+  // edge_closure column (sealInitialOverlayDependencySchedule), so a table without it has an older receipt format.
+  'coverage without edge_closure': {
+    damage: db => db.exec(`ALTER TABLE ${COVERAGE} DROP COLUMN edge_closure`),
+    reason: 'unrecorded-predecessor-derived-output', condition: 'receipt-format', refusedByKeyedReplay: true,
+  },
+  // The row's edge order version is written from the overlay's own base edge order table at the seal, and no later
+  // publication changes either; the seal row stays, so only the proof's comparison sees the other version.
+  'coverage edge order version': {
+    damage: db => withoutGuards(db, COVERAGE, () => expect(db.prepare(`UPDATE ${COVERAGE}
+      SET edge_order = edge_order + 1 WHERE version = 1`).run().changes).toBe(1)),
+    reason: 'damaged-predecessor-edge-order', condition: 'verified-corruption', refusedByKeyedReplay: true,
+  },
 };
 
 test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.3 receipt rebuild: %s', async arm => {
   const { damage, reason, condition, refusedByKeyedReplay } = RECEIPT_REBUILDS[arm]!;
-  // The reason is a typed §5 reason of that condition in b1's reason table.
-  expect(new IncompatibleOrDamaged(reason).condition).toBe(condition);
   const { checkout, generation, directory } = await fixture(4, listener);
   changeOverlay(checkout, damage);
   write(checkout.root, providerPath, addAction(2));
@@ -468,6 +494,8 @@ test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.
   expect(next.lines, `${arm}: the next edit left the keyed route: ${evidence}`).toEqual([]);
   expect({ runs: unchanged.runs.length, attempts: unchanged.attempts.length },
     `${arm}: the unchanged sync after the rebuild replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
+  // The reason is a typed §5 reason of that condition in b1's reason table.
+  expect(new IncompatibleOrDamaged(reason).condition).toBe(condition);
 }, 300_000);
 
 // R8 (repair plan section 9): the fourth route of review section 3, the non-forced old builder reusing prior extraction.
