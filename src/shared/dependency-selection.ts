@@ -2,6 +2,7 @@ import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
 import { getFrameworkResolver } from '../resolution/frameworks';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
+import type { InputOperation } from '../resolution/input-reader';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isManualMockPath } from '../resolution/name-matcher';
 import { isObjectDataMember, OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
@@ -110,6 +111,13 @@ export interface PostingLookup {
   subtypes(node: string): Iterable<string>;
   /** Added: the sources of the `extends` and `implements` edges `producer` wired as a prerequisite in the predecessor. */
   wiredSubtypes(producer: ProducerId): Iterable<string>;
+  /**
+   * Added (T3's Medium 11): whether the predecessor posted a resolver input operation on `path`
+   * (`input-operation`: any operation, any producer, an unowned read included). The alias loader
+   * reads each configuration file, its `extends` chain included, through the resolver's input
+   * reader and probes it first, so only such a JSON file can change an alias map.
+   */
+  inputRead(path: string): boolean;
 }
 
 /**
@@ -261,7 +269,8 @@ function deriveChangedReaders(
       // projectPackageNames reads the package.json at or above each indexed directory.
       add('project-package-inventory', '');
     }
-    if (/\.jsonc?$/i.test(file)) add('alias-config', '');
+    // A JSON file no resolver read cannot change an alias map (T3's Medium 11).
+    if (/\.jsonc?$/i.test(file) && postings.inputRead(file)) add('alias-config', '');
     if (/(?:^|\/)go\.mod$/.test(file)) add('go-module-layout', '');
   }
   const inputs = new Set(change.inputPaths);
@@ -649,11 +658,26 @@ const UNREAD_VIEW: SelectionView = {
   namesInFile: () => { throw new Error('Selection view read after a refusal'); },
 };
 
+/** Every operation's `input-operation` posting key starts with `[op, path,` (witnesses.ts inputOperationKey). */
+const PATH_OPERATIONS = { readText: true, kind: true, list: true, derived: true } satisfies Record<InputOperation['op'], true>;
+
+/** PostingLookup.inputRead over the postings of `schemas`: one index range per operation and schema. */
+export function inputReadIn(db: SqliteDatabase, schemas: readonly string[]): (path: string) => boolean {
+  const reads = schemas.map(schema => db.prepare(`SELECT 1 FROM ${schema}.${DEPENDENCY_POSTINGS}
+    WHERE kind = '${INPUT_OPERATION_POSTING_KIND}' AND key >= ? AND key < ? LIMIT 1`));
+  return path => Object.keys(PATH_OPERATIONS).some(op => {
+    // From `["kind","a.json",` up to `["kind","a.json"-`: the keys of that operation on that path.
+    const start = `${JSON.stringify([op, path]).slice(0, -1)},`;
+    const end = `${start.slice(0, -1)}-`;
+    return reads.some(read => read.get(start, end) !== undefined);
+  });
+}
+
 /** The source of a predecessor whose receipts cannot be read. */
 export function refusedSelectionSource(refusal: IncompatibleOrDamaged, changedPaths: readonly string[] = []): SelectionSource {
   return {
     views: { before: UNREAD_VIEW, after: UNREAD_VIEW },
-    postings: { sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [] },
+    postings: { sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [], inputRead: () => false },
     change: { changedPaths, inputPaths: [], changedInputOperations: [], sourceOrderChanged: false,
       postExtractChanges: [], withdrawn: new Set(), nodeFields: [], frameworks: { before: [], after: [] } },
   };
@@ -816,6 +840,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
     },
     subtypes: hierarchy.subtypes,
     wiredSubtypes: hierarchy.basalWiring,
+    inputRead: inputReadIn(db, ['base']),
   };
   return {
     views: { before, after },

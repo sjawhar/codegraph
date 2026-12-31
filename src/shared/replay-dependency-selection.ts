@@ -2,8 +2,8 @@ import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
 import { overlayNodeMasks } from './attachment';
 import {
-  ANSWER_FACT_FIELDS, hierarchyFeed, recordedResolverFrameworks, refusedSelectionSource, selectChangedReaders,
-  sealedRawNodesSql, sqlSelectionView,
+  ANSWER_FACT_FIELDS, hierarchyFeed, inputReadIn, recordedResolverFrameworks, refusedSelectionSource,
+  selectChangedReaders, sealedRawNodesSql, sqlSelectionView,
   type ExtractionBundle, type LookupAddress, type NodeFacts, type PostingLookup, type ProducerId, type SelectionSource,
   type SqlSelectionSide,
 } from './dependency-selection';
@@ -240,6 +240,7 @@ function openSchemaSelection(db: SqliteDatabase, {
     },
     wiredSubtypes: producer => priorHierarchy && reranInPrior(producer)
       ? priorHierarchy.attemptWiring(producer) : baseHierarchy.basalWiring(producer),
+    inputRead: inputReadIn(db, hasPrior ? ['base', 'prior_overlay'] : ['base']),
     *readers(address) {
       for (const { producer } of readBase.iterate(...address)) {
         rows.base++;
