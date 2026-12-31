@@ -31,6 +31,7 @@ import { sharedCheckout } from '../src/shared/config';
 import * as selection from '../src/shared/dependency-selection';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import * as hierarchyVisibility from '../src/shared/replay-hierarchy-visibility';
 import { openSharedIndex } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
@@ -73,6 +74,12 @@ interface CaseOptions {
    * through; null selects them through none. The lookup still yields every other reader.
    */
   namedThrough?: string | null;
+  /**
+   * Arm S's sync re-runs only the readers the shared selection returns: the readers that
+   * planHierarchyVisibility finds while the batches run are withheld. T3's base update has
+   * only selectChangedReaders, so this is the sync it can make.
+   */
+  withholdVisibilityReaders?: boolean;
 }
 
 interface CaseRun {
@@ -93,6 +100,8 @@ interface CaseRun {
   /** The graph the sync published, and a fresh index of T. */
   published: GraphRows;
   fresh: GraphRows;
+  /** With `withholdVisibilityReaders`: the readers planHierarchyVisibility found and the sync did not re-run. */
+  withheld: number[];
 }
 
 const cases: Record<string, SelectionCase> = {
@@ -236,25 +245,27 @@ function readRows(db: SqliteDatabase): GraphRows {
   return { edges: rows(EDGES), refs: rows(REFS) };
 }
 
-/** A posting lookup that records which address yielded each producer, less the postings of `drop`. */
+/**
+ * A posting lookup that records which address yielded each producer, less the postings of `drop`.
+ * Every other member of the lookup is the source's own.
+ */
 function observedPostings(
   postings: selection.PostingLookup, selectors: Map<number, string[]>, drop?: string,
   admit?: (producer: number, kind: string) => boolean,
 ): selection.PostingLookup {
-  return {
-    sealed: postings.sealed,
-    ...(postings.refusal ? { refusal: postings.refusal } : {}),
-    *readers(address) {
-      if (address[0] === drop) return;
-      for (const producer of postings.readers(address)) {
-        if (admit && !admit(producer, address[0])) continue;
-        const addresses = selectors.get(producer) ?? [];
-        addresses.push(`${address[0]}|${address[1]}`);
-        selectors.set(producer, addresses);
-        yield producer;
-      }
-    },
+  const readers = function* (address: selection.LookupAddress): Generator<selection.ProducerId> {
+    if (address[0] === drop) return;
+    for (const producer of postings.readers(address)) {
+      if (admit && !admit(producer, address[0])) continue;
+      const addresses = selectors.get(producer) ?? [];
+      addresses.push(`${address[0]}|${address[1]}`);
+      selectors.set(producer, addresses);
+      yield producer;
+    }
   };
+  return new Proxy(postings, {
+    get: (target, property) => property === 'readers' ? readers : Reflect.get(target, property, target) as unknown,
+  });
 }
 
 /** P's rowids of the named readers, read from the predecessor side of a source. */
@@ -337,9 +348,29 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       schema.push({ result, changedPaths: [...change.changedPaths], inputPaths: [...change.inputPaths], selectors });
       return result;
     });
+    const withheld: number[] = [];
+    const planVisibility = hierarchyVisibility.planHierarchyVisibility;
+    const visibility = options.withholdVisibilityReaders
+      ? vi.spyOn(hierarchyVisibility, 'planHierarchyVisibility').mockImplementation((db, inputs) => {
+        const plan = planVisibility(db, inputs);
+        return {
+          get work() { return plan.work; },
+          get retiredContributionKeys() { return plan.retiredContributionKeys; },
+          select() {
+            withheld.push(...plan.select());
+            return [];
+          },
+          afterBatch(phase, batch, changes) {
+            withheld.push(...plan.afterBatch(phase, batch, changes));
+            return [];
+          },
+        };
+      })
+      : undefined;
     try {
       expect(await syncShared(checkout)).toBe(generation);
     } finally {
+      visibility?.mockRestore();
       selected.mockRestore();
       replayed.mockRestore();
       overlay.mockRestore();
@@ -413,7 +444,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       for (const ids of named.values()) {
         for (const id of ids) postings.set(id, posted.all(id).map(row => String(row.address)));
       }
-      return { routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db) };
+      return { routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db), withheld };
     } finally { db.close(); }
   } finally {
     scorer.mockRestore();
@@ -669,6 +700,90 @@ describe.runIf(process.platform === 'linux')('a posting kind that shares its rea
 
     test(`kind ${name} alone control: selected through no kind, a fresh index rejects the sync`, async () => {
       expectUnselectedRejected(await runCase(row, { namedThrough: null }));
+    }, 180_000);
+  }
+});
+
+// ---- Hierarchy reads: extends, supertype, supertype-name, hierarchy-visibility ----
+
+const hierarchyClasses = {
+  'a.ts': 'export class A {\n  m() { return 1; }\n}\n',
+  'a2.ts': 'export class A2 {\n  m() { return 2; }\n}\n',
+};
+
+/**
+ * A change of a type's supertype edges that a reader sees only through a supertype walk
+ * (repair plan section 6 kind table: `extends`, `supertype`, `supertype-name` and
+ * `hierarchy-visibility` keys come from changed node IDs and the hierarchy feed). Arm S's sync
+ * also re-runs the readers planHierarchyVisibility finds while its batches run; T3's base update
+ * has only selectChangedReaders. So the readers must be among the shared selection's producers in
+ * both arms, and the sync with the visibility plan's readers withheld must still equal a fresh
+ * index of T.
+ */
+const hierarchyCases: Record<string, SelectionCase> = {
+  // The class a re-export names changes; b.ts, which extends it, does not change.
+  'extends target through a re-export': {
+    before: {
+      ...hierarchyClasses,
+      'base.ts': "export { A as Base } from './a';\n",
+      'b.ts': "import { Base } from './base';\nexport class B extends Base {\n  s() { return super.m(); }\n}\n",
+    },
+    change: { 'base.ts': "export { A2 as Base } from './a2';\n" },
+    readers: [{ file: 'b.ts', kind: 'calls', name: 'm' }],
+  },
+  // B's extends clause keeps its text and its node, but its import now names another class.
+  // The reader is in a third file and walks C, then B.
+  'extends target through an import alias': {
+    before: {
+      ...hierarchyClasses,
+      'b.ts': "import { A as Base } from './a';\nexport class B extends Base {}\n",
+      'c.ts': "import { B } from './b';\nexport class C extends B {\n  s() { return super.m(); }\n}\n",
+    },
+    change: { 'b.ts': "import { A2 as Base } from './a2';\nexport class B extends Base {}\n" },
+    readers: [{ file: 'c.ts', kind: 'calls', name: 'm' }],
+  },
+};
+
+/** Hierarchy kinds whose readers a hierarchy case selects through that kind alone. */
+const hierarchyThroughRows: Record<string, KindRow> = {
+  extends: { kind: 'extends', ...hierarchyCases['extends target through a re-export']! },
+  'hierarchy-visibility': { kind: 'hierarchy-visibility', ...hierarchyCases['extends target through a re-export']! },
+};
+
+const keyedOnly = (run: CaseRun) => expect(JSON.stringify(run.routes), 'sync routes').toBe(JSON.stringify([{ route: 'keyed' }]));
+const withheldText = (run: CaseRun) => JSON.stringify(run.withheld.map(id => `${id} ${run.references.get(id)}`));
+
+describe.runIf(process.platform === 'linux')('hierarchy reads select their readers through both sources', () => {
+  for (const [name, row] of Object.entries(hierarchyCases)) {
+    test(`hierarchy ${name}`, async () => {
+      const run = await runCase(row);
+      keyedOnly(run);
+      expect(run.published, 'arm S: the published graph against a fresh index of T').toEqual(run.fresh);
+      expectSameSelection(run);
+      expectNamedReaders(run);
+    }, 180_000);
+
+    test(`hierarchy ${name}, visibility plan withheld`, async () => {
+      const run = await runCase(row, { withholdVisibilityReaders: true });
+      keyedOnly(run);
+      expectSameSelection(run);
+      expect(run.published, `the published graph against a fresh index of T; readers only the visibility plan found: ${withheldText(run)}`)
+        .toEqual(run.fresh);
+    }, 180_000);
+  }
+
+  for (const [name, row] of Object.entries(hierarchyThroughRows)) {
+    test(`kind ${name} alone, visibility plan withheld`, async () => {
+      const run = await runCase(row, { namedThrough: row.kind, withholdVisibilityReaders: true });
+      keyedOnly(run);
+      expectSameSelection(run);
+      expectNamedReaders(run);
+      expectSelectedOnlyThrough(run, row.kind);
+      expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+    }, 180_000);
+
+    test(`kind ${name} alone control: visibility plan withheld, selected through no kind, a fresh index rejects the sync`, async () => {
+      expectUnselectedRejected(await runCase(row, { namedThrough: null, withholdVisibilityReaders: true }));
     }, 180_000);
   }
 });
