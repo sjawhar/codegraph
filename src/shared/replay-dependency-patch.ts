@@ -39,7 +39,8 @@ import { initializeReplayDerivedReferenceOrder, installReplayLogicalOrder, openR
   openReplayEdgePositions, REPLAY_EDGE_ORDER_RECEIPT } from './replay-logical-order';
 import { createReplayWork } from './replay-facts';
 import { PatchRows, patchWork, requirePatch } from './replay-patch-storage';
-import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
+import { readProvenBaseSchedule, readProvenPriorCoverage, requirePostExtractGraph,
+  requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { requireIntact } from './replay-refusals';
 import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { ReplayGroupAdmission } from './replay-reference-groups';
@@ -314,9 +315,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     await resolver.resolveFullIndex(undefined, (resolve, link, feed) =>
       resolver.resolveAndPersistBatched(resolve, BATCH_SIZE, link, undefined, true, feed, writes), undefined, phases,
     (canStream, appended, postExtractUnchanged) => {
-      if (!ranks && resolver.hasPostExtractFrameworkHooks()) {
-        requirePatch(graph.raw_node_closure === 1, 'unproved-predecessor-post-extract-graph');
-      }
+      if (!ranks && resolver.hasPostExtractFrameworkHooks()) requirePostExtractGraph(graph);
       requirePatch(canStream && !appended.length && postExtractUnchanged &&
         JSON.stringify(resolver.getDetectedFrameworks().sort()) === frameworks, 'changed-post-extract-scope');
       if (!stage.bundles || !ranks) return plan?.prepare();
