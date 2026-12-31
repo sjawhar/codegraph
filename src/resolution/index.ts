@@ -1060,6 +1060,7 @@ export class ReferenceResolver {
     this.nodesByKindCache.clear();
     this.fileExistsMemo.clear();
     this.fileContainsMemo.clear();
+    this.razorUsingsCache.clear();
     this.manifestScopes.clear();
     this.installedPackages.clear();
     this.ownPackageNames = null;
