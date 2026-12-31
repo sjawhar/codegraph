@@ -18,10 +18,17 @@
  *   exact replay, no donor bytes were copied, and the replay did positive
  *   producer or graph work. A restore to the base needs no replay. An edit to an
  *   unindexed manifest parses nothing, resolves nothing, runs no EventEmitter
- *   evaluation and visits no raw references.
+ *   evaluation and visits no raw references. A shape that damages its
+ *   predecessor (`damage`) damages the first predecessor overlay that holds the
+ *   damaged record; that step must report the shape's rebuild route and reason,
+ *   and the steps after it are keyed as above.
  * Each failure message starts with its category: `route:`, `work:`,
  * `parity:`, `sync:`, `fixture:` (the fixture does not exercise its shape) or
  * `UNKNOWN:` (the check could not read what it checks).
+ *
+ * The overlay predecessor's setup sync changes `overlay_anchor.py` and writes
+ * the shape's `overlay` files; the R9_MATRIX_STEP line of the first edit logs
+ * that sync's replay receipts as `establish`.
  *
  * Two comparisons the 02:47Z run classified as diagnostics, not findings, are
  * logged as R9_MATRIX_DIAGNOSTIC lines and do not fail a test: the whole edge
@@ -42,6 +49,7 @@ import * as cliCompare from '../scripts/shared-graph/cli-compare.mjs';
 import CodeGraph, { getDatabasePath } from '../src';
 import type { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
+import { createDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import * as eventEmitter from '../src/resolution/event-emitter-synthesizer';
 import { SHARED_HAS_DELTA_KEY } from '../src/shared/attachment';
@@ -51,7 +59,7 @@ import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { snapshot } from '../src/shared/snapshot';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
-import { shapes, type MatrixShape, type Row, type WitnessDb } from './shared-scoped-sync-matrix-shapes';
+import { shapes, type MatrixShape, type PredecessorDamage, type Row, type WitnessDb } from './shared-scoped-sync-matrix-shapes';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 // Expected-red table (INFRA-6812 R9 repair plan, section 1 and 2.5): each red cell of
@@ -343,6 +351,29 @@ async function inputsOf(fixture: Fixture): Promise<Map<string, string>> {
   return new Map(await withEnv(fixture.environment, () => snapshot(fixture.root).inputs));
 }
 
+/**
+ * Drops `damage.column` from the predecessor overlay's `damage.table`, as the
+ * review controls' `damagePredecessorEdgeOrder` does. Returns false, and
+ * changes nothing, when the overlay has no such column.
+ */
+async function damagePredecessor(fixture: Fixture, damage: PredecessorDamage): Promise<boolean> {
+  const filename = await withEnv(fixture.environment, () => overlayPath(fixture.checkout));
+  if (!fs.existsSync(filename)) return false;
+  const reader = createDatabase(filename, { readOnly: true }).db;
+  let columns: unknown[];
+  try { columns = reader.prepare('SELECT name FROM pragma_table_info(?)').all(damage.table).map(row => row.name); }
+  finally { reader.close(); }
+  if (!columns.includes(damage.column)) return false;
+  const mode = fs.statSync(filename).mode & 0o777;
+  fs.chmodSync(filename, mode | 0o200);
+  try {
+    const { db } = createDatabase(filename);
+    try { db.exec(`ALTER TABLE ${damage.table} DROP COLUMN ${damage.column}`); }
+    finally { db.close(); }
+    return true;
+  } finally { fs.chmodSync(filename, mode); }
+}
+
 function reopen(fixture: Fixture, differences?: number): DatabaseConnection {
   const { connection, status } = openSharedIndex(fixture.checkout);
   if (!connection) throw new Error(`UNKNOWN: reopened reader has no connection: ${JSON.stringify(status)}`);
@@ -594,8 +625,11 @@ function cliCompareStep(name: string, fixture: Fixture, oracle: Oracle, support:
   });
 }
 
-/** The route and work assertions of the 02:47Z driver's `incremental-completion` check. */
-function incremental(sample: Sample, fixture: Fixture, shape: MatrixShape, cleared: boolean): string[] {
+/**
+ * The route and work assertions of the 02:47Z driver's `incremental-completion`
+ * check. `damaged` is the shape's damage when this step's predecessor carries it.
+ */
+function incremental(sample: Sample, fixture: Fixture, shape: MatrixShape, cleared: boolean, damaged?: PredecessorDamage): string[] {
   if (sample.syncError) return [`sync: the sync threw ${sample.syncError}`];
   const problems: string[] = [];
   if (sample.generation !== fixture.generation) {
@@ -603,6 +637,14 @@ function incremental(sample: Sample, fixture: Fixture, shape: MatrixShape, clear
   }
   if (cleared) {
     if (sample.runs.length) problems.push(`route: a full restore to the base ran ${sample.runs.length} replay(s); it needs none`);
+    return problems;
+  }
+  if (damaged) {
+    const dependency = sample.runs.at(-1)?.dependency;
+    if (dependency?.route !== damaged.route || !damaged.reason.test(dependency.reason ?? '')) {
+      problems.push(`route: the damaged predecessor took ${dependency?.route ?? 'null'} (${dependency?.reason ?? 'no reason'}), `
+        + `expected ${damaged.route} with a reason matching ${damaged.reason}; runs ${JSON.stringify(sample.runs)}`);
+    }
     return problems;
   }
   if (shape.noGraphInput) {
@@ -654,6 +696,10 @@ class MatrixRun {
   private previousInputs = new Map<string, string>();
   private unchangedBytes: [string, string][] = [];
   private winnerPair?: unknown[];
+  /** The replay receipts of the overlay predecessor's setup sync. */
+  private establishRuns?: ReplayRun[];
+  /** The step before whose sync the shape's predecessor damage was made. */
+  private damagedAt?: number;
   private readonly id: string;
   private readonly support: string[];
   private readonly changes: (Record<string, string | null> | null)[];
@@ -686,13 +732,15 @@ class MatrixRun {
       this.fixture = fixture;
       this.baseInputs = this.previousInputs = await inputsOf(fixture);
       if (this.predecessor === 'overlay') {
-        fixture.write({ 'overlay_anchor.py': 'def overlayAfter():\n    return 8\n' });
+        const overlay = this.shape.overlay ?? {};
+        fixture.write({ 'overlay_anchor.py': 'def overlayAfter():\n    return 8\n', ...overlay });
         const established = await observeSync(fixture, `${this.id}-establish`, false);
+        this.establishRuns = established.runs;
         if (established.generation !== fixture.generation) {
           throw new Error(`UNKNOWN: the overlay setup sync did not publish (${established.syncError ?? established.generation})`);
         }
         await withEnv(fixture.environment, () => {
-          const opened = reopen(fixture, 1);
+          const opened = reopen(fixture, 1 + Object.keys(overlay).length);
           try {
             if (!opened.getDb().prepare("SELECT 1 FROM nodes WHERE name='overlayAfter'").get()) {
               throw new Error('UNKNOWN: overlay setup marker absent');
@@ -751,6 +799,12 @@ class MatrixRun {
         }
       }));
       const cleared = index > 0 && currentDifferences.length === 0;
+      if (index === 1 && this.establishRuns) evidence.establish = this.establishRuns;
+      const { damage } = shape;
+      if (damage && index > 0 && !cleared && this.damagedAt === undefined && await damagePredecessor(fixture, damage)) {
+        this.damagedAt = index;
+      }
+      evidence.damagedAt = this.damagedAt;
       const measured = index > 0 ? await observeSync(fixture, label, !cleared) : undefined;
 
       await withEnv(fixture.environment, () => {
@@ -804,7 +858,10 @@ class MatrixRun {
         }
         incrementalProblems = checks.fixture.length
           ? [`UNKNOWN: the fixture did not exercise its shape: ${checks.fixture.join('; ')}`]
-          : incremental(measured, fixture, shape, cleared);
+          : incremental(measured, fixture, shape, cleared, this.damagedAt === index ? shape.damage : undefined);
+        if (shape.damage && index >= 2 && this.damagedAt === undefined) {
+          incrementalProblems.push(`UNKNOWN: no predecessor overlay held ${shape.damage.table}.${shape.damage.column} to damage by step ${STEPS[index]}`);
+        }
       }
     } catch (error) {
       const problem = `UNKNOWN: step failed: ${message(error)}`;
