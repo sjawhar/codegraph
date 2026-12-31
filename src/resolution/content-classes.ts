@@ -171,6 +171,20 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     needles: ['RCT_', '@ReactMethod', 'NativeModules', 'TurboModuleRegistry'],
     matches: text => /RCT_(?:EXPORT|REMAP|EXTERN)_|@ReactMethod|NativeModules|TurboModuleRegistry/.test(text),
   },
+  {
+    // angular-router angularMounts: the TypeScript files that lazy-load routes (`loadChildren`).
+    id: 'angular-route-mounts',
+    extensions: ['.ts', '.cts', '.mts'],
+    needles: ['loadChildren'],
+    matches: text => text.includes('loadChildren'),
+  },
+  {
+    // angular-router angularRouteTable: the TypeScript files that can redirect (`redirectTo`).
+    id: 'angular-route-redirects',
+    extensions: ['.ts', '.cts', '.mts'],
+    needles: ['redirectTo'],
+    matches: text => text.includes('redirectTo'),
+  },
 ];
 
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [
