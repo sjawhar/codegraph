@@ -78,7 +78,10 @@ interface CaseOptions {
 interface CaseRun {
   routes: Array<{ route?: string; reason?: string }>;
   schema: Arm[];
+  /** Arm U over the sealed fresh index of T. */
   parentBase: Arm;
+  /** Arm U at T3's call point: after captureBaseFacts, before resolveFullIndex seals the raw facts. */
+  preSeal: Arm;
   /** P's raw references by rowid: `file:line:kind:name`. */
   references: Map<number, string>;
   /** The named readers, resolved to P's rowids. */
@@ -348,31 +351,51 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     try { published = readRows(connection.getDb()); } finally { connection.close(); }
 
     // Arm U: a fresh index of T with P attached as `base`, as T3's base update holds them.
+    const basePath = baseDbPath;
     const targetRoot = path.join(directory, 'target');
     git(directory, ['clone', '-q', '--no-hardlinks', root, targetRoot]);
     git(targetRoot, ['checkout', '-q', parentCommit]);
     writeFiles(targetRoot, spec.change);
     vi.stubEnv('CODEGRAPH_SHARED_DIR', path.join(directory, 'unused-store'));
-    const graph = await CodeGraph.init(targetRoot);
-    try {
-      expect(await graph.indexAll({ captureRawFacts: true, captureReferenceWitnesses: true }))
-        .toMatchObject({ success: true, filesErrored: 0 });
-    } finally { graph.close(); }
-    const db = createDatabase(getDatabasePath(targetRoot)).db;
-    try {
-      attachImmutableBase(db, baseDbPath);
+    const written = Object.keys(spec.change);
+    // T3's input: inputPaths are every changed path; changedPaths are those indexed in P or T.
+    const parentBaseArm = (db: SqliteDatabase): Arm => {
       const indexed = db.prepare(`SELECT 1 FROM base.files WHERE path = @file
         UNION ALL SELECT 1 FROM main.files WHERE path = @file LIMIT 1`);
-      const written = Object.keys(spec.change);
       const changedPaths = written.filter(file => indexed.get({ file }) !== undefined);
       const source = selection.parentBaseSelectionSource(db, { changedPaths, inputPaths: written });
       const selectors = new Map<number, string[]>();
-      const parentBase: Arm = {
+      return {
         result: selection.selectChangedReaders(source.views,
           observedPostings(source.postings, selectors, options.dropParentBaseKind,
             admitNamed(source.views.before, spec.readers, options.namedThrough)), source.change),
         changedPaths: [...source.change.changedPaths], inputPaths: [...source.change.inputPaths], selectors,
       };
+    };
+    const graph = await CodeGraph.init(targetRoot);
+    // T3's base update selects after captureBaseFacts and before resolveFullIndex: the raw
+    // facts are not sealed yet (temp.before_nodes). Read that form on the indexing connection.
+    let preSeal: Arm | undefined;
+    const resolveFullIndex = ReferenceResolver.prototype.resolveFullIndex;
+    const resolving = vi.spyOn(ReferenceResolver.prototype, 'resolveFullIndex').mockImplementation(
+      function (this: ReferenceResolver, ...args: Parameters<ReferenceResolver['resolveFullIndex']>) {
+        const db = (graph as unknown as { db: DatabaseConnection }).db.getDb();
+        attachImmutableBase(db, basePath);
+        try { preSeal = parentBaseArm(db); } finally { db.exec('DETACH DATABASE base'); }
+        return resolveFullIndex.apply(this, args);
+      });
+    try {
+      expect(await graph.indexAll({ captureRawFacts: true, captureReferenceWitnesses: true }))
+        .toMatchObject({ success: true, filesErrored: 0 });
+    } finally {
+      resolving.mockRestore();
+      graph.close();
+    }
+    if (!preSeal) throw new Error('indexAll of T made no resolveFullIndex call');
+    const db = createDatabase(getDatabasePath(targetRoot)).db;
+    try {
+      attachImmutableBase(db, basePath);
+      const parentBase = parentBaseArm(db);
       const references = new Map<number, string>();
       const rows = db.prepare(`SELECT rowid AS producer, file_path, line, reference_kind, reference_name
         FROM base.raw_unresolved_refs ORDER BY rowid`).all() as Array<Record<string, string | number>>;
@@ -390,7 +413,7 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       for (const ids of named.values()) {
         for (const id of ids) postings.set(id, posted.all(id).map(row => String(row.address)));
       }
-      return { routes, schema, parentBase, references, named, postings, failedInputs, published, fresh: readRows(db) };
+      return { routes, schema, parentBase, preSeal, references, named, postings, failedInputs, published, fresh: readRows(db) };
     } finally { db.close(); }
   } finally {
     scorer.mockRestore();
@@ -406,7 +429,7 @@ function describeProducers(run: CaseRun, result: selection.SelectionResult): str
   return result.route === 'keyed' ? result.producers.map(id => `${id} ${run.references.get(id) ?? '(not a P reference)'}`) : [];
 }
 
-/** Both arms return the same route, producers and touched keys. */
+/** Both arms return the same route, producers and touched keys; arm U in both of its forms. */
 function expectSameSelection(run: CaseRun): void {
   if (run.schema.length === 0) {
     throw new Error(`arm S made no bundle-route selection: sync routes ${JSON.stringify(run.routes)}; ` +
@@ -414,19 +437,19 @@ function expectSameSelection(run: CaseRun): void {
   }
   expect(run.schema.length, `arm S selections with bundles (sync routes ${JSON.stringify(run.routes)})`).toBe(1);
   const schema = run.schema[0]!;
-  const parentBase = run.parentBase;
-  expect(new Set(parentBase.changedPaths), 'changed paths given to each source').toEqual(new Set(schema.changedPaths));
-  expect(new Set(parentBase.inputPaths), 'input paths given to each source').toEqual(new Set(schema.inputPaths));
   const s = schema.result;
-  const u = parentBase.result;
   const refusal = (result: selection.SelectionResult) => result.route === 'refused' ? String(result.refusal) : '';
-  expect(u.route, `route of parentBaseSelectionSource ${refusal(u)} against schemaSelectionSource ${refusal(s)}`).toBe(s.route);
-  expect(s.route, `route ${refusal(s)}`).toBe('keyed');
-  if (s.route !== 'keyed' || u.route !== 'keyed') return;
-  expect(describeProducers(run, u), 'producers of parentBaseSelectionSource against schemaSelectionSource')
-    .toEqual(describeProducers(run, s));
-  expect(keyText(u.touchedKeys), 'touched keys of parentBaseSelectionSource against schemaSelectionSource')
-    .toEqual(keyText(s.touchedKeys));
+  for (const [form, parentBase] of [['sealed', run.parentBase], ['pre-seal', run.preSeal]] as const) {
+    const against = `of parentBaseSelectionSource against schemaSelectionSource (${form} fresh index)`;
+    expect(new Set(parentBase.changedPaths), `changed paths ${against}`).toEqual(new Set(schema.changedPaths));
+    expect(new Set(parentBase.inputPaths), `input paths ${against}`).toEqual(new Set(schema.inputPaths));
+    const u = parentBase.result;
+    expect(u.route, `route ${refusal(u)} ${against} ${refusal(s)}`).toBe(s.route);
+    expect(s.route, `route ${refusal(s)}`).toBe('keyed');
+    if (s.route !== 'keyed' || u.route !== 'keyed') return;
+    expect(describeProducers(run, u), `producers ${against}`).toEqual(describeProducers(run, s));
+    expect(keyText(u.touchedKeys), `touched keys ${against}`).toEqual(keyText(s.touchedKeys));
+  }
 }
 
 /** Every reader the fixture names is one of P's references and is selected. */
@@ -555,7 +578,7 @@ function expectUnselectedRejected(run: CaseRun): void {
 function expectSelectedOnlyThrough(run: CaseRun, kind: string): void {
   for (const ids of run.named.values()) {
     for (const id of ids) {
-      for (const [arm, selectors] of [['S', run.schema[0]!.selectors], ['U', run.parentBase.selectors]] as const) {
+      for (const [arm, selectors] of [['S', run.schema[0]!.selectors], ['U', run.parentBase.selectors], ['U pre-seal', run.preSeal.selectors]] as const) {
         const through = [...new Set((selectors.get(id) ?? []).map(address => address.slice(0, address.indexOf('|'))))];
         expect(through, `arm ${arm}: the kinds that select ${id} ${run.references.get(id)} (${JSON.stringify(selectors.get(id))})`)
           .toEqual([kind]);
