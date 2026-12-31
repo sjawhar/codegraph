@@ -14,8 +14,8 @@ import {
 import { readRetirementContent } from './retirement-sparse-source';
 import {
   O_PATH, openPayloadAt, openScopeAt, openSourceAt, openTrackedSourceLinkAt, openWalkedSourceAt, readWithRetirementClock,
-  readWithSourceWitness, retirementClockNs, retirementReadWasStable, sourceMountId, sourceVersion, type RetirementReadMode,
-  type SourceVersion,
+  readWithSourceWitness, RETIREMENT_TIMESTAMP_GRANULARITY_NS, retirementClockNs, retirementCtimeSettled, retirementReadWasStable,
+  sourceMountId, sourceVersion, type RetirementReadMode, type SourceVersion,
 } from './source-witness-linux';
 
 /** Whose view the reader reads: the gVisor sandbox's, the caller's own native kernel's, or another pod's ext4 claim. */
@@ -458,7 +458,7 @@ const sleeper = new Int32Array(new SharedArrayBuffer(4));
 
 /** Block until the file's ctime is more than one timestamp tick old, so a new read can be stable. */
 function waitPastTimestampTick(version: SourceVersion): void {
-  const ready = ctimeNs(version) + 1_000_000_001n;
+  const ready = ctimeNs(version) + RETIREMENT_TIMESTAMP_GRANULARITY_NS + 1n;
   for (let now = retirementClockNs(); now < ready; now = retirementClockNs()) {
     // A ctime this far ahead means a clock step, which no wait resolves.
     if (ready - now > 2_000_000_000n) throw new Error('Source ctime is ahead of the retirement clock');
@@ -514,16 +514,18 @@ export function forcedCensusDigest(view: NativeRetirementView, names: readonly s
 
 /**
  * The census entries the sandbox may not have read as the first pass saw
- * them: an entry changed at or after the census start, or with an identity
- * the census digest does not name. If the identities differ, every entry (or
- * `.` when there is none) changed, since the digest does not say which.
+ * them: an entry whose change time is not settled at the census start (a
+ * change just after the start can carry a change time up to one timestamp
+ * granularity before it), or with an identity the census digest does not
+ * name. If the identities differ, every entry (or `.` when there is none)
+ * changed, since the digest does not say which.
  */
 function forcedCensusChanges(view: NativeRetirementView, forced: readonly string[], census: RetirementCensus): string[] {
   const changed = new Set<string>();
   const startNs = BigInt(census.startNs);
   for (const name of forced) {
     const ctime = entryCtimeNs(view, name);
-    if (ctime === undefined || ctime >= startNs) changed.add(name);
+    if (ctime === undefined || !retirementCtimeSettled(ctime, startNs)) changed.add(name);
   }
   let digest: string | undefined;
   try { digest = forcedCensusDigest(view, forced); }
@@ -566,7 +568,7 @@ function nativeFinalPass(
         unreadable.add(source.name);
       } else if (record.language !== source.language || (!source.needsText && record.language !== source.expected.language)) {
         mismatched.add(source.name);
-      } else if (!record.stable || BigInt(record.readStartNs) - ctimeNs(group.version) <= 1_000_000_000n) {
+      } else if (!record.stable || !retirementCtimeSettled(ctimeNs(group.version), BigInt(record.readStartNs))) {
         reread = true;
       }
     }

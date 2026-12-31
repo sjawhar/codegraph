@@ -49,6 +49,8 @@ const sparseTail = '*/\nexport const sparseWitness = 1;\n';
 const sparseTailOffset = 1_048_578;
 /** Every path the fixture indexes, listed by the fixture rather than read back from the base. */
 const fixturePaths = [...Object.keys(sources), 'big.ts', 'alias.ts'];
+/** The timestamp granularity that the verifier allows a change time on both qualified mounts; `settle` waits past it. */
+const timestampGranularityNs = 1_000_000_000n;
 
 /** A host without user namespaces reports the mount controls as skipped, not passed. */
 function canBindInNamespace(): boolean {
@@ -501,6 +503,45 @@ check.verifyNativeRetirementContent = (...args) => {
       try {
         await settle();
         expect(final()).toMatchObject({ contentCheck: 'unknown', unreadable: ['extra'], route: 'native-runc' });
+      } finally { fs.rmSync(added, { force: true }); }
+    }, 180_000);
+
+    it('records round trip: a census entry changed within the timestamp granularity before the census start gives unknown', async ctx => {
+      requireExt4(ctx);
+      const roleMounts = [...fixturePaths, 'extra'];
+      const extra = path.join(root, 'extra');
+      const added = path.join(extra, 'racy.txt');
+      // The change lands in the first pass right before it reads the census clock. On a mount with coarse
+      // timestamps, a change right after that read can carry the same change time.
+      const hook = path.join(temp, `census-racy-${Date.now()}.cjs`);
+      fs.writeFileSync(hook, `
+const fs = require('node:fs');
+const native = require(${JSON.stringify(path.join(distShared, 'source-witness-linux.js'))});
+const clock = native.retirementClockNs;
+let done = false;
+native.retirementClockNs = () => {
+  if (!done) {
+    done = true;
+    fs.writeFileSync(${JSON.stringify(added)}, 'x\\n');
+  }
+  return clock();
+};
+`);
+      const censusAge = (reply: Reply) => BigInt(reply.census!.startNs) - fs.lstatSync(extra, { bigint: true }).ctimeNs;
+      try {
+        const racy = runVerifier({ route: 'native-runc', roleMounts }, { preload: [hook] }).reply;
+        expect(racy).toMatchObject({ contentCheck: 'sandbox-required', records: [], route: 'native-runc' });
+        expect(fs.existsSync(added)).toBe(true);
+        // The entry changed before the census start, but not by more than the granularity.
+        expect(censusAge(racy)).toBeGreaterThan(0n);
+        expect(censusAge(racy)).toBeLessThanOrEqual(timestampGranularityNs);
+        expect(finalPass(racy, { roleMounts })).toMatchObject({ contentCheck: 'unknown', unreadable: ['extra'], route: 'native-runc' });
+        // The same entry, older than the granularity at a new census, still gives match.
+        await settle();
+        const aged = runVerifier({ route: 'native-runc', roleMounts }).reply;
+        expect(aged).toMatchObject({ contentCheck: 'sandbox-required', records: [], route: 'native-runc' });
+        expect(censusAge(aged)).toBeGreaterThan(timestampGranularityNs);
+        expect(finalPass(aged, { roleMounts })).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [], route: 'native-runc' });
       } finally { fs.rmSync(added, { force: true }); }
     }, 180_000);
 
