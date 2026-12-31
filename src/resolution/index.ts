@@ -1518,7 +1518,9 @@ export class ReferenceResolver {
         return captureInputMemo(this.input, this.importMappingCache, filePath, () => {
           const content = this.context.readFile(filePath);
           const mappings = content ? extractImportMappings(filePath, content, language) : [];
-          if (language === 'python' && this.referenceWitnesses) {
+          // Every reference in the file observes this array through its witness
+          // view; a frozen one is digested once, not once per observation.
+          if (this.referenceWitnesses) {
             for (const mapping of mappings) Object.freeze(mapping);
             Object.freeze(mappings);
           }
