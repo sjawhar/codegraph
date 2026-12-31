@@ -19,6 +19,7 @@ import { openBaseBuildMemory, openBaseBuildProgress } from './base-build-progres
 import { sealBaseReadStatistics } from './base-read-statistics';
 import { sealBaseUnownedInputOperations } from './resolution-dependencies';
 import { BASE_SOURCE_PATHS } from './replay-source-order';
+import { BASE_CONTENT_CLASSES, baseContentClasses, contentClassReader } from './content-class-stage';
 
 function removeAbandonedBuildDirs(parent: string, names: RegExp): void {
   for (const name of fs.readdirSync(parent)) {
@@ -150,6 +151,10 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
         }
         const put = db.prepare('INSERT INTO project_metadata(key,value,updated_at) VALUES (?,?,?)');
         const trace = openBaseBuildProgress();
+        // Each content class's members (ruling 199): a keyed sync reads them, not every file of the class's languages.
+        const finishContentClasses = trace?.('content-classes-seal');
+        const contentClasses = baseContentClasses(db, contentClassReader(source, admitSourceReads(source, before.inputs)));
+        finishContentClasses?.();
         const pagesBefore = trace ? Number(db.pragma('main.page_count', { simple: true })) : 0;
         const finishReadStatistics = trace?.('read-statistics-seal');
         db.transaction(() => {
@@ -158,6 +163,7 @@ export async function buildBase(repo: string): Promise<BaseManifest> {
           put.run(META.generation, generation, Date.now());
           put.run(META.engine, engineId, Date.now());
           put.run(BASE_SOURCE_PATHS, JSON.stringify(after.sourcePaths), Date.now());
+          put.run(BASE_CONTENT_CLASSES, contentClasses, Date.now());
         })();
         if (finishReadStatistics) {
           const pagesAfter = Number(db.pragma('main.page_count', { simple: true }));

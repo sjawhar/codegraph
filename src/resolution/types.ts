@@ -194,6 +194,17 @@ export interface ResolutionContext {
   getProjectRoot(): string;
   /** Get all files */
   getAllFiles(): string[];
+  /**
+   * The members of a content class (content-classes.ts), in path order: the
+   * indexed files whose own text puts them in it. Optional for external/test
+   * contexts, which scan getAllFiles instead.
+   */
+  filesInContentClass?(id: string): readonly string[];
+  /**
+   * The indexed files directly in `dir` ('' is the root), in path order.
+   * Optional for external/test contexts, which scan getAllFiles instead.
+   */
+  getFilesInDirectory?(dir: string): readonly string[];
   /** List the indexed TypeScript declaration files for ambient module lookup. */
   getDeclarationFiles?(): readonly string[];
   /** Share the file-only ambient scan across reference witnesses. */

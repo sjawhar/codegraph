@@ -1,5 +1,6 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
+import { contentClassesNamed } from '../resolution/content-classes';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
@@ -106,12 +107,17 @@ type Bundle = {
 export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: readonly string[],
   hasPrior: boolean, {
     alignTouchedSlots = false, bundles, inputPaths = paths, sourceOrderChanged = false,
-    changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [],
+    changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [], contentClassesOf,
   }: {
     alignTouchedSlots?: boolean; bundles?: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
     changedInputOperations?: readonly string[];
     postExtractIds?: readonly string[];
     onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
+    /**
+     * The content classes (resolution/content-classes.ts) an indexed changed
+     * file is a member of now. Without it, every class the path can be in.
+     */
+    contentClassesOf?: (file: string) => readonly string[];
   } = {}): DependencySelection | undefined {
   if (dependencyReceipt(db, 'base') !== 'sealed' || hasPrior && dependencyReceipt(db, 'prior_overlay') !== 'sealed') return undefined;
   if (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'index' AND name = 'raw_unresolved_refs_file'`).get()) return undefined;
@@ -217,6 +223,14 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       add('source-order', '');
     }
     if (hasClassExpression(old.nodes) || hasClassExpression(current.nodes)) add('class-expressions', '');
+    // Ruling 199: a file that is indexed now (edited, new, renamed in, or newly
+    // indexed) and is in a content class may have joined it; one that left it
+    // was a member, whose readers read its source.
+    if (current.exists && contentClassesNamed(file).length) {
+      for (const id of contentClassesOf ? contentClassesOf(file) : contentClassesNamed(file).map(({ id }) => id)) {
+        add('content-class', id);
+      }
+    }
     if (!inputPaths.includes(file)) {
       add('source', file);
       if (isDeclarationFile(file)) add('ambient', 'declaration-files');

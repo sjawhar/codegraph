@@ -116,6 +116,10 @@ export function observeResolutionContext(context: ResolutionContext, capture: Re
         break;
       }
       case 'getAllFiles': capture.read('source-order', ''); break;
+      // A member's own edit is seen through its source; a file that starts to match, through this.
+      case 'filesInContentClass': capture.read('content-class', first, empty); break;
+      // The indexed set's membership, as getAllFiles: an added or removed file changes the source order.
+      case 'getFilesInDirectory': capture.read('source-order', ''); break;
       case 'getProjectRoot': break;
       case 'getSuperclassNodes':
       case 'getSupertypeNodes':
