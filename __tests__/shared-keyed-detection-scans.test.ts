@@ -1,0 +1,448 @@
+/**
+ * INFRA-6812 R9 repair plan, PR c2 (twelfth change log; ruling 200): a keyed
+ * shared sync does no framework-detection work that grows with the
+ * background population, and heals zero-node rows only for the files it
+ * extracts.
+ *
+ * Framework detection runs twice on a keyed sync: extraction
+ * (`ExtractionOrchestrator.ensureDetectedFrameworks`, every detector over the
+ * scanned file list and the files it reads) and resolution
+ * (`ReferenceResolver.initialize` -> `detectFrameworks`, every detector over
+ * `QueryBuilder.getAllFilePaths`). The count is taken over the whole
+ * `syncShared` call: the QueryBuilder whole scans by origin (from the stack),
+ * every framework `detect` call, every `detectFrameworks` call and every
+ * direct `declaredDependencies` call, each by side.
+ *
+ * An edit outside every detection input must reuse the predecessor's
+ * detection: no detector runs, no whole scan, the keyed route, and the graph
+ * and framework metadata of a fresh index of the target. Each re-detection
+ * trigger has a test whose change moves the framework set: the sync re-detects,
+ * keeps today's exit for a framework-set change, and matches a fresh index.
+ * The positive control forces exact replay on the same edits, so a zero is not
+ * the reading of a blind instrument.
+ */
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import CodeGraph, { getDatabasePath } from '../src';
+import * as ftsScorer from '../src/db/fts-scorer';
+import { QueryBuilder } from '../src/db/queries';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import * as frameworks from '../src/resolution/frameworks';
+import * as packageDeps from '../src/resolution/frameworks/package-deps';
+import type { FrameworkResolver } from '../src/resolution/types';
+import { buildBase } from '../src/shared/build';
+import { git, sharedCheckout } from '../src/shared/config';
+import * as init from '../src/shared/init';
+import * as replay from '../src/shared/replay';
+import { generationDirectory, openSharedIndex } from '../src/shared/store';
+
+const repo = 'github.com/example/keyed-detection-scans';
+const RECORD_KEY = 'shared_framework_detection';
+const FRAMEWORK_KEYS = ['frameworks_at_index', 'resolver_frameworks_at_index'] as const;
+const BACKGROUND = 12;
+
+type Side = 'extraction' | 'resolver' | 'other';
+type Origin = 'detection' | 'heal' | 'other';
+
+interface Scan { name: 'getAllFilePaths' | 'getAllFiles'; origin: Origin; rows: number; stack: string }
+interface DetectionWork {
+  syncs: number;
+  scans: Scan[];
+  detects: { framework: string; side: Side }[];
+  detectFrameworks: Side[];
+  declared: Side[];
+}
+
+function stackOf(): string {
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 40;
+  const stack = (new Error().stack ?? '').split('\n').slice(2).map(line => line.trim()).join(' < ');
+  Error.stackTraceLimit = limit;
+  return stack;
+}
+
+function sideOf(stack: string): Side {
+  if (/\.ensureDetectedFrameworks \(/.test(stack)) return 'extraction';
+  if (/ReferenceResolver\.initialize \(/.test(stack)) return 'resolver';
+  return 'other';
+}
+
+function originOf(stack: string): Origin {
+  if (/\.healZeroNodeRows \(/.test(stack)) return 'heal';
+  if (/\bdetectFrameworks \(|\.ensureDetectedFrameworks \(|\bdeclaredDependencies \(|ReferenceResolver\.initialize \(/.test(stack)) {
+    return 'detection';
+  }
+  return 'other';
+}
+
+/** Count detection work while a shared sync runs, by wrapping each reader; every wrapper returns the original answer. */
+function countDetectionWork(): DetectionWork {
+  let open = 0;
+  const work: DetectionWork = { syncs: 0, scans: [], detects: [], detectFrameworks: [], declared: [] };
+  for (const name of ['getAllFilePaths', 'getAllFiles'] as const) {
+    const original = QueryBuilder.prototype[name] as (this: QueryBuilder) => unknown[];
+    vi.spyOn(QueryBuilder.prototype, name).mockImplementation(function (this: QueryBuilder) {
+      const answer = original.apply(this);
+      if (open > 0) {
+        const stack = stackOf();
+        work.scans.push({ name, origin: originOf(stack), rows: answer.length, stack });
+      }
+      return answer as never;
+    });
+  }
+  for (const framework of frameworks.getAllFrameworkResolvers()) {
+    const detect = framework.detect;
+    vi.spyOn(framework, 'detect').mockImplementation(function (this: FrameworkResolver, context) {
+      if (open > 0) work.detects.push({ framework: framework.name, side: sideOf(stackOf()) });
+      return detect.call(this, context);
+    });
+  }
+  const detectAll = frameworks.detectFrameworks;
+  vi.spyOn(frameworks, 'detectFrameworks').mockImplementation(context => {
+    if (open > 0) work.detectFrameworks.push(sideOf(stackOf()));
+    return detectAll(context);
+  });
+  const declared = packageDeps.declaredDependencies;
+  vi.spyOn(packageDeps, 'declaredDependencies').mockImplementation(context => {
+    if (open > 0) work.declared.push(sideOf(stackOf()));
+    return declared(context);
+  });
+  const sync = init.syncShared;
+  vi.spyOn(init, 'syncShared').mockImplementation(async (...args) => {
+    work.syncs++;
+    open++;
+    try { return await sync(...args); } finally { open--; }
+  });
+  return work;
+}
+
+interface Exit { route?: string; reason?: string; publicationFallback?: string }
+const exitOf = (exit: Exit) => exit.route === 'keyed' && !exit.reason ? 'keyed' : exit.reason ?? exit.publicationFallback ?? 'unknown';
+
+interface Graph { edges: string[]; refs: string[]; frameworks: Record<string, string | null> }
+const EDGES = `SELECT s.file_path || ':' || coalesce(s.name, '') AS source, e.kind,
+  t.file_path || ':' || coalesce(t.name, '') AS target, e.line, e.col, e.provenance, e.metadata
+  FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+  WHERE e.kind <> 'contains' ORDER BY 1, 2, 3, 4, 5, 6, 7`;
+const REFS = `SELECT file_path, line, col, reference_name, reference_kind, status
+  FROM unresolved_refs ORDER BY 1, 2, 3, 4, 5, 6`;
+
+function readGraph(db: SqliteDatabase): Graph {
+  const rows = (sql: string) => db.prepare(sql).all().map(row => JSON.stringify(Object.values(row)));
+  const metadata = db.prepare('SELECT value FROM project_metadata WHERE key = ?');
+  return {
+    edges: rows(EDGES), refs: rows(REFS),
+    frameworks: Object.fromEntries(FRAMEWORK_KEYS.map(key => [key, (metadata.get(key)?.value as string | undefined) ?? null])),
+  };
+}
+
+interface Case {
+  files: Record<string, string>;
+  change: Record<string, string | null>;
+  /** Detectors registered for the whole case: base build, sync and the fresh index. */
+  detectors?: FrameworkResolver[];
+  /** Remove the detection record from the base before the checkout opens it (a base an older engine built). */
+  withoutRecord?: boolean;
+}
+
+interface CaseRun {
+  exits: Exit[];
+  work: DetectionWork;
+  synced: Graph;
+  target: Graph;
+  baseFrameworks: string | null;
+  baseRecord: string | null;
+  syncedRecord: string | null;
+}
+
+const directories: string[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+function writeFiles(root: string, files: Record<string, string | null>): void {
+  for (const [file, text] of Object.entries(files)) {
+    const target = path.join(root, file);
+    if (text === null) { fs.rmSync(target); continue; }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, text);
+  }
+}
+
+async function runCase(spec: Case, mode: 'keyed' | 'forced-exact' = 'keyed'): Promise<CaseRun> {
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  const registry = frameworks.getAllFrameworkResolvers();
+  for (const detector of spec.detectors ?? []) frameworks.registerFrameworkResolver(detector);
+  try {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-keyed-detection-'));
+    directories.push(directory);
+    const root = path.join(directory, 'checkout');
+    const store = path.join(directory, 'store');
+    const config = path.join(directory, 'config');
+    fs.mkdirSync(root);
+    fs.mkdirSync(path.join(config, 'codegraph'), { recursive: true });
+    vi.stubEnv('XDG_CONFIG_HOME', config);
+    vi.stubEnv('CODEGRAPH_DIR', '.codegraph');
+    vi.stubEnv('CODEGRAPH_SHARED_DIR', store);
+    fs.writeFileSync(path.join(config, 'codegraph', 'shared.json'), JSON.stringify({
+      store, repositories: [{ repo, sourceClone: root, defaultBranch: 'main' }],
+    }));
+    git(root, ['init', '-q', '--initial-branch=main']);
+    git(root, ['config', 'core.autocrlf', 'false']);
+    git(root, ['remote', 'add', 'origin', `https://${repo}.git`]);
+    writeFiles(root, spec.files);
+    git(root, ['add', '--all', '--force']);
+    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
+    const checkout = sharedCheckout(root);
+    if (!checkout) throw new Error('The shared fixture was not configured');
+    const { generation } = await buildBase(repo);
+    const basePath = path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db');
+    const mode0 = fs.statSync(basePath).mode & 0o777;
+    fs.chmodSync(basePath, mode0 | 0o200);
+    let baseFrameworks: string | null;
+    let baseRecord: string | null;
+    try {
+      const base = createDatabase(basePath).db;
+      try {
+        const metadata = base.prepare('SELECT value FROM project_metadata WHERE key = ?');
+        baseFrameworks = (metadata.get('resolver_frameworks_at_index')?.value as string | undefined) ?? null;
+        baseRecord = (metadata.get(RECORD_KEY)?.value as string | undefined) ?? null;
+        if (spec.withoutRecord) base.prepare('DELETE FROM project_metadata WHERE key = ?').run(RECORD_KEY);
+      } finally { base.close(); }
+    } finally { fs.chmodSync(basePath, mode0); }
+    expect(await init.initShared(checkout)).toBe(generation);
+
+    writeFiles(root, spec.change);
+    const exits: Exit[] = [];
+    const original = replay.replayOverlay;
+    vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
+      const result = await original({ ...options, measureReplayWork: true, ...(mode === 'forced-exact' ? { forceExactReplay: true } : {}) });
+      const work = result.replayWork as typeof result.replayWork & { dependencyExecution?: { route?: string; reason?: string } };
+      exits.push({ route: work.dependencyExecution?.route, reason: work.dependencyExecution?.reason,
+        publicationFallback: work.sparsePublicationFallback });
+      return result;
+    });
+    const work = countDetectionWork();
+    expect(await init.syncShared(checkout)).toBe(generation);
+    vi.restoreAllMocks();
+    vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+
+    const { connection, status } = openSharedIndex(checkout);
+    if (!connection) throw new Error(`The published overlay did not open (${status.state}: ${status.refusal ?? ''})`);
+    let synced: Graph;
+    let syncedRecord: string | null;
+    try {
+      synced = readGraph(connection.getDb());
+      syncedRecord = (connection.getDb().prepare('SELECT value FROM project_metadata WHERE key = ?')
+        .get(RECORD_KEY)?.value as string | undefined) ?? null;
+    } finally { connection.close(); }
+
+    // A fresh plain index of the target: a clone of the commit plus the change.
+    const oracle = path.join(directory, 'oracle');
+    git(directory, ['clone', '-q', '--no-hardlinks', root, oracle]);
+    writeFiles(oracle, spec.change);
+    vi.stubEnv('CODEGRAPH_SHARED_DIR', path.join(directory, 'unused-store'));
+    const graph = await CodeGraph.init(oracle);
+    try {
+      expect(await graph.indexAll()).toMatchObject({ success: true, filesErrored: 0 });
+    } finally { graph.close(); }
+    const db = createDatabase(getDatabasePath(oracle), { readOnly: true }).db;
+    let target: Graph;
+    try { target = readGraph(db); } finally { db.close(); }
+    return { exits, work, synced, target, baseFrameworks, baseRecord, syncedRecord };
+  } finally {
+    for (const detector of spec.detectors ?? []) {
+      const index = registry.indexOf(detector);
+      if (index >= 0) registry.splice(index, 1);
+    }
+  }
+}
+
+function log(check: string, label: string, run: CaseRun): void {
+  console.log(JSON.stringify({
+    check, label, exits: run.exits, syncs: run.work.syncs,
+    scans: run.work.scans.map(({ name, origin, rows }) => ({ name, origin, rows })),
+    detects: run.work.detects.length, detectSides: [...new Set(run.work.detects.map(d => d.side))],
+    detectFrameworks: run.work.detectFrameworks, declared: run.work.declared,
+    baseFrameworks: run.baseFrameworks, targetFrameworks: run.target.frameworks, syncedFrameworks: run.synced.frameworks,
+    baseRecord: run.baseRecord, syncedRecord: run.syncedRecord,
+    calls: run.work.scans.filter(scan => scan.origin !== 'other').map(scan => `${scan.name} [${scan.origin}] < ${scan.stack}`),
+  }));
+}
+
+/** The published graph and framework metadata equal a fresh index of the target. */
+function expectFreshParity(run: CaseRun): void {
+  expect(run.target.edges.length, 'the target oracle has edges').toBeGreaterThan(0);
+  expect(run.synced.edges, 'published edges against a fresh index of the target').toEqual(run.target.edges);
+  expect(run.synced.refs, 'published references against a fresh index of the target').toEqual(run.target.refs);
+  expect(run.synced.frameworks, 'published framework metadata against a fresh index of the target').toEqual(run.target.frameworks);
+}
+
+const detectionScans = (work: DetectionWork, origin: Origin) =>
+  work.scans.filter(scan => scan.origin === origin).map(scan => `${scan.name} (${scan.rows} rows) < ${scan.stack}`);
+
+// Background files every case carries: a Go package of unrelated calls.
+const background: Record<string, string> = { 'go.mod': 'module example.com/background\n\ngo 1.22\n' };
+for (let i = 0; i < BACKGROUND; i++) {
+  background[`background${i}.go`] = `package background\nfunc background${i}() { unrelatedTarget${i}() }\nfunc unrelatedTarget${i}() {}\n`;
+}
+const provider = 'def existing_action():\n    return 1\n';
+const python = {
+  'reader.py': 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action()\n',
+  'changing_provider.py': provider,
+};
+const providerEdit = { 'changing_provider.py': `${provider}\ndef new_action():\n    return 2\n` };
+const mount = (prefix: string) => `import express from 'express';
+import routes from './routes';
+const app = express();
+app.use('${prefix}', routes);
+`;
+
+/** Edits outside every detection input, each in a project with a detected framework. */
+const unrelated: Record<string, Case> = {
+  // The keyed Go sync of b1's record test, beside the background package (framework `go`).
+  Go: {
+    files: {
+      ...background,
+      'hook.go': 'package background\n\ntype Hook struct {\n    Run any\n}\n\nfunc checkHook() { checkWiring() }\n',
+      'dispatch.go': 'package background\nfunc dispatchLater(h *Hook) { h.Run() }\nfunc dispatchEarlier(h *Hook) { h.Run() }\nfunc checkWiring() {}\n',
+      'wiring.go': 'package background\nfunc first() {}\nfunc second() {}\nfunc newHook() *Hook {\n    checkWiring()\n    return &Hook{Run: first}\n}\n',
+    },
+    change: { 'hook.go': 'package background\n\ntype Hook struct {\n    Run func()\n}\n\nfunc checkHook() { checkWiring() }\n' },
+  },
+  // Django by `manage.py` (review control B3's shape): the provider gains the function the reader calls.
+  Django: { files: { ...background, ...python, 'manage.py': 'import os\n' }, change: providerEdit },
+  // Express and React by package.json (review control B7's shape), with a Python edit.
+  Express: {
+    files: {
+      ...background, ...python,
+      'package.json': JSON.stringify({ dependencies: { express: '^5.0.0', react: '^19.0.0' } }),
+      'app.ts': mount('/'),
+      'routes.ts': "import { Router } from 'express';\nconst routes = Router();\nfunction item(req, res) { res.send('item'); }\n" +
+        "routes.get('/item', item);\nexport default routes;\n",
+    },
+    change: providerEdit,
+  },
+};
+
+describe.runIf(process.platform === 'linux')('a keyed sync outside every detection input reuses the detection', () => {
+  test.each(Object.keys(unrelated))('a keyed %s sync runs no detector, scans no file list and matches a fresh index', async name => {
+    const run = await runCase(unrelated[name]!);
+    log('keyed-detection-scans', name, run);
+    expect(run.work.syncs, 'shared syncs inside the count').toBe(1);
+    expect.soft({
+      detectionScans: detectionScans(run.work, 'detection'),
+      healScans: detectionScans(run.work, 'heal'),
+      detects: run.work.detects.map(({ framework, side }) => `${side}:${framework}`),
+      detectFrameworks: run.work.detectFrameworks,
+      declared: run.work.declared,
+    }, 'detection and heal work while the keyed sync ran').toEqual({
+      detectionScans: [], healScans: [], detects: [], detectFrameworks: [], declared: [],
+    });
+    expect(run.exits.map(exitOf), JSON.stringify(run.exits)).toEqual(['keyed']);
+    expectFreshParity(run);
+    expect(run.target.frameworks.resolver_frameworks_at_index, 'the fixture detects a framework').not.toBe('[]');
+  }, 240_000);
+});
+
+describe.runIf(process.platform === 'linux')('control: forced exact replay reaches the counters', () => {
+  test.each(Object.keys(unrelated))('control: a forced exact %s sync counts detection and heal work', async name => {
+    const run = await runCase(unrelated[name]!, 'forced-exact');
+    log('forced-exact-detection-scans', name, run);
+    expect(run.work.syncs).toBe(1);
+    expect(detectionScans(run.work, 'detection').length, 'detection getAllFilePaths and getAllFiles').toBeGreaterThan(0);
+    expect(run.work.scans.filter(scan => scan.origin === 'heal').length, 'healZeroNodeRows scans').toBeGreaterThan(0);
+    expect(new Set(run.work.detects.map(d => d.side)), 'detectors ran on both sides').toEqual(new Set(['extraction', 'resolver']));
+    expect(run.work.detectFrameworks).toEqual(expect.arrayContaining(['extraction', 'resolver']));
+    expect(run.work.declared).toContain('extraction');
+    expectFreshParity(run);
+  }, 240_000);
+});
+
+// Detectors registered by the trigger tests below, each reading the project one way.
+const directoryProbe: FrameworkResolver = {
+  name: 'detection-probe-directory',
+  detect: context => (context.listDirectories?.('plugins') ?? []).length > 0,
+  resolve: () => null,
+};
+const kindProbe: FrameworkResolver = {
+  name: 'detection-probe-kind',
+  detect: context => context.getNodesByKind('class').some(node => node.name === 'DetectionProbe'),
+  resolve: () => null,
+};
+const opaqueProbe: FrameworkResolver = {
+  name: 'detection-probe-opaque',
+  detect: context => context.getNodesByName('OpaqueProbe').length > 0,
+  resolve: () => null,
+};
+
+const setupPy = (requires: string) => `from setuptools import setup\n\nsetup(name="example", install_requires=[${requires}])\n`;
+const terraform = 'variable "region" {\n  default = "us-east-1"\n}\n\nlocals {\n  zone = var.region\n}\n';
+
+/** Changes that move the framework set, one per re-detection trigger, with the exit today's code takes. */
+const triggers: Record<string, Case & { exit: string }> = {
+  // Detection read `requirements.txt` while it was absent.
+  'an absent manifest that appears': {
+    files: { ...background, ...python }, change: { 'requirements.txt': 'django\n' }, exit: 'changed-inherited-resolver-input',
+  },
+  // Detection read the whole file list; `.tf` files add Terraform.
+  'a path added to the indexed list': {
+    files: { ...background, ...python }, change: { 'infra/main.tf': terraform }, exit: 'changed-post-extract-scope',
+  },
+  // Detection listed `plugins/`; a directory added under it adds the probe framework.
+  'a path added under a listed directory': {
+    files: { ...background, ...python, 'plugins/README.go': 'package plugins\n' },
+    change: { 'plugins/first/plugin.go': 'package first\nfunc Plugin() {}\n' },
+    detectors: [directoryProbe], exit: 'changed-post-extract-scope',
+  },
+  // `.gitignore` stops excluding `infra/`, so a tracked `.tf` file becomes indexed.
+  'a path that becomes indexed': {
+    files: { ...background, ...python, '.gitignore': 'infra/\n', 'infra/main.tf': terraform },
+    change: { '.gitignore': '# nothing ignored\n' }, exit: 'changed-post-extract-scope',
+  },
+  // Detection read `setup.py`, an indexed source; it now requires Django.
+  'a changed source': {
+    files: { ...background, ...python, 'setup.py': setupPy('') }, change: { 'setup.py': setupPy('"django"') },
+    exit: 'changed-post-extract-scope',
+  },
+  // Detection read every `class` node; the provider gains the class the probe looks for.
+  'a changed row of a read kind': {
+    files: { ...background, ...python }, change: { 'changing_provider.py': `${provider}\nclass DetectionProbe:\n    pass\n` },
+    detectors: [kindProbe], exit: 'changed-post-extract-scope',
+  },
+  // Detection asked for nodes by name, a read the record cannot key.
+  'an opaque read': {
+    files: { ...background, ...python }, change: { 'changing_provider.py': `${provider}\ndef OpaqueProbe():\n    return 3\n` },
+    detectors: [opaqueProbe], exit: 'changed-post-extract-scope',
+  },
+  // A base built before the record: detection runs as today.
+  'a base without the detection record': {
+    files: { ...background, ...python, 'setup.py': setupPy('') }, change: { 'setup.py': setupPy('"django"') },
+    withoutRecord: true, exit: 'changed-post-extract-scope',
+  },
+};
+
+describe.runIf(process.platform === 'linux')('each re-detection trigger moves the framework set with parity', () => {
+  test.each(Object.keys(triggers))('re-detects after %s', async name => {
+    const spec = triggers[name]!;
+    const run = await runCase(spec);
+    log('detection-trigger', name, run);
+    expect(run.work.syncs).toBe(1);
+    expect(run.target.frameworks.resolver_frameworks_at_index, 'the change moves the fresh framework set')
+      .not.toBe(run.baseFrameworks);
+    expect(run.exits.map(exitOf), JSON.stringify(run.exits)).toEqual([spec.exit]);
+    expectFreshParity(run);
+  }, 240_000);
+
+  test.runIf(process.platform === 'linux')('a keyed sync on a base without the record detects as today', async () => {
+    const run = await runCase({ ...unrelated.Django!, withoutRecord: true });
+    log('detection-without-record', 'Django', run);
+    expect(run.exits.map(exitOf), JSON.stringify(run.exits)).toEqual(['keyed']);
+    expect(new Set(run.work.detects.map(d => d.side)), 'detectors ran on both sides').toEqual(new Set(['extraction', 'resolver']));
+    expectFreshParity(run);
+  }, 240_000);
+});
