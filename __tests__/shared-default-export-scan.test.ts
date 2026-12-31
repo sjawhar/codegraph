@@ -16,20 +16,23 @@ import { CodeGraph } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
-import type { UnresolvedRef } from '../src/resolution/types';
+import { observeResolutionView, type UnresolvedRef } from '../src/resolution/types';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
+
+/** The exporting file: a comment names one function, the statement exports another. */
+const LIB = [
+  'export function helper(): number { return 1; }',
+  '// export default helper',
+  'export default function Engine(): number { return 2; }',
+].join('\n');
 
 it("scans an imported file's `export default` statements once across witnessed references", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-default-export-'));
   const { db } = createDatabase(':memory:');
   let graph: CodeGraph | undefined;
   try {
-    fs.writeFileSync(path.join(root, 'lib.ts'), [
-      'export function helper(): number { return 1; }',
-      '// export default helper',
-      'export default function Engine(): number { return 2; }',
-    ].join('\n'));
+    fs.writeFileSync(path.join(root, 'lib.ts'), LIB);
     const filePath = 'app.ts';
     fs.writeFileSync(path.join(root, filePath), [
       "import Engine from './lib';",
@@ -91,6 +94,60 @@ it("scans an imported file's `export default` statements once across witnessed r
     expect(posted(103)).toContainEqual({ kind: 'source', key: 'lib.ts' });
     expect(posted(103)).not.toContainEqual({ kind: 'scope', key: 'project' });
     expect(scans).toBe(1);
+  } finally {
+    db.close();
+    graph?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+// Witnessed views share the scan under their owner. A view that reads other
+// text for the exporting file must get the default that text exports, not the
+// default of the text an earlier view read.
+it("reads an imported file's `export default` statements again when a witnessed view reads different text for it", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-default-export-'));
+  const { db } = createDatabase(':memory:');
+  let graph: CodeGraph | undefined;
+  try {
+    fs.writeFileSync(path.join(root, 'lib.ts'), LIB);
+    const filePath = 'app.ts';
+    fs.writeFileSync(path.join(root, filePath), [
+      "import Engine from './lib';",
+      'export function drive(): void {',
+      '  Engine();',
+      '  Engine();',
+      '}',
+    ].join('\n'));
+    // The same lines, with the statement on the other function: its default is `helper`.
+    const edited = [
+      'export default function helper(): number { return 1; }',
+      '// export default helper',
+      'export function Engine(): number { return 2; }',
+    ].join('\n');
+    const index = await CodeGraph.init(root, { index: true });
+    graph = index;
+    const caller = index.getNodesInFile(filePath).find(node => node.name === 'drive')!;
+    const witnesses = new ReferenceWitnesses(db, 'capture');
+    const dependencies = new ResolutionDependencyCapture(db);
+    const resolver = new ReferenceResolver(root, index.queries);
+    resolver.clearCaches();
+    const view = observeResolutionContext(resolver.getResolutionContext(), dependencies);
+    // A view over the same owner whose readFile answers `text` for the exporting file.
+    const resolveReading = (text: string, producer: number, line: number): string | undefined => {
+      const reading = observeResolutionView(view, {
+        get: (context, property) => property === 'readFile'
+          ? (file: string) => file === 'lib.ts' ? text : context.readFile(file)
+          : Reflect.get(context, property),
+      }, 'dependencies');
+      const ref: UnresolvedRef = { filePath, line, column: 2, fromNodeId: caller.id, language: 'typescript', referenceKind: 'calls', referenceName: 'Engine' };
+      dependencies.begin(producer, caller.id);
+      const outcome = witnesses.capture(ref, undefined, reading, () => undefined, v => ({ result: resolver.resolveOne(ref, v) }));
+      dependencies.end(true);
+      const target = outcome.result?.targetNodeId;
+      return target ? index.getNode(target)?.name : undefined;
+    };
+    // The first text exports `Engine` by default; the second exports `helper`.
+    expect([resolveReading(LIB, 3, 3), resolveReading(edited, 4, 4)]).toEqual(['Engine', 'helper']);
   } finally {
     db.close();
     graph?.close();
