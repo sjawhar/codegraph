@@ -58,6 +58,12 @@ const INTACT_REASONS = {
   'incompatible-bundle-reference-order': 'receipt-format',
   /** A sealed base or overlay lacks a table, index or column that its format has (SQLite "no such ..."). */
   'damaged-sealed-schema': 'verified-corruption',
+  /**
+   * The base's synthesis proposal receipt has a version, registry or ICU stamp
+   * this engine does not read, or is an older receipt without scoped emitters,
+   * or the prior overlay's proposal replacements have another format.
+   */
+  'unproved-synthesis-proposal-receipt': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
