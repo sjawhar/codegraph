@@ -3203,6 +3203,10 @@ export class ReferenceResolver {
           witnesses.invalidate('go-unread-input');
           return goUnreadFileDeclares(typeName, methodName, dir, base);
         }
+        // The bytes of each unread file it checked decide the answer, and the
+        // fact per file is kept for every reader (GO_UNREAD_WITNESSES): each
+        // reader posts those files, on a hit as on the fill (ruling 190).
+        for (const [file] of evidence.checked) observedView.observeDependency?.('source', file, false);
         witnesses.observe('goUnreadMethod', [typeName, methodName, dir], evidence);
         return evidence.blocked;
       }
