@@ -260,16 +260,25 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     // Content-class members from the base's row and the files changed since it, not a scan (ruling 199).
     const contentClasses = stageReplayContentClasses(db, contentClassesOf);
     if (contentClasses) resolver.setReplayContentClasses(contentClasses);
-    // The Python root set (ruling 202), staged when the selection shows this
-    // change cannot move a root, before any reference is resolved.
+    // The Python root set (ruling 202), staged when this change cannot move a
+    // root, before any reference is resolved: no root input changed by its
+    // name, and the selection left ('python-root-set','') untouched. The
+    // bundle path's selection comes after scoped post-extract has run
+    // (resolveScopedExtraction), so there the set is staged up front when no
+    // Python source entered or left the list either, which a folder's first
+    // or last Python file needs; the selection must then leave it untouched.
     let pythonRoots: PythonRoots | undefined;
-    const stagePythonRoots = (selection: NonNullable<typeof work.dependencySelection>) => {
-      if (selection.changedLookups.some(([kind]) => kind === 'python-root-set') ||
-          changed.some(isPythonRootInput) || inputPaths.some(isPythonRootInput)) return;
+    const rootInputChanged = changed.some(isPythonRootInput) || inputPaths.some(isPythonRootInput);
+    const touchesRoots = (selection: NonNullable<typeof work.dependencySelection>) =>
+      selection.changedLookups.some(([kind]) => kind === 'python-root-set');
+    const stagePythonRoots = () => {
       pythonRoots = stageReplayPythonRoots(db, fromBase ? 'base' : 'prior_overlay');
       if (pythonRoots) resolver.setReplayPythonRoots(pythonRoots);
     };
-    if (!stage.bundles && work.dependencySelection) stagePythonRoots(work.dependencySelection);
+    const rootsStagedFirst = !rootInputChanged && (stage.bundles
+      ? !enteredOrLeft.some(file => file.endsWith('.py'))
+      : !!work.dependencySelection && !touchesRoots(work.dependencySelection));
+    if (rootsStagedFirst) stagePythonRoots();
     if (!stage.bundles) resolver.goFuncFieldSynthesis = { captureEdgeSpan: stage.captureSynthesis };
     const capture = new ResolutionDependencyCapture(db);
     const producer = (ref: { rowId?: number }) => ref.rowId;
@@ -327,7 +336,8 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
           postExtractIds: db.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id) });
       requirePatch(selection, 'missing-touched-dependency-reads');
       work.dependencySelection = selection;
-      stagePythonRoots(selection);
+      if (rootsStagedFirst) requirePatch(!touchesRoots(selection), 'python-roots-staged-before-a-root-move');
+      else if (!rootInputChanged && !touchesRoots(selection)) stagePythonRoots();
       const visibility = planHierarchyVisibility(db, {
         ranks, predecessor: openBundleReferenceOrder(db, BATCH_SIZE, 'prior_overlay'),
         withdrawn: stage.bundles.withdrawn,
