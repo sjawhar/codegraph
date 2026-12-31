@@ -14,6 +14,7 @@ import { BUNDLE_REFERENCE_ORDER_TABLES, openBundleReferenceOrder } from '../src/
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import * as referenceGroups from '../src/shared/replay-reference-groups';
 import * as replay from '../src/shared/replay';
+import { REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT, REPLAY_EDGE_ORDER_WINNERS } from '../src/shared/replay-logical-order';
 import { snapshot } from '../src/shared/snapshot';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from '../src/shared/resolution-dependencies';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
@@ -662,15 +663,21 @@ test.runIf(process.platform === 'linux')('rebuilds an older predecessor without 
     db.prepare(`SELECT name FROM main.sqlite_schema WHERE name = 'overlay_reference_order_receipt'`).get();
   // The older predecessor: the keyed overlay without its bundle reference order, as an engine
   // before bundle order published it. Every publication route now seals the order (D2), so no sync
-  // writes such an overlay. Dropping a table fires none of its triggers, so the dependency seal
-  // stays and the next sync refuses the overlay for its missing order, not for a damaged seal.
+  // writes such an overlay. The logical edge order is read through the reference order, so that
+  // engine wrote neither: both go. Dropping a table fires none of its triggers, so the dependency
+  // seal stays and the next sync refuses the overlay for its missing order, not for a damaged seal.
   const donor = createDatabase(overlayPath(checkout)).db;
   try {
     expect(orderReceipt(donor)).toBeDefined();
-    for (const table of BUNDLE_REFERENCE_ORDER_TABLES) donor.exec(`DROP TABLE main.${table}`);
-    expect(orderReceipt(donor)).toBeUndefined();
+    const older = [...BUNDLE_REFERENCE_ORDER_TABLES, REPLAY_EDGE_ORDER_RECEIPT, REPLAY_EDGE_ORDER_WINNERS, REPLAY_EDGE_ORDER_ANCHORS];
+    for (const table of older) donor.exec(`DROP TABLE IF EXISTS main.${table}`);
+    expect(donor.prepare(`SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name IN (${older.map(() => '?').join(', ')})`)
+      .all(...older)).toEqual([]);
     expect(dependencyReceipt(donor, 'main')).toBe('sealed');
   } finally { donor.close(); }
+  // The older overlay is a readable published index, not a damaged one.
+  const opened = openSharedIndex(checkout, 'verify');
+  try { expect(opened.status).toMatchObject({ state: 'ready', generation }); } finally { opened.connection?.close(); }
 
   write(checkout.root, 'provider.go', 'package contacts\nfunc unrelatedTarget() {}\n');
   const rebuilt = await syncWithOverlayWork(checkout, generation);
