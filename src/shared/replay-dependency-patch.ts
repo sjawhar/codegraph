@@ -164,6 +164,9 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
         AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
+    const indexedSize = db.prepare(`SELECT size FROM prior_overlay.files WHERE path = @path
+      UNION ALL SELECT size FROM base.files WHERE path = @path
+        AND NOT EXISTS (SELECT 1 FROM prior_overlay.mask_path WHERE path = @path) LIMIT 1`);
     requirePatch(offsets.size === scan.paths.length, 'duplicate-source-scan-path');
     const previousSources = new Set(previousPaths);
     const candidates = new Set(inputPaths);
@@ -225,6 +228,16 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
       }
       requirePatch(extracted.getDb().prepare('PRAGMA main.journal_mode = DELETE').get().journal_mode === 'delete', 'unsealed-touched-extraction');
       verifiedExtractionPath = extractedPath;
+      // Go's resolver reads the bytes of a package file stored over the source
+      // limit to tell whether a type declares a method (`witnessGoUnreadMethod`)
+      // and posts no dependency on them yet (plan 2.4: c2), so no keyed patch can
+      // select the calls a change to such a file moves. Until it does, a change
+      // that stores or drops such a file takes the edit-shape fallback.
+      const storedSize = extracted.getDb().prepare('SELECT size FROM files WHERE path = ?');
+      requirePatch(!changed.some(file => file.endsWith('.go') && !file.endsWith('_test.go') && (
+        isStoredOverSourceLimit(storedSize.get(file) as { size: number } | undefined) ||
+        isStoredOverSourceLimit(indexedSize.get({ path: file }) as { size: number } | undefined))),
+      'unproved-go-unread-file-change');
     } finally { extracted.close(); }
     phases?.enter('seed-replay');
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
