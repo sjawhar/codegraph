@@ -484,7 +484,7 @@ it.each(['exact', 'class-expression', 'manual-mocks'] as const)(
       // The keyed route attaches its first predecessor, staged from the base, as prior_overlay.
       sql.exec("ATTACH DATABASE ':memory:' AS prior_overlay; CREATE TABLE prior_overlay.mask_path (path TEXT PRIMARY KEY)");
       const selection = seekChangedReferenceDependencies(sql, [unrelated], false,
-        { bundles: { changes: [], inserted: [], withdrawn: new Set(), highWaterMark: 0 } });
+        { bundles: { changes: [], inserted: [], withdrawn: new Set(), highWaterMark: 0 }, frameworks: [] });
       expect(selection).toMatchObject({ existingFiles: true, changedOccurrences: 0, producers: [] });
       expect(sql.prepare(`SELECT producer, kind, key, CASE WHEN kind = 'source' THEN empty END AS empty
         FROM base.resolution_dependency_posting

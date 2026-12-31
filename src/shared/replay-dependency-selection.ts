@@ -2,7 +2,8 @@ import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
 import { overlayNodeMasks } from './attachment';
 import {
-  ANSWER_FACT_FIELDS, hierarchyFeed, refusedSelectionSource, selectChangedReaders, sealedRawNodesSql, sqlSelectionView,
+  ANSWER_FACT_FIELDS, hierarchyFeed, recordedResolverFrameworks, refusedSelectionSource, selectChangedReaders,
+  sealedRawNodesSql, sqlSelectionView,
   type ExtractionBundle, type LookupAddress, type NodeFacts, type PostingLookup, type ProducerId, type SelectionSource,
   type SqlSelectionSide,
 } from './dependency-selection';
@@ -90,6 +91,8 @@ export interface SchemaSelectionOptions {
   sourceOrderChanged?: boolean;
   changedInputOperations?: readonly string[];
   postExtractIds?: readonly string[];
+  /** The frameworks this sync's resolver detected (getDetectedFrameworks); the predecessor's are its recorded set. */
+  frameworks: readonly string[];
 }
 
 interface SchemaSelection {
@@ -113,6 +116,7 @@ export function schemaSelectionSource(db: SqliteDatabase, options: SchemaSelecti
 
 function openSchemaSelection(db: SqliteDatabase, {
   hasPrior, paths, bundles, inputPaths = paths, sourceOrderChanged = false, changedInputOperations = [], postExtractIds = [],
+  frameworks,
 }: SchemaSelectionOptions): SchemaSelection {
   if (dependencyReceipt(db, 'base') !== 'sealed') {
     return { source: refusedSelectionSource(new IncompatibleOrDamaged('damaged-dependency-receipt'), paths) };
@@ -264,6 +268,7 @@ function openSchemaSelection(db: SqliteDatabase, {
       change: {
         changedPaths: paths, inputPaths, changedInputOperations, sourceOrderChanged, postExtractChanges,
         withdrawn: bundles.withdrawn, nodeFields: ANSWER_FACT_FIELDS,
+        frameworks: { before: recordedResolverFrameworks(db, hasPrior ? 'prior_overlay' : 'base'), after: [...frameworks] },
       },
     },
     detail: { before, after, rows },
@@ -280,15 +285,17 @@ function openSchemaSelection(db: SqliteDatabase, {
 export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: readonly string[],
   hasPrior: boolean, {
     bundles, inputPaths = paths, sourceOrderChanged = false,
-    changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [],
+    changedInputOperations = [], onUnprovedInputOperation, postExtractIds = [], frameworks,
   }: {
     bundles: ReferenceBundlePatch; inputPaths?: readonly string[]; sourceOrderChanged?: boolean;
     changedInputOperations?: readonly string[];
     postExtractIds?: readonly string[];
     onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
+    /** As SchemaSelectionOptions.frameworks. */
+    frameworks: readonly string[];
   }): DependencySelection | undefined {
   const { source, detail } = openSchemaSelection(db,
-    { hasPrior, paths, bundles, inputPaths, sourceOrderChanged, changedInputOperations, postExtractIds });
+    { hasPrior, paths, bundles, inputPaths, sourceOrderChanged, changedInputOperations, postExtractIds, frameworks });
   const result = selectChangedReaders(source.views, source.postings, source.change);
   if (result.route === 'refused' || !detail) return undefined;
   let existingFiles = true;

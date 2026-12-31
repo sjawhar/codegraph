@@ -1,10 +1,12 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
+import { getFrameworkResolver } from '../resolution/frameworks';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isManualMockPath } from '../resolution/name-matcher';
 import { isObjectDataMember, OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { parseListedMemberId } from '../search/object-member-names';
+import { LANGUAGES } from '../types';
 import { columns } from './replay-facts';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-row-fields';
@@ -110,6 +112,13 @@ export interface PostingLookup {
   wiredSubtypes(producer: ProducerId): Iterable<string>;
 }
 
+/**
+ * The resolving frameworks (ReferenceResolver.getDetectedFrameworks, the names that
+ * `resolver_frameworks_at_index` records) of the predecessor and of the target. `before`
+ * is null when the predecessor recorded none.
+ */
+export interface FrameworkSets { readonly before: readonly string[] | null; readonly after: readonly string[] }
+
 export interface ChangeSet {
   readonly changedPaths: readonly string[];                   // replaced bundles: added, changed, deleted
   readonly inputPaths: readonly string[];                     // changed non-source inputs
@@ -119,6 +128,8 @@ export interface ChangeSet {
   readonly withdrawn: ReadonlySet<ProducerId>;                // producers of replaced bundles; always re-resolved
   /** Added: the node columns whose change makes a node changed: ANSWER_FACT_FIELDS (S-f), never a column no resolver reads. */
   readonly nodeFields: readonly string[];
+  /** Added: the framework sets that the resolver's `framework-set` reads answer from, before and after the edit. */
+  readonly frameworks: FrameworkSets;
 }
 
 export type SelectionResult =
@@ -129,7 +140,45 @@ export type SelectionResult =
 
 export interface SelectionSource { readonly views: { readonly before: SelectionView; readonly after: SelectionView }; readonly postings: PostingLookup; readonly change: ChangeSet }
 
-export interface ParentBaseInput { readonly changedPaths: readonly string[]; readonly inputPaths?: readonly string[]; readonly changedInputOperations?: readonly string[] }
+export interface ParentBaseInput {
+  readonly changedPaths: readonly string[];
+  readonly inputPaths?: readonly string[];
+  readonly changedInputOperations?: readonly string[];
+  /** The target's resolving frameworks: getDetectedFrameworks of a resolver that detected over T. */
+  readonly targetFrameworks: readonly string[];
+}
+
+/** The resolving frameworks that `schema` recorded (CodeGraph.stampIndexedFrameworks), or null when it recorded none. */
+export function recordedResolverFrameworks(db: SqliteDatabase, schema: 'base' | 'prior_overlay'): readonly string[] | null {
+  if (!hasTable(db, schema, 'project_metadata')) return null;
+  const row = db.prepare(`SELECT value FROM ${schema}.project_metadata WHERE key = 'resolver_frameworks_at_index'`).get();
+  if (typeof row?.value !== 'string') return null;
+  try {
+    const names: unknown = JSON.parse(row.value);
+    return Array.isArray(names) && names.every(name => typeof name === 'string') ? names : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The languages whose resolving framework set (getResolvingFrameworks) differs: the languages of
+ * each framework in one set only, and every language for a framework with no language list, an
+ * unknown framework name or a predecessor that recorded no set.
+ */
+function changedFrameworkLanguages({ before, after }: FrameworkSets): Iterable<string> {
+  if (before === null) return LANGUAGES;
+  const previous = new Set(before);
+  const next = new Set(after);
+  const languages = new Set<string>();
+  for (const name of [...before.filter(name => !next.has(name)), ...after.filter(name => !previous.has(name))]) {
+    const framework = getFrameworkResolver(name);
+    const listed = framework?.resolveLanguages ?? framework?.languages;
+    if (!listed) return LANGUAGES;
+    for (const language of listed) languages.add(language);
+  }
+  return languages;
+}
 
 // The extraction marks named class expressions with a signature. A change
 // within one can affect CommonJS export binding even if the node is unchanged.
@@ -194,6 +243,9 @@ function deriveChangedReaders(
   let changedOccurrences = 0;
   if (change.sourceOrderChanged) add('source-order', '');
   for (const operation of change.changedInputOperations) add(INPUT_OPERATION_POSTING_KIND, operation);
+  // The resolver posts ('framework-set', language) for the frameworks that resolve a reference
+  // written in that language (frameworksFor, src/resolution/index.ts).
+  for (const language of changedFrameworkLanguages(change.frameworks)) add('framework-set', language);
   for (const file of change.inputPaths) {
     add('source', file);
     if (isDeclarationFile(file)) add('ambient', 'declaration-files');
@@ -603,7 +655,7 @@ export function refusedSelectionSource(refusal: IncompatibleOrDamaged, changedPa
     views: { before: UNREAD_VIEW, after: UNREAD_VIEW },
     postings: { sealed: false, refusal, readers: () => [], subtypes: () => [], wiredSubtypes: () => [] },
     change: { changedPaths, inputPaths: [], changedInputOperations: [], sourceOrderChanged: false,
-      postExtractChanges: [], withdrawn: new Set(), nodeFields: [] },
+      postExtractChanges: [], withdrawn: new Set(), nodeFields: [], frameworks: { before: [], after: [] } },
   };
 }
 
@@ -766,6 +818,7 @@ export function parentBaseSelectionSource(db: SqliteDatabase, input: ParentBaseI
       inputPaths: [...new Set([...changedPaths, ...(input.inputPaths ?? [])])],
       changedInputOperations: [...(input.changedInputOperations ?? [])],
       sourceOrderChanged, postExtractChanges, withdrawn, nodeFields: ANSWER_FACT_FIELDS,
+      frameworks: { before: recordedResolverFrameworks(db, 'base'), after: [...input.targetFrameworks] },
     },
   };
 }

@@ -118,7 +118,7 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const replacement = installDependencyStage(db, [file], new Set([file]));
     db.exec('DETACH DATABASE extracted');
-    const selection = seekChangedReferenceDependencies(db, [file], true, { bundles: replacement.bundles })!;
+    const selection = seekChangedReferenceDependencies(db, [file], true, { bundles: replacement.bundles, frameworks: [] })!;
     expect(selection.producers).toEqual([]);
     const capture = new ResolutionDependencyCapture(db);
     const outcomes = new ReplayDependencyOutcomes(db, ref => ref.rowId, () => false);
