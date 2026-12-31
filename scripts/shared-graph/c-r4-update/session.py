@@ -338,7 +338,9 @@ def job_spec(kind, repo, commit, cli, state_dir, sources, **extra):
     cert, _ = collector(state_dir)
     label = f'{"b" if kind == "base" else "u"}{short(repo)}-{commit[:8]}-{cli["head"][:6]}{extra.pop("suffix", "")}'
     env = {'CR4_REPO': REPOS[repo]['canonical'], 'CR4_COMMIT': commit, 'CR4_CLI_URI': cli['archive'], 'CR4_CLI_SHA': cli['sha256'],
-           'HOME': '/scratch/home', 'TMPDIR': '/scratch/tmp'}
+           'HOME': '/scratch/home', 'TMPDIR': '/scratch/tmp',
+           # The engine's 60 s main-thread watchdog killed a Legion base build after 11,242 s (blg-629b2dfb-0aeffa-r3).
+           'CODEGRAPH_NO_WATCHDOG': '1'}
     if repo == 'agent-infra':
         env.update({'CR4_PRIVATE': 'ciphertext', 'CR4_COLLECTOR_CERT': base64.b64encode(cert.read_bytes()).decode()})
     else:

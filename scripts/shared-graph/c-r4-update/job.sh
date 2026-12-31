@@ -62,6 +62,8 @@ if [[ $CR4_KIND == base ]]; then
     > "$W/results/build.out" 2> "$W/results/build.err" || rc=$?
   end=$(date +%s.%N)
   say "base build exit=$rc seconds=$(python3 -c 'import sys; print(round(float(sys.argv[2]) - float(sys.argv[1]), 3))' "$start" "$end")"
+  # The phase trace holds names, times and counts only: kept also when the build fails, to show how far it got.
+  if (( rc != 0 )) && [[ -f $W/traces/phases.jsonl ]]; then pod put "$W/traces/phases.jsonl" phases.jsonl >&3 || true; fi
   (( rc == 0 ))
   generation=$(tr -d '\n' < "$repo_dir/newest")
   manifest="$repo_dir/bases/$generation/manifest.json"
