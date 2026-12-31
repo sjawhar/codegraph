@@ -1,7 +1,9 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { InputWitness } from '../resolution/input-reader';
 import { BaseInvariantError } from './base-invariants';
-import { parentBaseSelectionSource, selectChangedReaders, type ParentBaseInput } from './dependency-selection';
+import {
+  parentBaseSelectionSource, selectChangedReaders, type ParentBaseInput, type PostingLookup, type ProducerId,
+} from './dependency-selection';
 import { classifyInheritedInputChanges } from './replay-dependency-selection';
 import { DEPENDENCY_POSTINGS, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
 import { inputOperationKey } from './witnesses';
@@ -119,7 +121,10 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   const referenceFiles = new Set(db.prepare('SELECT DISTINCT file_path AS path FROM main.unresolved_refs')
     .all().map(row => String(row.path)));
   const inScopeFileCount = Number(db.prepare('SELECT count(*) AS count FROM main.files').get()?.count ?? 0);
-  const producerFile = db.prepare('SELECT file_path FROM base.raw_unresolved_refs WHERE rowid = ?');
+  const appended = db.prepare("SELECT 1 FROM base.sqlite_schema WHERE type = 'table' AND name = 'resolution_post_extract_refs'").get()
+    ? db.prepare('SELECT file_path FROM base.resolution_post_extract_refs WHERE id = ?') : undefined;
+  const raw = db.prepare('SELECT file_path FROM base.raw_unresolved_refs WHERE rowid = ?');
+  const producerFile = (producer: ProducerId) => raw.get(producer) ?? appended?.get(producer);
 
   const inherited = classifyInheritedInputChanges(change.root, change.inheritedInputs);
   const operationPath = new Map(change.inheritedInputs.map(({ op }) => [inputOperationKey(op), op.path]));
@@ -143,18 +148,30 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
 
   const select = (input: ParentBaseInput): Set<string> => {
     const source = parentBaseSelectionSource(db, input);
-    const result = selectChangedReaders(source.views, source.postings, source.change);
+    const result = selectChangedReaders(source.views, withAppendedReaders(source.postings), source.change);
     if (result.route === 'refused') {
       throw new BaseInvariantError('dependency_selection', `Base update cannot select changed readers: ${result.refusal.message}`,
         { cause: result.refusal });
     }
     const files = new Set<string>();
     for (const producer of result.producers) {
-      const row = producerFile.get(producer);
+      const row = producerFile(producer);
       if (!row) throw new BaseInvariantError('raw_facts', `Parent reader ${producer} has no reference row`);
       files.add(String(row.file_path));
     }
     return files;
+  };
+  // A framework's appended reference (resolution_post_extract_refs) is a reader
+  // with no raw extraction row, which the parent adapter's readers skip. Its
+  // postings select its file like any other reader's (review of 9a6282cd, High 1).
+  const withAppendedReaders = (postings: PostingLookup): PostingLookup => !appended ? postings : {
+    ...postings,
+    *readers(address) {
+      yield* postings.readers(address);
+      for (const { producer } of posted.iterate(...address)) {
+        if (Number.isSafeInteger(producer) && Number(producer) > 0 && appended.get(producer)) yield Number(producer);
+      }
+    },
   };
   const inScope = (files: Iterable<string>) => sorted([...files].filter(file => referenceFiles.has(file)));
 

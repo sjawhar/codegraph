@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import * as ftsScorer from '../src/db/fts-scorer';
 import type { BaseResolutionScope } from '../src/shared/base-resolution-scope';
 import { buildBase, updateBase } from '../src/shared/build';
+import * as selection from '../src/shared/dependency-selection';
 import type { BaseManifest } from '../src/shared/store';
 
 // Plan t3s, in process: `base update` resolves only its changed scope, and each
@@ -168,13 +169,34 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
       db.prepare("SELECT count(*) AS n FROM raw_unresolved_refs WHERE file_path = 'routes.tsx'").get()?.n,
       db.prepare("SELECT reference_name AS name FROM resolution_post_extract_refs WHERE file_path = 'routes.tsx'").all(),
     ])).toEqual([0, [{ name: 'Screen' }]]);
+    // The appended reader also posts R9's catch-all `scope` key, which every edit touches until ruling 191's
+    // D4 removes it. Hide that key's readers so the edit below leaves routes.tsx out of scope and replays it.
+    const select = selection.selectChangedReaders;
+    const spy = vi.spyOn(selection, 'selectChangedReaders').mockImplementation((views, postings, change) =>
+      select(views, { ...postings, readers: address => address[0] === 'scope' ? [] : postings.readers(address) }, change));
     repository.change({ 'unrelated.ts': `\n${unrelated}` });
     const updated = await repository.update(parent);
-    // routes.tsx keeps the parent's outcome, so its appended reference is replayed, not resolved.
-    expect(updated.resolved).not.toContain('routes.tsx');
+    expect(spy).toHaveBeenCalled();
+    spy.mockRestore();
+    expect(updated.resolved).toEqual(['unrelated.ts']);
     const fresh = await expectFreshGraph(repository, updated);
     const order = readValue(fresh.database, db => postings(db, 'framework-reference-order'));
     expect(order).toEqual([expect.objectContaining({ file: 'routes.tsx' })]);
     expect(readValue(updated.database, db => postings(db, 'framework-reference-order'))).toEqual(order);
+  }, 180_000);
+
+  test('re-resolves an appended reference whose only reader posting is post-extract (High 1)', async () => {
+    const repository = scopedRepository(appendedOnlyRoutes);
+    const parent = await repository.build();
+    // Screen moves down a line: its node ID changes, and the route's appended reference must follow it.
+    repository.change({ 'screen.tsx': `\n${screen}` });
+    const updated = await repository.update(parent);
+    const fresh = await expectFreshGraph(repository, updated);
+    const routeTarget = (database: string) => readValue(database, db => db.prepare(`SELECT e.target FROM edges e
+      JOIN nodes s ON s.id = e.source WHERE s.kind = 'route' AND s.name = '/new' AND e.kind = 'references'`).all());
+    expect(routeTarget(fresh.database)).not.toEqual(routeTarget(parent.database));
+    expect(routeTarget(updated.database)).toEqual(routeTarget(fresh.database));
+    expect(updated.resolved).toContain('routes.tsx');
+    expect(updated.manifest.resolutionScope?.expectedFiles).toContain('routes.tsx');
   }, 180_000);
 });
