@@ -439,11 +439,11 @@ const SPAN_SUBSTITUTE = `ALTER TABLE synthesis_edge_span RENAME TO former_synthe
 // green since 39a206ad, kept green through the proof refactor.
 test.runIf(process.platform === 'linux').each([
   { scenario: 'intact', reason: null, mutation: null, spans: 1 },
-  { scenario: 'truncated', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'truncated', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'UPDATE synthesis_edge_span SET after_id = after_id + 1 WHERE closed = 1', spans: 1 },
-  { scenario: 'unreadable', reason: 'unproved-predecessor-derived-output',
+  { scenario: 'unreadable', reason: 'damaged-predecessor-synthesis-span',
     mutation: 'INSERT INTO synthesis_edge_span VALUES (2, 0, 9007199254740992, 0)', spans: 2 },
-  { scenario: 'substituted', reason: 'unproved-predecessor-derived-output', mutation: SPAN_SUBSTITUTE, spans: 1 },
+  { scenario: 'substituted', reason: 'damaged-predecessor-synthesis-span', mutation: SPAN_SUBSTITUTE, spans: 1 },
   { scenario: 'proposal', reason: null, mutation: 'UPDATE synthesis_proposal_receipt SET version = 999', spans: 1 },
 ] as const)('T4 no-edit row ($scenario)', async ({ scenario, reason, mutation, spans }) => {
   const { checkout, generation, directory, base } = await sharedFixture(synthesisFiles);
@@ -456,8 +456,15 @@ test.runIf(process.platform === 'linux').each([
       expect(db.prepare('SELECT count(*) AS n FROM synthesis_edge_span').get().n).toBe(spans);
     });
   }
+  const record = path.join(directory, 't4-record.json');
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
   const measured = await observeSync(checkout);
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', undefined);
   expect(outcome(measured), scenario).toBe(reason === null ? 'kept' : `fallback ${reason}`);
+  // A mutated base span is damage: the sync rebuilds from the base (ruling 136 §5).
+  if (reason !== null) {
+    expect(JSON.parse(fs.readFileSync(record, 'utf8')), scenario).toMatchObject({ route: `rebuild:${reason}`, reason });
+  }
   await expectFresh(checkout, directory, generation, `${scenario} after an unchanged sync`);
 }, 120_000);
 
