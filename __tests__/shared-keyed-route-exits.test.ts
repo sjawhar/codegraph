@@ -6,12 +6,19 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase } from '../src/db/sqlite-adapter';
+import { ReferenceResolver } from '../src/resolution';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
+import * as overlayInputReceipt from '../src/shared/overlay-input-receipt';
+import * as affectedReferences from '../src/shared/replay-affected-references';
+import * as dependencySelection from '../src/shared/replay-dependency-selection';
+import * as resolutionDependencies from '../src/shared/resolution-dependencies';
 import { DEPENDENCY_POSTINGS } from '../src/shared/resolution-dependencies';
 import { overlayPath } from '../src/shared/store';
 
@@ -23,6 +30,7 @@ const reader = 'import changing_provider\n\ndef read_provider():\n    return cha
 const withCall = `${provider}\ndef new_action():\n    return 2\n`;
 const bodyEdit = `${provider}\ndef new_action():\n    return 3\n`;
 const thisFile = '__tests__/shared-keyed-route-exits.test.ts';
+const repositoryRoot = path.resolve(__dirname, '..');
 // resolution-dependencies.ts keeps the seal table's name private; the check below proves it exists.
 const DEPENDENCY_SEAL = 'resolution_dependency_seal';
 const directories: string[] = [];
@@ -147,3 +155,236 @@ test.runIf(process.platform === 'linux')('census records a damaged prior depende
       site: expect.stringMatching(/^src\/shared\/replay-predecessor-proof\.ts:\d+$/), inSharedSync: true });
   }
 }, 90_000);
+
+// ---------------------------------------------------------------------------
+// Helpers for the tests below (TaxWorker4).
+
+/** The edit-shape exit module, loaded per test so a tree without it fails each test, not the file. */
+async function exitModule() {
+  return await import('../src/shared/edit-shape-exit');
+}
+
+/**
+ * Make `name` of `owner` throw `error` on the first call whose stack matches
+ * `caller` (the step a sink guards); every other call runs the original.
+ * Returns the number of injections, so a test proves the step was reached.
+ */
+function injectAt<T extends object>(owner: T, name: string, caller: RegExp, error: unknown): { fired: number } {
+  const state = { fired: 0 };
+  const original = (owner as Record<string, (...args: unknown[]) => unknown>)[name]!;
+  vi.spyOn(owner as Record<string, (...args: unknown[]) => unknown>, name).mockImplementation(function (this: unknown, ...args: unknown[]) {
+    if (state.fired === 0 && caller.test(new Error().stack ?? '')) {
+      state.fired++;
+      throw error;
+    }
+    return original.apply(this, args);
+  });
+  return state;
+}
+
+/** Make the prior overlay's input receipt read throw `error` once (the read `prepareOverlayInputReceipt` guards). */
+function failReceiptRead(error: unknown): { fired: number } {
+  const state = { fired: 0 };
+  const original = overlayInputReceipt.prepareOverlayInputReceipt;
+  vi.spyOn(overlayInputReceipt, 'prepareOverlayInputReceipt').mockImplementation((base, current, donor) => {
+    const failing = donor && new Proxy(donor, {
+      get(target, property, receiver) {
+        if (property !== 'prepare') {
+          const value = Reflect.get(target, property, receiver) as unknown;
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+        return (sql: string) => {
+          if (state.fired === 0 && /project_metadata|overlay_input_receipt/.test(sql)) {
+            state.fired++;
+            throw error;
+          }
+          return target.prepare(sql);
+        };
+      },
+    });
+    return original(base, current, failing);
+  });
+  return state;
+}
+
+/** A real node:sqlite SQLITE_BUSY error: a reader with no busy timeout against an exclusive writer. */
+function realBusyError(directory: string): Error {
+  const file = path.join(directory, 'busy.db');
+  const writer = new DatabaseSync(file);
+  writer.exec("PRAGMA journal_mode = DELETE; CREATE TABLE t (x); INSERT INTO t VALUES (1); BEGIN EXCLUSIVE");
+  const reader = new DatabaseSync(file);
+  try {
+    reader.exec('PRAGMA busy_timeout = 0');
+    reader.prepare('SELECT x FROM t').all();
+  } catch (error) {
+    return error as Error;
+  } finally {
+    reader.close();
+    writer.exec('ROLLBACK');
+    writer.close();
+  }
+  throw new Error('the reader was not refused with SQLITE_BUSY');
+}
+
+function readRecord(file: string): { route: string | null; reason: string | null } {
+  return JSON.parse(fs.readFileSync(file, 'utf8')) as { route: string | null; reason: string | null };
+}
+
+const linuxTest = test.runIf(process.platform === 'linux');
+
+// ---------------------------------------------------------------------------
+// Decision 1: one predicate types a failed read.
+
+test('asUnreadableInput types each kind of failed read and returns any other error unchanged', async () => {
+  const { asUnreadableInput } = await exitModule();
+  const { IncompatibleOrDamaged, RetryOrRefuse } = await import('../src/shared/replay-refusals');
+  const directory = scratch('codegraph-unreadable-input-');
+  const db = new DatabaseSync(path.join(directory, 'sealed.db'));
+  db.exec('CREATE TABLE present (x)');
+  const thrown = (run: () => unknown): unknown => {
+    try { run(); } catch (error) { return error; }
+    throw new Error('expected a throw');
+  };
+  const typeError = new TypeError('a defect');
+  const rows: [string, unknown, string | undefined][] = [
+    ['no such table', thrown(() => db.prepare('SELECT * FROM absent').all()), 'IncompatibleOrDamaged:damaged-sealed-schema'],
+    ['no such column', thrown(() => db.prepare('SELECT absent FROM present').all()), 'IncompatibleOrDamaged:damaged-sealed-schema'],
+    ['SQLITE_BUSY', realBusyError(directory), 'RetryOrRefuse:unreadable-required-input'],
+    ['ENOENT', thrown(() => fs.readFileSync(path.join(directory, 'absent'))), 'RetryOrRefuse:unreadable-required-input'],
+    ['SQLite syntax error', thrown(() => db.prepare('SELEC 1').all()), undefined],
+    ['TypeError', typeError, undefined],
+  ];
+  db.close();
+  expect(rows).toHaveLength(6);
+  for (const [label, error, expected] of rows) {
+    const typed = asUnreadableInput(error);
+    if (expected === undefined) {
+      expect(typed, label).toBe(error);
+      continue;
+    }
+    expect(typed instanceof IncompatibleOrDamaged || typed instanceof RetryOrRefuse, label).toBe(true);
+    const refusal = typed as InstanceType<typeof IncompatibleOrDamaged> | InstanceType<typeof RetryOrRefuse>;
+    expect(`${refusal.name}:${refusal.reason}`, label).toBe(expected);
+    expect(refusal.cause, label).toBe(error);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The sync record's route for each kind of exit (plan 4.2).
+
+linuxTest('the record says edit-shape-fallback with the reason when strict mode is off', async () => {
+  const { checkout, generation, root, directory } = await fixture(4, { [providerPath]: withCall });
+  const record = path.join(directory, 'record.json');
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+  fs.writeFileSync(path.join(root, providerPath), bodyEdit);
+  expect(await syncShared(checkout)).toBe(generation);
+  expect(readRecord(record)).toMatchObject({ route: 'edit-shape-fallback', reason: 'unselected-incident-edge' });
+}, 90_000);
+
+linuxTest('the record says rebuild:<reason> for a damaged prior dependency receipt', async () => {
+  const { checkout, generation, root, directory } = await fixture(4);
+  const overlay = createDatabase(overlayPath(checkout)).db;
+  try { overlay.exec(`DROP TABLE ${DEPENDENCY_SEAL}`); } finally { overlay.close(); }
+  const record = path.join(directory, 'record.json');
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+  fs.writeFileSync(path.join(root, providerPath), withCall);
+  expect(await syncShared(checkout)).toBe(generation);
+  expect(readRecord(record)).toMatchObject({ route: 'rebuild:damaged-prior-dependency-receipt' });
+}, 90_000);
+
+linuxTest('a busy prior overlay refuses the sync, keeps the overlay, and the record says refused:<reason>', async () => {
+  const { checkout, root, directory } = await fixture(4);
+  const record = path.join(directory, 'record.json');
+  const exits = path.join(directory, 'census');
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', exits);
+  vi.stubEnv('CODEGRAPH_SYNC_RECORD', record);
+  const before = fs.statSync(overlayPath(checkout)).ino;
+  const injected = failReceiptRead(realBusyError(directory));
+  fs.writeFileSync(path.join(root, providerPath), withCall);
+  await expect(syncShared(checkout)).rejects.toThrow(/needs-rebase: Sync refused \(unreadable-required-input\)/);
+  expect(injected.fired).toBe(1);
+  expect(fs.statSync(overlayPath(checkout)).ino, 'nothing was published over the overlay').toBe(before);
+  expect(readRecord(record)).toMatchObject({ route: 'refused:unreadable-required-input' });
+  expect(census(exits).filter(line => line.class === 'RetryOrRefuse')).toEqual([expect.objectContaining({
+    reason: 'unreadable-required-input', condition: 'unreadable-input', inSharedSync: true })]);
+}, 90_000);
+
+// ---------------------------------------------------------------------------
+// M5: a sink narrows; a TypeError in the step it guards propagates (R1).
+
+linuxTest('a TypeError reading the prior input receipt propagates', async () => {
+  const { checkout, root } = await fixture(4);
+  const injected = failReceiptRead(new TypeError('injected receipt defect'));
+  fs.writeFileSync(path.join(root, providerPath), withCall);
+  await expect(syncShared(checkout)).rejects.toThrow('injected receipt defect');
+  expect(injected.fired).toBe(1);
+}, 90_000);
+
+linuxTest('a TypeError in keyed-route edge synthesis propagates', async () => {
+  const { checkout, root } = await fixture(4);
+  const injected = injectAt(ReferenceResolver.prototype, 'runHarnessWholeGraphSynthesis', /tryDependencyPatch/,
+    new TypeError('injected synthesis defect'));
+  fs.writeFileSync(path.join(root, providerPath), withCall);
+  await expect(syncShared(checkout)).rejects.toThrow('injected synthesis defect');
+  expect(injected.fired).toBe(1);
+}, 90_000);
+
+linuxTest('a TypeError staging the base predecessor propagates', async () => {
+  const { checkout, root } = await fixture(0);
+  // A first keyed step from the base stages its predecessor; the fixture's own sync already did, so drop the overlay's delta.
+  const injected = injectAt(dependencySelection, 'matchingBaseReferencePopulation', /stageBasePredecessor/,
+    new TypeError('injected population defect'));
+  fs.writeFileSync(path.join(root, providerPath), withCall);
+  await expect(syncShared(checkout)).rejects.toThrow('injected population defect');
+  expect(injected.fired).toBe(1);
+}, 90_000);
+
+linuxTest('a TypeError in the old builder affected-execution proof propagates', async () => {
+  const { checkout, root, directory } = await fixture(4, { [providerPath]: withCall });
+  // The census lets the base caller edit leave the keyed route for the old builder, whose proof is injected.
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
+  const injected = injectAt(affectedReferences, 'planAffectedExecution', /buildReplayOverlay/,
+    new TypeError('injected execution-proof defect'));
+  fs.writeFileSync(path.join(root, providerPath), bodyEdit);
+  await expect(syncShared(checkout)).rejects.toThrow('injected execution-proof defect');
+  expect(injected.fired).toBe(1);
+}, 90_000);
+
+linuxTest('a TypeError in the old builder dependency feed propagates', async () => {
+  const { checkout, root, directory } = await fixture(4, { [providerPath]: withCall });
+  vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', path.join(directory, 'census'));
+  const injected = injectAt(resolutionDependencies, 'dependencyReceipt', /planDependencyFeed/,
+    new TypeError('injected feed defect'));
+  fs.writeFileSync(path.join(root, providerPath), bodyEdit);
+  await expect(syncShared(checkout)).rejects.toThrow('injected feed defect');
+  expect(injected.fired).toBe(1);
+}, 90_000);
+
+// ---------------------------------------------------------------------------
+// The pending list cannot keep a stale row: a nested vitest run of a fixture
+// test that reaches no exit fails with the entry listed, and passes without it.
+
+test('a pending entry the test does not reach fails that test', () => {
+  const directory = scratch('codegraph-pending-control-');
+  const vitest = path.join(repositoryRoot, 'node_modules', 'vitest', 'vitest.mjs');
+  const config = path.join(repositoryRoot, '__tests__', 'fixtures', 'edit-shape-pending', 'vitest.config.mts');
+  const run = (entries: unknown[]) => {
+    const list = path.join(directory, `pending-${entries.length}.json`);
+    fs.writeFileSync(list, JSON.stringify(entries));
+    const env: NodeJS.ProcessEnv = { ...process.env, CODEGRAPH_EDIT_SHAPE_PENDING_LIST: list };
+    for (const name of Object.keys(env)) {
+      if (name.startsWith('CODEGRAPH_EDIT_SHAPE_') && name !== 'CODEGRAPH_EDIT_SHAPE_PENDING_LIST') delete env[name];
+      if (name.startsWith('VITEST')) delete env[name];
+    }
+    return spawnSync(process.execPath, [vitest, 'run', '--config', config], { cwd: repositoryRoot, env, encoding: 'utf8', timeout: 120_000 });
+  };
+  const entry = { reason: 'unselected-incident-edge', testFile: '__tests__/fixtures/edit-shape-pending/unreached.fixture.ts',
+    testName: 'reaches no keyed-route exit', closedBy: 'R9 PR b1 control' };
+  const listed = run([entry]);
+  expect(listed.status, listed.stdout + listed.stderr).not.toBe(0);
+  expect(listed.stdout + listed.stderr).toContain('lists unselected-incident-edge for this test, and the test did not reach it');
+  const unlisted = run([]);
+  expect(unlisted.status, unlisted.stdout + unlisted.stderr).toBe(0);
+}, 300_000);
