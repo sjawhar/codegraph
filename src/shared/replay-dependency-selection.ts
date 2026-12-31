@@ -1,6 +1,6 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
-import { contentClassesNamed } from '../resolution/content-classes';
+import { contentClassesNamed, mayBeInContentClass } from '../resolution/content-classes';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
@@ -226,7 +226,8 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     // Ruling 199: a file that is indexed now (edited, new, renamed in, or newly
     // indexed) and is in a content class may have joined it; one that left it
     // was a member, whose readers read its source.
-    if (current.exists && contentClassesNamed(file).length) {
+    if (current.exists && mayBeInContentClass(file)) {
+      // Without the reader, every registry class the path can be in (a family's keys need the text).
       for (const id of contentClassesOf ? contentClassesOf(file) : contentClassesNamed(file).map(({ id }) => id)) {
         add('content-class', id);
       }

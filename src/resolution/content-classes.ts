@@ -10,10 +10,15 @@
  * blanked by withoutLongRuns, null over MAX_SOURCE_FILE_SIZE_BYTES), so a
  * memo fill that reads a member sees the text its class was decided from.
  *
- * A shared base stores each class's members (shared_base_content_classes);
- * a keyed sync derives the current members from that row and the files that
- * changed since the base, and selection touches ('content-class', id) when a
- * changed file of the class's extensions now matches.
+ * A family (ruling 203) is a class per key its files' text names, with the
+ * id `${family}:${key}`: `c-define:USE_X` holds the files that `#define`
+ * USE_X. A reader asks one key's class; none asks for a whole family.
+ *
+ * A shared base stores each class's members, one row per member keyed by
+ * the class (shared/content-class-stage.ts), so one class is read with one
+ * range probe; a keyed sync derives the current members from those rows and
+ * the files changed since the base, and selection touches
+ * ('content-class', id) for each class a changed file is in now.
  */
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 
@@ -21,16 +26,42 @@ export interface ContentClass {
   readonly id: string;
   /** The file name endings a member can have: no file without one is read for the class. */
   readonly extensions: readonly string[];
+  /** Whether the extensions match without regard to case. */
+  readonly ignoreCase?: boolean;
   /** Whether a file with one of the extensions can be a member by its path alone; absent = any such path. */
   readonly named?: (file: string) => boolean;
   /**
    * ASCII needles, one of which every member's raw bytes hold, so a file
-   * without one is never decoded; absent with `matches` absent = the path
-   * decides alone and no file is read.
+   * without one is never decoded.
    */
   readonly needles?: readonly string[];
-  /** Whether the text (readFile's) makes a named file a member; absent = every named file is. */
+  /** Whether the text (readFile's) makes a named file a member; absent = every named file is (no file is read). */
   readonly matches?: (text: string) => boolean;
+}
+
+/** A class per key: `${id}:${key}` holds the named files whose text gives the key. */
+export interface ContentFamily {
+  readonly id: string;
+  readonly extensions: readonly string[];
+  readonly ignoreCase?: boolean;
+  /** ASCII needles, one of which the raw bytes of a file with any key hold. */
+  readonly needles?: readonly string[];
+  /** The keys a file's text (readFile's) gives. */
+  keysOf(text: string): ReadonlySet<string>;
+}
+
+const C_DEFINE = /^[ \t]*#[ \t]*define[ \t]+(\w+)/gm;
+
+/**
+ * The names a C or C++ file `#define`s, any line, any branch, function-like
+ * or not, `#undef` aside: the one test of "the file defines NAME" that both
+ * the c-define family and c-feature-variants' isDefinedIn make (ruling 203).
+ */
+export function cDefinedNames(text: string): Set<string> {
+  const names = new Set<string>();
+  if (!text.includes('define')) return names;
+  for (const m of text.matchAll(C_DEFINE)) names.add(m[1]!);
+  return names;
 }
 
 export const CONTENT_CLASSES: readonly ContentClass[] = [
@@ -65,22 +96,64 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
   },
 ];
 
-const BY_ID = new Map(CONTENT_CLASSES.map(contentClass => [contentClass.id, contentClass]));
+export const CONTENT_FAMILIES: readonly ContentFamily[] = [
+  {
+    // c-feature-variants isDefinedIn: the C and C++ files (its C_FAMILY_FILE) that `#define` a flag.
+    id: 'c-define',
+    extensions: ['.c', '.h', '.cc', '.cpp', '.cxx', '.c++', '.hpp', '.hh', '.hxx', '.h++', '.inl', '.ipp', '.tcc', '.inc', '.m', '.mm'],
+    ignoreCase: true,
+    needles: ['define'],
+    keysOf: cDefinedNames,
+  },
+];
 
+const BY_ID = new Map(CONTENT_CLASSES.map(contentClass => [contentClass.id, contentClass]));
+const FAMILIES = new Map(CONTENT_FAMILIES.map(family => [family.id, family]));
+
+/** The family a class id belongs to (`c-define` for `c-define:USE_X`), if any. */
+export function contentFamilyOf(id: string): ContentFamily | undefined {
+  const colon = id.indexOf(':');
+  return colon > 0 ? FAMILIES.get(id.slice(0, colon)) : undefined;
+}
+
+/** A class by its id: a registry class, or one key's class of a family. */
 export function contentClass(id: string): ContentClass {
   const found = BY_ID.get(id);
-  if (!found) throw new Error(`Unknown content class: ${id}`);
-  return found;
+  if (found) return found;
+  const family = contentFamilyOf(id);
+  if (!family) throw new Error(`Unknown content class: ${id}`);
+  const key = id.slice(family.id.length + 1);
+  return {
+    id, extensions: family.extensions, ignoreCase: family.ignoreCase,
+    // The key itself is in the bytes of a file that gives it, unless the text blanked it as a long run.
+    needles: /^[\x20-\x7e]+$/.test(key) ? [key] : family.needles,
+    matches: text => family.keysOf(text).has(key),
+  };
+}
+
+function endsWithOne(file: string, extensions: readonly string[], ignoreCase?: boolean): boolean {
+  const name = ignoreCase ? file.toLowerCase() : file;
+  return extensions.some(extension => name.endsWith(extension));
 }
 
 /** Whether a file can be a member of the class, by its path alone. */
 export function hasContentClassExtension(contentClass: ContentClass, file: string): boolean {
-  return contentClass.extensions.some(extension => file.endsWith(extension)) && (contentClass.named?.(file) ?? true);
+  return endsWithOne(file, contentClass.extensions, contentClass.ignoreCase) && (contentClass.named?.(file) ?? true);
 }
 
-/** The classes a file can be a member of, by its path alone. */
+/** The registry classes a file can be a member of, by its path alone. */
 export function contentClassesNamed(file: string): ContentClass[] {
   return CONTENT_CLASSES.filter(contentClass => hasContentClassExtension(contentClass, file));
+}
+
+/** The families a file can give keys of, by its path alone. */
+export function contentFamiliesNamed(file: string): ContentFamily[] {
+  return CONTENT_FAMILIES.filter(family => endsWithOne(file, family.extensions, family.ignoreCase));
+}
+
+/** Whether a file can be in any class, by its path alone. */
+export function mayBeInContentClass(file: string): boolean {
+  return contentClassesNamed(file).length > 0 || contentFamiliesNamed(file).length > 0;
 }
 
 /** Whether a named file's text (readFile's: null when absent or over the size limit) makes it a member. */
@@ -90,26 +163,34 @@ export function inContentClass(contentClass: ContentClass, text: string | null):
 }
 
 /**
- * The ids of the classes a file is a member of, given its raw bytes (null:
- * absent or over the size limit, which readFile reads as no text). A class
- * the path decides alone needs no bytes.
+ * The ids of the classes a file is a member of, family keys' classes
+ * included, given its raw bytes (null: absent or over the size limit, which
+ * readFile reads as no text). A class the path decides alone needs no bytes.
  */
 export function contentClassesOfBytes(file: string, bytes: Buffer | null): string[] {
   const named = contentClassesNamed(file);
-  if (!named.length) return [];
+  const families = contentFamiliesNamed(file);
+  if (!named.length && !families.length) return [];
   const raw = bytes !== null && bytes.length <= MAX_SOURCE_FILE_SIZE_BYTES ? bytes : null;
   let text: string | undefined;
-  return named.filter(contentClass => {
+  const hasNeedle = (needles?: readonly string[]) => raw !== null && (!needles || needles.some(needle => raw.includes(needle)));
+  const ids = named.filter(contentClass => {
     if (!contentClass.matches) return true;
-    if (raw === null || (contentClass.needles && !contentClass.needles.some(needle => raw.includes(needle)))) return false;
+    if (raw === null || !hasNeedle(contentClass.needles)) return false;
     text ??= withoutLongRuns(raw.toString('utf8'));
     return contentClass.matches(text);
   }).map(contentClass => contentClass.id);
+  for (const family of families) {
+    if (raw === null || !hasNeedle(family.needles)) continue;
+    text ??= withoutLongRuns(raw.toString('utf8'));
+    for (const key of family.keysOf(text)) ids.push(`${family.id}:${key}`);
+  }
+  return ids;
 }
 
 /** Whether reading the file can change which classes it is in (a class the path decides alone reads nothing). */
 export function contentClassesReadText(file: string): boolean {
-  return contentClassesNamed(file).some(contentClass => contentClass.matches !== undefined);
+  return contentFamiliesNamed(file).length > 0 || contentClassesNamed(file).some(contentClass => contentClass.matches !== undefined);
 }
 
 /** Path order as SQLite's `ORDER BY path` gives it (byte order of the UTF-8 text). */
