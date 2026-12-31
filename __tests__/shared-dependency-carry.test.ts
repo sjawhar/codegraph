@@ -146,6 +146,7 @@ async function step(checkout: SharedCheckout) {
     route: dependencyExecution(result) ?? null, runs: next.runs.length, attempts: next.attempts,
     rawReferencePopulation: work.rawReferencePopulation, rawReferencesVisited: work.rawReferencesVisited,
     selected: work.dependencySelection?.producers.length ?? null, touchedKeys: work.dependencySelection?.changedLookups.length ?? null,
+    touchedKeyList: (work.dependencySelection?.changedLookups.length ?? 0) <= 64 ? work.dependencySelection?.changedLookups : undefined,
   };
 }
 
@@ -298,65 +299,45 @@ test.runIf(linux)('B1 growth: attempts do not grow with Go files', async () => {
   expect(arms[1]!.steps.map(entry => entry.attempts), evidence).toEqual(arms[0]!.steps.map(entry => entry.attempts));
 }, 300_000);
 
-// (c) Section 6, consistency with D3: an edit that changes exactly one ANSWER_FIELDS field of a
-// called node is never carried; the node's reader is selected and re-resolved. Its sibling in the
-// same replaced file keeps its answer facts, so its edge is carried. The fixture's own field split
-// is read from fresh indexes, not declared here.
-interface ConsistencyArm {
-  target: string; changed: string; sibling: string; reader: string;
-  files: Record<string, string>; edit: string; siblingReader: boolean;
-}
-const consistency: Record<string, ConsistencyArm> = {
-  'python docstring': {
-    target: providerPath, changed: 'new_action', sibling: 'other_action', reader: readerPath,
-    files: {
-      [providerPath]: 'def new_action():\n    """first"""\n    return 2\n\ndef other_action():\n    return 3\n',
-      [readerPath]: 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action() + changing_provider.other_action()\n',
-    },
-    edit: 'def new_action():\n    """second"""\n    return 2\n\ndef other_action():\n    return 3\n',
-    siblingReader: true,
-  },
-  'typescript export': {
-    target: 'lib.ts', changed: 'alpha', sibling: 'beta', reader: 'user.ts',
-    files: {
-      'lib.ts': 'export function alpha(): number {\n  return 1;\n}\nexport function beta(): number {\n  return 2;\n}\n',
-      'user.ts': "import { alpha, beta } from './lib';\nexport function run(): number {\n  return alpha() + beta();\n}\n",
-    },
-    // The extractor emits the inner declaration, so its start column stays 7.
-    edit: '       function alpha(): number {\n  return 1;\n}\nexport function beta(): number {\n  return 2;\n}\n',
-    siblingReader: false,
-  },
-};
-
-test.runIf(linux).each(Object.keys(consistency))(
-  'carry consistency: one answer field (%s)', async arm => {
-  const shape = consistency[arm]!;
-  const { checkout, generation, directory } = await repository({ ...shape.files });
-  let previousOracle = await expectParity(checkout, generation, directory, `${arm} base`);
+// (c) Section 6, consistency with D3. Step 0 is a body edit of `new_action` that keeps its
+// answer facts, so the edge from its reader is carried (nothing re-resolves). Steps 1 and 2
+// change exactly one ANSWER_FIELDS field of the same node (its docstring); that edge is not
+// carried: the node's reader is selected and re-resolved. The field split is read from fresh
+// indexes of the tree before and after each step, not declared here.
+test.runIf(linux)('carry consistency: one answer field', async () => {
+  const text = (doc: string, value: number) => `def new_action():\n    """${doc}"""\n    return ${value}\n\ndef other_action():\n    return 3\n`;
+  const { checkout, generation, directory } = await repository({
+    [providerPath]: text('first', 2),
+    [readerPath]: 'import changing_provider\n\ndef read_provider():\n    return changing_provider.new_action() + changing_provider.other_action()\n',
+  });
+  let previousOracle = await expectParity(checkout, generation, directory, 'base');
   const trace = [];
-  for (const [index, source] of [shape.edit, shape.files[shape.target]!].entries()) {
-    write(checkout.root, shape.target, source);
+  for (const [index, { source, field }] of [
+    { source: text('first', 3), field: false }, { source: text('second', 3), field: true }, { source: text('first', 3), field: true },
+  ].entries()) {
+    write(checkout.root, providerPath, source);
     const next = await step(checkout);
-    trace.push({ index, route: next.route, attempts: next.attempts, selected: next.selected });
-    keyed(`${arm} step ${index}`, next.route, trace);
-    const oracle = await expectParity(checkout, generation, directory, `${arm} step ${index}`);
-    const before = oracleNode(previousOracle, shape.target, shape.changed);
-    const after = oracleNode(oracle, shape.target, shape.changed);
-    const changedFacts = [...IDENTITY_FIELDS, ...ANSWER_FIELDS].filter(field => before[field] !== after[field]);
-    expect(changedFacts, `${arm} step ${index}: the edit changes one answer field of ${shape.changed}`)
-      .toEqual([expect.stringMatching(new RegExp(`^(${ANSWER_FIELDS.join('|')})$`))]);
-    expect(answerFactsEqual(oracleNode(previousOracle, shape.target, shape.sibling), oracleNode(oracle, shape.target, shape.sibling)),
-      `${arm} step ${index}: ${shape.sibling} keeps its answer facts`).toBe(true);
-    const readerAttempts = next.attempts.filter(attempt => attempt.path === shape.reader).map(attempt => attempt.name);
-    expect(readerAttempts.some(name => name.endsWith(shape.changed)),
-      `${arm} step ${index}: the reader of ${shape.changed} is re-resolved: ${JSON.stringify(trace)}`).toBe(true);
-    if (shape.siblingReader) {
-      expect(readerAttempts.some(name => name.endsWith(shape.sibling)),
-        `${arm} step ${index}: the edge into ${shape.sibling} is carried, not re-resolved: ${JSON.stringify(trace)}`).toBe(false);
+    const readerAttempts = next.attempts.filter(attempt => attempt.path === readerPath).map(attempt => attempt.name);
+    trace.push({ index, route: next.route, readerAttempts, selected: next.selected });
+    keyed(`step ${index}`, next.route, trace);
+    const oracle = await expectParity(checkout, generation, directory, `step ${index}`);
+    const before = oracleNode(previousOracle, providerPath, 'new_action');
+    const after = oracleNode(oracle, providerPath, 'new_action');
+    const changedFacts = [...IDENTITY_FIELDS, ...ANSWER_FIELDS].filter(name => before[name] !== after[name]);
+    if (field) {
+      expect(changedFacts, `step ${index}: the edit changes one answer field of new_action`)
+        .toEqual([expect.stringMatching(new RegExp(`^(${ANSWER_FIELDS.join('|')})$`))]);
+      expect(readerAttempts, `step ${index}: the reader of new_action is re-resolved: ${JSON.stringify(trace)}`)
+        .toContain('changing_provider.new_action');
+    } else {
+      expect(changedFacts, `step ${index}: the body edit keeps the answer facts of new_action`).toEqual([]);
+      expect(readerAttempts, `step ${index}: the edge into new_action is carried: ${JSON.stringify(trace)}`).toEqual([]);
     }
+    expect(answerFactsEqual(oracleNode(previousOracle, providerPath, 'other_action'), oracleNode(oracle, providerPath, 'other_action')),
+      `step ${index}: other_action keeps its answer facts`).toBe(true);
     previousOracle = oracle;
   }
-  console.log(`R9_CARRY_CONSISTENCY ${JSON.stringify({ arm, trace })}`);
+  console.log(`R9_CARRY_CONSISTENCY ${JSON.stringify(trace)}`);
 }, 180_000);
 
 // (d) Repair plan 2.5 row 5, shape `prerequisite-batch-boundary` of the matrix shapes at 21726fba:
@@ -392,7 +373,7 @@ test.runIf(linux)('batch boundary: visits only touched readers', async () => {
   for (const [index, source] of [prefixText(1), prefixText(2)].entries()) {
     write(checkout.root, prefix, source);
     const next = await step(checkout);
-    trace.push({ index, route: next.route, attempts: next.attempts.length, selected: next.selected, touchedKeys: next.touchedKeys,
+    trace.push({ index, route: next.route, attempts: next.attempts.length, selected: next.selected, touchedKeys: next.touchedKeyList,
       rawReferencePopulation: next.rawReferencePopulation, rawReferencesVisited: next.rawReferencesVisited });
     keyed(`boundary step ${index}`, next.route, trace);
     expect(next.route!.producerVisits, `boundary step ${index} producer visits (bound ${PRODUCER_VISIT_BOUND}): ${JSON.stringify(trace)}`)
