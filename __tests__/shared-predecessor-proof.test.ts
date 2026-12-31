@@ -623,19 +623,27 @@ async function proofRaises<T>(run: () => Promise<T>): Promise<{ value: T; raised
 // M1 (review of PR #18): the unchanged-sync shortcut (src/shared/init.ts,
 // isCurrentOverlay) turns only a typed refusal into the replay route (repair
 // plan 1.3 D1, every sink; 7.2 R1). Any other error is a defect and propagates.
-test.runIf(process.platform === 'linux')('shortcut: an error that is not a typed refusal propagates', async () => {
+// An I/O or SQLite error of a read is RetryOrRefuse under D1: the sync
+// refuses and publishes nothing, so that error does not become a replay either.
+test.runIf(process.platform === 'linux').each([
+  { error: 'a TypeError', message: 'injected TypeError in the shortcut proof', raise: (_db: SqliteDatabase): unknown => {
+    throw new TypeError('injected TypeError in the shortcut proof');
+  } },
+  { error: 'a SQLite read error', message: 'no such table: main.injected_unreadable_input',
+    raise: (db: SqliteDatabase): unknown => db.prepare('SELECT 1 FROM main.injected_unreadable_input').get() },
+])('shortcut: $error, not a typed refusal, propagates', async ({ error, message, raise }) => {
   const { checkout } = await keyedSynthesis();
   const original = proof.requireProvenPriorReceipts;
   let injected = 0;
   const spy = vi.spyOn(proof, 'requireProvenPriorReceipts').mockImplementation((db, prior, options) => {
-    if (prior === 'main') { injected++; throw new TypeError('injected TypeError in the shortcut proof'); }
+    if (prior === 'main') { injected++; raise(db); }
     return original(db, prior, options);
   });
   let unchanged: string;
   try { unchanged = outcome(await observeSync(checkout)); } finally { spy.mockRestore(); }
-  console.log(JSON.stringify({ check: 'shortcut-sink', injected, unchanged }));
+  console.log(JSON.stringify({ check: 'shortcut-sink', error, injected, unchanged }));
   expect(injected, 'UNKNOWN: the shortcut did not call the proof').toBeGreaterThan(0);
-  expect(unchanged).toBe('error: injected TypeError in the shortcut proof');
+  expect(unchanged).toBe(`error: ${message}`);
 }, 300_000);
 
 // The documented behaviour the narrowed catch keeps: an older or damaged
