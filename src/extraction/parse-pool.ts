@@ -461,6 +461,7 @@ export class ParseWorkerPool {
    * the worker is overdue (see WORKER_EXIT_SETTLE_MS) but still keeps its place.
    */
   private retire(w: ParsePoolWorker): void {
+    if (this.retiring.has(w)) return; // already retiring (e.g. destroy() called from the logger mid-recycle)
     if (this.exited.has(w)) {
       // Already gone (a crash exit): nothing holds its place.
       if (this.healthy && !this.destroyed) this.spawnOne();
