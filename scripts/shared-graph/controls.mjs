@@ -222,7 +222,18 @@ export async function runPublicControls(ctx) {
   const oracleTrace = trace && join(scratch, 'registration-fresh-phases');
   ctx.init(fresh, 'public-control-fresh', false, oracleTrace);
   if (trace) comparePhaseSnapshots(oracleTrace, trace);
-  function parity(label, oracleDb = database(fresh), overlayArm = shared, baseOnlySearch = false) {
+  // By default the oracle is a fresh index of the checkout as it is when parity
+  // is asked. project_metadata records git state as well as files: after
+  // `git sparse-checkout set` and `disable`, indexed_sparse_checkout hashes the
+  // patterns and switches git leaves behind, so an index built before those
+  // steps answers for a checkout that no longer exists.
+  let oracles = 0;
+  const freshNow = () => {
+    const target = arm(`public-control-fresh-${++oracles}`);
+    run(cli, initArgs, target);
+    return database(target);
+  };
+  function parity(label, oracleDb = freshNow(), overlayArm = shared, baseOnlySearch = false) {
     const a = new DatabaseSync(oracleDb, { readOnly: true });
     const b = DatabaseConnection.openShared(database(overlayArm), baseDb);
     try {
@@ -232,7 +243,7 @@ export async function runPublicControls(ctx) {
       console.log(`c-r2 ${label}: ${JSON.stringify(rows)}`);
     } finally { b.close(); a.close(); }
   }
-  parity('public visibility and same-stat edit');
+  parity('public visibility and same-stat edit', database(fresh));
   git('branch', '-m', 'renamed-public-control');
   run(cli, ['sync'], shared);
   parity('branch rename');
