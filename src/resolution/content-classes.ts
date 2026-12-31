@@ -162,6 +162,15 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     needles: ['define'],
     matches: text => cppNamespaceMacroDefines(text).length > 0,
   },
+  {
+    // react-native buildRNMaps: the files that write a bridge marker, raw text with comments, as the maps read
+    // them: ObjC exports and externs, Java/Kotlin @ReactMethod, JS NativeModules aliases, TurboModule specs.
+    id: 'react-native-bridge',
+    extensions: ['.m', '.mm', '.java', '.kt', '.js', '.jsx', '.ts', '.tsx', '.cjs', '.cjsx', '.cts', '.ctsx',
+      '.mjs', '.mjsx', '.mts', '.mtsx'],
+    needles: ['RCT_', '@ReactMethod', 'NativeModules', 'TurboModuleRegistry'],
+    matches: text => /RCT_(?:EXPORT|REMAP|EXTERN)_|@ReactMethod|NativeModules|TurboModuleRegistry/.test(text),
+  },
 ];
 
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [
