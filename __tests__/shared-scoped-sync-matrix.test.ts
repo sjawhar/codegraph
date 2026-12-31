@@ -141,6 +141,8 @@ interface StepResult {
 }
 
 let observation: Sample | undefined;
+/** Each replay's publication; an in-place publication counts its writes later, inside `apply`. */
+const publications = new WeakMap<ReplayRun, { clone: string; tables: ReplayRun['tables'] }>();
 
 async function withEnv<T>(mapping: Environment, run: () => T | Promise<T>): Promise<T> {
   const prior = new Map<string, string | undefined>();
@@ -205,7 +207,7 @@ beforeAll(() => {
       entry.rawReferencesVisited = work.rawReferencesVisited;
       entry.exactResolved = result.referenceReuse?.resolved;
       entry.referenceWrites = { inserted: result.referenceWrites?.inserted, deleted: result.referenceWrites?.deleted };
-      recordPublicationWork(entry, result.publication?.work);
+      if (result.publication) publications.set(entry, result.publication.work);
       return result;
     } catch (error) {
       entry.error = message(error);
@@ -340,6 +342,8 @@ async function observeSync(fixture: Fixture, label: string, snapshots: boolean):
     const state = error && typeof error === 'object' && 'state' in error ? String(error.state) : 'unclassified';
     sample.syncError = `${state}: ${message(error)}`;
   } finally { observation = undefined; }
+  // Read the work counters after the sync: `apply` (init.ts) has run by now.
+  for (const run of sample.runs) recordPublicationWork(run, publications.get(run));
   if (!sample.overlay) {
     try {
       const versionAfter = dataVersion(held);
