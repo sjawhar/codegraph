@@ -86,11 +86,6 @@ export interface SelectionView {
   classExpressionNamed(name: string): boolean;
   /** Added for today's derivation: the name of every effective node in `path`, in any order (the folded-name and lower-name probes). */
   namesInFile(path: string): Iterable<string>;
-  /**
-   * Added for today's derivation: a predecessor overlay's publication does not keep the
-   * order of the unordered lower-name read past its first row, so only that row is compared.
-   */
-  readonly firstLowerNameOnly?: boolean;
 }
 
 /** Reverse postings of the predecessor. */
@@ -423,8 +418,7 @@ function retainChangedCandidateAnswers(
         visited++;
         const key = name.toLowerCase();
         folded.set(key, (folded.get(key) ?? 0) | (1 << side));
-        // The unordered lower-name read can change when re-extraction moves
-        // an unchanged declaration to the first arm of the staged view.
+        // Each name's lower-name read is compared below as a multiset of rows.
         const lower = name.replace(/[A-Z]/g, letter => letter.toLowerCase());
         contacts.set(`lower-name\0${lower}`, ['lower-name', lower]);
       }
@@ -432,28 +426,17 @@ function retainChangedCandidateAnswers(
   }
   const indexed = (file: string) => [before.fileIndexed(file), after.fileIndexed(file)] as const;
   visited += addPythonMembershipContacts({ before, after }, contacts, membershipChanges);
-  const equal = (
-    lookup: CandidateLookup, { single = false, requireHit = false, excludeFields = false } = {},
-  ): boolean => {
+  const equal = (lookup: CandidateLookup, { requireHit = false } = {}): boolean => {
     const old = before.candidates(lookup)[Symbol.iterator]();
     const next = after.candidates(lookup)[Symbol.iterator]();
     let seen = false;
     try {
-      // The lower-name query returns raw rows in physical order. Skip the
-      // same TypeScript/JavaScript fields the resolver filters after reading.
-      const read = (rows: Iterator<NodeFacts>) => {
-        while (true) {
-          const row = rows.next();
-          if (row.done) return row;
-          visited++;
-          if (!excludeFields || !isObjectDataMember(row.value as unknown as Parameters<typeof isObjectDataMember>[0])) return row;
-        }
-      };
       while (true) {
-        const a = read(old);
-        const b = read(next);
+        const a = old.next();
+        const b = next.next();
+        visited += Number(!a.done) + Number(!b.done);
         if (a.done && b.done) return seen || !requireHit;
-        if (a.done || b.done || single && seen ||
+        if (a.done || b.done ||
           fields.some(field => (a.value as Record<string, unknown>)[field] !== (b.value as Record<string, unknown>)[field])) return false;
         seen = true;
       }
@@ -461,6 +444,26 @@ function retainChangedCandidateAnswers(
       old.return?.();
       next.return?.();
     }
+  };
+  // The lower-name read has no ORDER BY (QueryBuilder.getNodesByLowerName), so its order is
+  // the physical order of the side read: the stage and a published overlay list the replaced
+  // bundles first, while a fresh index of T lists the same rows in P's file order. A reader that
+  // is not re-run keeps P's answer, which a fresh index then gives too, so an order-only
+  // difference changes no answer: compare the rows as a multiset. Skip the TypeScript and
+  // JavaScript object data members the resolver filters after reading.
+  const sameRows = (lookup: CandidateLookup): boolean => {
+    const rows = (view: SelectionView) => {
+      const list: string[] = [];
+      for (const row of view.candidates(lookup)) {
+        visited++;
+        if (isObjectDataMember(row as unknown as Parameters<typeof isObjectDataMember>[0])) continue;
+        list.push(JSON.stringify(fields.map(field => (row as Record<string, unknown>)[field])));
+      }
+      return list.sort();
+    };
+    const old = rows(before);
+    const next = rows(after);
+    return old.length === next.length && old.every((row, i) => row === next[i]);
   };
   for (const [address, [kind, key]] of contacts) {
     switch (kind) {
@@ -500,7 +503,7 @@ function retainChangedCandidateAnswers(
         if (!parseListedMemberId(key) && equal({ kind, key })) contacts.delete(address);
         break;
       case 'lower-name':
-        if (equal({ kind, key }, { single: before.firstLowerNameOnly ?? false, excludeFields: true })) contacts.delete(address);
+        if (sameRows({ kind, key })) contacts.delete(address);
         break;
       case 'name':
       case 'qualified':
@@ -580,7 +583,6 @@ export interface SqlSelectionSide {
   /** A SELECT of kind, signature and language of the class rows named @name that the class-expression probe reads. */
   readonly classRows: string;
   bundle(path: string): ExtractionBundle;
-  readonly firstLowerNameOnly?: boolean;
 }
 
 const ACROSS_FILES = 'ORDER BY file_path, start_line, id';
@@ -609,8 +611,7 @@ export function sqlSelectionView(db: SqliteDatabase, side: SqlSelectionSide, fie
         case 'qualified':
           return rows(nodes('qualified', projection, `qualified_name = @key AND NOT ${OBJECT_DATA_MEMBER_SQL}`, ACROSS_FILES),
             { key: lookup.key });
-        // Keep QueryBuilder.getNodesByLowerName's native order. A predecessor
-        // overlay's publication does not preserve the stage's union-arm order.
+        // Unordered, as QueryBuilder.getNodesByLowerName reads it: the derivation compares its rows as a multiset.
         case 'lower-name':
           return rows(nodes('lower-name', '*', 'lower(name) = lower(@key)'), { key: lookup.key });
         case 'folded-name':
@@ -644,7 +645,6 @@ export function sqlSelectionView(db: SqliteDatabase, side: SqlSelectionSide, fie
     *namesInFile(path) {
       for (const { name } of nodes('names', 'name', 'file_path = @file').iterate({ file: path })) yield name as string;
     },
-    ...(side.firstLowerNameOnly ? { firstLowerNameOnly: true } : {}),
   };
 }
 

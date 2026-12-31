@@ -193,7 +193,6 @@ function openSchemaSelection(db: SqliteDatabase, {
       : `SELECT 1 FROM base.files WHERE ${filter} LIMIT 1`,
     classRows: hasPrior ? `${className('base')} UNION ALL ${className('prior_overlay')}` : className('base'),
     bundle: before,
-    firstLowerNameOnly: hasPrior,
   };
   const staged: SqlSelectionSide = {
     nodes: (select, filter) => `SELECT ${select} FROM temp.nodes WHERE ${filter}`,

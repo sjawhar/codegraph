@@ -274,13 +274,15 @@ test('selects ordered readers when two declarations exchange positions', () => {
   expect(result?.producers).toEqual([1, 2, 3, 5, 6, 7]);
 });
 
-test('selects a lower-name reader if only the native SQL order changes', () => {
+// The stage lists the replaced three.ts first; a fresh index lists the same rows in P's order, so
+// the unordered read gives every reader that is not re-run its old answer (C2Lead's F1).
+test('selects no lower-name reader if only the native SQL order changes', () => {
   const result = select({
     before: { 'one.ts': [['first', 'Open', 1]], 'three.ts': [['second', 'Open', 1]] },
     after: { 'three.ts': [['second', 'Open', 1]] },
     reads: [['lower-name', 'open'], ['name', 'Open'], ['file-name', inFile('three.ts', 'Open')]],
   });
-  expect(result?.producers).toEqual([1]);
+  expect(result?.producers).toEqual([]);
   expect(result?.changedNodes).toEqual(new Set());
 });
 
