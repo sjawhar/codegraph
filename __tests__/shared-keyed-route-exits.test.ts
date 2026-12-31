@@ -12,7 +12,7 @@ import { createDatabase } from '../src/db/sqlite-adapter';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
-import { DEPENDENCY_POSTINGS } from '../src/shared/resolution-dependencies';
+import { DEPENDENCY_POSTINGS, DEPENDENCY_SEAL } from '../src/shared/resolution-dependencies';
 import { overlayPath } from '../src/shared/store';
 
 const repo = 'github.com/example/keyed-route-exits';
@@ -124,11 +124,15 @@ test.runIf(process.platform === 'linux')('census mode records the base caller ed
 }, 90_000);
 
 test.runIf(process.platform === 'linux')('census records a damaged prior dependency receipt as IncompatibleOrDamaged', async () => {
-  const { checkout, generation, root, directory } = await fixture(0);
+  const { checkout, generation, root, directory } = await fixture(4);
   const overlay = createDatabase(overlayPath(checkout)).db;
   try {
-    // Damage: the prior overlay loses its dependency postings table.
-    overlay.exec(`DROP TABLE ${DEPENDENCY_POSTINGS}`);
+    // Damage: the prior overlay keeps one of its two dependency receipt tables.
+    const present = overlay.prepare(`SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name IN (?, ?)
+      ORDER BY name`).all(DEPENDENCY_POSTINGS, DEPENDENCY_SEAL) as { name: string }[];
+    expect(present.map(row => row.name), 'the established overlay has both receipt tables').toEqual(
+      [DEPENDENCY_POSTINGS, DEPENDENCY_SEAL].sort());
+    overlay.exec(`DROP TABLE ${DEPENDENCY_SEAL}`);
   } finally { overlay.close(); }
   const exits = path.join(directory, 'census');
   vi.stubEnv('CODEGRAPH_EDIT_SHAPE_CENSUS', exits);
