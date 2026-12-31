@@ -49,7 +49,7 @@ import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { csharpProjectSettings, goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
-import { contentClass, contentClassesOfBytes, hasContentClassExtension, MANUAL_MOCKS_CLASS } from './content-classes';
+import { contentClass, contentClassesOfBytes, DECLARATION_FILES_CLASS, hasContentClassExtension, MANUAL_MOCKS_CLASS } from './content-classes';
 import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
@@ -1451,6 +1451,8 @@ export class ReferenceResolver {
         return this.queries.getAllFilePaths();
       },
       filesInContentClass: (id) => this.filesInContentClass(id),
+      // The ambient-module scan's list (DECLARATION_FILES_CLASS); its readers post ('ambient', 'declaration-files').
+      getDeclarationFiles: () => this.filesInContentClass(DECLARATION_FILES_CLASS),
       getFilesInDirectory: (dir) => this.queries.getFilesInDirectory(dir),
 
 
