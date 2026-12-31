@@ -289,8 +289,6 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
       }
     }
   }
-  // Prior receipts and resolvers with unkeyed reads still rely on this contact.
-  if (paths.length || inputPaths.length) add('scope', 'project');
   const candidateRows = bundles
     ? retainChangedCandidateAnswers(db, fields, contacts, [...comparedPaths], membershipChanges, hasPrior)
     : undefined;
