@@ -27,6 +27,7 @@ import type { Node } from '../types';
 import type { ResolutionContext } from './types';
 import { directiveLines } from './cpp-macro-visibility';
 import { escapeRegExp } from '../utils';
+import { cDefinedNames } from './content-classes';
 
 /** Three-valued: true / false / undefined = the build may go either way. */
 type Truth = boolean | undefined;
@@ -300,11 +301,16 @@ function isDefinedIn(name: string, component: string, context: ResolutionContext
   const key = `${name}\0${component}`;
   return memoized(context, memo.defines, key, () => {
     const prefix = component ? `${component}/` : '';
-    const define = new RegExp(`^[ \\t]*#[ \\t]*define[ \\t]+${escapeRegExp(name)}\\b`, 'm');
+    // Only the files whose own text defines the name (the c-define family, ruling 203), each read through
+    // its source: an edit to any other C file selects no reader. Both read "defines" as cDefinedNames does.
+    if (context.filesInContentClass) {
+      return context.filesInContentClass(`c-define:${name}`).some((file) =>
+        file.startsWith(prefix) && cDefinedNames(context.readFile(file) ?? '').has(name));
+    }
     return cFilesOf(context, memo).some((file) =>
       file.startsWith(prefix) &&
       (context.fileContains ? context.fileContains(file, name) : true) &&
-      define.test(context.readFile(file) ?? ''));
+      cDefinedNames(context.readFile(file) ?? '').has(name));
   });
 }
 
