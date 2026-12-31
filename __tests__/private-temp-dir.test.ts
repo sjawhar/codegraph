@@ -2,7 +2,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import type { TestProject } from 'vitest/node';
 import { getDaemonSocketCandidates } from '../src/mcp/daemon-paths';
+import setupRun from './global-setup-home-sandbox';
 
 const linux = process.platform === 'linux';
 
@@ -41,9 +43,35 @@ describe('test temporary directory', () => {
     }
   });
 
+  // A run needs a directory of its own only when other users can change the
+  // system temporary directory. macOS's, /private/var/folders/…/T, is private
+  // and already about 56 characters long, and a daemon test's socket path in a
+  // project there is 96 characters: any directory the run added would push it
+  // past what a Unix socket address holds. So a private system temporary
+  // directory is used as it is, and the end of the run leaves it in place.
+  it.runIf(linux)('uses a system temporary directory that no other user can change as it is', () => {
+    const system = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-system-temp-')));
+    fs.writeFileSync(path.join(system, 'marker'), 'kept\n');
+    const previous = process.env.TMPDIR;
+    process.env.TMPDIR = system;
+    try {
+      const teardown = setupRun({ provide: () => {} } as unknown as TestProject);
+      try {
+        expect(os.tmpdir()).toBe(system);
+      } finally {
+        teardown();
+      }
+      expect(fs.readdirSync(system)).toEqual(['marker']);
+    } finally {
+      if (previous === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previous;
+      fs.rmSync(system, { recursive: true, force: true });
+    }
+  });
+
   // Tests make their projects directly in the temporary directory and expect
   // the daemon to bind its socket in the project, which it does only while the
-  // socket path fits in a Unix socket address. So the run's directory must
+  // socket path fits in a Unix socket address. So the temporary directory must
   // leave room for a project name longer than any a daemon test makes (the
   // longest, `cg-daemon-identity-XXXXXX`, has 25 characters; this one has 28).
   it.runIf(linux)('leaves room for a daemon socket in a project made in the temporary directory', () => {

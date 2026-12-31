@@ -21,8 +21,10 @@
  * Tests that redirect the home dir themselves (spying on `os.homedir`, or
  * setting HOME and restoring it) keep working: they restore to this sandbox.
  *
- * The temporary directory is redirected first, to the run's directory that no
- * other user can change (private-temp-dir.ts), and the home is made inside it.
+ * The home is made in the temporary directory. If other users can change the
+ * system temporary directory, the run made a directory of its own that they
+ * cannot (private-temp-dir.ts), and the temporary directory is redirected
+ * there first.
  */
 import { afterAll, inject } from 'vitest';
 import * as fs from 'fs';
