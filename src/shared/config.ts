@@ -8,7 +8,8 @@ export interface SharedRepository {
   repo: string;
   repositoryId?: number;
   defaultBranch: string;
-  sourceClone: string;
+  /** Only `base build` and `base update` need it, and both refuse to run without it. A consumer has none. */
+  sourceClone?: string;
 }
 
 export interface SharedConfig {
@@ -79,7 +80,7 @@ export function readSharedConfig(): SharedConfig | null {
   const repositories = input.repositories.map((entry: SharedRepository) => {
     if (!entry || typeof entry.repo !== 'string' || !validRepo(entry.repo) || seen.has(entry.repo) ||
       typeof entry.defaultBranch !== 'string' || !entry.defaultBranch || entry.defaultBranch.startsWith('-') ||
-      typeof entry.sourceClone !== 'string') {
+      (entry.sourceClone !== undefined && typeof entry.sourceClone !== 'string')) {
       throw new Error(`Invalid or repeated repository in ${configPath}`);
     }
     if (entry.repositoryId !== undefined && !validRepositoryId(entry.repositoryId)) {
@@ -88,7 +89,8 @@ export function readSharedConfig(): SharedConfig | null {
     seen.add(entry.repo);
     return {
       repo: entry.repo, repositoryId: entry.repositoryId,
-      defaultBranch: entry.defaultBranch, sourceClone: absoluteSetting(entry.sourceClone),
+      defaultBranch: entry.defaultBranch,
+      sourceClone: entry.sourceClone === undefined ? undefined : absoluteSetting(entry.sourceClone),
     };
   });
   return { store: absoluteSetting(store), repositories };

@@ -54,7 +54,7 @@ interface Fixture {
   bases: string;
   newest: string;
   initial: string;
-  configure(sourceClone: string, id?: unknown): void;
+  configure(sourceClone: string | undefined, id?: unknown): void;
   run(args: string[], env?: NodeJS.ProcessEnv, cwd?: string, fd?: number): SpawnSyncReturns<string>;
   database(generation: string): string;
 }
@@ -81,7 +81,7 @@ function fixture(): Fixture {
   fs.writeFileSync(path.join(source, 'obsolete.ts'), 'export function obsolete() {}\n');
   route(source, 'first');
   const initial = commit(source, 'Add caller and two implementations');
-  const configure = (sourceClone: string, id?: unknown) => fs.writeFileSync(config, JSON.stringify({
+  const configure = (sourceClone: string | undefined, id?: unknown) => fs.writeFileSync(config, JSON.stringify({
     store, repositories: [{ repo, repositoryId: id, defaultBranch: 'main', sourceClone }],
   }));
   configure(source);
@@ -1066,6 +1066,29 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(fs.statSync(fetchLock)).toMatchObject({ dev: lock.dev, ino: lock.ino });
     expect(fs.existsSync(path.join(f.tmp, repo, 'fetch.lock'))).toBe(false);
     expect(fs.existsSync(baseDir)).toBe(false);
+  });
+
+  test('a consumer configuration with no source clone reads and collects bases but refuses to build one', () => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const unused = install(f, 'unused').generation;
+    f.configure(undefined);
+    expect(JSON.parse(fs.readFileSync(path.join(f.tmp, 'config', 'codegraph', 'shared.json'), 'utf8')).repositories)
+      .toEqual([{ repo, defaultBranch: 'main' }]);
+    expect(fs.readdirSync(f.bases).sort()).toEqual([generation, unused].sort());
+    succeeded(f.run(['base', 'gc', '--repo', repo]));
+    expect(fs.readdirSync(f.bases)).toEqual([generation]);
+    succeeded(f.run(['init', '--yes'], {}, f.source));
+    const status = f.run(['status', '--json'], {}, f.source);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'ready', generation });
+    for (const args of [['base', 'build', '--repo', repo], ['base', 'update', '--repo', repo, '--parent', generation]]) {
+      const refused = f.run(args);
+      expect(refused.status, refused.stdout + refused.stderr).toBe(1);
+      expect(refused.stderr).toContain(`No source clone is configured for shared CodeGraph repository ${repo}`);
+    }
+    expect(fs.readdirSync(f.bases)).toEqual([generation]);
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(generation);
   });
 
   test('collects unused bases from the store override while the consumer holds fetch.lock', () => {
