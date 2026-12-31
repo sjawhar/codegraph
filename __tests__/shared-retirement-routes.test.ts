@@ -1015,6 +1015,111 @@ performance.now = () => Number.MAX_SAFE_INTEGER;
     expect(empty.verificationCheckpoint).toBeUndefined();
   }, 60_000);
 
+  /** Where `censusCapPreload` expires the time cap inside one scope scan. */
+  const censusCapEvents: Record<string, Array<{ event: string; threw?: boolean }>> = {
+    // Before the first directory is listed.
+    directory: [{ event: 'scan' }, { event: 'end', threw: true }],
+    // After a directory is listed, before its entries are checked.
+    entry: [{ event: 'scan' }, { event: 'readdir' }, { event: 'end', threw: true }],
+    // Inside the Git ignore census, before Git runs.
+    git: [{ event: 'scan' }, { event: 'readdir' }, { event: 'ignored' }, { event: 'ignored-end', threw: true }, { event: 'end', threw: true }],
+    // After the Git ignore census, before its results are used.
+    loop: [{ event: 'scan' }, { event: 'readdir' }, { event: 'ignored' }, { event: 'ignored-end', threw: false }, { event: 'end', threw: true }],
+  };
+  const censusCaps = (['microvm', 'native-runc'] as const).flatMap(route =>
+    Object.keys(censusCapEvents).flatMap(site => [1, 2].map(scan => [route, site, scan] as const)));
+
+  /** Expire the time cap at FIXTURE_SITE in scope scan FIXTURE_SCAN (1: the request's own scan, 2: release validation). */
+  function censusCapPreload(): string {
+    const file = path.join(temp, 'census-cap.cjs');
+    fs.writeFileSync(file, `
+const fs = require('node:fs');
+const { performance } = require('node:perf_hooks');
+const scope = require(${JSON.stringify(path.join(distShared, 'retirement-native-scope.js'))});
+const { RetirementGitIgnoreCensus } = require(${JSON.stringify(path.join(distShared, 'retirement-git-ignore-census.js'))});
+const site = process.env.FIXTURE_SITE;
+const at = Number(process.env.FIXTURE_SCAN);
+const write = event => fs.appendFileSync(process.env.FIXTURE_LOG, JSON.stringify(event) + '\\n');
+const expire = () => { performance.now = () => Number.MAX_SAFE_INTEGER; };
+let scans = 0;
+let active = false;
+const scan = scope.scanNativeRetirementScope;
+scope.scanNativeRetirementScope = (...args) => {
+  active = ++scans === at;
+  if (active) write({ event: 'scan' });
+  if (active && site === 'directory') expire();
+  let threw = true;
+  try {
+    const result = scan(...args);
+    threw = false;
+    return result;
+  } finally {
+    if (active) write({ event: 'end', threw });
+    active = false;
+  }
+};
+const readdirSync = fs.readdirSync;
+fs.readdirSync = (name, ...rest) => {
+  const entries = readdirSync(name, ...rest);
+  if (active && String(name).startsWith('/proc/self/fd/')) {
+    write({ event: 'readdir' });
+    if (site === 'entry') expire();
+  }
+  return entries;
+};
+require('node:module').syncBuiltinESMExports();
+const ignored = RetirementGitIgnoreCensus.prototype.ignored;
+RetirementGitIgnoreCensus.prototype.ignored = function (...args) {
+  if (!active) return ignored.apply(this, args);
+  write({ event: 'ignored' });
+  if (site === 'git') expire();
+  let threw = true;
+  try {
+    const result = ignored.apply(this, args);
+    threw = false;
+    return result;
+  } finally {
+    write({ event: 'ignored-end', threw });
+    if (site === 'loop') expire();
+  }
+};
+`);
+    return file;
+  }
+
+  it.for(censusCaps)('%s: the time cap at census site %s in scope scan %i gives a checkpoint, never unreadable', async ([route, site, scan], ctx) => {
+    requireExt4(ctx);
+    const native = route === 'native-runc';
+    const restore = native ? linkInPlace('linked.ts', path.join(outside, 'linked.ts')) : () => undefined;
+    try {
+      await settle();
+      // The native route's cap is in its final pass, the request whose release validation is scan 2.
+      const first = native ? runVerifier({ route, roleMounts: [] }).reply : undefined;
+      if (first) expect(first).toMatchObject({ contentCheck: 'sandbox-required', sandboxOnly: ['linked.ts'] });
+      const request = first
+        ? { route, roleMounts: [], finalPass: true, records: first.records, census: first.census, publication: first.publication }
+        : { route };
+      const log = path.join(temp, `census-cap-${route}-${site}-${scan}-${Date.now()}.log`);
+      const { reply } = runVerifier(request, {
+        preload: [censusCapPreload()], env: { FIXTURE_SITE: site, FIXTURE_SCAN: String(scan), FIXTURE_LOG: log },
+      });
+      // The scan under test stopped right after the cap expired at the named site.
+      const events = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { event: string; threw?: boolean });
+      expect(events).toEqual(censusCapEvents[site]);
+      if (scan === 1) {
+        // No file is checked before the request's own scan finishes.
+        expect(reply).toMatchObject({
+          contentCheck: 'unknown', mismatched: [], unreadable: [],
+          verificationCheckpoint: { cursor: '0', checkedFiles: 0, reason: 'time-cap' },
+        });
+      } else {
+        const checkpoint = progressCheckpoint(reply);
+        if (first) expect(checkpoint.checkedFiles).toBe(first.records!.length);
+        else expect(checkpoint).toMatchObject({ cursor: '0', checkedFiles: fixturePaths.length });
+      }
+    } finally { restore(); }
+  }, 120_000);
+
   it('microvm: a chain of more than 40 links gives unknown', async ctx => {
     requireExt4(ctx);
     const chain = path.join(outside, 'chain');
