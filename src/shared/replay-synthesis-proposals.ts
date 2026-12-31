@@ -1,6 +1,8 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { EMITTER_PASS } from '../resolution/event-emitter-synthesizer';
 import { GO_OWNERSHIP_BOUNDARY, GO_OWNERSHIP_PASS } from '../resolution/go-method-contains-synthesizer';
+import { asUnreadableInput } from './edit-shape-exit';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import { dependencyReceipt, seekDerivedReadsByLookup } from './resolution-dependencies';
 import {
   decodeSynthesisProposal, openSynthesisProposalReceipt, synthesisProposalPartition,
@@ -89,8 +91,13 @@ export function openPriorSynthesisProposals(db: SqliteDatabase, registry: readon
       seekGoStructural: (source, target) => seek(source, target, true),
       hasReplacement: pass => readPassReplacement ? readPassReplacement.get(pass) !== undefined : false,
     };
-  } catch {
-    return undefined;
+  } catch (error) {
+    // A SQLite schema error is a receipt format read around (no usable
+    // proposals). A busy or unreadable read refuses the sync, and any other
+    // error is a defect (M5); neither is a receipt format.
+    const typed = asUnreadableInput(error);
+    if (typed !== error && typed instanceof IncompatibleOrDamaged) return undefined;
+    throw typed;
   }
 }
 

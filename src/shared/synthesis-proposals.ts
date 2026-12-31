@@ -3,7 +3,9 @@ import type { GoFuncFieldProof } from '../resolution/go-func-field-inputs';
 import { EDGE_KINDS, type Edge } from '../types';
 import type { GoImplementsPartition } from '../resolution/go-implements-synthesis';
 import type { DerivedPartitionUpdate } from './replay-derived-dependencies';
+import { asUnreadableInput } from './edit-shape-exit';
 import { startSharedPhase } from './phases';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import { stageGoFuncFieldDependencies } from './synthesis-dependencies';
 import { writeDerivedReads, type DerivedRead } from './resolution-dependencies';
 import { compareSynthesisPaths, EMITTER_PASS, type EventEmitterPartition, type EventEmitterProposalOrder } from '../resolution/event-emitter-synthesizer';
@@ -269,8 +271,13 @@ export function openSynthesisProposalReceipt(
       seek: prepareSeek('synthesis_proposals', registry),
       seekGoStructural: prepareSeek('synthesis_go_structural', GO_STRUCTURAL_PASSES),
     };
-  } catch {
-    // Compatible older bases and interrupted seals have no usable receipt.
-    return undefined;
+  } catch (error) {
+    // Compatible older bases and interrupted seals have no usable receipt: a
+    // SQLite schema error ("no such table", index or column) is a format read
+    // around. A busy or unreadable read refuses the sync, and any other error
+    // is a defect (M5); neither is a receipt format.
+    const typed = asUnreadableInput(error);
+    if (typed !== error && typed instanceof IncompatibleOrDamaged) return undefined;
+    throw typed;
   }
 }
