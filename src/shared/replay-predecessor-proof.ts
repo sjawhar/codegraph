@@ -21,6 +21,15 @@ export interface PriorProofOptions {
   sourcePaths: readonly string[];
 }
 
+/**
+ * Exact replay records this key in an overlay it publishes without keyed receipts because
+ * the order seed does not order a checkout with a Ruby file (`hasRubyFile` in
+ * replay-initial-reference-order.ts). Repair plan D2 says the seed seals or ends in a typed
+ * class; for Ruby that waits for b3 (ruby-flow), so the next edit names this reason.
+ */
+export const UNORDERED_PREDECESSOR_KEY = 'overlay_unordered_reason';
+export const UNSUPPORTED_RUBY_REFERENCE_ORDER = 'unsupported-ruby-reference-order';
+
 /** Read the attached base's schedule. A version 1 schedule with deferred producers proves nothing. */
 export function readProvenBaseSchedule(db: SqliteDatabase) {
   const schedule = readBaseDependencySchedule(db);
@@ -47,6 +56,10 @@ export function readProvenBaseSchedule(db: SqliteDatabase) {
 export function requireProvenPriorReceipts(
   db: SqliteDatabase, prior: PriorSchema, { inPlace, sourcePaths }: PriorProofOptions,
 ): readonly string[] {
+  const unordered = db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = 'table' AND name = 'project_metadata'`).get() &&
+    db.prepare(`SELECT 1 FROM ${prior}.project_metadata WHERE key = ? AND value = ?`)
+      .get(UNORDERED_PREDECESSOR_KEY, UNSUPPORTED_RUBY_REFERENCE_ORDER);
+  requirePatch(!unordered, UNSUPPORTED_RUBY_REFERENCE_ORDER);
   requireIntact(db.prepare(`SELECT 1 FROM ${prior}.sqlite_schema WHERE type = ? AND name = ?`)
     .get('table', DEPENDENCY_COVERAGE), 'missing-prior-dependency-coverage');
   requireIntact(dependencyReceipt(db, 'base') === 'sealed', 'damaged-dependency-receipt');
