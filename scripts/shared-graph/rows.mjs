@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { chmodSync, constants, copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { defineCheck, expectCheckFailure } from './check-failure.mjs';
 
 const payload = defineCheck('rows.payload', 'ROW_MISMATCH');
@@ -14,6 +16,7 @@ const sealedReceipts = defineCheck('rows.sealed-receipts', 'ROW_MISMATCH');
 const physicalIds = defineCheck('rows.physical-ids', 'PHYSICAL_ID_MISMATCH');
 const physicalCorrespondence = defineCheck('rows.physical-correspondence', 'ROW_MISMATCH');
 const cliBytes = defineCheck('rows.cli-bytes', 'BYTE_MISMATCH');
+const readerAnswers = defineCheck('rows.reader-answers', 'ROW_MISMATCH');
 
 export function compareStreams(a, b, label, saveMismatch) {
   if (a.status === b.status && a.stdout.equals(b.stdout) && a.stderr.equals(b.stderr)) return;
@@ -133,7 +136,7 @@ function compareOrderedPayloads(expected, actual, schema, label, table, check) {
   }
 }
 
-function compareSearchIndexes(expected, actual, schema, label, { requireSearchPopulation, baseOnlySearch = false }) {
+function compareSearchIndexes(expected, actual, schema, label, { requireSearchPopulation, baseOnlySearch = false, readers }) {
   assert(['main', 'temp'].includes(schema), `${label}: unsupported published graph namespace ${schema}`);
   const temporary = [];
   const counts = { searchRowsByShard: {} };
@@ -236,10 +239,92 @@ function compareSearchIndexes(expected, actual, schema, label, { requireSearchPo
       GROUP BY segment, name`;
     compare('name_segment_vocab', `(${freshVocabulary})`, `(${publishedVocabulary})`, ['segment', 'name'], false);
     if (Object.keys(emptySources).length > 0) counts.searchEmptyByShard = emptySources;
+    counts.readerAnswers = compareReaderAnswers(expected, actual, schema, label, readers);
     return counts;
   } finally {
     for (const [db, vocabulary] of temporary) db.exec(`DROP TABLE temp.${vocabulary}`);
   }
+}
+
+// The rows above can match while a reader answers differently: in B7 the
+// shared vocabulary readers hid a base name by `main.mask_node` alone, the
+// `nodes` view also hid a post-extract rename, and the vocabulary comparison
+// above, which decides visibility by that view, passed. So what users read is
+// compared by asking the product's readers themselves, on both sides, with
+// nothing normalized. A caller may pass the QueryBuilder class it tests;
+// otherwise the build beside this harness answers.
+const require = createRequire(import.meta.url);
+const READER_CHUNK = 500;
+const MISS_WORDS = 16;
+
+function productReaders(readers) {
+  if (readers !== undefined) return readers;
+  const file = fileURLToPath(new URL('../../dist/db/queries.js', import.meta.url));
+  let loaded;
+  try {
+    loaded = require(file).QueryBuilder;
+  } catch (error) {
+    assert.fail(`UNKNOWN: no reader to compare vocabulary and project_metadata through; build ${file} or pass options.readers: ${error.message}`);
+  }
+  assert.equal(typeof loaded, 'function', `UNKNOWN: ${file} exports no QueryBuilder`);
+  return loaded;
+}
+
+const sortedBytes = values => [...values].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+const shown = value => {
+  const text = JSON.stringify(value instanceof Map ? [...value] : value) ?? String(value);
+  return text.length > 400 ? `${text.slice(0, 400)}…` : text;
+};
+
+function compareReaderAnswers(expected, actual, schema, label, readers) {
+  const Readers = productReaders(readers);
+  const fresh = new Readers(expected, false);
+  const published = new Readers(actual, schema === 'temp');
+  const same = (table, subject, input, read) => {
+    const want = read(fresh);
+    const got = read(published);
+    readerAnswers.assert(isDeepStrictEqual(got, want), { table, subject },
+      `${label}: ${subject}(${shown(input)}) answers ${shown(got)}; a fresh index answers ${shown(want)}`);
+  };
+  // Ask about every segment either side holds: each physical table, and the
+  // relation the readers themselves read by its plain name.
+  const segments = new Set();
+  const sources = [[expected, ['main']], [actual, schema === 'temp' ? ['main', 'base'] : ['main']]];
+  for (const [db, shards] of sources) {
+    for (const source of [...shards.map(shard => `${shard}.name_segment_vocab`), 'name_segment_vocab']) {
+      for (const { segment } of db.prepare(`SELECT DISTINCT segment FROM ${source}`).iterate()) segments.add(segment);
+    }
+  }
+  const words = sortedBytes(segments);
+  assert(words.length > 0, `UNKNOWN: ${label} has no vocabulary segment to ask the readers about`);
+  const vocabulary = 'name_segment_vocab';
+  for (const word of words) same(vocabulary, 'getNamesForSegment', word, reader => reader.getNamesForSegment(word, -1));
+  for (let start = 0; start < words.length; start += READER_CHUNK) {
+    const chunk = words.slice(start, start + READER_CHUNK);
+    const input = `${chunk.length} segments from ${chunk[0]}`;
+    same(vocabulary, 'getSegmentNameCounts', input, reader => reader.getSegmentNameCounts(chunk));
+    same(vocabulary, 'getSegmentCoOccurrence', input,
+      reader => reader.getSegmentCoOccurrence(chunk.map(segment => ({ segment, word: segment })), 1, -1));
+  }
+  for (let start = 0; start < words.length; start += MISS_WORDS) {
+    const query = words.slice(start, start + MISS_WORDS).join(' ');
+    same(vocabulary, 'getExploreMissDiagnostics', query, reader => reader.getExploreMissDiagnostics(query));
+  }
+  const answers = { segments: words.length };
+  // A shared overlay also carries its own bookkeeping keys; every key a fresh
+  // index writes must read the same through the published reader.
+  if (schema === 'temp') {
+    const want = fresh.getAllMetadata();
+    const got = published.getAllMetadata();
+    const keys = sortedBytes(Object.keys(want));
+    assert(keys.length > 0, `UNKNOWN: ${label}: the fresh index has no project_metadata`);
+    for (const key of keys) {
+      readerAnswers.assert(Object.hasOwn(got, key) && got[key] === want[key], { table: 'project_metadata', subject: key },
+        `${label}: project_metadata ${key} reads ${shown(got[key] ?? null)}; a fresh index reads ${shown(want[key])}`);
+    }
+    answers.projectMetadata = keys.length;
+  }
+  return answers;
 }
 
 function checkVocabularySources(db, shards, label) {
