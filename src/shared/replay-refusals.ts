@@ -37,6 +37,11 @@ const INTACT_REASONS = {
   'damaged-prior-dependency-guard': 'verified-corruption',
   /** The prior overlay's recorded source order does not match its own recorded source paths. */
   'unproved-predecessor-source-order': 'verified-corruption',
+  /**
+   * The prior overlay's coverage row records no source paths (a row written
+   * before they were recorded), and its source order is not the checkout's.
+   */
+  'unrecorded-predecessor-source-paths': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
