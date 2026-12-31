@@ -15,7 +15,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { describe, expect, test, vi } from 'vitest';
+import { describe, expect, vi } from 'vitest';
 import CodeGraph, { DatabaseConnection, getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { QueryBuilder } from '../src/db/queries';
@@ -32,6 +32,7 @@ import * as selection from '../src/shared/dependency-selection';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { openSharedIndex } from '../src/shared/store';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 const repo = 'github.com/example/selection-sources';
 // A base with no reference refuses before selection (repair plan 2.5 row 1).
@@ -143,23 +144,27 @@ const cases: Record<string, SelectionCase> = {
 };
 
 /**
- * Expected failures, in the form of repair plan 1 "Test files land first": the
- * case's named-reader check must fail with this reason until the named PR lands.
+ * Expected failures, in the form of repair plan 1 "Test files land first" (PR t's
+ * helper `./expected-red`): each listed test must fail with its reason until the
+ * named PR lands; an early green or another error fails the test.
  */
-const EXPECTED_RED: Record<string, { pr: string; reason: RegExp; scope: 'named readers' | 'case' }> = {
+const EXPECTED_RED: ExpectedRedTable = {
   // Ruling 190: dart-libraries.ts posts no memoized pubspec read for its second reader.
-  // Only the named-reader check is expected to fail: both sources still agree.
-  'dart two readers': {
-    pr: 'c1', scope: 'named readers',
+  // The reason matches only the named-reader check: a disagreement between the sources still fails.
+  'same readers: dart two readers': {
+    pr: 'c1',
     reason: /named readers missing from producers: \[[^\]]*lib\/c\.dart:\d+:imports:package:app1\/a\.dart/,
   },
   // Repair plan 1.3 R2 `:124` baseInputsMatch (B6): a changed base resolver input leaves the keyed
   // patch before selection, so arm S never selects. Closed by b3's resolver-inputs port (D5).
-  'file addition through an import': {
-    pr: 'b3', scope: 'case',
+  'same readers: file addition through an import': {
+    pr: 'b3',
     reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"initial-exact-replay"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
   },
 };
+
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', ...args],
@@ -388,44 +393,12 @@ function expectNamedReaders(run: CaseRun): void {
   }
 }
 
-/** Repair plan 1: a listed case must fail for its reason; an early green or another error fails. */
-function expectedRed(name: string, meta: Record<string, unknown>, body: () => void): void {
-  const entry = EXPECTED_RED[name];
-  if (!entry) {
-    body();
-    return;
-  }
-  try {
-    body();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const matched = entry.reason.exec(message);
-    if (!matched) throw error;
-    meta.expectedRed = { pr: entry.pr, matched: matched[0] };
-    return;
-  }
-  throw new Error(`turned green, remove the entry in ${entry.pr}: ${name}`);
-}
-
 describe.runIf(process.platform === 'linux')('both selection sources select the same readers', () => {
-  test('every expected-red entry names a case', () => {
-    expect(Object.keys(EXPECTED_RED).filter(name => !(name in cases))).toEqual([]);
-  });
-
   for (const name of Object.keys(cases)) {
-    test(`same readers: ${name}`, async ({ task }) => {
-      const meta = task.meta as Record<string, unknown>;
-      if (EXPECTED_RED[name]?.scope === 'case') {
-        const run = await runCase(cases[name]!);
-        expectedRed(name, meta, () => {
-          expectSameSelection(run);
-          expectNamedReaders(run);
-        });
-        return;
-      }
+    test(`same readers: ${name}`, async () => {
       const run = await runCase(cases[name]!);
       expectSameSelection(run);
-      expectedRed(name, meta, () => expectNamedReaders(run));
+      expectNamedReaders(run);
     }, 180_000);
   }
 });
