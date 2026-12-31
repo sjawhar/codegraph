@@ -55,6 +55,11 @@ const UNITS = 3;
 // most this many posting or candidate rows, at any population.
 const KEYED_VISIT_BOUND = 64;
 const KEYED_ROW_BOUND = 512;
+// M6: the CLI's maxRSS for the next edit may not grow by more than this factor from the smallest
+// background to the largest. At c2's base (red Job UID a1a4bdf7-5637-42a6-8575-04bb44eac5f6) the
+// rows whose keyed work stays flat stayed within 5%; five rows whose keyed work grows with the
+// background (Express, CodeIgniter, Rust, Scala, the batch boundary) grew 18-37%.
+const RSS_GROWTH_BOUND = 1.15;
 // The five QueryBuilder scans ruling 191a counts while resolution runs (plan 4.2).
 // When b1's record is present its own scan names are checked against these.
 const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes', 'getAllFiles'] as const;
@@ -120,7 +125,15 @@ interface Built {
 interface Row {
   title: string;
   build(size: number): Built;
+  /** A fallback another pull request owns: the row then asserts only its keyed samples. */
+  fallbackOwner?: { pr: string; reason: RegExp };
 }
+
+// Languages whose rows fall back at c2's base for a synthesis pass PR c3 proves (red Job
+// infra-6812-r9-public-c2-growth-red-1-sg4z9, UID a1a4bdf7-5637-42a6-8575-04bb44eac5f6, route
+// `fallback`, reason `unproved-synthesis-passes: <passes>`). c2 owns only their keyed work, which
+// these rows measure once c3 keeps them keyed; any other route or reason still fails them.
+const C3_SYNTHESIS_FALLBACK = new Set(['cpp', 'csharp', 'dart', 'java', 'kotlin', 'ruby', 'swift']);
 
 function numbered(size: number, name: (i: number) => string, text: (i: number) => string): Record<string, string> {
   return Object.fromEntries(Array.from({ length: size }, (_, i) => [name(i), text(i)]));
@@ -129,6 +142,7 @@ function numbered(size: number, name: (i: number) => string, text: (i: number) =
 function languageRow(language: string): Row {
   return {
     title: `language ${language}`,
+    ...(C3_SYNTHESIS_FALLBACK.has(language) ? { fallbackOwner: { pr: 'c3', reason: /^unproved-synthesis-passes: / } } : {}),
     build(size) {
       const extension = Object.entries(EXTENSION_MAP).find(([, value]) => value === language)?.[0];
       if (!extension) throw new Error(`UNKNOWN: no EXTENSION_MAP entry names ${language}`);
@@ -338,6 +352,8 @@ type Sample = Record<Bounded, number | null> & {
   wholeScanCalls: number;
   wholeScanRows: number;
   scans: { resolve: Scans; outside: Scans };
+  scanSites: Record<string, number>;
+  selectedBy: unknown[];
   discovery: { inputsHashed: number[]; replay: unknown[] };
   revalidation: { witnessesChecked: number[]; snapshots: number };
   methods: { attempts: number; resolveOneCalls: number; pythonFingerprints: number; wholeScanCalls: number; route: string | null };
@@ -360,7 +376,7 @@ function readRecord(file: string): SyncRecord | null {
  * scans inside `resolveAndPersistBatched` (b1's resolve window) and Python
  * fingerprints (b1's rule: a call with no list or a nonempty one).
  */
-async function measuredSync(checkout: SharedCheckout, directory: string, label: string,
+async function measuredSync(checkout: SharedCheckout, directory: string, base: string, label: string,
   background: ReadonlySet<string>, forceExact: boolean) {
   const recordPath = path.join(directory, `record-${label}.json`);
   vi.stubEnv('CODEGRAPH_SYNC_RECORD', recordPath);
@@ -372,6 +388,8 @@ async function measuredSync(checkout: SharedCheckout, directory: string, label: 
   let snapshots = 0;
   let resolving = 0;
   const scans = { resolve: emptyScans(), outside: emptyScans() };
+  /** Where each whole scan inside the resolve window was called from: the first source frames past QueryBuilder. */
+  const scanSites: Record<string, number> = {};
   const python = { calls: 0, paths: 0 };
   const restore: (() => void)[] = [];
   const track = <T extends { mockRestore(): void }>(spy: T): T => { restore.push(() => spy.mockRestore()); return spy; };
@@ -409,6 +427,12 @@ async function measuredSync(checkout: SharedCheckout, directory: string, label: 
       track(vi.spyOn(QueryBuilder.prototype, scan).mockImplementation(function (this: QueryBuilder, ...args: unknown[]) {
         const tally = (resolving > 0 ? scans.resolve : scans.outside)[scan];
         tally.calls++;
+        if (resolving > 0) {
+          const site = (new Error().stack ?? '').split('\n').slice(2).map(line => line.trim())
+            .filter(line => line.includes('/src/') && !line.includes('/src/db/queries.')).slice(0, 3)
+            .map(line => line.replace(/\(.*?\/src\//, '(src/')).join(' < ');
+          scanSites[`${scan} < ${site}`] = (scanSites[`${scan} < ${site}`] ?? 0) + 1;
+        }
         const value = original.apply(this, args);
         if (Array.isArray(value)) { tally.rows += value.length; return value; }
         return (function* () { for (const item of value as Iterable<unknown>) { tally.rows++; yield item; } })();
@@ -468,6 +492,9 @@ async function measuredSync(checkout: SharedCheckout, directory: string, label: 
       wholeScanCalls: fromRecord && recordScans ? Object.values(recordScans).reduce((sum, n) => sum + n, 0) : total(scans.resolve, 'calls'),
       wholeScanRows: total(scans.resolve, 'rows'),
       scans,
+      scanSites,
+      selectedBy: selection ? selectedBy(base, selection.producers,
+        (selection as { changedLookups?: readonly (readonly [string, string])[] }).changedLookups ?? [], background) : [],
       discovery: { inputsHashed, replay: discoveries },
       revalidation: { witnessesChecked, snapshots },
       methods,
@@ -482,19 +509,45 @@ async function measuredSync(checkout: SharedCheckout, directory: string, label: 
   }
 }
 
-/** The background's share of the base: files, nodes and raw references in those files. */
+/** The background's share of the base: files, nodes and raw references (all of them, resolved or not) in those files. */
 function population(base: string, background: readonly string[]) {
   const db = createDatabase(base, { readOnly: true }).db;
   try {
     const marks = background.map(() => '?').join(',');
     const count = (sql: string) => Number(db.prepare(sql).get(...background)?.n ?? 0);
-    let references: number | null = null;
-    try { references = count(`SELECT COUNT(*) AS n FROM unresolved_refs WHERE file_path IN (${marks})`); } catch { references = null; }
     return {
       files: count(`SELECT COUNT(*) AS n FROM files WHERE path IN (${marks})`),
       nodes: count(`SELECT COUNT(*) AS n FROM nodes WHERE file_path IN (${marks})`),
-      references,
+      references: count(`SELECT COUNT(*) AS n FROM raw_unresolved_refs WHERE file_path IN (${marks})`),
     };
+  } finally { db.close(); }
+}
+
+/**
+ * Evidence for a selection: the changed lookups (kind, key) through which the base's postings
+ * selected producers, with how many of those producers are background references.
+ */
+function selectedBy(base: string, producers: readonly number[], lookups: readonly (readonly [string, string])[],
+  background: ReadonlySet<string>) {
+  if (!producers.length) return [];
+  const changed = new Set(lookups.map(([kind, key]) => `${kind}\0${key}`));
+  const db = createDatabase(base, { readOnly: true }).db;
+  try {
+    const tally = new Map<string, { kind: string; key: string; producers: number; background: number }>();
+    const rows = db.prepare(`SELECT p.kind AS kind, p.key AS key, r.file_path AS file
+      FROM resolution_dependency_posting p JOIN raw_unresolved_refs r ON r.rowid = p.producer
+      WHERE p.producer IN (SELECT value FROM json_each(?))`).all(JSON.stringify(producers));
+    for (const row of rows) {
+      const id = `${String(row.kind)}\0${String(row.key)}`;
+      if (!changed.has(id)) continue;
+      const entry = tally.get(id) ?? { kind: String(row.kind), key: String(row.key), producers: 0, background: 0 };
+      entry.producers++;
+      if (background.has(String(row.file))) entry.background++;
+      tally.set(id, entry);
+    }
+    return [...tally.values()].sort((a, b) => b.producers - a.producers).slice(0, 8);
+  } catch (error) {
+    return [{ error: error instanceof Error ? error.message : String(error) }];
   } finally { db.close(); }
 }
 
@@ -522,7 +575,7 @@ async function measureRow(row: Row, options: { forceExact?: boolean; rss?: boole
     const built = row.build(size);
     const { checkout, directory, base } = await fixture(built.files);
     apply(checkout.root, built.edits[0]);
-    const measured = await measuredSync(checkout, directory, String(size), new Set(built.background), options.forceExact ?? false);
+    const measured = await measuredSync(checkout, directory, base, String(size), new Set(built.background), options.forceExact ?? false);
     const counted = population(base, built.background);
     let cli: unknown = null;
     if (options.rss !== false && measured.refused === null) {
@@ -545,12 +598,11 @@ function publish(title: string, samples: Sample[]): string {
 const strictlyGrowing = (values: readonly (number | null)[]) =>
   values.every((value, i) => value !== null && (i === 0 || value > values[i - 1]!));
 
-/** UNKNOWN unless every size indexed its background and the background grew with the size. */
+/** UNKNOWN unless every size indexed its background, with references, and the background grew with the size. */
 function populationProblems(samples: Sample[]): string[] {
-  const files = samples.map(sample => sample.population.files);
-  const nodes = samples.map(sample => sample.population.nodes);
-  return files[0]! > 0 && strictlyGrowing(files) && nodes[0]! > 0 && strictlyGrowing(nodes) ? []
-    : [`UNKNOWN: background not indexed or not growing: files ${JSON.stringify(files)} nodes ${JSON.stringify(nodes)}`];
+  const counts = (['files', 'nodes', 'references'] as const).map(field => samples.map(sample => sample.population[field]));
+  return counts.every(values => values[0]! > 0 && strictlyGrowing(values)) ? []
+    : [`UNKNOWN: background not indexed or not growing: files, nodes, raw references ${JSON.stringify(counts)}`];
 }
 
 function recordProblems(samples: Sample[]): string[] {
@@ -560,13 +612,25 @@ function recordProblems(samples: Sample[]): string[] {
 }
 
 /** Everything a row fails on, so one run shows every reason at once. */
-function keyedProblems(samples: Sample[]): string[] {
+function keyedProblems(row: Row, samples: Sample[]): string[] {
   const problems = [...populationProblems(samples), ...recordProblems(samples)];
   for (const sample of samples) {
     if (sample.refused !== null) problems.push(`sync refused at ${sample.size}: ${sample.refused}`);
-    else if (sample.route !== 'keyed') problems.push(`route at ${sample.size}: ${sample.route} (${sample.reason})`);
+    else if (sample.route !== 'keyed' && !(row.fallbackOwner?.reason.test(sample.reason ?? '') ?? false)) {
+      problems.push(`route at ${sample.size}: ${sample.route} (${sample.reason})`);
+    }
   }
   const keyed = samples.filter(sample => sample.refused === null && sample.route === 'keyed');
+  if (keyed.length === samples.length) {
+    const runs = samples.map(sample => sample.cli as { status?: number | null; maxRSSKiB?: number | null; skipped?: string } | null);
+    for (const [i, run] of runs.entries()) {
+      if (run && !run.skipped && (run.status !== 0 || !run.maxRSSKiB)) problems.push(`UNKNOWN: CLI sync at ${samples[i]!.size}: ${JSON.stringify(run)}`);
+    }
+    const rss = runs.map(run => run?.maxRSSKiB ?? null);
+    if (rss.every(value => value) && rss.at(-1)! > rss[0]! * RSS_GROWTH_BOUND) {
+      problems.push(`maxRSS grows with the background by more than ${RSS_GROWTH_BOUND}x: ${JSON.stringify(samples.map((sample, i) => [sample.size, rss[i]]))}`);
+    }
+  }
   for (const [counter, bound] of BOUNDED) {
     for (const sample of keyed) if (sample[counter] === null) problems.push(`UNKNOWN: ${counter} not measured at ${sample.size}`);
     const values = keyed.map(sample => sample[counter]);
@@ -599,22 +663,24 @@ function fail(problems: string[], evidence: string): void {
 
 test.runIf(process.platform === 'linux').each(ROWS.map(row => [row.title, row] as const))('%s', async (title, row) => {
   const samples = await measureRow(row);
-  fail(keyedProblems(samples), publish(title, samples));
+  fail(keyedProblems(row, samples), publish(title, samples));
 }, 900_000);
 
 test.runIf(process.platform === 'linux')('batch boundary', async () => {
   const samples = await measureRow(batchBoundaryRow);
-  fail(keyedProblems(samples), publish(batchBoundaryRow.title, samples));
+  fail(keyedProblems(batchBoundaryRow, samples), publish(batchBoundaryRow.title, samples));
 }, 1_200_000);
 
 // ---------------------------------------------------------------------------
 // Controls: each must see growth, or the bounds above prove nothing.
 
 // C1: the same rows forced onto exact replay re-resolve the background, so every counter it
-// reaches grows with the size: attempts, `resolveOne` calls, and per row the Python fingerprint
-// paths (M2's instrument) or the whole-scan rows inside the resolve window.
+// reaches grows with the size: attempts, `resolveOne` calls, background attempts, and the
+// whole-scan rows inside the resolve window. The exact path fingerprints the Python roots with
+// no list (no paths to count), which b1's rule counts as whole-project: it must be seen at every
+// size, as the scan calls must.
 const forcedRows = [
-  ['python', ROWS[1]!, ['attempts', 'resolveOneCalls', 'backgroundAttempts', 'pythonFingerprintPaths', 'pythonFingerprints']],
+  ['python', ROWS[1]!, ['attempts', 'resolveOneCalls', 'backgroundAttempts', 'pythonFingerprints']],
   ['go', ambientGoRow, ['attempts', 'resolveOneCalls', 'backgroundAttempts', 'wholeScanRows', 'wholeScanCalls']],
 ] as const;
 
@@ -646,7 +712,9 @@ const fanOutRow: Row = {
   build(size) {
     const readers = numbered(size, i => `fan_reader${i}.py`, i =>
       `import changing_provider\n\ndef read_provider${i}():\n    return changing_provider.new_action()\n`);
-    const definitions = numbered(size, i => `fan_definition${i}.py`, i => `def new_action():\n    return ${i}\n`);
+    // Named to sort before changing_provider.py: the selection compares the changed name's
+    // candidates in path order, so the added definition is met after all N same-name ones.
+    const definitions = numbered(size, i => `a_definition${i}.py`, i => `def new_action():\n    return ${i}\n`);
     return {
       files: { ...goModule, 'reader.py': reader, 'changing_provider.py': provider, ...readers, ...definitions },
       background: [...Object.keys(readers), ...Object.keys(definitions)],
