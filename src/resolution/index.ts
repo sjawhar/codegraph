@@ -49,7 +49,7 @@ import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { csharpProjectSettings, goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
-import { contentClass, contentClassesOfBytes, contentFamilyOf, hasContentClassExtension } from './content-classes';
+import { contentClass, contentClassesOfBytes, contentFamilyOf, hasContentClassExtension, MANUAL_MOCKS_CLASS } from './content-classes';
 import type { StagedContentClasses } from '../shared/content-class-stage';
 import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -5761,22 +5761,34 @@ export class ReferenceResolver {
   /** Built on first use from `mocklessBase`; clearCaches drops it, and the memos keyed by it go with it. */
   private mocklessContext: ResolutionContext | null = null;
   private mocklessBase: ResolutionContext | null = null;
-  /** The names the project's manual mocks declare, null when it has none; read once per cache window. */
+  /** The names the project's manual mocks declare, null when they hold no node; read once per cache window. */
   private manualMocks: { names: Set<string>; lowerNames: Set<string> } | null | undefined;
 
+  /**
+   * The mock files are a content class (MANUAL_MOCKS_CLASS): a keyed sync
+   * stages them, never scanning every path. No reader posts a read of this
+   * set, because no answer depends on it. Through mocklessContextFor a
+   * production reference sees the graph without mock nodes whatever the
+   * set holds: the qualified-name and kind lookups drop every mock path; the
+   * name, lower-name and method lookups drop mock nodes under the names
+   * listed here, and a name enters or leaves the list only when a mock node
+   * of that name changes, which touches the name keys a lookup of it
+   * posted. With no mock node the view is off and the graph holds no mock
+   * node to drop. Test code never asks, and the scope checks that read the
+   * set (plainPythonScope and the like, the scoped "manual mock view" exit)
+   * choose a route or a proof, not an answer.
+   */
   private manualMockNames(): { names: Set<string>; lowerNames: Set<string> } | null {
-    this.activeDependencyCapture?.read('manual-mocks', '');
     if (this.manualMocks !== undefined) return this.manualMocks;
-    const files = [...(this.knownFiles ?? this.queries.getAllFilePaths())].filter(isManualMockPath);
+    const files = this.filesInContentClass(MANUAL_MOCKS_CLASS);
+    const nodes = files.length > 0 ? this.queries.getNodesByFiles(files) : [];
     const names = new Set<string>();
     const lowerNames = new Set<string>();
-    if (files.length > 0) {
-      for (const n of withoutObjectDataMembers(this.queries.getNodesByFiles(files))) {
-        names.add(n.name);
-        lowerNames.add(n.name.toLowerCase());
-      }
+    for (const n of withoutObjectDataMembers(nodes)) {
+      names.add(n.name);
+      lowerNames.add(n.name.toLowerCase());
     }
-    this.manualMocks = names.size > 0 ? { names, lowerNames } : null;
+    this.manualMocks = nodes.length > 0 ? { names, lowerNames } : null;
     return this.manualMocks;
   }
 
