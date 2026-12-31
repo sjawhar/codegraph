@@ -28,8 +28,6 @@ interface C1A1Case {
   sameFile?: string;
   options?: MemoCaseOptions;
   inputKeys?: ReadonlyArray<PostingKey>;
-  /** The c2 site the readers' ('scope','project') comes from (see the a1 file). */
-  catchAllC2?: string;
 }
 
 const scalaOwner = { 'Owner.scala': 'class Owner {\n  def helper(): Unit = ()\n}\n' };
@@ -45,7 +43,6 @@ const kotlinBase = {
 };
 const kotlinChange = { 'Alias.kt': 'typealias Def /* = Holder.() -> Unit */ = () -> Unit\n' };
 
-const cargoFramework = 'the Rust framework resolver (resolution/index.ts:2377)';
 const rustPasses = ['tauriEdges'];
 const rustImpls = { 'src/impl_one.rs': 'pub fn helper1() {}\n', 'src/impl_two.rs': 'pub fn helper1() {}\n' };
 const rustFacade = (target: string) => `wrap! {\n    pub use crate::${target}::helper1;\n}\n`;
@@ -56,7 +53,6 @@ const rustMaker = (value: string) =>
 const pyFixture = (cls: string) =>
   `import pytest\nfrom click.testing import CliRunner\nfrom app.cli import AlembicGroup\n\n\n@pytest.fixture\ndef runner():\n    return ${cls}()\n`;
 const pyCli = 'class AlembicGroup:\n    def invoke(self, ctx):\n        return ctx\n';
-const flask = 'requirements.txt names flask, so Python calls share the dependency view (index.ts:3127-3131), and the Python framework resolver posts it for every Python reference (resolution/index.ts:2377)';
 const rustDep = (section: string) => `[${section}]\nname = "dep"\nversion = "0.1.0"\n`;
 const rustRoot = (name: string, deps = '\n[dependencies]\nreqwest = "0.11"\n') => `[package]\nname = "${name}"\nversion = "0.1.0"\n${deps}`;
 const rustLocalResp = (type: string, method: string) =>
@@ -307,7 +303,6 @@ const cases: Record<string, C1A1Case> = {
       change: { 'tests/conftest.py': pyFixture('AlembicGroup') },
     },
     sameFile: 'key holds the calling function of tests/test_both.py; the fill reads tests/conftest.py',
-    catchAllC2: flask,
   },
   // RUST_DEPENDENCY_SOURCE (rustInDependencySource 13561-13579) is keyed by the directory of a candidate's file. A
   // guess of `resp.status().is_success()` (isRustCallUnreachable 13480) keeps a project method only when the receiver
@@ -338,7 +333,6 @@ const cases: Record<string, C1A1Case> = {
       change: { 'third_party/dep/Cargo.toml': rustDep('project') },
     },
     options: { disabledPasses: rustPasses },
-    catchAllC2: cargoFramework,
   },
   // GLOBAL_HOLDERS (isGlobalHolder 18591-18610) is keyed by the holder node. resolveObjectPathMember takes `App` in
   // another file only when it is a global: at the top level of a classic script (isClassicScript reads app.js; a
@@ -407,7 +401,6 @@ const cases: Record<string, C1A1Case> = {
       change: { 'Cargo.toml': rustRoot('dep') },
     },
     options: { disabledPasses: rustPasses },
-    catchAllC2: cargoFramework,
   },
   // RUST_PATH_DEPENDENCIES (rustPathDependencies 13589-13603) holds the crates the manifests depend on by a path in the
   // project; rustOutsideOnlyValue (13544) keeps a guess when the receiver's type comes from one. Reader 1 fills it,
@@ -435,7 +428,6 @@ const cases: Record<string, C1A1Case> = {
       change: { 'Cargo.toml': rustRoot('app') },
     },
     options: { disabledPasses: rustPasses },
-    catchAllC2: cargoFramework,
   },
   // RUST_TRAIT_OF (rustTraitOf 15210-15221) is keyed by a method node. A guess of `resp.status().is_success()` keeps a
   // project method when a link of the chain is a method a project trait declares, which may hand out a project value
@@ -465,7 +457,6 @@ const cases: Record<string, C1A1Case> = {
       change: { 'src/owner.rs': rustOwner('impl') },
     },
     options: { disabledPasses: rustPasses },
-    catchAllC2: cargoFramework,
   },
 };
 
@@ -476,7 +467,7 @@ describe.runIf(process.platform === 'linux')('name-matcher memos, group a1 rows 
       expectKeyedTargetParity(run);
       // A same-file memo: c.sameFile gives why (the key holds the reader's own file; the file the fill reads).
       expectSecondReaderPostings(run, c.spec, c.inputKeys, {
-        ...(c.catchAllC2 ? { resolverScopeProject: 'c2' as const } : {}), ...(c.sameFile ? { memoHit: 'same-file-producer' as const } : {}),
+        ...(c.sameFile ? { memoHit: 'same-file-producer' as const } : {}),
       });
     }, 120_000);
 
