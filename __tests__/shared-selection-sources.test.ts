@@ -416,9 +416,9 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
     try {
       expect(await syncShared(checkout)).toBe(generation);
     } catch (error) {
-      // b1's strict mode throws at an edit-shape exit, before arm U runs. Name the resolver inputs
-      // that no longer replayed and P's postings of the named readers, so an expected red can
-      // require its cause and the kind its row reads.
+      // A sync error ends the case before arm U runs (b1's strict mode throws at an edit-shape
+      // exit). Name the resolver inputs that no longer replayed and P's postings of the named
+      // readers, so an expected red can require its cause and the kind its row reads.
       if (error instanceof Error) {
         const parent = createDatabase(':memory:').db;
         try {
@@ -426,6 +426,8 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
           const { references, postings } = readParent(parent, spec.readers);
           const posted = Object.fromEntries([...postings].map(([id, list]) => [`${id} ${references.get(id)}`, list]));
           error.message += `; failed resolver inputs ${JSON.stringify(failedInputs)}; postings of the named readers in P ${JSON.stringify(posted)}`;
+        } catch (unread) {
+          error.message += `; P's postings unread: ${unread instanceof Error ? unread.message : String(unread)}`;
         } finally { parent.close(); }
       }
       throw error;
