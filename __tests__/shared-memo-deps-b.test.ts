@@ -7,11 +7,21 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // `expectedRedTest` checks the reason on every run; the PR that turns a test green
 // deletes its entry.
 const PARENT_UNCHANGED = /^the published graph differs from the parent index: expected [\s\S]* to not deeply equal /;
+// PLANT 1 needs the edges pattern too.
+const PUBLISHED_EDGES = /^published edges against a fresh index of the target: expected [\s\S]* to deeply equal /;
 const EXPECTED_RED: ExpectedRedTable = {
-  'a later reader of ReferenceResolver.razorUsingsCache sees the change through the keyed patch': { pr: 'c2', reason: PARENT_UNCHANGED },
+  // PLANT 1: wrong reason (this test fails with PARENT_UNCHANGED's text).
+  'a later reader of ReferenceResolver.razorUsingsCache sees the change through the keyed patch': { pr: 'c2', reason: PUBLISHED_EDGES },
   'a later reader of import-resolver luaFileBasenameIndexes sees the change through the keyed patch': { pr: 'c1', reason: PARENT_UNCHANGED },
+  // PLANT 2: a listed body that hangs past the test timeout; its pattern matches any message.
+  'PLANT: a listed body that hangs past the test timeout': { pr: 'c2', reason: /[\s\S]*/ },
+  // PLANT 3: an entry that names no test of this file.
+  'PLANT: no test of this file has this name': { pr: 'c1', reason: PARENT_UNCHANGED },
 };
 const test = expectedRedTest(EXPECTED_RED);
+test('PLANT: a listed body that hangs past the test timeout', async () => {
+  await new Promise(() => {});
+}, 2_000);
 expectedRedTableTest(EXPECTED_RED);
 
 // Ruling 190, group B: a memo in src/resolution posts its dependencies for

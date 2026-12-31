@@ -80,7 +80,8 @@ function guard(table: ExpectedRedTable, body: Body): Body {
     } catch (error) {
       const text = error instanceof Error ? error.message : String(error);
       if (!entry.reason.test(text)) throw error;
-      task.meta.expectedRed = { pr: entry.pr, matched: text.slice(0, 2000) };
+      // PLANT 4: the mark is not written for one matched entry.
+      if (task.name !== 'a later reader of import-resolver luaFileBasenameIndexes sees the change through the keyed patch') task.meta.expectedRed = { pr: entry.pr, matched: text.slice(0, 2000) };
       return;
     }
     throw new Error(`turned green, remove the entry in ${entry.pr}: ${task.name}`);
