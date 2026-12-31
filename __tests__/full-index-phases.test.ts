@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import nodeFs, { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -46,6 +47,56 @@ it('leaves a partial resolver trace after a failed append even if later writes r
     recorder.visit('last.ts');
     recorder.finish();
     expect(readFileSync(trace, 'utf8')).toBe('first.ts\nlast.ts\n');
+  } finally {
+    recorder.close();
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** Run `steps` while the disk fills on each append of a line that starts with `prefix`: every byte but the newline lands, then the write fails. */
+function withCutAppends(prefix: string, steps: () => void): void {
+  const { writeFileSync: wholeWrite, writeSync: partWrite } = nodeFs;
+  const cut = (fd: number, text: string, position?: number | null) => {
+    if (!text.startsWith(prefix)) return;
+    partWrite(fd, text.slice(0, -1), position);
+    throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+  };
+  nodeFs.writeFileSync = ((file: number, data: string | NodeJS.ArrayBufferView, options?: unknown) => {
+    if (typeof file === 'number') cut(file, Buffer.from(data as string).toString());
+    return wholeWrite(file, data, options as never);
+  }) as typeof nodeFs.writeFileSync;
+  nodeFs.writeSync = ((fd: number, buffer: string | NodeJS.ArrayBufferView, ...rest: unknown[]) => {
+    if (typeof buffer !== 'string') {
+      const [offset = 0, length = buffer.byteLength - Number(offset), position] = rest as [number?, number?, number?];
+      cut(fd, Buffer.from(buffer.buffer, buffer.byteOffset + offset, length).toString(), position);
+    }
+    return (partWrite as (...args: unknown[]) => number)(fd, buffer, ...rest);
+  }) as typeof nodeFs.writeSync;
+  syncBuiltinESMExports();
+  try { steps(); } finally {
+    nodeFs.writeFileSync = wholeWrite;
+    nodeFs.writeSync = partWrite;
+    syncBuiltinESMExports();
+  }
+}
+
+it.each([
+  // A trace whose final line is missing is incomplete; a final line without its newline must not stay.
+  { name: 'the completion append', prefix: '#complete ', visits: ['named.ts'], expected: 'named.ts\n' },
+  // A path line cut short is removed, and a later line follows the last whole one with no gap.
+  { name: 'a path append', prefix: 'cut.ts', visits: ['first.ts', 'cut.ts', 'last.ts'], expected: 'first.ts\nlast.ts\n' },
+])('leaves no partial line when $name is cut short', ({ prefix, visits, expected }) => {
+  const root = mkdtempSync(join(tmpdir(), 'codegraph-resolve-partial-'));
+  const trace = join(root, 'resolved-files');
+  vi.stubEnv('CODEGRAPH_TRACE_RESOLVE', trace);
+  const recorder = startResolutionTrace()!;
+  try {
+    withCutAppends(prefix, () => {
+      for (const file of visits) recorder.visit(file);
+      recorder.finish();
+    });
+    expect(readFileSync(trace, 'utf8')).toBe(expected);
   } finally {
     recorder.close();
     vi.unstubAllEnvs();

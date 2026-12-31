@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, lstatSync, openSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, ftruncateSync, lstatSync, openSync, writeSync } from 'node:fs';
 
 export function startResolutionTrace() {
   const filename = process.env.CODEGRAPH_TRACE_RESOLVE;
@@ -16,10 +16,21 @@ export function startResolutionTrace() {
     try {
       const current = lstatSync(filename);
       if (current.dev !== dev || current.ino !== ino || current.size !== bytes) return false;
-      writeFileSync(fd, line);
-      bytes += Buffer.byteLength(line);
+    } catch {
+      return false;
+    }
+    const data = Buffer.from(line);
+    try {
+      // Each write is placed after the last whole line, so a cut-back trace has no gap.
+      for (let done = 0; done < data.length;) done += writeSync(fd, data, done, data.length - done, bytes + done);
+      bytes += data.length;
       return true;
     } catch {
+      // A write cut short leaves part of a line: remove it, so a failed final
+      // append leaves no final line (plan t3s Build (2); review of 9a6282cd,
+      // Medium 8). If that fails too, the part has no newline, which the
+      // trace's readers reject.
+      try { ftruncateSync(fd, bytes); } catch { /* the trace stays incomplete */ }
       return false;
     }
   };

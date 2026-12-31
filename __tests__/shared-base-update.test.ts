@@ -466,7 +466,7 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(fs.existsSync(trace)).toBe(true);
     const text = fs.readFileSync(trace, 'utf8');
     expect(text.endsWith('\n')).toBe(true);
-    const lines = text.trimEnd().split('\n');
+    const lines = text.slice(0, -1).split('\n');
     const completion = lines.pop();
     const paths = new Set(lines);
     expect(paths.has('caller.ts')).toBe(true);
@@ -1246,11 +1246,14 @@ function staleStatistics(database: string): void {
   expect(readValue(database, readStatistics)).not.toEqual(readValue(database, countStatisticsFromGraph));
 }
 
-/** The distinct paths of a complete resolve trace; a trace without its final line fails. */
+/** The distinct paths of a complete resolve trace; a trace without its final line, or whose final line has no newline, fails. */
 function resolvedPaths(trace: string): string[] {
-  const lines = fs.readFileSync(trace, 'utf8').trimEnd().split('\n');
+  const text = fs.readFileSync(trace, 'utf8');
+  expect(text.endsWith('\n'), JSON.stringify(text)).toBe(true);
+  const lines = text.slice(0, -1).split('\n');
   const completion = lines.pop();
-  const paths = [...new Set(lines.filter(line => line !== ''))].sort();
+  const paths = [...new Set(lines)].sort();
+  expect(lines).toHaveLength(paths.length);
   expect(completion).toBe(`#complete ${paths.length}`);
   return paths;
 }
