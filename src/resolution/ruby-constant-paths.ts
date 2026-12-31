@@ -159,6 +159,20 @@ function innermostNamespace(ref: UnresolvedRef, context: ResolutionContext): Nod
 const IVAR_CLASSES = new WeakMap<ResolutionContext, Map<string, Node | null | undefined>>();
 
 /**
+ * Ruling 190: a memo hit posts, for the reader that hits it, the reads that
+ * filled the entry; a fill records its reads under (memo, key).
+ */
+function memoized<T>(context: ResolutionContext, memo: Map<string, T>, key: string, fill: () => T): T {
+  if (memo.has(key)) {
+    context.replayDependencyMemo?.(memo, key);
+    return memo.get(key) as T;
+  }
+  const value = context.captureDependencyMemo ? context.captureDependencyMemo(memo, key, fill) : fill();
+  memo.set(key, value);
+  return value;
+}
+
+/**
  * The class of what the instance variable `@name` holds where `ref` is
  * written, an instance method of a class: read from that class's
  * `initialize`, where every assignment to the variable must be
@@ -176,10 +190,7 @@ export function ivarClass(name: string, ref: UnresolvedRef, context: ResolutionC
   let memo = IVAR_CLASSES.get(context);
   if (!memo) IVAR_CLASSES.set(context, (memo = new Map()));
   const key = `${owner.qualifiedName}\0${name}`;
-  if (memo.has(key)) return memo.get(key);
-  const found = ivarClassFromInitialize(name, owner.qualifiedName, context);
-  memo.set(key, found);
-  return found;
+  return memoized(context, memo, key, () => ivarClassFromInitialize(name, owner.qualifiedName, context));
 }
 
 function ivarClassFromInitialize(name: string, owner: string, context: ResolutionContext): Node | null | undefined {
@@ -227,8 +238,7 @@ function accessorClass(name: string, ref: UnresolvedRef, context: ResolutionCont
   let memo = ACCESSOR_CLASSES.get(context);
   if (!memo) ACCESSOR_CLASSES.set(context, (memo = new Map()));
   const key = `${owner.qualifiedName}\0${name}`;
-  let cls = memo.get(key);
-  if (cls === undefined) memo.set(key, (cls = accessorClassOf(name, owner.qualifiedName, ref, context)));
+  const cls = memoized(context, memo, key, () => accessorClassOf(name, owner.qualifiedName, ref, context));
   if (!cls) return undefined;
   const lines = context.getFileLines?.(caller.filePath) ?? context.readFile(caller.filePath)?.split(/\r?\n/) ?? [];
   return bindsName(lines.slice(caller.startLine - 1, caller.endLine).join('\n'), name) ? undefined : cls;
