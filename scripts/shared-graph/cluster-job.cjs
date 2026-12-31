@@ -1,9 +1,9 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
+const { X509Certificate } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { parseArgs } = require('node:util');
 
-const [target, mode, head, archiveSha256, scratchGiB, ...routeArgs] = process.argv.slice(2);
 const pins = {
   'agent-infra': ['3af40b0261f54a0ce197bf202792a33acae53064', 'ce31aaa01644e2c15b2efdc1be2bcc84689c35e3'],
   legion: ['629b2dfbb7c3309774e30eceecefb4d4df1e81eb', '854c264ee3aa8477c7c4077acd9e76796c06094d'],
@@ -20,98 +20,149 @@ const perCheckDeadlines = {
   seal: 10_800,
   'c-r3': 14_400,
 };
-const perCheck = Object.hasOwn(perCheckDeadlines, mode);
-assert(Object.hasOwn(pins, target));
-assert(['graph', 'performance', 'measure-first'].includes(mode) || perCheck);
-assert(!perCheck || target === 'legion',
-  'per-check modes run the public Legion target only until the Agent Infrastructure route is live for them');
-assert.match(head, /^[a-f0-9]{40}$/);
-assert.match(archiveSha256, /^[a-f0-9]{64}$/);
-assert.match(scratchGiB, /^[1-9][0-9]*$/, 'size the private volume for source objects, phase snapshots, oracle indexes and peak staging');
-const { input, output, serviceAccount } = artifactRoute(target, mode, head, routeArgs);
-const job = JSON.parse(readFileSync(0, 'utf8'));
-assert.equal(job.kind, 'Job');
-assert.equal(job.metadata.namespace, 'builds');
-assert.equal(job.metadata.annotations['theorem.dev/head'], head);
-assert.match(job.metadata.labels['theorem.dev/omp-session'], /^[a-f0-9-]{36}$/);
-const pod = job.spec.template;
-if (serviceAccount) {
-  delete pod.spec.serviceAccount;
-  pod.spec.serviceAccountName = serviceAccount;
+// The private data route (t2b; rulings 102, 112, 145). agent-infra runs only as the private profile;
+// codegraph (this public fork, mode seal) is the rehearsal profile that proves the route with public data.
+const rehearsalTarget = 'codegraph';
+const privateAccount = 'codegraph-bases-acceptance';
+const runPattern = '[a-z0-9][a-z0-9-]{0,62}';
+const routeEnvironment = ['POD_NAME', 'POD_UID', 'ROUTE_RUN', 'ROUTE_INPUT', 'ROUTE_OUTPUT', 'COLLECTOR_CERT_PEM'];
+
+// The harness prefix of the key contract (plan, Shared contracts > Object names and schemas), built from the
+// repository ID that GitHub's API returns.
+function harnessPrefix({ host, owner, name, repositoryId, run } = {}) {
+  assert(typeof host === 'string' && /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(host),
+    'harnessPrefix needs a lowercase host name');
+  for (const [field, value] of [['owner', owner], ['name', name]]) {
+    assert(typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) && value !== '.' && value !== '..',
+      `harnessPrefix needs the repository ${field}`);
+  }
+  assert(Number.isSafeInteger(repositoryId) && repositoryId > 0,
+    'harnessPrefix needs the repository ID that GitHub returns: a safe integer above 0');
+  assert(typeof run === 'string' && new RegExp(`^${runPattern}$`).test(run), `harnessPrefix needs a run ID matching ^${runPattern}$`);
+  return `harness/v1/${host}/${owner}/${name}/repositories/${repositoryId}/${run}/`;
 }
-const volume = pod.spec.volumes.find(({ name }) => name === 'scratch');
-volume.ephemeral.volumeClaimTemplate.spec.resources.requests.storage = `${scratchGiB}Gi`;
-job.metadata.generateName = `infra-6812-t2b-${target}-${mode}-`;
-pod.metadata.labels['theorem.dev/kind'] = `codegraph-t2b-${mode}`;
-pod.metadata.annotations['size.theorem.dev/source'] = 'predecessor full-tree job; volume sized for retained phase snapshots';
-const title = `CodeGraph overlay ${target} ${mode}`;
-for (const annotations of [job.metadata.annotations, pod.metadata.annotations]) annotations['theorem.dev/omp-session-title'] = title;
-if (perCheck) {
-  job.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
-  pod.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
-}
-const [a, b] = pins[target];
-const legacy = target === 'agent-infra' && mode === 'graph';
-const privateSample = target === 'agent-infra' && mode === 'performance';
-const harnessOutput = target === 'agent-infra'
-  ? '> /scratch/results/run.log 2>&1'
-  : '2>&1 | tee /scratch/results/run.log';
-const scenario = mode === 'graph' || ['c-r2', 'allocation', 'read-timing'].includes(mode);
-const phaseSnapshots = mode === 'graph' || mode === 'c-r2';
-const stock = !perCheck || mode === 'c-r2';
-const harness = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results --fixture full --repo '${target}.git' --from '${a}'`;
-const pair = `${harness} --to '${b}'`;
-const sealedStore = '/scratch/work/sealed-store';
-// The c-r3 init measures one seal built in this Job from the verified archive.
-// Its write meter needs a mapping trace: the image has python3 but no strace, so
-// the Job installs the portable strace the native c-r3 run used (Debian trixie
-// strace 6.13+ds-1 with its libraries), pinned by generation and SHA-256.
-const tracer = {
-  uri: 'gs://theorem-build-io/in/infra/6812-t2b-c-r3-tracer-1401b6544da5/strace-debian-amd64.tar.gz#1798626334067253',
-  sha256: '6e2422c3a57ef5e6db7f5746b474715f75c9d603296c2ff92c29cbf4a7bb0dda',
-  path: '/scratch/work/tracer/bin/strace',
-};
-const tracerSetup = `# c-r3 mapping tracer: install only the pinned archive
+
+module.exports = { harnessPrefix };
+
+if (require.main === module) main(process.argv.slice(2));
+
+function main(argv) {
+  const [target, mode, head, archiveSha256, scratchGiB, ...routeArgs] = argv;
+  const perCheck = Object.hasOwn(perCheckDeadlines, mode);
+  assert(Object.hasOwn(pins, target) || target === rehearsalTarget);
+  assert(['graph', 'performance', 'measure-first'].includes(mode) || perCheck);
+  assert(target !== rehearsalTarget || mode === 'seal', 'the codegraph rehearsal target runs mode seal only');
+  assert.match(head, /^[a-f0-9]{40}$/);
+  assert.match(archiveSha256, /^[a-f0-9]{64}$/);
+  assert.match(scratchGiB, /^[1-9][0-9]*$/, 'size the private volume for source objects, phase snapshots, oracle indexes and peak staging');
+  const route = artifactRoute(target, mode, head, routeArgs);
+  const { input, output, serviceAccount } = route;
+  const job = JSON.parse(readFileSync(0, 'utf8'));
+  assert.equal(job.kind, 'Job');
+  assert.equal(job.metadata.namespace, 'builds');
+  assert.equal(job.metadata.annotations['theorem.dev/head'], head);
+  assert.match(job.metadata.labels['theorem.dev/omp-session'], /^[a-f0-9-]{36}$/);
+  const pod = job.spec.template;
+  if (serviceAccount) {
+    delete pod.spec.serviceAccount;
+    pod.spec.serviceAccountName = serviceAccount;
+  }
+  const volume = pod.spec.volumes.find(({ name }) => name === 'scratch');
+  volume.ephemeral.volumeClaimTemplate.spec.resources.requests.storage = `${scratchGiB}Gi`;
+  job.metadata.generateName = `infra-6812-t2b-${target}-${mode}-`;
+  pod.metadata.labels['theorem.dev/kind'] = `codegraph-t2b-${mode}`;
+  pod.metadata.annotations['size.theorem.dev/source'] = 'predecessor full-tree job; volume sized for retained phase snapshots';
+  const title = `CodeGraph overlay ${target} ${mode}`;
+  for (const annotations of [job.metadata.annotations, pod.metadata.annotations]) annotations['theorem.dev/omp-session-title'] = title;
+  if (perCheck) {
+    job.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
+    pod.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
+  }
+  const [a, b] = route.from ? [route.from] : pins[target];
+  const legacy = target === 'agent-infra' && mode === 'graph';
+  const privateSample = target === 'agent-infra' && mode === 'performance';
+  // Ruling 112 finding 1: on the private route no harness output reaches pod stdout.
+  const harnessOutput = route.profile
+    ? '> /scratch/results/run.log 2>&1'
+    : '2>&1 | tee /scratch/results/run.log';
+  const scenario = mode === 'graph' || ['c-r2', 'allocation', 'read-timing'].includes(mode);
+  const phaseSnapshots = mode === 'graph' || mode === 'c-r2';
+  const stock = !perCheck || mode === 'c-r2';
+  const harness = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results --fixture full --repo '${target}.git' --from '${a}'`;
+  const pair = `${harness} --to '${b}'`;
+  const sealedStore = '/scratch/work/sealed-store';
+  // The c-r3 init measures one seal built in this Job from the verified archive.
+  // Its write meter needs a mapping trace: the image has python3 but no strace, so
+  // the Job installs the portable strace the native c-r3 run used (Debian trixie
+  // strace 6.13+ds-1 with its libraries), pinned by generation and SHA-256.
+  const tracer = {
+    uri: 'gs://theorem-build-io/in/infra/6812-t2b-c-r3-tracer-1401b6544da5/strace-debian-amd64.tar.gz#1798626334067253',
+    sha256: '6e2422c3a57ef5e6db7f5746b474715f75c9d603296c2ff92c29cbf4a7bb0dda',
+    path: '/scratch/work/tracer/bin/strace',
+  };
+  const tracerSetup = `# c-r3 mapping tracer: install only the pinned archive
 gcloud storage cp '${tracer.uri}' ./strace-debian-amd64.tar.gz
 printf '%s  %s\\n' '${tracer.sha256}' strace-debian-amd64.tar.gz | sha256sum -c -
 mkdir tracer
 tar --no-same-owner -xzf strace-debian-amd64.tar.gz -C tracer
 ./tracer/bin/strace -V
 python3 -V`;
-const perCheckCommand = {
-  'c-r2': `${pair} --part c-r2 --scenario ./scenario.json --stock-cli ./stock-1.6.7/bin/codegraph \\\n  ${harnessOutput} || status=$?`,
-  allocation: `${pair} --part allocation --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
-  'read-timing': `${pair} --part read-timing --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
-  seal: `${harness} --part seal \\\n  ${harnessOutput} || status=$?`,
-  'c-r3': `{ ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
+  const perCheckCommand = {
+    'c-r2': `${pair} --part c-r2 --scenario ./scenario.json --stock-cli ./stock-1.6.7/bin/codegraph \\\n  ${harnessOutput} || status=$?`,
+    allocation: `${pair} --part allocation --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
+    'read-timing': `${pair} --part read-timing --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
+    seal: `${harness} --part seal \\\n  ${harnessOutput} || status=$?`,
+    'c-r3': `{ ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
   && ${harness} --part init --sealed-store ${sealedStore} --sealed-release-sha ${archiveSha256} --strace ${tracer.path}; \\
   } ${harnessOutput} || status=$?`,
-};
-const legacyCommand = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\
+  };
+  const legacyCommand = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\
   --cli ./codegraph-linux-x64/bin/codegraph --scratch /scratch/results \\
   --fixture full --repo '${target}.git' --from '${a}' --to '${b}' \\
   --stock-cli ./stock-1.6.7/bin/codegraph \\
   ${mode === 'graph' ? `--part graph --scenario ./scenario.json${legacy ? ' --legacy-cli ./stock-1.6.4/bin/codegraph' : ''}` : `--performance${mode === 'measure-first' ? ' --measure-first' : ''}${privateSample ? ' --edit-sample ./agent-infra.edits-v1.json --old-edit-sample ./agent-infra.old-edits-v1.json' : ''}`} \\
   ${harnessOutput} || status=$?`;
-const build = pod.spec.containers.find(({ name }) => name === 'build');
-assert.deepEqual(build.command, ['/bin/bash', '-c']);
-build.args = [`set -euo pipefail
+  const command = perCheck ? perCheckCommand[mode] : legacyCommand;
+  const build = pod.spec.containers.find(({ name }) => name === 'build');
+  assert.deepEqual(build.command, ['/bin/bash', '-c']);
+  if (route.profile) {
+    // backoffLimit 0: one pod per Job, so one input key and one input object.
+    job.spec.backoffLimit = 0;
+    for (const labels of [job.metadata.labels, pod.metadata.labels]) labels['theorem.dev/private-route'] = route.profile;
+    for (const { name } of build.env ?? []) {
+      assert(!routeEnvironment.includes(name), `the template already sets ${name}, which the private route sets`);
+    }
+    build.env = [
+      ...(build.env ?? []),
+      { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+      { name: 'POD_UID', valueFrom: { fieldRef: { fieldPath: 'metadata.uid' } } },
+      { name: 'ROUTE_RUN', value: route.run },
+      { name: 'ROUTE_INPUT', value: input },
+      { name: 'ROUTE_OUTPUT', value: output },
+      // The collector certificate is public; its key stays in the session's private scratch.
+      { name: 'COLLECTOR_CERT_PEM', value: route.collectorCertificate },
+    ];
+    const archives = ['codegraph-linux-x64.tar.gz', 'harness.tgz', `${target}.git.tgz`,
+      ...(stock ? ['stock-1.6.7.tgz'] : []), ...(legacy ? ['stock-1.6.4.tgz'] : [])];
+    const files = [...archives, ...(scenario ? [`${target}.scenario.json`] : []),
+      ...(privateSample ? ['agent-infra.edits-v1.json', 'agent-infra.old-edits-v1.json'] : []), 'canary.txt'];
+    build.args = [envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command })];
+  } else {
+    build.args = [`set -euo pipefail
 mkdir -p /scratch/work /scratch/tmp /scratch/results
 cd /scratch/work
 export TMPDIR=/scratch/tmp HOME=/scratch/work
 for tool in git tar flock du sha256sum; do command -v "$tool"; done
 printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b}' '${mode}'
-archives=(codegraph-linux-x64.tar.gz harness.tgz '${target}.git.tgz'${stock ? ' stock-1.6.7.tgz' : ''}${legacy ? ' stock-1.6.4.tgz' : ''})
+archives=(codegraph-linux-x64.tar.gz harness.tgz '${target}.git.tgz'${stock ? ' stock-1.6.7.tgz' : ''})
 for archive in "\${archives[@]}"; do gcloud storage cp '${input}/'"$archive" .; done
 printf '%s  %s\\n' '${archiveSha256}' codegraph-linux-x64.tar.gz | sha256sum -c -
 for archive in "\${archives[@]}"; do tar -xzf "$archive"; done
 ${scenario ? `gcloud storage cp '${input}/${target}.scenario.json' ./scenario.json` : ''}
 ${mode === 'c-r3' ? tracerSetup : ''}
-${privateSample ? `umask 077
-gcloud storage cp '${input}/agent-infra.edits-v1.json' ./agent-infra.edits-v1.json
-gcloud storage cp '${input}/agent-infra.old-edits-v1.json' ./agent-infra.old-edits-v1.json` : ''}
+
 status=0
-${perCheck ? perCheckCommand[mode] : legacyCommand}
+${command}
 printf 'Harness exit: %s\\n' "$status"
 gcloud storage cp /scratch/results/run.log '${output}/run.log'
 find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' -o -name '*.strace' \\) -print0 \\
@@ -120,7 +171,257 @@ ${phaseSnapshots ? `find /scratch/results -type f -path '*-phases/*.db' -print0 
   | tar -cf - --null -T - | gzip -1 | gcloud storage cp - '${output}/phase-snapshots.tgz'` : ''}
 exit "$status"
 `];
-console.log(JSON.stringify(job));
+  }
+  console.log(JSON.stringify(job));
+}
+
+// The pod side of the private route (contract, Pod side). Every private step runs inside a block whose stdout
+// and stderr go only to /scratch/private/route.log; the pod prints only INPUT_CERT, PRIVATE_STEP_FAILED <step>,
+// RESULT_OBJECT and Harness exit. No plaintext object is written to any bucket.
+function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command }) {
+  const quoted = names => names.map(name => `'${name}'`).join(' ');
+  return `set -euo pipefail
+umask 077
+mkdir -m 700 /scratch/private
+route_files=(${quoted(files)})
+route_archives=(${quoted(archives)})
+route_archive_sha256='${archiveSha256}'
+route_state=/scratch/private/state
+route_input_url=\${ROUTE_INPUT:-}\${POD_UID:-}/inputs.p7m
+route_input_object=\${route_input_url#gs://*/}
+route_output_url=\${ROUTE_OUTPUT:-}\${POD_UID:-}/results.p7m
+route_input_failed=
+route_output_failed=
+route_failures=()
+
+# Run one step in a subshell with errexit on; its status lands in route_status.
+route_attempt() {
+  set +e
+  ( set -e; "$1" )
+  route_status=$?
+  set -e
+}
+# Input steps stop at the first failure; output steps (package, encrypt, upload) run whatever happened before.
+route_input() {
+  [ -z "$route_input_failed" ] || return 0
+  route_attempt "$2"
+  if [ "$route_status" -ne 0 ]; then route_input_failed=$1; route_failures+=("$1"); fi
+}
+route_output() {
+  [ -z "$route_output_failed" ] || return 0
+  route_attempt "$2"
+  if [ "$route_status" -ne 0 ]; then route_output_failed=$1; route_failures+=("$1"); fi
+}
+route_sha256() {
+  local digest
+  digest=$(sha256sum < "$1")
+  printf '%s' "\${digest%% *}"
+}
+route_check_env() {
+  local uid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  local name='^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$'
+  local poll='^[0-9]+([.][0-9]+)?$' wait='^[1-9][0-9]*$'
+  [[ $POD_UID =~ $uid && $POD_NAME =~ $name ]]
+  [[ $ROUTE_RUN == '${route.run}' && $ROUTE_INPUT == '${route.input}' && $ROUTE_OUTPUT == '${route.output}' ]]
+  [[ \${ROUTE_POLL_SECONDS:-10} =~ $poll && \${ROUTE_WAIT_SECONDS:-1800} =~ $wait ]]
+}
+route_keygen() {
+  route_check_env
+  for tool in openssl gcloud curl sha256sum tar gzip od base64 stat; do command -v "$tool"; done
+  openssl req -x509 -newkey rsa:3072 -noenc -days 2 -subj "/CN=$POD_UID" \\
+    -keyout /scratch/private/input.key -out /scratch/private/input.pem
+  base64 -w 0 /scratch/private/input.pem > "$route_state/input-cert"
+}
+route_wait() {
+  local deadline=$((SECONDS + \${ROUTE_WAIT_SECONDS:-1800}))
+  until gcloud storage objects describe "$route_input_url" '--format=json(name,generation,size)' > "$route_state/input.json"; do
+    (( SECONDS < deadline ))
+    sleep "\${ROUTE_POLL_SECONDS:-10}"
+  done
+}
+# route_pin <object JSON> <object name>: the name must match; sets route_generation and route_size.
+route_pin() {
+  local json re_name='"name": *"([^"]*)"'
+  local re_generation='"generation": *"?([1-9][0-9]*)"?[,}[:space:]]' re_size='"size": *"?([0-9]+)"?[,}[:space:]]'
+  json=$(< "$1")
+  [[ $json =~ $re_name ]]
+  [[ \${BASH_REMATCH[1]} == "$2" ]]
+  [[ $json =~ $re_generation ]]
+  route_generation=\${BASH_REMATCH[1]}
+  [[ $json =~ $re_size ]]
+  route_size=\${BASH_REMATCH[1]}
+}
+route_download() {
+  route_pin "$route_state/input.json" "$route_input_object"
+  gcloud storage cp "$route_input_url#$route_generation" /scratch/private/inputs.p7m
+  [[ $(stat -c %s /scratch/private/inputs.p7m) == "$route_size" ]]
+  printf '%s' "$route_generation" > "$route_state/input-generation"
+  route_sha256 /scratch/private/inputs.p7m > "$route_state/input-sha256"
+}
+# CMS AuthEnvelopedData: a DER SEQUENCE, then the OID id-smime-ct-authEnvelopedData (1.2.840.113549.1.9.16.1.23).
+# OpenSSL also decrypts plain EnvelopedData, which does not authenticate its content.
+route_auth_envelope() {
+  local hex length count=0
+  hex=$(od -An -v -tx1 -N 24 "$1")
+  hex=\${hex//[[:space:]]/}
+  [[ \${hex:0:2} == 30 ]]
+  length=$((16#\${hex:2:2}))
+  if (( length > 128 )); then count=$((length - 128)); fi
+  (( length != 128 && count <= 4 ))
+  [[ \${hex:$((4 + 2 * count)):26} == 060b2a864886f70d0109100117 ]]
+}
+route_envelope() {
+  route_auth_envelope /scratch/private/inputs.p7m
+}
+route_decrypt() {
+  local status=0
+  openssl cms -decrypt -binary -inform DER -in /scratch/private/inputs.p7m \\
+    -recip /scratch/private/input.pem -inkey /scratch/private/input.key -out /scratch/private/inputs.tar || status=$?
+  rm -f /scratch/private/input.key
+  if [ "$status" -ne 0 ]; then rm -f /scratch/private/inputs.tar; return "$status"; fi
+  route_sha256 /scratch/private/inputs.tar > "$route_state/plain-sha256"
+}
+# inputs.tar holds manifest.json and exactly this mode's input files: top-level regular files, each once.
+route_manifest() {
+  local name line names listing manifest files size digest count=0 entries
+  local member='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+  local header='^[{]"route":"t2b-private-route-v1","run":"([a-z0-9-]+)","podUid":"([0-9a-f-]+)","files":[{](.*)[}][}]$'
+  local file='^"([A-Za-z0-9._-]+)":[{]"size":(0|[1-9][0-9]*),"sha256":"([0-9a-f]{64})"[}](,(.+))?$'
+  local -A expected=() seen=() listed=()
+  for name in manifest.json "\${route_files[@]}"; do expected[$name]=1; done
+  names=$(tar -tf /scratch/private/inputs.tar)
+  while IFS= read -r name; do
+    [[ $name =~ $member && -n \${expected[$name]+set} && -z \${seen[$name]+set} ]]
+    seen[$name]=1
+  done <<< "$names"
+  (( \${#seen[@]} == \${#expected[@]} ))
+  listing=$(tar -tvf /scratch/private/inputs.tar)
+  while IFS= read -r line; do
+    [[ $line == -* ]]
+    count=$((count + 1))
+  done <<< "$listing"
+  (( count == \${#expected[@]} ))
+  tar -xf /scratch/private/inputs.tar -C /scratch/private/inputs --no-same-owner --no-same-permissions
+  shopt -s nullglob dotglob
+  entries=(/scratch/private/inputs/*)
+  (( \${#entries[@]} == \${#expected[@]} ))
+  for name in "\${!expected[@]}"; do [[ -f /scratch/private/inputs/$name && ! -L /scratch/private/inputs/$name ]]; done
+  manifest=$(< /scratch/private/inputs/manifest.json)
+  manifest=\${manifest//[[:space:]]/}
+  [[ $manifest =~ $header ]]
+  [[ \${BASH_REMATCH[1]} == "$ROUTE_RUN" && \${BASH_REMATCH[2]} == "$POD_UID" ]]
+  files=\${BASH_REMATCH[3]}
+  while [ -n "$files" ]; do
+    [[ $files =~ $file ]]
+    name=\${BASH_REMATCH[1]} size=\${BASH_REMATCH[2]} digest=\${BASH_REMATCH[3]} files=\${BASH_REMATCH[5]}
+    [[ $name != manifest.json && -n \${expected[$name]+set} && -z \${listed[$name]+set} ]]
+    listed[$name]=1
+    [[ $(stat -c %s "/scratch/private/inputs/$name") == "$size" ]]
+    [[ $(route_sha256 "/scratch/private/inputs/$name") == "$digest" ]]
+  done
+  (( \${#listed[@]} == \${#expected[@]} - 1 ))
+  [[ $(route_sha256 /scratch/private/inputs/codegraph-linux-x64.tar.gz) == "$route_archive_sha256" ]]
+}
+# canary.txt stays in /scratch/private/inputs: the pod never reads it.
+route_extract() {
+  local name archive
+  for name in "\${route_files[@]}"; do
+    if [[ $name != canary.txt ]]; then mv "/scratch/private/inputs/$name" "/scratch/work/$name"; fi
+  done
+  for archive in "\${route_archives[@]}"; do tar -xzf "$archive"; done
+${scenario ? `  mv '${target}.scenario.json' ./scenario.json\n` : ''}}
+route_harness() {
+  local status=0
+  for tool in git tar flock du sha256sum findmnt; do command -v "$tool"; done
+${command}
+  printf '%s' "$status" > "$route_state/harness-exit"
+  (( status == 0 ))
+}
+route_package() {
+  local out=/scratch/private/out name size digest entry files= separator= members=()
+  local generation=null cipher=null plain=null failed=null status=1
+  cp /scratch/private/route.log "$out/route.log"
+  if [ -f /scratch/results/run.log ]; then cp /scratch/results/run.log "$out/run.log"; fi
+  find /scratch/results -type f \\( -name '*.parse' -o -name '*.json' -o -name '*.jsonl' -o -name '*.io' -o -name '*.stdout' -o -name '*.stderr' \\) -print0 \\
+    | tar -czf "$out/observations.tgz" --null -T -
+${phaseSnapshots ? `  find /scratch/results -type f -path '*-phases/*.db' -print0 | tar -cf - --null -T - | gzip -1 > "$out/phase-snapshots.tgz"\n` : ''}  for name in route.log run.log observations.tgz phase-snapshots.tgz; do
+    if [ ! -f "$out/$name" ]; then continue; fi
+    size=$(stat -c %s "$out/$name")
+    digest=$(route_sha256 "$out/$name")
+    printf -v entry '%s"%s":{"size":%s,"sha256":"%s"}' "$separator" "$name" "$size" "$digest"
+    files+=$entry
+    separator=,
+    members+=("$name")
+  done
+  if [ -f "$route_state/input-generation" ]; then printf -v generation '"%s"' "$(< "$route_state/input-generation")"; fi
+  if [ -f "$route_state/input-sha256" ]; then printf -v cipher '"%s"' "$(< "$route_state/input-sha256")"; fi
+  if [ -f "$route_state/plain-sha256" ]; then printf -v plain '"%s"' "$(< "$route_state/plain-sha256")"; fi
+  if [ -n "$route_input_failed" ]; then printf -v failed '"%s"' "$route_input_failed"; fi
+  if [ -f "$route_state/harness-exit" ]; then status=$(< "$route_state/harness-exit"); fi
+  printf '{"route":"t2b-private-route-v1","run":"%s","head":"%s","target":"%s","mode":"%s","pod":"%s","podUid":"%s","input":{"object":"%s","generation":%s,"sha256":%s,"plainSha256":%s},"harnessExit":%s,"failedStep":%s,"files":{%s}}\\n' \\
+    "$ROUTE_RUN" '${head}' '${target}' '${mode}' "$POD_NAME" "$POD_UID" "$route_input_object" \\
+    "$generation" "$cipher" "$plain" "$status" "$failed" "$files" > "$out/receipt.json"
+  tar --format=gnu -cf /scratch/private/results.tar -C "$out" receipt.json "\${members[@]}"
+}
+route_encrypt() {
+  printf '%s\\n' "$COLLECTOR_CERT_PEM" > /scratch/private/collector.pem
+  openssl cms -encrypt -binary -aes-256-gcm -outform DER -in /scratch/private/results.tar \\
+    -out /scratch/private/results.p7m /scratch/private/collector.pem
+  route_auth_envelope /scratch/private/results.p7m
+}
+# Create-only upload (ifGenerationMatch=0) through the JSON API; the response names the generation it made.
+route_upload() {
+  local bucket object token code
+  route_check_env
+  bucket=\${route_output_url#gs://}
+  object=\${bucket#*/}
+  bucket=\${bucket%%/*}
+  token=$(gcloud auth print-access-token)
+  code=$(curl -sS -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/pkcs7-mime' \\
+    --data-binary @/scratch/private/results.p7m -o "$route_state/upload.json" -w '%{http_code}' \\
+    "https://storage.googleapis.com/upload/storage/v1/b/$bucket/o?uploadType=media&ifGenerationMatch=0&name=\${object//\\//%2F}")
+  [[ $code == 200 ]]
+  route_pin "$route_state/upload.json" "$object"
+  [[ $route_size == "$(stat -c %s /scratch/private/results.p7m)" ]]
+  printf 'RESULT_OBJECT %s %s %s %s %s' "$bucket" "$object" "$route_generation" "$route_size" \\
+    "$(route_sha256 /scratch/private/results.p7m)" > "$route_state/result"
+}
+
+{
+  mkdir -m 700 "$route_state" /scratch/private/inputs /scratch/private/out
+  mkdir -p /scratch/work /scratch/tmp /scratch/results
+  cd /scratch/work
+  export TMPDIR=/scratch/tmp HOME=/scratch/work
+  printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b ?? '-'}' '${mode}'
+  route_input input-wait route_keygen
+} >> /scratch/private/route.log 2>&1
+if [ -z "$route_input_failed" ]; then
+  printf 'INPUT_CERT %s %s %s\\n' "$POD_NAME" "$POD_UID" "$(< "$route_state/input-cert")"
+fi
+{
+  route_input input-wait route_wait
+  route_input input-download route_download
+  route_input input-envelope route_envelope
+  route_input input-decrypt route_decrypt
+  route_input input-manifest route_manifest
+  route_input extract route_extract
+  route_input harness route_harness
+  rm -f /scratch/private/input.key
+  route_output package route_package
+  route_output encrypt route_encrypt
+  route_output upload route_upload
+} >> /scratch/private/route.log 2>&1
+${route.leakControl ? `# Test-only control (--control leak-stdout, rehearsal only): the defect the canary check must catch.
+if [ -f /scratch/private/inputs/canary.txt ]; then cat /scratch/private/inputs/canary.txt; fi
+` : ''}for step in "\${route_failures[@]}"; do printf 'PRIVATE_STEP_FAILED %s\\n' "$step"; done
+if [ -f "$route_state/result" ]; then printf '%s\\n' "$(< "$route_state/result")"; fi
+status=1
+if [ -f "$route_state/harness-exit" ]; then status=$(< "$route_state/harness-exit"); fi
+printf 'Harness exit: %s\\n' "$status"
+if [ "$status" -eq 0 ] && [ "\${#route_failures[@]}" -ne 0 ]; then status=1; fi
+exit "$status"
+`;
+}
 
 function artifactRoute(target, mode, head, args) {
   if (target === 'legion') {
@@ -138,21 +439,80 @@ function artifactRoute(target, mode, head, args) {
       'service-account': { type: 'string' },
       input: { type: 'string' },
       output: { type: 'string' },
+      'collector-cert': { type: 'string' },
+      rehearsal: { type: 'boolean' },
+      'rehearsal-from': { type: 'string' },
+      control: { type: 'string' },
     },
     tokens: true,
   });
-  assert(tokens.length === 3 && values['service-account'] && values.input && values.output,
-    'agent-infra requires one each of --service-account, --input and --output');
-  const serviceAccount = 'codegraph-bases-acceptance';
-  assert(values['service-account'] === serviceAccount, `--service-account must be ${serviceAccount}`);
-  const inputMatch = /^gs:\/\/theorem-codegraph-source\/acceptance\/([a-z0-9][a-z0-9-]*)\/$/.exec(values.input);
+  const given = tokens.filter(({ kind }) => kind === 'option').map(({ name }) => name);
+  const once = name => given.filter(option => option === name).length === 1;
+  return target === 'agent-infra' ? privateRoute(values, given, once) : rehearsalRoute(values, given, once);
+}
+
+function privateRoute(values, given, once) {
+  assert(!given.includes('control'), '--control leak-stdout is accepted only with the rehearsal profile (target codegraph)');
+  assert(!given.includes('rehearsal') && !given.includes('rehearsal-from'),
+    '--rehearsal and --rehearsal-from belong to the codegraph rehearsal target only');
+  assert(given.length === 4 && ['service-account', 'input', 'output', 'collector-cert'].every(once),
+    'agent-infra requires one each of --service-account, --input, --output and --collector-cert');
+  assert(values['service-account'] === privateAccount, `--service-account must be ${privateAccount}`);
+  const inputMatch = new RegExp(`^gs://theorem-codegraph-source/acceptance/(${runPattern})/$`).exec(values.input);
   assert(inputMatch, '--input must be gs://theorem-codegraph-source/acceptance/<run id>/ with a lowercase alphanumeric or hyphen run ID starting with a letter or digit');
   const [, run] = inputMatch;
-  const repo = 'theorem-labs/agent-infra';
-  const repoId = privateRepositoryId(repo);
-  const output = `gs://theorem-codegraph-bases-test/harness/v1/github.com/${repo}/repositories/${repoId}/${run}`;
-  assert(values.output === `${output}/`, `--output must be ${output}/`);
-  return { input: values.input.slice(0, -1), output, serviceAccount };
+  const repositoryId = privateRepositoryId('theorem-labs/agent-infra');
+  const output = `gs://theorem-codegraph-bases-test/${harnessPrefix({
+    host: 'github.com', owner: 'theorem-labs', name: 'agent-infra', repositoryId, run,
+  })}`;
+  assert(values.output === output, `--output must be ${output}`);
+  return {
+    profile: 'private', run, input: values.input, output, serviceAccount: privateAccount,
+    collectorCertificate: collectorCertificate(values['collector-cert']),
+  };
+}
+
+function rehearsalRoute(values, given, once) {
+  assert(!given.includes('service-account'),
+    '--service-account belongs to the private profile; the codegraph rehearsal keeps the template account');
+  assert(once('rehearsal') && values.rehearsal === true, 'the codegraph target runs only as the rehearsal: give --rehearsal');
+  for (const name of ['input', 'output', 'collector-cert', 'rehearsal-from']) {
+    assert(once(name), `the codegraph rehearsal requires one --${name}`);
+  }
+  assert(given.length === 5 || (given.length === 6 && once('control')),
+    'the codegraph rehearsal takes --rehearsal, --input, --output, --collector-cert, --rehearsal-from and at most one --control');
+  const inputMatch = new RegExp(`^gs://theorem-build-io/in/infra/(${runPattern})/$`).exec(values.input);
+  assert(inputMatch, '--input must be gs://theorem-build-io/in/infra/<run id>/ for the rehearsal');
+  const [, run] = inputMatch;
+  const output = `gs://theorem-build-io/out/infra/${run}/`;
+  assert(values.output === output, `--output must be ${output}`);
+  assert(/^[a-f0-9]{40}$/.test(values['rehearsal-from']), '--rehearsal-from must be a full 40-hex commit');
+  assert(values.control === undefined || values.control === 'leak-stdout', '--control accepts only leak-stdout');
+  return {
+    profile: 'rehearsal', run, input: values.input, output, from: values['rehearsal-from'],
+    leakControl: values.control === 'leak-stdout', collectorCertificate: collectorCertificate(values['collector-cert']),
+  };
+}
+
+// The collector certificate is public and goes into the pod environment; a private key never may.
+function collectorCertificate(file) {
+  let pem;
+  try {
+    pem = readFileSync(file, 'utf8');
+  } catch {
+    assert.fail('--collector-cert must name a readable PEM certificate file');
+  }
+  assert(!pem.includes('PRIVATE KEY'), '--collector-cert holds a private key; give only the collector\'s public certificate');
+  let certificate = false;
+  if (/^-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/=]{1,76}\n)+-----END CERTIFICATE-----\n?$/.test(pem)) {
+    try {
+      certificate = Boolean(new X509Certificate(pem));
+    } catch {
+      certificate = false;
+    }
+  }
+  assert(certificate, '--collector-cert must hold exactly one PEM certificate');
+  return pem;
 }
 
 function privateRepositoryId(repo) {

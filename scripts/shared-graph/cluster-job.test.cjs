@@ -1,9 +1,12 @@
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
+const { spawn, spawnSync } = require('node:child_process');
+const { createHash, randomBytes, randomUUID, X509Certificate } = require('node:crypto');
+const {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+} = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { after, before, test } = require('node:test');
+const { after, before, describe, test } = require('node:test');
 
 const generator = process.env.CLUSTER_JOB_GENERATOR ?? join(__dirname, 'cluster-job.cjs');
 const head = 'abcdef01'.repeat(5);
@@ -28,9 +31,21 @@ const template = {
 };
 const repository = { id: 123456789, full_name: 'theorem-labs/agent-infra', private: true };
 const input = 'gs://theorem-codegraph-source/acceptance/run-1/';
-const output = 'gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/repositories/123456789/run-1/';
+// The harness prefix of the key contract (plan, Shared contracts > Object names and schemas).
+const contractExampleKey = 'harness/v1/github.com/theorem-labs/agent-infra/repositories/123456789/run-1/';
+const output = `gs://theorem-codegraph-bases-test/${contractExampleKey}`;
 const account = 'codegraph-bases-acceptance';
-const route = ['--service-account', account, '--input', input, '--output', output];
+const keys = mkdtempSync(join(tmpdir(), 'codegraph-cluster-job-keys-'));
+const collectorKey = join(keys, 'collector.key');
+const collectorCert = join(keys, 'collector.pem');
+const route = ['--service-account', account, '--input', input, '--output', output, '--collector-cert', collectorCert];
+const rehearsalFrom = '426559e24e288768a811ee8c1916aac41a19028b';
+const rehearsalInput = 'gs://theorem-build-io/in/infra/rehearsal-1/';
+const rehearsalOutput = 'gs://theorem-build-io/out/infra/rehearsal-1/';
+const rehearsal = ['--rehearsal', '--input', rehearsalInput, '--output', rehearsalOutput,
+  '--collector-cert', collectorCert, '--rehearsal-from', rehearsalFrom];
+// id-smime-ct-authEnvelopedData, as the contract gives its DER bytes.
+const authEnvelopedOid = Buffer.from('060b2a864886f70d0109100117', 'hex');
 
 let fakeBin;
 before(() => {
@@ -58,12 +73,18 @@ case "$3" in
   *) exit 92 ;;
 esac
 `, { mode: 0o700 });
+  const made = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:3072', '-noenc', '-days', '2',
+    '-subj', '/CN=collector-run-1', '-keyout', collectorKey, '-out', collectorCert], { encoding: 'utf8' });
+  assert.equal(made.status, 0, made.stderr);
 });
-after(() => rmSync(fakeBin, { recursive: true, force: true }));
+after(() => {
+  rmSync(fakeBin, { recursive: true, force: true });
+  rmSync(keys, { recursive: true, force: true });
+});
 
-function generate(target, mode, args = [], metadata = repository) {
-  const result = spawnSync(process.execPath, [generator, target, mode, head, 'a'.repeat(64), '16', ...args], {
-    input: JSON.stringify(template),
+function generate(target, mode, args = [], metadata = repository, sha = 'a'.repeat(64), job = template) {
+  const result = spawnSync(process.execPath, [generator, target, mode, head, sha, '16', ...args], {
+    input: JSON.stringify(job),
     encoding: 'utf8',
     env: { PATH: fakeBin, FIXTURE_REPOSITORY: metadata ? JSON.stringify(metadata) : '' },
   });
@@ -71,44 +92,120 @@ function generate(target, mode, args = [], metadata = repository) {
   return result;
 }
 
-function reject(mode, args, message, metadata = repository) {
-  const result = generate('agent-infra', mode, args, metadata);
+function refuse(target, mode, args, message, metadata = repository) {
+  const result = generate(target, mode, args, metadata);
   assert.equal(result.status, 1, 'unsafe route was accepted');
   assert.equal(result.stdout, '', 'a refused route must emit no Job');
   assert.match(result.stderr, message);
 }
 
-function manifest(target, mode, args, metadata) {
-  const result = generate(target, mode, args, metadata);
+function reject(mode, args, message, metadata = repository) {
+  refuse('agent-infra', mode, args, message, metadata);
+}
+
+function emitted(target, mode, args, metadata, sha) {
+  const result = generate(target, mode, args, metadata, sha);
   assert.equal(result.status, 0, result.stderr);
-  return JSON.parse(result.stdout).spec.template.spec;
+  return JSON.parse(result.stdout);
+}
+
+function manifest(target, mode, args, metadata) {
+  return emitted(target, mode, args, metadata).spec.template.spec;
 }
 
 function artifactUrls(pod) {
   return pod.containers[0].args[0].match(/gs:\/\/[^']+/g);
 }
 
+function sha256(data) {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+// ContentInfo: a DER SEQUENCE whose first element is the AuthEnvelopedData OID.
+function authEnveloped(der) {
+  if (der.length < 20 || der[0] !== 0x30) return false;
+  let offset = 2;
+  if (der[1] & 0x80) {
+    const count = der[1] & 0x7f;
+    if (count < 1 || count > 4) return false;
+    offset += count;
+  }
+  return der.subarray(offset, offset + authEnvelopedOid.length).equals(authEnvelopedOid);
+}
+
+test('harnessPrefix builds the contract example key byte for byte', () => {
+  const { harnessPrefix } = require(generator);
+  assert.equal(harnessPrefix({
+    host: 'github.com', owner: 'theorem-labs', name: 'agent-infra', repositoryId: 123456789, run: 'run-1',
+  }), contractExampleKey);
+});
+
+test('harnessPrefix refuses an ID, run or repository name that is not the contract shape', () => {
+  const { harnessPrefix } = require(generator);
+  const good = { host: 'github.com', owner: 'theorem-labs', name: 'agent-infra', repositoryId: 123456789, run: 'run-1' };
+  for (const repositoryId of ['123456789', 0, -1, 1.5, 2 ** 53, null, undefined]) {
+    assert.throws(() => harnessPrefix({ ...good, repositoryId }), undefined, `repositoryId ${repositoryId}`);
+  }
+  for (const run of ['', 'Run-1', '-run', 'run/1', '../run', 'run-1/', 'run 1', 'a'.repeat(64), undefined]) {
+    assert.throws(() => harnessPrefix({ ...good, run }), undefined, `run ${run}`);
+  }
+  for (const host of ['', 'github', 'github.com/', 'GitHub.com', undefined]) {
+    assert.throws(() => harnessPrefix({ ...good, host }), undefined, `host ${host}`);
+  }
+  for (const field of ['owner', 'name']) {
+    for (const value of ['', '.', '..', 'a/b', 'theorem labs', undefined]) {
+      assert.throws(() => harnessPrefix({ ...good, [field]: value }), undefined, `${field} ${value}`);
+    }
+  }
+});
+
+test('requiring cluster-job.cjs only exports harnessPrefix: no Job, no stdin read', () => {
+  const probe = `const m = require(process.argv[1]);
+const rest = require('node:fs').readFileSync(0, 'utf8');
+process.stdout.write(JSON.stringify({ exports: Object.keys(m), harnessPrefix: typeof m.harnessPrefix, stdin: rest.length }));`;
+  const stdin = JSON.stringify(template);
+  const result = spawnSync(process.execPath, ['-e', probe, generator, 'legion', 'graph', head, 'a'.repeat(64), '16'], {
+    input: stdin, encoding: 'utf8', env: { PATH: fakeBin },
+  });
+  assert.equal(result.stderr, '');
+  assert.equal(result.status, 0);
+  assert.deepEqual(JSON.parse(result.stdout), { exports: ['harnessPrefix'], harnessPrefix: 'function', stdin: stdin.length });
+});
+
+// Base Job modes (graph, performance, measure-first) and per-check modes (ruling 166; ruling 184 item 5).
+const perCheckModes = ['c-r2', 'allocation', 'read-timing', 'seal', 'c-r3'];
+const allModes = ['graph', 'performance', 'measure-first', ...perCheckModes];
+
+// sha256 of the Job that the harness head 9f32ec8aceafa1be005ffcdcf6c8f28cb69ff90a (the base of the private route)
+// emits for Legion with `generate('legion', mode, [], null)` on `template`: the Legion path must not change.
+const legionJobDigestsAtBase = {
+  graph: 'a71b0b255a56a23e2e5dfe3f7122d2c2463685b4d9e8c3ac240240235ea1ad78',
+  performance: '2a92001409540e476b431cb1683e4306cfe2d305eaf37fd845d3399f8fe708e5',
+  'measure-first': '6e65d0e1d3606bdf4d00e97e781c64e086bf74d214b5e9077251ab25fc55e376',
+  'c-r2': '8246d35da2b7dd054299a51cdc5e1556eb5f61aa5d31ca0d3194071f171c6ee9',
+  allocation: 'bc36908fcc60b36bb2e6d8cd6175d8d9181c45c770e02a606d065f4b80a14786',
+  'read-timing': 'af947e3d3840e3b29c50798ef6d412af08b21ece808cb1e50d925ee0771c8150',
+  seal: '61a057f1e2a5ad934e736fceda21481b0056688c1c7fdcb26d4ba91066617436',
+  'c-r3': '1d6f864574870d6fffb3f06cd349ca53a1390196c893ec9d4b2444d635cbcc36',
+};
+
+test('every Legion Job is byte-identical to the one the base generator emits', () => {
+  const digests = Object.fromEntries(allModes.map(mode => {
+    const result = generate('legion', mode, [], null);
+    assert.equal(result.status, 0, result.stderr);
+    return [mode, sha256(result.stdout)];
+  }));
+  assert.deepEqual(digests, legionJobDigestsAtBase);
+});
+
 for (const mode of ['graph', 'performance', 'measure-first']) {
   test(`${mode} refuses absent and shared-bucket private routes`, () => {
     reject(mode, [], /requires.*--service-account/);
-    for (const index of [0, 2, 4]) {
+    for (const index of [0, 2, 4, 6]) {
       reject(mode, [...route.slice(0, index), ...route.slice(index + 2)], /requires.*--service-account/);
     }
     reject(mode, [...route.slice(0, 3), 'gs://theorem-build-io/in/infra/run-1/', ...route.slice(4)], /--input/);
-    reject(mode, [...route.slice(0, 5), 'gs://theorem-build-io/out/infra/run-1/'], /--output/);
-  });
-
-  test(`${mode} writes the private key contract`, () => {
-    const privatePod = manifest('agent-infra', mode, route, repository);
-    assert.equal(privatePod.serviceAccountName, account);
-    assert.equal(privatePod.serviceAccount, undefined);
-    assert.deepEqual(artifactUrls(privatePod), [
-      input,
-      ...(mode === 'graph' ? [`${input}agent-infra.scenario.json`] : []),
-      ...(mode === 'performance' ? [`${input}agent-infra.edits-v1.json`, `${input}agent-infra.old-edits-v1.json`] : []),
-      `${output}run.log`, `${output}observations.tgz`,
-      ...(mode === 'graph' ? [`${output}phase-snapshots.tgz`] : []),
-    ]);
+    reject(mode, [...route.slice(0, 5), 'gs://theorem-build-io/out/infra/run-1/', ...route.slice(6)], /--output/);
   });
 
   test(`${mode} keeps Legion on the template account and public paths`, () => {
@@ -136,14 +233,16 @@ test('private route requires the exact account, run, and repository-scoped outpu
   for (const wrongOutput of [
     output.replace('123456789', '987654321'),
     'gs://theorem-codegraph-bases-test/harness/run-1/',
+    'gs://theorem-codegraph-bases-test/harness/v1/github.com/theorem-labs/agent-infra/run-1/',
     output.replace('run-1', 'run-2'),
     output.slice(0, -1),
+    output.replace('theorem-codegraph-bases-test', 'theorem-build-io'),
   ]) {
-    reject('graph', [...route.slice(0, 5), wrongOutput], /--output/);
+    reject('graph', [...route.slice(0, 5), wrongOutput, ...route.slice(6)], /--output/);
   }
   reject('graph', ['--service-account', 'builds-template', ...route.slice(2)], /--service-account/);
   reject('graph', [...route, '--output', output], /requires.*--service-account/);
-  for (const wrongRun of ['../run-1', 'run-1*', "run-1'$(false)", 'run-1\n']) {
+  for (const wrongRun of ['../run-1', 'run-1*', "run-1'$(false)", 'run-1\n', 'r'.repeat(64)]) {
     reject('graph', [...route.slice(0, 3), input.replace('run-1', wrongRun), ...route.slice(4)], /--input/);
   }
 });
@@ -155,56 +254,156 @@ test('private route refuses an unavailable or mismatched GitHub identity', () =>
   reject('graph', route, /GitHub/, { ...repository, id: '123456789' });
 });
 
-for (const [target, args, prefix] of [
-  ['agent-infra', route, output],
-  ['legion', [], 'gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-graph/'],
-]) {
-  test(`harness stream confinement for ${target}`, t => {
-    const work = mkdtempSync(join(tmpdir(), 'codegraph-harness-streams-'));
-    t.after(() => rmSync(work, { recursive: true, force: true }));
-    mkdirSync(join(work, 'results'));
-    mkdirSync(join(work, 'codegraph-linux-x64'));
-    writeFileSync(join(work, 'codegraph-linux-x64', 'node'), `#!/bin/sh
-printf '%s\\n' 'synthetic harness stdout'
-printf '%s\\n' 'synthetic harness stderr' >&2
-exit 73
-`, { mode: 0o700 });
+test('private route refuses a collector file that is a key or not one certificate', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'codegraph-collector-files-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pem = readFileSync(collectorCert, 'utf8');
+  // Control: the collector's own certificate is accepted, so each refusal below is about the file's content.
+  assert.equal(generate('agent-infra', 'graph', route).status, 0);
+  const key = readFileSync(collectorKey, 'utf8');
+  const cases = {
+    'key-only.pem': key,
+    'cert-and-key.pem': pem + key,
+    'key-and-cert.pem': key + pem,
+    'rsa-key.pem': pem + key.replaceAll('PRIVATE KEY', 'RSA PRIVATE KEY'),
+  };
+  const notCertificates = {
+    'two-certs.pem': pem + pem,
+    'not-pem.txt': 'collector certificate\n',
+    'request.pem': pem.replaceAll('CERTIFICATE', 'CERTIFICATE REQUEST'),
+    'empty.pem': '',
+    'garbled.pem': pem.replace(/\n[A-Za-z0-9+/]{20}/, '\n!!!!!!!!!!!!!!!!!!!!'),
+  };
+  for (const [name, content] of Object.entries(cases)) {
+    writeFileSync(join(dir, name), content);
+    reject('graph', [...route.slice(0, 7), join(dir, name)], /--collector-cert holds a private key/);
+  }
+  for (const [name, content] of Object.entries(notCertificates)) {
+    writeFileSync(join(dir, name), content);
+    reject('graph', [...route.slice(0, 7), join(dir, name)], /--collector-cert must hold exactly one PEM certificate/);
+  }
+  reject('graph', [...route.slice(0, 7), join(dir, 'absent.pem')], /--collector-cert must/);
+});
 
-    const build = manifest(target, 'graph', args, repository).containers[0];
-    const script = build.args[0];
-    const harness = script.indexOf('\nstatus=0\n');
-    assert.notEqual(harness, -1, 'missing harness and receipt commands in generated job');
-    // Run the emitted harness and receipts with local fixtures in place of the archive setup.
-    const command = script.slice(0, script.indexOf('\n') + 1)
-      + script.slice(harness + 1).replaceAll('/scratch/results', './results');
-    const result = spawnSync(build.command[0], [...build.command.slice(1), command], {
-      cwd: work, env: { PATH: fakeBin }, encoding: 'utf8',
-    });
-    assert.ifError(result.error);
-    assert.equal(result.status, 73, result.stderr);
-    const log = 'synthetic harness stdout\nsynthetic harness stderr\n';
-    assert.equal(readFileSync(join(work, 'uploaded.log'), 'utf8'), log);
-    assert.equal(readFileSync(join(work, 'log-object'), 'utf8'), `${prefix}run.log\n`);
-    assert.equal(readFileSync(join(work, 'archive-objects'), 'utf8'),
-      `${prefix}observations.tgz\n${prefix}phase-snapshots.tgz\n`);
-    assert.equal(result.stderr, '');
-    assert.equal(result.stdout, `${target === 'legion' ? log : ''}Harness exit: 73\n`);
-  });
-}
+test('private route refuses the rehearsal flags and the leak control with no Job emitted', () => {
+  reject('graph', [...route, '--control', 'leak-stdout'], /leak-stdout.*rehearsal/);
+  reject('c-r3', [...route, '--control', 'leak-stdout'], /leak-stdout.*rehearsal/);
+  reject('graph', [...route, '--rehearsal'], /rehearsal/);
+  reject('graph', [...route, '--rehearsal-from', rehearsalFrom], /rehearsal/);
+});
 
-// Per-check Jobs (ruling 166; ruling 184 item 5): one Job per check, public
-// Legion only until the private route is live.
-const perCheckModes = ['c-r2', 'allocation', 'read-timing', 'seal', 'c-r3'];
-const publicInput = 'gs://theorem-build-io/in/infra/6812-t2b-abcdef01/';
 // The portable strace the native c-r3 run used: Debian trixie strace 6.13+ds-1
 // with its libraries, pinned by object generation, size and SHA-256.
 const tracerUri = 'gs://theorem-build-io/in/infra/6812-t2b-c-r3-tracer-1401b6544da5/strace-debian-amd64.tar.gz#1798626334067253';
 const tracerSha256 = '6e2422c3a57ef5e6db7f5746b474715f75c9d603296c2ff92c29cbf4a7bb0dda';
 
+test('private route refuses a template that already sets the route environment', () => {
+  const job = structuredClone(template);
+  job.spec.template.spec.containers[0].env = [{ name: 'POD_UID', value: '00000000-0000-0000-0000-000000000000' }];
+  const result = generate('agent-infra', 'graph', route, repository, 'a'.repeat(64), job);
+  assert.equal(result.status, 1, 'a template POD_UID was accepted');
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /POD_UID/);
+});
+
 function harnessCommands(script) {
   return script.split('\n').filter(line => line.includes('scripts/test-shared-graph.mjs'))
     .map(line => line.slice(line.indexOf('scripts/test-shared-graph.mjs')));
 }
+
+// Harness invocations with line continuations joined (the graph and performance commands span lines).
+function joinedHarnessCommands(script) {
+  return script.replace(/\\\n\s*/g, ' ').split('scripts/test-shared-graph.mjs').slice(1);
+}
+
+// The envelope script names only the two route prefixes (to check the pod environment against them), and every
+// gcloud storage copy in it lands in the pod's private scratch: nothing is copied out of the pod in plaintext.
+function assertRouteScriptStorage(script, routeInput, routeOutput) {
+  assert.deepEqual([...script.matchAll(/'(gs:\/\/[^'\s]*)'/g)].map(match => match[1]), [routeInput, routeOutput]);
+  const copies = script.split('\n').filter(line => /\bgcloud storage cp\b/.test(line));
+  assert(copies.length > 0);
+  for (const copy of copies) assert.match(copy, /\s\/scratch\/private\/\S+$/, copy);
+  assert.doesNotMatch(script, /gcloud storage (cat|rsync|mv)/);
+}
+
+function assertRouteEnvironment(build, routeInput, routeOutput, run) {
+  assert.deepEqual([...build.env].sort((a, b) => a.name.localeCompare(b.name)), [
+    { name: 'COLLECTOR_CERT_PEM', value: readFileSync(collectorCert, 'utf8') },
+    { name: 'POD_NAME', valueFrom: { fieldRef: { fieldPath: 'metadata.name' } } },
+    { name: 'POD_UID', valueFrom: { fieldRef: { fieldPath: 'metadata.uid' } } },
+    { name: 'ROUTE_INPUT', value: routeInput },
+    { name: 'ROUTE_OUTPUT', value: routeOutput },
+    { name: 'ROUTE_RUN', value: run },
+  ]);
+}
+
+for (const mode of allModes) {
+  test(`${mode} runs Agent Infrastructure only through the private envelope Job`, () => {
+    const job = emitted('agent-infra', mode, route, repository);
+    const pod = job.spec.template.spec;
+    assert.equal(job.spec.backoffLimit, 0);
+    assert.equal(job.metadata.labels['theorem.dev/private-route'], 'private');
+    assert.equal(job.spec.template.metadata.labels['theorem.dev/private-route'], 'private');
+    assert.equal(pod.serviceAccountName, account);
+    assert.equal(pod.serviceAccount, undefined);
+    const build = pod.containers[0];
+    assertRouteEnvironment(build, input, output, 'run-1');
+    const script = build.args[0];
+    assertRouteScriptStorage(script, input, output);
+    assert.doesNotMatch(script, /\btee\b/, 'ruling 112 finding 1: no tee in private mode');
+    assert.doesNotMatch(script, /PRIVATE KEY/);
+    const commands = joinedHarnessCommands(script);
+    const parts = commands.map(command => /--part (\S+)/.exec(command)?.[1]);
+    assert.deepEqual(parts, { performance: [undefined], 'measure-first': [undefined], 'c-r3': ['seal', 'init'] }[mode] ?? [mode]);
+    for (const command of commands) {
+      assert.match(command, /--fixture full --repo 'agent-infra\.git' --from '3af40b0261f54a0ce197bf202792a33acae53064'/);
+    }
+    if (perCheckModes.includes(mode)) {
+      assert(Number.isSafeInteger(job.spec.activeDeadlineSeconds) && job.spec.activeDeadlineSeconds > 0);
+      assert.equal(pod.activeDeadlineSeconds, job.spec.activeDeadlineSeconds);
+    }
+  });
+}
+
+test('codegraph rehearsal emits a seal Job on the template account with the envelope', () => {
+  const job = emitted('codegraph', 'seal', rehearsal, null);
+  const pod = job.spec.template.spec;
+  assert.equal(job.spec.backoffLimit, 0);
+  assert.equal(job.metadata.labels['theorem.dev/private-route'], 'rehearsal');
+  assert.equal(job.spec.template.metadata.labels['theorem.dev/private-route'], 'rehearsal');
+  assert.equal(pod.serviceAccountName, template.spec.template.spec.serviceAccountName);
+  assert.equal(pod.serviceAccount, template.spec.template.spec.serviceAccount);
+  assertRouteEnvironment(pod.containers[0], rehearsalInput, rehearsalOutput, 'rehearsal-1');
+  const script = pod.containers[0].args[0];
+  assertRouteScriptStorage(script, rehearsalInput, rehearsalOutput);
+  assert.doesNotMatch(script, /\btee\b/);
+  const commands = joinedHarnessCommands(script);
+  assert.equal(commands.length, 1);
+  assert.match(commands[0], new RegExp(`--repo 'codegraph\\.git' --from '${rehearsalFrom}' --part seal`));
+  assert.doesNotMatch(commands[0], /--to /);
+  assert.equal(emitted('codegraph', 'seal', [...rehearsal, '--control', 'leak-stdout'], null).spec.backoffLimit, 0);
+});
+
+test('codegraph rehearsal refuses other modes, private flags and prefixes outside the run', () => {
+  for (const mode of ['graph', 'performance', 'c-r3']) refuse('codegraph', mode, rehearsal, /seal/, null);
+  refuse('codegraph', 'seal', rehearsal.slice(1), /--rehearsal/, null);
+  refuse('codegraph', 'seal', [...rehearsal, '--service-account', account], /--service-account/, null);
+  refuse('codegraph', 'seal', [...rehearsal.slice(0, 2), input, ...rehearsal.slice(3)], /--input/, null);
+  refuse('codegraph', 'seal', [...rehearsal.slice(0, 4), output, ...rehearsal.slice(5)], /--output/, null);
+  refuse('codegraph', 'seal', [...rehearsal.slice(0, 4), rehearsalOutput.replace('rehearsal-1', 'rehearsal-2'),
+    ...rehearsal.slice(5)], /--output/, null);
+  refuse('codegraph', 'seal', [...rehearsal.slice(0, 4), rehearsalOutput.slice(0, -1), ...rehearsal.slice(5)], /--output/, null);
+  refuse('codegraph', 'seal', [...rehearsal.slice(0, 2), rehearsalInput.slice(0, -1), ...rehearsal.slice(3)], /--input/, null);
+  refuse('codegraph', 'seal', [...rehearsal.slice(0, 2), rehearsalOutput, ...rehearsal.slice(3)], /--input/, null);
+  refuse('codegraph', 'seal', [...rehearsal.slice(0, 8), 'abc123'], /--rehearsal-from/, null);
+  refuse('codegraph', 'seal', rehearsal.slice(0, 7), /--rehearsal-from/, null);
+  refuse('codegraph', 'seal', [...rehearsal.slice(0, 5), ...rehearsal.slice(7)], /--collector-cert/, null);
+  refuse('codegraph', 'seal', [...rehearsal, '--control', 'leak-stderr'], /--control/, null);
+  refuse('legion', 'seal', rehearsal, /only for agent-infra/, null);
+});
+
+// Legion per-check Jobs keep the public, non-envelope path.
+const publicInput = 'gs://theorem-build-io/in/infra/6812-t2b-abcdef01/';
 
 for (const mode of perCheckModes) {
   test(`${mode} runs its check alone in one Legion Job with a deadline on the Job and its pod`, () => {
@@ -245,13 +444,6 @@ for (const mode of perCheckModes) {
     assert.equal(archives.includes('stock-1.6.7.tgz'), mode === 'c-r2');
     assert(!archives.includes('stock-1.6.4.tgz'));
   });
-
-  test(`${mode} refuses Agent Infrastructure until the private route is live`, () => {
-    const result = generate('agent-infra', mode, route, repository);
-    assert.equal(result.status, 1, 'a private per-check Job was emitted');
-    assert.equal(result.stdout, '');
-    assert.match(result.stderr, /per-check modes run the public Legion target only/);
-  });
 }
 
 test('the per-check Jobs keep each check on its own measured deadline', () => {
@@ -264,6 +456,39 @@ test('the per-check Jobs keep each check on its own measured deadline', () => {
     assert.equal(JSON.parse(generate('legion', mode, [], null).stdout).spec.activeDeadlineSeconds, undefined,
       `${mode} keeps the template's deadline`);
   }
+});
+
+test('harness stream confinement for legion', t => {
+  const prefix = 'gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-graph/';
+  const work = mkdtempSync(join(tmpdir(), 'codegraph-harness-streams-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  mkdirSync(join(work, 'results'));
+  mkdirSync(join(work, 'codegraph-linux-x64'));
+  writeFileSync(join(work, 'codegraph-linux-x64', 'node'), `#!/bin/sh
+printf '%s\\n' 'synthetic harness stdout'
+printf '%s\\n' 'synthetic harness stderr' >&2
+exit 73
+`, { mode: 0o700 });
+
+  const build = manifest('legion', 'graph', [], null).containers[0];
+  const script = build.args[0];
+  const harness = script.indexOf('\nstatus=0\n');
+  assert.notEqual(harness, -1, 'missing harness and receipt commands in generated job');
+  // Run the emitted harness and receipts with local fixtures in place of the archive setup.
+  const command = script.slice(0, script.indexOf('\n') + 1)
+    + script.slice(harness + 1).replaceAll('/scratch/results', './results');
+  const result = spawnSync(build.command[0], [...build.command.slice(1), command], {
+    cwd: work, env: { PATH: fakeBin }, encoding: 'utf8',
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 73, result.stderr);
+  const log = 'synthetic harness stdout\nsynthetic harness stderr\n';
+  assert.equal(readFileSync(join(work, 'uploaded.log'), 'utf8'), log);
+  assert.equal(readFileSync(join(work, 'log-object'), 'utf8'), `${prefix}run.log\n`);
+  assert.equal(readFileSync(join(work, 'archive-objects'), 'utf8'),
+    `${prefix}observations.tgz\n${prefix}phase-snapshots.tgz\n`);
+  assert.equal(result.stderr, '');
+  assert.equal(result.stdout, `${log}Harness exit: 73\n`);
 });
 
 for (const mode of perCheckModes) {
@@ -357,4 +582,538 @@ exec /bin/cp "$TRACER_FIXTURE" "$4"
   const installed = install(pinned);
   assert.equal(installed.status, 0, installed.stderr);
   assert.match(installed.stdout, /strace -- version 6\.13/);
+});
+
+// End to end: the emitted pod script against a storage fake that keeps generations, real openssl, and a
+// fake harness that prints the planted canary and a private path on both of its streams. The test is the
+// session: it reads INPUT_CERT, stages the encrypted inputs, and collects the encrypted results.
+
+const canary = `T2B-CANARY-${randomBytes(12).toString('hex')}`;
+const privatePath = `/srv/agent-infra/private/${randomBytes(6).toString('hex')}/billing_ledger.ts`;
+const sinks = {
+  private: { bucket: 'theorem-codegraph-bases-test', prefix: contractExampleKey, inBucket: 'theorem-codegraph-source', inPrefix: 'acceptance/run-1/', run: 'run-1' },
+  rehearsal: { bucket: 'theorem-build-io', prefix: 'out/infra/rehearsal-1/', inBucket: 'theorem-build-io', inPrefix: 'in/infra/rehearsal-1/', run: 'rehearsal-1' },
+};
+let podBin;
+let fixtures;
+let archiveSha;
+
+// The input files the base Job downloaded for each mode (contract, Pod side 4), plus the canary.
+function inputNames(target, mode) {
+  const names = ['codegraph-linux-x64.tar.gz', 'harness.tgz', `${target}.git.tgz`];
+  if (['graph', 'performance', 'measure-first', 'c-r2'].includes(mode)) names.push('stock-1.6.7.tgz');
+  if (target === 'agent-infra' && mode === 'graph') names.push('stock-1.6.4.tgz');
+  if (['graph', 'c-r2', 'allocation', 'read-timing'].includes(mode)) names.push(`${target}.scenario.json`);
+  if (target === 'agent-infra' && mode === 'performance') {
+    names.push('agent-infra.edits-v1.json', 'agent-infra.old-edits-v1.json');
+  }
+  return [...names, 'canary.txt'];
+}
+
+const storageFake = String.raw`'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+module.exports = root => {
+  const indexFile = path.join(root, 'index.json');
+  const load = () => fs.existsSync(indexFile)
+    ? JSON.parse(fs.readFileSync(indexFile, 'utf8')) : { next: 1767225600000001, objects: {} };
+  const save = index => {
+    const temporary = indexFile + '.' + process.pid;
+    fs.writeFileSync(temporary, JSON.stringify(index));
+    fs.renameSync(temporary, indexFile);
+  };
+  const denied = operation => (process.env.FAKE_STORAGE_DENY || '').split(',').includes(operation);
+  const live = (bucket, name) => {
+    const object = load().objects[bucket + '/' + name];
+    return object && object.live ? { generation: object.live, file: path.join(root, 'blobs', object.live) } : null;
+  };
+  const put = (bucket, name, data, ifGenerationMatch) => {
+    const index = load();
+    const object = index.objects[bucket + '/' + name] ??= { bucket, name, live: null, generations: [] };
+    if (ifGenerationMatch !== undefined && String(ifGenerationMatch) !== String(object.live ?? 0)) return { status: 412 };
+    const generation = String(index.next++);
+    fs.mkdirSync(path.join(root, 'blobs'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'blobs', generation), data);
+    object.live = generation;
+    object.generations.push(generation);
+    save(index);
+    return { status: 200, generation, size: data.length };
+  };
+  const parse = url => {
+    const match = /^gs:\/\/([a-z0-9._-]+)\/([^#]+)$/.exec(url);
+    return match && { bucket: match[1], name: match[2] };
+  };
+  return { load, live, put, denied, parse, root };
+};
+`;
+
+const fakeGcloud = String.raw`
+const fs = require('node:fs');
+const storage = require(process.env.FAKE_STORAGE_MODULE)(process.env.FAKE_STORAGE);
+const args = process.argv.slice(2);
+const fail = (code, message) => { process.stderr.write(message + '\n'); process.exit(code); };
+if (args.length === 5 && args[0] === 'storage' && args[1] === 'objects' && args[2] === 'describe'
+  && args[4] === '--format=json(name,generation,size)') {
+  const url = storage.parse(args[3]) || fail(2, 'fake gcloud: bad object URL');
+  if (storage.denied('describe')) fail(1, 'ERROR: (gcloud.storage.objects.describe) HTTPError 403: denied');
+  const object = storage.live(url.bucket, url.name)
+    || fail(1, 'ERROR: (gcloud.storage.objects.describe) ' + args[3] + ' not found: 404.');
+  process.stdout.write(JSON.stringify({ generation: object.generation, name: url.name, size: fs.statSync(object.file).size }, null, 2) + '\n');
+} else if (args.length === 4 && args[0] === 'storage' && args[1] === 'cp' && args[2].startsWith('gs://')) {
+  const hash = args[2].lastIndexOf('#');
+  if (hash < 0) fail(96, 'fake gcloud: a download must name its generation');
+  const url = storage.parse(args[2].slice(0, hash)) || fail(2, 'fake gcloud: bad object URL');
+  if (storage.denied('download')) fail(1, 'ERROR: HTTPError 403: denied');
+  const object = storage.live(url.bucket, url.name);
+  if (!object || object.generation !== args[2].slice(hash + 1)) fail(1, 'ERROR: ' + args[2] + ' not found: 404.');
+  if (args[3].startsWith('gs://')) fail(2, 'fake gcloud: bucket to bucket copy');
+  fs.copyFileSync(object.file, args[3]);
+  if (storage.denied('truncate')) fs.truncateSync(args[3], fs.statSync(args[3]).size - 1);
+} else if (args.length === 4 && args[0] === 'storage' && args[1] === 'cp' && args[3].startsWith('gs://')) {
+  const url = storage.parse(args[3]) || fail(2, 'fake gcloud: bad object URL');
+  const data = args[2] === '-' ? fs.readFileSync(0) : fs.readFileSync(args[2]);
+  if (storage.denied('upload')) fail(1, 'ERROR: HTTPError 403: denied');
+  storage.put(url.bucket, url.name, data);
+  process.stderr.write('Copying ' + args[2] + ' to ' + args[3] + '\n');
+} else if (args.length === 2 && args[0] === 'auth' && args[1] === 'print-access-token') {
+  process.stdout.write(fs.readFileSync(storage.root + '/token', 'utf8') + '\n');
+} else {
+  fail(97, 'fake gcloud: unsupported ' + JSON.stringify(args));
+}
+`;
+
+const fakeCurl = String.raw`
+const fs = require('node:fs');
+const storage = require(process.env.FAKE_STORAGE_MODULE)(process.env.FAKE_STORAGE);
+const args = process.argv.slice(2);
+const fail = (code, message) => { process.stderr.write(message + '\n'); process.exit(code); };
+const headers = [];
+let method; let body; let out; let format; let url;
+for (let index = 0; index < args.length; index++) {
+  const arg = args[index];
+  if (arg === '-sS') continue;
+  if (arg === '-X') method = args[++index];
+  else if (arg === '-H') headers.push(args[++index]);
+  else if (arg === '--data-binary') body = args[++index];
+  else if (arg === '-o') out = args[++index];
+  else if (arg === '-w') format = args[++index];
+  else if (url === undefined && arg.startsWith('https://')) url = arg;
+  else fail(2, 'fake curl: unsupported argument ' + arg);
+}
+const match = /^https:\/\/storage\.googleapis\.com\/upload\/storage\/v1\/b\/([a-z0-9._-]+)\/o\?(.*)$/.exec(url || '');
+if (method !== 'POST' || !match || !body || !body.startsWith('@') || !out || format !== '%{http_code}') {
+  fail(2, 'fake curl: unsupported request');
+}
+const respond = (code, response) => {
+  fs.writeFileSync(out, JSON.stringify(response, null, 2) + '\n');
+  process.stdout.write(String(code));
+  process.exit(0);
+};
+const token = fs.readFileSync(storage.root + '/token', 'utf8');
+if (!headers.includes('Authorization: Bearer ' + token)) respond(401, { error: { code: 401, message: 'no token' } });
+if (storage.denied('upload')) respond(403, { error: { code: 403, message: 'denied' } });
+const query = new URLSearchParams(match[2]);
+if (query.get('uploadType') !== 'media' || !query.get('name')) respond(400, { error: { code: 400 } });
+const bucket = match[1];
+const name = query.get('name');
+const result = storage.put(bucket, name, fs.readFileSync(body.slice(1)),
+  query.has('ifGenerationMatch') ? query.get('ifGenerationMatch') : undefined);
+if (result.status === 412) respond(412, { error: { code: 412, message: 'At least one of the pre-conditions you specified did not hold.' } });
+respond(200, {
+  kind: 'storage#object', id: bucket + '/' + name + '/' + result.generation, name, bucket,
+  generation: result.generation, metageneration: '1', contentType: 'application/pkcs7-mime',
+  size: String(result.size), storageClass: 'STANDARD',
+});
+`;
+
+// The fake harness checks that extraction happened, writes observations and a phase database, prints the
+// canary and a private path on both streams, and leaves a marker that it ran.
+const fakeHarness = `#!/bin/sh
+[ "$1" = scripts/test-shared-graph.mjs ] && [ -f harness-marker ] || exit 90
+shift
+scratch= repo= part=performance scenario= edits= old=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --scratch) scratch=$2; shift ;;
+    --repo) repo=$2; shift ;;
+    --part) part=$2; shift ;;
+    --scenario) scenario=$2; shift ;;
+    --edit-sample) edits=$2; shift ;;
+    --old-edit-sample) old=$2; shift ;;
+    --cli|--stock-cli|--legacy-cli) [ -f "$2" ] || exit 91; shift ;;
+  esac
+  shift
+done
+[ -f "$repo/HEAD" ] || exit 92
+for file in "$scenario" "$edits" "$old"; do [ -z "$file" ] || [ -f "$file" ] || exit 93; done
+: > harness-ran
+mkdir -p "$scratch/a-phases"
+printf '{"part":"%s"}\\n' "$part" > "$scratch/observation-$part.json"
+printf 'phase database\\n' > "$scratch/a-phases/$part.db"
+printf '%s\\n' "$FAKE_CANARY" "$FAKE_PRIVATE_PATH"
+printf '%s\\n' "$FAKE_CANARY" "$FAKE_PRIVATE_PATH" >&2
+[ "$part" != seal ] || exit "\${FAKE_SEAL_EXIT:-0}"
+exit "\${FAKE_HARNESS_EXIT:-0}"
+`;
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, { encoding: 'utf8', ...options });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, `${command} ${args.join(' ')}: ${result.stderr}`);
+  return result.stdout;
+}
+
+before(() => {
+  podBin = mkdtempSync(join(tmpdir(), 'codegraph-pod-bin-'));
+  // Real tools the pod script and the fake harness use; cloud tools are fakes.
+  // tee is in the image too: a tee put back must fail on where the output goes, not on a missing command.
+  for (const tool of ['mkdir', 'openssl', 'base64', 'sha256sum', 'tar', 'gzip', 'find', 'od', 'stat', 'mv', 'cp',
+    'rm', 'sleep', 'cat', 'tee', 'git', 'flock', 'du', 'findmnt']) {
+    const path = run('/bin/sh', ['-c', 'command -v "$1"', 'sh', tool], { env: { PATH: process.env.PATH } }).trim();
+    assert.match(path, /^\//, `${tool} is not on PATH`);
+    symlinkSync(path, join(podBin, tool));
+  }
+  writeFileSync(join(podBin, 'storage-fake.cjs'), storageFake);
+  writeFileSync(join(podBin, 'gcloud'), `#!${process.execPath}\n${fakeGcloud}`, { mode: 0o700 });
+  writeFileSync(join(podBin, 'curl'), `#!${process.execPath}\n${fakeCurl}`, { mode: 0o700 });
+
+  fixtures = mkdtempSync(join(tmpdir(), 'codegraph-route-fixtures-'));
+  const tree = join(fixtures, 'tree');
+  const files = {
+    'codegraph-linux-x64/node': fakeHarness,
+    'codegraph-linux-x64/bin/codegraph': 'cli\n',
+    'harness-marker': 'harness\n',
+    'scripts/test-shared-graph.mjs': '// harness\n',
+    'agent-infra.git/HEAD': 'ref: refs/heads/main\n',
+    'codegraph.git/HEAD': 'ref: refs/heads/main\n',
+    'stock-1.6.7/bin/codegraph': 'stock\n',
+    'stock-1.6.4/bin/codegraph': 'legacy\n',
+  };
+  for (const [name, content] of Object.entries(files)) {
+    mkdirSync(join(tree, name, '..'), { recursive: true });
+    writeFileSync(join(tree, name), content, { mode: name.endsWith('/node') ? 0o755 : 0o644 });
+  }
+  const archives = {
+    'codegraph-linux-x64.tar.gz': ['codegraph-linux-x64'],
+    'harness.tgz': ['harness-marker', 'scripts'],
+    'agent-infra.git.tgz': ['agent-infra.git'],
+    'codegraph.git.tgz': ['codegraph.git'],
+    'stock-1.6.7.tgz': ['stock-1.6.7'],
+    'stock-1.6.4.tgz': ['stock-1.6.4'],
+  };
+  for (const [archive, members] of Object.entries(archives)) {
+    run('tar', ['-czf', join(fixtures, archive), '-C', tree, ...members]);
+  }
+  for (const name of ['agent-infra.scenario.json', 'codegraph.scenario.json']) {
+    writeFileSync(join(fixtures, name), '{"pullRequests":[]}\n');
+  }
+  writeFileSync(join(fixtures, 'agent-infra.edits-v1.json'), '[]\n');
+  writeFileSync(join(fixtures, 'agent-infra.old-edits-v1.json'), '[]\n');
+  writeFileSync(join(fixtures, 'canary.txt'), `${canary}\n`);
+  archiveSha = sha256(readFileSync(join(fixtures, 'codegraph-linux-x64.tar.gz')));
+});
+after(() => {
+  for (const dir of [podBin, fixtures]) if (dir) rmSync(dir, { recursive: true, force: true });
+});
+
+function openStorage(dir) {
+  return require(join(podBin, 'storage-fake.cjs'))(dir);
+}
+
+// The session's stage step: build inputs.tar, encrypt it to the pod's certificate, upload create-only.
+function stageInputs(line, pod, tamper) {
+  const match = /^INPUT_CERT (\S+) (\S+) ([A-Za-z0-9+/=]+)$/.exec(line);
+  assert(match, `malformed INPUT_CERT line: ${line}`);
+  assert.equal(match[1], pod.name);
+  assert.equal(match[2], pod.uid);
+  const pem = Buffer.from(match[3], 'base64');
+  assert.equal(new X509Certificate(pem).subject, `CN=${pod.uid}`);
+  const session = join(pod.work, 'session');
+  const staged = join(session, 'files');
+  mkdirSync(staged, { recursive: true });
+  writeFileSync(join(session, 'pod.pem'), pem);
+  const names = tamper.names?.(inputNames(pod.target, pod.mode)) ?? inputNames(pod.target, pod.mode);
+  for (const name of names) copyFileSync(join(fixtures, name), join(staged, name));
+  const listed = Object.fromEntries(names.map(name => {
+    const data = readFileSync(join(staged, name));
+    return [name, { size: data.length, sha256: sha256(data) }];
+  }));
+  writeFileSync(join(staged, 'manifest.json'), JSON.stringify({
+    route: 't2b-private-route-v1', run: pod.sink.run, podUid: tamper.podUid ?? pod.uid, files: listed,
+  }));
+  tamper.files?.(staged, pod);
+  run('tar', ['--format=gnu', '-cf', join(session, 'inputs.tar'), '-C', staged, 'manifest.json', ...names,
+    ...(tamper.members ?? [])]);
+  run('openssl', ['cms', '-encrypt', '-binary', tamper.cipher ?? '-aes-256-gcm', '-outform', 'DER',
+    '-in', join(session, 'inputs.tar'), '-out', join(session, 'inputs.p7m'), join(session, 'pod.pem')]);
+  const ciphertext = readFileSync(join(session, 'inputs.p7m'));
+  if (tamper.flip) ciphertext[ciphertext.length - 100] ^= 0x01;
+  const object = `${pod.sink.inPrefix}${pod.uid}/inputs.p7m`;
+  const put = openStorage(pod.storage).put(pod.sink.inBucket, object, ciphertext, '0');
+  assert.equal(put.status, 200);
+  return {
+    object, generation: put.generation, sha256: sha256(ciphertext),
+    plainSha256: sha256(readFileSync(join(session, 'inputs.tar'))),
+  };
+}
+
+async function runPod(t, { target = 'agent-infra', mode, args, sha = archiveSha, tamper = {}, stage = true, env = {} }) {
+  const profile = target === 'agent-infra' ? 'private' : 'rehearsal';
+  const job = emitted(target, mode, args ?? (profile === 'private' ? route : rehearsal), repository, sha);
+  const build = job.spec.template.spec.containers[0];
+  const work = mkdtempSync(join(tmpdir(), 'codegraph-private-route-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const pod = {
+    target, mode, work, sink: sinks[profile], storage: join(work, 'storage'),
+    name: `infra-6812-t2b-${target}-${mode}-x7k2p`, uid: randomUUID(),
+  };
+  mkdirSync(join(work, 'scratch'));
+  mkdirSync(pod.storage);
+  writeFileSync(join(pod.storage, 'token'), `fake-token-${randomBytes(8).toString('hex')}`);
+  const podEnv = {};
+  for (const entry of build.env) {
+    podEnv[entry.name] = entry.valueFrom
+      ? { 'metadata.name': pod.name, 'metadata.uid': pod.uid }[entry.valueFrom.fieldRef.fieldPath]
+      : entry.value;
+  }
+  const script = build.args[0];
+  assert(script.includes('/scratch/private/route.log'));
+  const child = spawn(build.command[0], [...build.command.slice(1), script.replaceAll('/scratch', join(work, 'scratch'))], {
+    cwd: work,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      PATH: podBin, FAKE_STORAGE: pod.storage, FAKE_STORAGE_MODULE: join(podBin, 'storage-fake.cjs'),
+      ROUTE_POLL_SECONDS: '0.1', ROUTE_WAIT_SECONDS: '60', FAKE_CANARY: canary, FAKE_PRIVATE_PATH: privatePath,
+      ...podEnv, ...env,
+    },
+  });
+  // A test that times out must not leave its pod script running.
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
+  let stdout = '';
+  let stderr = '';
+  let staged;
+  let stageError;
+  child.stdout.on('data', chunk => {
+    stdout += chunk;
+    const line = stdout.split('\n').slice(0, -1).find(text => text.startsWith('INPUT_CERT '));
+    if (stage && line && !staged && !stageError) {
+      try {
+        staged = stageInputs(line, pod, tamper);
+      } catch (error) {
+        stageError = error;
+        child.kill();
+      }
+    }
+  });
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const status = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  if (stageError) throw stageError;
+  return { ...pod, status, stdout, stderr, staged, lines: stdout.split('\n').slice(0, -1) };
+}
+
+function assertNoLeak(text) {
+  for (const needle of [canary, privatePath]) {
+    for (const form of [needle, needle.toLowerCase(), needle.toUpperCase()]) {
+      assert(!text.includes(form), `pod streams carry private text: ${form}`);
+    }
+  }
+}
+
+// Every object the pod wrote, every generation, must be AuthEnvelopedData; the staged input stays as staged.
+function storedObjects(pod) {
+  const index = openStorage(pod.storage).load();
+  const objects = Object.values(index.objects);
+  for (const object of objects) {
+    if (pod.staged && `${object.bucket}/${object.name}` === inputObjectKey(pod)) {
+      assert.deepEqual(object.generations, [pod.staged.generation], 'the pod wrote to its input object');
+      continue;
+    }
+    for (const generation of object.generations) {
+      assert(authEnveloped(readFileSync(join(pod.storage, 'blobs', generation))),
+        `plaintext object in storage: gs://${object.bucket}/${object.name}#${generation}`);
+    }
+  }
+  return objects.map(object => `${object.bucket}/${object.name}`).sort();
+}
+
+// The session's collect step: decrypt the results object with the collector key.
+function collect(pod) {
+  const object = `${pod.sink.prefix}${pod.uid}/results.p7m`;
+  const stored = openStorage(pod.storage).live(pod.sink.bucket, object);
+  assert(stored, 'no results object');
+  const ciphertext = readFileSync(stored.file);
+  assert(authEnveloped(ciphertext), 'results object is not AuthEnvelopedData');
+  const dir = join(pod.work, 'collected');
+  mkdirSync(dir);
+  run('openssl', ['cms', '-decrypt', '-binary', '-inform', 'DER', '-in', stored.file, '-recip', collectorCert,
+    '-inkey', collectorKey, '-out', join(pod.work, 'results.tar')]);
+  const members = run('tar', ['-tf', join(pod.work, 'results.tar')]).split('\n').slice(0, -1);
+  run('tar', ['-xf', join(pod.work, 'results.tar'), '-C', dir]);
+  const files = Object.fromEntries(members.filter(name => name !== 'receipt.json').map(name => {
+    const data = readFileSync(join(dir, name));
+    return [name, { size: data.length, sha256: sha256(data) }];
+  }));
+  return {
+    object, generation: stored.generation, size: ciphertext.length, sha256: sha256(ciphertext), members, files,
+    receipt: JSON.parse(readFileSync(join(dir, 'receipt.json'), 'utf8')),
+    read: name => readFileSync(join(dir, name), 'utf8'),
+  };
+}
+
+function expectedReceipt(pod, results, harnessExit, failedStep, input = pod.staged) {
+  return {
+    route: 't2b-private-route-v1', run: pod.sink.run, head, target: pod.target, mode: pod.mode,
+    pod: pod.name, podUid: pod.uid, input, harnessExit, failedStep, files: results.files,
+  };
+}
+
+function inputObjectKey(pod) {
+  return `${pod.sink.inBucket}/${pod.sink.inPrefix}${pod.uid}/inputs.p7m`;
+}
+
+const phaseModes = ['graph', 'c-r2'];
+
+// Each run is its own pod, storage and scratch; four run at once.
+describe('private route, end to end', { concurrency: 4 }, () => {
+  for (const [target, mode] of [...allModes.map(mode => ['agent-infra', mode]), ['codegraph', 'seal']]) {
+    test(`${target} ${mode} envelope: pod streams carry only the contract lines; results are ciphertext the collector decrypts`, async t => {
+      const pod = await runPod(t, { target, mode });
+      assert.equal(pod.stderr, '');
+      assertNoLeak(pod.stdout + pod.stderr);
+      assert.equal(pod.status, 0, pod.stdout);
+      const results = collect(pod);
+      assert.deepEqual(pod.lines.slice(1), [
+        `RESULT_OBJECT ${pod.sink.bucket} ${results.object} ${results.generation} ${results.size} ${results.sha256}`,
+        'Harness exit: 0',
+      ]);
+      assert.match(pod.lines[0], new RegExp(`^INPUT_CERT ${pod.name} ${pod.uid} [A-Za-z0-9+/]+=*$`));
+      assert.deepEqual(storedObjects(pod), [inputObjectKey(pod), `${pod.sink.bucket}/${results.object}`].sort());
+      assert.deepEqual(results.members, ['receipt.json', 'route.log', 'run.log', 'observations.tgz',
+        ...(phaseModes.includes(mode) ? ['phase-snapshots.tgz'] : [])]);
+      assert.deepEqual(results.receipt, expectedReceipt(pod, results, 0, null));
+      // The harness output reached run.log inside the ciphertext, and nowhere else.
+      assert(results.read('run.log').includes(canary) && results.read('run.log').includes(privatePath));
+      assert(existsSync(join(pod.work, 'scratch', 'work', 'harness-ran')));
+    });
+  }
+
+  test('private harness output reaches only the encrypted run.log (no tee), and a failing harness sets the exit', async t => {
+    const pod = await runPod(t, { mode: 'graph', env: { FAKE_HARNESS_EXIT: '73' } });
+    assert.equal(pod.stderr, '');
+    assertNoLeak(pod.stdout);
+    assert.equal(pod.status, 73);
+    const results = collect(pod);
+    assert.deepEqual(pod.lines.slice(1), [
+      'PRIVATE_STEP_FAILED harness',
+      `RESULT_OBJECT ${pod.sink.bucket} ${results.object} ${results.generation} ${results.size} ${results.sha256}`,
+      'Harness exit: 73',
+    ]);
+    assert.deepEqual(results.receipt, expectedReceipt(pod, results, 73, 'harness'));
+    const routeLog = results.read('route.log');
+    assert(!routeLog.includes(canary) && !routeLog.includes(privatePath), 'harness output reached route.log');
+    assert(results.read('run.log').includes(canary));
+  });
+
+  const refusals = [
+    ['plain EnvelopedData (AES-256-CBC) input', 'input-envelope', { tamper: { cipher: '-aes-256-cbc' } }],
+    ['one flipped ciphertext byte', 'input-decrypt', { tamper: { flip: true } }],
+    ['a manifest for another pod UID', 'input-manifest', { tamper: { podUid: randomUUID() } }],
+    ['a codegraph archive that is not the archive sha256 argument', 'input-manifest', { sha: 'b'.repeat(64) }],
+    ['a missing input file', 'input-manifest', { tamper: { names: names => names.filter(name => name !== 'harness.tgz') } }],
+    ['an extra input file', 'input-manifest', { tamper: { members: ['extra.txt'], files: dir => writeFileSync(join(dir, 'extra.txt'), 'x\n') } }],
+    // A link under an expected name, to a file with the manifest's size and digest: only the link guards refuse it.
+    ['a symbolic link member', 'input-manifest', { tamper: { files: dir => {
+      rmSync(join(dir, 'harness.tgz'));
+      symlinkSync(join(fixtures, 'harness.tgz'), join(dir, 'harness.tgz'));
+    } } }],
+    ['a download shorter than the pinned object size', 'input-download', { env: { FAKE_STORAGE_DENY: 'truncate' } }],
+  ];
+
+  for (const [name, step, options] of refusals) {
+    test(`refuses ${name}: PRIVATE_STEP_FAILED ${step}, no harness, no canary`, async t => {
+      const pod = await runPod(t, { mode: 'graph', ...options });
+      assert.equal(pod.stderr, '');
+      assertNoLeak(pod.stdout);
+      assert.equal(pod.status, 1);
+      assert(!existsSync(join(pod.work, 'scratch', 'work', 'harness-ran')), 'the harness ran on refused input');
+      const results = collect(pod);
+      assert.deepEqual(pod.lines.slice(1), [
+        `PRIVATE_STEP_FAILED ${step}`,
+        `RESULT_OBJECT ${pod.sink.bucket} ${results.object} ${results.generation} ${results.size} ${results.sha256}`,
+        'Harness exit: 1',
+      ]);
+      const known = {
+        'input-download': { generation: null, sha256: null, plainSha256: null },
+        'input-envelope': { plainSha256: null },
+        'input-decrypt': { plainSha256: null },
+      }[step];
+      assert.deepEqual(results.receipt, expectedReceipt(pod, results, 1, step, { ...pod.staged, ...known }));
+      assert.deepEqual(results.members, ['receipt.json', 'route.log', 'observations.tgz', 'phase-snapshots.tgz']);
+      assert.deepEqual(storedObjects(pod), [inputObjectKey(pod), `${pod.sink.bucket}/${results.object}`].sort());
+    });
+  }
+
+  test('an input that never arrives: PRIVATE_STEP_FAILED input-wait, results still sealed and uploaded', { timeout: 120_000 }, async t => {
+    const pod = await runPod(t, { mode: 'seal', stage: false, env: { ROUTE_WAIT_SECONDS: '1' } });
+    assert.equal(pod.stderr, '');
+    assert.equal(pod.status, 1);
+    const results = collect(pod);
+    assert.deepEqual(pod.lines.slice(1), [
+      'PRIVATE_STEP_FAILED input-wait',
+      `RESULT_OBJECT ${pod.sink.bucket} ${results.object} ${results.generation} ${results.size} ${results.sha256}`,
+      'Harness exit: 1',
+    ]);
+    assert.deepEqual(results.receipt, expectedReceipt(pod, results, 1, 'input-wait', {
+      object: `${pod.sink.inPrefix}${pod.uid}/inputs.p7m`, generation: null, sha256: null, plainSha256: null,
+    }));
+  });
+
+  test('a refused upload (403) or an existing results object (412) gives PRIVATE_STEP_FAILED upload and no RESULT_OBJECT', async t => {
+    const denied = await runPod(t, { mode: 'seal', env: { FAKE_STORAGE_DENY: 'upload' } });
+    assert.equal(denied.stderr, '');
+    assertNoLeak(denied.stdout);
+    assert.equal(denied.status, 1);
+    assert.deepEqual(denied.lines.slice(1), ['PRIVATE_STEP_FAILED upload', 'Harness exit: 0']);
+    assert.deepEqual(storedObjects(denied), [inputObjectKey(denied)]);
+
+    // Another writer created the results object first: create-only must not replace it.
+    const earlier = join(denied.work, 'earlier.p7m');
+    writeFileSync(join(denied.work, 'earlier.txt'), 'earlier\n');
+    run('openssl', ['cms', '-encrypt', '-binary', '-aes-256-gcm', '-outform', 'DER', '-in', join(denied.work, 'earlier.txt'),
+      '-out', earlier, collectorCert]);
+    let first;
+    const taken = await runPod(t, { mode: 'seal', tamper: {
+      files: (dir, pod) => {
+        first = openStorage(pod.storage).put(pod.sink.bucket, `${pod.sink.prefix}${pod.uid}/results.p7m`, readFileSync(earlier), '0');
+      },
+    } });
+    assert.equal(taken.stderr, '');
+    assert.equal(taken.status, 1);
+    assert.deepEqual(taken.lines.slice(1), ['PRIVATE_STEP_FAILED upload', 'Harness exit: 0']);
+    const object = `${taken.sink.prefix}${taken.uid}/results.p7m`;
+    assert.deepEqual(storedObjects(taken), [inputObjectKey(taken), `${taken.sink.bucket}/${object}`].sort());
+    assert.equal(openStorage(taken.storage).live(taken.sink.bucket, object).generation, first.generation);
+    assert.deepEqual(openStorage(taken.storage).load().objects[`${taken.sink.bucket}/${object}`].generations, [first.generation]);
+  });
+
+  test('a pod whose route environment differs from the generated Job prints no INPUT_CERT and uploads nothing', async t => {
+    const pod = await runPod(t, { mode: 'seal', env: { ROUTE_OUTPUT: 'gs://theorem-build-io/out/infra/run-1/' } });
+    assert.equal(pod.stderr, '');
+    assert.equal(pod.status, 1);
+    assert.deepEqual(pod.lines, ['PRIVATE_STEP_FAILED input-wait', 'PRIVATE_STEP_FAILED upload', 'Harness exit: 1']);
+    assert.deepEqual(storedObjects(pod), []);
+  });
+
+  test('--control leak-stdout in rehearsal prints the decrypted canary on pod stdout', async t => {
+    const pod = await runPod(t, { target: 'codegraph', mode: 'seal', args: [...rehearsal, '--control', 'leak-stdout'] });
+    assert.equal(pod.status, 0, pod.stdout);
+    assert(pod.stdout.includes(canary), 'the leak control did not leak: the canary check has nothing to catch');
+    // The same check the envelope tests use fires on this output.
+    assert.throws(() => assertNoLeak(pod.stdout), /pod streams carry private text/);
+  });
 });
