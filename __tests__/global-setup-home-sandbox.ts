@@ -17,7 +17,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { TestProject } from 'vitest/node';
-import { privateTemporaryBase, useTemporaryDirectory } from './private-temp-dir';
+import { makeRunTemporaryDirectory, useTemporaryDirectory } from './private-temp-dir';
 
 declare module 'vitest' {
   export interface ProvidedContext {
@@ -30,7 +30,7 @@ declare module 'vitest' {
 
 export default function setup({ provide }: TestProject): () => void {
   const previous = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
-  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(privateTemporaryBase(), 'codegraph-test-run-')));
+  const temporary = makeRunTemporaryDirectory();
   useTemporaryDirectory(temporary);
   provide('privateTemporaryDirectory', temporary);
   const registry = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-test-homes-'));

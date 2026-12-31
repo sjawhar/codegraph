@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { getDaemonSocketCandidates } from '../src/mcp/daemon-paths';
 
 const linux = process.platform === 'linux';
 
@@ -37,6 +38,21 @@ describe('test temporary directory', () => {
     } finally {
       fs.closeSync(fd);
       fs.rmSync(checkout, { recursive: true, force: true });
+    }
+  });
+
+  // Tests make their projects directly in the temporary directory and expect
+  // the daemon to bind its socket in the project, which it does only while the
+  // socket path fits in a Unix socket address. So the run's directory must
+  // leave room for a project name longer than any a daemon test makes (the
+  // longest, `cg-daemon-identity-XXXXXX`, has 25 characters; this one has 28).
+  it.runIf(linux)('leaves room for a daemon socket in a project made in the temporary directory', () => {
+    const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-socket-room-')));
+    try {
+      const inProject = path.join(project, '.codegraph', 'daemon.sock');
+      expect(getDaemonSocketCandidates(project)[0], `${os.tmpdir()} has ${os.tmpdir().length} characters`).toBe(inProject);
+    } finally {
+      fs.rmSync(project, { recursive: true, force: true });
     }
   });
 });

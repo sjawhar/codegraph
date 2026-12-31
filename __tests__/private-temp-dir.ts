@@ -34,13 +34,13 @@ function changeableByOthers(directory: string, owners: Set<number>): string | un
 
 /**
  * Where to make the run's temporary directory: the system temporary directory
- * if no other user can change it, else the user's cache directory.
+ * if no other user can change it, else `cgt` in the user's cache directory.
  */
 export function privateTemporaryBase(): string {
   if (process.platform !== 'linux') return os.tmpdir();
   const owners = trustedOwners();
   const xdgCache = process.env.XDG_CACHE_HOME;
-  const cache = path.join(xdgCache && path.isAbsolute(xdgCache) ? xdgCache : path.join(os.homedir(), '.cache'), 'codegraph-tests');
+  const cache = path.join(xdgCache && path.isAbsolute(xdgCache) ? xdgCache : path.join(os.homedir(), '.cache'), 'cgt');
   const refusals: string[] = [];
   for (const candidate of [os.tmpdir(), cache]) {
     if (candidate === cache) fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
@@ -53,6 +53,23 @@ export function privateTemporaryBase(): string {
     `The tests need a temporary directory that no other user can change, but ${refusals.join(', and ')}. ` +
     'Set TMPDIR to a directory that only you can write.',
   );
+}
+
+/**
+ * Make this run's temporary directory, `<base>/cgt-XXXXXX`, and return its
+ * real path.
+ *
+ * The names stay short. Tests make their projects directly in this directory
+ * and expect a daemon to bind its socket in the project, at
+ * `<project>/.codegraph/daemon.sock`, which the daemon does only while that
+ * path fits in a Unix socket address. A CI runner's cache directory,
+ * `/home/runner/.cache`, already takes 19 characters; with the longer names
+ * this directory had (`codegraph-tests/codegraph-test-run-XXXXXX`), the daemon
+ * tests' socket paths were 101 characters and the daemon bound in the
+ * temporary directory instead.
+ */
+export function makeRunTemporaryDirectory(): string {
+  return fs.realpathSync(fs.mkdtempSync(path.join(privateTemporaryBase(), 'cgt-')));
 }
 
 /** Point os.tmpdir() of this process and of every process it starts at `directory`. */
