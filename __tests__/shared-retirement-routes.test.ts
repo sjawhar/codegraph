@@ -326,6 +326,13 @@ native.readWithSourceWitness = (...args) => { write({ lease: true }); return lea
     return { reply: JSON.parse(String(result.stdout)) as Reply, stderr: String(result.stderr) };
   }
 
+  function progressCheckpoint(reply: Reply): NonNullable<Reply['verificationCheckpoint']> {
+    expect(reply).toMatchObject({ contentCheck: 'unknown', mismatched: [], unreadable: [] });
+    expect(reply.verificationCheckpoint?.reason).toBe('time-cap');
+    expect(reply.verificationCheckpoint!.checkedFiles).toBeGreaterThan(0);
+    return reply.verificationCheckpoint!;
+  }
+
   function spyLog(name: string): { file: string; events: () => SpyEvent[] } {
     const file = path.join(temp, `${name}-${Date.now()}-${Math.random().toString(16).slice(2)}.log`);
     return {
@@ -449,8 +456,8 @@ check.verifyNativeRetirementContent = (...args) => {
   }, 120_000);
 
   describe('native-runc final pass', () => {
-    function firstPass() {
-      const { reply } = runVerifier({ route: 'native-runc', roleMounts: [] });
+    function firstPass(options?: RunOptions) {
+      const { reply } = runVerifier({ route: 'native-runc', roleMounts: [] }, options);
       expect(reply.contentCheck).toBe('sandbox-required');
       return reply;
     }
@@ -573,6 +580,102 @@ sparse.readRetirementContent = (fd, ...rest) => {
         expect(finalPass(first, {}, { preload: [wrongDigest] })).toMatchObject({ contentCheck: 'mismatch', mismatched: ['alias.ts', 'alpha.ts'] });
         expect(fs.readFileSync(path.join(temp, 'alpha-reads.log'), 'utf8')).toBe('read\n');
         expect(finalPass(first, {}, { preload: [racy] })).toMatchObject({ contentCheck: 'unknown', unreadable: ['alias.ts', 'alpha.ts'] });
+      } finally { restore(); }
+    }, 180_000);
+
+    function racyCheckpointPreloads() {
+      const alpha = path.join(root, 'alpha.ts');
+      const role = path.join(root, 'sub/role.ts');
+      const racy = path.join(temp, 'racy-checkpoint.cjs');
+      fs.writeFileSync(racy, `
+const fs = require('node:fs');
+const native = require(${JSON.stringify(path.join(distShared, 'source-witness-linux.js'))});
+const observe = native.readWithSourceWitness;
+native.readWithSourceWitness = (fd, read) => {
+  const result = observe(fd, read);
+  if (result.witness && ${JSON.stringify([alpha, role])}.includes(fs.readlinkSync('/proc/self/fd/' + fd))) {
+    result.witness.startRealtimeNs = fs.fstatSync(fd, { bigint: true }).ctimeNs + 1n;
+  }
+  return result;
+};
+`);
+      const cap = path.join(temp, 'cap-final-pass.cjs');
+      fs.writeFileSync(cap, `
+const { performance } = require('node:perf_hooks');
+const scope = require(${JSON.stringify(path.join(distShared, 'retirement-native-scope.js'))});
+const sparse = require(${JSON.stringify(path.join(distShared, 'retirement-sparse-source.js'))});
+const expire = () => { performance.now = () => Number.MAX_SAFE_INTEGER; };
+const stage = process.env.FIXTURE_CAP;
+const scan = scope.scanNativeRetirementScope;
+let scans = 0;
+scope.scanNativeRetirementScope = (...args) => {
+  scans++;
+  if ((stage === 'initial-scan' && scans === 1) || (stage === 'validation-scan' && scans === 2)) expire();
+  const result = scan(...args);
+  if (stage === 'before-reread' && scans === 1) expire();
+  return result;
+};
+const read = sparse.readRetirementContent;
+sparse.readRetirementContent = (...args) => {
+  const result = read(...args);
+  if (stage === 'after-reread') expire();
+  return result;
+};
+`);
+      return { alpha, role, racy, cap };
+    }
+
+    it('native-runc final pass makes progress even if the cap expires before rereads', async ctx => {
+      requireExt4(ctx);
+      const { alpha, role, racy, cap } = racyCheckpointPreloads();
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      try {
+        const first = firstPass({ preload: [racy] });
+        expect(first.records!.filter(record => !record.stable).map(record => record.path))
+          .toEqual(['alias.ts', 'alpha.ts', 'sub/role.ts']);
+
+        const capped = (stage: string, cursor?: string) =>
+          finalPass(first, { cursor }, { preload: [cap], env: { FIXTURE_CAP: stage } });
+        const initial = progressCheckpoint(capped('before-reread'));
+        expect(initial).toMatchObject({ cursor: '1', checkedFiles: 2 });
+        const cursor = initial.cursor;
+        expect(progressCheckpoint(capped('before-reread', cursor))).toMatchObject({ cursor: '2', checkedFiles: 1 });
+        expect(progressCheckpoint(capped('validation-scan', cursor))).toMatchObject({ cursor: '2', checkedFiles: 1 });
+        // The initial scope scan cannot count a reread until it finishes.
+        expect(capped('initial-scan', cursor)).toMatchObject({
+          contentCheck: 'unknown', mismatched: [], unreadable: [],
+          verificationCheckpoint: { cursor: '1', checkedFiles: 0, reason: 'time-cap' },
+        });
+        for (const invalid of ['-1', '1.5', '3', 'bad']) {
+          expect(progressCheckpoint(capped('after-reread', invalid)), invalid).toMatchObject({ cursor: '1', checkedFiles: 2 });
+        }
+
+        const log = spyLog('resume-racy');
+        expect(finalPass(first, { cursor }, { preload: [spy], log: log.file }))
+          .toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [] });
+        expect(log.events().flatMap(event => event.payload ? [event.payload] : [])).toEqual([role]);
+        fs.writeFileSync(alpha, sources['alpha.ts']!.replace('1', '7'));
+        try {
+          expect(finalPass(first, { cursor })).toMatchObject({ contentCheck: 'unknown', unreadable: ['alias.ts', 'alpha.ts'] });
+        } finally { fs.writeFileSync(alpha, sources['alpha.ts']!); }
+      } finally { restore(); }
+    }, 180_000);
+
+    it('native-runc final pass completes validation after resuming at the end of the rereads', async ctx => {
+      requireExt4(ctx);
+      const { racy, cap } = racyCheckpointPreloads();
+      const restore = linkInPlace('linked.ts', path.join(outside, 'linked.ts'));
+      try {
+        const first = firstPass({ preload: [racy] });
+        const validationCap = { preload: [cap], env: { FIXTURE_CAP: 'validation-scan' } };
+        const saved = progressCheckpoint(finalPass(first, {}, validationCap));
+        expect(saved).toMatchObject({ cursor: '2', checkedFiles: 3 });
+
+        for (const stage of ['before-reread', 'validation-scan']) {
+          const resumed = finalPass(first, { cursor: saved.cursor }, { preload: [cap], env: { FIXTURE_CAP: stage } });
+          expect(resumed, stage).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [] });
+          expect(resumed.verificationCheckpoint, stage).toBeUndefined();
+        }
       } finally { restore(); }
     }, 180_000);
 
@@ -798,16 +901,59 @@ fs.symlinkSync(${JSON.stringify(`${outside}/./sub/../linked.ts`)}, ${JSON.string
     const expire = path.join(temp, 'expire-after-first-read.cjs');
     fs.writeFileSync(expire, `
 const { performance } = require('node:perf_hooks');
-const sparse = require(${JSON.stringify(path.join(distShared, 'retirement-sparse-source.js'))});
-const read = sparse.readRetirementContent;
-sparse.readRetirementContent = (...args) => {
-  const result = read(...args);
+if (process.env.FIXTURE_CAP === 'after-scope') {
+  const scope = require(${JSON.stringify(path.join(distShared, 'retirement-native-scope.js'))});
+  const scan = scope.scanNativeRetirementScope;
+  scope.scanNativeRetirementScope = (...args) => {
+    const result = scan(...args);
+    performance.now = () => Number.MAX_SAFE_INTEGER;
+    return result;
+  };
+} else {
+  const sparse = require(${JSON.stringify(path.join(distShared, 'retirement-sparse-source.js'))});
+  const read = sparse.readRetirementContent;
+  sparse.readRetirementContent = (...args) => {
+    const result = read(...args);
+    performance.now = () => Number.MAX_SAFE_INTEGER;
+    return result;
+  };
+}
+`);
+    for (const stage of ['after-first-read', 'after-scope']) {
+      const { reply } = runVerifier({ route: 'microvm' }, { preload: [expire], env: { FIXTURE_CAP: stage } });
+      progressCheckpoint(reply);
+    }
+  }, 60_000);
+
+  it('a first pass checkpoints when the scope scan reaches the time cap', async ctx => {
+    requireExt4(ctx);
+    const expire = path.join(temp, 'expire-during-scope.cjs');
+    fs.writeFileSync(expire, `
+const { performance } = require('node:perf_hooks');
+const scope = require(${JSON.stringify(path.join(distShared, 'retirement-native-scope.js'))});
+const scan = scope.scanNativeRetirementScope;
+scope.scanNativeRetirementScope = (...args) => {
   performance.now = () => Number.MAX_SAFE_INTEGER;
-  return result;
+  return scan(...args);
 };
 `);
-    const { reply } = runVerifier({ route: 'microvm' }, { preload: [expire] });
-    expect(reply).toMatchObject({ contentCheck: 'unknown', verificationCheckpoint: { reason: 'time-cap', checkedFiles: expect.any(Number) } });
+    expect(runVerifier({ route: 'microvm' }, { preload: [expire] }).reply).toMatchObject({
+      contentCheck: 'unknown', mismatched: [], unreadable: [],
+      verificationCheckpoint: { cursor: '0', checkedFiles: 0, reason: 'time-cap' },
+    });
+  }, 60_000);
+
+  it('a first pass checkpoints when validation reaches the time cap', async ctx => {
+    requireExt4(ctx);
+    const expire = finalValidationHook('expire-at-validation', `
+const { performance } = require('node:perf_hooks');
+performance.now = () => Number.MAX_SAFE_INTEGER;
+`);
+    const { reply } = runVerifier({ route: 'microvm', paths: ['beta.ts'] }, { preload: [expire] });
+    expect(progressCheckpoint(reply)).toMatchObject({ cursor: '0', checkedFiles: 1 });
+    const empty = runVerifier({ route: 'microvm', paths: [] }, { preload: [expire] }).reply;
+    expect(empty).toMatchObject({ contentCheck: 'match', mismatched: [], unreadable: [] });
+    expect(empty.verificationCheckpoint).toBeUndefined();
   }, 60_000);
 
   it('microvm: a chain of more than 40 links gives unknown', async ctx => {

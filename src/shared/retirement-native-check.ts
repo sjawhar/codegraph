@@ -315,7 +315,7 @@ export interface NativeRetirementResult {
   unreadable: string[];
   sandboxOnly?: string[];
   records?: RetirementPassRecord[];
-  verificationCheckpoint?: { cursor: string; checkedFiles: number; reason: 'time-cap' };
+  verificationCheckpoint?: VerificationCheckpoint;
   verificationStats?: { finalPathStats: number };
 }
 
@@ -331,7 +331,33 @@ export interface RetirementCheckOptions {
   timeExpired?: () => boolean;
 }
 
-type FinalValidation = () => { unreadable: string[]; mismatched?: string[]; pathStats: number };
+type VerificationCheckpoint = { cursor: string; checkedFiles: number; reason: 'time-cap' };
+
+type FinalValidation = () => {
+  unreadable: string[];
+  mismatched?: string[];
+  pathStats: number;
+  verificationCheckpoint?: VerificationCheckpoint;
+};
+
+function timeCap(cursor: number, checkedFiles: number): NativeRetirementResult {
+  return { contentCheck: 'unknown', mismatched: [], unreadable: [],
+    verificationCheckpoint: { cursor: String(cursor), checkedFiles, reason: 'time-cap' } };
+}
+
+function scanScope(
+  view: NativeRetirementView, gitScope: NativeGitScope, overrides: Record<string, Language>,
+  scopeView: NativeScopeView, timeExpired?: () => boolean,
+): NativeRetirementScope | undefined {
+  let expired = false;
+  try {
+    return scanNativeRetirementScope(view, gitScope, overrides, scopeView,
+      timeExpired && (() => (expired = timeExpired())));
+  } catch (error) {
+    if (expired) return undefined;
+    throw error;
+  }
+}
 
 function verdict(mismatched: Set<string>, unreadable: Set<string>): NativeRetirementResult {
   return { contentCheck: mismatched.size ? 'mismatch' : 'unknown', mismatched: [...mismatched].sort(), unreadable: [...unreadable].sort() };
@@ -346,16 +372,21 @@ export function verifyNativeRetirementContent(
   const scopeView: NativeScopeView = options.route === 'native-runc'
     ? { kind: 'native', roleMounts: options.roleMounts } : { kind: 'walk' };
   const filter = options.paths && new Set(options.paths);
-  const scope = scanNativeRetirementScope(view, gitScope, overrides, scopeView, timeExpired);
+  const requested = Number(options.cursor);
+  const cursor = Number.isSafeInteger(requested) && requested >= 0 ? requested : 0;
+  const scope = scanScope(view, gitScope, overrides, scopeView, timeExpired);
+  if (!scope) return timeCap(cursor, 0);
   if (scope.unreadable.size) return verdict(new Set(), scope.unreadable);
   const baseline = { indexVersion: scope.indexVersion, walkedDirectories: scope.walkedDirectories, sandboxOnly: scope.sandboxOnly };
   const found = discover(expected, view, scope, scopeView, overrides, filter);
   const { groups: ordered, mismatched, unreadable } = found;
   if (mismatched.size || unreadable.size) return verdict(mismatched, unreadable);
-  const validation = () => finalValidation(view, gitScope, overrides, scopeView, filter !== undefined, expected, ordered, baseline,
-    timeExpired);
+  // The owner can resume a checkpoint only if this request checked at least one file.
+  const validation = (position: number, checkedFiles: number) =>
+    finalValidation(view, gitScope, overrides, scopeView, filter !== undefined, expected, ordered, baseline,
+      { cursor: String(position), checkedFiles, reason: 'time-cap' }, checkedFiles > 0 ? timeExpired : undefined);
   if (options.records) {
-    return nativeFinalPass(view, readMode, scope, overrides, found, options.records, validation, timeExpired);
+    return nativeFinalPass(view, readMode, scope, overrides, found, options.records, cursor, validation, timeExpired);
   }
 
   const sandboxRequired = found.sandboxOnly.size > 0 || found.forced.length > 0;
@@ -365,15 +396,13 @@ export function verifyNativeRetirementContent(
     try { census = forcedCensusDigest(view, found.forced); }
     catch { return verdict(new Set(), new Set(found.forced)); }
   }
-  const requested = Number(options.cursor);
-  const start = Number.isSafeInteger(requested) && requested > 0 && requested < ordered.length ? requested : 0;
+  const start = cursor < ordered.length ? cursor : 0;
   let checkedFiles = 0;
   for (let offset = 0; offset < ordered.length; offset++) {
     const position = (start + offset) % ordered.length;
     if (offset > 0 && timeExpired?.()) {
       if (mismatched.size || unreadable.size) break;
-      return { contentCheck: 'unknown', mismatched: [], unreadable: [],
-        verificationCheckpoint: { cursor: String(position), checkedFiles, reason: 'time-cap' } };
+      return timeCap(position, checkedFiles);
     }
     const group = ordered[position];
     if (!group) return { contentCheck: 'unknown', mismatched: [], unreadable: ['.'] };
@@ -401,7 +430,7 @@ export function verifyNativeRetirementContent(
   return {
     contentCheck: 'match', mismatched: [], unreadable: [],
     verificationStats: { finalPathStats: checkedFiles },
-    validate: validation(),
+    validate: validation(start, checkedFiles),
   };
 }
 
@@ -478,7 +507,8 @@ export function forcedCensusDigest(view: NativeRetirementView, names: readonly s
  */
 function nativeFinalPass(
   view: NativeRetirementView, readMode: RetirementReadMode, scope: NativeRetirementScope, overrides: Record<string, Language>,
-  found: Discovery, records: readonly RetirementPassRecord[], validation: () => FinalValidation, timeExpired?: () => boolean,
+  found: Discovery, records: readonly RetirementPassRecord[], cursor: number,
+  validation: (cursor: number, checkedFiles: number) => FinalValidation, timeExpired?: () => boolean,
 ): NativeRetirementResult & { validate?: FinalValidation } {
   const mismatched = new Set<string>();
   const unreadable = new Set<string>();
@@ -522,20 +552,32 @@ function nativeFinalPass(
     if (reread) racy.push(group);
   }
   if (mismatched.size || unreadable.size) return verdict(mismatched, unreadable);
-  for (const group of racy) {
-    if (timeExpired?.()) return { contentCheck: 'unknown', mismatched: [], unreadable: ['.'] };
+  // Discovery and the record comparisons above still check every path on a resume.
+  const start = cursor <= racy.length ? cursor : 0;
+  let next = start;
+  let checkedFiles = 0;
+  for (let index = start; index < racy.length; index++) {
+    const canCheckpoint = index > start;
+    if (canCheckpoint && timeExpired?.()) break;
+    const group = racy[index]!;
     try { waitPastTimestampTick(group.version); }
     catch {
       for (const { name } of group.sources) unreadable.add(name);
       continue;
     }
+    if (canCheckpoint && timeExpired?.()) break;
     checkGroup(group, view, readMode, overrides, scope.exists, true, mismatched, unreadable);
+    if (!mismatched.size && !unreadable.size) {
+      next = index + 1;
+      checkedFiles += group.sources.length;
+    }
   }
   if (mismatched.size || unreadable.size) return verdict(mismatched, unreadable);
+  if (next < racy.length) return timeCap(next, checkedFiles);
   return {
     contentCheck: 'match', mismatched: [], unreadable: [],
     verificationStats: { finalPathStats: proven.size },
-    validate: validation(),
+    validate: validation(next, checkedFiles),
   };
 }
 
@@ -543,13 +585,15 @@ function finalValidation(
   view: NativeRetirementView, gitScope: NativeGitScope, overrides: Record<string, Language>, scopeView: NativeScopeView,
   filtered: boolean, expected: RetirementSnapshot, ordered: readonly SourceGroup[],
   baseline: { indexVersion: string; walkedDirectories: ReadonlyMap<string, string>; sandboxOnly: ReadonlySet<string> },
+  checkpoint: VerificationCheckpoint,
   timeExpired?: () => boolean,
 ): FinalValidation {
   return () => {
     const changed = new Set<string>();
     const changedLanguages: string[] = [];
     let pathStats = 0;
-    if (timeExpired?.()) return { unreadable: ['.'], pathStats };
+    const capped = () => ({ unreadable: [], pathStats, verificationCheckpoint: checkpoint });
+    if (timeExpired?.()) return capped();
     // A path added since discovery has no recorded descriptor version to recheck.
     let current: NativeRetirementScope;
     try {
@@ -557,7 +601,9 @@ function finalValidation(
       if (currentGit.index !== gitScope.index || JSON.stringify(currentGit.receipt) !== JSON.stringify(gitScope.receipt)) {
         return { unreadable: ['.'], pathStats };
       }
-      current = scanNativeRetirementScope(view, currentGit, overrides, scopeView, timeExpired);
+      const scanned = scanScope(view, currentGit, overrides, scopeView, timeExpired);
+      if (!scanned) return capped();
+      current = scanned;
       if (current.indexVersion !== baseline.indexVersion) return { unreadable: ['.'], pathStats };
       for (const name of current.unreadable) changed.add(name);
       // A remount or retarget on the way to a walked directory changes its receipt (185b item 3).
@@ -572,7 +618,7 @@ function finalValidation(
     }
     for (const { sources, version } of ordered) {
       for (const { name, language, link, walk } of sources) {
-        if (timeExpired?.()) return { unreadable: [...changed.add('.')].sort(), pathStats };
+        if (timeExpired?.()) return capped();
         const currentLanguage = current.candidates.get(name);
         current.candidates.delete(name);
         pathStats++;
@@ -594,6 +640,7 @@ function finalValidation(
     const forced: string[] = [];
     recordUnindexedPaths(view, current, scopeView, filtered, changed, changed, forced);
     for (const name of forced) changed.add(name);
+    if (timeExpired?.()) return capped();
     return { unreadable: [...changed].sort(), mismatched: changedLanguages.sort(), pathStats };
   };
 }

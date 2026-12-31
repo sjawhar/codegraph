@@ -45,7 +45,12 @@ interface RetirementReplyBase {
 }
 
 export class RetirementSourcesChanged extends Error {
-  constructor(readonly unreadable: string[], readonly mismatched: string[], readonly pathStats: number) {
+  constructor(
+    readonly unreadable: string[],
+    readonly mismatched: string[],
+    readonly pathStats: number,
+    readonly verificationCheckpoint?: NativeRetirementResult['verificationCheckpoint'],
+  ) {
     super('A source changed during retirement verification');
   }
 }
@@ -327,7 +332,8 @@ export async function runNativeRetirementVerifier(
                 }));
               verified = checked;
               if (validate) finalValidation = () => {
-                const { unreadable, mismatched = [], pathStats } = withObservedProjectConfig(view.root, configText, validate);
+                const { unreadable, mismatched = [], pathStats, verificationCheckpoint } =
+                  withObservedProjectConfig(view.root, configText, validate);
                 try {
                   if (policyVersion(view)?.key !== config.version?.key) unreadable.push(PROJECT_CONFIG_FILENAME);
                 } catch {
@@ -336,6 +342,7 @@ export async function runNativeRetirementVerifier(
                 if (unreadable.length || mismatched.length) {
                   return new RetirementSourcesChanged(unreadable.sort(), mismatched, pathStats);
                 }
+                if (verificationCheckpoint) return new RetirementSourcesChanged([], [], pathStats, verificationCheckpoint);
                 return undefined;
               };
             }
