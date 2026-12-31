@@ -578,18 +578,31 @@ const cobolCopybookIndexes = new WeakMap<ResolutionContext, Map<string, string[]
  */
 const luaFileBasenameIndexes = new WeakMap<ResolutionContext, Map<string, string[]>>();
 
+/**
+ * Every reader of the index posts the file list it was built from: the fill
+ * captures its reads under the index itself and each later use replays them
+ * (ruling 190), so a file added under a basename reaches every require.
+ */
 function luaBasenameIndex(context: ResolutionContext): Map<string, string[]> {
-  let index = luaFileBasenameIndexes.get(context);
-  if (!index) {
-    index = new Map();
+  const key = 'basenames';
+  const cached = luaFileBasenameIndexes.get(context);
+  if (cached) {
+    context.replayDependencyMemo?.(cached, key);
+    return cached;
+  }
+  const index = new Map<string, string[]>();
+  const fill = (): Map<string, string[]> => {
     for (const f of context.getAllFiles()) {
       const base = f.split('/').pop() ?? '';
       const paths = index.get(base);
       if (paths) paths.push(f);
       else index.set(base, [f]);
     }
-    luaFileBasenameIndexes.set(context, index);
-  }
+    return index;
+  };
+  if (context.captureDependencyMemo) context.captureDependencyMemo(index, key, fill);
+  else fill();
+  luaFileBasenameIndexes.set(context, index);
   return index;
 }
 
@@ -598,19 +611,30 @@ function resolveCobolCopybook(
   fromFile: string,
   context: ResolutionContext
 ): string | null {
+  // Every reader posts the file nodes the index was built from: the fill
+  // captures its reads under the index and each later use replays them
+  // (ruling 190), so a copybook added under a stem reaches every COPY.
+  const key = 'stems';
   let index = cobolCopybookIndexes.get(context);
-  if (!index) {
-    index = new Map();
-    for (const fileNode of context.getNodesByKind('file')) {
-      const normalized = fileNode.filePath.replace(/\\/g, '/');
-      const base = normalized.split('/').pop() ?? '';
-      const dot = base.lastIndexOf('.');
-      const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
-      const paths = index.get(stem);
-      if (paths) paths.push(fileNode.filePath);
-      else index.set(stem, [fileNode.filePath]);
-    }
-    cobolCopybookIndexes.set(context, index);
+  if (index) {
+    context.replayDependencyMemo?.(index, key);
+  } else {
+    const stems = new Map<string, string[]>();
+    const fill = (): Map<string, string[]> => {
+      for (const fileNode of context.getNodesByKind('file')) {
+        const normalized = fileNode.filePath.replace(/\\/g, '/');
+        const base = normalized.split('/').pop() ?? '';
+        const dot = base.lastIndexOf('.');
+        const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
+        const paths = stems.get(stem);
+        if (paths) paths.push(fileNode.filePath);
+        else stems.set(stem, [fileNode.filePath]);
+      }
+      return stems;
+    };
+    if (context.captureDependencyMemo) context.captureDependencyMemo(stems, key, fill);
+    else fill();
+    cobolCopybookIndexes.set(context, (index = stems));
   }
 
   const candidates = index.get(member.toLowerCase());
