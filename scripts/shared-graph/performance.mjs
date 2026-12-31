@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { constants, cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { constants, cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,10 +10,14 @@ import { applyEdits, editableFiles, fileDifferences, freshFileDifferenceCensus }
 import { compareRows } from './rows.mjs';
 import { assertEffectiveStatusDifferences } from './status.mjs';
 import { runWithDelay } from './timed-control.mjs';
+import { syncRecordLedger } from './timed-run-gate.mjs';
 
 const init = ['init', '--yes', '--local-only'];
 const preload = fileURLToPath(new URL('./stock-profile.cjs', import.meta.url));
 const syncTiming = defineCheck('performance.sync-budget', 'SYNC_BUDGET');
+// Ruling 191a: a timed shared sync is judged by the record it wrote, not by its time alone.
+const syncRecords = defineCheck('performance.sync-record', 'SYNC_BUDGET');
+const withEnv = (target, env) => ({ ...target, env: { ...target.env, ...env } });
 
 function median(samples, count = trialsPerEdit) {
   assert(Number.isSafeInteger(count) && count > 0, 'UNKNOWN: c-r9 sync timing requires a positive sample count');
@@ -68,17 +72,34 @@ export function assertObservedReuse(phases, label) {
     reuseFraction: totalReuse / referenceBatchPopulation };
 }
 
-function collectProfile(run, scratch, label, cli, arm, shared, traceWitnesses = false) {
+/**
+ * Run one command under a shell that reads the process tree's I/O counters
+ * once the command exits. Linux folds waited children's I/O into the shell's
+ * counters; the shell reads them after the wait, while its PID still exists,
+ * and nothing else in it writes files. The shell does not exec the command,
+ * so it writes the command's own pid to `<io>.pid`, and the result's `pid`
+ * is that pid: a sync record binds to the command, not to the shell.
+ */
+export function measuredSync(run, io, program, args, options, flags) {
+  const pidFile = `${io}.pid`;
+  const result = run('sh', ['-c',
+    'output=$1; pids=$2; shift 2; "$@" & child=$!; echo "$child" > "$pids"; wait "$child"; rc=$?; cat /proc/$$/io > "$output"; exit "$rc"',
+    'measure-codegraph', io, pidFile, program, ...args], options, flags);
+  return { ...result, pid: Number(readFileSync(pidFile, 'utf8').trim()) };
+}
+
+// `records`: the run's ledger for a shared profile, whose sync is judged by
+// its own record like a timed sync (ruling 191a; plan 4.2, S4); false for stock.
+function collectProfile(run, scratch, label, cli, arm, records, traceWitnesses = false) {
+  const shared = Boolean(records);
   const trace = join(scratch, `${label}.phases.jsonl`);
   const io = join(scratch, `${label}.io`);
   writeFileSync(trace, '', { flag: 'wx' });
   const env = { ...arm.env, CODEGRAPH_TRACE_SHARED_PHASES: trace };
   if (traceWitnesses) env.CODEGRAPH_TRACE_REFERENCE_WITNESS = '1';
   if (!shared) Object.assign(env, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, CODEGRAPH_SYNTH_TIMINGS: 'all' });
-  // Linux folds waited children's I/O into the shell's counters. Read after the
-  // wait, while the PID still exists; nothing else in this shell writes files.
-  const result = run('sh', ['-c', 'output=$1; shift; "$@"; rc=$?; cat /proc/$$/io > "$output"; exit "$rc"',
-    'measure-codegraph', io, cli, 'sync'], { ...arm, env });
+  const measure = recordEnv => measuredSync(run, io, cli, ['sync'], { ...arm, env: { ...env, ...recordEnv } });
+  const result = shared ? records.sync(`${label} profile`, true, measure) : measure({});
   if (traceWitnesses) {
     for (const line of result.stderr.toString().split('\n')) {
       if (line.startsWith('[reference-witness] ')) console.log(`${label} ${line}`);
@@ -125,7 +146,7 @@ export function measureAgeWitness(ctx, oldBase, newestBase, freshDatabasePath, f
   return { old, newest, qualifies: newest.effective.size > old.effective.size };
 }
 
-function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record) {
+function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record, records) {
   const { checkout, scratch, run, cli, stockCli, arm, setRevision, compareSnapshot, compareCli, git } = ctx;
   const start = base.manifest.commit;
   const targets = { shared, stock };
@@ -169,9 +190,10 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
           assert.deepEqual(applyMergeEdit(ctx, edit, start), paths);
           const inputs = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
           for (const name of (index * trialsPerEdit + trial) % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
-            const program = name === 'shared' ? cli : stockCli;
-            const result = name === 'shared' && delaySeconds !== undefined
-              ? runWithDelay(run, program, ['sync'], targets[name], delaySeconds) : run(program, ['sync'], targets[name]);
+            const result = name === 'stock' ? run(stockCli, ['sync'], stock)
+              : records.sync(`${label} trial ${trial + 1}${delaySeconds === undefined ? '' : ' delayed'}`, true, env =>
+                delaySeconds === undefined ? run(cli, ['sync'], withEnv(shared, env))
+                  : runWithDelay(run, cli, ['sync'], withEnv(shared, env), delaySeconds));
             samples[name].push(result.seconds);
           }
           assert.equal(git('status', '--porcelain=v1', '-z', '--untracked-files=all'), inputs, `${label}: sync modified the input paths`);
@@ -259,6 +281,16 @@ function measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock
   return [`${kind} all edits`, { stock: combine(measured, 'stock'), shared: combine(measured, 'shared') }, count];
 }
 
+/**
+ * The run's verdict from its sync records (`timed-run-gate.mjs`): a FAIL is a
+ * check failure, an UNKNOWN fails the run as unknown.
+ */
+function assertSyncRecords({ state, failures, unknowns }) {
+  syncRecords.assert(!failures.length, { subject: failures.join('\n') },
+    `ruling 191a: timed shared syncs left the keyed route or did whole-population work\n${failures.join('\n')}`);
+  assert.equal(state, 'PASS', `UNKNOWN: ruling 191a: timed shared syncs without a bound, complete record\n${unknowns.join('\n')}`);
+}
+
 export function runPerformance(ctx) {
   const { run, cli, stockCli, checkout, scratch, scenario, from, setRevision, arm, buildBase, readShared,
     measureFirst, requireReuse, selectedEdits: editsByGeneration, syncGeneration } = ctx;
@@ -272,6 +304,8 @@ export function runPerformance(ctx) {
 
   const summaries = [];
   const thresholds = [];
+  // Every timed shared sync and every shared profile writes its own record here.
+  const records = syncRecordLedger(mkdtempSync(join(scratch, 'sync-records-')));
   for (const [kind, seed] of cases) {
     const base = typeof seed === 'function' ? seed() : seed;
     const start = base.manifest.commit;
@@ -384,7 +418,7 @@ export function runPerformance(ctx) {
     assert.equal(readMode().differences, 0, `${kind} sync did not start at the clean checkout`);
     if (kind === 'main-15m') {
       setRevision(from);
-      const overlay = collectProfile(run, scratch, `${kind}-shared`, cli, shared, true);
+      const overlay = collectProfile(run, scratch, `${kind}-shared`, cli, shared, records);
       const baseline = collectProfile(run, scratch, `${kind}-stock`, stockCli, stock, false);
       const changed = checkStock();
       const census = freshCensus();
@@ -397,7 +431,7 @@ export function runPerformance(ctx) {
       continue;
     }
     if (selectedEdits) {
-      thresholds.push(measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record));
+      thresholds.push(measureEditSample(ctx, selectedEdits, kind, base, latest, shared, stock, checkMode, record, records));
       if (kind === 'old-pinned') continue;
     }
     const paths = editableFiles(base.manifest, checkout, unchanged);
@@ -410,7 +444,7 @@ export function runPerformance(ctx) {
       const edited = paths.slice(priorCount, priorCount + n);
       if (measureFirst) {
         applyEdits(checkout, edited, 'profile');
-        const overlay = collectProfile(run, scratch, `${kind}-${n}-shared`, cli, shared, true, requireReuse && n === 1);
+        const overlay = collectProfile(run, scratch, `${kind}-${n}-shared`, cli, shared, records, requireReuse && n === 1);
         const referenceReuse = requireReuse && n === 1
           ? assertObservedReuse(overlay.phases, `${kind}-${n}-shared`) : undefined;
         if (referenceReuse) console.log(`reference reuse ${JSON.stringify(referenceReuse)}`);
@@ -445,9 +479,9 @@ export function runPerformance(ctx) {
       }
       const timeTrials = (delaySeconds) => {
         const samples = { stock: [], shared: [] };
-        const syncShared = delaySeconds === undefined
-          ? () => run(cli, ['sync'], shared)
-          : () => runWithDelay(run, cli, ['sync'], shared, delaySeconds);
+        const syncShared = trial => records.sync(`${label} trial ${trial + 1}${delaySeconds === undefined ? '' : ' delayed'}`, true,
+          env => delaySeconds === undefined ? run(cli, ['sync'], withEnv(shared, env))
+            : runWithDelay(run, cli, ['sync'], withEnv(shared, env), delaySeconds));
         for (let trial = 0; trial < 5; trial++) {
           if (restoreEstablished) {
             writeFileSync(trialFile, originalBytes);
@@ -458,7 +492,7 @@ export function runPerformance(ctx) {
           const sourceHashes = new Map(priorHashes);
           for (const path of edited) sourceHashes.set(path, hashSource(path));
           for (const name of trial % 2 ? ['stock', 'shared'] : ['shared', 'stock']) {
-            const result = name === 'shared' ? syncShared() : run(stockCli, ['sync'], stock);
+            const result = name === 'shared' ? syncShared(trial) : run(stockCli, ['sync'], stock);
             samples[name].push(result.seconds);
           }
           // Established trials repeat the same bytes. Other trials repeat
@@ -500,7 +534,14 @@ export function runPerformance(ctx) {
     }
   }
   console.log(`performance summary ${JSON.stringify(summaries)}`);
-  if (measureFirst) return;
+  const recorded = records.verdict();
+  for (const { label, state, route, reason, visited, population, ratio, failures, unknowns } of recorded.syncs) {
+    console.log(`sync record ${JSON.stringify({ label, state, route, reason, visited, population, ratio, failures, unknowns })}`);
+  }
+  if (measureFirst) {
+    assertSyncRecords(recorded);
+    return;
+  }
   const failures = [];
   for (const [label, times, count] of thresholds) {
     try {
@@ -510,6 +551,8 @@ export function runPerformance(ctx) {
       failures.push({ label, message: error.message });
     }
   }
+  // A timed sample off the keyed route, or doing whole-population work, is not a sample of R9's sync.
+  assertSyncRecords(recorded);
   syncTiming.assert(failures.length === 0, { subject: failures.map(({ label }) => label).join('\n') },
     failures.map(({ label, message }) => `${label}: ${message}`).join('\n'));
 }
