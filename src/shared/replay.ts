@@ -35,6 +35,7 @@ import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVE
   readBaseDependencySchedule, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 import { prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
+import { countSyncWork } from './sync-record';
 
 class UnprovedDependencyReplay extends Error {}
 
@@ -84,6 +85,7 @@ export function verifyReplayWitnesses(checkoutRoot: string, witnesses: readonly 
 }
 
 export async function replayOverlay(options: ReplayOverlayOptions): Promise<OverlayReplay> {
+  countSyncWork('replayRuns');
   const patch = await tryPatchOverlay(options);
   if (patch && 'replay' in patch) return patch.replay;
   const sparsePublicationFallback = patch?.fallback ?? options.sparsePublicationFallback;
@@ -125,6 +127,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
   verifiedExtractionPath?: string;
   verifiedPriorExtractionPath?: string;
 }): Promise<OverlayReplay> {
+  // Every exact replay counts, whatever route label the sync ends with (ruling 191a).
+  countSyncWork('exactReplays');
   const { checkoutRoot, baseDbPath, workArea } = options;
   const directory = fs.mkdtempSync(path.join(workArea, '.replay-'));
   const stageDbPath = path.join(directory, 'stage.db');
