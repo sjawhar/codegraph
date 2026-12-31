@@ -37,7 +37,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { readRegularFileSync } from '../file-limits';
 import type { Node } from '../types';
-import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
+import type { ResolutionContext, ResolvedRef, UnresolvedRef, VbProjectInfo } from './types';
 
 /** A VB.NET declared type: its simple name (no namespace, no type arguments) and whether it is an array. */
 interface VbType {
@@ -608,17 +608,62 @@ function hierarchy(type: Node, context: ResolutionContext): Node[] {
 }
 
 const VB_PROJECTS = new WeakMap<ResolutionContext, Map<string, string | null>>();
+const VB_PROJECT_INFO = new WeakMap<ResolutionContext, Map<string, VbProjectInfo | null>>();
+
+/** The first `.vbproj` in `directory` (absolute), in directory order, or null when it has none or can't be listed. */
+export function firstVbProjectFile(directory: string): string | null {
+  try {
+    return fs.readdirSync(directory).find((e) => /\.vbproj$/i.test(e)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** What VB.NET resolution reads from a project file named `name`: its `<RootNamespace>`, else the project's name, and its `<Import Include>`s, lowercased. */
+export function vbProjectSettings(text: string, name: string): VbProjectInfo {
+  const root = /<RootNamespace>\s*([\w.]*)\s*<\/RootNamespace>/i.exec(text)?.[1] ?? name.replace(/\.vbproj$/i, '');
+  return {
+    root: root.toLowerCase().split('.').filter((s) => s !== ''),
+    imports: Array.from(text.matchAll(/<Import\s+Include\s*=\s*"([\w.]+)"/gi), (m) => m[1]!.toLowerCase()),
+  };
+}
+
+/**
+ * The project project-relative `directory` holds: the settings of its first
+ * `.vbproj` (see firstVbProjectFile), or null when it has none. A project
+ * file that can't be read as text is still the directory's project, with no
+ * root namespace and no imports.
+ */
+export function readVbProjectInfo(root: string, directory: string): VbProjectInfo | null {
+  const abs = path.join(root, directory);
+  const project = firstVbProjectFile(abs);
+  if (project === null) return null;
+  let text: string;
+  try {
+    text = readRegularFileSync(path.join(abs, project), 'utf8');
+  } catch {
+    return { root: [], imports: [] };
+  }
+  return vbProjectSettings(text, project);
+}
+
+/** The project `dir` holds (see readVbProjectInfo), read once a resolution pass. */
+function projectAt(dir: string, context: ResolutionContext): VbProjectInfo | null {
+  let memo = VB_PROJECT_INFO.get(context);
+  if (!memo) VB_PROJECT_INFO.set(context, (memo = new Map()));
+  let info = memo.get(dir);
+  if (info === undefined) {
+    info = context.readVbProjectInfo ? context.readVbProjectInfo(dir) : readVbProjectInfo(context.getProjectRoot(), dir);
+    memo.set(dir, info);
+  }
+  return info;
+}
 
 /** The directory of the nearest `.vbproj` at or above `dir` (`''` for the root), or null outside any project. */
 function projectOfDir(dir: string, context: ResolutionContext, memo: Map<string, string | null>): string | null {
   const hit = memo.get(dir);
   if (hit !== undefined) return hit;
-  let found: string | null = null;
-  try {
-    if (fs.readdirSync(path.join(context.getProjectRoot(), dir)).some((e) => /\.vbproj$/i.test(e))) found = dir;
-  } catch {
-    // Unreadable: no project file here.
-  }
+  let found: string | null = projectAt(dir, context) === null ? null : dir;
   if (found === null && dir !== '') {
     const cut = dir.lastIndexOf('/');
     found = projectOfDir(cut < 0 ? '' : dir.slice(0, cut), context, memo);
@@ -641,38 +686,10 @@ export function sameVbProject(a: string, b: string, context: ResolutionContext):
   return project !== null && project === projectOf(b, context);
 }
 
-interface VbProjectInfo {
-  /** The root namespace every file of the project declares its namespaces inside, as segments. */
-  root: string[];
-  /** The namespaces the project imports into every file (`<Import Include="…" />`). */
-  imports: string[];
-}
-
-const VB_PROJECT_INFO = new WeakMap<ResolutionContext, Map<string, VbProjectInfo>>();
-
 /** A file's project's root namespace (`<RootNamespace>`, else the project's name) and project-wide imports, lowercased. */
 function projectInfo(file: string, context: ResolutionContext): VbProjectInfo {
   const dir = projectOf(file, context);
-  if (dir === null) return { root: [], imports: [] };
-  let memo = VB_PROJECT_INFO.get(context);
-  if (!memo) VB_PROJECT_INFO.set(context, (memo = new Map()));
-  const hit = memo.get(dir);
-  if (hit) return hit;
-  const info: VbProjectInfo = { root: [], imports: [] };
-  try {
-    const abs = path.join(context.getProjectRoot(), dir);
-    const project = fs.readdirSync(abs).find((e) => /\.vbproj$/i.test(e));
-    if (project) {
-      const text = readRegularFileSync(path.join(abs, project), 'utf8');
-      const root = /<RootNamespace>\s*([\w.]*)\s*<\/RootNamespace>/i.exec(text)?.[1] ?? project.replace(/\.vbproj$/i, '');
-      info.root = root.toLowerCase().split('.').filter((s) => s !== '');
-      for (const m of text.matchAll(/<Import\s+Include\s*=\s*"([\w.]+)"/gi)) info.imports.push(m[1]!.toLowerCase());
-    }
-  } catch {
-    // Unreadable project file: no root namespace, no project imports.
-  }
-  memo.set(dir, info);
-  return info;
+  return (dir === null ? null : projectAt(dir, context)) ?? { root: [], imports: [] };
 }
 
 /** A node's full qualified name as segments: its project's root namespace, then its namespaces and types. */

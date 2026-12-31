@@ -9801,6 +9801,44 @@ function csharpStaticUsings(file: string, context: ResolutionContext): Set<strin
   return owners;
 }
 
+/** The `.csproj` and `.props` files directly in `directory` (absolute), in directory order. */
+export function csharpProjectFileNames(directory: string): string[] {
+  try { return fs.readdirSync(directory).filter(entry => /\.(?:csproj|props)$/i.test(entry)); }
+  catch { return []; }
+}
+
+/**
+ * The `.csproj` and `.props` files directly in project-relative `directory`
+ * that read as text, as `[name, text]` in directory order.
+ */
+export function readCSharpProjectFiles(root: string, directory: string): Array<[name: string, text: string]> {
+  const files: Array<[name: string, text: string]> = [];
+  for (const entry of csharpProjectFileNames(path.join(root, directory))) {
+    try {
+      files.push([entry, readRegularFileSync(path.join(root, directory, entry), 'utf8')]);
+    } catch { /* one that can't be read as text says nothing */ }
+  }
+  return files;
+}
+
+/**
+ * What C# resolution reads from one project or props file: the types of its
+ * `<Using Include="A.B.Type" Static="true"/>` (by their last segment), the
+ * namespaces of its other `<Using Include>`, and whether it turns on the SDK's
+ * implicit usings. Each is used as a set.
+ */
+export function csharpProjectSettings(text: string): { staticUsings: string[]; usings: string[]; implicitUsings: boolean } {
+  return {
+    staticUsings: Array.from(text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi), (m) => m[1]!.split('.').pop()!),
+    usings: Array.from(text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"(?![^>]*\bStatic\s*=\s*"true")[^>]*>/gi), (m) => m[1]!),
+    implicitUsings: /<ImplicitUsings>\s*(?:enable|true)\s*<\/ImplicitUsings>/i.test(text),
+  };
+}
+
+function csharpProjectFiles(directory: string, context: ResolutionContext): Array<[name: string, text: string]> {
+  return context.readCSharpProjectFiles?.(directory) ?? readCSharpProjectFiles(context.getProjectRoot(), directory);
+}
+
 /** Static usings that apply to every file under `dir`: project files on the way up, and every `global using static`. */
 function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo: Map<string, Set<string>>): Set<string> {
   const key = `dir:${dir}`;
@@ -9818,21 +9856,8 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
   } else {
     owners = new Set(csharpProjectStaticUsings(path.posix.dirname(dir), context, memo));
   }
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir));
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
-    for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"[^>]*\bStatic\s*=\s*"true"/gi)) owners.add(m[1]!.split('.').pop()!);
+  for (const [, text] of csharpProjectFiles(dir, context)) {
+    for (const owner of csharpProjectSettings(text).staticUsings) owners.add(owner);
   }
   memo.set(key, owners);
   return owners;
@@ -9884,27 +9909,15 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
   const parent = root ? null : csharpProjectUsings(path.posix.dirname(dir), context, memo);
   const usings = new Set<string>(parent?.usings ?? []);
   let project = parent?.project ?? false;
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync(path.join(context.getProjectRoot(), root ? '' : dir));
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!/\.(?:csproj|props)$/i.test(entry)) continue;
-    let text = '';
-    try {
-      text = readRegularFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
-    } catch {
-      continue;
-    }
+  for (const [entry, text] of csharpProjectFiles(dir, context)) {
     if (/\.csproj$/i.test(entry) && !project) {
       project = true;
       for (const u of csharpGlobalUsings(root ? '.' : dir, context)) usings.add(u);
     }
-    for (const m of text.matchAll(/<Using\s+Include\s*=\s*"([\w.]+)"(?![^>]*\bStatic\s*=\s*"true")[^>]*>/gi)) usings.add(m[1]!);
+    const settings = csharpProjectSettings(text);
+    for (const u of settings.usings) usings.add(u);
     // The SDK's implicit usings (serilog's own `System.TimeProvider` polyfill is seen through them).
-    if (/<ImplicitUsings>\s*(?:enable|true)\s*<\/ImplicitUsings>/i.test(text)) {
+    if (settings.implicitUsings) {
       for (const ns of CSHARP_IMPLICIT_USINGS) usings.add(ns);
     }
   }

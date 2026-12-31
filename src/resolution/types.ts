@@ -6,6 +6,14 @@
 
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
 
+/** A VB.NET project's settings as resolution reads them, lowercased. */
+export interface VbProjectInfo {
+  /** The root namespace every file of the project declares its namespaces inside, as segments. */
+  root: string[];
+  /** The namespaces the project imports into every file (`<Import Include="…" />`). */
+  imports: string[];
+}
+
 /**
  * An unresolved reference from extraction
  */
@@ -303,6 +311,10 @@ export interface ResolutionContext {
    * without modification.
    */
   listDirectories?(relativePath: string): string[];
+  /** The `.csproj` and `.props` files directly in `directory` that read as text, as `[name, text]` in directory order. */
+  readCSharpProjectFiles?(directory: string): Array<[name: string, text: string]>;
+  /** The settings of the first `.vbproj` directly in `directory`, in directory order, or null when it has none. */
+  readVbProjectInfo?(directory: string): VbProjectInfo | null;
   /**
    * C/C++ include search directories (relative to project root),
    * extracted from compile_commands.json or discovered by heuristic.
