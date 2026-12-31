@@ -13,6 +13,13 @@ const dartPasses = { disabledPasses: ['flutterEdges'] };
 
 const bar = 'class Bar {\n  void run() {}\n}\n';
 const baz = 'class Baz {\n  void run() {}\n}\n';
+// The retype keeps every line of foo.dart in place and appends one: the file
+// node's end line changes, so the producers of the imports of foo.dart are
+// selected through graph-file|lib/foo.dart and no edge into foo.dart is left
+// unselected (no `unselected-incident-edge` refusal: the keyed route runs and
+// the later reader is selected only through the memo's postings). Without the
+// line, the route refuses at the base and at the fix alike (Job 13747ee6).
+const RETYPED = '// retyped\n';
 
 // MEMBER_TYPE_MEMO: both readers ask for the type of the same field, so the
 // later one hits the memo entry `${Foo.id}|field`.
@@ -26,7 +33,7 @@ const sameField: MemoCase = {
     'lib/c_second.dart': "import 'foo.dart';\n\nvoid second(Foo x) {\n  x.field.run();\n}\n",
   },
   change: {
-    'lib/foo.dart': "import 'bar.dart';\nimport 'baz.dart';\n\nclass Foo {\n  final Baz field;\n  Foo(this.field);\n}\n",
+    'lib/foo.dart': `import 'bar.dart';\nimport 'baz.dart';\n\nclass Foo {\n  final Baz field;\n  Foo(this.field);\n}\n${RETYPED}`,
   },
 };
 
@@ -43,7 +50,7 @@ const otherField: MemoCase = {
     'lib/c_second.dart': "import 'foo.dart';\n\nvoid second(Foo x) {\n  x.beta.run();\n}\n",
   },
   change: {
-    'lib/foo.dart': "import 'bar.dart';\nimport 'baz.dart';\n\nclass Foo {\n  final Bar alpha;\n  final Baz beta;\n  Foo(this.alpha, this.beta);\n}\n",
+    'lib/foo.dart': `import 'bar.dart';\nimport 'baz.dart';\n\nclass Foo {\n  final Bar alpha;\n  final Baz beta;\n  Foo(this.alpha, this.beta);\n}\n${RETYPED}`,
   },
 };
 
