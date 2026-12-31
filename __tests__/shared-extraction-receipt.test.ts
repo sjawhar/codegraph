@@ -220,9 +220,12 @@ describe.runIf(process.platform === 'linux')('extraction receipts on the keyed r
   }, 180_000);
 
   // The second step's predecessor is the overlay the first published, so its
-  // old bundle for deps.inc is read from that overlay's extraction.
+  // old bundle for deps.inc is read from that overlay's extraction. The second
+  // text names v1 again but is not the parent's bytes (a blank line), so the
+  // checkout still differs from the base and the step replays.
   test('receipt: a Pascal include edited twice is keyed', async () => {
-    expectKeyedParity(await runSteps(pascalInclude, [includeNames('v2'), includeNames('v1')]));
+    expectKeyedParity(await runSteps(pascalInclude,
+      [includeNames('v2'), { 'deps.inc': '{$IFDEF FPC}{$ENDIF}\n\nv1,\n' }]));
   }, 240_000);
 
   test('receipt: an edited Pascal include then deleted is keyed', async () => {
