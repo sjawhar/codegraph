@@ -436,6 +436,50 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
     }
   }, 180_000);
 
+  test('records an owned directory listing a new file changes as its own resolution input (round 2 Medium)', async () => {
+    // A registered framework lists routes/ while it resolves caller.ts's `route`, an operation that
+    // caller.ts's reference owns. A new routes/enabled/settings.rule changes that listing.
+    const framework: FrameworkResolver = {
+      name: 'routes-listing-fixture',
+      languages: ['typescript'],
+      detect: () => true,
+      claimsReference: name => name === 'route',
+      resolve(ref, context) {
+        if (ref.referenceName !== 'route') return null;
+        const enabled = context.input.list('routes', { entries: 'directory' }).includes('enabled');
+        const target = context.getNodesByName(enabled ? 'enabled' : 'chosen')[0];
+        return target ? { original: ref, targetNodeId: target.id, confidence: 1, resolvedBy: 'framework' } : null;
+      },
+    };
+    registerFrameworkResolver(framework);
+    try {
+      const repository = scopedRepository({
+        ...unrelatedFiles(),
+        'chosen.ts': 'export function chosen() { return 1; }\n',
+        'enabled.ts': 'export function enabled() { return 2; }\n',
+        'caller.ts': 'export function caller() { return route(); }\n',
+      });
+      const parent = await repository.build();
+      const callee = (database: string) => readValue(database, db => db.prepare(`SELECT t.name FROM edges e
+        JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target WHERE s.name = 'caller' AND e.kind = 'calls'`).all());
+      expect(callee(parent.database)).toEqual([{ name: 'chosen' }]);
+      expect(inputReaders(parent.database, 'routes')).toEqual([expect.objectContaining({ readers: 'caller.ts' })]);
+      repository.change({ 'routes/enabled/settings.rule': 'on\n' });
+      const updated = await repository.update(parent);
+      await expectFreshGraph(repository, updated);
+      expect(callee(updated.database)).toEqual([{ name: 'enabled' }]);
+      // The changed path also touches R9's catch-all `scope|project`, which selects unrelated.ts too (until
+      // ruling 191's D4); the listing's own row holds only the reader that owns the operation.
+      expect(updated.resolved).toContain('caller.ts');
+      expect(updated.manifest.resolutionScope).toMatchObject({
+        filesChanged: ['routes/enabled/settings.rule'], resolutionInputs: [{ path: 'routes', files: ['caller.ts'] }],
+      });
+    } finally {
+      const resolvers = getAllFrameworkResolvers();
+      resolvers.splice(resolvers.indexOf(framework), 1);
+    }
+  }, 180_000);
+
   // Precision request to R9 (review of 35023b9a): src/shared/dependency-selection.ts:217 touches
   // `alias-config` for every changed `.json` path, and c.ts posts that key for its alias import, so an edit to
   // data.json that no resolver reads re-resolves c.ts. The update gives the selector every changed path (round 2

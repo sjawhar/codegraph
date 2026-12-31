@@ -172,9 +172,11 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   // The changed resolution inputs (review of 9a6282cd, Medium 7): a changed
   // path the parent resolution read (a witnessed operation names it, as the
   // `kind` read of a TypeScript `extends` target does, or a `source` or
-  // `path-exists` posting probes it), a path the inventory names, and each
-  // forcing input. A changed source is a changed bundle, not an input, unless
-  // the inventory names it.
+  // `path-exists` posting probes it), a path the inventory names, the path of
+  // each changed operation a reader owns (a source or a directory listing
+  // too: review of 35023b9a, Medium), and each forcing input. A changed
+  // source no operation reads is a changed bundle, not an input, unless the
+  // inventory names it.
   const sources = new Set(change.changedPaths);
   const witnessed = new Set(operationPath.values());
   const probed = db.prepare(`SELECT 1 FROM base.${DEPENDENCY_POSTINGS} WHERE kind IN ('source', 'path-exists') AND key = ? LIMIT 1`);
@@ -185,7 +187,7 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   // a path no witness or posting names can still be one a resolver read, and
   // only the selector's path keys reach its readers (review of 35023b9a).
   const tracked = new Set(change.inputPaths);
-  for (const file of forcing) inputs.add(file);
+  for (const file of [...ownedByPath.keys(), ...forcing]) inputs.add(file);
 
   // One selection source for the union and every per-input row (review of
   // 9a6282cd, Medium 5): its views, postings and node delta are built once.
