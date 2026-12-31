@@ -100,6 +100,8 @@ export interface ExtractionSelection {
   // Reuse only after the same bounded source read and verification as parsing.
   reuseFile?: (filePath: string, language: Language, stats: fs.Stats) => (() => { nodes: number; edges: number }) | undefined;
   onFileStored?: (filePath: string, language: Language, clean: boolean) => void;
+  /** A file over MAX_SOURCE_FILE_SIZE_BYTES was stored as its size marker: no graph rows, possibly inside another file's run. */
+  onOversizeStored?: (filePath: string, language: Language) => void;
   onParse?: (filePath: string) => void;
 }
 
@@ -3034,6 +3036,8 @@ export class ExtractionOrchestrator {
         // yielding. They have no graph rows and do not end a file's run.
         if (stats.size <= MAX_SOURCE_FILE_SIZE_BYTES) {
           selection?.onFileStored?.(filePath, language, result.errors.length === 0);
+        } else {
+          selection?.onOversizeStored?.(filePath, language);
         }
       }
 

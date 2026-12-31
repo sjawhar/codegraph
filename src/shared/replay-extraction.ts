@@ -31,7 +31,7 @@ export function attachPriorOverlay(db: SqliteDatabase, overlayPath: string): voi
 export function replayExtractionSelection(
   db: SqliteDatabase, differing: ReadonlySet<string>, digests: ReadonlyMap<string, string>,
   signature: (file: string, language: Language) => string, previousOverlayPath?: string, verifiedExtractionPath?: string,
-): Pick<ExtractionSelection, 'onFileStored' | 'reuseFile'> {
+): Pick<ExtractionSelection, 'onFileStored' | 'onOversizeStored' | 'reuseFile'> {
   db.exec(createProof);
   if (differing.size === 0) return {};
 
@@ -48,6 +48,13 @@ export function replayExtractionSelection(
       put.run(file, digest, signature(file, language), ...FACTS.flatMap(table => [before[table], after[table]]));
     }
     before = after;
+  };
+  // A file over the source limit is stored as a row with no facts, and can be
+  // stored while another file's facts are half written. Its receipt is an empty
+  // range at the last boundary, which leaves that file's run untouched.
+  const onOversizeStored = (file: string, language: Language) => {
+    const digest = differing.has(file) ? digests.get(file) : undefined;
+    if (digest !== undefined) put.run(file, digest, signature(file, language), ...FACTS.flatMap(table => [before[table], before[table]]));
   };
   // A rejected sparse stage may have already extracted these bytes. Reuse
   // its sealed extraction database, separate from any provisional graph work.
@@ -77,7 +84,7 @@ export function replayExtractionSelection(
       // An incompatible optional receipt leaves every file eligible for parsing.
     }
   }
-  if (!proofs.length) return { onFileStored };
+  if (!proofs.length) return { onFileStored, onOversizeStored };
   const reuseFile: ExtractionSelection['reuseFile'] = (file, language, stats) => {
     const digest = differing.has(file) ? digests.get(file) : undefined;
     if (digest === undefined) return undefined;
@@ -100,7 +107,7 @@ export function replayExtractionSelection(
     }
     return undefined;
   };
-  return { onFileStored, reuseFile };
+  return { onFileStored, onOversizeStored, reuseFile };
 }
 
 export function seedReplayExtraction(db: SqliteDatabase, source: 'extracted' | 'main' = 'extracted'): void {
