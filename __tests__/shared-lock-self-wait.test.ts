@@ -3,11 +3,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import CodeGraph from '../src';
+import * as ftsScorer from '../src/db/fts-scorer';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout } from '../src/shared/config';
 import { holdLock } from '../src/shared/files';
-import { initShared, syncShared } from '../src/shared/init';
+import { initShared } from '../src/shared/init';
 import { overlayPath } from '../src/shared/store';
 
 // A flock lock belongs to one open file description. Two descriptions that one
@@ -23,6 +25,9 @@ const PROMPT_MS = 5_000;
 // needs for that work; the test itself outlasts the probe's deadline.
 const SYNC_PROBE_LIMIT_MS = 150_000;
 const SYNC_TEST_MS = 300_000;
+// How long a read in this process stays open while a sync in another process
+// waits for it, after the sync's request is seen in the lock's queue.
+const HOLD_MS = 2_000;
 const directories: string[] = [];
 
 afterEach(() => {
@@ -36,7 +41,23 @@ function temporaryDirectory(prefix: string): string {
   return directory;
 }
 
-interface Probe { timedOut: boolean; code: number | null; stdout: string; stderr: string }
+interface Probe {
+  timedOut: boolean;
+  /** The step whose deadline killed the probe, and how long that step had run. */
+  waitingFor?: string;
+  waitedMs?: number;
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/** A line `{"step": name, "bound": ms}` from a probe gives that step its own deadline. */
+function stepDeadline(line: string): { step: string; bound: number } | undefined {
+  try {
+    const value = JSON.parse(line) as Record<string, unknown>;
+    return typeof value.step === 'string' && typeof value.bound === 'number' ? { step: value.step, bound: value.bound } : undefined;
+  } catch { return undefined; }
+}
 
 function probe(
   script: string, args: string[], onLine?: (line: string) => void, limitMs = PROBE_LIMIT_MS,
@@ -49,29 +70,79 @@ function probe(
   let pending = '';
   let stderr = '';
   let timedOut = false;
+  let step = { name: 'start', started: Date.now() };
+  let waitingFor: string | undefined;
+  let waitedMs: number | undefined;
   // A deadline, not a wait: it kills a probe whose lock request never returns.
-  const timer = setTimeout(() => {
+  // A synchronous flock blocks the probe's only thread, so only a kill from
+  // outside can end it.
+  const expire = () => {
     timedOut = true;
+    waitingFor = step.name;
+    waitedMs = Date.now() - step.started;
     try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* already gone */ }
-  }, limitMs);
+  };
+  let timer = setTimeout(expire, limitMs);
   child.stdout.on('data', (chunk: Buffer) => {
     stdout += chunk.toString();
     pending += chunk.toString();
     const complete = pending.split('\n');
     pending = complete.pop()!;
-    if (onLine) for (const line of complete) onLine(line);
+    for (const line of complete) {
+      const deadline = stepDeadline(line);
+      if (deadline && !timedOut) {
+        clearTimeout(timer);
+        step = { name: deadline.step, started: Date.now() };
+        timer = setTimeout(expire, deadline.bound);
+      }
+      onLine?.(line);
+    }
   });
   child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
   child.on('error', reject);
   child.on('close', (code) => {
     clearTimeout(timer);
-    resolve({ timedOut, code, stdout, stderr });
+    resolve({ timedOut, waitingFor, waitedMs, code, stdout, stderr });
   });
   return promise;
 }
 
 function lines(output: string): Array<Record<string, unknown>> {
-  return output.split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
+  return output.split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(line => line.step === undefined);
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function readLink(link: string): string | undefined {
+  try { return fs.readlinkSync(link); } catch { return undefined; }
+}
+
+/**
+ * The process that waits now for an exclusive flock lock on this file on behalf
+ * of a process whose arguments name `owner`. holdLock runs flock(1) on a
+ * descriptor it passes in, so the waiter is that flock process, asleep with the
+ * lock file open. /proc/locks cannot show it here: a flock lock records the
+ * process that took it, which for holdLock is a flock process that has ended,
+ * and outside the first PID namespace /proc/locks leaves out such a lock
+ * together with every request that waits for it.
+ */
+function exclusiveLockWaiter(file: string, owner: string): number | undefined {
+  const lock = fs.realpathSync(file);
+  for (const pid of fs.readdirSync('/proc').filter(entry => /^\d+$/.test(entry))) {
+    try {
+      const [command, ...flags] = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+      if (path.basename(command ?? '') !== 'flock' || !flags.includes('-x')) continue;
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const [state, parent] = stat.slice(stat.lastIndexOf(') ') + 2).split(' ');
+      if (state !== 'S') continue;
+      if (!fs.readdirSync(`/proc/${pid}/fd`).some(fd => readLink(`/proc/${pid}/fd/${fd}`) === lock)) continue;
+      if (fs.readFileSync(`/proc/${parent}/cmdline`, 'utf8').split('\0').includes(owner)) return Number(pid);
+    } catch { /* the process ended while it was read */ }
+  }
+  return undefined;
 }
 
 const lockProbe = `
@@ -173,9 +244,13 @@ async function sharedFixture() {
   return { checkout, generation, root, lock };
 }
 
+// Before each step the probe names the step and its bound, and the test kills
+// the probe at that bound: a writer that waits for this process's own read
+// blocks the probe's only thread in a synchronous flock.
 const readerThenWriters = `
 const dist = process.argv[1];
 const root = process.argv[2];
+const [promptMs, syncMs] = process.argv.slice(3).map(Number);
 const CodeGraph = require(dist + '/index.js').default;
 const { sharedCheckout } = require(dist + '/shared/config.js');
 const { initShared, syncShared, uninitShared } = require(dist + '/shared/init.js');
@@ -190,36 +265,44 @@ const out = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
     ['init', () => initShared(checkout)],
     ['uninit', async () => uninitShared(checkout)],
   ]) {
+    out({ step: name, bound: promptMs });
     const started = Date.now();
     try { await run(); out({ name, outcome: 'completed', ms: Date.now() - started }); }
     catch (error) { out({ name, outcome: 'refused', message: String(error && error.message), ms: Date.now() - started }); }
   }
   graph.close();
+  out({ step: 'sync after close', bound: syncMs });
   out({ name: 'sync after close', outcome: 'completed', generation: await syncShared(checkout) });
 })().catch((error) => { process.stderr.write(String(error && error.stack)); process.exit(2); });
 `;
 
-const readerForAWhile = `
+const syncInAnotherProcess = `
 const dist = process.argv[1];
 const root = process.argv[2];
-const CodeGraph = require(dist + '/index.js').default;
 const { sharedCheckout } = require(dist + '/shared/config.js');
-const { graph, status } = CodeGraph.openShared(sharedCheckout(root));
-if (!graph) throw new Error('The reader did not open: ' + status.state);
-process.stdout.write(JSON.stringify({ name: 'holding' }) + '\\n');
-// The test's own sync blocks its thread while this read is held, so only a
-// clock can end the read; the test checks the order of events, not the delay.
-setTimeout(() => {
-  graph.close();
-  process.stdout.write(JSON.stringify({ name: 'released', at: Date.now() }) + '\\n');
-}, 2_000);
+const { syncShared } = require(dist + '/shared/init.js');
+const out = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+(async () => {
+  const checkout = sharedCheckout(root);
+  out({ name: 'syncing', at: Date.now() });
+  try { out({ name: 'sync', outcome: 'completed', generation: await syncShared(checkout), at: Date.now() }); }
+  catch (error) { out({ name: 'sync', outcome: 'refused', message: String(error && error.message), at: Date.now() }); }
+})().catch((error) => { process.stderr.write(String(error && error.stack)); process.exit(2); });
 `;
 
+function mainNames(graph: CodeGraph): string[] {
+  return graph.getNodesInFile('main.ts').filter(node => node.kind === 'function').map(node => node.name).sort();
+}
+
 describe.runIf(process.platform === 'linux')('a shared index read open in the same process', () => {
-  test('makes sync, init and uninit refuse at once, and sync completes once the read closes', async () => {
+  // Ruling 120 in one process: sync, init and uninit take shared-init.lock
+  // exclusively, so each would wait for this process's own read forever. Each
+  // refuses at once instead, and the probe is killed at PROMPT_MS if it waits.
+  test(`makes sync, init and uninit refuse within ${PROMPT_MS} ms, and sync completes once the read closes`, async () => {
     const { generation, root, lock, checkout } = await sharedFixture();
-    const result = await probe(readerThenWriters, [DIST, root], undefined, SYNC_PROBE_LIMIT_MS);
-    expect(result.timedOut, `a writer still waited after ${SYNC_PROBE_LIMIT_MS} ms: ${result.stdout}`).toBe(false);
+    const result = await probe(readerThenWriters, [DIST, root, String(PROMPT_MS), String(SYNC_PROBE_LIMIT_MS)],
+      undefined, SYNC_PROBE_LIMIT_MS);
+    expect(result.timedOut, `${result.waitingFor} still waited after ${result.waitedMs} ms: ${result.stdout}`).toBe(false);
     expect(result.code, result.stderr).toBe(0);
     const steps = lines(result.stdout);
     expect(steps.map(step => [step.name, step.outcome])).toEqual([
@@ -228,28 +311,78 @@ describe.runIf(process.platform === 'linux')('a shared index read open in the sa
     expect(steps[0]!.nodes).toBeGreaterThan(0);
     for (const step of steps.slice(1, 4)) {
       expect(step.ms).toBeLessThan(PROMPT_MS);
-      expect(step.message).toContain(lock);
+      expect(step.message).toContain(`Could not lock ${lock}: this process already holds a shared lock on it`);
     }
     expect(steps[4]!.generation).toBe(generation);
     // The refused uninit removed nothing.
     expect(fs.statSync(overlayPath(checkout)).isFile()).toBe(true);
   }, SYNC_TEST_MS);
 
-  test('sync in another process still waits for the read and then completes', async () => {
+  // Ruling 120 across processes: a sync in another process waits while this
+  // process's read is open, then completes once the read closes.
+  test('sync in another process waits while the read is open, then completes once it closes', async () => {
     const { checkout, generation, root, lock } = await sharedFixture();
-    const held = Promise.withResolvers<void>();
-    const reader = probe(readerForAWhile, [DIST, root], line => {
-      if (lines(line)[0]?.name === 'holding') held.resolve();
-    }, SYNC_PROBE_LIMIT_MS);
-    await Promise.race([held.promise, reader.then(r => { throw new Error(`The reader ended before it held: ${r.stdout}${r.stderr}`); })]);
-    // Precondition: another process holds the read lock now.
-    expect(spawnSync('flock', ['-xn', lock, 'true']).status).toBe(1);
-    expect(await syncShared(checkout)).toBe(generation);
-    const finished = Date.now();
-    const result = await reader;
-    expect(result.timedOut).toBe(false);
+    // This fixture reads graph rows without needing the bundled scorer.
+    const scorer = vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+    const { graph, status } = CodeGraph.openShared(checkout);
+    if (!graph) throw new Error(`The reader did not open: ${status.state}`);
+    let closedAt: number | undefined;
+    const close = () => {
+      if (closedAt !== undefined) return;
+      graph.close();
+      closedAt = Date.now();
+    };
+    let writer: Promise<Probe> | undefined;
+    try {
+      const before = mainNames(graph);
+      expect(before).toEqual(['helper', 'main']);
+      fs.appendFileSync(path.join(root, 'main.ts'), 'export function added() { return 2; }\n');
+      const writerLines: Array<Record<string, unknown>> = [];
+      const syncing = Promise.withResolvers<void>();
+      let writerEnded = false;
+      writer = probe(syncInAnotherProcess, [DIST, root], line => {
+        writerLines.push(...lines(line));
+        if (lines(line)[0]?.name === 'syncing') syncing.resolve();
+      }, SYNC_PROBE_LIMIT_MS);
+      writer.then(() => { writerEnded = true; }, () => { writerEnded = true; });
+      await Promise.race([syncing.promise, writer.then(r => { throw new Error(`The sync ended before it started: ${r.stdout}${r.stderr}`); })]);
+      // Precondition: the other process's exclusive request waits in the lock's
+      // queue behind this process's read.
+      const deadline = Date.now() + PROBE_LIMIT_MS;
+      let waiter = exclusiveLockWaiter(lock, root);
+      while (waiter === undefined && !writerEnded && Date.now() < deadline) {
+        await delay(100);
+        waiter = exclusiveLockWaiter(lock, root);
+      }
+      expect(waiter, `no exclusive request waits on ${lock}: ${JSON.stringify(writerLines)}`).toBeDefined();
+      // The read stays open a while longer, and the sync still waits: it has
+      // neither completed nor refused, and the same request is still asleep.
+      await delay(HOLD_MS);
+      expect(writerEnded).toBe(false);
+      expect(writerLines.map(line => line.name)).toEqual(['syncing']);
+      expect(exclusiveLockWaiter(lock, root)).toBe(waiter);
+      // The open read sees no change.
+      expect(mainNames(graph)).toEqual(before);
+      close();
+    } finally {
+      close();
+      scorer.mockRestore();
+    }
+    const result = await writer!;
+    expect(result.timedOut, `the sync still waited ${result.waitedMs} ms after the read closed: ${result.stdout}`).toBe(false);
     expect(result.code, result.stderr).toBe(0);
-    const released = lines(result.stdout).find(step => step.name === 'released');
-    expect(released?.at).toBeLessThanOrEqual(finished);
+    const synced = lines(result.stdout).find(line => line.name === 'sync');
+    expect(synced).toMatchObject({ outcome: 'completed', generation });
+    expect(synced!.at).toBeGreaterThanOrEqual(closedAt!);
+    // A read opened after the sync sees what it published.
+    const reopened = vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+    const { graph: after } = CodeGraph.openShared(checkout);
+    try {
+      if (!after) throw new Error('The reader did not open after the sync');
+      expect(mainNames(after)).toEqual(['added', 'helper', 'main']);
+    } finally {
+      after?.close();
+      reopened.mockRestore();
+    }
   }, SYNC_TEST_MS);
 });
