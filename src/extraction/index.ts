@@ -32,8 +32,9 @@ import { isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
 import { validatePathWithinRoot, normalizePath, isMissingPathError, escapesRoot } from '../utils';
 import ignore, { Ignore } from 'ignore';
-import { detectFrameworks, getFrameworkResolver } from '../resolution/frameworks';
+import { detectFrameworks, getAllFrameworkResolvers, getFrameworkResolver } from '../resolution/frameworks';
 import { declaredDependencies } from '../resolution/frameworks/package-deps';
+import { DetectionReads, recordDetection, type DetectionPart } from '../shared/framework-detection';
 import type { ResolutionContext } from '../resolution/types';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
@@ -2597,7 +2598,10 @@ export class ExtractionOrchestrator {
     if (this.detectedFrameworkNames !== null) return this.detectedFrameworkNames;
     const fileList = files ?? scanDirectory(this.rootDir);
     const inputs = { sourceFiles: new Set<string>(), diskPaths: new Map<string, string>() };
-    const context = this.buildDetectionContext(fileList, inputs);
+    // The reads go to the record a shared stage keeps (src/shared/framework-detection.ts). This
+    // context has no graph yet: its graph reads answer nothing, whatever the project holds.
+    const reads = new DetectionReads();
+    const context = recordDetection(this.buildDetectionContext(fileList, inputs), reads, { constantGraph: true });
     this.detectionInputs = inputs;
     this.detectionFileListChanged = false;
     this.detectedFrameworkNames = detectFrameworks(context).map((r) => r.name);
@@ -2617,6 +2621,7 @@ export class ExtractionOrchestrator {
     }
     this.appFrameworkMemo.clear();
     this.manifestDependencies.clear();
+    this.detectionRecord = reads.part(this.detectedFrameworkNames, this.gatedFrameworks);
     return this.detectedFrameworkNames;
   }
 
@@ -2626,6 +2631,38 @@ export class ExtractionOrchestrator {
   private appFrameworkMemo = new Map<string, boolean>();
   /** Directory → the dependency names its package.json declares, null without one. */
   private manifestDependencies = new Map<string, Set<string> | null>();
+  /** What the last detection read and concluded, or the detection a keyed shared sync reused. */
+  private detectionRecord: DetectionPart | null = null;
+  /** A keyed shared sync's reused detection, which `indexAll` takes instead of detecting. */
+  private presetDetection: DetectionPart | null = null;
+
+  /**
+   * Take `part`'s frameworks at each later `indexAll` instead of detecting: a
+   * keyed shared sync that changed none of what that detection read. A stage
+   * that extracts nothing still records `part` for the next sync.
+   */
+  useDetection(part: DetectionPart): void {
+    this.presetDetection = part;
+    this.detectionRecord = part;
+  }
+
+  /** The detection a shared stage records for the next sync, or null before any. */
+  getDetectionRecord(): DetectionPart | null {
+    return this.detectionRecord;
+  }
+
+  private takeDetection(part: DetectionPart): void {
+    const names = new Set(part.frameworks);
+    this.detectedFrameworkNames = getAllFrameworkResolvers().filter((r) => names.has(r.name)).map((r) => r.name);
+    this.gatedFrameworks = new Map(Object.entries(part.gated ?? {}));
+    this.appFrameworkMemo.clear();
+    this.manifestDependencies.clear();
+    // Which frameworks apply to a file reads its app's manifest through a
+    // detection reader (dependenciesDeclaredIn): open one, detecting nothing.
+    this.detectionInputs = null;
+    this.buildDetectionContext([], { sourceFiles: new Set(), diskPaths: new Map() });
+    this.detectionRecord = part;
+  }
 
   /**
    * The detected frameworks whose extractors apply to `filePath`: all of them,
@@ -2837,10 +2874,12 @@ export class ExtractionOrchestrator {
     // (route nodes, middleware, etc.) run after the tree-sitter pass.
     // Framework detection is reset each run so adding e.g. requirements.txt
     // between runs is picked up without restarting the process. It reads
-    // everything afresh: no sync has told this process what changed on disk.
+    // everything afresh: no sync has told this process what changed on disk,
+    // except a keyed shared sync, which hands over the detection it reuses.
     this.detectedFrameworkNames = null;
     this.detectionReads.clear();
     const tFw = Date.now();
+    if (this.presetDetection) this.takeDetection(this.presetDetection);
     const frameworkNames = this.ensureDetectedFrameworks(scanned);
     const files = selection?.selectFiles?.(scanned) ?? scanned;
     if (selection?.selectFiles) this.healZeroNodeRows(files);

@@ -1,0 +1,223 @@
+/**
+ * What framework detection read and concluded, kept with a shared base or
+ * overlay so a keyed sync can reuse it (INFRA-6812 R9 c2, ruling 200).
+ *
+ * Detection runs twice per index: extraction's, over the scanned file list,
+ * and the resolver's, over the indexed one. Each reads the whole file list,
+ * so on a keyed sync it cost work that grew with the project however small
+ * the edit. The record lists every read, by the key a later sync can test
+ * against what it changed: the paths whose content or existence detection
+ * checked (absent ones too), the directories it listed, whether it read the
+ * file list, the node kinds it read, and whether it made a read none of these
+ * can key. Only shared builds write it: the base build and each replay stage.
+ *
+ * This module imports no engine code, so `src/index.ts` can name the key.
+ */
+import { posix } from 'node:path';
+import type { InputReader } from '../resolution/input-reader';
+import type { ResolutionContext } from '../resolution/types';
+
+/** project_metadata key of the {@link SharedDetectionRecord}. */
+export const SHARED_FRAMEWORK_DETECTION_KEY = 'shared_framework_detection';
+
+/** One detection's conclusion and reads. */
+export interface DetectionPart {
+  /** The detected framework names, in registry order. */
+  frameworks: string[];
+  /** Extraction only: each gated framework and the packages that mark one of its apps. */
+  gated?: Record<string, string[]>;
+  /** Detection read the file list: a path added, removed or moved detects again. */
+  files: boolean;
+  /** Project-relative paths whose content or existence detection checked, absent ones included. */
+  sources: string[];
+  /** Directories detection listed (`.` is the root): a path added or removed under one detects again. */
+  dirs: string[];
+  /** Node kinds detection read from the graph: a changed row of one detects again. */
+  kinds: string[];
+  /** Detection made a read the record cannot key: the next keyed sync detects again. */
+  opaque: boolean;
+}
+
+export interface SharedDetectionRecord {
+  version: 1;
+  extraction: DetectionPart | null;
+  resolver: DetectionPart | null;
+}
+
+/** The project-relative key of `file`, or null for a path outside the project. */
+function projectKey(file: string): string | null {
+  const normalized = posix.normalize(file.replace(/\\/g, '/')).replace(/\/+$/, '');
+  if (posix.isAbsolute(normalized) || normalized === '..' || normalized.startsWith('../')) return null;
+  return normalized === '' ? '.' : normalized;
+}
+
+/** The reads of one detection, collected through {@link recordDetection}. */
+export class DetectionReads {
+  files = false;
+  opaque = false;
+  private readonly sources = new Set<string>();
+  private readonly dirs = new Set<string>();
+  private readonly kinds = new Set<string>();
+
+  path(file: unknown): void {
+    const key = typeof file === 'string' ? projectKey(file) : null;
+    if (key === null) this.opaque = true;
+    else this.sources.add(key);
+  }
+
+  directory(dir: unknown): void {
+    const key = typeof dir === 'string' ? projectKey(dir) : null;
+    if (key === null) this.opaque = true;
+    else this.dirs.add(key);
+  }
+
+  kind(kind: unknown): void {
+    if (typeof kind === 'string') this.kinds.add(kind);
+    else this.opaque = true;
+  }
+
+  part(frameworks: readonly string[], gated?: ReadonlyMap<string, readonly string[]>): DetectionPart {
+    return {
+      frameworks: [...frameworks],
+      ...(gated ? { gated: Object.fromEntries([...gated].map(([name, deps]) => [name, [...deps]])) } : {}),
+      files: this.files,
+      sources: [...this.sources].sort(),
+      dirs: [...this.dirs].sort(),
+      kinds: [...this.kinds].sort(),
+      opaque: this.opaque,
+    };
+  }
+}
+
+/** Methods whose first argument is the project path they read. */
+const PATH_READS: Partial<Record<keyof ResolutionContext, true>> = {
+  readFile: true, fileExists: true, getFileLines: true, fileContains: true, scanFile: true,
+  getNodesInFile: true, fileHasExportedNode: true, getExportedNodesInFile: true, getNodesInFileNamed: true,
+  isIndexedFile: true, getImportMappings: true, getReExports: true, noteModuleConfigFile: true,
+};
+/** Graph reads that a detection context without a graph answers with nothing, whatever the project holds. */
+const CONSTANT_GRAPH_READS: Partial<Record<keyof ResolutionContext, true>> = {
+  getNodesInFile: true, getNodesByName: true, getNodesByQualifiedName: true, getNodesByKind: true,
+  getNodesByLowerName: true, getImportMappings: true,
+};
+
+function recordInput(input: InputReader, reads: DetectionReads): InputReader {
+  return {
+    readText: (file, options) => { reads.path(file); return input.readText(file, options); },
+    kind: (file, options) => { reads.path(file); return input.kind(file, options); },
+    list: (dir, options) => { reads.directory(dir); return input.list(dir, options); },
+    // A derived answer (project settings, a package's location) reads paths the record cannot name.
+    derived: ((...args: unknown[]) => {
+      reads.opaque = true;
+      return Reflect.apply(input.derived, input, args);
+    }) as unknown as InputReader['derived'],
+  };
+}
+
+/**
+ * `context`, recording each read into `reads`. Every read answers as the
+ * context does. `constantGraph` marks a context whose graph reads always
+ * answer empty (extraction's, before any file is stored): they read nothing.
+ */
+export function recordDetection(context: ResolutionContext, reads: DetectionReads,
+  options: { constantGraph?: boolean } = {}): ResolutionContext {
+  const wrapped = new Map<PropertyKey, unknown>();
+  return new Proxy(context, {
+    get(target, property, receiver) {
+      if (wrapped.has(property)) return wrapped.get(property);
+      const value: unknown = Reflect.get(target, property, receiver);
+      let answer: unknown = value;
+      if (property === 'input') {
+        answer = recordInput(value as InputReader, reads);
+      } else if (typeof value === 'function') {
+        const method = property as keyof ResolutionContext;
+        answer = (...args: unknown[]) => {
+          if (method === 'getProjectRoot' || (options.constantGraph && CONSTANT_GRAPH_READS[method])) {
+            // Free: the root, or a graph that answers nothing.
+          } else if (PATH_READS[method]) reads.path(args[0]);
+          else if (method === 'getAllFiles') reads.files = true;
+          else if (method === 'listDirectories') reads.directory(args[0]);
+          else if (method === 'getNodesByKind' || method === 'iterateNodesByKind') reads.kind(args[0]);
+          else reads.opaque = true;
+          return Reflect.apply(value, target, args);
+        };
+      }
+      wrapped.set(property, answer);
+      return answer;
+    },
+  });
+}
+
+/** The record, or null when `value` is absent or not one this engine wrote. */
+export function parseDetectionRecord(value: unknown): SharedDetectionRecord | null {
+  if (typeof value !== 'string') return null;
+  let record: unknown;
+  try { record = JSON.parse(value); } catch { return null; }
+  if (!record || typeof record !== 'object') return null;
+  const { version, extraction, resolver } = record as Record<string, unknown>;
+  if (version !== 1) return null;
+  return { version, extraction: detectionPart(extraction), resolver: detectionPart(resolver) };
+}
+
+function stringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string');
+}
+
+/** A list sorted as {@link sortedHas} searches it. */
+function sortedList(value: unknown): value is string[] {
+  return stringList(value) && value.every((item, index) => index === 0 || value[index - 1]! < item);
+}
+
+function detectionPart(value: unknown): DetectionPart | null {
+  if (!value || typeof value !== 'object') return null;
+  const part = value as Record<string, unknown>;
+  if (!stringList(part.frameworks) || typeof part.files !== 'boolean' || !sortedList(part.sources) ||
+      !stringList(part.dirs) || !stringList(part.kinds) || typeof part.opaque !== 'boolean') return null;
+  const gated = part.gated;
+  if (gated !== undefined && (!gated || typeof gated !== 'object' ||
+      !Object.values(gated).every(stringList))) return null;
+  return value as DetectionPart;
+}
+
+/** What a keyed sync changed against its predecessor. */
+export interface DetectionChanges {
+  /** Paths whose content or presence changed: changed inputs, re-extracted sources, sources added or removed. */
+  touched: readonly string[];
+  /**
+   * Paths that can change a directory listing: sources that entered or left the
+   * indexed list (by an edit, an ignore rule or a config change) and changed
+   * inputs outside it.
+   */
+  listed: readonly string[];
+  /** The indexed list changed: a source entered, left or moved. */
+  fileList: boolean;
+}
+
+/** Whether the sorted list `sorted` holds `value`. */
+function sortedHas(sorted: readonly string[], value: string): boolean {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (sorted[middle]! < value) low = middle + 1;
+    else high = middle;
+  }
+  return sorted[low] === value;
+}
+
+/**
+ * Why `part` cannot be reused after `changes`, or undefined when it can. The
+ * kinds trigger needs the graph rows, so the caller tests it. Each test costs
+ * a lookup per changed path, never a pass over the project.
+ */
+export function detectionStale(part: DetectionPart | null, changes: DetectionChanges,
+  registered: ReadonlySet<string>): string | undefined {
+  if (!part) return 'missing';
+  if (part.opaque) return 'opaque';
+  if (part.frameworks.some(name => !registered.has(name))) return 'unregistered';
+  if (part.files && changes.fileList) return 'files';
+  if (part.dirs.length && changes.listed.some(file => part.dirs.some(dir =>
+    dir === '.' || file.startsWith(`${dir}/`)))) return 'dirs';
+  if (changes.touched.some(file => sortedHas(part.sources, file))) return 'sources';
+  return undefined;
+}

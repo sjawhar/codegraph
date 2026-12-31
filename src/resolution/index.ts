@@ -74,6 +74,7 @@ import { FlowChange, planParameterFlows } from './parameter-flow';
 import { MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../file-limits';
 import { admitSourceReads } from '../shared/snapshot';
 import { inputOperationKey, openInputRecording, type ReplayInputChecks } from '../shared/witnesses';
+import { DetectionReads, recordDetection, type DetectionPart } from '../shared/framework-detection';
 import {
   captureInputMemo, contextReads, createInputReader, csharpProjectFileNames, firstVbProjectFile, inputStat,
   isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
@@ -581,6 +582,12 @@ export class ReferenceResolver {
   private frameworks: FrameworkResolver[] = [];
   /** `frameworks` narrowed to those that resolve each reference language (see getResolvingFrameworks). */
   private frameworksByLanguage = new Map<Language, FrameworkResolver[]>();
+  /** A keyed shared sync's reused detection, which `initialize()` takes instead of detecting. */
+  private presetDetection: DetectionPart | null = null;
+  /** What the last `initialize()` detected and read, or the preset it took; null after names from a caller. */
+  private detectionRecord: DetectionPart | null = null;
+  /** The node kinds a cross-file pass of this resolver wrote or could write (a shared stage has its own resolver). */
+  private crossFileKinds = new Set<string>();
   // Chained static-factory/fluent call refs the first pass couldn't resolve,
   // collected in-memory and left pending in the DB until the post-pass
   // finishes, so a restart can recover the queue (#1577). Drained by
@@ -785,10 +792,42 @@ export class ReferenceResolver {
     // declared dependencies): clear them first, or a process that read the
     // manifests earlier detects by what they said then (#2519).
     this.clearCaches();
-    this.frameworks = frameworks
-      ? getAllFrameworkResolvers().filter((f) => frameworks.includes(f.name))
-      : detectFrameworks(this.context);
+    const preset = frameworks ? null : this.presetDetection;
+    const names = frameworks ?? preset?.frameworks;
+    if (names) {
+      this.frameworks = getAllFrameworkResolvers().filter((f) => names.includes(f.name));
+      this.detectionRecord = preset;
+    } else {
+      const reads = new DetectionReads();
+      this.frameworks = detectFrameworks(recordDetection(this.context, reads));
+      this.detectionRecord = reads.part(this.frameworks.map((f) => f.name));
+    }
     this.frameworksByLanguage.clear();
+  }
+
+  /**
+   * Take `part`'s frameworks at each later `initialize()` instead of detecting:
+   * a keyed shared sync that changed none of what that detection read
+   * (`src/shared/framework-detection.ts`).
+   */
+  useDetection(part: DetectionPart): void {
+    this.presetDetection = part;
+  }
+
+  /**
+   * The detection a shared stage records for the next sync: the last one's
+   * frameworks and reads, opaque when a cross-file pass since then wrote a
+   * node kind it read. Null when a caller named the frameworks.
+   */
+  getDetectionRecord(): DetectionPart | null {
+    const record = this.detectionRecord;
+    if (!record || record.opaque || !record.kinds.some(kind => this.crossFileKinds.has(kind))) return record;
+    return { ...record, opaque: true };
+  }
+
+  /** A cross-file pass wrote, or may write, nodes of `kind`. */
+  noteCrossFileKind(kind: string): void {
+    this.crossFileKinds.add(kind);
   }
 
   /** The detected frameworks whose `resolve()` reads a reference written in `language`. */
@@ -835,7 +874,10 @@ export class ReferenceResolver {
     if (this.baseDerivedDb) {
       const result = runScopedPostExtract(this.frameworks, this.context, undefined, {
         applyNodes: nodes => {
-          for (const node of nodes) this.queries.updateNode(node);
+          for (const node of nodes) {
+            this.crossFileKinds.add(node.kind);
+            this.queries.updateNode(node);
+          }
           updated += nodes.length;
         },
         reconcile: crossFile => {
@@ -851,6 +893,7 @@ export class ReferenceResolver {
       try {
         const nodes = fw.postExtract(this.context);
         for (const node of nodes) {
+          this.crossFileKinds.add(node.kind);
           this.queries.updateNode(node);
           updated++;
         }
@@ -887,6 +930,7 @@ export class ReferenceResolver {
    */
   private reconcileCrossFileNodes(result: CrossFileNodes, beforeReferenceMutation?: () => void,
     appendReferences?: (refs: UnresolvedReference[]) => void): number {
+    this.crossFileKinds.add(result.kind);
     const wanted = new Map<string, Node>();
     for (const node of result.nodes) if (result.owns(node)) wanted.set(node.id, node);
     const existing = new Map<string, Node>();
