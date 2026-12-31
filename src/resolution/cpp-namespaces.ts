@@ -5,6 +5,8 @@
  * class lookup (cpp-supertypes.ts).
  */
 import type { ResolutionContext } from './types';
+import { contentClass, contentClassMembers, hasContentClassExtension } from './content-classes';
+import { cppNamespaceAliasesIn } from './cpp-namespace-text';
 import { stripCommentsForRegex } from './strip-comments';
 
 /** The project's namespace-opening macros (cppNamespaceMacros). */
@@ -51,24 +53,25 @@ const CPP_NS_FRAMES = new WeakMap<ResolutionContext, Map<string, Array<{ start: 
 const CPP_CLOSER_BODY = /^(?:[A-Za-z_]\w*\s+)*\}(?:\s*\})*\s*;?$/;
 const CPP_NS_ALIASES = new WeakMap<ResolutionContext, Held<Map<string, string>>>();
 
-/** The files that can declare a namespace alias, as far as the project's aliases are read. */
-const CPP_NS_ALIAS_FILE = /\.(?:h|hh|hpp|hxx|inl|c|cc|cpp|cxx)$/i;
+/** The files that can declare a namespace alias (content-classes.ts), as far as the project's aliases are read. */
+const CPP_NS_ALIAS_CLASS = contentClass('cpp-namespace-aliases');
 
 /** Add what a file declares. The first declaration of a name stands. */
 function addNamespaceAliases(file: string, source: string, aliases: Map<string, string>): void {
-  // (Few files declare one, and this looks for it without looking at every line.)
-  if (!CPP_NS_ALIAS_FILE.test(file) || !/\bnamespace[ \t]+\w+[ \t]*=/.test(source)) return;
-  for (const m of source.matchAll(/^[ \t]*namespace[ \t]+([A-Za-z_]\w*)[ \t]*=[ \t]*(?:::)?([A-Za-z_][\w:]*)[ \t]*;/gm)) {
-    if (!aliases.has(m[1]!)) aliases.set(m[1]!, m[2]!);
-  }
+  if (!hasContentClassExtension(CPP_NS_ALIAS_CLASS, file)) return;
+  for (const [alias, target] of cppNamespaceAliasesIn(source)) if (!aliases.has(alias)) aliases.set(alias, target);
 }
 
-/** The project's namespace aliases: `namespace py = pybind11;`. */
+/**
+ * The project's namespace aliases: `namespace py = pybind11;`. Read from the
+ * files that declare one (ruling 199), in path order, so an edit to any other
+ * C or C++ file selects none of the readers.
+ */
 export function cppNamespaceAliases(context: ResolutionContext): Map<string, string> {
   return heldOnce(CPP_NS_ALIASES, context, 'aliases', () => {
     const aliases = new Map<string, string>();
-    for (const file of context.getAllFiles()) {
-      const source = CPP_NS_ALIAS_FILE.test(file) ? context.readFile(file) : null;
+    for (const file of contentClassMembers(context, CPP_NS_ALIAS_CLASS.id)) {
+      const source = context.readFile(file);
       if (source) addNamespaceAliases(file, source, aliases);
     }
     return aliases;
