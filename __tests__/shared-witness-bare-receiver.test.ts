@@ -18,6 +18,7 @@ import { CodeGraph } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { ReferenceResolver } from '../src/resolution';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
+import { isJsThisCall } from '../src/resolution/name-matcher';
 import type { UnresolvedRef } from '../src/resolution/types';
 import { ReferenceWitnesses } from '../src/shared/reference-witnesses';
 import { ResolutionDependencyCapture } from '../src/shared/resolution-dependencies';
@@ -129,6 +130,69 @@ it("reads a bare call's receiver from its line once across a witnessed reference
     }
     // At 5bb52cd8: { 'app.ts': 15, 'worker.js': 5 }, three runs for each `this.helper()`.
     expect(runs).toEqual({ 'app.ts': CALLS, 'worker.js': CALLS });
+  } finally {
+    db.close();
+    graph?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+// What a bare call's line says is kept by the call's line, column and name:
+// two calls of one name on one line differ by column, and in a chain the outer
+// and inner calls start at one column and differ by name.
+it("keeps each bare call's receiver apart from another call's on its line", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-witness-bare-receiver-line-'));
+  let graph: CodeGraph | undefined;
+  const { db } = createDatabase(':memory:');
+  try {
+    // A worker file that never binds `self`: `self.close()` is the global object's, `this.close()` the class's.
+    fs.writeFileSync(path.join(root, 'worker.js'), [
+      'class Other {',
+      '  b() { return 2; }',
+      '}',
+      'export class Worker {',
+      '  close() { return 1; }',
+      '  a() { return new Other(); }',
+      '  stop() {',
+      '    self.close(); this.close();',
+      '    this.a().b();',
+      '  }',
+      '}',
+      '',
+    ].join('\n'));
+    graph = await CodeGraph.init(root, { index: true });
+    const fromNodeId = graph.getNodesInFile('worker.js').find(node => node.name === 'stop')!.id;
+    // Each call's column is where its call expression starts.
+    const refs: UnresolvedRef[] = ([[8, 4, 'close'], [8, 18, 'close'], [9, 4, 'a'], [9, 4, 'b']] as const)
+      .map(([line, column, referenceName]): UnresolvedRef => ({ filePath: 'worker.js', line, column, fromNodeId,
+        language: 'javascript', referenceKind: 'calls', referenceName }));
+    const target = (result: { targetNodeId: string } | null | undefined) =>
+      result ? graph!.getNode(result.targetNodeId)?.qualifiedName : undefined;
+    // Plain: no frozen lines, so nothing is kept.
+    const plainResolver = new ReferenceResolver(root, graph.queries);
+    plainResolver.initialize([]);
+    plainResolver.clearCaches();
+    const plainContext = plainResolver.getResolutionContext();
+    const plainThis = refs.map(ref => isJsThisCall(ref, plainContext));
+    const plain = refs.map(ref => target(plainResolver.resolveOne(ref)));
+    // Witnessed: each call through its own witness view, on the resolver's frozen lines, in order.
+    const resolver = new ReferenceResolver(root, graph.queries);
+    const witnesses = new ReferenceWitnesses(db, 'capture');
+    resolver.referenceWitnesses = witnesses;
+    resolver.initialize([]);
+    resolver.clearCaches();
+    const view = observeResolutionContext(resolver.getResolutionContext(), new ResolutionDependencyCapture(db));
+    const witnessedThis: boolean[] = [];
+    const witnessed = refs.map(ref => target(witnesses.capture(ref, undefined, view, () => undefined, v => {
+      witnessedThis.push(isJsThisCall(ref, v));
+      return { result: resolver.resolveOne(ref, v) };
+    }).result));
+    // The global `self.close()` is no `this` call, `this.close()` and `this.a()` are, and `.b()` on `this.a()` is not.
+    expect(plainThis).toEqual([false, true, true, false]);
+    expect(witnessedThis).toEqual(plainThis);
+    expect(plain[1]).toBe('Worker::close');
+    expect(plain[0]).not.toBe(plain[1]);
+    expect(witnessed).toEqual(plain);
   } finally {
     db.close();
     graph?.close();
