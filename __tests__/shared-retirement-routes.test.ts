@@ -86,13 +86,15 @@ function hex(text: string): string {
 
 function writeFixture(directory: string, origin: string, withSparse = false) {
   fs.mkdirSync(directory, { recursive: true });
+  const sparsePath = path.join(directory, 'sparse.ts');
   if (withSparse) {
-    const sparse = fs.openSync(path.join(directory, 'sparse.ts'), 'w');
+    const sparse = fs.openSync(sparsePath, 'w');
     try {
       fs.writeSync(sparse, sparseHead);
       fs.writeSync(sparse, sparseTail, sparseTailOffset);
     } finally { fs.closeSync(sparse); }
   }
+  const written = withSparse ? fs.statSync(sparsePath).mtime : undefined;
   for (const [name, text] of Object.entries(sources)) {
     fs.mkdirSync(path.dirname(path.join(directory, name)), { recursive: true });
     fs.writeFileSync(path.join(directory, name), text);
@@ -104,13 +106,22 @@ function writeFixture(directory: string, origin: string, withSparse = false) {
   fs.symlinkSync('alpha.ts', path.join(directory, 'alias.ts'));
   git(directory, ['init', '-q', '--initial-branch=main']);
   git(directory, ['remote', 'add', 'origin', `https://${origin}.git`]);
+  if (withSparse) {
+    // Git reads an entry again through mmap, which fills tmpfs holes, when its mtime
+    // is not older than the index file. Date the sparse file back so that its entry
+    // is never racily clean, however soon the commit follows the write.
+    const past = new Date(Date.now() - 10_000);
+    fs.utimesSync(sparsePath, past, past);
+  }
   git(directory, ['add', '.']);
   git(directory, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Fixture']);
   if (withSparse) {
+    // As on a fast machine, the commit lands in the same second as the write.
+    fs.utimesSync(path.join(directory, '.git', 'index'), written!, written!);
     // Git hashes through mmap, which fills tmpfs holes. Punch them again and keep
     // the indexed size and mtime; without the ctime check Git still sees a clean entry.
     git(directory, ['config', 'core.trustctime', 'false']);
-    const file = path.join(directory, 'sparse.ts');
+    const file = sparsePath;
     const times = path.join(directory, '.git', 'sparse-times');
     execFileSync('touch', ['-r', file, times]);
     execFileSync('fallocate', ['--punch-hole', '--offset', '4096', '--length', String(Math.floor(sparseTailOffset / 4096) * 4096 - 4096), file]);
