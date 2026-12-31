@@ -1,4 +1,5 @@
 import type { QueryBuilder } from '../db/queries';
+import { isStoredOverSourceLimit } from '../file-limits';
 import {
   ConstAliasGlobalRead, CONST_ALIAS_BOUNDARY, CONST_ALIAS_FORMAT, CONST_ALIAS_INPUT, CONST_ALIAS_LIVE,
   CONST_ALIAS_PAIR, CONST_ALIAS_PASS, CONST_ALIAS_VALUE, constAliasPartition,
@@ -118,7 +119,8 @@ export async function planScopedConstAliasSynthesis(input: ScopedConstAliasInput
 
   const direct = new Set(selected);
   result.work.candidateFiles = direct.size;
-  const evaluate = createConstAliasEvaluator(context, true, true);
+  const evaluate = createConstAliasEvaluator(context, true, true,
+    file => isStoredOverSourceLimit(input.queries.getFileByPath(file)));
   const files = new Map<string, ConstAliasFile>();
   const affected = new Set<string>();
   const touched = new Map<string, RegistryUpdate>();
