@@ -75,10 +75,9 @@ const cases: Record<string, Case> = {
   },
   // import-resolver cobolCopybookIndexes (resolveCobolCopybook): `COPY UTILREC`
   // fills the stem index from the file nodes; `COPY NEWREC` takes it and finds
-  // no NEWREC.cpy. The change adds NEWREC.cpy. Today both readers also post
-  // ('scope', 'project') from the COBOL framework pass, which selects the later
-  // reader for any change, so this holds; once D4 deletes that key it fails
-  // unless the index posts node-kind `file` for every reader.
+  // no NEWREC.cpy. The change adds NEWREC.cpy. Every reader of the index posts
+  // its read of the file nodes (node-kind `file`; the posting checks in
+  // shared-memo-deps-c1-b.test.ts), which the added file touches.
   'import-resolver cobolCopybookIndexes': {
     spec: {
       before: { 'UTILREC.cpy': cobolRecord('UTIL'), 'MAIN.cbl': cobolMain('       COPY UTILREC.\n       COPY NEWREC.\n') },
