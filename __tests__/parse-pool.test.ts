@@ -512,36 +512,93 @@ describe('the pool never holds more isolates than its size (ruling 207)', () => 
     expect([...ledger.live]).toEqual([]);
   });
 
-  it('does not hold queued parses for ever behind a termination that never completes', async () => {
+  it('fails queued and new parses at once when every place is held by a worker that never exits', async () => {
+    const size = 1;
     const exitSettleMs = 120;
     const logs: string[] = [];
     const ledger = new IsolateLedger();
     const pool = new ParseWorkerPool({
       languages: ['typescript'] as Language[],
-      size: 1,
+      size,
       parseTimeoutMs: 10,
       exitSettleMs,
       log: (msg) => logs.push(msg),
-      // The first worker never exits once terminated; its replacement exits at once.
+      // The first worker does not exit once terminated (until the test lets it); later ones exit at once.
       createWorker: () => new SlowExitWorker(ledger, hangOrParse, ledger.all.length === 0 ? null : 0),
     });
-    const hung = pool.requestParse(task('hang0.ts'));
-    const queued = pool.requestParse(task('7.ts'));
-    await expect(hung).rejects.toThrow(/timed out after 30ms/);
-    expect((await queued).durationMs).toBe(7);
+    let queuedSettledAt = 0;
+    const outcomes = await Promise.allSettled([
+      pool.requestParse(task('hang0.ts')),
+      pool.requestParse(task('7.ts')).finally(() => { queuedSettledAt = performance.now(); }),
+    ]);
+    const outcome = (o: PromiseSettledResult<ExtractionResult>) => (o.status === 'rejected' ? String(o.reason) : `parsed ${o.value.durationMs}`);
 
-    expect(ledger.all).toHaveLength(2);
-    const [stuck, replacement] = ledger.all;
+    // No replacement started while the stuck worker still holds its isolate.
+    expect(ledger.peak).toBeLessThanOrEqual(size);
+    expect(ledger.all).toHaveLength(1);
+    const [stuck] = ledger.all;
     expect(stuck.hung).toBe(true);
     expect(stuck.exited).toBe(false);
-    // The replacement started once the cap on the stuck worker's exit ran out, not before.
-    const waited = replacement.createdAt - stuck.terminatedAt!;
+    expect(outcome(outcomes[0])).toBe('Error: Parse timed out after 30ms');
+    // The queued parse waited out the cap (the worker could still have exited), then failed with a clear error.
+    expect(outcome(outcomes[1])).toMatch(`did not exit within ${exitSettleMs}ms`);
+    const waited = queuedSettledAt - stuck.terminatedAt!;
     expect(waited).toBeGreaterThanOrEqual(exitSettleMs - 5);
     expect(waited).toBeLessThan(exitSettleMs + 1000);
     expect(logs.some((l) => l.includes(`did not exit within ${exitSettleMs}ms`))).toBe(true);
-    expect(pool.healthy).toBe(true);
 
-    await pool.destroy();
+    // While no place is left, a new parse fails at once: before any timer can run.
+    const late = pool.requestParse(task('8.ts'));
+    const first = await Promise.race([late.then(() => 'parsed', () => 'rejected'), sleep(0).then(() => 'pending')]);
+    expect(first).toBe('rejected');
+    await expect(late).rejects.toThrow(`did not exit within ${exitSettleMs}ms`);
+    expect(ledger.all).toHaveLength(1);
+
+    // Its exit frees the place: parses run again, on a new worker.
     stuck.finishExit();
+    expect((await pool.requestParse(task('9.ts'))).durationMs).toBe(9);
+    expect(ledger.all).toHaveLength(2);
+    expect(ledger.peak).toBeLessThanOrEqual(size);
+    await pool.destroy();
+    expect([...ledger.live]).toEqual([]);
+  });
+
+  it('runs parses on the places left while one is held by a worker that never exits', async () => {
+    const size = 2;
+    const exitSettleMs = 120;
+    const logs: string[] = [];
+    const ledger = new IsolateLedger();
+    const pool = new ParseWorkerPool({
+      languages: ['typescript'] as Language[],
+      size,
+      parseTimeoutMs: 10,
+      exitSettleMs,
+      log: (msg) => logs.push(msg),
+      // The first worker (it gets the file that hangs) does not exit once terminated; the others exit after 20ms.
+      createWorker: () => new SlowExitWorker(ledger, hangOrParse, ledger.all.length === 0 ? null : 20),
+    });
+    const before = await Promise.allSettled(['hang0.ts', '0.ts', '1.ts', '2.ts'].map((f) => pool.requestParse(task(f))));
+    expect(before.map((o) => (o.status === 'rejected' ? String(o.reason) : o.value.durationMs)))
+      .toEqual(['Error: Parse timed out after 30ms', 0, 1, 2]);
+    const [stuck] = ledger.all;
+    expect(stuck.hung).toBe(true);
+    // Past the cap the stuck worker still holds its place.
+    for (let waited = 0; !logs.some((l) => l.includes(`did not exit within ${exitSettleMs}ms`)) && waited < 5_000; waited += 10) await sleep(10);
+    expect(logs.some((l) => l.includes(`did not exit within ${exitSettleMs}ms`))).toBe(true);
+
+    const after = await Promise.all(['10.ts', '11.ts', '12.ts', '13.ts'].map((f) => pool.requestParse(task(f))));
+    expect(after.map((r) => r.durationMs)).toEqual([10, 11, 12, 13]);
+    // The parses ran on the one place left: no replacement for the stuck worker, never more isolates than the size.
+    expect(ledger.peak).toBeLessThanOrEqual(size);
+    expect(ledger.all).toHaveLength(2);
+    expect(stuck.exited).toBe(false);
+
+    // Teardown does not wait on the stuck worker.
+    const t0 = performance.now();
+    await pool.destroy();
+    expect(performance.now() - t0).toBeLessThan(exitSettleMs);
+    expect([...ledger.live]).toEqual([stuck]);
+    stuck.finishExit();
+    expect([...ledger.live]).toEqual([]);
   });
 });
