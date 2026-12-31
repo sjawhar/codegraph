@@ -28,6 +28,7 @@ import { Language } from './types';
 import { isLanguageSupported } from './extraction/grammars';
 import { logWarn } from './errors';
 import { readRegularFileSync, writeRegularFileSync } from './file-limits';
+import type { InputReader } from './resolution/input-reader';
 
 /** Filename of the project-scoped config, resolved relative to the project root. */
 export const PROJECT_CONFIG_FILENAME = 'codegraph.json';
@@ -121,6 +122,20 @@ interface CacheEntry {
  */
 const cache = new Map<string, CacheEntry>();
 
+type ConfigInput = Pick<InputReader, 'stat' | 'readText' | 'usesProjectConfigCache'>;
+// The same root and mtime can name different contents in a supplied reader.
+let inputCaches = new WeakMap<ConfigInput, Map<string, CacheEntry>>();
+
+function configCacheFor(input?: ConfigInput): Map<string, CacheEntry> {
+  if (!input || input.usesProjectConfigCache) return cache;
+  let entries = inputCaches.get(input);
+  if (!entries) {
+    entries = new Map();
+    inputCaches.set(input, entries);
+  }
+  return entries;
+}
+
 /** Shared frozen empties so the no-config path allocates nothing. */
 const EMPTY_EXTENSIONS: Record<string, Language> = Object.freeze({});
 const EMPTY_CONFIG: ParsedConfig = Object.freeze({
@@ -157,13 +172,14 @@ function normalizeExtKey(raw: string): string | null {
  * Every failure mode degrades to the zero-config default — a missing file, bad
  * JSON, or a typo'd value never throws.
  */
-function parseConfig(file: string): ParsedConfig {
-  let raw: string;
+function parseConfig(file: string, input?: ConfigInput): ParsedConfig {
+  let raw: string | null;
   try {
-    raw = readRegularFileSync(file, 'utf-8');
+    raw = input ? input.readText(file) : readRegularFileSync(file, 'utf-8');
   } catch {
     return EMPTY_CONFIG;
   }
+  if (raw === null) return EMPTY_CONFIG;
 
   let parsed: unknown;
   try {
@@ -359,23 +375,28 @@ function extractInclude(parsed: object, file: string): string[] {
  * malformed file yields the zero-config default. One `stat` (and at most one
  * read/parse) while a single config file is in force, shared across every field.
  */
-function loadParsedConfig(rootDir: string): ParsedConfig {
-  const file = path.join(rootDir, PROJECT_CONFIG_FILENAME);
+function loadParsedConfig(rootDir: string, input?: ConfigInput): ParsedConfig {
+  const file = input
+    ? path.resolve(rootDir, PROJECT_CONFIG_FILENAME)
+    : path.join(rootDir, PROJECT_CONFIG_FILENAME);
+  const entries = configCacheFor(input);
 
-  let mtimeMs: number;
+  let mtimeMs: number | undefined;
   try {
-    mtimeMs = fs.statSync(file).mtimeMs;
+    mtimeMs = input ? input.stat(file)?.mtimeMs : fs.statSync(file).mtimeMs;
   } catch {
-    // No config file — drop any stale cache entry and return the default.
-    cache.delete(rootDir);
+    // An inaccessible config has the same default as a missing one.
+  }
+  if (mtimeMs === undefined) {
+    entries.delete(rootDir);
     return EMPTY_CONFIG;
   }
 
-  const entry = cache.get(rootDir);
+  const entry = entries.get(rootDir);
   if (entry && entry.mtimeMs === mtimeMs) return entry.config;
 
-  const config = parseConfig(file);
-  cache.set(rootDir, { mtimeMs, config });
+  const config = parseConfig(file, input);
+  entries.set(rootDir, { mtimeMs, config });
   return config;
 }
 
@@ -446,13 +467,14 @@ export function loadIncludePatterns(rootDir: string): string[] {
  * (the zero-config default, under which the folder is inferred from the
  * project's includes where they settle it; see resolution/php-web-root.ts).
  */
-export function loadWebRoot(rootDir: string): string | null {
-  return loadParsedConfig(rootDir).webRoot;
+export function loadWebRoot(rootDir: string, input?: ConfigInput): string | null {
+  return loadParsedConfig(rootDir, input).webRoot;
 }
 
 /** Test/maintenance hook: forget cached config (e.g. after rewriting it in a test). */
 export function clearProjectConfigCache(): void {
   cache.clear();
+  inputCaches = new WeakMap();
 }
 
 /**

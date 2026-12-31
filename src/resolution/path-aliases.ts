@@ -28,10 +28,9 @@
  * commas, which JSON.parse rejects. We strip those before parsing.
  */
 
-import * as fs from 'fs';
+import { createInputReader, type InputReader } from './input-reader';
 import * as path from 'path';
 import { logDebug } from '../errors';
-import { readRegularFileSync } from '../file-limits';
 import { escapesRoot } from '../utils';
 
 /** A single alias pattern from `compilerOptions.paths`. */
@@ -148,14 +147,8 @@ const MAX_EXTENDS_DEPTH = 32;
  * `.json` extension is implied, and a bare package name means its
  * `tsconfig.json`.
  */
-function resolveExtendsTarget(spec: string, fromDir: string): string | null {
-  const isFile = (p: string): boolean => {
-    try {
-      return fs.statSync(p).isFile();
-    } catch {
-      return false;
-    }
-  };
+function resolveExtendsTarget(spec: string, fromDir: string, input: InputReader): string | null {
+  const isFile = (file: string) => input.kind(file) === 'file';
 
   if (spec.startsWith('./') || spec.startsWith('../') || path.isAbsolute(spec)) {
     const base = path.resolve(fromDir, spec);
@@ -189,6 +182,7 @@ function loadEffectiveOptions(
   filePath: string,
   stack: Set<string>,
   depth: number,
+  input: InputReader,
   read?: Set<string>
 ): EffectiveOptions | null {
   const abs = path.resolve(filePath);
@@ -197,7 +191,7 @@ function loadEffectiveOptions(
     return null;
   }
   read?.add(abs);
-  const raw = readTsconfigLike(abs);
+  const raw = readTsconfigLike(abs, input);
   if (!raw) return null;
 
   stack.add(abs);
@@ -207,12 +201,12 @@ function loadEffectiveOptions(
   const parents = typeof raw.extends === 'string' ? [raw.extends] : Array.isArray(raw.extends) ? raw.extends : [];
   for (const spec of parents) {
     if (typeof spec !== 'string') continue;
-    const target = resolveExtendsTarget(spec, dir);
+    const target = resolveExtendsTarget(spec, dir, input);
     if (!target) {
       logDebug('path-aliases: unresolved extends', { from: abs, spec });
       continue;
     }
-    const inherited = loadEffectiveOptions(target, stack, depth + 1, read);
+    const inherited = loadEffectiveOptions(target, stack, depth + 1, input, read);
     if (!inherited) continue;
     if (inherited.baseUrl !== undefined) effective.baseUrl = inherited.baseUrl;
     if (inherited.paths !== undefined) {
@@ -233,13 +227,15 @@ function loadEffectiveOptions(
   return effective;
 }
 
-function readTsconfigLike(filePath: string): RawTsconfig | null {
+function readTsconfigLike(filePath: string, input: InputReader): RawTsconfig | null {
+  const logFailure = (err: unknown) => logDebug('path-aliases: failed to parse', { filePath, err: String(err) });
   try {
-    const raw = readRegularFileSync(filePath, 'utf-8');
+    const raw = input.readText(filePath, { onError: logFailure });
+    if (raw === null) return null;
     const parsed = JSON.parse(stripJsonc(raw)) as RawTsconfig;
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch (err) {
-    logDebug('path-aliases: failed to parse', { filePath, err: String(err) });
+    logFailure(err);
     return null;
   }
 }
@@ -250,8 +246,8 @@ function readTsconfigLike(filePath: string): RawTsconfig | null {
  * `null` for a file it can't read. A sync compares it to tell an edit that
  * moves the alias map from one that doesn't, like a `strict` flag (#2977).
  */
-export function aliasConfigFields(filePath: string): string | null {
-  const raw = readTsconfigLike(path.resolve(filePath));
+export function aliasConfigFields(filePath: string, input = createInputReader(path.dirname(filePath))): string | null {
+  const raw = readTsconfigLike(path.resolve(filePath), input);
   if (!raw) return null;
   const co = raw.compilerOptions ?? {};
   return JSON.stringify([raw.extends ?? null, co.baseUrl ?? null, co.paths ?? null]);
@@ -281,7 +277,7 @@ function splitWildcard(pattern: string): {
  * path of every config file the load read, the `extends` chain included, so
  * the caller can tell when one of them changes (#2977).
  */
-export function loadProjectAliases(projectRoot: string, read?: Set<string>): AliasMap | null {
+export function loadProjectAliases(projectRoot: string, read?: Set<string>, input = createInputReader(projectRoot)): AliasMap | null {
   // `tsconfig.base.json` comes last on purpose: when a root `tsconfig.json`
   // exists it stays authoritative and reaches the base through `extends`.
   // The fallback is for the Nx layouts where that never happens — a
@@ -291,9 +287,9 @@ export function loadProjectAliases(projectRoot: string, read?: Set<string>): Ali
   let effective: EffectiveOptions | null = null;
   let usedFile: string | null = null;
   for (const name of candidates) {
-    const p = path.join(projectRoot, name);
-    if (!fs.existsSync(p)) continue;
-    const opts = loadEffectiveOptions(p, new Set(), 0, read);
+    const p = path.resolve(projectRoot, name);
+    if (!input.exists(p)) continue;
+    const opts = loadEffectiveOptions(p, new Set(), 0, input, read);
     if (!opts) continue;
     // Remember the first readable config so a `paths`-less project still
     // logs the file it was judged on, but keep looking: a config that

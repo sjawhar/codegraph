@@ -20,17 +20,20 @@ import { CodeGraph } from '../src';
 import { buildDeadCodeReport } from '../src/graph/dead-code';
 import { declaredDependencies, dependsOn } from '../src/resolution/frameworks/package-deps';
 import type { ResolutionContext } from '../src/resolution/types';
+import { testContextReads } from './resolution-context-input';
 
 /** A context over an indexed file list and the manifests on disk, recording every probe. */
 function tree(files: string[], manifests: Record<string, Record<string, Record<string, string>>>) {
   const probes: string[] = [];
   const context = {
     getAllFiles: () => files,
-    fileExists: (p: string) => {
-      probes.push(p);
-      return p in manifests;
-    },
-    readFile: (p: string) => (p in manifests ? JSON.stringify(manifests[p]) : null),
+    ...testContextReads({
+      fileExists: (p: string) => {
+        probes.push(p);
+        return p in manifests;
+      },
+      readFile: (p: string) => (p in manifests ? JSON.stringify(manifests[p]) : null),
+    }),
   } as unknown as ResolutionContext;
   return { context, probes };
 }

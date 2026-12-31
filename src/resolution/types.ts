@@ -5,6 +5,7 @@
  */
 
 import { EdgeKind, Language, Node, ReferenceKind } from '../types';
+import type { InputReader } from './input-reader';
 
 /**
  * An unresolved reference from extraction
@@ -93,6 +94,8 @@ export interface ResolutionResult {
  * Context for resolution - provides access to the graph
  */
 export interface ResolutionContext {
+  /** Project inputs used by both framework detection and resolution. */
+  readonly input: InputReader;
   /** Get all nodes in a file */
   getNodesInFile(filePath: string): Node[];
   /** Whether any node in the file is exported (`getNodesInFile(f).some(n => n.isExported)`), as one indexed probe. */
@@ -294,15 +297,12 @@ export interface ResolutionContext {
    * re-export chains when this is provided.
    */
   getReExports?(filePath: string, language: Language): ReExport[];
-  /**
-   * List immediate subdirectories of `relativePath` (relative to the
-   * project root). Returns an empty array when the path doesn't exist
-   * or isn't a directory. Used by framework resolvers that need to
-   * walk build-system metadata (e.g. Cargo workspace globs). Optional
-   * so external context implementations and test fixtures compile
-   * without modification.
-   */
-  listDirectories?(relativePath: string): string[];
+  /** Immediate subdirectories, in the filesystem's listing order. */
+  listDirectories(relativePath: string): string[];
+  /** Read project and props files in listing order, skipping unreadable files. */
+  readCSharpProjectFiles(relativePath: string): Iterable<readonly [name: string, text: string]>;
+  /** Settings from the first VB.NET project in the directory, or null if there is none. */
+  readVbProjectInfo(relativePath: string): VbProjectInfo | null;
   /**
    * C/C++ include search directories (relative to project root),
    * extracted from compile_commands.json or discovered by heuristic.
@@ -323,6 +323,11 @@ export interface ResolutionContext {
    * reading the import nodes themselves.
    */
   getCppIncludeNodes?(): Array<Pick<Node, 'id' | 'name' | 'filePath' | 'language' | 'startLine' | 'startColumn'>>;
+}
+
+export interface VbProjectInfo {
+  root: string[];
+  imports: string[];
 }
 
 /**
