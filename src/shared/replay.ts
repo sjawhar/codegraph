@@ -34,9 +34,18 @@ import { DEPENDENCY_COVERAGE, planDependencyFeed, UnprovedDependencyFeed, type D
 import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVERLAY_OUTCOMES,
   readBaseDependencySchedule, sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import { prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 
 class UnprovedDependencyReplay extends Error {}
+
+/**
+ * The prior overlay cannot be the keyed predecessor of this edit. The sync drops it and
+ * rebuilds from the base (publishOverlay), which writes a keyed-capable predecessor.
+ */
+export class PriorOverlayRefused extends Error {
+  constructor(readonly reason: string) { super(reason); }
+}
 
 export interface ReplayOverlayOptions {
   checkoutRoot: string;
@@ -57,6 +66,8 @@ export interface ReplayOverlayOptions {
   onParse?: (file: string) => void;
   forceExactReplay?: boolean;
   sparsePublicationFallback?: string;
+  /** Why the sync dropped its prior overlay; the rebuild from the base reports this reason. */
+  rebuildReason?: string;
   measureReplayWork?: boolean;
 }
 
@@ -87,31 +98,48 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
   const patch = await tryPatchOverlay(options);
   if (patch && 'replay' in patch) return patch.replay;
   const sparsePublicationFallback = patch?.fallback ?? options.sparsePublicationFallback;
-  let verifiedExtractionPath: string | undefined;
-  let verifiedPriorExtractionPath: string | undefined;
-  let firstEditFallback: string | undefined;
+  // A caller that asks for exact replay gets it: the test oracle, or a rebuild a sync asked for.
+  if (options.forceExactReplay) return buildReplayOverlay(options, { sparsePublicationFallback });
+  // A sync always names its predecessor (a published overlay or the base). Only a caller
+  // outside a sync names neither; it gets the grouped builder, which is a test oracle.
+  if (!options.previousOverlayPath && !options.basePredecessor) return groupedReplayOracle(options, sparsePublicationFallback);
+  let refusal: { reason: string; verifiedExtractionPath?: string };
   try {
-    try {
-      const dependencyPatch = await tryDependencyPatch(options);
-      if (dependencyPatch) return dependencyPatch;
-    } catch (error) {
-      if (!(error instanceof UnprovedDependencyPatch)) throw error;
-      verifiedExtractionPath = error.verifiedExtractionPath;
-      verifiedPriorExtractionPath = error.verifiedPriorExtractionPath;
-      if (!options.basePredecessor) throw error;
-      // The old builder can still prove group and witness reuse. It will see
-      // only the verified extraction, never the sparse candidate's outputs.
-      firstEditFallback = error.message;
-    }
-    return await buildReplayOverlay(options, { sparsePublicationFallback, verifiedExtractionPath, firstEditFallback });
+    const keyed = await tryDependencyPatch(options);
+    if (keyed) return options.rebuildReason === undefined ? keyed : reportRebuild(keyed, options.rebuildReason);
+    refusal = { reason: 'unaligned-predecessor-edit' };
+  } catch (error) {
+    if (error instanceof IncompatibleOrDamaged) refusal = { reason: error.reason };
+    else if (error instanceof UnprovedDependencyPatch) {
+      refusal = { reason: error.message, verifiedExtractionPath: error.verifiedExtractionPath };
+    } else throw error;
+  }
+  // A prior overlay that the keyed route refuses is dropped: publishOverlay rebuilds from the
+  // base on the keyed route, which seals a keyed predecessor (ruling 136 section 5).
+  if (options.previousOverlayPath) throw new PriorOverlayRefused(refusal.reason);
+  // From the base, the keyed route refused the edit itself. Exact replay seals what it can.
+  return buildReplayOverlay({ ...options, forceExactReplay: true }, {
+    sparsePublicationFallback, dependencyFallback: refusal.reason, verifiedExtractionPath: refusal.verifiedExtractionPath,
+  });
+}
+
+/** A keyed rebuild from the base after the prior overlay was dropped reports the reason it was dropped. */
+function reportRebuild(replay: OverlayReplay, reason: string): OverlayReplay {
+  const execution = replay.replayWork.dependencyExecution;
+  if (execution) replay.replayWork.dependencyExecution = { ...execution, route: 'fallback', reason };
+  return replay;
+}
+
+/** The grouped builder and its exact retry. No sync reaches it (see replayOverlay); tests compare against it. */
+async function groupedReplayOracle(options: ReplayOverlayOptions, sparsePublicationFallback?: string): Promise<OverlayReplay> {
+  try {
+    return await buildReplayOverlay(options, { sparsePublicationFallback });
   } catch (error) {
     const dependencyFallback = error instanceof UnprovedDependencyReplay || error instanceof UnprovedDependencyFeed;
     if (!(dependencyFallback || error instanceof UnprovedPhaseReplay)) throw error;
     // Discard any staged writes before using the exact-capable driver.
     return buildReplayOverlay({ ...options, forceExactReplay: true }, {
       sparsePublicationFallback,
-      verifiedExtractionPath,
-      verifiedPriorExtractionPath,
       ...(dependencyFallback ? { dependencyFallback: error.message } : { transitiveFallback: error.message }),
     });
   }
@@ -121,9 +149,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
   sparsePublicationFallback?: string;
   transitiveFallback?: string;
   dependencyFallback?: string;
-  firstEditFallback?: string;
   verifiedExtractionPath?: string;
-  verifiedPriorExtractionPath?: string;
 }): Promise<OverlayReplay> {
   const { checkoutRoot, baseDbPath, workArea } = options;
   const directory = fs.mkdtempSync(path.join(workArea, '.replay-'));
@@ -158,7 +184,9 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const work = createReplayWork(!options.forceExactReplay, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     if (fallbacks.sparsePublicationFallback !== undefined) work.sparsePublicationFallback = fallbacks.sparsePublicationFallback;
     if (fallbacks.transitiveFallback !== undefined) work.transitiveExecution = { result: 'fallback', reason: fallbacks.transitiveFallback };
-    const dependencyFallback = fallbacks.dependencyFallback ?? fallbacks.firstEditFallback;
+    // A sync's exact replay always reports its route and the reason it left the keyed route.
+    const dependencyFallback = fallbacks.dependencyFallback ??
+      (options.forceExactReplay && options.discovery ? fallbacks.sparsePublicationFallback : undefined);
     if (dependencyFallback !== undefined) {
       work.dependencyExecution = { route: 'fallback', reason: dependencyFallback,
         producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
@@ -178,7 +206,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
       const extraction = replayExtractionSelection(extractedDb, differing, digests, (file, language) =>
         JSON.stringify([language, orchestrator.extractionSignature(file, language), kernelRoutes(language),
           process.env.CODEGRAPH_KERNEL_PATH ?? null]),
-      options.forceExactReplay ? fallbacks.verifiedPriorExtractionPath : options.previousOverlayPath, fallbacks.verifiedExtractionPath);
+      // Exact replay rebuilds from the base: it never reuses a prior overlay's extraction rows.
+      options.forceExactReplay ? undefined : options.previousOverlayPath, fallbacks.verifiedExtractionPath);
       const result = await orchestrator.indexAll(undefined, undefined, undefined, undefined, undefined, {
         ...extraction,
         sourceScan: options.reuseSourceScan ? authorizedSourceScan(checkoutRoot, options.verificationInputs) : undefined,
@@ -281,7 +310,9 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     const referenceWitnesses = new ReferenceWitnesses(logicalDb, 'reuse', undefined, false, overlayCapture);
     let captureBaseSlots = false;
     let captureInitialOrder = false;
-    const initialOrderEligible = !hasPrior && options.discovery !== undefined &&
+    // Exact replay rebuilds from the base whether or not a prior overlay exists, so it seeds the
+    // keyed receipts (bundle order, schedule coverage, dependency seal) in both cases.
+    const initialOrderEligible = (options.forceExactReplay || !hasPrior) && options.discovery !== undefined &&
       baseDependencyReceipt === 'sealed' && readBaseDependencySchedule(db)?.version === 1;
     const basePopulation = !hasPrior && work.grouped && options.onlyAddedInputs &&
       options.changed.length === 0 && options.deleted.length === 0 && !extractionChangedOutsideDiscovery &&

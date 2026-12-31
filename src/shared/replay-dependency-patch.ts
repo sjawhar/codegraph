@@ -68,7 +68,7 @@ import { ReplayInputChecks, type InputWitness } from './witnesses';
 const BATCH_SIZE = 5000;
 
 export class UnprovedDependencyPatch extends UnprovedDependencyFeed {
-  constructor(reason: string, readonly verifiedExtractionPath?: string, readonly verifiedPriorExtractionPath?: string) { super(reason); }
+  constructor(reason: string, readonly verifiedExtractionPath?: string) { super(reason); }
 }
 
 function baseInputsMatch(root: string, inputs: readonly InputWitness[]): boolean {
@@ -115,7 +115,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   const snapshots: string[] = [];
   const discardSnapshots = () => { for (const filename of snapshots) fs.unlinkSync(filename); };
   let verifiedExtractionPath: string | undefined;
-  let verifiedPriorExtractionPath: string | undefined;
   try {
     attachImmutableBase(db, baseDbPath);
     const schedule = readProvenBaseSchedule(db);
@@ -125,7 +124,6 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) return undefined;
     attachPriorOverlay(db, predecessor);
     if (!requireProvenPriorReceipts(db, 'prior_overlay', !fromBase)) return undefined;
-    verifiedPriorExtractionPath = previousOverlayPath;
     const graph = readProvenPriorCoverage(db, 'prior_overlay');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
@@ -503,7 +501,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   } catch (error) {
     discardSnapshots();
     if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedDependencyFeed) {
-      throw new UnprovedDependencyPatch(error.message, verifiedExtractionPath, verifiedPriorExtractionPath);
+      throw new UnprovedDependencyPatch(error.message, verifiedExtractionPath);
     }
     throw error;
   } finally { connection.close(); }
