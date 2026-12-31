@@ -91,6 +91,14 @@ const RELAUNCH_GUARD_ENV = 'CODEGRAPH_WASM_RELAUNCHED';
  */
 export const HOST_PPID_ENV = 'CODEGRAPH_HOST_PPID';
 
+/**
+ * The relaunching process's own pid, set for the relaunched child only. The
+ * ruling 191a sync record names it as `launcherPid`
+ * (src/shared/sync-record.ts reads the same name), so a harness that spawned
+ * the CLI can bind the record its relaunched child wrote to its spawn.
+ */
+export const LAUNCHER_PID_ENV = 'CODEGRAPH_LAUNCHER_PID';
+
 /** True when every required WASM runtime flag is already present in `execArgv`. */
 export function processHasWasmRuntimeFlags(
   execArgv: readonly string[] = process.execArgv
@@ -131,7 +139,7 @@ export function relaunchWithWasmRuntimeFlagsIfNeeded(scriptPath: string): void {
   const argv = buildRelaunchArgv(scriptPath, process.argv.slice(2));
   const result = spawnSync(process.execPath, argv, {
     stdio: 'inherit',
-    env: { ...process.env, [RELAUNCH_GUARD_ENV]: '1', [HOST_PPID_ENV]: String(process.ppid) },
+    env: { ...process.env, [RELAUNCH_GUARD_ENV]: '1', [HOST_PPID_ENV]: String(process.ppid), [LAUNCHER_PID_ENV]: String(process.pid) },
     windowsHide: true,
   });
 
