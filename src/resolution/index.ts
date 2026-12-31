@@ -79,7 +79,8 @@ import {
   isNpmPackageName, lastWorkspaceDiscovery, readInputMemo, readResolverSource, replayInputMemo, unownedInputReads,
   type ContextReads, type InputReader,
 } from './input-reader';
-import type { SharedPhaseObserver } from '../shared/phases';
+import { harnessWholeGraphSynthesis, type SharedPhaseObserver } from '../shared/phases';
+import { countSyncWork, enterSyncResolve } from '../shared/sync-record';
 import type { BaseBuildProgress } from '../shared/base-build-progress';
 import type { GoFuncFieldSynthesis } from '../shared/go-func-field-replay';
 import { fingerprintReferenceProbe, FRAMEWORK_NOOP_VERSION, type ReferenceOutcome, type ReferenceWitnesses } from '../shared/reference-witnesses';
@@ -1893,6 +1894,7 @@ export class ReferenceResolver {
   }
 
   resolveOne(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
+    countSyncWork('resolveOneCalls');
     if (selectedView) {
       const context = this.observeDependencyView(selectedView);
       this.lastResolved = { ref, context };
@@ -3362,6 +3364,8 @@ export class ReferenceResolver {
   }
 
   private resolveOneTimed(ref: UnresolvedRef, selectedView?: ResolutionContext): ResolvedRef | null {
+    // One exact resolution attempt per reference a resolution loop takes up.
+    countSyncWork('exactAttempts');
     if (!this.resolveProfile) return this.resolveOne(ref, selectedView);
     const t0 = process.hrtime.bigint();
     const result = this.resolveOne(ref, selectedView);
@@ -3561,6 +3565,17 @@ export class ReferenceResolver {
    * up resolved refs after each batch to avoid accumulating large arrays.
    */
   async resolveAndPersistBatched(
+    ...args: Parameters<ReferenceResolver['resolveBatchesAndSynthesize']>
+  ): Promise<ResolutionResult> {
+    // Ruling 191a counts the whole scans a sync makes while resolution runs.
+    const leave = enterSyncResolve();
+    try {
+      return await this.resolveBatchesAndSynthesize(...args);
+    } finally { leave(); }
+  }
+
+  /** resolveAndPersistBatched's work, inside its whole-scan window. */
+  async resolveBatchesAndSynthesize(
     onProgress?: (current: number, total: number) => void,
     batchSize: number = 5000,
     onSynthesisProgress?: (done: number, total: number) => void,
@@ -4159,6 +4174,7 @@ export class ReferenceResolver {
     const tSynth = Date.now();
     const synthesis = synthesize ? this.baseBuildProgress?.('callback-synthesis') : undefined;
     try {
+      if (synthesize) await this.runHarnessWholeGraphSynthesis();
       if (synthesize) aggregateStats.byMethod['callback-synthesis'] = referenceFeed?.settleSynthesis
         ? await referenceFeed.settleSynthesis(this.context) : await synthesizeCallbackEdges(
         this.queries,
@@ -4255,6 +4271,24 @@ export class ReferenceResolver {
     return changed;
   }
 
+  /**
+   * Test-only control of ruling 191a (CODEGRAPH_HARNESS_FAULT wholeGraphSynthesis):
+   * run the normal whole-graph synthesis inside this synthesis step, on a fresh
+   * resolver over a view of the same database that drops its writes, so the
+   * graph and the step's own captured reads stay as they were.
+   */
+  private async runHarnessWholeGraphSynthesis(): Promise<void> {
+    const calls = harnessWholeGraphSynthesis();
+    if (calls === 0) return;
+    const readOnly = new Proxy(this.queries, {
+      get: (target, key) => key === 'insertEdges' || key === 'replaceSynthesisInputs'
+        ? () => undefined : Reflect.get(target, key, target),
+    });
+    for (let i = 0; i < calls; i++) {
+      await synthesizeCallbackEdges(readOnly, new ReferenceResolver(this.projectRoot, readOnly).context);
+    }
+  }
+
   /** Replace synthesis only after every base-resolution pass has finished. */
   async refreshSynthesis(
     dbPath: string,
@@ -4281,6 +4315,8 @@ export class ReferenceResolver {
    * project with no Python.
    */
   getPythonRootFingerprint(discoveredPythonFiles?: readonly string[]): string {
+    // A pass over the whole discovered Python list, or the whole index (M2).
+    if (!discoveredPythonFiles || discoveredPythonFiles.length > 0) countSyncWork('wholeProjectPythonFingerprints');
     const context = this.diskContext();
     if (discoveredPythonFiles) {
       // Disjoint claims on the same root keep the first reach. Match SQLite's BINARY path order.

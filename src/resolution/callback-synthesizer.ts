@@ -82,6 +82,7 @@ import { jsxCode } from './jsx-code';
 import { isTestPath } from '../search/query-utils';
 import { withoutLongRuns } from '../file-limits';
 import { nodesNamed } from './nodes-around';
+import { countSyncWork } from '../shared/sync-record';
 
 export { MAX_CALLBACKS_PER_CHANNEL } from './field-channel-synthesizer';
 const EVENT_FANOUT_CAP = 6; // skip events with more handlers/dispatchers than this (too generic without type info)
@@ -4852,6 +4853,7 @@ export async function synthesizeCallbackEdges(
   whilePoolBusy?: () => void,
   goSynthesis?: GoFuncFieldSynthesis
 ): Promise<number> {
+  countSyncWork('wholeGraphSynthesisCalls');
   // Each sub-pass below is a whole-graph scan, and there are ~30 of them, all
   // running synchronously on the indexer's main thread. Their AGGREGATE can run
   // for well over a minute on a large repo — long enough for the #850 liveness
