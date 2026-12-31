@@ -72,8 +72,9 @@ interface CaseOptions {
   /** A posting kind that arm U's lookup leaves out. */
   dropParentBaseKind?: string;
   /**
-   * For the named readers only, the one posting kind both arms' lookups may select them
-   * through; null selects them through none. The lookup still yields every other reader.
+   * For the named readers only, the one posting kind (or one `kind|key` address) both arms'
+   * lookups may select them through; null selects them through none. The lookup still yields
+   * every other reader.
    */
   namedThrough?: string | null;
   /**
@@ -273,13 +274,13 @@ function readRows(db: SqliteDatabase): GraphRows {
  */
 function observedPostings(
   postings: selection.PostingLookup, selectors: Map<number, string[]>, drop?: string | readonly string[],
-  admit?: (producer: number, kind: string) => boolean,
+  admit?: (producer: number, kind: string, key: string) => boolean,
 ): selection.PostingLookup {
   const dropped = new Set(typeof drop === 'string' ? [drop] : drop ?? []);
   const readers = function* (address: selection.LookupAddress): Generator<selection.ProducerId> {
     if (dropped.has(address[0])) return;
     for (const producer of postings.readers(address)) {
-      if (admit && !admit(producer, address[0])) continue;
+      if (admit && !admit(producer, address[0], address[1])) continue;
       const addresses = selectors.get(producer) ?? [];
       addresses.push(`${address[0]}|${address[1]}`);
       selectors.set(producer, addresses);
@@ -305,11 +306,11 @@ function namedProducers(view: selection.SelectionView, readers: readonly NamedRe
 /** The `namedThrough` filter of one arm, or undefined when the option is not set. */
 function admitNamed(
   view: selection.SelectionView, readers: readonly NamedReader[], through: string | null | undefined,
-): ((producer: number, kind: string) => boolean) | undefined {
+): ((producer: number, kind: string, key: string) => boolean) | undefined {
   if (through === undefined) return undefined;
   const named = namedProducers(view, readers);
   if (named.size === 0) throw new Error(`no named reader is a reference of P: ${JSON.stringify(readers)}`);
-  return (producer, kind) => !named.has(producer) || kind === through;
+  return (producer, kind, key) => !named.has(producer) || kind === through || `${kind}|${key}` === through;
 }
 
 /** P's raw references by rowid (`file:line:kind:name`), the named readers' rowids and their postings, read from `base`. */
@@ -1234,3 +1235,119 @@ describe('ANSWER_FIELDS are the node facts that decide a resolver answer', () =>
     }, 180_000);
 });
 
+// ---- Posting kinds outside the section 6 table: framework-set, project-package-inventory, scope|deferred ----
+
+/**
+ * Repair plan section 10, seventeenth change log: the resolver posts three kinds the kind table
+ * does not list. Each row changes what one of them answers for a named reader. Both arms may select
+ * the named readers only through `through` (a kind, or one `kind|key` address), and the published
+ * graph must equal a fresh index of T. Each control selects them through no posting: they are not
+ * re-resolved, the sync stays keyed, and the fresh index rejects it.
+ */
+interface PostedRow extends SelectionCase {
+  /** The kind, or the one `kind|key` address, whose posting alone selects the named readers. */
+  through: string;
+  /** As for walkedRows: arm S re-runs only the readers the shared selection returns. */
+  withholdVisibilityReaders?: boolean;
+}
+
+/** Whether a posted address (`kind|key`) is `through`: that address, or any address of that kind. */
+const isThrough = (address: string, through: string) =>
+  through.includes('|') ? address === through : address.startsWith(`${through}|`);
+
+const postedRows: Record<string, PostedRow> = {
+  // Django is detected once manage.py exists. Its resolver then answers a capitalized bare name with
+  // the class of that name in models/ (djangoResolver.resolve); before, python's framework set is empty.
+  'framework-set': {
+    through: 'framework-set',
+    before: {
+      'models/article.py': 'class Article:\n    pass\n',
+      'views.py': 'def show():\n    return Article()\n',
+    },
+    change: { 'manage.py': 'import os\n' },
+    readers: [{ file: 'views.py', kind: 'calls', name: 'Article' }],
+  },
+  // node_modules/foo is installed, so the bare import is out of the repository until a package of the
+  // project's own takes the name: lib/package.json is renamed to foo (isInstalledPackage reads
+  // projectPackageNames, the names of the package.json files above the indexed files).
+  'project-package-inventory': {
+    through: 'project-package-inventory',
+    before: {
+      'package.json': '{"name":"root"}\n',
+      'lib/package.json': '{"name":"lib"}\n', 'lib/index.ts': 'export function x() { return 1; }\n',
+      'node_modules/foo/package.json': '{"name":"foo"}\n', 'node_modules/foo/index.js': 'exports.x = function x() { return 2; };\n',
+      'use.ts': "import { x } from 'foo';\nexport function u() { return x(); }\n",
+    },
+    change: { 'lib/package.json': '{"name":"foo"}\n' },
+    readers: [{ file: 'use.ts', kind: 'imports', name: 'foo' }, { file: 'use.ts', kind: 'calls', name: 'x' }],
+  },
+  // PROBE (not for merge): the same reads through other edits.
+  'framework-set, requirements.txt': {
+    through: 'framework-set',
+    before: {
+      'models/article.py': 'class Article:\n    pass\n',
+      'views.py': 'def show():\n    return Article()\n',
+    },
+    change: { 'requirements.txt': 'django\n' },
+    readers: [{ file: 'views.py', kind: 'calls', name: 'Article' }],
+  },
+  'project-package-inventory, a file joins its package': {
+    through: 'project-package-inventory',
+    before: {
+      'package.json': '{"name":"root"}\n', 'lib/package.json': '{"name":"foo"}\n',
+      'node_modules/foo/package.json': '{"name":"foo"}\n', 'node_modules/foo/index.js': 'exports.x = function x() { return 2; };\n',
+      'use.ts': "import { x } from 'foo';\nexport function u() { return x(); }\n",
+    },
+    change: { 'lib/index.ts': 'export function x() { return 1; }\n' },
+    readers: [{ file: 'use.ts', kind: 'imports', name: 'foo' }, { file: 'use.ts', kind: 'calls', name: 'x' }],
+  },
+  // `this.handle` is no member of C, so the first pass defers it (deferReference); P gains handle.
+  'scope|deferred': { through: 'scope|deferred', ...inheritedMember, withholdVisibilityReaders: true },
+};
+
+/** Each named reader posted an address that is `through` in P; a failure names what each posted. */
+function expectPostedThrough(run: CaseRun, through: string): void {
+  const missing: string[] = [];
+  for (const [reader, ids] of run.named) {
+    if (ids.length === 0) {
+      throw new Error(`the fixture names ${reader}, which is not a reference of P: ${JSON.stringify([...run.references.values()])}`);
+    }
+    for (const id of ids) {
+      const posted = run.postings.get(id) ?? [];
+      if (!posted.some(address => isThrough(address, through))) missing.push(`${id} ${run.references.get(id)} ${JSON.stringify(posted)}`);
+    }
+  }
+  if (missing.length) throw new Error(`named readers that post no ${through} address in P: ${JSON.stringify(missing)}`);
+}
+
+/** Each named reader is selected in both arms, and only through addresses that are `through`. */
+function expectSelectedThrough(run: CaseRun, through: string): void {
+  for (const ids of run.named.values()) {
+    for (const id of ids) {
+      for (const [arm, selectors] of [['S', run.schema[0]!.selectors], ['U', run.parentBase.selectors], ['U pre-seal', run.preSeal.selectors]] as const) {
+        const addresses = selectors.get(id) ?? [];
+        expect(addresses.length > 0 && addresses.every(address => isThrough(address, through)),
+          `arm ${arm}: the addresses that select ${id} ${run.references.get(id)} (${JSON.stringify(addresses)}) are ${through}`).toBe(true);
+      }
+    }
+  }
+}
+
+describe.runIf(process.platform === 'linux')('a posting kind outside the kind table selects its reader alone', () => {
+  for (const [name, row] of Object.entries(postedRows)) {
+    const visibility = row.withholdVisibilityReaders ? { withholdVisibilityReaders: true } : {};
+    test(`posted ${name} alone`, async () => {
+      const run = await runCase(row, { namedThrough: row.through, ...visibility });
+      expectPostedThrough(run, row.through);
+      expectSameSelection(run);
+      expectNamedReaders(run);
+      expectSelectedThrough(run, row.through);
+      keyedOnly(run);
+      expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+    }, 180_000);
+
+    test(`posted ${name} alone control: selected through no posting, a fresh index rejects the sync`, async () => {
+      expectUnselectedRejected(await runCase(row, { namedThrough: null, ...visibility }));
+    }, 180_000);
+  }
+});
