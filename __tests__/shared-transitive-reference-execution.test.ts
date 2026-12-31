@@ -11,6 +11,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { generationDirectory, openSharedIndex } from '../src/shared/store';
+import { openLockFreeStorageSnapshot } from './shared-storage-snapshot';
 
 const repo = 'github.com/example/transitive-reference';
 const directories: string[] = [];
@@ -94,6 +95,14 @@ function openPublished(checkout: SharedCheckout) {
   return connection;
 }
 
+// A product reader holds shared-init.lock shared, and a sync in this process
+// refuses while one is open (ruling 204). So each reader closes before the next
+// sync, and the test opens a new one to read what the sync published.
+function readPublished<T>(checkout: SharedCheckout, read: (db: SqliteDatabase) => T): T {
+  const reader = openPublished(checkout);
+  try { return read(reader.getDb()); } finally { reader.close(); }
+}
+
 function targetEdges(db: SqliteDatabase) {
   return db.prepare(`SELECT s.name AS fromName, e.kind, t.qualified_name AS target,
     json_extract(e.metadata, '$.resolvedBy') AS resolvedBy FROM edges e
@@ -138,13 +147,21 @@ function baseProducers(db: SqliteDatabase) {
     CROSS JOIN base.resolution_reference_producers p ON p.raw_id = r.id ORDER BY p.batch, p.raw_id`).all();
 }
 
-async function measureSync(checkout: SharedCheckout, generation: string, db: SqliteDatabase, stages = 1, middle = false) {
+// What measureSync reads from the published overlay before the sync: the nodes it
+// watches, and the prototype that every SQLite connection shares, the sync's own
+// included, for it to spy on.
+function syncInputs(db: SqliteDatabase, middle = false) {
   const derivedId = db.prepare("SELECT id FROM nodes WHERE file_path = 'derived.ts' AND name = 'Derived'").get().id;
   const prerequisiteOwner = middle
     ? db.prepare("SELECT id FROM nodes WHERE file_path = 'middle.ts' AND name = 'Middle'").get().id
     : derivedId;
   const rightId = db.prepare("SELECT id FROM nodes WHERE file_path = 'right.ts' AND name = 'Right'").get().id;
   const edgeReaderId = db.prepare("SELECT id FROM nodes WHERE file_path = 'derived.ts' AND name = 'runViaSuper'").get().id;
+  return { derivedId, prerequisiteOwner, rightId, edgeReaderId, adapter: Object.getPrototypeOf(db) as SqliteDatabase };
+}
+
+async function measureSync(checkout: SharedCheckout, generation: string, inputs: ReturnType<typeof syncInputs>, stages = 1) {
+  const { derivedId, prerequisiteOwner, rightId, edgeReaderId, adapter } = inputs;
   const results: replay.OverlayReplay[] = [];
   const run = replay.replayOverlay;
   const executor = vi.spyOn(replay, 'replayOverlay').mockImplementation(async options => {
@@ -181,7 +198,6 @@ async function measureSync(checkout: SharedCheckout, generation: string, db: Sql
     }
     return result;
   });
-  const adapter = Object.getPrototypeOf(db) as SqliteDatabase;
   const scripts = vi.spyOn(adapter, 'exec');
   const prepare = adapter.prepare;
   const postingPlans: string[][] = [];
@@ -229,9 +245,7 @@ test.runIf(process.platform === 'linux')('schedules the unchanged reader from th
   const samples = [];
   for (const background of [4, 128]) {
     const { checkout, generation } = await fixture(background, { legacy: true });
-    const prior = openPublished(checkout);
-    try {
-      const db = prior.getDb();
+    const { inputs, prerequisite, dependent, directReader } = readPublished(checkout, db => {
       expect(targetEdges(db)).toEqual(expectedEdges('Left'));
       const producers = baseProducers(db);
       for (const phase of ['prerequisite', 'dependent']) {
@@ -245,10 +259,16 @@ test.runIf(process.platform === 'linux')('schedules the unchanged reader from th
       expect(dependent).toMatchObject({ name: 'inheritedSignal', phase: 'dependent', outcome: 'resolved' });
       expect(directReader).toMatchObject({ name: 'value.inheritedSignal', phase: 'dependent', outcome: 'resolved' });
       expect(prerequisite!.batch).toBeLessThan(dependent!.batch);
+      return { inputs: syncInputs(db), prerequisite, dependent, directReader };
+    });
+    // A lock-free storage snapshot, not a product reader: it keeps the state from
+    // before the sync to show that the publish leaves it as it was.
+    const storageBeforeSync = openLockFreeStorageSnapshot(checkout, generation);
+    try {
       expect(fs.readFileSync(path.join(checkout.root, 'reader.ts'), 'utf8')).not.toContain('./barrel');
       write(checkout.root, 'barrel.ts', barrel('Right'));
-      const { result, exact, scheduledAllFiles, postingPlans } = await measureSync(checkout, generation, db);
-      expect(targetEdges(db)).toEqual(expectedEdges('Left'));
+      const { result, exact, scheduledAllFiles, postingPlans } = await measureSync(checkout, generation, inputs);
+      expect(targetEdges(storageBeforeSync.getDb())).toEqual(expectedEdges('Left'));
       const latest = openPublished(checkout);
       try {
         expect(targetEdges(latest.getDb())).toEqual(expectedEdges('Right'));
@@ -257,7 +277,7 @@ test.runIf(process.platform === 'linux')('schedules the unchanged reader from th
       expect(postingPlans).toEqual([[expect.stringMatching(/SEARCH (?:base\.)?reference_phase_contact USING PRIMARY KEY \(kind=\? AND key=\?\)/)]]);
       samples.push({ result, exact, scheduledAllFiles,
         prerequisiteId: prerequisite!.rawId, edgeReaderId: dependent!.rawId, directReaderId: directReader!.rawId });
-    } finally { prior.close(); }
+    } finally { storageBeforeSync.close(); }
   }
   const work = samples.map(({ result }) => {
     const phase = transitiveWork(result);
@@ -296,9 +316,7 @@ test.runIf(process.platform === 'linux').each([
   { middle: true, background: 4 },
 ])('reads a retargeted prerequisite (middle class: $middle, unrelated producers per phase: $background)', async ({ middle, background }) => {
   const { checkout, generation } = await fixture(background, { middle });
-  const prior = openPublished(checkout);
-  try {
-    const db = prior.getDb();
+  const { inputs, reader } = readPublished(checkout, db => {
     expect(targetEdges(db)).toEqual(expectedEdges('Left', middle));
     const producers = baseProducers(db);
     for (const phase of ['prerequisite', 'dependent']) {
@@ -316,9 +334,15 @@ test.runIf(process.platform === 'linux').each([
         WHERE kind = 'extends' AND key = ? AND producer = ?`).get(parent.id, reader!.rawId))
         .toEqual({ producer: reader!.rawId });
     }
+    return { inputs: syncInputs(db, middle), reader };
+  });
+  // A lock-free storage snapshot, not a product reader: it keeps the state from
+  // before the sync to show that the publish leaves it as it was.
+  const storageBeforeSync = openLockFreeStorageSnapshot(checkout, generation);
+  try {
     write(checkout.root, 'barrel.ts', barrel('Right'));
-    const { result, exact, edgeReads } = await measureSync(checkout, generation, db, 1, middle);
-    expect(targetEdges(db)).toEqual(expectedEdges('Left', middle));
+    const { result, exact, edgeReads } = await measureSync(checkout, generation, inputs);
+    expect(targetEdges(storageBeforeSync.getDb())).toEqual(expectedEdges('Left', middle));
     const latest = openPublished(checkout);
     try {
       expect(targetEdges(latest.getDb())).toEqual(expectedEdges('Right', middle));
@@ -332,7 +356,7 @@ test.runIf(process.platform === 'linux').each([
       route: 'keyed', producerVisits: 7, postingReads: 13, exactAttempts: 7, donorBytes: 0,
     });
     expect(result.publication?.work.clone).toBe('in-place');
-  } finally { prior.close(); }
+  } finally { storageBeforeSync.close(); }
 }, 120_000);
 
 test.runIf(process.platform === 'linux').each([
@@ -374,18 +398,23 @@ test.runIf(process.platform === 'linux').each([
     } finally { db.close(); }
   } finally { fs.chmodSync(base, mode); }
 
-  const prior = openPublished(checkout);
+  const inputs = readPublished(checkout, db => {
+    expect(targetEdges(db)).toEqual(expectedEdges('Left'));
+    return syncInputs(db);
+  });
+  // A lock-free storage snapshot, not a product reader: it keeps the state from
+  // before the sync to show that the publish leaves it as it was.
+  const storageBeforeSync = openLockFreeStorageSnapshot(checkout, generation);
   try {
-    expect(targetEdges(prior.getDb())).toEqual(expectedEdges('Left'));
     write(checkout.root, 'barrel.ts', barrel('Right'));
     const snapshots = fs.mkdtempSync(path.join(path.dirname(checkout.root), 'snapshots-'));
     vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', snapshots);
-    const { result, scheduledAllFiles } = await measureSync(checkout, generation, prior.getDb(), stages)
+    const { result, scheduledAllFiles } = await measureSync(checkout, generation, inputs, stages)
       .finally(() => vi.stubEnv('CODEGRAPH_SHARED_PHASE_SNAPSHOTS', undefined));
     expect(fs.readdirSync(snapshots).sort()).toEqual([
       '0-raw.db', '1-post-extract.db', '2-resolve-and-link.db', '3-final.db',
     ]);
-    expect(targetEdges(prior.getDb())).toEqual(expectedEdges('Left'));
+    expect(targetEdges(storageBeforeSync.getDb())).toEqual(expectedEdges('Left'));
     const latest = openPublished(checkout);
     try {
       expect(targetEdges(latest.getDb())).toEqual(expectedEdges('Right'));
@@ -394,7 +423,7 @@ test.runIf(process.platform === 'linux').each([
     expect(transitiveWork(result)).toEqual({ result: 'fallback', reason });
     expect(scheduledAllFiles).toBe(true);
     expect(result.replayWork.rawReferencesVisited).toBeGreaterThanOrEqual(6);
-  } finally { prior.close(); }
+  } finally { storageBeforeSync.close(); }
 });
 
 test.runIf(process.platform === 'linux')('drops phase reuse when a retained method lookup row changes', async () => {
