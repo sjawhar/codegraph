@@ -40,6 +40,7 @@ import { createReplayWork } from './replay-facts';
 import { PatchRows, patchWork, requirePatch, UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requirePostExtractGraph,
   requireProvenPriorReceipts } from './replay-predecessor-proof';
+import { requireIntact } from './replay-refusals';
 import { hasBaseReferenceBundleIndex } from './replay-reference-bundles';
 import { ReplayGroupAdmission } from './replay-reference-groups';
 import type { ReplayReferenceWrites } from './replay-references';
@@ -100,9 +101,12 @@ function stageBasePredecessor(filename: string, base: string, paths: readonly st
 /** Settle the affected occurrences against a private stage with no donor copy. */
 export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise<OverlayReplay | undefined> {
   const { checkoutRoot, baseDbPath, previousOverlayPath, discovery, verificationInputs } = options;
-  if (options.forceExactReplay || (!previousOverlayPath && !options.basePredecessor) || !discovery) return undefined;
+  // replayOverlay sends exact replay elsewhere, and a sync always names its predecessor
+  // (publishOverlay passes the base when no overlay exists), so only a missing base is left here.
+  requireIntact(previousOverlayPath || options.basePredecessor, 'missing-predecessor');
+  if (!discovery) throw new UnprovedDependencyPatch('missing-input-discovery');
   const scan = options.reuseSourceScan && authorizedSourceScan(checkoutRoot, verificationInputs);
-  if (!scan) return undefined;
+  if (!scan) throw new UnprovedDependencyPatch('missing-authorized-source-scan');
   const inputPaths = discovery.paths;
   const offsets = new Map(scan.paths.map((file, order) => [file, order]));
   const directory = fs.mkdtempSync(path.join(options.workArea, '.dependency-'));
@@ -118,13 +122,14 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
   try {
     attachImmutableBase(db, baseDbPath);
     const schedule = readProvenBaseSchedule(db);
-    if (fromBase && (!schedule || !stageBasePredecessor(predecessor, baseDbPath,
-        readBaseSourcePaths(db) ?? scan.paths, options.publicationPageSize))) return undefined;
+    requirePatch(!fromBase || schedule, 'missing-base-dependency-schedule');
+    requirePatch(!fromBase || stageBasePredecessor(predecessor, baseDbPath,
+      readBaseSourcePaths(db) ?? scan.paths, options.publicationPageSize), 'unproved-base-predecessor');
     const inheritedInputs = fromBase ? options.basePredecessor ?? [] : [];
-    if (inheritedInputs.length && !baseInputsMatch(checkoutRoot, inheritedInputs)) return undefined;
+    requirePatch(!inheritedInputs.length || baseInputsMatch(checkoutRoot, inheritedInputs), 'changed-inherited-resolver-input');
     attachPriorOverlay(db, predecessor);
+    // Every publication route seals these receipts, so a predecessor without them is damaged or older.
     const previousPaths = requireProvenPriorReceipts(db, 'prior_overlay', { inPlace: !fromBase, sourcePaths: scan.paths });
-    if (!previousPaths) return undefined;
     const graph = readProvenPriorCoverage(db, 'prior_overlay');
     const alreadyIndexed = db.prepare(`SELECT 1 FROM prior_overlay.files WHERE path = @path
       UNION ALL SELECT 1 FROM base.files WHERE path = @path
@@ -147,9 +152,19 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     if (useBundles) requirePatch(hasBaseReferenceBundleIndex(db), 'missing-base-reference-bundle-index');
     if (!useBundles && (moved.size || changed.length !== inputPaths.length ||
         changed.some(file => !indexedReplacements.has(file) || !alreadyIndexed.get({ path: file })))) return undefined;
-    if (!inputPaths.length && !changed.length && !moved.size) return undefined;
     const work = createReplayWork(true, options.measureReplayWork ?? process.env.CODEGRAPH_TRACE_REPLAY_WORK === '1');
     const publication = patchWork(0, fromBase ? 'new' : 'in-place');
+    if (!inputPaths.length && !changed.length && !moved.size) {
+      // The unchanged route: the proven predecessor is current, so the publication changes no graph row.
+      work.dependencyExecution = { route: 'keyed', producerVisits: 0, postingReads: 0, exactAttempts: 0, donorBytes: 0 };
+      if (fromBase) db.exec('DETACH DATABASE prior_overlay');
+      return { stageDbPath: fromBase ? predecessor : stageDbPath, changedPaths: [], sourcePaths: scan.paths,
+        witnesses: [...inheritedInputs], referenceReuse: { reused: 0, invalidated: 0, resolved: 0, lineInputsDigested: 0 },
+        referenceWrites: { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 }, replayWork: work,
+        publication: { kind: 'patched', ...(fromBase ? {} : { apply: () => undefined }), validate(candidate) {
+          requirePatch(dependencyReceipt(candidate, 'main') === 'sealed', 'unsealed-patched-overlay');
+        }, discardSnapshots, work: publication } };
+    }
     const verify = admitSourceReads(checkoutRoot, verificationInputs);
     const checks = new ReplayInputChecks(checkoutRoot, verify);
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (filename, phase) => {
