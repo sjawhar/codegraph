@@ -572,5 +572,6 @@ test.runIf(linux).each(['from the base', 'after a rebuild'] as const)('base with
   const observed = { route, error: error && { name: error.name, reason: error.reason, message: error.message } };
   console.log(`R9_CARRY_BUNDLE_INDEX ${JSON.stringify({ predecessor, ...observed })}`);
   expect(route?.route, JSON.stringify(observed)).not.toBe('keyed');
-  expect(route?.reason ?? error?.reason, JSON.stringify(observed)).toBe('missing-base-reference-bundle-index');
+  // The keyed route refuses the base; its exact rebuild refuses too (S-e) and the sync stores needs-rebase.
+  expect(route?.reason ?? error?.reason ?? error?.message, JSON.stringify(observed)).toMatch(/missing-base-reference-bundle-index/);
 }, 180_000);
