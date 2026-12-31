@@ -182,7 +182,7 @@ async function step(checkout: SharedCheckout) {
   };
 }
 
-/** Drops the predecessor's edge-order column, so the next sync must fall back once (`unproved-predecessor-edge-order`). */
+/** Drops the predecessor's edge-order column, so the next sync must rebuild once (`unrecorded-predecessor-edge-order`). */
 function damagePredecessorEdgeOrder(checkout: SharedCheckout): void {
   const filename = overlayPath(checkout);
   const mode = fs.statSync(filename).mode & 0o777;
@@ -534,7 +534,7 @@ test.runIf(linux).each(Object.keys(alignedShapes))(
   damagePredecessorEdgeOrder(checkout);
   write(checkout.root, providerPath, `${provider}\ndef new_action():\n    return 3\n`);
   const rebuilt = await step(checkout);
-  expect(rebuilt.route, JSON.stringify(rebuilt.route)).toMatchObject({ route: 'fallback', reason: 'unproved-predecessor-edge-order' });
+  expect(rebuilt.route, JSON.stringify(rebuilt.route)).toMatchObject({ route: 'fallback', reason: 'unrecorded-predecessor-edge-order' });
   for (const [file, source] of Object.entries(shape.edit)) write(checkout.root, file, source);
   const next = await step(checkout);
   console.log(`R9_CARRY_ALIGNED ${JSON.stringify({ name, route: next.route, attempts: next.attempts.length })}`);
@@ -562,7 +562,7 @@ test.runIf(linux).each(['from the base', 'after a rebuild'] as const)('base with
     damagePredecessorEdgeOrder(checkout);
     write(checkout.root, providerPath, `${provider}\ndef new_action():\n    return 3\n`);
     const rebuilt = await step(checkout);
-    expect(rebuilt.route, JSON.stringify(rebuilt.route)).toMatchObject({ route: 'fallback', reason: 'unproved-predecessor-edge-order' });
+    expect(rebuilt.route, JSON.stringify(rebuilt.route)).toMatchObject({ route: 'fallback', reason: 'unrecorded-predecessor-edge-order' });
   }
   dropBaseReferenceBundleIndex(base);
   write(checkout.root, providerPath, `${provider}\ndef new_action():\n    return 4\n`);

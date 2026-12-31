@@ -191,7 +191,7 @@ function changeOverlay(checkout: SharedCheckout, change: (db: SqliteDatabase) =>
   } finally { fs.chmodSync(filename, mode); }
 }
 
-/** Drops the predecessor's edge-order column, so the next sync must fall back once (`unproved-predecessor-edge-order`). */
+/** Drops the predecessor's edge-order column, so the next sync must rebuild once (`unrecorded-predecessor-edge-order`). */
 function damagePredecessorEdgeOrder(checkout: SharedCheckout): void {
   changeOverlay(checkout, db => db.exec('ALTER TABLE resolution_dependency_schedule_coverage DROP COLUMN edge_order'));
 }
@@ -261,7 +261,7 @@ test.runIf(process.platform === 'linux')('B2: returns to keyed sync on the next 
     steps.push(stepRecord(checkout, generation, ready(await observeSync(checkout))));
   }
   console.log(`R9_REVIEW_POST_FALLBACK ${JSON.stringify({ repairRoute, afterRepair, steps })}`);
-  expect(repairRoute).toMatchObject({ route: 'fallback', reason: 'unproved-predecessor-edge-order' });
+  expect(repairRoute).toMatchObject({ route: 'fallback', reason: 'unrecorded-predecessor-edge-order' });
   for (const step of steps) expect(step.route, JSON.stringify(step)).toMatchObject({ route: 'keyed' });
 }, 120_000);
 
@@ -282,7 +282,7 @@ test.runIf(process.platform === 'linux')('B1 and B2 damaged arms: later edits ar
   console.log(`R9_REVIEW_POST_FALLBACK ${JSON.stringify(arms)}`);
   const evidence = JSON.stringify(arms);
   for (const arm of arms) {
-    expect(arm.steps[0]!.route, evidence).toMatchObject({ route: 'fallback', reason: 'unproved-predecessor-edge-order' });
+    expect(arm.steps[0]!.route, evidence).toMatchObject({ route: 'fallback', reason: 'unrecorded-predecessor-edge-order' });
     for (const step of arm.steps.slice(1)) expect(step.route, evidence).toMatchObject({ route: 'keyed' });
   }
 }, 300_000);
@@ -310,7 +310,7 @@ test.runIf(process.platform === 'linux')('D2: edits after an exact fallback with
       expect(step.route, `the next edit after an exact fallback is not keyed: ${evidence}`).toMatchObject({ route: 'keyed' });
       expect(step.goAttempts, `background Go references re-resolved: ${evidence}`).toBe(0);
     }
-    expect(arm.steps[0]!.route, evidence).toMatchObject({ route: 'fallback', reason: 'unproved-predecessor-edge-order' });
+    expect(arm.steps[0]!.route, evidence).toMatchObject({ route: 'fallback', reason: 'unrecorded-predecessor-edge-order' });
     expect(arm.steps[0]!.receipts, `the rebuild publishes the receipts a keyed publication has: ${evidence}`).toEqual(arm.established);
   }
 }, 300_000);
