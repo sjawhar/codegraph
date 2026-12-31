@@ -1,5 +1,5 @@
 import { describe, test } from 'vitest';
-import { expectKeyedTargetParity, runMemoCase, type MemoCase } from './shared-memo-fixture';
+import { expectKeyedTargetParity, expectSecondReaderPostings, runMemoCase, type MemoCase } from './shared-memo-fixture';
 
 // Ruling 190, group D: second-reader guards for framework resolver memos that post no dependencies on
 // a cache hit. In each case the first reader in path order fills the memo, the change edits only an
@@ -14,7 +14,8 @@ import { expectKeyedTargetParity, runMemoCase, type MemoCase } from './shared-me
 // never hits across references. Other languages (COBOL, Swift, .vue) share one view, and there the memo
 // is shared. So:
 // - the first block goes red on staleness when the caller-side posting is deleted and the memo is not
-//   routed (the read-boundary change, D4);
+//   routed (the read-boundary change, D4); its posting check is red while the memo is not routed, with
+//   the caller-side posting still in place;
 // - the second block stays green after that deletion while the memo is keyed by the view, and goes red
 //   only if the memo is also re-keyed by the view owner without a ruling 190 route.
 
@@ -136,17 +137,33 @@ const rnAliases: MemoCase = {
   },
 };
 
+// The posting check (expectSecondReaderPostings) reads each later reader's own postings from the base.
+// ReferenceResolver itself posts ('scope','project') for these framework readers before claimsReference
+// and resolve (src/resolution/index.ts:810-813, 2376-2378); that file is PR c2's, so these calls skip only
+// the "no ('scope','project')" clause. The key clause and the memo clause stay.
+const resolverScopeProjectIsC2 = { resolverScopeProject: 'c2' } as const;
+
 describe.runIf(process.platform === 'linux')("group D framework memos shared across references", () => {
   test("cics.ts:32 transidIndexes: a nested TRAN item's VALUE reaches a later TRANSID", async () => {
-    expectKeyedTargetParity(await runMemoCase(cicsTransid));
+    const run = await runMemoCase(cicsTransid);
+    expectKeyedTargetParity(run);
+    // c2: the resolver's own ('scope','project') (index.ts:810-813, 2376-2378).
+    expectSecondReaderPostings(run, cicsTransid, [], resolverScopeProjectIsC2);
   }, 120_000);
 
   test("swift-objc.ts:54 objcByCandidateSwiftBase: an ObjC rename reaches a later Swift call", async () => {
-    expectKeyedTargetParity(await runMemoCase(swiftBridge, { disabledPasses: ['closureCollEdges', 'rnEventEdgesList', 'rnXPlatEdges'] }));
+    const run = await runMemoCase(swiftBridge, { disabledPasses: ['closureCollEdges', 'rnEventEdgesList', 'rnXPlatEdges'] });
+    expectKeyedTargetParity(run);
+    // The map's fill reads only getNodesByKind('method') (swift-objc.ts buildObjcMap), so its input key
+    // is node-kind:method, not a key naming Store.m. c2: the resolver's own ('scope','project').
+    expectSecondReaderPostings(run, swiftBridge, [['node-kind', 'method']], resolverScopeProjectIsC2);
   }, 120_000);
 
   test("vue-router.ts:252 vueRouteTable: a renamed route reaches a later .vue router.push({ name })", async () => {
-    expectKeyedTargetParity(await runMemoCase(vueSfcRouteNames, { disabledPasses: ['vueRouterLinkEdges', 'vueEdges'] }));
+    const run = await runMemoCase(vueSfcRouteNames, { disabledPasses: ['vueRouterLinkEdges', 'vueEdges'] });
+    expectKeyedTargetParity(run);
+    // c2: the resolver's own ('scope','project') (index.ts:810-813, 2376-2378).
+    expectSecondReaderPostings(run, vueSfcRouteNames, [], resolverScopeProjectIsC2);
   }, 120_000);
 });
 
