@@ -5085,6 +5085,41 @@ function bareCallReceiver(ref: UnresolvedRef, context: ResolutionContext): { rec
   if (ref.referenceKind !== 'calls' || !/^[A-Za-z_$][\w$]*$/.test(ref.referenceName)) return null;
   const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
   if (!lines) return null;
+  let written: BareCallWritten | undefined;
+  if (isResolutionFileLineSnapshot(lines)) {
+    let calls = BARE_CALLS_WRITTEN.get(lines);
+    if (!calls) BARE_CALLS_WRITTEN.set(lines, (calls = new Map()));
+    const key = `${ref.line}\0${ref.column}\0${ref.referenceName}`;
+    written = calls.get(key);
+    if (written === undefined) calls.set(key, (written = bareCallWritten(lines, ref)));
+  } else {
+    written = bareCallWritten(lines, ref);
+  }
+  if (!written) return null;
+  // A JS `self` the file doesn't bind is the global object's own `self` — a
+  // worker's scope, or the page's `window` — never `this`, and is read as the
+  // path it is (`'self'` alone would read as `this`).
+  if (written.selfName && isBrowserHostGlobal('self', ref, context)) return { receiver: 'globalThis.self', links: [] };
+  return { receiver: written.receiver, links: [...written.links] };
+}
+
+/**
+ * How a call recorded by its bare name is written, from the file's lines alone:
+ * null for a call written bare (or not found); else whether the code before
+ * its `.` ends with a JS `self`, which names the global object where the file
+ * doesn't bind it, and the receiver and links bareCallReceiver gives otherwise.
+ */
+type BareCallWritten = { selfName: boolean; receiver: string; links: string[] } | null;
+
+/**
+ * By a file's frozen lines, and a call's line, column and name: how it is
+ * written. Resolving one call asks bareCallReceiver about four times, each
+ * compiling the name's pattern and running it on the line again. Each still
+ * reads the lines through its own view.
+ */
+const BARE_CALLS_WRITTEN = new WeakMap<readonly string[], Map<string, BareCallWritten>>();
+
+function bareCallWritten(lines: readonly string[], ref: UnresolvedRef): BareCallWritten {
   const name = ref.referenceName.replace(/\$/g, '\\$');
   const call = new RegExp(`(?<![\\w$])${name}\\s*(?:<[^<>()]*>|\\[(?:[^\\[\\]]|\\[[^\\[\\]]*\\])*\\])?\\s*[({]`);
   // Search the ref's own line first: a minified bundle is one line, and
@@ -5105,14 +5140,12 @@ function bareCallReceiver(ref: UnresolvedRef, context: ResolutionContext): { rec
   const before = text.slice(0, at.index).replace(/\s+$/, '');
   if (!/\??\.$/.test(before)) return null;
   const head = before.replace(/\??\.$/, '').replace(/\s+$/, '');
-  // A JS `self` the file doesn't bind is the global object's own `self` — a
-  // worker's scope, or the page's `window` — never `this`, and is read as the
-  // path it is (`'self'` alone would read as `this`).
-  if (isJsGlobalSelf(head, ref, context)) return { receiver: 'globalThis.self', links: [] };
-  if (/(?:^|[^\w$.])(?:this|self|super|Self)$/.test(head) || /(?:^|[^\w$.])super\s*\([^()]*\)$/.test(head)) return { receiver: 'self', links: [] };
+  const selfName = /(?:^|[^\w$.])self$/.test(head);
+  if (/(?:^|[^\w$.])(?:this|self|super|Self)$/.test(head) || /(?:^|[^\w$.])super\s*\([^()]*\)$/.test(head)) return { selfName, receiver: 'self', links: [] };
   const chain = /(?:^|[^\w$.#])((?:this|super)(?:\s*\??\.\s*#?[\w$]+)+)$/.exec(head);
   const links = chain ? chain[1]!.split('.').slice(1).map((l) => l.replace(/[\s?]/g, '')) : [];
-  return { receiver: head.slice(-40), links };
+  // Copies (as ownedString): a slice of the joined lines would keep all of them alive in the memo.
+  return { selfName, receiver: (' ' + head.slice(-40)).slice(1), links: links.map((l) => (' ' + l).slice(1)) };
 }
 
 /**
@@ -5162,11 +5195,6 @@ function usesNameOnlyAsReceiver(name: string, filePath: string, context: Resolut
   }
   memo.set(key, only);
   return only;
-}
-
-/** Whether `head`, the code before a call's `.`, ends with a JS `self` that names the global object. */
-function isJsGlobalSelf(head: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  return /(?:^|[^\w$.])self$/.test(head) && isBrowserHostGlobal('self', ref, context);
 }
 
 /**
