@@ -17,7 +17,7 @@ import { registerOverlay } from './registry';
 import { UnprovedOverlayPatch } from './replay-patch-storage';
 import { readProvenBaseSchedule, readProvenPriorCoverage, requireProvenPriorReceipts } from './replay-predecessor-proof';
 import { compareSnapshot, firstDifferentInput, snapshot, type CheckoutDelta } from './snapshot';
-import { beginVerification, clearRefusalMarker, endVerification, engineHash, engineId, generationDirectory, hasWithdrawalTombstone,
+import { beginVerification, clearRefusalMarker, endVerification, engineHash, engineId, generationDirectory, hasWithdrawalMark,
   openSharedIndex, META, newest, overlayLeasePath, overlayPath, overlaySidecars, readFailure, readManifest, readRefusalMarker,
   refusalMarkerPath, SharedIndexError, type BaseManifest } from './store';
 import { inputOperationKey, isInputWitness, type InputWitness } from './witnesses';
@@ -43,7 +43,7 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
   if (!generation) {
     throw new SharedIndexError('base-missing', `Run "codegraph base build --repo ${checkout.repository.repo}" on the host`);
   }
-  if (hasWithdrawalTombstone(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+  if (hasWithdrawalMark(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
   const baseDir = generationDirectory(checkout.repoDir, generation);
   const base = path.join(baseDir, 'codegraph.db');
   const lease = path.join(baseDir, 'lease');
@@ -62,7 +62,7 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
     if (hasOverlay(overlay)) return await syncLocked(checkout, overlay);
     const finish = holdLock(lease, 'shared');
     try {
-      if (hasWithdrawalTombstone(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+      if (hasWithdrawalMark(checkout.repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
       makeGitignoreLocalOnly(checkout.root);
       await publishOverlay(checkout, overlay, base, prepared);
       registerOverlay(checkout, generation, engineHash);

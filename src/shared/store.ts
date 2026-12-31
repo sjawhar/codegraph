@@ -111,7 +111,8 @@ export function hasWithdrawalTombstone(repoDir: string, generation: string): boo
 }
 
 // Either withdrawal mark: the repository tombstone, or the `withdrawn` file in the generation's own
-// directory. gc collects a generation with the second alone (a restored or standalone store).
+// directory. gc collects a generation with the second alone (a restored or standalone store), so
+// every command that opens or reports a generation treats either one as a withdrawal.
 export function hasWithdrawalMark(repoDir: string, generation: string): boolean {
   if (hasWithdrawalTombstone(repoDir, generation)) return true;
   try {
@@ -290,7 +291,7 @@ function inspectSharedIndex(
     marker = readRefusalMarker(overlay);
     if (purpose === 'read' && marker) {
       status.generation = marker.generation;
-      if (hasWithdrawalTombstone(repoDir, marker.generation)) {
+      if (hasWithdrawalMark(repoDir, marker.generation)) {
         status.state = 'base-withdrawn';
       } else {
         status.state = 'needs-rebase';
@@ -304,7 +305,7 @@ function inspectSharedIndex(
     if (!missing(error)) throw error;
     status.generation ??= newest(repoDir);
     if (status.generation) {
-      status.state = hasWithdrawalTombstone(repoDir, status.generation) ? 'base-withdrawn' : 'not-initialized';
+      status.state = hasWithdrawalMark(repoDir, status.generation) ? 'base-withdrawn' : 'not-initialized';
     }
     return { status, connection: null };
   }
@@ -315,7 +316,7 @@ function inspectSharedIndex(
     return { status, connection: null };
   }
   status.generation = generation;
-  if (hasWithdrawalTombstone(repoDir, generation)) {
+  if (hasWithdrawalMark(repoDir, generation)) {
     status.state = 'base-withdrawn';
     return { status, connection: null };
   }
@@ -333,7 +334,7 @@ function inspectSharedIndex(
     ownedEntry(path.join(baseDir, 'manifest.json'));
   } catch (error) {
     if (!missing(error)) throw error;
-    status.state = hasWithdrawalTombstone(repoDir, generation) ? 'base-withdrawn' : 'needs-rebase';
+    status.state = hasWithdrawalMark(repoDir, generation) ? 'base-withdrawn' : 'needs-rebase';
     return { status, connection: null };
   }
   // A legacy overlay can be migrated between the two opens. A writer
@@ -342,13 +343,13 @@ function inspectSharedIndex(
   let connection: DatabaseConnection;
   try {
     connection = DatabaseConnection.openShared(overlay, base, purpose, unlock, () => {
-      // The lease excludes collection while we check the tombstone and attach.
-      if (hasWithdrawalTombstone(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+      // The lease excludes collection while we check the withdrawal marks and attach.
+      if (hasWithdrawalMark(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
     });
   } catch (error) {
     const withdrawn = error instanceof SharedIndexError && error.state === 'base-withdrawn';
     if (!withdrawn && !missing(error)) throw error;
-    status.state = withdrawn || hasWithdrawalTombstone(repoDir, generation) ? 'base-withdrawn' : 'needs-rebase';
+    status.state = withdrawn || hasWithdrawalMark(repoDir, generation) ? 'base-withdrawn' : 'needs-rebase';
     return { status, connection: null };
   }
   try {

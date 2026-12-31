@@ -12,7 +12,7 @@ const {
   BASE_TEST_IO_REPORT: ioReport, BASE_TEST_IO_UNAVAILABLE: unavailable,
   BASE_TEST_SOURCE_EDIT: sourceEdit,
   BASE_TEST_STAGE_MARK: stageMark,
-  BASE_TEST_LEASE_MARK: leaseMarkJson, BASE_TEST_RECHECK_MARK: recheckMarkJson,
+  BASE_TEST_LEASE_MARK: leaseMarkJson, BASE_TEST_RECHECK_MARK: recheckMarkJson, BASE_TEST_REOPEN_MARK: reopenMarkJson,
   BASE_TEST_ATTACH_REPORT: attachReport, BASE_TEST_ATTACH_MATCH: attachMatch,
   BASE_TEST_WITHDRAWAL: withdrawalJson,
   CODEGRAPH_TRACE_SHARED_PHASES: phases,
@@ -91,6 +91,35 @@ if (isMainThread && recheckMarkJson) {
       } finally { close.call(fs, lock); }
     }
     return result;
+  };
+}
+
+if (isMainThread && reopenMarkJson) {
+  // A withdrawal writer that marks a generation under the repository fetch lock after the command
+  // read its manifest, just as the command asks for the generation lease again.
+  const { manifest, lease, fetchLock, mark } = JSON.parse(reopenMarkJson);
+  const childProcess = require('node:child_process');
+  const spawn = childProcess.spawnSync;
+  const read = fs.readFileSync;
+  let manifestRead = false;
+  let marked = false;
+  fs.readFileSync = function (filename, ...args) {
+    if (filename === manifest) manifestRead = true;
+    return read.call(this, filename, ...args);
+  };
+  childProcess.spawnSync = function (command, args, options) {
+    if (manifestRead && !marked && command === 'flock' && args[0] === '-s' && options?.stdio?.[3] !== undefined &&
+      fs.readlinkSync(`/proc/self/fd/${options.stdio[3]}`) === lease) {
+      marked = true;
+      const fd = fs.openSync(fetchLock, 'r+');
+      try {
+        assert.equal(spawn('flock', ['-xn', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] }).status, 0,
+          'the repository fetch lock was free when the command asked for the generation lease again');
+        fs.mkdirSync(path.dirname(mark), { recursive: true });
+        fs.writeFileSync(mark, '', { flag: 'wx' });
+      } finally { fs.closeSync(fd); }
+    }
+    return spawn.call(this, command, args, options);
   };
 }
 

@@ -1020,6 +1020,61 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(after.stderr).toContain('base-withdrawn');
   });
 
+  test.each([
+    ['own withdrawal mark', 'an initialized checkout'],
+    ['repository tombstone', 'an initialized checkout'],
+    ['own withdrawal mark', 'a checkout with no overlay'],
+    ['repository tombstone', 'a checkout with no overlay'],
+  ])('status reports base-withdrawn for a generation whose %s exists, from %s', (kind, checkout) => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const initialized = checkout === 'an initialized checkout';
+    if (initialized) {
+      succeeded(f.run(['init', '--yes'], {}, f.source));
+      const before = f.run(['query', 'caller', '--json'], {}, f.source);
+      succeeded(before);
+      expect(before.stdout).toContain('caller');
+    }
+    const tombstones = path.join(f.repoDir, 'withdrawn');
+    const mark = kind === 'repository tombstone' ? path.join(tombstones, generation) : path.join(f.bases, generation, 'withdrawn');
+    fs.mkdirSync(path.dirname(mark), { recursive: true });
+    fs.writeFileSync(mark, '', { flag: 'wx' });
+    const status = f.run(['status', '--json'], {}, f.source);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+    if (initialized) {
+      const query = f.run(['query', 'caller', '--json'], {}, f.source);
+      expect(query.status, query.stdout + query.stderr).toBe(1);
+      expect(query.stdout).toBe('');
+      expect(query.stderr).toContain('base-withdrawn');
+    }
+    expect(fs.existsSync(tombstones)).toBe(kind === 'repository tombstone');
+  });
+
+  test.each(['own withdrawal mark', 'repository tombstone'])('init refuses a generation whose %s appears after it read the manifest', kind => {
+    const f = fixture();
+    const { generation } = legacyBuild(f);
+    const baseDir = path.join(f.bases, generation);
+    const tombstones = path.join(f.repoDir, 'withdrawn');
+    const mark = kind === 'repository tombstone' ? path.join(tombstones, generation) : path.join(baseDir, 'withdrawn');
+    // The writer marks the generation once init has read the manifest and asks for the lease again to publish.
+    const result = f.run(['init', '--yes'], {
+      NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
+      BASE_TEST_REOPEN_MARK: JSON.stringify({
+        manifest: path.join(baseDir, 'manifest.json'), lease: path.join(baseDir, 'lease'), fetchLock: path.join(f.repoDir, 'fetch.lock'), mark,
+      }),
+    }, f.source);
+    expect(fs.statSync(mark).size).toBe(0);
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout + result.stderr).toMatch(new RegExp(`base-withdrawn\\b[\\s\\S]*${generation}`));
+    expect(fs.existsSync(path.join(f.source, '.codegraph', `overlay-${engineHash}.db`))).toBe(false);
+    expect(fs.existsSync(path.join(f.repoDir, 'overlays', `${sha256(f.source)}.json`))).toBe(false);
+    const status = f.run(['status', '--json'], {}, f.source);
+    succeeded(status);
+    expect(JSON.parse(status.stdout)).toMatchObject({ state: 'base-withdrawn', generation });
+    expect(fs.existsSync(tombstones)).toBe(kind === 'repository tombstone');
+  });
+
   test.each(['path', 'lease', 'attachment'])('reader refuses a withdrawal at the %s boundary', boundary => {
     const f = fixture();
     const { generation } = legacyBuild(f);
