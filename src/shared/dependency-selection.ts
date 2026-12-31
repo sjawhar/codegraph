@@ -119,12 +119,6 @@ export interface ChangeSet {
   readonly withdrawn: ReadonlySet<ProducerId>;                // producers of replaced bundles; always re-resolved
   /** Added: the node columns whose change makes a node changed: ANSWER_FACT_FIELDS (S-f), never a column no resolver reads. */
   readonly nodeFields: readonly string[];
-  /**
-   * Added for the two callers without reference bundles (the aligned route and the
-   * old-builder feed, removed by D3 and D2): no answer comparison, and no
-   * `path-exists` or `python-root-set` contact from an input path.
-   */
-  readonly legacyUncompared?: boolean;
 }
 
 export type SelectionResult =
@@ -171,7 +165,6 @@ function deriveChangedReaders(
   { before, after }: { before: SelectionView; after: SelectionView }, postings: PostingLookup, change: ChangeSet,
 ): SelectionResult {
   const fields = change.nodeFields;
-  const compare = !change.legacyUncompared;
   const contacts = new Map<string, LookupAddress>();
   const changedNodes = new Set<string>();
   const membershipChanges = new Map<string, boolean>();
@@ -204,9 +197,9 @@ function deriveChangedReaders(
   for (const file of change.inputPaths) {
     add('source', file);
     if (isDeclarationFile(file)) add('ambient', 'declaration-files');
-    if (compare) add('path-exists', file);
+    add('path-exists', file);
     const basename = file.slice(file.lastIndexOf('/') + 1);
-    if (compare && (PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg')) {
+    if (PYTHON_TOOL_CONFIGS.has(basename) || basename === 'pyproject.toml' || basename === 'setup.cfg') {
       add('python-root-set', '');
     }
     if (isManualMockPath(file)) add('manual-mocks', '');
@@ -279,14 +272,11 @@ function deriveChangedReaders(
   }
   // Prior receipts and resolvers with unkeyed reads still rely on this contact.
   if (change.changedPaths.length || change.inputPaths.length) add('scope', 'project');
-  const candidateRows = compare
-    ? retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges)
-    : 0;
-  // Hierarchy reads (section 6 kind table; the feed of replay-dependency-feed.ts
-  // hierarchyReaders). A type's supertype answer can change when it extends or
-  // implements a changed node, when a replaced bundle adds, removes or retargets one
-  // of its extends or implements references, or when a selected prerequisite
-  // producer wired its edge. Every reader
+  const candidateRows = retainChangedCandidateAnswers({ before, after }, fields, contacts, [...comparedPaths], membershipChanges);
+  // Hierarchy reads (section 6 kind table, read through hierarchyFeed). A type's
+  // supertype answer can change when it extends or implements a changed node, when a
+  // replaced bundle adds, removes or retargets one of its extends or implements
+  // references, or when a selected prerequisite producer wired its edge. Every reader
   // of that type's hierarchy re-runs: before resolution the target's edges are not known.
   const hierarchySources = new Set<string>();
   const addHierarchy = (id: string) => {
@@ -304,10 +294,8 @@ function deriveChangedReaders(
       add(HIERARCHY_VISIBILITY_KIND, hierarchyLookupKey('supertype-name', node.name, String(node.language)) + HIERARCHY_READER);
     }
   };
-  if (compare) {
-    for (const id of changedNodes) for (const source of postings.subtypes(id)) addHierarchy(source);
-    for (const id of hierarchyOwners) addHierarchy(id);
-  }
+  for (const id of changedNodes) for (const source of postings.subtypes(id)) addHierarchy(source);
+  for (const id of hierarchyOwners) addHierarchy(id);
   const producers = new Set<ProducerId>();
   let postingRows = 0;
   // A Map's iterator also visits the contacts a selected prerequisite adds below.
@@ -316,7 +304,7 @@ function deriveChangedReaders(
       postingRows++;
       if (change.withdrawn.has(producer) || producers.has(producer)) continue;
       producers.add(producer);
-      if (compare) for (const source of postings.wiredSubtypes(producer)) addHierarchy(source);
+      for (const source of postings.wiredSubtypes(producer)) addHierarchy(source);
     }
   }
   return {
@@ -649,7 +637,7 @@ function sealedPostExtractIds(schema: 'base' | 'main'): string {
  * before that seal, the temp.before_nodes snapshot that captureBaseFacts takes.
  * Every changed path is also an input path, as the keyed sync's discovery lists it.
  */
-/** The hierarchy feed reads of one predecessor schema (replay-dependency-feed.ts hierarchyReaders). */
+/** The hierarchy feed reads of one predecessor schema: subtypes, and the supertypes a producer wired. */
 export function hierarchyFeed(db: SqliteDatabase, schema: 'base' | 'prior_overlay'): {
   subtypes(node: string): Iterable<string>;
   basalWiring(producer: ProducerId): Iterable<string>;

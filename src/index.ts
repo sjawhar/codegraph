@@ -871,7 +871,7 @@ export class CodeGraph {
             this.resolver.referenceWitnesses = new ReferenceWitnesses(this.db.getDb(), 'capture', undefined, true);
             this.resolver.resolutionProducers = new (engine().ResolutionProducers)(this.db.getDb());
             this.resolver.baseDerivedDb = this.db.getDb();
-            this.resolver.goFuncFieldSynthesis = engine().captureGoFuncFieldSynthesis(this.queries, this.db.getDb());
+            this.resolver.goFuncFieldSynthesis = engine().captureGoFuncFieldSynthesis(this.db.getDb());
           }
           if (baseProgress) this.resolver.baseBuildProgress = baseProgress;
           await this.resolver.resolveFullIndex(
