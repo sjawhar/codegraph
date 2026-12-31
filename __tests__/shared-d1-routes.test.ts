@@ -382,16 +382,17 @@ interface RebuildRow {
 
 const REBUILD_ROWS: RebuildRow[] = [
   {
-    // The keyed stage reads the damaged base first (damaged-sealed-schema); the rebuild then reads the same table.
+    // The keyed stage reads the base first; a table missing from the base is an older
+    // base layout (incompatible-base-schema, U1). The rebuild then reads the same table.
     label: 'rebuild: a base table is missing',
     fault: ({ base }) => writeBase(base, db => db.exec('DROP TABLE resolution_dependency_files')),
-    outcome: /^needs-rebase: The base cannot be rebuilt from \(damaged-sealed-schema\): no such table: base\.resolution_dependency_files$/,
+    outcome: /^needs-rebase: The base cannot be rebuilt from \(incompatible-base-schema\): no such table: base\.resolution_dependency_files$/,
     exits: [
-      { class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption',
+      { class: 'IncompatibleOrDamaged', reason: 'incompatible-base-schema', condition: 'receipt-format',
         site: [PATCH, 'throw asUnreadableInput(error)', 'function stageBasePredecessor'] },
-      { class: 'IncompatibleOrDamaged', reason: 'damaged-sealed-schema', condition: 'verified-corruption', site: REBUILD_SITE },
+      { class: 'IncompatibleOrDamaged', reason: 'incompatible-base-schema', condition: 'receipt-format', site: REBUILD_SITE },
     ],
-    route: 'rebuild:damaged-sealed-schema',
+    route: 'rebuild:incompatible-base-schema',
   },
   {
     label: 'rebuild: a base read is busy',
