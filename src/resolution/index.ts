@@ -2723,7 +2723,6 @@ export class ReferenceResolver {
 
   private deferReference(ref: UnresolvedRef, queue: UnresolvedRef[]): void {
     this.referenceWitnesses?.invalidate();
-    this.activeDependencyCapture?.read('scope', 'deferred');
     queue.push(ref);
     if (ref.rowId != null) this.deferredRowIds.add(ref.rowId);
   }
