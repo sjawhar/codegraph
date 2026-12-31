@@ -3,7 +3,7 @@ import {
   replaceDerivedReadsByPartition, seekDerivedReadsByLookup, seekDerivedReadsByPartition, type DerivedRead,
 } from './resolution-dependencies';
 
-const REPLACED_PARTITIONS = 'derived_dependency_replaced_partition';
+export const REPLACED_PARTITIONS = 'derived_dependency_replaced_partition';
 
 export interface DerivedPartitionUpdate {
   boundary: string;

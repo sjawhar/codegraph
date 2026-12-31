@@ -27,6 +27,7 @@ import { OverlayReferenceCapture } from './overlay-reference-dependencies';
 import { planAffectedExecution, sealAffectedExecution, type AffectedExecution, type PriorInputDiscovery } from './replay-affected-references';
 import { planTransitiveExecution, UnprovedPhaseReplay, type TransitiveReplayPlan } from './replay-transitive-references';
 import { sealGoOverlayPatchProof, tryPatchOverlay, type PatchPublication } from './replay-patch';
+import { sealedTables } from './replay-predecessor-proof';
 import { DEPENDENCY_POSTINGS, dependencyReceipt, ResolutionDependencyCapture } from './resolution-dependencies';
 import { matchingBaseReferencePopulation, seekChangedReferenceDependencies } from './replay-dependency-selection';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
@@ -467,7 +468,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
           .get('table', OVERLAY_BASE_EDGE_ORDER)) tables.push(OVERLAY_BASE_EDGE_ORDER);
       }
       if (dependencyFeed) tables.push(DEPENDENCY_COVERAGE);
-      dependencyCapture.seal(tables);
+      dependencyCapture.seal(sealedTables(tables));
     }
     connection.endBulkNodeLoad();
     sealGoOverlayPatchProof(db, options, scanned, witnesses);
