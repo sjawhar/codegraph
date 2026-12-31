@@ -1112,7 +1112,11 @@ test.runIf(process.platform === 'linux')('shared sync reparses a retained file i
   const trace = path.join(directory, 'unreadable-proof.parse');
   vi.stubEnv('CODEGRAPH_TRACE_PARSE', trace);
   try { expect(await syncShared(checkout)).toBe(generation); } finally { vi.stubEnv('CODEGRAPH_TRACE_PARSE', undefined); }
-  expect(fs.readFileSync(trace, 'utf8').trim().split('\n').sort()).toEqual(['a.js', 'barrel.ts']);
+  // The view replaces a sealed table, so its seal guards are gone: the
+  // predecessor proof refuses the overlay (damaged-prior-dependency-guard)
+  // and the sync rebuilds from the base, reparsing each file that differs
+  // from the base.
+  expect(fs.readFileSync(trace, 'utf8').trim().split('\n').sort()).toEqual(['a.js', 'b.js', 'barrel.ts']);
   const actual = inspectOverlay(checkout, generation, 3, db => {
     expect(callerTargets(db)).toEqual([{ path: 'second.ts' }]);
     expect(db.prepare(`SELECT file_path, reference_name FROM main.raw_unresolved_refs

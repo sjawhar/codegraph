@@ -22,6 +22,8 @@ import { planAffectedExecution } from './replay-affected-references';
 import { attachPriorOverlay, EXTRACTION_RECEIPT, replayExtractionSelection } from './replay-extraction';
 import { createReplayWork } from './replay-facts';
 import { observePatchedPhases } from './replay-patch-phases';
+import { requireProvenPriorReceipts } from './replay-predecessor-proof';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import {
   PATCH_EDGE_FIELDS, PatchRows, patchProvider, patchWork, requirePatch, UnprovedOverlayPatch, validatePatch,
   type PatchExtractionReceipt, type PatchedCall, type SparsePublicationWork,
@@ -84,6 +86,10 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
     db.pragma('foreign_keys = OFF');
     attachBase(db, baseDbPath);
     attachPriorOverlay(db, previousOverlayPath);
+    // The donor's dependency receipts, seal guards and K1, as every route
+    // that keeps prior rows proves them. A donor without dependency coverage
+    // is decided by its own Go patch receipt below.
+    requireProvenPriorReceipts(db, 'prior_overlay', { inPlace: false, sourcePaths: scan.paths });
     const publicationWork = patchWork(stat.size);
     const rows = new PatchRows(db, publicationWork);
     observation = observePatchedPhases(db, stageDbPath, extractedPath);
@@ -304,7 +310,7 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
       referenceReuse: refWitnesses.stats, referenceWrites: writes, replayWork: work,
       publication: { kind: 'patched', validate, discardSnapshots: observation.discard, work: publicationWork } } };
   } catch (error) {
-    if (error instanceof UnprovedOverlayPatch) return { fallback: error.message };
+    if (error instanceof UnprovedOverlayPatch || error instanceof IncompatibleOrDamaged) return { fallback: error.message };
     throw error;
   } finally {
     db?.close();
