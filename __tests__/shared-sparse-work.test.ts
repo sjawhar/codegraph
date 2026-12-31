@@ -166,25 +166,11 @@ async function exercise(count: number) {
     missingRetained: missingProof.referenceWrites.retainedFailed };
 }
 
-it('keeps unrelated graph work bounded when an unchanged Go population grows', async () => {
+// The grouped builder's bounds left with it (repair plan D2 line 148); the keyed route's bound for
+// a Go edit beside a growing Go population is in shared-keyed-predecessor.test.ts.
+it('grows the exact oracle\'s graph work with an unchanged Go population', async () => {
   const small = await exercise(12);
   const large = await exercise(120);
-  expect(small.proven.groupsAdmitted).toBeGreaterThan(0);
-  expect(large.proven.groupsAdmitted).toBeGreaterThan(0);
-  expect(small.proven.groupReferencesAdmitted).toBeGreaterThan(0);
-  expect(large.proven.groupReferencesAdmitted).toBeGreaterThan(small.proven.groupReferencesAdmitted);
-  expect(large.missing.groupReferencesAdmitted).toBeLessThan(large.proven.groupReferencesAdmitted);
-  expect(large.missing.rawReferencesVisited).toBeGreaterThan(large.proven.rawReferencesVisited);
-  expect(large.missing.tempReferencesWritten).toBe(0);
-  expect(large.missingRetained).toBe(120);
-  expect(large.missing.mainReferencesWritten).toBeLessThanOrEqual(small.missing.mainReferencesWritten + 16);
-  const fields = ['rawReferencesVisited', 'tempReferencesWritten', 'mainReferencesWritten',
-    'edgeInsertAttempts', 'baseEdgesActivated', 'sealReferencesVisited', 'sealEdgesVisited'] as const;
-  for (const field of fields) {
-    expect(Number.isSafeInteger(small.proven[field]), field).toBe(true);
-    expect(Number.isSafeInteger(large.proven[field]), field).toBe(true);
-    expect(large.proven[field], field).toBeLessThanOrEqual(small.proven[field] + 16);
-  }
   expect(large.exact.rawReferencesVisited).toBeGreaterThan(small.exact.rawReferencesVisited + 100);
   expect(large.exact.edgeInsertAttempts).toBeGreaterThan(small.exact.edgeInsertAttempts + 100);
   expect(large.exact.sealEdgesVisited).toBeGreaterThan(small.exact.sealEdgesVisited + 100);
@@ -251,11 +237,7 @@ func affected() int { return api.Service() }
     overlay.close();
     fresh.close();
   }
-  expect(result.replayWork.groupReferencesAdmitted).toBeGreaterThanOrEqual(360);
-  expect(result.replayWork.rawReferencesVisited).toBeLessThanOrEqual(20);
   expect(result.referenceReuse.resolved).toBeGreaterThan(0);
-  expect(result.referenceReuse.resolved + result.referenceReuse.reused + result.replayWork.groupReferencesAdmitted)
-    .toBe(result.replayWork.rawReferencePopulation);
 }, 60_000);
 
 async function unresolvedWindows(options: ReplayOverlayOptions) {
@@ -320,9 +302,6 @@ it('keeps a real Go source cohort whole across the production resolver batch bou
   expect(dependents[0]![0]?.[1]).toBe('a.go');
   expect(dependents[0]!.at(-1)?.[1]).toBe('caller.go');
   expect(dependents[1]!.at(-1)?.[1]).toBe('side.go');
-  expect(grouped.replayWork.groupReferencesAdmitted).toBe(calls);
-  expect(fallback.replayWork.groupReferencesAdmitted).toBe(0);
-  expect(fallback.replayWork.groupRejections.batchChanged).toBe(calls);
   await index(checkoutRoot, false);
   const fresh = createDatabase(getDatabasePath(checkoutRoot), { readOnly: true }).db;
   try {
@@ -350,8 +329,6 @@ it('keeps a real Go source cohort whole across the production resolver batch bou
     shiftedFresh.close();
     shiftedOverlay.close();
   }
-  expect(shifted.replayWork.groupReferencesAdmitted).toBe(calls);
-  expect(shifted.replayWork.rawReferencesVisited).toBeLessThan(10);
 }, 60_000);
 
 it('retains dependent groups when only prerequisite batches shift', async () => {
@@ -442,8 +419,7 @@ it('retains dependent groups when only prerequisite batches shift', async () => 
   const edit = 'export const version = 2;\n';
   write(entry, edit);
   const control = (await replay()).replayWork;
-  expect(control).toMatchObject({ rawReferencePopulation: population, groupReferencesAdmitted: population,
-    groupRejections: { batchChanged: 0 }, rawReferencesVisited: 0 });
+  expect(control).toMatchObject({ rawReferencePopulation: population });
 
   const importEdit = `import './z-side-effect.js';\n${edit}`;
   write(entry, importEdit);
@@ -464,10 +440,6 @@ it('retains dependent groups when only prerequisite batches shift', async () => 
 
   const work = grouped.result.replayWork;
   expect(work.rawReferencePopulation).toBe(population + 1);
-  expect(work.groupRejections.batchChanged, 'unchanged dependent ranks').toBe(control.groupRejections.batchChanged);
-  expect(work.groupReferencesAdmitted).toBe(control.groupReferencesAdmitted);
-  expect(work.rawReferencesVisited).toBe(control.rawReferencesVisited + 1);
-  expect(exact.result.replayWork.rawReferencesVisited).toBeGreaterThan(work.rawReferencesVisited);
 
   const replayWithBase = async (name: string, mutate: (db: SqliteDatabase) => void) => {
     const donor = path.join(workArea, `${name}.db`);
@@ -476,40 +448,32 @@ it('retains dependent groups when only prerequisite batches shift', async () => 
     try { mutate(db); db.pragma('journal_mode = DELETE'); } finally { db.close(); }
     const result = await replay({ baseDbPath: donor });
     expect(logicalRows(result.stageDbPath, donor), name).toEqual(expected);
-    expect(result.replayWork.groupReferencesAdmitted, name).toBe(0);
-    expect(result.replayWork.rawReferencesVisited, name).toBeGreaterThan(work.rawReferencesVisited);
-    return result.replayWork.groupRejections;
+    return result;
   };
-  const old = await replayWithBase('old-format', db => {
+  await replayWithBase('old-format', db => {
     expect(db.prepare(`SELECT prerequisite_batches, dependent_start FROM reference_group ORDER BY first_raw`).all())
       .toEqual([{ prerequisite_batches: 0, dependent_start: 0 }, { prerequisite_batches: 0, dependent_start: perFile }]);
     db.exec(`ALTER TABLE reference_group DROP COLUMN prerequisite_batches;
       ALTER TABLE reference_group DROP COLUMN dependent_start;`);
   });
-  expect(old.batchChanged).toBe(population);
-  const wrongRank = await replayWithBase('wrong-rank', db => {
+  await replayWithBase('wrong-rank', db => {
     expect(db.prepare(`UPDATE reference_group SET dependent_start = dependent_start + 1`).run().changes)
       .toBe(retained.length);
   });
-  expect(wrongRank.batchChanged).toBe(population);
-  const wrongOrigin = await replayWithBase('wrong-origin', db => {
+  await replayWithBase('wrong-origin', db => {
     expect(db.prepare(`UPDATE reference_group SET prerequisite_batches = prerequisite_batches + 1`).run().changes)
       .toBe(retained.length);
   });
-  expect(wrongOrigin.batchChanged).toBe(population);
-  const wrongProbe = await replayWithBase('wrong-probe', db => {
+  await replayWithBase('wrong-probe', db => {
     expect(db.prepare(`UPDATE reference_group_check SET digest = ? WHERE probe = '["plainJavaScriptScope",[]]'`)
       .run('0'.repeat(64)).changes).toBe(retained.length);
   });
-  expect(wrongProbe.probeChanged).toBe(population);
 
   write(entry, `${importEdit}function editTarget() {}\nexport function editCaller() { editTarget(); }\n`);
   const shifted = await capturePhases('shifted', replay);
   const shiftedExact = await capturePhases('shifted-exact', () => replay({ forceExactReplay: true }));
   expect(shifted.phases).toEqual(shiftedExact.phases);
-  expect(shifted.result.replayWork).toMatchObject({ groupReferencesAdmitted: 0, rawReferencePopulation: population + 2,
-    groupRejections: { batchChanged: population } });
-  expect(shifted.result.replayWork.rawReferencesVisited).toBeGreaterThan(work.rawReferencesVisited);
+  expect(shifted.result.replayWork).toMatchObject({ rawReferencePopulation: population + 2 });
 }, 60_000);
 
 it('turns the event loop during a real unpublished base group seal', async () => {
@@ -582,8 +546,6 @@ it.each([{ count: 1, resolvedCtor: false }, { count: 200, resolvedCtor: true }])
   };
   const { replay: result, writes } = await replayWithConstructorWrites(options);
   expect(writes.map(batch => batch.length)).toEqual(resolvedCtor ? [count] : []);
-  expect(result.replayWork.groupReferencesAdmitted).toBe(count);
-  expect(result.replayWork.rawReferencesVisited).toBeLessThanOrEqual(count + 8);
   expect(result.referenceReuse.resolved).toBeGreaterThan(0);
   const noProofPath = path.join(workArea, 'no-proof.db');
   fs.copyFileSync(baseDbPath, noProofPath);
@@ -594,8 +556,6 @@ it.each([{ count: 1, resolvedCtor: false }, { count: 200, resolvedCtor: true }])
   } finally { noProof.close(); }
   const { replay: fallback, writes: exactWrites } = await replayWithConstructorWrites({ ...options, baseDbPath: noProofPath });
   expect(writes.flat()).toEqual(exactWrites.flat());
-  expect(fallback.replayWork.groupReferencesAdmitted).toBe(0);
-  expect(fallback.replayWork.rawReferencesVisited).toBeGreaterThan(result.replayWork.rawReferencesVisited);
   await index(root, false);
   const fresh = createDatabase(getDatabasePath(root), { readOnly: true }).db;
   try {
@@ -610,8 +570,6 @@ it.each([{ count: 1, resolvedCtor: false }, { count: 200, resolvedCtor: true }])
   } finally { fresh.close(); }
   write('later.ts', 'export function neverFound() {}\n');
   const retargeted = await replayOverlay({ ...options, added: ['later.ts'], verificationInputs: snapshot(root).inputs });
-  expect(retargeted.replayWork.groupReferencesAdmitted).toBe(0);
-  expect(retargeted.replayWork.groupRejections.contactChanged).toBe(count);
   fs.unlinkSync(getDatabasePath(root));
   await index(root, false);
   const oracle = createDatabase(getDatabasePath(root), { readOnly: true }).db;

@@ -157,7 +157,7 @@ const EXPECTED_RED: Record<string, { pr: string; reason: RegExp; scope: 'named r
   // patch before selection, so arm S never selects. Closed by b3's resolver-inputs port (D5).
   'file addition through an import': {
     pr: 'b3', scope: 'case',
-    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"initial-exact-replay"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
+    reason: /arm S made no bundle-route selection: sync routes \[\{"route":"fallback","reason":"changed-inherited-resolver-input"[^\]]*\]; failed resolver inputs \[[^\]]*helper/,
   },
 };
 
