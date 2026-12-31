@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { asUnreadableInput } from './edit-shape-exit';
+import { IncompatibleOrDamaged, requireIntact, RetryOrRefuse } from './replay-refusals';
 import type { InputFile } from './snapshot';
 
 const TABLE = 'overlay_input_receipt';
@@ -22,7 +24,10 @@ interface Discovery {
 }
 
 export interface OverlayInputReceipt {
+  /** The changed inputs, unless the prior overlay's receipt could not be read. */
   discovery?: Discovery;
+  /** Why the prior overlay's receipt could not be read: damage, or an unreadable database. */
+  refusal?: IncompatibleOrDamaged | RetryOrRefuse;
   publish(db: SqliteDatabase, fromPrior: boolean): { metadataWritten: number; receiptWritten: number };
 }
 
@@ -64,16 +69,16 @@ function isBranch(value: unknown): value is Branch {
 }
 
 function readPayload(hash: string, value: unknown): Payload {
-  if (typeof value !== 'string') throw new Error('Missing overlay input receipt row');
+  // Each row is addressed by the digest of its content: a missing, malformed or
+  // mismatched row is verified damage.
+  requireIntact(typeof value === 'string', 'damaged-overlay-input-receipt');
   const row: unknown = JSON.parse(value);
-  if (!Array.isArray(row) || row.length !== 3) throw new Error('Invalid overlay input receipt row');
+  requireIntact(Array.isArray(row) && row.length === 3, 'damaged-overlay-input-receipt');
   const [prefix, input, children] = row;
-  if (typeof prefix !== 'string' || (input !== null && typeof input !== 'string') ||
-      !Array.isArray(children) || !children.every(child => isBranch(child) &&
-        child[0].length > prefix.length && child[0].startsWith(prefix)) ||
-      digest(prefix, [input, children]) !== hash) {
-    throw new Error('Unproved overlay input receipt row');
-  }
+  requireIntact(typeof prefix === 'string' && (input === null || typeof input === 'string') &&
+    Array.isArray(children) && children.every(child => isBranch(child) &&
+      child[0].length > prefix.length && child[0].startsWith(prefix)) &&
+    digest(prefix, [input, children]) === hash, 'damaged-overlay-input-receipt');
   return [input, children];
 }
 
@@ -133,11 +138,13 @@ function changedInputs(before: Tree, after: Tree, discovery: Discovery) {
   return { removed, inserted };
 }
 
-function readPrior(db: SqliteDatabase, base: Tree, discovery: Discovery): Tree | undefined {
+function readPrior(db: SqliteDatabase, base: Tree, discovery: Discovery): Tree {
   const value = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(ROOT)?.value;
-  if (typeof value !== 'string') return undefined;
+  // Every publication with a delta writes the root, and a trigger deletes it
+  // when any receipt row changes: a missing root is verified damage.
+  requireIntact(typeof value === 'string', 'damaged-overlay-input-receipt');
   const root: unknown = JSON.parse(value);
-  if (!isBranch(root) || root[0] !== '') return undefined;
+  requireIntact(isBranch(root) && root[0] === '', 'damaged-overlay-input-receipt');
   const read = db.prepare(`SELECT payload FROM main.${TABLE} WHERE digest = ?`);
   const loaded = new Map<string, Payload>();
   return { root, nodes: {
@@ -160,14 +167,19 @@ export function prepareOverlayInputReceipt(
   const current = tree(currentInputs);
   const discovery: Discovery = { paths: [], comparisons: 0, branchesCompared: 0, nodesVisited: 0, priorRowsRead: 0 };
   let edits: ReturnType<typeof changedInputs> | undefined;
+  let refusal: IncompatibleOrDamaged | RetryOrRefuse | undefined;
   try {
-    const prior = donor ? readPrior(donor, base, discovery) : base;
-    if (prior) edits = changedInputs(prior, current, discovery);
-  } catch {
-    // Older or incomplete overlays can replay exactly and publish a fresh receipt.
+    edits = changedInputs(donor ? readPrior(donor, base, discovery) : base, current, discovery);
+  } catch (error) {
+    // The sync rebuilds from a damaged receipt and refuses on an unreadable one;
+    // any other error is a defect (M5).
+    const typed = error instanceof SyntaxError ? new IncompatibleOrDamaged('damaged-overlay-input-receipt') : asUnreadableInput(error);
+    if (!(typed instanceof IncompatibleOrDamaged || typed instanceof RetryOrRefuse)) throw typed;
+    refusal = typed;
   }
   return {
     discovery: edits && discovery,
+    refusal,
     publish(db, fromPrior) {
       const deleteRoot = db.prepare('DELETE FROM main.project_metadata WHERE key = ?').run(ROOT);
       let receiptWritten = 0;

@@ -5,6 +5,7 @@ import { PHASE_CHECK, PHASE_CONTACT, PHASE_PROOF, type PhaseContact } from './ph
 import type { PriorInputDiscovery } from './replay-affected-references';
 import { PREREQUISITE_REFERENCES, type ReplayWork } from './replay-facts';
 import type { ReplayGroupAdmission, ReplayReferenceGroup } from './replay-reference-groups';
+import { EditShapeRefusal } from './edit-shape-exit';
 import { REFERENCE_FIELDS, referenceFromRow, type ReplayReferenceFeed, type ReplayReferenceWrites } from './replay-references';
 import { prepareResolutionEdgeCandidateLookup, type ReferencePhase } from './resolution-producers';
 
@@ -29,7 +30,7 @@ export interface TransitiveExecutionWork {
   edgeRowsVisited: number;
 }
 
-export class UnprovedPhaseReplay extends Error {}
+export class UnprovedPhaseReplay extends EditShapeRefusal {}
 
 interface PhaseInputs {
   discovery: PriorInputDiscovery | undefined;

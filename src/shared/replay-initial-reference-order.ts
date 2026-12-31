@@ -2,6 +2,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { BUNDLE_REFERENCE_ORDER_TABLES, publishBundleOrder, seedBundleOrder } from './replay-bundle-coordinates';
 import { DEPENDENCY_COVERAGE, DEPENDENCY_FILES, readBaseDependencySchedule,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
+import { leaveKeyedRoute } from './edit-shape-exit';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { columns } from './replay-facts';
 import { contributionKeys } from './replay-hierarchy-visibility';
@@ -159,8 +160,10 @@ export function prepareInitialReferenceOrder(
           return BUNDLE_REFERENCE_ORDER_TABLES;
         })();
       } catch (error) {
-        if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedReplayReferenceOrder) return undefined;
-        throw error;
+        // An order refusal publishes the overlay without bundle order (D2 seals it in b2).
+        if (!(error instanceof UnprovedOverlayPatch || error instanceof UnprovedReplayReferenceOrder)) throw error;
+        leaveKeyedRoute(error);
+        return undefined;
       }
     },
   };
