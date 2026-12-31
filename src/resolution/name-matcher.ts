@@ -25380,6 +25380,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   WITNESSED_DYNAMIC_IMPORT_SCANS.delete(resolutionViewOwner(context));
   SELECTOR_NAMES.delete(context);
   GET_STATE_FILES.delete(context);
+  WITNESSED_GET_STATE_FILES.delete(resolutionViewOwner(context));
   DESTRUCTURED_FILES.delete(context);
   WITNESSED_DESTRUCTURED_FILES.delete(resolutionViewOwner(context));
   JS_FN_LOCAL_MEMO.delete(context);
@@ -37556,6 +37557,25 @@ function resolveStoreAction(inner: string, member: string, ref: UnresolvedRef, c
 // to avoid per-hit LRU churn. Eviction merely repeats the source scan.
 const GET_STATE_FILES = new WeakMap<ResolutionContext, Map<string, boolean>>();
 const GET_STATE_FILES_CAP = 8192;
+// A base build wraps the context anew for each witnessed reference, so each
+// would search its file again. Witnessed views share the answer under their
+// owner, for the same text only: each reader still reads the file through its
+// own view.
+const WITNESSED_GET_STATE_FILES = new WeakMap<ResolutionContext, Map<string, { text: string; eligible: boolean }>>();
+const WITNESSED_GET_STATE_FILES_KEEP = 16;
+
+function holdsGetState(filePath: string, source: string, context: ResolutionContext): boolean {
+  const owner = witnessedResolutionViewOwner(context);
+  if (!owner) return source.includes('.getState');
+  let files = WITNESSED_GET_STATE_FILES.get(owner);
+  if (!files) WITNESSED_GET_STATE_FILES.set(owner, (files = new Map()));
+  const shared = files.get(filePath);
+  if (shared?.text === source) return shared.eligible;
+  if (!shared && files.size >= WITNESSED_GET_STATE_FILES_KEEP) files.delete(files.keys().next().value!);
+  const eligible = source.includes('.getState');
+  files.set(filePath, { text: source, eligible });
+  return eligible;
+}
 
 /** A const destructuring is a bound reference, so it is eligible even though
  * arbitrary locally-bound bare calls must never guess a cross-file target. */
@@ -37566,7 +37586,7 @@ function matchDestructuredStoreCall(ref: UnresolvedRef, context: ResolutionConte
   let source: string | null | undefined;
   if (eligible === undefined) {
     source = context.readFile(ref.filePath);
-    eligible = source?.includes('.getState') ?? false;
+    eligible = source ? holdsGetState(ref.filePath, source, context) : false;
     if (files.size >= GET_STATE_FILES_CAP) {
       const oldest = files.keys().next().value;
       if (oldest !== undefined) files.delete(oldest);
