@@ -36,7 +36,7 @@ import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVE
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 import { prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { countSyncWork } from './sync-record';
-import { asUnreadableInput, leaveKeyedRoute } from './edit-shape-exit';
+import { asUnreadableInput, leaveKeyedRoute, repeatsExit } from './edit-shape-exit';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 
 export interface ReplayOverlayOptions {
@@ -118,6 +118,7 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       verifiedExtractionPath,
       verifiedPriorExtractionPath,
       ...(dependencyFallback ? { dependencyFallback: exit.reason } : { transitiveFallback: exit.reason }),
+      keyedExit: error,
     });
   }
 }
@@ -129,6 +130,8 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
   firstEditFallback?: string;
   verifiedExtractionPath?: string;
   verifiedPriorExtractionPath?: string;
+  /** The refusal the keyed route left on before this rebuild from the base (D-a). */
+  keyedExit?: unknown;
 }): Promise<OverlayReplay> {
   // Every exact replay counts, whatever route label the sync ends with (ruling 191a).
   countSyncWork('exactReplays');
@@ -497,7 +500,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     if (error instanceof UnprovedPhaseReplay || error instanceof UnprovedDependencyFeed || error instanceof IncompatibleOrDamaged) {
       for (const file of snapshotsWritten) fs.unlinkSync(file);
     }
-    throw options.forceExactReplay ? refuseUnreadableBase(error) : error;
+    throw options.forceExactReplay ? refuseUnreadableBase(error, fallbacks.keyedExit) : error;
   } finally {
     if (db.open) connection.close();
   }
@@ -510,13 +513,16 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
  * cannot read the base, no route is left: an unreadable read refuses as every
  * RetryOrRefuse does, and a damaged or incompatible base needs a rebase, which
  * init.ts stores as the checkout's refusal (nothing is published). Each is a
- * census exit; the sync's first exit keeps its route. Any other error,
- * including an edit-shape refusal, propagates unchanged (M5).
+ * census exit at this sink; the sync's first exit keeps its route. The
+ * refusal the keyed route left on (`keyedExit`), raised again because the
+ * rebuild reached the same check, is that one exit, so it writes no second
+ * census line. Any other error, including an edit-shape refusal, propagates
+ * unchanged (M5).
  */
-function refuseUnreadableBase(error: unknown): unknown {
+function refuseUnreadableBase(error: unknown, keyedExit: unknown): unknown {
   const typed = asUnreadableInput(error);
   if (!(typed instanceof IncompatibleOrDamaged || typed instanceof RetryOrRefuse)) return error;
-  leaveKeyedRoute(typed);
+  if (!repeatsExit(typed, keyedExit)) leaveKeyedRoute(typed);
   if (typed instanceof RetryOrRefuse) return typed;
   const cause = typed.cause instanceof Error ? `: ${typed.cause.message}` : '';
   const refusal = new SharedIndexError('needs-rebase', `The base cannot be rebuilt from (${typed.reason})${cause}`);
