@@ -1491,10 +1491,11 @@ program
   .description('Sync changes since last index')
   .option('-q, --quiet', 'Suppress output (for git hooks)')
   .action(async (pathArg: string | undefined, options: { quiet?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg, true);
-    const shared = sharedCheckoutForBuild(projectPath);
-
+    // Undefined until the shared lookup ends: a failed lookup is reported even with --quiet.
+    let shared: SharedCheckout | null | undefined;
     try {
+      const projectPath = resolveProjectPath(pathArg, true);
+      shared = sharedCheckoutForBuild(projectPath);
       if (shared) {
         const { syncShared } = await import('../shared/init');
         const generation = await syncShared(shared);
@@ -1567,7 +1568,7 @@ program
         cg.destroy();
       }
     } catch (err) {
-      if (shared || !options.quiet) {
+      if (shared !== null || !options.quiet) {
         error(`Failed to sync: ${err instanceof Error ? err.message : String(err)}`);
       }
       process.exit(1);
