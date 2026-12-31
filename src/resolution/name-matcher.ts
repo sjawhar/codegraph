@@ -11935,7 +11935,8 @@ function rustPathLoads(context: ResolutionContext): Map<string, RustPathDecl[]> 
     const out = new Map<string, RustPathDecl[]>();
     loads.set('filling', out);
     try {
-      for (const file of context.getAllFiles()) {
+      // Only the files that can write a `#[path]` mod, each read through rustPathDeclsIn's own memo.
+      for (const file of contentClassMembers(context, 'rust-path-modules')) {
         for (const decl of rustPathDeclsIn(file, context)) {
           if (decl.target === null) continue;
           const list = out.get(decl.target);
