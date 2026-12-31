@@ -42,6 +42,8 @@ const INTACT_REASONS = {
    * before they were recorded), and its source order is not the checkout's.
    */
   'unrecorded-predecessor-source-paths': 'receipt-format',
+  /** The base has no raw reference bundle index (`raw_unresolved_refs_file`), so no bundle can be replaced (S-e). */
+  'missing-base-reference-bundle-index': 'receipt-format',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
