@@ -2,7 +2,7 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import type { InputWitness } from '../resolution/input-reader';
 import { BaseInvariantError } from './base-invariants';
 import {
-  parentBaseSelectionSource, selectChangedReaders, type ChangeSet, type PostingLookup, type ProducerId,
+  parentBaseSelectionSource, selectChangedReaders, type ChangeSet, type ProducerId,
 } from './dependency-selection';
 import { classifyInheritedInputChanges } from './replay-dependency-selection';
 import { DEPENDENCY_POSTINGS, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
@@ -194,20 +194,11 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   const source = parentBaseSelectionSource(db, {
     changedPaths: change.changedPaths, inputPaths: change.inputPaths, changedInputOperations: owned,
   });
-  // A framework's appended reference (resolution_post_extract_refs) is a reader
-  // with no raw extraction row, which the parent adapter's readers skip. Its
-  // postings select its file like any other reader's (review of 9a6282cd, High 1).
-  const postings: PostingLookup = !appended ? source.postings : {
-    ...source.postings,
-    *readers(address) {
-      yield* source.postings.readers(address);
-      for (const { producer } of posted.iterate(...address)) {
-        if (Number.isSafeInteger(producer) && Number(producer) > 0 && appended.get(producer)) yield Number(producer);
-      }
-    },
-  };
+  // A reader is a raw reference or one a framework appended after extraction:
+  // R9's parent base source keeps both live (ruling 190 item 6), and an
+  // appended reader's file comes from base.resolution_post_extract_refs.
   const select = (selected: ChangeSet): Set<string> => {
-    const result = selectChangedReaders(source.views, postings, selected);
+    const result = selectChangedReaders(source.views, source.postings, selected);
     if (result.route === 'refused') {
       throw new BaseInvariantError('dependency_selection', `Base update cannot select changed readers: ${result.refusal.message}`,
         { cause: result.refusal });
