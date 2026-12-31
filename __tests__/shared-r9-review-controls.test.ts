@@ -11,7 +11,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, vi } from 'vitest';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
@@ -21,6 +21,28 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+// Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
+// file, the pull request that turns it green, and the failure it shows until then.
+// `expectedRedTest` checks the reason on every run; the PR that turns a test green
+// deletes its entry.
+const EXPECTED_RED: ExpectedRedTable = {
+  'B2: returns to keyed sync on the next edit after an exact fallback with a prior overlay': { pr: 'b2', reason: /^\{"route":null,"runs":\d+,[^\n]*\}: expected null to match object \{ route: 'keyed' \}/ },
+  'B1 and B2: returns to keyed sync on later edits after an exact fallback with a prior overlay': { pr: 'b2', reason: /^\[\{"background":4,"damaged":false,[\s\S]*?"reason":"unselected-incident-edge"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
+  'B3: keeps unrelated framework-language references out of keyed sync as they grow': { pr: 'c2', reason: /^\[\{"django":false,[\s\S]*"django":true,"size":\d+,"route":\{"route":"keyed"[^{}]*\},[^{}]*"backgroundAttempts":[1-9][\s\S]*\]: expected [1-9]\d* to be \+0 \/\/ Object\.is equality/ },
+  'B1: stays keyed when a later edit changes the body of a function another file calls (base caller)': { pr: 'b2', reason: /^\[[\s\S]*?\{"route":\{"route":"fallback","reason":"unselected-incident-edge"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
+  'B1: stays keyed when a later edit changes the body of a function another file calls (overlay caller)': { pr: 'b2', reason: /^\[[\s\S]*?\{"route":\{"route":"fallback","reason":"unselected-incident-edge"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
+  'B4: stays keyed on a base whose React route table adds references': { pr: 'b3', reason: /^\[\{"route":\{"route":"fallback","reason":"unproved-post-extract-reference-delta"[\s\S]*\]: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
+  'B6: stays keyed after an unindexed resolver manifest edit': { pr: 'b3', reason: /^\{"route":\{"route":"fallback","reason":"initial-exact-replay"[^{}]*\},[^{}]*"sparsePublicationFallback":"changed-inherited-resolver-input"\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
+  'B7: hides a renamed route name from the shared vocabulary after keyed replay': { pr: 'a', reason: /^expected \[ Array\(\d+\) \] to not include 'GET \/item'$/ },
+  'B5: stays keyed on an unrelated edit in a project with a java file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: springEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
+  'B5: stays keyed on an unrelated edit in a project with a ruby file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: sidekiqEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
+  'B5: stays keyed on an unrelated edit in a project with a cpp file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: cppEdges, cppTemplateEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
+  'B5: stays keyed on an unrelated edit in a project with a vue file': { pr: 'c3', reason: /^\{"route":"fallback","reason":"unproved-synthesis-passes: vueEdges"[^{}]*\}: expected \{ route: 'fallback', …\(\d+\) \} to match object \{ route: 'keyed' \}/ },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 const repo = 'github.com/example/dependency-execution';
 const readerPath = 'reader.py';

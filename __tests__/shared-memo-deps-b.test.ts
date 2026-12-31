@@ -1,5 +1,18 @@
-import { describe, test } from 'vitest';
+import { describe } from 'vitest';
 import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoCaseOptions } from './shared-memo-fixture';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+// Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
+// file, the pull request that turns it green, and the failure it shows until then.
+// `expectedRedTest` checks the reason on every run; the PR that turns a test green
+// deletes its entry.
+const PARENT_UNCHANGED = /^the published graph differs from the parent index: expected [\s\S]* to not deeply equal /;
+const EXPECTED_RED: ExpectedRedTable = {
+  'a later reader of ReferenceResolver.razorUsingsCache sees the change through the keyed patch': { pr: 'c2', reason: PARENT_UNCHANGED },
+  'a later reader of import-resolver luaFileBasenameIndexes sees the change through the keyed patch': { pr: 'c1', reason: PARENT_UNCHANGED },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 // Ruling 190, group B: a memo in src/resolution posts its dependencies for
 // every reader that uses it. In each case two readers sit in one file, the

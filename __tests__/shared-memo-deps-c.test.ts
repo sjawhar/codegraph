@@ -1,6 +1,36 @@
-import { describe, expect, test, vi } from 'vitest';
+import { describe, expect, vi } from 'vitest';
 import * as dependencyPatch from '../src/shared/replay-dependency-patch';
 import { expectKeyedTargetParity, runMemoCase, type MemoCase, type MemoCaseOptions } from './shared-memo-fixture';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+// Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
+// file, the pull request that turns it green, and the failure it shows until then.
+// `expectedRedTest` checks the reason on every run; the PR that turns a test green
+// deletes its entry.
+// Parity with a fresh index of the target (plan 2.4), as `expectKeyedTargetParity` words it.
+const PUBLISHED_EDGES = /^published edges against a fresh index of the target: expected [\s\S]* to deeply equal /;
+const PARENT_UNCHANGED = /^the published graph differs from the parent index: expected [\s\S]* to not deeply equal /;
+const EXPECTED_RED: ExpectedRedTable = {
+  'C feature variant: a flag defined in a header reaches a later caller': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'C includers: an include added to a header reaches a later caller': { pr: 'c1', reason: PUBLISHED_EDGES },
+  'C macro rename index: a rename added to a header reaches a later member type': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'C macro rename answer: a changed rename reaches a later member type in the same file': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'C function-like macro: a header summary change reaches a later includer': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'C function-like macro: a translation unit timeline reaches a later call in the same file': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'C++ namespace macros: a renamed namespace macro reaches a later base class': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'C++ namespace frames: a changed opener reaches a later base class': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'C++ namespace aliases: a retargeted alias reaches a later base class': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'Dart exports: a hide added to an export reaches a later importer': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'Dart path dependencies: an override reaches a later importer': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'Ruby instance variable class: a changed initialize reaches a later call in another file': { pr: 'c1', reason: PUBLISHED_EDGES },
+  'VB.NET ancestries: a changed Inherits reaches a later member call': { pr: 'c1', reason: PUBLISHED_EDGES },
+  'VB.NET import aliases: a retargeted alias reaches a later member call': { pr: 'c1', reason: PUBLISHED_EDGES },
+  'Pascal routine names: a routine added to a unit reaches a later bare call': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'Pascal named routines: a routine added to a used unit reaches a later call in another file': { pr: 'c1', reason: PARENT_UNCHANGED },
+  'Pascal scope: a routine added to a used unit reaches a later call in the same file': { pr: 'c1', reason: PUBLISHED_EDGES },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 // Ruling 190, group C: a memoized resolver read posts its dependencies for
 // every reader that uses the memo, not only for the reader that filled it.

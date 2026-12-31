@@ -1,5 +1,14 @@
-import { describe, test } from 'vitest';
+import { describe } from 'vitest';
 import { expectKeyedTargetParity, runMemoCase, type MemoCase } from './shared-memo-fixture';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
+
+// Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
+// file, the pull request that turns it green, and the failure it shows until then.
+// `expectedRedTest` checks the reason on every run; the PR that turns a test green
+// deletes its entry.
+const EXPECTED_RED: ExpectedRedTable = {};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 // Ruling 190, group D: second-reader guards for framework resolver memos that post no dependencies on
 // a cache hit. In each case the first reader in path order fills the memo, the change edits only an
