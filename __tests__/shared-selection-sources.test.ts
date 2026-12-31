@@ -67,6 +67,8 @@ interface GraphRows { edges: string[]; refs: string[] }
 interface CaseOptions {
   /** A posting kind that arm S's lookup leaves out: the selector control. */
   dropSchemaKind?: string;
+  /** Posting kinds that arm S's lookup leaves out, with `dropSchemaKind`. */
+  dropSchemaKinds?: readonly string[];
   /** A posting kind that arm U's lookup leaves out. */
   dropParentBaseKind?: string;
   /**
@@ -198,6 +200,14 @@ const EXPECTED_RED: ExpectedRedTable = {
     pr: 'b2',
     reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
   },
+  // The body edit replaces b.ts. c.ts's import and extends references to B keep their answer and
+  // their edges into b.ts and are not selected, so the stage refuses (replay-dependency-publication.ts:85-90;
+  // b2-iface4-body-red-1). b2's D3 carries those edges. The reason is reached only after the selection
+  // checks pass. Remove this entry when D3 joins b2 (integration).
+  'hierarchy body edit beside an unchanged extends clause selects no hierarchy reader': {
+    pr: 'b2',
+    reason: /the sync did not publish through the keyed patch: \[\{"route":"fallback","reason":"unselected-incident-edge"\}\]/,
+  },
 };
 
 const test = expectedRedTest(EXPECTED_RED);
@@ -250,11 +260,12 @@ function readRows(db: SqliteDatabase): GraphRows {
  * Every other member of the lookup is the source's own.
  */
 function observedPostings(
-  postings: selection.PostingLookup, selectors: Map<number, string[]>, drop?: string,
+  postings: selection.PostingLookup, selectors: Map<number, string[]>, drop?: string | readonly string[],
   admit?: (producer: number, kind: string) => boolean,
 ): selection.PostingLookup {
+  const dropped = new Set(typeof drop === 'string' ? [drop] : drop ?? []);
   const readers = function* (address: selection.LookupAddress): Generator<selection.ProducerId> {
-    if (address[0] === drop) return;
+    if (dropped.has(address[0])) return;
     for (const producer of postings.readers(address)) {
       if (admit && !admit(producer, address[0])) continue;
       const addresses = selectors.get(producer) ?? [];
@@ -344,7 +355,8 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       if (change.legacyUncompared) return selectChangedReaders(views, postings, change);
       const selectors = new Map<number, string[]>();
       const admit = admitNamed(views.before, spec.readers, options.namedThrough);
-      const result = selectChangedReaders(views, observedPostings(postings, selectors, options.dropSchemaKind, admit), change);
+      const drop = [...(options.dropSchemaKind ? [options.dropSchemaKind] : []), ...(options.dropSchemaKinds ?? [])];
+      const result = selectChangedReaders(views, observedPostings(postings, selectors, drop, admit), change);
       schema.push({ result, changedPaths: [...change.changedPaths], inputPaths: [...change.inputPaths], selectors });
       return result;
     });
@@ -750,7 +762,27 @@ const hierarchyThroughRows: Record<string, KindRow> = {
   'hierarchy-visibility': { kind: 'hierarchy-visibility', ...hierarchyCases['extends target through a re-export']! },
 };
 
-const keyedOnly = (run: CaseRun) => expect(JSON.stringify(run.routes), 'sync routes').toBe(JSON.stringify([{ route: 'keyed' }]));
+/**
+ * Repair plan R9, only the work an edit reaches: a body edit in b.ts keeps B's extends clause
+ * and every declaration, so the answer of no reader of B's hierarchy changes.
+ */
+const hierarchyBodyEdit: SelectionCase = {
+  before: {
+    'a.ts': 'export class A {\n  m() { return 1; }\n}\n',
+    'b.ts': "import { A } from './a';\nexport class B extends A {\n  k() { return 1; }\n}\n",
+    'c.ts': "import { B } from './b';\nexport class C extends B {\n  s() { return super.m(); }\n}\n",
+  },
+  change: { 'b.ts': "import { A } from './a';\nexport class B extends A {\n  k() { return 2; }\n}\n" },
+  readers: [{ file: 'c.ts', kind: 'calls', name: 'm' }],
+};
+
+/** The section 6 hierarchy kinds, left out of a selection to bound what they add. */
+const HIERARCHY_KINDS = ['hierarchy', 'extends', 'supertype', 'supertype-name', 'hierarchy-visibility'];
+
+const keyedOnly = (run: CaseRun) => {
+  const routes = JSON.stringify(run.routes);
+  if (routes !== JSON.stringify([{ route: 'keyed' }])) throw new Error(`the sync did not publish through the keyed patch: ${routes}`);
+};
 const withheldText = (run: CaseRun) => JSON.stringify(run.withheld.map(id => `${id} ${run.references.get(id)}`));
 
 describe.runIf(process.platform === 'linux')('hierarchy reads select their readers through both sources', () => {
@@ -771,6 +803,23 @@ describe.runIf(process.platform === 'linux')('hierarchy reads select their reade
         .toEqual(run.fresh);
     }, 180_000);
   }
+
+  test('hierarchy body edit beside an unchanged extends clause selects no hierarchy reader', async () => {
+    const run = await runCase(hierarchyBodyEdit);
+    expectSameSelection(run);
+    const s = run.schema[0]!.result;
+    const producers = s.route === 'keyed' ? describeProducers(run, s) : [];
+    for (const ids of run.named.values()) {
+      for (const id of ids) expect(producers, `hierarchy reader ${id} ${run.references.get(id)} is not selected`).not.toContain(`${id} ${run.references.get(id)}`);
+    }
+    // Bound: the hierarchy keys add no producer to the selection made without them.
+    const without = await runCase(hierarchyBodyEdit, { dropSchemaKinds: HIERARCHY_KINDS });
+    const bound = without.schema[0]?.result;
+    expect(producers, 'producers against the selection without the hierarchy kinds')
+      .toEqual(bound?.route === 'keyed' ? describeProducers(without, bound) : []);
+    keyedOnly(run);
+    expect(run.published, 'the published graph against a fresh index of T').toEqual(run.fresh);
+  }, 180_000);
 
   for (const [name, row] of Object.entries(hierarchyThroughRows)) {
     test(`kind ${name} alone, visibility plan withheld`, async () => {
