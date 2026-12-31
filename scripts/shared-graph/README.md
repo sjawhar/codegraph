@@ -63,7 +63,7 @@ these indexes in the fixture checkout or give the candidate their state paths.
   --cli "$bundle/bin/codegraph" --scratch "$scratch" \
   --fixture full --repo "$local_clone" --from "$a" --to "$b" \
   --stock-cli "$stock_167/bin/codegraph" --scenario "$scenario" \
-  --cgroup-parent "$delegated_cgroup"
+  --strace "$strace"
 ```
 
 Add `--legacy-cli "$stock_164/bin/codegraph"` for Agent Infrastructure. The
@@ -80,29 +80,68 @@ historical control uses upstream 1.6.4 to reproduce the 24 missing edges and
   mode-specific `status --json` fields separately from logical counts and
   freshness. Run the sealed search command against the same archive.
 - `c-r3` checks actual parser-entry paths and measures unchanged `init` wall
-  time and writes for the scratch block device. A delegated Linux control
-  group v2 directory must allow child creation and migration and have `io`
-  enabled. The harness retains before/after `io.stat`; a measured positive
-  arm on the same device must validate write accounting.
+  time and its write bound with the process I/O meter (see "c-r3 write
+  meter" below). `--strace` names the absolute path of the strace executable.
 - `c-r6` alternates which arm runs first, times five pairs per case, and uses
   the nearest-rank 95th percentile of shared/fresh ratios per command. It
   explains SQL prepared by the released read methods against the attached
   base, including a forced-scan control. The p95 limit is `1.5`.
 
-A cluster job without a delegated controller can use `--part graph` and obtain
-`c-r3` separately from an isolated build-container measurement. For delegated
-host verification without a new full base build, transfer the same candidate's
+A run without a tracer can use `--part graph` and obtain `c-r3` separately.
+To measure `c-r3` without a new full base build, transfer the same candidate's
 closed A generation and newest pointer into a private store. Then run:
 
 ```sh
 "$bundle/node" scripts/test-shared-graph.mjs \
   --cli "$bundle/bin/codegraph" --scratch "$scratch" \
   --fixture full --repo "$local_clone" --from "$a" \
-  --part init --sealed-store "$sealed_store" --cgroup-parent "$delegated_cgroup"
+  --part init --sealed-store "$sealed_store" --strace "$strace"
 ```
 
-The write measurement uses cgroup I/O. Missing populations or instrumentation
-are `UNKNOWN`. The lifecycle check exercises interruption before base and
+### c-r3 write meter
+
+`process-io.py` runs the CLI under a Linux child subreaper
+(`PR_SET_CHILD_SUBREAPER` through Python `ctypes`). It reads its own
+`/proc/self/io` before the CLI starts and again after `waitpid` has returned
+every child and adopted descendant until `ECHILD`. It reports `wchar` and
+`write_bytes`. strace traces the measured process tree: forks, `execve`,
+mappings, `SIGCHLD` dispositions and the writes to the parse trace. The write
+bound is `wchar` plus 32 KiB for each verified writable SQLite shared-memory
+mapping (`*.db-shm` of exactly 32,768 bytes in the state directory). The 64 MiB
+limit applies to that bound (`WRITE_BUDGET`, `acceptance.write-budget`).
+
+These give `UNKNOWN` (exit 2): a writable shared file mapping of any other file
+or size; a missing or inconsistent `wchar` or `write_bytes`; a syscall trace
+whose records disagree with strace's own syscall totals, or that ends early; a
+parse trace whose bytes disagree with the traced writes to it; a descendant
+alive 60 s after the CLI exits; the CLI past its 1,800 s deadline; a tracer that
+cannot trace. The cgroup v2 `io.stat` meter is gone: builds pods do not
+delegate the `io` controller, and the bound above already charges each writable
+mapping in full.
+
+`--part init` first qualifies the meter. A direct child and a double-forked
+writer that calls `setsid` each write 96 MiB, and the subreaper delta must show
+each one. With subreaping disabled, the same double-forked writer must give
+`UNKNOWN` after its original process group is gone. A traced program with one
+32 KiB shared-memory mapping and two parse records must verify, and three
+copies of its trace must give `UNKNOWN`: without the mapping record, cut at
+half, and with the last parse record dropped. A writable mapping of a database
+file must give `UNKNOWN`. Then the part runs these stages, each in the
+`init-stages.json` ledger:
+
+| Stage | Requires |
+| --- | --- |
+| `instrument-qualification` | The qualification above |
+| `write-limit-control` | `force-write.cjs` adds 65 MiB of writes inside `init`; the meter sees them and the bound fails `WRITE_BUDGET` |
+| `unchanged` | Exit 0, status ready at the sealed generation with 0 differences, an empty parse trace, at most 60 s, a bound of at most 64 MiB |
+| `parse-control` | `parse-control.mjs` parses one unchanged tracked file with the packaged parser; the exact parse comparison fails `PARSED_FILES` |
+| `thirty` | 30 differences; the parse trace matches exactly the 29 non-deleted ones |
+| `incomplete-trace-control` | The real parse trace without its last record, and the real syscall trace cut at half, each give `UNKNOWN` |
+
+The meter retains its receipts, traces and verifier output in
+`c-r3-meter/` in the scratch directory.
+
+Missing populations or instrumentation are `UNKNOWN`. The lifecycle check exercises interruption before base and
 overlay publication and a blocked WAL checkpoint. It records the later-slice
 garbage collection and shared watcher controls in `deferred-controls.json`.
 
@@ -244,6 +283,8 @@ common=(--cli "$bundle/bin/codegraph" --scratch "$scratch" --fixture full --repo
 "$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --to "$to" --part allocation --scenario "$scenario"
 "$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --to "$to" --part read-timing --scenario "$scenario"
 "$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --part seal [--seal-output NEW_DIR --sealed-release-sha "$sha256"]
+"$bundle/node" scripts/test-shared-graph.mjs "${common[@]}" --part init --sealed-store "$sealed_store" \
+  [--sealed-release-sha "$sha256"] --strace "$strace"
 ```
 
 | Part | Check | Stages, in order | Controls that must fire |
@@ -252,6 +293,7 @@ common=(--cli "$bundle/bin/codegraph" --scratch "$scratch" --fixture full --repo
 | `allocation` | c-r1 | `base-build`, `unchanged`, `high-fan-in-census`, `fixture-thirty`, `fixture-hundred`, `fixture-high-fan-in`, `fixture-pr-N` for each scenario pull request, `older-engine-overlay` | The unchanged directory made 9 MiB larger fails the 8 MiB limit, and `du` must see the plant; a standalone index fails the 0-difference budget (full only); base-size bytes fail the 100-difference budget (full only); a full parse fails the unchanged parse trace; a parse-all-on-delta fails the 30-difference parse trace (full only); a kept older-engine overlay fails `acceptance.older-engine-overlay` |
 | `read-timing` | c-r6 | `base-build`, `overlay`, `fresh-a`, `effective-status`, `oracle-status`, `point-plans`, `sample-roles`, `cli-bytes`, `timing`, `inputs-unchanged` | Forced base scan and forced alias scan plans fail; a delay of one and of two fresh times on the shared read fails the 1.5 ratio; the timer must see each injected delay |
 | `seal` (alias `seal-input`) | Ruling 184 item 5 seal time | `base-build`, `seal-stage-record`, `summary-tables` | The parser refuses the stream with the seal records removed, with the done record removed, and with the done record repeated |
+| `init` (full only) | c-r3 | `instrument-qualification`, `write-limit-control`, `unchanged`, `parse-control`, `thirty`, `incomplete-trace-control` | See "c-r3 write meter" |
 
 The sparse fixture runs no `fixture-*` or `sample-roles` stage. c-r1 plants an
 overlay named for the base engine with `overlay` one lower, then requires the
@@ -293,9 +335,13 @@ that check: 21,600 s for `c-r2` and `allocation`, 14,400 s for `read-timing`
 and `c-r3`, and 10,800 s for `seal`. The `c-r2` deadline is an estimate. The
 `c-r3` Job runs `--part seal --seal-output` and then, only if that passes,
 `--part init` on that store. It passes the release archive SHA-256 the Job
-verified and the pod's own cgroup v2 directory as `--cgroup-parent`. `--part
-init` needs that directory to delegate the `io` controller. Where it does not,
-c-r3 is `UNKNOWN`.
+verified and `--strace /scratch/work/tracer/bin/strace`. The Job image has
+python3 but no strace. Before any harness command, the `c-r3` Job copies the
+portable strace that the native c-r3 run used (Debian trixie strace 6.13+ds-1
+with its libraries) from
+`gs://theorem-build-io/in/infra/6812-t2b-c-r3-tracer-1401b6544da5/strace-debian-amd64.tar.gz`
+at generation 1798626334067253. It stops unless the archive's SHA-256 is
+`6e2422c3a57ef5e6db7f5746b474715f75c9d603296c2ff92c29cbf4a7bb0dda`.
 
 ## Class checks (t7b root fixes)
 

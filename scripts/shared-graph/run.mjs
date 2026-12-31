@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
-import { ioMeasurement } from './cgroup.mjs';
 import { checkChangedFileEdgeControl, checkOrigins, checkPhysicalIds, checkRowControls, checkSealedReceiptControls,
   comparePhaseSnapshots, comparePhysicalIds, compareRows, compareSealedReceipts } from './rows.mjs';
 import { loadEditSample, prepareEditSample } from './edit-sample.mjs';
@@ -16,6 +15,7 @@ import { observeBaseReferenceCapacity, runPerformance } from './performance.mjs'
 import { checkCliControls, checkSampleRoles, runPublicControls } from './controls.mjs';
 import { checkSealStage } from './seal.mjs';
 import { declaredStages, stageLedger } from './stages.mjs';
+import { processIoMeter } from './write-meter.mjs';
 import { assertEffectiveSharedStatus, assertSharedStatus, checkStatusControls } from './status.mjs';
 
 const require = createRequire(import.meta.url);
@@ -64,7 +64,7 @@ async function runPart(deps, ledger) {
   const { values: options } = parseArgs({ options: {
     cli: { type: 'string' }, dist: { type: 'string' }, scratch: { type: 'string' },
     fixture: { type: 'string', default: 'sparse' }, repo: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' },
-    quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, 'cgroup-parent': { type: 'string' }, help: { type: 'boolean' },
+    quick: { type: 'boolean' }, 'c-r6': { type: 'boolean' }, strace: { type: 'string' }, help: { type: 'boolean' },
     scenario: { type: 'string' }, performance: { type: 'boolean' }, 'stock-cli': { type: 'string' }, 'legacy-cli': { type: 'string' },
     part: { type: 'string', default: 'all' }, 'sealed-store': { type: 'string' }, 'measure-first': { type: 'boolean' },
     'sealed-release-sha': { type: 'string' }, 'sealed-old-store': { type: 'string' }, 'seal-output': { type: 'string' },
@@ -79,11 +79,11 @@ async function runPart(deps, ledger) {
       + '  --part physical-ids\n'
       + '  --part status\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH\n'
-      + '    [--cgroup-parent DELEGATED_V2_DIR | --part graph] [--legacy-cli PATH]\n'
+      + '    [--strace PATH | --part graph] [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --stock-cli PATH --part c-r2 [--legacy-cli PATH]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --scenario JSON --part allocation | --part read-timing\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --part seal [--seal-output NEW_DIR [--sealed-release-sha SHA256]]\n'
-      + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --cgroup-parent DIR\n'
+      + '  --fixture full --repo LOCAL_CLONE --from SHA --part init --sealed-store DIR --strace PATH\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance --stock-cli PATH\n'
       + '    [--measure-first [--require-reuse] | --sync-generation newest|old-pinned] [--edit-sample PRIVATE_JSON] [--old-edit-sample PRIVATE_JSON]\n'
       + '  --fixture full --repo LOCAL_CLONE --from SHA --to SHA --performance\n'
@@ -131,6 +131,7 @@ async function runPart(deps, ledger) {
   assert(perCheck || ['all', 'graph', 'init', 'parity', 'physical-ids', 'status'].includes(part),
     '--part must be all, graph, init, parity, physical-ids, status, c-r2, allocation, read-timing or seal (alias seal-input)');
   assert(!perCheck || !options.performance && !options['c-r6'], `--part ${part} runs one check alone`);
+  assert(!options.strace || ['all', 'init'].includes(part), '--strace measures c-r3 writes in --part init or all');
   const sealOnly = part === 'seal';
   assert(!options['seal-output'] || sealOnly, '--seal-output requires --part seal');
   if (sealOnly) {
@@ -157,7 +158,7 @@ async function runPart(deps, ledger) {
     assert(options.repo && /^[0-9a-f]{40}$/.test(options.from ?? '') &&
       (fromOnly || (/^[0-9a-f]{40}$/.test(options.to ?? '') && options.from !== options.to)),
     'UNKNOWN: full acceptance requires --repo LOCAL_CLONE --from FULL_SHA and (unless --part init or seal) --to DISTINCT_FULL_SHA');
-    if (initOnly || (graph && part === 'all')) assert(options['cgroup-parent'], 'UNKNOWN: full c-r3 requires --cgroup-parent');
+    if (initOnly || (graph && part === 'all')) assert(options.strace, 'UNKNOWN: c-r3 requires --strace PATH for the mapping trace');
     if (initOnly) assert(options['sealed-store'], 'UNKNOWN: init-only requires --sealed-store from the exact candidate build');
     if (sealOnly) {
       assert(!options['sealed-release-sha'] || /^[0-9a-f]{64}$/.test(options['sealed-release-sha']),
@@ -188,7 +189,7 @@ async function runPart(deps, ledger) {
   console.log(`Private scratch retained at ${scratch}`);
   process.env.SQLITE_TMPDIR = scratch;
   const env = isolatedEnv(scratch, 'builder');
-  const measure = options['cgroup-parent'] ? ioMeasurement(options['cgroup-parent'], scratch, run, { cwd: scratch, env }) : null;
+  const meter = options.strace ? processIoMeter({ strace: executable(options.strace), scratch, run, env }) : null;
   const { checkout, repo, source, commit: from, git, blob } = fixture(scratch, options, env, normalizeOrigin);
   const to = options.to ?? from;
   if (full) {
@@ -304,11 +305,12 @@ async function runPart(deps, ledger) {
       mkdirSync(snapshotDir);
       opts.env.CODEGRAPH_SHARED_PHASE_SNAPSHOTS = snapshotDir;
     }
-    const result = io ? measure(label, cli, args, opts) : run(cli, args, opts);
+    const result = io ? meter.measure(label, cli, args, opts) : run(cli, args, opts);
     assert(!result.stderr.includes('CODEGRAPH_TRACE_PARSE is incomplete'), `UNKNOWN: ${label} parser trace is incomplete`);
     const paths = parsePaths(trace, target.cwd);
     console.log(`${label} ${args[0]}: ${result.seconds.toFixed(3)} s; ${paths.length} parses`
-      + (io ? `; io.stat ${result.device} wbytes=${result.writes}` : ''));
+      + (io ? `; wchar=${result.wchar} write_bytes=${result.writeBytes} mapping allowance=${result.mappingAllowance}`
+        + ` write bound=${result.writes}` : ''));
     return { paths, ...result };
   };
   const init = (target, label, io = false, snapshotDir) =>
@@ -326,7 +328,7 @@ async function runPart(deps, ledger) {
     renameSync(join(old.repoDir, 'newest.next'), join(old.repoDir, 'newest'));
   };
   const ctx = {
-    arm, checkout, scratch, source, from, to, repo, git, blob, env, scenario, init, allocated, measure, setRevision,
+    arm, checkout, scratch, source, from, to, repo, git, blob, env, scenario, init, allocated, meter, setRevision,
     buildBase, readShared, publishNewest, run, cli, dist, stockCli, legacyCli, DatabaseConnection, fixture: options.fixture, branch, configure,
     stage,
   };

@@ -545,3 +545,101 @@ test('c-r6 read timing fails a slow shared read, a changed shared output and a d
   assert.throws(() => harnessChecks.timeReads(blind.cli, blind.arms, [['query', 'fixtureAnchor']], blind.observation, { run: modelClock }),
     /UNKNOWN: query timer did not see|Expected CheckFailure READ_BUDGET/);
 });
+
+// c-r3 (check text c-r3): the sealed init measures writes with the subreaper,
+// /proc/self/io and a strace mapping trace, and runs each negative control.
+
+test('--part init needs the strace mapping tracer and no longer takes a cgroup directory', () => {
+  const base = ['--fixture', 'full', '--repo', '/not-opened-repo', '--from', '1'.repeat(40), '--part', 'init',
+    '--sealed-store', '/not-opened-store'];
+  assert.match(harnessRefusal(base), /UNKNOWN: c-r3 requires --strace PATH for the mapping trace/);
+  assert.match(harnessRefusal([...base, '--cgroup-parent', '/sys/fs/cgroup']), /Unknown option '--cgroup-parent'/);
+  assert.match(harnessRefusal(['--fixture', 'full', '--part', 'c-r2', '--strace', '/x']),
+    /--strace measures c-r3 writes in --part init or all/);
+  const opened = harnessRefusal([...base, '--strace', '/not-opened-strace']);
+  assert.doesNotMatch(opened, /requires --strace/);
+  assert.match(opened, /ENOENT.*not-opened/);
+});
+
+const MiB = 1024 * 1024;
+
+function sealedInitContext(t, { bounds = {}, seconds = {}, parseControlStatus = 0, blindIncomplete = false, meter = true } = {}) {
+  const checkout = scratchDir(t, 'c-r3-flow-');
+  const files = Array.from({ length: 100 }, (_, i) => `src/f${String(i).padStart(3, '0')}.ts`);
+  mkdirSync(join(checkout, 'src'));
+  for (const file of files) writeFileSync(join(checkout, file), 'export const x = 1;\n');
+  const events = [];
+  const bound = { 'sealed-write-control': 70n * BigInt(MiB), 'sealed-unchanged': BigInt(MiB), 'sealed-thirty': 2n * BigInt(MiB), ...bounds };
+  const fakeMeter = {
+    qualify: () => events.push('qualify'),
+    extraWrite: target => ({ target: { ...target, forced: true }, check: () => {
+      events.push('extra-write witnessed');
+      return { payloadBytes: 65 * MiB };
+    } }),
+    incompleteTraceControls: measured => {
+      events.push(`incomplete-trace controls on ${measured.label}`);
+      if (blindIncomplete) throw new Error('UNKNOWN: c-r3 incomplete-trace control did not fire');
+      return {};
+    },
+  };
+  const ctx = {
+    checkout, scratch: scratchDir(t, 'c-r3-flow-scratch-'), dist: '/not-opened-dist', meter: meter ? fakeMeter : null,
+    arm: label => ({ cwd: checkout, env: { CODEGRAPH_DIR: `.codegraph-${label}` }, label }),
+    init(target, label, io) {
+      events.push(`init ${label}${target.forced ? ' forced' : ''}`);
+      assert.equal(io, true, `${label} was not measured`);
+      const paths = label === 'sealed-thirty'
+        ? files.filter(file => existsSync(join(checkout, file)) && readFileSync(join(checkout, file), 'utf8').includes('fixture'))
+          .map(file => join(checkout, file))
+        : [];
+      return { label, paths, writes: bound[label], wchar: Number(bound[label]), seconds: seconds[label] ?? 1 };
+    },
+    readShared: target => ({ generation: 'g', differences: target.label === 'sealed-thirty' ? 30 : 0 }),
+    run(program, args, options) {
+      events.push(`parse control in ${options.cwd === checkout ? 'checkout' : options.cwd}`);
+      return { status: parseControlStatus, stdout: Buffer.alloc(0), stderr: Buffer.from('control stderr') };
+    },
+    setRevision: () => events.push('restore'),
+    stage: name => events.push(`stage ${name}`),
+  };
+  const base = { store: '/not-opened-store', manifest: { files: files.map(path => ({ path })), generation: 'g', commit: 'c'.repeat(40) } };
+  return { ctx, events, base };
+}
+
+test('c-r3 qualifies the meter, runs each control and measures both sealed arms', async t => {
+  const { declaredStages, stageLedger } = await import('./stages.mjs');
+  const { ctx, events, base } = sealedInitContext(t);
+  const ledger = stageLedger('init', declaredStages('init'), { log() {} });
+  ctx.stage = name => {
+    events.push(`stage ${name}`);
+    ledger.enter(name);
+  };
+  acceptanceChecks.checkInitWithSealedBase(ctx, base);
+  // Every declared stage ran: none is left UNKNOWN.
+  assert(ledger.complete().every(({ status }) => status === 'PASS'));
+  assert.deepEqual(events, [
+    'stage instrument-qualification', 'qualify',
+    'stage write-limit-control', 'init sealed-write-control forced', 'extra-write witnessed',
+    'stage unchanged', 'init sealed-unchanged',
+    'stage parse-control', 'parse control in checkout',
+    'stage thirty', 'init sealed-thirty',
+    'stage incomplete-trace-control', 'incomplete-trace controls on sealed-thirty',
+    'restore',
+  ]);
+  assert.equal(JSON.parse(readFileSync(join(ctx.scratch, 'sealed-thirty.differences.json'), 'utf8')).length, 30);
+});
+
+test('c-r3 refuses a blind control and fails an unchanged init over the bound or the time limit', t => {
+  const run = options => {
+    const { ctx, base } = sealedInitContext(t, options);
+    return () => acceptanceChecks.checkInitWithSealedBase(ctx, base);
+  };
+  assert.throws(run({ meter: false }), /UNKNOWN: c-r3 requires --strace/);
+  // The forced 65 MiB write must take the bound over 64 MiB, or the limit check is blind.
+  assert.throws(run({ bounds: { 'sealed-write-control': 64n * BigInt(MiB) } }), /UNKNOWN: c-r3 write-limit control/);
+  expectCheckFailure(run({ bounds: { 'sealed-unchanged': 65n * BigInt(MiB) } }), 'WRITE_BUDGET', { check: 'acceptance.write-budget' });
+  assert.throws(run({ seconds: { 'sealed-unchanged': 61 } }), /c-r3: unchanged init exceeded 60 seconds/);
+  assert.throws(run({ parseControlStatus: 1 }), /UNKNOWN: c-r3 unchanged-file parse control/);
+  assert.throws(run({ blindIncomplete: true }), /UNKNOWN: c-r3 incomplete-trace control did not fire/);
+  assert.throws(run({ bounds: { 'sealed-thirty': 0n } }), /UNKNOWN: c-r3 the 30-difference arm measured no writes/);
+});

@@ -22,6 +22,8 @@ const stages = {
     ...(full ? ['sample-roles'] : []), 'cli-bytes', 'timing', 'inputs-unchanged',
   ],
   seal: () => ['base-build', 'seal-stage-record', 'summary-tables'],
+  init: () => ['instrument-qualification', 'write-limit-control', 'unchanged', 'parse-control', 'thirty',
+    'incomplete-trace-control'],
 };
 
 export function declaredStages(part, options = {}) {

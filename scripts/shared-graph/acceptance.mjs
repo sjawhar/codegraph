@@ -4,7 +4,8 @@ import { closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdirSync, o
   writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { defineCheck, expectCheckFailure } from './check-failure.mjs';
+import { fileURLToPath } from 'node:url';
+import { defineCheck, expectCheckFailure, isCheckFailure } from './check-failure.mjs';
 import { applyEdits, editableFiles, freshFileDifferenceCensus, transplantPullRequest } from './fixtures.mjs';
 import { compareRows } from './rows.mjs';
 import { assertEffectiveStatusDifferences } from './status.mjs';
@@ -13,6 +14,16 @@ const MiB = 1024 * 1024;
 const allocation = defineCheck('acceptance.allocation-budget', 'ALLOCATION_BUDGET');
 const parseTrace = defineCheck('acceptance.parse-trace', 'PARSED_FILES');
 const olderOverlay = defineCheck('acceptance.older-engine-overlay', 'ALLOCATION_BUDGET');
+const writeLimit = defineCheck('acceptance.write-budget', 'WRITE_BUDGET');
+const parseControlScript = fileURLToPath(new URL('./parse-control.mjs', import.meta.url));
+export const WRITE_LIMIT = 64n * BigInt(MiB);
+
+// c-r3: the write bound of an unchanged init (wchar plus the full allowance for
+// each verified writable mapping) is at most 64 MiB.
+export function writeBudget(bound) {
+  assert(typeof bound === 'bigint' && bound >= 0n, 'UNKNOWN: c-r3 has no write bound');
+  writeLimit.assert(bound <= WRITE_LIMIT, {}, `c-r3: unchanged init write bound of ${bound} bytes exceeds ${WRITE_LIMIT}`);
+}
 
 export function allocationBudget(bytes, base, differences) {
   assert(Number.isSafeInteger(differences) && differences >= 0 && differences <= 100, 'UNKNOWN: c-r1 invalid difference population');
@@ -58,32 +69,74 @@ function editThirty(manifest, checkout) {
   return new Map(paths.map((file, i) => [file, i < 29 ? 'M' : 'D']));
 }
 
+// c-r3 negative control: the packaged parser parses one unchanged tracked file,
+// and the exact parse comparison must fail when no parse was expected.
+function checkUnchangedParseControl({ run, dist, scratch, checkout }, target) {
+  const parse = join(scratch, 'unchanged-control.parse');
+  writeFileSync(parse, '', { flag: 'wx' });
+  const result = run(process.execPath, [parseControlScript, dist, join(scratch, 'unchanged-control.json')],
+    { cwd: checkout, env: { ...target.env, CODEGRAPH_TRACE_PARSE: parse } }, { permitFailure: true });
+  writeFileSync(join(scratch, 'unchanged-control.stderr'), result.stderr);
+  assert.equal(result.status, 0, `UNKNOWN: c-r3 unchanged-file parse control did not make the exact comparison fail: ${result.stderr}`);
+}
+
+// c-r3 on the sealed base, with the process I/O meter of write-meter.mjs.
 export function checkInitWithSealedBase(ctx, base) {
-  const { arm, checkout, init, measure, readShared, setRevision, scratch } = ctx;
-  assert(measure, 'UNKNOWN: c-r3 requires a delegated I/O cgroup');
+  const { arm, checkout, dist, init, meter, readShared, setRevision, scratch } = ctx;
+  const stage = ctx.stage ?? (() => {});
+  assert(meter, 'UNKNOWN: c-r3 requires --strace PATH: the write bound needs the mapping trace');
+  stage('instrument-qualification');
+  meter.qualify();
+
+  // Negative control: an extra 65 MiB write inside init must fail the write bound.
+  stage('write-limit-control');
+  const forced = meter.extraWrite(arm('sealed-write-control', base.store), join(dist, 'bin', 'codegraph.js'));
+  const measured = init(forced.target, 'sealed-write-control', true);
+  const witness = forced.check(measured);
+  let rejected = false;
+  try {
+    writeBudget(measured.writes);
+  } catch (error) {
+    if (!isCheckFailure(error) || error.code !== 'WRITE_BUDGET') throw error;
+    rejected = true;
+  }
+  assert(rejected, `UNKNOWN: c-r3 write-limit control: a forced 65 MiB write gave a write bound of ${measured.writes} bytes`);
+  writeFileSync(join(scratch, 'write-limit-control.json'),
+    JSON.stringify({ ...witness, writeBound: Number(measured.writes), limit: Number(WRITE_LIMIT), rejected }));
+
+  stage('unchanged');
   const unchanged = arm('sealed-unchanged', base.store);
   const zero = init(unchanged, 'sealed-unchanged', true);
   const status = readShared(unchanged);
   assert.equal(status.generation, base.manifest.generation);
   assert.equal(status.differences, 0);
+  expectParses(checkout, zero.paths, [], 'unchanged');
+  assert(zero.seconds <= 60, 'c-r3: unchanged init exceeded 60 seconds');
+  writeBudget(zero.writes);
+
+  stage('parse-control');
+  checkUnchangedParseControl(ctx, unchanged);
+
+  stage('thirty');
   const differences = editThirty(base.manifest, checkout);
   const target = arm('sealed-thirty', base.store);
   const changed = init(target, 'sealed-thirty', true);
-  assert(changed.writes > 0n && changed.device === zero.device, 'UNKNOWN: the exercised 30-difference arm did not validate I/O accounting');
+  assert(changed.writes > 0n, 'UNKNOWN: c-r3 the 30-difference arm measured no writes');
   assert.equal(readShared(target).differences, 30);
   const paths = [...differences].filter(([, type]) => type !== 'D').map(([path]) => path);
   expectCheckFailure(() => expectParses(checkout, changed.paths, [], 'changed trace control'),
     'PARSED_FILES', { check: 'acceptance.parse-trace' });
   expectParses(checkout, changed.paths, paths, '30 differences');
-  expectParses(checkout, zero.paths, [], 'unchanged');
-  assert(zero.seconds <= 60, 'c-r3: unchanged init exceeded 60 seconds');
-  assert(zero.writes <= BigInt(64 * MiB), 'c-r3: unchanged init exceeded 64 MiB of writes');
   writeFileSync(join(scratch, 'sealed-thirty.differences.json'), JSON.stringify([...differences]));
+
+  // Negative control: the real parse and syscall traces, each ended early, are UNKNOWN.
+  stage('incomplete-trace-control');
+  meter.incompleteTraceControls(changed);
   setRevision(base.manifest.commit);
 }
 
 export function checkAllocationAndParsing(ctx, base, zero) {
-  const { arm, checkout, scenario, init, setRevision, fixture, allocated, readShared, scratch, measure } = ctx;
+  const { arm, checkout, scenario, init, setRevision, fixture, allocated, readShared, scratch, meter } = ctx;
   const { manifest, database } = base;
   const size = allocated(database, zero);
   const verifyAllocation = (state, differenceCount, label) => {
@@ -91,13 +144,13 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     allocationBudget(bytes, size, differenceCount);
     console.log(`c-r1 ${label}: differences=${differenceCount} localAllocated=${bytes} baseAllocated=${size}`);
   };
-  const zeroInit = init(zero, 'unchanged', Boolean(measure));
+  const zeroInit = init(zero, 'unchanged', Boolean(meter));
   const zeroStatus = readShared(zero);
   assert.equal(zeroStatus.differences, 0);
   if (fixture === 'full') assert.equal(zeroStatus.generation, manifest.generation);
-  if (measure) assert(zeroInit.writes <= BigInt(64 * MiB), 'c-r3: unchanged init exceeded 64 MiB of writes');
+  if (meter) writeBudget(zeroInit.writes);
   const planted = arm('allocation-control');
-  const full = init(planted, 'allocation-control', Boolean(measure));
+  const full = init(planted, 'allocation-control', Boolean(meter));
   assert(full.paths.length > 0, 'UNKNOWN: standalone parser control parsed no files');
   expectCheckFailure(() => expectParses(checkout, full.paths, [], 'full-parse control'),
     'PARSED_FILES', { check: 'acceptance.parse-trace' });
@@ -107,7 +160,7 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     const controlBytes = allocated(join(checkout, planted.env.CODEGRAPH_DIR), planted);
     expectCheckFailure(() => allocationBudget(controlBytes, size, 0), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
     expectCheckFailure(() => allocationBudget(size, size, 100), 'ALLOCATION_BUDGET', { check: 'acceptance.allocation-budget' });
-    if (measure) assert(full.writes > 0n && full.device === zeroInit.device, 'UNKNOWN: fresh control did not validate writeback accounting');
+    if (meter) assert(full.writes > 0n, 'UNKNOWN: c-r3 the fresh control measured no writes');
     else console.log('UNKNOWN: c-r3 write bytes not measured in graph mode; run the sealed init check');
   }
   verifyAllocation(zeroStatus, 0, 'unchanged');
@@ -146,7 +199,7 @@ export function checkAllocationAndParsing(ctx, base, zero) {
     ctx.stage?.(`fixture-${label}`);
     const candidate = arm(`accept-${label}`, base.store);
     const expected = mutate();
-    const changed = init(candidate, label, label === 'thirty' && Boolean(measure));
+    const changed = init(candidate, label, label === 'thirty' && Boolean(meter));
     const status = readShared(candidate);
     const oracle = arm(`oracle-${label}`);
     const oracleDir = join(checkout, oracle.env.CODEGRAPH_DIR);

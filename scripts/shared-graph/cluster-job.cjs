@@ -63,15 +63,28 @@ const harness = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs --cli 
 const pair = `${harness} --to '${b}'`;
 const sealedStore = '/scratch/work/sealed-store';
 // The c-r3 init measures one seal built in this Job from the verified archive.
+// Its write meter needs a mapping trace: the image has python3 but no strace, so
+// the Job installs the portable strace the native c-r3 run used (Debian trixie
+// strace 6.13+ds-1 with its libraries), pinned by generation and SHA-256.
+const tracer = {
+  uri: 'gs://theorem-build-io/in/infra/6812-t2b-c-r3-tracer-1401b6544da5/strace-debian-amd64.tar.gz#1798626334067253',
+  sha256: '6e2422c3a57ef5e6db7f5746b474715f75c9d603296c2ff92c29cbf4a7bb0dda',
+  path: '/scratch/work/tracer/bin/strace',
+};
+const tracerSetup = `# c-r3 mapping tracer: install only the pinned archive
+gcloud storage cp '${tracer.uri}' ./strace-debian-amd64.tar.gz
+printf '%s  %s\\n' '${tracer.sha256}' strace-debian-amd64.tar.gz | sha256sum -c -
+mkdir tracer
+tar --no-same-owner -xzf strace-debian-amd64.tar.gz -C tracer
+./tracer/bin/strace -V
+python3 -V`;
 const perCheckCommand = {
   'c-r2': `${pair} --part c-r2 --scenario ./scenario.json --stock-cli ./stock-1.6.7/bin/codegraph \\\n  ${harnessOutput} || status=$?`,
   allocation: `${pair} --part allocation --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
   'read-timing': `${pair} --part read-timing --scenario ./scenario.json \\\n  ${harnessOutput} || status=$?`,
   seal: `${harness} --part seal \\\n  ${harnessOutput} || status=$?`,
-  'c-r3': `cgroup_parent=
-while IFS= read -r line; do case "$line" in 0::*) cgroup_parent="/sys/fs/cgroup\${line#0::}" ;; esac; done < /proc/self/cgroup
-{ ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
-  && ${harness} --part init --sealed-store ${sealedStore} --sealed-release-sha ${archiveSha256} --cgroup-parent "$cgroup_parent"; \\
+  'c-r3': `{ ${harness} --part seal --seal-output ${sealedStore} --sealed-release-sha ${archiveSha256} \\
+  && ${harness} --part init --sealed-store ${sealedStore} --sealed-release-sha ${archiveSha256} --strace ${tracer.path}; \\
   } ${harnessOutput} || status=$?`,
 };
 const legacyCommand = `./codegraph-linux-x64/node scripts/test-shared-graph.mjs \\
@@ -86,13 +99,14 @@ build.args = [`set -euo pipefail
 mkdir -p /scratch/work /scratch/tmp /scratch/results
 cd /scratch/work
 export TMPDIR=/scratch/tmp HOME=/scratch/work
-for tool in git tar flock du sha256sum findmnt; do command -v "$tool"; done
+for tool in git tar flock du sha256sum; do command -v "$tool"; done
 printf 'Candidate %s; fixture %s: %s to %s; mode %s\\n' '${head}' '${target}' '${a}' '${b}' '${mode}'
 archives=(codegraph-linux-x64.tar.gz harness.tgz '${target}.git.tgz'${stock ? ' stock-1.6.7.tgz' : ''}${legacy ? ' stock-1.6.4.tgz' : ''})
 for archive in "\${archives[@]}"; do gcloud storage cp '${input}/'"$archive" .; done
 printf '%s  %s\\n' '${archiveSha256}' codegraph-linux-x64.tar.gz | sha256sum -c -
 for archive in "\${archives[@]}"; do tar -xzf "$archive"; done
 ${scenario ? `gcloud storage cp '${input}/${target}.scenario.json' ./scenario.json` : ''}
+${mode === 'c-r3' ? tracerSetup : ''}
 ${privateSample ? `umask 077
 gcloud storage cp '${input}/agent-infra.edits-v1.json' ./agent-infra.edits-v1.json
 gcloud storage cp '${input}/agent-infra.old-edits-v1.json' ./agent-infra.old-edits-v1.json` : ''}

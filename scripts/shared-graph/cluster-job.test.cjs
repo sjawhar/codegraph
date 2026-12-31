@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { after, before, test } = require('node:test');
@@ -196,6 +196,10 @@ exit 73
 // Legion only until the private route is live.
 const perCheckModes = ['c-r2', 'allocation', 'read-timing', 'seal', 'c-r3'];
 const publicInput = 'gs://theorem-build-io/in/infra/6812-t2b-abcdef01/';
+// The portable strace the native c-r3 run used: Debian trixie strace 6.13+ds-1
+// with its libraries, pinned by object generation, size and SHA-256.
+const tracerUri = 'gs://theorem-build-io/in/infra/6812-t2b-c-r3-tracer-1401b6544da5/strace-debian-amd64.tar.gz#1798626334067253';
+const tracerSha256 = '6e2422c3a57ef5e6db7f5746b474715f75c9d603296c2ff92c29cbf4a7bb0dda';
 
 function harnessCommands(script) {
   return script.split('\n').filter(line => line.includes('scripts/test-shared-graph.mjs'))
@@ -225,11 +229,14 @@ for (const mode of perCheckModes) {
     assert.equal(commands.every(command => command.includes('--scenario ./scenario.json')), !fromOnly);
     if (mode === 'c-r3') {
       assert.match(commands[0], /--seal-output \/scratch\/work\/sealed-store --sealed-release-sha a{64}/);
-      assert.match(commands[1], /--sealed-store \/scratch\/work\/sealed-store --sealed-release-sha a{64} --cgroup-parent "\$cgroup_parent"/);
+      assert.match(commands[1], /--sealed-store \/scratch\/work\/sealed-store --sealed-release-sha a{64} --strace \/scratch\/work\/tracer\/bin\/strace(?:\s|;|$)/);
+      assert.doesNotMatch(script, /cgroup/);
     }
+    assert.equal(script.includes('strace'), mode === 'c-r3', 'only the c-r3 Job installs the mapping tracer');
     const output = `gs://theorem-build-io/out/infra/6812-t2b-abcdef01/legion-${mode}`;
     assert.deepEqual(artifactUrls(pod), [
       publicInput,
+      ...(mode === 'c-r3' ? [tracerUri] : []),
       ...(fromOnly ? [] : [`${publicInput}legion.scenario.json`]),
       `${output}/run.log`, `${output}/observations.tgz`,
       ...(mode === 'c-r2' ? [`${output}/phase-snapshots.tgz`] : []),
@@ -306,3 +313,44 @@ exit 73
     }
   });
 }
+
+test('the c-r3 Job installs only the pinned strace archive, before any harness command', t => {
+  const script = manifest('legion', 'c-r3', [], null).containers[0].args[0];
+  const start = script.indexOf('# c-r3 mapping tracer');
+  const end = script.indexOf('\nstatus=0\n');
+  assert(start > 0 && start < end, 'the tracer must be installed before the harness runs');
+  const block = script.slice(start, end + 1);
+  assert(block.includes(`gcloud storage cp '${tracerUri}' ./strace-debian-amd64.tar.gz`), block);
+  assert(block.includes(`printf '%s  %s\\n' '${tracerSha256}' strace-debian-amd64.tar.gz | sha256sum -c -`), block);
+  const work = mkdtempSync(join(tmpdir(), 'codegraph-c-r3-tracer-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const bin = join(work, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'gcloud'), `#!/bin/sh
+[ "$#" -eq 4 ] && [ "$1" = storage ] && [ "$2" = cp ] || exit 91
+exec /bin/cp "$TRACER_FIXTURE" "$4"
+`, { mode: 0o700 });
+  const install = (fixture) => {
+    const dir = mkdtempSync(join(work, 'job-'));
+    const result = spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${block}`], {
+      cwd: dir, env: { PATH: `${bin}:${process.env.PATH}`, TRACER_FIXTURE: fixture }, encoding: 'utf8',
+    });
+    assert.ifError(result.error);
+    return { ...result, dir };
+  };
+  // A tampered archive stops the Job before it extracts anything.
+  const tampered = join(work, 'tampered.tar.gz');
+  spawnSync('tar', ['-czf', tampered, '-C', work, 'bin']);
+  const refused = install(tampered);
+  assert.notEqual(refused.status, 0, refused.stdout);
+  assert.match(refused.stderr, /FAILED|did NOT match/);
+  assert(!existsSync(join(refused.dir, 'tracer')), 'a tampered tracer was extracted');
+  const pinned = process.env.C_R3_TRACER_ARCHIVE;
+  if (!pinned) {
+    t.diagnostic('C_R3_TRACER_ARCHIVE is not set: the pinned archive itself was not installed in this run');
+    return;
+  }
+  const installed = install(pinned);
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.match(installed.stdout, /strace -- version 6\.13/);
+});
