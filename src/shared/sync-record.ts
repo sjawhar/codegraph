@@ -3,8 +3,10 @@
 // record (scripts/shared-graph/timed-run-gate.mjs), never phase snapshots.
 //
 // The counters are plain increments at the entry points of the work they
-// count. A count made while no sync record is open is dropped, so indexing,
-// queries and tests that never sync pay one comparison.
+// count. Every shared sync opens the counts and its sync scope
+// (`startSyncRecord`, called by `syncShared`), whether or not a record file is
+// written. A count made outside a sync is dropped, so indexing, queries and
+// tests that never sync pay one comparison.
 //
 // This module is a leaf: it imports only node builtins and the refusal
 // module's types, so the resolver worker thread can load it without loading
@@ -68,17 +70,29 @@ function emptyCounters(): SyncWorkCounters {
 
 let open: SyncRecordState | undefined;
 let depth = 0;
+/** Open shared sync scopes in this thread; a resolver worker's counts never open one. */
+let sharedSyncs = 0;
 /** The route an exit decided; an exit outranks a route note made before or after it. */
 let exitRoute: { route: SyncRoute; reason: string } | undefined;
 let notedRoute: SyncRoute | undefined;
 let resolving = 0;
 
 /**
- * Open the record for one sync. A sync started inside an open record (a
- * retry, a nested entry) shares the outer record. Returns true for the call
- * that opened it; only that call may close it.
+ * True while a shared sync runs in this thread: between `syncShared`'s entry
+ * and its return or throw, with or without CODEGRAPH_SYNC_RECORD. A resolver
+ * worker thread is never inside a shared sync, even while it counts work for
+ * one.
  */
-export function openSyncRecord(): boolean {
+export function inSharedSync(): boolean {
+  return sharedSyncs > 0;
+}
+
+/**
+ * Open the counts for one sync. A sync started inside open counts (a retry, a
+ * nested entry) shares the outer counts. Returns true for the call that
+ * opened them; only that call may close them.
+ */
+function openSyncRecord(): boolean {
   depth++;
   if (open) return false;
   open = { route: null, reason: null, counters: emptyCounters(), visited: null, population: null };
@@ -88,8 +102,8 @@ export function openSyncRecord(): boolean {
   return true;
 }
 
-/** Close the record opened by the matching `openSyncRecord`, returning its final state. */
-export function closeSyncRecord(): SyncRecordState | undefined {
+/** Close the counts opened by the matching `openSyncRecord`, returning their final state. */
+function closeSyncRecord(): SyncRecordState | undefined {
   if (depth > 0) depth--;
   if (depth > 0 || !open) return undefined;
   const state = syncRecordState();
@@ -161,6 +175,17 @@ export function noteSyncReach(visited: number, population: number): void {
   open.population = Math.max(open.population ?? 0, population);
 }
 
+/**
+ * A resolver worker thread only resolves, so it counts all of its work for
+ * the thread's life and sends the counts with each result (`drainSyncWork`).
+ * This opens the counts and the resolve window once; it does not open a
+ * shared sync scope, so `inSharedSync()` stays false in the worker.
+ */
+export function openWorkerSyncWork(): void {
+  openSyncRecord();
+  enterSyncResolve();
+}
+
 /** Take the open record's counts and zero them, so a worker thread can send them to the main thread. */
 export function drainSyncWork(): SyncWorkCounters | undefined {
   if (!open) return undefined;
@@ -185,8 +210,9 @@ export function addSyncWork(work: SyncWorkCounters | undefined): void {
 }
 
 /**
- * Open the record of one shared sync invocation. With CODEGRAPH_SYNC_RECORD
- * set, the record file is created now, exclusively, so a sync never
+ * Open the sync scope and the counts of one shared sync invocation; the
+ * scope is open, and `inSharedSync()` true, until the returned finish runs.
+ * With CODEGRAPH_SYNC_RECORD set, the record file is also created now, exclusively, so a sync never
  * overwrites a file it did not create, and an empty file is left if the
  * process dies. The returned finish writes the record once, `complete` last,
  * and fsyncs it; call it on success and on failure. Nothing here may change
@@ -195,6 +221,7 @@ export function addSyncWork(work: SyncWorkCounters | undefined): void {
  */
 export function startSyncRecord(): () => void {
   const owner = openSyncRecord();
+  sharedSyncs++;
   const target = owner ? process.env.CODEGRAPH_SYNC_RECORD : undefined;
   const invocation = process.env.CODEGRAPH_SYNC_RECORD_ID || null;
   let fd: number | undefined;
@@ -205,6 +232,7 @@ export function startSyncRecord(): () => void {
   return () => {
     if (finished) return;
     finished = true;
+    sharedSyncs--;
     const state = closeSyncRecord();
     if (fd === undefined) return;
     try {
