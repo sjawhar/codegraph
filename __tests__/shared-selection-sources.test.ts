@@ -32,7 +32,7 @@ import * as selection from '../src/shared/dependency-selection';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as hierarchyVisibility from '../src/shared/replay-hierarchy-visibility';
-import { openSharedIndex } from '../src/shared/store';
+import { generationDirectory, openSharedIndex } from '../src/shared/store';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 const repo = 'github.com/example/selection-sources';
@@ -419,10 +419,10 @@ async function runCase(spec: SelectionCase, options: CaseOptions = {}): Promise<
       // b1's strict mode throws at an edit-shape exit, before arm U runs. Name the resolver inputs
       // that no longer replayed and P's postings of the named readers, so an expected red can
       // require its cause and the kind its row reads.
-      if (error instanceof Error && baseDbPath) {
+      if (error instanceof Error) {
         const parent = createDatabase(':memory:').db;
         try {
-          attachImmutableBase(parent, baseDbPath);
+          attachImmutableBase(parent, path.join(generationDirectory(checkout.repoDir, generation), 'codegraph.db'));
           const { references, postings } = readParent(parent, spec.readers);
           const posted = Object.fromEntries([...postings].map(([id, list]) => [`${id} ${references.get(id)}`, list]));
           error.message += `; failed resolver inputs ${JSON.stringify(failedInputs)}; postings of the named readers in P ${JSON.stringify(posted)}`;
@@ -1024,20 +1024,22 @@ const walkedRows: Record<string, KindRow> = {
   // each supertype's members in its file (`deferred-member-file`); P gains handle.
   hierarchy: { kind: 'hierarchy', ...inheritedMember },
   'deferred-member-file': { kind: 'deferred-member-file', ...inheritedMember },
-  // Java's bare `m()` binds by scope (matchEnclosingScopeMember): no class on C's extends edges
-  // declares m, so the walk goes on by name and reads B's supertype names (getSupertypes). B's
-  // extends clause moves to a new A2 that declares m. Q's m keeps the name among the candidates.
-  // The Java framework passes are off for the whole case: with them on, the sync leaves the keyed
-  // patch (unproved-synthesis-passes, c3; probe b2-iface4-probe4b-1 java_gp).
+  // `this.m()` binds by scope (matchEnclosingScopeMember, reached with two or more candidates: Q's
+  // and R's m). No class on C's extends edges declares m, so the walk goes on by name and reads the
+  // supertype names of C and B (getSupertypes). B's extends clause moves to a new A2 that declares m.
   'supertype-name': {
     kind: 'supertype-name',
     before: {
-      'A.java': 'public class A {\n  public int k() { return 0; }\n}\n', 'B.java': 'public class B extends A {\n}\n',
-      'C.java': 'public class C extends B {\n  int t() { return m(); }\n}\n', 'Q.java': 'public class Q {\n  public int m() { return 9; }\n}\n',
+      'a.ts': 'export class A {\n  k() { return 0; }\n}\n',
+      'b.ts': "import { A } from './a';\nexport class B extends A {}\n",
+      'c.ts': "import { B } from './b';\nexport class C extends B {\n  s() { return this.m(); }\n}\n",
+      'q.ts': 'export class Q {\n  m() { return 8; }\n}\n', 'r.ts': 'export class R {\n  m() { return 9; }\n}\n',
     },
-    change: { 'A2.java': 'public class A2 {\n  public int m() { return 2; }\n}\n', 'B.java': 'public class B extends A2 {\n}\n' },
-    readers: [{ file: 'C.java', kind: 'calls', name: 'm' }],
-    disabledPasses: ['rnEventEdgesList', 'rnXPlatEdges', 'springEdges'],
+    change: {
+      'a2.ts': 'export class A2 {\n  m() { return 2; }\n}\n',
+      'b.ts': "import { A2 } from './a2';\nexport class B extends A2 {}\n",
+    },
+    readers: [{ file: 'c.ts', kind: 'calls', name: 'm' }],
   },
 };
 
