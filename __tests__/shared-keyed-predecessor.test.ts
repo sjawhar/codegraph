@@ -376,3 +376,28 @@ test.runIf(process.platform === 'linux')('4.3: after each section 5 rebuild the 
     expect(arm.rebuilt.route, `${arm.rebuild}: the rebuild reports no route: ${evidence}`).not.toBeNull();
   }
 }, 300_000);
+
+// R8 (repair plan section 9): the fourth route of review section 3, the non-forced old builder reusing prior extraction.
+test.runIf(process.platform === 'linux')('R8: damaged extraction rows of a prior overlay are never reused', async () => {
+  const { checkout, generation, directory } = await fixture(4, listener);
+  damagePredecessorEdgeOrder(checkout);
+  write(checkout.root, providerPath, addAction(2));
+  const fallback = stepRecord(checkout, generation, ready(await observeSync(checkout)));
+  // Damage one retained local file's extraction. Its receipt (path, digest, signature) still matches the checkout.
+  changeOverlay(checkout, db => {
+    expect(db.prepare(`SELECT path FROM raw_extraction_reuse_v1 WHERE path = 'established0.go'`).all())
+      .toEqual([{ path: 'established0.go' }]);
+    expect(db.prepare(`UPDATE raw_nodes SET name = 'damagedTarget0'
+      WHERE file_path = 'established0.go' AND name = 'unrelatedTarget0'`).run().changes).toBe(1);
+  });
+  write(checkout.root, 'extra.py', unrelatedEdits[0]!);
+  const next = stepRecord(checkout, generation, ready(await observeSync(checkout)));
+  const published = openPublished(checkout, generation);
+  let damaged: unknown[];
+  try {
+    damaged = published.getDb().prepare(`SELECT file_path, name FROM nodes WHERE name = 'damagedTarget0'`).all();
+  } finally { published.close(); }
+  console.log(`R9_B2_R8 ${JSON.stringify({ fallback, next, damaged })}`);
+  expect(damaged, `the published overlay reused damaged prior extraction rows: ${JSON.stringify(next)}`).toEqual([]);
+  await expectFreshParity(checkout, generation, directory, 'after the damaged predecessor');
+}, 120_000);
