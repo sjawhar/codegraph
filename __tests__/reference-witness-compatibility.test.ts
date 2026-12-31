@@ -471,7 +471,7 @@ it.each(['exact', 'class-expression', 'manual-mocks'] as const)(
       sql.prepare('INSERT INTO main.files SELECT * FROM base.files WHERE path = ?').run(unrelated);
       sql.prepare("UPDATE main.files SET content_hash = 'edited' WHERE path = ?").run(unrelated);
       sql.prepare('INSERT INTO main.nodes SELECT * FROM base.nodes WHERE file_path = ?').run(unrelated);
-      receipt.onFileStored!(unrelated, 'typescript', true);
+      receipt.onFileStored!(unrelated, 'typescript');
     } finally { extracted.close(); }
 
     const selectionDb = DatabaseConnection.initialize(path.join(root, 'selection.db'));
