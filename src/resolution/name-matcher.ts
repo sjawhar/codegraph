@@ -9129,10 +9129,9 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
     const owners = dir === '.' || dir === '' || dir === '/'
       ? unownedInputReads(context.input, () => {
         const globals = new Set<string>();
-        for (const f of context.getAllFiles()) {
-          if (!f.endsWith('.cs')) continue;
+        // Only the files that write one, each read through its source.
+        for (const f of contentClassMembers(context, 'csharp-global-static-usings')) {
           const text = context.readFile(f) ?? '';
-          if (!text.includes('global using static')) continue;
           for (const m of text.matchAll(/^\s*global\s+using\s+static\s+([\w.]+)\s*;/gm)) globals.add(m[1]!.split('.').pop()!);
         }
         return globals;
@@ -9208,8 +9207,9 @@ function csharpGlobalUsings(dir: string, context: ResolutionContext): Set<string
   return readDependencyMemo(context, memo, dir, () => unownedInputReads(context.input, () => {
     const usings = new Set<string>();
     const prefix = dir === '.' ? '' : `${dir}/`;
-    for (const f of context.getAllFiles()) {
-      if (!f.endsWith('.cs') || !f.startsWith(prefix) || (context.fileContains && !context.fileContains(f, 'global using'))) continue;
+    // Only the files that write one, each read through its source.
+    for (const f of contentClassMembers(context, 'csharp-global-usings')) {
+      if (!f.startsWith(prefix)) continue;
       for (const m of (context.readFile(f) ?? '').matchAll(/^\s*global\s+using\s+(?!static\b)([\w.]+)\s*;/gm)) usings.add(m[1]!);
     }
     return usings;
