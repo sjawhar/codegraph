@@ -27,6 +27,9 @@
  *   row and a base without the row build the whole index. Controls: a dropped
  *   root-set key, a blind probe and a stale row used without its check each
  *   differ from a fresh index.
+ * - A keyed FastAPI sync: its post-extract pass reads the staged root set, so
+ *   a change that leaves the roots builds no whole module index there either,
+ *   and a root input changed in the same step still matches a fresh index.
  */
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { SqliteDatabase } from '../src/db/sqlite-adapter';
@@ -571,5 +574,44 @@ describe.runIf(process.platform === 'linux')("the Python roots row of a full reb
     expect(baseStamp, 'the base has Python roots').toMatch(/^[0-9a-f]{40}$/);
     expect(baseStamp, 'the untracked service moves the root set from the base').not.toBe(step!.fresh[PYTHON_ROOTS_KEY]);
     expectRootsHeld(step!, 'edit after an untracked service');
+  }, 240_000);
+});
+
+// ---- A keyed FastAPI sync and the staged root set (C2IntegPE, c2 integration) ----
+// The FastAPI post-extract pass mounts each included router under its prefix, and finds the router's
+// module through the Python module layout. In the keyed patch's bundle path, scoped post-extract runs
+// before the selection arrives (resolution/index.ts resolveScopedExtraction), so a root set staged
+// only from the selection came too late: the pass built the whole module index through its view in
+// every keyed sync of a FastAPI project. svc/setup.py makes svc a service root, where `items` is.
+const fastapiApp = {
+  'requirements.txt': 'fastapi\n',
+  'app/main.py': 'from fastapi import FastAPI\nfrom items import router\n\napp = FastAPI()\napp.include_router(router, prefix="/api")\n',
+  'svc/items.py': 'from fastapi import APIRouter\n\nrouter = APIRouter()\n\n@router.get("/items")\ndef list_items():\n    return []\n',
+};
+const serviceSetup = 'from setuptools import setup\nsetup(name="svc")\n';
+const itemRoute = `${fastapiApp['svc/items.py']}\n@router.get("/items/{item_id}")\ndef get_item(item_id: int):\n    return item_id\n`;
+const fastapiRouteAdded: StepsCase = {
+  before: { ...fastapiApp, 'svc/setup.py': serviceSetup },
+  steps: [{ 'svc/items.py': itemRoute }],
+};
+const fastapiRouteAndRoot: StepsCase = {
+  before: fastapiApp,
+  steps: [{ 'svc/items.py': itemRoute, 'svc/setup.py': serviceSetup }],
+};
+const mounted = (step: StepRun) => step.target.edges.filter(edge => edge.includes('/api/items/'));
+
+describe.runIf(process.platform === 'linux')('a keyed FastAPI sync and the staged root set', () => {
+  test('a route added under a held root set builds no whole module index, post-extract included', async () => {
+    const [step] = (await runSteps(fastapiRouteAdded, metadata)).steps;
+    expect(mounted(step!), 'a fresh index mounts the new route').not.toEqual([]);
+    expectRootsHeld(step!, 'FastAPI route added');
+  }, 240_000);
+
+  // Parity: the step that adds the route also makes svc a service root, so nothing may be staged
+  // before the selection; the whole index is built, and the route is mounted as a fresh index has it.
+  test('a root input changed in the same step builds the whole index and matches a fresh index', async () => {
+    const run = await runSteps(fastapiRouteAndRoot, metadata);
+    expect(mounted(run.steps[0]!), 'a fresh index mounts the new route').not.toEqual([]);
+    expectRootsRebuilt(run, 'FastAPI route and a new service root');
   }, 240_000);
 });
