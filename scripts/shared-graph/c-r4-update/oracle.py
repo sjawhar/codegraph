@@ -113,21 +113,54 @@ def compute(parent_path, target_path, diff, plant_drop=None):
     inputs_changed = {kind: any(pattern.search(path) for path in touched_paths) for kind, pattern in CONFIG_INPUTS.items()}
     declaration_files_changed = any(DECLARATION_FILE.search(path) for path in touched_paths)
 
+    def candidate_maps(graph):
+        # One pass over the nodes: the ordered candidate facts of every touched name-family key.
+        maps = {kind: {} for kind in NAME_KINDS}
+        q = index.get('qualified_name')
+        for row in graph.db.execute(f'SELECT {", ".join(graph.fields)} FROM nodes ORDER BY id'):
+            name = row[index['name']]
+            for kind, key in (('name', name), ('qualified', row[q] if q is not None else None),
+                              ('lower-name', name.lower()), ('folded-name', fold(name))):
+                if key in keys[kind]:
+                    maps[kind].setdefault(key, []).append(tuple(row))
+        return maps
+
+    maps_before, maps_after = candidate_maps(P), candidate_maps(T)
+
     def name_answer(kind, key):
-        if kind in ('name', 'qualified'):
-            column = 'name' if kind == 'name' else 'qualified_name'
-            return P.facts(f'{column} = ?', (key,)) != T.facts(f'{column} = ?', (key,))
-        if kind == 'lower-name':
-            return P.facts('lower(name) = ?', (key,)) != T.facts('lower(name) = ?', (key,))
-        candidates = lambda g: [r for r in g.facts('lower(name) LIKE ?', (key[:1] + '%',)) if fold(r[index['name']]) == key]
-        return candidates(P) != candidates(T)
+        return maps_before[kind].get(key) != maps_after[kind].get(key)
 
     unknown_kinds = {}
     selected = {}
+    near_pairs = []
+
+    def near_key(kind, key):
+        # A key the differences touch, before any answer comparison: used only to name a control file far from them.
+        if kind in NAME_KINDS:
+            return key in keys[kind]
+        if kind in ('node', 'hierarchy'):
+            return key in before or key in after
+        if kind == 'export-name':
+            return any(path in key for path in graph_files)
+        if kind == 'ambient':
+            return declaration_files_changed
+        if kind == 'source-order':
+            return source_order_changed
+        if kind == 'class-expressions':
+            return class_changed
+        if kind in CONFIG_INPUTS:
+            return inputs_changed[kind]
+        if kind == 'node-kind':
+            return key in changed_kinds
+        if kind == 'language-kind':
+            return key in changed_languages
+        return any(path in key for path in touched_paths) or key in names
     posting_kinds = [r[0] for r in P.db.execute('SELECT DISTINCT kind FROM resolution_dependency_posting')]
     for kind in posting_kinds:
         for (key,) in P.db.execute('SELECT DISTINCT key FROM resolution_dependency_posting WHERE kind = ?', (kind,)):
             reason = None
+            if near_key(kind, key):
+                near_pairs.append((kind, key))
             if kind in NAME_KINDS:
                 if key in keys[kind] and name_answer(kind, key):
                     reason = f'{kind}-answer'
@@ -194,6 +227,15 @@ def compute(parent_path, target_path, diff, plant_drop=None):
                 if path in retained:
                     add(path, reason)
 
+    near = set()
+    for kind, key in near_pairs:
+        for (path,) in P.db.execute('''SELECT DISTINCT r.file_path FROM resolution_dependency_posting p
+                                       JOIN raw_unresolved_refs r ON r.id = p.producer WHERE p.kind = ? AND p.key = ?''', (kind, key)):
+            near.add(path)
+    touched_dirs = {path.rsplit('/', 1)[0] if '/' in path else '' for path in touched_paths}
+    far = sorted(p for p in (retained & T.has_refs) - near - set(reasons)
+                 if (p.rsplit('/', 1)[0] if '/' in p else '') not in touched_dirs)
+
     for path in list(reasons):
         if path in removed or path not in T.files:
             del reasons[path]
@@ -208,6 +250,7 @@ def compute(parent_path, target_path, diff, plant_drop=None):
         'target_in_scope_files': len(T.files),
         'unknown_kinds': unknown_kinds,
         'touched_keys': {reason: len(pairs) for reason, pairs in selected.items()},
+        'far_candidates': far,
     }
 
 

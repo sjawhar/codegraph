@@ -504,6 +504,152 @@ def updates(args, state_dir, cluster):
                             parentLabel=parent['label'], update=update, arm=args.arm)
             submit(spec, state_dir, cluster)
 
+
+def local_db(state_dir, base):
+    """Download one pinned base into the private state (agent-infra decrypted here, never uploaded) -> its codegraph.db."""
+    directory = private_dir(state_dir) / 'dbs' / base['label']
+    db = directory / base['generation'] / 'codegraph.db'
+    if db.exists():
+        return db
+    directory.mkdir(parents=True, exist_ok=True)
+    tar = directory / 'base.tar.gz'
+    if base['label'].startswith('bai-'):
+        sealed = parent_key(state_dir, base['label'])
+        gcs_get(sealed['uri'], directory / 'base.tar.gz.enc')
+        ctr(directory / 'base.tar.gz.enc', tar, sealed['key'], sealed['iv'])
+        (directory / 'base.tar.gz.enc').unlink()
+        assert sha256(tar) == sealed['sha256'], 'decrypted base differs from the sealed digest'
+    else:
+        gcs_get(base['uri'], tar)
+    assert sha256(tar) == base['tarSha256'], 'base archive differs from base.json'
+    sh('tar', '-xzf', str(tar), '-C', str(directory), timeout=3600)
+    tar.unlink()
+    return db
+
+
+def scope(args, state_dir):
+    """The expected scope of each update, from the Git difference list, the parent base and the fresh target base
+    (oracle.py), with the far candidates for the control's named file. Writes private/scope/<repo>-<target8>/."""
+    sys.path.insert(0, str(HERE))
+    import oracle
+    parent_set = load(args.parents)
+    clones = load(args.clones)
+    summary = {}
+    for repo in args.repos.split(','):
+        chain = [sh('git', '-C', clones[repo], 'rev-parse', f'{c}^{{commit}}').decode().strip() for c in REPOS[repo]['chain']]
+        for index in range(1, 4):
+            a, b = chain[index - 1], chain[index]
+            out = private_dir(state_dir) / 'scope' / f'{repo}-{b[:8]}'
+            if (out / 'reasons.json').exists():
+                result = load(out / 'reasons.json')
+            else:
+                parent_db, target_db = local_db(state_dir, parent_set[repo][a]), local_db(state_dir, parent_set[repo][b])
+                diff = oracle.git_diff(clones[repo], a, b)
+                result = oracle.compute(str(parent_db), str(target_db), diff)
+                out.mkdir(parents=True, exist_ok=True)
+                (out / 'diff.tsv').write_text(''.join(f'{s}\t{p}\n' for s, p in diff))
+                (out / 'expected.json').write_text(json.dumps(result['expected'], indent=0) + '\n')
+                dump(out / 'reasons.json', result)
+            summary[f'{repo}:{b[:8]}'] = {'diff': len(load(out / 'reasons.json')['changed']) + len(result['removed']),
+                                          'removed': len(result['removed']), 'expected': len(result['expected']),
+                                          'far': len(result['far_candidates']), 'unknownKinds': result['unknown_kinds'],
+                                          'touchedKeys': result['touched_keys'], 'inScope': result['target_in_scope_files']}
+            print(f'{repo}:{b[:8]}', json.dumps(summary[f'{repo}:{b[:8]}']), flush=True)
+    dump(private_dir(state_dir) / 'scope' / 'summary.json', summary)
+
+
+def score(args, state_dir, cluster):
+    """Score each update Job of one arm: the qualifying violation record, the two-direction trace comparison,
+    and the wall and resolve-and-link times from receipts. Writes private/score/<label>.json and prints counts."""
+    sys.path.insert(0, str(HERE))
+    import compare
+    cert, key = collector(state_dir)
+    named = load(private_dir(state_dir) / 'named.json')
+    rows = {}
+    for launch in sorted(state_dir.glob(f'u*-{args.arm[:3]}/launch.json')):
+        record, spec = load(launch), load(launch.parent / 'spec.json')
+        state = job_state(cluster, record)
+        prefix, objects = outputs(record)
+        by_name = {}
+        for name in objects:
+            pod_dir, base = name.rsplit('/', 1)
+            by_name.setdefault(pod_dir, {})[base] = name
+        row = {'label': record['label'], 'job': record['job'], 'uid': record['uid'], 'state': state, 'update': spec['update'],
+               'pods': sorted(by_name)}
+        if not by_name:
+            rows[record['label']] = {**row, 'verdict': 'UNKNOWN', 'reason': 'no outputs'}
+            continue
+        pod_uid = sorted(by_name, key=lambda d: 'started.json' in by_name[d])[-1]
+        names = by_name[pod_uid]
+        private = record['target'] == 'agent-infra'
+        out = private_dir(state_dir) / 'score' / record['label']
+        out.mkdir(parents=True, exist_ok=True)
+
+        def fetch(name, sealed=False):
+            if name not in names:
+                return None
+            dest = out / name
+            if not dest.exists():
+                gcs_get(prefix + names[name], dest)
+            if sealed:
+                plain = out / name.removesuffix('.p7m').removesuffix('.key')
+                if name.endswith('.key.p7m'):
+                    bulk = json.loads(cms_open(dest.read_bytes(), cert, key))
+                    gcs_get(f'{BUCKET}/{bulk["object"]}#{bulk["generation"]}', out / 'bulk.enc')
+                    ctr(out / 'bulk.enc', plain, bulk['key'], bulk['iv'])
+                    (out / 'bulk.enc').unlink()
+                    assert sha256(plain) == bulk['sha256']
+                else:
+                    plain.write_bytes(cms_open(dest.read_bytes(), cert, key))
+                return plain
+            return dest
+
+        started = fetch('started.json')
+        counts = fetch('counts.json')
+        trace = fetch('resolved-files.key.p7m', True) if private else fetch('resolved-files')
+        violation = fetch('violation.p7m', True) if private else fetch('violation.json')
+        receipts = []
+        for name in sorted(n for n in names if re.fullmatch(r'phase-\d{4,}\.json', n)):
+            receipts.append(load(fetch(name)))
+        job = cluster.job(record['job']) or {}
+        start = job.get('status', {}).get('startTime')
+        job_deadline = None
+        if start:
+            import calendar
+            job_deadline = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(
+                calendar.timegm(time.strptime(start, '%Y-%m-%dT%H:%M:%SZ')) + record['deadline']))
+        update_deadline = load(started)['deadlineAt'] if started else None
+        known = [d for d in (job_deadline, update_deadline) if d]
+        deadline_end = min(known, key=compare.when) if known else None
+        qual = None
+        if violation is not None:
+            meta = gcs_pin(prefix + names['violation.p7m' if private else 'violation.json'])
+            stored = {'timeCreated': meta.get('creation_time')}
+            qual = compare.qualifies(load(violation), stored, named[spec['update']]['path'], record['job'], pod_uid,
+                                     record['head'], deadline_end) if deadline_end else (False, ['no deadline known'])
+            row['violationCreated'] = stored['timeCreated']
+            row['violationRecord'] = {k: v for k, v in load(violation).items() if k != 'path'}
+        expected = load(private_dir(state_dir) / 'scope' / spec['update'].replace(':', '-') / 'expected.json')
+        result = compare.compare(compare.read_trace(trace) if trace else {'status': 'UNKNOWN', 'reason': 'missing trace file'},
+                                 expected, named[spec['update']]['path'], qual if qual else (False, ['no record']))
+        completions = {r['phase']: r for r in receipts if r['event'] == 'complete'}
+        starts = [r for r in receipts if r['event'] == 'start']
+        last_started = None
+        for r in starts:
+            if not any(c['phase'] == r['phase'] and c['sequence'] > r['sequence'] for c in receipts if c['event'] == 'complete'):
+                last_started = r['phase']
+        row.update({'podUid': pod_uid, 'jobDeadlineEnd': job_deadline, 'updateDeadlineEnd': update_deadline,
+                    'counts': load(counts) if counts else None, 'receipts': len(receipts),
+                    'resolveAndLinkSeconds': completions.get('resolve-and-link', {}).get('wallSeconds'),
+                    'completedPhases': sorted(completions), 'lastStartedPhase': last_started,
+                    'comparison': {k: (len(v) if isinstance(v, list) else v) for k, v in result.items()}})
+        if row['counts']:
+            row['counts'] = {k: row['counts'].get(k) for k in ('wallSeconds', 'exit', 'stopReason', 'trace')}
+        dump(out / 'score.json', {**row, 'missing': result.get('missing'), 'extra': result.get('extra')})
+        rows[record['label']] = row
+        print(json.dumps({k: row[k] for k in ('label', 'state', 'comparison', 'resolveAndLinkSeconds', 'lastStartedPhase')}), flush=True)
+    dump(private_dir(state_dir) / 'score' / f'summary-{args.arm}.json', rows)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--state', type=Path, required=True, help='private state directory (mode 0700)')
@@ -512,14 +658,15 @@ def main():
     p = sub.add_parser('build-cli')
     p.add_argument('commit')
     p.add_argument('--clone', default=str(REPO_ROOT))
-    for name in ('stage-sources', 'bases', 'parents', 'updates', 'relay'):
+    for name in ('stage-sources', 'bases', 'parents', 'updates', 'relay', 'scope', 'score'):
         p = sub.add_parser(name)
         p.add_argument('--repos', default='legion,agent-infra')
         p.add_argument('--clones', type=Path, help='JSON: repo name -> shallow clone holding refs/heads/c0..c3')
         if name in ('bases', 'parents', 'updates'):
             p.add_argument('--cli', type=Path, required=True, help='cli.json from build-cli')
-        if name == 'updates':
+        if name in ('updates', 'score'):
             p.add_argument('--arm', required=True, choices=['control', 'candidate'])
+        if name in ('updates', 'scope'):
             p.add_argument('--parents', type=Path, required=True, help='parents-<cli>.json of the pinned parent bases')
         if name in ('parents', 'relay'):
             p.add_argument('--once', action='store_true')
@@ -540,6 +687,10 @@ def main():
         updates(args, args.state, cluster)
     elif args.command == 'relay':
         relay(args, args.state, cluster)
+    elif args.command == 'scope':
+        scope(args, args.state)
+    elif args.command == 'score':
+        score(args, args.state, cluster)
     else:
         for launch in sorted(args.state.glob('*/launch.json')):
             record = load(launch)
