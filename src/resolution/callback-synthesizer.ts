@@ -80,7 +80,7 @@ import { objectRegistryEdges, OBJECT_REGISTRY_PASS } from './object-registry-syn
 import { declaredComponent, exportedComponent, lazyValueModules, wrappedComponentName } from './frameworks/react';
 import { jsxCode } from './jsx-code';
 import { isTestPath } from '../search/query-utils';
-import { withoutLongRuns } from '../file-limits';
+import { isStoredOverSourceLimit, withoutLongRuns } from '../file-limits';
 import { nodesNamed } from './nodes-around';
 import { countSyncWork } from '../shared/sync-record';
 
@@ -5092,7 +5092,9 @@ export async function synthesizeCallbackEdges(
     const found = new Set<string>();
     for (const file of ctx.getAllFiles()) {
       const content = ctx.readFile(file);
-      admission?.observeFile(file, content);
+      // A file over the source size limit reads as null by design, and every pass
+      // reads it as no content: admit it as an empty file, not as an unread one.
+      admission?.observeFile(file, content ?? (isStoredOverSourceLimit(queries.getFileByPath(file)) ? '' : null));
       if (content !== null) {
         const input = evaluateSynthesisInput(file, content);
         for (const member of input.members) found.add(member);
