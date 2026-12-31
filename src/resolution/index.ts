@@ -49,7 +49,8 @@ import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { csharpProjectSettings, goUnreadFileDeclares, witnessGoUnreadMethod } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
-import { contentClass, contentClassesOfBytes, hasContentClassExtension } from './content-classes';
+import { contentClass, contentClassesOfBytes, contentFamilyOf, hasContentClassExtension } from './content-classes';
+import type { StagedContentClasses } from '../shared/content-class-stage';
 import { clearAmbientModuleMemos, ambientModuleDeclarations, isDeclarationFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
@@ -571,6 +572,8 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
   return languages;
 }
 
+const NO_CONTENT_CLASS_MEMBERS: readonly string[] = [];
+
 /**
  * Reference Resolver
  *
@@ -673,8 +676,10 @@ export class ReferenceResolver {
   private fileContainsMemo = new Map<string, boolean>();
   /** By content class, its members as a scan of the indexed files found them; dropped with the content cache. */
   private contentClassMembers = new Map<string, readonly string[]>();
-  /** By content class, its members as a keyed sync staged them (setReplayContentClasses); never scanned. */
-  private replayContentClasses?: ReadonlyMap<string, readonly string[]>;
+  /** The families (content-classes.ts) whose every key's members contentClassMembers holds. */
+  private contentFamiliesScanned = new Set<string>();
+  /** Each content class's members as a keyed sync derives them (setReplayContentClasses); never scanned. */
+  private replayContentClasses?: StagedContentClasses;
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private replayNodeName?: (name: string) => boolean;
@@ -1110,6 +1115,7 @@ export class ReferenceResolver {
     this.fileExistsMemo.clear();
     this.fileContainsMemo.clear();
     this.contentClassMembers.clear();
+    this.contentFamiliesScanned.clear();
     this.manifestScopes.clear();
     this.installedPackages.clear();
     this.ownPackageNames = null;
@@ -1223,27 +1229,45 @@ export class ReferenceResolver {
 
   /**
    * The members of a content class (content-classes.ts), in path order. A
-   * keyed sync stages them from the base's row and its changed files; else
-   * one scan of the indexed files of the class's extensions, whose raw reads
-   * are no reader's: the reader that asks posts ('content-class', id), and
-   * the source of each member it then reads.
+   * keyed sync derives them from the base's member rows and its changed
+   * files; else one scan of the indexed files of the class's extensions (of
+   * a family's, once for every key), whose raw reads are no reader's: the
+   * reader that asks posts ('content-class', id), and the source of each
+   * member it then reads.
    */
   private filesInContentClass(id: string): readonly string[] {
-    const staged = this.replayContentClasses?.get(id);
+    const staged = this.replayContentClasses?.members(id);
     if (staged) return staged;
-    let members = this.contentClassMembers.get(id);
-    if (!members) {
-      const named = contentClass(id);
-      members = unownedInputReads(this.input, () => this.queries.getAllFilePaths().filter(file =>
-        hasContentClassExtension(named, file) && (!named.matches ||
-          contentClassesOfBytes(file, readResolverSource(this.input, file, MAX_SOURCE_FILE_SIZE_BYTES).bytes).includes(id))));
-      this.contentClassMembers.set(id, members);
-    }
-    return members;
+    const members = this.contentClassMembers.get(id);
+    if (members) return members;
+    const family = contentFamilyOf(id);
+    if (family && this.contentFamiliesScanned.has(family.id)) return NO_CONTENT_CLASS_MEMBERS;
+    const named = contentClass(id);
+    const bytes = (file: string) => readResolverSource(this.input, file, MAX_SOURCE_FILE_SIZE_BYTES).bytes;
+    return unownedInputReads(this.input, () => {
+      const files = this.queries.getAllFilePaths().filter(file => hasContentClassExtension(named, file));
+      if (!family) {
+        const found = named.matches ? files.filter(file => contentClassesOfBytes(file, bytes(file)).includes(id)) : files;
+        this.contentClassMembers.set(id, found);
+        return found;
+      }
+      // One pass for the family: every key's members, so no key is scanned again.
+      const prefix = `${family.id}:`;
+      for (const file of files) {
+        for (const member of contentClassesOfBytes(file, bytes(file))) {
+          if (!member.startsWith(prefix)) continue;
+          const list = this.contentClassMembers.get(member) as string[] | undefined;
+          if (list) list.push(file);
+          else this.contentClassMembers.set(member, [file]);
+        }
+      }
+      this.contentFamiliesScanned.add(family.id);
+      return this.contentClassMembers.get(id) ?? NO_CONTENT_CLASS_MEMBERS;
+    });
   }
 
-  /** The members of each content class as a keyed sync derived them, so resolution reads no other file of the class's extensions. */
-  setReplayContentClasses(classes: ReadonlyMap<string, readonly string[]>): void {
+  /** Each content class's members as a keyed sync derives them, so resolution reads no other file of a class's extensions. */
+  setReplayContentClasses(classes: StagedContentClasses): void {
     this.replayContentClasses = classes;
   }
 
