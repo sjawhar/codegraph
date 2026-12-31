@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import * as ftsScorer from '../src/db/fts-scorer';
-import type { BaseResolutionScope } from '../src/shared/base-resolution-scope';
+import { isResolutionInput, RESOLUTION_INPUTS, type BaseResolutionScope } from '../src/shared/base-resolution-scope';
 import { buildBase, updateBase } from '../src/shared/build';
 import * as selection from '../src/shared/dependency-selection';
 import type { BaseManifest } from '../src/shared/store';
@@ -255,21 +255,17 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
   }, 180_000);
 
   test('records every changed resolution input when one of them forces the project (Medium 4)', async () => {
-    const repository = scopedRepository({
-      ...aliasTree,
-      'go.mod': 'module example.com/a\n\ngo 1.21\n',
-      'main.go': 'package main\n\nimport "example.com/a/pkg"\n\nfunc main() { pkg.Run() }\n',
-      'pkg/p.go': 'package pkg\n\nfunc Run() { helper() }\n\nfunc helper() {}\n',
-    });
+    const repository = scopedRepository(aliasTree);
     const parent = await repository.build();
-    repository.change({ 'go.mod': 'module example.com/b\n\ngo 1.21\n', 'tsconfig.json': aliasMap('lib2') });
+    // A new composer.json changes framework detection, which no reader owns, beside a narrowable tsconfig.json change.
+    repository.change({ 'composer.json': '{"require":{}}\n', 'tsconfig.json': aliasMap('lib2') });
     const updated = await repository.update(parent);
     await expectFreshGraph(repository, updated);
-    const everyReader = ['c.ts', 'main.go', 'pkg/p.go', 'unrelated.ts'];
+    const everyReader = ['c.ts', 'unrelated.ts'];
     expect(updated.resolved).toEqual(everyReader);
     expect(updated.manifest.resolutionScope).toMatchObject({
-      wholeProjectReason: 'resolution-input-forces-project', forcingInputs: ['go.mod'],
-      resolutionInputs: [{ path: 'go.mod', files: everyReader }, { path: 'tsconfig.json', files: ['c.ts'] }],
+      wholeProjectReason: 'resolution-input-forces-project', forcingInputs: ['composer.json'],
+      resolutionInputs: [{ path: 'composer.json', files: everyReader }, { path: 'tsconfig.json', files: ['c.ts'] }],
     });
   }, 180_000);
 
@@ -324,4 +320,59 @@ describe.runIf(process.platform === 'linux')('scoped base update (review finding
     expect({ sources, deltaPasses }).toEqual({ sources: 1, deltaPasses: 1 });
     await expectFreshGraph(repository, updated);
   }, 180_000);
+
+  test('an unread nested go.mod selects no reader and forces nothing (Medium 6)', async () => {
+    const repository = scopedRepository({ ...aliasTree, 'docs/sample/go.mod': 'module example.com/sample\n\ngo 1.21\n' });
+    const parent = await repository.build();
+    repository.change({ 'docs/sample/go.mod': 'module example.com/sample2\n\ngo 1.21\n' });
+    const updated = await repository.update(parent);
+    await expectFreshGraph(repository, updated);
+    expect(updated.resolved).toEqual([]);
+    expect(updated.manifest.resolutionScope).toMatchObject({
+      expectedFiles: [], resolvedFiles: [], resolutionInputs: [{ path: 'docs/sample/go.mod', files: [] }],
+    });
+    expect(updated.manifest.resolutionScope?.wholeProjectReason).toBeUndefined();
+    expect(updated.manifest.resolutionScope?.forcingInputs).toBeUndefined();
+  }, 180_000);
+
+  test('a go.mod the resolver read narrows to its readers (Medium 6)', async () => {
+    const repository = scopedRepository({
+      ...aliasTree,
+      'go.mod': 'module example.com/a\n\ngo 1.21\n',
+      'main.go': 'package main\n\nimport "example.com/a/pkg"\n\nfunc main() { pkg.Run() }\n',
+      'pkg/p.go': 'package pkg\n\nfunc Run() { helper() }\n\nfunc helper() {}\n',
+    });
+    const parent = await repository.build();
+    repository.change({ 'go.mod': 'module example.com/b\n\ngo 1.21\n' });
+    const updated = await repository.update(parent);
+    await expectFreshGraph(repository, updated);
+    expect(updated.resolved).toEqual(['main.go']);
+    expect(updated.manifest.resolutionScope).toMatchObject({ resolutionInputs: [{ path: 'go.mod', files: ['main.go'] }] });
+    expect(updated.manifest.resolutionScope?.wholeProjectReason).toBeUndefined();
+  }, 180_000);
+
+  test('reports a tsconfig extends target as the changed resolution input (Medium 7)', async () => {
+    const repository = scopedRepository({
+      ...aliasTree, 'tsconfig.json': JSON.stringify({ extends: './config/aliases.json' }), 'config/aliases.json': aliasMap('../lib1'),
+    });
+    const parent = await repository.build();
+    expect(readValue(parent.database, db => db.prepare(`SELECT t.file_path AS path FROM edges e JOIN nodes s ON s.id = e.source
+      JOIN nodes t ON t.id = e.target WHERE e.kind = 'calls' AND s.name = 'bar'`).all())).toEqual([{ path: 'lib1/u.ts' }]);
+    repository.change({ 'config/aliases.json': aliasMap('../lib2') });
+    const updated = await repository.update(parent);
+    await expectFreshGraph(repository, updated);
+    expect(readValue(updated.database, db => db.prepare(`SELECT t.file_path AS path FROM edges e JOIN nodes s ON s.id = e.source
+      JOIN nodes t ON t.id = e.target WHERE e.kind = 'calls' AND s.name = 'bar'`).all())).toEqual([{ path: 'lib2/u.ts' }]);
+    expect(updated.resolved).toEqual(['c.ts']);
+    expect(updated.manifest.resolutionScope?.resolutionInputs).toEqual([{ path: 'config/aliases.json', files: ['c.ts'] }]);
+  }, 180_000);
+
+  test('names the resolver configuration the engine reads in its input inventory (Medium 7)', () => {
+    for (const file of ['angular.json', 'apps/web/angular.json', 'nx.json', 'conf/application.conf', 'tsconfig.base.json', 'package.json']) {
+      expect(isResolutionInput(file), file).toBe(true);
+    }
+    // package.json is read both ways: owned by each importer, and unowned by the package-name sweep.
+    const packageInput = RESOLUTION_INPUTS.find(input => input.path.test('package.json'));
+    expect([...new Set(packageInput?.reads.map(read => read.owned))].sort()).toEqual([false, true]);
+  });
 });

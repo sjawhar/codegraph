@@ -30,63 +30,82 @@ export interface BaseResolutionScope {
 }
 
 /**
- * Resolution inputs: what decides where a reference resolves, as t3's scope
- * inputs decide which paths the index holds. Each names the engine code that
- * reads it during resolution and how a change reaches the shared selection
- * (repair plan section 6, kind table):
- * - every changed tracked path is an `inputPaths` entry, which touches its
- *   `source` and `path-exists` keys and the file-type kinds named in `kinds`;
+ * One engine read of a resolution input. `owned`: the read belongs to the
+ * reference being resolved, so a change selects that reference alone. Not
+ * owned: an unowned read (`unownedInputReads`, producer 0) or a framework
+ * detection read; a change to it forces the project.
+ */
+export interface ResolutionInputRead {
+  readonly at: string;
+  readonly owned: boolean;
+}
+
+/**
+ * Resolution inputs named by path: what decides where a reference resolves, as
+ * t3's scope inputs decide which paths the index holds. Each names the engine
+ * code that reads it during resolution and how a change reaches the shared
+ * selection (repair plan section 6, kind table):
+ * - every changed tracked path the update gives the selector is an
+ *   `inputPaths` entry, which touches its `source` and `path-exists` keys and
+ *   the file-type kinds named in `kinds`;
  * - every read through the resolver's input reader is a witnessed input
  *   operation. A changed operation with an owned reader touches its
- *   `input-operation` key. One the engine reads for no single reference (an
- *   unowned or a detection read) cannot be narrowed, and forces the project.
- * The two lists relate so: `kinds` is how the selection covers an input whose
- * readers it can name; `narrows: false` marks an input read as unowned or for
- * framework detection, which the update reports as forcing the whole project.
+ *   `input-operation` key; an unowned or detection read forces the project.
+ * This list names inputs by path. The update also counts as a resolution
+ * input any changed path the parent resolution read (a witnessed operation or
+ * a `source` or `path-exists` posting names it), such as a TypeScript
+ * `extends` target of any name (src/resolution/path-aliases.ts:160
+ * resolveExtendsTarget). Forcing comes only from the witnessed reads.
  */
 export const RESOLUTION_INPUTS: readonly {
   readonly input: string;
   readonly path: RegExp;
-  readonly readBy: string;
+  readonly reads: readonly ResolutionInputRead[];
   readonly kinds: readonly string[];
-  readonly narrows: boolean;
 }[] = [
   { input: 'TypeScript and JavaScript path aliases (`baseUrl`, `paths`, `extends`)',
     path: /(?:^|\/)(?:tsconfig|jsconfig)(?:\.[^/]*)?\.jsonc?$/i,
-    readBy: 'src/resolution/path-aliases.ts:289 loadProjectAliases, :297 config names',
-    kinds: ['source', 'path-exists', 'alias-config'], narrows: true },
+    reads: [{ at: 'src/resolution/path-aliases.ts:289 loadProjectAliases, :297 config names', owned: true }],
+    kinds: ['source', 'path-exists', 'alias-config'] },
   { input: 'package entry points, exports and local package names',
     path: /(?:^|\/)package\.json$/,
-    readBy: 'src/resolution/index.ts:525 packageJsonMainOf, :5957 local package names (unowned), src/resolution/ambient-modules.ts:761',
-    kinds: ['source', 'path-exists', 'workspace-set', 'declared-package', 'alias-config'], narrows: true },
+    reads: [
+      { at: 'src/resolution/index.ts:5973 manifestScope', owned: true },
+      { at: 'src/resolution/ambient-modules.ts:759 packageManifest', owned: true },
+      { at: 'src/resolution/index.ts:5957 projectPackageNames (local package names)', owned: false },
+    ],
+    kinds: ['source', 'path-exists', 'workspace-set', 'declared-package', 'alias-config'] },
   { input: 'workspace maps (npm and pnpm workspaces, OpenHarmony packages)',
     path: /(?:^|\/)(?:pnpm-workspace\.yaml|oh-package(?:-lock)?\.json5)$/,
-    readBy: 'src/resolution/workspace-packages.ts:129 loadWorkspacePackages, :334 OHPM_MANIFEST, :872 pnpm-workspace.yaml',
-    kinds: ['source', 'path-exists'], narrows: true },
+    reads: [{ at: 'src/resolution/workspace-packages.ts:129 loadWorkspacePackages, :334 OHPM_MANIFEST, :872 pnpm-workspace.yaml', owned: true }],
+    kinds: ['source', 'path-exists'] },
   { input: 'Deno import maps', path: /(?:^|\/)deno\.jsonc?$/,
-    readBy: 'src/resolution/index.ts:5977, :6004', kinds: ['source', 'path-exists', 'alias-config'], narrows: true },
+    reads: [{ at: 'src/resolution/index.ts:5977, :6004', owned: true }], kinds: ['source', 'path-exists', 'alias-config'] },
   { input: 'Go module path', path: /(?:^|\/)go\.mod$/,
-    readBy: 'src/resolution/index.ts:1112 nearestGoModule (unowned read)', kinds: ['go-module-layout'], narrows: false },
+    reads: [{ at: 'src/resolution/index.ts:1112 nearestGoModule', owned: false }], kinds: ['go-module-layout'] },
   { input: 'Cargo crates and workspace members', path: /(?:^|\/)Cargo\.toml$/,
-    readBy: 'src/resolution/index.ts:4409 readCargoCrates', kinds: ['source', 'path-exists'], narrows: true },
+    reads: [{ at: 'src/resolution/index.ts:4409 readCargoCrates', owned: true }], kinds: ['source', 'path-exists'] },
   { input: 'C and C++ compile databases', path: /(?:^|\/)(?:compile_commands\.json|compile_flags\.txt)$/,
-    readBy: 'src/resolution/import-resolver.ts:2183 CPP_COMPILE_DB_FILES, :2206 readCompileDbIncludeDirs',
-    kinds: ['source', 'path-exists'], narrows: true },
+    reads: [{ at: 'src/resolution/import-resolver.ts:2183 CPP_COMPILE_DB_FILES, :2206 readCompileDbIncludeDirs', owned: true }],
+    kinds: ['source', 'path-exists'] },
   { input: 'C feature-variant build files', path: /(?:^|\/)(?:Makefile(?:\.am|\.in)?|makefile|GNUmakefile|CMakeLists\.txt|meson\.build|meson_options\.txt|configure\.(?:ac|in)|config\.h\.in|BUILD(?:\.bazel)?|SConstruct|SConscript)$/,
-    readBy: 'src/resolution/c-feature-variants.ts:73 BUILD_FILES, :282', kinds: ['source'], narrows: true },
+    reads: [{ at: 'src/resolution/c-feature-variants.ts:73 BUILD_FILES, :282', owned: true }], kinds: ['source'] },
   { input: 'Python import roots and tool configuration', path: /(?:^|\/)(?:pyproject\.toml|setup\.cfg|setup\.py|(?:based)?pyrightconfig\.json|\.?pytest\.(?:ini|toml)|tox\.ini|__init__\.py)$/,
-    readBy: 'src/resolution/import-resolver.ts:776 getPythonModuleLayout, :1043 PYTHON_TOOL_CONFIGS',
-    kinds: ['source', 'path-exists', 'python-root-set'], narrows: true },
+    reads: [{ at: 'src/resolution/import-resolver.ts:776 getPythonModuleLayout, :1043 PYTHON_TOOL_CONFIGS', owned: true }],
+    kinds: ['source', 'path-exists', 'python-root-set'] },
   { input: 'Dart package names and path dependencies', path: /(?:^|\/)pubspec(?:_overrides)?\.yaml$/,
-    readBy: 'src/resolution/dart-libraries.ts:419 packageOfDir, :500 path dependencies', kinds: ['source', 'path-exists'], narrows: true },
+    reads: [{ at: 'src/resolution/dart-libraries.ts:419 packageOfDir, :500 path dependencies', owned: true }], kinds: ['source', 'path-exists'] },
   { input: 'C# and VB.NET project files (root namespace, global usings)', path: /\.(?:csproj|vbproj|props)$/i,
-    readBy: 'src/resolution/index.ts:381 CSHARP_PROJECT_LISTING, src/resolution/vbnet-receivers.ts:629',
-    kinds: ['source', 'path-exists'], narrows: true },
+    reads: [{ at: 'src/resolution/index.ts:381 CSHARP_PROJECT_LISTING, src/resolution/vbnet-receivers.ts:629', owned: true }],
+    kinds: ['source', 'path-exists'] },
   { input: 'PHP web root (`codegraph.json` `webRoot`)', path: /^codegraph\.json$/,
-    readBy: 'src/resolution/index.ts:478 loadWebRoot, :4473 phpWebRootSnapshot (unowned project configuration)', kinds: ['alias-config'], narrows: false },
-  { input: 'framework detection manifests', path: /(?:^|\/)(?:pom\.xml|build\.gradle(?:\.kts)?|build\.sbt|Gemfile|composer\.json|Package\.swift|requirements(?:-dev)?\.txt|Pipfile|manage\.py|[^/]+\.info\.yml)$/,
-    readBy: 'src/resolution/frameworks/java.ts:26, ruby.ts:43, python.ts:21 :189 :243, swift.ts:177, play.ts:37, drupal.ts:718 (detect)',
-    kinds: [], narrows: false },
+    reads: [{ at: 'src/resolution/import-resolver.ts:2424, src/resolution/index.ts:4450 (project configuration)', owned: false }],
+    kinds: ['alias-config'] },
+  { input: 'Angular and Nx workspace roots (which app a template\'s routes belong to)', path: /(?:^|\/)(?:angular|nx)\.json$/,
+    reads: [{ at: 'src/resolution/frameworks/angular-router.ts:823', owned: true }], kinds: ['source', 'path-exists', 'alias-config'] },
+  { input: 'framework detection manifests', path: /(?:^|\/)(?:pom\.xml|build\.gradle(?:\.kts)?|build\.sbt|Gemfile|composer\.json|Package\.swift|requirements(?:-dev)?\.txt|Pipfile|manage\.py|[^/]+\.info\.yml|conf\/application\.conf)$/,
+    reads: [{ at: 'src/resolution/frameworks/java.ts:26, ruby.ts:43, python.ts:21 :189 :243, swift.ts:177, play.ts:37 :41, drupal.ts:718 (detect)', owned: false }],
+    kinds: [] },
 ];
 
 export function isResolutionInput(file: string): boolean {
@@ -145,12 +164,22 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
     }
   }
   for (const operation of inherited.changedDetectionOperations) forcing.add(operationPath.get(operation)!);
-  for (const file of change.inputPaths) {
-    if (RESOLUTION_INPUTS.some(input => !input.narrows && input.path.test(file))) forcing.add(file);
-  }
+  // Forcing comes from those witnessed reads alone: a changed path the parent
+  // resolution never read governs no reader (review of 9a6282cd, Medium 6).
+
+  // The changed resolution inputs (review of 9a6282cd, Medium 7): a changed
+  // path the parent resolution read (a witnessed operation names it, as the
+  // `kind` read of a TypeScript `extends` target does, or a `source` or
+  // `path-exists` posting probes it), a path the inventory names, and the path
+  // of each changed operation. A changed source is a changed bundle, not an
+  // input, unless the inventory names it.
   const sources = new Set(change.changedPaths);
   const tracked = new Set(change.inputPaths);
-  const inputs = new Set(change.inputPaths.filter(isResolutionInput));
+  const witnessed = new Set(operationPath.values());
+  const probed = db.prepare(`SELECT 1 FROM base.${DEPENDENCY_POSTINGS} WHERE kind IN ('source', 'path-exists') AND key = ? LIMIT 1`);
+  const inputs = new Set(change.inputPaths.filter(file => isResolutionInput(file) ||
+    (!sources.has(file) && (witnessed.has(file) || probed.get(file) !== undefined))));
+  for (const file of [...ownedByPath.keys(), ...forcing]) inputs.add(file);
 
   // One selection source for the union and every per-input row (review of
   // 9a6282cd, Medium 5): its views, postings and node delta are built once.
@@ -207,7 +236,7 @@ export function selectBaseResolutionScope(db: SqliteDatabase, change: BaseResolu
   // Each changed resolution input with the files it alone puts in scope; one
   // the update cannot narrow puts every file that holds a reference there.
   const resolutionInputs = new Map<string, string[]>();
-  for (const file of sorted([...inputs, ...forcing])) {
+  for (const file of sorted(inputs)) {
     const readers = forcing.has(file) ? everyReader : inScope(select(inputChange(file)));
     resolutionInputs.set(file, readers.filter(reader => reader !== file));
   }
