@@ -339,9 +339,9 @@ export function assertReadBudget(results) {
     failures.map(([action, p95]) => `c-r6 ${action}: p95 ratio ${p95.toFixed(3)} exceeds 1.5`).join('\n'));
 }
 
-function runRead(cli, args, arm) {
-  if (args[0] !== 'cycles') return run(cli, args, arm);
-  const result = run(cli, args, arm, { permitFailure: true });
+function runRead(cli, args, arm, runCommand = run) {
+  if (args[0] !== 'cycles') return runCommand(cli, args, arm);
+  const result = runCommand(cli, args, arm, { permitFailure: true });
   assert(result.stdout.length, 'UNKNOWN: cycles did not return its graph result');
   const { count, cycles } = JSON.parse(result.stdout.toString());
   assert(Array.isArray(cycles));
@@ -357,8 +357,10 @@ const readReceipt = result => ({ seconds: result.seconds, exit: result.status,
 
 // Without an observation this is the timing loop of full acceptance. With one,
 // it is the c-r6 part: every pair is recorded and compared, a twice-fresh delay
-// must fail the ratio, and the score is the per-case median ratio.
-export function timeReads(cli, arms, cases, observation) {
+// must fail the ratio, and the score is the per-case median ratio. `run` replaces
+// the command runner: the harness tests pass one whose clock is a model, so the
+// scoring and its controls are checked the same way on any machine load.
+export function timeReads(cli, arms, cases, observation, { run: runCommand = run } = {}) {
   const byAction = new Map();
   const scoredCases = [];
   const sharedArm = arms.at(-1);
@@ -370,8 +372,8 @@ export function timeReads(cli, arms, cases, observation) {
     for (let trial = 0; trial < 5; trial++) {
       // Swap the lead arm on alternate pairs to reduce cache/order bias.
       const sharedFirst = trial % 2 === 1;
-      const lead = runRead(cli, args, sharedFirst ? sharedArm : arms[0]);
-      const next = runRead(cli, args, sharedFirst ? arms[0] : sharedArm);
+      const lead = runRead(cli, args, sharedFirst ? sharedArm : arms[0], runCommand);
+      const next = runRead(cli, args, sharedFirst ? arms[0] : sharedArm, runCommand);
       const [fresh, shared] = sharedFirst ? [next, lead] : [lead, next];
       pairs.push([fresh.seconds, shared.seconds]);
       if (observation) {
@@ -404,13 +406,13 @@ export function timeReads(cli, arms, cases, observation) {
     const equalTime = `${action} equal-time control`;
     const equalP95 = readP95(equalTime, pairs.map(([fresh]) => fresh / fresh));
     assertReadBudget([[equalTime, equalP95]]);
-    const clean = runRead(cli, controlArgs, sharedArm);
+    const clean = runRead(cli, controlArgs, sharedArm, runCommand);
     const observedControl = [];
     const doubleDelay = [];
     const delayedRead = (arm, seconds) => runWithDelay((program, args, target) =>
-      run(program, args, target, { permitFailure: controlArgs[0] === 'cycles' }), cli, controlArgs, arm, seconds);
+      runCommand(program, args, target, { permitFailure: controlArgs[0] === 'cycles' }), cli, controlArgs, arm, seconds);
     for (let trial = 0; trial < 5; trial++) {
-      const fresh = runRead(cli, controlArgs, arms[0]);
+      const fresh = runRead(cli, controlArgs, arms[0], runCommand);
       const delayed = delayedRead(sharedArm, fresh.seconds);
       assert(delayed.seconds >= fresh.seconds, `UNKNOWN: ${action} timer did not see the injected delay`);
       assert(delayed.status === clean.status && delayed.stdout.equals(clean.stdout) && delayed.stderr.equals(clean.stderr),

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import * as acceptanceChecks from './acceptance.mjs';
 import { CheckFailure, expectCheckFailure } from './check-failure.mjs';
+import { run } from './command.mjs';
 import { fullScenario } from './fixtures.mjs';
 import * as performanceChecks from './performance.mjs';
 import * as rowChecks from './rows.mjs';
@@ -489,6 +490,20 @@ test('c-r6 divides median shared by median fresh per case and takes the nearest-
     /UNKNOWN: c-r6 needs five positive pairs per case/);
 });
 
+// The c-r6 tests time reads with this clock, not the wall clock, so a slow shared
+// read fails READ_BUDGET on any machine load. Each read still runs the fake CLI,
+// and its bytes are compared for real; its seconds are the arm's planted
+// FAKE_READ_SECONDS plus the delay the delay control asked for. An arm whose delay
+// sleep is planted blind (FAKE_DELAY_BLIND) gets no delay, as a timer that does not
+// see the delay would report.
+function modelClock(program, args, target, options) {
+  const result = run(program, args, target, options);
+  const delayed = program === 'sh' && args[2] === 'codegraph-timing-control';
+  const delay = delayed && target.env.FAKE_DELAY_BLIND !== '1' ? Number(args[3]) : 0;
+  assert(Number.isFinite(delay) && delay >= 0, `model clock: unreadable delay ${args[3]}`);
+  return { ...result, seconds: Number(target.env.FAKE_READ_SECONDS) + delay };
+}
+
 function fakeReads(t, { sharedSeconds = '0.04', sharedMark = '', sharedSleep } = {}) {
   const dir = scratchDir(t, 'fake-reads-');
   const cli = join(dir, 'codegraph');
@@ -497,16 +512,16 @@ function fakeReads(t, { sharedSeconds = '0.04', sharedMark = '', sharedSleep } =
   const bin = join(dir, 'bin');
   mkdirSync(bin);
   if (sharedSleep) writeFileSync(join(bin, 'sleep'), sharedSleep, { mode: 0o700 });
-  const env = { PATH: process.env.PATH, FAKE_READ_SECONDS: '0.04', FAKE_READ_MARK: '' };
+  const env = { PATH: process.env.PATH, FAKE_READ_SECONDS: '0.04', FAKE_READ_MARK: '', FAKE_DELAY_BLIND: '' };
   const arms = [{ cwd: dir, env }, { cwd: dir, env: { ...env, PATH: `${bin}:${env.PATH}`,
-    FAKE_READ_SECONDS: sharedSeconds, FAKE_READ_MARK: sharedMark } }];
+    FAKE_READ_SECONDS: sharedSeconds, FAKE_READ_MARK: sharedMark, FAKE_DELAY_BLIND: sharedSleep ? '1' : '' } }];
   const observation = { scratch: dir, fixture: { repo: 'fixture' }, normalizeStatus: result => result.stdout };
   return { cli, arms, observation, dir };
 }
 
 test('c-r6 read timing passes equal reads and its twice-fresh delay control fails the ratio', t => {
   const { cli, arms, observation, dir } = fakeReads(t);
-  harnessChecks.timeReads(cli, arms, [['query', 'fixtureAnchor']], observation);
+  harnessChecks.timeReads(cli, arms, [['query', 'fixtureAnchor']], observation, { run: modelClock });
   const report = JSON.parse(readFileSync(join(dir, 'r6-timing.result.json'), 'utf8'));
   assert.equal(report.event, 'complete');
   const [{ action, p95, controls }] = report.actions;
@@ -520,13 +535,13 @@ test('c-r6 read timing passes equal reads and its twice-fresh delay control fail
 
 test('c-r6 read timing fails a slow shared read, a changed shared output and a delay it cannot see', t => {
   const slow = fakeReads(t, { sharedSeconds: '0.2' });
-  expectCheckFailure(() => harnessChecks.timeReads(slow.cli, slow.arms, [['query', 'fixtureAnchor']], slow.observation),
+  expectCheckFailure(() => harnessChecks.timeReads(slow.cli, slow.arms, [['query', 'fixtureAnchor']], slow.observation, { run: modelClock }),
     'READ_BUDGET', { check: 'harness.read-budget' });
   const changed = fakeReads(t, { sharedMark: 'extra' });
-  expectCheckFailure(() => harnessChecks.timeReads(changed.cli, changed.arms, [['query', 'fixtureAnchor']], changed.observation),
+  expectCheckFailure(() => harnessChecks.timeReads(changed.cli, changed.arms, [['query', 'fixtureAnchor']], changed.observation, { run: modelClock }),
     'BYTE_MISMATCH', { check: 'rows.cli-bytes' });
   // The delay control's sleep returns at once: the control must refuse to pass.
   const blind = fakeReads(t, { sharedSleep: '#!/bin/sh\nexit 0\n' });
-  assert.throws(() => harnessChecks.timeReads(blind.cli, blind.arms, [['query', 'fixtureAnchor']], blind.observation),
+  assert.throws(() => harnessChecks.timeReads(blind.cli, blind.arms, [['query', 'fixtureAnchor']], blind.observation, { run: modelClock }),
     /UNKNOWN: query timer did not see|Expected CheckFailure READ_BUDGET/);
 });
