@@ -36,8 +36,8 @@ import { DEPENDENCY_OVERLAY_EXTRACTION, DEPENDENCY_OVERLAY_GRAPH, DEPENDENCY_OVE
 import { tryDependencyPatch, UnprovedDependencyPatch } from './replay-dependency-patch';
 import { prepareInitialReferenceOrder, type InitialReferenceOrder } from './replay-initial-reference-order';
 import { countSyncWork } from './sync-record';
-
-class UnprovedDependencyReplay extends Error {}
+import { asUnreadableInput, leaveKeyedRoute } from './edit-shape-exit';
+import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 
 export interface ReplayOverlayOptions {
   checkoutRoot: string;
@@ -103,18 +103,21 @@ export async function replayOverlay(options: ReplayOverlayOptions): Promise<Over
       if (!options.basePredecessor) throw error;
       // The old builder can still prove group and witness reuse. It will see
       // only the verified extraction, never the sparse candidate's outputs.
-      firstEditFallback = error.message;
+      firstEditFallback = leaveKeyedRoute(error).reason;
     }
     return await buildReplayOverlay(options, { sparsePublicationFallback, verifiedExtractionPath, firstEditFallback });
   } catch (error) {
-    const dependencyFallback = error instanceof UnprovedDependencyReplay || error instanceof UnprovedDependencyFeed;
-    if (!(dependencyFallback || error instanceof UnprovedPhaseReplay)) throw error;
+    const dependencyFallback = error instanceof IncompatibleOrDamaged || error instanceof UnprovedDependencyFeed;
+    if (!(dependencyFallback || error instanceof UnprovedPhaseReplay || error instanceof RetryOrRefuse)) throw error;
+    const exit = leaveKeyedRoute(error);
+    // Ruling 136 §5: a sync that cannot read or hold its inputs publishes nothing.
+    if (exit.kind === 'RetryOrRefuse') throw error;
     // Discard any staged writes before using the exact-capable driver.
     return buildReplayOverlay({ ...options, forceExactReplay: true }, {
       sparsePublicationFallback,
       verifiedExtractionPath,
       verifiedPriorExtractionPath,
-      ...(dependencyFallback ? { dependencyFallback: error.message } : { transitiveFallback: error.message }),
+      ...(dependencyFallback ? { dependencyFallback: exit.reason } : { transitiveFallback: exit.reason }),
     });
   }
 }
@@ -142,7 +145,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
     attachImmutableBase(db, baseDbPath);
     const baseDependencyReceipt = dependencyReceipt(db, 'base');
     if (!options.forceExactReplay && baseDependencyReceipt === 'damaged') {
-      throw new UnprovedDependencyReplay('damaged-dependency-receipt');
+      throw new IncompatibleOrDamaged('damaged-dependency-receipt');
     }
     let postExtractReferencesStreamed = false;
     const phases = observeSharedPhases(db, [stageDbPath, extractedPath], (file, phase) => {
@@ -243,7 +246,7 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
         const priorCovered = hasPrior && db.prepare('SELECT 1 FROM prior_overlay.sqlite_schema WHERE name = ?')
           .get(DEPENDENCY_COVERAGE) !== undefined;
         if (priorCovered && dependencyReceipt(db, 'prior_overlay') === 'damaged') {
-          throw new UnprovedDependencyReplay('damaged-prior-dependency-receipt');
+          throw new IncompatibleOrDamaged('damaged-prior-dependency-receipt');
         }
         if ((priorCovered || work.measured) && discovery && !extractionChangedOutsideDiscovery) {
           const selection = seekChangedReferenceDependencies(logicalDb, discovery.paths, hasPrior);
@@ -260,8 +263,12 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
             affected = planAffectedExecution(logicalDb, work, discovery, hasPrior,
               options.onlyAddedInputs === true && !extractionChangedOutsideDiscovery && options.changed.length === 0 &&
               options.deleted.length === 0 && changed.size === options.added.length, batchSize, scanned);
-          } catch {
-            work.affectedExecution = { result: 'fallback', reason: 'unreadable-execution-proof' };
+          } catch (error) {
+            // A refusal or an unreadable proof leaves this route; any other error is a defect (M5).
+            const refusal = asUnreadableInput(error);
+            const exit = leaveKeyedRoute(refusal);
+            if (exit.kind !== 'edit-shape') throw refusal;
+            work.affectedExecution = { result: 'fallback', reason: exit.reason };
           }
           try {
             if (!affected && groups) {
@@ -271,8 +278,10 @@ async function buildReplayOverlay(options: ReplayOverlayOptions, fallbacks: {
               });
             }
           } catch (error) {
-            work.transitiveExecution = { result: 'fallback',
-              reason: error instanceof UnprovedPhaseReplay ? error.message : 'unreadable-phase-proof' };
+            const refusal = asUnreadableInput(error);
+            const exit = leaveKeyedRoute(refusal);
+            if (exit.kind !== 'edit-shape') throw refusal;
+            work.transitiveExecution = { result: 'fallback', reason: exit.reason };
           }
         }
       } finally {

@@ -3,6 +3,7 @@ import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { shiftedPrerequisiteSpans, type PrerequisiteOrdinalSpan } from './replay-hierarchy-cut-ranges';
 import type { HierarchyCutRange } from './replay-hierarchy-visibility';
 import { requirePatch } from './replay-patch-proof';
+import { requireIntact } from './replay-refusals';
 import type { RawReference, ReferenceBundlePatch } from './replay-reference-bundles';
 import {
   isFrameworkReferenceCoordinate, lowerBound, openBaseReferenceOrder, referenceCoordinate, ReferenceOrderTree,
@@ -148,9 +149,9 @@ function openOrderStorage(db: SqliteDatabase, base: BaseReferenceOrder, alias?: 
   const hasReceipt = Boolean(table && table.get(RECEIPT));
   let receipt: OrderReceipt | undefined;
   if (table && hasReceipt) {
-    requirePatch(BUNDLE_REFERENCE_ORDER_TABLES.every(name => table.get(name)), 'incomplete-bundle-reference-order');
+    requireIntact(BUNDLE_REFERENCE_ORDER_TABLES.every(name => table.get(name)), 'incomplete-bundle-reference-order');
     receipt = db.prepare(`SELECT * FROM ${alias}.${RECEIPT} WHERE version = 1`).get() as OrderReceipt | undefined;
-    requirePatch(receipt?.version === 1 && receipt.baseRaw === base.totals.raw &&
+    requireIntact(receipt?.version === 1 && receipt.baseRaw === base.totals.raw &&
       receipt.basePrerequisite === base.totals.prerequisite && receipt.batchSize === base.batchSize,
     'incompatible-bundle-reference-order');
   } else if (table) {

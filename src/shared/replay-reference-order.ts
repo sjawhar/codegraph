@@ -1,5 +1,6 @@
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { DEPENDENCY_BATCHES, DEPENDENCY_FILES, readBaseDependencySchedule } from './replay-base-schedule';
+import { EditShapeRefusal } from './edit-shape-exit';
 import { DEPENDENCY_POSTINGS, dependencyReceipt } from './resolution-dependencies';
 import type { ReferencePhase } from './resolution-producers';
 
@@ -84,7 +85,7 @@ export interface ReplayReferenceOrderOptions {
   readonly replacements: ReadonlyMap<string, ReferenceCounts>;
 }
 
-export class UnprovedReplayReferenceOrder extends Error {}
+export class UnprovedReplayReferenceOrder extends EditShapeRefusal {}
 
 interface SealedBatch {
   batch: number;

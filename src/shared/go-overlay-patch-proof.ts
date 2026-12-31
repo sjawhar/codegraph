@@ -4,9 +4,10 @@ import { createHash } from 'node:crypto';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { readBoundedSourceSync } from '../file-limits';
 import { GO_EDGE_RECEIPT } from './go-affected-edge-receipts';
-import { admitSourceReads, type ReplayOverlayOptions } from './replay';
+// Type-only: loading the replay driver here would load it into every resolver worker (M1).
+import type { ReplayOverlayOptions } from './replay';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
-import type { InputFile } from './snapshot';
+import { admitSourceReads, type InputFile } from './snapshot';
 import type { InputWitness } from './witnesses';
 
 export const GO_PATCH_PROOF = 'overlay_go_patch_proof';

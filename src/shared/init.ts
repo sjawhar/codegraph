@@ -8,7 +8,9 @@ import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY,
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
+import { leaveKeyedRoute, noteEditShapeExit } from './edit-shape-exit';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
+import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { reportVerificationWindow, startSharedPhase } from './phases';
 import { replayOverlay, verifyReplayWitnesses } from './replay';
 import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-schedule';
@@ -132,6 +134,25 @@ function readReplayInputWitnesses(db: SqliteDatabase): InputWitness[] | undefine
   return undefined;
 }
 
+/**
+ * The reason this sync cannot replay keyed from its predecessor, routed as an
+ * exit (D1): a damaged receipt rebuilds, an unreadable one refuses, a changed
+ * inherited resolver input is an edit shape (D5 resolver-inputs closes it).
+ */
+function keyedReplayFallback(
+  root: string, receipt: OverlayInputReceipt, inherited: readonly InputWitness[] | undefined,
+): string | undefined {
+  if (receipt.refusal || !inherited) {
+    // Every publication with a delta writes its witnesses (writePublication).
+    const refusal = receipt.refusal ?? new IncompatibleOrDamaged('missing-replay-input-witnesses');
+    if (leaveKeyedRoute(refusal).kind === 'RetryOrRefuse') throw refusal;
+    return refusal.reason;
+  }
+  if (inherited.every(witness => replayInput(root, witness))) return undefined;
+  noteEditShapeExit('changed-inherited-resolver-input');
+  return 'changed-inherited-resolver-input';
+}
+
 function witnessKey({ op, digest }: InputWitness): string {
   return `${inputOperationKey(op)}\0${digest}`;
 }
@@ -236,9 +257,8 @@ async function publishOverlay(
   });
   const priorWitnesses = receipt && (donor ? readReplayInputWitnesses(donor) : []);
   const inherited = priorWitnesses && [...manifest.resolutionInputs, ...priorWitnesses];
-  const fallback = sparsePublicationFallback ?? (inherited === undefined ? 'missing-replay-input-witnesses'
-    : inherited && !inherited.every(witness => replayInput(checkout.root, witness))
-      ? 'changed-inherited-resolver-input' : undefined);
+  const fallback = sparsePublicationFallback ??
+    (receipt ? keyedReplayFallback(checkout.root, receipt, inherited || undefined) : undefined);
   // The base-relative delta stays nonempty after publishing an edit. Skip
   // replay only when the prior receipt proves the checkout is already current.
   if (receipt && donor && receipt.discovery?.paths.length === 0 && fallback === undefined &&
@@ -392,7 +412,8 @@ async function publishOverlay(
   } catch (error) {
     publication?.discardSnapshots();
     if (!publication || !(error instanceof UnprovedOverlayPatch) || sparsePublicationFallback !== undefined) throw error;
-    failedPatch = error.message;
+    // A publication refusal re-enters with exact replay; any other error is a defect (M5).
+    failedPatch = leaveKeyedRoute(error).reason;
   } finally { fs.rmSync(staged, { recursive: true, force: true }); }
   // The private-swap route verifies its inputs again: refuse fresh reads first.
   // A first init has no published overlay for a reader to see.
@@ -524,6 +545,16 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
     // reason even when it matches the one the checkout already had.
     if (error instanceof SharedIndexError && error.state === 'needs-rebase') {
       persistRefusal(checkout, overlay, generation, error.detail);
+    }
+    if (error instanceof RetryOrRefuse) {
+      // Ruling 136 §5 (B1Lead decision 2): a sync that cannot read or hold its
+      // inputs publishes nothing; it refuses as a changed checkout does, and the
+      // existing overlay stays. The record says `refused:<reason>`.
+      leaveKeyedRoute(error);
+      const cause = error.cause instanceof Error ? `: ${error.cause.message}` : '';
+      const detail = `Sync refused (${error.reason})${cause}`;
+      persistRefusal(checkout, overlay, generation, detail);
+      throw new SharedIndexError('needs-rebase', detail);
     }
     throw error;
   }
