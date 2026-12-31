@@ -8,9 +8,13 @@ resubmitted.
 
 Commands:
   build-cli <commit>                      build the linux-x64 archive of one codegraph commit; prints cli.json
-  arm --cli <cli.json> --arm <name>       the whole set for one CLI build: parent bases at each update's parent
-                                          commit, the expected-scope oracle per update, then the six updates
-                                          (named file per update from the oracle), each step waiting for its inputs
+  stage-sources --clones <json>           upload the shallow sources (legion plaintext, agent-infra ciphertext)
+  bases --cli <cli.json> --clones <json>  the base of each pinned commit (parents and fresh target indexes)
+  parents --cli <cli.json>                wait for the bases; write parents-<cli>.json
+  relay                                   stage each agent-infra pod's inputs, sealed to the key it printed
+  updates --cli <cli.json> --arm <arm> --parents <json> --clones <json>
+                                          the six updates, each on its pinned parent, with its named file
+                                          (private/named.json, written from the oracle before the run)
   status                                  one line per Job in the state directory
 
 Environment: KUBECONFIG naming the manager context (--context), gcloud credentials that may write
@@ -260,6 +264,245 @@ def build_cli(args, state_dir, cluster):
     print(json.dumps(cli))
     return cli
 
+# ---------------------------------------------------------------- operator side of the arm (base, relay, update)
+
+SOURCE_RUN = '6812-t3s-cr4-src'
+WORKERS = ('gke_theorem-agent-infra_us-central1_theorem-us-central1', 'gke_theorem-agent-infra_us-west1_dispatch')
+JOB_FILES = ('job.sh', 'cr4pod.py', 'update-driver.mjs', 'watcher.mjs')
+
+
+def short(repo):
+    return {'legion': 'lg', 'agent-infra': 'ai'}[repo]
+
+
+def private_dir(state_dir):
+    directory = state_dir / 'private'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    return directory
+
+
+def collector(state_dir):
+    """The collector pair: agent-infra outputs are sealed to collector.pem; the key never leaves this pod."""
+    directory = private_dir(state_dir)
+    cert, key = directory / 'collector.pem', directory / 'collector.key'
+    if not cert.exists():
+        sh('openssl', 'req', '-x509', '-newkey', 'rsa:3072', '-noenc', '-days', '7',
+           '-subj', '/CN=INFRA-6812-t3s-c-r4-update-collector', '-keyout', str(key), '-out', str(cert))
+    return cert, key
+
+
+def cms_seal(plain, cert):
+    return sh('openssl', 'cms', '-encrypt', '-binary', '-aes-256-gcm', '-outform', 'DER', str(cert), input=plain)
+
+
+def cms_open(envelope, cert, key):
+    return sh('openssl', 'cms', '-decrypt', '-binary', '-inform', 'DER', '-recip', str(cert), '-inkey', str(key), input=envelope)
+
+
+def ctr(src, dst, key, iv):
+    sh('openssl', 'enc', '-aes-256-ctr', '-K', key, '-iv', iv, '-in', str(src), '-out', str(dst))
+
+
+def stage_sources(args, state_dir):
+    """Upload each repository's shallow source (the .git of a clone holding the four pinned commits, depth 1).
+    legion is plaintext in in/infra/; agent-infra is a bulk ciphertext whose key stays in the private state."""
+    record_path = private_dir(state_dir) / 'sources.json'
+    record = load(record_path) if record_path.exists() else {}
+    clones = load(args.clones)
+    for repo in args.repos.split(','):
+        if repo in record:
+            continue
+        clone = Path(clones[repo])
+        for index, commit in enumerate(REPOS[repo]['chain']):
+            resolved = sh('git', '-C', str(clone), 'rev-parse', '--verify', f'refs/heads/c{index}^{{commit}}').decode().strip()
+            assert resolved.startswith(commit), f'{repo} c{index} is {resolved}, not {commit}'
+        with tempfile.TemporaryDirectory(dir=private_dir(state_dir)) as tmp:
+            archive = Path(tmp) / 'src.tgz'
+            sh('tar', '-C', str(clone), '-czf', str(archive), '.git', timeout=1800)
+            digest = sha256(archive)
+            if repo == 'agent-infra':
+                key, iv = os.urandom(32).hex(), os.urandom(16).hex()
+                enc = Path(tmp) / 'src.tgz.enc'
+                ctr(archive, enc, key, iv)
+                pinned = gcs_upload(enc, f'{BUCKET}/in/infra/{SOURCE_RUN}/{repo}-src.tgz.enc')
+                record[repo] = {'uri': pinned['uri'], 'key': key, 'iv': iv, 'sha256': digest, 'size': archive.stat().st_size}
+            else:
+                pinned = gcs_upload(archive, f'{BUCKET}/in/infra/{SOURCE_RUN}/{repo}-src.tgz')
+                record[repo] = {'uri': pinned['uri'], 'sha256': digest, 'size': archive.stat().st_size}
+        dump(record_path, record)
+        print(repo, record[repo]['uri'], flush=True)
+    return record
+
+
+def job_spec(kind, repo, commit, cli, state_dir, sources, **extra):
+    cert, _ = collector(state_dir)
+    label = f'{"b" if kind == "base" else "u"}{short(repo)}-{commit[:8]}-{cli["head"][:6]}{extra.pop("suffix", "")}'
+    env = {'CR4_REPO': REPOS[repo]['canonical'], 'CR4_COMMIT': commit, 'CR4_CLI_URI': cli['archive'], 'CR4_CLI_SHA': cli['sha256'],
+           'HOME': '/scratch/home', 'TMPDIR': '/scratch/tmp'}
+    if repo == 'agent-infra':
+        env.update({'CR4_PRIVATE': 'ciphertext', 'CR4_COLLECTOR_CERT': base64.b64encode(cert.read_bytes()).decode()})
+    else:
+        env.update({'CR4_SOURCE_URI': sources[repo]['uri'], 'CR4_SOURCE_SHA': sources[repo]['sha256']})
+    env.update(extra.pop('env', {}))
+    deadline = 14400 if kind == 'base' else 5400
+    return {'kind': kind, 'target': repo, 'head': cli['head'], 'run': f'6812-t3s-cr4-{cli["head"][:8]}', 'label': label,
+            'session': session_id(), 'title': f'{SESSION_TITLE}: {kind} {repo} {commit[:8]}', 'deadline': deadline,
+            'scratchGiB': 80, 'cpu': '4', 'memory': '16Gi', 'env': env, 'files': files(*JOB_FILES),
+            'entry': '/bin/bash /scratch/job.sh', **extra}
+
+
+def bases(args, state_dir, cluster):
+    cli = load(args.cli)
+    sources = load(private_dir(state_dir) / 'sources.json')
+    for repo in args.repos.split(','):
+        for commit in REPOS[repo]['chain']:
+            full = sh('git', '-C', str(Path(load(args.clones)[repo])), 'rev-parse', f'{commit}^{{commit}}').decode().strip()
+            submit(job_spec('base', repo, full, cli, state_dir, sources), state_dir, cluster)
+
+
+def worker_pod(job_name):
+    for context in WORKERS:
+        out = sh('kubectl', '--context', context, '-n', 'builds', 'get', 'pods', '-l', f'batch.kubernetes.io/job-name={job_name}',
+                 '-o', 'json', check=False)
+        pods = json.loads(out)['items'] if out.strip() else []
+        for pod in pods:
+            if pod['status'].get('phase') in ('Running', 'Succeeded', 'Failed'):
+                return context, pod
+    return None, None
+
+
+def pod_cert(context, pod):
+    name, uid = pod['metadata']['name'], pod['metadata']['uid']
+    logs = sh('kubectl', '--context', context, '-n', 'builds', 'logs', name, '-c', 'build', check=False).decode(errors='replace')
+    rows = [line.split() for line in logs.splitlines() if ' INPUT_CERT ' in f' {line}' or line.startswith('INPUT_CERT ')]
+    rows = [row for row in rows if len(row) == 4 and row[0] == 'INPUT_CERT']
+    if not rows:
+        return None
+    assert len(rows) == 1 and rows[0][1:3] == [name, uid], 'the pod log names another pod'
+    pem = base64.b64decode(rows[0][3], validate=True)
+    with tempfile.NamedTemporaryFile(suffix='.pem') as handle:
+        handle.write(pem)
+        handle.flush()
+        subject = sh('openssl', 'x509', '-in', handle.name, '-noout', '-subject', '-nameopt', 'RFC2253').decode().strip()
+    assert subject == f'subject=CN={uid}', 'the certificate does not name the pod'
+    return pem
+
+
+def parent_key(state_dir, label):
+    """Unwrap the bulk key of a base Job's agent-infra output with the collector key."""
+    cert, key = collector(state_dir)
+    record = load(state_dir / label / 'launch.json')
+    prefix, objects = outputs(record)
+    name, = [n for n in objects if n.endswith('/base.tar.gz.key.p7m')]
+    with tempfile.TemporaryDirectory(dir=private_dir(state_dir)) as tmp:
+        gcs_get(prefix + name, Path(tmp) / 'k.p7m')
+        sealed = json.loads(cms_open((Path(tmp) / 'k.p7m').read_bytes(), cert, key))
+    assert sealed['job'] == record['job'], 'the base key names another Job'
+    sealed['uri'] = f'{BUCKET}/{sealed["object"]}#{sealed["generation"]}'
+    return sealed
+
+
+def relay(args, state_dir, cluster):
+    """Stage the agent-infra inputs of each started pod: the input key sealed to the certificate the pod printed."""
+    sources = load(private_dir(state_dir) / 'sources.json')
+    while True:
+        pending = 0
+        for launch in sorted(state_dir.glob('*/launch.json')):
+            record = load(launch)
+            directory = launch.parent
+            if record['target'] != 'agent-infra' or (directory / 'relayed.json').exists():
+                continue
+            if job_state(cluster, record) in ('Complete', 'Failed', 'gone'):
+                continue
+            pending += 1
+            context, pod = worker_pod(record['job'])
+            if pod is None:
+                continue
+            pem = pod_cert(context, pod)
+            if pem is None:
+                continue
+            uid = pod['metadata']['uid']
+            spec = load(directory / 'spec.json')
+            inputs = {'source': {k: sources['agent-infra'][k] for k in ('uri', 'key', 'iv', 'sha256', 'size')}}
+            if record['kind'] == 'update':
+                inputs['parent'] = {k: v for k, v in parent_key(state_dir, spec['parentLabel']).items() if k in ('uri', 'key', 'iv', 'sha256', 'size')}
+                inputs['named'] = {'value': load(private_dir(state_dir) / 'named.json')[spec['update']]['path']}
+            staged = {}
+            with tempfile.TemporaryDirectory(dir=private_dir(state_dir)) as tmp:
+                cert = Path(tmp) / 'pod.pem'
+                cert.write_bytes(pem)
+                for name, body in inputs.items():
+                    sealed = Path(tmp) / f'{name}.key.p7m'
+                    sealed.write_bytes(cms_seal(json.dumps({**body, 'name': name, 'job': record['job'], 'podUid': uid}).encode(), cert))
+                    staged[name] = gcs_upload(sealed, f'{BUCKET}/in/infra/{record["run"]}/{record["job"]}/{uid}/{name}.key.p7m')
+            dump(directory / 'relayed.json', {'pod': pod['metadata']['name'], 'uid': uid, 'context': context, 'staged': staged, 'at': now()})
+            print(f'{now()} relayed {record["job"]} pod {uid}', flush=True)
+        if pending == 0 or args.once:
+            return
+        time.sleep(15)
+
+
+def base_outputs(state_dir, cluster, label):
+    record = load(state_dir / label / 'launch.json')
+    state = job_state(cluster, record)
+    prefix, objects = outputs(record)
+    names = {n.rsplit('/', 1)[-1]: n for n in objects}
+    if state != 'Complete' or 'base.json' not in names:
+        return state, None
+    pod_dir = names['base.json'].rsplit('/', 1)[0]
+    with tempfile.TemporaryDirectory(dir=state_dir) as tmp:
+        gcs_get(prefix + names['base.json'], Path(tmp) / 'base.json')
+        base = load(Path(tmp) / 'base.json')
+    data = 'base.tar.gz.enc' if record['target'] == 'agent-infra' else 'base.tar.gz'
+    base['uri'] = gcs_pin(f'{prefix}{pod_dir}/{data}')['uri']
+    base.update({'job': record['job'], 'uid': record['uid'], 'label': label})
+    return state, base
+
+
+def parents(args, state_dir, cluster):
+    """Wait for the base Jobs; write parents.json (repo -> commit -> pinned generation) once all are complete."""
+    cli = load(args.cli)
+    while True:
+        result, waiting = {}, []
+        for repo in args.repos.split(','):
+            for commit in REPOS[repo]['chain']:
+                label, = [p.parent.name for p in state_dir.glob(f'b{short(repo)}-{commit[:8]}-{cli["head"][:6]}/launch.json')]
+                state, base = base_outputs(state_dir, cluster, label)
+                if state in ('Failed', 'gone'):
+                    raise SystemExit(f'{label}: base Job {state}')
+                if base is None:
+                    waiting.append(f'{label}:{state}')
+                else:
+                    result.setdefault(repo, {})[base['commit']] = base
+        if not waiting:
+            dump(state_dir / f'parents-{cli["head"][:8]}.json', result)
+            print(json.dumps({repo: {c[:8]: b['generation'] for c, b in v.items()} for repo, v in result.items()}))
+            return result
+        print(now(), 'waiting', ' '.join(waiting), flush=True)
+        if args.once:
+            return None
+        time.sleep(60)
+
+
+def updates(args, state_dir, cluster):
+    """Submit the six updates of one arm, each on its pinned parent base, with its named file."""
+    cli = load(args.cli)
+    parent_set = load(args.parents)
+    sources = load(private_dir(state_dir) / 'sources.json')
+    named = load(private_dir(state_dir) / 'named.json')
+    for repo in args.repos.split(','):
+        chain = [sh('git', '-C', str(Path(load(args.clones)[repo])), 'rev-parse', f'{c}^{{commit}}').decode().strip() for c in REPOS[repo]['chain']]
+        for index in range(1, 4):
+            parent, target = parent_set[repo][chain[index - 1]], chain[index]
+            update = f'{repo}:{target[:8]}'
+            assert update in named, f'no named file for {update}'
+            env = {'CR4_PARENT_GEN': parent['generation'], 'CR4_UPDATE_DEADLINE': str(UPDATE_DEADLINE),
+                   'CODEGRAPH_TRACE_PARSE': '1', 'CODEGRAPH_TRACE_RESOLVE': '1', 'CODEGRAPH_TRACE_SHARED_PHASES': '1'}
+            if repo == 'legion':
+                env.update({'CR4_PARENT_URI': parent['uri'], 'CR4_PARENT_SHA': parent['tarSha256'], 'CR4_NAMED': named[update]['path']})
+            spec = job_spec('update', repo, target, cli, state_dir, sources, env=env, suffix=f'-{args.arm[:3]}',
+                            parentLabel=parent['label'], update=update, arm=args.arm)
+            submit(spec, state_dir, cluster)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -269,12 +512,17 @@ def main():
     p = sub.add_parser('build-cli')
     p.add_argument('commit')
     p.add_argument('--clone', default=str(REPO_ROOT))
-    p = sub.add_parser('arm')
-    p.add_argument('--cli', type=Path, required=True)
-    p.add_argument('--arm', required=True, choices=['control', 'candidate'])
-    p.add_argument('--repos', default='legion,agent-infra')
-    p.add_argument('--parents', type=Path, help='parents.json of pinned parent bases to reuse (candidate arm)')
-    p.add_argument('--clones', type=Path, required=True, help='JSON: repo name -> local bare clone path')
+    for name in ('stage-sources', 'bases', 'parents', 'updates', 'relay'):
+        p = sub.add_parser(name)
+        p.add_argument('--repos', default='legion,agent-infra')
+        p.add_argument('--clones', type=Path, help='JSON: repo name -> shallow clone holding refs/heads/c0..c3')
+        if name in ('bases', 'parents', 'updates'):
+            p.add_argument('--cli', type=Path, required=True, help='cli.json from build-cli')
+        if name == 'updates':
+            p.add_argument('--arm', required=True, choices=['control', 'candidate'])
+            p.add_argument('--parents', type=Path, required=True, help='parents-<cli>.json of the pinned parent bases')
+        if name in ('parents', 'relay'):
+            p.add_argument('--once', action='store_true')
     sub.add_parser('status')
     args = parser.parse_args()
     os.umask(0o077)
@@ -282,8 +530,16 @@ def main():
     cluster = Cluster(args.context)
     if args.command == 'build-cli':
         build_cli(args, args.state, cluster)
-    elif args.command == 'arm':
-        arm(args, args.state, cluster)
+    elif args.command == 'stage-sources':
+        stage_sources(args, args.state)
+    elif args.command == 'bases':
+        bases(args, args.state, cluster)
+    elif args.command == 'parents':
+        parents(args, args.state, cluster)
+    elif args.command == 'updates':
+        updates(args, args.state, cluster)
+    elif args.command == 'relay':
+        relay(args, args.state, cluster)
     else:
         for launch in sorted(args.state.glob('*/launch.json')):
             record = load(launch)

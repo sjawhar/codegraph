@@ -12,7 +12,7 @@ const KINDS = ['build-cli', 'base', 'oracle', 'update'];
 const TARGETS = { 'build-cli': ['codegraph'], base: ['legion', 'agent-infra'], oracle: ['legion', 'agent-infra'], update: ['legion', 'agent-infra'] };
 const UPDATE_DEADLINE = 2700;
 const TRACE_VARIABLES = ['CODEGRAPH_TRACE_PARSE', 'CODEGRAPH_TRACE_RESOLVE', 'CODEGRAPH_TRACE_SHARED_PHASES'];
-const PLAINTEXT_INPUTS = ['CR4_SOURCE', 'CR4_PARENT'];
+const PLAINTEXT_INPUTS = ['CR4_SOURCE_URI', 'CR4_PARENT_URI'];
 
 function render(spec, job) {
   assert(KINDS.includes(spec.kind), `kind must be one of ${KINDS.join(', ')}`);
@@ -35,13 +35,14 @@ function render(spec, job) {
     for (const name of TRACE_VARIABLES) assert(env[name], `update Jobs set ${name}`);
     assert.equal(env.CR4_UPDATE_DEADLINE, String(UPDATE_DEADLINE), 'update Jobs carry the 2,700 s update deadline');
     assert(spec.deadline > UPDATE_DEADLINE, 'the Job deadline covers staging plus the update deadline');
-    assert.match(env.CR4_NAMED ?? '', /^(|[^\n]+)$/);
+    if (spec.target === 'legion') assert.match(env.CR4_NAMED ?? '', /^[^\n]+$/, 'a legion update names its file');
   } else if (spec.kind !== 'build-cli') {
     assert.equal(spec.cpu, '4');
     assert.equal(spec.memory, '16Gi');
   }
   if (spec.target === 'agent-infra') {
     assert.equal(env.CR4_PRIVATE, 'ciphertext', 'agent-infra Jobs use the ciphertext route');
+    assert.match(env.CR4_COLLECTOR_CERT ?? '', /^[A-Za-z0-9+/=]+$/, 'agent-infra outputs are sealed to the collector certificate');
     for (const name of PLAINTEXT_INPUTS) assert(!(name in env), `agent-infra input ${name} cannot be a plaintext object`);
     assert(!('CR4_NAMED' in env), 'the named agent-infra path travels encrypted, never in the Job');
   } else {
