@@ -203,19 +203,20 @@ globalThis[Symbol.for('codegraph.harness.verification-window')] = ({ window, edg
     readOverlay(1, false);
     fs.renameSync(heldAddition, added);
     const killBeforePublish = path.join(tmp, 'kill-before-publish.cjs');
+    // Kill the sync when its publication starts, on whichever route publishes (repair plan D2:
+    // the keyed route commits in place or swaps a private overlay; the rebuild swaps one).
     fs.writeFileSync(killBeforePublish, `
-const fs = require('node:fs');
-const rename = fs.renameSync;
-fs.renameSync = (from, to) => {
-  if (/[/\\\\]overlay-[a-f0-9]+\\.db$/.test(to)) process.kill(process.pid, 'SIGKILL');
-  return rename(from, to);
+globalThis[Symbol.for('codegraph.harness.verification-window')] = receipt => {
+  if (receipt.window === 'publication' && receipt.edge === 'start') process.kill(process.pid, 'SIGKILL');
 };
 `);
     const interrupted = spawnSync(process.execPath, [cli, 'sync'], {
       cwd: root, encoding: 'utf8', timeout: 45_000,
-      env: { ...environment(true), NODE_OPTIONS: `--require=${killBeforePublish}` },
+      env: { ...environment(true), CODEGRAPH_HARNESS_FAULT: '{}', NODE_OPTIONS: `--require=${killBeforePublish}` },
     });
-    expect(interrupted.status).not.toBe(0);
+    // The CLI runs the sync in a child process; the parent reports the child's SIGKILL and fails.
+    expect(interrupted.status, interrupted.stdout + interrupted.stderr).not.toBe(0);
+    expect(interrupted.stdout + interrupted.stderr).toContain('killed by SIGKILL');
     readOverlay(1, false);
     const local = path.join(root, '.codegraph');
     const abandoned = fs.readdirSync(local).filter(name => name.startsWith('.overlay-'));
