@@ -25,8 +25,9 @@ export interface PostExtractScope {
    */
   sourceOrderChanged?: boolean;
   /**
-   * The sources that entered or left the indexed list; a Python one can move a root (ruling 202).
-   * Absent: every changed path, unless sourceOrderChanged is false.
+   * The sources that entered or left the indexed list: each changes its directory's listing
+   * (ruling 206), and a Python one can move a root (ruling 202). Absent: every changed path,
+   * unless sourceOrderChanged is false.
    */
   enteredOrLeftPaths?: readonly string[];
   /**
@@ -204,9 +205,10 @@ function recordRead(method: PostExtractContextMethod, args: readonly unknown[], 
       record('content-class', first, missing);
       break;
     case 'getFilesInDirectory':
-      // The indexed files directly in the directory, a slice of the indexed list: keyed as its
-      // order, as getAllFiles is and as the resolver view posts it ('source-order','').
-      record('file-order', '', missing);
+      // The indexed files directly in the directory ('' is the root), not those of its
+      // subdirectories (QueryBuilder.getFilesInDirectory): selected when a source enters or leaves
+      // that directory, not by an edit in place (ruling 206).
+      record('directory-files', first, missing);
       break;
     case 'stagedPythonRoots':
       // The Python root set a keyed sync proved unchanged (ruling 202), selected as the module
@@ -397,6 +399,10 @@ export class PostExtractPartitions {
       for (const read of this.lookup('content-class', id)) selected.add(read.partition);
     }
     const enteredOrLeft = this.enteredOrLeft();
+    // A listing holds a directory's direct children, so a source that entered or left changes
+    // its parent's listing and no other (ruling 206 item 2).
+    const listed = new Set(enteredOrLeft.map(file => posix.dirname(file)));
+    for (const dir of listed) for (const read of this.lookup('directory-files', dir === '.' ? '' : dir)) selected.add(read.partition);
     // The Python root set (ruling 202) can move when a root input changes, by its name, or when a
     // folder gains or loses its first Python file, which only a Python source entering or leaving can do.
     const sources = [...(this.scope?.changedPaths ?? []), ...(this.scope?.changedInputPaths ?? [])];
