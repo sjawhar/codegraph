@@ -11,6 +11,7 @@ import { replayInput } from '../resolution/input-reader';
 import type { Edge } from '../types';
 import { safeJsonParse } from '../utils';
 import { attachBase } from './attachment';
+import { leaveKeyedRoute } from './edit-shape-exit';
 import { GO_EDGE_RECEIPT } from './go-affected-edge-receipts';
 import {
   GO_BATCH, GO_PATCH_PROOF, hasPlainGoPath, inheritedGoOrder, patchBaseFileIdentity, patchInputDigest, plainGoPackage, type GoPatchProof,
@@ -310,8 +311,9 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
       referenceReuse: refWitnesses.stats, referenceWrites: writes, replayWork: work,
       publication: { kind: 'patched', validate, discardSnapshots: observation.discard, work: publicationWork } } };
   } catch (error) {
-    if (error instanceof UnprovedOverlayPatch || error instanceof IncompatibleOrDamaged) return { fallback: error.message };
-    throw error;
+    // The Go donor patch leaves its route on a refusal; any other error is a defect (M5).
+    if (!(error instanceof UnprovedOverlayPatch || error instanceof IncompatibleOrDamaged)) throw error;
+    return { fallback: leaveKeyedRoute(error).reason };
   } finally {
     db?.close();
     if (!accepted) {

@@ -90,6 +90,7 @@ import type { DeferredReferencePhase, ResolutionProducers } from '../shared/reso
 import { INPUT_OPERATION_POSTING_KIND, writeDerivedReads, type ResolutionDependencyCapture } from '../shared/resolution-dependencies';
 import type { ReplayDependencyOutcomes } from '../shared/replay-dependency-outcomes';
 import { planSharedParameterFlows } from '../shared/scoped-parameter-flow';
+import { EditShapeRefusal } from '../shared/edit-shape-exit';
 import { runScopedPostExtract } from '../shared/scoped-post-extract';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { observeResolutionContext } from './dependency-reads';
@@ -4233,7 +4234,8 @@ export class ReferenceResolver {
       const plans = basePlan ? [basePlan.plan] : await planParameterFlows(this.queries, this.context, change);
       for (const { retarget, drop, restore, stats, language, record } of plans) {
         if (this.referenceDependencies?.rejectDerivedReplay && retarget.length + drop.length + restore.length > 0) {
-          throw new Error('Resolved parameter flow requires rewriting references');
+          // Keyed replay cannot rewrite references a resolved parameter flow moves.
+          throw new EditShapeRefusal('unsupported-derived-reference-mutation');
         }
         flows.retargetCalls(
           retarget.flatMap((r) => (r.edgeId === undefined ? [] : [r.edgeId])),
