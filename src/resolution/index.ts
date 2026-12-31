@@ -5305,7 +5305,9 @@ export class ReferenceResolver {
     // edges, and each supertype's callable members by name, once.
     const supertypeEdges = new Map<string, Edge[]>();
     const callableMembers = new Map<string, Map<string, Node[]>>();
-    const membersReadOutsideOwner = new Set<string>();
+    // Per owner, the reads its members take outside its own file: the file of
+    // a member declared elsewhere, the node of a member that is missing.
+    const membersReadOutsideOwner = new Map<string, ReadonlyArray<readonly [kind: string, key: string, empty: boolean]>>();
     const supertypesOf = (id: string): Edge[] => {
       let edges = supertypeEdges.get(id);
       if (!edges) {
@@ -5322,17 +5324,20 @@ export class ReferenceResolver {
       let byName = callableMembers.get(id);
       if (!byName) {
         byName = new Map();
+        const outside: Array<readonly [kind: string, key: string, empty: boolean]> = [];
         for (const c of this.queries.getOutgoingEdges(id, ['contains'])) {
           const m = this.nodeById(c.target);
-          if (!m || m.filePath !== owner.filePath) membersReadOutsideOwner.add(id);
+          if (!m) outside.push(['node', c.target, true]);
+          else if (m.filePath !== owner.filePath) outside.push(['deferred-member-file', m.filePath, false]);
           if (!m || (m.kind !== 'function' && m.kind !== 'method')) continue;
           const list = byName.get(m.name);
           if (list) list.push(m);
           else byName.set(m.name, [m]);
         }
         callableMembers.set(id, byName);
+        if (outside.length > 0) membersReadOutsideOwner.set(id, outside);
       }
-      if (membersReadOutsideOwner.has(id)) this.activeDependencyCapture?.read('scope', 'project');
+      for (const [kind, key, empty] of membersReadOutsideOwner.get(id) ?? []) this.activeDependencyCapture?.read(kind, key, empty);
       return byName;
     };
     const settle = (ref: UnresolvedRef): ResolvedRef | null => {
