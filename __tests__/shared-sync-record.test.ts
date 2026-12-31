@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, vi } from 'vitest';
 import { DatabaseConnection } from '../src/db';
 import * as ftsScorer from '../src/db/fts-scorer';
 import { QueryBuilder } from '../src/db/queries';
@@ -16,6 +16,7 @@ import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
 import * as record from '../src/shared/sync-record';
+import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 const repoRoot = path.resolve(__dirname, '..');
 const cli = path.join(repoRoot, 'dist/bin/codegraph.js');
@@ -27,6 +28,23 @@ const directories: string[] = [];
 const RECORD_FIELDS = ['version', 'invocation', 'pid', 'launcherPid', 'route', 'reason', 'counters', 'visited', 'population', 'complete'];
 // The five QueryBuilder scans that ruling 191a counts while resolution runs (plan 4.2).
 const WHOLE_SCANS = ['getAllFilePaths', 'getAllNodeNames', 'iterateNodeNames', 'getAllNodes', 'getAllFiles'] as const;
+
+// Expected-red table (INFRA-6812 R9 repair plan, section 1): each red test of this
+// file, the pull request that turns it green, and the failure it shows until then.
+// `expectedRedTest` checks the reason on every run; the PR that turns a test green
+// deletes its entry.
+// R9 finding (b1 record report, "R9 finding"): the keyed Go sync reads the whole file
+// population twice while it resolves, once in `ReferenceResolver.manualMockNames`
+// (src/resolution/index.ts:5692) and once in the ambient-module declaration scan
+// (src/resolution/dependency-reads.ts:16 -> src/resolution/index.ts:1421). Those reads
+// are c2's (D4). The pattern matches that one count, `getAllFilePaths` at 2 with every
+// other whole-population count at 0; any other count or failure stays red.
+const KEYED_GO_WHOLE_SCANS = /^keyed whole-population work \{"exactReplays":0,"wholeGraphSynthesisCalls":0,"wholeProjectPythonFingerprints":0,"getAllFilePaths":2,"getAllNodeNames":0,"iterateNodeNames":0,"getAllNodes":0,"getAllFiles":0\}: expected /;
+const EXPECTED_RED: ExpectedRedTable = {
+  'a keyed sync records the keyed route and no whole-population work': { pr: 'c2', reason: KEYED_GO_WHOLE_SCANS },
+};
+const test = expectedRedTest(EXPECTED_RED);
+expectedRedTableTest(EXPECTED_RED);
 
 const goFiles = {
   'go.mod': 'module example.com/hooks\n\ngo 1.22\n',
@@ -274,7 +292,8 @@ test.runIf(process.platform === 'linux')('a keyed sync records the keyed route a
   console.log(JSON.stringify({ check: 'keyed-whole-scan-calls', counted }));
   expect(keyed).toMatchObject({ invocation: 'keyed-1', pid: process.pid, route: 'keyed', reason: null, complete: true });
   expect(Number.isSafeInteger(keyed.version) && keyed.version > 0).toBe(true);
-  expect(wholePopulation(keyed)).toEqual(zeroWholePopulation);
+  const keyedWork = wholePopulation(keyed);
+  expect(keyedWork, `keyed whole-population work ${JSON.stringify(keyedWork)}`).toEqual(zeroWholePopulation);
   expect(keyed.counters.replayRuns).toBe(1);
   expect(keyed.counters.exactAttempts).toBeGreaterThan(0);
   expect(keyed.counters.resolveOneCalls).toBeGreaterThan(0);
