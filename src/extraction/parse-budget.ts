@@ -20,6 +20,7 @@
 
 import type { Parser, Tree } from 'web-tree-sitter';
 import type { ExtractionResult } from '../types';
+import { traceParserEntry } from './parse-trace';
 
 /** Longest a request-time parse may run before it is given up — far past any file that parses at all. */
 export const REQUEST_PARSE_BUDGET_MS = 3000;
@@ -67,6 +68,7 @@ export function parseWithinBudget(parser: Parser, source: string, budgetMs = REQ
   const deadline = Date.now() + budgetMs;
   // The runtime hands the callback's return value to the parser: `true` cancels.
   const cancel = (() => Date.now() > deadline) as unknown as () => void;
+  traceParserEntry();
   const tree = parser.parse(source, null, { progressCallback: cancel }) ?? null;
   if (!tree) parser.reset();
   return tree;

@@ -1,15 +1,24 @@
 /**
  * CODEGRAPH_TRACE_PARSE (parse-trace.ts): a trace records what indexing
  * parsed, and recording it changes neither the graph nor the project.
- * Indexing runs in-process here (no compiled parse worker under Vitest).
+ *
+ * Indexing runs in-process here (no compiled parse worker under Vitest); the
+ * parse worker's own path is tested through ParseWorkerPool, which needs the
+ * built worker in dist/.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
+import { loadGrammarsForLanguages } from '../src/extraction/grammars';
+import { ParseWorkerPool } from '../src/extraction/parse-pool';
 
-const SAVED = ['CODEGRAPH_TRACE_PARSE'] as const;
+const WORKER = path.join(__dirname, '..', 'dist', 'extraction', 'parse-worker.js');
+// Bytes no WebAssembly loader accepts: the grammar fails to load, as when its file is missing.
+const BROKEN_GRAMMAR = new Uint8Array([0, 1, 2, 3]);
+
+const SAVED = ['CODEGRAPH_TRACE_PARSE', 'CODEGRAPH_KERNEL'] as const;
 
 describe('CODEGRAPH_TRACE_PARSE', () => {
   let scratch: string;
@@ -101,5 +110,50 @@ describe('CODEGRAPH_TRACE_PARSE', () => {
     expect(fs.readFileSync(trace, 'utf8')).toBe('a.ts\na.ts\n');
     expect(indexed.getFiles().map(file => file.path)).toEqual(['a.ts']);
     expect(reported()).not.toContain('CODEGRAPH_TRACE_PARSE');
+  });
+
+  describe('a file whose grammar could not be loaded', () => {
+    beforeEach(async () => {
+      process.env.CODEGRAPH_KERNEL = '0';
+      write('bad.py', 'bad: int = 1\n');
+      write('good.js', 'export const good = 1;\n');
+    });
+
+    it('is not traced when indexing in-process', async () => {
+      // The Python grammar fails to load in this process, as with its file moved aside. No
+      // other test here reads Python, so none has loaded the grammar before this one.
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      await loadGrammarsForLanguages(['python'], { python: BROKEN_GRAMMAR });
+      const trace = path.join(outside, 'parse.log');
+      process.env.CODEGRAPH_TRACE_PARSE = trace;
+
+      const result = await (graph = CodeGraph.initSync(root)).indexAll();
+
+      expect(result.filesErrored).toBe(1);
+      expect(graph.getFiles().map(file => file.path)).toEqual(['good.js']);
+      expect(fs.readFileSync(trace, 'utf8')).toBe('good.js\n');
+    });
+
+    it.runIf(fs.existsSync(WORKER))('is not traced by a parse worker', async () => {
+      const trace = path.join(outside, 'parse.log');
+      process.env.CODEGRAPH_TRACE_PARSE = trace;
+      const pool = new ParseWorkerPool({
+        size: 1,
+        languages: ['python', 'javascript'],
+        workerScriptPath: WORKER,
+        grammarBuffers: { python: BROKEN_GRAMMAR },
+        traceFile: trace,
+      });
+      try {
+        const bad = await pool.requestParse({ filePath: 'bad.py', content: 'bad: int = 1\n', language: 'python' });
+        const good = await pool.requestParse({ filePath: 'good.js', content: 'export const good = 1;\n', language: 'javascript' });
+
+        expect(bad.errors.map(error => error.code)).toContain('parser_error');
+        expect(good.nodes.some(node => node.name === 'good')).toBe(true);
+        expect(fs.readFileSync(trace, 'utf8')).toBe('good.js\n');
+      } finally {
+        await pool.destroy();
+      }
+    });
   });
 });

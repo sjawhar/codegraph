@@ -17,6 +17,7 @@
 import type { ExtractionResult, Language } from '../../types';
 import { commonJsRequireRefs } from '../commonjs-requires';
 import { indexParseBudgetMs, parseTimeoutResult } from '../parse-budget';
+import { traceParserEntry } from '../parse-trace';
 import { EXTRACTORS } from '../languages';
 import { getKernel, kernelSupports } from './loader';
 import { decodeExtractBuffers } from './decode';
@@ -391,6 +392,7 @@ export function tryKernelExtract(
   const pre = preParsedSource(filePath, source, language);
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
+    traceParserEntry();
     const buffers = kernel.extractFile(filePath, pre, language, budgetMs);
     if (storesStandIn(source, pre, language, buffers.arena)) {
       deferSlot = { filePath, source, language, pre };
