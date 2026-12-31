@@ -216,10 +216,21 @@ function checkedCheckoutOpen(fd: number | undefined, filename: string): number {
   throw Object.assign(new Error(`Cannot open ${filename} beneath the retirement checkout: ${code}`), { code });
 }
 
-// Allow for a full second of timestamp granularity on both qualified mounts.
+/** Allow for a full second of timestamp granularity on both qualified mounts. */
+export const RETIREMENT_TIMESTAMP_GRANULARITY_NS = 1_000_000_000n;
+
+/**
+ * A change time is settled when it is older than `startNs` by more than the
+ * timestamp granularity. A change at or after `startNs` can carry a change
+ * time up to one granularity before it, so a newer change time is unsettled.
+ */
+export function retirementCtimeSettled(ctimeNs: bigint, startNs: bigint): boolean {
+  return startNs - ctimeNs > RETIREMENT_TIMESTAMP_GRANULARITY_NS;
+}
+
 export function retirementReadWasStable(
   version: SourceVersion, witness: Pick<SourceWitness, 'startRealtimeNs'> | null,
 ): boolean {
   const ctime = version.ctimeSeconds * 1_000_000_000n + BigInt(version.ctimeNanoseconds);
-  return witness !== null && witness.startRealtimeNs - ctime > 1_000_000_000n;
+  return witness !== null && retirementCtimeSettled(ctime, witness.startRealtimeNs);
 }
