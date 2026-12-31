@@ -2,7 +2,6 @@ import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { BUNDLE_REFERENCE_ORDER_TABLES, publishBundleOrder, seedBundleOrder } from './replay-bundle-coordinates';
 import { DEPENDENCY_COVERAGE, DEPENDENCY_FILES, readBaseDependencySchedule,
   sealInitialOverlayDependencySchedule } from './replay-dependency-schedule';
-import { leaveKeyedRoute } from './edit-shape-exit';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { columns } from './replay-facts';
 import { contributionKeys } from './replay-hierarchy-visibility';
@@ -10,6 +9,7 @@ import { requirePatch, UnprovedOverlayPatch } from './replay-patch-proof';
 import { hasBaseReferenceBundleIndex, writeReferenceHighWaterMark,
   type RawReference, type ReferenceBundleReplacement } from './replay-reference-bundles';
 import { UnprovedReplayReferenceOrder } from './replay-reference-order';
+import { IncompatibleOrDamaged } from './replay-refusals';
 import { REFERENCE_FIELDS } from './replay-references';
 import { movedSourcePaths, readBaseSourcePaths } from './replay-source-order';
 import { DEPENDENCY_POSTINGS, HIERARCHY_VISIBILITY_KIND } from './resolution-dependencies';
@@ -35,8 +35,11 @@ function seedHierarchyContributions(db: SqliteDatabase): void {
 }
 
 export interface InitialReferenceOrder {
-  /** Publish only after the exact graph has been sealed; return the additional tables to protect. */
-  publish(): readonly string[] | undefined;
+  /**
+   * Publish only after the exact graph has been sealed; return the additional tables to protect.
+   * A refusal raises IncompatibleOrDamaged: the overlay is never published without bundle order.
+   */
+  publish(): readonly string[];
 }
 
 /** Use the driver’s fresh ordinal for evidence and use the sealed or allocated ID for storage. */
@@ -160,10 +163,12 @@ export function prepareInitialReferenceOrder(
           return BUNDLE_REFERENCE_ORDER_TABLES;
         })();
       } catch (error) {
-        // An order refusal publishes the overlay without bundle order (D2 seals it in b2).
-        if (!(error instanceof UnprovedOverlayPatch || error instanceof UnprovedReplayReferenceOrder)) throw error;
-        leaveKeyedRoute(error);
-        return undefined;
+        // The seed runs only in exact replay from a sealed version 1 base. Each check compares a
+        // sealed receipt with the facts this replay has just read, so a refusal is verified damage.
+        if (error instanceof UnprovedOverlayPatch || error instanceof UnprovedReplayReferenceOrder) {
+          throw Object.assign(new IncompatibleOrDamaged('unproved-initial-reference-order'), { cause: error });
+        }
+        throw error;
       }
     },
   };

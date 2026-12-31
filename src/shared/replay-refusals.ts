@@ -104,6 +104,8 @@ const INTACT_REASONS = {
   'damaged-predecessor-synthesis-span': 'verified-corruption',
   /** The prior overlay holds a raw file with no raw extraction receipt, as an older engine published it. */
   'missing-prior-extraction-receipt': 'receipt-format',
+  /** Exact replay from the base read facts that disagree with a sealed receipt the bundle order seed checks. */
+  'unproved-initial-reference-order': 'verified-corruption',
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
