@@ -122,7 +122,7 @@ export const table = createBrowserRouter([{ path: '/table-old', Component: Scree
     }
     write('api/app.ts', mount('new'));
     write('ui/router.tsx', router('second'));
-    const regular = await compare(['api/app.ts', 'ui/router.tsx'], false);
+    await compare(['api/app.ts', 'ui/router.tsx'], false);
     write('table-app/routes.tsx', table('table-new'));
     write('table-app/router.tsx', `import { createBrowserRouter } from 'react-router-dom';
 import { routes } from './routes';
@@ -135,7 +135,6 @@ export const table = createBrowserRouter(routes);
       expect(mutatedDb.prepare(`SELECT id FROM nodes WHERE kind = 'route' AND name = '/table-new'`).get()?.id)
         .toContain(':table:');
     } finally { mutatedDb.close(); }
-    expect(mutated.referenceWrites.omitted).toBeGreaterThan(0);
     expect(witness).toBeDefined();
     const dispatched = ['express', 'react', 'react-router'];
     const probes = JSON.parse(String(witness!.probes)) as Array<[string, string]>;

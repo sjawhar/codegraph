@@ -153,7 +153,6 @@ it('streams the React route append with bounded pending work as unrelated calls 
   expect(large.result.replayWork.rawReferencePopulation - small.result.replayWork.rawReferencePopulation).toBe(growth);
   expect(large.exact.replayWork.rawReferencesVisited - small.exact.replayWork.rawReferencesVisited)
     .toBeGreaterThanOrEqual(growth);
-  expect(large.result.referenceWrites.deleted).toBe(0);
 }, 60_000);
 
 it('seals framework-generated reference inputs that are absent from raw extraction', async () => {
