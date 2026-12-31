@@ -31,7 +31,8 @@ import { openSharedIndex } from '../src/shared/store';
 
 interface Case {
   before: Record<string, string>;
-  change: Record<string, string>;
+  /** Each file's new text, or null where the change removes it. */
+  change: Record<string, string | null>;
 }
 
 interface Rows {
@@ -62,9 +63,13 @@ function git(cwd: string, args: string[]): string {
     { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
-function writeFiles(root: string, files: Record<string, string>): void {
+function writeFiles(root: string, files: Record<string, string | null>): void {
   for (const [file, text] of Object.entries(files)) {
     const target = path.join(root, file);
+    if (text === null) {
+      fs.rmSync(target);
+      continue;
+    }
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, text);
   }
@@ -203,7 +208,19 @@ const caller = {
 };
 const big = (head: string, lines = OVER) => `${head}\n${pad(lines)}`;
 
-// Each change puts a file over the limit into the sync, and changes what a fresh index stores.
+// Big's own Run is declared in a Go file the index cannot read; the resolver
+// reads that file's bytes (GO_UNREAD_WITNESSES), so whether that file declares
+// Run decides whether both calls reach Other's Run in a fresh index.
+const goCallers = {
+  'go.mod': 'module example.com/m\n\ngo 1.22\n',
+  'p/b_first.go': 'package p\n\nfunc first() {\n\tnew(Big).Run()\n}\n',
+  'p/c_second.go': 'package p\n\nfunc second() {\n\tnew(Big).Run()\n}\n',
+  'p/d_big.go': 'package p\n\ntype Big struct {\n\tOther\n}\n',
+  'p/d_other.go': 'package p\n\ntype Other struct{}\n\nfunc (Other) Run() {}\n',
+};
+
+// Each change puts a file over the limit into the sync, or edits beside one,
+// and changes what a fresh index stores.
 const changes: Array<[name: string, spec: Case]> = [
   ['an added file over the limit', { before: caller, change: { 'big.ts': big('export function big() {}') } }],
   // The fresh index drops helper's node, so a.ts's call no longer resolves.
@@ -225,18 +242,12 @@ const changes: Array<[name: string, spec: Case]> = [
     before: { ...caller, 'big.ts': big('export function big() {}') },
     change: { 'b.ts': 'export function helper() { return 1; }\n' },
   }],
+  ['an unrelated Go edit beside an unchanged Go file over the limit', {
+    before: { ...goCallers, 'p/e_huge.go': big('package p\n\nfunc (Big) Run() {}') },
+    change: { 'p/d_other.go': 'package p\n\ntype Other struct{}\n\nfunc (Other) Run() { _ = 1 }\n' },
+  }],
 ];
 
-// Big's own Run is declared in a Go file the index cannot read; the resolver
-// reads that file's bytes (GO_UNREAD_WITNESSES), so whether that file declares
-// Run decides whether both calls reach Other's Run in a fresh index.
-const goCallers = {
-  'go.mod': 'module example.com/m\n\ngo 1.22\n',
-  'p/b_first.go': 'package p\n\nfunc first() {\n\tnew(Big).Run()\n}\n',
-  'p/c_second.go': 'package p\n\nfunc second() {\n\tnew(Big).Run()\n}\n',
-  'p/d_big.go': 'package p\n\ntype Big struct {\n\tOther\n}\n',
-  'p/d_other.go': 'package p\n\ntype Other struct{}\n\nfunc (Other) Run() {}\n',
-};
 const goChanges: Array<[name: string, spec: Case]> = [
   // Same byte count, different bytes: the index stores the same row for both.
   ['a same-size Go rewrite', {
@@ -248,13 +259,17 @@ const goChanges: Array<[name: string, spec: Case]> = [
     before: { ...goCallers, 'p/e_huge.go': big('package p\n\nfunc (Big) Run() {}') },
     change: { 'p/e_huge.go': big('package p\n\nfunc (Big) Runx() {}') },
   }],
+  ['a removed Go file over the limit', {
+    before: { ...goCallers, 'p/e_huge.go': big('package p\n\nfunc (Big) Run() {}') },
+    change: { 'p/e_huge.go': null },
+  }],
 ];
 
 describe.runIf(process.platform === 'linux')('a shared sync of a file over the source limit', () => {
   test('the fixtures are over the limit', () => {
     expect(Buffer.byteLength(big(''))).toBeGreaterThan(MAX_SOURCE_FILE_SIZE_BYTES);
-    expect(changes).toHaveLength(5);
-    expect(goChanges).toHaveLength(3);
+    expect(changes).toHaveLength(6);
+    expect(goChanges).toHaveLength(4);
   });
 
   for (const [name, spec] of changes) {
@@ -275,11 +290,16 @@ describe.runIf(process.platform === 'linux')('a shared sync of a file over the s
     expectParity(run);
   }, 300_000);
 
+  // Go's resolver reads the bytes of a package file over the limit
+  // (`witnessGoUnreadMethod`) and posts no dependency on them, so the keyed
+  // route cannot select the calls they move (plan 2.4: c2 posts it). Until
+  // then such a change takes the edit-shape exit; on the keyed route it
+  // published the parent's edges for these calls.
   for (const [name, spec] of goChanges) {
     test(`oversize: ${name}`, async () => {
       const run = await runCase(spec);
       expect(run.target.edges, 'the unread bytes reach a fresh graph').not.toEqual(run.parent.edges);
-      expectParity(run);
+      expectParity(run, { route: 'fallback', reason: 'unproved-go-unread-file-change' });
     }, 300_000);
   }
 
