@@ -1181,8 +1181,10 @@ export function openLockedSharedIndex(
     try { checkBaseForRelease(checkout, generation, supplier, refreshMarks); } finally { validate(); }
     const marker = readRefusalMarker(filename);
     validate();
+    const verifyingExclusively = purpose === 'verify' &&
+      (overlay.mode === 'wait-exclusive' || overlay.mode === 'try-exclusive');
     if (marker && marker.generation !== generation) {
-      const recoverable = purpose === 'verify' && (overlay.mode === 'wait-exclusive' || overlay.mode === 'try-exclusive') &&
+      const recoverable = verifyingExclusively &&
         withOverlayRegistrationLock(checkout, validate, () => hasInterruptedOverlayPublication(
           checkout, verifiedOwner, generation, marker.generation, engineHash, overlay.location.directory));
       if (!recoverable) {
@@ -1202,6 +1204,15 @@ export function openLockedSharedIndex(
       }
       return reopened;
     };
+    if (verifyingExclusively && overlaySidecars(filename).includes(`${filename}-journal`)) {
+      // SQLite needs a writable handle to roll back an interrupted transaction.
+      validate();
+      const { db } = createDatabase(filename, { mustExist: true, verifyLegacyFile: true });
+      try {
+        db.pragma('busy_timeout = 5000');
+        authenticate(db);
+      } finally { db.close(); }
+    }
     connection = DatabaseConnection.openShared(filename, path.join(baseDir, 'codegraph.db'),
       purpose === 'verify' ? 'verify' : 'read', releaseOverlay, () => {
         checkLocalBase(checkout, generation);
@@ -1225,7 +1236,7 @@ export function openLockedSharedIndex(
       status.refusal = refusal;
       return { status, connection: null };
     }
-    if (purpose === 'verify' && committedMarker && (overlay.mode === 'wait-exclusive' || overlay.mode === 'try-exclusive')) {
+    if (verifyingExclusively && committedMarker) {
       withOverlayRegistrationLock(checkout, validate, () => clearCommittedWalVerification(overlay, committedMarker, () => {
         const current = readOverlayBinding(checkout, overlay);
         if (current?.id !== verifiedOwner || current.index.token !== binding.index.token) refuseOverlayOwnership(overlay);
