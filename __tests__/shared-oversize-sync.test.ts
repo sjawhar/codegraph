@@ -5,6 +5,9 @@
  * A same-size rewrite of such a file is a change too: the index keeps only
  * the file's size, but Go's unread-file witness reads its bytes, so a fresh
  * index of the rewritten tree can resolve differently.
+ *
+ * Such a file reads as null by design, in a full index too, which reads it as
+ * a file with no content: no scoped pass may take that null for damaged input.
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -20,6 +23,10 @@ import { buildBase } from '../src/shared/build';
 import { sharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
+import * as constAliasPlanner from '../src/shared/scoped-const-alias-synthesis';
+import * as jsxPlanner from '../src/shared/scoped-jsx-synthesis';
+import * as registryPlanner from '../src/shared/scoped-object-registry-synthesis';
+import * as vuexPlanner from '../src/shared/scoped-vuex-dispatch-synthesis';
 import { openSharedIndex } from '../src/shared/store';
 
 interface Case {
@@ -38,6 +45,8 @@ interface Run {
   routes: Array<{ route?: string; reason?: string }>;
   /** What the sync threw, or null. */
   error: string | null;
+  /** What a scoped synthesis planner threw; the route says only `failed-derived-edge-synthesis`. */
+  plannerErrors: string[];
   synced: Rows | null;
   target: Rows;
   parent: Rows;
@@ -73,6 +82,21 @@ const FILES = `SELECT path, content_hash, language, size, node_count, errors FRO
 function readRows(db: SqliteDatabase): Rows {
   const rows = (sql: string) => db.prepare(sql).all().map(row => JSON.stringify(Object.values(row)));
   return { edges: rows(EDGES), refs: rows(REFS), files: rows(FILES) };
+}
+
+type Planner = (...args: never[]) => Promise<unknown>;
+
+/** Record what a scoped synthesis planner throws, and throw it on. */
+function recordThrows<M extends Record<N, Planner>, N extends string>(module: M, name: N, thrown: string[]) {
+  const original: Planner = module[name];
+  return vi.spyOn(module, name).mockImplementation((async (...args: never[]) => {
+    try {
+      return await original(...args);
+    } catch (error) {
+      thrown.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    }
+  }) as M[N]);
 }
 
 /** Build a shared base at the parent, write the change, sync, and index parent and target fresh. */
@@ -112,6 +136,13 @@ async function runCase(spec: Case): Promise<Run> {
       routes.push({ route: work.dependencyExecution?.route, reason: work.dependencyExecution?.reason });
       return result;
     });
+    const plannerErrors: string[] = [];
+    const planners = [
+      recordThrows(constAliasPlanner, 'planScopedConstAliasSynthesis', plannerErrors),
+      recordThrows(jsxPlanner, 'planScopedJsxSynthesis', plannerErrors),
+      recordThrows(registryPlanner, 'planScopedObjectRegistrySynthesis', plannerErrors),
+      recordThrows(vuexPlanner, 'planScopedVuexDispatchSynthesis', plannerErrors),
+    ];
     let error: string | null = null;
     try {
       expect(await syncShared(checkout)).toBe(generation);
@@ -119,6 +150,7 @@ async function runCase(spec: Case): Promise<Run> {
       error = `${thrown instanceof Error ? thrown.constructor.name : typeof thrown}: ${String(thrown).slice(0, 2000)}`;
     } finally {
       observed.mockRestore();
+      for (const planner of planners) planner.mockRestore();
     }
 
     let synced: Rows | null = null;
@@ -141,7 +173,7 @@ async function runCase(spec: Case): Promise<Run> {
       const db = createDatabase(getDatabasePath(oracleRoot), { readOnly: true }).db;
       try { return readRows(db); } finally { db.close(); }
     };
-    return { routes, error, synced, target: await fresh('target'), parent: await fresh('parent') };
+    return { routes, error, plannerErrors, synced, target: await fresh('target'), parent: await fresh('parent') };
   } finally {
     scorer.mockRestore();
     vi.unstubAllEnvs();
@@ -149,12 +181,16 @@ async function runCase(spec: Case): Promise<Run> {
   }
 }
 
-/** The sync threw nothing, ran the keyed route, and published what a fresh index of the target holds. */
-function expectKeyedParity(run: Run): void {
-  const evidence = JSON.stringify({ error: run.error, routes: run.routes });
+type Route = Run['routes'][number];
+const KEYED: Route = { route: 'keyed', reason: undefined };
+
+/** The sync threw nothing, took `route`, and published what a fresh index of the target holds. */
+function expectParity(run: Run, route: Route = KEYED): void {
+  const evidence = JSON.stringify({ error: run.error, plannerErrors: run.plannerErrors, routes: run.routes });
   expect(run.error, `the sync threw ${evidence}`).toBeNull();
+  expect(run.plannerErrors, `a scoped synthesis planner threw ${evidence}`).toEqual([]);
   expect(run.routes.length, `the change reaches a replay ${evidence}`).toBeGreaterThan(0);
-  for (const route of run.routes) expect(route, `sync replay routes ${evidence}`).toEqual({ route: 'keyed', reason: undefined });
+  for (const taken of run.routes) expect(taken, `sync replay routes ${evidence}`).toEqual(route);
   expect(run.synced!.files, 'published files against a fresh index of the target').toEqual(run.target.files);
   expect(run.synced!.edges, 'published edges against a fresh index of the target').toEqual(run.target.edges);
   expect(run.synced!.refs, 'published references against a fresh index of the target').toEqual(run.target.refs);
@@ -176,52 +212,76 @@ const changes: Array<[name: string, spec: Case]> = [
     before: { ...caller, 'big.ts': big('export function big() {}') },
     change: { 'big.ts': big('export function big() {}', OVER + 1) },
   }],
+  // The constant alias pass resolves `alias` through b.ts, which now reads as null.
+  ['an alias of a function in a file grown past the limit', {
+    before: {
+      'a.ts': "import { helper } from './b';\nexport const alias = helper;\nexport function run() { alias(); }\n",
+      'b.ts': 'export function helper() {}\n',
+    },
+    change: { 'b.ts': big('export function helper() {}') },
+  }],
+  // The oversized file is not in the change: it must not keep an unrelated edit off the keyed route.
+  ['an unrelated edit beside an unchanged file over the limit', {
+    before: { ...caller, 'big.ts': big('export function big() {}') },
+    change: { 'b.ts': 'export function helper() { return 1; }\n' },
+  }],
+];
+
+// Big's own Run is declared in a Go file the index cannot read; the resolver
+// reads that file's bytes (GO_UNREAD_WITNESSES), so whether that file declares
+// Run decides whether both calls reach Other's Run in a fresh index.
+const goCallers = {
+  'go.mod': 'module example.com/m\n\ngo 1.22\n',
+  'p/b_first.go': 'package p\n\nfunc first() {\n\tnew(Big).Run()\n}\n',
+  'p/c_second.go': 'package p\n\nfunc second() {\n\tnew(Big).Run()\n}\n',
+  'p/d_big.go': 'package p\n\ntype Big struct {\n\tOther\n}\n',
+  'p/d_other.go': 'package p\n\ntype Other struct{}\n\nfunc (Other) Run() {}\n',
+};
+const goChanges: Array<[name: string, spec: Case]> = [
+  // Same byte count, different bytes: the index stores the same row for both.
+  ['a same-size Go rewrite', {
+    before: { ...goCallers, 'p/e_huge.go': big('package p\n\nfunc (Big) Run() {}') },
+    change: { 'p/e_huge.go': big('package p\n\nfunc (Big) Rux() {}') },
+  }],
+  ['an added Go file over the limit', { before: goCallers, change: { 'p/e_huge.go': big('package p\n\nfunc (Big) Run() {}') } }],
+  ['an oversized Go file rewritten to another size', {
+    before: { ...goCallers, 'p/e_huge.go': big('package p\n\nfunc (Big) Run() {}') },
+    change: { 'p/e_huge.go': big('package p\n\nfunc (Big) Runx() {}') },
+  }],
 ];
 
 describe.runIf(process.platform === 'linux')('a shared sync of a file over the source limit', () => {
   test('the fixtures are over the limit', () => {
     expect(Buffer.byteLength(big(''))).toBeGreaterThan(MAX_SOURCE_FILE_SIZE_BYTES);
-    expect(changes).toHaveLength(3);
+    expect(changes).toHaveLength(5);
+    expect(goChanges).toHaveLength(3);
   });
 
   for (const [name, spec] of changes) {
     test(`oversize: ${name}`, async () => {
       const run = await runCase(spec);
       expect(run.parent.files, 'the change reaches a fresh index').not.toEqual(run.target.files);
-      expectKeyedParity(run);
+      expectParity(run);
     }, 300_000);
   }
 
-  // Same byte count, different bytes: a fresh index stores the same row, so the
-  // published graph equals it either way; the change must still reach the sync.
+  // A fresh index stores the same row for both texts, so the published graph
+  // equals it either way; the change must still reach the sync.
   test('oversize: a same-size rewrite reaches the sync', async () => {
     const run = await runCase({
       before: { ...caller, 'big.ts': big('export function one() {}') },
       change: { 'big.ts': big('export function two() {}') },
     });
-    expectKeyedParity(run);
+    expectParity(run);
   }, 300_000);
 
-  // Big's own Run is declared in a Go file the index could not read; the
-  // resolver reads that file's bytes (GO_UNREAD_WITNESSES), so renaming it,
-  // at the same byte count, moves both calls to Other's Run in a fresh index.
-  test('oversize: a same-size Go rewrite changes the fresh graph and reaches the sync', async () => {
-    const bigCallers = {
-      'go.mod': 'module example.com/m\n\ngo 1.22\n',
-      'p/b_first.go': 'package p\n\nfunc first() {\n\tnew(Big).Run()\n}\n',
-      'p/c_second.go': 'package p\n\nfunc second() {\n\tnew(Big).Run()\n}\n',
-      'p/d_big.go': 'package p\n\ntype Big struct {\n\tOther\n}\n',
-      'p/d_other.go': 'package p\n\ntype Other struct{}\n\nfunc (Other) Run() {}\n',
-    };
-    const run = await runCase({
-      before: { ...bigCallers, 'p/e_huge.go': big('package p\n\nfunc (Big) Run() {}') },
-      change: { 'p/e_huge.go': big('package p\n\nfunc (Big) Rux() {}') },
-    });
-    expect(run.target.edges, 'the unread bytes reach a fresh graph').not.toEqual(run.parent.edges);
-    const evidence = JSON.stringify({ error: run.error, routes: run.routes });
-    expect(run.error, `the sync threw ${evidence}`).toBeNull();
-    expect(run.routes.length, `the change reaches a replay ${evidence}`).toBeGreaterThan(0);
-  }, 300_000);
+  for (const [name, spec] of goChanges) {
+    test(`oversize: ${name}`, async () => {
+      const run = await runCase(spec);
+      expect(run.target.edges, 'the unread bytes reach a fresh graph').not.toEqual(run.parent.edges);
+      expectParity(run);
+    }, 300_000);
+  }
 
   // A full index keeps only an oversized file's size: two files of one size
   // and different bytes store the same row, the row every drift check hashes.
