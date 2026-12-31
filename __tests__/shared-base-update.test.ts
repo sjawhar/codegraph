@@ -149,6 +149,14 @@ function shallowClone(f: Fixture, name: string, target: string, missingParent: s
   return checkout;
 }
 
+// A `.ts` file that is an MPEG transport stream: 188-byte packets that each open with the
+// sync byte 0x47, then binary payload. The scope scan lists it; the parser skips it.
+function transportStream(): Buffer {
+  const packets = Buffer.alloc(188 * 20);
+  for (let offset = 0; offset < packets.length; offset += 188) packets[offset] = 0x47;
+  return packets;
+}
+
 function readValue<T>(database: string, read: (db: DatabaseSync) => T): T {
   const db = new DatabaseSync(database, { readOnly: true });
   try { return read(db); } finally { db.close(); }
@@ -570,6 +578,31 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
     expect(next).toMatchObject({ parent: updated.generation, commit: restored });
     expect(next.files.map(file => file.path)).toEqual(['first.ts']);
     expect(fs.readFileSync(trace, 'utf8').trim().split('\n')).toEqual(['first.ts']);
+  });
+
+  test('publishes an empty base when the scope keeps only a .ts transport stream the parser skips', () => {
+    const f = fixture();
+    git(f.source, 'rm', '-q', '--', 'barrel.ts', 'caller.ts', 'obsolete.ts', 'second.ts');
+    fs.writeFileSync(path.join(f.source, 'clip.ts'), transportStream());
+    commit(f.source, 'Keep one source file beside a video clip');
+    const parent = legacyBuild(f);
+    expect(parent.files.map(file => file.path)).toEqual(['first.ts']);
+
+    fs.writeFileSync(path.join(f.source, '.gitignore'), '/first.ts\n');
+    const target = commit(f.source, 'Exclude the last source file');
+    expect(git(f.source, 'diff', '--name-only', parent.commit, target)).toBe('.gitignore');
+    expect(git(f.source, 'ls-files')).toBe('.gitignore\nclip.ts\nfirst.ts');
+    const updated = manifestLine(f.run(['base', 'update', '--repo', repo, '--parent', parent.generation]));
+    const oracle = freshTarget(f, target);
+    expect(updated).toMatchObject({ parent: parent.generation, commit: target, files: [], emptyScope: true });
+    expect(oracle.manifest).toMatchObject({ commit: target, files: [], emptyScope: true });
+    expect(fs.readFileSync(f.newest, 'utf8').trim()).toBe(updated.generation);
+    expect(fs.statSync(f.database(updated.generation)).mode & 0o777).toBe(0o400);
+    readValue(f.database(updated.generation), db => {
+      expect(db.prepare('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' });
+      expect(graphRows(db)).toEqual({ files: [], nodes: [], edges: [], unresolved_refs: [] });
+      expect(graphRows(db)).toEqual(readValue(oracle.database, graphRows));
+    });
   });
 
   test.each(['missing', 'truncated', 'empty'])('refuses a %s manifest without verified scope', kind => {

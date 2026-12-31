@@ -270,6 +270,7 @@ async function indexGeneration(
     const supervision = installCommandSupervision('init', { progressPaths: [workingDb, `${workingDb}-wal`] });
     let context: string | undefined;
     let reuse: BaseExtractionReuse | undefined;
+    let indexedFiles = 0;
     try {
       const graph = await CodeGraph.init(source);
       try {
@@ -297,9 +298,13 @@ async function indexGeneration(
             };
           },
         });
-        const indexedScope = emptyScope
-          ? result.filesDiscovered === 0 && result.filesIndexed === 0
-          : result.filesIndexed > 0;
+        // The scope scan lists paths by extension, so it can list one that the parser skips as
+        // not source and stores no row for, such as an MPEG transport stream named `.ts`. A run
+        // that took every scanned path and skipped each one built that scope's fresh graph: empty.
+        const indexedScope = result.filesIndexed > 0
+          ? !emptyScope
+          : result.filesDiscovered === before.sourcePaths.length && result.filesSkipped === result.filesDiscovered;
+        indexedFiles = result.filesIndexed;
         if (!result.success || result.filesErrored || graph.getIndexState() !== 'complete' || !indexedScope || !context) {
           throw new Error(`Base build is incomplete: indexed ${result.filesIndexed}, errors ${result.filesErrored}, state ${graph.getIndexState()}`);
         }
@@ -344,7 +349,7 @@ async function indexGeneration(
         finishReadStatistics({ databasePageBytesAdded: (pagesAfter - pagesBefore) * pageSize });
       }
       files = db.prepare(BASE_FILE_ROWS).all().map(file => ({ ...file, blob: after.blobs.get(file.path) ?? null }));
-      if ((files.length === 0) !== emptyScope) {
+      if (emptyScope ? files.length > 0 : files.length === 0 && indexedFiles > 0) {
         throw new BaseInvariantError('manifest_files', 'Base file rows disagree with the scanned scope');
       }
     } finally { db.close(); }
@@ -360,7 +365,7 @@ async function indexGeneration(
       repo, generation, parent: parent?.manifest.generation ?? null, commit, tree, engine,
       ...(repositoryId === undefined ? {} : { repositoryId }),
       extractionInputs: after.inputs, extractionContextDigest: context, resolutionInputs, files,
-      ...(emptyScope ? { emptyScope: true } : {}),
+      ...(files.length === 0 ? { emptyScope: true } : {}),
       ...(reuse ? { reparsedRetainedFiles: reuse.reparsedRetainedFiles } : {}),
     };
   } finally {

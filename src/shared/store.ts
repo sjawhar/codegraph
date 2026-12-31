@@ -44,7 +44,7 @@ export interface BaseManifest {
   extractionContextDigest?: string;
   resolutionInputs: InputWitness[];
   files: Array<{ path: string; size: number; contentHash: string; blob: string | null; language: string }>;
-  /** The full scope scan found no indexable paths. Older manifests have no marker. */
+  /** The base holds no file: the scope scan found no path, or the parser skipped each one. Older manifests have no marker. */
   emptyScope?: true;
   /** Retained files reparsed after a change to their effective extraction. */
   reparsedRetainedFiles?: number;
