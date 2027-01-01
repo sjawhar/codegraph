@@ -4,7 +4,6 @@ import CodeGraph from '../index';
 import { DatabaseConnection } from '../db';
 import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
-import { detectLanguage } from '../extraction/grammars';
 import { ExtractionOrchestrator } from '../extraction';
 import { kernelRoutes } from '../extraction/kernel';
 import { isStoredOverSourceLimit } from '../file-limits';
@@ -21,7 +20,7 @@ import { attachImmutableBase, initializeMasks } from './attachment';
 import { observeSharedPhases, startSharedPhase } from './phases';
 import { BUNDLE_REFERENCE_ORDER_TABLES, bundleCoordinates, openBundleReferenceOrder,
   type BundleReferenceOrderPlan } from './replay-bundle-coordinates';
-import { settleReplayParameterFlow } from './replay-bundle-parameter-flow';
+import { rubyFlowFiles, settleReplayParameterFlow } from './replay-bundle-parameter-flow';
 import { prepareBundleSettlement, type BundleSettlement } from './replay-bundle-settlement';
 import { settleBundleSynthesis, type BundleSynthesisResult } from './replay-bundle-synthesis';
 import { ReplayDependencyOutcomes } from './replay-dependency-outcomes';
@@ -495,7 +494,7 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
         },
         async settleParameterFlow(context) {
           stage.showParameterFlowOutputs();
-          if (!queries.hasFilesOfLanguage('ruby') && !changed.some(file => detectLanguage(file) === 'ruby')) return;
+          if (!queries.hasFilesOfLanguage('ruby') && !rubyFlowFiles(db, changed).length) return;
           const output = openReplayFlowWrites(db, stage);
           await settleReplayParameterFlow(db, queries, context, {
             selectedIds: bundle.selected, retiredIds: bundle.bundles.withdrawn, replacedFiles: changed,
