@@ -1313,6 +1313,8 @@ describe.runIf(process.platform === 'linux')('hierarchy reads select their reade
   for (const [name, row] of Object.entries(hierarchyThroughRows)) {
     test(`kind ${name} alone, visibility plan withheld`, async () => {
       const run = await runCase(row, { namedThrough: row.kind, withholdVisibilityReaders: true });
+      // A reader that posts no address of the row's kind in P cannot be selected through it alone.
+      expectNamedPostings(run, row.kind);
       expectSameSelection(run);
       expectNamedReaders(run);
       expectSelectedOnlyThrough(run, row.kind);
