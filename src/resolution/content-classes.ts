@@ -234,6 +234,11 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     id: 'lua-files',
     extensions: ['.lua', '.luau'],
   },
+  {
+    // vue resolveComponent: every `.vue` file, by its path alone.
+    id: 'vue-files',
+    extensions: ['.vue'],
+  },
 ];
 
 export const CONTENT_FAMILIES: readonly ContentFamily[] = [

@@ -12,6 +12,7 @@ import { dependsOn } from './package-deps';
 import { pageComponentRef, resolvePageComponent } from './page-component';
 import { inReferencingFolder } from './component-folder';
 import { nodesNamed } from '../nodes-around';
+import { contentClassMembers } from '../content-classes';
 
 /** The languages a Vue app's scripts are written in. */
 const VUE_SCRIPT_LANGUAGES: ReadonlySet<string> = new Set(['vue', 'javascript', 'typescript', 'tsx', 'jsx']);
@@ -348,10 +349,11 @@ function resolveComponent(
   // Collect ALL basename matches first. The previous version returned the
   // FIRST `Button.vue` found anywhere in the tree (its same-directory pass
   // below was unreachable), so a multi-app monorepo with one `Button.vue`
-  // per app resolved to an arbitrary one (#764).
+  // per app resolved to an arbitrary one (#764). The `.vue` files are the
+  // vue-files class, whose paths alone decide it: a file of another
+  // language added or deleted selects no component reference.
   const matches: string[] = [];
-  for (const file of context.getAllFiles()) {
-    if (!file.endsWith('.vue')) continue;
+  for (const file of contentClassMembers(context, 'vue-files')) {
     const fileName = file.split(/[/\\]/).pop() || '';
     if (fileName.replace(/\.vue$/, '') === name) matches.push(file);
   }
