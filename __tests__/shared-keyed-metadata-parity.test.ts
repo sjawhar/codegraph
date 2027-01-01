@@ -1,0 +1,148 @@
+/**
+ * A keyed sync publishes every project_metadata key a fresh index writes
+ * (INFRA-6812 t2b, c-r2 parity; L9Meta).
+ *
+ * The rows check (`scripts/shared-graph/rows.mjs`, compareReaderAnswers)
+ * requires every key a fresh index writes to read the same through the
+ * published reader. A keyed overlay keeps its predecessor's metadata and
+ * replaces what its own replay stamps (replay-dependency-publication.ts).
+ * The codegraph-tree tester at P1 19062e62 (Job UID 4a3e411a) and at c34
+ * a7e4bea1 (UID bca84186) read `js_workspace_manifests` as "" at both keyed
+ * steps (delete-staged, edit-md), where a fresh index reads the manifest
+ * stamp: the keyed route stamps the key with the git evidence of an
+ * extraction, and an edit that extracts no file had none.
+ *
+ * The fixture holds more folders than the manifest walk needs before it
+ * stamps anything (MANIFEST_STAMP_MIN_FOLDERS, workspace-packages.ts), so a
+ * fresh index writes a stamp, not "". Each cell is one or two syncs; the
+ * last is the keyed route the sync chooses, asserted keyed.
+ */
+import * as fs from 'node:fs';
+import { afterAll, beforeEach, afterEach, describe, expect, test, vi } from 'vitest';
+import * as ftsScorer from '../src/db/fts-scorer';
+import { QueryBuilder } from '../src/db/queries';
+import { git } from '../src/shared/config';
+import { sameTreeMetadata } from '../scripts/shared-graph/rows.mjs';
+import {
+  GO_MODULE, goMod, openPublished, openReadOnly, type Route, scratch, sharedFixture, stockIndex, syncOnce, writeFiles,
+} from './shared-metadata-fixture';
+
+const log = (step: string, data: Record<string, unknown>) => console.log(`R9_KEYED_METADATA ${JSON.stringify({ step, ...data })}`);
+
+const MANIFESTS = 'js_workspace_manifests';
+/** Folders under tree/, each with one TypeScript file: with the rest of the tree, more than the walk's minimum of 64. */
+const FOLDERS = 70;
+const FILES: Record<string, string> = {
+  '.gitignore': '.codegraph*/\n',
+  'README.md': '# Fixture\n\nA public synthetic tree.\n',
+  'package.json': `${JSON.stringify({ name: 'fx-root', private: true, workspaces: ['packages/*'] }, null, 2)}\n`,
+  'tsconfig.json': `${JSON.stringify({ compilerOptions: { target: 'es2020', module: 'commonjs', strict: true } }, null, 2)}\n`,
+  'packages/alpha/package.json': `${JSON.stringify({ name: '@fx/alpha', version: '1.0.0', main: 'index.ts' }, null, 2)}\n`,
+  'packages/alpha/index.ts': 'export function alpha(): number {\n  return 1;\n}\n',
+  'packages/beta/package.json': `${JSON.stringify({ name: '@fx/beta', version: '1.0.0', main: 'index.ts' }, null, 2)}\n`,
+  'packages/beta/index.ts': "import { alpha } from '@fx/alpha';\n\nexport function beta(): number {\n  return alpha() + 1;\n}\n",
+  'tools/helper.py': 'def helper():\n    return 1\n',
+  'lib/reference.rb': 'class Reference\n  def add_to(table)\n    table.column(:a)\n  end\nend\n',
+  'lib/tables.rb': 'class TableDefinition\n  def references(name)\n    Reference.new.add_to(self)\n  end\n\n  def column(name)\n    name\n  end\nend\n',
+  'go.mod': goMod(),
+  'main.go': `package main\n\nimport "${GO_MODULE}/pkg/util"\n\nfunc main() {\n\tutil.Helper()\n}\n`,
+  'pkg/util/util.go': 'package util\n\n// Helper answers one.\nfunc Helper() int {\n\treturn 1\n}\n',
+};
+for (let i = 0; i < FOLDERS; i++) {
+  const n = String(i).padStart(2, '0');
+  FILES[`tree/d${n}/mod.ts`] = `export function fn${n}(): number {\n  return ${i};\n}\n`;
+}
+
+/**
+ * The tester's keyed edit shapes: a Markdown edit and a staged deletion, neither
+ * of which extracts a file. The deletion empties its folder, so the walk reads
+ * one folder fewer and git lists one fewer: a stamp carried from the
+ * predecessor would be stale. A TypeScript edit extracts a file (a control
+ * that the keyed route already stamps the key then).
+ */
+const EDITS: Record<string, (root: string) => void> = {
+  'edit-md': root => writeFiles(root, { 'README.md': '# Fixture\n\nA public synthetic tree, edited.\n' }),
+  'delete-staged': root => { git(root, ['rm', '-q', 'tree/d05/mod.ts']); },
+  'edit-ts': root => writeFiles(root, { 'tree/d06/mod.ts': 'export function fn06(): number {\n  return 606;\n}\n' }),
+};
+
+/** Each cell's syncs, in order; the last is keyed. An exact first sync leaves the predecessor the tester's fallback steps leave. */
+const CELLS: Record<string, Array<[keyof typeof EDITS, Route]>> = {
+  'keyed edit-md': [['edit-md', 'keyed']],
+  'keyed delete-staged': [['delete-staged', 'keyed']],
+  'keyed edit-ts': [['edit-ts', 'keyed']],
+  'exact edit-ts, keyed edit-md': [['edit-ts', 'exact'], ['edit-md', 'keyed']],
+  'exact edit-ts, keyed delete-staged': [['edit-ts', 'exact'], ['delete-staged', 'keyed']],
+};
+
+interface Published { routes: Array<string | null>; want: Record<string, string>; got: Record<string, string>; base: Record<string, string> }
+
+const directories: string[] = [];
+const results = new Map<string, Promise<Published>>();
+beforeEach(() => {
+  // The native scorer is built by the bundle tests; these readers need no FTS ranking.
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+});
+afterEach(() => { vi.restoreAllMocks(); });
+afterAll(() => {
+  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+/** The published metadata, a fresh index's and the clean overlay's, after the cell's syncs; built once per cell. */
+function published(cell: string): Promise<Published> {
+  let result = results.get(cell);
+  if (!result) {
+    result = (async () => {
+      const id = cell.replace(/[^a-z-]+/g, '-');
+      const directory = scratch(`codegraph-keyed-metadata-${id}-`);
+      directories.push(directory);
+      const fixture = await sharedFixture(directory, id, FILES);
+      const clean = await openPublished(fixture);
+      const base = (() => { try { return new QueryBuilder(clean.getDb(), true).getAllMetadata(); } finally { clean.close(); } })();
+      const routes: Array<string | null> = [];
+      for (const [edit, route] of CELLS[cell]) {
+        EDITS[edit](fixture.root);
+        const run = await syncOnce(fixture, route);
+        log('sync', { cell, edit, route, run: { ...run, parsed: run.parsed.length } });
+        routes.push(run.route);
+      }
+      const freshDb = openReadOnly(await stockIndex(fixture.root, fixture.stock('.codegraph-fresh')));
+      const connection = await openPublished(fixture);
+      try {
+        return { routes, base, want: new QueryBuilder(freshDb, false).getAllMetadata(), got: new QueryBuilder(connection.getDb(), true).getAllMetadata() };
+      } finally {
+        connection.close();
+        freshDb.close();
+      }
+    })();
+    results.set(cell, result);
+  }
+  return result;
+}
+
+describe.runIf(process.platform === 'linux')('a keyed sync publishes the project_metadata a fresh index writes', () => {
+  for (const cell of Object.keys(CELLS)) {
+    test(`${cell}: ${MANIFESTS} reads what a fresh index writes`, async () => {
+      const { routes, want, got, base } = await published(cell);
+      log('manifests', { cell, routes, published: got[MANIFESTS] ?? null, fresh: want[MANIFESTS] ?? null, clean: base[MANIFESTS] ?? null });
+      expect(routes.at(-1), `UNKNOWN: ${cell} did not take the keyed route`).toBe('keyed');
+      // Control: a fresh index of this tree stamps the walk, so "" cannot match it.
+      expect(want[MANIFESTS], `UNKNOWN: the fresh index wrote no ${MANIFESTS} stamp`).toMatch(/^\{"v":1,/);
+      if (cell.includes('delete-staged')) {
+        // Control: the deletion moved the stamp, so the predecessor's cannot match it.
+        expect(want[MANIFESTS], 'UNKNOWN: the deletion left the stamp as the base had it').not.toBe(base[MANIFESTS]);
+      }
+      expect(got[MANIFESTS], `${cell}: published ${MANIFESTS}`).toBe(want[MANIFESTS]);
+    }, 600_000);
+
+    test(`${cell}: every project_metadata key reads as the rows check compares it with a fresh index`, async () => {
+      const { routes, want, got } = await published(cell);
+      expect(routes.at(-1), `UNKNOWN: ${cell} did not take the keyed route`).toBe('keyed');
+      const keys = Object.keys(want).sort();
+      expect(keys.length, 'UNKNOWN: the fresh index wrote no project_metadata').toBeGreaterThan(0);
+      const differing = keys.filter(key => !(Object.hasOwn(got, key) && sameTreeMetadata(got[key], want[key])));
+      log('keys', { cell, keys, differing: Object.fromEntries(differing.map(key => [key, { published: got[key] ?? null, fresh: want[key] }])) });
+      expect(differing, `${cell}: keys that read otherwise than a fresh index`).toEqual([]);
+    }, 600_000);
+  }
+});
