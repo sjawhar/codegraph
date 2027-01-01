@@ -18,6 +18,7 @@ import type { DerivedPartitionUpdate } from '../shared/replay-derived-dependenci
 import type { DerivedRead } from '../shared/resolution-dependencies';
 import { captureCFnPtrSynthesis } from '../shared/scoped-c-fnptr-synthesis';
 import { fieldChannelSynthPassEvaluator } from '../shared/scoped-field-channel-synthesis';
+import { reactRenderSettler } from '../shared/scoped-react-render-synthesis';
 import { sealGoFuncFieldSynthesis } from '../shared/scoped-go-func-field-synthesis';
 import { createInterfaceOverrideCapture } from '../shared/scoped-interface-override';
 import { JSX_SYNTHESIS_PASS } from '../shared/scoped-jsx-synthesis';
@@ -440,6 +441,20 @@ export function ownSynthPassCaptures(): Readonly<Record<string, OwnCapture>> {
   } satisfies Record<string, OwnCapture>);
 }
 
+let settlerTable: Readonly<Record<string, SynthPassSettler>> | undefined;
+
+/**
+ * The settler adapters of passes that keep their own base capture (an entry of
+ * `ownSynthPassCaptures`), by pass name: C3Lead4's adapter decision for the
+ * settlers that grow their selection or evaluate from other partitions' stored
+ * facts. Built on first use, as the modules it reads may still be loading.
+ */
+export function ownSynthPassSettlers(): Readonly<Record<string, SynthPassSettler>> {
+  return settlerTable ??= Object.freeze({
+    [REACT_RENDER_PASS]: reactRenderSettler(MAX_CALLBACKS_PER_CHANNEL),
+  });
+}
+
 let partitionedTable: Readonly<Record<string, SynthPassEvaluator>> | undefined;
 
 /**
@@ -478,15 +493,19 @@ export function defaultSynthPassEvaluator(pass: SynthPassDef): SynthPassEvaluato
  * One evaluator per pass, in registry order: the `tail` entry for the pass, else
  * its `partitioned` evaluator, else its `own` capture, else the default evaluator.
  * Throws when a pass is named in two of `tail`, `partitioned` and `own`, when one
- * of them names no registry pass, and when a `tail` or `partitioned` entry's
- * `pass` is not its key.
+ * of them names no registry pass, when a `tail` or `partitioned` entry's `pass`
+ * is not its key, and when `settlers` names a pass with no own capture. An own
+ * capture with an entry in `settlers` carries it as its `settler`.
  */
 export function buildSynthPassEvaluators(
   passes: readonly SynthPassDef[],
   own: Readonly<Record<string, OwnCapture>>,
   tail: Readonly<Record<string, SynthPassEvaluator>>,
   partitioned: Readonly<Record<string, SynthPassEvaluator>> = {},
+  settlers: Readonly<Record<string, SynthPassSettler>> = {},
 ): SynthPassEvaluator[] {
+  const unowned = Object.keys(settlers).filter(name => !Object.hasOwn(own, name) || Object.hasOwn(tail, name));
+  if (unowned.length) throw new Error(`synthesis pass evaluators: settlers for ${unowned.join(', ')}, which have no own capture`);
   const both = Object.keys(tail).filter(name => Object.hasOwn(own, name) || Object.hasOwn(partitioned, name));
   if (both.length) {
     throw new Error(`synthesis pass evaluators: ${both.join(', ')} named both in TAIL_EVALUATORS and in c3's own evaluators`);
@@ -505,8 +524,10 @@ export function buildSynthPassEvaluators(
     if (replacement) return replacement;
     const captureBase = Object.hasOwn(own, pass.name) ? own[pass.name] : undefined;
     if (!captureBase) return defaultSynthPassEvaluator(pass);
+    const settler = Object.hasOwn(settlers, pass.name) ? settlers[pass.name] : undefined;
     const evaluator: OwnCaptureEvaluator = {
       pass: pass.name, boundary: SYNTH_PASS_BOUNDARY, version: OWN_CAPTURE_VERSION, evaluateAll: evaluateWholeRun(pass), captureBase,
+      ...(settler ? { settler } : {}),
     };
     return evaluator;
   });
@@ -523,7 +544,7 @@ let registry: readonly SynthPassEvaluator[] | undefined;
  */
 export function synthPassEvaluators(): readonly SynthPassEvaluator[] {
   return registry ??= Object.freeze(buildSynthPassEvaluators(
-    SYNTH_PASSES, ownSynthPassCaptures(), TAIL_EVALUATORS, partitionedSynthPassEvaluators()));
+    SYNTH_PASSES, ownSynthPassCaptures(), TAIL_EVALUATORS, partitionedSynthPassEvaluators(), ownSynthPassSettlers()));
 }
 
 /**
