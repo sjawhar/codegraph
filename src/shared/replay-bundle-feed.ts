@@ -8,14 +8,17 @@ import {
 } from './replay-references';
 import type { ReferencePhase } from './resolution-producers';
 
+/** A producer's place in the fresh batch order; its row is read when its batch starts. */
 export interface RankedReference {
-  row: RawReference;
+  id: number;
   phase: ReferencePhase;
   batch: number;
   rawOrdinal: number;
 }
 
 export interface BundleFeedHooks {
+  /** The raw reference row of a member producer, read when its batch starts and when its failure is persisted. */
+  load(id: number): RawReference;
   beforeBatch?(phase: ReferencePhase, batch: number): void;
   settle(phase: ReferencePhase, batch: number, edges: readonly Edge[]): void;
   persistDeferred?: ReplayReferenceFeed['persistDeferred'];
@@ -32,19 +35,20 @@ export interface BundleReferenceFeed extends ReplayReferenceFeed {
 
 /** Present the affected inputs in the fresh batch order while retaining their storage keys. */
 export function bundleReferenceFeed(
-  db: SqliteDatabase, ranked: readonly RankedReference[], writes: ReplayReferenceWrites, hooks: BundleFeedHooks,
+  db: SqliteDatabase, ranked: Iterable<RankedReference>, writes: ReplayReferenceWrites, hooks: BundleFeedHooks,
 ): BundleReferenceFeed {
   type Batch = { index: number; rows: RankedReference[] };
   const batches: Record<ReferencePhase, Batch[]> = { prerequisite: [], dependent: [] };
-  const payloads = new Map<number, RawReference>();
+  // Member ids only: a row is read when its batch starts, so the feed holds the rows of one batch.
+  const members = new Set<number>();
   const positions: Record<ReferencePhase, number> = { prerequisite: 0, dependent: 0 };
   const completed: Record<ReferencePhase, number> = { prerequisite: -1, dependent: -1 };
   let startedDependents = false;
   const add = (ref: RankedReference) => {
-    if (payloads.has(ref.row.id)) return;
-    requirePatch(ref.row.id > 0 && ref.batch > completed[ref.phase] && !(startedDependents && ref.phase === 'prerequisite'),
+    if (members.has(ref.id)) return;
+    requirePatch(ref.id > 0 && ref.batch > completed[ref.phase] && !(startedDependents && ref.phase === 'prerequisite'),
       'late-bundle-reference-producer');
-    payloads.set(ref.row.id, ref.row);
+    members.add(ref.id);
     const list = batches[ref.phase];
     let first = positions[ref.phase];
     let last = list.length;
@@ -84,11 +88,11 @@ export function bundleReferenceFeed(
     completed[phase] = batch.index;
     hooks.beforeBatch?.(phase, batch.index);
     batch.rows.sort((a, b) => a.rawOrdinal - b.rawOrdinal);
-    return { rows: batch.rows.map(ref => referenceFromRow(ref.row)), groups: [],
+    return { rows: batch.rows.map(ref => referenceFromRow(hooks.load(ref.id))), groups: [],
       population: batch.rows.length, cursor: position + 1, batch: batch.index };
   };
   return {
-    get total() { return payloads.size; },
+    get total() { return members.size; },
     add,
     writes,
     readWindow,
@@ -144,7 +148,7 @@ export function bundleReferenceFeed(
         let count = 0;
         for (const ref of unresolved) {
           const id = ref.rowId;
-          const row = id === undefined ? undefined : payloads.get(id);
+          const row = id !== undefined && members.has(id) ? hooks.load(id) : undefined;
           requirePatch(row && id !== undefined, 'missing-bundle-reference-payload');
           const tail = ref.nameTail ?? referenceNameTail(ref.referenceName, ref.referenceKind);
           count += insertFailure.run(id, ...fields.map(field => row[field]), deferredIds.has(id) ? 'pending' : 'failed', tail).changes;

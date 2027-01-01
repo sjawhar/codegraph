@@ -58,19 +58,32 @@ export function prepareBundleSettlement(
   const bundles = stage.bundles;
   if (!bundles) throw new Error('Bundle settlement ran without the stage reference bundles');
   const coords = hooks.order ?? bundleCoordinates(db, bundles, sourcePositions, batchSize);
+  // Keep the ids of the reached producers, not their rows: the feed reads a producer's row when
+  // its batch starts. The rows grow with the reach (c-r6 on Legion: 1.4-1.77M producers, about
+  // 1.1-1.4 GiB held until the feed ended). The edit's own rows stay in `bundles.inserted`.
   const getRef = db.prepare(`SELECT id, ${REFERENCE_FIELDS} FROM temp.dependency_raw_refs WHERE id = ?`);
-  const exact = new Map<number, RawReference>(bundles.inserted.map(row => [row.id, row]));
-  for (const id of [...selection.producers, ...(hooks.initialVisibilityReaders ?? [])]) {
-    const row = getRef.get(id) as RawReference | undefined;
-    requirePatch(row, 'missing-live-dependency-producer');
-    exact.set(id, row);
+  const hasRef = db.prepare('SELECT 1 FROM temp.dependency_raw_refs WHERE id = ?');
+  const inserted = new Map<number, RawReference>(bundles.inserted.map(row => [row.id, row]));
+  const exact = new Set<number>(inserted.keys());
+  for (const ids of [selection.producers, hooks.initialVisibilityReaders ?? []]) {
+    for (const id of ids) {
+      requirePatch(hasRef.get(id) !== undefined, 'missing-live-dependency-producer');
+      exact.add(id);
+    }
   }
-  const rank = (row: RawReference): RankedReference => {
-    const { phase, coordinate } = coords.coordinate(row.id);
-    return { row, phase, batch: coordinate.batch, rawOrdinal: coordinate.rawOrdinal };
+  const load = (id: number): RawReference => {
+    const row = inserted.get(id) ?? getRef.get(id) as RawReference | undefined;
+    // A member was admitted with its row present, and the view's inputs do not change during the replay.
+    if (!row) throw new Error(`Bundle settlement lost the raw reference row of admitted producer ${id}`);
+    return row;
   };
-  const ranked = [...exact.values()].map(rank);
-  const superseded = new Set([...bundles.withdrawn, ...exact.keys()]);
+  const rank = (id: number): RankedReference => {
+    const { phase, coordinate } = coords.coordinate(id);
+    return { id, phase, batch: coordinate.batch, rawOrdinal: coordinate.rawOrdinal };
+  };
+  const ranked = Array.from(exact, rank);
+  const superseded = new Set(bundles.withdrawn);
+  for (const id of exact) superseded.add(id);
   stage.withdrawReferences(superseded);
   const arbitration = openReferenceEdgeArbitration(db, superseded, id => coords.coordinate(id).coordinate.rawOrdinal,
     hooks.settleSynthesis !== undefined);
@@ -128,6 +141,7 @@ export function prepareBundleSettlement(
     INDEXED BY resolution_attempts_producer WHERE raw_id = ? AND phase = ? AND batch = ?
       AND kind IN ('extends', 'implements') ORDER BY attempt`);
   const feed = bundleReferenceFeed(db, ranked, writes, {
+    load,
     beforeBatch(_phase, batch) {
       stage.beforeBatch(batch);
     },
@@ -140,15 +154,14 @@ export function prepareBundleSettlement(
     afterBatch(phase, batch, rows) {
       stage.afterBatch(batch);
       if (!hooks.afterBatch || !hierarchyAttempts) return;
-      const changes = rows.map(({ row }) => ({
-        producer: row.id, edges: (hierarchyAttempts.all(row.id, phase, batch) as AttemptRow[]).map(toEdge),
+      const changes = rows.map(({ id }) => ({
+        producer: id, edges: (hierarchyAttempts.all(id, phase, batch) as AttemptRow[]).map(toEdge),
       }));
       for (const id of hooks.afterBatch(phase, batch, changes)) {
         if (exact.has(id) || superseded.has(id)) continue;
-        const row = getRef.get(id) as RawReference | undefined;
-        requirePatch(row, 'missing-live-visibility-reader');
-        feed.add(rank(row));
-        exact.set(id, row);
+        requirePatch(hasRef.get(id) !== undefined, 'missing-live-visibility-reader');
+        feed.add(rank(id));
+        exact.add(id);
         superseded.add(id);
         stage.withdrawReferences([id]);
         affectPrevious(id);
@@ -197,5 +210,5 @@ export function prepareBundleSettlement(
       stage.afterSynthesis(phase);
       return result;
     },
-    get selected() { return new Set(exact.keys()); } };
+    get selected() { return new Set(exact); } };
 }
