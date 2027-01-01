@@ -7,8 +7,10 @@
 import type { SynthPassEvaluator } from '../synthesis-pass-evaluators';
 import { FILE_EVALUATORS } from './file';
 import { OWNER_EVALUATORS } from './owner';
+import { SVELTEKIT_EVALUATORS } from './sveltekit';
 
 export const TAIL_EVALUATORS: Record<string, SynthPassEvaluator> = {
   ...OWNER_EVALUATORS,
   ...FILE_EVALUATORS,
+  ...SVELTEKIT_EVALUATORS,
 };
