@@ -10,7 +10,6 @@ import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
-import { IncompatibleOrDamaged } from '../src/shared/replay-refusals';
 import { snapshot } from '../src/shared/snapshot';
 import { openSharedIndex, overlayPath } from '../src/shared/store';
 
@@ -372,10 +371,8 @@ test.runIf(process.platform === 'linux')('shared discovery sees a hidden edit an
 
     write(checkout.root, 'second.ts', 'export function run() { return 3; }\n');
     expect(await syncShared(checkout)).toBe(generation);
-    // A receipt with no root row is the damage b1's reason table names `damaged-overlay-input-receipt`
-    // ("the prior overlay's input receipt has no root", verified corruption, src/shared/replay-refusals.ts).
+    // A receipt with no root row is the damage the sync reports as `damaged-overlay-input-receipt`.
     const reason = 'damaged-overlay-input-receipt';
-    expect(new IncompatibleOrDamaged(reason).condition).toBe('verified-corruption');
     // The damaged receipt proves no discovery against the prior overlay, so the sync drops the prior
     // overlay and rebuilds from the base on the keyed route (repair plan D2, ruling 136 section 5): one
     // replay from the base, which reports the fallback with the refusal that caused it and reads only

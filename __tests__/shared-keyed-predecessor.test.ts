@@ -26,7 +26,7 @@ import * as dependencySelection from '../src/shared/replay-dependency-selection'
 import * as predecessorProof from '../src/shared/replay-predecessor-proof';
 import { EXTRACTION_RECEIPT } from '../src/shared/replay-extraction';
 import { BUNDLE_REFERENCE_ORDER_TABLES } from '../src/shared/replay-bundle-coordinates';
-import { IncompatibleOrDamaged, type IntactCondition, type IntactReason } from '../src/shared/replay-refusals';
+import { IncompatibleOrDamaged, type IntactReason } from '../src/shared/replay-refusals';
 import { generationDirectory, openSharedIndex, overlayPath } from '../src/shared/store';
 
 const repo = 'github.com/example/dependency-execution';
@@ -417,8 +417,10 @@ async function censusSync(checkout: SharedCheckout, directory: string) {
   }
   const lines = fs.readdirSync(census).filter(name => name.startsWith('exits-')).flatMap(name =>
     fs.readFileSync(path.join(census, name), 'utf8').split('\n').filter(Boolean)
-      .map(line => JSON.parse(line) as { class: string; reason: string; condition: string | null }));
-  return { step, lines: lines.map(line => ({ class: line.class, reason: line.reason, condition: line.condition })),
+      .map(line => JSON.parse(line) as { class: string; reason: string }));
+  // Class and reason only: the census condition is computed from b1's reason table, so asserting it
+  // would copy that table (review finding 2).
+  return { step, lines: lines.map(line => ({ class: line.class, reason: line.reason })),
     record: JSON.parse(fs.readFileSync(record, 'utf8')) as { route: string; reason: string | null; counters: Record<string, unknown> } };
 }
 
@@ -431,7 +433,6 @@ interface ReceiptRebuild {
   /** A refusal no real check raises at its step: installed before the rebuild's sync; returns how often it fired. */
   inject?: () => () => number;
   reason: IntactReason;
-  condition: IntactCondition;
   /**
    * A replay from the prior overlay runs first and the refusal follows (the keyed route or its publication refuses the
    * prior overlay); otherwise the sync refuses it before any replay.
@@ -446,33 +447,33 @@ interface ReceiptRebuild {
 // witnesses (keyedReplayFallback, before any replay), the bundle order receipt (on the open, B1Lead decision D-b),
 // or the predecessor proof (the keyed route from the prior overlay). The rebuild is one keyed replay from the base,
 // with no exact replay, and it reports the refusal; the census and the sync record hold that one exit as
-// IncompatibleOrDamaged with its §5 condition. Then the next edit is keyed and an unchanged sync keeps the overlay.
+// IncompatibleOrDamaged with that reason. Then the next edit is keyed and an unchanged sync keeps the overlay.
 const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
   'input receipt without its root': {
     damage: db => expect(db.prepare(`DELETE FROM overlay_input_receipt WHERE digest = (
       SELECT json_extract(value, '$[1]') FROM project_metadata WHERE key = 'shared_overlay_input_root_v1')`).run().changes).toBe(1),
-    reason: 'damaged-overlay-input-receipt', condition: 'verified-corruption', refusedByKeyedReplay: false,
+    reason: 'damaged-overlay-input-receipt', refusedByKeyedReplay: false,
   },
   'resolver input witnesses missing': {
     damage: db => expect(db.prepare("DELETE FROM project_metadata WHERE key = 'shared_replay_input_witnesses'").run().changes).toBe(1),
-    reason: 'missing-replay-input-witnesses', condition: 'receipt-format', refusedByKeyedReplay: false,
+    reason: 'missing-replay-input-witnesses', refusedByKeyedReplay: false,
   },
   'bundle order table missing': {
     damage: db => db.exec(`DROP TABLE ${ORDER_FILES}`),
-    reason: 'incomplete-bundle-reference-order', condition: 'verified-corruption', refusedByKeyedReplay: false,
+    reason: 'incomplete-bundle-reference-order', refusedByKeyedReplay: false,
   },
   // The predecessor proof's coverage row (readProvenPriorCoverage). Every coverage writer of this engine creates the
   // edge_closure column (sealInitialOverlayDependencySchedule), so a table without it has an older receipt format.
   'coverage without edge_closure': {
     damage: db => db.exec(`ALTER TABLE ${COVERAGE} DROP COLUMN edge_closure`),
-    reason: 'unrecorded-predecessor-derived-output', condition: 'receipt-format', refusedByKeyedReplay: true,
+    reason: 'unrecorded-predecessor-derived-output', refusedByKeyedReplay: true,
   },
   // The row's edge order version is written from the overlay's own base edge order table at the seal, and no later
   // publication changes either; the seal row stays, so only the proof's comparison sees the other version.
   'coverage edge order version': {
     damage: db => withoutGuards(db, COVERAGE, () => expect(db.prepare(`UPDATE ${COVERAGE}
       SET edge_order = edge_order + 1 WHERE version = 1`).run().changes).toBe(1)),
-    reason: 'damaged-predecessor-edge-order', condition: 'verified-corruption', refusedByKeyedReplay: true,
+    reason: 'damaged-predecessor-edge-order', refusedByKeyedReplay: true,
   },
   // Review MEDIUM-5: the keyed selection reads a changed file's bundle in the prior overlay through its raw extraction
   // receipt. Every publication of this engine writes one for each file it stores, so a stored file without it has an
@@ -481,14 +482,14 @@ const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
     damage: db => withoutGuards(db, EXTRACTION_RECEIPT, () => expect(db.prepare(
       `DELETE FROM ${EXTRACTION_RECEIPT} WHERE path = 'established0.go'`).run().changes).toBe(1)),
     edit: ['established0.go', 'package background\nfunc unrelatedTarget0() {}\nfunc addedTarget0() {}\n'],
-    reason: 'missing-prior-extraction-receipt', condition: 'receipt-format', refusedByKeyedReplay: true,
+    reason: 'missing-prior-extraction-receipt', refusedByKeyedReplay: true,
   },
   // The keyed route patches a prior overlay in place, which only its WAL mode allows (b1 F10). A runtime without SQLite
   // backup publishes in rollback-journal mode, so its overlay is refused as `prior-overlay-not-wal` (engine-format): how
   // the predecessor was published, not the edit. This runtime can back up, so the rebuild publishes in WAL mode.
   'prior overlay without WAL': {
     damage: db => expect(db.prepare('PRAGMA journal_mode = DELETE').get()).toMatchObject({ journal_mode: 'delete' }),
-    reason: 'prior-overlay-not-wal', condition: 'engine-format', refusedByKeyedReplay: true,
+    reason: 'prior-overlay-not-wal', refusedByKeyedReplay: true,
   },
   // HIGH-2 of the b2 review, the publication half (publishOverlay's catch): damage that refuses the keyed patch's
   // publication over the prior overlay. No real check at the publication's validate raises a typed refusal (the
@@ -512,12 +513,12 @@ const RECEIPT_REBUILDS: Record<string, ReceiptRebuild> = {
       });
       return () => fired;
     },
-    reason: 'damaged-dependency-receipt', condition: 'verified-corruption', refusedByKeyedReplay: true,
+    reason: 'damaged-dependency-receipt', refusedByKeyedReplay: true,
   },
 };
 
 test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.3 receipt rebuild: %s', async arm => {
-  const { damage, inject, reason, condition, refusedByKeyedReplay, edit = [providerPath, addAction(2)] } = RECEIPT_REBUILDS[arm]!;
+  const { damage, inject, reason, refusedByKeyedReplay, edit = [providerPath, addAction(2)] } = RECEIPT_REBUILDS[arm]!;
   const { checkout, generation, directory } = await fixture(4, listener);
   if (damage) changeOverlay(checkout, damage);
   const fired = inject?.();
@@ -535,7 +536,7 @@ test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.
     route: stepRecord(checkout, generation, rebuilt.step).route }, next: { ...nextStep, lines: next.lines },
   unchanged: { runs: unchanged.runs.length, attempts: unchanged.attempts.length } });
   console.log(`R9_B2_RECEIPT_REBUILD ${evidence}`);
-  expect(rebuilt.lines, `${arm}: the rebuild's census: ${evidence}`).toEqual([{ class: 'IncompatibleOrDamaged', reason, condition }]);
+  expect(rebuilt.lines, `${arm}: the rebuild's census: ${evidence}`).toEqual([{ class: 'IncompatibleOrDamaged', reason }]);
   expect(rebuilt.record, `${arm}: the rebuild's record: ${evidence}`).toMatchObject({ route: `rebuild:${reason}`, reason });
   expect(rebuilt.record.counters.exactReplays, `${arm}: the rebuild ran exact replay: ${evidence}`).toBe(0);
   expect(rebuilt.step.calls, `${arm}: the rebuild's replays: ${evidence}`).toEqual([
@@ -547,8 +548,6 @@ test.runIf(process.platform === 'linux').each(Object.keys(RECEIPT_REBUILDS))('4.
   expect(next.lines, `${arm}: the next edit left the keyed route: ${evidence}`).toEqual([]);
   expect({ runs: unchanged.runs.length, attempts: unchanged.attempts.length },
     `${arm}: the unchanged sync after the rebuild replayed: ${evidence}`).toEqual({ runs: 0, attempts: 0 });
-  // The reason is a typed §5 reason of that condition in b1's reason table.
-  expect(new IncompatibleOrDamaged(reason).condition).toBe(condition);
 }, 300_000);
 
 // Repair plan D2 and review MEDIUM-2 (ruling 136 §5): an edit-shape exit that the edit causes, after the predecessor
@@ -581,7 +580,7 @@ test.runIf(process.platform === 'linux')('D2: an edit-shape exit takes exact rep
     record: exit.record, route: stepRecord(checkout, generation, exit.step).route }, next: { ...nextStep, lines: next.lines },
   unchanged: { runs: unchanged.runs.length, attempts: unchanged.attempts.length } });
   console.log(`R9_B2_EDIT_SHAPE_ONCE ${evidence}`);
-  expect(exit.lines, `the exit is recorded more than once: ${evidence}`).toEqual([{ class: 'edit-shape', reason, condition: null }]);
+  expect(exit.lines, `the exit is recorded more than once: ${evidence}`).toEqual([{ class: 'edit-shape', reason }]);
   expect(exit.step.calls, `the sync retried the edit from the base: ${evidence}`).toEqual([
     { from: 'prior', forced: false, rebuildReason: undefined },
   ]);
@@ -626,7 +625,7 @@ test.runIf(process.platform === 'linux')('D2: a recorded unsealed cause rebuilds
     { from: 'base', forced: false, rebuildReason: cause },
   ]);
   expect(rebuilt.record.counters.exactReplays, `the rebuild ran exact replay: ${evidence}`).toBe(0);
-  expect(rebuilt.lines, `the rebuild's census: ${evidence}`).toEqual([{ class: 'edit-shape', reason: cause, condition: null }]);
+  expect(rebuilt.lines, `the rebuild's census: ${evidence}`).toEqual([{ class: 'edit-shape', reason: cause }]);
   expect(rebuiltStep.route, evidence).toMatchObject({ route: 'fallback', reason: cause });
   expect(nextStep.route, `the next edit after the rebuild is not keyed: ${evidence}`).toMatchObject({ route: 'keyed' });
   expect(next.lines, `the next edit left the keyed route: ${evidence}`).toEqual([]);
@@ -674,7 +673,7 @@ test.runIf(process.platform === 'linux')('D2: an exact replay whose seed cannot 
   expect(injected.calls, `the keyed selection the injection replaces never ran: ${evidence}`).toBeGreaterThan(0);
   expect(outcome, `the exact replay refused a healthy base: ${evidence}`).toEqual({ ready: generation });
   expect(exit.lines, `the sync's census: ${evidence}`).toEqual([
-    { class: 'edit-shape', reason: 'missing-touched-dependency-reads', condition: null },
+    { class: 'edit-shape', reason: 'missing-touched-dependency-reads' },
   ]);
   expect(exit.record.counters.exactReplays, `exact replays: ${evidence}`).toBe(1);
   expect(synthesized(), 'the edit removed the synthesized edge').toBe(0);
