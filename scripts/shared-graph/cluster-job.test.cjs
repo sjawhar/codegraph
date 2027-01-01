@@ -44,6 +44,14 @@ const rehearsalInput = 'gs://theorem-build-io/in/infra/rehearsal-1/';
 const rehearsalOutput = 'gs://theorem-build-io/out/infra/rehearsal-1/';
 const rehearsal = ['--rehearsal', '--input', rehearsalInput, '--output', rehearsalOutput,
   '--collector-cert', collectorCert, '--rehearsal-from', rehearsalFrom];
+// Lead decision D8 (2027-01-01): the rehearsal passes its canary commit through the same private pins path as
+// agent-infra, in a pins file keyed by its repository with "from" = "to" = --rehearsal-from, and the only origin it
+// admits is https://github.com/sjawhar/codegraph.git.
+const rehearsalRepository = 'github.com/sjawhar/codegraph';
+const rehearsalOrigin = 'https://github.com/sjawhar/codegraph.git';
+// Near misses the harness would normalize to the same repository key, which D8 does not admit.
+const nearMissOrigins = { 'no-dot-git': 'https://github.com/sjawhar/codegraph', ssh: 'git@github.com:sjawhar/codegraph.git' };
+const rehearsalPinsJson = `${JSON.stringify({ [rehearsalRepository]: { from: rehearsalFrom, to: rehearsalFrom } }, null, 2)}\n`;
 // id-smime-ct-authEnvelopedData, as the contract gives its DER bytes.
 const authEnvelopedOid = Buffer.from('060b2a864886f70d0109100117', 'hex');
 
@@ -445,7 +453,15 @@ test('codegraph rehearsal emits a seal Job on the template account with the enve
   assert.doesNotMatch(script, /\btee\b/);
   const commands = joinedHarnessCommands(script);
   assert.equal(commands.length, 1);
-  assert.match(commands[0], new RegExp(`--repo 'codegraph\\.git' --from '${rehearsalFrom}' --part seal`));
+  // D8: the seal takes its commit from the decrypted pins file, as the agent-infra Jobs do.
+  assert.match(commands[0], /--repo 'codegraph\.git' --from "\$route_from" --part seal/);
+  const exported = [...script.matchAll(/^ *export CODEGRAPH_PRIVATE_PINS=(.*)$/gm)].map(match => match[1]);
+  assert.deepEqual(exported, ["'/scratch/private/inputs/codegraph.pins.json'"], 'CODEGRAPH_PRIVATE_PINS');
+  assert(script.indexOf('export CODEGRAPH_PRIVATE_PINS=') < script.indexOf('scripts/test-shared-graph.mjs'),
+    'CODEGRAPH_PRIVATE_PINS is set after the harness command');
+  assert(/^route_files=\([^)]*'codegraph\.pins\.json'[^)]*\)$/m.test(script), 'codegraph.pins.json is not among the encrypted inputs');
+  // The Job's 40-hex words are its head and the public --rehearsal-from the pod compares the pins file with.
+  assert.deepEqual([...new Set(JSON.stringify(job).match(/(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])/g))].sort(), [head, rehearsalFrom].sort());
   assert.doesNotMatch(commands[0], /--to /);
   assert.equal(emitted('codegraph', 'seal', [...rehearsal, '--control', 'leak-stdout'], null).spec.backoffLimit, 0);
 });
@@ -688,8 +704,9 @@ function inputNames(target, mode) {
   if (target === 'agent-infra' && mode === 'c-r3') names.push('strace-debian-amd64.tar.gz');
   // The cases Job reads its case list, which names each case's commits, in place of a pins file.
   if (mode === 'cases') names.push(`${target}.cases.json`);
-  // O1: every other agent-infra Job takes its fixture pins from one more encrypted input file.
+  // O1: every other agent-infra Job takes its fixture pins from one more encrypted input file; D8: so does the rehearsal.
   else if (target === 'agent-infra') names.push('agent-infra.pins.json');
+  else if (target === 'codegraph') names.push('codegraph.pins.json');
   return [...names, 'canary.txt'];
 }
 
@@ -891,7 +908,6 @@ before(() => {
     'harness-marker': 'harness\n',
     'scripts/test-shared-graph.mjs': '// harness\n',
     'agent-infra.git/HEAD': 'ref: refs/heads/main\n',
-    'codegraph.git/HEAD': 'ref: refs/heads/main\n',
     'stock-1.6.7/bin/codegraph': 'stock\n',
     'stock-1.6.4/bin/codegraph': 'legacy\n',
     // A stand-in for the pinned Debian strace archive (its layout: bin/strace).
@@ -900,6 +916,19 @@ before(() => {
   for (const [name, content] of Object.entries(files)) {
     mkdirSync(join(tree, name, '..'), { recursive: true });
     writeFileSync(join(tree, name), content, { mode: name.endsWith('/node') || name.endsWith('/strace') ? 0o755 : 0o644 });
+  }
+  // The rehearsal clone is generated here, never copied from a real clone: an empty bare repository whose origin is
+  // the one D8 admits, and one for each near-miss origin (archives codegraph.git.<name>.tgz).
+  const gitEnv = { PATH: process.env.PATH, HOME: fixtures, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  const bareClone = (root, origin) => {
+    run('git', ['init', '--bare', '--quiet', join(root, 'codegraph.git')], { env: gitEnv });
+    run('git', ['--git-dir', join(root, 'codegraph.git'), 'config', 'remote.origin.url', origin], { env: gitEnv });
+  };
+  bareClone(tree, rehearsalOrigin);
+  for (const [name, origin] of Object.entries(nearMissOrigins)) {
+    const root = join(fixtures, `origin-${name}`);
+    bareClone(root, origin);
+    run('tar', ['-czf', join(fixtures, `codegraph.git.${name}.tgz`), '-C', root, 'codegraph.git']);
   }
   const archives = {
     'codegraph-linux-x64.tar.gz': ['codegraph-linux-x64'],
@@ -921,6 +950,7 @@ before(() => {
   writeFileSync(join(fixtures, 'agent-infra.old-edits-v1.json'), '[]\n');
   writeFileSync(join(fixtures, 'canary.txt'), `${canary}\n`);
   writeFileSync(join(fixtures, 'agent-infra.pins.json'), pinsJson);
+  writeFileSync(join(fixtures, 'codegraph.pins.json'), rehearsalPinsJson);
   writeFileSync(join(fixtures, 'agent-infra.cases.json'), casesJson);
   archiveSha = sha256(readFileSync(join(fixtures, 'codegraph-linux-x64.tar.gz')));
 });
@@ -1123,7 +1153,7 @@ describe('private route, end to end', { concurrency: 4 }, () => {
       // pins in run.log, so a zero on the streams is not a blind search.
       const pinsLine = target === 'agent-infra'
         ? `harness pins ${join(pod.work, 'scratch', 'private', 'inputs', 'agent-infra.pins.json')} ${generatedPins.from} ${['seal', 'c-r3'].includes(mode) ? '-' : generatedPins.to}`
-        : `harness pins - ${rehearsalFrom} -`;
+        : `harness pins ${join(pod.work, 'scratch', 'private', 'inputs', 'codegraph.pins.json')} ${rehearsalFrom} -`;
       const pinsLines = results.read('run.log').split('\n').filter(line => line.startsWith('harness pins '));
       assert.equal(pinsLines.length, mode === 'c-r3' ? 2 : 1, 'one pins line per harness command');
       assert(pinsLines.every(line => line === pinsLine), `${target} ${mode}: the harness did not get the pins file's pair`);
@@ -1278,6 +1308,38 @@ describe('private route, end to end', { concurrency: 4 }, () => {
     const script = manifest('legion', 'graph', [], null).containers[0].args[0];
     assert(script.includes("--fixture full --repo 'legion.git' --from '629b2dfbb7c3309774e30eceecefb4d4df1e81eb' --to '854c264ee3aa8477c7c4077acd9e76796c06094d'"),
       'Legion keeps its public pair without CODEGRAPH_PRIVATE_PINS');
+  });
+
+  // D8: the rehearsal takes its canary commit only from its own pins file, as --rehearsal-from for "from" and "to",
+  // and admits only its public origin, read as the harness reads it (the extracted clone's remote.origin.url). Each
+  // refusal stops at the harness step, before the harness runs; no refused value reaches the pod streams or route.log.
+  test('the rehearsal admits only its pinned canary commit and its public origin: PRIVATE_STEP_FAILED harness, no harness, no value', async t => {
+    const other = hex(20);
+    const rehearsalPinsAs = pins => dir => writeFileSync(join(dir, 'codegraph.pins.json'), JSON.stringify(pins));
+    const cloneWith = name => dir => copyFileSync(join(fixtures, `codegraph.git.${name}.tgz`), join(dir, 'codegraph.git.tgz'));
+    for (const [name, tamper, values] of [
+      ['pins keyed by Agent Infrastructure', { content: rehearsalPinsAs({ 'github.com/theorem-labs/agent-infra': { from: rehearsalFrom, to: rehearsalFrom } }) }, []],
+      ['a from and to other than --rehearsal-from', { content: rehearsalPinsAs({ [rehearsalRepository]: { from: other, to: other } }) }, [other]],
+      ['a from other than --rehearsal-from', { content: rehearsalPinsAs({ [rehearsalRepository]: { from: other, to: rehearsalFrom } }) }, [other]],
+      ['a to other than --rehearsal-from', { content: rehearsalPinsAs({ [rehearsalRepository]: { from: rehearsalFrom, to: other } }) }, [other]],
+      ['a clone whose origin has no .git', { content: cloneWith('no-dot-git') }, [nearMissOrigins['no-dot-git']]],
+      ['a clone whose origin is the SSH form', { content: cloneWith('ssh') }, [nearMissOrigins.ssh]],
+    ]) {
+      const pod = await runPod(t, { target: 'codegraph', mode: 'seal', tamper });
+      assert.equal(pod.stderr, '', name);
+      assertNoLeak(pod.stdout);
+      assert.equal(pod.status, 1, `${name}: a rehearsal pod passed`);
+      assert(!existsSync(join(pod.work, 'scratch', 'work', 'harness-ran')), `${name}: the harness ran`);
+      const results = collect(pod);
+      assert.deepEqual(pod.lines.slice(1), [
+        'PRIVATE_STEP_FAILED harness',
+        `RESULT_OBJECT ${pod.sink.bucket} ${results.object} ${results.generation} ${results.size} ${results.sha256}`,
+        'Harness exit: 1',
+      ], name);
+      for (const [where, text] of [['the pod streams', pod.stdout + pod.stderr], ['route.log', results.read('route.log')]]) {
+        assert.deepEqual(values.filter(value => text.includes(value)), [], `${name}: ${where} repeat a refused value`);
+      }
+    }
   });
 
   test('an input that never arrives: PRIVATE_STEP_FAILED input-wait, results still sealed and uploaded', { timeout: 120_000 }, async t => {

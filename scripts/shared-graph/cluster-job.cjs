@@ -10,9 +10,16 @@ const pins = {
   legion: ['629b2dfbb7c3309774e30eceecefb4d4df1e81eb', '854c264ee3aa8477c7c4077acd9e76796c06094d'],
 };
 const privatePinsTarget = 'agent-infra';
-const privatePinsFile = 'agent-infra.pins.json';
-// The key of its entry in that file (the harness's fixtures.mjs privatePins reads the file keyed by repository).
-const privatePinsRepository = 'github.com/theorem-labs/agent-infra';
+// The pins file of each envelope target and the key of its entry (the harness's fixtures.mjs privatePins reads the
+// file keyed by repository). Decision D8: the codegraph rehearsal passes its public canary commit through the same
+// path, in its own file with "from" = "to" = --rehearsal-from.
+const pinsFiles = {
+  'agent-infra': { file: 'agent-infra.pins.json', repository: 'github.com/theorem-labs/agent-infra' },
+  codegraph: { file: 'codegraph.pins.json', repository: 'github.com/sjawhar/codegraph' },
+};
+// D8: the only origin the rehearsal admits. The harness names the repository by the supplied clone's
+// remote.origin.url, so the envelope compares that value with this string before the harness runs.
+const rehearsalOrigin = 'https://github.com/sjawhar/codegraph.git';
 // One Job per acceptance check (ruling 166; ruling 184 item 5). Each deadline is
 // above the longest run of that check measured at bae8a709, or above an estimate
 // where none was measured: c-r1 15,647 s; c-r6 8,966 s; seal about 5,600 s;
@@ -99,15 +106,17 @@ function main(argv) {
     pod.spec.activeDeadlineSeconds = perCheckDeadlines[mode];
   }
   // Agent Infrastructure's pair is not in this Job: the envelope reads it from the decrypted pins file into
-  // route_from and route_to, so the commands name those shell variables instead of commits.
+  // route_from and route_to, so the commands name those shell variables instead of commits. D8: the codegraph
+  // rehearsal takes its commit the same way, from its own pins file.
   const privatePins = target === privatePinsTarget;
+  const fromPins = Object.hasOwn(pinsFiles, target);
   // The cases Job reads each case's commits from its case list (cases.mjs), not from a fixture pair. On the private
   // route the case list is one more encrypted input, in place of the pins file, and the pod moves it to ./cases.json.
   const caseList = mode === 'cases' ? `${target}.cases.json` : null;
-  const pinsInput = privatePins && !caseList;
+  const pinned = fromPins && !caseList ? pinsFiles[target] : null;
   const [a, b] = privatePins ? [] : route.from ? [route.from] : pins[target];
-  const fromArgument = privatePins ? '"$route_from"' : `'${a}'`;
-  const toArgument = privatePins ? '"$route_to"' : `'${b}'`;
+  const fromArgument = fromPins ? '"$route_from"' : `'${a}'`;
+  const toArgument = fromPins ? '"$route_to"' : `'${b}'`;
   const legacy = target === 'agent-infra' && mode === 'graph';
   const privateSample = target === 'agent-infra' && mode === 'performance';
   // Ruling 112 finding 1: on the private route no harness output reaches pod stdout.
@@ -185,10 +194,12 @@ python3 -V`;
     const tracerInput = mode === 'c-r3' ? tracer : null;
     const files = [...archives, ...(scenario ? [`${target}.scenario.json`] : []), ...(caseList ? [caseList] : []),
       ...(privateSample ? ['agent-infra.edits-v1.json', 'agent-infra.old-edits-v1.json'] : []),
-      ...(tracerInput ? ['strace-debian-amd64.tar.gz'] : []), ...(pinsInput ? [privatePinsFile] : []), 'canary.txt'];
+      ...(tracerInput ? ['strace-debian-amd64.tar.gz'] : []), ...(pinned ? [pinned.file] : []), 'canary.txt'];
+    const rehearsalRun = route.profile === 'rehearsal';
     build.args = [envelopeScript({
       target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer: tracerInput,
-      pinsFile: pinsInput ? privatePinsFile : null, pinsRepository: pinsInput ? privatePinsRepository : null, caseList,
+      pinsFile: pinned?.file ?? null, pinsRepository: pinned?.repository ?? null, caseList,
+      rehearsalFrom: rehearsalRun && pinned ? route.from : null, origin: rehearsalRun ? rehearsalOrigin : null,
     })];
   } else {
     build.args = [`set -euo pipefail
@@ -231,7 +242,9 @@ exit "$status"
 // RESULT_OBJECT and Harness exit. No plaintext object is written to any bucket.
 // Agent Infrastructure (pinsFile): the fixture pair comes only from the decrypted pins file (decision O1, ruling 212).
 // Its cases Job (caseList) takes no pair: the harness reads each case from the decrypted case list.
-function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer, pinsFile, pinsRepository, caseList }) {
+// The codegraph rehearsal (D8): its commit comes from its own pins file, where it must be rehearsalFrom, and the
+// extracted clone's origin must be exactly `origin`.
+function envelopeScript({ target, mode, head, archiveSha256, a, b, route, archives, files, scenario, phaseSnapshots, command, tracer, pinsFile, pinsRepository, caseList, rehearsalFrom, origin }) {
   const quoted = names => names.map(name => `'${name}'`).join(' ');
   return `set -euo pipefail
 # The pod's clock at script start, before keygen and the input wait (the c-r3 init deadline counts from it).
@@ -414,11 +427,20 @@ ROUTE_PINS
   [[ $pair =~ $re_pair ]]
   route_from=\${BASH_REMATCH[1]}
   route_to=\${BASH_REMATCH[2]}
+${rehearsalFrom ? `  # D8: the rehearsal pins only its public canary commit, --rehearsal-from, as both "from" and "to".
+  [[ $route_from == '${rehearsalFrom}' && $route_to == '${rehearsalFrom}' ]]
+` : ''}}
+` : ''}${origin ? `# D8: the rehearsal admits only its public origin. The harness names the repository by the supplied clone's
+# remote.origin.url, read as below; that value must be exactly the admitted URL. A refusal prints no value.
+route_origin() {
+  local url
+  url=$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -C '${target}.git' config --local --get remote.origin.url)
+  [[ $url == '${origin}' ]]
 }
 ` : ''}route_harness() {
   local status=0${pinsFile ? ' route_from route_to' : ''}
   for tool in git tar flock du sha256sum${pinsFile ? ' python3' : ''}; do command -v "$tool"; done
-${pinsFile ? `  export CODEGRAPH_PRIVATE_PINS='/scratch/private/inputs/${pinsFile}'
+${origin ? '  route_origin\n' : ''}${pinsFile ? `  export CODEGRAPH_PRIVATE_PINS='/scratch/private/inputs/${pinsFile}'
   route_pins
 ` : ''}${command}
   printf '%s' "$status" > "$route_state/harness-exit"
