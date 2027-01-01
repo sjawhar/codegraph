@@ -42,6 +42,7 @@ const INTACT_REASONS = {
    * before they were recorded), and its source order is not the checkout's.
    */
   'unrecorded-predecessor-source-paths': 'receipt-format',
+  'checkout-changed-during-sync': 'verified-corruption', // pa4 mutation: overlap
 } as const satisfies Record<string, IntactCondition>;
 
 const STABLE_REASONS = {
