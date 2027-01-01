@@ -7,7 +7,7 @@ import { attachBase, attachImmutableBase, initializeMasks, SHARED_HAS_DELTA_KEY,
 import { git, type SharedCheckout } from './config';
 import { atomicWrite, fsyncPath, holdLock, missing, ownedDirectory, ownedEntry } from './files';
 import { GO_FUNC_FIELD_PROPOSALS_KEY } from './go-func-field-replay';
-import { leaveKeyedRoute, noteEditShapeExit } from './edit-shape-exit';
+import { leaveKeyedRoute } from './edit-shape-exit';
 import { prepareOverlayInputReceipt, type OverlayInputReceipt } from './overlay-input-receipt';
 import { IncompatibleOrDamaged, RetryOrRefuse } from './replay-refusals';
 import { reportVerificationWindow, startSharedPhase } from './phases';
@@ -54,7 +54,15 @@ export async function initShared(checkout: SharedCheckout): Promise<string> {
   try {
     reportVerificationWindow('initial-verification', null, 'start');
     prepared = prepareOverlay(checkout, generation, base);
-    if (!prepared.replay) verifyInputs(checkout.root, prepared.manifest);
+    if (!prepared.replay) {
+      // MUTATION F3 (B3RevRI2 scratch): a first init whose base resolver inputs changed inside the
+      // checkout replays keyed from the base, as syncLocked does; only an outside path refuses.
+      const changes = classifyInheritedInputChanges(checkout.root, prepared.manifest.resolutionInputs);
+      const outside = changes.currentOperations.find(({ op }) =>
+        path.isAbsolute(op.path) || op.path === '..' || op.path.startsWith('../'));
+      if (outside || !changes.currentOperations.length) verifyInputs(checkout.root, prepared.manifest);
+      else prepared.replay = true;
+    }
   } finally { release(); }
 
   const local = getCodeGraphDir(checkout.root);
@@ -169,9 +177,9 @@ function keyedReplayFallback(
     if (leaveKeyedRoute(refusal).kind === 'RetryOrRefuse') throw refusal;
     return refusal.reason;
   }
-  if (!inputChanges.changedDetectionOperations.length) return undefined;
-  noteEditShapeExit('changed-inherited-detection-input');
-  return 'changed-inherited-detection-input';
+  // MUTATION F1 (B3RevRI2 scratch): a changed detection input stays keyed; the keyed patch
+  // re-detects frameworks and refuses changed-post-extract-scope when the set changes.
+  return undefined;
 }
 
 function witnessKey({ op, digest }: InputWitness): string {
@@ -599,7 +607,8 @@ async function syncLocked(checkout: SharedCheckout, overlay: string): Promise<st
         if (baseChanges?.currentOperations.length) {
           // A path outside the checkout, or a detection input (it decides which frameworks
           // extraction runs), has no keyed reader to select.
-          const unsupported = (inputChanges?.currentOperations ?? []).find(({ op }) => op.profile === 'detection' ||
+          // MUTATION F2 (B3RevRI2 scratch): a detection input replays keyed like a resolver input.
+          const unsupported = (inputChanges?.currentOperations ?? []).find(({ op }) =>
             path.isAbsolute(op.path) || op.path === '..' || op.path.startsWith('../'));
           if (unsupported) throw new SharedIndexError('needs-rebase', `input ${unsupported.op.op} ${unsupported.op.path}`);
           prepared.replay = true;
