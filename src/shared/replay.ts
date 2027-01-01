@@ -211,7 +211,12 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
           return paths.filter((file) => {
             if (deleted.has(file)) return false;
             const old = baseFiles.get(file);
-            if (old && old.signature !== orchestrator.extractionSignature(file, old.language)) changed.add(file);
+            // A file re-extracted for a new extraction signature (a framework's extract now applies, or
+            // no longer does) has local raw rows like a changed file, so it takes an extraction receipt.
+            if (old && old.signature !== orchestrator.extractionSignature(file, old.language)) {
+              changed.add(file);
+              differing.add(file);
+            }
             return changed.has(file);
           });
         },
@@ -255,7 +260,6 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
     // keyed receipts (bundle order, schedule coverage, dependency seal) in both cases.
     const initialOrderEligible = options.discovery !== undefined &&
       baseDependencyReceipt === 'sealed' && readBaseDependencySchedule(db)?.version === 1;
-    const baseFrameworks = db.prepare('SELECT value FROM base.project_metadata WHERE key = ?').get('resolver_frameworks_at_index')?.value;
     const dependencyCapture = initialOrderEligible ? new ResolutionDependencyCapture(logicalDb, () => false) : undefined;
     if (dependencyCapture) {
       const exact = () => captureInitialOrder;
@@ -291,8 +295,9 @@ async function buildReplayOverlay(options: ReplayOverlayOptions & { forceExactRe
       undefined,
       phases,
       (canStream, appended, postExtractUnchanged) => {
-        if (initialOrderEligible && canStream && !appended.length && postExtractUnchanged &&
-            JSON.stringify(resolver.getDetectedFrameworks().sort()) === baseFrameworks) {
+        // Another detected framework set seals too (cause c): the overlay stamps the set it resolved
+        // with (stampReplayMetadata), and keyed replay takes the predecessor's set from the prior overlay.
+        if (initialOrderEligible && canStream && !appended.length && postExtractUnchanged) {
           captureInitialOrder = true;
           // Ruby flow runs the base build's shared planner, so the overlay records its own flow receipts.
           if (queries.hasFilesOfLanguage('ruby')) resolver.sharedFlowCapture = { db: logicalDb };
