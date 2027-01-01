@@ -1048,11 +1048,12 @@ async function syncOpened(checkout: SharedCheckout, locked: LockedOverlay, owner
   try {
     try {
       const refusal = status.refusal === undefined ? undefined : snapshotRefusal(overlay, connection);
+      const previousMarker = refusal ? refusal.marker : readMarkerText(overlay);
       // This durable write also settles an earlier marker unlink whose directory sync failed.
       try {
         beginVerification(overlay, generation);
       } catch (error) {
-        throw new SharedIndexError('needs-rebase', `Could not record pending overlay verification: ${String(error)}`);
+        throw failedPendingMarker(overlay, previousMarker, error);
       }
       const prepared = prepareOverlay(checkout, generation, baseDatabase(checkout, generation));
       const db = connection.getDb();
@@ -1152,12 +1153,37 @@ function persistRefusal(checkout: SharedCheckout, locked: LockedOverlay, owner: 
   }
 }
 
+/**
+ * A pending marker that could not be stored fails the sync before it reads any
+ * input (ruling 220). Nothing was verified or published, so the sync stores no
+ * refusal: readers keep the published graph and the next sync retries. A write
+ * that failed after its rename left its marker where readers see it, so put the
+ * marker it replaced back, or remove it, while this sync still holds the lock.
+ * The returned error names the failure, and any failure to undo the write.
+ */
+function failedPendingMarker(overlay: string, previous: string | undefined, error: unknown): Error {
+  let undo = '';
+  try {
+    if (readMarkerText(overlay) !== previous) {
+      if (previous === undefined) clearRefusalMarker(overlay);
+      else atomicWrite(refusalMarkerPath(overlay), previous);
+    }
+  } catch (undoError) {
+    undo = `; could not remove the partial pending marker: ${String(undoError)}`;
+  }
+  return new Error(`Could not record pending overlay verification: ${String(error)}${undo}`);
+}
+
+function readMarkerText(overlay: string): string | undefined {
+  const filename = refusalMarkerPath(overlay);
+  return existsOverlay(filename) ? fs.readFileSync(filename, 'utf8') : undefined;
+}
+
 function snapshotRefusal(overlay: string, connection: DatabaseConnection): {
   marker?: string;
   metadata?: { value: string; updated_at: number };
 } {
-  const filename = refusalMarkerPath(overlay);
-  const marker = existsOverlay(filename) ? fs.readFileSync(filename, 'utf8') : undefined;
+  const marker = readMarkerText(overlay);
   const metadata = connection.getDb()
     .prepare('SELECT value, updated_at FROM main.project_metadata WHERE key = ?')
     .get(META.refusal) as { value: string; updated_at: number } | undefined;
