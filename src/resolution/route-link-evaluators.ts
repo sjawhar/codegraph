@@ -95,7 +95,8 @@ function partitionedEvaluator<Shared>(def: PartitionedPass<Shared>): SynthPassEv
     },
     partitioner: {
       candidates: (change, view) => def.candidates(change, view),
-      evaluate: (selection, view, emit, onYield) => run(view, selection.partitions, emit, onYield),
+      // CONTROL (job only): the first selected partition is not evaluated.
+      evaluate: (selection, view, emit, onYield) => run(view, [...selection.partitions].slice(1), emit, onYield),
     },
   };
 }
