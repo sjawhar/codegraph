@@ -9,6 +9,7 @@ import { installCommandSupervision } from '../bin/command-supervision';
 import { PROJECT_CONFIG_FILENAME, useSealedProjectConfig } from '../project-config';
 import { createInputReader, replayInput, type InputWitness } from '../resolution/input-reader';
 import { BaseInvariantError, BASE_FILE_ROWS, verifyBaseInvariants } from './base-invariants';
+import type { BaseAttachGuard } from './attachment';
 import { reuseBaseExtraction, type BaseExtractionReuse } from './base-reuse';
 import { checkoutOrigin, git, readSharedConfig, resolveSharedStore, type SharedRepository } from './config';
 import { extractionContextDigest } from './extraction-context';
@@ -21,7 +22,8 @@ import { sealBaseSynthesisEdgeSpan } from './replay-dependency-schedule';
 import { BASE_SOURCE_PATHS } from './replay-source-order';
 import { sealBaseUnownedInputOperations } from './resolution-dependencies';
 import { admitSourceReads, authorizedSourceScan, compareSnapshot, firstDifferentInput, snapshot, withoutGitFetch } from './snapshot';
-import { engine, engineId, generationDirectory, generationName, hasWithdrawalMark, META, readManifest, SharedIndexError, type BaseManifest } from './store';
+import { engine, engineId, generationDirectory, generationName, hasWithdrawalMark, META, missingOrWithdrawn, readManifest, SharedIndexError,
+  whileNotWithdrawn, type BaseManifest, type WithdrawalScope } from './store';
 import { openInputRecording, prepareInputRecording, readInputRecording, RECORD_SHARED_INPUTS } from './witnesses';
 
 const BUILD_STAGE_NAME = /^\.building-[a-zA-Z0-9]{6}$/;
@@ -125,6 +127,13 @@ export function updateBase(repo: string, parent: string, generation?: string): P
   return buildGeneration(repo, { generation }, parent);
 }
 
+/** An admitted update parent; `guard` runs each SQLite attachment of it. */
+interface ParentBase {
+  manifest: BaseManifest;
+  database: string;
+  guard: BaseAttachGuard;
+}
+
 async function buildGeneration(repo: string, options: BuildOptions, parentId?: string): Promise<BaseManifest> {
   const generation = options.generation ?? randomUUID();
   if (!generationName(generation)) throw new Error(`Invalid base generation identifier: ${generation}`);
@@ -163,21 +172,23 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       requireDefaultBranchOrDetached(sourceClone, entry.defaultBranch);
       return head;
     });
-    let parent: { manifest: BaseManifest; database: string } | undefined;
+    let parent: ParentBase | undefined;
     if (parentId !== undefined) {
+      const scope: WithdrawalScope = { store: config.store, repoDir, repository: entry };
       if (hasWithdrawalMark(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
       const parentDir = generationDirectory(repoDir, parentId);
-      ownedEntry(parentDir, true);
-      releaseParent = holdLock(path.join(parentDir, 'lease'), 'shared');
-      // Withdrawal writers mark under the repository fetch lock, and gc deletes only a generation
-      // whose lease it can take. Checked under that lock with the lease held, and again as
-      // readManifest starts, the parent opens only if no mark was written before that read.
-      // The installation check covers later marks.
-      const releaseFetch = holdRepositoryFetchLock(fetchLockRoot, repo);
       try {
-        if (hasWithdrawalMark(repoDir, parentId)) throw new SharedIndexError('base-withdrawn', `Parent base ${parentId} was withdrawn`);
-      } finally { releaseFetch(); }
-      const manifest = readManifest(repoDir, parentId, 'update-parent');
+        ownedEntry(parentDir, true);
+        releaseParent = holdLock(path.join(parentDir, 'lease'), 'shared');
+      } catch (error) {
+        // gc may have collected a parent withdrawn since the check above.
+        throw missingOrWithdrawn(scope, parentId, error, 'Parent base');
+      }
+      // Withdrawal writers mark under the repository fetch lock, and gc deletes only a generation
+      // whose lease it can take. With the lease held, the manifest read and each SQLite attachment
+      // of the parent run under that lock after a final check; the installation check covers later marks.
+      const guard: BaseAttachGuard = attach => whileNotWithdrawn(scope, parentId, attach, 'Parent base');
+      const manifest = whileNotWithdrawn(scope, parentId, () => readManifest(repoDir, parentId, 'update-parent'), 'Parent base');
       if (manifest.repo !== repo) throw new Error('Parent base belongs to another repository');
       if (manifest.repositoryId !== entry.repositoryId) throw new Error('Parent base has a different GitHub repository ID');
       if (!manifest.extractionContextDigest) {
@@ -185,7 +196,7 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
       }
       const database = path.join(parentDir, 'codegraph.db');
       ownedEntry(database);
-      parent = { manifest, database };
+      parent = { manifest, database, guard };
     }
     const staged = fs.mkdtempSync(path.join(bases, '.building-'));
     try {
@@ -245,7 +256,7 @@ async function buildGeneration(repo: string, options: BuildOptions, parentId?: s
 
 async function indexGeneration(
   source: string, staged: string, { repo, repositoryId }: SharedRepository, generation: string, commit: string, tree: string,
-  parent?: { manifest: BaseManifest; database: string },
+  parent?: ParentBase,
   memory?: ReturnType<typeof openBaseBuildMemory>,
 ): Promise<BaseManifest> {
   const dirSetting = process.env.CODEGRAPH_DIR;
@@ -289,7 +300,7 @@ async function indexGeneration(
           captureReferenceWitnesses: true,
           onProgress: memory?.sample,
           prepareExtraction: (db, orchestrator, queries) => {
-            reuse = parent && delta && reuseBaseExtraction(db, queries, parent.database, parent.manifest, delta);
+            reuse = parent && delta && reuseBaseExtraction(db, queries, parent.database, parent.manifest, delta, parent.guard);
             return {
               close: reuse?.close,
               selection: {

@@ -15,6 +15,8 @@ const {
   BASE_TEST_LEASE_MARK: leaseMarkJson, BASE_TEST_RECHECK_MARK: recheckMarkJson, BASE_TEST_REOPEN_MARK: reopenMarkJson,
   BASE_TEST_ATTACH_REPORT: attachReport, BASE_TEST_ATTACH_MATCH: attachMatch,
   BASE_TEST_WITHDRAWAL: withdrawalJson, BASE_TEST_SLOW_QUICK_CHECK: slowQuickCheckMs,
+  BASE_TEST_COLLECT_AFTER_PROBE: collectAfterProbeJson, BASE_TEST_MARK_AT: markAtJson,
+  BASE_TEST_FETCH_LOCK_PROBE: fetchLockProbeJson, BASE_TEST_FAIL_AT: failAtJson,
   CODEGRAPH_TRACE_SHARED_PHASES: phases,
 } = process.env;
 
@@ -121,6 +123,179 @@ if (isMainThread && reopenMarkJson) {
     }
     return spawn.call(this, command, args, options);
   };
+}
+
+if (isMainThread && collectAfterProbeJson) {
+  // The real `base gc` runs to completion just after the command's first lookup of either
+  // withdrawal mark returns, before the command acts on that answer. gc converts a generation's
+  // own mark into the repository tombstone, then removes the generation with that mark in it.
+  const { probes, baseDir, tombstone, repo, receipt } = JSON.parse(collectAfterProbeJson);
+  const lstat = fs.lstatSync;
+  let fired = false;
+  fs.lstatSync = function (filename, ...args) {
+    if (fired || !probes.includes(filename)) return lstat.call(this, filename, ...args);
+    fired = true;
+    let result;
+    let failure;
+    try { result = lstat.call(this, filename, ...args); } catch (error) { failure = error; }
+    const collected = spawnSync(process.execPath, [...process.execArgv, process.argv[1], 'base', 'gc', '--repo', repo], {
+      env: { ...process.env, NODE_OPTIONS: '' }, encoding: 'utf8', timeout: 25_000,
+    });
+    assert.equal(collected.status, 0, collected.stderr);
+    fs.writeFileSync(receipt, JSON.stringify({
+      probe: filename, found: failure === undefined, tombstone: fs.existsSync(tombstone), retained: fs.existsSync(baseDir),
+    }), { flag: 'wx' });
+    if (failure !== undefined) throw failure;
+    return result;
+  };
+}
+
+// The command's operations as events {type, path}: opening, inspecting, reading, renaming and unlinking a file,
+// attaching a SQLite database (before and after success), committing a transaction, backing up into a database,
+// and the verification windows the shared harness reports.
+const eventListeners = [];
+let emitting = false;
+function emit(type, target) {
+  if (emitting) return;
+  emitting = true;
+  try {
+    for (const listener of eventListeners) listener({ type, path: target });
+  } finally { emitting = false; }
+}
+
+function onEvent(listener) {
+  if (!eventListeners.length) watchOperations();
+  eventListeners.push(listener);
+}
+
+function watchOperations() {
+  const sqlite = require('node:sqlite');
+  const watch = (object, name, type, subject) => {
+    const original = object[name];
+    object[name] = function (...args) {
+      const target = subject(...args);
+      if (target !== undefined) emit(type, target);
+      return original.apply(this, args);
+    };
+  };
+  watch(fs, 'openSync', 'open', filename => String(filename));
+  watch(fs, 'lstatSync', 'lstat', filename => String(filename));
+  watch(fs, 'readFileSync', 'read', filename => typeof filename === 'string' ? filename : undefined);
+  watch(fs, 'renameSync', 'rename', (_from, to) => String(to));
+  watch(fs, 'unlinkSync', 'unlink', filename => String(filename));
+  watch(sqlite, 'backup', 'backup', (_source, destination) => String(destination));
+  const run = sqlite.StatementSync.prototype.run;
+  sqlite.StatementSync.prototype.run = function (...args) {
+    const attached = /^\s*ATTACH\b/i.test(this.sourceSQL) ? args.find(arg => typeof arg === 'string') : undefined;
+    if (attached !== undefined) emit('attach', attached);
+    const result = run.apply(this, args);
+    if (attached !== undefined) emit('attached', attached);
+    return result;
+  };
+  const exec = sqlite.DatabaseSync.prototype.exec;
+  sqlite.DatabaseSync.prototype.exec = function (sql, ...args) {
+    if (typeof sql === 'string' && /^\s*COMMIT\b/i.test(sql)) emit('commit', this.location());
+    return exec.call(this, sql, ...args);
+  };
+  const windows = Symbol.for('codegraph.harness.verification-window');
+  const previous = globalThis[windows];
+  globalThis[windows] = receipt => {
+    emit('window', [receipt.window, receipt.route, receipt.edge, receipt.publish].join(':'));
+    if (typeof previous === 'function') previous(receipt);
+  };
+}
+
+// An attachment matches by the base path inside its URI; other events match their path exactly.
+function matches(spec, event) {
+  if (!spec || spec.type !== event.type) return false;
+  return event.type === 'attach' || event.type === 'attached' ? event.path.includes(spec.path) : event.path === spec.path;
+}
+
+// Whether another process can take the repository fetch lock without waiting, and whether the
+// command holds the generation lease, observed from fresh descriptors. `mark` runs with the lock held.
+function tryFetchLock({ lease, fetchLock }, mark) {
+  const observed = {};
+  if (lease) {
+    const leaseFd = fs.openSync(lease, 'r');
+    try {
+      observed.leaseHeld = spawnSync('flock', ['-xn', '-E', '73', '3'], { stdio: ['ignore', 'ignore', 'pipe', leaseFd] }).status === 73;
+    } finally { fs.closeSync(leaseFd); }
+  }
+  const lockFd = fs.openSync(fetchLock, 'r+');
+  try {
+    const locked = spawnSync('flock', ['-xn', '-E', '73', '3'], { stdio: ['ignore', 'ignore', 'pipe', lockFd] }).status;
+    assert(locked === 0 || locked === 73, `flock exited ${locked}`);
+    if (locked === 0) mark?.();
+    return { ...observed, fetchLockFree: locked === 0 };
+  } finally { fs.closeSync(lockFd); }
+}
+
+// The real `base gc`, run to completion from inside the command, and what it left.
+function collect({ repo, baseDir, tombstone }) {
+  const started = Date.now();
+  const collected = spawnSync(process.execPath, [...process.execArgv, process.argv[1], 'base', 'gc', '--repo', repo], {
+    env: { ...process.env, NODE_OPTIONS: '' }, encoding: 'utf8', timeout: 25_000,
+  });
+  return {
+    collected: collected.status, collectMs: Date.now() - started, tombstone: fs.existsSync(tombstone), retained: fs.existsSync(baseDir),
+  };
+}
+
+if (isMainThread && markAtJson) {
+  // A withdrawal writer. Once `after` has happened (or at once), it marks the generation at the last instant it can
+  // before the operation `at`: as the command next opens the repository fetch lock, or else at the operation itself
+  // (only there if `operationOnly`). It takes that lock without waiting and marks only if it got it. It may then
+  // remove the generation directory or run the real gc. The receipt, written at exit, says where it ran, what it
+  // found, and how often each `count` operation happened after it ran.
+  const writer = JSON.parse(markAtJson);
+  let armed = !writer.after;
+  let receipt;
+  const counts = Object.fromEntries((writer.count ?? []).map(({ step }) => [step, 0]));
+  onEvent(event => {
+    if (receipt) {
+      for (const { step, at } of writer.count ?? []) if (matches(at, event)) counts[step]++;
+      return;
+    }
+    if (!armed) {
+      armed = matches(writer.after, event);
+      return;
+    }
+    const atLock = !writer.operationOnly && event.type === 'open' && event.path === writer.fetchLock;
+    if (!atLock && !matches(writer.at, event)) return;
+    const observed = tryFetchLock(writer, () => {
+      for (const mark of writer.marks) {
+        fs.mkdirSync(path.dirname(mark), { recursive: true });
+        const fd = fs.openSync(mark, 'wx');
+        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      }
+    });
+    receipt = { at: atLock ? 'fetch-lock' : 'operation', ...observed, marked: observed.fetchLockFree ? writer.marks.length : 0 };
+    if (writer.remove) fs.rmSync(writer.remove, { recursive: true });
+    if (writer.collect) Object.assign(receipt, collect(writer.collect));
+  });
+  process.once('exit', () => fs.writeFileSync(writer.receipt, JSON.stringify(receipt ? { ...receipt, counts } : null), { flag: 'wx' }));
+}
+
+if (isMainThread && fetchLockProbeJson) {
+  // An independent process tries the repository fetch lock without waiting at each named operation of the command.
+  const probe = JSON.parse(fetchLockProbeJson);
+  const observed = [];
+  onEvent(event => {
+    for (const { step, at } of probe.steps) if (matches(at, event)) observed.push({ step, ...tryFetchLock(probe) });
+  });
+  process.once('exit', () => fs.writeFileSync(probe.receipt, JSON.stringify(observed), { flag: 'wx' }));
+}
+
+if (isMainThread && failAtJson) {
+  // The operation `at` fails once with EIO. At exit an independent process tries the repository fetch lock.
+  const failure = JSON.parse(failAtJson);
+  let failed = false;
+  onEvent(event => {
+    if (failed || !matches(failure.at, event)) return;
+    failed = true;
+    throw Object.assign(new Error(`EIO: injected failure, ${event.type} '${event.path}'`), { code: 'EIO' });
+  });
+  process.once('exit', () => fs.writeFileSync(failure.receipt, JSON.stringify({ failed, ...tryFetchLock(failure) }), { flag: 'wx' }));
 }
 
 if (isMainThread && attachReport) {

@@ -82,7 +82,7 @@ export async function tryPatchOverlay(options: ReplayOverlayOptions): Promise<Pa
     fs.copyFileSync(previousOverlayPath, stageDbPath, fs.constants.COPYFILE_EXCL);
     db = createDatabase(stageDbPath).db;
     db.pragma('foreign_keys = OFF');
-    attachBase(db, baseDbPath);
+    attachBase(db, baseDbPath, options.baseAttachGuard);
     attachPriorOverlay(db, previousOverlayPath);
     const publicationWork = patchWork(stat.size);
     const rows = new PatchRows(db, publicationWork);

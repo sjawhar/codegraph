@@ -44,6 +44,11 @@ export interface TransactionOptions {
    * a lock there. No effect when nested in an open transaction.
    */
   immediate?: boolean;
+  /**
+   * Runs the final COMMIT. A wrapper can hold a lock around it, or refuse by throwing before it
+   * commits, which rolls the transaction back. No effect when nested in an open transaction.
+   */
+  commit?: (commit: () => void) => void;
 }
 
 export interface SqliteDatabase {
@@ -217,7 +222,9 @@ class NodeSqliteAdapter implements SqliteDatabase {
       this._txDepth = 1;
       try {
         const result = fn(...args);
-        this._db.exec('COMMIT');
+        const commit = () => { this._db.exec('COMMIT'); };
+        if (options?.commit) options.commit(commit);
+        else commit();
         return result;
       } catch (error) {
         // SQLITE_FULL and I/O failures may already have rolled back the

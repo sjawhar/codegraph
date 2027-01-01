@@ -31,10 +31,18 @@ export function initializeMasks(db: SqliteDatabase): void {
   `);
 }
 
-export function attachImmutableBase(db: SqliteDatabase, basePath: string): void {
+/**
+ * Runs one SQLite attachment of an installed base. A caller that must not attach a withdrawn base
+ * passes a guard that runs it under the repository fetch lock after a final check of the marks.
+ */
+export type BaseAttachGuard = (attach: () => void) => void;
+
+export function attachImmutableBase(db: SqliteDatabase, basePath: string, guard?: BaseAttachGuard): void {
   const url = pathToFileURL(basePath);
   url.search = '?mode=ro&immutable=1';
-  db.prepare('ATTACH DATABASE ? AS base').run(url.href);
+  const attach = () => { db.prepare('ATTACH DATABASE ? AS base').run(url.href); };
+  if (guard) guard(attach);
+  else attach();
 }
 
 /** A post-extract rename shadows the base node payload and preserves incident graph rows. */
@@ -84,8 +92,8 @@ export function verifyOverlayReferences(db: SqliteDatabase): void {
   if (duplicate) throw new Error('An overlay row duplicates a visible base row');
 }
 
-export function attachBase(db: SqliteDatabase, basePath: string): number | null {
-  attachImmutableBase(db, basePath);
+export function attachBase(db: SqliteDatabase, basePath: string, guard?: BaseAttachGuard): number | null {
+  attachImmutableBase(db, basePath, guard);
   const order = openPublishedReplayLogicalOrder(db);
   const value = db.prepare('SELECT value FROM main.project_metadata WHERE key = ?').get(SHARED_DIFFERENCES_KEY)?.value;
   const count = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;

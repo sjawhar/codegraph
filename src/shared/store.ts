@@ -8,8 +8,8 @@ import { EXTRACTION_VERSION } from '../extraction/extraction-version';
 import { extractionParseOptions } from '../extraction/parse-budget';
 import { CodeGraphPackageVersion } from '../mcp/version';
 import { AMBIGUOUS_NAME_CEILING } from '../resolution/semantic-settings';
-import { validRepositoryId, type SharedCheckout } from './config';
-import { atomicWrite, fsyncPath, holdLock, ownedEntry, missing } from './files';
+import { resolveSharedStore, validRepositoryId, type SharedCheckout } from './config';
+import { atomicWrite, fsyncPath, holdLock, holdRepositoryFetchLock, ownedEntry, missing } from './files';
 import { SHARED_DIFFERENCES_KEY } from './replay-storage-names';
 import { BaseInvariantError } from './base-invariants';
 import { isInputWitness, type InputWitness } from './witnesses';
@@ -119,13 +119,66 @@ export function hasWithdrawalMark(repoDir: string, generation: string): boolean 
     ownedEntry(path.join(generationDirectory(repoDir, generation), 'withdrawn'));
     return true;
   } catch (error) {
-    if (missing(error)) return false;
+    if (!missing(error)) throw error;
+  }
+  // gc converts the second mark into the first: it writes and syncs the tombstone, then removes the
+  // generation directory, and never removes a tombstone. A collection that ran between the two
+  // lookups above left the tombstone, so look for it again.
+  return hasWithdrawalTombstone(repoDir, generation);
+}
+
+/** Where a command finds a repository's generations and its withdrawal writers' lock. */
+export interface WithdrawalScope {
+  store: string;
+  repoDir: string;
+  repository: { repo: string };
+}
+
+function withdrawn(generation: string, label: string): SharedIndexError {
+  return new SharedIndexError('base-withdrawn', `${label} ${generation} was withdrawn`);
+}
+
+/**
+ * Takes the repository fetch lock and returns its release if `generation` has no withdrawal mark,
+ * and refuses with base-withdrawn otherwise. Withdrawal writers mark under that lock, so an
+ * operation done before the release is ordered before any later mark, and a mark written before the
+ * check stops it. Take the checkout lock and the generation lease first, and never wait for a lease
+ * while holding this lock: gc holds it and only tries a lease without waiting.
+ */
+export function holdUnlessWithdrawn(scope: WithdrawalScope, generation: string, label = 'Base'): () => void {
+  const release = holdRepositoryFetchLock(resolveSharedStore(scope.store).fetchLockRoot, scope.repository.repo);
+  try {
+    if (hasWithdrawalMark(scope.repoDir, generation)) throw withdrawn(generation, label);
+    return release;
+  } catch (error) {
+    release();
     throw error;
   }
 }
 
+/** Runs one short synchronous `action` under {@link holdUnlessWithdrawn}. */
+export function whileNotWithdrawn<T>(scope: WithdrawalScope, generation: string, action: () => T, label = 'Base'): T {
+  const release = holdUnlessWithdrawn(scope, generation, label);
+  try { return action(); } finally { release(); }
+}
+
+/**
+ * The error for a generation that went missing after an earlier check: base-withdrawn if a mark
+ * exists once the withdrawal writers are excluded, otherwise `error`. gc writes the tombstone before
+ * it removes a withdrawn generation, under the same lock.
+ */
+export function missingOrWithdrawn(scope: WithdrawalScope, generation: string, error: unknown, label = 'Base'): unknown {
+  if (!missing(error)) return error;
+  try {
+    holdUnlessWithdrawn(scope, generation, label)();
+  } catch (refusal) {
+    return refusal;
+  }
+  return error;
+}
+
 function readManifestFile(repoDir: string, generation: string): BaseManifest {
-  if (hasWithdrawalMark(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
+  if (hasWithdrawalMark(repoDir, generation)) throw withdrawn(generation, 'Base');
   const dir = generationDirectory(repoDir, generation);
   ownedEntry(dir, true);
   const filename = path.join(dir, 'manifest.json');
@@ -342,10 +395,10 @@ function inspectSharedIndex(
   checkOverlay();
   let connection: DatabaseConnection;
   try {
-    connection = DatabaseConnection.openShared(overlay, base, purpose, unlock, () => {
-      // The lease excludes collection while we check the withdrawal marks and attach.
-      if (hasWithdrawalMark(repoDir, generation)) throw new SharedIndexError('base-withdrawn', `Base ${generation} was withdrawn`);
-    });
+    // The lease excludes collection. The SQLite attachment runs under the withdrawal writers' lock
+    // after a final check of the marks.
+    connection = DatabaseConnection.openShared(overlay, base, purpose, unlock,
+      attach => whileNotWithdrawn(checkout, generation, attach));
   } catch (error) {
     const withdrawn = error instanceof SharedIndexError && error.state === 'base-withdrawn';
     if (!withdrawn && !missing(error)) throw error;
@@ -376,8 +429,20 @@ function inspectSharedIndex(
     }
     status.differences = differences;
     if (refusal !== undefined) status.refusal = refusal;
+    if (purpose === 'read') {
+      // A mark written since the attachment refuses a new Ready result and leaves the registration.
+      try {
+        whileNotWithdrawn(checkout, generation, () => registerOverlay(checkout, generation, engineHash));
+      } catch (error) {
+        if (!(error instanceof SharedIndexError && error.state === 'base-withdrawn')) throw error;
+        connection.close();
+        status.differences = null;
+        delete status.refusal;
+        status.state = 'base-withdrawn';
+        return { status, connection: null };
+      }
+    }
     status.state = 'ready';
-    if (purpose === 'read') registerOverlay(checkout, generation, engineHash);
     return { status, connection };
   } catch (error) {
     connection.close();
