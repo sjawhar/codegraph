@@ -15,6 +15,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { CodeGraph } from '../src';
+import {
+  LARAVEL_FANOUT_CAP, laravelEventDomain, laravelEventSites, laravelEventTypeEdges,
+} from '../src/resolution/callback-synthesizer';
+import { expectChannelsFromSiteFiles, indexedView, passRun } from './synthesis-channel-split';
 
 describe('laravel-event synthesizer', () => {
   let dir: string;
@@ -27,7 +31,8 @@ describe('laravel-event synthesizer', () => {
     fs.writeFileSync(p, body);
   };
 
-  it('bridges event(new X) to listener handles via typed handles, the $listen map, unions, and fan-out; excludes jobs', async () => {
+  /** The first test's project: five events, typed, untyped ($listen), fan-out and union listeners, a job, one dispatching service. */
+  const writeSongProject = (): void => {
     for (const [name, body] of [
       ['SongLiked', 'public int $id; public function __construct(int $id) { $this->id = $id; }'],
       ['LibraryChanged', ''],
@@ -117,6 +122,10 @@ class SongService {
     }
 }
 `);
+  };
+
+  it('bridges event(new X) to listener handles via typed handles, the $listen map, unions, and fan-out; excludes jobs', async () => {
+    writeSongProject();
 
     const cg = await CodeGraph.init(dir, { silent: true });
     await cg.indexAll();
@@ -150,6 +159,26 @@ class SongService {
     cg.close?.();
   });
 
+  // INFRA-6812 R9 (D6, PR c4): an event's re-run is given only the files that hold its sites.
+  it('gives each event its edges from only the files that hold its sites', async () => {
+    writeSongProject();
+    const cg = await CodeGraph.init(dir, { silent: true });
+    try {
+      await cg.indexAll();
+      const { ctx } = indexedView(cg);
+      expectChannelsFromSiteFiles({
+        ctx,
+        domain: laravelEventDomain(ctx),
+        scan: (file, view) => laravelEventSites(file, view),
+        channel: (key, files, view) => laravelEventTypeEdges(key, files, view),
+        run: await passRun('laravelEdges', cg),
+        minChannels: 5,
+      });
+    } finally {
+      cg.destroy();
+    }
+  });
+
   it('produces no edges in a PHP project with no Laravel events (clean control)', async () => {
     write('src/Client.php', `<?php
 namespace Acme;
@@ -165,5 +194,48 @@ class Client {
       .get();
     expect(count.c).toBe(0);
     cg.close?.();
+  });
+
+  // INFRA-6812 R9 (D6, PR c4): a re-run of one event's channel counts the fan-out cap per
+  // (dispatching file, event). One file dispatches two events whose edges together reach the
+  // cap while each event's stay under it before each of its sites: every site gets every listener.
+  it('caps the fan-out per dispatching file and event, not per file', async () => {
+    const perEvent = Math.floor(LARAVEL_FANOUT_CAP / 2);
+    expect(2 * perEvent).toBeGreaterThanOrEqual(LARAVEL_FANOUT_CAP);
+    const handleLines = new Map<string, number[]>();
+    for (const event of ['AEvent', 'BEvent']) {
+      write(`app/Events/${event}.php`, `<?php\nnamespace App\\Events;\nclass ${event} {}\n`);
+      const classes = Array.from({ length: perEvent }, (_, i) =>
+        `class ${event}Listener${i} {\n    public function handle(${event} $event): void {}\n}\n`);
+      const text = `<?php\nnamespace App\\Listeners;\nuse App\\Events\\${event};\n${classes.join('')}`;
+      write(`app/Listeners/${event}Listeners.php`, text);
+      handleLines.set(event, text.split('\n').flatMap((line, i) => (line.includes('function handle(') ? [i + 1] : [])));
+    }
+    const sites = [['first', 'AEvent'], ['second', 'BEvent'], ['third', 'AEvent'], ['fourth', 'BEvent']] as const;
+    write('app/Services/Publisher.php', `<?php
+namespace App\\Services;
+use App\\Events\\AEvent;
+use App\\Events\\BEvent;
+class Publisher {
+${sites.map(([method, event]) => `    public function ${method}(): void { event(new ${event}()); }\n`).join('')}}
+`);
+    const expected = sites.flatMap(([method, event]) =>
+      handleLines.get(event)!.map((line) => `${method} > app/Listeners/${event}Listeners.php:${line}`));
+
+    const cg = await CodeGraph.init(dir, { silent: true });
+    try {
+      await cg.indexAll();
+      const rows = (cg as any).db.db
+        .prepare(
+          `SELECT s.name source, t.file_path tf, t.start_line tl
+           FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+           WHERE json_extract(e.metadata,'$.synthesizedBy') = 'laravel-event'`
+        )
+        .all() as { source: string; tf: string; tl: number }[];
+      expect(expected).toHaveLength(4 * perEvent);
+      expect(rows.map((r) => `${r.source} > ${r.tf}:${r.tl}`).sort()).toEqual([...expected].sort());
+    } finally {
+      cg.destroy();
+    }
   });
 });
