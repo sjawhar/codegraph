@@ -164,7 +164,10 @@ export async function tryDependencyPatch(options: ReplayOverlayOptions): Promise
     requirePatch(offsets.size === scan.paths.length, 'duplicate-source-scan-path');
     const previousSources = new Set(previousPaths);
     const candidates = new Set(inputPaths);
-    // Sources that entered or left the indexed list: by an edit, or by an ignore rule or config change.
+    // Sources that entered or left the indexed list: by an edit or by an ignore rule. A codegraph.json
+    // change never reaches this patch: the base read the file as a resolver input, so its changed
+    // witness forces the exact replay (init.ts 'changed-inherited-resolver-input'). A keyed route for
+    // it must first add these lookups (shared-keyed-deleted-sources.test.ts pins the fallback).
     // Git's index keeps a tracked source deleted from the working tree, so the scan (and the list the
     // predecessor published) can name a path that is not indexed: a changed path is in the list when
     // it is a file now, and was in it when the predecessor indexed it (ruling 206 item 3).
