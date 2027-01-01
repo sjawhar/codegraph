@@ -18,11 +18,6 @@ import { generationDirectory, openSharedIndex, overlayPath, SharedIndexError } f
 import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './expected-red';
 
 const EXPECTED_RED: ExpectedRedTable = {
-  // Ruby flow review (B3RevRFG2) H1: the keyed planner takes a file's language from its path, not the index.
-  'H1: a write-count edit in a file codegraph.json maps to Ruby is keyed with parity (.thor)':
-    { pr: 'b3', reason: /Reference::add_to targets against a fresh index/ },
-  'H1: a new call from a file codegraph.json maps to Ruby is keyed with parity (.thor)':
-    { pr: 'b3', reason: /Reference::add_to targets against a fresh index/ },
   // H2: the shared planner throws on a Ruby file the index stores over the source limit, and a plain Error on a vanished one.
   'H2: the base build and a keyed edit keep parity with a Ruby file over the source limit':
     { pr: 'b3', reason: /Cannot read Ruby parameter-flow input lib\/big\.rb/ },

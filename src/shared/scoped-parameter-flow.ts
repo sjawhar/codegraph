@@ -3,7 +3,6 @@ import type { CallSiteRow, ParameterFlowQueries } from '../db/parameter-flow-que
 import type { QueryBuilder } from '../db/queries';
 import { referenceNameTail } from '../db/reference-tail';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { detectLanguage } from '../extraction/grammars';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { createYielder } from '../resolution/cooperative-yield';
 import {
@@ -64,7 +63,9 @@ function ordinaryOwner(rawId: unknown, phase: unknown, attempt: unknown): Shared
 
 export interface SharedParameterFlowScope {
   prior: FlowMemberships;
+  /** Replaced files that the index holds as Ruby, now or in the predecessor (rubyFlowFiles). */
   changedFiles: readonly string[];
+  /** Old and new Ruby calls: the caller keeps a call by its raw reference's or source node's indexed language. */
   changedCalls: Iterable<SharedFlowCallInput>;
   /** Proof for a visible ordinary edge before the flow consumes it. */
   ordinaryEdgeOwner?(id: number): SharedFlowOrdinaryEdgeOwner;
@@ -581,7 +582,7 @@ export async function planSharedParameterFlows(
 ): Promise<SharedParameterFlowPlan> {
   const flow = queries.parameterFlows;
   const prior = scope?.prior;
-  const changed = new Set(scope?.changedFiles.filter(file => detectLanguage(file) === language));
+  const changed = new Set(scope?.changedFiles);
   const work: FlowWork = { partitionsEvaluated: 0, postingRows: 0, writeFilesRead: 0, writeTermsChanged: 0, ordinaryOutcomesRead: 0 };
   const partitions: DerivedPartitionUpdate[] = [];
   const selected = new Set<string>();
@@ -644,7 +645,6 @@ export async function planSharedParameterFlows(
   }
   for (const [name, delta] of countDeltas) if (delta) invalidate('write-count', name);
   for (const call of scope?.changedCalls ?? []) {
-    if (detectLanguage(call.filePath) !== language) continue;
     if (call.phase === 'before' && call.targetId === null && call.producerId !== undefined) {
       retiredFailedIds.add(call.producerId);
     } else if (call.phase === 'before') {
