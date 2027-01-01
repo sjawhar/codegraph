@@ -231,12 +231,6 @@ const cases: Record<string, SelectionCase> = {
  * named PR lands; an early green or another error fails the test.
  */
 const EXPECTED_RED: ExpectedRedTable = {
-  // Ruling 190: dart-libraries.ts posts no memoized pubspec read for its second reader.
-  // The reason matches only the named-reader check: a disagreement between the sources still fails.
-  'same readers: dart two readers': {
-    pr: 'c1',
-    reason: /named readers missing from producers: \[[^\]]*lib\/c\.dart:\d+:imports:package:app1\/a\.dart/,
-  },
   // The C++ include row after b3 (D5): P's only posting of the changed `kind src/util.h` operation has
   // producer 0, which the keyed patch counts as an unowned reader (replay-dependency-selection.ts,
   // the same rule at b2 and in the saved patch). The base build posts it: the C function-pointer
@@ -249,25 +243,6 @@ const EXPECTED_RED: ExpectedRedTable = {
   'same readers: cpp include header in an earlier search directory': {
     pr: 'c3',
     reason: /^EditShapeFallback: unowned-input-operation-reader at src\/shared\/replay-dependency-patch\.ts:\d+ .*; postings of the named readers in P \{"\d+ src\/a\.cpp:1:imports:util\.h"/,
-  },
-  // c2 deletes the ('scope', 'deferred') posting (R9 D4; its coverage moves to
-  // __tests__/shared-deferred-reach.test.ts). Until then no selection code touches it.
-  'posted scope|deferred alone': {
-    pr: 'c2',
-    reason: /named readers missing from producers: \[[^\]]*c\.ts:\d+:function_ref:this\.handle/,
-  },
-  // A Java call inherited through a changed base, written bare or on `this`: javaSupertypesOf's
-  // JAVA_SUPERS memo returns a hit without replaying its reads, so the reader posts no address the
-  // edit touches in P and the keyed sync keeps A.m where a fresh index answers A2.m. The memo-replay
-  // family is c1's (shared-memo-deps-a1.test.ts, 'JAVA_SUPERS (javaSupertypesOf)', also pr c1).
-  // The reason is the parity check of each test.
-  'hierarchy inherited call written bare and on this, Java subclass of a changed base': {
-    pr: 'c1',
-    reason: /^arm S: the published graph against a fresh index of T: expected /,
-  },
-  'hierarchy inherited call written bare and on this, Java subclass of a changed base, visibility plan withheld': {
-    pr: 'c1',
-    reason: /^the published graph against a fresh index of T; readers only the visibility plan found: .*: expected /s,
   },
 };
 
@@ -1164,9 +1139,12 @@ const throughRows: Record<string, KindRow> = {
     readers: [{ file: 'use.ts', kind: 'imports', name: 'utils' }],
   },
   // The only declaration of the name moves out of a __mocks__ directory: production code, which
-  // reads the graph without manual mocks (mocklessContextFor), now sees it.
-  'manual-mocks': {
-    kind: 'manual-mocks',
+  // reads the graph without manual mocks (mocklessContextFor), now sees it. c2's D4 deletes the
+  // ('manual-mocks', '') posting (manualMockNames: no answer depends on the mock set): a name
+  // enters or leaves the mock list only when a mock node of that name changes, which touches the
+  // name keys the reader's lookup posted, so the reader is selected through `name` alone.
+  'name, a declaration leaves __mocks__': {
+    kind: 'name',
     before: {
       'lib/__mocks__/helper.js': 'function helper() { return 1; }\n',
       'app/use.js': 'export function go() { return helper(); }\n',
@@ -1681,11 +1659,13 @@ describe('ANSWER_FIELDS are the node facts that decide a resolver answer', () =>
     }, 180_000);
 });
 
-// ---- Posting kinds outside the section 6 table: framework-set, project-package-inventory, scope|deferred ----
+// ---- Posting kinds outside the section 6 table: framework-set, project-package-inventory ----
 
 /**
- * Repair plan section 10, seventeenth change log: the resolver posts three kinds the kind table
- * does not list. Each row changes what one of them answers for a named reader. Both arms may select
+ * Repair plan section 10, seventeenth change log: the resolver posts kinds the kind table does not
+ * list. Each row changes what one of them answers for a named reader. (The third, ('scope',
+ * 'deferred'), is gone: c2's D4 deletes it, and the deferred pass's reader of its row, `this.handle`
+ * in inheritedMember, posts `deferred-member-file|p.ts`, the walkedRows row `deferred-member-file`.) Both arms may select
  * the named readers only through `through` (a kind, or one `kind|key` address), and the published
  * graph must equal a fresh index of T. Each control selects them through no posting: they are not
  * re-resolved, the sync stays keyed, and the fresh index rejects it.
@@ -1758,8 +1738,6 @@ const postedRows: Record<string, PostedRow> = {
     change: { 'lib/index.ts': 'export function x() { return 1; }\n' },
     readers: [{ file: 'use.ts', kind: 'calls', name: 'x' }],
   },
-  // `this.handle` is no member of C, so the first pass defers it (deferReference); P gains handle.
-  'scope|deferred': { through: 'scope|deferred', ...inheritedMember, withholdVisibilityReaders: true },
 };
 
 /** Each named reader posted an address that is `through` in P; a failure names what each posted. */
