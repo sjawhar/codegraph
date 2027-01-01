@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import CodeGraph, { getDatabasePath } from '../src';
 import * as ftsScorer from '../src/db/fts-scorer';
 import * as sqliteAdapter from '../src/db/sqlite-adapter';
+import * as callbackSynthesis from '../src/resolution/callback-synthesizer';
 import { buildBase } from '../src/shared/build';
 import { git, sharedCheckout, type SharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
@@ -210,13 +211,29 @@ function quote(name: string): string {
 }
 
 /**
- * Drop one guard, then write into its table with that guard's operation. The
- * write keeps the row's values but leaves the seal row in place, as a write
- * past a missing guard does. Returns the rows written and whether the seal stayed.
+ * The row a guard watches, read from the guard's own WHEN clause
+ * (`OLD.column = 'literal'` or `NEW.column = 'literal'`); no filter for a
+ * guard on every row of its table. A write past the dropped guard must touch
+ * that row: a write to any other row does not fire the guard.
+ */
+function watchedRow(trigger: Trigger): { where: string; values: string[] } {
+  const when = /\bWHEN\s+([\s\S]+?)\s+BEGIN\b/i.exec(trigger.sql)?.[1];
+  if (when === undefined) return { where: '', values: [] };
+  const match = /\b(?:OLD|NEW)\.("?)(\w+)\1\s*=\s*'((?:[^']|'')*)'/i.exec(when);
+  expect(match, `the guard's WHEN clause names one row: ${trigger.sql}`).not.toBeNull();
+  return { where: `WHERE ${quote(match![2]!)} = ?`, values: [match![3]!.replaceAll("''", "'")] };
+}
+
+/**
+ * Drop one guard, then write into its table with that guard's operation, on
+ * the row the guard watches. The write keeps the row's values but leaves the
+ * seal row in place, as a write past a missing guard does. Returns the rows
+ * written and whether the seal stayed.
  */
 function dropGuardAndWrite(overlay: string, trigger: Trigger): { written: number; sealed: boolean } {
   const operation = /\bAFTER\s+(INSERT|UPDATE|DELETE)\s+ON\b/i.exec(trigger.sql)?.[1]?.toUpperCase();
   expect(operation, trigger.sql).toBeDefined();
+  const watched = watchedRow(trigger);
   const { db } = createDatabase(overlay);
   try {
     // A foreign-key cascade (nodes to edges) would also write another sealed
@@ -225,7 +242,8 @@ function dropGuardAndWrite(overlay: string, trigger: Trigger): { written: number
     db.pragma('foreign_keys = OFF');
     db.exec(`DROP TRIGGER main.${quote(trigger.name)}`);
     const table = `main.${quote(trigger.table)}`;
-    const row = db.prepare(`SELECT * FROM ${table} LIMIT 1`).get() as Record<string, unknown> | undefined;
+    const row = db.prepare(`SELECT * FROM ${table} ${watched.where} LIMIT 1`).get(...watched.values) as
+      Record<string, unknown> | undefined;
     let written = 0;
     if (row) {
       const columns = Object.keys(row);
@@ -347,10 +365,13 @@ function dropGuard(overlay: string, trigger: Trigger): void {
   try { db.exec(`DROP TRIGGER main.${quote(trigger.name)}`); } finally { db.close(); }
 }
 
-/** Whether the guard's table holds a row that a write past the dropped guard can rewrite. */
+/** Whether the guard's table holds the row the guard watches, which a write past the dropped guard can rewrite. */
 function hasRow(overlay: string, trigger: Trigger): boolean {
+  const watched = watchedRow(trigger);
   const { db } = createDatabase(overlay);
-  try { return db.prepare(`SELECT 1 FROM main.${quote(trigger.table)} LIMIT 1`).get() !== undefined; } finally { db.close(); }
+  try {
+    return db.prepare(`SELECT 1 FROM main.${quote(trigger.table)} ${watched.where} LIMIT 1`).get(...watched.values) !== undefined;
+  } finally { db.close(); }
 }
 
 function expectJournal(checkout: SharedCheckout, mode: 'delete' | 'wal'): void {
@@ -410,6 +431,41 @@ async function keyedSynthesis(target = 'intermediate_action'): Promise<Published
   return fixture;
 }
 
+/** Publish the first edit of `files` by keyed replay from the base. */
+async function keyedEdit(files: Record<string, string>, file: string, source: string): Promise<Published> {
+  const fixture = await sharedFixture(files);
+  write(fixture.checkout.root, file, source);
+  expect(outcome(await observeSync(fixture.checkout)), 'the first edit is keyed from the base').toBe('keyed');
+  return fixture;
+}
+
+const pythonFiles = { [providerPath]: synthesisFiles[providerPath], [readerPath]: reader('existing_action') };
+const mount = (prefix: string) =>
+  `import express from 'express';\nimport routes from './routes';\nconst app = express();\napp.use('${prefix}', routes);\n`;
+/** An Express router mounted at `/`. Remounting it renames its route in Express's post-extract step. */
+const expressFiles = {
+  ...pythonFiles,
+  'package.json': JSON.stringify({ dependencies: { express: '^5.0.0' } }),
+  'app.ts': mount('/'),
+  'routes.ts': "import { Router } from 'express';\nconst routes = Router();\nfunction item(req, res) { res.send('item'); }\nroutes.get('/item', item);\nexport default routes;\n",
+};
+const screenApp = (body: string) => `import { Screen } from './Screen';\n\nexport function App() {\n  return ${body};\n}\n`;
+/** A React component that renders another: JSX synthesis proposes an edge from App to Screen. */
+const jsxFiles = {
+  ...pythonFiles,
+  'package.json': JSON.stringify({ dependencies: { react: '^19.0.0' } }),
+  'Screen.tsx': 'export function Screen() {\n  return <main>Screen</main>;\n}\n',
+  'App.tsx': screenApp('<Screen />'),
+};
+/** A Ruby parameter flow: the one call site of Reference#add_to passes a TableDefinition as `table`. */
+const rubyFlowFiles = {
+  ...synthesisFiles,
+  'lib/reference.rb': 'class Reference\n  def add_to(table)\n    table.column(:a)\n  end\nend\n',
+  'lib/tables.rb': 'class TableDefinition\n  def references(name)\n    Reference.new.add_to(self)\n  end\n\n  def column(name)\n    name\n  end\nend\n',
+};
+/** A Go file whose path sorts before the others: removing it moves the base edges after its own. */
+const earlyGo = 'package affected\nfunc early() {\n  background()\n}\n';
+
 /**
  * Each way an overlay with prior rows is published, the routes that may keep
  * its rows, whether it has dependency coverage, and whether it holds a seal.
@@ -423,6 +479,8 @@ async function keyedSynthesis(target = 'intermediate_action'): Promise<Published
  */
 const guardFixtures: Array<{
   label: string; routes: readonly Route[]; covered: boolean; sealed: boolean; build: () => Promise<Published>;
+  /** The table whose guards this fixture exists to put in the population, asserted before any cell runs. */
+  holds?: string;
 }> = [
   { label: 'keyed publication, first edit from the base', routes: ['shortcut', 'keyed'], covered: true, sealed: true,
     build: () => keyedSynthesis() },
@@ -453,6 +511,34 @@ const guardFixtures: Array<{
     expectJournal(fixture.checkout, 'delete');
     return fixture;
   } },
+  // Each fixture below publishes a covered overlay that holds one more kind of
+  // guard, which `holds` names and the test asserts in the population read from the schema.
+  { label: 'keyed Express remount, a post-extract node override', routes: ['shortcut', 'keyed'], covered: true, sealed: true,
+    holds: 'overlay_post_extract_nodes', build: () => keyedEdit(expressFiles, 'app.ts', mount('/new')) },
+  // A Ruby file turns on the gate of sidekiqEdges, a synthesis pass keyed
+  // replay does not settle yet (review control B5, expected red until PR c3),
+  // so every edit in a project with a Ruby file falls back to exact replay,
+  // which writes no flow-order row. The gate is off for this whole case (the
+  // base, every sync and the fresh index), as the shared memo cases turn it off.
+  { label: 'keyed publication with a Ruby parameter flow, the flow-order row', routes: ['shortcut', 'keyed'], covered: true,
+    sealed: true, holds: 'project_metadata', build: () => {
+    const sidekiq = callbackSynthesis.SYNTH_PASSES.find(pass => pass.name === 'sidekiqEdges');
+    if (!sidekiq) throw new Error('No synthesis pass named sidekiqEdges');
+    vi.spyOn(sidekiq, 'gate').mockReturnValue(false);
+    return keyedEdit(rubyFlowFiles, readerPath, reader('intermediate_action'));
+  } },
+  { label: 'keyed JSX synthesis, proposal replacements', routes: ['shortcut', 'keyed'], covered: true, sealed: true,
+    holds: 'synthesis_proposal_replacements', build: () => keyedEdit(jsxFiles, 'App.tsx', screenApp('<section><Screen /></section>')) },
+  { label: 'Go exact replay with coverage and a shifted base edge order, without WAL', routes: ['shortcut', 'go patch'],
+    covered: true, sealed: true, holds: 'overlay_base_edge_order', build: async () => {
+    vi.spyOn(sqliteAdapter, 'canBackupDatabase').mockReturnValue(false);
+    const fixture = await sharedFixture({ ...goFiles, 'a_early.go': earlyGo }, root => {
+      fs.unlinkSync(path.join(root, 'a_early.go'));
+      write(root, 'provider.go', goProvider);
+    });
+    expectJournal(fixture.checkout, 'delete');
+    return fixture;
+  } },
 ];
 
 /** The checkout change a route needs; returns the function that undoes it. */
@@ -479,6 +565,18 @@ for (const fixture of guardFixtures) {
     const overlay = overlayPath(checkout);
     const restore = keepPristine(checkout, directory);
     const withRows = new Set(guards.filter(guard => hasRow(overlay, guard)).map(guard => guard.name));
+    const population: Record<string, string[]> = {};
+    for (const guard of guards) (population[guard.table] ??= []).push(guard.name);
+    console.log(JSON.stringify({ check: 'predecessor-guard-population', fixture: fixture.label, population, withRows: [...withRows] }));
+    if (fixture.holds) {
+      // The precondition: the population read from the overlay holds a guard
+      // on every write to this table, each over a row that a write can reach.
+      const held = guards.filter(guard => guard.table === fixture.holds);
+      const operations = held.map(guard => /\bAFTER\s+(INSERT|UPDATE|DELETE)\s+ON\b/i.exec(guard.sql)?.[1]?.toUpperCase()).sort();
+      expect(operations, `${fixture.label}: the overlay guards every write to ${fixture.holds}`).toEqual(['DELETE', 'INSERT', 'UPDATE']);
+      expect(held.filter(guard => !withRows.has(guard.name)).map(guard => guard.name),
+        `${fixture.label}: ${fixture.holds} holds the row each of its guards watches`).toEqual([]);
+    }
     // A rebuild after damage must equal a fresh index. Checked on the first
     // damage with a write on each route, on each damage that made the open
     // itself fail before the fix, and, for an overlay without coverage, on
