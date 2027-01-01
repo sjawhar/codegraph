@@ -3402,7 +3402,7 @@ async function mybatisJavaXmlEdges(queries: QueryBuilder, onYield: MaybeYield): 
  * The `<ClassName>::<id>` an XML statement is for: its qualified name is
  * `<namespace>::<id>`, and `ClassName` is the namespace's last dotted segment.
  */
-function mybatisStatementKey(xml: Node): string | undefined {
+export function mybatisStatementKey(xml: Node): string | undefined {
   const colonIdx = xml.qualifiedName.lastIndexOf('::');
   if (colonIdx < 0) return undefined;
   const namespace = xml.qualifiedName.slice(0, colonIdx);

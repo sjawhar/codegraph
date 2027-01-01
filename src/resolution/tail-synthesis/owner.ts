@@ -19,6 +19,9 @@ import {
   flutterBuildDomain,
   kotlinExpectActualDomain,
   kotlinExpectActualNameEdges,
+  mybatisJavaXmlDomain,
+  mybatisJavaXmlStatementEdges,
+  mybatisStatementKey,
 } from '../callback-synthesizer';
 import type { CapturedView, SynthesisChange } from '../synthesis-pass-evaluators';
 import { partitionedEvaluator, prefixedKeys, type PartitionedEvaluator } from './partitioned';
@@ -128,5 +131,17 @@ export const OWNER_EVALUATORS: Record<string, PartitionedEvaluator> = {
       const key = expoModuleMethodKey(node);
       return key ? EXPO_METHOD.key(key) : undefined;
     }),
+  }),
+  /**
+   * One partition per `<ClassName>::<id>` of a MyBatis XML statement (it always
+   * holds `::`, so it is never a reserved partition). A Java or Kotlin method that
+   * joins a key meets the key's stored `name` read.
+   */
+  mybatisEdges: partitionedEvaluator({
+    pass: 'mybatisEdges',
+    domain: (view) => mybatisJavaXmlDomain(view.queries),
+    item: (key, view) => mybatisJavaXmlStatementEdges(key, view.queries),
+    candidates: (change) => changedKeys(change, (node) =>
+      node.kind === 'method' && node.language === 'xml' ? mybatisStatementKey(node) : undefined),
   }),
 };

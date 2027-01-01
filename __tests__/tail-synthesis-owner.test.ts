@@ -68,3 +68,5 @@ describeTailPassCapture('kotlinExpectActual', {
 });
 
 describeTailPassCapture('expoXPlatEdges');
+
+describeTailPassCapture('mybatisEdges');
