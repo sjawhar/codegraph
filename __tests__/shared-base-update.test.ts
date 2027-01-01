@@ -279,8 +279,9 @@ function expectInvariantFailure(f: Fixture, args: string[], fault: string, invar
   expect(fs.readFileSync(report, 'utf8')).toBe(fault);
   expect(result.stdout.trim().split('\n')).toHaveLength(1);
   expect(JSON.parse(result.stdout)).toMatchObject({ invariant });
-  // A phase line records a completed phase; checks that failed did not complete.
-  const phases = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line).phase);
+  // A phase writes a start line and, once it completes, a complete line; checks that failed did not complete.
+  const phases = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    .filter(row => row.event === 'complete').map(row => row.phase);
   expect(phases.at(-1)).toBe('base-materialize');
   expect(phases).not.toContain('base-invariants');
 }
@@ -1091,13 +1092,15 @@ describe.runIf(process.platform === 'linux')('shared base commands', () => {
       CODEGRAPH_TRACE_SHARED_PHASES: trace, BASE_TEST_SLOW_QUICK_CHECK: String(slowQuickCheckMs),
     }));
     expectSealed(f, manifest);
-    const rows: Array<{ phase: string; wallMs: number; cpuMicros: number }> =
+    const rows: Array<{ phase: string; event: string; wallMs: number; cpuMicros: number }> =
       fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    const names = rows.map(row => row.phase);
+    // Each phase writes a start line and a complete line; the timings are on the complete line.
+    const completed = rows.filter(row => row.event === 'complete');
+    const names = completed.map(row => row.phase);
     expect(names.filter(name => name === 'base-invariants')).toHaveLength(1);
     expect(names.slice(names.indexOf('base-materialize'))).toEqual(['base-materialize', 'base-invariants']);
     // The held quick_check lands in this phase, so the phase encloses the seal's checks.
-    const invariants = rows.at(-1)!;
+    const invariants = completed.at(-1)!;
     expect(invariants.wallMs).toBeGreaterThanOrEqual(slowQuickCheckMs);
     expect(Number.isSafeInteger(invariants.cpuMicros)).toBe(true);
   });
