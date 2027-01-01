@@ -2608,7 +2608,70 @@ export async function reactJsxChildEdges(
  */
 async function vueTemplateEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
+  const edges: Edge[] = [];
+  const nuxtComponents = await vueNuxtComponents(ctx, onYield);
+  for (const file of vueTemplateDomain(ctx)) {
+    if ((++scannedFiles & 15) === 0) await onYield();
+    for (const edge of vueTemplateFileEdges(file, nuxtComponents, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The `.vue` files vueEdges reads, in the pass's order: its domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per file.
+ */
+export function vueTemplateDomain(ctx: ResolutionContext): string[] {
+  return ctx.getAllFiles().filter((file) => file.endsWith('.vue'));
+}
+
+/**
+ * Nuxt auto-imports nested components by a DIRECTORY-PREFIXED name —
+ * `components/media/Card.vue` is used as `<MediaCard/>`, not `<Card/>` — but
+ * the component node is named by basename (`Card`), so a direct tag match
+ * misses it (flat components match by basename and don't need this). Map each
+ * nested component's Nuxt name → node (the first in index order) so those
+ * template usages resolve. It is vueEdges' domain table: built from every
+ * component node, once per run; a file reads it by the tags it names.
+ */
+export async function vueNuxtComponents(ctx: ResolutionContext, onYield: MaybeYield): Promise<Map<string, Node>> {
   let scanned255 = 0;
+  const nuxtComponents = new Map<string, Node>();
+  for (const c of (ctx.iterateNodesByKind?.('component') ?? ctx.getNodesByKind('component'))) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    const nn = nuxtComponentName(c.filePath);
+    if (nn && !nuxtComponents.has(nn)) nuxtComponents.set(nn, c);
+  }
+  return nuxtComponents;
+}
+
+/**
+ * The names a component answering the Nuxt name `tag` is likely to carry: its
+ * file's basename, for each tail of `tag` that starts a word, as written in
+ * PascalCase, kebab-case or camelCase (`MediaCard` → `MediaCard`, `media-card`,
+ * `mediaCard`, `Card`, `card`).
+ */
+function nuxtComponentBasenames(tag: string): Set<string> {
+  const names = new Set<string>();
+  for (let i = 0; i < tag.length; i++) {
+    if (tag[i]! < 'A' || tag[i]! > 'Z') continue;
+    const tail = tag.slice(i);
+    names.add(tail);
+    names.add(tail.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase());
+    names.add(tail.charAt(0).toLowerCase() + tail.slice(1));
+  }
+  return names;
+}
+
+/**
+ * vueEdges for one `.vue` file: the file's template tags → the components they
+ * render, and its event bindings → their handlers. Every edge starts at this
+ * file's component node, so no other file can emit the same pair. A Nuxt
+ * dir-prefixed name is looked up in `nuxtComponents` (vueNuxtComponents); the
+ * file records that lookup by key: each basename a component answering the
+ * tag can carry, and the chosen component's own name in its file.
+ */
+export function vueTemplateFileEdges(file: string, nuxtComponents: ReadonlyMap<string, Node>, ctx: ResolutionContext): Edge[] {
   const edges: Edge[] = [];
   const seen = new Set<string>();
   const COMPONENT_KINDS = new Set(['component', 'function', 'class']);
@@ -2616,104 +2679,95 @@ async function vueTemplateEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
   // A composable's returned member may be a fn (`function close(){}`) or an
   // arrow assigned to a const (`const close = () => {}`).
   const RETURN_KINDS = new Set(['method', 'function', 'variable', 'constant']);
-  // Nuxt auto-imports nested components by a DIRECTORY-PREFIXED name —
-  // `components/media/Card.vue` is used as `<MediaCard/>`, not `<Card/>` — but
-  // the component node is named by basename (`Card`), so a direct tag match
-  // misses it (flat components match by basename and don't need this). Map each
-  // nested component's Nuxt name → node so those template usages resolve.
-  const nuxtComponents = new Map<string, Node>();
-  for (const c of (ctx.iterateNodesByKind?.('component') ?? ctx.getNodesByKind('component'))) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const nn = nuxtComponentName(c.filePath);
-    if (nn && !nuxtComponents.has(nn)) nuxtComponents.set(nn, c);
+  const content = ctx.readFile(file);
+  const tpl = content && content.match(/<template[^>]*>([\s\S]*)<\/template>/i)?.[1];
+  if (!tpl) return edges;
+  const comp = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
+  if (!comp) return edges;
+  const nuxtComponent = (tag: string): Node | undefined => {
+    for (const name of nuxtComponentBasenames(tag)) ctx.observeDependency?.('name', name);
+    const c = nuxtComponents.get(tag);
+    if (c) ctx.observeDependency?.('file-name', JSON.stringify([c.filePath, c.name]), false);
+    return c;
+  };
+
+  // Composable-destructure map: alias → { composable, key }. Lets us resolve a
+  // template handler that isn't a local function but a destructured composable
+  // return (`@click="closeSidebar"` ← `const { close: closeSidebar } = useSidebarControl()`).
+  const script = content.match(/<script[^>]*>([\s\S]*?)<\/script>/i)?.[1] ?? '';
+  const destructured = new Map<string, { composable: string; key: string }>();
+  VUE_DESTRUCTURE_RE.lastIndex = 0;
+  let dm: RegExpExecArray | null;
+  while ((dm = VUE_DESTRUCTURE_RE.exec(script))) {
+    if (!/^use[A-Z]/.test(dm[2]!)) continue; // composables / hooks only
+    for (const part of dm[1]!.split(',')) {
+      const pm = part.trim().match(/^(\w+)\s*(?::\s*(\w+))?$/); // key | key: alias
+      if (pm) destructured.set(pm[2] || pm[1]!, { composable: dm[2]!, key: pm[1]! });
+    }
   }
-  for (const file of ctx.getAllFiles()) {
-    if ((++scannedFiles & 15) === 0) await onYield();
-    if (!file.endsWith('.vue')) continue;
-    const content = ctx.readFile(file);
-    const tpl = content && content.match(/<template[^>]*>([\s\S]*)<\/template>/i)?.[1];
-    if (!tpl) continue;
-    const comp = ctx.getNodesInFile(file).find((n) => n.kind === 'component');
-    if (!comp) continue;
 
-    // Composable-destructure map: alias → { composable, key }. Lets us resolve a
-    // template handler that isn't a local function but a destructured composable
-    // return (`@click="closeSidebar"` ← `const { close: closeSidebar } = useSidebarControl()`).
-    const script = content.match(/<script[^>]*>([\s\S]*?)<\/script>/i)?.[1] ?? '';
-    const destructured = new Map<string, { composable: string; key: string }>();
-    VUE_DESTRUCTURE_RE.lastIndex = 0;
-    let dm: RegExpExecArray | null;
-    while ((dm = VUE_DESTRUCTURE_RE.exec(script))) {
-      if (!/^use[A-Z]/.test(dm[2]!)) continue; // composables / hooks only
-      for (const part of dm[1]!.split(',')) {
-        const pm = part.trim().match(/^(\w+)\s*(?::\s*(\w+))?$/); // key | key: alias
-        if (pm) destructured.set(pm[2] || pm[1]!, { composable: dm[2]!, key: pm[1]! });
-      }
-    }
+  let added = 0;
+  const addEdge = (target: Node | undefined, meta: Record<string, unknown>) => {
+    if (added >= MAX_JSX_CHILDREN || !target || target.id === comp.id ||
+        crossesCodeBoundary(comp.language, target.language)) return;
+    const k = `${comp.id}>${target.id}>${meta.synthesizedBy}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    edges.push({ source: comp.id, target: target.id, kind: 'calls', line: comp.startLine, provenance: 'heuristic', metadata: meta });
+    added++;
+  };
+  // Prefer a target in THIS SFC (handlers live in the same file's script) —
+  // avoids cross-file mis-match when a name repeats across a monorepo. A name
+  // the SFC imports from a package (`import { NButton } from 'naive-ui'`) is
+  // the package's: no other project symbol, nor a Nuxt auto-imported
+  // component (`fallback`), is what it renders or calls.
+  const resolve = (name: string, kinds: Set<string>, fallback?: Node): Node | undefined => {
+    const matches = ctx.getNodesByName(name).filter((n) => kinds.has(n.kind) && !isManualMockHiddenFrom(n.filePath, file));
+    const local = matches.find((n) => n.filePath === file);
+    if (local || importedFromPackage(ctx, name, file)) return local;
+    return matches[0] ?? fallback;
+  };
 
-    let added = 0;
-    const addEdge = (target: Node | undefined, meta: Record<string, unknown>) => {
-      if (added >= MAX_JSX_CHILDREN || !target || target.id === comp.id ||
-          crossesCodeBoundary(comp.language, target.language)) return;
-      const k = `${comp.id}>${target.id}>${meta.synthesizedBy}`;
-      if (seen.has(k)) return;
-      seen.add(k);
-      edges.push({ source: comp.id, target: target.id, kind: 'calls', line: comp.startLine, provenance: 'heuristic', metadata: meta });
-      added++;
-    };
-    // Prefer a target in THIS SFC (handlers live in the same file's script) —
-    // avoids cross-file mis-match when a name repeats across a monorepo. A name
-    // the SFC imports from a package (`import { NButton } from 'naive-ui'`) is
-    // the package's: no other project symbol, nor a Nuxt auto-imported
-    // component (`fallback`), is what it renders or calls.
-    const resolve = (name: string, kinds: Set<string>, fallback?: Node): Node | undefined => {
-      const matches = ctx.getNodesByName(name).filter((n) => kinds.has(n.kind) && !isManualMockHiddenFrom(n.filePath, file));
-      const local = matches.find((n) => n.filePath === file);
-      if (local || importedFromPackage(ctx, name, file)) return local;
-      return matches[0] ?? fallback;
-    };
-
-    let m: RegExpExecArray | null;
-    VUE_KEBAB_RE.lastIndex = 0;
-    while ((m = VUE_KEBAB_RE.exec(tpl))) {
-      const tag = kebabToPascal(m[1]!);
-      addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponents.get(tag)), { synthesizedBy: 'jsx-render', via: m[1] });
-    }
-    // PascalCase component tags. Try a direct name match first (flat components
-    // and explicit registrations), then the Nuxt dir-prefixed auto-import name
-    // (`<MediaCard>` → components/media/Card.vue). Built-ins match neither → no edge.
-    VUE_PASCAL_RE.lastIndex = 0;
-    while ((m = VUE_PASCAL_RE.exec(tpl))) {
-      const tag = m[1]!;
-      addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponents.get(tag)), { synthesizedBy: 'jsx-render', via: tag });
-    }
-    VUE_HANDLER_RE.lastIndex = 0;
-    while ((m = VUE_HANDLER_RE.exec(tpl))) {
-      const event = m[1]!;
-      const expr = m[2]!.trim();
-      if (expr.includes('=>') || expr.startsWith('$')) continue; // inline arrow / $emit
-      // `@click="save"` names a method Vue calls with the event. A handler that
-      // is an expression — `save(item)`, `emit('close')`, `open = true` — is
-      // the template's own code: the Vue extractor records its calls, on their
-      // line (#2340), so resolving its leading name here too doubled those
-      // edges and bound `emit(…)` / `open = …` to any function of that name.
-      const name = expr.match(/^([A-Za-z_$][\w$]*)\s*(?:\(|$)/)?.[1];
-      if (!name) continue;
-      const direct = name === expr ? resolve(name, HANDLER_KINDS) : undefined;
-      if (direct) { addEdge(direct, { synthesizedBy: 'vue-handler', event }); continue; }
-      // Composable-destructure handler → resolve to the composable's returned fn.
-      const d = destructured.get(name);
-      if (!d) continue;
-      const composable = resolve(d.composable, HANDLER_KINDS);
-      // Resolve to the SPECIFIC returned member (e.g. `close`) defined in the
-      // composable's file. No fallback to the composable itself — the component
-      // already has a static `useX()` call edge, so that would just be redundant
-      // and less precise.
-      const keyFn = composable
-        ? ctx.getNodesByName(d.key).find((n) => RETURN_KINDS.has(n.kind) && n.filePath === composable.filePath)
-        : undefined;
-      if (keyFn) addEdge(keyFn, { synthesizedBy: 'vue-handler', event, via: d.composable });
-    }
+  let m: RegExpExecArray | null;
+  VUE_KEBAB_RE.lastIndex = 0;
+  while ((m = VUE_KEBAB_RE.exec(tpl))) {
+    const tag = kebabToPascal(m[1]!);
+    addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponent(tag)), { synthesizedBy: 'jsx-render', via: m[1] });
+  }
+  // PascalCase component tags. Try a direct name match first (flat components
+  // and explicit registrations), then the Nuxt dir-prefixed auto-import name
+  // (`<MediaCard>` → components/media/Card.vue). Built-ins match neither → no edge.
+  VUE_PASCAL_RE.lastIndex = 0;
+  while ((m = VUE_PASCAL_RE.exec(tpl))) {
+    const tag = m[1]!;
+    addEdge(resolve(tag, COMPONENT_KINDS, nuxtComponent(tag)), { synthesizedBy: 'jsx-render', via: tag });
+  }
+  VUE_HANDLER_RE.lastIndex = 0;
+  while ((m = VUE_HANDLER_RE.exec(tpl))) {
+    const event = m[1]!;
+    const expr = m[2]!.trim();
+    if (expr.includes('=>') || expr.startsWith('$')) continue; // inline arrow / $emit
+    // `@click="save"` names a method Vue calls with the event. A handler that
+    // is an expression — `save(item)`, `emit('close')`, `open = true` — is
+    // the template's own code: the Vue extractor records its calls, on their
+    // line (#2340), so resolving its leading name here too doubled those
+    // edges and bound `emit(…)` / `open = …` to any function of that name.
+    const name = expr.match(/^([A-Za-z_$][\w$]*)\s*(?:\(|$)/)?.[1];
+    if (!name) continue;
+    const direct = name === expr ? resolve(name, HANDLER_KINDS) : undefined;
+    if (direct) { addEdge(direct, { synthesizedBy: 'vue-handler', event }); continue; }
+    // Composable-destructure handler → resolve to the composable's returned fn.
+    const d = destructured.get(name);
+    if (!d) continue;
+    const composable = resolve(d.composable, HANDLER_KINDS);
+    // Resolve to the SPECIFIC returned member (e.g. `close`) defined in the
+    // composable's file. No fallback to the composable itself — the component
+    // already has a static `useX()` call edge, so that would just be redundant
+    // and less precise.
+    const keyFn = composable
+      ? ctx.getNodesByName(d.key).find((n) => RETURN_KINDS.has(n.kind) && n.filePath === composable.filePath)
+      : undefined;
+    if (keyFn) addEdge(keyFn, { synthesizedBy: 'vue-handler', event, via: d.composable });
   }
   return edges;
 }
