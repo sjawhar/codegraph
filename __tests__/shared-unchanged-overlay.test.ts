@@ -6,7 +6,9 @@
  *    the predecessor proof accepts it (`isCurrentOverlay` in src/shared/init.ts).
  *    A refusal of the proof routes the sync to replay, which reports why; any
  *    other error there is a defect and reaches the caller (M5, b1's condition on
- *    sink tests): each test first shows its injection fired.
+ *    sink tests): each test first shows its injection fired. An input the proof
+ *    cannot read (RetryOrRefuse, ruling 136 §5) refuses the sync before any
+ *    replay, as it does on every other route (B2 review batch 3 L-4).
  * 2. The keyed route from the base over a tree with no change publishes the
  *    staged first predecessor. That overlay must read, through
  *    `project_metadata`, the frameworks a fresh index of the same tree records.
@@ -23,9 +25,9 @@ import { initShared, syncShared } from '../src/shared/init';
 import { prepareOverlayInputReceipt } from '../src/shared/overlay-input-receipt';
 import * as replay from '../src/shared/replay';
 import * as predecessorProof from '../src/shared/replay-predecessor-proof';
-import { IncompatibleOrDamaged } from '../src/shared/replay-refusals';
+import { IncompatibleOrDamaged, RetryOrRefuse } from '../src/shared/replay-refusals';
 import { compareSnapshot } from '../src/shared/snapshot';
-import { generationDirectory, readManifest } from '../src/shared/store';
+import { generationDirectory, overlayPath, readManifest, SharedIndexError } from '../src/shared/store';
 import { GO_MODULE, GO_TREE, goMod, openReadOnly, sharedFixture, stockIndex, withEnv } from './shared-metadata-fixture';
 
 const directories: string[] = [];
@@ -157,6 +159,22 @@ linuxTest('a refusal of the current-overlay proof still routes an unchanged sync
   expect(outcome, observed).toBe('the sync resolved');
   expect(replays.runs, `the refused proof sends the sync to replay; ${observed}`).toBeGreaterThan(0);
   expect(await syncShared(checkout)).toBe(generation);
+}, 180_000);
+
+linuxTest('an unreadable input in the current-overlay proof refuses the sync', async () => {
+  // RetryOrRefuse is a refusal of the sync (ruling 136 §5), not a proof that the overlay is stale.
+  const { checkout } = await overlayWithDelta('github.com/example/unchanged-overlay-unreadable');
+  const before = fs.statSync(overlayPath(checkout)).ino;
+  const replays = countReplays();
+  const injected = injectCurrentOverlayProof(new RetryOrRefuse('unreadable-required-input'));
+  const outcome = await settle(syncShared(checkout));
+  const observed = `outcome ${describeOutcome(outcome)}; replays ${replays.runs}`;
+  expect(injected.fired, `the injection in isCurrentOverlay fired; ${observed}`).toBe(1);
+  expect(replays.runs, `the unreadable input refuses before any replay; ${observed}`).toBe(0);
+  expect(outcome instanceof SharedIndexError && { state: outcome.state, detail: outcome.detail },
+    `the sync refuses with the unreadable input's reason; ${observed}`)
+    .toEqual({ state: 'needs-rebase', detail: 'Sync refused (unreadable-required-input)' });
+  expect(fs.statSync(overlayPath(checkout)).ino, 'nothing was published over the overlay').toBe(before);
 }, 180_000);
 
 // ---------------------------------------------------------------------------
