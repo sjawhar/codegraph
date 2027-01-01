@@ -19,8 +19,8 @@
 // exemption. Graph rows are always strict and keep their multiplicity.
 // Prints the row accounting as JSON. Exit 0 all rows strict, explained or not
 // applicable, 1 STANDALONE_DIFF, 2 UNKNOWN (no parser evidence, a failed native
-// parser probe, subjects not distinct, or a dump with no nodes or files rows or
-// a section cut short).
+// parser probe, subjects not distinct, a dump with no nodes or files rows or a
+// section cut short, or a --before read that exits nonzero or prints nothing).
 // Admission: a graph table the dump lists with 0 rows is compared like any
 // other. In native mode a project may hold languages the kernel does not parse
 // (fewer native bundles than bundles; the built-in fixture must be all native),
@@ -316,21 +316,32 @@ function forkRowFor(forkRows, caseName, answer, other) {
     digestOf(answer.stdout) === row.before.stdoutSha256 && digestOf(other.stdout) === row.after.stdoutSha256);
 }
 
+// A read the baseline cannot answer compares equal to the same failure on the
+// other arm and shows nothing: every read must exit 0 and print something.
+function assertAnswered(capture) {
+  const silent = capture.answers.find(({ status, stdout }) => status !== 0 || stdout.length === 0);
+  if (silent) {
+    throw new Unknown(`before read "${silent.args.join(' ')}" exited ${silent.status} with ${silent.stdout.length} ` +
+      'stdout bytes, so it gives no answer to compare');
+  }
+}
+
 function account(base, candidate, { updatedAt, forkRows, caseName }) {
   const rows = TABLES.map((table) => graphRow(table, base.graph[table], candidate.graph[table]));
   base.answers.forEach((answer, index) => {
     const other = candidate.answers[index];
     const label = answer.args.join(' ');
     const rule = isQueryJson(answer.args) ? updatedAt : 'raw';
+    const exit = { before: answer.status, after: other.status };
     try {
       compareReadStreams(answer, other, { label, updatedAt: rule });
-      rows.push({ kind: 'read', label, status: 'strict', updatedAt: rule });
+      rows.push({ kind: 'read', label, status: 'strict', updatedAt: rule, exit });
     } catch (error) {
       if (!isCheckFailure(error)) throw error;
       const named = forkRowFor(forkRows, caseName, answer, other);
       rows.push(named
-        ? { kind: 'read', label, status: 'explained', row: named.name, updatedAt: rule }
-        : { kind: 'read', label, status: 'unexplained', code: error.code, reason: error.message, updatedAt: rule,
+        ? { kind: 'read', label, status: 'explained', row: named.name, updatedAt: rule, exit }
+        : { kind: 'read', label, status: 'unexplained', code: error.code, reason: error.message, updatedAt: rule, exit,
           stdoutSha256: { before: digestOf(answer.stdout), after: digestOf(other.stdout) } });
     }
   });
@@ -470,6 +481,7 @@ function main(argv) {
       }
       const captureOptions = { wasm: values.wasm, reads: FIXTURE_READS, expectFiles: entry.project ? undefined : 3, allNative: !entry.project };
       const base = capture(tools, arms[0], checkout, out, entry.project ? { ...captureOptions, reads: projectReads } : captureOptions);
+      assertAnswered(base);
       const reads = base.answers.map(({ args }) => args);
       const candidate = capture(tools, arms[1], checkout, out, { ...captureOptions, reads });
       const result = { name: entry.name, project: entry.project ?? null,

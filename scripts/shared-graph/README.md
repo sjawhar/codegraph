@@ -512,6 +512,9 @@ What a project must hold to be compared:
 - The dump must list all four tables. Nodes and files must hold rows. An
   edges or refs table with 0 rows is compared like any other. Each section
   must hold the number of rows its header declares, or the run is UNKNOWN.
+- Every `--before` read must exit 0 and print something. A read that fails
+  alike on both arms compares equal and answers nothing, so the run is
+  UNKNOWN and names the read. Each read row records both exit statuses.
 - In native mode, the kernel leaves languages it does not parse to wasm, so a
   project may have fewer native bundles than bundles. The built-in fixture is
   TypeScript and must be all native. The two arms' bundle and native counts

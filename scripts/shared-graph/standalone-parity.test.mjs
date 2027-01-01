@@ -77,17 +77,22 @@ function project(name, files) {
 // `env` applies to `init` only, or to every command with `every`. With `only`
 // (a case name, '<n>-<project basename>'), the sql and an init's env apply only
 // in that case's checkout, so the tool's native parser probe of the built-in
-// fixture runs the real CLI. `record` names a file that gets each command's
+// fixture runs the real CLI. `failRead` names a command that exits 1 with no
+// stdout instead of running. `record` names a file that gets each command's
 // arguments and TMPDIR. Every other command's stdout, stderr and status pass
 // through unchanged.
-function planted({ cli = AFTER, sql, env = {}, every = false, only, record }) {
+function planted({ cli = AFTER, sql, env = {}, every = false, only, failRead, record }) {
   const file = join(cell(), 'planted-cli.js');
   writeFileSync(file, `'use strict';
 const { spawnSync } = require('node:child_process');
 const { basename, dirname, join } = require('node:path');
-const plan = ${JSON.stringify({ cli, sql, env, every, only, record })};
+const plan = ${JSON.stringify({ cli, sql, env, every, only, failRead, record })};
 const args = process.argv.slice(2);
 if (plan.record) require('node:fs').appendFileSync(plan.record, JSON.stringify({ args, tmpdir: process.env.TMPDIR ?? null }) + '\\n');
+if (args[0] === plan.failRead) {
+  process.stderr.write('planted read failure\\n');
+  process.exit(1);
+}
 const command = plan.cli.endsWith('.js') ? [process.execPath, [plan.cli, ...args]] : [plan.cli, args];
 const planting = args[0] === 'init' && (!plan.only || basename(dirname(process.cwd())) === plan.only);
 const run = spawnSync(...command, { env: { ...process.env, ...(planting || plan.every ? plan.env : {}) }, maxBuffer: 1 << 30 });
@@ -422,6 +427,15 @@ test('the native parser probe names the arm whose kernel file does not load', { 
   const run = parity(t, project('ts-calls', PROJECTS.tsCalls), { before: bundle(BEFORE, { intact: true }), after: bundle(AFTER) });
   probeFails(run, 'after');
   assert.deepEqual(run.report.nativeProbe.before, allNative(run, 'before'));
+});
+
+// R5 a-F15: a read that fails alike on both arms compares equal but answers
+// nothing. Both arms here fail every `impact` read the same way.
+test('a read that fails alike on both arms is UNKNOWN, not strict', { skip }, (t) => {
+  const broken = (cli) => planted({ cli, failRead: 'impact' });
+  const run = parity(t, project('ts-calls', PROJECTS.tsCalls), { before: broken(BEFORE), after: broken(AFTER) });
+  assert.equal(run.status, 2, `exit ${run.status}: ${JSON.stringify(run.report.result)}`);
+  assert.match(run.report.result?.unknown ?? '', /impact caller --json/, JSON.stringify(run.report.result));
 });
 
 // R5 a-F16: the CLI children write their temporary files inside the run's
