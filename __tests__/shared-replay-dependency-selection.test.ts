@@ -8,6 +8,7 @@ import { ambientDeclarationFileIndex } from '../src/resolution/ambient-modules';
 import { observeResolutionContext } from '../src/resolution/dependency-reads';
 import { createInputReader, type InputWitness } from '../src/resolution/input-reader';
 import type { ResolutionContext } from '../src/resolution/types';
+import { contentClassReader } from '../src/shared/content-class-stage';
 import {
   classifyInheritedInputChanges, INPUT_OPERATION_POSTING_KIND, seekChangedReferenceDependencies,
   type LookupAddress, type UnprovedInputOperation,
@@ -111,7 +112,7 @@ function select({
     db.exec(`CREATE TABLE base.resolution_dependency_posting AS SELECT * FROM main.resolution_dependency_posting;
       CREATE TABLE base.resolution_dependency_seal AS SELECT * FROM main.resolution_dependency_seal;`);
     return seekChangedReferenceDependencies(db, Object.keys(after), false, {
-      inputPaths, changedInputOperations, onUnprovedInputOperation,
+      inputPaths, changedInputOperations, onUnprovedInputOperation, contentClassesOf: contentClassReader(checkout, () => true),
       bundles: { changes: [], inserted: [], withdrawn: new Set(), highWaterMark: reads.length },
     });
   } finally {

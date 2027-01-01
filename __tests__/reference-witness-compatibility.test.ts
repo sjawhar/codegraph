@@ -15,6 +15,7 @@ import { nodesAroundLine } from '../src/resolution/nodes-around';
 import type { ResolutionResult, UnresolvedRef } from '../src/resolution/types';
 import type { Node, UnresolvedReference } from '../src/types';
 import { attachImmutableBase } from '../src/shared/attachment';
+import { contentClassReader } from '../src/shared/content-class-stage';
 import { ReplayDependencyOutcomes } from '../src/shared/replay-dependency-outcomes';
 import { seekChangedReferenceDependencies } from '../src/shared/replay-dependency-selection';
 import { replayExtractionSelection } from '../src/shared/replay-extraction';
@@ -481,7 +482,8 @@ it.each(['exact', 'class-expression', 'manual-mocks'] as const)(
       sql.prepare('ATTACH DATABASE ? AS extracted').run(extractionPath);
       const work = createReplayWork(true);
       seedReplay(sql, sources, new Set([unrelated]), new Set(), work, new ReplayGroupAdmission(work));
-      const selection = seekChangedReferenceDependencies(sql, [unrelated], false);
+      const selection = seekChangedReferenceDependencies(sql, [unrelated], false,
+        { contentClassesOf: contentClassReader(checkout, () => true) });
       expect(selection).toMatchObject({ existingFiles: true, changedOccurrences: 0, producers: [] });
       expect(sql.prepare(`SELECT producer, kind, key, CASE WHEN kind = 'source' THEN empty END AS empty
         FROM base.resolution_dependency_posting

@@ -6,6 +6,7 @@ import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { attachBase, attachImmutableBase, initializeMasks } from '../src/shared/attachment';
+import { contentClassReader } from '../src/shared/content-class-stage';
 import { openBundleReferenceOrder } from '../src/shared/replay-bundle-coordinates';
 import { prepareBundleSettlement } from '../src/shared/replay-bundle-settlement';
 import { planDependencyFeed, UnprovedDependencyFeed } from '../src/shared/replay-dependency-feed';
@@ -103,7 +104,8 @@ function openStage(stage: DatabaseConnection, root: string, basePath: string, ch
   const admission = new ReplayGroupAdmission(work);
   const db = seedReplay(sql, sourcePaths, new Set([changedPath]), new Set(), work, admission);
   sql.exec('DETACH DATABASE extracted');
-  const selection = seekChangedReferenceDependencies(db, [changedPath], false)!;
+  const selection = seekChangedReferenceDependencies(db, [changedPath], false,
+    { contentClassesOf: contentClassReader(root, () => true) })!;
   expect(selection).toMatchObject({ changedOccurrences: 0, existingFiles: true, changedNodes: new Set() });
   const writes = { inserted: 0, deleted: 0, omitted: 0, retainedFailed: 0 };
   return { db, selection, work,
@@ -286,7 +288,8 @@ test('replaces a bundle and publishes the retained duplicate winner with its ori
     db.prepare('ATTACH DATABASE ? AS extracted').run(extractedPath);
     const replacement = installDependencyStage(db, [file], new Set([file]));
     db.exec('DETACH DATABASE extracted');
-    const selection = seekChangedReferenceDependencies(db, [file], true, { bundles: replacement.bundles })!;
+    const selection = seekChangedReferenceDependencies(db, [file], true,
+      { bundles: replacement.bundles, contentClassesOf: contentClassReader(root, () => true) })!;
     expect(selection.producers).toEqual([]);
     const capture = new ResolutionDependencyCapture(db);
     const outcomes = new ReplayDependencyOutcomes(db, ref => ref.rowId, () => false);

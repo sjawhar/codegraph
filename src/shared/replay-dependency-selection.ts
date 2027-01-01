@@ -1,6 +1,6 @@
 import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { isDeclarationFile } from '../resolution/ambient-modules';
-import { contentClassesNamed, mayBeInContentClass } from '../resolution/content-classes';
+import { mayBeInContentClass } from '../resolution/content-classes';
 import { CLASS_EXPRESSION_REF_LANGUAGES } from '../resolution/js-class-expressions';
 import { isJsFamilyFile, PYTHON_TOOL_CONFIGS } from '../resolution/import-resolver';
 import { replayInput, type InputWitness } from '../resolution/input-reader';
@@ -115,10 +115,11 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     onUnprovedInputOperation?: (reason: UnprovedInputOperation, operation: string) => void;
     /**
      * The content classes (resolution/content-classes.ts) an indexed changed
-     * file is a member of now. Without it, every class the path can be in.
+     * file is a member of now, a family's keys included (content-class-stage.ts
+     * contentClassReader). Required: a file's path alone gives no family key.
      */
-    contentClassesOf?: (file: string) => readonly string[];
-  } = {}): DependencySelection | undefined {
+    contentClassesOf: (file: string) => readonly string[];
+  }): DependencySelection | undefined {
   if (dependencyReceipt(db, 'base') !== 'sealed' || hasPrior && dependencyReceipt(db, 'prior_overlay') !== 'sealed') return undefined;
   if (!db.prepare(`SELECT 1 FROM base.sqlite_schema WHERE type = 'index' AND name = 'raw_unresolved_refs_file'`).get()) return undefined;
   const fields = columns(db, 'raw_nodes').filter(field => field !== 'raw_order' && field !== 'updated_at');
@@ -231,10 +232,7 @@ export function seekChangedReferenceDependencies(db: SqliteDatabase, paths: read
     // indexed) and is in a content class may have joined it; one that left it
     // was a member, whose readers read its source.
     if (current.exists && mayBeInContentClass(file)) {
-      // Without the reader, every registry class the path can be in (a family's keys need the text).
-      for (const id of contentClassesOf ? contentClassesOf(file) : contentClassesNamed(file).map(({ id }) => id)) {
-        add('content-class', id);
-      }
+      for (const id of contentClassesOf(file)) add('content-class', id);
     }
     if (!inputPaths.includes(file)) {
       add('source', file);
