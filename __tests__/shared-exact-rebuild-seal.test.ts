@@ -31,6 +31,7 @@ import { expectedRedTableTest, expectedRedTest, type ExpectedRedTable } from './
 // b2 builds the post-extract seed too).
 const EXPECTED_RED: ExpectedRedTable = {
   '4.3 exact rebuild seals keyed receipts: framework post-extract (FastAPI)': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
+  '4.3 exact rebuild seals keyed receipts: React route table': { pr: 'b2-seal-pending', reason: /^the exact rebuild published no keyed receipts: \{"keyed"/ },
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -180,6 +181,13 @@ const publish = (body: string) => `import { notifications } from './listeners';\
 const app = (child: string) => `import React from 'react';\nexport function App() { return <Child />; }\nfunction Child() { return ${child}; }\n`;
 const fastapi = (value: number) => 'from fastapi import FastAPI\napp = FastAPI()\n\n@app.get("/")\ndef root():\n' +
   `    return helper()\n\ndef helper():\n    return ${value}\n`;
+const reactRouteTable = {
+  'package.json': JSON.stringify({ dependencies: { react: '^19.0.0', 'react-router-dom': '^6.0.0' } }),
+  'src/Home.tsx': 'export default function Home() { return <main>Home</main>; }\n',
+  'src/routes.tsx': "import Home from './Home';\n\nconst routes = [{ path: '/home', element: <Home /> }];\n\nexport default routes;\n",
+  'src/App.tsx': "import { useRoutes } from 'react-router-dom';\nimport routes from './routes';\n\n" +
+    'export default function App() {\n  return useRoutes(routes);\n}\n',
+};
 const subjectFiles = {
   'decoy0.ts': 'export class Decoy0 { draw0(): void {} }\n', 'base0.ts': 'export class Base0 {}\n',
   'subject0.ts': "import { Base0 } from './base0';\nexport class Subject0 extends Base0 {}\n",
@@ -222,6 +230,12 @@ const ROWS: Record<string, Row> = {
   'framework post-extract (FastAPI)': {
     files: { 'requirements.txt': 'fastapi\n', 'main.py': fastapi(1) },
     keyed: ['main.py', fastapi(2)], rebuilt: ['main.py', fastapi(3)], next: extraPy },
+  // The route table's node gets its references after extraction: the base build appends them
+  // (resolution_post_extract_refs) and exact replay appends them again to the pending set.
+  'React route table': {
+    files: { ...reactRouteTable, 'other.ts': 'export function other(): number { return 1; }\n' },
+    keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
+    rebuilt: ['other.ts', 'export function other(): number { return 3; }\n'], next: extraTs },
   'deferred producers in the base': {
     files: { ...subjectFiles, 'reader0.ts': deferredReader },
     keyed: ['other.ts', 'export function other(): number { return 2; }\n'],
