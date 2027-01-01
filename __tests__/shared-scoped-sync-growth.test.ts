@@ -56,6 +56,7 @@ import * as replay from '../src/shared/replay';
 import * as snapshot from '../src/shared/snapshot';
 import { generationDirectory } from '../src/shared/store';
 import { shapes } from './shared-scoped-sync-matrix-shapes';
+import { synthPassSplit } from './shared-synthesis-pass-fixtures';
 
 const repo = 'github.com/example/scoped-sync-growth';
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
@@ -164,19 +165,31 @@ interface Built {
 interface Row {
   title: string;
   build(size: number): Built;
-  /** A fallback another pull request owns: the row then asserts only its keyed samples. */
-  fallbackOwner?: { pr: string; reason: RegExp };
+  /**
+   * A fallback another pull request owns: the row then asserts only its keyed samples.
+   * `pr` names that pull request from the reason the run saw.
+   */
+  fallbackOwner?: { pr(reason: string): string; reason: RegExp };
   /** The framework the fixture is written for (the resolver's own name): the sync must detect it, else UNKNOWN. */
   framework?: string;
   /** Synthesis passes whose gate is off for the whole row (base, init and both syncs), as runMemoCase does. */
   disabledPasses?: readonly string[];
 }
 
-// Languages whose rows fall back at c2's base for a synthesis pass PR c3 proves (red Job
+// Languages whose rows fall back at c2's base for a synthesis pass (red Job
 // infra-6812-r9-public-c2-growth-red-1-sg4z9, UID a1a4bdf7-5637-42a6-8575-04bb44eac5f6, route
 // `fallback`, reason `unproved-synthesis-passes: <passes>`). c2 owns only their keyed work, which
-// these rows measure once c3 keeps them keyed; any other route or reason still fails them.
-const C3_SYNTHESIS_FALLBACK = new Set(['cpp', 'csharp', 'dart', 'java', 'kotlin', 'ruby', 'swift']);
+// these rows measure once the passes stay keyed; any other route or reason still fails them.
+// With synthesis activity by lookup (c3, Job c3-act2-fbprobe) the dart row is keyed; each
+// other row's added unit meets a read of a pass with no partitioner yet.
+const SYNTHESIS_FALLBACK = new Set(['cpp', 'csharp', 'java', 'kotlin', 'ruby', 'swift']);
+const UNPROVED_SYNTHESIS = /^unproved-synthesis-passes: /;
+
+/** c4 owns a refusal when every pass it names is on the c4 side of the split (at run time), else c3. */
+function synthesisFallbackPr(reason: string): string {
+  const c4 = new Set(synthPassSplit().c4);
+  return reason.replace(UNPROVED_SYNTHESIS, '').split(', ').every(pass => c4.has(pass)) ? 'c4' : 'c3';
+}
 
 function numbered(size: number, name: (i: number) => string, text: (i: number) => string): Record<string, string> {
   return Object.fromEntries(Array.from({ length: size }, (_, i) => [name(i), text(i)]));
@@ -185,7 +198,7 @@ function numbered(size: number, name: (i: number) => string, text: (i: number) =
 function languageRow(language: string): Row {
   return {
     title: `language ${language}`,
-    ...(C3_SYNTHESIS_FALLBACK.has(language) ? { fallbackOwner: { pr: 'c3', reason: /^unproved-synthesis-passes: / } } : {}),
+    ...(SYNTHESIS_FALLBACK.has(language) ? { fallbackOwner: { pr: synthesisFallbackPr, reason: UNPROVED_SYNTHESIS } } : {}),
     build(size) {
       const extension = Object.entries(EXTENSION_MAP).find(([, value]) => value === language)?.[0];
       if (!extension) throw new Error(`UNKNOWN: no EXTENSION_MAP entry names ${language}`);
@@ -1016,6 +1029,8 @@ function keyedProblems(row: Row, samples: Sample[]): string[] {
     if (sample.refused !== null) problems.push(`sync refused at ${sample.size}: ${sample.refused}`);
     else if (sample.route !== 'keyed' && !(row.fallbackOwner?.reason.test(sample.reason ?? '') ?? false)) {
       problems.push(`route at ${sample.size}: ${sample.route} (${sample.reason})`);
+    } else if (sample.route !== 'keyed') {
+      console.log(`R9_GROWTH_FALLBACK_OWNER ${row.title} ${sample.size} ${row.fallbackOwner!.pr(sample.reason ?? '')} ${sample.reason}`);
     }
     if (row.framework) {
       const seen = sample.frameworks.sync ?? sample.population.frameworksAtIndex;
