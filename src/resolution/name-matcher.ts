@@ -33551,12 +33551,25 @@ function pyMemo<V>(store: WeakMap<ResolutionContext, Map<string, V>>, context: R
   return m;
 }
 
-/** `filePath`'s lines with comments and docstrings blanked, memoized. */
+/**
+ * `filePath`'s lines with comments and docstrings blanked, memoized. A hit
+ * posts the fill's source read for its reader (ruling 190): the fills of
+ * PY_FACTORY_MEMO, PY_STATEMENTS_MEMO and PY_BASES_MEMO read the lines of
+ * another reader's file, and without the replay an outer fill made after
+ * another reader cached them holds no source|file.
+ */
 function pythonLines(context: ResolutionContext, filePath: string): string[] | null {
   const memo = pyMemo(PY_LINES, context);
-  if (memo.has(filePath)) return memo.get(filePath)!;
-  const source = context.readFile(filePath);
-  const lines = source === null ? null : stripCommentsForRegex(source, 'python').split('\n');
+  // A null answer (readFile found nothing) is kept too, so the test is `has`.
+  if (memo.has(filePath)) {
+    context.replayDependencyMemo?.(memo, filePath);
+    return memo.get(filePath)!;
+  }
+  const read = (): string[] | null => {
+    const source = context.readFile(filePath);
+    return source === null ? null : stripCommentsForRegex(source, 'python').split('\n');
+  };
+  const lines = context.captureDependencyMemo ? context.captureDependencyMemo(memo, filePath, read) : read();
   if (memo.size >= PY_LINES_CAP) memo.delete(memo.keys().next().value!);
   memo.set(filePath, lines);
   return lines;
