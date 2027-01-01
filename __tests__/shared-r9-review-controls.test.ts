@@ -325,7 +325,7 @@ test.runIf(process.platform === 'linux')('B4: stays keyed on a base whose React 
 
 // B6, review control review-controls-3.
 test.runIf(process.platform === 'linux')('B6: stays keyed after an unindexed resolver manifest edit', async () => {
-  const { checkout } = await fixture(0, false, {
+  const { checkout, generation } = await fixture(0, false, {
     '.gitignore': '/tsconfig.json\n',
     'entry.ts': 'import "@/pick";\n',
     'alt/pick.ts': 'export function pick() { return 1; }\n',
@@ -341,6 +341,15 @@ test.runIf(process.platform === 'linux')('B6: stays keyed after an unindexed res
     sparsePublicationFallback: result.replayWork.sparsePublicationFallback ?? null };
   console.log(`R9_REVIEW_MANIFEST ${JSON.stringify(step)}`);
   expect(step.route, JSON.stringify(step)).toMatchObject({ route: 'keyed' });
+  // Review L1: the route alone passes with keyed selection of changed inherited inputs off. The
+  // import must follow the ignored tsconfig to alt/pick.ts, as a fresh index of the tree does.
+  const latest = openPublished(checkout, generation);
+  try {
+    const targets = latest.getDb().prepare(`SELECT DISTINCT target.file_path AS path FROM edges e
+      JOIN nodes source ON source.id = e.source JOIN nodes target ON target.id = e.target
+      WHERE source.file_path = 'entry.ts' AND e.kind = 'imports' AND target.file_path <> 'entry.ts'`).all();
+    expect(targets, JSON.stringify({ step, targets })).toEqual([{ path: 'alt/pick.ts' }]);
+  } finally { latest.close(); }
 }, 120_000);
 
 // B7, review control review-controls-4. A fresh index of the same tree keeps the
