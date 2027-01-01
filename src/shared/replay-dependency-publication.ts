@@ -7,17 +7,18 @@ import { BUNDLE_REFERENCE_ORDER_TABLES, publishBundleOrder, type BundleReference
 import { DEPENDENCY_COVERAGE, dependencySourceOrder } from './replay-dependency-schedule';
 import { DEPENDENCY_POST_EXTRACT_NODES, DEPENDENCY_STAGE_EDGES } from './replay-dependency-stage';
 import { publishDerivedPartitions, type DerivedPartitionUpdate } from './replay-derived-dependencies';
-import type { ReplayEdgeOwner } from './replay-edge-arbitration';
+import type { AttemptRow, ReplayEdgeOwner } from './replay-edge-arbitration';
 import { EXTRACTION_RECEIPT } from './replay-extraction';
 import { REPLAY_FLOW_ORDER_KEY } from './replay-flow-output-order';
 import { initializeReplayDerivedReferenceOrder, initializeReplayEdgeOrder,
   REPLAY_DERIVED_REFERENCE_ORDER, REPLAY_EDGE_ORDER_ANCHORS, REPLAY_EDGE_ORDER_RECEIPT,
   REPLAY_EDGE_ORDER_WINNERS, sealReplayEdgeOrder } from './replay-logical-order';
 import { PATCH_EDGE_FIELDS, PatchRows, requirePatch, type PatchExtractionReceipt, type SparsePublicationWork } from './replay-patch-storage';
-import { requireStable } from './replay-refusals';
+import { requireIntact, requireStable } from './replay-refusals';
 import { FRAMEWORK_REFERENCE_EDGE_CLOSURE, FRAMEWORK_REFERENCES, initializeFrameworkReferences,
   writeReferenceHighWaterMark, type ReferenceBundlePatch } from './replay-reference-bundles';
 import { OVERLAY_POST_EXTRACT_NODES } from './replay-storage-names';
+import { openSynthesisEdgeOrder, type SynthesisEdgeOrder } from './replay-synthesis-edge-order';
 import { publishSynthesisProposalReplacements } from './replay-synthesis-proposals';
 import { DEFERRED_PRODUCERS } from './resolution-producers';
 import { DEPENDENCY_POSTINGS, dependencyReceipt, HIERARCHY_VISIBILITY_KIND, INPUT_OPERATION_POSTING_KIND } from './resolution-dependencies';
@@ -225,7 +226,7 @@ export function dependencyPublication(
     for (const { edge, owner } of carried) {
       rows.insert('edges', edge);
       const edge_id = Number(insertedEdge.get().id);
-      rows.insert(REPLAY_EDGE_ORDER_WINNERS, { edge_id, phase: owner.phase, raw_id: owner.raw_id, owner: null, attempt: owner.attempt });
+      rows.insert(REPLAY_EDGE_ORDER_WINNERS, { edge_id, phase: owner.phase, raw_id: owner.raw_id, owner: owner.owner, attempt: owner.attempt });
     }
     // Each producer the stage re-resolved, then each withdrawn producer it did not, in that order.
     const unstaged = new Set(replacements.bundles.withdrawn);
@@ -360,7 +361,7 @@ function* stageRows(source: SqliteDatabase, counts: ReadonlyMap<string, number>,
   if (seen !== expected) throw new Error(`Stage table ${table} changed before publication: ${seen} rows, ${expected} captured`);
 }
 
-type CarriedEdge = { edge: Row; owner: { phase: string; raw_id: number; attempt: number } };
+type CarriedEdge = { edge: Row; owner: { phase: string; raw_id: number | null; owner: string | null; attempt: number } };
 
 /**
  * D3 (ruling 191 item 2): carry the edges a replaced bundle's masks hide.
@@ -416,6 +417,7 @@ function carryIncidentEdges(
     FROM base.resolution_edge_admission INDEXED BY resolution_admission_reference
     WHERE raw_id = ? AND phase = ? AND batch = ? AND attempt < ?`);
   const carried: CarriedEdge[] = [];
+  let synthesisOrder: SynthesisEdgeOrder | undefined;
   const seen = new Set<number>();
   for (const field of ['source', 'target']) {
     const incident = stage.prepare(`SELECT id, ${PATCH_EDGE_FIELDS} FROM temp.dependency_old_edges WHERE ${field} = ?`);
@@ -428,13 +430,24 @@ function carryIncidentEdges(
           // A prior overlay row stays in place; a base row is re-published.
           if (id > 0) continue;
           const winners = baseWinner.all(-id);
-          // An edge no reference produced: a synthesis pass's, which that pass's scoped settlement keeps or
-          // replaces (repair plan section 3 step 3, PR c3), or a post-extract framework's (D5, PR b3).
+          const { id: _baseId, ...payload } = edge;
+          if (!winners.length && synthesizedEdge(edge)) {
+            // An edge no reference produced, which a synthesis pass wrote: it belongs to its pass's settlement
+            // (repair plan section 3 step 3), which withdrew it above if a selected partition of the pass re-ran.
+            // Kept, it is carried at the position the base's sealed proposals give it, as the arbitration's
+            // inherited owner (replay-edge-arbitration.ts).
+            synthesisOrder ??= openSynthesisEdgeOrder(stage);
+            requireIntact(synthesisOrder, 'unproved-synthesis-proposal-receipt');
+            const owner = synthesisOrder.baseOwner(edge as unknown as AttemptRow);
+            requireIntact(owner, 'damaged-synthesis-proposal-receipt');
+            carried.push({ edge: payload, owner: { phase: owner.phase, raw_id: null, owner: owner.position, attempt: 0 } });
+            continue;
+          }
+          // Post-extract framework edges have no reference winner (D5, PR b3).
           requirePatch(winners.length === 1,
             synthesizedEdge(edge) ? 'unselected-synthesis-incident-edge' : 'unselected-post-extract-incident-edge');
           const winner = winners[0]!;
-          const { id: _baseId, ...payload } = edge;
-          carried.push({ edge: payload, owner: { phase: String(winner.phase), raw_id: Number(winner.raw_id),
+          carried.push({ edge: payload, owner: { phase: String(winner.phase), raw_id: Number(winner.raw_id), owner: null,
             attempt: Number(localAttempt.get(winner.raw_id, winner.phase, winner.batch, winner.attempt).n) } });
           continue;
         }
