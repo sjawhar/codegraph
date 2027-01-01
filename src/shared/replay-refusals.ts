@@ -126,6 +126,8 @@ const INTACT_REASONS = {
    * unowned resolver inputs; an older base cannot prove which readers own a changed input (D5).
    */
   'missing-base-input-operation-ownership': 'receipt-format',
+  /** The prior overlay's framework reference table lacks one of its three seal triggers (review M2). */
+  'damaged-prior-framework-reference-guard': 'verified-corruption',
   /** The predecessor records no frameworks its extraction ran with (`frameworks_at_index`), which every publication stamps. */
   'missing-predecessor-extraction-frameworks': 'receipt-format',
   /** The predecessor's record of frameworks detected since its last full extraction (`frameworks_since_index`) is not readable. */

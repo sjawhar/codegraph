@@ -102,15 +102,19 @@ export function hasFrameworkReferences(db: SqliteDatabase, schema: 'base' | 'mai
     .get(FRAMEWORK_REFERENCES) !== undefined;
 }
 
-/** The closure separates overlays with suffix payloads from earlier keyed writers. */
-export function frameworkReferenceClosure(db: SqliteDatabase, schema: 'main' | 'prior_overlay'): number {
+/**
+ * The closure separates overlays with suffix payloads from earlier keyed writers. Undefined when
+ * the framework reference table lacks one of its three seal triggers: the caller decides the class
+ * (damage in a predecessor, a defect in this sync's own publication).
+ */
+export function frameworkReferenceClosure(db: SqliteDatabase, schema: 'main' | 'prior_overlay'): number | undefined {
   if (!hasFrameworkReferences(db, schema)) return 1;
   const guards = db.prepare(`SELECT count(*) AS n FROM ${schema}.sqlite_schema WHERE type = 'trigger' AND tbl_name = ?
     AND name IN (?, ?, ?)`).get(FRAMEWORK_REFERENCES, ...['insert', 'update', 'delete'].map(operation =>
       `dependency_${FRAMEWORK_REFERENCES}_${operation}`));
-  requirePatch(guards?.n === 3, 'unsealed-framework-reference-receipt');
-  return FRAMEWORK_REFERENCE_EDGE_CLOSURE;
+  return guards?.n === 3 ? FRAMEWORK_REFERENCE_EDGE_CLOSURE : undefined;
 }
+
 
 /** The base uses its sealed posting for the coordinate. The overlay owns only its inserted inputs. */
 export function initializeFrameworkReferences(db: SqliteDatabase): void {
