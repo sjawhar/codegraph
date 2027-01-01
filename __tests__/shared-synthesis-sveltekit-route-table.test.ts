@@ -14,12 +14,21 @@
  * - control: the same edit, with the lookup's reads dropped from the base build
  *   and the sync, leaves the file unselected, so its stale links are published
  *   and parity fails.
+ * The key rows (ruling 216, `route-prefix` family): an edit that changes an
+ * unchanged file's output through the route table selects that file, with parity:
+ * - shadow: a new exact route shadows the dynamic route an href matched;
+ * - tie: a new dynamic route ties with the one an href matched, which drops the link;
+ * - app root added / removed: a file's app root (its route table) changes;
+ * - svelteKitPageEdges, address regained: a page whose route lost its address to
+ *   an earlier route of the same name serves it when that route goes.
  */
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { expectedRedTableTest, expectedRedTest, type ExpectedRed, type ExpectedRedTable } from './expected-red';
 import { TAIL_PASS_FIXTURES } from './shared-synthesis-pass-fixtures-tail';
 import { fixtureFiles, synthesizedEdges, type Files } from './shared-synthesis-pass-harness';
-import { keyedWork, rowScenario, type RowScenario } from './shared-synthesis-route-table-rows';
+import {
+  fileSynthesizedEdges, keyedWork, requireEdgeChange, rowScenario, type RowScenario,
+} from './shared-synthesis-route-table-rows';
 
 const PASS = 'svelteKitLinkEdges';
 
@@ -47,20 +56,55 @@ const GROWTH_EDIT: Files = { 'src/routes/zeta/[id]/+page.svelte': '<h1>Zeta</h1>
 /** A route (`/article/:slug`) that NAV's href matches. */
 const MATCHING_EDIT: Files = { 'src/routes/article/[slug]/+page.svelte': '<h1>Article</h1>\n' };
 
+/** Unchanged files whose output the key rows' edits change, and those edits. */
+const NEWS = 'src/lib/News.svelte';
+const TEE = 'src/lib/Tee.svelte';
+const LINK = 'apps/web/src/lib/Link.svelte';
+const APP_PAGE = 'apps/web/src/routes/about/+page.svelte';
+const SHADOW_BASE: Files = {
+  ...BASE, 'src/routes/article/[slug]/+page.svelte': '<h1>Article</h1>\n', [NEWS]: '<a href="/article/new">New</a>\n',
+};
+const SHADOW_EDIT: Files = { 'src/routes/article/new/+page.svelte': '<h1>New article</h1>\n' };
+const TIE_BASE: Files = { ...BASE, 'src/routes/t/[a]/+page.svelte': '<h1>A</h1>\n', [TEE]: '<script>\n  export let x\n</script>\n<a href="/t/{x}">T</a>\n' };
+const TIE_EDIT: Files = { 'src/routes/t/[b]/+page.svelte': '<h1>B</h1>\n' };
+/** LINK's href names `/login`, which only the repo-root app serves. */
+const ROOT_BASE: Files = { ...BASE, [LINK]: '<a href="/login">Sign in</a>\n' };
+const ROOT_EDIT: Files = { [APP_PAGE]: '<h1>About</h1>\n' };
+const PAGE = 'svelteKitPageEdges';
+/** Two pages named `/p`: the one in the `(d)` group is first in route order and serves the address. */
+const PAGE_FILE = 'src/routes/p/+page.svelte';
+const EARLIER_PAGE = 'src/routes/(d)/p/+page.svelte';
+const PAGE_BASE: Files = {
+  ...fixtureFiles(TAIL_PASS_FIXTURES[PAGE]!), [EARLIER_PAGE]: '<h1>P first</h1>\n', [PAGE_FILE]: '<h1>P</h1>\n',
+};
+
 const ROWS = {
+  shadow: `${PASS} route table: a new exact route that shadows an unchanged file's dynamic match selects that file, keyed, with parity`,
+  tie: `${PASS} route table: a new dynamic route that ties with an unchanged file's match selects that file, keyed, with parity`,
+  rootAdded: `${PASS} route table: a new app root over an unchanged file selects that file, keyed, with parity`,
+  rootRemoved: `${PASS} route table: an app root that goes selects the unchanged file under it, keyed, with parity`,
+  pageRegained: `${PAGE} route table: a page whose address the removed earlier page held is selected, keyed, with parity`,
   growth: `${PASS} route table: a new route that no unrelated markup file's href can match selects none of them, keyed, with parity`,
   parity: `${PASS} route table: a new dynamic route that an unchanged file's href matches selects that file, keyed, with parity with a fresh index`,
   control: `${PASS} route table control: with the route-table lookup dropped, the same route leaves that file unselected and parity fails`,
 } as const;
 
-// Expected-red table (INFRA-6812 R9 repair plan, section 1): every c4 pass is
-// refused by name until the c4 registry entries reach the driver, and then these
-// rows stay red until the route-table lookup lands.
+// Expected-red table (INFRA-6812 R9 repair plan, section 1): these rows stay red
+// until the route-table look-up (ruling 216, `synthesis-key`) lands.
 const c4 = (reason: RegExp): ExpectedRed => ({ pr: 'c4', reason });
+// The control row holds without the look-up (nothing posts the kind yet): no entry.
 const EXPECTED_RED: ExpectedRedTable = {
-  [ROWS.growth]: c4(/^unproved-synthesis-passes: /),
-  [ROWS.parity]: c4(/^unproved-synthesis-passes: /),
-  [ROWS.control]: c4(/^unproved-synthesis-passes: /),
+  // The keys select no unrelated file; the published edges differ in order only
+  // (c3's partition-in-edge-position fix, C3GoOwn), which c4 takes when it rebases.
+  [ROWS.growth]: { pr: 'c3', reason: /^growth: selected unrelated markup \[\]; .*parity differs: .* edge payload at position \d+ \(.*\) differs$/ },
+  [ROWS.parity]: c4(/^parity: src\/lib\/Nav\.svelte selected false; /),
+  [ROWS.shadow]: c4(/^shadow: src\/lib\/News\.svelte selected false; /),
+  [ROWS.tie]: c4(/^tie: src\/lib\/Tee\.svelte selected false; /),
+  [ROWS.rootAdded]: c4(/^rootAdded: apps\/web\/src\/lib\/Link\.svelte selected false; /),
+  // Deleting a `.svelte` file admits jsxEdges (shared/scoped-synthesis-admission.ts),
+  // which is then unproved: the sync falls back before these passes run keyed.
+  [ROWS.rootRemoved]: c4(/^unproved-synthesis-passes: jsxEdges; /),
+  [ROWS.pageRegained]: c4(/^unproved-synthesis-passes: jsxEdges; /),
 };
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
@@ -122,3 +166,36 @@ test.runIf(process.platform === 'linux')(ROWS.control, async () => {
       '(the control must publish the stale links)');
   }
 }, 300_000);
+
+/**
+ * A key row: a base build of `base`, then `edit` synced; `file`'s `synthesizedBy`
+ * edges must change between the fresh indexes, and the keyed sync must select
+ * `file` with no whole-graph call and publish what a fresh index holds.
+ */
+async function keyRow(row: string, pass: string, synthesizedBy: string, file: string, base: Files, edit: Files): Promise<void> {
+  const run = await rowScenario({
+    pass, name: `sveltekit-route-key-${row}`, base, edit, guard: dbPath => fileSynthesizedEdges(dbPath, synthesizedBy, file),
+  });
+  requireEdgeChange(file, run.guard);
+  const work = keyedWork(pass, run.sync, run.parity);
+  const selected = work.partitionsSelected ?? [];
+  if (!selected.includes(file) || run.sync.wholeGraphCalls !== 0 || run.parity !== 'equal') {
+    throw new Error(`${row}: ${file} selected ${selected.includes(file)}; selected ${JSON.stringify(selected)}; ` +
+      `whole-graph synthesis calls ${run.sync.wholeGraphCalls}; parity ${run.parity}`);
+  }
+}
+
+test.runIf(process.platform === 'linux')(ROWS.shadow, () =>
+  keyRow('shadow', PASS, 'sveltekit-link', NEWS, SHADOW_BASE, SHADOW_EDIT), 300_000);
+
+test.runIf(process.platform === 'linux')(ROWS.tie, () =>
+  keyRow('tie', PASS, 'sveltekit-link', TEE, TIE_BASE, TIE_EDIT), 300_000);
+
+test.runIf(process.platform === 'linux')(ROWS.rootAdded, () =>
+  keyRow('rootAdded', PASS, 'sveltekit-link', LINK, ROOT_BASE, ROOT_EDIT), 300_000);
+
+test.runIf(process.platform === 'linux')(ROWS.rootRemoved, () =>
+  keyRow('rootRemoved', PASS, 'sveltekit-link', LINK, { ...ROOT_BASE, ...ROOT_EDIT }, { [APP_PAGE]: null }), 300_000);
+
+test.runIf(process.platform === 'linux')(ROWS.pageRegained, () =>
+  keyRow('pageRegained', PAGE, 'sveltekit-page', PAGE_FILE, PAGE_BASE, { [EARLIER_PAGE]: null }), 300_000);
