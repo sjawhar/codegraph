@@ -1,5 +1,6 @@
 import { posix } from 'node:path';
 import type { DerivedPartitionUpdate } from '../../shared/replay-derived-dependencies';
+import { UnprovedOverlayPatch } from '../../shared/replay-patch-proof';
 import type { DerivedRead } from '../../shared/resolution-dependencies';
 import { NODE_KINDS, type Node } from '../../types';
 import { contentClassesOfBytes, contentClassesReadText, mayBeInContentClass } from '../content-classes';
@@ -72,9 +73,13 @@ function empty(answer: unknown): boolean {
     (Array.isArray(answer) && answer.length === 0);
 }
 
-/** A read no lookup can select: its partition would keep a stale answer, so the pass stops instead. */
+/**
+ * A read no lookup can select: its partition would keep a stale answer, so the pass stops instead. The
+ * refusal is the keyed patch's own (requirePatch), so a keyed sync takes its recorded fallback with this
+ * reason rather than crash (C2Review M2).
+ */
 function unkeyed(read: string): never {
-  throw new Error(`post-extract read ${read} is unkeyed: no dirtyPaths lookup selects its partition when the answer changes`);
+  throw new UnprovedOverlayPatch(`post-extract read ${read} is unkeyed: no dirtyPaths lookup selects its partition when the answer changes`);
 }
 
 /** Record the keys one call read, each a key `dirtyPaths` looks up when the answer can change. */
@@ -294,8 +299,9 @@ export function observePostExtract(context: ResolutionContext, recordPartition: 
             if (typeof value === 'function') Reflect.apply(value, target, [memo, key]);
             const reads = memoReads.get(memo)?.get(key);
             if (!reads) {
-              throw new Error(`post-extract memo hit on ${JSON.stringify(key)} has no fill recorded through a post-extract view, ` +
-                'so its reads cannot be recorded for this partition');
+              // Refused as unkeyed() is: a keyed sync takes its recorded fallback (C2Review M2).
+              throw new UnprovedOverlayPatch(`post-extract memo hit on ${JSON.stringify(key)} has no fill recorded through a ` +
+                'post-extract view, so its reads cannot be recorded for this partition');
             }
             for (const [kind, readKey, missing] of reads) record(kind, readKey, missing);
           };

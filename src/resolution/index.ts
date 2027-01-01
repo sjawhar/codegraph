@@ -604,7 +604,7 @@ export class ReferenceResolver {
   // Per-`.razor`/`.cshtml`-file `@using` namespace set (own directives + folder
   // `_Imports.razor`, cascading to the project root). Used to disambiguate a
   // markup type ref to the right C# namespace.
-  private razorUsingsCache = new Map<string, string[]>();
+  private razorUsingsCache = new Map<string, { usings: string[]; observed: boolean }>();
   // Bound the node and source lookups by both entry count and payload size.
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
   /** By a file's nodes, as nodeCache holds them: those of each name (getNodesInFileNamed). */
@@ -5122,11 +5122,14 @@ export class ReferenceResolver {
    */
   private getRazorUsings(filePath: string): string[] {
     // Another reference in the same file hits this entry: it posts the files
-    // the fill read (ruling 190), as the fill's own reference did.
+    // the fill read (ruling 190), as the fill's own reference did. A fill made
+    // outside the observed context saved no reads, so an observed reader reads
+    // again (as inferredPhpWebRoots does; C2Review M2).
+    const context = this.context;
     const cached = this.razorUsingsCache.get(filePath);
-    if (cached) {
-      this.context.replayDependencyMemo?.(this.razorUsingsCache, filePath);
-      return cached;
+    if (cached && (cached.observed || !context.captureDependencyMemo)) {
+      context.replayDependencyMemo?.(this.razorUsingsCache, filePath);
+      return cached.usings;
     }
     const read = (): string[] => {
       const usings = new Set<string>();
@@ -5145,10 +5148,10 @@ export class ReferenceResolver {
       }
       return [...usings];
     };
-    const arr = this.context.captureDependencyMemo
-      ? this.context.captureDependencyMemo(this.razorUsingsCache, filePath, read) : read();
-    this.razorUsingsCache.set(filePath, arr);
-    return arr;
+    const answer = context.captureDependencyMemo
+      ? context.captureDependencyMemo(this.razorUsingsCache, filePath, read) : read();
+    this.razorUsingsCache.set(filePath, { usings: answer, observed: context.captureDependencyMemo !== undefined });
+    return answer;
   }
 
   /**
