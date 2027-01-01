@@ -14,6 +14,7 @@ import { escapeRegExp } from '../../utils';
 import { importsBoundTo } from '../import-lookup';
 import { evaluateRouteMounts, type RouteMount } from './post-extract-mounts';
 import type { PostExtractPartitions } from './post-extract-partitions';
+import { EXPRESS_MARKED, isExpressMarkerPath } from '../content-classes';
 
 /** The languages a route file is read in here and by the Elysia resolver, which shares these readers. */
 export type ScriptLanguage = 'typescript' | 'javascript' | 'tsx' | 'jsx';
@@ -365,17 +366,14 @@ export const expressResolver: FrameworkResolver = {
     // Express in a package.json — the root's, or a workspace's (`backend/`, `apps/api/`).
     if (dependsOn(context, 'express', 'fastify', 'koa', 'hapi', '@hapi/hapi')) return true;
 
-    // Check for common Express patterns
-    const allFiles = context.getAllFiles();
+    // Check for common Express patterns in the files whose path names a route, controller or
+    // middleware. A file with a marker is a member of the express-marked content class, so only the
+    // members are read: an edit to any other such file does not detect again, a member that loses
+    // its marker is a source detection read, and a file that gains one joins the class.
+    const files = context.filesInContentClass?.(EXPRESS_MARKED) ?? context.getAllFiles().filter(isExpressMarkerPath);
     const contains = context.fileContains ?? ((path, text) => context.readFile(path)?.includes(text) ?? false);
-    for (const file of allFiles) {
-      if (
-        file.includes('routes') ||
-        file.includes('controllers') ||
-        file.includes('middleware')
-      ) {
-        if (contains(file, 'express') || contains(file, 'app.get') || contains(file, 'router.get')) return true;
-      }
+    for (const file of files) {
+      if (contains(file, 'express') || contains(file, 'app.get') || contains(file, 'router.get')) return true;
     }
 
     return false;

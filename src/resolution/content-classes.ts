@@ -96,6 +96,22 @@ export function isManualMockPath(filePath: string): boolean {
   return /(?:^|\/)__mocks__\//.test(filePath.replace(/\\/g, '/').toLowerCase());
 }
 
+/** The markers Express's detector looks for (frameworks/express.ts). */
+const EXPRESS_MARKERS = ['express', 'app.get', 'router.get'];
+
+/** Whether Express's detector looks in a file, by its path alone: a path that holds `routes`, `controllers` or `middleware`. */
+export function isExpressMarkerPath(file: string): boolean {
+  return file.includes('routes') || file.includes('controllers') || file.includes('middleware');
+}
+
+/** Whether a file's text carries one of Express's markers: the one test Express's detector and the express-marked class make. */
+export function hasExpressMarker(text: string): boolean {
+  return EXPRESS_MARKERS.some(marker => text.includes(marker));
+}
+
+/** The class of files, of any extension, whose path {@link isExpressMarkerPath} and text {@link hasExpressMarker} accept. */
+export const EXPRESS_MARKED = 'express-marked';
+
 /** ReferenceResolver.manualMockNames: the project's Jest or Vitest manual mocks. */
 export const MANUAL_MOCKS_CLASS = 'manual-mocks';
 /** The ambient-module scan (ambient-modules.ts scanDeclarationFiles): the TypeScript declaration files. */
@@ -158,6 +174,15 @@ export const CONTENT_CLASSES: readonly ContentClass[] = [
     extensions: ['.java'],
     needles: SPRING_MARKERS,
     matches: hasSpringMarker,
+  },
+  {
+    // expressResolver.detect: the files its path test names whose text carries an Express marker.
+    // Any extension (every path ends with ''), as the detector reads any file its path test names.
+    id: EXPRESS_MARKED,
+    extensions: [''],
+    named: isExpressMarkerPath,
+    needles: EXPRESS_MARKERS,
+    matches: hasExpressMarker,
   },
   {
     // cpp-namespaces cppNamespaceAliases: the C and C++ files that declare a namespace alias.
