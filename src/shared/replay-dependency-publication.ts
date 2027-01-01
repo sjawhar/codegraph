@@ -48,16 +48,21 @@ export function dependencyPublication(
   // edit re-resolved 462,733 producers, and reading their dependency rows here with
   // `.all()` exhausted Node's default heap. So nothing reads a whole stage table into
   // memory: `apply` streams each one from the stage file, and this pass keeps only row
-  // counts and the IDs of this connection's temp tables, which `apply` cannot reach.
+  // counts and the IDs of the smaller temp tables of this connection (withdrawn derived
+  // references, touched and renamed nodes), which `apply` cannot reach.
   const stageFile = stageDatabaseFile(stage);
-  const streamed = [...STREAMED_STAGE_TABLES];
+  // The withdrawn edge IDs grow with the reach as well: copy them into a stage table, which
+  // `apply` streams, instead of holding them here until it runs.
+  stage.exec(`DROP TABLE IF EXISTS main.${PUBLICATION_WITHDRAWN_EDGES};
+    CREATE TABLE main.${PUBLICATION_WITHDRAWN_EDGES} (id INTEGER PRIMARY KEY);
+    INSERT INTO main.${PUBLICATION_WITHDRAWN_EDGES} SELECT id FROM temp.dependency_withdrawn_edge;`);
+  const streamed = [...STREAMED_STAGE_TABLES, PUBLICATION_WITHDRAWN_EDGES];
   if (stage.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(REPLAY_DERIVED_REFERENCE_ORDER)) {
     streamed.push(REPLAY_DERIVED_REFERENCE_ORDER);
   }
   const counts = new Map(streamed.map(table =>
     [table, Number(stage.prepare(`SELECT count(*) AS n FROM main.${table}`).get().n)] as const));
   const ids = <T>(sql: string): T[] => Array.from(stage.prepare(sql).iterate() as Iterable<{ id: T }>, row => row.id);
-  const withdrawn = ids<number>('SELECT id FROM temp.dependency_withdrawn_edge');
   const withdrawnRefs = ids<number>('SELECT id FROM temp.dependency_withdrawn_ref');
   const oldNodes = ids<string>('SELECT id FROM temp.dependency_touched_node');
   const renamedNodes = new Set(ids<string>(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`));
@@ -74,7 +79,7 @@ export function dependencyPublication(
   if (owners) requirePatch(!unordered, 'unproved-staged-edge-order');
   // Masking a node also hides base edges: each one is withdrawn by a selected
   // producer or a touched extraction row, or carried (D3).
-  const carried = carryIncidentEdges(stage, oldNodes, new Set(withdrawn), replacements.touchedKeys ?? []);
+  const carried = carryIncidentEdges(stage, oldNodes, replacements.touchedKeys ?? []);
   const withdrawnSynth: string[] = [];
   const addedSynth: string[] = [];
   if (replacements.synthesisProposals) {
@@ -116,7 +121,8 @@ export function dependencyPublication(
     if (hasNodeOverrides) db.exec(`CREATE TABLE IF NOT EXISTS main.${OVERLAY_POST_EXTRACT_NODES}
       (node_id TEXT PRIMARY KEY) WITHOUT ROWID`);
     const rows = new PatchRows(db, work);
-    for (const id of withdrawn) {
+    for (const row of stream(PUBLICATION_WITHDRAWN_EDGES)) {
+      const id = Number(row.id);
       if (replacements.logicalEdges) rows.run(REPLAY_EDGE_ORDER_WINNERS,
         `DELETE FROM main.${REPLAY_EDGE_ORDER_WINNERS} WHERE edge_id = ?`, id);
       if (id < 0) rows.run('mask_edge', 'INSERT OR IGNORE INTO main.mask_edge VALUES (?)', -id);
@@ -314,6 +320,9 @@ export function dependencyPublication(
   };
 }
 
+/** The withdrawn edge IDs, copied from the stage connection's temp table at capture for `apply` to stream. */
+const PUBLICATION_WITHDRAWN_EDGES = 'dependency_publication_withdrawn_edge';
+
 /** The stage tables `apply` reads, each streamed row by row from the stage file. */
 const STREAMED_STAGE_TABLES = ['files', 'nodes', 'raw_files', 'raw_nodes', 'raw_edges', 'raw_object_members', 'object_members',
   'raw_unresolved_refs', 'unresolved_refs', 'project_metadata', 'resolution_reference_producers', 'resolution_edge_attempts',
@@ -355,9 +364,11 @@ type CarriedEdge = { edge: Row; owner: { phase: string; raw_id: number; attempt:
  * edge is the selection's miss, an invariant failure, never an edit-shape route.
  */
 function carryIncidentEdges(
-  stage: SqliteDatabase, oldNodes: readonly string[], withdrawn: ReadonlySet<number>, touchedKeys: readonly LookupAddress[],
+  stage: SqliteDatabase, oldNodes: readonly string[], touchedKeys: readonly LookupAddress[],
 ): CarriedEdge[] {
   const touched = new Set(oldNodes);
+  const withdrawnEdge = stage.prepare('SELECT 1 FROM temp.dependency_withdrawn_edge WHERE id = ?');
+  const withdrawn = (id: number) => withdrawnEdge.get(id) !== undefined;
   const touchedNodeKeys = new Set(touchedKeys.filter(([kind]) => kind === 'node').map(([, key]) => key));
   const facts = ANSWER_FACT_FIELDS.join(', ');
   const before = stage.prepare(`SELECT ${facts} FROM prior_overlay.nodes WHERE id = @id
@@ -376,7 +387,7 @@ function carryIncidentEdges(
     }
     return answer;
   };
-  const carries = (edge: Row): boolean => !withdrawn.has(Number(edge.id)) &&
+  const carries = (edge: Row): boolean => !withdrawn(Number(edge.id)) &&
     unchanged(String(edge.source)) && unchanged(String(edge.target));
   const baseWinner = stage.prepare(`SELECT phase, raw_id, batch, attempt
     FROM base.resolution_edge_admission INDEXED BY resolution_admission_edge
@@ -385,14 +396,16 @@ function carryIncidentEdges(
     FROM base.resolution_edge_admission INDEXED BY resolution_admission_reference
     WHERE raw_id = ? AND phase = ? AND batch = ? AND attempt < ?`);
   const carried: CarriedEdge[] = [];
-  const seen = new Set<number>();
-  for (const field of ['source', 'target']) {
-    const incident = stage.prepare(`SELECT id, ${PATCH_EDGE_FIELDS} FROM temp.dependency_old_edges WHERE ${field} = ?`);
+  // Each incident edge once, without a set of their IDs: the source pass visits every edge whose
+  // source is touched, so the target pass skips those.
+  for (const incident of [
+    stage.prepare(`SELECT id, ${PATCH_EDGE_FIELDS} FROM temp.dependency_old_edges WHERE source = ?`),
+    stage.prepare(`SELECT id, ${PATCH_EDGE_FIELDS} FROM temp.dependency_old_edges e WHERE target = ?
+      AND NOT EXISTS (SELECT 1 FROM temp.dependency_touched_node t WHERE t.id = e.source)`),
+  ]) {
     for (const node of oldNodes) {
       for (const edge of incident.iterate(node) as Iterable<Row>) {
         const id = Number(edge.id);
-        if (seen.has(id)) continue;
-        seen.add(id);
         if (carries(edge)) {
           // A prior overlay row stays in place; a base row is re-published.
           if (id > 0) continue;
@@ -405,7 +418,7 @@ function carryIncidentEdges(
             attempt: Number(localAttempt.get(winner.raw_id, winner.phase, winner.batch, winner.attempt).n) } });
           continue;
         }
-        if (!withdrawn.has(id)) {
+        if (!withdrawn(id)) {
           throw new Error(`Incident edge ${id} (${String(edge.source)} -> ${String(edge.target)}, ${String(edge.kind)}) ` +
             'reaches a node whose answer changed, but no selected producer withdrew it');
         }
