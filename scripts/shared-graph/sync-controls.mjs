@@ -63,7 +63,8 @@ const CASES = Object.freeze({
   'pending-write-failure': { storage: true },
   'kill-after-pending': { window: 'initial-verification', at: 'start' },
   'kill-initial-verification': { window: 'initial-verification', at: 12 },
-  'kill-late-wal': { window: 'late-revalidation', route: 'wal', publish: 'commit', at: 3, warm: true },
+  // The WAL route checks its inputs inside its publication transaction, before COMMIT.
+  'kill-publication-wal': { window: 'publication', route: 'wal', publish: 'commit', at: 3, warm: true },
   'rearm-fallback': { window: 'late-revalidation', route: 'private-swap', publish: 'rename', at: 1, warm: true, fallback: true },
   'kill-late-private-swap': { window: 'late-revalidation', route: 'private-swap', publish: 'rename', at: 3, warm: true, fallback: true },
   'kill-pre-commit': { window: 'publication', route: 'wal', publish: 'commit', at: 'start', warm: true },
@@ -73,12 +74,13 @@ const CASES = Object.freeze({
 
 const sweepRoutes = Object.freeze({
   initial: { window: 'initial-verification' },
-  'late-wal': { window: 'late-revalidation', route: 'wal', publish: 'commit', warm: true },
+  // The WAL route's input checks, COMMIT and cleanup, all in its publication window.
+  'publication-wal': { window: 'publication', route: 'wal', publish: 'commit', warm: true },
   'late-private-swap': { window: 'late-revalidation', route: 'private-swap', publish: 'rename' },
   // The private-swap late revalidation that a forced WAL fallback reaches.
   'late-fallback': { window: 'late-revalidation', route: 'private-swap', publish: 'rename', warm: true, fallback: true },
 });
-const sweepCase = /^fault-sweep-(initial|late-wal|late-private-swap|late-fallback)-(census|EACCES|ELOOP|EIO|EMFILE|Error)(?:-([1-9]\d*)-([1-9]\d*))?$/;
+const sweepCase = /^fault-sweep-(initial|publication-wal|late-private-swap|late-fallback)-(census|EACCES|ELOOP|EIO|EMFILE|Error)(?:-([1-9]\d*)-([1-9]\d*))?$/;
 
 const packaged = (cli, file) => join(dirname(realpathSync(cli)), '..', 'lib', 'dist', file);
 const query = (symbol) => ['query', symbol, '--json'];
@@ -419,7 +421,8 @@ async function checkWriterWindow(fixture, spec, subject, DatabaseConnection) {
   try {
     const previous = graphRows(reader);
     if (previous.some((rows) => rows.length === 0)) throw new Unknown('held reader did not enumerate all four graph tables', fixture);
-    const pending = !spec.storage && spec.window !== 'publication';
+    // A WAL publication keeps its pending marker until its COMMIT (rulings 144 and 148).
+    const pending = !spec.storage && (spec.window !== 'publication' || spec.route === 'wal');
     const assertReaders = (when) => {
       const actual = read(old, `${when}-old`);
       const decoy = read(decoySymbol, `${when}-decoy`);

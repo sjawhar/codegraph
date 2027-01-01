@@ -315,10 +315,12 @@ case, the fixture and the stream files. Exit 2 is UNKNOWN. Cases:
   inventories verification calls for the sweep. Use
   `fault-sweep-<route>-<error>` for an entire error and route, or append
   `-<first>-<last>` for an inclusive ordinal range. Routes are `initial`,
-  `late-wal`, `late-private-swap` and `late-fallback` (the private-swap late
-  revalidation after a forced WAL fallback). Errors are `EACCES`, `ELOOP`,
-  `EIO`, `EMFILE` and `Error`. Use `fault-sweep-<route>-census` to obtain the
-  expected population for each route.
+  `publication-wal` (the WAL route's input checks, COMMIT and cleanup, which
+  all run in its publication window), `late-private-swap` and `late-fallback`
+  (the private-swap late revalidation after a forced WAL fallback). Errors are
+  `EACCES`, `ELOOP`, `EIO`, `EMFILE` and `Error`. Use
+  `fault-sweep-<route>-census` to obtain the expected population for each
+  route.
 - C `order`: runs `order-baseline.cjs` (Task 3's fixture and reads) on
   `--cli` and `--baseline`, and compares both with `decision-65-pinned.json`.
   The subject must give one answer on its fresh, synced and shared arms, equal
