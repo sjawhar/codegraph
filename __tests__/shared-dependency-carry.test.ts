@@ -41,29 +41,11 @@ const reader = 'import changing_provider\n\ndef read_provider():\n    return cha
 const linux = process.platform === 'linux';
 
 /**
- * Expected reds of this file (repair plan section 1, "Test files land first").
- * (d) batch boundary goes to c2. Job b2-d3c-red-ii (UID 0043f659-e703-46f3-8fb5-c0f812d1f637,
- * at e3fb96fc) logged the base postings of each touched key: 22 of the 23 keys have none, and
- * `scope project` has 4,999, the PHP `extends` references. `src/resolution/index.ts:2375-2378`
- * posts that key before `framework.resolve` for every framework without witnessed reads, here
- * CodeIgniter (only its route references are exempt). The selection touches `scope project` on
- * every change (`dependency-selection.ts:262`), so each of them is visited. CodeIgniter's
- * `resolve` returns null at `frameworks/codeigniter.ts:349` without a read for a name it does not
- * claim (no `ci:` prefix, no property call), so none of these answers can change. That
- * catch-all is one of c2's five sites (plan 1.1, M2; D4 removes it). Note for c2: exempting a
- * reference `codeigniterResolver.claimsReference(name)` rejects, as the route references are,
- * would leave this test only the edit's own producers.
- * The pattern needs both halves of that cause in the trace: the catch-all key among the touched
- * keys with its base postings (`"scope project"`, at least 100), and at most 64 selected
- * producers outside those postings (`outsideCatchAll`). Visits over the bound from any other
- * reader leave `outsideCatchAll` above 64, and a fixture without the catch-all postings has no
- * `"scope project"` count, so neither matches.
+ * Expected reds of this file (repair plan section 1, "Test files land first"). The PR that
+ * turns a test green deletes its entry: c2's D4 removed the `scope project` catch-all that
+ * batch boundary's entry named.
  */
-const EXPECTED_RED: ExpectedRedTable = {
-  'batch boundary: visits only touched readers': {
-    pr: 'c2', reason: /producer visits \(bound 64\): .*"scope project":\d{3,}.*"outsideCatchAll":(?:[0-5]?\d|6[0-4])[,}]/s,
-  },
-};
+const EXPECTED_RED: ExpectedRedTable = {};
 const test = expectedRedTest(EXPECTED_RED);
 expectedRedTableTest(EXPECTED_RED);
 const directories: string[] = [];
