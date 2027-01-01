@@ -308,33 +308,49 @@ async function closureCollectionEdges(queries: QueryBuilder, ctx: ResolutionCont
  * Flutter State classes. Over-approximation accepted (reachability-correct).
  */
 async function flutterBuildEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const cls of queries.iterateNodesByKind('class')) {
+  let scanned255 = 0;
+  for (const id of flutterBuildDomain(queries)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    const children = queries.getOutgoingEdges(cls.id, ['contains'])
-      .map((e) => queries.getNodeById(e.target))
-      .filter((n): n is Node => !!n && n.kind === 'method');
-    const build = children.find((n) => n.name === 'build');
-    if (!build || !build.filePath.endsWith('.dart')) continue;
-    let added = 0;
-    for (const m of children) {
-      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-      if (m.id === build.id) continue;
-      const content = ctx.readFile(m.filePath);
-      const src = content && sliceLines(content, m.startLine, m.endLine);
-      if (!src || !FLUTTER_SETSTATE_RE.test(src)) continue;
-      const key = `${m.id}>${build.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: m.id, target: build.id, kind: 'calls', line: m.startLine,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'flutter-build', via: 'setState', registeredAt: `${build.filePath}:${build.startLine}` },
-      });
-      added++;
-    }
+    for (const edge of flutterBuildClassEdges(id, queries, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The classes flutterEdges looks at, by id, in the pass's order: its domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per class.
+ */
+export function flutterBuildDomain(queries: QueryBuilder): string[] {
+  const ids: string[] = [];
+  for (const cls of queries.iterateNodesByKindIn('class', ['dart'])) ids.push(cls.id);
+  return ids;
+}
+
+/** flutterEdges for one class: each sibling method whose body calls `setState(` → the class's `build`. */
+export function flutterBuildClassEdges(classId: string, queries: QueryBuilder, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const cls = queries.getNodeById(classId);
+  if (!cls) return edges;
+  const children = queries.getOutgoingEdges(cls.id, ['contains'])
+    .map((e) => queries.getNodeById(e.target))
+    .filter((n): n is Node => !!n && n.kind === 'method');
+  const build = children.find((n) => n.name === 'build');
+  if (!build || !build.filePath.endsWith('.dart')) return edges;
+  const seen = new Set<string>();
+  for (const m of children) {
+    if (edges.length >= MAX_CALLBACKS_PER_CHANNEL) break;
+    if (m.id === build.id) continue;
+    const content = ctx.readFile(m.filePath);
+    const src = content && sliceLines(content, m.startLine, m.endLine);
+    if (!src || !FLUTTER_SETSTATE_RE.test(src)) continue;
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    edges.push({
+      source: m.id, target: build.id, kind: 'calls', line: m.startLine,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'flutter-build', via: 'setState', registeredAt: `${build.filePath}:${build.startLine}` },
+    });
   }
   return edges;
 }
@@ -370,45 +386,61 @@ const ARKUI_ARRAY_MUTATORS = 'push|pop|shift|unshift|splice|sort|reverse|fill';
  * all-sibling-methods design would erase).
  */
 async function arkuiStateBuildEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  for (const struct of queries.iterateNodesByKindIn('struct', ['arkts'])) {
+  let scanned255 = 0;
+  for (const id of arkuiStateBuildDomain(queries)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    const children = queries.getOutgoingEdges(struct.id, ['contains'])
-      .map((e) => queries.getNodeById(e.target))
-      .filter((n): n is Node => !!n);
-    const build = children.find((n) => n.kind === 'method' && n.name === 'build');
-    if (!build) continue;
-    const reactiveProps = children.filter(
-      (n) => n.kind === 'property' && (n.decorators ?? []).some((d) => ARKUI_REACTIVE_DECORATORS.has(d))
-    );
-    if (reactiveProps.length === 0) continue;
-    const propAlternation = reactiveProps
-      .map((p) => p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-      .join('|');
-    // `this.count = …` / `+=` / `++` / `--` / `this.todos.push(…)`. The
-    // `=(?!=)` keeps `this.done == x` comparisons out.
-    const mutationRe = new RegExp(
-      `this\\.(?:${propAlternation})\\s*(?:=(?!=)|\\+\\+|--|[+\\-*/%&|^]=|\\.(?:${ARKUI_ARRAY_MUTATORS})\\s*\\()`
-    );
-    let added = 0;
-    for (const m of children) {
-      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-      if (m.kind !== 'method' || m.id === build.id) continue;
-      const content = ctx.readFile(m.filePath);
-      const src = content && sliceLines(content, m.startLine, m.endLine);
-      if (!src || !mutationRe.test(stripCommentsForRegex(src, 'typescript'))) continue;
-      const key = `${m.id}>${build.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push({
-        source: m.id, target: build.id, kind: 'calls', line: m.startLine,
-        provenance: 'heuristic',
-        metadata: { synthesizedBy: 'arkui-state', via: 'state assignment', registeredAt: `${build.filePath}:${build.startLine}` },
-      });
-      added++;
-    }
+    for (const edge of arkuiStateBuildStructEdges(id, queries, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The ArkTS structs arkuiStateEdges looks at, by id, in the pass's order: its
+ * domain. The partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per struct.
+ */
+export function arkuiStateBuildDomain(queries: QueryBuilder): string[] {
+  const ids: string[] = [];
+  for (const struct of queries.iterateNodesByKindIn('struct', ['arkts'])) ids.push(struct.id);
+  return ids;
+}
+
+/** arkuiStateEdges for one struct: each sibling method that assigns a reactive property → the struct's `build`. */
+export function arkuiStateBuildStructEdges(structId: string, queries: QueryBuilder, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const struct = queries.getNodeById(structId);
+  if (!struct) return edges;
+  const children = queries.getOutgoingEdges(struct.id, ['contains'])
+    .map((e) => queries.getNodeById(e.target))
+    .filter((n): n is Node => !!n);
+  const build = children.find((n) => n.kind === 'method' && n.name === 'build');
+  if (!build) return edges;
+  const reactiveProps = children.filter(
+    (n) => n.kind === 'property' && (n.decorators ?? []).some((d) => ARKUI_REACTIVE_DECORATORS.has(d))
+  );
+  if (reactiveProps.length === 0) return edges;
+  const propAlternation = reactiveProps
+    .map((p) => p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  // `this.count = …` / `+=` / `++` / `--` / `this.todos.push(…)`. The
+  // `=(?!=)` keeps `this.done == x` comparisons out.
+  const mutationRe = new RegExp(
+    `this\\.(?:${propAlternation})\\s*(?:=(?!=)|\\+\\+|--|[+\\-*/%&|^]=|\\.(?:${ARKUI_ARRAY_MUTATORS})\\s*\\()`
+  );
+  const seen = new Set<string>();
+  for (const m of children) {
+    if (edges.length >= MAX_CALLBACKS_PER_CHANNEL) break;
+    if (m.kind !== 'method' || m.id === build.id) continue;
+    const content = ctx.readFile(m.filePath);
+    const src = content && sliceLines(content, m.startLine, m.endLine);
+    if (!src || !mutationRe.test(stripCommentsForRegex(src, 'typescript'))) continue;
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    edges.push({
+      source: m.id, target: build.id, kind: 'calls', line: m.startLine,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'arkui-state', via: 'state assignment', registeredAt: `${build.filePath}:${build.startLine}` },
+    });
   }
   return edges;
 }
@@ -620,41 +652,60 @@ async function arkuiRouterEdges(ctx: ResolutionContext, onYield: MaybeYield): Pr
  * template's name, overrides nothing and is overridden by nothing.
  */
 async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
-  let scanned255 = 0;
   const edges: Edge[] = [];
-  const seen = new Set<string>();
-  const methodsOf = (classId: string): Node[] =>
+  let scanned255 = 0;
+  for (const id of cppOverrideDomain(queries)) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    for (const edge of cppOverrideClassEdges(id, queries, ctx)) edges.push(edge);
+  }
+  return edges;
+}
+
+/**
+ * The C++ classes cppEdges looks at, by id, in the pass's order: its domain. The
+ * partitioner (INFRA-6812 R9, D6, PR c4) keeps one partition per subclass.
+ */
+export function cppOverrideDomain(queries: QueryBuilder): string[] {
+  const ids: string[] = [];
+  for (const cls of queries.iterateNodesByKindIn('class', ['cpp'])) ids.push(cls.id);
+  return ids;
+}
+
+/** cppEdges for one class: each base method → the class's method of the same name (the override). */
+export function cppOverrideClassEdges(classId: string, queries: QueryBuilder, ctx: ResolutionContext): Edge[] {
+  const edges: Edge[] = [];
+  const methodsOf = (id: string): Node[] =>
     queries
-      .getOutgoingEdges(classId, ['contains'])
+      .getOutgoingEdges(id, ['contains'])
       .map((e) => queries.getNodeById(e.target))
       .filter((n): n is Node => !!n && n.kind === 'method');
   const overridable = (m: Node): boolean => cppSpecializationArguments(m, ctx) === null;
-  for (const cls of queries.iterateNodesByKind('class')) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    const subMethods = methodsOf(cls.id).filter((n) => n.language === 'cpp');
-    if (subMethods.length === 0) continue;
-    for (const ext of queries.getOutgoingEdges(cls.id, ['extends'])) {
-      const base = queries.getNodeById(ext.target);
-      if (!base || base.language !== 'cpp' || base.id === cls.id) continue;
-      const baseMethods = new Map(methodsOf(base.id).filter(overridable).map((m) => [m.name, m]));
-      let added = 0;
-      for (const m of subMethods) {
-        if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-        const bm = baseMethods.get(m.name);
-        if (!bm || bm.id === m.id || !overridable(m)) continue;
-        const key = `${bm.id}>${m.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
-          source: bm.id,
-          target: m.id,
-          kind: 'calls',
-          line: bm.startLine,
-          provenance: 'heuristic',
-          metadata: { synthesizedBy: 'cpp-override', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
-        });
-        added++;
-      }
+  const cls = queries.getNodeById(classId);
+  if (!cls) return edges;
+  const subMethods = methodsOf(cls.id).filter((n) => n.language === 'cpp');
+  if (subMethods.length === 0) return edges;
+  const seen = new Set<string>();
+  for (const ext of queries.getOutgoingEdges(cls.id, ['extends'])) {
+    const base = queries.getNodeById(ext.target);
+    if (!base || base.language !== 'cpp' || base.id === cls.id) continue;
+    const baseMethods = new Map(methodsOf(base.id).filter(overridable).map((m) => [m.name, m]));
+    let added = 0;
+    for (const m of subMethods) {
+      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+      const bm = baseMethods.get(m.name);
+      if (!bm || bm.id === m.id || !overridable(m)) continue;
+      const key = `${bm.id}>${m.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        source: bm.id,
+        target: m.id,
+        kind: 'calls',
+        line: bm.startLine,
+        provenance: 'heuristic',
+        metadata: { synthesizedBy: 'cpp-override', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
+      });
+      added++;
     }
   }
   return edges;
