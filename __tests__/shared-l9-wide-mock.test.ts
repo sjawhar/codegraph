@@ -333,6 +333,59 @@ const GO_ARMS: Record<string, Arm> = {
     apply: root => write(root, 'tools/x/x.go', 'package x\n\nfunc X() int { return 6 }\n'),
     reached: ['api/api.go:calls:x.X'],
   },
+  // lib/sub was the only Go package of the module example.com/lib: a go.mod of its own takes
+  // it, the resolver's module set drops example.com/lib, and its import path names no module.
+  'a go.mod added below a nested module takes its only package; the call into it leaves that module': {
+    before: {
+      ...goBase, 'lib/go.mod': goRoot('example.com/lib'), 'lib/sub/s.go': 'package sub\n\nfunc S() int { return 7 }\n',
+      'api/api.go': 'package api\n\nimport "example.com/lib/sub"\n\nfunc Api() int { return sub.S() }\n',
+    },
+    apply: root => write(root, 'lib/sub/go.mod', goRoot('example.com/libsub')),
+    reached: ['api/api.go:calls:sub.S'],
+  },
+  // The module example.com/lib loses its last Go file and leaves the resolver's module set:
+  // the import path of another of its directories names no module package.
+  'the last Go file of a nested module deleted re-resolves the call into that module': {
+    before: {
+      ...goBase, 'lib/go.mod': goRoot('example.com/lib'), 'lib/sub/s.go': 'package sub\n\nfunc S() int { return 7 }\n',
+      'api/api.go': 'package api\n\nimport "example.com/lib/none"\n\nfunc Api() int { return none.N() }\n',
+    },
+    apply: root => fs.rmSync(path.join(root, 'lib/sub/s.go')),
+    reached: ['api/api.go:calls:none.N'],
+  },
+  // Two modules declare example.com/dup, x/ and x/y/; the first listed wins an import neither
+  // file's own module decides. x/a/ puts x/ first, so the call moves from x/y/p to x/p.
+  'a Go package directory added reorders two modules of one path; the call moves to the first': {
+    before: {
+      ...goBase,
+      'x/go.mod': goRoot('example.com/dup'), 'x/z/z.go': 'package z\n\nimport "fmt"\n\nfunc Z() { fmt.Println("z") }\n',
+      'x/y/go.mod': goRoot('example.com/dup'), 'x/y/p/p.go': 'package p\n\nfunc P() int { return 8 }\n',
+      'api/api.go': 'package api\n\nimport "example.com/dup/p"\n\nfunc Api() int { return p.P() }\n',
+    },
+    apply: root => write(root, 'x/a/a.go', 'package a\n\nfunc A() int { return 9 }\n'),
+    reached: ['api/api.go:calls:p.P'],
+  },
+  // The same, with the call into another package of that module: no name the call reads
+  // changes, only the module set that decides its package directory.
+  'a Go file added under a nested module with no Go file re-resolves a call into another of its packages': {
+    before: {
+      ...goBase, 'tools/go.mod': goRoot('example.com/tooling'),
+      'api/api.go': 'package api\n\nimport "example.com/tooling/y"\n\nfunc Api() int { return y.Y() }\n',
+    },
+    apply: root => write(root, 'tools/x/x.go', 'package x\n\nfunc X() int { return 6 }\n'),
+    reached: ['api/api.go:calls:y.Y'],
+  },
+  // Ruling 190: getGoPackageDir memoizes its answer per import path and importing module, so
+  // the second call through one import reads the memo; both must be reached.
+  'ruling 190: two calls through one memoized import both move off the module': {
+    before: {
+      ...goBase,
+      'util/util.go': 'package util\n\nfunc Util() int { return 2 }\n\nfunc Two() int { return 3 }\n',
+      'api/api.go': 'package api\n\nimport "example.com/fx/util"\n\nfunc Api() int { return util.Util() + util.Two() }\n',
+    },
+    apply: root => write(root, 'go.mod', goRoot('example.com/fy')),
+    reached: [apiCall, 'api/api.go:calls:util.Two'],
+  },
   'a Go file added in the root module re-resolves no call into the root module': {
     before: goBase,
     apply: root => write(root, 'extra/extra.go', 'package extra\n\nfunc Extra() int { return 4 }\n'),
