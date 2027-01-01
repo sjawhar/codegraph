@@ -13,6 +13,10 @@
 // variables name the file and the testName HOOKS, so a pending entry with that
 // testName covers an exit in the file's hooks; after the file, a HOOKS entry
 // its hooks did not reach fails the file.
+// No entry may be stale: at load, every entry's test file must exist; after a
+// file, every entry for that file must name a test the file collected, in any
+// mode (skipped, todo and `-t`-filtered tests count), so a run of some files
+// or of one test reports nothing for the rest.
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -32,6 +36,10 @@ if (!Array.isArray(entries) || !entries.every(entry => ['reason', 'testFile', 't
     (entry as unknown as Record<string, string>)[key] !== ''))) {
   throw new Error(`${listPath}: each entry needs reason, testFile, testName and closedBy (the pull request that closes it)`);
 }
+const missingFiles = [...new Set(entries.map(entry => entry.testFile))].filter(file => !fs.existsSync(path.join(root, file)));
+if (missingFiles.length) {
+  throw new Error(`${listPath}: the test file of each entry must exist; missing: ${missingFiles.join(', ')}`);
+}
 
 /** Who runs now (a test, or the file's hooks), the reasons the list allows it, and the file the engine appends reached reasons to. */
 interface Scope { testFile: string; testName: string; pending: string[]; reached: string }
@@ -45,6 +53,15 @@ function fullName(task: { name: string; suite?: { name: string; suite?: unknown 
   let iter = task.suite as { name: string; suite?: unknown } | undefined;
   while (iter) { titles.push(iter.name); iter = iter.suite as typeof iter; }
   return [...titles.reverse(), task.name].join(' ');
+}
+
+/** The fullName of every test under `tasks`, in any mode: skipped, todo and `-t`-filtered tests are collected too. */
+function collectedNames(tasks: readonly unknown[], names = new Set<string>()): Set<string> {
+  for (const task of tasks as Array<{ type: string; tasks?: unknown[] }>) {
+    if (task.type === 'test') names.add(fullName(task as never));
+    if (task.tasks) collectedNames(task.tasks, names);
+  }
+  return names;
 }
 
 function relativeFile(filepath: string): string {
@@ -106,17 +123,26 @@ afterEach(() => {
   }
 });
 
-afterAll(() => {
+afterAll(({}, suite) => {
   const scope = hooks;
   hooks = undefined;
-  if (!scope) return;
   try {
-    const missed = unreached(scope);
-    if (missed.length) {
-      throw new Error(`edit-shape-pending.json lists ${missed.join(', ')} for the hooks of this file, and they did not reach it: remove the entry`);
+    const problems: string[] = [];
+    if (!process.env.CODEGRAPH_EDIT_SHAPE_CENSUS) {
+      const file = relativeFile(suite.file.filepath);
+      const collected = collectedNames(suite.file.tasks);
+      for (const entry of entries) {
+        if (entry.testFile !== file || entry.testName === HOOKS || collected.has(entry.testName)) continue;
+        problems.push(`edit-shape-pending.json lists ${entry.reason} for "${entry.testName}", and this file has no test of that name: fix or remove the entry`);
+      }
     }
+    const missed = scope ? unreached(scope) : [];
+    if (missed.length) {
+      problems.push(`edit-shape-pending.json lists ${missed.join(', ')} for the hooks of this file, and they did not reach it: remove the entry`);
+    }
+    if (problems.length) throw new Error(problems.join('\n'));
   } finally {
-    close(scope);
+    if (scope) close(scope);
     expose(undefined);
   }
 });
