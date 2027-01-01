@@ -6,10 +6,12 @@
  * keeps only its difference from the base (replay-initial-synthesis.ts), so the seed needs to
  * hold only the changed pairs and partitions in memory. Two repositories with the same one-file
  * change, one with N events and one with 4N, must materialize the same amount during `prepare()`
- * and `publish()`: the largest `.all()` result of each statement and the proposals the receipt
- * seeks return as arrays. What the seed keeps from `prepare()` to `publish()` (its owners and
- * its unchanged partitions) shows only in the heap, so the retained heap may grow by at most
- * RETAINED_BYTES_PER_EVENT for each event the wide repository adds.
+ * and `publish()`: the largest `.all()` result of each statement, and in the heap, what it holds
+ * at once during `prepare()` (sampled after a collection every SAMPLE_SEEKS receipt seeks) and
+ * what it keeps from `prepare()` to `publish()` (its owners and unchanged partitions). Each may
+ * grow by at most RETAINED_BYTES_PER_EVENT for each event the wide repository adds. The
+ * proposals the seeks return, the owner lookups and the unchanged partition deletes are work,
+ * which an exact rebuild does for the whole tree; the test reports them.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -51,6 +53,7 @@ const EVENTS_PER_FILE = 50;
 const FILES = { narrow: 8, wide: 32 } as const;
 // At 70d00f18 the seed kept about 280 bytes per event (Job 0132b322: 186 KB at 50 events, 228 KB at 200).
 const RETAINED_BYTES_PER_EVENT = 128;
+const SAMPLE_SEEKS = 200;
 type Size = keyof typeof FILES;
 
 beforeEach(() => {
@@ -135,7 +138,7 @@ function measureSeed() {
   const facts = {
     prepared: 0, published: 0, unsealed: null as string | null,
     largest: new Map<string, number>(), seekProposals: 0, ownerCalls: { prepare: 0, publish: 0 }, unchangedDeletes: 0,
-    heap: { beforePrepare: 0, afterPrepare: 0, afterPublish: 0 },
+    heap: { beforePrepare: 0, peakInPrepare: 0, afterPrepare: 0, afterPublish: 0 }, seeks: 0,
   };
   let measuring: 'prepare' | 'publish' | undefined;
   const all = StatementSync.prototype.all;
@@ -154,6 +157,7 @@ function measureSeed() {
     const counted = (seek: synthesisProposals.SynthesisProposalReceipt['seek']) => (source: string, target: string) => {
       const proposals = seek(source, target);
       if (measuring) facts.seekProposals += proposals?.length ?? 0;
+      if (measuring === 'prepare' && ++facts.seeks % SAMPLE_SEEKS === 0) facts.heap.peakInPrepare = Math.max(facts.heap.peakInPrepare, heapUsed());
       return proposals;
     };
     return { ...receipt, seek: counted(receipt.seek), seekGoStructural: counted(receipt.seekGoStructural) };
@@ -185,6 +189,7 @@ function measureSeed() {
         return seed;
       }
       facts.heap.afterPrepare = heapUsed();
+      facts.heap.peakInPrepare = Math.max(facts.heap.peakInPrepare, facts.heap.afterPrepare);
       const prepared = seed;
       return { publish() {
         measuring = 'publish';
@@ -269,19 +274,22 @@ test.runIf(process.platform === 'linux')(
     const wide = await seedWork('wide');
     const top = (largest: Map<string, number>) => [...largest].sort((a, b) => b[1] - a[1]).slice(0, 8);
     const retained = (facts: typeof narrow) => facts.heap.afterPrepare - facts.heap.beforePrepare;
-    const report = (size: Size, facts: typeof narrow) => ({ events: FILES[size] * EVENTS_PER_FILE, seekProposals: facts.seekProposals,
-      retainedByPrepare: retained(facts), afterPublish: facts.heap.afterPublish - facts.heap.beforePrepare,
-      // Work, not memory: an exact rebuild proves every owner and drops every unchanged partition.
-      ownerCalls: facts.ownerCalls, unchangedDeletes: facts.unchangedDeletes, top: top(facts.largest) });
+    const peak = (facts: typeof narrow) => facts.heap.peakInPrepare - facts.heap.beforePrepare;
+    const report = (size: Size, facts: typeof narrow) => ({ events: FILES[size] * EVENTS_PER_FILE,
+      peakInPrepare: peak(facts), retainedByPrepare: retained(facts), afterPublish: facts.heap.afterPublish - facts.heap.beforePrepare,
+      // Work, not memory: an exact rebuild reads every pair, proves every owner and drops every unchanged partition.
+      seeks: facts.seeks, seekProposals: facts.seekProposals, ownerCalls: facts.ownerCalls, unchangedDeletes: facts.unchangedDeletes,
+      top: top(facts.largest) });
     const facts = { narrow: report('narrow', narrow), wide: report('wide', wide) };
     (task.meta as Record<string, unknown>).initialSynthesisMemory = facts;
     console.log(`INITIAL-SYNTHESIS-MEMORY ${JSON.stringify(facts)}`);
     // The wide repository has four times the events of the narrow one.
     const added = facts.wide.events - facts.narrow.events;
     const grown = [
-      ...(wide.seekProposals > 2 * narrow.seekProposals + 16 ? [`seekProposals ${wide.seekProposals} (narrow: ${narrow.seekProposals})`] : []),
       ...[...wide.largest].filter(([sql, rows]) => rows > 2 * (narrow.largest.get(sql) ?? 0) + 64)
         .map(([sql, rows]) => `${rows} rows (narrow: ${narrow.largest.get(sql) ?? 0}) from ${sql}`),
+      ...(peak(wide) - peak(narrow) > RETAINED_BYTES_PER_EVENT * added
+        ? [`heap held in prepare ${peak(wide)} bytes (narrow: ${peak(narrow)}) for ${added} more events`] : []),
       ...(retained(wide) - retained(narrow) > RETAINED_BYTES_PER_EVENT * added
         ? [`retained heap ${retained(wide)} bytes (narrow: ${retained(narrow)}) for ${added} more events`] : []),
     ];
