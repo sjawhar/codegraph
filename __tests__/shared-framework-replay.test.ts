@@ -8,6 +8,8 @@ import * as ftsScorer from '../src/db/fts-scorer';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { attachBase } from '../src/shared/attachment';
 import { buildBase } from '../src/shared/build';
+import * as dependencyStage from '../src/shared/replay-dependency-stage';
+
 import { git, sharedCheckout } from '../src/shared/config';
 import { initShared, syncShared } from '../src/shared/init';
 import * as replay from '../src/shared/replay';
@@ -378,11 +380,13 @@ async function sharedFixture(files: Record<string, string>) {
 
 // The B1 siblings that repair plan 1.3 and 2.1 give to this port (D5): the framework post-extract
 // shape checks `changed-post-extract-scope` and `unproved-post-extract-reference-delta` (the
-// post-extract reconcile hook) in replay-dependency-patch.ts, and
-// `unsupported-post-extract-node-replacement` in replay-dependency-stage.ts (a post-extract hook
-// renames a node of an unchanged file: Express composes a mount onto the mounted file's routes).
-// Each base holds no post-extract reference, so the predecessor proof accepts it and the edit
-// reaches those checks. `route` names a route node that the fresh index must hold.
+// post-extract reconcile hook) in replay-dependency-patch.ts. Each base holds no post-extract
+// reference, so the predecessor proof accepts it and the edit reaches those checks. `route` names a
+// route node that the fresh index must hold. The Express mount arm is a parity guard, not a red:
+// Express composes a mount onto the mounted file's routes through the rename path, which was already
+// keyed, with parity, at b2's head (Job b3-fs-red4-replay). It never reaches the replacement check
+// in replay-dependency-stage.ts, which is an invariant now (see the M4 test below).
+
 test.runIf(process.platform === 'linux').each<{
   shape: string; files: Record<string, string>; edit: Record<string, string>; route?: string;
 }>([
@@ -607,3 +611,32 @@ test.runIf(process.platform === 'linux')('M2: a prior overlay missing a framewor
   expect(await edit('def action():\n    return 3\n')).toEqual({ route: 'fallback', reason: 'damaged-prior-framework-reference-guard' });
   expect(await edit('def action():\n    return 4\n')).toEqual({ route: 'keyed', reason: undefined });
 }, 120_000);
+
+// Review M4: the post-extract writers that reach renamePostExtractNode are rename passes, so a
+// returned node with no current row, or with another field changed, is a defect of the writer and
+// throws; it is not an edit shape. The seam shifts one column of each renamed node on the Express
+// mount shape (which takes the rename path) and expects the sync to fail with that defect.
+test.runIf(process.platform === 'linux')('M4: a post-extract rename that changes more than a name is a defect, not an edit shape', async () => {
+  vi.spyOn(ftsScorer, 'loadFtsScorer').mockImplementation(db => db.enableLoadExtension(false));
+  const router = `import express from 'express';
+const router = express.Router();
+function list(req, res) { res.send('list'); }
+router.get('/list', list);
+export default router;
+`;
+  const server = "import express from 'express';\nimport router from './routes/api';\n\nexport const app = express();\n";
+  const { root, checkout } = await sharedFixture({ 'package.json': '{"name":"fixture"}', 'server.ts': server, 'routes/api.ts': router });
+  const install = dependencyStage.installDependencyStage;
+  let renamed = 0;
+  vi.spyOn(dependencyStage, 'installDependencyStage').mockImplementation((...args) => {
+    const stage = install(...args);
+    const rename = stage.renamePostExtractNode;
+    return { ...stage, renamePostExtractNode(node) {
+      renamed++;
+      rename({ ...node, startColumn: (node.startColumn ?? 0) + 1 });
+    } };
+  });
+  fs.writeFileSync(path.join(root, 'server.ts'), `${server}app.use('/api', router);\n`);
+  await expect(syncShared(checkout)).rejects.toThrow(/Post-extract rename of node .* changed more than its name/);
+  expect(renamed).toBeGreaterThan(0);
+}, 60_000);
