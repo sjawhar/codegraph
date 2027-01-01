@@ -34,7 +34,9 @@ import { channelEvaluator, type PartitionedEvaluator } from './partitioned';
 const springEdges = channelEvaluator<SpringEventSite>({
   pass: 'springEdges',
   prefix: 'e:',
-  fileRe: SPRING_JAVA_EXT,
+  // Read on use: callback-synthesizer imports the evaluator registry, which imports
+  // TAIL_EVALUATORS, so this module can load before callback-synthesizer sets it.
+  get fileRe() { return SPRING_JAVA_EXT; },
   order: 'merged',
   files: (view) => springEventDomain(view.ctx),
   scan: (file, view) => springEventSites(file, view.ctx),
@@ -53,7 +55,7 @@ const springEdges = channelEvaluator<SpringEventSite>({
 const mediatrEdges = channelEvaluator<MediatrSite>({
   pass: 'mediatrEdges',
   prefix: 't:',
-  fileRe: MEDIATR_CS_EXT,
+  get fileRe() { return MEDIATR_CS_EXT; }, // read on use, as springEdges's
   order: 'merged',
   ordinal: (edge) => edge.offset,
   files: (view) => mediatrDomain(view.ctx),
