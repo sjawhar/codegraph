@@ -1,4 +1,4 @@
-import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { splitIdentifierSegments } from '../search/identifier-segments';
 import { OVERLAY_EDGE_ORDINAL } from './attachment';
 import { ANSWER_FACT_FIELDS, answerFactsEqual, type LookupAddress } from './dependency-selection';
@@ -44,37 +44,34 @@ export function dependencyPublication(
     touchedKeys?: readonly LookupAddress[];
   },
 ): (db: SqliteDatabase) => void {
-  const local = (table: string): Row[] => stage.prepare(`SELECT * FROM main.${table}`).all();
-  const files = local('files');
-  const nodes = local('nodes');
-  const rawFiles = local('raw_files');
-  const rawNodes = local('raw_nodes');
-  const rawEdges = local('raw_edges');
-  const rawMembers = local('raw_object_members');
-  const members = local('object_members');
-  const rawRefs = local('raw_unresolved_refs');
-  const failures = local('unresolved_refs');
-  const metadata = local('project_metadata');
-  const producers = local('resolution_reference_producers') as Producer[];
-  const attempts = stage.prepare('SELECT * FROM main.resolution_edge_attempts ORDER BY phase, batch, attempt').all() as Row[];
-  const deferred = local(DEFERRED_PRODUCERS);
-  const postings = local(DEPENDENCY_POSTINGS);
-  const receipts = local(EXTRACTION_RECEIPT) as PatchExtractionReceipt[];
-  const withdrawn = stage.prepare('SELECT id FROM temp.dependency_withdrawn_edge').all().map(row => row.id as number);
-  const withdrawnRefs = stage.prepare('SELECT id FROM temp.dependency_withdrawn_ref').all();
-  const derivedOrder = stage.prepare(`SELECT 1 FROM main.sqlite_schema
-    WHERE type = 'table' AND name = ?`).get(REPLAY_DERIVED_REFERENCE_ORDER) ? local(REPLAY_DERIVED_REFERENCE_ORDER) : [];
-  const oldNodes = stage.prepare('SELECT id FROM temp.dependency_touched_node').all().map(row => row.id as string);
-  const renamedNodes = new Set<string>(stage.prepare(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`).all().map(row => row.id));
-  const freshEdges = local(DEPENDENCY_STAGE_EDGES);
-  const settled = replacements.settledEdges;
-  requirePatch(freshEdges.length === settled.size && freshEdges.every(edge => settled.has(Number(edge.id))),
-    'unsettled-staged-edge-output');
-  const owners = replacements.logicalEdges?.owners;
-  if (owners) {
-    requirePatch(freshEdges.every(edge => owners.has(Number(edge.id)) || replacements.derivedFlowEdges?.has(Number(edge.id))),
-      'unproved-staged-edge-order');
+  // The stage's own tables grow with the producers an edit reaches: on Legion a one-file
+  // edit re-resolved 462,733 producers, and reading their dependency rows here with
+  // `.all()` exhausted Node's default heap. So nothing reads a whole stage table into
+  // memory: `apply` streams each one from the stage file, and this pass keeps only row
+  // counts and the IDs of this connection's temp tables, which `apply` cannot reach.
+  const stageFile = stageDatabaseFile(stage);
+  const streamed = [...STREAMED_STAGE_TABLES];
+  if (stage.prepare(`SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?`).get(REPLAY_DERIVED_REFERENCE_ORDER)) {
+    streamed.push(REPLAY_DERIVED_REFERENCE_ORDER);
   }
+  const counts = new Map(streamed.map(table =>
+    [table, Number(stage.prepare(`SELECT count(*) AS n FROM main.${table}`).get().n)] as const));
+  const ids = <T>(sql: string): T[] => Array.from(stage.prepare(sql).iterate() as Iterable<{ id: T }>, row => row.id);
+  const withdrawn = ids<number>('SELECT id FROM temp.dependency_withdrawn_edge');
+  const withdrawnRefs = ids<number>('SELECT id FROM temp.dependency_withdrawn_ref');
+  const oldNodes = ids<string>('SELECT id FROM temp.dependency_touched_node');
+  const renamedNodes = new Set(ids<string>(`SELECT id FROM temp.${DEPENDENCY_POST_EXTRACT_NODES}`));
+  const settled = replacements.settledEdges;
+  const owners = replacements.logicalEdges?.owners;
+  let unsettled = counts.get(DEPENDENCY_STAGE_EDGES) !== settled.size;
+  let unordered = false;
+  for (const row of stage.prepare(`SELECT id FROM main.${DEPENDENCY_STAGE_EDGES}`).iterate() as Iterable<{ id: number }>) {
+    const id = Number(row.id);
+    if (!settled.has(id)) unsettled = true;
+    if (owners && !owners.has(id) && !replacements.derivedFlowEdges?.has(id)) unordered = true;
+  }
+  requirePatch(!unsettled, 'unsettled-staged-edge-output');
+  if (owners) requirePatch(!unordered, 'unproved-staged-edge-order');
   // Masking a node also hides base edges: each one is withdrawn by a selected
   // producer or a touched extraction row, or carried (D3).
   const carried = carryIncidentEdges(stage, oldNodes, new Set(withdrawn), replacements.touchedKeys ?? []);
@@ -106,7 +103,7 @@ export function dependencyPublication(
     for (const file of previous) if (!next.has(file)) withdrawnSynth.push(file);
     for (const file of next) if (!previous.has(file)) addedSynth.push(file);
   }
-  return db => {
+  function publish(db: SqliteDatabase, stream: (table: string, order?: string) => Iterable<Row>): void {
     requireStable(dependencyReceipt(db, 'main') === 'sealed', 'predecessor-changed-during-sync');
     db.exec('DELETE FROM main.resolution_dependency_seal');
     db.exec(`CREATE TABLE IF NOT EXISTS main.${DEFERRED_PRODUCERS} (
@@ -151,13 +148,13 @@ export function dependencyPublication(
       rows.run('mask_path', 'INSERT OR IGNORE INTO main.mask_path VALUES (?)', path);
       rows.run('mask_node', 'INSERT OR IGNORE INTO main.mask_node SELECT id FROM base.nodes WHERE file_path = ?', path);
     }
-    for (const file of files) {
+    for (const file of stream('files')) {
       const fields = Object.keys(file);
       rows.run('files', `INSERT INTO main.files (${fields.join(', ')}) VALUES (${fields.map(() => '?').join(', ')})
         ON CONFLICT(path) DO UPDATE SET ${fields.filter(field => field !== 'path').map(field => `${field}=excluded.${field}`).join(', ')}`,
         ...Object.values(file));
     }
-    for (const node of nodes) {
+    for (const node of stream('nodes')) {
       if (renamedNodes.has(String(node.id))) {
         rows.run('nodes', 'DELETE FROM main.nodes WHERE id = ?', node.id);
         rows.run(OVERLAY_POST_EXTRACT_NODES, `INSERT OR IGNORE INTO main.${OVERLAY_POST_EXTRACT_NODES}
@@ -172,21 +169,21 @@ export function dependencyPublication(
     }
     // A fresh extraction writes the vocabulary of every name it extracts, also
     // of a name a post-extract hook then renames, and keeps it after the rename.
-    for (const row of rawNodes) {
+    for (const row of stream('raw_nodes')) {
       if (typeof row.name !== 'string' || row.kind === 'file' || row.kind === 'import') continue;
       for (const segment of splitIdentifierSegments(row.name)) {
         rows.run('name_segment_vocab', 'INSERT OR IGNORE INTO main.name_segment_vocab VALUES (?, ?)', segment, row.name);
       }
     }
-    for (const row of rawFiles) rows.insert('raw_files', row);
-    for (const row of rawNodes) rows.insert('raw_nodes', { ...row, raw_order: Number(row.raw_order) + nodeOffset });
-    for (const row of rawEdges) rows.insert('raw_edges', { ...row, id: Number(row.id) + edgeOffset });
-    for (const row of rawRefs) rows.insert('raw_unresolved_refs', { ...row, id: Number(row.id) });
-    for (const row of rawMembers) rows.insert('raw_object_members', { ...row, id: Number(row.id) + memberOffset });
-    const memberGraphOffset = members.length
+    for (const row of stream('raw_files')) rows.insert('raw_files', row);
+    for (const row of stream('raw_nodes')) rows.insert('raw_nodes', { ...row, raw_order: Number(row.raw_order) + nodeOffset });
+    for (const row of stream('raw_edges')) rows.insert('raw_edges', { ...row, id: Number(row.id) + edgeOffset });
+    for (const row of stream('raw_unresolved_refs')) rows.insert('raw_unresolved_refs', { ...row, id: Number(row.id) });
+    for (const row of stream('raw_object_members')) rows.insert('raw_object_members', { ...row, id: Number(row.id) + memberOffset });
+    const memberGraphOffset = counts.get('object_members')
       ? db.prepare('SELECT coalesce(max(id), 0) AS id FROM main.object_members').get().id as number : 0;
-    for (const row of members) rows.insert('object_members', { ...row, id: Number(row.id) + memberGraphOffset });
-    for (const receipt of receipts) {
+    for (const row of stream('object_members')) rows.insert('object_members', { ...row, id: Number(row.id) + memberGraphOffset });
+    for (const receipt of stream(EXTRACTION_RECEIPT) as Iterable<PatchExtractionReceipt>) {
       const shifted = { ...receipt };
       for (const [i, fact] of facts.entries()) {
         const shift = offset[i]!;
@@ -195,7 +192,7 @@ export function dependencyPublication(
       }
       rows.insert(EXTRACTION_RECEIPT, shifted);
     }
-    for (const edge of freshEdges) rows.insert('edges', edge);
+    for (const edge of stream(DEPENDENCY_STAGE_EDGES)) rows.insert('edges', edge);
     for (const [edge_id, winner] of replacements.logicalEdges?.owners ?? []) {
       const phase = winner.phase;
       const raw_id = 'rawId' in winner ? winner.rawId : null;
@@ -211,32 +208,39 @@ export function dependencyPublication(
       const edge_id = Number(insertedEdge.get().id);
       rows.insert(REPLAY_EDGE_ORDER_WINNERS, { edge_id, phase: owner.phase, raw_id: owner.raw_id, owner: null, attempt: owner.attempt });
     }
-    const removedProducers = new Set(producers.map(producer => producer.raw_id));
-    for (const id of replacements.bundles.withdrawn) removedProducers.add(id);
-    for (const id of removedProducers) {
+    // Each producer the stage re-resolved, then each withdrawn producer it did not, in that order.
+    const unstaged = new Set(replacements.bundles.withdrawn);
+    const removeProducer = (id: number) => {
       rows.run('resolution_reference_producers', 'DELETE FROM main.resolution_reference_producers WHERE raw_id = ?', id);
       rows.run('resolution_edge_attempts', 'DELETE FROM main.resolution_edge_attempts WHERE raw_id = ?', id);
       rows.run(DEFERRED_PRODUCERS, `DELETE FROM main.${DEFERRED_PRODUCERS} WHERE raw_id = ?`, id);
       rows.run(DEPENDENCY_POSTINGS, `DELETE FROM main.${DEPENDENCY_POSTINGS} WHERE producer = ?`, id);
       rows.run('unresolved_refs', 'DELETE FROM main.unresolved_refs WHERE id = ?', id);
       rows.run('mask_ref', 'INSERT OR IGNORE INTO main.mask_ref SELECT id FROM base.unresolved_refs WHERE id = ?', id);
+    };
+    for (const producer of stream('resolution_reference_producers') as Iterable<Producer>) {
+      unstaged.delete(producer.raw_id);
+      removeProducer(producer.raw_id);
     }
-    for (const { id } of withdrawnRefs) {
+    for (const id of unstaged) removeProducer(id);
+    for (const id of withdrawnRefs) {
       if (id > 0) rows.run('unresolved_refs', 'DELETE FROM main.unresolved_refs WHERE id = ?', id);
       else rows.run('mask_ref', 'INSERT OR IGNORE INTO main.mask_ref SELECT id FROM base.unresolved_refs WHERE id = ?', -id);
       rows.run(REPLAY_DERIVED_REFERENCE_ORDER, `DELETE FROM main.${REPLAY_DERIVED_REFERENCE_ORDER} WHERE ref_id = ?`, id);
     }
-    for (const receipt of derivedOrder) rows.insert(REPLAY_DERIVED_REFERENCE_ORDER, receipt);
+    if (counts.has(REPLAY_DERIVED_REFERENCE_ORDER)) {
+      for (const receipt of stream(REPLAY_DERIVED_REFERENCE_ORDER)) rows.insert(REPLAY_DERIVED_REFERENCE_ORDER, receipt);
+    }
     for (const key of replacements.retiredContributionKeys ?? []) {
       if (rows.run(DEPENDENCY_POSTINGS, `DELETE FROM main.${DEPENDENCY_POSTINGS}
         WHERE kind = ? AND key = ? AND producer = 0`, HIERARCHY_VISIBILITY_KIND, key) !== 1) {
         throw new Error('A retired hierarchy contribution is missing from the sealed predecessor');
       }
     }
-    for (const producer of producers) rows.insert('resolution_reference_producers', producer);
-    for (const row of deferred) rows.insert(DEFERRED_PRODUCERS, row);
-    for (const row of failures) rows.insert('unresolved_refs', row);
-    for (const row of postings) {
+    for (const producer of stream('resolution_reference_producers')) rows.insert('resolution_reference_producers', producer);
+    for (const row of stream(DEFERRED_PRODUCERS)) rows.insert(DEFERRED_PRODUCERS, row);
+    for (const row of stream('unresolved_refs')) rows.insert('unresolved_refs', row);
+    for (const row of stream(DEPENDENCY_POSTINGS)) {
       if (row.kind === INPUT_OPERATION_POSTING_KIND && row.producer === 0) {
         // Repeated unowned reads record presence, with no occurrence to replace.
         rows.run(DEPENDENCY_POSTINGS, `INSERT INTO main.${DEPENDENCY_POSTINGS} (kind, key, producer, empty)
@@ -245,7 +249,7 @@ export function dependencyPublication(
         rows.insert(DEPENDENCY_POSTINGS, row);
       }
     }
-    for (const attempt of attempts) {
+    for (const attempt of stream('resolution_edge_attempts', ' ORDER BY phase, batch, attempt')) {
       const next = db.prepare(`SELECT coalesce(max(attempt), -1) + 1 AS id FROM main.resolution_edge_attempts
         WHERE phase = ? AND batch = ?`).get(attempt.phase, attempt.batch).id;
       rows.insert('resolution_edge_attempts', { ...attempt, attempt: next });
@@ -259,7 +263,7 @@ export function dependencyPublication(
       rows.run('synthesis_inputs', `INSERT INTO main.synthesis_inputs SELECT ? WHERE NOT EXISTS (
         SELECT 1 FROM base.synthesis_inputs WHERE file_path = ?)`, file, file);
     }
-    for (const row of metadata) rows.run('project_metadata', 'INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)',
+    for (const row of stream('project_metadata')) rows.run('project_metadata', 'INSERT OR REPLACE INTO main.project_metadata VALUES (?, ?, ?)',
       row.key, row.value, row.updated_at);
     writeReferenceHighWaterMark(db, replacements.referenceHighWaterMark ?? replacements.bundles.highWaterMark);
     publishBundleOrder(db, replacements.orderPatch);
@@ -300,7 +304,40 @@ export function dependencyPublication(
       rows.run(GO_BATCH, `DELETE FROM main.${GO_BATCH}`);
     }
     rows.run('resolution_dependency_seal', 'INSERT OR REPLACE INTO main.resolution_dependency_seal VALUES (1)');
+  }
+
+  return db => {
+    const { db: source } = createDatabase(stageFile, { readOnly: true });
+    try {
+      publish(db, (table, order = '') => stageRows(source, counts, table, order));
+    } finally { source.close(); }
   };
+}
+
+/** The stage tables `apply` reads, each streamed row by row from the stage file. */
+const STREAMED_STAGE_TABLES = ['files', 'nodes', 'raw_files', 'raw_nodes', 'raw_edges', 'raw_object_members', 'object_members',
+  'raw_unresolved_refs', 'unresolved_refs', 'project_metadata', 'resolution_reference_producers', 'resolution_edge_attempts',
+  DEFERRED_PRODUCERS, DEPENDENCY_POSTINGS, EXTRACTION_RECEIPT, DEPENDENCY_STAGE_EDGES];
+
+/** The stage's database file, which `apply` reopens; its rows must be committed, since another connection reads them. */
+function stageDatabaseFile(stage: SqliteDatabase): string {
+  const main = (stage.prepare('PRAGMA database_list').all() as Array<{ name: string; file: string }>)
+    .find(({ name }) => name === 'main');
+  if (!main?.file) throw new Error('The dependency stage has no database file to publish from');
+  if (stage.inTransaction) throw new Error('The dependency stage still holds an open transaction at publication');
+  return main.file;
+}
+
+/** One stage table, row by row; a row count that moved since the stage was captured is a defect. */
+function* stageRows(source: SqliteDatabase, counts: ReadonlyMap<string, number>, table: string, order: string): Generator<Row> {
+  const expected = counts.get(table);
+  if (expected === undefined) throw new Error(`Stage table ${table} was not captured for publication`);
+  let seen = 0;
+  for (const row of source.prepare(`SELECT * FROM main.${table}${order}`).iterate() as Iterable<Row>) {
+    seen += 1;
+    yield row;
+  }
+  if (seen !== expected) throw new Error(`Stage table ${table} changed before publication: ${seen} rows, ${expected} captured`);
 }
 
 type CarriedEdge = { edge: Row; owner: { phase: string; raw_id: number; attempt: number } };
