@@ -57,7 +57,7 @@
     "reason": "unproved-synthesis-passes: flutterEdges",
     "testFile": "__tests__/shared-memo-dependencies.test.ts",
     "testName": "memoized Dart package reads a pubspec rename reaches a later reader through the keyed patch",
-    "closedBy": "c4"
+    "closedBy": "c3"
   },
   {
     "reason": "unproved-go-unread-file-change",
